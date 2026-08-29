@@ -26,6 +26,7 @@ struct SupportedBrowserSqlParityCase {
     name: &'static str,
     sql: String,
     assert_scan_metrics: bool,
+    expect_zero_candidate_fail_open: bool,
     expected_required_columns: Vec<&'static str>,
     expected_filter: Option<ExpectedFilterExpr>,
     expected_outputs: Vec<ExpectedExecutionOutput>,
@@ -480,16 +481,36 @@ fn supported_browser_sql_queries_have_native_parity_on_partitioned_fixture() {
         assert_execution_plan_shape(&execution_plan, &browser_plan, &case);
 
         if case.assert_scan_metrics {
-            assert_eq!(
-                browser_plan.candidate_file_count, native_result.metrics.files_touched,
-                "case '{}': browser/native touched-file parity should hold",
-                case.name
-            );
-            assert_eq!(
-                browser_plan.pruning.files_pruned, native_result.metrics.files_skipped,
-                "case '{}': browser/native skipped-file parity should hold",
-                case.name
-            );
+            if case.expect_zero_candidate_fail_open {
+                let active_file_count = u64::try_from(resolved_snapshot.active_files.len())
+                    .expect("test fixture active file count should fit in u64");
+                assert_eq!(
+                    native_result.metrics.files_touched, 0,
+                    "case '{}': native oracle should prune every file",
+                    case.name
+                );
+                assert_eq!(
+                    browser_plan.candidate_file_count, active_file_count,
+                    "case '{}': browser should fail open by retaining every file",
+                    case.name
+                );
+                assert_eq!(
+                    browser_plan.pruning.files_pruned, 0,
+                    "case '{}': fail-open browser planning should not claim pruning",
+                    case.name
+                );
+            } else {
+                assert_eq!(
+                    browser_plan.candidate_file_count, native_result.metrics.files_touched,
+                    "case '{}': browser/native touched-file parity should hold",
+                    case.name
+                );
+                assert_eq!(
+                    browser_plan.pruning.files_pruned, native_result.metrics.files_skipped,
+                    "case '{}': browser/native skipped-file parity should hold",
+                    case.name
+                );
+            }
         }
     }
 }
@@ -1153,6 +1174,7 @@ fn supported_browser_sql_parity_cases() -> Vec<SupportedBrowserSqlParityCase> {
             name: "limit_order_by",
             sql: format!("SELECT id FROM {DEFAULT_TABLE_NAME} ORDER BY id LIMIT 1"),
             assert_scan_metrics: false,
+            expect_zero_candidate_fail_open: false,
             expected_required_columns: vec!["id"],
             expected_filter: None,
             expected_outputs: vec![ExpectedExecutionOutput {
@@ -1172,6 +1194,7 @@ fn supported_browser_sql_parity_cases() -> Vec<SupportedBrowserSqlParityCase> {
             name: "count_star",
             sql: format!("SELECT COUNT(*) AS row_count FROM {DEFAULT_TABLE_NAME}"),
             assert_scan_metrics: false,
+            expect_zero_candidate_fail_open: false,
             expected_required_columns: vec![],
             expected_filter: None,
             expected_outputs: vec![ExpectedExecutionOutput {
@@ -1192,6 +1215,7 @@ fn supported_browser_sql_parity_cases() -> Vec<SupportedBrowserSqlParityCase> {
             name: "avg_value",
             sql: format!("SELECT AVG(value) AS avg_value FROM {DEFAULT_TABLE_NAME}"),
             assert_scan_metrics: false,
+            expect_zero_candidate_fail_open: false,
             expected_required_columns: vec!["value"],
             expected_filter: None,
             expected_outputs: vec![ExpectedExecutionOutput {
@@ -1218,6 +1242,7 @@ fn supported_browser_sql_parity_cases() -> Vec<SupportedBrowserSqlParityCase> {
                  LIMIT 2"
             ),
             assert_scan_metrics: false,
+            expect_zero_candidate_fail_open: false,
             expected_required_columns: vec!["category", "value"],
             expected_filter: None,
             expected_outputs: vec![
@@ -1251,6 +1276,7 @@ fn supported_browser_sql_parity_cases() -> Vec<SupportedBrowserSqlParityCase> {
                  SELECT total FROM filtered ORDER BY total"
             ),
             assert_scan_metrics: false,
+            expect_zero_candidate_fail_open: false,
             expected_required_columns: vec!["value"],
             expected_filter: None,
             expected_outputs: vec![ExpectedExecutionOutput {
@@ -1270,6 +1296,7 @@ fn supported_browser_sql_parity_cases() -> Vec<SupportedBrowserSqlParityCase> {
             name: "partition_pruned_equality",
             sql: format!("SELECT id FROM {DEFAULT_TABLE_NAME} WHERE category = 'C' ORDER BY id"),
             assert_scan_metrics: true,
+            expect_zero_candidate_fail_open: false,
             expected_required_columns: vec!["category", "id"],
             expected_filter: Some(ExpectedFilterExpr::Compare {
                 source_column: "category",
@@ -1293,6 +1320,7 @@ fn supported_browser_sql_parity_cases() -> Vec<SupportedBrowserSqlParityCase> {
             name: "partition_pruned_no_match",
             sql: format!("SELECT id FROM {DEFAULT_TABLE_NAME} WHERE category = 'Z' ORDER BY id"),
             assert_scan_metrics: true,
+            expect_zero_candidate_fail_open: true,
             expected_required_columns: vec!["category", "id"],
             expected_filter: Some(ExpectedFilterExpr::Compare {
                 source_column: "category",
@@ -1316,6 +1344,7 @@ fn supported_browser_sql_parity_cases() -> Vec<SupportedBrowserSqlParityCase> {
             name: "stats_pruned_range",
             sql: format!("SELECT id FROM {DEFAULT_TABLE_NAME} WHERE value >= 40 ORDER BY id"),
             assert_scan_metrics: true,
+            expect_zero_candidate_fail_open: false,
             expected_required_columns: vec!["id", "value"],
             expected_filter: Some(ExpectedFilterExpr::Compare {
                 source_column: "value",
