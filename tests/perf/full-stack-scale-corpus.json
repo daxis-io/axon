@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "status": "dimensions_declared_before_candidate_work; object hashes and native parity pending",
+  "logical_byte_definition": "Unpadded Arrow payload: files * (89 * rows_per_file + 4 + ceil(rows_per_file / 8)); includes values, string offsets and nullable bitmap; excludes allocation capacity and Parquet/log encoding",
+  "cells": [
+    {
+      "id": "spill-8m-few",
+      "active_files": 4,
+      "rows_per_file": 23532,
+      "row_count": 94128,
+      "group_count": 65536,
+      "logical_arrow_payload_bytes": 8389176
+    },
+    {
+      "id": "spill-8m-many",
+      "active_files": 64,
+      "rows_per_file": 1471,
+      "row_count": 94144,
+      "group_count": 65536,
+      "logical_arrow_payload_bytes": 8390848
+    },
+    {
+      "id": "spill-128m-few",
+      "active_files": 8,
+      "rows_per_file": 188244,
+      "row_count": 1505952,
+      "group_count": 1048576,
+      "logical_arrow_payload_bytes": 134218008
+    },
+    {
+      "id": "spill-128m-many",
+      "active_files": 256,
+      "rows_per_file": 5883,
+      "row_count": 1506048,
+      "group_count": 1048576,
+      "logical_arrow_payload_bytes": 134227712
+    },
+    {
+      "id": "spill-1g-few",
+      "active_files": 16,
+      "rows_per_file": 752974,
+      "row_count": 12047584,
+      "group_count": 8388608,
+      "logical_arrow_payload_bytes": 1073740992
+    },
+    {
+      "id": "spill-1g-many",
+      "active_files": 1024,
+      "rows_per_file": 11765,
+      "row_count": 12047360,
+      "group_count": 8388608,
+      "logical_arrow_payload_bytes": 1073725440
+    }
+  ]
+}
