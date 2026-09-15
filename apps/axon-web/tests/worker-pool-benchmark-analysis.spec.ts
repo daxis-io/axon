@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 
 import {
   bootstrapMedianInterval,
+  bootstrapPairedQuantileInterval,
+  bootstrapPairedMeanInterval,
   evaluatePilotGates,
   mergeAggregateRows,
   pairedRatios,
@@ -350,5 +352,59 @@ describe('evaluatePilotGates', () => {
     { medianRatioInterval: { lower: 1, upper: 0.5 } },
   ])('rejects malformed gate input: %j', (patch) => {
     expect(() => evaluatePilotGates({ ...researchGo, ...patch })).toThrow();
+  });
+});
+
+describe('paired marginal statistics', () => {
+  const options = { iterations: 20000, confidence: 0.95, seed: 2026091402 };
+  const baseline = [1, 10, 100];
+  const candidate = [2, 90, 110];
+
+  it('recomputes marginal quantiles inside paired resamples', () => {
+    const median = bootstrapPairedQuantileInterval(baseline, candidate, 0.5, options);
+    expect(median).toEqual({ ...options, sampleCount: 3, estimate: 9, lower: 1.1, upper: 9 });
+    const p95 = bootstrapPairedQuantileInterval(baseline, candidate, 0.95, options);
+    expect(p95.estimate).toBeCloseTo(108 / 91, 12);
+    expect(p95.lower).toBe(1.1);
+    expect(p95.upper).toBe(9);
+    const narrow = bootstrapPairedQuantileInterval(baseline, candidate, 0.5, {
+      ...options, confidence: 0.01,
+    });
+    expect(narrow.lower).toBe(2);
+    expect(narrow.upper).toBe(2);
+    expect(bootstrapPairedQuantileInterval(baseline, candidate, 0.5, options)).toEqual(median);
+    expect(baseline).toEqual([1, 10, 100]);
+    expect(candidate).toEqual([2, 90, 110]);
+  });
+
+  it.each([0.5, 0.95])('preserves whole pairs at quantile %s', (quantile) => {
+    const result = bootstrapPairedQuantileInterval(baseline, [2, 20, 200], quantile, options);
+    expect(result.lower).toBe(2);
+    expect(result.upper).toBe(2);
+  });
+
+  it('uses a ratio of mean throughputs and retains zero candidate throughput', () => {
+    const result = bootstrapPairedMeanInterval(baseline, candidate, options);
+    expect(result.estimate).toBeCloseTo(202 / 111, 12);
+    expect(result.lower).toBe(1.1);
+    expect(result.upper).toBe(9);
+    const stopped = bootstrapPairedMeanInterval(baseline, [0, 0, 0], options);
+    expect(stopped.estimate).toBe(0);
+    expect(stopped.lower).toBe(0);
+    expect(stopped.upper).toBe(0);
+    expect(() => bootstrapPairedMeanInterval([0, 0, 0], candidate, options)).toThrow();
+  });
+
+  it('rejects invalid pairs, undefined ratios and invalid analysis settings', () => {
+    for (const [left, right] of [
+      [[], []], [[1], [1, 2]], [[0], [1]], [[1], [NaN]], [[1], [Infinity]],
+      [[1], [-1]], [[Number.MIN_VALUE], [Number.MAX_VALUE]],
+    ]) expect(() => bootstrapPairedQuantileInterval(left!, right!, 0.5, options)).toThrow();
+    for (const quantile of [NaN, -0.1, 1.1]) {
+      expect(() => bootstrapPairedQuantileInterval(baseline, candidate, quantile, options)).toThrow();
+    }
+    for (const invalid of [
+      { ...options, iterations: 0 }, { ...options, confidence: 1 }, { ...options, seed: -1 },
+    ]) expect(() => bootstrapPairedQuantileInterval(baseline, candidate, 0.5, invalid)).toThrow();
   });
 });

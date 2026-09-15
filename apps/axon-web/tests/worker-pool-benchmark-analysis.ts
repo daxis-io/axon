@@ -154,15 +154,7 @@ export function bootstrapMedianInterval(
   options: BootstrapOptions,
 ): ConfidenceInterval {
   assertFiniteValues(values, { allowZero: true, allowNegative: true, label: 'bootstrap values' });
-  if (!Number.isInteger(options.iterations) || options.iterations <= 0) {
-    throw new RangeError('iterations must be a positive integer');
-  }
-  if (!Number.isFinite(options.confidence) || options.confidence <= 0 || options.confidence >= 1) {
-    throw new RangeError('confidence must be greater than zero and less than one');
-  }
-  if (!Number.isInteger(options.seed) || options.seed < 0 || options.seed > MAX_UINT32) {
-    throw new RangeError('seed must be an unsigned 32-bit integer');
-  }
+  validateBootstrapOptions(options);
 
   const source = [...values];
   const random = mulberry32(options.seed);
@@ -367,4 +359,87 @@ function assertPositiveRatio(value: number, label: string): void {
   if (!Number.isFinite(value) || value <= 0) {
     throw new RangeError(`${label} must be a positive finite ratio`);
   }
+}
+
+function validateBootstrapOptions(options: BootstrapOptions): void {
+  if (!Number.isInteger(options.iterations) || options.iterations <= 0) {
+    throw new RangeError('iterations must be a positive integer');
+  }
+  if (!Number.isFinite(options.confidence) || options.confidence <= 0 || options.confidence >= 1) {
+    throw new RangeError('confidence must be greater than zero and less than one');
+  }
+  if (!Number.isInteger(options.seed) || options.seed < 0 || options.seed > MAX_UINT32) {
+    throw new RangeError('seed must be an unsigned 32-bit integer');
+  }
+}
+
+/** Resample paired blocks, then compute candidate/baseline marginal quantiles. */
+export function bootstrapPairedQuantileInterval(
+  baseline: readonly number[],
+  candidate: readonly number[],
+  quantile: number,
+  options: BootstrapOptions,
+): ConfidenceInterval & { estimate: number } {
+  return bootstrapPairedInterval(baseline, candidate, quantile, options);
+}
+
+/** Mean ratio for paired throughput windows; zero baseline resamples are undefined. */
+export function bootstrapPairedMeanInterval(
+  baseline: readonly number[],
+  candidate: readonly number[],
+  options: BootstrapOptions,
+): ConfidenceInterval & { estimate: number } {
+  return bootstrapPairedInterval(baseline, candidate, 'mean', options);
+}
+
+function bootstrapPairedInterval(
+  baseline: readonly number[],
+  candidate: readonly number[],
+  quantile: number | 'mean',
+  options: BootstrapOptions,
+): ConfidenceInterval & { estimate: number } {
+  validateBootstrapOptions(options);
+  assertFiniteValues(baseline, { allowZero: quantile === 'mean', label: 'baseline samples' });
+  assertFiniteValues(candidate, { allowZero: quantile === 'mean', label: 'candidate samples' });
+  if (baseline.length !== candidate.length) {
+    throw new RangeError('paired samples must have the same length');
+  }
+  if (quantile !== 'mean' && (!Number.isFinite(quantile) || quantile < 0 || quantile > 1)) {
+    throw new RangeError('quantile must be between zero and one');
+  }
+  const ratio = (left: number[], right: number[]): number => {
+    const statistic = (values: number[]): number => quantile === 'mean'
+      ? values.reduce((mean, value, index) => mean + (value - mean) / (index + 1), 0)
+      : linearPercentile(values.sort((a, b) => a - b), quantile);
+    const denominator = statistic(left);
+    const value = statistic(right) / denominator;
+    if (denominator === 0 || !Number.isFinite(value) || value < 0 || (quantile !== 'mean' && value === 0)) {
+      throw new RangeError('paired statistic ratio must be finite with a positive denominator');
+    }
+    return value;
+  };
+  const estimate = ratio([...baseline], [...candidate]);
+  const random = mulberry32(options.seed);
+  const ratios: number[] = [];
+  for (let iteration = 0; iteration < options.iterations; iteration += 1) {
+    const left: number[] = [];
+    const right: number[] = [];
+    for (let block = 0; block < baseline.length; block += 1) {
+      const index = Math.floor(random() * baseline.length);
+      left.push(baseline[index] as number);
+      right.push(candidate[index] as number);
+    }
+    ratios.push(ratio(left, right));
+  }
+  ratios.sort((a, b) => a - b);
+  const tail = (1 - options.confidence) / 2;
+  return {
+    estimate,
+    lower: linearPercentile(ratios, tail),
+    upper: linearPercentile(ratios, 1 - tail),
+    confidence: options.confidence,
+    iterations: options.iterations,
+    seed: options.seed,
+    sampleCount: baseline.length,
+  };
 }
