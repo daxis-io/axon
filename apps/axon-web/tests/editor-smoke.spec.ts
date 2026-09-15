@@ -1,7 +1,9 @@
 import { create, toJson } from '@bufbuild/protobuf';
 import {
   expect,
-  test,
+  test as baseTest,
+  webkit,
+  devices,
   type ConsoleMessage,
   type Locator,
   type Page,
@@ -48,6 +50,28 @@ import {
   resultPageFromPreview,
   sameQueryResultPageRun,
 } from '../src/services/query-pagination.ts';
+
+// Qualification instrumentation: persistent WebKit is a separately declared
+// environment. The served production assets are unchanged.
+const test = process.env.AXON_QUALIFY_PERSISTENT_WEBKIT === '1'
+  ? baseTest.extend({
+      page: async ({ browserName, baseURL }, use, testInfo) => {
+        if (browserName !== 'webkit') throw new Error('persistent qualification requires WebKit');
+        const profile = testInfo.outputPath('webkit-profile');
+        if (existsSync(profile)) throw new Error('qualification profile already exists');
+        const context = await webkit.launchPersistentContext(profile, {
+          ...devices['Desktop Safari'],
+          baseURL,
+          ignoreHTTPSErrors: true,
+        });
+        try {
+          await use(context.pages()[0] ?? await context.newPage());
+        } finally {
+          await context.close();
+        }
+      },
+    })
+  : baseTest;
 
 const APP_ORIGIN = new URL(process.env.PLAYWRIGHT_BASE_URL ?? 'https://127.0.0.1:5174').origin;
 
