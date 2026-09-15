@@ -1541,6 +1541,60 @@ test.describe('editor (Phase 1 smoke)', () => {
     ).toBe(false);
   });
 
+  if (process.env.AXON_QUALIFY_CHECKPOINT_TAIL === '1') {
+    test('qualifies the pinned checkpoint-tail latest query in the served product', async ({ page }, testInfo) => {
+      const fixtureRoot = process.env.AXON_CHECKPOINT_TAIL_FIXTURE;
+      if (!fixtureRoot) throw new Error('AXON_CHECKPOINT_TAIL_FIXTURE is required');
+      expect(testInfo.project.name).toBe('webkit');
+      expect(process.env.AXON_QUALIFY_PERSISTENT_WEBKIT).toBe('1');
+      test.setTimeout(180_000);
+      const { createHash } = await import('node:crypto');
+      const oracleBytes = readFileSync(join(fixtureRoot, 'independent-oracle.json'));
+      expect(createHash('sha256').update(oracleBytes).digest('hex')).toBe(
+        'af21bd457a63f636d0230cb8d96fe5971bd59a6e09d8277492c2eb077f275128',
+      );
+      const oracle = JSON.parse(oracleBytes.toString('utf8')) as {
+        cases: Array<{ id: string; sql: string; expected_columns: string[]; expected_rows: string[][] }>;
+      };
+      const cell = oracle.cases.find((c) => c.id === 'checkpoint-tail-latest-7');
+      if (!cell) throw new Error('pinned latest oracle missing');
+      const pageErrors: string[] = [];
+      page.on('pageerror', (error) => pageErrors.push(error.message));
+      await installQueryTerminalCapture(page);
+      try {
+        await connectLocalDeltaFolder(page, join(fixtureRoot, 'table'), 'checkpoint-tail-baseline', {
+          expectedTable: 'table',
+          parseTimeoutMs: 120_000,
+        });
+        await page.locator('.code-input').fill(cell.sql.replace('FROM fixture', 'FROM "table"'));
+        const priorTerminalCount = await capturedQueryTerminalCount(page);
+        await page.locator('.btn.primary', { hasText: 'Run' }).click();
+        const terminal = await latestCapturedQueryTerminal(page, priorTerminalCount + 1);
+        await testInfo.attach('checkpoint-tail-latest-terminal', {
+          body: Buffer.from(JSON.stringify(terminal)), contentType: 'application/json',
+        });
+        expect(terminal.error).toBeUndefined();
+        expect(terminal.success?.response?.executed_on).toBe('browser_wasm');
+        expect(terminal.success?.response?.fallback_reason).toBeUndefined();
+        expect(terminal.success?.preview?.columns).toEqual(cell.expected_columns);
+        expect(terminal.success?.preview?.truncated).toBe(false);
+        expect(terminal.success?.preview?.row_count).toBe(cell.expected_rows.length);
+        expect(terminal.success?.preview?.rows.map((r) => r.map((v) => v === null ? null : String(v))))
+          .toEqual(cell.expected_rows);
+        await page.locator('.res-tab', { hasText: 'Snapshot' }).click();
+        await expect(page.locator('.plan-body .commit.current .v')).toHaveText('v7');
+      } finally {
+        await testInfo.attach('checkpoint-tail-terminal-page', {
+          body: Buffer.from(await page.locator('body').innerText()), contentType: 'text/plain',
+        });
+        await testInfo.attach('checkpoint-tail-page-errors', {
+          body: Buffer.from(JSON.stringify(pageErrors)), contentType: 'application/json',
+        });
+        expect(pageErrors).toEqual([]);
+      }
+    });
+  }
+
   test('captures WebKit query terminals without breaking the editor worker boot path', async ({
     page,
   }, testInfo) => {
