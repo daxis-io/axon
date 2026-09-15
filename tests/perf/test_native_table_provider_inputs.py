@@ -54,6 +54,13 @@ class InputChecks(unittest.TestCase):
             changed['timestamps_ns_since_setup_start']['first_output_batch'] = value
             with self.assertRaises(ValueError):
                 validate_report(changed, cell)
+        selected = dict(cell, selection='Latest')
+        with self.assertRaises((KeyError, ValueError)):
+            validate_report(report, selected)
+        selected_report = dict(report, selection='Latest')
+        validate_report(selected_report, selected)
+        with self.assertRaises(ValueError):
+            validate_report(dict(selected_report, selection='Version'), selected)
         changed = copy.deepcopy(report)
         changed['profile']['operator_bytes'] *= 2
         with self.assertRaises(ValueError):

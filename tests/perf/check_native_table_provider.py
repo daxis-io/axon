@@ -50,6 +50,8 @@ def verify_objects(root, objects):
 
 
 def validate_report(report, cell):
+    if 'selection' in cell and report['selection'] != cell['selection']:
+        raise ValueError('snapshot selection evidence mismatch')
     if (report['status'] != 'passed' or report['id'] != cell['id']
             or type(report['version']) is not int or report['version'] != cell['version']
             or type(report['rows']) is not int or report['rows'] != len(cell['expected_rows'])

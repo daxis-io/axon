@@ -18,14 +18,23 @@ use datafusion::{
 };
 use deltalake_core::{DeltaTableBuilder, delta_datafusion::DeltaSessionContext};
 use futures::TryStreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{env, error::Error, fs, num::NonZeroUsize, path::Path, sync::Arc, time::Instant};
+
+#[derive(Default, Deserialize, Serialize)]
+enum Selection {
+    #[default]
+    Version,
+    Latest,
+}
 
 #[derive(Deserialize)]
 struct Packet {
     id: String,
     version: u64,
+    #[serde(default)]
+    selection: Selection,
     sql: String,
     logical_schema: Vec<(String, String)>,
     expected_columns: Vec<String>,
@@ -113,10 +122,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let setup_ns = start.elapsed().as_nanos();
     let uri = url::Url::from_directory_path(fs::canonicalize(&args[2])?)
         .map_err(|_| "invalid table path")?;
-    let table = DeltaTableBuilder::from_url(uri)?
-        .with_version(packet.version)
-        .load()
-        .await?;
+    let builder = DeltaTableBuilder::from_url(uri)?;
+    let table = match packet.selection {
+        Selection::Version => builder.with_version(packet.version),
+        Selection::Latest => builder,
+    }
+    .load()
+    .await?;
     if table.version() != Some(packet.version) {
         return Err("snapshot version mismatch".into());
     }
@@ -209,7 +221,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     println!(
         "{}",
         json!({"status":"passed", "scope":"native table-provider correctness and probe preparation; not qualified performance",
-        "id":packet.id,"version":packet.version,"logical_schema":logical_schema,"output_schema":schema,
+        "id":packet.id,"version":packet.version,"selection":packet.selection,"logical_schema":logical_schema,"output_schema":schema,
         "rows":row_index,"batches":batch_count,"plan":plan_text,"plan_metrics":metrics,"session_config":config_entries,
         "profile":{"operator_bytes":134217728,"spill_bytes":603979776,"target_partitions":2,"batch_size":8192,"runtime_threads":2},
         "timestamps_ns_since_setup_start":{"setup":setup_ns,"loaded_discovery_replay":loaded_ns,"provider_registered":registered_ns,
