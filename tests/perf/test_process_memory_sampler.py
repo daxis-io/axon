@@ -1,10 +1,23 @@
 """Identity, accounting, and parsing checks for qualification-only sampling."""
 import unittest
 from unittest.mock import patch
-from process_memory_sampler import linux_stat, mac_ps, owned_processes, totals, retained_intervals, estimates, memory, validate_timing
+from process_memory_sampler import linux_stat, mac_ps, owned_processes, totals, retained_intervals, estimates, memory, validate_timing, MacBsdInfo, mac_start_identity
 
 
 class SamplerChecks(unittest.TestCase):
+    def test_mac_precise_identity_and_reuse_during_memory_read(self):
+        info = MacBsdInfo();info.pbi_pid=34;info.pbi_start_tvsec=100;info.pbi_start_tvusec=10
+        old = mac_start_identity(34, info)
+        info.pbi_start_tvusec=11
+        current = mac_start_identity(34, info)
+        self.assertNotEqual(old, current)
+        record = dict(pid=34, ppid=1, identity=old, executable='/owned/UI', rss_bytes=999)
+        with patch('process_memory_sampler.sys.platform', 'darwin'), patch('process_memory_sampler.mac_process_info', return_value=dict(identity=current, rss_bytes=200, executable='/owned/UI')):
+            result = memory(record, {'UI'})
+        self.assertIsNone(result['rss_bytes'])
+        self.assertIn('PID identity changed', result['memory_error'])
+        info.pbi_start_tvusec=1_000_000
+        with self.assertRaises(ValueError):mac_start_identity(34, info)
     def test_linux_stat_names_and_start_identity(self):
         tail = ["S", "12"] + ["0"] * 17 + ["9876", "0", "0"]
         p = linux_stat("34 (name with ) and spaces) " + " ".join(tail), "boot")
@@ -28,6 +41,29 @@ class SamplerChecks(unittest.TestCase):
         orphan = dict(grandchild, ppid=0)
         reused = dict(child, identity="other", ppid=0)
         self.assertEqual(owned_processes([orphan, reused], known), [orphan])
+
+    def test_exclusive_runtime_includes_launchd_helpers_without_prefix_collisions(self):
+        root = '/private/owned-webkit'
+        helper = dict(pid=7, ppid=1, identity='helper', executable=root+'/Renderer')
+        other = dict(pid=8, ppid=1, identity='other', executable=root+'-unrelated/Renderer')
+        system = dict(pid=9, ppid=1, identity='system', executable='/System/Renderer')
+        known = set()
+        self.assertEqual(owned_processes([helper, other, system], known, root), [helper])
+        self.assertEqual(known, {'helper'})
+        reused = dict(other, pid=7, identity='reused')
+        self.assertEqual(owned_processes([reused, system], known, root), [])
+
+    def test_retained_memory_requires_declared_browser_roles(self):
+        records = [dict(rss_bytes=20, pss_bytes=10, role='browser', executable='/owned/UI')]
+        cycles = [dict(start_ns=i*250_000_000, end_ns=i*250_000_000+10_000_000,
+                       duration_ns=10_000_000, missed_deadline=False,
+                       aggregates=totals(records, True), processes=records) for i in range(22)]
+        intervals = [dict(execution_id='q', start_ns=5_000_000, end_ns=5_260_000_000)]
+        result = estimates(cycles, intervals, 250_000_000, 0, {'UI', 'Renderer'})[0]['metrics']
+        self.assertIsNone(result['tree_rss_bytes']['sampled_peak'])
+        records.append(dict(rss_bytes=30, pss_bytes=15, role='browser', executable='/owned/Renderer'))
+        for cycle in cycles:cycle['aggregates'] = totals(records, True)
+        self.assertEqual(estimates(cycles, intervals, 250_000_000, 0, {'UI', 'Renderer'})[0]['metrics']['tree_rss_bytes']['sampled_peak'], 50)
 
     def test_missing_metrics_do_not_become_zero(self):
         records = [dict(rss_bytes=10, pss_bytes=8, role="browser"),

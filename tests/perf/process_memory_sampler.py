@@ -6,6 +6,9 @@ The child keeps its context alive until the final marker is acknowledged in
 AXON_QUALIFICATION_ACKS. Cadence is provisional until overhead is measured.
 """
 import argparse
+import ctypes
+import errno
+import functools
 import json
 import math
 import os
@@ -37,7 +40,69 @@ def mac_ps(line):
                 identity=f"{pid}:{start}:{fields[8]}", pss_unavailable="macOS ps does not expose PSS")
 
 
-def owned_processes(snapshot, known):
+# Public macOS SDK sys/proc_info.h layouts. Check exact return sizes at the ABI.
+class MacBsdInfo(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_uint32) for name in (
+        'pbi_flags', 'pbi_status', 'pbi_xstatus', 'pbi_pid', 'pbi_ppid', 'pbi_uid',
+        'pbi_gid', 'pbi_ruid', 'pbi_rgid', 'pbi_svuid', 'pbi_svgid', 'rfu_1')]
+    _fields_ += [('pbi_comm', ctypes.c_char * 16), ('pbi_name', ctypes.c_char * 32)]
+    _fields_ += [(name, ctypes.c_uint32) for name in (
+        'pbi_nfiles', 'pbi_pgid', 'pbi_pjobc', 'e_tdev', 'e_tpgid')]
+    _fields_ += [('pbi_nice', ctypes.c_int32), ('pbi_start_tvsec', ctypes.c_uint64),
+                 ('pbi_start_tvusec', ctypes.c_uint64)]
+
+
+class MacTaskInfo(ctypes.Structure):
+    _fields_ = [('virtual_size', ctypes.c_uint64), ('resident_size', ctypes.c_uint64),
+                ('times', ctypes.c_uint64 * 4), ('counters', ctypes.c_int32 * 12)]
+
+
+class MacTaskAllInfo(ctypes.Structure):
+    _fields_ = [('bsd', MacBsdInfo), ('task', MacTaskInfo)]
+
+
+@functools.cache
+def mac_libproc():
+    lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+    lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidinfo.restype = ctypes.c_int
+    lib.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+    lib.proc_pidpath.restype = ctypes.c_int
+    return lib
+
+
+def mac_start_identity(pid, info):
+    if info.pbi_pid != pid or info.pbi_start_tvsec == 0 or info.pbi_start_tvusec >= 1_000_000:
+        raise ValueError('invalid macOS precise process identity')
+    return f'{pid}:{info.pbi_start_tvsec}:{info.pbi_start_tvusec}'
+
+
+def mac_process_info(pid, include_memory=False):
+    lib = mac_libproc()
+    info = MacTaskAllInfo() if include_memory else MacBsdInfo()
+    ctypes.set_errno(0)
+    count = lib.proc_pidinfo(pid, 2 if include_memory else 3, 0, ctypes.byref(info), ctypes.sizeof(info))
+    if count != ctypes.sizeof(info):
+        raise OSError(ctypes.get_errno(), 'incomplete macOS process info')
+    bsd = info.bsd if include_memory else info
+    path = ctypes.create_string_buffer(4096)
+    if lib.proc_pidpath(pid, path, len(path)) <= 0:
+        raise OSError(ctypes.get_errno(), 'macOS executable identity unavailable')
+    result = dict(identity=mac_start_identity(pid, bsd), ppid=bsd.pbi_ppid,
+                  executable=os.fsdecode(path.value), identity_source='libproc microsecond start time')
+    if include_memory:
+        result.update(rss_bytes=info.task.resident_size, pss_bytes=None,
+                      pss_unavailable='macOS libproc does not expose PSS')
+    return result
+
+
+def owned_processes(snapshot, known, owned_executable_root=None):
+    if owned_executable_root:
+        for process in snapshot:
+            executable = process.get('executable') or ''
+            if executable.startswith(str(owned_executable_root) + os.sep):
+                process['ownership'] = 'exclusive_executable_root'
+                known.add(process['identity'])
     selected = {p["pid"]: p for p in snapshot if p["identity"] in known}
     while True:
         added = [p for p in snapshot if p["pid"] not in selected and p["ppid"] in selected]
@@ -99,7 +164,7 @@ def retained_intervals(markers):
 
 
 
-def estimates(cycles, intervals, period_ns, command_launch_ns):
+def estimates(cycles, intervals, period_ns, command_launch_ns, required_browser_executables=()):
     results = []
     for interval in intervals:
         relevant = [c for c in cycles if c["end_ns"] <= interval["end_ns"]]
@@ -110,6 +175,9 @@ def estimates(cycles, intervals, period_ns, command_launch_ns):
                        and relevant[0]["start_ns"] - command_launch_ns <= 2*period_ns) if relevant else False
         schedule_ok = (boundary_ok and not any(c["missed_deadline"] or c["duration_ns"] > period_ns for c in relevant)
                        and not any(g > 2*period_ns for g in gaps))
+        roles_ok = all(set(required_browser_executables) <= {
+            Path(p.get('executable') or '').name for p in c.get('processes', []) if p.get('role') == 'browser'
+        } for c in retained)
         metrics = {}
         for name in ("tree_rss_bytes", "tree_pss_bytes", "known_browser_rss_bytes", "known_browser_pss_bytes"):
             metric_cycles = relevant
@@ -120,7 +188,7 @@ def estimates(cycles, intervals, period_ns, command_launch_ns):
                 peak_scope = "first observed known-browser cycle through retained end"
             complete = bool(metric_cycles) and all(c["aggregates"][name] is not None for c in metric_cycles)
             complete = complete and all(c["aggregates"][name] is not None for c in retained)
-            valid = schedule_ok and complete and len(retained) >= 10
+            valid = schedule_ok and complete and roles_ok and len(retained) >= 10
             if valid:
                 peak = max(metric_cycles, key=lambda c: c["aggregates"][name])
                 metrics[name] = dict(peak_scope=peak_scope, sampled_peak=peak["aggregates"][name], peak_cycle_start_ns=peak["start_ns"],
@@ -128,18 +196,33 @@ def estimates(cycles, intervals, period_ns, command_launch_ns):
                     final_retained_sample=retained[-1]["aggregates"][name], retained_sample_count=len(retained))
             else:
                 metrics[name] = dict(peak_scope=peak_scope, sampled_peak=None, retained_median=None, retained_sample_count=len(retained),
-                                     reason="cadence overrun/gap, incomplete metric, or fewer than ten retained cycles")
+                                     reason="cadence overrun/gap, incomplete metric, missing required browser roles, or fewer than ten retained cycles")
         results.append(dict(execution_id=interval["execution_id"], peak_scope="command launch through retained end", metrics=metrics))
     return results
 
-def snapshot(boot_id, ps_cost=None):
+def snapshot(boot_id, ps_cost=None, identity_pids=(), identity_root=None):
     if sys.platform == "darwin":
         env = dict(os.environ, LC_ALL="C")
         started = time.monotonic_ns()
         output = subprocess.check_output(["ps", "-axo", "pid=,ppid=,rss=,lstart=,comm="], env=env, text=True, timeout=5)
         if ps_cost is not None:
             ps_cost.append(time.monotonic_ns() - started)
-        return [mac_ps(line) for line in output.splitlines() if line.strip()], []
+        records = [mac_ps(line) for line in output.splitlines() if line.strip()]
+        # Inspect only the owned tree/private runtime: libproc denies access to
+        # unrelated system processes. Never fall back to coarse IDs for owned work.
+        candidates = owned_processes(records, {p['identity'] for p in records if p['pid'] in identity_pids}, identity_root)
+        errors, exited = [], set()
+        for record in candidates:
+            try:
+                record.update(mac_process_info(record['pid']))
+            except OSError as error:
+                if error.errno == errno.ESRCH:
+                    exited.add(record['pid'])
+                else:
+                    errors.append(dict(pid=record['pid'], error=str(error)))
+            except ValueError as error:
+                errors.append(dict(pid=record['pid'], error=str(error)))
+        return [p for p in records if p['pid'] not in exited], errors
     records, errors = [], []
     for path in Path("/proc").iterdir():
         if not path.name.isdigit():
@@ -154,7 +237,15 @@ def snapshot(boot_id, ps_cost=None):
 
 
 def memory(record, browsers):
-    if sys.platform == "linux":
+    if sys.platform == 'darwin':
+        try:
+            current = mac_process_info(record['pid'], include_memory=True)
+            if current['identity'] != record['identity'] or current['executable'] != record['executable']:
+                raise ValueError('PID identity changed during sample')
+            record.update(current)
+        except (OSError, ValueError) as error:
+            record.update(rss_bytes=None, pss_bytes=None, memory_error=type(error).__name__ + ': ' + str(error))
+    elif sys.platform == "linux":
         base = Path("/proc") / str(record["pid"])
         try:
             record["executable"] = os.readlink(base / "exe")
@@ -204,6 +295,19 @@ def run(args):
     env = dict(os.environ, AXON_QUALIFICATION_MARKERS=str(marker_path), AXON_QUALIFICATION_ACKS=str(ack_path))
     markers, errors, survivors, ps_cost = [], [], [], []
     browser_names = set(args.browser_executable)
+    owned_root = None
+    required_roles = set(args.required_browser_executable)
+    if not required_roles <= browser_names:
+        raise ValueError('required browser roles must be in the executable allowlist')
+    if args.owned_executable_root:
+        owned_root = str(args.owned_executable_root.resolve(strict=True))
+        if sys.platform != 'darwin' or not Path(owned_root).is_dir() or not required_roles:
+            raise ValueError('exclusive runtime ownership requires macOS, a private directory and required roles')
+        preflight, preflight_errors = snapshot(boot, ps_cost, identity_root=owned_root)
+        existing = owned_processes(preflight, set(), owned_root)
+        (args.output / 'exclusive-runtime-preflight.json').write_text(json.dumps(dict(root=owned_root, matching=existing, errors=preflight_errors), indent=2) + '\n')
+        if existing or preflight_errors:
+            raise ValueError('exclusive runtime already running or inventory incomplete')
     period = args.interval_ms / 1000
     start = time.monotonic()
     usage_start = resource.getrusage(resource.RUSAGE_SELF)
@@ -224,15 +328,17 @@ def run(args):
         next_sample = time.monotonic()
         timed_out = False
         try:
-            initial, _ = snapshot(boot, ps_cost)
+            initial, initial_errors = snapshot(boot, ps_cost, known_pids, owned_root)
             root = next((p for p in initial if p["pid"] == child.pid), None)
             if root is None:
                 raise ValueError("target exited before identity capture")
+            if any(e['pid'] == child.pid for e in initial_errors):
+                raise ValueError('initial process identity unavailable')
             known.add(root["identity"])
             while True:
                 cycle_start = time.monotonic_ns()
-                table, table_errors = snapshot(boot, ps_cost)
-                selected = owned_processes(table, known)
+                table, table_errors = snapshot(boot, ps_cost, known_pids, owned_root)
+                selected = owned_processes(table, known, owned_root)
                 known_pids.update(p["pid"] for p in selected)
                 relevant_errors = [e for e in table_errors if e["pid"] in known_pids]
                 records = [memory(p, browser_names) for p in selected]
@@ -294,8 +400,8 @@ def run(args):
             cleanup_deadline = time.monotonic() + 2
             try:
                 while True:
-                    final_table, final_errors = snapshot(boot, ps_cost)
-                    cleanup_remaining = [dict(pid=p["pid"], identity=p["identity"]) for p in owned_processes(final_table, known)]
+                    final_table, final_errors = snapshot(boot, ps_cost, known_pids, owned_root)
+                    cleanup_remaining = [dict(pid=p["pid"], identity=p["identity"]) for p in owned_processes(final_table, known, owned_root)]
                     known_pids.update(p["pid"] for p in cleanup_remaining)
                     if any(e["pid"] in known_pids for e in final_errors):
                         errors.append("post-cleanup process identity enumeration incomplete")
@@ -317,17 +423,18 @@ def run(args):
     result = dict(argv=args.command, platform=sys.platform, interval_ms=args.interval_ms,
                   drain_seconds=args.drain_seconds, timeout_seconds=args.timeout_seconds, root_identity=root,
                   browser_executable_allowlist=args.browser_executable, markers=markers, retained_intervals=intervals,
+                  exclusive_executable_root=owned_root, required_browser_executables=sorted(required_roles),
                   child_exit_status=exit_status, timed_out=timed_out, errors=errors, survivors_at_drain_deadline=survivors,
                   cleanup_remaining=cleanup_remaining, command_launch_ns=command_launch_ns,
                   elapsed_seconds=time.monotonic()-start,
                   ps_invocations=len(ps_cost), ps_wall_seconds=sum(ps_cost)/1e9,
                   sampler_self_cpu_excludes_ps=True,
                   sampler_self_cpu_seconds=(usage_end.ru_utime+usage_end.ru_stime)-(usage_start.ru_utime+usage_start.ru_stime),
-                  scope="sampled process-tree cycle aggregates; RSS sums double-count shared pages; Linux PSS preferred; known-browser subtotal is incomplete attribution; per-worker RSS unavailable",
-                  limitations="descendants born and orphaned between samples may be unobservable; macOS start identity has second resolution",
+                  scope="sampled owned-process cycle aggregates; optional private macOS runtime root includes launchd helpers; RSS sums double-count shared pages; Linux PSS preferred; known-browser subtotal is incomplete attribution; per-worker RSS unavailable",
+                  limitations="descendants born and orphaned between samples may be unobservable unless included by the exclusive runtime root; peaks remain sampled",
                   methodology_accepted=False)
     cycles = [json.loads(line) for line in (args.output / "samples.jsonl").read_text().splitlines()]
-    result["estimates"] = estimates(cycles, intervals, int(args.interval_ms * 1_000_000), command_launch_ns)
+    result["estimates"] = estimates(cycles, intervals, int(args.interval_ms * 1_000_000), command_launch_ns, required_roles)
     durations = sorted(c["duration_ns"] for c in cycles)
     gaps = [b["start_ns"]-a["start_ns"] for a,b in zip(cycles,cycles[1:])]
     p95_position = (len(durations)-1)*.95 if durations else 0
@@ -348,6 +455,8 @@ if __name__ == "__main__":
     parser.add_argument("--timeout-seconds", type=float, required=True)
     parser.add_argument("--drain-seconds", type=float, default=5)
     parser.add_argument("--browser-executable", action="append", default=[])
+    parser.add_argument("--owned-executable-root", type=Path)
+    parser.add_argument("--required-browser-executable", action="append", default=[])
     parser.add_argument("command", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     if options.command[:1] == ["--"]:

@@ -37,6 +37,8 @@ describe('private qualification observations', () => {
       'discovery_finished',
       'snapshot_resolution_started',
       'snapshot_resolution_finished',
+      'snapshot_resolution_started',
+      'snapshot_resolution_finished',
       'sdk_result_complete',
     ];
     const clock = (names: string[]) => ({

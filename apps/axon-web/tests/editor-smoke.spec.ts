@@ -65,6 +65,7 @@ const test =
           if (existsSync(profile)) throw new Error('qualification profile already exists');
           const context = await webkit.launchPersistentContext(profile, {
             ...devices['Desktop Safari'],
+            executablePath: process.env.AXON_QUALIFY_WEBKIT_EXECUTABLE,
             baseURL,
             ignoreHTTPSErrors: true,
           });

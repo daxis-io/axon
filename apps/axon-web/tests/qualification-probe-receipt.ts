@@ -106,12 +106,22 @@ export function validateQualificationReceipt(value: unknown, request: string): v
     request,
   );
   const page = clock(receipt.page);
-  ordered(page.events, [
-    'discovery_started',
-    'discovery_finished',
+  ordered(page.events, ['discovery_started', 'discovery_finished']);
+  // This frozen cold local-table cell resolves during connect and again when
+  // reopening its selected version. Preserve both complete, non-overlapping pairs.
+  const snapshots = page.events.filter((e) => e.name.startsWith('snapshot_resolution_'));
+  const expected = [
     'snapshot_resolution_started',
     'snapshot_resolution_finished',
-  ]);
+    'snapshot_resolution_started',
+    'snapshot_resolution_finished',
+  ];
+  if (
+    snapshots.length !== expected.length ||
+    snapshots.some((e, i) => e.name !== expected[i]) ||
+    snapshots[0].at_ms < page.events.find((e) => e.name === 'discovery_finished')!.at_ms
+  )
+    throw new Error('missing or overlapping cold snapshot resolution intervals');
   ordered(page.events, ['sdk_result_complete'], request);
   const exhausted = events.find(
     (e) => e.name === 'root_stream_exhausted' && e.request_id === request,
