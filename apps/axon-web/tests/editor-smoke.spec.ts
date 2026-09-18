@@ -1,3 +1,4 @@
+import { installQueryCapture } from './browser-query-capture.ts';
 import { create, toJson } from '@bufbuild/protobuf';
 import {
   expect,
@@ -53,25 +54,26 @@ import {
 
 // Qualification instrumentation: persistent WebKit is a separately declared
 // environment. The served production assets are unchanged.
-const test = process.env.AXON_QUALIFY_PERSISTENT_WEBKIT === '1'
-  ? baseTest.extend({
-      page: async ({ browserName, baseURL }, use, testInfo) => {
-        if (browserName !== 'webkit') throw new Error('persistent qualification requires WebKit');
-        const profile = testInfo.outputPath('webkit-profile');
-        if (existsSync(profile)) throw new Error('qualification profile already exists');
-        const context = await webkit.launchPersistentContext(profile, {
-          ...devices['Desktop Safari'],
-          baseURL,
-          ignoreHTTPSErrors: true,
-        });
-        try {
-          await use(context.pages()[0] ?? await context.newPage());
-        } finally {
-          await context.close();
-        }
-      },
-    })
-  : baseTest;
+const test =
+  process.env.AXON_QUALIFY_PERSISTENT_WEBKIT === '1'
+    ? baseTest.extend({
+        page: async ({ browserName, baseURL }, use, testInfo) => {
+          if (browserName !== 'webkit') throw new Error('persistent qualification requires WebKit');
+          const profile = testInfo.outputPath('webkit-profile');
+          if (existsSync(profile)) throw new Error('qualification profile already exists');
+          const context = await webkit.launchPersistentContext(profile, {
+            ...devices['Desktop Safari'],
+            baseURL,
+            ignoreHTTPSErrors: true,
+          });
+          try {
+            await use(context.pages()[0] ?? (await context.newPage()));
+          } finally {
+            await context.close();
+          }
+        },
+      })
+    : baseTest;
 
 const APP_ORIGIN = new URL(process.env.PLAYWRIGHT_BASE_URL ?? 'https://127.0.0.1:5174').origin;
 
@@ -1542,11 +1544,15 @@ test.describe('editor (Phase 1 smoke)', () => {
   });
 
   if (process.env.AXON_QUALIFY_CHECKPOINT_TAIL === '1') {
-    test('qualifies the pinned checkpoint-tail latest query in the served product', async ({ page }, testInfo) => {
+    test('qualifies the pinned checkpoint-tail latest query in the served product', async ({
+      page,
+    }, testInfo) => {
       const fixtureRoot = process.env.AXON_CHECKPOINT_TAIL_FIXTURE;
       if (!fixtureRoot) throw new Error('AXON_CHECKPOINT_TAIL_FIXTURE is required');
-      expect(testInfo.project.name).toBe('webkit');
-      expect(process.env.AXON_QUALIFY_PERSISTENT_WEBKIT).toBe('1');
+      if (process.env.AXON_QUALIFY_CAPTURE_IPC !== '1' || testInfo.project.name === 'webkit') {
+        expect(testInfo.project.name).toBe('webkit');
+        expect(process.env.AXON_QUALIFY_PERSISTENT_WEBKIT).toBe('1');
+      }
       test.setTimeout(180_000);
       const { createHash } = await import('node:crypto');
       const oracleBytes = readFileSync(join(fixtureRoot, 'independent-oracle.json'));
@@ -1554,24 +1560,38 @@ test.describe('editor (Phase 1 smoke)', () => {
         'af21bd457a63f636d0230cb8d96fe5971bd59a6e09d8277492c2eb077f275128',
       );
       const oracle = JSON.parse(oracleBytes.toString('utf8')) as {
-        cases: Array<{ id: string; sql: string; expected_columns: string[]; expected_rows: string[][] }>;
+        cases: Array<{
+          id: string;
+          sql: string;
+          expected_columns: string[];
+          expected_rows: string[][];
+        }>;
       };
       const cell = oracle.cases.find((c) => c.id === 'checkpoint-tail-latest-7');
       if (!cell) throw new Error('pinned latest oracle missing');
       const pageErrors: string[] = [];
+      const workerUrls: string[] = [];
+      page.on('worker', (worker) => workerUrls.push(worker.url()));
       page.on('pageerror', (error) => pageErrors.push(error.message));
       await installQueryTerminalCapture(page);
       try {
-        await connectLocalDeltaFolder(page, join(fixtureRoot, 'table'), 'checkpoint-tail-baseline', {
-          expectedTable: 'table',
-          parseTimeoutMs: 120_000,
-        });
+        await connectLocalDeltaFolder(
+          page,
+          join(fixtureRoot, 'table'),
+          'checkpoint-tail-baseline',
+          {
+            expectedTable: 'table',
+            parseTimeoutMs: 120_000,
+          },
+        );
+        expect(await page.evaluate(() => crossOriginIsolated)).toBe(true);
         await page.locator('.code-input').fill(cell.sql.replace('FROM fixture', 'FROM "table"'));
         const priorTerminalCount = await capturedQueryTerminalCount(page);
         await page.locator('.btn.primary', { hasText: 'Run' }).click();
         const terminal = await latestCapturedQueryTerminal(page, priorTerminalCount + 1);
         await testInfo.attach('checkpoint-tail-latest-terminal', {
-          body: Buffer.from(JSON.stringify(terminal)), contentType: 'application/json',
+          body: Buffer.from(JSON.stringify(terminal)),
+          contentType: 'application/json',
         });
         expect(terminal.error).toBeUndefined();
         expect(terminal.success?.response?.executed_on).toBe('browser_wasm');
@@ -1579,16 +1599,46 @@ test.describe('editor (Phase 1 smoke)', () => {
         expect(terminal.success?.preview?.columns).toEqual(cell.expected_columns);
         expect(terminal.success?.preview?.truncated).toBe(false);
         expect(terminal.success?.preview?.row_count).toBe(cell.expected_rows.length);
-        expect(terminal.success?.preview?.rows.map((r) => r.map((v) => v === null ? null : String(v))))
-          .toEqual(cell.expected_rows);
+        expect(
+          terminal.success?.preview?.rows.map((r) => r.map((v) => (v === null ? null : String(v)))),
+        ).toEqual(cell.expected_rows);
         await page.locator('.res-tab', { hasText: 'Snapshot' }).click();
         await expect(page.locator('.plan-body .commit.current .v')).toHaveText('v7');
       } finally {
+        await testInfo.attach('checkpoint-tail-worker-urls', {
+          body: Buffer.from(JSON.stringify(workerUrls)),
+          contentType: 'application/json',
+        });
+        if (process.env.AXON_QUALIFY_CAPTURE_IPC === '1') {
+          const capture = await page
+            .evaluate(() => {
+              const observer = (
+                window as typeof window & {
+                  __axonQualificationCapture?: ReturnType<typeof installQueryCapture>;
+                }
+              ).__axonQualificationCapture;
+              if (!observer) throw new Error('qualification IPC observer unavailable');
+              const captured = observer.take();
+              if (observer.retainedBytes() !== 0) throw new Error('capture retained IPC buffers');
+              return captured;
+            })
+            .catch((error: unknown) => ({ frames: [], errors: [String(error)] }));
+          const { writeFile } = await import('node:fs/promises');
+          await writeFile(testInfo.outputPath('worker-urls.json'), JSON.stringify(workerUrls));
+          await writeFile(testInfo.outputPath('query-capture.json'), JSON.stringify(capture));
+          await testInfo.attach('query-capture', {
+            body: Buffer.from(JSON.stringify(capture)),
+            contentType: 'application/json',
+          });
+          expect(capture.errors).toEqual([]);
+        }
         await testInfo.attach('checkpoint-tail-terminal-page', {
-          body: Buffer.from(await page.locator('body').innerText()), contentType: 'text/plain',
+          body: Buffer.from(await page.locator('body').innerText()),
+          contentType: 'text/plain',
         });
         await testInfo.attach('checkpoint-tail-page-errors', {
-          body: Buffer.from(JSON.stringify(pageErrors)), contentType: 'application/json',
+          body: Buffer.from(JSON.stringify(pageErrors)),
+          contentType: 'application/json',
         });
         expect(pageErrors).toEqual([]);
       }
@@ -2781,43 +2831,11 @@ async function connectLocalDeltaFolder(
 }
 
 async function installQueryTerminalCapture(page: Page): Promise<void> {
-  await page.addInitScript((captureKey) => {
-    const scope = window as typeof window & Record<string, unknown>;
-    const captured: unknown[] = [];
-    Object.defineProperty(scope, captureKey, {
-      value: captured,
-      configurable: true,
-    });
-
-    const instrumentedWorkers = new WeakSet<Worker>();
-    const originalAddEventListener = Worker.prototype.addEventListener as (
-      this: Worker,
-      type: string,
-      listener: EventListenerOrEventListenerObject,
-      options?: boolean | AddEventListenerOptions,
-    ) => void;
-    Object.defineProperty(Worker.prototype, 'addEventListener', {
-      value: function addEventListener(
-        this: Worker,
-        type: string,
-        listener: EventListenerOrEventListenerObject,
-        options?: boolean | AddEventListenerOptions,
-      ): void {
-        if (type === 'message' && !instrumentedWorkers.has(this)) {
-          instrumentedWorkers.add(this);
-          originalAddEventListener.call(this, 'message', (event: Event) => {
-            const value = (event as MessageEvent<unknown>).data;
-            if (value && typeof value === 'object' && ('success' in value || 'error' in value)) {
-              captured.push(value);
-            }
-          });
-        }
-        originalAddEventListener.call(this, type, listener, options);
-      },
-      configurable: true,
-      writable: true,
-    });
-  }, QUERY_TERMINAL_CAPTURE_KEY);
+  await page.addInitScript(installQueryCapture, {
+    captureIpc: process.env.AXON_QUALIFY_CAPTURE_IPC === '1',
+    maxBytes: 8 * 1024 * 1024,
+    maxEvents: 10_000,
+  });
 }
 
 async function capturedQueryTerminalCount(page: Page): Promise<number> {

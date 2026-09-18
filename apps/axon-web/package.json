@@ -30,6 +30,7 @@
     "lint:fix": "eslint . --fix",
     "test": "vitest run",
     "test:research:worker-pool-analysis": "vitest run --config vite.config.ts tests/worker-pool-benchmark-analysis.spec.ts",
+    "test:research:query-capture": "vitest run --config vite.config.ts tests/browser-query-capture.spec.ts",
     "test:sdk": "playwright test --config=playwright.sdk.config.ts",
     "test:browser": "npm run test:e2e",
     "test:browser:editor-smoke": "playwright test --config=playwright.editor-smoke.config.ts",

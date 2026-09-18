@@ -90,3 +90,37 @@ Further benchmark work:
 
 These docs do not imply that live dashboards exist in this repository. Dashboarding remains external until a service-side telemetry pipeline exists.
 These docs also do not claim signed URL issuance, proxy-mode request issuance, audit logging, or production CORS/origin validation. Those remain external blockers outside repo-owned performance claims.
+
+## Remaining-stack baseline preparation
+
+The isolated qualification runner serves an immutable `dist` through
+`serve_dist.py`, with COOP/COEP and hashes of the response bodies actually sent.
+Set `AXON_QUALIFY_DIST`, `AXON_CHECKPOINT_TAIL_FIXTURE`,
+`AXON_QUALIFY_HTTP_RECEIPTS`, and `AXON_QUALIFY_OUTPUT` to separate input and new
+output paths. Set `AXON_QUALIFY_CHECKPOINT_TAIL=1`, `AXON_QUALIFY_CAPTURE_IPC=1`,
+`PLAYWRIGHT_BASE_URL=http://127.0.0.1:4189`, and `AXON_EDITOR_SMOKE_BROWSER` to the
+selected browser; persistent macOS WebKit additionally requires
+`AXON_QUALIFY_PERSISTENT_WEBKIT=1`. Run Playwright with
+`apps/axon-web/playwright.qualification.config.ts` from the web app directory.
+The runner rejects reused/overlapping output paths before Playwright can clear
+anything, and does not attach to an existing server.
+
+`browser-query-capture.ts` observes existing workers without replacing their
+constructors. It retains at most 8 MiB of IPC and 10,000 events, and releases its
+references when the harness exports the capture. `check_browser_query_capture.py`
+uses pinned PyArrow to compare the complete ordered relation and full schema,
+including nullability and metadata, against a separately frozen Arrow oracle.
+`check_loaded_assets.py` verifies the browser-requested worker/WASM response
+hashes. Combine these receipts with the recorded worker URLs and executed query;
+HTTP receipts alone do not prove worker execution.
+
+A single-buffer result has no public chunk milestone. Raw worker terminal time
+also precedes SDK result finalization. Neither is a substitute for the first root
+result batch, SDK completion, or a same-session cleanup barrier. These helpers are
+methodology preparation: overhead pilots, sampled memory, cache conditions, and
+independent baseline acceptance remain mandatory before performance claims.
+
+The browser observer and output-path guard have a focused regression command:
+`npm run test:research:query-capture` in `apps/axon-web`. Run Python checks on the
+approved Linux lane with `tests/perf/requirements-qualification.txt`; macOS is
+reserved for browser execution and evidence inspection in this campaign.

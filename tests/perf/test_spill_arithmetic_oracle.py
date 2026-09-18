@@ -3,10 +3,27 @@ import json
 from pathlib import Path
 import subprocess
 import sys
-from spill_arithmetic_oracle import expected_queries, scaled_decimal
+from spill_arithmetic_oracle import expected_queries, expected_scan_queries, scaled_decimal
 
 
 class ArithmeticOracleTest(unittest.TestCase):
+    def test_scan_projection_selectivity_join_and_output_oracles(self):
+        queries = {q['id']: q for q in expected_scan_queries(2000, 1024)}
+        self.assertEqual(set(queries), {'projection', 'selective', 'no_match', 'full_scan', 'bounded_join', 'output_heavy'})
+        self.assertEqual(queries['projection']['rows'][0], ['0'])
+        self.assertEqual(queries['projection']['rows'][-1], ['31'])
+        self.assertEqual(queries['no_match']['rows'], [])
+        self.assertEqual(queries['selective']['rows'][0], ['1000', '15', '0', '91'])
+        self.assertEqual(queries['bounded_join']['rows'][0], ['0', '1', '0'])
+        rows = range(2000)
+        self.assertEqual(queries['full_scan']['rows'], [[str(len(rows)), str(sum(r % 17 + 1 for r in rows)),
+            scaled_decimal(sum(r % 1000 for r in rows), 8), str(sum(r % 7 != 0 for r in rows))]])
+        self.assertEqual(len(queries['output_heavy']['rows']), 2000)
+        self.assertEqual(queries['output_heavy']['rows'][1024], ['1024', 'group-0000000000000000-axon-spill-conformance', '3'])
+        self.assertTrue(queries['full_scan']['schema'][1]['nullable'])
+        self.assertFalse(queries['full_scan']['schema'][0]['nullable'])
+        self.assertTrue(queries['selective']['schema'][-1]['nullable'])
+
     def test_grouped_values_nulls_and_descending_sort_positions(self):
         queries = expected_queries(4, 2)
         self.assertEqual(queries[0]["rows"], [["0", "1", "4", "0.25"], ["1", "1", "6", "0.5"]])
