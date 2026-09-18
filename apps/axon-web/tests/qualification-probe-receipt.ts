@@ -113,4 +113,15 @@ export function validateQualificationReceipt(value: unknown, request: string): v
     'snapshot_resolution_finished',
   ]);
   ordered(page.events, ['sdk_result_complete'], request);
+  const exhausted = events.find(
+    (e) => e.name === 'root_stream_exhausted' && e.request_id === request,
+  )!;
+  const complete = page.events.find(
+    (e) => e.name === 'sdk_result_complete' && e.request_id === request,
+  )!;
+  if (
+    captures[0].clock_time_origin_ms + exhausted.at_ms >
+    page.clock_time_origin_ms + complete.at_ms
+  )
+    throw new Error('public completion precedes root exhaustion across declared clocks');
 }

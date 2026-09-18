@@ -71,7 +71,10 @@ describe('private qualification observations', () => {
           probe: clock([]),
         },
       },
-      page: clock(pageNames),
+      page: {
+        ...clock(pageNames),
+        events: clock(pageNames).events.map((e) => ({ ...e, at_ms: e.at_ms + 10 })),
+      },
     };
     expect(() => validateQualificationReceipt(receipt, request)).not.toThrow();
     for (const mutate of [
@@ -97,6 +100,9 @@ describe('private qualification observations', () => {
       },
       (r: typeof receipt) => {
         r.last.activity++;
+      },
+      (r: typeof receipt) => {
+        r.page.events = r.page.events.map((e, at_ms) => ({ ...e, at_ms }));
       },
     ]) {
       const changed = structuredClone(receipt);

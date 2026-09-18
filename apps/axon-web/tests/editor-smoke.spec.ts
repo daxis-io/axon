@@ -1,3 +1,4 @@
+import { retainQualificationSession } from './qualification-retained-interval.ts';
 import { validateQualificationReceipt } from './qualification-probe-receipt.ts';
 import { installQueryCapture } from './browser-query-capture.ts';
 import { create, toJson } from '@bufbuild/protobuf';
@@ -1628,34 +1629,51 @@ test.describe('editor (Phase 1 smoke)', () => {
           await writeFile(testInfo.outputPath('worker-urls.json'), JSON.stringify(workerUrls));
           await writeFile(testInfo.outputPath('query-capture.json'), JSON.stringify(capture));
           await testInfo.attach('query-capture', {
-            body: Buffer.from(JSON.stringify(capture)),
+            path: testInfo.outputPath('query-capture.json'),
             contentType: 'application/json',
           });
           expect(capture.errors).toEqual([]);
           if (process.env.AXON_QUALIFY_PROBE === '1') {
-            const terminal = capture.frames.find((frame) => 'success' in frame.message);
-            expect(terminal, 'probe query terminal missing').toBeDefined();
-            const probe = await page.evaluate(async (workerId) => {
+            const query = (() => {
+              const frame = capture.frames.find((frame) => 'success' in frame.message);
+              expect(frame, 'probe query terminal missing').toBeDefined();
+              return {
+                worker: frame!.worker,
+                request: (frame!.message.success as { request_id: string }).request_id,
+              };
+            })();
+            // The full IPC receipt is on disk; release Node-side payloads before sampling.
+            capture.frames.length = 0;
+            const retained = await retainQualificationSession(
+              query.request,
+              (nonce) =>
+                page.evaluate(
+                  async ({ worker, nonce }) => {
+                    const scope = window as typeof window & {
+                      __axonQualificationCapture?: ReturnType<typeof installQueryCapture>;
+                    };
+                    if (!scope.__axonQualificationCapture)
+                      throw new Error('qualification probe unavailable');
+                    return scope.__axonQualificationCapture.requestDrain(worker, nonce);
+                  },
+                  { worker: query.worker, nonce },
+                ),
+              {
+                markers: process.env.AXON_QUALIFICATION_MARKERS ?? '',
+                acks: process.env.AXON_QUALIFICATION_ACKS ?? '',
+                receipt: testInfo.outputPath('retained-interval.json'),
+              },
+            );
+            const pageProbe = await page.evaluate(() => {
               const scope = window as typeof window & {
-                __axonQualificationCapture?: ReturnType<typeof installQueryCapture>;
                 __axonQualificationPageProbe?: { take: () => unknown };
               };
-              if (!scope.__axonQualificationCapture || !scope.__axonQualificationPageProbe)
-                throw new Error('qualification probe unavailable');
-              const first = await scope.__axonQualificationCapture.requestDrain(
-                workerId,
-                'retained_start',
-              );
-              await new Promise((resolve) => setTimeout(resolve, 5000));
-              const last = await scope.__axonQualificationCapture.requestDrain(
-                workerId,
-                'retained_end',
-              );
-              return { first, last, page: scope.__axonQualificationPageProbe.take() };
-            }, terminal!.worker);
+              if (!scope.__axonQualificationPageProbe) throw new Error('page probe unavailable');
+              return scope.__axonQualificationPageProbe.take();
+            });
+            const probe = { ...retained, page: pageProbe };
             await writeFile(testInfo.outputPath('qualification-probe.json'), JSON.stringify(probe));
-            const success = terminal!.message.success as { request_id: string };
-            validateQualificationReceipt(probe, success.request_id);
+            validateQualificationReceipt(probe, query.request);
           }
         }
         await testInfo.attach('checkpoint-tail-terminal-page', {
