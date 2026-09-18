@@ -1,3 +1,4 @@
+import { createQualificationClock, queueQualificationDrain } from './qualification-probe.ts';
 import init, { SandboxQuerySession, SandboxSqlStream } from './wasm/axon_web_wasm';
 import * as axonWasm from './wasm/axon_web_wasm';
 import {
@@ -98,11 +99,49 @@ let activeQuery: ActiveQuery | undefined;
 let commandQueue = Promise.resolve();
 const queuedQueryIds = new Set<string>();
 const pendingCancellations = new Map<string, 'cancelled' | 'deadline_exceeded'>();
+const qualificationClock =
+  import.meta.env.VITE_AXON_QUALIFICATION_PROBES === '1'
+    ? createQualificationClock(() => performance.now(), performance.timeOrigin)
+    : undefined;
+let qualificationSessionReady = false;
+if (qualificationClock) {
+  (
+    globalThis as typeof globalThis & { __axonQualificationRecord?: (name: string) => void }
+  ).__axonQualificationRecord = (name) => qualificationClock.record(name, activeQuery?.queryId);
+}
 
 installOpfsSpillBridge();
 
 childScope.addEventListener('message', (event) => {
   const message = event.data;
+  if (
+    import.meta.env.VITE_AXON_QUALIFICATION_PROBES === '1' &&
+    message &&
+    typeof message === 'object' &&
+    '__axonQualificationProbe' in message
+  ) {
+    const marker = message as { __axonQualificationProbe: unknown; nonce?: unknown };
+    if (event.ports.length === 1) {
+      commandQueue = queueQualificationDrain(
+        commandQueue,
+        event.ports[0],
+        marker.__axonQualificationProbe === 'drain' && typeof marker.nonce === 'string'
+          ? marker.nonce
+          : '',
+        () => ({
+          ready: qualificationSessionReady,
+          quiescent:
+            activeQuery === undefined &&
+            queuedQueryIds.size === 0 &&
+            pendingCancellations.size === 0,
+          probe: qualificationClock?.take(),
+        }),
+      );
+    } else {
+      for (const port of event.ports) port.close();
+    }
+    return;
+  }
   try {
     requireProtocolVersion(message.version);
     if (message.kind === 'credit') {
@@ -521,6 +560,7 @@ function requireWasmChunk(chunk: WasmStreamChunk, queryId: string): PrivateStrea
 function ensureSession(context: BrowserWorkerEventContext): Promise<SandboxQuerySession> {
   if (sessionPromise) return sessionPromise;
   const instantiateContext = { ...context, phase: 'instantiate' as const };
+  qualificationClock?.record('initialization_started', context.request_id);
   emitProgress(instantiateContext, 'started');
   emitLog(instantiateContext, 'info', 'sandbox child instantiating query bridge');
   const pending = init().then(
@@ -548,6 +588,10 @@ function ensureSession(context: BrowserWorkerEventContext): Promise<SandboxQuery
         pageIndexSession.set_page_index_mode(pageIndexMode, calibrationErrorMarginUs);
       }
       emitProgress(instantiateContext, 'finished');
+      if (qualificationClock) {
+        qualificationSessionReady = true;
+        qualificationClock.record('initialization_finished', context.request_id);
+      }
       return session;
     },
     (error: unknown) => {

@@ -9,6 +9,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [features]
+qualification-probes = ["wasm-datafusion-session/qualification-probes"]
 fixture-generator = [
   "dep:bytes",
   "dep:deltalake",

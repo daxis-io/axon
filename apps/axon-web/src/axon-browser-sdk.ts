@@ -1,3 +1,4 @@
+import { recordQualificationPageEvent } from './qualification-probe.ts';
 export const PREFERRED_TARGET: ExecutionTarget = 'browser_wasm';
 export const ARROW_IPC_STREAM_CONTENT_TYPE = 'application/vnd.apache.arrow.stream';
 export const ARROW_IPC_FILE_CONTENT_TYPE = 'application/vnd.apache.arrow.file';
@@ -4154,6 +4155,9 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
 
     this.pending.delete(requestId);
     this.rememberCompletedRequest(requestId);
+    if (import.meta.env.VITE_AXON_QUALIFICATION_PROBES === '1' && 'success' in response) {
+      recordQualificationPageEvent('sdk_result_complete', requestId);
+    }
     pending.resolve(response);
   };
 

@@ -1,5 +1,25 @@
 //! Browser DataFusion runtime.
 
+/// Private benchmark overlay; absent from ordinary builds and never a query result.
+#[cfg(feature = "qualification-probes")]
+#[doc(hidden)]
+pub fn qualification_marker(_name: &str) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::{JsCast, JsValue};
+        let global = js_sys::global();
+        if let Ok(value) =
+            js_sys::Reflect::get(&global, &JsValue::from_str("__axonQualificationRecord"))
+        {
+            if let Some(record) = value.dyn_ref::<js_sys::Function>() {
+                // A missing/failed observation invalidates the external measurement.
+                // It must not change the query's cancellation or error handling.
+                let _ = record.call1(&global, &JsValue::from_str(_name));
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod browser_spill;
 mod ipc_cursor;

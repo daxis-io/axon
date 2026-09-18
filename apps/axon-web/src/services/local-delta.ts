@@ -1,3 +1,4 @@
+import { recordQualificationPageEvent } from '../qualification-probe.ts';
 import { create } from '@bufbuild/protobuf';
 import { NullValue } from '@bufbuild/protobuf/wkt';
 import init, { resolve_delta_snapshot_from_manifest } from '../wasm/axon_web_wasm.js';
@@ -155,7 +156,11 @@ export async function openLocalDeltaTableFromFileList(
   files: FileList | File[] | null,
   options: OpenLocalDeltaOptions = {},
 ): Promise<LocalDeltaRuntime> {
+  if (import.meta.env.VITE_AXON_QUALIFICATION_PROBES === '1')
+    recordQualificationPageEvent('discovery_started');
   const table = collectLocalDeltaTableFiles(files);
+  if (import.meta.env.VITE_AXON_QUALIFICATION_PROBES === '1')
+    recordQualificationPageEvent('discovery_finished');
   return openLocalDeltaRuntime(table, options);
 }
 
@@ -164,7 +169,11 @@ export async function openLocalDeltaTableFromDirectoryHandle(
   options: OpenLocalDeltaOptions = {},
 ): Promise<LocalDeltaRuntime> {
   throwIfLocalDeltaAborted(options.signal);
+  if (import.meta.env.VITE_AXON_QUALIFICATION_PROBES === '1')
+    recordQualificationPageEvent('discovery_started');
   const entries = await collectLocalDeltaDirectoryEntries(directory, '', options.signal);
+  if (import.meta.env.VITE_AXON_QUALIFICATION_PROBES === '1')
+    recordQualificationPageEvent('discovery_finished');
   const table = buildLocalDeltaTableFiles(directory.name || 'delta-table', entries, undefined, {
     directoryHandle: directory,
   });
@@ -347,6 +356,8 @@ async function buildLocalDeltaRuntime(
       size_bytes: object.size_bytes,
     })),
   };
+  if (import.meta.env.VITE_AXON_QUALIFICATION_PROBES === '1')
+    recordQualificationPageEvent('snapshot_resolution_started');
   const snapshotJson = await resolve_delta_snapshot_from_manifest(
     JSON.stringify(wasmManifest),
     tableUri,
@@ -354,6 +365,8 @@ async function buildLocalDeltaRuntime(
   );
   throwIfLocalDeltaAborted(options.signal);
   const snapshot = JSON.parse(snapshotJson) as ResolvedSnapshot;
+  if (import.meta.env.VITE_AXON_QUALIFICATION_PROBES === '1')
+    recordQualificationPageEvent('snapshot_resolution_finished');
   const partitionTypes =
     snapshot.partition_column_types ??
     partitionTypesFromSchema(facts.schemaString, facts.partitionColumns);

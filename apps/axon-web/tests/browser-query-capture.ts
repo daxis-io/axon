@@ -22,10 +22,39 @@ export function installQueryCapture(options: {
   let retainedBytes = 0;
   const errors = new Set<string>();
   const workers = new WeakMap<Worker, number>();
+  const workerReferences: WeakRef<Worker>[] = [];
   let nextWorker = 0;
+  let draining = false;
   const original = Worker.prototype.addEventListener;
   const capture = {
     retainedBytes: () => retainedBytes,
+    async requestDrain(workerId: number, nonce: string) {
+      const worker = workerReferences[workerId]?.deref();
+      if (!worker || !/^[A-Za-z0-9_-]{1,64}$/.test(nonce)) throw new Error('invalid drain target');
+      if (draining) throw new Error('probe already pending');
+      draining = true;
+      const channel = new MessageChannel();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await new Promise<Record<string, unknown>>((resolve, reject) => {
+          timer = setTimeout(() => reject(new Error('qualification drain timeout')), 6000);
+          channel.port1.onmessage = (event) => {
+            const reply = event.data;
+            if (!reply || typeof reply !== 'object' || reply.nonce !== nonce)
+              reject(new Error('invalid drain reply'));
+            else resolve(reply);
+          };
+          channel.port1.onmessageerror = () =>
+            reject(new Error('qualification drain message error'));
+          worker.postMessage({ __axonQualificationProbe: 'drain', nonce }, [channel.port2]);
+        });
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        channel.port1.close();
+        channel.port2.close();
+        draining = false;
+      }
+    },
     take() {
       const pending = frames;
       frames = [];
@@ -67,6 +96,10 @@ export function installQueryCapture(options: {
       if (type === 'message' && !workers.has(this)) {
         const worker = nextWorker++;
         workers.set(this, worker);
+        if (options.captureIpc) {
+          if (workerReferences.length < 128) workerReferences.push(new WeakRef(this));
+          else errors.add('capture worker limit exceeded');
+        }
         const observe = (value: unknown) => {
           const at_ms = performance.now();
           if (!value || typeof value !== 'object') return;

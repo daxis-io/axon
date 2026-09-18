@@ -607,6 +607,8 @@ impl BrowserDataFusionSession {
         let query_budget =
             datafusion_query_budget_for_request(self.query_budget, request.options.runtime_limits);
         let has_request_budget = query_budget != self.query_budget;
+        #[cfg(feature = "qualification-probes")]
+        wasm_datafusion_poc::qualification_marker("table_bootstrap_started");
         let prepared = self
             .bootstrap_datafusion_table_for_sql(name, &request.sql)
             .await?;
@@ -623,6 +625,8 @@ impl BrowserDataFusionSession {
                 reuse_metrics.opened_table_reuse_count.saturating_add(1);
         }
 
+        #[cfg(feature = "qualification-probes")]
+        wasm_datafusion_poc::qualification_marker("table_bootstrap_finished");
         let cursor_result = self
             .datafusion
             .start_arrow_ipc_cursor(sql.as_ref(), limits, request.options.include_explain)

@@ -563,7 +563,13 @@ impl DataFusionIpcCursor {
                     return Ok(NextBatch::Cancelled(status));
                 }
                 match item {
-                    Some(Ok(batch)) => Ok(NextBatch::Batch(batch)),
+                    Some(Ok(batch)) => {
+                        #[cfg(feature = "qualification-probes")]
+                        if self.next_logical_batch_sequence == 0 {
+                            crate::qualification_marker("first_root_result_batch");
+                        }
+                        Ok(NextBatch::Batch(batch))
+                    }
                     Some(Err(error)) => {
                         let error = map_datafusion_error(error);
                         if is_query_cancelled_error(&error) {
@@ -572,7 +578,11 @@ impl DataFusionIpcCursor {
                             Ok(NextBatch::Failed(error))
                         }
                     }
-                    None => Ok(NextBatch::Finished),
+                    None => {
+                        #[cfg(feature = "qualification-probes")]
+                        crate::qualification_marker("root_stream_exhausted");
+                        Ok(NextBatch::Finished)
+                    }
                 }
             }
             Either::Right((status, _)) => Ok(NextBatch::Cancelled(status)),
@@ -860,15 +870,23 @@ impl WasmDataFusionEngine {
         query_cancellation.check_cancelled_at("SQL planning")?;
         self.memory_pool.reset_peak_for_query();
         let (query_ctx, query_context) = self.begin_query_session(&query_cancellation);
+        #[cfg(feature = "qualification-probes")]
+        crate::qualification_marker("logical_planning_started");
         let frame = query_ctx.sql(sql).await.map_err(map_datafusion_error)?;
+        #[cfg(feature = "qualification-probes")]
+        crate::qualification_marker("logical_planning_finished");
         query_cancellation.check_cancelled_at("SQL planning")?;
         let output_schema = frame.schema().inner().clone();
         reject_dictionary_schema(&output_schema)?;
         let task_ctx = query_ctx.task_ctx();
+        #[cfg(feature = "qualification-probes")]
+        crate::qualification_marker("physical_planning_started");
         let plan = frame
             .create_physical_plan()
             .await
             .map_err(map_datafusion_error)?;
+        #[cfg(feature = "qualification-probes")]
+        crate::qualification_marker("physical_planning_finished");
         validate_query_budget_for_plan(&plan, self.query_budget())?;
         let physical_plan = include_physical_plan.then(|| {
             format!(

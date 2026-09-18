@@ -1,3 +1,4 @@
+import { forwardQualificationDrain } from './qualification-probe.ts';
 import {
   ARROW_IPC_STREAM_CONTENT_TYPE,
   type BrowserWorkerCancelCommand,
@@ -137,6 +138,7 @@ const activeQueries = new Map<string, ActiveCoordinatorQuery>();
 const pendingForwardedCommands = new Map<string, PendingForwardedCommand>();
 let childCreationCount = 0;
 let coordinatorCommandCount = 0;
+let qualificationActivity = 0;
 // A child that dies before it posts `ready` failed to load its script or evaluate its module; one
 // that dies after `ready` trapped at runtime. The two need very different fixes, so the crash
 // reason records which happened.
@@ -151,6 +153,30 @@ let child = createChild();
 
 workerScope.addEventListener('message', (event) => {
   const command = event.data;
+  if (import.meta.env.VITE_AXON_QUALIFICATION_PROBES === '1') {
+    if (command && typeof command === 'object' && '__axonQualificationProbe' in command) {
+      const marker = command as { __axonQualificationProbe: unknown; nonce?: unknown };
+      if (event.ports.length === 1) {
+        void forwardQualificationDrain(
+          child,
+          event.ports[0],
+          marker.__axonQualificationProbe === 'drain' && typeof marker.nonce === 'string'
+            ? marker.nonce
+            : '',
+          () => ({
+            generation: childCreationCount,
+            activity: qualificationActivity,
+            ready: childHealth === 'ready',
+            quiescent: activeQueries.size === 0 && pendingForwardedCommands.size === 0,
+          }),
+        );
+      } else {
+        for (const port of event.ports) port.close();
+      }
+      return;
+    }
+    qualificationActivity += 1;
+  }
   if ('cancel' in command) {
     handleCancel(command.cancel);
     return;

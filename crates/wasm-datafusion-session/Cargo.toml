@@ -4,6 +4,9 @@ edition.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+qualification-probes = ["wasm-datafusion-poc/qualification-probes"]
+
 [dependencies]
 arrow-schema = "=58.3.0"
 query-contract = { path = "../query-contract" }

@@ -1,3 +1,4 @@
+import { validateQualificationReceipt } from './qualification-probe-receipt.ts';
 import { installQueryCapture } from './browser-query-capture.ts';
 import { create, toJson } from '@bufbuild/protobuf';
 import {
@@ -1631,6 +1632,31 @@ test.describe('editor (Phase 1 smoke)', () => {
             contentType: 'application/json',
           });
           expect(capture.errors).toEqual([]);
+          if (process.env.AXON_QUALIFY_PROBE === '1') {
+            const terminal = capture.frames.find((frame) => 'success' in frame.message);
+            expect(terminal, 'probe query terminal missing').toBeDefined();
+            const probe = await page.evaluate(async (workerId) => {
+              const scope = window as typeof window & {
+                __axonQualificationCapture?: ReturnType<typeof installQueryCapture>;
+                __axonQualificationPageProbe?: { take: () => unknown };
+              };
+              if (!scope.__axonQualificationCapture || !scope.__axonQualificationPageProbe)
+                throw new Error('qualification probe unavailable');
+              const first = await scope.__axonQualificationCapture.requestDrain(
+                workerId,
+                'retained_start',
+              );
+              await new Promise((resolve) => setTimeout(resolve, 5000));
+              const last = await scope.__axonQualificationCapture.requestDrain(
+                workerId,
+                'retained_end',
+              );
+              return { first, last, page: scope.__axonQualificationPageProbe.take() };
+            }, terminal!.worker);
+            await writeFile(testInfo.outputPath('qualification-probe.json'), JSON.stringify(probe));
+            const success = terminal!.message.success as { request_id: string };
+            validateQualificationReceipt(probe, success.request_id);
+          }
         }
         await testInfo.attach('checkpoint-tail-terminal-page', {
           body: Buffer.from(await page.locator('body').innerText()),

@@ -11,7 +11,10 @@ class TestWorker extends EventTarget {
   }
 }
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
 it('rejects reused and overlapping qualification output paths before Playwright can clear evidence', async () => {
   const root = mkdtempSync(join(tmpdir(), 'axon-capture-config-'));
@@ -148,4 +151,36 @@ it('leaves legacy terminal capture available without retaining IPC when instrume
   expect((window as unknown as Record<string, unknown[]>).__axonQueryTerminalCapture).toHaveLength(
     0,
   );
+});
+
+it('bounds drain requests and correlates replies without retaining captured IPC', async () => {
+  const { capture, worker } = setup();
+  let replyPort: MessagePort | undefined;
+  vi.spyOn(worker, 'postMessage').mockImplementation((...args: unknown[]) => {
+    replyPort = (args[1] as MessagePort[])[0];
+  });
+  worker.emit({ success: { request_id: 'q' } });
+  const workerId = capture.take().frames[0].worker;
+  await expect(capture.requestDrain(workerId, 'invalid nonce')).rejects.toThrow();
+  await expect(capture.requestDrain(128, 'valid')).rejects.toThrow();
+  const first = capture.requestDrain(workerId, 'first');
+  const firstPort = replyPort!;
+  try {
+    await expect(capture.requestDrain(workerId, 'second')).rejects.toThrow('probe already pending');
+  } finally {
+    firstPort.postMessage({ nonce: 'first', drained: true });
+    firstPort.close();
+    await first;
+  }
+  const stale = capture.requestDrain(workerId, 'fresh');
+  replyPort!.postMessage({ nonce: 'stale', drained: true });
+  replyPort!.close();
+  await expect(stale).rejects.toThrow('invalid drain reply');
+  vi.useFakeTimers();
+  const missing = capture.requestDrain(workerId, 'missing');
+  replyPort!.close();
+  const rejected = expect(missing).rejects.toThrow('qualification drain timeout');
+  await vi.advanceTimersByTimeAsync(6000);
+  await rejected;
+  expect(capture.retainedBytes()).toBe(0);
 });
