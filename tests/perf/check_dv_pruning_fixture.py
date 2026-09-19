@@ -13,7 +13,7 @@ from generate_checkpoint_tail_fixture import digest, write_json
 
 def check(corpus, output):
     output.mkdir(exist_ok=False)
-    for mode in ('none', 'id'):
+    for mode in ('none', 'id', 'name'):
         roots = [output / f'{mode}-{attempt}' for attempt in ('one', 'two')]
         for root in roots:
             generate(corpus, root, mode)
@@ -26,19 +26,19 @@ def check(corpus, output):
         assert [(parquet.metadata.row_group(i).column(0).statistics.min,
                  parquet.metadata.row_group(i).column(0).statistics.max) for i in range(2)] == [(0, 4), (5, 9)]
         assert parquet.read().column(0).to_pylist() == list(range(10))
-        if mode == 'id':
+        if mode != 'none':
             assert 'field_id=1' in str(parquet.schema)
             assert parquet.schema.names == ['col-973786f0-3454-4efe-a997-1ad707454aef']
         actions = [json.loads(line) for line in (root / 'table/_delta_log/00000000000000000000.json').read_text().splitlines()]
         protocol = next(a['protocol'] for a in actions if 'protocol' in a)
-        features = ['deletionVectors'] + (['columnMapping'] if mode == 'id' else [])
+        features = ['deletionVectors'] + (['columnMapping'] if mode != 'none' else [])
         assert protocol == dict(minReaderVersion=3, minWriterVersion=7, readerFeatures=features, writerFeatures=features)
         metadata = next(a['metaData'] for a in actions if 'metaData' in a)
         assert metadata['configuration']['delta.columnMapping.mode'] == mode
         logical = json.loads(metadata['schemaString'])['fields']
-        mapping = {'delta.columnMapping.id': 1, 'delta.columnMapping.physicalName': parquet.schema.names[0]} if mode == 'id' else {}
+        mapping = {'delta.columnMapping.id': 1, 'delta.columnMapping.physicalName': parquet.schema.names[0]} if mode != 'none' else {}
         assert logical == [dict(name='value', type='integer', nullable=True, metadata=mapping)]
-        if mode == 'id':
+        if mode != 'none':
             assert metadata['configuration']['delta.columnMapping.maxColumnId'] == '1'
         add = next(a['add'] for a in actions if 'add' in a)
         assert add['deletionVector'] == dict(storageType='u', pathOrInlineDv='vBn[lx{q8@P<9BNH/isA', offset=1, sizeInBytes=36, cardinality=2)

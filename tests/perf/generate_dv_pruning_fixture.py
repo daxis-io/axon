@@ -1,6 +1,6 @@
 """Declare a DV position trap: two five-row groups, deleting physical rows 0 and 9.
 
-Usage: generate_dv_pruning_fixture.py corpus-root new-output-root none|id
+Usage: generate_dv_pruning_fixture.py corpus-root new-output-root none|id|name
 The later-group query must return 5..8 even when the first row group is pruned.
 Expected values are literals; PyArrow writes fixtures, not expected query results.
 """
@@ -24,8 +24,8 @@ SOURCE_HASHES = {
 
 
 def generate(corpus, output, mode):
-    if mode not in ('none', 'id') or pa.__version__ != '22.0.0':
-        raise ValueError('requires mapping none/id and pinned PyArrow 22.0.0')
+    if mode not in ('none', 'id', 'name') or pa.__version__ != '22.0.0':
+        raise ValueError('requires mapping none/id/name and pinned PyArrow 22.0.0')
     source = corpus / 'upstream/table-with-dv-small'
     for name, expected in SOURCE_HASHES.items():
         if digest(source / name) != expected:
@@ -40,10 +40,10 @@ def generate(corpus, output, mode):
     logical = dict(name='value', type='integer', nullable=True, metadata={})
     physical = 'value'
     parquet_metadata = None
-    if mode == 'id':
+    if mode != 'none':
         physical = PHYSICAL_NAME
         logical['metadata'] = {'delta.columnMapping.id': 1, 'delta.columnMapping.physicalName': physical}
-        metadata['configuration'].update({'delta.columnMapping.mode': 'id', 'delta.columnMapping.maxColumnId': '1'})
+        metadata['configuration'].update({'delta.columnMapping.mode': mode, 'delta.columnMapping.maxColumnId': '1'})
         for feature_set in ('readerFeatures', 'writerFeatures'):
             protocol[feature_set].append('columnMapping')
         parquet_metadata = {b'PARQUET:field_id': b'1'}
