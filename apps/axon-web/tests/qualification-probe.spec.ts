@@ -101,6 +101,20 @@ describe('private qualification observations', () => {
         r.page.events = [];
       },
       (r: typeof receipt) => {
+        r.page.events.splice(4, 2);
+      },
+      (r: typeof receipt) => {
+        r.page.events[3].name = 'snapshot_resolution_started';
+        r.page.events[4].name = 'snapshot_resolution_finished';
+      },
+      (r: typeof receipt) => {
+        r.page.events.splice(
+          6,
+          0,
+          ...r.page.events.slice(4, 6).map((e) => ({ ...e, at_ms: 15 })),
+        );
+      },
+      (r: typeof receipt) => {
         r.last.activity++;
       },
       (r: typeof receipt) => {

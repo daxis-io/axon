@@ -1,10 +1,25 @@
 """Identity, accounting, and parsing checks for qualification-only sampling."""
 import unittest
-from unittest.mock import patch
-from process_memory_sampler import linux_stat, mac_ps, owned_processes, totals, retained_intervals, estimates, memory, validate_timing, MacBsdInfo, mac_start_identity
+from unittest.mock import Mock, patch
+from process_memory_sampler import linux_stat, mac_ps, owned_processes, totals, retained_intervals, estimates, memory, validate_timing, MacBsdInfo, mac_start_identity, mac_process_info
 
 
 class SamplerChecks(unittest.TestCase):
+    def test_mac_process_info_rejects_short_reads_and_access_failures(self):
+        for count in (0, 1, 135):
+            lib = Mock()
+            lib.proc_pidinfo.return_value = count
+            with patch('process_memory_sampler.mac_libproc', return_value=lib):
+                with self.assertRaisesRegex(OSError, 'incomplete macOS process info'):
+                    mac_process_info(34)
+            lib.proc_pidpath.assert_not_called()
+        lib = Mock()
+        lib.proc_pidinfo.return_value = 136
+        lib.proc_pidpath.return_value = 0
+        with patch('process_memory_sampler.mac_libproc', return_value=lib):
+            with self.assertRaisesRegex(OSError, 'executable identity unavailable'):
+                mac_process_info(34)
+
     def test_mac_precise_identity_and_reuse_during_memory_read(self):
         info = MacBsdInfo();info.pbi_pid=34;info.pbi_start_tvsec=100;info.pbi_start_tvusec=10
         old = mac_start_identity(34, info)
