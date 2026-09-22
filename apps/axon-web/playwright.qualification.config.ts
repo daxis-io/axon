@@ -41,11 +41,24 @@ if (
 ) {
   throw new Error('qualification output and HTTP receipt must be new, separate paths');
 }
+const mode = process.env.AXON_QUALIFY_OVERHEAD_MODE;
+const capture = process.env.AXON_QUALIFY_CAPTURE_IPC;
+const probe = process.env.AXON_QUALIFY_PROBE;
+const markers = process.env.AXON_QUALIFICATION_MARKERS;
+const acks = process.env.AXON_QUALIFICATION_ACKS;
 if (
   process.env.AXON_QUALIFY_CHECKPOINT_TAIL !== '1' ||
-  process.env.AXON_QUALIFY_CAPTURE_IPC !== '1'
+  (mode === undefined
+    ? capture !== '1'
+    : mode === 'total-off'
+      ? capture !== '0' || probe !== '0' || markers !== undefined || acks !== undefined
+      : mode === 'total-on'
+        ? capture !== '1' || probe !== '1' || !markers || !acks
+        : true)
 ) {
-  throw new Error('qualification requires checkpoint-tail and complete IPC capture');
+  throw new Error(
+    'qualification requires complete IPC capture or an exact total-on/total-off overhead arm',
+  );
 }
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 export default defineConfig({

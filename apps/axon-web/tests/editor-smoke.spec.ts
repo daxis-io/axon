@@ -1,3 +1,4 @@
+import { installPublicQueryTiming } from './public-query-timing.ts';
 import { retainQualificationSession } from './qualification-retained-interval.ts';
 import { validateQualificationReceipt } from './qualification-probe-receipt.ts';
 import { installQueryCapture } from './browser-query-capture.ts';
@@ -1552,7 +1553,12 @@ test.describe('editor (Phase 1 smoke)', () => {
     }, testInfo) => {
       const fixtureRoot = process.env.AXON_CHECKPOINT_TAIL_FIXTURE;
       if (!fixtureRoot) throw new Error('AXON_CHECKPOINT_TAIL_FIXTURE is required');
-      if (process.env.AXON_QUALIFY_CAPTURE_IPC !== '1' || testInfo.project.name === 'webkit') {
+      const overheadMode = process.env.AXON_QUALIFY_OVERHEAD_MODE;
+      const totalOff = overheadMode === 'total-off';
+      if (
+        (!totalOff && process.env.AXON_QUALIFY_CAPTURE_IPC !== '1') ||
+        testInfo.project.name === 'webkit'
+      ) {
         expect(testInfo.project.name).toBe('webkit');
         expect(process.env.AXON_QUALIFY_PERSISTENT_WEBKIT).toBe('1');
       }
@@ -1574,9 +1580,18 @@ test.describe('editor (Phase 1 smoke)', () => {
       if (!cell) throw new Error('pinned latest oracle missing');
       const pageErrors: string[] = [];
       const workerUrls: string[] = [];
-      page.on('worker', (worker) => workerUrls.push(worker.url()));
+      const priorWorkerListeners = page.listenerCount('worker');
+      if (!totalOff) page.on('worker', (worker) => workerUrls.push(worker.url()));
       page.on('pageerror', (error) => pageErrors.push(error.message));
-      await installQueryTerminalCapture(page);
+      if (totalOff) {
+        await page.addInitScript(() => {
+          Object.defineProperty(window, '__axonOriginalWorkerListener', {
+            value: Worker.prototype.addEventListener,
+          });
+        });
+      } else {
+        await installQueryTerminalCapture(page);
+      }
       try {
         await connectLocalDeltaFolder(
           page,
@@ -1589,25 +1604,90 @@ test.describe('editor (Phase 1 smoke)', () => {
         );
         expect(await page.evaluate(() => crossOriginIsolated)).toBe(true);
         await page.locator('.code-input').fill(cell.sql.replace('FROM fixture', 'FROM "table"'));
-        const priorTerminalCount = await capturedQueryTerminalCount(page);
-        await page.locator('.btn.primary', { hasText: 'Run' }).click();
-        const terminal = await latestCapturedQueryTerminal(page, priorTerminalCount + 1);
-        await testInfo.attach('checkpoint-tail-latest-terminal', {
-          body: Buffer.from(JSON.stringify(terminal)),
-          contentType: 'application/json',
-        });
-        expect(terminal.error).toBeUndefined();
-        expect(terminal.success?.response?.executed_on).toBe('browser_wasm');
-        expect(terminal.success?.response?.fallback_reason).toBeUndefined();
-        expect(terminal.success?.preview?.columns).toEqual(cell.expected_columns);
-        expect(terminal.success?.preview?.truncated).toBe(false);
-        expect(terminal.success?.preview?.row_count).toBe(cell.expected_rows.length);
-        expect(
-          terminal.success?.preview?.rows.map((r) => r.map((v) => (v === null ? null : String(v)))),
-        ).toEqual(cell.expected_rows);
+        if (overheadMode) {
+          await page.evaluate(installPublicQueryTiming, {
+            columns: cell.expected_columns,
+            rows: cell.expected_rows,
+            timeoutMs: 120_000,
+          });
+        }
+        const priorTerminalCount = totalOff ? 0 : await capturedQueryTerminalCount(page);
+        await page.locator('.run-group .btn.primary', { hasText: 'Run' }).click();
+        if (overheadMode) {
+          await page.waitForFunction(
+            () =>
+              (
+                window as unknown as {
+                  __axonQualificationPublicTiming: { receipt: unknown };
+                }
+              ).__axonQualificationPublicTiming.receipt !== null,
+            undefined,
+            { timeout: 125_000 },
+          );
+        }
+        if (!totalOff) {
+          const terminal = await latestCapturedQueryTerminal(page, priorTerminalCount + 1);
+          await testInfo.attach('checkpoint-tail-latest-terminal', {
+            body: Buffer.from(JSON.stringify(terminal)),
+            contentType: 'application/json',
+          });
+          expect(terminal.error).toBeUndefined();
+          expect(terminal.success?.response?.executed_on).toBe('browser_wasm');
+          expect(terminal.success?.response?.fallback_reason).toBeUndefined();
+          expect(terminal.success?.preview?.columns).toEqual(cell.expected_columns);
+          expect(terminal.success?.preview?.truncated).toBe(false);
+          expect(terminal.success?.preview?.row_count).toBe(cell.expected_rows.length);
+          expect(
+            terminal.success?.preview?.rows.map((r) =>
+              r.map((v) => (v === null ? null : String(v))),
+            ),
+          ).toEqual(cell.expected_rows);
+        }
         await page.locator('.res-tab', { hasText: 'Snapshot' }).click();
         await expect(page.locator('.plan-body .commit.current .v')).toHaveText('v7');
       } finally {
+        if (overheadMode) {
+          const publicTiming = await page.evaluate(() => {
+            const scope = window as unknown as {
+              __axonQualificationPublicTiming?: ReturnType<typeof installPublicQueryTiming>;
+              __axonOriginalWorkerListener?: typeof Worker.prototype.addEventListener;
+            };
+            const timing = scope.__axonQualificationPublicTiming;
+            timing?.cancel();
+            return {
+              receipt: timing?.receipt ?? null,
+              capture_absent:
+                !('__axonQualificationCapture' in window) &&
+                !('__axonQueryTerminalCapture' in window),
+              probe_absent: !('__axonQualificationPageProbe' in window),
+              original_worker_listener_unchanged:
+                scope.__axonOriginalWorkerListener === Worker.prototype.addEventListener,
+            };
+          });
+          const { writeFile } = await import('node:fs/promises');
+          await writeFile(
+            testInfo.outputPath('public-timing.json'),
+            JSON.stringify({
+              mode: overheadMode,
+              cell: cell.id,
+              ...publicTiming,
+              playwright_worker_listeners_unchanged:
+                page.listenerCount('worker') === priorWorkerListeners,
+            }),
+          );
+          expect(publicTiming.receipt).toMatchObject({
+            status: 'passed',
+            observer_disconnected: true,
+            worker_observer_unchanged: true,
+          });
+          if (totalOff) {
+            expect(publicTiming.capture_absent).toBe(true);
+            expect(publicTiming.probe_absent).toBe(true);
+            expect(publicTiming.original_worker_listener_unchanged).toBe(true);
+            expect(page.listenerCount('worker')).toBe(priorWorkerListeners);
+          }
+        }
+
         await testInfo.attach('checkpoint-tail-worker-urls', {
           body: Buffer.from(JSON.stringify(workerUrls)),
           contentType: 'application/json',
@@ -3391,4 +3471,227 @@ async function localDeltaRegistryRecord(
       };
     });
   }, registryId);
+}
+
+test('public completion observer rejects stale and partial results and owns no worker capture', async ({
+  page,
+}) => {
+  await page.setContent(`<div class="run-group"><button class="btn primary" title="Run query">Run</button></div>
+    <div class="results"><div class="res-meta"><span class="tgt browser">browser · wasm</span><span>2 rows</span></div>
+    <span class="pagestat">1 – 2 of 2</span><table class="grid"><thead><tr><th></th><th>id<span class="type">int</span></th><th>value<span class="type">string</span></th></tr></thead>
+    <tbody><tr><td>1</td><td>1</td><td>a</td></tr><tr><td>2</td><td>2</td><td>b</td></tr></tbody></table></div>`);
+  await page.evaluate(installPublicQueryTiming, {
+    columns: ['id', 'value'],
+    rows: [
+      ['1', 'a'],
+      ['2', 'b'],
+    ],
+    timeoutMs: 5000,
+  });
+  const receipt = () =>
+    page.evaluate(
+      () =>
+        (
+          window as unknown as {
+            __axonQualificationPublicTiming: { receipt: Record<string, unknown> | null };
+          }
+        ).__axonQualificationPublicTiming.receipt,
+    );
+  await page.locator('[title="Run query"]').click();
+  await page.evaluate(() => document.body.setAttribute('data-unrelated', 'mutation'));
+  expect(await receipt()).toBeNull();
+  await page.evaluate(() => {
+    document.querySelector('.btn.primary')!.textContent = 'Cancel';
+    document.querySelector('.res-meta')!.innerHTML =
+      '<span>Running on <b>Browser (WASM)</b></span>';
+  });
+  for (const [target, count, rows] of [
+    [
+      'native',
+      '2 rows',
+      [
+        ['1', 'a'],
+        ['2', 'b'],
+      ],
+    ],
+    [
+      'browser · wasm',
+      '2 rows+',
+      [
+        ['1', 'a'],
+        ['2', 'b'],
+      ],
+    ],
+    [
+      'browser · wasm',
+      '2 rows',
+      [
+        ['2', 'b'],
+        ['1', 'a'],
+      ],
+    ],
+    ['browser · wasm', '2 rows', [['1', 'a']]],
+    [
+      'browser · wasm',
+      '2 rows',
+      [
+        ['1', 'a'],
+        ['2', 'b'],
+        ['3', 'c'],
+      ],
+    ],
+  ] as const) {
+    await page.evaluate(
+      ({ target, count, rows }) => {
+        document.querySelector('.btn.primary')!.textContent = 'Run';
+        document.querySelector('.res-meta')!.innerHTML =
+          `<span class="tgt browser">${target}</span><span>${count}</span>`;
+        document.querySelector('tbody')!.innerHTML = rows
+          .map((r, i) => `<tr><td>${i + 1}</td>${r.map((v) => `<td>${v}</td>`).join('')}</tr>`)
+          .join('');
+      },
+      { target, count, rows },
+    );
+    expect(await receipt()).toBeNull();
+  }
+  await page.evaluate(() => {
+    document.querySelector('thead th:last-child')!.firstChild!.textContent = 'wrong';
+    document.querySelector('tbody')!.innerHTML =
+      '<tr><td>1</td><td>1</td><td>a</td></tr><tr><td>2</td><td>2</td><td>b</td></tr>';
+  });
+  expect(await receipt()).toBeNull();
+  await page.evaluate(() => {
+    document.querySelector('thead th:last-child')!.firstChild!.textContent = 'value';
+  });
+  await expect.poll(receipt, { timeout: 1000 }).toMatchObject({
+    status: 'passed',
+    observer_disconnected: true,
+    worker_observer_unchanged: true,
+  });
+  const result = await receipt();
+  expect(Number(result!.public_dom_complete_at_ms)).toBeGreaterThan(Number(result!.started_at_ms));
+  expect(
+    await page.evaluate(
+      () => '__axonQualificationCapture' in window || '__axonQueryTerminalCapture' in window,
+    ),
+  ).toBe(false);
+  await page.evaluate(() => {
+    document.querySelector('tbody')!.innerHTML = '';
+  });
+  expect(await receipt()).toEqual(result);
+});
+
+test('public completion observer times out and cancels without a successful result', async ({
+  page,
+}) => {
+  await page.setContent(
+    '<div class="run-group"><button class="btn primary" title="Run query">Run</button></div>',
+  );
+  await page.evaluate(installPublicQueryTiming, { columns: ['id'], rows: [['1']], timeoutMs: 200 });
+  await page.locator('[title="Run query"]').click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __axonQualificationPublicTiming: { receipt: unknown } })
+            .__axonQualificationPublicTiming.receipt,
+      ),
+    )
+    .toMatchObject({
+      status: 'failed',
+      error: 'public result deadline exceeded',
+      observer_disconnected: true,
+    });
+  await page.evaluate(() => {
+    delete (window as unknown as { __axonQualificationPublicTiming?: unknown })
+      .__axonQualificationPublicTiming;
+  });
+  await page.evaluate(installPublicQueryTiming, {
+    columns: ['id'],
+    rows: [['1']],
+    timeoutMs: 5000,
+  });
+  const result = await page.evaluate(() => {
+    const observer = (
+      window as unknown as {
+        __axonQualificationPublicTiming: { receipt: unknown; cancel: () => void };
+      }
+    ).__axonQualificationPublicTiming;
+    observer.cancel();
+    return observer.receipt;
+  });
+  expect(result).toMatchObject({
+    status: 'failed',
+    error: 'public observation cancelled',
+    observer_disconnected: true,
+  });
+});
+
+for (const action of ['failed', 'rejected', 'cancelled', 'second-run', 'pagehide'] as const) {
+  test(`public completion observer rejects ${action} and freezes its receipt`, async ({ page }) => {
+    await page.setContent(
+      '<div class="run-group"><button class="btn primary" title="Run query">Run</button></div><div class="results"><div class="res-meta"></div></div>',
+    );
+    await page.evaluate(installPublicQueryTiming, {
+      columns: ['id'],
+      rows: [['1']],
+      timeoutMs: 5000,
+    });
+    await page.locator('[title="Run query"]').click();
+    await page.evaluate(() => {
+      document.querySelector('.res-meta')!.innerHTML =
+        '<span>Running on <b>Browser (WASM)</b></span>';
+    });
+    if (action === 'second-run') await page.locator('[title="Run query"]').click();
+    else
+      await page.evaluate((action) => {
+        if (action === 'pagehide') window.dispatchEvent(new Event('pagehide'));
+        else document.querySelector('.res-meta')!.innerHTML = `<span>${action}</span>`;
+      }, action);
+    const receipt = () =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __axonQualificationPublicTiming: { receipt: unknown } })
+            .__axonQualificationPublicTiming.receipt,
+      );
+    await expect
+      .poll(receipt)
+      .toMatchObject({ status: 'failed', public_running_seen: true, observer_disconnected: true });
+    const failed = await receipt();
+    await page.locator('[title="Run query"]').click();
+    expect(await receipt()).toEqual(failed);
+  });
+}
+
+for (const extra of ['<span class="tgt">native</span>', '<span>2 rows+</span>']) {
+  test(`public completion observer rejects duplicate metadata ${extra}`, async ({ page }) => {
+    await page.setContent(
+      '<div class="run-group"><button class="btn primary" title="Run query">Run</button></div><div class="results"><div class="res-meta"></div><span class="pagestat">1 – 2 of 2</span><table class="grid"><thead><tr><th></th><th>id</th></tr></thead><tbody><tr><td>1</td><td>1</td></tr><tr><td>2</td><td>2</td></tr></tbody></table></div>',
+    );
+    await page.evaluate(installPublicQueryTiming, {
+      columns: ['id'],
+      rows: [['1'], ['2']],
+      timeoutMs: 5000,
+    });
+    await page.locator('[title="Run query"]').click();
+    await page.evaluate(() => {
+      document.querySelector('.res-meta')!.innerHTML =
+        '<span>Running on <b>Browser (WASM)</b></span>';
+    });
+    await page.evaluate((extra) => {
+      document.querySelector('.res-meta')!.innerHTML =
+        '<span class="tgt browser">browser · wasm</span><span>2 rows</span>' + extra;
+    }, extra);
+    const receipt = () =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __axonQualificationPublicTiming: { receipt: unknown } })
+            .__axonQualificationPublicTiming.receipt,
+      );
+    expect(await receipt()).toBeNull();
+    await page.evaluate(() => {
+      document.querySelector('.res-meta')!.lastElementChild!.remove();
+    });
+    await expect.poll(receipt).toMatchObject({ status: 'passed', observer_disconnected: true });
+  });
 }

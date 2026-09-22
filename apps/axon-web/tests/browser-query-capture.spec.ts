@@ -184,3 +184,44 @@ it('bounds drain requests and correlates replies without retaining captured IPC'
   await rejected;
   expect(capture.retainedBytes()).toBe(0);
 });
+
+it('admits only exact overhead arms and rejects conflicting instrumentation', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'axon-overhead-config-'));
+  for (const name of ['dist', 'fixture']) mkdirSync(join(root, name));
+  for (const [key, value] of Object.entries({
+    AXON_QUALIFY_DIST: join(root, 'dist'),
+    AXON_CHECKPOINT_TAIL_FIXTURE: join(root, 'fixture'),
+    AXON_QUALIFY_HTTP_RECEIPTS: join(root, 'http.jsonl'),
+    AXON_QUALIFY_OUTPUT: join(root, 'results'),
+    AXON_QUALIFY_CHECKPOINT_TAIL: '1',
+    PLAYWRIGHT_BASE_URL: 'http://127.0.0.1:4189',
+  }))
+    vi.stubEnv(key, value);
+  try {
+    for (const [mode, capture, probe, sampler, valid] of [
+      ['total-off', '0', '0', false, true],
+      ['total-on', '1', '1', true, true],
+      ['total-off', '1', '0', false, false],
+      ['total-off', '0', '1', false, false],
+      ['total-off', '0', '0', true, false],
+      ['total-on', '0', '1', true, false],
+      ['total-on', '1', '0', true, false],
+      ['total-on', '1', '1', false, false],
+      ['misspelled', '1', '1', true, false],
+      [undefined, '0', '0', false, false],
+    ] as const) {
+      vi.stubEnv('AXON_QUALIFY_OVERHEAD_MODE', mode);
+      vi.stubEnv('AXON_QUALIFY_CAPTURE_IPC', capture);
+      vi.stubEnv('AXON_QUALIFY_PROBE', probe);
+      vi.stubEnv('AXON_QUALIFICATION_MARKERS', sampler ? join(root, 'markers') : undefined);
+      vi.stubEnv('AXON_QUALIFICATION_ACKS', sampler ? join(root, 'acks') : undefined);
+      vi.resetModules();
+      const config = import('../playwright.qualification.config.ts');
+      if (valid) expect((await config).default.retries).toBe(0);
+      else await expect(config).rejects.toThrow();
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true });
+  }
+});
