@@ -137,7 +137,7 @@ must invoke the retained platform capacity/deadline guard. Use a new OUTPUT.
 The admitted seed is 2026091401, environments are linux-chromium/linux-firefox,
 and `measurement_scope` is `public-dom-query-overhead`. `python` names the
 absolute interpreter used by every arm, including corroboration. Freeze
-`analysis_sha256` for python, node, verifier, cli and statistics sources; the
+`analysis_sha256` for python, node, verifier, sampler, cli and statistics sources; the
 report command checks those actual bytes before analysis.
 All Python commands use the explicit pinned environment with `-E -s -B`;
 set `AXON_QUALIFY_PYTHON` to that absolute executable for the owned server.
@@ -203,6 +203,17 @@ samples, and retained <= peak. Zero remains an absolute value; it does not
 supply a ratio denominator. Missing samples fail the observation before its
 measurement or pair is written; raw failed evidence remains retained.
 
-This completeness check does not establish memory qualification. Independent
-raw-cycle recomputation and acceptance of the sampling methodology remain
-required; a clean sampler exit cannot make unavailable measurements valid.
+Both live admission and offline verification recompute Linux RSS/PSS from
+retained process reads, then recompute cycle totals, cadence, marker intervals,
+and estimates. The sampler source hash is checked before offline loading.
+Old receipts without raw evidence cannot qualify under this revised method.
+
+A terminal address-space zero requires the same PID/start identity in both
+leader reads, zombie state with one thread, two complete task censuses containing
+only that same zombie leader, exactly seven zero `statm` fields, and an exact
+`smaps_rollup` ESRCH error. Other failures remain unavailable. This does not claim
+zero kernel memory or allow zombie state to establish process ownership. Retain
+the running kernel/source mapping before admitting this method on a new kernel.
+
+These checks do not establish memory qualification. Sampling methodology and
+fresh instrumentation overhead still require independent acceptance.

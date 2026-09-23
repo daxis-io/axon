@@ -26,7 +26,7 @@ def linux_stat(line, boot_id):
     pid = int(line[:line.index("(")].strip())
     fields = line[end + 1:].split()
     return dict(pid=pid, ppid=int(fields[1]), comm=line[line.index("(") + 1:end],
-                identity=f"{boot_id}:{pid}:{fields[19]}")
+                identity=f"{boot_id}:{pid}:{fields[19]}", state=fields[0], num_threads=int(fields[17]))
 
 
 def mac_ps(line):
@@ -236,6 +236,100 @@ def snapshot(boot_id, ps_cost=None, identity_pids=(), identity_root=None):
     return records, errors
 
 
+def linux_memory_values(record):
+    """Derive address-space RSS/PSS only from retained Linux read evidence."""
+    raw = record["linux_memory"]
+    boot = record["identity"].split(":")[0]
+    states = [linux_stat(raw[key], boot) for key in ("stat_before", "stat_after")]
+    if any(p["identity"] != record["identity"] or p["pid"] != record["pid"] for p in states):
+        raise ValueError("PID identity changed during sample")
+    if "smaps_rollup" in raw:
+        if "smaps_error" in raw:
+            raise ValueError("conflicting smaps evidence")
+        values = {}
+        for line in raw["smaps_rollup"].splitlines():
+            fields = line.split()
+            if fields and fields[0] in ("Rss:", "Pss:"):
+                if len(fields) != 3 or fields[2] != "kB" or fields[0] in values or not fields[1].isdigit():
+                    raise ValueError("invalid smaps memory field")
+                values[fields[0]] = int(fields[1]) * 1024
+        return values["Rss:"], values["Pss:"], "smaps_rollup"
+    error = raw.get("smaps_error", {})
+    if error.get("errno") != errno.ESRCH or error.get("type") != "ProcessLookupError" or error.get("path") != f'/proc/{record["pid"]}/smaps_rollup':
+        raise ValueError("smaps unavailable without terminal proof")
+    # An exited leader can still have live siblings. Require both full task
+    # censuses to contain only this same, already-owned zombie leader.
+    for key in ("tasks_before", "tasks_after"):
+        tasks = raw[key]
+        if set(tasks) != {str(record["pid"])}:
+            raise ValueError("terminal task census is not a singleton")
+        states.append(linux_stat(tasks[str(record["pid"])], boot))
+    if any(p["identity"] != record["identity"] or p["state"] != "Z" or p["num_threads"] != 1 for p in states):
+        raise ValueError("terminal identity or thread state changed")
+    if raw["statm"].split() != ["0"] * 7:
+        raise ValueError("terminal statm is not seven zero fields")
+    return 0, 0, "terminal_zombie"
+
+
+def verify_raw_memory(directory, result):
+    """Recompute receipts; older samples lacking raw evidence cannot qualify."""
+    try:
+        directory = Path(directory)
+        read_rows = lambda name: [json.loads(line) for line in (directory / name).read_text().splitlines()]
+        cycles = read_rows("samples.jsonl")
+        markers, acks = read_rows("markers.jsonl"), read_rows("acks.jsonl")
+        if result["platform"] != "linux" or not cycles or acks != result["markers"]:
+            raise ValueError("missing Linux raw evidence or marker mismatch")
+        if markers != [{k: v for k, v in ack.items() if k != "received_ns"} for ack in acks]:
+            raise ValueError("marker acknowledgement mismatch")
+        intervals = retained_intervals(acks)
+        if intervals != result["retained_intervals"]:
+            raise ValueError("retained intervals differ from markers")
+        period = int(result["interval_ms"] * 1_000_000)
+        if period <= 0:
+            raise ValueError("invalid sampling period")
+        previous = None
+        for cycle in cycles:
+            for key in ("start_ns", "end_ns", "scheduled_ns", "duration_ns"):
+                if type(cycle[key]) is not int or cycle[key] < 0:
+                    raise ValueError("invalid cycle clock")
+            start, end, scheduled = (cycle[k] for k in ("start_ns", "end_ns", "scheduled_ns"))
+            if not result["command_launch_ns"] <= scheduled <= start <= end or cycle["duration_ns"] != end-start:
+                raise ValueError("cycle duration or ordering mismatch")
+            if previous and scheduled != max(previous["scheduled_ns"] + period, previous["end_ns"]):
+                raise ValueError("cycle schedule mismatch")
+            if cycle["interval_ms"] != result["interval_ms"] or type(cycle["missed_deadline"]) is not bool or cycle["missed_deadline"] != (end > scheduled + period):
+                raise ValueError("cycle cadence mismatch")
+            for record in cycle["processes"]:
+                raw = record["linux_memory"]
+                if any(type(raw[k]) is not int for k in ("read_started_ns", "read_finished_ns")) or not start <= raw["read_started_ns"] <= raw["read_finished_ns"] <= end:
+                    raise ValueError("process read outside cycle")
+                try:
+                    rss, pss, source = linux_memory_values(record)
+                except (ValueError, KeyError, IndexError):
+                    rss, pss, source = None, None, None
+                    if not record.get("memory_error"):
+                        raise ValueError("unavailable read lacks error")
+                if (record.get("rss_bytes"), record.get("pss_bytes"), record.get("memory_source")) != (rss, pss, source):
+                    raise ValueError("process memory differs from raw reads")
+                executable = record.get("executable")
+                role = "browser" if executable and Path(executable).name in result["browser_executable_allowlist"] else "unknown"
+                if record["role"] != role:
+                    raise ValueError("browser classification mismatch")
+            aggregate = totals(cycle["processes"], not cycle["all_enumeration_errors"])
+            if cycle["aggregates"] != aggregate:
+                raise ValueError("cycle aggregate mismatch")
+            previous = cycle
+        for ack in acks:
+            if ack["emitted_ns"] > ack["received_ns"] or not any(c["start_ns"] <= ack["received_ns"] <= c["end_ns"] for c in cycles):
+                raise ValueError("marker receipt outside cycle")
+        computed = estimates(cycles, intervals, period, result["command_launch_ns"], result["required_browser_executables"])
+        if computed != result["estimates"]:
+            raise ValueError("estimates differ from raw cycles")
+    except (OSError, KeyError, TypeError, IndexError, ValueError) as error:
+        raise ValueError("memory raw verification: " + str(error)) from error
+
+
 def memory(record, browsers):
     if sys.platform == 'darwin':
         try:
@@ -252,21 +346,29 @@ def memory(record, browsers):
         except OSError as error:
             record["executable"] = None
             record["classification_error"] = type(error).__name__
+        raw = dict(read_started_ns=time.monotonic_ns())
+        record["linux_memory"] = raw
         try:
-            values = {}
-            for line in (base / "smaps_rollup").read_text().splitlines():
-                fields = line.split()
-                if fields[0] in ("Rss:", "Pss:"):
-                    if len(fields) != 3 or fields[2] != "kB":
-                        raise ValueError("unexpected smaps memory unit")
-                    values[fields[0]] = int(fields[1]) * 1024
-            # Reject a reused PID between enumeration and memory read.
-            current = linux_stat((base / "stat").read_text(), record["identity"].split(":")[0])
-            if current["identity"] != record["identity"]:
-                raise ValueError("PID identity changed during sample")
-            record.update(rss_bytes=values["Rss:"], pss_bytes=values["Pss:"])
-        except (OSError, ValueError, KeyError) as error:
+            boot = record["identity"].split(":")[0]
+            raw["stat_before"] = (base / "stat").read_text()
+            before = linux_stat(raw["stat_before"], boot)
+            terminal = before["state"] == "Z"
+            if terminal:
+                raw["tasks_before"] = {p.name: (p / "stat").read_text() for p in (base / "task").iterdir()}
+            try:
+                raw["smaps_rollup"] = (base / "smaps_rollup").read_text()
+            except OSError as error:
+                raw["smaps_error"] = dict(type=type(error).__name__, errno=error.errno, path=str(base / "smaps_rollup"))
+            if terminal:
+                raw["statm"] = (base / "statm").read_text()
+                raw["tasks_after"] = {p.name: (p / "stat").read_text() for p in (base / "task").iterdir()}
+            raw["stat_after"] = (base / "stat").read_text()
+            rss, pss, source = linux_memory_values(record)
+            record.update(rss_bytes=rss, pss_bytes=pss, memory_source=source)
+        except (OSError, ValueError, KeyError, IndexError) as error:
             record.update(rss_bytes=None, pss_bytes=None, memory_error=type(error).__name__ + ": " + str(error))
+        finally:
+            raw["read_finished_ns"] = time.monotonic_ns()
     executable = record.get("executable")
     record["role"] = "browser" if executable and Path(executable).name in browsers else "unknown"
     record["classification_source"] = "executable_basename" if executable else "unavailable"
@@ -308,7 +410,6 @@ def run(args):
         (args.output / 'exclusive-runtime-preflight.json').write_text(json.dumps(dict(root=owned_root, matching=existing, errors=preflight_errors), indent=2) + '\n')
         if existing or preflight_errors:
             raise ValueError('exclusive runtime already running or inventory incomplete')
-    period = args.interval_ms / 1000
     start = time.monotonic()
     usage_start = resource.getrusage(resource.RUSAGE_SELF)
     with (args.output / "stdout.log").open("xb") as stdout, (args.output / "stderr.log").open("xb") as stderr, (args.output / "samples.jsonl").open("x") as samples, marker_path.open() as marker_stream:
@@ -325,7 +426,7 @@ def run(args):
         known_pids = {child.pid}
         marker_pending = ""
         exited_at = None
-        next_sample = time.monotonic()
+        next_sample = time.monotonic_ns()
         timed_out = False
         try:
             initial, initial_errors = snapshot(boot, ps_cost, known_pids, owned_root)
@@ -352,7 +453,8 @@ def run(args):
                         acknowledgements.write(json.dumps(marker) + "\n")
                 ended = time.monotonic_ns()
                 report = dict(start_ns=cycle_start, end_ns=ended, duration_ns=ended-cycle_start,
-                              interval_ms=args.interval_ms, missed_deadline=ended/1e9 > next_sample + period,
+                              interval_ms=args.interval_ms, scheduled_ns=next_sample,
+                              missed_deadline=ended > next_sample + int(args.interval_ms * 1_000_000),
                               processes=records, enumeration_errors=relevant_errors, all_enumeration_errors=table_errors,
                               aggregates=totals(records, not table_errors))
                 samples.write(json.dumps(report) + "\n")
@@ -370,10 +472,8 @@ def run(args):
                     timed_out = True
                     errors.append("command timeout")
                     break
-                next_sample += period
-                if next_sample < now:
-                    next_sample = now
-                time.sleep(max(0, next_sample - time.monotonic()))
+                next_sample = max(next_sample + int(args.interval_ms * 1_000_000), ended)
+                time.sleep(max(0, (next_sample - time.monotonic_ns()) / 1e9))
         except Exception as error:
             errors.append(type(error).__name__ + ": " + str(error))
         finally:

@@ -189,7 +189,16 @@ def verify_memory(path, plan):
     if len(retained) != 1:
         raise ValueError("memory requires exactly one browser retained receipt")
     execution_id = json.loads(retained[0].read_text()).get("execution_id")
-    validate_memory(json.loads((path / "memory/result.json").read_text()), execution_id, plan.get("memory_contract", {}))
+    result = json.loads((path / "memory/result.json").read_text())
+    validate_memory(result, execution_id, plan.get("memory_contract", {}))
+    source = Path(__file__).with_name("process_memory_sampler.py")
+    code = source.read_bytes()
+    if hashlib.sha256(code).hexdigest() != plan.get("analysis_sha256", {}).get("sampler"):
+        raise ValueError("analysis sampler identity mismatch")
+    # Execute the checked bytes, even if the path changes after this read.
+    namespace = {"__name__": "qualification_memory_sampler", "__file__": str(source)}
+    exec(compile(code, str(source), "exec"), namespace)
+    namespace["verify_raw_memory"](path / "memory", result)
 
 
 def evidence_hashes(root):
@@ -215,7 +224,7 @@ def verify_study(root):
     plan = json.loads((root / "manifest.json").read_text())
     validate_plan(plan)
     import sys
-    for role, path in (("python", sys.executable), ("verifier", __file__)):
+    for role, path in (("python", sys.executable), ("verifier", __file__), ("sampler", Path(__file__).with_name("process_memory_sampler.py"))):
         if digest(path) != plan["analysis_sha256"][role]:
             raise ValueError(f"analysis {role} identity mismatch")
     schedule = json.loads((root / "schedule.json").read_text())

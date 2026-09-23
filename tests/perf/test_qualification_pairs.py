@@ -58,6 +58,37 @@ class MemoryAdmissionTests(unittest.TestCase):
         module.validate_memory(zero, "query", memory_contract())
 
 
+    def test_sampler_executes_the_same_bytes_that_were_verified(self):
+        from unittest.mock import patch
+        import qualification_pairs as module
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root/"process_memory_sampler.py"
+            trusted, untrusted = root/"trusted", root/"untrusted"
+            source.write_text(f"from pathlib import Path\ndef verify_raw_memory(*args): Path({str(trusted)!r}).touch()\n")
+            original_digest, original_read = module.digest, Path.read_bytes
+            expected = original_digest(source)
+            def replace_source():
+                source.write_text(f"from pathlib import Path\ndef verify_raw_memory(*args): Path({str(untrusted)!r}).touch()\n")
+            def digest_then_replace(path):
+                value = original_digest(path)
+                if Path(path) == source: replace_source()
+                return value
+            def read_then_replace(path):
+                value = original_read(path)
+                if path == source: replace_source()
+                return value
+            query = root/"results/query"; query.mkdir(parents=True)
+            (query/"retained-interval.json").write_text(json.dumps({"execution_id":"query"}))
+            (root/"memory").mkdir()
+            (root/"memory/result.json").write_text(json.dumps(complete_memory_receipt()))
+            plan = {"memory_contract":memory_contract(), "analysis_sha256":{"sampler":expected}}
+            with patch.object(module, "__file__", str(root/"qualification_pairs.py")), patch.object(module, "digest", digest_then_replace), patch.object(Path, "read_bytes", read_then_replace):
+                module.verify_memory(root, plan)
+            self.assertFalse(untrusted.exists(), "executed replacement bytes after identity check")
+            self.assertTrue(trusted.exists())
+
+
     def test_live_observation_rejects_missing_memory_before_measurement_receipt(self):
         import sys
         from unittest.mock import patch, Mock
@@ -334,7 +365,7 @@ class EvidenceIntegrityTests(unittest.TestCase):
                     "cache_state": "fresh-browser-process-profile", "pair_count": 100}
             perf = Path(module.__file__).parent
             plan["analysis_sha256"] = {"python": module.digest(sys.executable), "node": module.digest(shutil.which("node")),
-                "verifier": module.digest(perf/"qualification_pairs.py"), "cli": module.digest(perf/"analyze_qualification_pairs.mjs"),
+                "sampler": module.digest(perf/"process_memory_sampler.py"), "verifier": module.digest(perf/"qualification_pairs.py"), "cli": module.digest(perf/"analyze_qualification_pairs.mjs"),
                 "statistics": module.digest(perf.parent.parent/"apps/axon-web/tests/worker-pool-benchmark-analysis.ts")}
             plan["memory_contract"] = memory_contract()
             plan.update(python=sys.executable, cwd=str(root), deadline_utc="2099-01-01T00:00:00+00:00")
@@ -367,7 +398,8 @@ class EvidenceIntegrityTests(unittest.TestCase):
                     observations[arm] = {"latency_ms": 100, "receipt": raw}
                     (path/"measurement.json").write_text(json.dumps(observations[arm]))
                     if arm == "total-on":
-                        (path/"memory").mkdir(); (path/"memory/result.json").write_text(json.dumps(complete_memory_receipt()))
+                        from test_sampler_lifecycle import write_raw_fixture
+                        write_raw_fixture(path/"memory")
                         (path/"results/query/retained-interval.json").write_text(json.dumps({"execution_id":"query"}))
                     (path/"guard.json").write_text(json.dumps({"exit_status": 0}))
                     (path/"process-before.json").write_text("[]")
@@ -410,6 +442,16 @@ class EvidenceIntegrityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "memory"):
                 module.verify_study(root)
             extra_retained.unlink(); extra_retained.parent.rmdir(); status_path.write_text(json.dumps(status))
+            # A consistent outer seal cannot make altered raw samples agree with the declared estimate.
+            samples_path = root/"pair-000-total-on/memory/samples.jsonl"
+            original_samples = samples_path.read_bytes()
+            raw_cycles = [json.loads(line) for line in original_samples.splitlines()]
+            raw_cycles[5]["aggregates"]["tree_rss_bytes"] += 1
+            samples_path.write_text("".join(json.dumps(row)+"\n" for row in raw_cycles))
+            status_path.write_text(json.dumps(dict(status, evidence_sha256=module.evidence_hashes(root))))
+            with self.assertRaisesRegex(ValueError, "memory"):
+                module.verify_study(root)
+            samples_path.write_bytes(original_samples); status_path.write_text(json.dumps(status))
             result = module.verify_study(root)
             self.assertEqual(result["binding"]["environment"], "linux-chromium")
             self.assertEqual(result["binding"]["pairs_sha256"], hashes["pairs.jsonl"])

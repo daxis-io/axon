@@ -130,7 +130,7 @@ class SamplerChecks(unittest.TestCase):
     def test_pid_reuse_during_smaps_read_is_unavailable(self):
         tail = ["S", "1"] + ["0"]*17 + ["200", "0", "0"]
         row = dict(pid=2, ppid=1, identity="boot:2:100", comm="child")
-        with patch("process_memory_sampler.sys.platform", "linux"), patch("process_memory_sampler.os.readlink", return_value="/bin/child"), patch("process_memory_sampler.Path.read_text", side_effect=["Rss: 20 kB\nPss: 10 kB\n", "2 (child) " + " ".join(tail)]):
+        with patch("process_memory_sampler.sys.platform", "linux"), patch("process_memory_sampler.os.readlink", return_value="/bin/child"), patch("process_memory_sampler.Path.read_text", side_effect=["2 (child) " + " ".join(tail[:19]+["100"]+tail[20:]), "Rss: 20 kB\nPss: 10 kB\n", "2 (child) " + " ".join(tail)]):
             result = memory(row, set())
         self.assertIsNone(result["rss_bytes"])
         self.assertIn("PID identity changed", result["memory_error"])
