@@ -124,3 +124,69 @@ The browser observer and output-path guard have a focused regression command:
 `npm run test:research:query-capture` in `apps/axon-web`. Run Python checks on the
 approved Linux lane with `tests/perf/requirements-qualification.txt`; macOS is
 reserved for browser execution and evidence inspection in this campaign.
+
+### Paired total-instrumentation overhead
+
+`browser_query_performance.sh --overhead-manifest /absolute/python MANIFEST OUTPUT` runs the
+qualification Python collector using the Python environment with the pinned
+qualification requirements installed. This path consumes existing production
+assets; it does not build them. The manifest binds both arms' source, artifact,
+fixture, browser and guard identities, commands, exact 100-pair schedule seed,
+fresh-process/profile cache state, and a finite session deadline. Its commands
+must invoke the retained platform capacity/deadline guard. Use a new OUTPUT.
+The admitted seed is 2026091401, environments are linux-chromium/linux-firefox,
+and `measurement_scope` is `public-dom-query-overhead`. `python` names the
+absolute interpreter used by every arm, including corroboration. Freeze
+`analysis_sha256` for python, node, verifier, cli and statistics sources; the
+report command checks those actual bytes before analysis.
+All Python commands use the explicit pinned environment with `-E -s -B`;
+set `AXON_QUALIFY_PYTHON` to that absolute executable for the owned server.
+Each command receives only its declared environment. Set HOME, PATH, locale,
+timezone, loopback NO_PROXY, PLAYWRIGHT_BROWSERS_PATH, PYTHONNOUSERSITE=1 and
+PYTHONDONTWRITEBYTECODE=1 explicitly. No ambient variables are inherited.
+
+Freeze `runtime_roots` and their `runtime_snapshot` in the manifest, covering
+Python and its libraries/site packages, Node, the installed Playwright runtime,
+and the complete selected browser tree. Directory symlinks must be resolved
+and declared separately. The collector verifies the entire closure before and
+after the study, outside individual observations. Per-observation input hashes
+continue to bind the harness, fixtures and served assets.
+
+Before collecting, independently review the manifest and capacity forecast.
+The runner performs an unmeasured complete-IPC oracle check on the same off
+artifact, then launches each arm as a separate process with exclusive outputs.
+Every observation validates the public result, served asset hashes and guard;
+on-mode also validates the complete IPC relation and sampler cleanup. A failure
+stops collection without retrying or excluding the failed attempt. Completed
+pairs are flushed to `pairs.jsonl`; negative raw timing differences are retained.
+
+Each arm records Linux process inventories before launch and after a one-second
+cleanup grace, outside public timing. Freeze `process_markers` to the selected
+browser and Node paths plus the owned server/sampler scripts. Preexisting
+matching processes block launch. Survivors fail the arm and are terminated
+using PID file descriptors after checking their recorded start time.
+
+The collector fsyncs running status and each completed pair. SIGINT/SIGTERM
+wait for owned guard cleanup before retaining failed status and a partial seal;
+hard SIGKILL can only leave a running receipt, which analysis rejects.
+Completed and failed attempts receive a hash closure of all regular evidence
+files, including raw HTTP/capture/sampler and copied guard receipts. Symlinks
+are rejected. The analyzer requires collected status, exactly 100 pairs, the
+exact seeded schedule, unchanged closure and runtime checks, corroboration,
+and agreement between each journal entry and its public timing receipt.
+Write reports outside OUTPUT to keep the sealed directory immutable.
+
+Analyze the sealed study using Node 22 with type stripping:
+
+```sh
+node --experimental-strip-types tests/perf/analyze_qualification_pairs.mjs \
+  /absolute/python OUTPUT overhead-report.json
+```
+
+The report reuses whole-pair bootstrap ratios of marginal quantiles, with
+20,000 resamples and 95% intervals. The median upper bound must be at most 1.01,
+and p95 at most 1.02. Both order strata must independently meet those same
+upper bounds, and their corresponding intervals must overlap. Stratum crossing
+or nonoverlap is inconclusive; an aggregate lower bound above a limit is failed. This narrow checkpoint query measures public DOM completion
+overhead. It does not establish startup or memory overhead, A/A acceptance,
+engine performance, or complete Stage 1 baseline acceptance.

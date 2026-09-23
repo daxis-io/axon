@@ -2,6 +2,11 @@
 
 set -euo pipefail
 
+if [[ "${1:-}" == "--overhead-manifest" ]]; then
+  [[ "$#" == 4 && "$2" == /* ]] || { echo 'usage: browser_query_performance.sh --overhead-manifest /absolute/python MANIFEST OUTPUT' >&2; exit 2; }
+  exec "$2" -E -s -B "$(dirname "$0")/qualification_pairs.py" "$3" "$4"
+fi
+
 repo_root="$(git rev-parse --show-toplevel)"
 app_dir="${repo_root}/apps/axon-web"
 artifact_path="${AXON_BROWSER_QUERY_PERF_ARTIFACT:-${repo_root}/target/perf/browser-query-performance.json}"

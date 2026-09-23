@@ -1,5 +1,5 @@
 import { defineConfig } from '@playwright/test';
-import { basename, dirname, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { existsSync, realpathSync } from 'node:fs';
 import editorConfig from './playwright.editor-smoke.config.ts';
 
@@ -43,6 +43,10 @@ if (
 }
 const mode = process.env.AXON_QUALIFY_OVERHEAD_MODE;
 const capture = process.env.AXON_QUALIFY_CAPTURE_IPC;
+const python = process.env.AXON_QUALIFY_PYTHON;
+if (mode && (!python || !isAbsolute(python))) {
+  throw new Error('overhead studies require an absolute pinned Python executable');
+}
 const probe = process.env.AXON_QUALIFY_PROBE;
 const markers = process.env.AXON_QUALIFICATION_MARKERS;
 const acks = process.env.AXON_QUALIFICATION_ACKS;
@@ -69,7 +73,10 @@ export default defineConfig({
   use: { ...editorConfig.use, baseURL: origin.origin },
   webServer: {
     command: [
-      'python3',
+      python ?? 'python3',
+      '-E',
+      '-s',
+      '-B',
       resolve('../../tests/perf/serve_dist.py'),
       realpathSync(dist),
       origin.port,

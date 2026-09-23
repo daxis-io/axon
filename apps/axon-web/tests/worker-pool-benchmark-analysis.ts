@@ -408,12 +408,21 @@ function bootstrapPairedInterval(
     throw new RangeError('quantile must be between zero and one');
   }
   const ratio = (left: number[], right: number[]): number => {
-    const statistic = (values: number[]): number => quantile === 'mean'
-      ? values.reduce((mean, value, index) => mean + (value - mean) / (index + 1), 0)
-      : linearPercentile(values.sort((a, b) => a - b), quantile);
+    const statistic = (values: number[]): number =>
+      quantile === 'mean'
+        ? values.reduce((mean, value, index) => mean + (value - mean) / (index + 1), 0)
+        : linearPercentile(
+            values.sort((a, b) => a - b),
+            quantile,
+          );
     const denominator = statistic(left);
     const value = statistic(right) / denominator;
-    if (denominator === 0 || !Number.isFinite(value) || value < 0 || (quantile !== 'mean' && value === 0)) {
+    if (
+      denominator === 0 ||
+      !Number.isFinite(value) ||
+      value < 0 ||
+      (quantile !== 'mean' && value === 0)
+    ) {
       throw new RangeError('paired statistic ratio must be finite with a positive denominator');
     }
     return value;
@@ -441,5 +450,75 @@ function bootstrapPairedInterval(
     iterations: options.iterations,
     seed: options.seed,
     sampleCount: baseline.length,
+  };
+}
+
+export function analyzeOverheadPairs(input: unknown) {
+  type Pair = {
+    pair: number;
+    order: string[];
+    observations: Record<string, { latency_ms: number }>;
+    raw_delta_ms: number;
+  };
+  if (!Array.isArray(input) || input.length !== 100) throw new Error('100 complete pairs required');
+  const pairs = input as Pair[];
+  const offFirst: Pair[] = [];
+  const onFirst: Pair[] = [];
+  pairs.forEach((pair, index) => {
+    const off = pair?.observations?.['total-off']?.latency_ms;
+    const on = pair?.observations?.['total-on']?.latency_ms;
+    if (
+      pair?.pair !== index ||
+      !Number.isFinite(off) ||
+      !Number.isFinite(on) ||
+      off <= 0 ||
+      on <= 0 ||
+      pair.raw_delta_ms !== on - off
+    ) {
+      throw new Error('invalid, reordered or incomplete paired observation');
+    }
+    const order = JSON.stringify(pair.order);
+    if (order === '["total-off","total-on"]') offFirst.push(pair);
+    else if (order === '["total-on","total-off"]') onFirst.push(pair);
+    else throw new Error('invalid paired order');
+  });
+  if (offFirst.length !== 50 || onFirst.length !== 50)
+    throw new Error('balanced 50/50 order required');
+  const interval = (rows: Pair[], quantile: number, seed: number) =>
+    bootstrapPairedQuantileInterval(
+      rows.map((p) => p.observations['total-off'].latency_ms),
+      rows.map((p) => p.observations['total-on'].latency_ms),
+      quantile,
+      { iterations: 20_000, confidence: 0.95, seed },
+    );
+  const median = interval(pairs, 0.5, 2026091402);
+  const p95 = interval(pairs, 0.95, 2026091402);
+  const strata = [0.5, 0.95].map((quantile) => {
+    const off_first = interval(offFirst, quantile, 2026091403);
+    const on_first = interval(onFirst, quantile, 2026091404);
+    return {
+      quantile,
+      off_first,
+      on_first,
+      within_limits: Math.max(off_first.upper, on_first.upper) <= (quantile === 0.5 ? 1.01 : 1.02),
+      overlap:
+        Math.max(off_first.lower, on_first.lower) <= Math.min(off_first.upper, on_first.upper),
+    };
+  });
+  const status =
+    median.lower > 1.01 || p95.lower > 1.02
+      ? 'failed'
+      : median.upper <= 1.01 &&
+          p95.upper <= 1.02 &&
+          strata.every((s) => s.overlap && s.within_limits)
+        ? 'passed'
+        : 'inconclusive';
+  return {
+    status,
+    median,
+    p95,
+    strata,
+    limits: { median_upper: 1.01, p95_upper: 1.02 },
+    baseline_accepted: false,
   };
 }

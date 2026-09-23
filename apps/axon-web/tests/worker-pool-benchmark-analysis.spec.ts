@@ -368,7 +368,8 @@ describe('paired marginal statistics', () => {
     expect(p95.lower).toBe(1.1);
     expect(p95.upper).toBe(9);
     const narrow = bootstrapPairedQuantileInterval(baseline, candidate, 0.5, {
-      ...options, confidence: 0.01,
+      ...options,
+      confidence: 0.01,
     });
     expect(narrow.lower).toBe(2);
     expect(narrow.upper).toBe(2);
@@ -397,14 +398,70 @@ describe('paired marginal statistics', () => {
 
   it('rejects invalid pairs, undefined ratios and invalid analysis settings', () => {
     for (const [left, right] of [
-      [[], []], [[1], [1, 2]], [[0], [1]], [[1], [NaN]], [[1], [Infinity]],
-      [[1], [-1]], [[Number.MIN_VALUE], [Number.MAX_VALUE]],
-    ]) expect(() => bootstrapPairedQuantileInterval(left!, right!, 0.5, options)).toThrow();
+      [[], []],
+      [[1], [1, 2]],
+      [[0], [1]],
+      [[1], [NaN]],
+      [[1], [Infinity]],
+      [[1], [-1]],
+      [[Number.MIN_VALUE], [Number.MAX_VALUE]],
+    ])
+      expect(() => bootstrapPairedQuantileInterval(left!, right!, 0.5, options)).toThrow();
     for (const quantile of [NaN, -0.1, 1.1]) {
-      expect(() => bootstrapPairedQuantileInterval(baseline, candidate, quantile, options)).toThrow();
+      expect(() =>
+        bootstrapPairedQuantileInterval(baseline, candidate, quantile, options),
+      ).toThrow();
     }
     for (const invalid of [
-      { ...options, iterations: 0 }, { ...options, confidence: 1 }, { ...options, seed: -1 },
-    ]) expect(() => bootstrapPairedQuantileInterval(baseline, candidate, 0.5, invalid)).toThrow();
+      { ...options, iterations: 0 },
+      { ...options, confidence: 1 },
+      { ...options, seed: -1 },
+    ])
+      expect(() => bootstrapPairedQuantileInterval(baseline, candidate, 0.5, invalid)).toThrow();
+  });
+});
+
+describe('frozen total-instrumentation overhead gate', () => {
+  it('uses 100 balanced complete pairs and retains the declared overhead limits', async () => {
+    const { analyzeOverheadPairs } = await import('./worker-pool-benchmark-analysis');
+    const pairs = Array.from({ length: 100 }, (_, pair) => ({
+      pair,
+      order: pair % 2 ? ['total-on', 'total-off'] : ['total-off', 'total-on'],
+      observations: { 'total-off': { latency_ms: 100 }, 'total-on': { latency_ms: 100 } },
+      raw_delta_ms: 0,
+    }));
+    expect(analyzeOverheadPairs(pairs)).toMatchObject({
+      status: 'passed',
+      median: { upper: 1, iterations: 20_000, sampleCount: 100 },
+      p95: { upper: 1 },
+      baseline_accepted: false,
+    });
+    expect(
+      analyzeOverheadPairs(
+        pairs.map((p) => ({
+          ...p,
+          observations: {
+            'total-off': { latency_ms: 100 },
+            'total-on': { latency_ms: 110 },
+          },
+          raw_delta_ms: 10,
+        })),
+      ),
+    ).toMatchObject({ status: 'failed' });
+    const uncertainOrder = pairs.map((p) => {
+      const on = p.pair % 2 ? (p.pair > 93 ? 101.5 : 100) : p.pair < 50 ? 100 : 101.5;
+      return {
+        ...p,
+        observations: { 'total-off': { latency_ms: 100 }, 'total-on': { latency_ms: on } },
+        raw_delta_ms: on - 100,
+      };
+    });
+    expect(analyzeOverheadPairs(uncertainOrder)).toMatchObject({ status: 'inconclusive' });
+    expect(() => analyzeOverheadPairs(pairs.slice(1))).toThrow();
+    expect(() => analyzeOverheadPairs(pairs.map((p) => ({ ...p, pair: 0 })))).toThrow();
+    expect(() =>
+      analyzeOverheadPairs(pairs.map((p) => ({ ...p, order: ['total-off', 'total-on'] }))),
+    ).toThrow();
+    expect(() => analyzeOverheadPairs(pairs.map((p) => ({ ...p, raw_delta_ms: 1 })))).toThrow();
   });
 });
