@@ -4,6 +4,96 @@ import unittest
 from pathlib import Path
 from qualification_pairs import pair_schedule, read_public_result
 
+
+def memory_contract():
+    return dict(platform="linux", interval_ms=250, timeout_seconds=240, drain_seconds=5,
+        browser_executable_allowlist=["browser"], required_browser_executables=[], exclusive_executable_root=None, argv=["browser", "query"])
+
+
+def complete_memory_receipt():
+    return dict(**memory_contract(), child_exit_status=0, timed_out=False, errors=[], survivors_at_drain_deadline=[], cleanup_remaining=[],
+        retained_intervals=[dict(execution_id="query", start_ns=10, end_ns=20)],
+        estimates=[dict(execution_id="query", metrics={name: dict(sampled_peak=200, retained_median=100, retained_sample_count=20)
+            for name in ("tree_rss_bytes", "tree_pss_bytes", "known_browser_rss_bytes", "known_browser_pss_bytes")})])
+
+
+class MemoryAdmissionTests(unittest.TestCase):
+    def test_missing_or_invalid_memory_cannot_pass_clean_sampler_exit(self):
+        import copy
+        import qualification_pairs as module
+        self.assertTrue(callable(getattr(module, "validate_memory", None)), "shared memory admission is missing")
+        valid = complete_memory_receipt()
+        module.validate_memory(valid, "query", memory_contract())
+        for name in valid["estimates"][0]["metrics"]:
+            for field in ("sampled_peak", "retained_median"):
+                for value in (None, True, -1, float("nan"), float("inf"), "100"):
+                    bad = copy.deepcopy(valid); bad["estimates"][0]["metrics"][name][field] = value
+                    with self.subTest(metric=name, field=field, value=value), self.assertRaises(ValueError):
+                        module.validate_memory(bad, "query", memory_contract())
+            bad = copy.deepcopy(valid); del bad["estimates"][0]["metrics"][name]
+            with self.assertRaises(ValueError): module.validate_memory(bad, "query", memory_contract())
+        for field, value in [("child_exit_status", True), ("timed_out", True), ("errors", ["failed"]),
+                ("cleanup_remaining", [{}]), ("survivors_at_drain_deadline", [{}]), ("estimates", []), ("estimates", [valid["estimates"][0]]*2)]:
+            bad = dict(valid, **{field: value})
+            with self.subTest(field=field), self.assertRaises(ValueError): module.validate_memory(bad, "query", memory_contract())
+        for count in (None, True, 0, 9, 10.5):
+            bad = copy.deepcopy(valid); bad["estimates"][0]["metrics"]["tree_rss_bytes"]["retained_sample_count"] = count
+            with self.assertRaises(ValueError): module.validate_memory(bad, "query", memory_contract())
+        bad = copy.deepcopy(valid)
+        bad["estimates"][0]["metrics"]["tree_rss_bytes"]["retained_median"] = 201
+        with self.assertRaises(ValueError): module.validate_memory(bad, "query", memory_contract())
+        for field, value in [("retained_intervals", []), ("retained_intervals", valid["retained_intervals"]*2),
+                ("argv", ["other-query"]), ("interval_ms", 500), ("platform", "darwin"), ("timeout_seconds", 1),
+                ("drain_seconds", 1), ("browser_executable_allowlist", []), ("required_browser_executables", ["wrong"]),
+                ("exclusive_executable_root", "/wrong")]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                module.validate_memory(dict(valid, **{field:value}), "query", memory_contract())
+        other = copy.deepcopy(valid)
+        other["estimates"][0]["execution_id"] = "other"
+        other["retained_intervals"][0]["execution_id"] = "other"
+        with self.assertRaises(ValueError): module.validate_memory(other, "query", memory_contract())
+        # Zero is retained as an absolute value, never converted into a ratio here.
+        zero = copy.deepcopy(valid)
+        for metric in zero["estimates"][0]["metrics"].values(): metric.update(sampled_peak=0, retained_median=0)
+        module.validate_memory(zero, "query", memory_contract())
+
+
+    def test_live_observation_rejects_missing_memory_before_measurement_receipt(self):
+        import sys
+        from unittest.mock import patch, Mock
+        import qualification_pairs as module
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); output = root/"observation"
+            guard = root/"guard.json"; guard.write_text(json.dumps({"exit_status": 0}))
+            assets = root/"assets.json"; assets.write_text("{}")
+            oracle = root/"oracle.arrow"; oracle.write_bytes(b"independent test oracle")
+            env = {"AXON_QUALIFY_PYTHON": sys.executable, "AXON_QUALIFY_OUTPUT": "{run}/results",
+                "AXON_QUALIFY_HTTP_RECEIPTS": "{run}/http.jsonl", "AXON_QUALIFY_CAPTURE_IPC": "1",
+                "AXON_QUALIFY_PROBE": "1", "AXON_QUALIFY_OVERHEAD_MODE": "total-on"}
+            plan = {"python": sys.executable, "identities": {__file__: module.digest(__file__)},
+                "deadline_utc": "2099-01-01T00:00:00+00:00", "commands": {"total-on": {"argv": [sys.executable], "env": env}},
+                "cwd": str(root), "process_markers": ["unused-memory-admission-test"], "guard_receipt": str(guard),
+                "memory_contract": memory_contract(), "asset_manifests": {"total-on": str(assets)}, "oracle_ipc": str(oracle), "oracle_sha256": module.digest(oracle)}
+            def launch(*args, **kwargs):
+                (output/"http.jsonl").write_text("")
+                query = output/"results/query"; query.mkdir(parents=True)
+                (query/"retained-interval.json").write_text(json.dumps({"execution_id":"query"}))
+                (query/"query-capture.json").write_text(json.dumps({"frames": [{"worker": "worker", "message": {"success": {"request_id": "query"}}}]}))
+                (query/"public-timing.json").write_text(json.dumps({"mode": "total-on", "cell": "checkpoint-tail-latest-7",
+                    "receipt": {"status": "passed", "started_at_ms": 10, "public_dom_complete_at_ms": 20,
+                        "public_running_seen": True, "observer_disconnected": True, "worker_observer_unchanged": True}}))
+                bad = complete_memory_receipt(); bad["estimates"][0]["metrics"]["tree_rss_bytes"]["sampled_peak"] = None
+                (output/"memory").mkdir(); (output/"memory/result.json").write_text(json.dumps(bad))
+                return Mock(returncode=0)
+            with patch("subprocess.Popen", side_effect=launch), patch.object(module, "process_inventory", return_value=[]), \
+                    patch.object(module, "verify_guard"), patch("check_loaded_assets.check_assets", return_value={"passed": True}), \
+                    patch("check_browser_query_capture.check_capture", return_value={"passed": True}):
+                with self.assertRaisesRegex(ValueError, "memory"):
+                    module.run_observation(plan, output, "total-on")
+            self.assertFalse((output/"measurement.json").exists())
+            self.assertTrue((output/"memory/result.json").exists(), "failed evidence must survive")
+
+
 class PairTests(unittest.TestCase):
     def test_schedule_is_fixed_balanced_and_keeps_whole_pairs(self):
         schedule = pair_schedule(2026091401)
@@ -246,6 +336,7 @@ class EvidenceIntegrityTests(unittest.TestCase):
             plan["analysis_sha256"] = {"python": module.digest(sys.executable), "node": module.digest(shutil.which("node")),
                 "verifier": module.digest(perf/"qualification_pairs.py"), "cli": module.digest(perf/"analyze_qualification_pairs.mjs"),
                 "statistics": module.digest(perf.parent.parent/"apps/axon-web/tests/worker-pool-benchmark-analysis.ts")}
+            plan["memory_contract"] = memory_contract()
             plan.update(python=sys.executable, cwd=str(root), deadline_utc="2099-01-01T00:00:00+00:00")
             plan["commands"] = {arm: {"argv": [sys.executable,"-E","-s","-B","/guard.py","{label}","browser",str(root),shutil.which("node")],
                 "env": {"AXON_QUALIFY_OUTPUT": "{run}/results", "AXON_QUALIFY_PYTHON": sys.executable}}
@@ -275,6 +366,9 @@ class EvidenceIntegrityTests(unittest.TestCase):
                     public.write_text(json.dumps(raw))
                     observations[arm] = {"latency_ms": 100, "receipt": raw}
                     (path/"measurement.json").write_text(json.dumps(observations[arm]))
+                    if arm == "total-on":
+                        (path/"memory").mkdir(); (path/"memory/result.json").write_text(json.dumps(complete_memory_receipt()))
+                        (path/"results/query/retained-interval.json").write_text(json.dumps({"execution_id":"query"}))
                     (path/"guard.json").write_text(json.dumps({"exit_status": 0}))
                     (path/"process-before.json").write_text("[]")
                     (path/"process-after.json").write_text(json.dumps({"after_grace": [], "cleanup_remaining": []}))
@@ -293,6 +387,29 @@ class EvidenceIntegrityTests(unittest.TestCase):
             hashes = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in root.rglob("*") if p.is_file()}
             status = {"root": str(root), "status": "collected", "complete_pairs": 100, "manifest_sha256": hashes["manifest.json"], "evidence_sha256": hashes}
             status_path = root/"status.json"; status_path.write_text(json.dumps(status))
+            # A clean exit and internally consistent seal must not hide missing measurements.
+            memory_path = root/"pair-000-total-on/memory/result.json"
+            original_memory = memory_path.read_bytes()
+            invalid_memory = complete_memory_receipt()
+            invalid_memory["estimates"][0]["metrics"]["tree_rss_bytes"]["sampled_peak"] = None
+            memory_path.write_text(json.dumps(invalid_memory))
+            status_path.write_text(json.dumps(dict(status, evidence_sha256=module.evidence_hashes(root))))
+            with self.assertRaisesRegex(ValueError, "memory"):
+                module.verify_study(root)
+            memory_path.write_bytes(original_memory); status_path.write_text(json.dumps(status))
+            retained_path = root/"pair-000-total-on/results/query/retained-interval.json"
+            retained_original = retained_path.read_bytes()
+            retained_path.write_text(json.dumps({"execution_id":"different-observation"}))
+            status_path.write_text(json.dumps(dict(status, evidence_sha256=module.evidence_hashes(root))))
+            with self.assertRaisesRegex(ValueError, "memory"):
+                module.verify_study(root)
+            retained_path.write_bytes(retained_original); status_path.write_text(json.dumps(status))
+            extra_retained = root/"pair-000-total-on/results/extra/retained-interval.json"
+            extra_retained.parent.mkdir(); extra_retained.write_bytes(retained_original)
+            status_path.write_text(json.dumps(dict(status, evidence_sha256=module.evidence_hashes(root))))
+            with self.assertRaisesRegex(ValueError, "memory"):
+                module.verify_study(root)
+            extra_retained.unlink(); extra_retained.parent.rmdir(); status_path.write_text(json.dumps(status))
             result = module.verify_study(root)
             self.assertEqual(result["binding"]["environment"], "linux-chromium")
             self.assertEqual(result["binding"]["pairs_sha256"], hashes["pairs.jsonl"])

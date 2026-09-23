@@ -190,3 +190,19 @@ upper bounds, and their corresponding intervals must overlap. Stratum crossing
 or nonoverlap is inconclusive; an aggregate lower bound above a limit is failed. This narrow checkpoint query measures public DOM completion
 overhead. It does not establish startup or memory overhead, A/A acceptance,
 engine performance, or complete Stage 1 baseline acceptance.
+
+Memory completeness is required in both live collection and sealed offline
+verification. Freeze `memory_contract` with the sampler receipt's `argv`,
+`platform`, `interval_ms`, `timeout_seconds`, `drain_seconds`,
+`browser_executable_allowlist`, `required_browser_executables`, and
+`exclusive_executable_root`, matching the admitted command. Each total-on run
+must bind its single estimate and retained interval to the browser's sole
+`retained-interval.json` execution ID. All four Linux RSS/PSS tree and browser
+metrics require finite nonnegative peak/retained values, at least ten retained
+samples, and retained <= peak. Zero remains an absolute value; it does not
+supply a ratio denominator. Missing samples fail the observation before its
+measurement or pair is written; raw failed evidence remains retained.
+
+This completeness check does not establish memory qualification. Independent
+raw-cycle recomputation and acceptance of the sampling methodology remain
+required; a clean sampler exit cannot make unavailable measurements valid.

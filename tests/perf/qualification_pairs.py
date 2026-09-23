@@ -155,6 +155,43 @@ def observation_environment(spec, path):
     return env
 
 
+def validate_memory(memory, execution_id, contract):
+    """Reject incomplete Linux sampler receipts; zero remains an absolute value."""
+    if type(memory.get("child_exit_status")) is not int or memory["child_exit_status"] != 0 or memory.get("timed_out") is not False or any(memory.get(k) != [] for k in ("errors", "survivors_at_drain_deadline", "cleanup_remaining")):
+        raise ValueError("memory sampler execution or cleanup failed")
+    for name in ("argv", "platform", "interval_ms", "timeout_seconds", "drain_seconds",
+                 "browser_executable_allowlist", "required_browser_executables", "exclusive_executable_root"):
+        if name not in contract or name not in memory or memory[name] != contract[name]:
+            raise ValueError(f"memory contract mismatch: {name}")
+    if contract["platform"] != "linux":
+        raise ValueError("memory admission requires the declared Linux lane")
+    estimates, intervals = memory.get("estimates"), memory.get("retained_intervals")
+    if not isinstance(estimates, list) or len(estimates) != 1 or not isinstance(intervals, list) or len(intervals) != 1:
+        raise ValueError("memory requires one estimate and retained interval")
+    if not isinstance(execution_id, str) or not execution_id or any(not isinstance(value, dict) or value.get("execution_id") != execution_id for value in (estimates[0], intervals[0])):
+        raise ValueError("memory execution identity mismatch")
+    metrics = estimates[0].get("metrics")
+    if not isinstance(metrics, dict):
+        raise ValueError("memory metrics missing")
+    for name in ("tree_rss_bytes", "tree_pss_bytes", "known_browser_rss_bytes", "known_browser_pss_bytes"):
+        metric = metrics.get(name)
+        if not isinstance(metric, dict):
+            raise ValueError(f"memory metric missing: {name}")
+        peak, retained, count = (metric.get(k) for k in ("sampled_peak", "retained_median", "retained_sample_count"))
+        if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in (peak, retained)):
+            raise ValueError(f"memory metric unavailable or invalid: {name}")
+        if type(count) is not int or count < 10 or retained > peak:
+            raise ValueError(f"memory retained samples invalid: {name}")
+
+
+def verify_memory(path, plan):
+    retained = list(path.glob("results/*/retained-interval.json"))
+    if len(retained) != 1:
+        raise ValueError("memory requires exactly one browser retained receipt")
+    execution_id = json.loads(retained[0].read_text()).get("execution_id")
+    validate_memory(json.loads((path / "memory/result.json").read_text()), execution_id, plan.get("memory_contract", {}))
+
+
 def evidence_hashes(root):
     result = {}
     for path in sorted(root.rglob("*")):
@@ -211,6 +248,7 @@ def verify_study(root):
         if json.loads((path / "command.json").read_text()) != command:
             raise ValueError("command receipt differs from frozen plan")
         verify_guard(plan, guard, argv)
+        if arm == "total-on": verify_memory(path, plan)
         if guard.get("exit_status") != 0 or guard.get("reason") is not None:
             raise ValueError("missing successful guard receipt")
         if json.loads((path / "process-before.json").read_text()) != []:
@@ -358,9 +396,7 @@ def run_observation(plan, path, arm):
         checked = check_capture(capture, Path(plan["oracle_ipc"]).read_bytes(), plan["oracle_sha256"], frame["worker"], frame["message"]["success"]["request_id"])
         (path / "full-result.json").write_text(json.dumps(checked, indent=2))
     if arm == "total-on":
-        memory = json.loads((path / "memory/result.json").read_text())
-        if memory.get("child_exit_status") != 0 or memory.get("timed_out") is not False or any(memory.get(k) != [] for k in ("errors", "survivors_at_drain_deadline", "cleanup_remaining")) or len(memory.get("estimates", [])) != 1:
-            raise ValueError("sampler evidence or cleanup missing")
+        verify_memory(path, plan)
     verify_identities(plan)
     result = {} if arm == "corroboration" else read_public_result(path, arm)
     (path / "measurement.json").write_text(json.dumps(result, indent=2))
