@@ -43,6 +43,8 @@ def read_public_result(root, arm):
         "playwright_worker_listeners_unchanged"
     )):
         raise ValueError("instrumentation present in total-off arm")
+    if arm == "capture-only" and (result.get("capture_absent") is not False or result.get("probe_absent") is not True):
+        raise ValueError("capture-only requires IPC capture without the private probe")
     return {"latency_ms": end - start, "receipt": result}
 
 
@@ -302,6 +304,8 @@ def run_observation(plan, path, arm):
     expected = {"AXON_QUALIFY_CAPTURE_IPC": "0" if arm == "total-off" else "1", "AXON_QUALIFY_PROBE": "1" if arm == "total-on" else "0"}
     if any(env.get(k) != v for k, v in expected.items()):
         raise ValueError("incorrect instrumentation arm")
+    if arm == "capture-only" and any(k in env for k in ("AXON_QUALIFICATION_MARKERS", "AXON_QUALIFICATION_ACKS")):
+        raise ValueError("capture-only forbids sampler channels")
     if arm == "corroboration":
         if "AXON_QUALIFY_OVERHEAD_MODE" in env: raise ValueError("corroboration is unmeasured")
     elif env.get("AXON_QUALIFY_OVERHEAD_MODE") != arm:

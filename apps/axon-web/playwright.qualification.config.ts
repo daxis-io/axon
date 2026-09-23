@@ -58,10 +58,12 @@ if (
       ? capture !== '0' || probe !== '0' || markers !== undefined || acks !== undefined
       : mode === 'total-on'
         ? capture !== '1' || probe !== '1' || !markers || !acks
-        : true)
+        : mode === 'capture-only'
+          ? capture !== '1' || probe !== '0' || markers !== undefined || acks !== undefined
+          : true)
 ) {
   throw new Error(
-    'qualification requires complete IPC capture or an exact total-on/total-off overhead arm',
+    'qualification requires complete IPC capture or an exact total-on/total-off/capture-only instrumentation arm',
   );
 }
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
