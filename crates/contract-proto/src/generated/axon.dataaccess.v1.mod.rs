@@ -52,6 +52,10 @@ pub use self::__buffa::view::BrowserHttpSnapshotDescriptorView;
 #[doc(inline)]
 pub use self::__buffa::view::BrowserHttpSnapshotDescriptorOwnedView;
 #[doc(inline)]
+pub use self::__buffa::view::BrowserDeltaTableRootDescriptorView;
+#[doc(inline)]
+pub use self::__buffa::view::BrowserDeltaTableRootDescriptorOwnedView;
+#[doc(inline)]
 pub use self::__buffa::view::BrowserHttpParquetDatasetDescriptorView;
 #[doc(inline)]
 pub use self::__buffa::view::BrowserHttpParquetDatasetDescriptorOwnedView;

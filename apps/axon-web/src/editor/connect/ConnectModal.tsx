@@ -30,6 +30,7 @@ import { IconCheck, IconFolder, IconLock, IconWarn } from './icons.tsx';
 import { DEFAULT_AXON_CATALOG_ALIAS, discoveryPayloadFromCatalogDiscovery } from './store.ts';
 import type { ConnectForm, ConnectResult, SchemaSelection, TestState } from './types.ts';
 import { PageRequestSchema } from '../../generated/contracts/protobuf/axon/common/v1/common_pb.ts';
+import { TableMetadataSchema } from '../../generated/contracts/protobuf/axon/catalog/v1/catalog_pb.ts';
 import {
   createLocalDeltaCatalogProvider,
   createPublicObjectStorageCatalogProvider,
@@ -40,10 +41,7 @@ import type {
   LocalDeltaRuntime,
   LocalFileSystemDirectoryHandle,
 } from '../../services/local-delta.ts';
-import type {
-  PublicObjectStorageDescriptorResolutionMetrics,
-  PublicObjectStorageProvider,
-} from '../../services/object-storage.ts';
+import type { PublicObjectStorageProvider } from '../../services/object-storage.ts';
 
 type Props = {
   initialStep?: 1 | 2 | 3;
@@ -75,17 +73,6 @@ const DEFAULT_FORM: ConnectForm = {
   ds_endpoint: '',
   ds_share: '',
 };
-
-let connectWasmReady: Promise<unknown> | undefined;
-
-async function loadConnectWasm() {
-  const wasm = await import('../../wasm/axon_web_wasm.js');
-  if (!connectWasmReady) {
-    connectWasmReady = wasm.default();
-  }
-  await connectWasmReady;
-  return wasm;
-}
 
 export function ConnectModal({
   initialStep = 1,
@@ -187,33 +174,33 @@ export function ConnectModal({
           throw new Error('Public object storage currently supports GCS and S3 table roots.');
         }
         const publicProvider = form.provider;
-        const [wasm, objectStorage] = await Promise.all([
-          loadConnectWasm(),
-          import('../../services/object-storage.ts'),
-        ]);
+        const objectStorage = await import('../../services/object-storage.ts');
         throwIfAborted(controller.signal);
-        let descriptorResolutionMetrics: PublicObjectStorageDescriptorResolutionMetrics | undefined;
-        const descriptor = await objectStorage.resolvePublicObjectStorageDescriptor({
+        const root = objectStorage.parsePublicObjectStorageTableRoot({
           provider: publicProvider,
           tableUri: form.uri,
           region: form.region,
+        });
+        const objects = await objectStorage.listBoundedPublicCheckpointObjects(root, {
           signal: controller.signal,
-          resolveDeltaSnapshotFromManifest: wasm.resolve_delta_snapshot_from_manifest,
-          onMetrics: (metrics) => {
-            descriptorResolutionMetrics = metrics;
-          },
         });
-        const preflight = await objectStorage.preflightPublicObjectStorageDescriptorRangeRead({
-          descriptor,
-          signal: controller.signal,
-          preflightParquetMetadataForTargets: wasm.preflight_parquet_metadata_for_targets,
-        });
-        const tableName = descriptor.tableUri.split('/').filter(Boolean).at(-1) ?? 'table';
-        const root = objectStorage.parsePublicObjectStorageTableRoot({
-          provider: publicProvider,
-          tableUri: descriptor.tableUri,
-          region: form.region,
-        });
+        throwIfAborted(controller.signal);
+        if (
+          !objects.some((object) => {
+            const logName = object.relative_path.startsWith('_delta_log/')
+              ? object.relative_path.slice('_delta_log/'.length)
+              : '';
+            return (
+              Boolean(logName) &&
+              !logName.includes('/') &&
+              (logName.endsWith('.json') ||
+                (logName.includes('.checkpoint.') && logName.endsWith('.parquet')))
+            );
+          })
+        ) {
+          throw new Error('Public table root did not expose Delta log objects.');
+        }
+        const tableName = root.tableUri.split('/').at(-1) ?? 'table';
         const catalogProviderIdentity =
           root.provider === 's3'
             ? { provider: root.provider, region: root.region }
@@ -225,7 +212,7 @@ export function ConnectModal({
             normalizedTableUri: root.tableUri,
             schemaName: 'default',
             tableName,
-            metadata: objectStorage.publicObjectStorageCatalogMetadata(descriptor),
+            metadata: create(TableMetadataSchema, { storageLocation: root.tableUri }),
           }),
           create(PageRequestSchema),
           {
@@ -233,26 +220,13 @@ export function ConnectModal({
             correlationId: catalogCorrelationId(),
           },
         );
+        throwIfAborted(controller.signal);
         if (connectionTestController.current !== controller) return;
-        const registered = objectStorage.registerPublicObjectStorageRuntimeCache({
-          provider: publicProvider,
-          tableUri: form.uri,
-          region: form.region,
-          signal: controller.signal,
-          snapshot: { kind: 'latest' },
-          descriptor,
-          preflight,
-        });
-        if (!registered) {
-          throwIfAborted(controller.signal);
-          throw new Error('Public object storage runtime cache registration was rejected.');
-        }
         setForm({
           ...form,
           objectStorage: {
-            tableUri: descriptor.tableUri,
+            tableUri: root.tableUri,
             tableName,
-            descriptorResolutionMetrics,
             catalogDiscovery,
           },
         });
@@ -986,8 +960,8 @@ function ConfigObjectStore({
             )}
           </div>
           <div className="cc-help">
-            Point at a public GCS or S3 Delta table root. Axon lists and reads{' '}
-            <code>_delta_log/</code> in the browser without private credentials.
+            Point at a public GCS or S3 Delta table root. This browser path accepts up to 64 objects
+            and 8 MiB of table data with strong ETags.
           </div>
         </div>
 
@@ -1022,8 +996,8 @@ function ConfigObjectStore({
               }
             />
             <div className="cc-help">
-              Axon lists and reads <code>_delta_log/</code> in the browser, then builds the
-              BrowserHttpSnapshotDescriptor locally.
+              Axon lists the public table root here. The query worker reads its objects and opens
+              the Delta snapshot.
             </div>
           </div>
         </div>
@@ -1048,8 +1022,8 @@ function ConfigObjectStore({
 
         <TestResult
           state={testState}
-          okText={`${provider.label} Delta log is browser-readable`}
-          okDetail="The browser can reconstruct the snapshot and range-read active Parquet files."
+          okText={`${provider.label} table root is browser-listable`}
+          okDetail="The query worker verifies object identity and opens the Delta snapshot when you run SQL."
           errText={error ?? 'Browser-local storage access not configured'}
           errDetail="Use a public GCS or S3 Delta table root with anonymous listing, log reads, Parquet range reads, and CORS for this browser origin."
         />
@@ -1058,8 +1032,8 @@ function ConfigObjectStore({
       <aside className="cc-helper">
         <h5>How Axon reads {provider.label}</h5>
         <p>
-          The browser reads the Delta log, reconstructs the active snapshot, and then range-reads
-          active Parquet files directly through the browser runtime.
+          The browser query worker reads the bounded public table root, then opens its Delta
+          snapshot and runs SQL.
           {serverFallbackEnabled
             ? ' Server query fallback can route unsupported table features to your configured query service.'
             : ' If a table requires features this browser build cannot serve, the query stops with a structured browser error.'}
@@ -1067,14 +1041,14 @@ function ConfigObjectStore({
         <hr />
         <h5>Required permissions</h5>
         <ul>
-          <li>Browser can anonymously list the table&apos;s Delta log prefix.</li>
-          <li>Browser can read Delta log objects and range-read active Parquet objects.</li>
+          <li>Browser can anonymously list the table root.</li>
+          <li>Browser can read table objects with CORS exposing strong ETags and Last-Modified.</li>
         </ul>
         <hr />
         <h5>Network</h5>
         <p>
-          Browser egress is limited to the table objects needed to reconstruct the snapshot and run
-          the query. No query service is required for the default path.
+          Browser egress is limited to the selected public table root. No query service is required
+          for this path.
         </p>
       </aside>
     </div>

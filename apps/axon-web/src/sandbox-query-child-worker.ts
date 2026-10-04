@@ -4,6 +4,7 @@ import {
   BROWSER_SAFE_ARROW_IPC_BYTES,
   BROWSER_SAFE_PREVIEW_STRING_BYTES,
   BROWSER_SAFE_RESULT_ROW_LIMIT,
+  type BrowserDeltaTableDescriptor,
   type BrowserWorkerCommand,
   type BrowserWorkerEventContext,
   type BrowserWorkerEventEnvelope,
@@ -22,6 +23,10 @@ import {
 } from './axon-browser-sdk';
 import { QUERY_RESULT_PAGE_SIZE } from './services/query-pagination.ts';
 import {
+  listBoundedPublicCheckpointObjects,
+  parsePublicObjectStorageTableRoot,
+} from './services/object-storage.ts';
+import {
   PRIVATE_STREAM_PROTOCOL_VERSION,
   QueryCreditGate,
   requireProtocolVersion,
@@ -35,6 +40,7 @@ import {
   type PrivateStreamPhase,
 } from './sandbox-query-stream-protocol';
 import { parseBrowserMemoryProfileMib } from './browser-memory-profile.ts';
+import { encodeCheckpointRequest, MAX_CHECKPOINT_STAGED_BYTES } from './checkpoint-staging';
 import {
   finalizeQueryOutcome,
   type DeferredQueryOutcome,
@@ -98,6 +104,7 @@ let activeQuery: ActiveQuery | undefined;
 let commandQueue = Promise.resolve();
 const queuedQueryIds = new Set<string>();
 const pendingCancellations = new Map<string, 'cancelled' | 'deadline_exceeded'>();
+const checkpointOpenControllers = new Map<string, AbortController>();
 
 installOpfsSpillBridge();
 
@@ -112,6 +119,11 @@ childScope.addEventListener('message', (event) => {
       return;
     }
     if (message.kind === 'cancel') {
+      const checkpointOpen = checkpointOpenControllers.get(message.query_id);
+      if (checkpointOpen) {
+        checkpointOpen.abort();
+        return;
+      }
       if (activeQuery?.queryId === message.query_id) {
         cancelActiveQuery(activeQuery, message.reason);
       } else if (queuedQueryIds.has(message.query_id)) {
@@ -120,6 +132,15 @@ childScope.addEventListener('message', (event) => {
         }
       }
       return;
+    }
+    if (
+      'open_delta_table' in message.command &&
+      'snapshot_selection' in message.command.open_delta_table.snapshot
+    ) {
+      checkpointOpenControllers.set(
+        message.command.open_delta_table.request_id,
+        new AbortController(),
+      );
     }
     if ('sql' in message.command) queuedQueryIds.add(message.command.sql.request_id);
     commandQueue = commandQueue.catch(() => undefined).then(() => handleCommand(message.command));
@@ -167,9 +188,17 @@ async function handleCommand(command: BrowserWorkerCommand): Promise<void> {
     }
     throw queryError('invalid_request', 'unknown private child worker command');
   } catch (error) {
-    const normalized = normalizeQueryError(error);
+    const normalized =
+      'open_delta_table' in command &&
+      checkpointOpenControllers.get(command.open_delta_table.request_id)?.signal.aborted
+        ? queryError('execution_failed', 'checkpoint table open cancelled')
+        : normalizeQueryError(error);
     emitErrorEvents(context, normalized);
     postPublic({ error: { request_id: requestId(command), error: normalized } });
+  } finally {
+    if ('open_delta_table' in command) {
+      checkpointOpenControllers.delete(command.open_delta_table.request_id);
+    }
   }
 }
 
@@ -180,12 +209,199 @@ async function handleOpenDeltaTable(
   emitProgress(context, 'started');
   emitLog(context, 'info', 'sandbox child opening Delta table descriptor');
   const session = await ensureSession(context);
+  const signal = checkpointOpenControllers.get(command.request_id)?.signal;
+  if (signal?.aborted) throw new DOMException('checkpoint table open cancelled', 'AbortError');
   const output = JSON.parse(
-    await session.open_delta_table(command.name, JSON.stringify(command.snapshot)),
+    'snapshot_selection' in command.snapshot
+      ? await openCanonicalCheckpointTable(session, command, signal)
+      : await session.open_delta_table(command.name, JSON.stringify(command.snapshot)),
   ) as SandboxOpenTableOutput;
+  if (signal?.aborted) {
+    session.dispose_table(command.name);
+    throw new DOMException('checkpoint table open cancelled', 'AbortError');
+  }
   emitCacheMetrics(context, output.cache_metrics);
   emitProgress(context, 'finished');
   postPublic({ opened: { request_id: command.request_id, name: command.name } });
+}
+
+async function openCanonicalCheckpointTable(
+  session: SandboxQuerySession,
+  command: BrowserWorkerOpenDeltaTableCommand,
+  signal?: AbortSignal,
+): Promise<string> {
+  const descriptor = command.snapshot;
+  if (!('snapshot_selection' in descriptor)) throw new Error('missing checkpoint selection');
+  const root = new URL(descriptor.table_uri);
+  if (
+    root.protocol !== 'https:' ||
+    !root.pathname.endsWith('/') ||
+    root.username ||
+    root.password ||
+    root.search ||
+    root.hash
+  ) {
+    throw new Error('checkpoint table URI must be an HTTPS directory');
+  }
+  const selection = descriptor.snapshot_selection;
+  const version = selection === 'latest' ? -1 : selection?.version;
+  if (!Number.isSafeInteger(version) || (selection !== 'latest' && version < 0)) {
+    throw new Error('invalid checkpoint selection');
+  }
+  const publicStorage = descriptor.public_storage;
+  const manifest: {
+    objects: Array<{
+      relative_path: string;
+      sha256?: string;
+      size_bytes: number;
+      etag?: string;
+      url?: string;
+    }>;
+  } = publicStorage
+    ? {
+        objects: await listBoundedPublicCheckpointObjects(
+          parsePublicCheckpointRoot(publicStorage, root),
+          { signal },
+        ),
+      }
+    : await fetchCheckpointFixtureManifest(root, signal);
+  if (
+    !Array.isArray(manifest.objects) ||
+    manifest.objects.length === 0 ||
+    manifest.objects.length > 64
+  ) {
+    throw new Error('checkpoint manifest object count is invalid');
+  }
+  let total = 0;
+  const seen = new Set<string>();
+  const staged = [];
+  for (const object of manifest.objects) {
+    if (
+      typeof object.relative_path !== 'string' ||
+      object.relative_path.split('/').some((part) => !part || part === '.' || part === '..') ||
+      /[?#\\]/.test(object.relative_path) ||
+      seen.has(object.relative_path) ||
+      !Number.isSafeInteger(object.size_bytes) ||
+      object.size_bytes < 0 ||
+      (publicStorage
+        ? !object.etag || !object.url
+        : !object.sha256 ||
+          !/^[a-f0-9]{64}$/.test(object.sha256) ||
+          object.url !== undefined ||
+          object.etag !== undefined)
+    ) {
+      throw new Error('checkpoint manifest object is invalid');
+    }
+    seen.add(object.relative_path);
+    total += object.size_bytes;
+    if (total > MAX_CHECKPOINT_STAGED_BYTES)
+      throw new Error('checkpoint fixture exceeds its byte limit');
+    const encoded = object.relative_path.split('/').map(encodeURIComponent).join('/');
+    const response = await fetch(object.url ?? new URL(encoded, root), {
+      credentials: 'omit',
+      redirect: 'error',
+      ...(object.etag ? { headers: { 'If-Match': object.etag } } : {}),
+      signal,
+    });
+    const bytes = await boundedCheckpointBody(response, object.size_bytes);
+    const digest = await checkpointSha256(bytes);
+    if (object.sha256 !== undefined && digest !== object.sha256) {
+      throw new Error('checkpoint object failed its pinned digest');
+    }
+    if (
+      bytes.byteLength !== object.size_bytes ||
+      (object.etag !== undefined && response.headers.get('etag') !== object.etag)
+    ) {
+      throw new Error('checkpoint object changed during its admitted read');
+    }
+    const modified = Date.parse(response.headers.get('last-modified') ?? '');
+    if (!Number.isSafeInteger(modified))
+      throw new Error('checkpoint object lacks modification time');
+    staged.push({
+      relative_path: object.relative_path,
+      size_bytes: object.size_bytes,
+      sha256: digest,
+      last_modified_ms: modified,
+      bytes: Array.from(bytes),
+    });
+  }
+  if (signal?.aborted) throw new DOMException('checkpoint table open cancelled', 'AbortError');
+  const canonical = session as SandboxQuerySession & {
+    open_canonical_checkpoint_table(
+      name: string,
+      tableUri: string,
+      version: bigint,
+      staged: string,
+    ): Promise<string>;
+  };
+  return canonical.open_canonical_checkpoint_table(
+    command.name,
+    descriptor.table_uri,
+    BigInt(version),
+    encodeCheckpointRequest(staged),
+  );
+}
+
+function parsePublicCheckpointRoot(
+  binding: NonNullable<BrowserDeltaTableDescriptor['public_storage']>,
+  workerRoot: URL,
+) {
+  const root = parsePublicObjectStorageTableRoot({
+    provider: binding.provider,
+    tableUri: binding.table_uri,
+    region: binding.region,
+  });
+  if (root.tableRootUrl !== workerRoot.href) {
+    throw new Error('public checkpoint worker root does not match its storage binding');
+  }
+  return root;
+}
+
+async function fetchCheckpointFixtureManifest(
+  root: URL,
+  signal?: AbortSignal,
+): Promise<{
+  objects: Array<{ relative_path: string; sha256: string; size_bytes: number }>;
+}> {
+  const response = await fetch(new URL('fixture-manifest.json', root), {
+    credentials: 'omit',
+    redirect: 'error',
+    signal,
+  });
+  return JSON.parse(new TextDecoder().decode(await boundedCheckpointBody(response, 128 * 1024)));
+}
+
+async function boundedCheckpointBody(response: Response, limit: number): Promise<Uint8Array> {
+  if (!response.ok || !response.body || !Number.isSafeInteger(limit) || limit < 0) {
+    throw new Error('checkpoint authority response is unavailable');
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > limit) throw new Error('checkpoint authority exceeded byte limit');
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel();
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+async function checkpointSha256(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', bytes.slice().buffer as ArrayBuffer);
+  return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
 async function handleOpenParquetDataset(
@@ -309,7 +525,9 @@ async function handleSql(
             applySpillAccountingToTerminalError(metadata, accounting);
             applyBrowserExternalMemoryTelemetry(
               metadata,
-              { state: 'supported' },
+              active.spill
+                ? { state: 'supported' }
+                : { state: 'unsupported', reason: 'unavailable' },
               accounting,
               datafusionMemory?.limitBytes,
               datafusionMemory?.peakBytes,
@@ -575,6 +793,10 @@ async function configureExternalMemory(
   const spillWake = Reflect.get(axonWasm, 'axon_spill_wake') as
     | ((executionId: number, operationId: number) => void)
     | undefined;
+  if (!spillWake) {
+    session.set_external_memory_execution(0);
+    return;
+  }
   const acquired = await acquireQueryScopedOpfsSpill({
     productionCapBytes: BROWSER_SPILL_PRODUCTION_CAP_BYTES,
     wakeOperation: spillWake,

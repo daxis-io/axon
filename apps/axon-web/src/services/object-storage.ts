@@ -52,6 +52,13 @@ export type PublicDeltaLogManifestObject = {
   etag?: string;
 };
 
+export type BoundedPublicCheckpointObject = {
+  relative_path: string;
+  url: string;
+  size_bytes: number;
+  etag: string;
+};
+
 export type PublicDeltaLogManifest = {
   tableUri: string;
   objects: PublicDeltaLogManifestObject[];
@@ -299,6 +306,79 @@ export async function buildPublicDeltaLogManifest(
   };
 }
 
+export async function listBoundedPublicCheckpointObjects(
+  root: PublicObjectStorageTableRoot,
+  options: PublicObjectStorageFetchOptions = {},
+): Promise<BoundedPublicCheckpointObject[]> {
+  const fetcher = options.fetch ?? globalThis.fetch;
+  const response = await fetcher(
+    publicObjectStorageListUrl(root, undefined, `${root.prefix}/`, 65),
+    {
+      credentials: 'omit',
+      redirect: 'error',
+      signal: options.signal,
+    },
+  );
+  if (!response.ok || !response.body) {
+    throw accessFailed(`public checkpoint listing failed (HTTP ${response.status})`);
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 128 * 1024) throw accessFailed('public checkpoint listing exceeded byte limit');
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel();
+    reader.releaseLock();
+  }
+  const xml = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    xml.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const page = parseObjectStorageListResponse(new TextDecoder().decode(xml));
+  throwIfPublicObjectStorageAborted(options.signal);
+  if (page.truncated || page.nextContinuationToken || page.keys.length > 64 || !page.keys.length) {
+    throw accessFailed('public checkpoint root exceeds its single-page object limit');
+  }
+  let total = 0;
+  const seen = new Set<string>();
+  return page.keys.map((entry) => {
+    const prefix = `${root.prefix}/`;
+    if (!entry.key.startsWith(prefix))
+      throw accessFailed('public checkpoint object is outside root');
+    const relativePath = entry.key.slice(prefix.length);
+    if (
+      !relativePath ||
+      relativePath.split('/').some((part) => !part || part === '.' || part === '..') ||
+      /[?#\\]/.test(relativePath) ||
+      seen.has(relativePath) ||
+      entry.sizeBytes === undefined ||
+      !Number.isSafeInteger(entry.sizeBytes) ||
+      !entry.etag ||
+      !/^"[^"\r\n]+"$/.test(entry.etag)
+    ) {
+      throw accessFailed('public checkpoint object has no admitted path, size or strong ETag');
+    }
+    seen.add(relativePath);
+    total += entry.sizeBytes;
+    if (total > 8 * 1024 * 1024) throw accessFailed('public checkpoint root exceeds byte limit');
+    return {
+      relative_path: relativePath,
+      url: publicObjectUrl(root, relativePath),
+      size_bytes: entry.sizeBytes,
+      etag: entry.etag,
+    };
+  });
+}
+
 export async function resolvePublicObjectStorageDescriptor(input: {
   provider: PublicObjectStorageProvider;
   tableUri: string;
@@ -544,19 +624,22 @@ type ObjectStorageListEntry = {
 type ObjectStorageListPage = {
   keys: ObjectStorageListEntry[];
   nextContinuationToken?: string;
+  truncated?: boolean;
 };
 
 function publicObjectStorageListUrl(
   root: PublicObjectStorageTableRoot,
   continuationToken: string | undefined,
+  prefix = `${root.prefix}/_delta_log/`,
+  maxKeys = 1000,
 ) {
   const url =
     root.provider === 's3'
       ? new URL(`${s3BucketOrigin(root.bucket, root.region)}/`)
       : new URL(`https://storage.googleapis.com/${encodeObjectPath(root.bucket)}`);
   url.searchParams.set('list-type', '2');
-  url.searchParams.set('prefix', `${root.prefix}/_delta_log/`);
-  url.searchParams.set('max-keys', '1000');
+  url.searchParams.set('prefix', prefix);
+  url.searchParams.set('max-keys', String(maxKeys));
   if (continuationToken) {
     url.searchParams.set('continuation-token', continuationToken);
   }
@@ -608,6 +691,7 @@ function parseObjectStorageListResponseWithDom(
   return {
     keys,
     nextContinuationToken: optionalXmlText(doc.documentElement, 'NextContinuationToken'),
+    truncated: optionalXmlText(doc.documentElement, 'IsTruncated') === 'true',
   };
 }
 
@@ -623,6 +707,7 @@ function parseObjectStorageListResponseWithRegex(xml: string): ObjectStorageList
   return {
     keys: contents,
     nextContinuationToken: optionalTagText(xml, 'NextContinuationToken'),
+    truncated: optionalTagText(xml, 'IsTruncated') === 'true',
   };
 }
 

@@ -1583,6 +1583,131 @@ impl ::buffa::ExtensionSet for BrowserHttpSnapshotDescriptor {
         &mut self.__buffa_unknown_fields
     }
 }
+/// The selected public Delta root; Kernel chooses files after worker-local access is bound.
+#[derive(Clone, PartialEq, Default)]
+pub struct BrowserDeltaTableRootDescriptor {
+    /// Field 1: `table_uri`
+    pub table_uri: ::buffa::alloc::string::String,
+    /// Field 2: `snapshot_version`
+    pub snapshot_version: ::core::option::Option<i64>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for BrowserDeltaTableRootDescriptor {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("BrowserDeltaTableRootDescriptor")
+            .field("table_uri", &self.table_uri)
+            .field("snapshot_version", &self.snapshot_version)
+            .finish()
+    }
+}
+impl BrowserDeltaTableRootDescriptor {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/axon.dataaccess.v1.BrowserDeltaTableRootDescriptor";
+}
+impl BrowserDeltaTableRootDescriptor {
+    #[must_use = "with_* setters return `self` by value; assign or chain the result"]
+    #[inline]
+    ///Sets [`Self::snapshot_version`] to `Some(value)`, consuming and returning `self`.
+    pub fn with_snapshot_version(mut self, value: i64) -> Self {
+        self.snapshot_version = Some(value);
+        self
+    }
+}
+::buffa::impl_default_instance!(BrowserDeltaTableRootDescriptor);
+impl ::buffa::MessageName for BrowserDeltaTableRootDescriptor {
+    const PACKAGE: &'static str = "axon.dataaccess.v1";
+    const NAME: &'static str = "BrowserDeltaTableRootDescriptor";
+    const FULL_NAME: &'static str = "axon.dataaccess.v1.BrowserDeltaTableRootDescriptor";
+    const TYPE_URL: &'static str = "type.googleapis.com/axon.dataaccess.v1.BrowserDeltaTableRootDescriptor";
+}
+impl ::buffa::Message for BrowserDeltaTableRootDescriptor {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// The result is a `u32`; the protobuf specification requires all
+    /// messages to fit within 2 GiB (2,147,483,647 bytes), so a
+    /// compliant message will never overflow this type.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u32;
+        if !self.table_uri.is_empty() {
+            size += 1u32 + ::buffa::types::string_encoded_len(&self.table_uri) as u32;
+        }
+        if let Some(v) = self.snapshot_version {
+            size += 1u32 + ::buffa::types::int64_encoded_len(v) as u32;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u32;
+        size
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::bytes::BufMut,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.table_uri.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.table_uri, buf);
+        }
+        if let Some(v) = self.snapshot_version {
+            ::buffa::types::put_int64_field(2u32, v, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.table_uri, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.snapshot_version = ::core::option::Option::Some(
+                    ::buffa::types::decode_int64(buf)?,
+                );
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.table_uri.clear();
+        self.snapshot_version = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for BrowserDeltaTableRootDescriptor {
+    const PROTO_FQN: &'static str = "axon.dataaccess.v1.BrowserDeltaTableRootDescriptor";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
 /// Carries a directly openable Parquet dataset and its browser capability reports.
 #[derive(Clone, PartialEq, Default)]
 pub struct BrowserHttpParquetDatasetDescriptor {
@@ -1848,6 +1973,14 @@ impl ::buffa::Message for BrowserReadDescriptor {
                         += 1u32 + ::buffa::encoding::varint_len(inner as u64) as u32
                             + inner;
                 }
+                __buffa::oneof::browser_read_descriptor::Descriptor::DeltaTable(x) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u32 + ::buffa::encoding::varint_len(inner as u64) as u32
+                            + inner;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u32;
@@ -1875,6 +2008,14 @@ impl ::buffa::Message for BrowserReadDescriptor {
                 ) => {
                     ::buffa::types::put_len_delimited_header(
                         2u32,
+                        __cache.consume_next(),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::browser_read_descriptor::Descriptor::DeltaTable(x) => {
+                    ::buffa::types::put_len_delimited_header(
+                        3u32,
                         __cache.consume_next(),
                         buf,
                     );
@@ -1934,6 +2075,28 @@ impl ::buffa::Message for BrowserReadDescriptor {
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.descriptor = ::core::option::Option::Some(
                         __buffa::oneof::browser_read_descriptor::Descriptor::ParquetDataset(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::browser_read_descriptor::Descriptor::DeltaTable(
+                        ref mut existing,
+                    ),
+                ) = self.descriptor
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.descriptor = ::core::option::Option::Some(
+                        __buffa::oneof::browser_read_descriptor::Descriptor::DeltaTable(
                             ::buffa::alloc::boxed::Box::new(val),
                         ),
                     );

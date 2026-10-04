@@ -115,17 +115,22 @@ describe('cancelable query stages', () => {
     const openTable = vi.fn(() => opened.promise);
     const execute = vi.fn(async () => 'result');
     const cancelQuery = vi.fn();
-    const pending = runCancelableQueryStages({
+    const cancelOpen = vi.fn();
+    const stages = {
       signal: controller.signal,
       getSession: async () => session,
       openTable,
       execute,
       cancelQuery,
-    });
+      cancelOpen,
+    };
+    const pending = runCancelableQueryStages(stages);
     await vi.waitFor(() => expect(openTable).toHaveBeenCalledTimes(1));
 
     controller.abort();
     await expect(pending).rejects.toMatchObject({ name: 'AbortError' });
+    expect(cancelOpen).toHaveBeenCalledOnce();
+    expect(cancelOpen).toHaveBeenCalledWith(session);
     expect(execute).not.toHaveBeenCalled();
     expect(cancelQuery).not.toHaveBeenCalled();
     opened.resolve();

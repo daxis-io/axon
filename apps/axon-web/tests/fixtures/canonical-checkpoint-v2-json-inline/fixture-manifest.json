@@ -1,0 +1,31 @@
+{
+  "checkpoint_version": 2,
+  "earliest_supported_version": 2,
+  "latest_version": 2,
+  "fixture_revision": "v2-json-inline-checkpoint-only-20260927",
+  "objects": [
+    {
+      "relative_path": "_delta_log/00000000000000000002.checkpoint.dcc3e6d4-94fb-400d-ab9b-a8ac58f0e1b8.json",
+      "sha256": "a4aecbb5f451e602a4825933060c6edf6343135c9e75f1d7d82e633f6a0f58e3",
+      "size_bytes": 1444
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-0e32f92c-e232-4daa-b734-369d1a800502-c000.snappy.parquet",
+      "sha256": "f275acd0e5c7254fc91870b49bdd72d8e3ebdc61fe186813bccb85dd7bbad377",
+      "size_bytes": 478
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-91daf7c5-9ba0-4f76-aefd-0c3b21d33c6c-c000.snappy.parquet",
+      "sha256": "dbf8b5b050c89bca708db04fd11c17a4c14b30ab08858d5ef764afb9b8b0d81e",
+      "size_bytes": 500
+    },
+    {
+      "relative_path": "test%file%prefix-part-00001-a5c41be1-ded0-4b18-a638-a927d233876e-c000.snappy.parquet",
+      "sha256": "a9435383c7ba16d5b019e883f8ad2d845eb15a3a92d8907c8f088afa420174b3",
+      "size_bytes": 503
+    }
+  ],
+  "oracle_sha256": "b93a402473cb59f0f2f25105a915d8accbc19ef7003fb371c9a5a6ff1557ebe3",
+  "omitted_seed_objects": "all JSON commits 0-2; checkpoint alone is required",
+  "status": "pinned"
+}

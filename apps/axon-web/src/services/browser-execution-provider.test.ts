@@ -1,7 +1,10 @@
 import { create } from '@bufbuild/protobuf';
 import { timestampFromMs } from '@bufbuild/protobuf/wkt';
 import { describe, expect, it, vi } from 'vitest';
-import { BrowserHttpSnapshotDescriptorSchema } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
+import {
+  BrowserHttpSnapshotDescriptorSchema,
+  BrowserReadDescriptorSchema,
+} from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 import {
   CancelRequestSchema,
   CancelResponseSchema,
@@ -208,6 +211,26 @@ describe('validated browser execution provider', () => {
     ['outside-root URL', 'https://storage.googleapis.com/another-bucket/events/part-000.parquet'],
   ])('rejects a public descriptor with a %s before execution', async (_label, url) => {
     const input = await publicExecuteInput();
+    if (input.request.binding.case === 'browserRead') {
+      input.request.binding.value.descriptor = create(BrowserReadDescriptorSchema, {
+        descriptor: {
+          case: 'snapshot',
+          value: create(BrowserHttpSnapshotDescriptorSchema, {
+            tableUri: 'gs://public-bucket/events',
+            snapshotVersion: 12n,
+            activeFiles: [
+              {
+                path: 'part-000.parquet',
+                url: 'https://storage.googleapis.com/public-bucket/events/part-000.parquet',
+                sizeBytes: 128n,
+                partitionValues: {},
+                objectEtag: '"part-v1"',
+              },
+            ],
+          }),
+        },
+      });
+    }
     if (
       input.request.binding.case !== 'browserRead' ||
       input.request.binding.value.descriptor?.descriptor.case !== 'snapshot'
@@ -308,27 +331,15 @@ async function localExecuteRequest() {
 async function publicExecuteInput(): Promise<BrowserExecuteInput> {
   const table = canonicalTableForSelection(publicSelection);
   const deadline = timestampFromMs(1_800_000_120_000);
-  const resolution = await dataAccessResolverForSelection(publicSelection, {
-    loadPublicObjectStorageDescriptor: async () =>
-      create(BrowserHttpSnapshotDescriptorSchema, {
-        tableUri: 'gs://public-bucket/events',
-        snapshotVersion: 12n,
-        activeFiles: [
-          {
-            path: 'part-000.parquet',
-            url: 'https://storage.googleapis.com/public-bucket/events/part-000.parquet',
-            sizeBytes: 128n,
-            partitionValues: {},
-            objectEtag: '"part-v1"',
-          },
-        ],
-      }),
-  }).resolve(table.resource!, {
-    executionId: 'execution-public-1',
-    deadline,
-    snapshotVersion: 12,
-    signal: new AbortController().signal,
-  });
+  const resolution = await dataAccessResolverForSelection(publicSelection).resolve(
+    table.resource!,
+    {
+      executionId: 'execution-public-1',
+      deadline,
+      snapshotVersion: 12,
+      signal: new AbortController().signal,
+    },
+  );
   if (resolution.outcome.case !== 'browserRead') {
     throw new Error(`unexpected resolution ${resolution.outcome.case}`);
   }

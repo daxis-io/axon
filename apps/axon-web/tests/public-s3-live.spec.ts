@@ -930,6 +930,99 @@ test.describe('public S3 live smoke', () => {
     ).toBe('PAR1');
   });
 
+  test('app queries the public S3 checkpoint-tail fixture through the canonical worker', async ({
+    page,
+  }) => {
+    test.skip(
+      liveTableUri !==
+        's3://axon-public-s3-fixture-452456948477/fixtures/canonical-checkpoint-tail/table' ||
+        liveRegion !== 'us-east-2',
+      'this row oracle is for the repo checkpoint-tail fixture',
+    );
+
+    await connectPublicS3Table(page);
+    await selectPersistedPublicTable(page, 'table');
+    await page.locator('.code-input').fill('SELECT id, value FROM "table" ORDER BY id');
+    await page.locator('.btn.primary', { hasText: 'Run' }).click();
+
+    await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, {
+      timeout: 60_000,
+    });
+    const rows = await page
+      .locator('table.grid tbody tr')
+      .evaluateAll((elements) =>
+        elements.map((row) =>
+          Array.from(row.querySelectorAll('td'), (cell) => cell.textContent?.trim() ?? '').slice(1),
+        ),
+      );
+    expect(rows).toEqual([
+      ['1', 'value_1'],
+      ['2', 'value_2'],
+      ['3', 'value_3'],
+      ['5', 'value_5'],
+    ]);
+  });
+
+  test('app queries the public S3 partitioned checkpoint fixture through the canonical worker', async ({
+    page,
+  }, testInfo) => {
+    test.skip(
+      liveTableUri !== 's3://axon-public-s3-fixture-452456948477/fixtures/prod-like/table' ||
+        liveRegion !== 'us-east-2',
+      'this row oracle is for the repo partitioned checkpoint fixture',
+    );
+
+    const runtimeErrors = captureRuntimeErrors(page);
+    await installQueryEvidenceCapture(page);
+    await connectPublicS3Table(page);
+    await selectPersistedPublicTable(page, 'table');
+    const previousSuccesses = await page.evaluate(
+      (key) =>
+        (
+          (window as typeof window & Record<string, unknown>)[key] as Array<{ kind: string }>
+        ).filter((record) => record.kind === 'success').length,
+      queryEvidenceCaptureKey,
+    );
+    await page.locator('.code-input').fill('SELECT id, category, value FROM "table" ORDER BY id');
+    await page.locator('.btn.primary', { hasText: 'Run' }).click();
+    await page.waitForFunction(
+      ({ key, previousSuccesses }) =>
+        (
+          (window as typeof window & Record<string, unknown>)[key] as Array<{ kind: string }>
+        ).filter((record) => record.kind === 'success').length > previousSuccesses,
+      { key: queryEvidenceCaptureKey, previousSuccesses },
+      { timeout: 60_000 },
+    );
+
+    await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, {
+      timeout: 60_000,
+    });
+    const rows = await page
+      .locator('table.grid tbody tr')
+      .evaluateAll((elements) =>
+        elements.map((row) =>
+          Array.from(row.querySelectorAll('td'), (cell) => cell.textContent?.trim() ?? '').slice(1),
+        ),
+      );
+    expect(rows).toEqual([
+      ['7', 'B', '70'],
+      ['8', 'B', '80'],
+      ['9', 'D', '90'],
+      ['10', 'D', '100'],
+    ]);
+    const evidence = await latestCapturedQueryEvidence(page);
+    expect(evidence.execution).toMatchObject({
+      executed_on: 'browser_wasm',
+      fallback_event_observed: false,
+      response_fallback_reason: null,
+    });
+    expect(runtimeErrors).toEqual([]);
+    await testInfo.attach('partitioned-checkpoint-query', {
+      body: Buffer.from(JSON.stringify({ rows, evidence, runtimeErrors })),
+      contentType: 'application/json',
+    });
+  });
+
   test('app repeats a live public S3 query across fresh browser runtimes', async ({
     page,
     browserName,

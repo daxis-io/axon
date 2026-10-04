@@ -7,6 +7,7 @@ import {
 } from '../generated/contracts/protobuf/axon/common/v1/common_pb.ts';
 import {
   BrowserAccessClass,
+  BrowserDeltaTableRootDescriptorSchema,
   BrowserReadDescriptorSchema,
   ReadDeniedSchema,
   ReadResolutionSchema,
@@ -36,11 +37,7 @@ import {
   SAMPLE_FIXTURE_PROVIDER_NAMESPACE,
   sameCanonicalTableIdentity,
 } from './canonical-table-identity.ts';
-import {
-  parsePublicObjectStorageTableRoot,
-  PublicObjectStorageError,
-  type PublicObjectStorageProvider,
-} from './object-storage.ts';
+import { parsePublicObjectStorageTableRoot } from './object-storage.ts';
 
 export interface DataAccessResolver {
   resolve(
@@ -139,14 +136,6 @@ type BrowserReadResolutionDependencies = Readonly<{
       snapshotVersion?: number;
     },
   ) => Promise<LocalDeltaResolutionRuntime>;
-  loadPublicObjectStorageDescriptor?: (input: {
-    provider: PublicObjectStorageProvider;
-    tableUri: string;
-    region?: string;
-    snapshotVersion?: number;
-    expectedSnapshotVersion?: number;
-    signal: AbortSignal;
-  }) => Promise<BrowserHttpSnapshotDescriptor>;
   loadSampleFixtureDescriptor?: (input: {
     snapshotVersion?: number;
     signal: AbortSignal;
@@ -183,7 +172,7 @@ export function dataAccessResolverForSelection(
     case 'local_delta':
       return localDeltaResolver(selection, dependencies);
     case 'object_store_table_root':
-      return publicObjectStorageResolver(selection, dependencies);
+      return publicObjectStorageResolver(selection);
   }
 }
 
@@ -272,10 +261,7 @@ function assertExactSampleFixtureSelection(selection: AvailableQuerySourceSelect
   }
 }
 
-function publicObjectStorageResolver(
-  selection: AvailableQuerySourceSelection,
-  dependencies: BrowserReadResolutionDependencies,
-): DataAccessResolver {
+function publicObjectStorageResolver(selection: AvailableQuerySourceSelection): DataAccessResolver {
   if (selection.source.kind !== 'object_store_table_root') {
     throw new TypeError('public object-storage resolver requires a public table-root source');
   }
@@ -299,56 +285,14 @@ function publicObjectStorageResolver(
       if (context.signal.aborted) {
         throw new DOMException('cancelled', 'AbortError');
       }
-      if (!dependencies.loadPublicObjectStorageDescriptor) {
-        return providerErrorResolution(
-          ProviderErrorCode.UNAVAILABLE,
-          'public object-storage descriptor loader is unavailable',
-          context.executionId,
-        );
-      }
-
-      let descriptor: BrowserHttpSnapshotDescriptor;
-      try {
-        descriptor = await dependencies.loadPublicObjectStorageDescriptor({
-          provider: root.provider,
-          tableUri: root.tableUri,
-          region: root.region,
-          snapshotVersion: context.snapshotVersion,
-          expectedSnapshotVersion: context.snapshotVersion ?? source.snapshot,
-          signal: context.signal,
-        });
-      } catch (error) {
-        if (isAbortError(error) || context.signal.aborted) throw error;
-        return providerErrorResolution(
-          error instanceof PublicObjectStorageError &&
-            (error.code === 'invalid_public_object_path' ||
-              error.code === 'invalid_public_object_storage_uri')
-            ? ProviderErrorCode.INVALID
-            : ProviderErrorCode.UNAVAILABLE,
-          error instanceof PublicObjectStorageError
-            ? error.message
-            : 'Public object-storage resolution was unavailable.',
-          context.executionId,
-        );
-      }
-      if (context.signal.aborted) {
-        throw new DOMException('cancelled', 'AbortError');
-      }
-      if (descriptor.tableUri !== root.tableUri) {
-        return providerErrorResolution(
-          ProviderErrorCode.INVALID,
-          'public descriptor identity did not match the canonical table root',
-          context.executionId,
-        );
-      }
-      const expectedSnapshotVersion = context.snapshotVersion ?? source.snapshot;
+      const selectedVersion = context.snapshotVersion;
       if (
-        expectedSnapshotVersion !== undefined &&
-        descriptor.snapshotVersion !== BigInt(expectedSnapshotVersion)
+        selectedVersion !== undefined &&
+        (!Number.isSafeInteger(selectedVersion) || selectedVersion < 0)
       ) {
         return providerErrorResolution(
           ProviderErrorCode.INVALID,
-          'public descriptor snapshot did not match the requested snapshot',
+          'public Delta snapshot version is invalid',
           context.executionId,
         );
       }
@@ -360,8 +304,12 @@ function publicObjectStorageResolver(
             resource,
             descriptor: create(BrowserReadDescriptorSchema, {
               descriptor: {
-                case: 'snapshot',
-                value: descriptor,
+                case: 'deltaTable',
+                value: create(BrowserDeltaTableRootDescriptorSchema, {
+                  tableUri: root.tableUri,
+                  snapshotVersion:
+                    selectedVersion === undefined ? undefined : BigInt(selectedVersion),
+                }),
               },
             }),
             accessClass: BrowserAccessClass.PUBLIC,

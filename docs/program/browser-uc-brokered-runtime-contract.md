@@ -207,6 +207,38 @@ The object-grant API is the browser-facing broker contract for a `BrokeredDeltaR
 
 The route set intentionally matches the runtime operations the browser object store needs: list, head, batch-sign, and range. Capability flags on `BrokeredObjectAccess` determine which route classes the browser may call for a grant.
 
+### Checkpoint discovery gate
+
+The current `list` request contains only `prefix` and its response contains an unbounded
+`objects` array. `ObjectGrantObject.etag` is optional, and HEAD/range requests cannot require
+the exact version observed by listing. This compatibility route is **not** a discovery source
+for the canonical checkpoint task. The browser worker keeps brokered checkpoint opens
+unsupported until the service owner supplies and verifies the following contract:
+
+- A listing request carries the task's maximum entries, descriptor bytes, and continuation
+  bytes. The service applies each limit before constructing its response. An opaque cursor is
+  bound to the same grant, table root, prefix, principal, execution binding, and expiry; a
+  changed or expired binding fails instead of restarting or widening the listing.
+- Every page is ordered by normalized path, confined to the granted root, contains no duplicate
+  or overlapping paths, and has a definitive end marker. The service either preserves a
+  consistent listing across pages or terminates when that cannot be established. The worker
+  also enforces per-page and cumulative Kernel budgets before retaining a page.
+- Each listed log or sidecar object carries a strong observed version together with its size
+  and modification time. HEAD, exact range, footer, and signed or proxied data reads require
+  that version and fail if the object changed. Size, modification time, and a weak or missing
+  ETag are not substitutes for a strong version.
+- The browser receives only the opaque execution-local binding and admitted object metadata.
+  Grant credentials, provider tokens, and the service's storage client remain outside the
+  browser. Cancellation, deadline, expiry, or worker disposal revoke the binding and reject
+  late pages or reads.
+
+Service acceptance needs a checkpoint-required history with earlier JSON commits absent,
+multipart and V2 sidecar pages, one-entry and maximum-size pages, an oversized response, a
+cursor replay against another grant or execution, and a same-path object replacement between
+list and read. The latter failures must be terminal before a checkpoint row is emitted. The
+existing known-file `BrokeredObjectStoreAdapter::list` stays unsupported; Kernel discovery
+uses the bounded task-driver view of the same authorized store.
+
 Error and fallback mapping:
 
 - Missing advertised list/head capability maps to a fallback/security-policy failure before making the broker call.

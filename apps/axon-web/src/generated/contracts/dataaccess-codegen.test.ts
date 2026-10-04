@@ -150,6 +150,7 @@ describe('dataaccess contract codegen', () => {
     expect(BrowserReadDescriptorSchema.oneofs[0]?.fields.map((field) => field.name)).toEqual([
       'snapshot',
       'parquet_dataset',
+      'delta_table',
     ]);
 
     const report = create(CapabilityReportSchema, {
@@ -715,8 +716,10 @@ function validateBrowserRead(
   if (!descriptor.value.tableUri.trim()) {
     throw new TypeError('browser_read descriptor table_uri is required');
   }
-  validatedOptionalCapabilityReport(descriptor.value.browserCompatibility);
-  validatedOptionalCapabilityReport(descriptor.value.requiredCapabilities);
+  if (descriptor.case !== 'deltaTable') {
+    validatedOptionalCapabilityReport(descriptor.value.browserCompatibility);
+    validatedOptionalCapabilityReport(descriptor.value.requiredCapabilities);
+  }
   if (read.accessClass === BrowserAccessClass.UNSPECIFIED) {
     throw new TypeError('browser_read access_class is required');
   }

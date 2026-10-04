@@ -3,6 +3,13 @@ import { defineConfig, devices } from '@playwright/test';
 const baseURL = process.env.PLAYWRIGHT_BASE_URL ?? 'https://127.0.0.1:5173';
 const liveTableUri = process.env.AXON_LIVE_PUBLIC_S3_TABLE_URI;
 const liveRegion = process.env.AXON_LIVE_PUBLIC_S3_REGION;
+const browserName = process.env.AXON_PUBLIC_S3_LIVE_BROWSER ?? 'chromium';
+const browserDevices = {
+  chromium: devices['Desktop Chrome'],
+  firefox: devices['Desktop Firefox'],
+  webkit: devices['Desktop Safari'],
+} as const;
+if (!(browserName in browserDevices)) throw new Error(`unknown public S3 live browser: ${browserName}`);
 
 export default defineConfig({
   testDir: './tests',
@@ -13,7 +20,9 @@ export default defineConfig({
     baseURL,
     ignoreHTTPSErrors: true,
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  projects: [
+    { name: browserName, use: { ...browserDevices[browserName as keyof typeof browserDevices] } },
+  ],
   webServer:
     liveTableUri && liveRegion
       ? {

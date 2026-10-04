@@ -80,20 +80,14 @@ describe('local CatalogProvider', () => {
     expect(connectModal).not.toContain('runtime.discovery');
   });
 
-  it('threads one caller-owned signal through local/public acquisition before registration', () => {
+  it('threads one caller-owned signal through local and bounded public discovery', () => {
     const connectModal = readFileSync(
       fileURLToPath(new URL('../editor/connect/ConnectModal.tsx', import.meta.url)),
       'utf8',
     );
 
     expect(connectModal).toMatch(
-      /resolvePublicObjectStorageDescriptor\(\{[\s\S]*?signal: controller\.signal,[\s\S]*?\}\)/,
-    );
-    expect(connectModal).toMatch(
-      /preflightPublicObjectStorageDescriptorRangeRead\(\{[\s\S]*?signal: controller\.signal,[\s\S]*?\}\)/,
-    );
-    expect(connectModal).toMatch(
-      /registerPublicObjectStorageRuntimeCache\(\{[\s\S]*?signal: controller\.signal,[\s\S]*?\}\)/,
+      /listBoundedPublicCheckpointObjects\(root, \{[\s\S]*?signal: controller\.signal,[\s\S]*?\}\)/,
     );
     expect(connectModal).toContain('openLocalDeltaTableFromDirectoryHandle(handle, { signal })');
     expect(connectModal).toContain('openLocalDeltaTableFromFileList(files, { signal })');
@@ -317,7 +311,9 @@ describe('public object storage CatalogProvider', () => {
     );
 
     expect(connectModal).toContain('createPublicObjectStorageCatalogProvider');
-    expect(connectModal).toContain('publicObjectStorageCatalogMetadata');
+    expect(connectModal).toContain(
+      'create(TableMetadataSchema, { storageLocation: root.tableUri })',
+    );
     expect(connectModal).not.toContain('objectStorageRuntimeFromDescriptor');
     expect(connectModal).not.toContain('objectStorage.discovery');
     const discoveryIndex = connectModal.indexOf(
@@ -327,13 +323,10 @@ describe('public object storage CatalogProvider', () => {
       'if (connectionTestController.current !== controller) return',
       discoveryIndex,
     );
-    const registrationIndex = connectModal.indexOf(
-      'registerPublicObjectStorageRuntimeCache',
-      discoveryIndex,
-    );
+    const stateUpdateIndex = connectModal.indexOf('setForm({', ownershipGuardIndex);
     expect(discoveryIndex).toBeGreaterThan(-1);
     expect(ownershipGuardIndex).toBeGreaterThan(discoveryIndex);
-    expect(registrationIndex).toBeGreaterThan(ownershipGuardIndex);
+    expect(stateUpdateIndex).toBeGreaterThan(ownershipGuardIndex);
   });
 
   it('preserves a generated table comment without weakening canonical identity validation', async () => {

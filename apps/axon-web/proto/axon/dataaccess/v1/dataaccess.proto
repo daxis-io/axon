@@ -40,6 +40,12 @@ message BrowserHttpSnapshotDescriptor {
   repeated BrowserHttpFileDescriptor active_files = 6 [json_name = "active_files"];
 }
 
+// The selected public Delta root; Kernel chooses files after worker-local access is bound.
+message BrowserDeltaTableRootDescriptor {
+  string table_uri = 1 [json_name = "table_uri"];
+  optional int64 snapshot_version = 2 [json_name = "snapshot_version"];
+}
+
 // Carries a directly openable Parquet dataset and its browser capability reports.
 message BrowserHttpParquetDatasetDescriptor {
   string table_uri = 1 [json_name = "table_uri"];
@@ -53,6 +59,7 @@ message BrowserReadDescriptor {
   oneof descriptor {
     BrowserHttpSnapshotDescriptor snapshot = 1;
     BrowserHttpParquetDatasetDescriptor parquet_dataset = 2 [json_name = "parquet_dataset"];
+    BrowserDeltaTableRootDescriptor delta_table = 3 [json_name = "delta_table"];
   }
 }
 

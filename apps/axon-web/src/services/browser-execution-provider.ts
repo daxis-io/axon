@@ -106,6 +106,10 @@ export function validateBrowserExecuteInput(
   if (!read.provenance?.resolverId.trim() || !read.provenance.resolutionId.trim()) {
     invalid('browser-read resolution provenance is required');
   }
+  if (read.descriptor?.descriptor.case === 'deltaTable') {
+    validatePublicDeltaRootRead(read);
+    return read;
+  }
   if (read.descriptor?.descriptor.case !== 'snapshot') {
     reject(
       ExecutionRejectionReason.UNSUPPORTED,
@@ -129,6 +133,41 @@ export function validateBrowserExecuteInput(
       );
   }
   return read;
+}
+
+function validatePublicDeltaRootRead(read: ResolvedBrowserRead): void {
+  if (read.accessClass !== BrowserAccessClass.PUBLIC || read.notAfter) {
+    reject(ExecutionRejectionReason.ACCESS_DENIED, 'public Delta root requires public access');
+  }
+  if (read.resource?.identity.case !== 'canonicalLocator') {
+    invalid('public Delta root requires one canonical table locator');
+  }
+  const provider = publicProviderForNamespace(read.resource.providerNamespace);
+  let root;
+  try {
+    root = parsePublicObjectStorageTableRoot({
+      provider,
+      tableUri: read.resource.identity.value,
+      region: publicS3RegionFromConnection(read.resource.connectionId, provider),
+    });
+  } catch {
+    invalid('public Delta root is invalid');
+  }
+  const descriptor = read.descriptor!.descriptor;
+  if (descriptor.case !== 'deltaTable') invalid('public Delta root descriptor is missing');
+  if (
+    read.resource.connectionId !== publicObjectStorageConnectionId(root) ||
+    descriptor.value.tableUri !== root.tableUri
+  ) {
+    invalid('public Delta root identity does not match its canonical resource');
+  }
+  if (
+    descriptor.value.snapshotVersion !== undefined &&
+    (descriptor.value.snapshotVersion < 0n ||
+      descriptor.value.snapshotVersion > BigInt(Number.MAX_SAFE_INTEGER))
+  ) {
+    invalid('public Delta snapshot version is invalid');
+  }
 }
 
 function validatePublicRead(

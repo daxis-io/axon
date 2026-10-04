@@ -17,6 +17,7 @@ import {
   type AxonBrowserClient,
   type AxonQueryRequestOptions,
   type AxonQueryResult,
+  type BrowserDeltaTableDescriptor,
   type BrowserHttpSnapshotDescriptor,
   type BrowserWorkerEventContext,
   type BrowserWorkerEventEnvelope,
@@ -35,6 +36,7 @@ import {
 import {
   BrowserHttpFileDescriptorSchema as ContractBrowserHttpFileDescriptorSchema,
   BrowserHttpSnapshotDescriptorSchema as ContractBrowserHttpSnapshotDescriptorSchema,
+  BrowserReadDescriptorSchema as ContractBrowserReadDescriptorSchema,
   CapabilityEntrySchema,
   CapabilityKey as ContractCapabilityKey,
   CapabilityReportSchema as ContractCapabilityReportSchema,
@@ -42,6 +44,7 @@ import {
   PartitionColumnType as ContractPartitionColumnType,
   PartitionValueSchema,
   type BrowserHttpSnapshotDescriptor as ContractBrowserHttpSnapshotDescriptor,
+  type BrowserReadDescriptor as ContractBrowserReadDescriptor,
   type CapabilityReport as ContractCapabilityReport,
   type ResolvedBrowserRead,
 } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
@@ -110,8 +113,7 @@ import type {
 } from './types.ts';
 import { isCurrentLocalDeltaObjectUrl } from './local-delta.ts';
 import {
-  lookupPublicObjectStorageRuntimeCache,
-  resolvePublicObjectStorageDescriptor,
+  parsePublicObjectStorageTableRoot,
   type PublicObjectStorageDescriptorResolutionMetrics,
 } from './object-storage.ts';
 import { queryPageFromRequest, resultPageFromContractPreview } from './query-pagination.ts';
@@ -189,8 +191,8 @@ type EventHandler = (envelope: BrowserWorkerEventEnvelope) => void;
 
 type SessionState = {
   client: AxonBrowserClient;
-  descriptor: BrowserHttpSnapshotDescriptor;
-  contractDescriptor?: ContractBrowserHttpSnapshotDescriptor;
+  descriptor: BrowserHttpSnapshotDescriptor | BrowserDeltaTableDescriptor;
+  contractDescriptor?: ContractBrowserReadDescriptor;
   manifest?: FixtureManifest;
   setupMetrics?: SessionSetupMetrics;
   setupMetricsEmitted: boolean;
@@ -219,7 +221,7 @@ let session: SessionState | undefined;
 let sessionInit:
   | {
       source: QueryTableSource;
-      contractDescriptor?: ContractBrowserHttpSnapshotDescriptor;
+      contractDescriptor?: ContractBrowserReadDescriptor;
       promise: Promise<SessionState>;
     }
   | undefined;
@@ -233,10 +235,6 @@ export function getColdStartMs(): number | undefined {
 }
 
 const eventListeners = new Set<EventHandler>();
-const publicDescriptorSetupMetrics = new WeakMap<
-  ContractBrowserHttpSnapshotDescriptor,
-  SessionSetupMetrics
->();
 const sampleDescriptorSetupMetrics = new WeakMap<
   ContractBrowserHttpSnapshotDescriptor,
   SessionSetupMetrics
@@ -313,6 +311,38 @@ async function buildSession(
   source: QueryTableSource,
   browserRead?: ResolvedBrowserRead,
 ): Promise<SessionState> {
+  if (browserRead?.descriptor?.descriptor.case === 'deltaTable') {
+    if (source.kind !== 'object_store_table_root') {
+      throw new Error('public Delta root requires a public table source');
+    }
+    const root = parsePublicObjectStorageTableRoot({
+      provider: source.provider,
+      tableUri: source.tableUri,
+      region: source.region,
+    });
+    const selected = browserRead.descriptor.descriptor.value.snapshotVersion;
+    const descriptor: BrowserDeltaTableDescriptor = {
+      table_uri: root.tableRootUrl,
+      snapshot_selection:
+        selected === undefined
+          ? 'latest'
+          : { version: safeContractInteger(selected, 'snapshot_version') },
+      public_storage: { provider: root.provider, table_uri: root.tableUri, region: root.region },
+    };
+    return {
+      client: createQueryClient(),
+      descriptor,
+      contractDescriptor: browserRead.descriptor,
+      setupMetricsEmitted: false,
+      snapshot: {
+        table_uri: root.tableUri,
+        snapshot_version: selected === undefined ? (source.snapshot ?? 0) : Number(selected),
+        active_files: [],
+      },
+      tableOpened: false,
+      source,
+    };
+  }
   if (browserRead?.descriptor?.descriptor.case !== 'snapshot') {
     throw new Error('browser Delta session requires a resolved snapshot descriptor');
   }
@@ -320,17 +350,14 @@ async function buildSession(
   const descriptor = sdkSnapshotDescriptor(contractDescriptor);
 
   if (source.kind === 'object_store_table_root') {
-    const setupMetrics = mergeSessionSetupMetrics(
-      source.descriptorResolutionMetrics
-        ? sessionSetupMetricsFromPublicObjectStorage(source.descriptorResolutionMetrics)
-        : undefined,
-      publicDescriptorSetupMetrics.get(contractDescriptor),
-    );
+    const setupMetrics = source.descriptorResolutionMetrics
+      ? sessionSetupMetricsFromPublicObjectStorage(source.descriptorResolutionMetrics)
+      : undefined;
 
     return {
       client: createQueryClient(),
       descriptor,
-      contractDescriptor,
+      contractDescriptor: browserRead.descriptor,
       setupMetrics,
       setupMetricsEmitted: false,
       snapshot: snapshotFromBrowserDescriptor(descriptor),
@@ -342,7 +369,7 @@ async function buildSession(
   return {
     client: createQueryClient(),
     descriptor,
-    contractDescriptor,
+    contractDescriptor: browserRead.descriptor,
     manifest: sampleDescriptorManifests.get(contractDescriptor),
     setupMetrics:
       source.kind === 'manifest' ? sampleDescriptorSetupMetrics.get(contractDescriptor) : undefined,
@@ -706,7 +733,7 @@ export async function getSession(
   source: QueryTableSource,
   browserRead?: ResolvedBrowserRead,
 ): Promise<SessionState> {
-  const contractDescriptor = resolvedSnapshotDescriptor(browserRead);
+  const contractDescriptor = browserRead?.descriptor;
   if (session && sameSessionResolution(session, source, contractDescriptor)) return session;
   if (sessionInit && sameSessionResolution(sessionInit, source, contractDescriptor)) {
     return sessionInit.promise;
@@ -746,31 +773,19 @@ export async function getSession(
   return promise;
 }
 
-function resolvedSnapshotDescriptor(
-  browserRead: ResolvedBrowserRead | undefined,
-): ContractBrowserHttpSnapshotDescriptor | undefined {
-  return browserRead?.descriptor?.descriptor.case === 'snapshot'
-    ? browserRead.descriptor.descriptor.value
-    : undefined;
-}
-
 function sameSessionResolution(
   candidate: {
     source: QueryTableSource;
-    contractDescriptor?: ContractBrowserHttpSnapshotDescriptor;
+    contractDescriptor?: ContractBrowserReadDescriptor;
   },
   source: QueryTableSource,
-  contractDescriptor: ContractBrowserHttpSnapshotDescriptor | undefined,
+  contractDescriptor: ContractBrowserReadDescriptor | undefined,
 ): boolean {
   if (!sameQuerySource(candidate.source, source)) return false;
   return (
     candidate.contractDescriptor !== undefined &&
     contractDescriptor !== undefined &&
-    equals(
-      ContractBrowserHttpSnapshotDescriptorSchema,
-      candidate.contractDescriptor,
-      contractDescriptor,
-    )
+    equals(ContractBrowserReadDescriptorSchema, candidate.contractDescriptor, contractDescriptor)
   );
 }
 
@@ -891,6 +906,7 @@ export type CancelableQueryStages<TSession, TResult> = {
   remainingTime?: () => number;
   getSession: (remainingMs: number) => Promise<TSession>;
   openTable: (session: TSession, remainingMs: number) => Promise<void>;
+  cancelOpen?: (session: TSession) => void;
   execute: (session: TSession, remainingMs: number) => Promise<TResult>;
   cancelQuery: (session: TSession) => void;
 };
@@ -922,11 +938,25 @@ export async function runCancelableQueryStages<TSession, TResult>(
   );
   throwIfExecutionDeadline(stages.deadlineSignal);
   throwIfCancelled(stages.signal);
-  await waitForExecutionStage(
-    stages.openTable(session, stageRemainingTime(stages.remainingTime)),
-    stages.signal,
-    stages.deadlineSignal,
-  );
+  const cancelOpeningTable = () => {
+    try {
+      stages.cancelOpen?.(session);
+    } catch {
+      // The stage cancellation remains authoritative.
+    }
+  };
+  stages.signal.addEventListener('abort', cancelOpeningTable);
+  stages.deadlineSignal?.addEventListener('abort', cancelOpeningTable);
+  try {
+    await waitForExecutionStage(
+      stages.openTable(session, stageRemainingTime(stages.remainingTime)),
+      stages.signal,
+      stages.deadlineSignal,
+    );
+  } finally {
+    stages.signal.removeEventListener('abort', cancelOpeningTable);
+    stages.deadlineSignal?.removeEventListener('abort', cancelOpeningTable);
+  }
   throwIfExecutionDeadline(stages.deadlineSignal);
   throwIfCancelled(stages.signal);
 
@@ -1061,49 +1091,6 @@ async function loadSampleFixtureDescriptor(input: {
   return descriptor;
 }
 
-async function loadPublicObjectStorageDescriptor(input: {
-  provider: 'gcs' | 's3';
-  tableUri: string;
-  region?: string;
-  snapshotVersion?: number;
-  expectedSnapshotVersion?: number;
-  signal: AbortSignal;
-}): Promise<ContractBrowserHttpSnapshotDescriptor> {
-  throwIfCancelled(input.signal);
-  await ensureWasm();
-  throwIfCancelled(input.signal);
-  const snapshot =
-    input.snapshotVersion === undefined
-      ? ({ kind: 'latest' } as const)
-      : ({ kind: 'version', version: input.snapshotVersion } as const);
-  const cached = lookupPublicObjectStorageRuntimeCache({
-    provider: input.provider,
-    tableUri: input.tableUri,
-    region: input.region,
-    snapshot,
-    expectedSnapshotVersion: input.expectedSnapshotVersion,
-  });
-  if (cached) {
-    publicDescriptorSetupMetrics.set(cached.descriptor, { descriptor_cache_hit: 1 });
-    return cached.descriptor;
-  }
-
-  let setupMetrics: SessionSetupMetrics | undefined;
-  const descriptor = await resolvePublicObjectStorageDescriptor({
-    provider: input.provider,
-    tableUri: input.tableUri,
-    region: input.region,
-    snapshotVersion: input.snapshotVersion,
-    resolveDeltaSnapshotFromManifest: resolve_delta_snapshot_from_manifest,
-    onMetrics: (metrics) => {
-      setupMetrics = sessionSetupMetricsFromPublicObjectStorage(metrics);
-    },
-  });
-  throwIfCancelled(input.signal);
-  if (setupMetrics) publicDescriptorSetupMetrics.set(descriptor, setupMetrics);
-  return descriptor;
-}
-
 export async function resolveBrowserExecuteInput(input: {
   selection: AvailableQuerySourceSelection;
   table?: TableNode;
@@ -1130,7 +1117,6 @@ export async function resolveBrowserExecuteInput(input: {
   }
   const deadline = input.execution.deadline;
   const resolution = await dataAccessResolverForSelection(input.selection, {
-    loadPublicObjectStorageDescriptor,
     loadSampleFixtureDescriptor,
   }).resolve(table.resource, {
     executionId: input.execution.executionId,
@@ -2068,6 +2054,13 @@ export async function runQuery(
             remainingTime: () => deadlineAt - Date.now(),
             getSession: () => getSession(source, browserRead),
             openTable: (state) => ensureTable(state, signal, executionId, validatedInput),
+            cancelOpen: (state) => {
+              if ('snapshot_selection' in state.descriptor) {
+                state.client.cancelQuery(executionOpenSpanId(executionId, 1), {
+                  requestId: executionCancelSpanId(executionId, 1),
+                });
+              }
+            },
             cancelQuery: () => {
               provider.cancel(cancelExecutionRequest(executionId));
             },
@@ -2119,8 +2112,11 @@ export async function runQuery(
                 const result: AxonQueryResult = await state.client.query(
                   validatedInput.table.name,
                   {
-                    table_uri: state.snapshot.table_uri,
-                    snapshot_version: state.snapshot.snapshot_version,
+                    table_uri: state.descriptor.table_uri,
+                    ...('snapshot_selection' in state.descriptor &&
+                    state.descriptor.snapshot_selection === 'latest'
+                      ? {}
+                      : { snapshot_version: state.snapshot.snapshot_version }),
                     sql: query.sql,
                     preferred_target: target,
                     options: queryExecutionOptionsForRequest(query),

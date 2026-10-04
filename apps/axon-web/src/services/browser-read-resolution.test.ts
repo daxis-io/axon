@@ -447,7 +447,7 @@ describe('browser read canonical identity', () => {
   });
 
   it.each([publicGcsSelection, publicS3Selection])(
-    'resolves a requested public snapshot into a fresh non-expiring PUBLIC envelope',
+    'resolves a requested public root into a fresh non-expiring PUBLIC envelope',
     async (selection) => {
       const source = selection.source;
       if (source.kind !== 'object_store_table_root') {
@@ -457,11 +457,7 @@ describe('browser read canonical identity', () => {
         source.provider === 'gcs'
           ? 'gs://Public-Bucket/events/table'
           : 's3://public-bucket/events/table';
-      const descriptor = localDescriptor(tableUri, source.snapshot);
-      const loadPublicObjectStorageDescriptor = vi.fn(async () => descriptor);
-      const resolver = dataAccessResolverForSelection(selection, {
-        loadPublicObjectStorageDescriptor,
-      });
+      const resolver = dataAccessResolverForSelection(selection);
       const table = canonicalTableForSelection(selection);
 
       const resolution = await resolver.resolve(table.resource!, {
@@ -471,22 +467,14 @@ describe('browser read canonical identity', () => {
         signal: new AbortController().signal,
       });
 
-      expect(loadPublicObjectStorageDescriptor).toHaveBeenCalledWith({
-        provider: source.provider,
-        tableUri,
-        region: source.provider === 's3' ? 'us-east-2' : undefined,
-        snapshotVersion: source.snapshot,
-        expectedSnapshotVersion: source.snapshot,
-        signal: expect.objectContaining({ aborted: false }),
-      });
       expect(resolution.outcome.case).toBe('browserRead');
       if (resolution.outcome.case !== 'browserRead') return;
       expect(resolution.outcome.value).toMatchObject({
         resource: table.resource,
         descriptor: {
           descriptor: {
-            case: 'snapshot',
-            value: descriptor,
+            case: 'deltaTable',
+            value: { tableUri, snapshotVersion: BigInt(source.snapshot!) },
           },
         },
         accessClass: BrowserAccessClass.PUBLIC,
@@ -499,6 +487,41 @@ describe('browser read canonical identity', () => {
       expect(resolution.outcome.value.notAfter).toBeUndefined();
     },
   );
+
+  it('hands a selected public Delta root and version to the worker without resolving active files', async () => {
+    const table = canonicalTableForSelection(publicGcsSelection);
+    const resolution = await dataAccessResolverForSelection(publicGcsSelection).resolve(
+      table.resource!,
+      {
+        executionId: 'execution-public-checkpoint',
+        deadline: timestampFromMs(1_800_000_120_000),
+        snapshotVersion: 7,
+        signal: new AbortController().signal,
+      },
+    );
+
+    expect(resolution.outcome).toMatchObject({
+      case: 'browserRead',
+      value: {
+        resource: table.resource,
+        accessClass: BrowserAccessClass.PUBLIC,
+        descriptor: {
+          descriptor: {
+            case: 'deltaTable',
+            value: {
+              tableUri: 'gs://Public-Bucket/events/table',
+              snapshotVersion: 7n,
+            },
+          },
+        },
+      },
+    });
+    expect(
+      JSON.stringify(resolution, (_key, value) =>
+        typeof value === 'bigint' ? value.toString() : value,
+      ),
+    ).not.toContain('activeFiles');
+  });
 
   it('maps only the exact sample selection to its fixed fixture identity and PUBLIC envelope', async () => {
     const selection: AvailableQuerySourceSelection = {

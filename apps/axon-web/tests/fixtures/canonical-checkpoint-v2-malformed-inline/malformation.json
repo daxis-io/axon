@@ -1,0 +1,7 @@
+{
+  "source_fixture": "canonical-checkpoint-v2-sidecar",
+  "writer": "PyArrow 22.0.0",
+  "row": 1,
+  "mutation": "add parent valid with all null children beside a valid sidecar",
+  "expected": "terminal rejection of mixed inline/sidecar checkpoint"
+}

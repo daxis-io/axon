@@ -1049,6 +1049,8 @@ test.describe('editor (Phase 1 smoke)', () => {
             <IsTruncated>false</IsTruncated>
             <Contents>
               <Key>silver/_delta_log/00000000000000000000.json</Key>
+              <Size>17</Size>
+              <ETag>&quot;log-v0&quot;</ETag>
             </Contents>
           </ListBucketResult>`,
       });
@@ -1106,8 +1108,8 @@ test.describe('editor (Phase 1 smoke)', () => {
 
     await configDialog.getByRole('button', { name: 'Test connection' }).click();
     await expect(configDialog).toContainText(/source check passed/i);
-    await expect(configDialog).toContainText(/Delta log is browser-readable/i);
-    expect(gcsDataRequests.length).toBeGreaterThan(0);
+    await expect(configDialog).toContainText(/table root is browser-listable/i);
+    expect(gcsDataRequests.length).toBe(0);
     await configDialog.getByRole('button', { name: /Discover tables/ }).click();
 
     const reviewDialog = page.getByRole('dialog', { name: 'Review & name catalog' });
@@ -1334,6 +1336,144 @@ test.describe('editor (Phase 1 smoke)', () => {
     await expect(page).toHaveURL(new RegExp(`${publicRootPath}$`));
     await expect(page.locator('.conn-pill')).toContainText('public-root');
   });
+
+  for (const { provider, fixtureName, latestCaseId } of [
+    {
+      provider: 'gcs',
+      fixtureName: 'canonical-checkpoint-tail',
+      latestCaseId: 'checkpoint-tail-latest-7',
+    },
+    {
+      provider: 's3',
+      fixtureName: 'canonical-checkpoint-tail',
+      latestCaseId: 'checkpoint-tail-latest-7',
+    },
+    {
+      provider: 'gcs',
+      fixtureName: 'canonical-checkpoint-v2-json-multi-sidecar-tail',
+      latestCaseId: 'v2-json-multi-sidecar-tail-latest-7',
+    },
+  ] as const)
+    test(`queries a selected public ${provider} ${fixtureName} table through the canonical browser worker`, async ({
+      page,
+    }) => {
+      test.setTimeout(120_000);
+      const fixtureRoot = fileURLToPath(new URL(`./fixtures/${fixtureName}/`, import.meta.url));
+      const manifest = JSON.parse(
+        readFileSync(join(fixtureRoot, 'fixture-manifest.json'), 'utf8'),
+      ) as {
+        objects: Array<{ relative_path: string; sha256: string; size_bytes: number }>;
+      };
+      const oracle = JSON.parse(
+        readFileSync(join(fixtureRoot, 'independent-oracle.json'), 'utf8'),
+      ) as {
+        cases: Array<{ id: string; expected_rows: string[][] }>;
+      };
+      const latest = oracle.cases.find((item) => item.id === latestCaseId);
+      if (!latest) throw new Error(`${latestCaseId} oracle is missing`);
+      const objects = new Map(
+        manifest.objects.map((object) => [object.relative_path, object] as const),
+      );
+      const rootUri = `${provider === 'gcs' ? 'gs' : 's3'}://axon-public/events`;
+      let listed = 0;
+      let fetched = 0;
+      let replaceFirstIdentity = false;
+      const originPattern =
+        provider === 'gcs'
+          ? 'https://storage.googleapis.com/axon-public**'
+          : 'https://axon-public.s3.us-east-2.amazonaws.com/**';
+      await page.context().route(originPattern, async (route) => {
+        const url = new URL(route.request().url());
+        if (url.searchParams.has('list-type')) {
+          listed += 1;
+          expect(url.searchParams.get('prefix')).toBe('events/');
+          const contents = manifest.objects
+            .map(
+              (object) =>
+                `<Contents><Key>events/${object.relative_path}</Key><Size>${object.size_bytes}</Size><ETag>&quot;${object.sha256}&quot;</ETag></Contents>`,
+            )
+            .join('');
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/xml',
+            headers: { 'access-control-allow-origin': '*' },
+            body: `<ListBucketResult><IsTruncated>false</IsTruncated>${contents}</ListBucketResult>`,
+          });
+          return;
+        }
+        const prefix = provider === 'gcs' ? '/axon-public/events/' : '/events/';
+        const relativePath = decodeURIComponent(url.pathname.slice(prefix.length));
+        const object = url.pathname.startsWith(prefix) ? objects.get(relativePath) : undefined;
+        if (!object || route.request().headers()['if-match'] !== `"${object.sha256}"`) {
+          await route.fulfill({ status: 412, headers: { 'access-control-allow-origin': '*' } });
+          return;
+        }
+        fetched += 1;
+        await route.fulfill({
+          status: 200,
+          headers: {
+            'access-control-allow-origin': '*',
+            'access-control-allow-headers': 'if-match',
+            'access-control-expose-headers': 'etag,last-modified',
+            etag:
+              replaceFirstIdentity && relativePath === manifest.objects[0]?.relative_path
+                ? '"replaced"'
+                : `"${object.sha256}"`,
+            'last-modified': 'Mon, 01 Jan 2024 00:00:00 GMT',
+          },
+          body: readFileSync(join(fixtureRoot, 'table', relativePath)),
+        });
+      });
+
+      await page.goto('/connect');
+      await page.getByRole('button', { name: 'Connect a source' }).click();
+      const sourceDialog = page.getByRole('dialog', { name: 'Connect a Delta source' });
+      await sourceDialog.locator('.cc-source-row', { hasText: 'Object storage' }).click();
+      await sourceDialog.getByRole('button', { name: /Continue/ }).click();
+      const configDialog = page.getByRole('dialog', { name: 'Connect to object storage' });
+      if (provider === 's3') {
+        await configDialog.getByRole('button', { name: /AWS S3/ }).click();
+        await configDialog.locator('select.cc-select').selectOption('us-east-2');
+      }
+      await configDialog.locator('input.cc-input.mono.has-prefix').fill('axon-public/events');
+      await configDialog.getByRole('button', { name: 'Test connection' }).click();
+      await expect(configDialog).toContainText(/table root is browser-listable/i);
+      await configDialog.getByRole('button', { name: /Discover tables/ }).click();
+      const reviewDialog = page.getByRole('dialog', { name: 'Review & name catalog' });
+      await reviewDialog.getByRole('button', { name: /Connect catalog/ }).click();
+      expect(await page.evaluate(() => localStorage.getItem('axon.connect.catalogs.v1'))).toContain(
+        rootUri,
+      );
+      await page.goto('/');
+      await page.locator('.sidebar .sb-row.tbl[title="Query workspace.default.events"]').click();
+      await page.locator('.code-input').fill('SELECT id, value FROM events ORDER BY id');
+      await page.locator('.btn.primary', { hasText: 'Run' }).click();
+      await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, {
+        timeout: 120_000,
+      });
+      const rows = await page
+        .locator('table.grid tbody tr')
+        .evaluateAll((elements) =>
+          elements.map((row) =>
+            Array.from(row.querySelectorAll('td'), (cell) => cell.textContent?.trim() ?? '').slice(
+              1,
+            ),
+          ),
+        );
+      expect(rows).toEqual(latest.expected_rows);
+      expect(listed).toBe(2);
+      expect(fetched).toBe(manifest.objects.length);
+      if (provider === 'gcs' && fixtureName === 'canonical-checkpoint-tail') {
+        replaceFirstIdentity = true;
+        await page.reload();
+        await page.locator('.sidebar .sb-row.tbl[title="Query workspace.default.events"]').click();
+        await page.locator('.code-input').fill('SELECT id, value FROM events ORDER BY id');
+        await page.locator('.btn.primary', { hasText: 'Run' }).click();
+        await expect(page.locator('.res-meta')).toContainText('failed');
+        await expect(page.locator('.results')).toContainText('checkpoint object changed');
+        await expect(page.locator('table.grid tbody tr')).toHaveCount(0);
+      }
+    });
 
   test('connects a local Delta folder from the root editor and queries it in browser WASM', async ({
     page,
@@ -2277,12 +2417,20 @@ function connectedCatalogFixture(overrides: Partial<ConnectedCatalog> = {}): Con
   const isSample = alias === 'sample-lake' && storage === 'gs://axon-sample/prod-like-events';
   const defaultTable = isSample
     ? SAMPLE_QUERY_SOURCE_REF
-    : createPublicObjectStorageCanonicalTable({
-        provider: 'gcs',
-        connectionId: `axon-connection://public-gcs/${new URL(storage).hostname}`,
-        normalizedTableUri: storage,
-        tableName: 'events',
-      });
+    : overrides.provider === 's3'
+      ? createPublicObjectStorageCanonicalTable({
+          provider: 's3',
+          connectionId: `axon-connection://public-s3/${overrides.region}/${new URL(storage).hostname}`,
+          normalizedTableUri: storage,
+          tableName: 'events',
+          region: overrides.region ?? '',
+        })
+      : createPublicObjectStorageCanonicalTable({
+          provider: 'gcs',
+          connectionId: `axon-connection://public-gcs/${new URL(storage).hostname}`,
+          normalizedTableUri: storage,
+          tableName: 'events',
+        });
   const schemas = (
     overrides.schemas ?? [
       {

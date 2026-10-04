@@ -29,6 +29,13 @@ pub mod browser_read_descriptor {
                 >,
             >,
         ),
+        DeltaTable(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::BrowserDeltaTableRootDescriptorView<
+                    'a,
+                >,
+            >,
+        ),
     }
 }
 pub mod read_resolution {

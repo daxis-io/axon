@@ -26,6 +26,11 @@ pub mod browser_read_descriptor {
                 super::super::super::BrowserHttpParquetDatasetDescriptor,
             >,
         ),
+        DeltaTable(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::BrowserDeltaTableRootDescriptor,
+            >,
+        ),
     }
     impl ::buffa::Oneof for Descriptor {}
     impl From<super::super::super::BrowserHttpSnapshotDescriptor> for Descriptor {
@@ -47,6 +52,17 @@ pub mod browser_read_descriptor {
     impl From<super::super::super::BrowserHttpParquetDatasetDescriptor>
     for ::core::option::Option<Descriptor> {
         fn from(v: super::super::super::BrowserHttpParquetDatasetDescriptor) -> Self {
+            Self::Some(Descriptor::from(v))
+        }
+    }
+    impl From<super::super::super::BrowserDeltaTableRootDescriptor> for Descriptor {
+        fn from(v: super::super::super::BrowserDeltaTableRootDescriptor) -> Self {
+            Self::DeltaTable(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::BrowserDeltaTableRootDescriptor>
+    for ::core::option::Option<Descriptor> {
+        fn from(v: super::super::super::BrowserDeltaTableRootDescriptor) -> Self {
             Self::Some(Descriptor::from(v))
         }
     }
