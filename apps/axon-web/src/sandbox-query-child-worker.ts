@@ -216,10 +216,7 @@ async function handleOpenDeltaTable(
       ? await openCanonicalCheckpointTable(session, command, signal)
       : await session.open_delta_table(command.name, JSON.stringify(command.snapshot)),
   ) as SandboxOpenTableOutput;
-  if (signal?.aborted) {
-    session.dispose_table(command.name);
-    throw new DOMException('checkpoint table open cancelled', 'AbortError');
-  }
+  // Native checkpoint admission checks cancellation at commit. A later abort cannot undo success.
   emitCacheMetrics(context, output.cache_metrics);
   emitProgress(context, 'finished');
   postPublic({ opened: { request_id: command.request_id, name: command.name } });
@@ -332,6 +329,7 @@ async function openCanonicalCheckpointTable(
       tableUri: string,
       version: bigint,
       staged: string,
+      cancelled: () => boolean,
     ): Promise<string>;
   };
   return canonical.open_canonical_checkpoint_table(
@@ -339,6 +337,7 @@ async function openCanonicalCheckpointTable(
     descriptor.table_uri,
     BigInt(version),
     encodeCheckpointRequest(staged),
+    () => signal?.aborted ?? false,
   );
 }
 

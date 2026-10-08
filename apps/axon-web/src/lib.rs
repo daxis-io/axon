@@ -486,6 +486,7 @@ impl SandboxQuerySession {
         table_uri: String,
         version: i64,
         staged_json: String,
+        cancelled: js_sys::Function,
     ) -> Result<String, JsValue> {
         let version = match version {
             -1 => None,
@@ -493,7 +494,19 @@ impl SandboxQuerySession {
             _ => return Err(JsValue::from_str("invalid checkpoint version")),
         };
         self.session
-            .open_canonical_checkpoint_table(name, table_uri, version, &staged_json)
+            .open_canonical_checkpoint_table_with_cancellation(
+                name,
+                table_uri,
+                version,
+                &staged_json,
+                || {
+                    cancelled
+                        .call0(&JsValue::UNDEFINED)
+                        .ok()
+                        .and_then(|value| value.as_bool())
+                        != Some(false)
+                },
+            )
             .await
             .map_err(query_error_to_js_value)?;
         serde_json::to_string(&SandboxOpenTableOutput {

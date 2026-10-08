@@ -24,6 +24,225 @@ const oracle = JSON.parse(oracleBytes.toString('utf8')) as {
 };
 const objects = new Map(manifest.objects.map((object) => [object.relative_path, object] as const));
 
+test('keeps the previous table through failed and cancelled checkpoint replacements', async ({
+  page,
+  playwright,
+}, testInfo) => {
+  test.setTimeout(120_000);
+  const persistentContext =
+    testInfo.project.name === 'webkit'
+      ? await playwright.webkit.launchPersistentContext(
+          join(testInfo.outputDir, 'webkit-profile'),
+          {
+            baseURL: process.env.PLAYWRIGHT_BASE_URL ?? 'https://127.0.0.1:5173',
+            ignoreHTTPSErrors: true,
+          },
+        )
+      : undefined;
+  const browserPage = persistentContext
+    ? (persistentContext.pages()[0] ?? (await persistentContext.newPage()))
+    : page;
+  const gates = Object.fromEntries(
+    ['precommit', 'late'].map((name) => {
+      let release!: () => void;
+      let reached = false;
+      return [
+        name,
+        {
+          get reached() {
+            return reached;
+          },
+          wait: new Promise<void>((resolve) => {
+            release = resolve;
+          }),
+          notify: () => {
+            reached = true;
+          },
+          release: () => release(),
+        },
+      ];
+    }),
+  );
+  try {
+    await browserPage.context().route('**/__checkpoint_native_gate__/**', async (route) => {
+      const name = new URL(route.request().url()).pathname.split('/').at(-1)!;
+      gates[name].notify();
+      await gates[name].wait;
+      await route.fulfill({ status: 200, body: 'released' });
+    });
+    await browserPage.context().route('**/__checkpoint_replacement__/**', async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      const [, phase, ...parts] = path.split('/').slice(1);
+      const relative = decodeURIComponent(parts.join('/'));
+      if (relative === 'fixture-manifest.json') {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            ...manifest,
+            objects:
+              phase === 'kernel'
+                ? manifest.objects.filter(
+                    (object) => object.relative_path !== '_delta_log/00000000000000000006.json',
+                  )
+                : manifest.objects,
+          }),
+        });
+        return;
+      }
+      if (phase === 'fetch' || !objects.has(relative)) {
+        await route.fulfill({ status: 404 });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        headers: { 'last-modified': 'Mon, 01 Jan 2024 00:00:00 GMT' },
+        body: readFileSync(join(fixtureRoot, 'table', relative)),
+      });
+    });
+    await browserPage.goto('/');
+    const evaluation = browserPage.evaluate(async () => {
+      const sdk = await import(new URL('/src/axon-browser-sdk.ts', location.href).href);
+      const glue = new URL('/src/wasm/axon_web_wasm.js', location.href).href;
+      const child = new URL('/src/sandbox-query-child-worker.ts', location.href).href;
+      const gate = new URL('/__checkpoint_native_gate__/', location.href).href;
+      const childUrl = URL.createObjectURL(
+        new Blob(
+          [
+            `const pending = [];
+const buffer = event => pending.push(event.data);
+self.addEventListener('message', buffer);
+const { SandboxQuerySession } = await import(${JSON.stringify(glue)});
+const originalOpen = SandboxQuerySession.prototype.open_canonical_checkpoint_table;
+SandboxQuerySession.prototype.open_canonical_checkpoint_table = async function(...args) {
+  if (args[1].includes('/callback-throw/')) args[4] = () => { throw new Error('callback failure'); };
+  if (args[1].includes('/callback-nonboolean/')) args[4] = () => undefined;
+  if (args[1].includes('/precommit/')) await fetch(${JSON.stringify(gate)} + 'precommit');
+  const output = await originalOpen.apply(this, args);
+  if (args[1].includes('/late/')) await fetch(${JSON.stringify(gate)} + 'late');
+  return output;
+};
+await import(${JSON.stringify(child)});
+self.removeEventListener('message', buffer);
+for (const data of pending) self.dispatchEvent(new MessageEvent('message', { data }));`,
+          ],
+          { type: 'text/javascript' },
+        ),
+      );
+      const coordinator = new URL('/src/sandbox-query-worker.ts', location.href).href;
+      const coordinatorUrl = URL.createObjectURL(
+        new Blob(
+          [
+            `self.__AXON_SANDBOX_QUERY_COORDINATOR_TEST_CONFIG__ = { firstChildUrl: ${JSON.stringify(childUrl)} };
+await import(${JSON.stringify(coordinator)});
+self.postMessage({ checkpoint_test_ready: true });`,
+          ],
+          { type: 'text/javascript' },
+        ),
+      );
+      const worker = new Worker(coordinatorUrl, { type: 'module' });
+      await new Promise<void>((resolve, reject) => {
+        worker.addEventListener('error', (event) => reject(new Error(event.message)));
+        worker.addEventListener('message', (event) => {
+          if (event.data.checkpoint_test_ready) resolve();
+        });
+      });
+      const client = sdk.createAxonBrowserClient({ worker });
+      const scope = globalThis as typeof globalThis & { cancelReplacement?: (id: string) => void };
+      scope.cancelReplacement = (id) => client.cancelQuery(id);
+      const good = new URL('/__checkpoint_replacement__/good/', location.href).href;
+      const outcomes = [];
+      try {
+        await client.openDeltaTable('fixture', { table_uri: good, snapshot_selection: 'latest' });
+        for (const phase of [
+          'early',
+          'fetch',
+          'kernel',
+          'callback-throw',
+          'callback-nonboolean',
+          'precommit',
+          'late',
+        ]) {
+          let opened = false;
+          let errorCode: string | null = null;
+          try {
+            await client.openDeltaTable(
+              'fixture',
+              {
+                table_uri: new URL('/__checkpoint_replacement__/' + phase + '/', location.href)
+                  .href,
+                snapshot_selection: {
+                  version: phase === 'early' ? -1 : phase === 'kernel' ? 7 : 5,
+                },
+              },
+              { requestId: 'replacement-' + phase },
+            );
+            opened = true;
+          } catch (error) {
+            errorCode =
+              error instanceof sdk.AxonWorkerError
+                ? (error as { queryError: { code: string } }).queryError.code
+                : String(error);
+          }
+          let rows: unknown = null;
+          let queryError: string | null = null;
+          try {
+            rows = (await client.query('fixture', 'SELECT id, value FROM fixture ORDER BY id'))
+              .preview?.rows;
+          } catch (error) {
+            queryError = String(error);
+          }
+          outcomes.push({ phase, opened, errorCode, rows, queryError });
+          await client.openDeltaTable('fixture', { table_uri: good, snapshot_selection: 'latest' });
+        }
+        return outcomes;
+      } finally {
+        client.terminate();
+        URL.revokeObjectURL(coordinatorUrl);
+        URL.revokeObjectURL(childUrl);
+        delete scope.cancelReplacement;
+      }
+    });
+    for (const name of ['precommit', 'late']) {
+      await expect.poll(() => gates[name].reached, { timeout: 15_000 }).toBe(true);
+      await browserPage.evaluate(
+        (id) =>
+          (
+            globalThis as typeof globalThis & {
+              cancelReplacement: (id: string) => void;
+            }
+          ).cancelReplacement(id),
+        'replacement-' + name,
+      );
+      gates[name].release();
+    }
+    const result = await evaluation;
+    await testInfo.attach('checkpoint-replacement', {
+      body: Buffer.from(JSON.stringify(result)),
+      contentType: 'application/json',
+    });
+    for (const actual of result) {
+      expect(actual.queryError, actual.phase).toBeNull();
+      expect(actual.opened, actual.phase).toBe(actual.phase === 'late');
+      expect(actual.errorCode, actual.phase).toBe(
+        actual.phase === 'late' ? null : 'execution_failed',
+      );
+      const expected = oracle.cases.find(
+        (item) =>
+          item.id ===
+          (actual.phase === 'late' ? 'checkpoint-tail-version-5' : 'checkpoint-tail-latest-7'),
+      )!;
+      expect(
+        (actual.rows as Array<Array<string | number>>).map((row) => row.map(String)),
+        actual.phase,
+      ).toEqual(expected.expected_rows);
+    }
+  } finally {
+    for (const gate of Object.values(gates)) gate.release();
+    await persistentContext?.close();
+  }
+});
+
 test('opens checkpoint-required Latest and exact versions through the served browser worker', async ({
   page,
   playwright,

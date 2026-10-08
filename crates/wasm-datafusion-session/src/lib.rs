@@ -439,6 +439,26 @@ impl BrowserDataFusionSession {
         version: Option<u64>,
         staged_json: &str,
     ) -> Result<u64, QueryError> {
+        self.open_canonical_checkpoint_table_with_cancellation(
+            name,
+            table_uri,
+            version,
+            staged_json,
+            || false,
+        )
+        .await
+    }
+
+    /// Keeps the previous provider and metadata until admission succeeds and cancellation is
+    /// checked. A successful return commits the canonical replacement.
+    pub async fn open_canonical_checkpoint_table_with_cancellation(
+        &mut self,
+        name: String,
+        table_uri: String,
+        version: Option<u64>,
+        staged_json: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<u64, QueryError> {
         if self
             .canonical_tables
             .keys()
@@ -448,11 +468,17 @@ impl BrowserDataFusionSession {
                 "this browser session already has a checkpoint table",
             ));
         }
-        self.remove_table(&name);
         let selected = self
             .datafusion
-            .open_canonical_checkpoint_table(name.clone(), &table_uri, version, staged_json)
+            .open_canonical_checkpoint_table_with_cancellation(
+                name.clone(),
+                &table_uri,
+                version,
+                staged_json,
+                cancelled,
+            )
             .await?;
+        self.tables.remove(&name);
         self.canonical_tables.insert(
             name,
             CanonicalCheckpointTable {
@@ -2022,6 +2048,43 @@ mod tests {
     use super::*;
 
     use query_contract::{BrowserHttpFileDescriptor, CapabilityReport};
+
+    #[test]
+    fn failed_canonical_replacement_preserves_an_ordinary_table() {
+        let mut session =
+            BrowserDataFusionSession::new(BrowserRuntimeConfig::default(), u64::MAX).unwrap();
+        let descriptor = empty_delta_descriptor();
+        let request = QueryRequest::new(
+            descriptor.table_uri.clone(),
+            "SELECT COUNT(*) FROM events",
+            ExecutionTarget::BrowserWasm,
+        );
+        test_runtime().block_on(async {
+            session
+                .open_delta_table("events", descriptor)
+                .await
+                .unwrap();
+            session
+                .open_canonical_checkpoint_table(
+                    "events".to_owned(),
+                    "https://example.test/replacement/".to_owned(),
+                    None,
+                    "[]",
+                )
+                .await
+                .unwrap_err();
+            assert!(session.contains_table("events"));
+            assert_eq!(
+                session
+                    .sql("events", &request)
+                    .await
+                    .unwrap()
+                    .runtime_result
+                    .row_count,
+                1
+            );
+        });
+    }
     #[test]
     fn open_delta_table_registers_descriptor_and_sql_returns_arrow_ipc() {
         let mut session = BrowserDataFusionSession::new(BrowserRuntimeConfig::default(), u64::MAX)

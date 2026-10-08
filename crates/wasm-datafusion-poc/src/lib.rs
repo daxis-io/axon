@@ -2291,7 +2291,16 @@ pub struct WasmDataFusionEngine {
     page_index_mode: PageIndexMode,
     adaptive_page_index_state: AdaptivePageIndexState,
     spill_execution_id: Option<u32>,
+    checkpoint_tables: Arc<Mutex<CheckpointTables>>,
 }
+
+type CheckpointTables = BTreeMap<
+    String,
+    (
+        canonical_checkpoint::CheckpointRegistration,
+        Arc<dyn TableProvider>,
+    ),
+>;
 
 impl fmt::Debug for WasmDataFusionEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2405,11 +2414,13 @@ impl WasmDataFusionEngine {
             )
             .build()
             .expect("browser DataFusion runtime with an in-memory pool should construct");
+        let checkpoint_tables = Arc::new(Mutex::new(CheckpointTables::new()));
         Self {
             ctx: SessionContext::new_with_config_rt(
                 SessionConfig::new()
                     .with_target_partitions(1)
-                    .with_batch_size(4_096),
+                    .with_batch_size(4_096)
+                    .with_extension(checkpoint_tables.clone()),
                 Arc::new(runtime),
             ),
             memory_pool,
@@ -2420,6 +2431,7 @@ impl WasmDataFusionEngine {
             page_index_mode: PageIndexMode::Skip,
             adaptive_page_index_state: AdaptivePageIndexState::default(),
             spill_execution_id: None,
+            checkpoint_tables,
         }
     }
 
@@ -2508,8 +2520,29 @@ impl WasmDataFusionEngine {
         version: Option<u64>,
         staged_json: &str,
     ) -> Result<u64, QueryError> {
-        let root =
-            canonical_checkpoint::StagedAuthority::install(&self.ctx, table_uri, staged_json)
+        self.open_canonical_checkpoint_table_with_cancellation(
+            name,
+            table_uri,
+            version,
+            staged_json,
+            || false,
+        )
+        .await
+    }
+
+    /// Prepares a canonical provider without changing the live table. Cancellation is checked
+    /// immediately before the synchronous swap; success commits the replacement.
+    pub async fn open_canonical_checkpoint_table_with_cancellation(
+        &mut self,
+        name: String,
+        table_uri: &str,
+        version: Option<u64>,
+        staged_json: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<u64, QueryError> {
+        let staging = SessionContext::new_with_state(self.ctx.state());
+        let registration =
+            canonical_checkpoint::StagedAuthority::install(&staging, table_uri, staged_json)
                 .await
                 .map_err(|error| {
                     QueryError::new(
@@ -2526,19 +2559,77 @@ impl WasmDataFusionEngine {
                 96 << 20,
             )
             .with_limit(delta_kernel::tasks::Resource::WorkUnits, 4_000_000);
-        let provider = deltalake_browser::open(&root, version, &self.ctx, limits)
+        let provider = deltalake_browser::open(&registration.root, version, &staging, limits)
             .await
             .map_err(map_datafusion_error)?;
         let selected = provider.version();
-        self.ctx
-            .register_table(name, provider)
-            .map_err(map_datafusion_error)?;
+        let existing = if self
+            .ctx
+            .table_exist(name.as_str())
+            .map_err(map_datafusion_error)?
+        {
+            Some(
+                self.ctx
+                    .table_provider(name.as_str())
+                    .await
+                    .map_err(map_datafusion_error)?,
+            )
+        } else {
+            None
+        };
+        let mut tables = self.checkpoint_tables.lock().map_err(|_| {
+            QueryError::new(
+                QueryErrorCode::ExecutionFailed,
+                "checkpoint lifecycle lock is poisoned",
+                runtime_target(),
+            )
+        })?;
+        if cancelled() {
+            return Err(QueryError::new(
+                QueryErrorCode::ExecutionFailed,
+                "checkpoint table open cancelled",
+                runtime_target(),
+            ));
+        }
+        let previous = tables
+            .get(&name)
+            .map(|(_, provider)| provider.clone())
+            .or(existing);
+        let result = self
+            .ctx
+            .deregister_table(name.as_str())
+            .and_then(|_| self.ctx.register_table(name.as_str(), provider.clone()));
+        if let Err(error) = result {
+            if let Some(previous) = previous {
+                if !self
+                    .ctx
+                    .table_exist(name.as_str())
+                    .map_err(map_datafusion_error)?
+                {
+                    self.ctx
+                        .register_table(name.as_str(), previous)
+                        .map_err(map_datafusion_error)?;
+                }
+            }
+            return Err(map_datafusion_error(error));
+        }
+        tables.insert(name, (registration, provider));
         Ok(selected)
     }
 
     pub fn deregister_table(&mut self, table_name: &str) -> Result<bool, QueryError> {
-        self.ctx
-            .deregister_table(table_name)
+        let mut tables = self.checkpoint_tables.lock().map_err(|_| {
+            QueryError::new(
+                QueryErrorCode::ExecutionFailed,
+                "checkpoint lifecycle lock is poisoned",
+                runtime_target(),
+            )
+        })?;
+        let result = self.ctx.deregister_table(table_name);
+        if result.is_ok() || !self.ctx.table_exist(table_name).unwrap_or(true) {
+            tables.remove(table_name);
+        }
+        result
             .map(|removed| removed.is_some())
             .map_err(map_datafusion_error)
     }

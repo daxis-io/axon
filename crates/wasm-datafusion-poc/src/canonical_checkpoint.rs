@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::future;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -34,6 +35,32 @@ use sha2::{Digest, Sha256};
 const MAX_OBJECTS: usize = 64;
 const MAX_STAGED_BYTES: usize = 8 << 20;
 const MAX_REQUEST_JSON_BYTES: usize = 32 << 20;
+static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) struct CheckpointRegistration {
+    pub(crate) root: url::Url,
+    runtime: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+}
+
+impl CheckpointRegistration {
+    fn register(
+        runtime: Arc<datafusion::execution::runtime_env::RuntimeEnv>,
+        root: url::Url,
+        store: Arc<dyn ObjectStore>,
+    ) -> Result<Self, OperationFailure> {
+        if let Some(previous) = runtime.register_object_store(&root, store) {
+            runtime.register_object_store(&root, previous);
+            return Err(OperationFailure::malformed_response());
+        }
+        Ok(Self { root, runtime })
+    }
+}
+
+impl Drop for CheckpointRegistration {
+    fn drop(&mut self) {
+        let _ = self.runtime.deregister_object_store(&self.root);
+    }
+}
 
 #[derive(Deserialize)]
 pub(crate) struct StagedObject {
@@ -77,7 +104,7 @@ impl StagedAuthority {
         session: &datafusion::prelude::SessionContext,
         table_uri: &str,
         staged_json: &str,
-    ) -> Result<url::Url, OperationFailure> {
+    ) -> Result<CheckpointRegistration, OperationFailure> {
         if staged_json.len() > MAX_REQUEST_JSON_BYTES {
             return Err(OperationFailure::malformed_response());
         }
@@ -125,6 +152,13 @@ impl StagedAuthority {
         }
         let mut digest = Sha256::new();
         digest.update(table_uri.as_bytes());
+        // A replacement must not overwrite the live table's registration before admission.
+        let nonce = NEXT_NAMESPACE
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| OperationFailure::malformed_response())?;
+        digest.update(nonce.to_le_bytes());
         let namespace = hex_digest(&digest.finalize());
         let root = url::Url::parse(&format!("memory://{namespace}/table/"))
             .map_err(|_| OperationFailure::malformed_response())?;
@@ -173,9 +207,8 @@ impl StagedAuthority {
             return Err(OperationFailure::malformed_response());
         }
         let ordinary: Arc<dyn ObjectStore> = store.clone();
-        session
-            .runtime_env()
-            .register_object_store(origin.as_ref(), ordinary.clone());
+        let registration =
+            CheckpointRegistration::register(session.runtime_env(), root, ordinary.clone())?;
         let mut registry = JsonLogStorageRegistry::default();
         registry.register(origin, ordinary, Arc::new(Self { logs, sidecars }));
         let state = session.state_ref();
@@ -186,7 +219,7 @@ impl StagedAuthority {
             .set_extension(Arc::new(ParquetFileReaderFactoryResolver::new(Arc::new(
                 DefaultParquetFileReaderFactory::new(store),
             ))));
-        Ok(root)
+        Ok(registration)
     }
 
     fn object(&self, path: &str) -> Result<&LogObject, OperationFailure> {
@@ -737,35 +770,360 @@ impl AdmittedJsonLogStorage for StagedAuthority {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, Weak};
+
     use datafusion::arrow::array::{Int64Array, StringArray};
     use datafusion::arrow::datatypes::DataType;
+    use datafusion::execution::object_store::{DefaultObjectStoreRegistry, ObjectStoreRegistry};
+    use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+    use datafusion::prelude::SessionContext;
+    use object_store::ObjectStore;
     use sha2::Digest;
+
+    #[derive(Debug, Default)]
+    struct FailingSchema {
+        inner: datafusion::catalog::memory::MemorySchemaProvider,
+        registration: AtomicBool,
+        after_removal: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl datafusion::catalog::SchemaProvider for FailingSchema {
+        fn table_names(&self) -> Vec<String> {
+            datafusion::catalog::SchemaProvider::table_names(&self.inner)
+        }
+        async fn table(
+            &self,
+            name: &str,
+        ) -> datafusion::common::Result<Option<Arc<dyn datafusion::catalog::TableProvider>>>
+        {
+            datafusion::catalog::SchemaProvider::table(&self.inner, name).await
+        }
+        fn table_exist(&self, name: &str) -> bool {
+            datafusion::catalog::SchemaProvider::table_exist(&self.inner, name)
+        }
+        fn register_table(
+            &self,
+            name: String,
+            table: Arc<dyn datafusion::catalog::TableProvider>,
+        ) -> datafusion::common::Result<Option<Arc<dyn datafusion::catalog::TableProvider>>>
+        {
+            if name == "fixture" && self.registration.swap(false, Ordering::Relaxed) {
+                return Err(datafusion::error::DataFusionError::Execution(
+                    "injected registration failure".to_owned(),
+                ));
+            }
+            datafusion::catalog::SchemaProvider::register_table(&self.inner, name, table)
+        }
+        fn deregister_table(
+            &self,
+            name: &str,
+        ) -> datafusion::common::Result<Option<Arc<dyn datafusion::catalog::TableProvider>>>
+        {
+            let removed = datafusion::catalog::SchemaProvider::deregister_table(&self.inner, name)?;
+            if name == "fixture" && self.after_removal.swap(false, Ordering::Relaxed) {
+                return Err(datafusion::error::DataFusionError::Execution(
+                    "injected failure after removal".to_owned(),
+                ));
+            }
+            Ok(removed)
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_catalog_swap_restores_the_provider_and_registration() {
+        let mut engine = crate::WasmDataFusionEngine::new();
+        let schema = Arc::new(FailingSchema::default());
+        engine
+            .ctx
+            .catalog("datafusion")
+            .unwrap()
+            .register_schema("public", schema.clone())
+            .unwrap();
+        let staged = serde_json::to_string(&fixture_objects("canonical-checkpoint-tail")).unwrap();
+        let uri = "https://example.test/catalog-rollback/";
+        engine
+            .open_canonical_checkpoint_table("fixture".to_owned(), uri, Some(7), &staged)
+            .await
+            .unwrap();
+        let origin = engine.checkpoint_tables.lock().unwrap()["fixture"]
+            .0
+            .root
+            .clone();
+        for failure in [&schema.registration, &schema.after_removal] {
+            failure.store(true, Ordering::Relaxed);
+            engine
+                .open_canonical_checkpoint_table("fixture".to_owned(), uri, Some(5), &staged)
+                .await
+                .unwrap_err();
+            assert!(engine
+                .ctx
+                .runtime_env()
+                .object_store_registry
+                .get_store(&origin)
+                .is_ok());
+            let (_, batches) = engine
+                .sql_to_record_batches("SELECT id FROM fixture ORDER BY id")
+                .await
+                .unwrap();
+            assert_eq!(
+                batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+                4
+            );
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct TrackedStores {
+        inner: DefaultObjectStoreRegistry,
+        stores: Mutex<Vec<Weak<dyn ObjectStore>>>,
+    }
+
+    impl TrackedStores {
+        fn live(&self) -> usize {
+            self.stores
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|store| store.strong_count() > 0)
+                .count()
+        }
+    }
+
+    impl ObjectStoreRegistry for TrackedStores {
+        fn register_store(
+            &self,
+            url: &url::Url,
+            store: Arc<dyn ObjectStore>,
+        ) -> Option<Arc<dyn ObjectStore>> {
+            self.stores.lock().unwrap().push(Arc::downgrade(&store));
+            self.inner.register_store(url, store)
+        }
+
+        fn deregister_store(
+            &self,
+            url: &url::Url,
+        ) -> datafusion::common::Result<Arc<dyn ObjectStore>> {
+            self.inner.deregister_store(url)
+        }
+
+        fn get_store(&self, url: &url::Url) -> datafusion::common::Result<Arc<dyn ObjectStore>> {
+            self.inner.get_store(url)
+        }
+    }
+
+    fn fixture_objects(name: &str) -> Vec<serde_json::Value> {
+        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../apps/axon-web/tests/fixtures")
+            .join(name);
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.join("fixture-manifest.json")).unwrap())
+                .unwrap();
+        manifest["objects"].as_array().unwrap().iter().map(|object| {
+            let path = object["relative_path"].as_str().unwrap();
+            serde_json::json!({
+                "relative_path": path, "sha256": object["sha256"], "size_bytes": object["size_bytes"],
+                "last_modified_ms": 1_704_067_200_000i64,
+                "bytes": std::fs::read(fixture.join("table").join(path)).unwrap(),
+            })
+        }).collect()
+    }
+
+    #[tokio::test]
+    async fn canonical_stores_release_after_disposal_and_failed_preparation() {
+        let tracker = Arc::new(TrackedStores::default());
+        let mut engine = crate::WasmDataFusionEngine::new();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(engine.memory_pool.clone())
+            .with_object_store_registry(tracker.clone())
+            .build()
+            .unwrap();
+        engine.ctx = SessionContext::new_with_config_rt(
+            engine.ctx.state().config().clone(),
+            Arc::new(runtime),
+        );
+        let mut objects = fixture_objects("canonical-checkpoint-tail");
+        let padding = vec![255u8; 6 << 20];
+        objects.push(serde_json::json!({
+            "relative_path": "unused-budget-padding.bin", "size_bytes": padding.len(),
+            "sha256": super::hex_digest(&sha2::Sha256::digest(&padding)),
+            "last_modified_ms": 1_704_067_200_000i64, "bytes": padding,
+        }));
+        let staged = serde_json::to_string(&objects).unwrap();
+        let missing_tail = serde_json::to_string(
+            &objects
+                .iter()
+                .filter(|object| object["relative_path"] != "_delta_log/00000000000000000006.json")
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        for attempt in 0..4 {
+            engine
+                .open_canonical_checkpoint_table(
+                    "fixture".to_owned(),
+                    &format!("https://example.test/success-{attempt}/"),
+                    Some(7),
+                    &staged,
+                )
+                .await
+                .unwrap();
+            assert_eq!(tracker.live(), 1);
+            assert!(engine.deregister_table("fixture").unwrap());
+            assert_eq!(tracker.live(), 0, "disposed table retains a staged store");
+            engine
+                .open_canonical_checkpoint_table(
+                    "fixture".to_owned(),
+                    &format!("https://example.test/failure-{attempt}/"),
+                    Some(7),
+                    &missing_tail,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                tracker.live(),
+                0,
+                "failed preparation retains a staged store"
+            );
+        }
+        assert!(engine
+            .ctx
+            .state()
+            .config()
+            .get_extension::<datafusion_executor::log_storage::JsonLogStorageRegistry>()
+            .is_none());
+        assert!(engine
+            .ctx
+            .state()
+            .config()
+            .get_extension::<datafusion_datasource_parquet::ParquetFileReaderFactoryResolver>()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn canonical_replacement_preserves_old_store_until_commit() {
+        let tracker = Arc::new(TrackedStores::default());
+        let mut engine = crate::WasmDataFusionEngine::new();
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(engine.memory_pool.clone())
+            .with_object_store_registry(tracker.clone())
+            .build()
+            .unwrap();
+        engine.ctx = SessionContext::new_with_config_rt(
+            engine.ctx.state().config().clone(),
+            Arc::new(runtime),
+        );
+        let objects = fixture_objects("canonical-checkpoint-tail");
+        let staged = serde_json::to_string(&objects).unwrap();
+        let uri = "https://example.test/table/";
+        engine
+            .open_canonical_checkpoint_table("fixture".to_owned(), uri, Some(7), &staged)
+            .await
+            .unwrap();
+        let original = tracker.stores.lock().unwrap()[0].clone();
+        let mut clone = engine.clone();
+        engine
+            .open_canonical_checkpoint_table_with_cancellation(
+                "fixture".to_owned(),
+                uri,
+                Some(5),
+                &staged,
+                || true,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(tracker.live(), 1);
+        assert!(original.upgrade().is_some());
+        let (_, batches) = clone
+            .sql_to_record_batches("SELECT id FROM fixture ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            4
+        );
+        let missing = serde_json::to_string(
+            &objects
+                .iter()
+                .filter(|object| object["relative_path"] != "_delta_log/00000000000000000006.json")
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        engine
+            .open_canonical_checkpoint_table(
+                "fixture".to_owned(),
+                "https://example.test/failed/",
+                Some(7),
+                &missing,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(tracker.live(), 1);
+        engine
+            .open_canonical_checkpoint_table("fixture".to_owned(), uri, Some(5), &staged)
+            .await
+            .unwrap();
+        assert!(original.upgrade().is_none());
+        assert_eq!(tracker.live(), 1);
+        let (_, batches) = clone
+            .sql_to_record_batches("SELECT id FROM fixture ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            5
+        );
+        engine
+            .open_canonical_checkpoint_table(
+                "other".to_owned(),
+                "https://example.test/other/",
+                Some(7),
+                &staged,
+            )
+            .await
+            .unwrap();
+        assert_eq!(tracker.live(), 2);
+        assert!(clone.deregister_table("fixture").unwrap());
+        assert_eq!(tracker.live(), 1);
+        let (_, batches) = engine
+            .sql_to_record_batches("SELECT id FROM other ORDER BY id")
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(|batch| batch.num_rows()).sum::<usize>(),
+            4
+        );
+        drop(engine);
+        assert_eq!(tracker.live(), 1);
+        drop(clone);
+        assert_eq!(tracker.live(), 0);
+    }
+
+    #[test]
+    fn registration_collision_preserves_the_previous_store() {
+        let runtime = Arc::new(RuntimeEnvBuilder::new().build().unwrap());
+        let root = url::Url::parse("memory://collision/table/").unwrap();
+        let first: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let guard =
+            super::CheckpointRegistration::register(runtime.clone(), root.clone(), first.clone())
+                .unwrap();
+        assert!(super::CheckpointRegistration::register(
+            runtime.clone(),
+            root.clone(),
+            Arc::new(object_store::memory::InMemory::new())
+        )
+        .is_err());
+        assert!(Arc::ptr_eq(
+            &runtime.object_store_registry.get_store(&root).unwrap(),
+            &first
+        ));
+        drop(guard);
+        assert!(runtime.object_store_registry.get_store(&root).is_err());
+    }
 
     #[tokio::test]
     async fn canonical_facade_queries_partitioned_checkpoint_tail() {
-        let fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../apps/axon-web/public/fixtures/prod-like");
-        let manifest: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(fixture.join("delta-log-manifest.json")).unwrap(),
-        )
-        .unwrap();
-        let objects = manifest["objects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .chain(manifest["data_files"].as_array().unwrap())
-            .map(|object| {
-                let path = object["relative_path"].as_str().unwrap();
-                let bytes = std::fs::read(fixture.join("table").join(path)).unwrap();
-                serde_json::json!({
-                    "relative_path": path,
-                    "sha256": super::hex_digest(&sha2::Sha256::digest(&bytes)),
-                    "size_bytes": bytes.len(),
-                    "last_modified_ms": 1_704_067_200_000i64,
-                    "bytes": bytes,
-                })
-            })
-            .collect::<Vec<_>>();
+        let objects = fixture_objects("canonical-checkpoint-partitioned");
         let staged = serde_json::to_string(&objects).unwrap();
         let mut engine = crate::WasmDataFusionEngine::new();
         let version = engine
