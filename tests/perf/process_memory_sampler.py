@@ -6,6 +6,7 @@ The child keeps its context alive until the final marker is acknowledged in
 AXON_QUALIFICATION_ACKS. Cadence is provisional until overhead is measured.
 """
 import argparse
+from contextlib import nullcontext
 import ctypes
 import errno
 import functools
@@ -14,6 +15,7 @@ import math
 import os
 from pathlib import Path
 import resource
+import select
 import signal
 import statistics
 import subprocess
@@ -27,6 +29,130 @@ def linux_stat(line, boot_id):
     fields = line[end + 1:].split()
     return dict(pid=pid, ppid=int(fields[1]), comm=line[line.index("(") + 1:end],
                 identity=f"{boot_id}:{pid}:{fields[19]}", state=fields[0], num_threads=int(fields[17]))
+
+
+class LinuxDisappearanceTrace:
+    """Bounded lifetime evidence only; never supplies memory or ownership."""
+    def __init__(self, boot_id, known):
+        self.boot_id = boot_id
+        self.candidates = {int(identity.split(":")[1]) for identity in known}
+        self.known = set(known)
+        self.rows, self.fds = {}, {}
+        self.attempts = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        error = None
+        for fd in self.fds.values():
+            try:
+                os.close(fd)
+            except OSError as failure:
+                error = failure
+        self.fds.clear()
+        if error is not None:
+            raise error
+
+    @staticmethod
+    def read(path, tasks=False):
+        result = dict(path=str(path), read_started_ns=time.monotonic_ns())
+        try:
+            result["tasks" if tasks else "stat"] = sorted(p.name for p in path.iterdir()) if tasks else path.read_text()
+        except OSError as error:
+            result.update(type=type(error).__name__, errno=error.errno, error=str(error))
+        result["read_finished_ns"] = time.monotonic_ns()
+        return result
+
+    def observe(self, record, line, at_ns):
+        pid, identity = record["pid"], record["identity"]
+        if pid in self.rows:
+            return
+        if len(self.rows) >= 4096:
+            raise ValueError("diagnostic enumeration budget exceeded")
+        row = dict(identity=identity, pid=pid, ppid=record["ppid"], enumeration_stat=line,
+                   enumerated_at_ns=at_ns, identity_bound=False)
+        self.rows[pid] = row
+        if identity not in self.known and record["ppid"] not in self.candidates:
+            row["binding_error"] = "not an enumerated owned-tree candidate"
+            return
+        self.candidates.add(pid)
+        if self.attempts >= 128:
+            row["descriptor_budget_exceeded"] = True
+            return
+        self.attempts += 1
+        row["pidfd_open_started_ns"] = time.monotonic_ns()
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError as error:
+            row["binding_error"] = dict(type=type(error).__name__, errno=error.errno, error=str(error),
+                                        at_ns=time.monotonic_ns())
+            return
+        row["pidfd_opened_at_ns"] = time.monotonic_ns()
+        try:
+            binding = self.read(Path(f"/proc/{pid}/stat"))
+            row["binding_read"] = binding
+            if "stat" not in binding:
+                row["binding_error"] = binding
+                return
+            row["binding_stat"] = binding["stat"]
+            try:
+                current = linux_stat(binding["stat"], self.boot_id)
+            except (ValueError, IndexError) as error:
+                row["binding_error"] = str(error)
+                return
+            if current["identity"] != identity or current["pid"] != pid:
+                row["binding_error"] = "identity changed after pidfd acquisition"
+                return
+            row["identity_bound"] = True
+            self.fds[identity] = fd
+        finally:
+            if not row["identity_bound"]:
+                os.close(fd)
+
+    def evidence(self, record):
+        row = self.rows[record["pid"]]
+        if row["identity"] != record["identity"]:
+            raise ValueError("diagnostic enumeration identity changed")
+        parent = self.rows.get(record["ppid"])
+        row["parent_enumeration"] = (dict(stat=parent["enumeration_stat"], identity=parent["identity"],
+                                           at_ns=parent["enumerated_at_ns"]) if parent else None)
+        return row
+
+    def failed_read(self, record, error):
+        row = self.evidence(record)
+        row["first_state_error"] = dict(type=type(error).__name__, errno=getattr(error, "errno", None),
+                                       path=f'/proc/{record["pid"]}/stat', error=str(error),
+                                       at_ns=time.monotonic_ns())
+        if not isinstance(error, OSError) or error.errno != errno.ENOENT:
+            return
+        parent = self.read(Path(f'/proc/{record["ppid"]}/stat'))
+        parent["identity_matches_enumeration"] = False
+        if "stat" in parent:
+            try:
+                current = linux_stat(parent["stat"], self.boot_id)
+                parent["identity"] = current["identity"]
+                parent["identity_matches_enumeration"] = bool(row["parent_enumeration"] and
+                    current["identity"] == row["parent_enumeration"]["identity"])
+            except (ValueError, IndexError) as failure:
+                parent["parse_error"] = str(failure)
+        row["parent_reread"] = parent
+        row["absence_checks"] = []
+        for _ in range(2):
+            check = dict(started_ns=time.monotonic_ns(), pidfd_events=None)
+            fd = self.fds.get(record["identity"])
+            if fd is not None:
+                poll = select.poll()
+                try:
+                    poll.register(fd, select.POLLIN)
+                    check["pidfd_events"] = poll.poll(0)
+                except OSError as failure:
+                    check["pidfd_error"] = dict(errno=failure.errno, error=str(failure))
+            check["poll_finished_ns"] = time.monotonic_ns()
+            check["reads"] = [self.read(Path(f'/proc/{record["pid"]}/stat')),
+                              self.read(Path(f'/proc/{record["pid"]}/task'), tasks=True)]
+            check["finished_ns"] = time.monotonic_ns()
+            row["absence_checks"].append(check)
 
 
 def mac_ps(line):
@@ -200,7 +326,7 @@ def estimates(cycles, intervals, period_ns, command_launch_ns, required_browser_
         results.append(dict(execution_id=interval["execution_id"], peak_scope="command launch through retained end", metrics=metrics))
     return results
 
-def snapshot(boot_id, ps_cost=None, identity_pids=(), identity_root=None):
+def snapshot(boot_id, ps_cost=None, identity_pids=(), identity_root=None, trace=None):
     if sys.platform == "darwin":
         env = dict(os.environ, LC_ALL="C")
         started = time.monotonic_ns()
@@ -228,7 +354,12 @@ def snapshot(boot_id, ps_cost=None, identity_pids=(), identity_root=None):
         if not path.name.isdigit():
             continue
         try:
-            records.append(linux_stat((path / "stat").read_text(), boot_id))
+            line = (path / "stat").read_text()
+            at_ns = time.monotonic_ns() if trace is not None else None
+            record = linux_stat(line, boot_id)
+            records.append(record)
+            if trace is not None:
+                trace.observe(record, line, at_ns)
         except FileNotFoundError:
             continue
         except (OSError, ValueError) as error:
@@ -275,6 +406,8 @@ def verify_raw_memory(directory, result):
     """Recompute receipts; older samples lacking raw evidence cannot qualify."""
     try:
         directory = Path(directory)
+        if result.get("diagnostic_only") or result.get("measurement_mode") == "linux-disappearance-diagnostic" or (directory / "diagnostics.jsonl").exists():
+            raise ValueError("diagnostic evidence cannot qualify memory")
         read_rows = lambda name: [json.loads(line) for line in (directory / name).read_text().splitlines()]
         cycles = read_rows("samples.jsonl")
         markers, acks = read_rows("markers.jsonl"), read_rows("acks.jsonl")
@@ -330,7 +463,7 @@ def verify_raw_memory(directory, result):
         raise ValueError("memory raw verification: " + str(error)) from error
 
 
-def memory(record, browsers):
+def memory(record, browsers, trace=None):
     if sys.platform == 'darwin':
         try:
             current = mac_process_info(record['pid'], include_memory=True)
@@ -366,6 +499,8 @@ def memory(record, browsers):
             rss, pss, source = linux_memory_values(record)
             record.update(rss_bytes=rss, pss_bytes=pss, memory_source=source)
         except (OSError, ValueError, KeyError, IndexError) as error:
+            if trace is not None and "stat_before" not in raw:
+                trace.failed_read(record, error)
             record.update(rss_bytes=None, pss_bytes=None, memory_error=type(error).__name__ + ": " + str(error))
         finally:
             raw["read_finished_ns"] = time.monotonic_ns()
@@ -383,6 +518,9 @@ def validate_timing(interval_ms, timeout_seconds, drain_seconds):
 
 
 def run(args):
+    diagnostic = getattr(args, "linux_disappearance_diagnostic", False)
+    if diagnostic and (sys.platform != "linux" or not hasattr(os, "pidfd_open")):
+        raise ValueError("disappearance diagnostic requires Linux pidfd_open")
     if sys.platform not in ("linux", "darwin"):
         raise ValueError("only Linux and macOS are qualified sampler targets")
     validate_timing(args.interval_ms, args.timeout_seconds, args.drain_seconds)
@@ -412,13 +550,15 @@ def run(args):
             raise ValueError('exclusive runtime already running or inventory incomplete')
     start = time.monotonic()
     usage_start = resource.getrusage(resource.RUSAGE_SELF)
-    with (args.output / "stdout.log").open("xb") as stdout, (args.output / "stderr.log").open("xb") as stderr, (args.output / "samples.jsonl").open("x") as samples, marker_path.open() as marker_stream:
+    with (args.output / "stdout.log").open("xb") as stdout, (args.output / "stderr.log").open("xb") as stderr, (args.output / "samples.jsonl").open("x") as samples, marker_path.open() as marker_stream, ((args.output / "diagnostics.jsonl").open("x") if diagnostic else nullcontext()) as diagnostics:
         command_launch_ns = time.monotonic_ns()
         try:
             child = subprocess.Popen(args.command, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
         except OSError as error:
             failure = dict(argv=args.command, child_exit_status=None, errors=[type(error).__name__ + ": " + str(error)],
                            command_launch_ns=command_launch_ns, methodology_accepted=False)
+            if diagnostic:
+                failure.update(diagnostic_only=True, measurement_mode="linux-disappearance-diagnostic")
             (args.output / "result.json").write_text(json.dumps(failure, indent=2) + "\n")
             return 1
         root = None
@@ -438,11 +578,17 @@ def run(args):
             known.add(root["identity"])
             while True:
                 cycle_start = time.monotonic_ns()
-                table, table_errors = snapshot(boot, ps_cost, known_pids, owned_root)
-                selected = owned_processes(table, known, owned_root)
-                known_pids.update(p["pid"] for p in selected)
-                relevant_errors = [e for e in table_errors if e["pid"] in known_pids]
-                records = [memory(p, browser_names) for p in selected]
+                with LinuxDisappearanceTrace(boot, known) if diagnostic else nullcontext() as trace:
+                    table, table_errors = snapshot(boot, ps_cost, known_pids, owned_root, trace)
+                    selected = owned_processes(table, known, owned_root)
+                    known_pids.update(p["pid"] for p in selected)
+                    relevant_errors = [e for e in table_errors if e["pid"] in known_pids]
+                    records = [memory(p, browser_names, trace) for p in selected]
+                    diagnostic_rows = [trace.evidence(p) for p in selected] if trace is not None else []
+                if diagnostics is not None:
+                    diagnostics.write(json.dumps(dict(cycle_start_ns=cycle_start, processes=diagnostic_rows,
+                                                       pidfd_attempts=trace.attempts)) + "\n")
+                    diagnostics.flush()
                 marker_pending += marker_stream.read()
                 while "\n" in marker_pending:
                     line, marker_pending = marker_pending.split("\n", 1)
@@ -533,6 +679,8 @@ def run(args):
                   scope="sampled owned-process cycle aggregates; optional private macOS runtime root includes launchd helpers; RSS sums double-count shared pages; Linux PSS preferred; known-browser subtotal is incomplete attribution; per-worker RSS unavailable",
                   limitations="descendants born and orphaned between samples may be unobservable unless included by the exclusive runtime root; peaks remain sampled",
                   methodology_accepted=False)
+    if diagnostic:
+        result.update(diagnostic_only=True, measurement_mode="linux-disappearance-diagnostic")
     cycles = [json.loads(line) for line in (args.output / "samples.jsonl").read_text().splitlines()]
     result["estimates"] = estimates(cycles, intervals, int(args.interval_ms * 1_000_000), command_launch_ns, required_roles)
     durations = sorted(c["duration_ns"] for c in cycles)
@@ -557,6 +705,8 @@ if __name__ == "__main__":
     parser.add_argument("--browser-executable", action="append", default=[])
     parser.add_argument("--owned-executable-root", type=Path)
     parser.add_argument("--required-browser-executable", action="append", default=[])
+    parser.add_argument("--linux-disappearance-diagnostic", action="store_true",
+                        help="retain Linux lifetime evidence separately; output cannot qualify measurements")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     if options.command[:1] == ["--"]:

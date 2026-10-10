@@ -166,6 +166,30 @@ browser and Node paths plus the owned server/sampler scripts. Preexisting
 matching processes block launch. Survivors fail the arm and are terminated
 using PID file descriptors after checking their recorded start time.
 
+### Linux disappeared-process investigation
+
+`process_memory_sampler.py --linux-disappearance-diagnostic` is a Linux-only
+investigation mode requiring `os.pidfd_open`. Use the existing sampler command
+with this flag before OUTPUT, under a newly frozen diagnostic manifest. Retain
+failed trials. The current investigation permits at most one new Firefox run.
+
+The separate `diagnostics.jsonl` binds each sampling cycle and process identity
+to raw enumeration stat/time, pidfd acquisition and a subsequent identity read,
+the same enumeration's parent identity, and any first-state-read failure. Exact
+ENOENT on that first stat read additionally retains two ordered stat/task checks
+and pidfd readiness. Readiness is an exit notification; it supplies no memory
+value. Failed binding, out-of-order new descendants, PID reuse, descriptor
+limits, and unavailable reads remain explicit evidence gaps. Missing RSS/PSS
+stay unavailable, and ordinary samples and aggregate rules retain their schema.
+
+Each cycle limits pidfd attempts to 128, including failed opens, deduplicates
+PIDs, and closes its descriptors even on failure. Enumeration is bounded to
+4,096 records. Default sampling opens no diagnostic descriptors. Diagnostic
+results/streams and campaign commands containing the flag are rejected by the
+qualification readers. A successful diagnostic command is not memory admission.
+Real Linux child-lifecycle tests, independent trace review, a defensible
+measurement rule and new overhead validation remain required before admission.
+
 The collector fsyncs running status and each completed pair. SIGINT/SIGTERM
 wait for owned guard cleanup before retaining failed status and a partial seal;
 hard SIGKILL can only leave a running receipt, which analysis rejects.

@@ -16,6 +16,9 @@ def pair_schedule(seed):
 
 
 def validate_plan(plan):
+    if (plan.get("diagnostic_only") or plan.get("measurement_mode") == "linux-disappearance-diagnostic"
+        or any("--linux-disappearance-diagnostic" in spec.get("argv", []) for spec in plan.get("commands", {}).values())):
+        raise ValueError("diagnostic plans cannot qualify a study")
     required = {"schema_version": 1, "pair_count": 100, "order_seed": 2026091401,
                 "cell": "checkpoint-tail-latest-7", "cache_state": "fresh-browser-process-profile",
                 "measurement_scope": "public-dom-query-overhead"}
@@ -157,6 +160,8 @@ def observation_environment(spec, path):
 
 def validate_memory(memory, execution_id, contract):
     """Reject incomplete Linux sampler receipts; zero remains an absolute value."""
+    if memory.get("diagnostic_only") or memory.get("measurement_mode") == "linux-disappearance-diagnostic":
+        raise ValueError("diagnostic evidence cannot qualify memory")
     if type(memory.get("child_exit_status")) is not int or memory["child_exit_status"] != 0 or memory.get("timed_out") is not False or any(memory.get(k) != [] for k in ("errors", "survivors_at_drain_deadline", "cleanup_remaining")):
         raise ValueError("memory sampler execution or cleanup failed")
     for name in ("argv", "platform", "interval_ms", "timeout_seconds", "drain_seconds",
@@ -185,6 +190,8 @@ def validate_memory(memory, execution_id, contract):
 
 
 def verify_memory(path, plan):
+    if (path / "memory/diagnostics.jsonl").exists():
+        raise ValueError("diagnostic evidence cannot qualify memory")
     retained = list(path.glob("results/*/retained-interval.json"))
     if len(retained) != 1:
         raise ValueError("memory requires exactly one browser retained receipt")
