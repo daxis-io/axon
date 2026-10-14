@@ -190,6 +190,48 @@ qualification readers. A successful diagnostic command is not memory admission.
 Real Linux child-lifecycle tests, independent trace review, a defensible
 measurement rule and new overhead validation remain required before admission.
 
+### Linux cgroup charge proposal
+
+`process_memory_sampler.py --linux-cgroup-parent /sys/fs/cgroup/NEW_PARENT
+--linux-cgroup-launcher /ABSOLUTE/PINNED_LAUNCHER ...` adds the separate
+`linux-cgroup-v2-charge-v1` proposal. The parent must be a fresh, already memory
+enabled, unpopulated direct child of the single cgroup-v2 root. The module does
+not enable controllers in shared ancestors. Build `linux_cgroup_launcher.c`
+with the frozen host compiler; Linux x86_64, root, clone3 and a private mount
+namespace are required. There is no migration fallback.
+
+The workload is born in an exclusive group, drops to UID/GID 65534 with no
+capabilities and a read-only cgroup view, and receives fresh writable HOME/TMP
+and output paths. Preexisting processes with that UID reject the run. Use an
+additive readable browser runtime; `/root/.cache` is inaccessible to this UID.
+The controller, sampler and native helper stay outside the measured group.
+
+`linux_cgroup_v2_charge_bytes` includes charged anonymous, file-cache and kernel
+memory. Shared pages remain charged to their instantiating cgroup; this metric
+does not replace RSS/PSS or reconstruct their missing values. The kernel peak
+covers clone request through a synchronous peak read after the retained-end
+marker and before ACK. Retained current median requires ten complete cycles
+over the existing five-second, same-writer context-hold protocol. Cleanup and
+post-ACK peak reads are excluded from that peak. Raw reads bind leaf/parent,
+boot/kernel/mount, launch binary, command, environment and individual clocks.
+
+Cancellation latches signals through cleanup and durable atomic result writing.
+Failed runs kill and census the exact owned group, reap the helper and remove
+only the empty kernel directory. Source, results and failed receipts remain.
+The parent may temporarily retain one dying cgroup after removal; its raw
+census is recorded, with no visible descendants or remaining processes.
+
+`qualification_pairs.verify_cgroup_proposal_memory` checks frozen verifier,
+sampler, module and launcher-source bytes, launcher binary, the full run
+contract, raw marker/ACK protocol and removal proof. It returns only
+`verified-proposal`. Legacy memory admission and campaigns reject this method;
+proposal evidence cannot contain `measurement.json` or `pairs.jsonl`.
+Run `python -B -m unittest test_linux_cgroup_memory` from `tests/perf`. Native
+cases additionally require fresh `AXON_CGROUP_TEST_PARENT`, pinned
+`AXON_CGROUP_TEST_LAUNCHER`, and a new retained `AXON_CGROUP_TEST_RECEIPTS` root.
+Independent kernel/host proof and new control/candidate baselines remain
+required before accepting this methodology or starting overhead qualification.
+
 The collector fsyncs running status and each completed pair. SIGINT/SIGTERM
 wait for owned guard cleanup before retaining failed status and a partial seal;
 hard SIGKILL can only leave a running receipt, which analysis rejects.

@@ -5,6 +5,8 @@ import math
 import random
 from pathlib import Path
 
+CGROUP_RUN_FIELDS = ("platform", "interval_ms", "timeout_seconds", "drain_seconds", "browser_executable_allowlist",
+                     "required_browser_executables", "exclusive_executable_root")
 
 def pair_schedule(seed):
     if type(seed) is not int or not 0 <= seed < 2**32:
@@ -16,6 +18,10 @@ def pair_schedule(seed):
 
 
 def validate_plan(plan):
+    if (plan.get("memory_contract", {}).get("memory_method", "").startswith("linux-cgroup")
+        or any(any(isinstance(a, str) and a.split("=", 1)[0] in ("--linux-cgroup-parent", "--linux-cgroup-launcher") for a in spec.get("argv", []))
+               for spec in plan.get("commands", {}).values())):
+        raise ValueError("cgroup proposal cannot qualify a campaign")
     if (plan.get("diagnostic_only") or plan.get("measurement_mode") == "linux-disappearance-diagnostic"
         or any("--linux-disappearance-diagnostic" in spec.get("argv", []) for spec in plan.get("commands", {}).values())):
         raise ValueError("diagnostic plans cannot qualify a study")
@@ -160,6 +166,8 @@ def observation_environment(spec, path):
 
 def validate_memory(memory, execution_id, contract):
     """Reject incomplete Linux sampler receipts; zero remains an absolute value."""
+    if "memory_method" in memory or any(k.startswith("cgroup_") for k in memory) or "memory_method" in contract:
+        raise ValueError("cgroup proposal cannot qualify legacy memory")
     if memory.get("diagnostic_only") or memory.get("measurement_mode") == "linux-disappearance-diagnostic":
         raise ValueError("diagnostic evidence cannot qualify memory")
     if type(memory.get("child_exit_status")) is not int or memory["child_exit_status"] != 0 or memory.get("timed_out") is not False or any(memory.get(k) != [] for k in ("errors", "survivors_at_drain_deadline", "cleanup_remaining")):
@@ -190,6 +198,8 @@ def validate_memory(memory, execution_id, contract):
 
 
 def verify_memory(path, plan):
+    if (path/"memory/native-launch.json").exists() or (path/"memory/launch-binding.json").exists():
+        raise ValueError("cgroup proposal cannot qualify legacy memory")
     if (path / "memory/diagnostics.jsonl").exists():
         raise ValueError("diagnostic evidence cannot qualify memory")
     retained = list(path.glob("results/*/retained-interval.json"))
@@ -206,6 +216,38 @@ def verify_memory(path, plan):
     namespace = {"__name__": "qualification_memory_sampler", "__file__": str(source)}
     exec(compile(code, str(source), "exec"), namespace)
     namespace["verify_raw_memory"](path / "memory", result)
+
+
+def verify_cgroup_proposal_memory(path, plan):
+    """Verify a proposal receipt separately; it cannot produce measurement.json."""
+    contract = plan.get("memory_contract", {})
+    if contract.get("memory_method") != "linux-cgroup-v2-charge-v1" or contract.get("methodology_accepted") is not False:
+        raise ValueError("cgroup proposal contract mismatch")
+    directory = Path(path)/"memory"
+    if (Path(path)/"measurement.json").exists() or (Path(path)/"pairs.jsonl").exists():
+        raise ValueError("cgroup proposal cannot contain campaign admission artifacts")
+    result = json.loads((directory/"result.json").read_text())
+    root = Path(__file__).parent
+    checked = {}
+    for role, name in (("verifier", "qualification_pairs.py"), ("cgroup", "linux_cgroup_memory.py"), ("sampler", "process_memory_sampler.py"),
+                       ("launcher_source", "linux_cgroup_launcher.c")):
+        code = (root/name).read_bytes()
+        if hashlib.sha256(code).hexdigest() != plan.get("analysis_sha256", {}).get(role):
+            raise ValueError(f"cgroup {role} source identity mismatch")
+        checked[role] = code
+    if result.get("launch_binding", {}).get("launcher_sha256") != plan.get("analysis_sha256", {}).get("launcher"):
+        raise ValueError("cgroup native launcher identity mismatch")
+    binding = result.get("launch_binding", {})
+    if (any(binding.get(k) != contract.get(k) for k in ("command", "environment"))
+        or result.get("cgroup_controller") != contract.get("controller")
+        or binding.get("launcher") != contract.get("launcher")
+        or {k:result.get(k) for k in CGROUP_RUN_FIELDS} != contract.get("run")):
+        raise ValueError("cgroup launch/controller differs from frozen proposal")
+    sampler = {"__name__":"qualification_checked_sampler", "__file__":str(root/"process_memory_sampler.py")}
+    exec(compile(checked["sampler"], sampler["__file__"], "exec"), sampler)
+    namespace = {"__name__": "qualification_cgroup_proposal", "__file__": str(root/"linux_cgroup_memory.py")}
+    exec(compile(checked["cgroup"], namespace["__file__"], "exec"), namespace)
+    return namespace["verify_raw_memory"](directory, result, sampler)
 
 
 def evidence_hashes(root):

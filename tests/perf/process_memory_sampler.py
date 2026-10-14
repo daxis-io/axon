@@ -406,10 +406,13 @@ def verify_raw_memory(directory, result):
     """Recompute receipts; older samples lacking raw evidence cannot qualify."""
     try:
         directory = Path(directory)
+        if "memory_method" in result or (directory/"native-launch.json").exists():
+            raise ValueError("cgroup proposal cannot qualify legacy memory")
         if result.get("diagnostic_only") or result.get("measurement_mode") == "linux-disappearance-diagnostic" or (directory / "diagnostics.jsonl").exists():
             raise ValueError("diagnostic evidence cannot qualify memory")
         read_rows = lambda name: [json.loads(line) for line in (directory / name).read_text().splitlines()]
         cycles = read_rows("samples.jsonl")
+        if any("cgroup" in c for c in cycles): raise ValueError("cgroup proposal cannot qualify legacy memory")
         markers, acks = read_rows("markers.jsonl"), read_rows("acks.jsonl")
         if result["platform"] != "linux" or not cycles or acks != result["markers"]:
             raise ValueError("missing Linux raw evidence or marker mismatch")
@@ -518,6 +521,33 @@ def validate_timing(interval_ms, timeout_seconds, drain_seconds):
 
 
 def run(args):
+    if not (getattr(args, "linux_cgroup_parent", None) or getattr(args, "linux_cgroup_launcher", None)):
+        return _run(args)
+    signals = (signal.SIGINT, signal.SIGTERM)
+    saved = {s: signal.getsignal(s) for s in signals}
+    def interrupted(signum, _frame):
+        for s in signals: signal.signal(s, signal.SIG_IGN)
+        raise InterruptedError(f"cgroup proposal signal {signum}")
+    try:
+        old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+        try:
+            for s in signals: signal.signal(s, interrupted)
+        finally: signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+        return _run(args)
+    finally:
+        for s, handler in saved.items(): signal.signal(s, handler)
+
+
+def _run(args):
+    cgroup_parent = getattr(args, "linux_cgroup_parent", None)
+    cgroup_launcher = getattr(args, "linux_cgroup_launcher", None)
+    if cgroup_parent or cgroup_launcher:
+        if sys.platform != "linux" or not cgroup_parent or not cgroup_launcher:
+            raise ValueError("cgroup proposal requires Linux and both parent/launcher")
+        if getattr(args, "linux_disappearance_diagnostic", False):
+            raise ValueError("cgroup proposal cannot use diagnostic-only lifetime tracing")
+        import linux_cgroup_memory as cgroup_module
+    cgroup = None
     diagnostic = getattr(args, "linux_disappearance_diagnostic", False)
     if diagnostic and (sys.platform != "linux" or not hasattr(os, "pidfd_open")):
         raise ValueError("disappearance diagnostic requires Linux pidfd_open")
@@ -553,27 +583,43 @@ def run(args):
     with (args.output / "stdout.log").open("xb") as stdout, (args.output / "stderr.log").open("xb") as stderr, (args.output / "samples.jsonl").open("x") as samples, marker_path.open() as marker_stream, ((args.output / "diagnostics.jsonl").open("x") if diagnostic else nullcontext()) as diagnostics:
         command_launch_ns = time.monotonic_ns()
         try:
-            child = subprocess.Popen(args.command, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
-        except OSError as error:
+            if cgroup_parent:
+                args.output.chmod(0o755)
+                cgroup = cgroup_module.CgroupMemory(cgroup_parent, args.output)
+                child, cgroup_birth, launch_binding = cgroup.launch(cgroup_launcher, args.command, env, stdout, stderr, args.output)
+            else:
+                child = subprocess.Popen(args.command, env=env, stdout=stdout, stderr=stderr, start_new_session=True)
+        except BaseException as error:
+            if not cgroup_parent and not isinstance(error, OSError): raise
             failure = dict(argv=args.command, child_exit_status=None, errors=[type(error).__name__ + ": " + str(error)],
                            command_launch_ns=command_launch_ns, methodology_accepted=False)
             if diagnostic:
                 failure.update(diagnostic_only=True, measurement_mode="linux-disappearance-diagnostic")
-            (args.output / "result.json").write_text(json.dumps(failure, indent=2) + "\n")
+            if cgroup_parent:
+                failure.update(memory_method=cgroup_module.METHOD, cgroup_estimate=None)
+                if cgroup is not None:
+                    failure["cgroup_last_read"] = getattr(cgroup, "last_read", None)
+                    failure["errors"].extend(getattr(cgroup, "recovery_errors", []))
+                    failure["errors"].extend(cgroup.abort())
+                    failure["cgroup_removed"] = cgroup.removal
+                failure["errors"].extend(getattr(error, "__notes__", []))
+                cgroup_module.write_result(args.output/"result.json", failure)
+            else: (args.output / "result.json").write_text(json.dumps(failure, indent=2) + "\n")
             return 1
         root = None
         known = set()
-        known_pids = {child.pid}
+        target_pid = cgroup_birth["child_pid"] if cgroup is not None else child.pid
+        known_pids = {target_pid}
         marker_pending = ""
         exited_at = None
         next_sample = time.monotonic_ns()
         timed_out = False
         try:
             initial, initial_errors = snapshot(boot, ps_cost, known_pids, owned_root)
-            root = next((p for p in initial if p["pid"] == child.pid), None)
+            root = next((p for p in initial if p["pid"] == target_pid), None)
             if root is None:
                 raise ValueError("target exited before identity capture")
-            if any(e['pid'] == child.pid for e in initial_errors):
+            if any(e['pid'] == target_pid for e in initial_errors):
                 raise ValueError('initial process identity unavailable')
             known.add(root["identity"])
             while True:
@@ -585,6 +631,7 @@ def run(args):
                     relevant_errors = [e for e in table_errors if e["pid"] in known_pids]
                     records = [memory(p, browser_names, trace) for p in selected]
                     diagnostic_rows = [trace.evidence(p) for p in selected] if trace is not None else []
+                cgroup_read = cgroup.read() if cgroup is not None else None
                 if diagnostics is not None:
                     diagnostics.write(json.dumps(dict(cycle_start_ns=cycle_start, processes=diagnostic_rows,
                                                        pidfd_attempts=trace.attempts)) + "\n")
@@ -595,20 +642,25 @@ def run(args):
                     marker = json.loads(line)
                     marker["received_ns"] = time.monotonic_ns()
                     markers.append(marker)
-                    with ack_path.open("a") as acknowledgements:
-                        acknowledgements.write(json.dumps(marker) + "\n")
+                    if cgroup is not None:
+                        cgroup_module.acknowledge(marker, cgroup, ack_path)
+                    else:
+                        with ack_path.open("a") as acknowledgements:
+                            acknowledgements.write(json.dumps(marker) + "\n")
                 ended = time.monotonic_ns()
                 report = dict(start_ns=cycle_start, end_ns=ended, duration_ns=ended-cycle_start,
                               interval_ms=args.interval_ms, scheduled_ns=next_sample,
                               missed_deadline=ended > next_sample + int(args.interval_ms * 1_000_000),
                               processes=records, enumeration_errors=relevant_errors, all_enumeration_errors=table_errors,
                               aggregates=totals(records, not table_errors))
+                if cgroup is not None:
+                    report["cgroup"] = cgroup_read
                 samples.write(json.dumps(report) + "\n")
                 samples.flush()
                 now = time.monotonic()
                 if child.poll() is not None and exited_at is None:
                     exited_at = now
-                if exited_at is not None and not selected:
+                if exited_at is not None and not selected and (cgroup is None or cgroup_module.values(cgroup_read)[2] == 0):
                     break
                 if exited_at is not None and now - exited_at >= args.drain_seconds:
                     survivors = [dict(pid=p["pid"], identity=p["identity"]) for p in selected]
@@ -623,6 +675,11 @@ def run(args):
         except Exception as error:
             errors.append(type(error).__name__ + ": " + str(error))
         finally:
+            if cgroup is not None:
+                for s in (signal.SIGINT, signal.SIGTERM): signal.signal(s, signal.SIG_IGN)
+            if cgroup is not None and (errors or child.poll() is None):
+                try: cgroup.kill()
+                except (OSError, ValueError) as error: errors.append("owned cgroup cleanup: " + str(error))
             # The wrapper created this session/process group. Stop only that group.
             if child.poll() is None or survivors:
                 for action in (signal.SIGTERM, signal.SIGKILL):
@@ -660,6 +717,23 @@ def run(args):
                 errors.append("post-cleanup verification failed: " + str(error))
             if marker_pending:
                 errors.append("incomplete marker line")
+            if cgroup is not None:
+                try:
+                    deadline = time.monotonic() + 2
+                    while True:
+                        cgroup_final = cgroup.read()
+                        if not cgroup_module.values(cgroup_final)[2] or time.monotonic() >= deadline: break
+                        time.sleep(.05)
+                    if cgroup_module.values(cgroup_final)[2]: errors.append("owned cgroup remains populated")
+                except (OSError, ValueError) as error:
+                    cgroup_final = cgroup.last_read
+                    errors.append("cgroup cleanup verification: " + str(error))
+                finally:
+                    try: cgroup_removal = cgroup.remove()
+                    except (OSError, ValueError) as error:
+                        cgroup_removal = None
+                        errors.append("cgroup removal failed: " + str(error))
+                        errors.extend(cgroup.abort())
     try:
         intervals = retained_intervals(markers)
     except (ValueError, KeyError, TypeError) as error:
@@ -681,6 +755,23 @@ def run(args):
                   methodology_accepted=False)
     if diagnostic:
         result.update(diagnostic_only=True, measurement_mode="linux-disappearance-diagnostic")
+    if cgroup is not None:
+        result.update(memory_method=cgroup_module.METHOD, cgroup_initial=cgroup.initial,
+                      cgroup_final=cgroup_final, cgroup_birth=cgroup_birth, cgroup_last_read=cgroup.last_read,
+                      launch_binding=launch_binding, cgroup_intervals=[], cgroup_estimate=None)
+        result.update(cgroup_removed=cgroup_removal, cgroup_controller=cgroup.controller,
+                      cgroup_parent_initial=cgroup.parent_initial, native_controller_pid=child.pid,
+                      cgroup_uid_before=cgroup.uid_before)
+        try:
+            end_markers = [m for m in markers if m["event"] == "retained_interval_complete"]
+            if len(intervals) != 1 or len(end_markers) != 1: raise ValueError("one cgroup retained interval required")
+            interval = dict(intervals[0], end_ns=end_markers[0]["cgroup_terminal"]["peak_read_finished_ns"])
+            result["cgroup_intervals"] = [interval]
+            result["cgroup_estimate"] = cgroup_module.estimate(
+                [json.loads(line) for line in (args.output/"samples.jsonl").read_text().splitlines()],
+                interval, end_markers[0], int(args.interval_ms*1_000_000), cgroup_birth["clone_requested_ns"])
+        except (ValueError, KeyError) as error:
+            errors.append("cgroup estimate unavailable: " + str(error))
     cycles = [json.loads(line) for line in (args.output / "samples.jsonl").read_text().splitlines()]
     result["estimates"] = estimates(cycles, intervals, int(args.interval_ms * 1_000_000), command_launch_ns, required_roles)
     durations = sorted(c["duration_ns"] for c in cycles)
@@ -692,7 +783,8 @@ def run(args):
         duration_p50_ns=statistics.median(durations) if durations else None,
         duration_p95_ns=p95,
         duration_max_ns=max(durations,default=None), max_gap_ns=max(gaps,default=None))
-    (args.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    if cgroup is not None: cgroup_module.write_result(args.output/"result.json", result)
+    else: (args.output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     return exit_status if exit_status is not None and exit_status != 0 else (1 if errors else 0)
 
 
@@ -707,6 +799,8 @@ if __name__ == "__main__":
     parser.add_argument("--required-browser-executable", action="append", default=[])
     parser.add_argument("--linux-disappearance-diagnostic", action="store_true",
                         help="retain Linux lifetime evidence separately; output cannot qualify measurements")
+    parser.add_argument("--linux-cgroup-parent", type=Path, help="predelegated Linux cgroup2 proposal parent")
+    parser.add_argument("--linux-cgroup-launcher", type=Path, help="pinned native clone3 launcher for proposal")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     options = parser.parse_args()
     if options.command[:1] == ["--"]:
