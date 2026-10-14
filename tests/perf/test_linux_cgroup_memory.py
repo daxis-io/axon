@@ -158,6 +158,17 @@ class ProposalFenceTests(unittest.TestCase):
                 process_memory_sampler.run(args)
         launch.assert_not_called()
 
+    def test_native_sampler_command_places_options_before_remainder(self):
+        case = NativeSamplerTests()
+        case.root, case.parent = Path("/retained/case"), Path("/sys/fs/cgroup/fresh")
+        with patch.dict(os.environ, AXON_CGROUP_TEST_LAUNCHER="/pinned/launcher"):
+            argv = case.command("import time; time.sleep(1)")
+        with tempfile.TemporaryDirectory() as tmp:
+            argv[argv.index("/retained/case/memory")] = str(Path(tmp)/"memory")
+            proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
+        self.assertNotIn("the following arguments are required", proc.stderr)
+        self.assertNotEqual(proc.returncode, 0)
+
 
 class ChargeEvidenceTests(unittest.TestCase):
     def module(self):
@@ -518,6 +529,24 @@ time.sleep(1)
         self.assertEqual(self.group.removal["status"], "removed")
         self.assertFalse(self.group.path.exists())
 
+    def test_preexisting_workload_uid_rejects_before_creating_a_child_group(self):
+        module = importlib.import_module("linux_cgroup_memory")
+        child = subprocess.Popen([sys.executable, "-E", "-s", "-B", "-c", "import time;time.sleep(20)"],
+                                 user=65534, group=65534, extra_groups=[], stdin=subprocess.DEVNULL)
+        try:
+            census = module.uid_census()
+            (self.root/"external-uid-census.json").write_text(json.dumps(census, indent=2)+"\n")
+            self.assertIn(child.pid, [row["pid"] for row in census["processes"]])
+            before = [p.name for p in self.parent.iterdir() if p.is_dir()]
+            rejected = self.root/"rejected"; rejected.mkdir()
+            with self.assertRaisesRegex(ValueError, "workload UID"):
+                module.CgroupMemory(self.parent, rejected)
+            self.assertEqual([p.name for p in self.parent.iterdir() if p.is_dir()], before)
+        finally:
+            child.terminate()
+            try: child.wait(timeout=3)
+            except subprocess.TimeoutExpired: child.kill(); child.wait(timeout=3)
+
 
 @unittest.skipUnless(sys.platform == "linux" and os.environ.get("AXON_CGROUP_TEST_PARENT")
                      and os.environ.get("AXON_CGROUP_TEST_LAUNCHER") and os.environ.get("AXON_CGROUP_TEST_RECEIPTS"),
@@ -540,10 +569,10 @@ class NativeSamplerTests(unittest.TestCase):
         self.parent.rmdir()
 
     def command(self, code):
-        return [sys.executable, "-E", "-s", "-B", str(Path(process_memory_sampler.__file__)), str(self.root/"memory"),
+        return [sys.executable, "-E", "-s", "-B", str(Path(process_memory_sampler.__file__)),
                 "--interval-ms", "250", "--timeout-seconds", "20", "--drain-seconds", "2",
                 "--linux-cgroup-parent", str(self.parent), "--linux-cgroup-launcher", os.environ["AXON_CGROUP_TEST_LAUNCHER"],
-                "--", sys.executable, "-E", "-s", "-B", "-c", code]
+                str(self.root/"memory"), "--", sys.executable, "-E", "-s", "-B", "-c", code]
 
     def test_pre_ack_kernel_peak_excludes_post_ack_allocation(self):
         code = '''
@@ -580,9 +609,11 @@ time.sleep(.4)
             child = subprocess.Popen(self.command(code), stdout=log, stderr=subprocess.STDOUT)
             try:
                 deadline = time.monotonic()+6
-                while not (self.root/"memory/native-launch.json").exists() and child.poll() is None and time.monotonic()<deadline:
+                receipt = self.root/"memory/native-launch.json"
+                while (not receipt.exists() or not receipt.stat().st_size) and child.poll() is None and time.monotonic()<deadline:
                     time.sleep(.01)
                 self.assertIsNone(child.poll())
+                self.assertGreater(receipt.stat().st_size, 0)
                 child.send_signal(signal.SIGINT)
                 time.sleep(.02)
                 if child.poll() is None: child.send_signal(signal.SIGTERM)
