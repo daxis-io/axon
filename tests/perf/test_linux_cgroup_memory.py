@@ -60,6 +60,22 @@ void _exit(int code) {
             self.assertEqual(subprocess.run([str(binary)], timeout=5).returncode, 0)
 
 
+class RemovalCensusTests(unittest.TestCase):
+    def test_subsystem_counts_do_not_imply_descendants(self):
+        result, cycles, markers = complete_cgroup_receipt()
+        result["cgroup_removed"]["census"]["cgroup.stat"] += "nr_subsys_memory 1\nnr_subsys_perf_event 1\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_cgroup_receipt(root, result, cycles, markers)
+            verified = importlib.import_module("linux_cgroup_memory").verify_raw_memory(root, result)
+            self.assertEqual(verified["status"], "verified-proposal")
+            for field in ("nr_descendants", "nr_dying_descendants"):
+                result["cgroup_removed"]["census"]["cgroup.stat"] = result["cgroup_removed"]["census"]["cgroup.stat"].replace(field + " 0\n", field + " 1\n")
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    importlib.import_module("linux_cgroup_memory").verify_raw_memory(root, result)
+                result["cgroup_removed"]["census"]["cgroup.stat"] = result["cgroup_removed"]["census"]["cgroup.stat"].replace(field + " 1\n", field + " 0\n")
+
+
 def raw(start, current=200, peak=400, populated=1):
     return dict(started_ns=start, finished_ns=start + 10,
                 peak_read_started_ns=start + 2, peak_read_finished_ns=start + 5,

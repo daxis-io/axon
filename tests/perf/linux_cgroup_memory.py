@@ -547,9 +547,10 @@ def verify_raw_memory(directory, result, analysis=None):
             or removed["protected_workload"] is not True or removed["visible_children"] or removed["at_ns"] < final["finished_ns"]):
             raise ValueError("cgroup removal proof incomplete")
         census = removed["census"]
+        descendants = counters(census["cgroup.stat"], ("nr_descendants", "nr_dying_descendants"))
         if (set(census) != {"cgroup.events", "cgroup.procs", "cgroup.stat"} or census["cgroup.procs"].strip()
             or any(counters(census["cgroup.events"], ("populated", "frozen")).values())
-            or any(counters(census["cgroup.stat"], ("nr_descendants", "nr_dying_descendants")).values())):
+            or descendants["nr_descendants"] or descendants["nr_dying_descendants"]):
             raise ValueError("owned cgroup was not empty for removal")
         after = removed["parent_after"]
         parent_values(after, 0)
