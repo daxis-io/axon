@@ -38,7 +38,8 @@ static uint64_t now_ns(void) {
 
 static void failed(int fd, struct ready *r, int stage) {
     r->stage = stage; r->error = errno; r->at_ns = now_ns();
-    (void)write(fd, r, sizeof(*r));
+    ssize_t sent;
+    do { sent = write(fd, r, sizeof(*r)); } while (sent < 0 && errno == EINTR);
     _exit(125);
 }
 

@@ -9,6 +9,7 @@ import os
 import sys
 import time
 import subprocess
+import shutil
 import signal
 import unittest
 from types import SimpleNamespace
@@ -20,6 +21,43 @@ from test_qualification_pairs import complete_memory_receipt, memory_contract
 
 
 METHOD = "linux-cgroup-v2-charge-v1"
+
+
+class LauncherFailureTests(unittest.TestCase):
+    def test_failure_record_retries_interrupted_write_and_preserves_original_error(self):
+        compiler = shutil.which("cc")
+        self.assertIsNotNone(compiler, "native launcher regression requires the existing C compiler")
+        source = Path(__file__).with_name("linux_cgroup_launcher.c").read_text()
+        start = source.index("static void failed(")
+        helper = source[start:source.index("\n\nint main(", start)]
+        scaffold = '''
+#include <errno.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <unistd.h>
+struct ready { int stage, error; uint64_t at_ns; };
+static int calls;
+static struct ready captured;
+static uint64_t now_ns(void) { return 123; }
+ssize_t write(int fd, const void *buffer, size_t size) __attribute__((warn_unused_result));
+ssize_t write(int fd, const void *buffer, size_t size) {
+    (void)fd;
+    calls++;
+    if (calls == 1) { errno = EINTR; return -1; }
+    captured = *(const struct ready *)buffer;
+    return (ssize_t)size;
+}
+void _exit(int code) {
+    _Exit(code == 125 && calls == 2 && captured.stage == 16 && captured.error == EIO && captured.at_ns == 123 ? 0 : 42);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); file = root/"failure.c"; binary = root/"failure"
+            file.write_text(scaffold + helper + "\nint main(void) { struct ready r = {0}; errno = EIO; failed(1, &r, 16); }\n")
+            build = subprocess.run([compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", str(file), "-o", str(binary)],
+                                   capture_output=True, text=True, timeout=20)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            self.assertEqual(subprocess.run([str(binary)], timeout=5).returncode, 0)
 
 
 def raw(start, current=200, peak=400, populated=1):
