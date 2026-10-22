@@ -215,6 +215,17 @@ over the existing five-second, same-writer context-hold protocol. Cleanup and
 post-ACK peak reads are excluded from that peak. Raw reads bind leaf/parent,
 boot/kernel/mount, launch binary, command, environment and individual clocks.
 
+The exact Ubuntu `7.0.0-1012.12~24.04.1` source uses racy watermark updates
+and batched precharge. `kernel_peak` is the kernel-reported cgroup charge
+high-water mark, not an exact concurrent maximum or live physical-memory
+measurement. Observed monotonicity checks do not detect every lost peak update.
+The terminal read's start/end timestamps bracket an observation before ACK;
+they do not make the current, peak and statistics reads atomic. See the
+[vendor semantic review](../../docs/program/linux-cgroup-kernel-semantics-20261022.md)
+for the source identity, ownership limitations and remaining admission gates.
+No cgroup memory ceiling, regression ratio or uncertainty margin has been
+admitted. Public-DOM timing thresholds and Chromium heap budgets do not apply.
+
 Cancellation latches signals through cleanup and durable atomic result writing.
 Failed runs kill and census the exact owned group, reap the helper and remove
 only the empty kernel directory. Source, results and failed receipts remain.
