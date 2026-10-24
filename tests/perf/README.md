@@ -91,6 +91,22 @@ Further benchmark work:
 These docs do not imply that live dashboards exist in this repository. Dashboarding remains external until a service-side telemetry pipeline exists.
 These docs also do not claim signed URL issuance, proxy-mode request issuance, audit logging, or production CORS/origin validation. Those remain external blockers outside repo-owned performance claims.
 
+## Temporary compute shutdown
+
+Every temporary qualification VM or other paid compute job must have a finite,
+provider-enforced stop or cancellation deadline verified before work starts.
+The guard must survive loss of the local controller or Codex session and target
+only the owned resource. A shell trap alone is insufficient. If the independent
+guard cannot be verified, do not start compute.
+
+Bound guest jobs and install a guest shutdown timer as an additional safeguard.
+On success, failure, cancellation, or controller exit, request an early stop in
+cleanup and verify the provider reports the resource stopped or terminated.
+Keep the provider guard until that terminal-state receipt exists. A retry or
+deadline extension requires a newly reviewed bounded operation; never leave a
+host running for later work. Preserve retained disks and evidence, and report
+their continuing storage charges separately from stopped compute.
+
 ## Remaining-stack baseline preparation
 
 The isolated qualification runner serves an immutable `dist` through
@@ -126,6 +142,16 @@ approved Linux lane with `tests/perf/requirements-qualification.txt`; macOS is
 reserved for browser execution and evidence inspection in this campaign.
 
 ### Paired total-instrumentation overhead
+
+The separate `playwright.calibration.config.ts` harness prepares Firefox-only
+engine and product comparisons through their respective existing entry points.
+Its zero/actual/maximum controls retain at most 1 MiB and 10,000 captured events.
+The charge scope is the whole Playwright command, including the static server's
+HTTP receipt writes and the marker/ACK protocol in every mode. New query result,
+capture and observer files are written after retained-end ACK. The controls
+quantify observer effects; they do not remove that overhead, admit a memory
+threshold, or qualify performance. Engine post-return residual and product
+live-session charge are separate comparisons, with no cross-family ratios.
 
 `browser_query_performance.sh --overhead-manifest /absolute/python MANIFEST OUTPUT` runs the
 qualification Python collector using the Python environment with the pinned
