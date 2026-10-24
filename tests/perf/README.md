@@ -152,6 +152,9 @@ capture and observer files are written after retained-end ACK. The controls
 quantify observer effects; they do not remove that overhead, admit a memory
 threshold, or qualify performance. Engine post-return residual and product
 live-session charge are separate comparisons, with no cross-family ratios.
+`check_engine_calibration_assets.check_engine_assets` verifies the standalone
+driver's exact page-module/WASM receipts and rejects Worker traffic. Product
+observations continue to use the unchanged `check_loaded_assets.check_assets`.
 
 `browser_query_performance.sh --overhead-manifest /absolute/python MANIFEST OUTPUT` runs the
 qualification Python collector using the Python environment with the pinned
