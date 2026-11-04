@@ -45,9 +45,9 @@ opt-level = "z"
 # Immutable revision of the revision-pinned Daxis DataFusion/Arrow browser
 # stack, including path-free aggregate and sort spill storage.
 [patch.crates-io]
-delta_kernel = { path = "../checkpoint-kernel-20260923T221244Z/kernel" }
-delta_kernel_default_engine = { path = "../checkpoint-kernel-20260923T221244Z/default-engine" }
-datafusion_executor = { path = "../checkpoint-kernel-20260923T221244Z/datafusion-executor" }
+delta_kernel = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "f08a97442b4a67c9d9252d776cacc6bce1e50227" }
+delta_kernel_default_engine = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "f08a97442b4a67c9d9252d776cacc6bce1e50227" }
+datafusion_executor = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "f08a97442b4a67c9d9252d776cacc6bce1e50227" }
 datafusion = { git = "https://github.com/daxis-io/datafusion", rev = "5791b64dd7ce8e72654f99534d3d8d9dacc41b6b" }
 datafusion-catalog = { git = "https://github.com/daxis-io/datafusion", rev = "5791b64dd7ce8e72654f99534d3d8d9dacc41b6b" }
 datafusion-catalog-listing = { git = "https://github.com/daxis-io/datafusion", rev = "5791b64dd7ce8e72654f99534d3d8d9dacc41b6b" }

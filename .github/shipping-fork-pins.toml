@@ -2,15 +2,25 @@ schema = 1
 
 [[pins]]
 repository = "https://github.com/daxis-io/arrow-rs"
-revision = "52c8fb2e9c28b9d89d08c313e1bc938a35c29c99"
-publication_ref = "refs/heads/poc/wasm32-browser-stack"
+revision = "e95302d431a14e3980fb75f5bdd26eb02e4b7a85"
+publication_ref = "refs/heads/axon/native-stack"
 
 [[pins]]
 repository = "https://github.com/daxis-io/arrow-rs-object-store"
-revision = "ab9fda65805487edf5487e63082cab8111f0a178"
-publication_ref = "refs/heads/poc/wasm32-browser-stack"
+revision = "98d8d82931cee1861bd500f2a09058ff31123c8a"
+publication_ref = "refs/heads/axon/native-stack"
 
 [[pins]]
 repository = "https://github.com/daxis-io/datafusion"
-revision = "8c5b4526a6b31ebec56f32c173f14be74240da49"
-publication_ref = "refs/heads/feat/opfs-aggregate-spill"
+revision = "5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+publication_ref = "refs/heads/axon/native-stack"
+
+[[pins]]
+repository = "https://github.com/daxis-io/delta-kernel-rs"
+revision = "f08a97442b4a67c9d9252d776cacc6bce1e50227"
+publication_ref = "refs/heads/candidate/canonical-checkpoint-20261104"
+
+[[pins]]
+repository = "https://github.com/daxis-io/delta-rs"
+revision = "8b31fdbb0d876b63d6aa0071ac44a653b2d51f8c"
+publication_ref = "refs/heads/candidate/browser-cancellation-pins-20261104"

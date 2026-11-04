@@ -2472,6 +2472,7 @@ dependencies = [
 [[package]]
 name = "datafusion_executor"
 version = "0.26.0"
+source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=f08a97442b4a67c9d9252d776cacc6bce1e50227#f08a97442b4a67c9d9252d776cacc6bce1e50227"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2519,6 +2520,7 @@ dependencies = [
 [[package]]
 name = "delta_kernel"
 version = "0.28.0"
+source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=f08a97442b4a67c9d9252d776cacc6bce1e50227#f08a97442b4a67c9d9252d776cacc6bce1e50227"
 dependencies = [
  "arrow 59.3.0",
  "bytes",
@@ -2549,6 +2551,7 @@ dependencies = [
 [[package]]
 name = "delta_kernel_derive"
 version = "0.28.0"
+source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=f08a97442b4a67c9d9252d776cacc6bce1e50227#f08a97442b4a67c9d9252d776cacc6bce1e50227"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2570,6 +2573,7 @@ dependencies = [
 [[package]]
 name = "deltalake-browser"
 version = "0.1.0"
+source = "git+https://github.com/daxis-io/delta-rs?rev=8b31fdbb0d876b63d6aa0071ac44a653b2d51f8c#8b31fdbb0d876b63d6aa0071ac44a653b2d51f8c"
 dependencies = [
  "async-trait",
  "chrono",
@@ -6318,3 +6322,4 @@ source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f995
 [[patch.unused]]
 name = "delta_kernel_default_engine"
 version = "0.28.0"
+source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=f08a97442b4a67c9d9252d776cacc6bce1e50227#f08a97442b4a67c9d9252d776cacc6bce1e50227"

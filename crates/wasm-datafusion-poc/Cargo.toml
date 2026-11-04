@@ -19,7 +19,7 @@ datafusion-execution = { version = "=55.0.0", default-features = false }
 datafusion-datasource-parquet = { version = "=55.0.0", default-features = false, features = ["parquet-read", "runtime-browser", "object-store-reader"] }
 datafusion_executor = { version = "=0.26.0", default-features = false }
 delta_kernel = { version = "=0.28.0", default-features = false, features = ["arrow-only", "arrow-expression", "operation-tasks", "declarative-plans", "vendored-protoc"] }
-deltalake-browser = { path = "../../../canonical-cancellation-delta-rs/crates/deltalake-browser" }
+deltalake-browser = { git = "https://github.com/daxis-io/delta-rs", rev = "8b31fdbb0d876b63d6aa0071ac44a653b2d51f8c" }
 futures-util = "=0.3.32"
 object_store = { version = "=0.14.1", default-features = false }
 parquet = { version = "=59.3.0", default-features = false, features = ["arrow", "snap"] }
