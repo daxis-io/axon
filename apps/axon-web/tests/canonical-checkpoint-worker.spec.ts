@@ -24,6 +24,213 @@ const oracle = JSON.parse(oracleBytes.toString('utf8')) as {
 };
 const objects = new Map(manifest.objects.map((object) => [object.relative_path, object] as const));
 
+test('cancels checkpoint CPU work through the SDK and preserves the previous table', async ({
+  page,
+  playwright,
+}, testInfo) => {
+  test.setTimeout(120_000);
+  const cpuRoot = fileURLToPath(
+    new URL('./fixtures/canonical-checkpoint-cpu-cancel/', import.meta.url),
+  );
+  const cpuManifest: Pick<typeof manifest, 'objects'> = JSON.parse(
+    readFileSync(join(cpuRoot, 'fixture-manifest.json'), 'utf8'),
+  );
+  for (const object of cpuManifest.objects) {
+    const bytes = readFileSync(join(cpuRoot, 'table', object.relative_path));
+    expect(bytes.byteLength).toBe(object.size_bytes);
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe(object.sha256);
+  }
+  const persistentContext =
+    testInfo.project.name === 'webkit'
+      ? await playwright.webkit.launchPersistentContext(
+          join(testInfo.outputDir, 'webkit-profile'),
+          {
+            baseURL: process.env.PLAYWRIGHT_BASE_URL ?? 'https://127.0.0.1:5173',
+            ignoreHTTPSErrors: true,
+          },
+        )
+      : undefined;
+  const browserPage = persistentContext
+    ? (persistentContext.pages()[0] ?? (await persistentContext.newPage()))
+    : page;
+  try {
+    await browserPage.context().route('**/__checkpoint_cpu__/**', async (route) => {
+      const [, phase, ...parts] = new URL(route.request().url()).pathname.split('/').slice(1);
+      const root = phase === 'cpu-replacement' ? cpuRoot : fixtureRoot;
+      const selected = phase === 'cpu-replacement' ? cpuManifest : manifest;
+      const relative = decodeURIComponent(parts.join('/'));
+      if (relative === 'fixture-manifest.json') {
+        await route.fulfill({ contentType: 'application/json', body: JSON.stringify(selected) });
+      } else if (selected.objects.some((object) => object.relative_path === relative)) {
+        await route.fulfill({
+          headers: { 'last-modified': 'Mon, 01 Jan 2024 00:00:00 GMT' },
+          body: readFileSync(join(root, 'table', relative)),
+        });
+      } else {
+        await route.fulfill({ status: 404 });
+      }
+    });
+    await browserPage.goto('/');
+    const result = await browserPage.evaluate(async () => {
+      const sdk = await import(new URL('/src/axon-browser-sdk.ts', location.href).href);
+      const glue = new URL('/src/wasm/axon_web_wasm.js', location.href).href;
+      const child = new URL('/src/sandbox-query-child-worker.ts', location.href).href;
+      const coordinator = new URL('/src/sandbox-query-worker.ts', location.href).href;
+      const channelName = 'checkpoint-cancel-' + crypto.randomUUID();
+      const channel = new BroadcastChannel(channelName);
+      // Synchronize at a real task handoff; cancellation still arrives as a normal SDK message.
+      const childUrl = URL.createObjectURL(
+        new Blob(
+          [
+            `
+const pending = [];
+const buffer = event => pending.push(event.data);
+self.addEventListener('message', buffer);
+const { SandboxQuerySession } = await import(${JSON.stringify(glue)});
+const original = SandboxQuerySession.prototype.open_canonical_checkpoint_table;
+const gate = new BroadcastChannel(${JSON.stringify(channelName)});
+let totalChecks = 0;
+SandboxQuerySession.prototype.open_canonical_checkpoint_table = async function(...args) {
+  let checks = 0;
+  const isControl = args[1].includes('/cpu-replacement/') && totalChecks === 0;
+  if (args[1].includes('/cpu-replacement/')) {
+    const cancelled = args[4];
+    args[4] = () => {
+      if (++checks === Math.floor(totalChecks / 2)) gate.postMessage({ checks });
+      return cancelled();
+    };
+  }
+  const result = await original.apply(this, args);
+  if (isControl) {
+    totalChecks = checks;
+    gate.postMessage({ totalChecks });
+  }
+  return result;
+};
+await import(${JSON.stringify(child)});
+self.removeEventListener('message', buffer);
+for (const data of pending) self.dispatchEvent(new MessageEvent('message', { data }));
+`,
+          ],
+          { type: 'text/javascript' },
+        ),
+      );
+      const coordinatorUrl = URL.createObjectURL(
+        new Blob(
+          [
+            `
+self.__AXON_SANDBOX_QUERY_COORDINATOR_TEST_CONFIG__ = { firstChildUrl: ${JSON.stringify(childUrl)} };
+await import(${JSON.stringify(coordinator)});
+self.postMessage({ checkpoint_test_ready: true });
+`,
+          ],
+          { type: 'text/javascript' },
+        ),
+      );
+      const worker = new Worker(coordinatorUrl, { type: 'module' });
+      await new Promise<void>((resolve, reject) => {
+        worker.addEventListener('error', (event) => reject(new Error(event.message)));
+        worker.addEventListener('message', (event) => {
+          if (event.data.checkpoint_test_ready) resolve();
+        });
+      });
+      const client = sdk.createAxonBrowserClient({ worker });
+      const terminals: string[] = [];
+      worker.addEventListener('message', ({ data }) => {
+        if (data.opened?.request_id === 'cpu-replacement') terminals.push('opened');
+        if (data.error?.request_id === 'cpu-replacement') terminals.push('error');
+      });
+      let checks = 0;
+      let totalChecks = 0;
+      let controlReady!: () => void;
+      const control = new Promise<void>((resolve) => {
+        controlReady = resolve;
+      });
+      channel.onmessage = (event) => {
+        if (event.data.totalChecks) {
+          totalChecks = event.data.totalChecks;
+          controlReady();
+        } else {
+          checks = event.data.checks;
+          client.cancelQuery('cpu-replacement');
+        }
+      };
+      try {
+        const good = new URL('/__checkpoint_cpu__/good/', location.href).href;
+        const cpu = new URL('/__checkpoint_cpu__/cpu-replacement/', location.href).href;
+        await client.openDeltaTable('fixture', {
+          table_uri: cpu,
+          snapshot_selection: 'latest',
+        });
+        await control;
+        await client.openDeltaTable('fixture', { table_uri: good, snapshot_selection: 'latest' });
+        let opened = false;
+        let errorCode: string | null = null;
+        let errorMessage: string | null = null;
+        try {
+          await client.openDeltaTable(
+            'fixture',
+            {
+              table_uri: cpu,
+              snapshot_selection: 'latest',
+            },
+            { requestId: 'cpu-replacement' },
+          );
+          opened = true;
+        } catch (error) {
+          errorMessage = String(error);
+          errorCode =
+            error instanceof sdk.AxonWorkerError
+              ? (error as { queryError: { code: string } }).queryError.code
+              : String(error);
+        }
+        const previousRows = (
+          await client.query('fixture', 'SELECT id, value FROM fixture ORDER BY id')
+        ).preview?.rows;
+        await client.openDeltaTable('fixture', { table_uri: good, snapshot_selection: 'latest' });
+        const recoveredRows = (
+          await client.query('fixture', 'SELECT id, value FROM fixture ORDER BY id')
+        ).preview?.rows;
+        return {
+          checks,
+          totalChecks,
+          opened,
+          errorCode,
+          errorMessage,
+          terminals,
+          previousRows,
+          recoveredRows,
+        };
+      } finally {
+        client.terminate();
+        channel.close();
+        URL.revokeObjectURL(coordinatorUrl);
+        URL.revokeObjectURL(childUrl);
+      }
+    });
+    await testInfo.attach('checkpoint-cpu-cancellation', {
+      body: JSON.stringify(result),
+      contentType: 'application/json',
+    });
+    expect(result.totalChecks).toBeGreaterThan(16);
+    expect(result.checks).toBe(Math.floor(result.totalChecks / 2));
+    expect(result.opened).toBe(false);
+    expect(result.errorCode).toBe('execution_failed');
+    expect(result.errorMessage).toMatch(/cancel/i);
+    expect(result.terminals).toEqual(['error']);
+    const expected = oracle.cases.find(
+      (item) => item.id === 'checkpoint-tail-latest-7',
+    )!.expected_rows;
+    for (const rows of [result.previousRows, result.recoveredRows]) {
+      expect((rows as Array<Array<string | number>>)?.map((row) => row.map(String))).toEqual(
+        expected,
+      );
+    }
+  } finally {
+    await persistentContext?.close();
+  }
+});
+
 test('keeps the previous table through failed and cancelled checkpoint replacements', async ({
   page,
   playwright,

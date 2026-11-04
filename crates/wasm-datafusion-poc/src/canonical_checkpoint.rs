@@ -930,6 +930,141 @@ mod tests {
         }).collect()
     }
 
+    fn checkpoint_with_schema_depth(depth: usize) -> Vec<serde_json::Value> {
+        // Debug Arrow writing recurses through null structs; only fixture generation needs this stack.
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || {
+                use datafusion::arrow::array::{new_null_array, RecordBatch};
+                use datafusion::arrow::datatypes::{Field, Schema};
+                use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+                use parquet::arrow::ArrowWriter;
+
+                fn measured_depth(node: &parquet::schema::types::Type) -> usize {
+                    if node.is_primitive() {
+                        1
+                    } else {
+                        1 + node
+                            .get_fields()
+                            .iter()
+                            .map(|field| measured_depth(field))
+                            .max()
+                            .unwrap_or(0)
+                    }
+                }
+
+                let mut objects = fixture_objects("canonical-checkpoint-tail");
+                let checkpoint = objects
+                    .iter_mut()
+                    .find(|object| {
+                        object["relative_path"]
+                            .as_str()
+                            .unwrap()
+                            .ends_with(".checkpoint.parquet")
+                    })
+                    .unwrap();
+                let original: Vec<u8> =
+                    serde_json::from_value(checkpoint["bytes"].clone()).unwrap();
+                let builder =
+                    ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(original)).unwrap();
+                let mut nested = DataType::Int32;
+                for _ in 0..depth - 2 {
+                    nested = DataType::Struct(vec![Field::new("child", nested, true)].into());
+                }
+                let mut fields = builder.schema().fields().to_vec();
+                fields.push(Arc::new(Field::new(
+                    "unused_depth_probe",
+                    nested.clone(),
+                    true,
+                )));
+                let schema = Arc::new(Schema::new(fields));
+                let mut rewritten = Vec::new();
+                let mut writer = ArrowWriter::try_new_with_options(
+                    &mut rewritten,
+                    schema.clone(),
+                    parquet::arrow::arrow_writer::ArrowWriterOptions::new()
+                        .with_skip_arrow_metadata(true),
+                )
+                .unwrap();
+                for batch in builder.build().unwrap() {
+                    let batch = batch.unwrap();
+                    let mut columns = batch.columns().to_vec();
+                    columns.push(new_null_array(&nested, batch.num_rows()));
+                    writer
+                        .write(&RecordBatch::try_new(schema.clone(), columns).unwrap())
+                        .unwrap();
+                }
+                writer.close().unwrap();
+                let check = ParquetRecordBatchReaderBuilder::try_new_with_options(
+                    bytes::Bytes::copy_from_slice(&rewritten),
+                    parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+                        .with_skip_arrow_metadata(true),
+                )
+                .unwrap();
+                assert_eq!(
+                    measured_depth(
+                        check
+                            .metadata()
+                            .file_metadata()
+                            .schema_descr()
+                            .root_schema()
+                    ),
+                    depth
+                );
+                checkpoint["sha256"] = super::hex_digest(&sha2::Sha256::digest(&rewritten)).into();
+                checkpoint["size_bytes"] = rewritten.len().into();
+                checkpoint["bytes"] = serde_json::to_value(rewritten).unwrap();
+                objects
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn canonical_facade_rejects_schema_depth_n_plus_one_before_replacement() {
+        let limit = delta_kernel::tasks::TaskLimits::qualification()
+            .limit(delta_kernel::tasks::Resource::SchemaDepth);
+        let mut engine = crate::WasmDataFusionEngine::new();
+        let uri = "https://example.test/depth-boundary/";
+        let accepted = serde_json::to_string(&checkpoint_with_schema_depth(limit)).unwrap();
+        engine
+            .open_canonical_checkpoint_table("fixture".into(), uri, None, &accepted)
+            .await
+            .unwrap();
+        let original = engine.checkpoint_tables.lock().unwrap()["fixture"]
+            .0
+            .root
+            .clone();
+        let rejected = serde_json::to_string(&checkpoint_with_schema_depth(limit + 1)).unwrap();
+        let error = engine
+            .open_canonical_checkpoint_table("fixture".into(), uri, None, &rejected)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, query_contract::QueryErrorCode::ExecutionFailed);
+        assert_eq!(
+            engine.checkpoint_tables.lock().unwrap()["fixture"].0.root,
+            original
+        );
+        let (_, batches) = engine
+            .sql_to_record_batches("SELECT id FROM fixture ORDER BY id")
+            .await
+            .unwrap();
+        let ids: Vec<_> = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(ids, [1, 2, 3, 5]);
+    }
+
     #[tokio::test]
     async fn canonical_stores_release_after_disposal_and_failed_preparation() {
         let tracker = Arc::new(TrackedStores::default());

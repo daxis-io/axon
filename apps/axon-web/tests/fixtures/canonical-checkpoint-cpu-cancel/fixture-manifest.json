@@ -1,0 +1,16 @@
+{
+  "objects": [
+    {
+      "relative_path": "_delta_log/00000000000000000000.checkpoint.parquet",
+      "size_bytes": 21566,
+      "sha256": "4a8af2b0afc5ac2c35ef461d82fda4c7976d7753a38296715b1716c412d7e5cf"
+    },
+    {
+      "relative_path": "_delta_log/_last_checkpoint",
+      "size_bytes": 23,
+      "sha256": "b4e51ff1a121a5bb09360e7b09fa24e4fcf6dcdb90ea53ee277e24aad971c38b"
+    }
+  ],
+  "expected_files": 32,
+  "latest_version": 0
+}

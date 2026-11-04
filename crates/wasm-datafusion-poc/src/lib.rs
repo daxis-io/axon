@@ -2540,6 +2540,11 @@ impl WasmDataFusionEngine {
         staged_json: &str,
         cancelled: impl Fn() -> bool,
     ) -> Result<u64, QueryError> {
+        #[cfg(target_arch = "wasm32")]
+        datafusion::common::runtime::yield_now().await;
+        if cancelled() {
+            return Err(query_cancelled_error("checkpoint table open"));
+        }
         let staging = SessionContext::new_with_state(self.ctx.state());
         let registration =
             canonical_checkpoint::StagedAuthority::install(&staging, table_uri, staged_json)
@@ -2551,6 +2556,11 @@ impl WasmDataFusionEngine {
                         runtime_target(),
                     )
                 })?;
+        #[cfg(target_arch = "wasm32")]
+        datafusion::common::runtime::yield_now().await;
+        if cancelled() {
+            return Err(query_cancelled_error("checkpoint table open"));
+        }
         let limits = delta_kernel::tasks::TaskLimits::qualification()
             .with_limit(delta_kernel::tasks::Resource::TurnInputBytes, 8 << 20)
             .with_limit(delta_kernel::tasks::Resource::TaskStateBytes, 96 << 20)
@@ -2559,9 +2569,15 @@ impl WasmDataFusionEngine {
                 96 << 20,
             )
             .with_limit(delta_kernel::tasks::Resource::WorkUnits, 4_000_000);
-        let provider = deltalake_browser::open(&registration.root, version, &staging, limits)
-            .await
-            .map_err(map_datafusion_error)?;
+        let provider = deltalake_browser::open_with_cancellation(
+            &registration.root,
+            version,
+            &staging,
+            limits,
+            &cancelled,
+        )
+        .await
+        .map_err(map_datafusion_error)?;
         let selected = provider.version();
         let existing = if self
             .ctx
