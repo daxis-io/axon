@@ -47,6 +47,7 @@ fn actor_snapshot_workload_rejects_changed_selection_before_storage() {
 fn executor_reports_one_typed_error_and_never_echoes_invalid_input() {
     let base = request("s3://managed/org/workspace/table");
     let mut input = serde_json::to_value(base).unwrap();
+    input["storage"]["session_token"] = json!("test-session-token");
     input["storage"]["allow_http"] = json!("not-a-boolean-secret");
     let response = run_executor(&input);
     assert_eq!(response["protocol_version"], 1);
@@ -300,11 +301,20 @@ fn run_executor(input: &Value) -> Value {
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
-    assert_eq!(
-        output.stdout.iter().filter(|&&byte| byte == b'\n').count(),
-        1
-    );
-    serde_json::from_slice(&output.stdout).unwrap()
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    assert_eq!(stdout.bytes().filter(|&byte| byte == b'\n').count(), 1);
+    for field in ["access_key_id", "secret_access_key", "session_token"] {
+        if let Some(credential) = input["storage"][field]
+            .as_str()
+            .filter(|value| !value.is_empty())
+        {
+            assert!(
+                !stdout.contains(credential),
+                "executor exposed storage field {field}"
+            );
+        }
+    }
+    serde_json::from_str(stdout).unwrap()
 }
 
 fn batch(ids: &[i64], amounts: &[i64]) -> RecordBatch {
