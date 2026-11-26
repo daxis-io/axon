@@ -1,0 +1,171 @@
+{
+  "cases": [
+    {
+      "id": "v2-json-multi-sidecar-tail-latest-7",
+      "selection": "Latest",
+      "version": 7,
+      "sql": "SELECT id, value FROM fixture ORDER BY id",
+      "expected_columns": [
+        "id",
+        "value"
+      ],
+      "expected_rows": [
+        [
+          "1",
+          "value_1"
+        ],
+        [
+          "2",
+          "value_2"
+        ],
+        [
+          "3",
+          "value_3"
+        ],
+        [
+          "4",
+          "value_4"
+        ],
+        [
+          "5",
+          "value_5"
+        ]
+      ],
+      "logical_schema": [
+        [
+          "id",
+          "long"
+        ],
+        [
+          "value",
+          "string"
+        ]
+      ]
+    },
+    {
+      "id": "v2-json-multi-sidecar-tail-version-5",
+      "selection": "Version",
+      "version": 5,
+      "sql": "SELECT id, value FROM fixture ORDER BY id",
+      "expected_columns": [
+        "id",
+        "value"
+      ],
+      "expected_rows": [
+        [
+          "1",
+          "value_1"
+        ],
+        [
+          "2",
+          "value_2"
+        ],
+        [
+          "3",
+          "value_3"
+        ],
+        [
+          "4",
+          "value_4"
+        ],
+        [
+          "5",
+          "value_5"
+        ]
+      ],
+      "logical_schema": [
+        [
+          "id",
+          "long"
+        ],
+        [
+          "value",
+          "string"
+        ]
+      ]
+    },
+    {
+      "id": "v2-json-multi-sidecar-tail-version-6",
+      "selection": "Version",
+      "version": 6,
+      "sql": "SELECT id, value FROM fixture ORDER BY id",
+      "expected_columns": [
+        "id",
+        "value"
+      ],
+      "expected_rows": [
+        [
+          "1",
+          "value_1"
+        ],
+        [
+          "2",
+          "value_2"
+        ],
+        [
+          "3",
+          "value_3"
+        ],
+        [
+          "4",
+          "value_4"
+        ]
+      ],
+      "logical_schema": [
+        [
+          "id",
+          "long"
+        ],
+        [
+          "value",
+          "string"
+        ]
+      ]
+    },
+    {
+      "id": "v2-json-multi-sidecar-tail-version-7",
+      "selection": "Version",
+      "version": 7,
+      "sql": "SELECT id, value FROM fixture ORDER BY id",
+      "expected_columns": [
+        "id",
+        "value"
+      ],
+      "expected_rows": [
+        [
+          "1",
+          "value_1"
+        ],
+        [
+          "2",
+          "value_2"
+        ],
+        [
+          "3",
+          "value_3"
+        ],
+        [
+          "4",
+          "value_4"
+        ],
+        [
+          "5",
+          "value_5"
+        ]
+      ],
+      "logical_schema": [
+        [
+          "id",
+          "long"
+        ],
+        [
+          "value",
+          "string"
+        ]
+      ]
+    }
+  ],
+  "provenance": "Independent five-row oracle retained from upstream Kernel V2 fixture; sidecar file actions split 2 and 3, with synthetic JSON tail remove and re-add",
+  "upstream_commit": "e0ddd8d8f733ac79f2655cafbcc17ab6cfc3753c",
+  "upstream_add_action_sha256": "6be4a214df43e89e154a13a8713412ddde5bc4ae0b8103b53b690043aff08ebf"
+}

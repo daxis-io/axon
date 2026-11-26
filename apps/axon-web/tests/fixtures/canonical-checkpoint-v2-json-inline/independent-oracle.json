@@ -1,0 +1,108 @@
+{
+  "cases": [
+    {
+      "id": "v2-json-inline-latest-2",
+      "selection": "Latest",
+      "version": 2,
+      "sql": "SELECT id FROM fixture ORDER BY id",
+      "expected_columns": [
+        "id"
+      ],
+      "expected_rows": [
+        [
+          "0"
+        ],
+        [
+          "1"
+        ],
+        [
+          "2"
+        ],
+        [
+          "3"
+        ],
+        [
+          "4"
+        ],
+        [
+          "5"
+        ],
+        [
+          "6"
+        ],
+        [
+          "7"
+        ],
+        [
+          "8"
+        ],
+        [
+          "9"
+        ],
+        [
+          "2718"
+        ]
+      ],
+      "logical_schema": [
+        [
+          "id",
+          "long"
+        ]
+      ]
+    },
+    {
+      "id": "v2-json-inline-version-2",
+      "selection": "Version",
+      "version": 2,
+      "sql": "SELECT id FROM fixture ORDER BY id",
+      "expected_columns": [
+        "id"
+      ],
+      "expected_rows": [
+        [
+          "0"
+        ],
+        [
+          "1"
+        ],
+        [
+          "2"
+        ],
+        [
+          "3"
+        ],
+        [
+          "4"
+        ],
+        [
+          "5"
+        ],
+        [
+          "6"
+        ],
+        [
+          "7"
+        ],
+        [
+          "8"
+        ],
+        [
+          "9"
+        ],
+        [
+          "2718"
+        ]
+      ],
+      "logical_schema": [
+        [
+          "id",
+          "long"
+        ]
+      ]
+    }
+  ],
+  "provenance": "Upstream delta-kernel-rs V2 JSON without sidecars fixture and its independent Delta Spark row expectations; JSON commits omitted",
+  "upstream_source": "kernel/tests/integration/log/v2_checkpoints.rs",
+  "upstream_archive": "kernel/tests/data/v2-checkpoints-json-without-sidecars.tar.zst",
+  "upstream_archive_sha256": "b772e0420859369b938737b2762d07d4f1282802b3b40705ec98d8ec9a1054b1"
+}

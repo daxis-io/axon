@@ -1,7 +1,6 @@
 //! Browser DataFusion runtime.
 
-#[cfg(target_arch = "wasm32")]
-mod browser_spill;
+mod canonical_checkpoint;
 mod ipc_cursor;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod spill_io;
@@ -14,7 +13,6 @@ pub use ipc_cursor::{
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, AtomicU8};
 use std::{
-    any::Any,
     collections::{BTreeMap, BTreeSet},
     error::Error as StdError,
     fmt,
@@ -33,6 +31,7 @@ use arrow_ipc::writer::StreamWriter;
 pub use arrow_schema::DataType as DeltaTableFieldDataType;
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
 use datafusion::catalog::{Session, TableProvider};
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::ScalarValue;
 use datafusion::datasource::MemTable;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
@@ -42,11 +41,9 @@ use datafusion::execution::memory_pool::{
     MemoryLimit, MemoryPool, MemoryReservation, TrackConsumersPool,
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-#[cfg(target_arch = "wasm32")]
-use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
-use datafusion::physical_expr::EquivalenceProperties;
+use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::{
     execution_plan::{execute_stream, Boundedness, EmissionType},
     stream::RecordBatchStreamAdapter,
@@ -194,6 +191,10 @@ impl BrowserDataFusionMemoryPool {
 }
 
 impl MemoryPool for BrowserDataFusionMemoryPool {
+    fn name(&self) -> &str {
+        "BrowserDataFusionMemoryPool"
+    }
+
     fn register(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
         self.inner.register(consumer);
     }
@@ -223,6 +224,12 @@ impl MemoryPool for BrowserDataFusionMemoryPool {
 
     fn memory_limit(&self) -> MemoryLimit {
         self.inner.memory_limit()
+    }
+}
+
+impl fmt::Display for BrowserDataFusionMemoryPool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
     }
 }
 
@@ -617,10 +624,6 @@ impl AxonDeltaTableProvider {
 }
 
 impl TableProvider for AxonDeltaTableProvider {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn schema(&self) -> SchemaRef {
         Arc::clone(&self.descriptor.schema)
     }
@@ -1894,8 +1897,11 @@ impl ExecutionPlan for AxonParquetScanExec {
         "AxonParquetScanExec"
     }
 
-    fn as_any(&self) -> &dyn Any {
-        self
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DataFusionResult<TreeNodeRecursion>,
+    ) -> DataFusionResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn properties(&self) -> &Arc<PlanProperties> {
@@ -2191,7 +2197,7 @@ fn collect_datafusion_planned_scan_bytes(
     plan: &Arc<dyn ExecutionPlan>,
     planned_scan_bytes: &mut u64,
 ) -> Result<(), QueryError> {
-    if let Some(scan) = plan.as_any().downcast_ref::<AxonParquetScanExec>() {
+    if let Some(scan) = plan.downcast_ref::<AxonParquetScanExec>() {
         *planned_scan_bytes = checked_datafusion_metric_add(
             *planned_scan_bytes,
             scan.planned_scan_bytes(),
@@ -2285,7 +2291,16 @@ pub struct WasmDataFusionEngine {
     page_index_mode: PageIndexMode,
     adaptive_page_index_state: AdaptivePageIndexState,
     spill_execution_id: Option<u32>,
+    checkpoint_tables: Arc<Mutex<CheckpointTables>>,
 }
+
+type CheckpointTables = BTreeMap<
+    String,
+    (
+        canonical_checkpoint::CheckpointRegistration,
+        Arc<dyn TableProvider>,
+    ),
+>;
 
 impl fmt::Debug for WasmDataFusionEngine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2399,11 +2414,13 @@ impl WasmDataFusionEngine {
             )
             .build()
             .expect("browser DataFusion runtime with an in-memory pool should construct");
+        let checkpoint_tables = Arc::new(Mutex::new(CheckpointTables::new()));
         Self {
             ctx: SessionContext::new_with_config_rt(
                 SessionConfig::new()
                     .with_target_partitions(1)
-                    .with_batch_size(4_096),
+                    .with_batch_size(4_096)
+                    .with_extension(checkpoint_tables.clone()),
                 Arc::new(runtime),
             ),
             memory_pool,
@@ -2414,6 +2431,7 @@ impl WasmDataFusionEngine {
             page_index_mode: PageIndexMode::Skip,
             adaptive_page_index_state: AdaptivePageIndexState::default(),
             spill_execution_id: None,
+            checkpoint_tables,
         }
     }
 
@@ -2495,9 +2513,139 @@ impl WasmDataFusionEngine {
         Ok(())
     }
 
+    pub async fn open_canonical_checkpoint_table(
+        &mut self,
+        name: String,
+        table_uri: &str,
+        version: Option<u64>,
+        staged_json: &str,
+    ) -> Result<u64, QueryError> {
+        self.open_canonical_checkpoint_table_with_cancellation(
+            name,
+            table_uri,
+            version,
+            staged_json,
+            || false,
+        )
+        .await
+    }
+
+    /// Prepares a canonical provider without changing the live table. Cancellation is checked
+    /// immediately before the synchronous swap; success commits the replacement.
+    pub async fn open_canonical_checkpoint_table_with_cancellation(
+        &mut self,
+        name: String,
+        table_uri: &str,
+        version: Option<u64>,
+        staged_json: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<u64, QueryError> {
+        #[cfg(target_arch = "wasm32")]
+        datafusion::common::runtime::yield_now().await;
+        if cancelled() {
+            return Err(query_cancelled_error("checkpoint table open"));
+        }
+        let staging = SessionContext::new_with_state(self.ctx.state());
+        let registration =
+            canonical_checkpoint::StagedAuthority::install(&staging, table_uri, staged_json)
+                .await
+                .map_err(|error| {
+                    QueryError::new(
+                        QueryErrorCode::InvalidRequest,
+                        format!("checkpoint authority rejected staged input: {error}"),
+                        runtime_target(),
+                    )
+                })?;
+        #[cfg(target_arch = "wasm32")]
+        datafusion::common::runtime::yield_now().await;
+        if cancelled() {
+            return Err(query_cancelled_error("checkpoint table open"));
+        }
+        let limits = delta_kernel::tasks::TaskLimits::qualification()
+            .with_limit(delta_kernel::tasks::Resource::TurnInputBytes, 8 << 20)
+            .with_limit(delta_kernel::tasks::Resource::TaskStateBytes, 96 << 20)
+            .with_limit(
+                delta_kernel::tasks::Resource::MetadataAllocatedBytes,
+                96 << 20,
+            )
+            .with_limit(delta_kernel::tasks::Resource::WorkUnits, 4_000_000);
+        let provider = deltalake_browser::open_with_cancellation(
+            &registration.root,
+            version,
+            &staging,
+            limits,
+            &cancelled,
+        )
+        .await
+        .map_err(map_datafusion_error)?;
+        let selected = provider.version();
+        let existing = if self
+            .ctx
+            .table_exist(name.as_str())
+            .map_err(map_datafusion_error)?
+        {
+            Some(
+                self.ctx
+                    .table_provider(name.as_str())
+                    .await
+                    .map_err(map_datafusion_error)?,
+            )
+        } else {
+            None
+        };
+        let mut tables = self.checkpoint_tables.lock().map_err(|_| {
+            QueryError::new(
+                QueryErrorCode::ExecutionFailed,
+                "checkpoint lifecycle lock is poisoned",
+                runtime_target(),
+            )
+        })?;
+        if cancelled() {
+            return Err(QueryError::new(
+                QueryErrorCode::ExecutionFailed,
+                "checkpoint table open cancelled",
+                runtime_target(),
+            ));
+        }
+        let previous = tables
+            .get(&name)
+            .map(|(_, provider)| provider.clone())
+            .or(existing);
+        let result = self
+            .ctx
+            .deregister_table(name.as_str())
+            .and_then(|_| self.ctx.register_table(name.as_str(), provider.clone()));
+        if let Err(error) = result {
+            if let Some(previous) = previous {
+                if !self
+                    .ctx
+                    .table_exist(name.as_str())
+                    .map_err(map_datafusion_error)?
+                {
+                    self.ctx
+                        .register_table(name.as_str(), previous)
+                        .map_err(map_datafusion_error)?;
+                }
+            }
+            return Err(map_datafusion_error(error));
+        }
+        tables.insert(name, (registration, provider));
+        Ok(selected)
+    }
+
     pub fn deregister_table(&mut self, table_name: &str) -> Result<bool, QueryError> {
-        self.ctx
-            .deregister_table(table_name)
+        let mut tables = self.checkpoint_tables.lock().map_err(|_| {
+            QueryError::new(
+                QueryErrorCode::ExecutionFailed,
+                "checkpoint lifecycle lock is poisoned",
+                runtime_target(),
+            )
+        })?;
+        let result = self.ctx.deregister_table(table_name);
+        if result.is_ok() || !self.ctx.table_exist(table_name).unwrap_or(true) {
+            tables.remove(table_name);
+        }
+        result
             .map(|removed| removed.is_some())
             .map_err(map_datafusion_error)
     }
@@ -2745,19 +2893,8 @@ impl WasmDataFusionEngine {
         state
             .config_mut()
             .set_extension(Arc::new(PageIndexMemoryPressure(memory_pressure)));
-        #[cfg(target_arch = "wasm32")]
-        if let Some(execution_id) = self.spill_execution_id {
-            let memory_pool: Arc<dyn MemoryPool> = self.memory_pool.clone();
-            let spill_storage: Arc<dyn datafusion::execution::spill_storage::SpillStorage> =
-                browser_spill::BrowserOpfsSpillStorage::new(execution_id, memory_pool);
-            let runtime = RuntimeEnvBuilder::from_runtime_env(state.runtime_env())
-                .with_spill_storage(spill_storage)
-                .build()
-                .expect("execution-scoped browser spill runtime should construct");
-            state = SessionStateBuilder::new_from_existing(state)
-                .with_runtime_env(Arc::new(runtime))
-                .build();
-        }
+        // ponytail: DF55's synchronous spill factory cannot open OPFS files;
+        // restore browser spill after its asynchronous file hook is ported.
         (SessionContext::new_with_state(state), query_context)
     }
 }
@@ -2977,7 +3114,7 @@ fn collect_datafusion_scan_metrics(
     plan: &Arc<dyn ExecutionPlan>,
     metrics: &mut DataFusionScanMetricsSummary,
 ) -> Result<(), QueryError> {
-    if let Some(scan) = plan.as_any().downcast_ref::<AxonParquetScanExec>() {
+    if let Some(scan) = plan.downcast_ref::<AxonParquetScanExec>() {
         add_scan_trace_to_datafusion_metrics(metrics, &scan.pushdown_trace())?;
     }
 
@@ -3166,7 +3303,8 @@ mod tests {
         let error = runtime
             .disk_manager
             .create_tmp_file("browser spill probe")
-            .expect_err("browser runtime must refuse to create a spill file");
+            .err()
+            .expect("browser runtime must refuse to create a spill file");
         assert!(
             error.to_string().contains("DiskManager is disabled"),
             "expected a disabled-disk-manager error, got: {error}"

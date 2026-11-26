@@ -1,0 +1,132 @@
+{
+  "provenance": "Rows and schema fixed by the retained prod-like generator input and public-query receipt; checkpoint/object bytes copied unchanged from partitioned-fixture.tar.gz. JSON commits 0 and 1 are deliberately absent.",
+  "source_archive_sha256": "67d0abaa30985b8e20670af9586cffb8cdf469ba020281245614456b4b420174",
+  "schema": [
+    {
+      "name": "id",
+      "type": "int32",
+      "nullable": false
+    },
+    {
+      "name": "category",
+      "type": "string",
+      "nullable": false
+    },
+    {
+      "name": "value",
+      "type": "int32",
+      "nullable": false
+    }
+  ],
+  "cases": [
+    {
+      "selection": "Latest",
+      "version": 3,
+      "expected_rows": [
+        [
+          "7",
+          "B",
+          "70"
+        ],
+        [
+          "8",
+          "B",
+          "80"
+        ],
+        [
+          "9",
+          "D",
+          "90"
+        ],
+        [
+          "10",
+          "D",
+          "100"
+        ]
+      ],
+      "id": "partitioned-latest-3",
+      "sql": "SELECT id, category, value FROM fixture ORDER BY id",
+      "expected_columns": [
+        "id",
+        "category",
+        "value"
+      ]
+    },
+    {
+      "selection": "Version",
+      "version": 2,
+      "expected_rows": [
+        [
+          "1",
+          "A",
+          "10"
+        ],
+        [
+          "2",
+          "A",
+          "20"
+        ],
+        [
+          "3",
+          "B",
+          "30"
+        ],
+        [
+          "4",
+          "B",
+          "40"
+        ],
+        [
+          "5",
+          "C",
+          "50"
+        ],
+        [
+          "6",
+          "C",
+          "60"
+        ]
+      ],
+      "id": "partitioned-version-2",
+      "sql": "SELECT id, category, value FROM fixture ORDER BY id",
+      "expected_columns": [
+        "id",
+        "category",
+        "value"
+      ]
+    },
+    {
+      "selection": "Version",
+      "version": 3,
+      "expected_rows": [
+        [
+          "7",
+          "B",
+          "70"
+        ],
+        [
+          "8",
+          "B",
+          "80"
+        ],
+        [
+          "9",
+          "D",
+          "90"
+        ],
+        [
+          "10",
+          "D",
+          "100"
+        ]
+      ],
+      "id": "partitioned-version-3",
+      "sql": "SELECT id, category, value FROM fixture ORDER BY id",
+      "expected_columns": [
+        "id",
+        "category",
+        "value"
+      ]
+    }
+  ]
+}
