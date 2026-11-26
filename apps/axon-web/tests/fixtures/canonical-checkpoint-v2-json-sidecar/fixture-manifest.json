@@ -1,0 +1,47 @@
+{
+  "checkpoint_version": 5,
+  "earliest_supported_version": 5,
+  "latest_version": 5,
+  "fixture_revision": "v2-json-sidecar-checkpoint-only-20260927",
+  "objects": [
+    {
+      "relative_path": "_delta_log/00000000000000000005.checkpoint.99cabe18-f541-4a52-b8fb-3f488d113032.json",
+      "sha256": "e3b6ee2a7ce968ebccec38651ed61e745d2ed9ec99c53f5f07b136b390cb3963",
+      "size_bytes": 5111
+    },
+    {
+      "relative_path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.aec23d5c-e86d-4012-adcc-d4f08ad67230.parquet",
+      "sha256": "9355002525c182704130042d58b2523e4c85943b107b8c52b8daddd730d0fca9",
+      "size_bytes": 12599
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-4c7c7cd8-3a62-4e66-b3b9-e89f44612e30-c000.snappy.parquet",
+      "sha256": "1c63c15ad7e00d1d55a7c2761056f6eef7c074fe441e38cb1ea4195ae8a3b2ea",
+      "size_bytes": 761
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-68f487f2-d7f8-48d8-8b34-4a567dc046f4-c000.snappy.parquet",
+      "sha256": "342e54976abffb0eb576d94ffceaaddf7e6c7e78b028b73f6d5031f4805b6b97",
+      "size_bytes": 760
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-b93d3d1f-a7ec-42f2-ade5-27837538abcd-c000.snappy.parquet",
+      "sha256": "bf30bec2bd143e8c3e7a2bbf8b75d9302b92b97b231f1355b4984ea170682c81",
+      "size_bytes": 761
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-c89fe644-eade-4db6-b00f-6c5e1f8343ea-c000.snappy.parquet",
+      "sha256": "cbbb9de484f2df163582f2cb88ff60686170ad796f40fb8d961fc4a7f34ec1cd",
+      "size_bytes": 761
+    },
+    {
+      "relative_path": "test%file%prefix-part-00000-e4fcdaa7-dff0-4c20-b263-fc29f1cba12c-c000.snappy.parquet",
+      "sha256": "0f0ba41e04d68fcef240768a55d2f62f13b0dc166f649dac50b4beb06fdad76b",
+      "size_bytes": 761
+    }
+  ],
+  "oracle_sha256": "2e0cc4086deb7c931639386f5eafecf7ff95cc6859ee1d8a2a8f84731db4d916",
+  "omitted_seed_objects": "all JSON commits 0-5; checkpoint and sidecar are required",
+  "status": "pinned",
+  "upstream_source_sha256": "27fb46963ecb5af81e08f5537b32f6c3bcf9b53123e5edad53c19bfbf1143183"
+}

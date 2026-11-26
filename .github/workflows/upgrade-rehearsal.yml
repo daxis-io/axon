@@ -26,7 +26,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install wasm bindgen test runner
-        run: cargo install wasm-bindgen-cli --version 0.2.114 --locked
+        run: cargo install wasm-bindgen-cli --version 0.2.118 --locked
 
       - name: Refresh candidate dependency set
         run: |
