@@ -29,10 +29,19 @@ use deltalake::datafusion::sql::sqlparser::ast::{
 };
 use deltalake::kernel::{DataType, PrimitiveType, StructField};
 use deltalake::table::{config::TablePropertiesExt, state::DeltaTableState};
-use deltalake::{open_table, open_table_with_version};
+use deltalake::{open_table, open_table_with_version, DeltaTable};
 use query_contract::{
     CapabilityKey, CapabilityReport, CapabilityState, ExecutionTarget, QueryError, QueryErrorCode,
     QueryMetricsSummary, QueryRequest, QueryResultPage, MAX_QUERY_RESULT_PAGE_LIMIT,
+};
+
+mod managed_delta;
+pub use managed_delta::{
+    execute_managed_delta_fixture, execute_managed_delta_snapshots, managed_delta_fixture_response,
+    ManagedDeltaFixtureRequest, ManagedDeltaFixtureResponse, ManagedDeltaFixtureResult,
+    ManagedDeltaSnapshot, ManagedDeltaSnapshotsRequest, ManagedDeltaSnapshotsResult,
+    ScopedS3Storage, MANAGED_DELTA_EXECUTOR_PROTOCOL_VERSION, MANAGED_DELTA_FIXTURE_SQL,
+    MANAGED_DELTA_MAX_READ_BYTES,
 };
 
 pub const OWNER: &str = "Runtime / engine team";
@@ -530,13 +539,20 @@ impl PreparedTable {
                 .await
                 .map_err(|error| map_delta_error(error, runtime_target()))?,
         };
+        Self::register(table, normalized_uri.to_string(), SessionContext::new()).await
+    }
+
+    async fn register(
+        table: DeltaTable,
+        table_uri: String,
+        session: SessionContext,
+    ) -> Result<Self, QueryError> {
         let snapshot = table
             .snapshot()
             .map_err(|error| map_delta_error(error, runtime_target()))?;
         let capability_analysis = analyze_table_capabilities(snapshot);
         ensure_supported_table_shape(&capability_analysis)?;
 
-        let session = SessionContext::new();
         table
             .update_datafusion_session(&session.state())
             .map_err(|error| map_delta_error(error, runtime_target()))?;
@@ -551,7 +567,7 @@ impl PreparedTable {
             capabilities: capability_analysis.report,
             active_files,
             session,
-            table_uri: normalized_uri.to_string(),
+            table_uri,
             version: snapshot_version_from_delta(snapshot.version(), runtime_target())?,
         })
     }

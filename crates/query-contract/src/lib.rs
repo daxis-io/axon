@@ -645,13 +645,18 @@ pub fn validate_delta_location_resolve_exchange(
         }
     }
 
-    let requested_access_mode_satisfied =
-        match (request.requested_access_mode, response.actual_access_mode) {
-            (ResolverRequestedAccessMode::Auto, _) => true,
-            (ResolverRequestedAccessMode::SignedUrl, ResolverActualAccessMode::SignedUrl) => true,
-            (ResolverRequestedAccessMode::Proxy, ResolverActualAccessMode::Proxy) => true,
-            _ => false,
-        };
+    let requested_access_mode_satisfied = matches!(
+        (request.requested_access_mode, response.actual_access_mode),
+        (ResolverRequestedAccessMode::Auto, _)
+            | (
+                ResolverRequestedAccessMode::SignedUrl,
+                ResolverActualAccessMode::SignedUrl
+            )
+            | (
+                ResolverRequestedAccessMode::Proxy,
+                ResolverActualAccessMode::Proxy
+            )
+    );
     if !requested_access_mode_satisfied {
         return Err(delta_location_response_error(
             DeltaLocationResolverErrorCode::AccessModeNotSupported,

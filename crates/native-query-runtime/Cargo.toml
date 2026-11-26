@@ -7,10 +7,18 @@ version.workspace = true
 [dependencies]
 deltalake = { version = "=0.32.4", features = ["datafusion", "gcs"] }
 delta-runtime-support = { path = "../delta-runtime-support", default-features = false, features = ["datafusion"] }
+async-trait = "=0.1.89"
+futures-util = "=0.3.32"
+object_store = { version = "=0.13.2", features = ["aws"] }
 query-contract = { path = "../query-contract" }
-
-[dev-dependencies]
 serde.workspace = true
 serde_json.workspace = true
+tokio = { version = "=1.52.3", features = ["rt-multi-thread", "time"] }
+url = "=2.5.8"
+
+[[bin]]
+name = "axon-managed-delta-executor"
+path = "src/bin/managed_delta_executor.rs"
+
+[dev-dependencies]
 tempfile = "=3.27.0"
-tokio = { version = "=1.52.3", features = ["rt-multi-thread"] }

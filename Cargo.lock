@@ -2741,13 +2741,17 @@ dependencies = [
 name = "native-query-runtime"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "delta-runtime-support",
  "deltalake",
+ "futures-util",
+ "object_store",
  "query-contract",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]
