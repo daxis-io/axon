@@ -891,7 +891,7 @@ async fn assert_partition_metadata_fail_open(
 }
 
 fn axon_scan(plan: &Arc<dyn ExecutionPlan>) -> &AxonParquetScanExec {
-    if let Some(scan) = plan.as_any().downcast_ref::<AxonParquetScanExec>() {
+    if let Some(scan) = plan.downcast_ref::<AxonParquetScanExec>() {
         return scan;
     }
 
@@ -902,7 +902,7 @@ fn axon_scan(plan: &Arc<dyn ExecutionPlan>) -> &AxonParquetScanExec {
 }
 
 fn axon_scan_optional(plan: &dyn ExecutionPlan) -> Option<&AxonParquetScanExec> {
-    if let Some(scan) = plan.as_any().downcast_ref::<AxonParquetScanExec>() {
+    if let Some(scan) = plan.downcast_ref::<AxonParquetScanExec>() {
         return Some(scan);
     }
 

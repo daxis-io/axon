@@ -711,7 +711,8 @@ impl BrowserDataFusionSession {
             }
             validate_datafusion_sql_scope(name, &request.sql)?;
             let started_at = BrowserRuntimeInstant::now();
-            let sql = datafusion_sql_with_result_page(&request.sql, request.options.result_page)?;
+            let paged_sql =
+                datafusion_sql_with_result_page(&request.sql, request.options.result_page)?;
             let query_budget = datafusion_query_budget_for_request(
                 self.query_budget,
                 request.options.runtime_limits,
@@ -719,7 +720,11 @@ impl BrowserDataFusionSession {
             self.datafusion.set_query_budget(query_budget.into());
             let result = self
                 .datafusion
-                .start_arrow_ipc_cursor(sql.as_ref(), limits, request.options.include_explain)
+                .start_arrow_ipc_cursor(
+                    paged_sql.sql.as_ref(),
+                    limits,
+                    request.options.include_explain,
+                )
                 .await;
             self.datafusion.set_query_budget(self.query_budget.into());
             return Ok(BrowserDataFusionIpcCursor {
@@ -735,6 +740,7 @@ impl BrowserDataFusionSession {
                     reuse_metrics: DataFusionSessionReuseMetrics::default(),
                     started_at,
                 }),
+                result_page_order: paged_sql.order,
             });
         }
         let execution_budget = self.runtime.config().execution_budget;
