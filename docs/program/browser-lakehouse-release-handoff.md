@@ -53,6 +53,8 @@ Daxis-specific handoff fixtures live in [`docs/integrations/daxis/daxis-first-cl
 - `native_only` means reroute to native before any browser I/O.
 - `unsupported` means hard fail rather than reroute.
 
+A descriptor may populate either report or both, and the runtime enforces both. Each capability is held to the more restrictive of its two states, in the order `unsupported`, `native_only`, `experimental`, `supported`, so populating `browser_compatibility` never relaxes `required_capabilities`.
+
 `fallback_reason`
 
 - The reroute reason that has to survive the runtime, router, and SDK boundaries.
