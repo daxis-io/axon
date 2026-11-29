@@ -7,6 +7,7 @@ import {
 import {
   buildPublicDeltaLogManifest,
   clearPublicObjectStorageRuntimeCache,
+  listBoundedPublicCheckpointObjects,
   lookupPublicObjectStorageRuntimeCache,
   parsePublicObjectStorageTableRoot,
   preflightPublicObjectStorageDescriptorRangeRead,
@@ -358,5 +359,76 @@ describe('public S3/GCS Delta log discovery bounds', () => {
     await expect(buildPublicDeltaLogManifest(s3Root, { fetch, timeoutMs: 20 })).rejects.toThrow(
       /timed out/,
     );
+  });
+});
+
+describe('bounded public checkpoint discovery', () => {
+  const root = parsePublicObjectStorageTableRoot({
+    provider: 'gcs',
+    tableUri: 'gs://public-bucket/events',
+  });
+  const entry =
+    '<Contents><Key>events/_delta_log/00000000000000000005.checkpoint.parquet</Key><Size>17</Size><ETag>"checkpoint-v5"</ETag></Contents>';
+
+  it('admits one strongly identified object under the selected root', async () => {
+    const requests: string[] = [];
+    const objects = await listBoundedPublicCheckpointObjects(root, {
+      fetch: async (input) => {
+        requests.push(String(input));
+        return withResponseUrl(
+          new Response(
+            `<ListBucketResult><IsTruncated>false</IsTruncated>${entry}</ListBucketResult>`,
+          ),
+          String(input),
+        );
+      },
+    });
+    expect(new URL(requests[0]!).searchParams.get('max-keys')).toBe('65');
+    expect(objects).toEqual([
+      {
+        relative_path: '_delta_log/00000000000000000005.checkpoint.parquet',
+        url: 'https://storage.googleapis.com/public-bucket/events/_delta_log/00000000000000000005.checkpoint.parquet',
+        size_bytes: 17,
+        etag: '"checkpoint-v5"',
+      },
+    ]);
+  });
+
+  it.each([
+    [
+      `<ListBucketResult><IsTruncated>true</IsTruncated>${entry}</ListBucketResult>`,
+      /single-page object limit/,
+    ],
+    [
+      `<ListBucketResult>${entry.replace('"checkpoint-v5"', 'W/&quot;checkpoint-v5&quot;')}</ListBucketResult>`,
+      /strong ETag/,
+    ],
+  ])('rejects a checkpoint listing with %s', async (xml, message) => {
+    await expect(
+      listBoundedPublicCheckpointObjects(root, {
+        fetch: async (input) => withResponseUrl(new Response(xml), String(input)),
+      }),
+    ).rejects.toThrow(message);
+  });
+
+  it('leaves R2 discovery to its indexed descriptor path', async () => {
+    const listing = boundedFetch(() => new Response());
+    await expect(
+      listBoundedPublicCheckpointObjects(PUBLIC_ROOTS[2]!, { fetch: listing.fetch }),
+    ).rejects.toThrow(/requires an S3 or GCS table root/);
+    expect(listing.requests()).toBe(0);
+  });
+
+  it('does not admit a page after its connection check is cancelled', async () => {
+    const controller = new AbortController();
+    await expect(
+      listBoundedPublicCheckpointObjects(root, {
+        signal: controller.signal,
+        fetch: async () => {
+          controller.abort();
+          return new Response(`<ListBucketResult>${entry}</ListBucketResult>`);
+        },
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
   });
 });

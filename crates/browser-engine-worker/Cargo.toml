@@ -14,7 +14,7 @@ exec-contract-size-probe = ["dep:axon-contract-proto", "dep:buffa"]
 axon-contract-proto = { path = "../contract-proto", optional = true }
 browser-sdk = { path = "../browser-sdk" }
 buffa = { version = "=0.8.1", optional = true }
-js-sys = "=0.3.91"
+js-sys = "=0.3.95"
 query-contract = { path = "../query-contract" }
 serde.workspace = true
 serde_json.workspace = true
@@ -28,4 +28,4 @@ serde_json.workspace = true
 tokio = { version = "=1.52.3", features = ["rt-multi-thread"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
-wasm-bindgen-test = "=0.3.64"
+wasm-bindgen-test = "=0.3.68"

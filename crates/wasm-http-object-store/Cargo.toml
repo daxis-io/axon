@@ -16,22 +16,22 @@ object-store-adapter = [
 [dependencies]
 async-trait = { version = "=0.1.89", optional = true }
 bytes = "=1.11.1"
-chrono = { version = "=0.4.44", default-features = false, features = ["std"], optional = true }
+chrono = { version = "=0.4.45", default-features = false, features = ["std"], optional = true }
 futures = { version = "=0.3.32", optional = true }
-object_store = { version = "=0.13.2", default-features = false, optional = true }
+object_store = { version = "=0.14.1", default-features = false, optional = true }
 query-contract = { path = "../query-contract" }
 reqwest = { version = "=0.12.28", default-features = false }
 sha2 = "=0.10.9"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-js-sys = "=0.3.91"
-wasm-bindgen = "=0.2.114"
-wasm-bindgen-futures = "=0.4.64"
-web-sys = { version = "=0.3.91", features = ["AbortController", "AbortSignal", "Blob", "Headers", "Request", "RequestCache", "RequestCredentials", "RequestInit", "RequestRedirect", "Response"] }
+js-sys = "=0.3.95"
+wasm-bindgen = "=0.2.118"
+wasm-bindgen-futures = "=0.4.68"
+web-sys = { version = "=0.3.95", features = ["AbortController", "AbortSignal", "Blob", "Headers", "Request", "RequestCache", "RequestCredentials", "RequestInit", "RequestRedirect", "Response"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "=1.52.3", features = ["macros", "rt-multi-thread"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 tokio = { version = "=1.52.3", features = ["macros", "rt"] }
-wasm-bindgen-test = "=0.3.64"
+wasm-bindgen-test = "=0.3.68"

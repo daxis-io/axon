@@ -1,0 +1,164 @@
+{
+  "cases": [
+    {
+      "expected_columns": [
+        "id",
+        "value"
+      ],
+      "expected_rows": [
+        [
+          "1",
+          "value_1"
+        ],
+        [
+          "2",
+          "value_2"
+        ],
+        [
+          "3",
+          "value_3"
+        ],
+        [
+          "4",
+          "value_4"
+        ],
+        [
+          "5",
+          "value_5"
+        ]
+      ],
+      "id": "checkpoint-tail-version-5",
+      "logical_schema": [
+        [
+          "id",
+          "long"
+        ],
+        [
+          "value",
+          "string"
+        ]
+      ],
+      "selection": "Version",
+      "sql": "SELECT id, value FROM fixture ORDER BY id",
+      "version": 5
+    },
+    {
+      "expected_columns": [
+        "id",
+        "value"
+      ],
+      "expected_rows": [
+        [
+          "1",
+          "value_1"
+        ],
+        [
+          "2",
+          "value_2"
+        ],
+        [
+          "3",
+          "value_3"
+        ],
+        [
+          "4",
+          "value_4"
+        ]
+      ],
+      "id": "checkpoint-tail-version-6",
+      "logical_schema": [
+        [
+          "id",
+          "long"
+        ],
+        [
+          "value",
+          "string"
+        ]
+      ],
+      "selection": "Version",
+      "sql": "SELECT id, value FROM fixture ORDER BY id",
+      "version": 6
+    },
+    {
+      "expected_columns": [
+        "id",
+        "value"
+      ],
+      "expected_rows": [
+        [
+          "1",
+          "value_1"
+        ],
+        [
+          "2",
+          "value_2"
+        ],
+        [
+          "3",
+          "value_3"
+        ],
+        [
+          "5",
+          "value_5"
+        ]
+      ],
+      "id": "checkpoint-tail-version-7",
+      "logical_schema": [
+        [
+          "id",
+          "long"
+        ],
+        [
+          "value",
+          "string"
+        ]
+      ],
+      "selection": "Version",
+      "sql": "SELECT id, value FROM fixture ORDER BY id",
+      "version": 7
+    },
+    {
+      "expected_columns": [
+        "id",
+        "value"
+      ],
+      "expected_rows": [
+        [
+          "1",
+          "value_1"
+        ],
+        [
+          "2",
+          "value_2"
+        ],
+        [
+          "3",
+          "value_3"
+        ],
+        [
+          "5",
+          "value_5"
+        ]
+      ],
+      "id": "checkpoint-tail-latest-7",
+      "logical_schema": [
+        [
+          "id",
+          "long"
+        ],
+        [
+          "value",
+          "string"
+        ]
+      ],
+      "selection": "Latest",
+      "sql": "SELECT id, value FROM fixture ORDER BY id",
+      "version": 7
+    }
+  ],
+  "provenance": "Pinned upstream Kernel read test literal five-row seed plus explicitly declared remove/re-add operations; no engine-generated expected values",
+  "upstream_commit": "40b7e71544864c7bcc5486a82ee1483b88f580a1",
+  "upstream_source": "kernel/tests/integration/read/mod.rs",
+  "upstream_source_sha256": "27fb46963ecb5af81e08f5537b32f6c3bcf9b53123e5edad53c19bfbf1143183"
+}
