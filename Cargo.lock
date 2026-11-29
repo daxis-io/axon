@@ -2742,6 +2742,8 @@ name = "native-query-runtime"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "buoyant_kernel",
+ "bytes",
  "delta-runtime-support",
  "deltalake",
  "futures-util",
@@ -2752,6 +2754,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "uuid",
 ]
 
 [[package]]

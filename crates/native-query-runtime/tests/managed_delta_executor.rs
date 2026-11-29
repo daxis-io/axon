@@ -118,6 +118,10 @@ fn managed_fixture_rejects_empty_scope_and_authority_overrides() {
         "s3://managed:9000/org/workspace/table",
         "s3://user:secret@managed/org/workspace/table",
         "s3://managed/org/workspace/%2e%2e/private",
+        "s3://managed/org/workspace/table%20copy",
+        "s3://managed/org/workspace/a%2Fb",
+        "s3://managed/org/workspace/orders~v2",
+        "s3://managed/org/workspace/a[b]",
     ] {
         assert_eq!(
             request.storage.validate_table_uri(table).unwrap_err().code,
@@ -258,6 +262,7 @@ async fn managed_executor_checks_real_minio_snapshots_faults_and_shared_budget()
     check_singles();
     let failure = run_executor(&actor);
     assert_eq!(failure["status"], "error", "{failure}");
+    assert_eq!(failure["code"], "resource_exhausted", "{failure}");
     assert!(
         failure["message"]
             .as_str()
@@ -275,46 +280,104 @@ async fn managed_executor_checks_real_minio_snapshots_faults_and_shared_budget()
 
     let parquet = Path::from(format!("{prefix}/{active_path}"));
     store.put(&parquet, vec![0; 512].into()).await.unwrap();
-    assert_eq!(
-        run_executor(&actor)["status"],
-        "error",
-        "corrupt Parquet must fail"
-    );
+    let corrupt = run_executor(&actor);
+    assert_eq!(corrupt["status"], "error", "corrupt Parquet must fail");
+    assert_eq!(corrupt["code"], "object_store_protocol", "{corrupt}");
     store.delete(&parquet).await.unwrap();
     let missing = run_executor(&actor);
     assert_eq!(missing["code"], "object_store_protocol", "{missing}");
 }
 
 fn run_executor(input: &Value) -> Value {
+    let credentials: Vec<&str> = ["access_key_id", "secret_access_key", "session_token"]
+        .into_iter()
+        .filter_map(|field| input["storage"][field].as_str())
+        .collect();
+    run_executor_bytes(&serde_json::to_vec(input).unwrap(), &credentials)
+}
+
+/// Runs the executor on raw stdin and checks it wrote exactly one JSON line and nothing else.
+fn run_executor_bytes(input: &[u8], credentials: &[&str]) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_axon-managed-delta-executor"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&serde_json::to_vec(input).unwrap())
-        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let input = input.to_vec();
+    // The executor stops reading after 1 MiB + 1 bytes, so a longer write may see a closed pipe.
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(&input);
+    });
     let output = child.wait_with_output().unwrap();
+    writer.join().unwrap();
     assert!(output.status.success());
-    assert!(output.stderr.is_empty());
+    // The executor's panic hook prints only a fixed marker, so this shows nothing sensitive.
+    assert!(
+        output.stderr.is_empty(),
+        "executor wrote to stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    assert!(stdout.ends_with('\n'));
     assert_eq!(stdout.bytes().filter(|&byte| byte == b'\n').count(), 1);
-    for field in ["access_key_id", "secret_access_key", "session_token"] {
-        if let Some(credential) = input["storage"][field]
-            .as_str()
-            .filter(|value| !value.is_empty())
-        {
-            assert!(
-                !stdout.contains(credential),
-                "executor exposed storage field {field}"
-            );
-        }
+    for credential in credentials.iter().filter(|value| !value.is_empty()) {
+        assert!(
+            !stdout.contains(credential),
+            "executor exposed a storage credential"
+        );
     }
     serde_json::from_str(stdout).unwrap()
+}
+
+#[test]
+fn executor_answers_malformed_stdin_with_one_typed_response() {
+    let credentials = ["AKIDEXAMPLE7", "secret-example-7", "session-token-7"];
+    let mut valid = serde_json::to_value(request("s3://managed/org/workspace/table")).unwrap();
+    valid["storage"]["access_key_id"] = json!(credentials[0]);
+    valid["storage"]["secret_access_key"] = json!(credentials[1]);
+    valid["storage"]["session_token"] = json!(credentials[2]);
+    let valid_bytes = serde_json::to_vec(&valid).unwrap();
+    let mut actor = valid.clone();
+    actor["protocol_version"] = json!(2);
+    actor["snapshot_versions"] = json!([0, 1]);
+    actor.as_object_mut().unwrap().remove("snapshot_version");
+    let actor_bytes = serde_json::to_vec(&actor).unwrap();
+
+    let mut oversized = valid_bytes.clone();
+    oversized.resize(1024 * 1024 + 1, b' ');
+    let mut concatenated = valid_bytes.clone();
+    concatenated.extend_from_slice(&valid_bytes);
+    let mut trailing = actor_bytes.clone();
+    trailing.extend_from_slice(b" trailing garbage");
+    let mut unknown = valid.clone();
+    unknown["protocol_version"] = json!(3);
+    let mut overflowing = valid.clone();
+    overflowing["protocol_version"] = json!(256);
+
+    for (name, input, protocol_version) in [
+        ("empty", Vec::new(), 1),
+        ("oversized", oversized, 1),
+        ("concatenated", concatenated, 1),
+        ("trailing garbage", trailing, 1),
+        ("unknown protocol", serde_json::to_vec(&unknown).unwrap(), 1),
+        (
+            "overflowing protocol",
+            serde_json::to_vec(&overflowing).unwrap(),
+            1,
+        ),
+    ] {
+        let response = run_executor_bytes(&input, &credentials);
+        assert_eq!(response["status"], "error", "{name}: {response}");
+        assert_eq!(response["code"], "invalid_request", "{name}: {response}");
+        assert_eq!(
+            response["protocol_version"], protocol_version,
+            "{name}: {response}"
+        );
+    }
+    let oversized = run_executor_bytes(&vec![b' '; 2 * 1024 * 1024], &credentials);
+    assert!(oversized["message"].as_str().unwrap().contains("1 MiB"));
 }
 
 fn batch(ids: &[i64], amounts: &[i64]) -> RecordBatch {

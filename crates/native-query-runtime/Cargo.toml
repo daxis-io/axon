@@ -8,6 +8,8 @@ version.workspace = true
 deltalake = { version = "=0.32.4", features = ["datafusion", "gcs"] }
 delta-runtime-support = { path = "../delta-runtime-support", default-features = false, features = ["datafusion"] }
 async-trait = "=0.1.89"
+bytes = "=1.11.1"
+delta_kernel = { package = "buoyant_kernel", version = "=0.22.2", default-features = false, features = ["arrow-58", "default-engine-base"] }
 futures-util = "=0.3.32"
 object_store = { version = "=0.13.2", features = ["aws"] }
 query-contract = { path = "../query-contract" }
@@ -15,6 +17,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio = { version = "=1.52.3", features = ["rt-multi-thread", "time"] }
 url = "=2.5.8"
+uuid = { version = "=1.23.0", default-features = false }
 
 [[bin]]
 name = "axon-managed-delta-executor"
