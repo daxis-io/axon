@@ -87,8 +87,8 @@ export type StorageEstimate = {
 };
 
 type OperationState =
-  | { status: 0 }
-  | { status: 1; first: number; second: number }
+  | { status: 0; controller: AbortController }
+  | { status: 1; first: number; second: number; discard?: () => void }
   | { status: 2; errorKind: number };
 
 type SpillFileState = {
@@ -112,6 +112,7 @@ type RegisteredHandle = {
 
 const DEFAULT_PROBE_BYTES = 4;
 const DEFAULT_STALE_SCOPE_AGE_MS = 60 * 60 * 1000;
+const SPILL_CLEANUP_TIMEOUT_MS = 1_000;
 const OPERATION_PENDING = 0;
 const OPERATION_SUCCEEDED = 1;
 const OPERATION_FAILED = 2;
@@ -136,7 +137,8 @@ export class OpfsSpillExecution {
   readonly #files = new Map<number, SpillFileState>();
   readonly #handles = new Map<number, RegisteredHandle>();
   readonly #operations = new Map<number, OperationState>();
-  readonly #pendingOperationTasks = new Set<Promise<void>>();
+  readonly #pendingOperationTasks = new Map<Promise<void>, number | undefined>();
+  readonly #retirements = new Set<Promise<void>>();
   #nextFileId = 1;
   #nextHandleId = 1;
   #nextOperationId = 1;
@@ -154,6 +156,7 @@ export class OpfsSpillExecution {
   #errorName: string | undefined;
   #finished = false;
   #finishPromise: Promise<void> | undefined;
+  #cleanupError: Error | undefined;
 
   constructor(
     versionDirectory: OpfsDirectory,
@@ -178,63 +181,114 @@ export class OpfsSpillExecution {
   }
 
   startCreateWriter(scopeId: number): number {
-    return this.#startOperation('create_writer', async () => {
-      this.#requireScope(scopeId);
-      const fileId = this.#nextFileId;
-      this.#nextFileId += 1;
-      const name = `spill-${fileId.toString(16)}`;
-      const file = await this.#executionDirectory.getFileHandle(name, { create: true });
-      if (this.#finished) {
-        await this.#removeLateFile(name);
-        throw new Error('spill execution is closed');
-      }
-      const handle = await file.createSyncAccessHandle();
-      if (this.#finished) {
-        closeHandleBestEffort(handle);
-        await this.#removeLateFile(name);
-        throw new Error('spill execution is closed');
-      }
-      this.#files.set(fileId, { id: fileId, name, file, size: 0 });
-      this.#filesCreated += 1;
-      const handleId = this.#registerHandle({ handle, fileId });
-      return [fileId, handleId];
-    });
+    return this.#startOperation(
+      'create_writer',
+      async (signal) => {
+        this.#requireScope(scopeId);
+        if (this.#retirements.size) await Promise.all(this.#retirements);
+        if (signal.aborted) throw spillOpenAborted();
+        const fileId = this.#nextFileId;
+        this.#nextFileId += 1;
+        const name = `spill-${fileId.toString(16)}`;
+        const directory = this.#executionDirectory;
+        const file = await awaitSpillOpen(
+          directory.getFileHandle(name, { create: true }),
+          signal,
+          abandonedSpillEntryDisposer(directory, name),
+        );
+        if (signal.aborted) {
+          await this.#removeLateFile(name);
+          throw spillOpenAborted();
+        }
+        this.#files.set(fileId, { id: fileId, name, file, size: 0 });
+        this.#filesCreated += 1;
+        let handle: OpfsSyncAccessHandle;
+        try {
+          handle = await awaitSpillOpen(
+            file.createSyncAccessHandle(),
+            signal,
+            closeAbandonedSpillHandle,
+          );
+          if (signal.aborted) {
+            this.#closeLateHandle(handle);
+            throw spillOpenAborted();
+          }
+        } catch (error) {
+          if (this.#finished) await this.#removeLateFile(name);
+          else this.retireFile(fileId);
+          throw error;
+        }
+        const handleId = this.#registerHandle({ handle, fileId });
+        return [fileId, handleId];
+      },
+      {
+        discard: (fileId, handleId) => {
+          this.#discardHandle(handleId);
+          this.retireFile(fileId);
+        },
+      },
+    );
   }
 
   startOpenReader(fileId: number): number {
-    return this.#startOperation('open_reader', async () => {
-      const file = this.#requireFile(fileId);
-      const handle = await file.file.createSyncAccessHandle();
-      if (this.#finished) {
-        closeHandleBestEffort(handle);
-        throw new Error('spill execution is closed');
-      }
-      return [this.#registerHandle({ handle, fileId }), 0];
-    });
+    return this.#startOperation(
+      'open_reader',
+      async (signal) => {
+        const file = this.#requireFile(fileId);
+        const handle = await awaitSpillOpen(
+          file.file.createSyncAccessHandle(),
+          signal,
+          closeAbandonedSpillHandle,
+        );
+        if (signal.aborted || this.#files.get(fileId) !== file) {
+          this.#closeLateHandle(handle);
+          throw new Error('spill reader opened after cancellation or retirement');
+        }
+        return [this.#registerHandle({ handle, fileId }), 0];
+      },
+      {
+        readerFileId: fileId,
+        discard: (handleId) => this.#discardHandle(handleId),
+      },
+    );
   }
 
   startDeleteFile(fileId: number): number {
     return this.#startOperation('delete_file', async () => {
-      const file = this.#requireFile(fileId);
-      if ([...this.#handles.values()].some((registered) => registered.fileId === fileId)) {
-        throw new Error('spill file still has an open handle');
-      }
-      await this.#executionDirectory.removeEntry(file.name);
-      this.#files.delete(fileId);
-      this.#activeBytes -= file.size;
-      this.#filesDeleted += 1;
+      await this.#deleteFile(fileId);
       return [0, 0];
     });
+  }
+
+  retireFile(fileId: number): void {
+    if (this.#finished) return;
+    const pendingReaders = [...this.#pendingOperationTasks]
+      .filter(([, readerFileId]) => readerFileId === fileId)
+      .map(([task]) => task);
+    const task = settlePendingSpillOperations(pendingReaders)
+      .then(() => this.#deleteFile(fileId))
+      .catch((error: unknown) => this.#recordCleanupError('delete_file', error));
+    this.#retirements.add(task);
+    void task.then(() => this.#retirements.delete(task));
+  }
+
+  async #deleteFile(fileId: number): Promise<void> {
+    const file = this.#requireFile(fileId);
+    if ([...this.#handles.values()].some((registered) => registered.fileId === fileId)) {
+      throw new Error('spill file still has an open handle');
+    }
+    await withinSpillCleanupTimeout(this.#executionDirectory.removeEntry(file.name));
+    if (this.#files.delete(fileId)) {
+      this.#activeBytes -= file.size;
+      this.#filesDeleted += 1;
+    }
   }
 
   startDeleteScope(scopeId: number): number {
     return this.#startOperation('delete_scope', async () => {
       this.#requireScope(scopeId);
       await this.#closeDataHandles();
-      for (const file of this.#files.values()) {
-        await this.#executionDirectory.removeEntry(file.name);
-        this.#filesDeleted += 1;
-      }
+      for (const fileId of this.#files.keys()) await this.#deleteFile(fileId);
       this.#files.clear();
       this.#activeBytes = 0;
       this.#scopesDeleted += 1;
@@ -279,8 +333,11 @@ export class OpfsSpillExecution {
     return operation.errorKind;
   }
 
-  releaseOperation(operationId: number): void {
+  releaseOperation(operationId: number, claimed = true): void {
+    const operation = this.#operations.get(operationId);
     this.#operations.delete(operationId);
+    if (operation?.status === OPERATION_PENDING) operation.controller.abort();
+    if (!claimed && operation?.status === OPERATION_SUCCEEDED) operation.discard?.();
   }
 
   write(handleId: number, bytes: Uint8Array<ArrayBuffer>, at: number): number {
@@ -384,14 +441,20 @@ export class OpfsSpillExecution {
         status: OPERATION_FAILED,
         errorKind: SPILL_ERROR_UNAVAILABLE,
       });
+      operation.controller.abort();
       pendingOperationIds.push(operationId);
     }
     for (const operationId of pendingOperationIds) this.#wakeOperation(operationId);
-    await Promise.allSettled([...this.#pendingOperationTasks]);
+    await Promise.allSettled([
+      settlePendingSpillOperations([...this.#pendingOperationTasks.keys()]),
+      ...this.#retirements,
+    ]);
     await this.#closeDataHandles();
     if (this.#handles.has(this.#leaseHandleId)) this.close(this.#leaseHandleId);
     try {
-      await this.#versionDirectory.removeEntry(this.#namespace, { recursive: true });
+      await withinSpillCleanupTimeout(
+        this.#versionDirectory.removeEntry(this.#namespace, { recursive: true }),
+      );
     } catch (error) {
       this.#recordIoError('delete_scope', error);
       this.#abandonedScopes = 1;
@@ -401,23 +464,31 @@ export class OpfsSpillExecution {
     this.#scopesDeleted = 1;
     this.#files.clear();
     this.#activeBytes = 0;
+    if (this.#cleanupError) throw this.#cleanupError;
   }
 
   #startOperation(
     operationName: SpillOperationName,
-    operation: () => Promise<[number, number]>,
+    operation: (signal: AbortSignal) => Promise<[number, number]>,
+    options: { readerFileId?: number; discard?: (first: number, second: number) => void } = {},
   ): number {
     if (this.#finished) throw new Error('spill execution is closed');
     const operationId = this.#nextOperationId;
     this.#nextOperationId += 1;
-    this.#operations.set(operationId, { status: OPERATION_PENDING });
-    const task = operation().then(
+    const controller = new AbortController();
+    this.#operations.set(operationId, { status: OPERATION_PENDING, controller });
+    const task = operation(controller.signal).then(
       ([first, second]) => {
-        if (this.#finished || !this.#operations.has(operationId)) return;
+        const { discard } = options;
+        if (this.#finished || !this.#operations.has(operationId)) {
+          discard?.(first, second);
+          return;
+        }
         this.#operations.set(operationId, {
           status: OPERATION_SUCCEEDED,
           first,
           second,
+          discard: discard && (() => discard(first, second)),
         });
         this.#wakeOperation(operationId);
       },
@@ -439,7 +510,7 @@ export class OpfsSpillExecution {
         this.#wakeOperation(operationId);
       },
     );
-    this.#pendingOperationTasks.add(task);
+    this.#pendingOperationTasks.set(task, options.readerFileId);
     void task.then(
       () => this.#pendingOperationTasks.delete(task),
       () => this.#pendingOperationTasks.delete(task),
@@ -449,10 +520,24 @@ export class OpfsSpillExecution {
 
   async #removeLateFile(name: string): Promise<void> {
     try {
-      await this.#executionDirectory.removeEntry(name);
-    } catch {
-      // The execution namespace may already have been removed by finish().
+      await removeSpillEntryUnlessMissing(this.#executionDirectory, name);
+    } catch (error) {
+      this.#recordCleanupError('delete_file', error);
     }
+  }
+
+  #closeLateHandle(handle: OpfsSyncAccessHandle): void {
+    try {
+      handle.close();
+    } catch (error) {
+      this.#recordCleanupError('close', error);
+    }
+  }
+
+  #recordCleanupError(operation: string, error: unknown): void {
+    this.#recordIoError(operation, error);
+    const normalized = normalizeSyncIoError(error, operation);
+    this.#cleanupError ??= normalized;
   }
 
   #recordIoError(operation: string, error: unknown): void {
@@ -470,12 +555,16 @@ export class OpfsSpillExecution {
   async #closeDataHandles(): Promise<void> {
     for (const [id, registered] of [...this.#handles]) {
       if (registered.fileId !== undefined) {
-        try {
-          this.close(id);
-        } catch {
-          this.#handles.delete(id);
-        }
+        this.#discardHandle(id);
       }
+    }
+  }
+
+  #discardHandle(handleId: number): void {
+    try {
+      this.close(handleId);
+    } catch {
+      // close() records the error and terminal cleanup removes the namespace.
     }
   }
 
@@ -673,6 +762,8 @@ export function installOpfsSpillBridge(): void {
     requireExecution(executionId).startOpenReader(fileId);
   bridge.axonSpillStartDeleteFile = (executionId: number, fileId: number) =>
     requireExecution(executionId).startDeleteFile(fileId);
+  bridge.axonSpillRetireFile = (executionId: number, fileId: number) =>
+    executions.get(executionId)?.retireFile(fileId);
   bridge.axonSpillStartDeleteScope = (executionId: number, scopeId: number) =>
     requireExecution(executionId).startDeleteScope(scopeId);
   bridge.axonSpillOperationStatus = (executionId: number, operationId: number) =>
@@ -683,8 +774,11 @@ export function installOpfsSpillBridge(): void {
     requireExecution(executionId).operationResultSecond(operationId);
   bridge.axonSpillOperationErrorKind = (executionId: number, operationId: number) =>
     requireExecution(executionId).operationErrorKind(operationId);
-  bridge.axonSpillReleaseOperation = (executionId: number, operationId: number) =>
-    requireExecution(executionId).releaseOperation(operationId);
+  bridge.axonSpillReleaseOperation = (
+    executionId: number,
+    operationId: number,
+    claimed?: boolean,
+  ) => executions.get(executionId)?.releaseOperation(operationId, claimed);
   bridge.axonSpillWrite = (
     executionId: number,
     handleId: number,
@@ -957,12 +1051,113 @@ function normalizeSyncIoError(error: unknown, operation: string): Error {
   return new Error(`spill_storage/io_failure/${operation}/${spillErrorName(error)}`);
 }
 
-function closeHandleBestEffort(handle: OpfsSyncAccessHandle): void {
+type SpillOpenDelivery<T> = {
+  resolve?: (value: T) => void;
+  reject?: (error: unknown) => void;
+};
+
+function spillOpenAborted(): DOMException {
+  return new DOMException('spill open was cancelled', 'AbortError');
+}
+
+function awaitSpillOpen<T>(
+  nativeOpen: Promise<T>,
+  signal: AbortSignal,
+  discardLate: (value: T) => void,
+): Promise<T> {
+  const delivery: SpillOpenDelivery<T> = {};
+  const result = new Promise<T>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const detach = () => {
+      delivery.resolve = undefined;
+      delivery.reject = undefined;
+      signal.removeEventListener('abort', onAbort);
+      clearTimeout(timer);
+    };
+    const onAbort = () => {
+      timer = setTimeout(() => {
+        detach();
+        reject(spillOpenAborted());
+      }, SPILL_CLEANUP_TIMEOUT_MS);
+    };
+    delivery.resolve = (value) => {
+      detach();
+      resolve(value);
+    };
+    delivery.reject = (error) => {
+      detach();
+      reject(error);
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  });
+  deliverNativeSpillOpen(nativeOpen, delivery, discardLate);
+  return result;
+}
+
+function deliverNativeSpillOpen<T>(
+  nativeOpen: Promise<T>,
+  delivery: SpillOpenDelivery<T>,
+  discardLate: (value: T) => void,
+): void {
+  // A pending native promise only retains the delivery slot and raw resource disposer.
+  void nativeOpen.then(
+    (value) => {
+      if (delivery.resolve) delivery.resolve(value);
+      else discardLate(value);
+    },
+    (error: unknown) => delivery.reject?.(error),
+  );
+}
+
+function closeAbandonedSpillHandle(handle: OpfsSyncAccessHandle): void {
   try {
     handle.close();
-  } catch {
-    // A late handle must never be installed after execution cleanup.
+  } catch (error) {
+    normalizeSyncIoError(error, 'close');
   }
+}
+
+function abandonedSpillEntryDisposer(directory: OpfsDirectory, name: string): () => void {
+  return () => {
+    void removeSpillEntryUnlessMissing(directory, name).catch((error: unknown) => {
+      normalizeSyncIoError(error, 'delete_file');
+    });
+  };
+}
+
+async function removeSpillEntryUnlessMissing(
+  directory: OpfsDirectory,
+  name: string,
+): Promise<void> {
+  try {
+    await withinSpillCleanupTimeout(directory.removeEntry(name));
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === 'NotFoundError')) throw error;
+  }
+}
+
+async function withinSpillCleanupTimeout<T>(operation: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      operation,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new DOMException('spill cleanup timed out', 'TimeoutError')),
+          SPILL_CLEANUP_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function settlePendingSpillOperations(tasks: Promise<void>[]): Promise<void> {
+  if (tasks.length === 0) return;
+  // OPFS handle opens cannot be canceled. Their completion callbacks still close late handles.
+  await withinSpillCleanupTimeout(Promise.allSettled(tasks)).catch(() => undefined);
 }
 
 export function spillErrorName(error: unknown): string {

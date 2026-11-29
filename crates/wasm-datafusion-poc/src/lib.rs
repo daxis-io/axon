@@ -1,5 +1,7 @@
 //! Browser DataFusion runtime.
 
+#[cfg(target_arch = "wasm32")]
+mod browser_spill;
 mod canonical_checkpoint;
 mod ipc_cursor;
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -41,6 +43,8 @@ use datafusion::execution::memory_pool::{
     MemoryLimit, MemoryPool, MemoryReservation, TrackConsumersPool,
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+#[cfg(target_arch = "wasm32")]
+use datafusion::execution::spill_file::AsyncSpillFileFactory;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, TableType};
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
@@ -2403,15 +2407,16 @@ impl WasmDataFusionEngine {
     ) -> Self {
         let memory_pool = Arc::new(BrowserDataFusionMemoryPool::new(memory_limit_bytes));
         let runtime_memory_pool: Arc<dyn MemoryPool> = memory_pool.clone();
+        let disk_manager = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
+        #[cfg(target_arch = "wasm32")]
+        let disk_manager = disk_manager.with_max_spill_merge_fan_in(8);
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(runtime_memory_pool)
             // The browser has no filesystem. Left at its default the disk manager resolves a
             // spill directory through std::env::temp_dir(), which panics on wasm32 with "no
             // filesystem on this platform" and takes the worker down. Disabled, an operator that
             // would spill returns a resources-exhausted error the query path can report.
-            .with_disk_manager_builder(
-                DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
-            )
+            .with_disk_manager_builder(disk_manager)
             .build()
             .expect("browser DataFusion runtime with an in-memory pool should construct");
         let checkpoint_tables = Arc::new(Mutex::new(CheckpointTables::new()));
@@ -2893,8 +2898,15 @@ impl WasmDataFusionEngine {
         state
             .config_mut()
             .set_extension(Arc::new(PageIndexMemoryPressure(memory_pressure)));
-        // ponytail: DF55's synchronous spill factory cannot open OPFS files;
-        // restore browser spill after its asynchronous file hook is ported.
+        #[cfg(target_arch = "wasm32")]
+        if let Some(execution_id) = self.spill_execution_id {
+            let config = state.config_mut();
+            // The async spill path is implemented by grouped hash, pending migration aggregate support.
+            config.options_mut().execution.enable_migration_aggregate = false;
+            config.set_extension(Arc::new(AsyncSpillFileFactory(Arc::new(
+                browser_spill::BrowserOpfsSpillFactory::new(execution_id, self.memory_pool.clone()),
+            ))));
+        }
         (SessionContext::new_with_state(state), query_context)
     }
 }
