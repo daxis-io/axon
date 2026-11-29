@@ -30,10 +30,11 @@ use wasm_parquet_engine::merge_parquet_range_read_metrics;
 use super::{
     datafusion_metric_from_usize, datafusion_scan_metrics_from_plan, is_query_cancelled_error,
     map_arrow_ipc_error, map_datafusion_error, query_budget_exceeded_error_at,
-    validate_query_budget_for_plan, validate_query_budget_value_option_at,
-    validate_scan_overfetch_budget, BrowserDataFusionMemoryMetrics, BrowserDataFusionMemoryPool,
-    BrowserQueryBudget, BrowserQueryCancellation, DataFusionScanMetricsSummary,
-    ParquetRangeQueryContext, WasmDataFusionEngine,
+    validate_plan_partition_merges, validate_query_budget_for_plan,
+    validate_query_budget_value_option_at, validate_scan_overfetch_budget,
+    BrowserDataFusionMemoryMetrics, BrowserDataFusionMemoryPool, BrowserQueryBudget,
+    BrowserQueryCancellation, DataFusionScanMetricsSummary, ParquetRangeQueryContext,
+    WasmDataFusionEngine,
 };
 
 pub const DEFAULT_IPC_TRANSPORT_CHUNK_BYTES: usize = 1024 * 1024;
@@ -869,6 +870,7 @@ impl WasmDataFusionEngine {
             .create_physical_plan()
             .await
             .map_err(map_datafusion_error)?;
+        validate_plan_partition_merges(&plan)?;
         validate_query_budget_for_plan(&plan, self.query_budget())?;
         let physical_plan = include_physical_plan.then(|| {
             format!(

@@ -134,9 +134,10 @@ Unsupported feature classes remain explicit:
 - local/non-UTC timestamps, nanosecond timestamps, INT96 timestamps, time-only fields, and timestamp fields with conflicting logical/converted annotations
 - Delta deletion vectors in `AxonParquetScanExec`
 - non-`SELECT` SQL, multi-statement SQL, joins/subqueries that read outside the opened table, and table-function forms outside the one-table scope
+- plans that merge unordered partitions, which a set operation inside an expression subquery produces even at one target partition: DataFusion merges them by spawning onto a Tokio runtime, and wasm32 has none
 - Delta protocol/table features that the control plane or snapshot reconstruction classifies as native-only or terminal unsupported
 
-Schema capability gaps use `UnsupportedFeature` with `browser DataFusion schema does not yet support ...`. Scan capability gaps use `browser DataFusion scan cannot execute ...`. SQL scope violations use `InvalidRequest`.
+Schema capability gaps use `UnsupportedFeature` with `browser DataFusion schema does not yet support ...`. Scan capability gaps use `browser DataFusion scan cannot execute ...`. SQL scope violations use `InvalidRequest`. A plan that would merge unordered partitions is refused before it runs with `FallbackRequired` and the `multi_partition_execution` capability gate; an ordered merge (`SortPreservingMergeExec`) polls its inputs in place and still runs.
 
 ## Verification Matrix
 
