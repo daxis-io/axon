@@ -2459,14 +2459,40 @@ fn validate_required_snapshot_capabilities(
     Ok(())
 }
 
+/// The capability report the gate enforces for a descriptor.
+///
+/// `browser_compatibility` and `required_capabilities` are each gating policy, and a descriptor
+/// may populate either or both. Every capability is held to the most restrictive state either
+/// report gives it, so one report can never relax the other.
 fn effective_browser_compatibility(
     browser_compatibility: &CapabilityReport,
     required_capabilities: &CapabilityReport,
 ) -> CapabilityReport {
-    if browser_compatibility.capabilities.is_empty() {
-        required_capabilities.clone()
-    } else {
-        browser_compatibility.clone()
+    let mut effective = browser_compatibility.clone();
+    for (capability, required_state) in &required_capabilities.capabilities {
+        effective
+            .capabilities
+            .entry(*capability)
+            .and_modify(|state| {
+                if capability_state_restriction(*required_state)
+                    > capability_state_restriction(*state)
+                {
+                    *state = *required_state;
+                }
+            })
+            .or_insert(*required_state);
+    }
+    effective
+}
+
+/// Orders capability states by how much they restrict browser execution: a hard failure outranks
+/// a reroute to native, which outranks a capability the browser claims to support.
+fn capability_state_restriction(state: CapabilityState) -> u8 {
+    match state {
+        CapabilityState::Supported => 0,
+        CapabilityState::Experimental => 1,
+        CapabilityState::NativeOnly => 2,
+        CapabilityState::Unsupported => 3,
     }
 }
 
