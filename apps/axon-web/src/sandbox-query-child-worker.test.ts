@@ -172,7 +172,7 @@ async function bootChild() {
   vi.resetModules();
   await import('./sandbox-query-child-worker.ts');
   return {
-    async query(queryId: string): Promise<ChildMessage> {
+    async query(queryId: string, options?: Record<string, unknown>): Promise<ChildMessage> {
       listener!({
         data: {
           kind: 'command',
@@ -181,7 +181,11 @@ async function bootChild() {
             sql: {
               request_id: queryId,
               name: 'events',
-              query: { sql: 'SELECT MIN(event_id) FROM events', preferred_target: 'browser_wasm' },
+              query: {
+                sql: 'SELECT MIN(event_id) FROM events',
+                preferred_target: 'browser_wasm',
+                ...(options ? { options } : {}),
+              },
               delivery: 'chunked_buffers',
               browser_safe_defaults: true,
             },
@@ -224,6 +228,30 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+});
+
+describe('sandbox query child result page', () => {
+  it('rejects a page over the browser-safe row limit instead of shrinking it', async () => {
+    installStorage({});
+    const child = await bootChild();
+
+    const outcome = await child.query('query-1', { result_page: { limit: 502, offset: 0 } });
+
+    expect(outcome.kind).toBe('stream_start_failed');
+    expect(outcome.error).toMatchObject({ code: 'invalid_request' });
+    expect(outcome.error?.message).toContain('result_page.limit 502');
+    expect(wasm.log).not.toContain('start_sql_stream');
+  });
+
+  it('runs a page at the browser-safe row limit', async () => {
+    installStorage({});
+    const child = await bootChild();
+
+    const outcome = await child.query('query-1', { result_page: { limit: 501, offset: 0 } });
+
+    expect(outcome.kind).toBe('stream_terminal');
+    expect(outcome.metadata?.status).toBe('succeeded');
+  });
 });
 
 describe('sandbox query child external memory', () => {
