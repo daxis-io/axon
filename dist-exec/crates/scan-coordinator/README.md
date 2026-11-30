@@ -46,6 +46,16 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    `PlanError::PathOutsideTableRoot`; both mean the table is **unsupported in Milestone 1**
    (for example a `SHALLOW CLONE` whose files live in its source table). `FileTaskV1.path` is `ResolvedLocation.url` (canonical,
    percent-encoded); footers are read at its `object_key`.
+   **Trust model for local tables.** In Milestone 1 a local filesystem table is a *trusted*
+   dev/test target; production tables live in object stores (R2, S3, ...), which have no
+   symlinks. As cheap defence in depth, when the root is local the planner resolves symlinks
+   in every data file's and `p`/`u` deletion vector's path immediately before that file's
+   footer read, and refuses any whose canonical path is not strictly below the canonical root
+   (`PathOutsideTableRoot`, reason `local symlink escapes the table root — local tables are
+   trusted dev/test targets in M1`); a missing file keeps its usual error. This is checked at
+   plan time only: the window between planning and leaf reads (TOCTOU) is accepted for trusted
+   local tables, and race-free containment against an adversarial local filesystem is out of
+   scope for M1.
 5. Each footer is read with a suffix range request sized from `add.size` (no HEAD), using the
    Parquet metadata push decoder. Row groups give `num_rows`, file-relative `first_row_index` and
    projected compressed/uncompressed bytes of the physical columns (all leaves of a projected

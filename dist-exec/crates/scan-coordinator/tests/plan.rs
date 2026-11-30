@@ -1417,3 +1417,108 @@ async fn file_uri_spellings_of_a_local_root_resolve_to_one_canonical_root() {
         assert_contract_round_trip(&plan);
     }
 }
+
+/// `temp_dir(name)/table` (fresh, with a one-commit log of `adds`) and `temp_dir(name)/outside`
+/// holding real copies of the small data file and the `multi-rg-dv` deletion vector.
+#[cfg(unix)]
+fn local_symlink_layout(name: &str, adds: &[Value]) -> (std::path::PathBuf, std::path::PathBuf) {
+    let base = temp_dir(name);
+    let _ = std::fs::remove_dir_all(&base);
+    let (table, outside) = (base.join("table"), base.join("outside"));
+    std::fs::create_dir_all(table.join("_delta_log")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::copy(
+        format!("{}/{SMALL_FILE}", table_path(MULTI_RG)),
+        outside.join(SMALL_FILE),
+    )
+    .unwrap();
+    std::fs::copy(
+        format!("{}/{MULTI_RG_DV_FILE}", table_path(MULTI_RG)),
+        outside.join(MULTI_RG_DV_FILE),
+    )
+    .unwrap();
+    let mut actions = protocol_and_metadata(name);
+    actions.extend(adds.iter().cloned());
+    let lines: Vec<String> = actions.iter().map(Value::to_string).collect();
+    std::fs::write(
+        table.join("_delta_log/00000000000000000000.json"),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
+    (table, outside)
+}
+
+#[cfg(unix)]
+const MULTI_RG_DV_FILE: &str = "deletion_vector_00010203-0405-0607-0809-0a0b0c0d0e0f.bin";
+
+#[cfg(unix)]
+fn assert_symlink_escape(result: &Result<ScanPlan, PlanError>, expected_path: &str) {
+    match result {
+        Err(PlanError::PathOutsideTableRoot { path, reason, .. }) => {
+            assert!(path.ends_with(expected_path), "{path}");
+            assert_eq!(reason, axon_scan_coordinator::LOCAL_SYMLINK_ESCAPE);
+        }
+        other => panic!("expected a local symlink escape, got {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_data_file_symlinked_outside_the_root_is_rejected_before_its_footer_read() {
+    let add = add_action(SMALL_FILE, small_file_size(), None, None);
+    let (table, outside) = local_symlink_layout("symlink-file-escape", &[add]);
+    std::os::unix::fs::symlink(outside.join(SMALL_FILE), table.join(SMALL_FILE)).unwrap();
+    let (result, _, footer_reads) = plan_with_hook(table.to_str().unwrap(), &["id"], None).await;
+    assert_symlink_escape(&result, SMALL_FILE);
+    assert!(footer_reads.is_empty(), "footer read: {footer_reads:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_symlinked_directory_pointing_outside_the_root_is_rejected() {
+    let path = format!("sub/{SMALL_FILE}");
+    let add = add_action(&path, small_file_size(), None, None);
+    let (table, outside) = local_symlink_layout("symlink-dir-escape", &[add]);
+    std::os::unix::fs::symlink(&outside, table.join("sub")).unwrap();
+    let (result, _, footer_reads) = plan_with_hook(table.to_str().unwrap(), &["id"], None).await;
+    assert_symlink_escape(&result, &path);
+    assert!(footer_reads.is_empty(), "footer read: {footer_reads:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_deletion_vector_symlinked_outside_the_root_is_rejected() {
+    let dv = json!({"storageType": "u", "pathOrInlineDv": "009c61o!#m2NH?C3>iWS",
+        "offset": 1, "sizeInBytes": 42, "cardinality": 5});
+    let add = add_action(SMALL_FILE, small_file_size(), None, Some(dv));
+    let (table, outside) = local_symlink_layout("symlink-dv-escape", &[add]);
+    std::fs::copy(outside.join(SMALL_FILE), table.join(SMALL_FILE)).unwrap();
+    std::os::unix::fs::symlink(outside.join(MULTI_RG_DV_FILE), table.join(MULTI_RG_DV_FILE))
+        .unwrap();
+    let (result, _, footer_reads) = plan_with_hook(table.to_str().unwrap(), &["id"], None).await;
+    assert_symlink_escape(&result, "009c61o!#m2NH?C3>iWS");
+    assert!(footer_reads.is_empty(), "footer read: {footer_reads:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_symlinks_that_stay_inside_the_root_are_accepted() {
+    let size = small_file_size();
+    let adds = [
+        add_action("link.parquet", size, None, None),
+        add_action("alias/real.parquet", size, None, None),
+    ];
+    let (table, outside) = local_symlink_layout("symlink-inside", &adds);
+    std::fs::create_dir_all(table.join("inner")).unwrap();
+    std::fs::copy(outside.join(SMALL_FILE), table.join("inner/real.parquet")).unwrap();
+    // A file symlink and a directory symlink, both resolving below the root.
+    std::os::unix::fs::symlink(table.join("inner/real.parquet"), table.join("link.parquet"))
+        .unwrap();
+    std::os::unix::fs::symlink(table.join("inner"), table.join("alias")).unwrap();
+    let (result, _, footer_reads) = plan_with_hook(table.to_str().unwrap(), &["id"], None).await;
+    let plan = result.unwrap();
+    assert_eq!(plan.stats.files, 2);
+    assert_eq!(plan.stats.rows, 20);
+    assert_eq!(footer_reads.len(), 2);
+    assert_contract_round_trip(&plan);
+}

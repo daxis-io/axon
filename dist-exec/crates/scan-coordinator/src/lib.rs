@@ -180,6 +180,12 @@ pub enum PlanError {
     /// the same store (e.g. a `SHALLOW CLONE` pointing at its source table) or is not canonical
     /// (dot or empty segments, decoded `/`, `\`, NUL, `?` or `#`, a relative `p` vector).
     /// Raised before any footer read.
+    ///
+    /// For a **local** root it is also raised, with reason [`LOCAL_SYMLINK_ESCAPE`], when a
+    /// symlink in a data file's or deletion vector's path resolves outside the canonical root
+    /// (checked immediately before that file's footer read). Local tables are trusted dev/test
+    /// targets in M1: the check is plan-time only and the window until leaves read the file is
+    /// accepted; object stores have no symlinks.
     #[error(
         "{path} is not a valid location strictly below table root {table_root} ({reason}); \
          files outside the table root (e.g. SHALLOW CLONE) are unsupported in Milestone 1"
@@ -293,20 +299,31 @@ impl ScanCoordinator {
         .map_err(|e| PlanError::Internal(format!("snapshot resolution task failed: {e}")))??;
 
         let projected = Arc::new(resolved.projected.clone());
-        let footers: Vec<FooterInfo> = futures::stream::iter(resolved.files.iter())
-            .map(|(file, location)| {
-                footer::read_footer(
-                    self.store.clone(),
-                    location.clone(),
-                    file.path.clone(),
-                    file.size,
-                    self.footer_prefetch_bytes,
-                    projected.clone(),
-                )
-            })
-            .buffered(self.footer_concurrency)
-            .try_collect()
-            .await?;
+        let local_root = resolved.local_root.as_deref();
+        let table_root = resolved.table_root.as_str();
+        let footers: Vec<FooterInfo> =
+            futures::stream::iter(resolved.files.iter().zip(&resolved.local_keys))
+                .map(|((file, location), keys)| {
+                    let (store, projected) = (self.store.clone(), projected.clone());
+                    async move {
+                        // Immediately before this file's footer read.
+                        if let Some(root_dir) = local_root {
+                            check_local_containment(root_dir, keys, table_root)?;
+                        }
+                        footer::read_footer(
+                            store,
+                            location.clone(),
+                            file.path.clone(),
+                            file.size,
+                            self.footer_prefetch_bytes,
+                            projected,
+                        )
+                        .await
+                    }
+                })
+                .buffered(self.footer_concurrency)
+                .try_collect()
+                .await?;
 
         build_plan(&request, resolved, footers)
     }
@@ -368,6 +385,11 @@ struct Resolved {
     projected: ProjectedColumns,
     /// Files sorted by resolved URL (`LogFile::path`), with their object-store locations.
     files: Vec<(LogFile, Path)>,
+    /// Per file (aligned with `files`): `(display path, object key)` of the data file and of a
+    /// `p`/`u` deletion vector, checked against `local_root` before the footer read.
+    local_keys: Vec<Vec<(String, String)>>,
+    /// The canonical directory of a local (`file:///`) root; `None` for object stores.
+    local_root: Option<std::path::PathBuf>,
 }
 
 fn to_json<T: Serialize + ?Sized>(what: &str, value: &T) -> Result<Value, PlanError> {
@@ -484,13 +506,17 @@ fn resolve(
         .into_iter()
         .map(|file| resolve_file(table_uri, &root, file))
         .collect::<Result<Vec<_>, PlanError>>()?;
-    files.sort_by(|a, b| a.0.path.cmp(&b.0.path));
-    if let Some(pair) = files.windows(2).find(|w| w[0].0.path == w[1].0.path) {
+    files.sort_by(|a, b| a.0 .0.path.cmp(&b.0 .0.path));
+    if let Some(pair) = files.windows(2).find(|w| w[0].0 .0.path == w[1].0 .0.path) {
         return Err(PlanError::InvalidLog(format!(
             "file {} selected twice",
-            pair[0].0.path
+            pair[0].0 .0.path
         )));
     }
+    let (files, local_keys): (Vec<_>, Vec<_>) = files.into_iter().unzip();
+    let local_root = local_root_dir(&root)
+        .map_err(|e| PlanError::InvalidRequest(format!("table root {table_uri:?}: {e}")))?
+        .map(std::path::PathBuf::from);
 
     Ok(Resolved {
         snapshot_version: snapshot.version(),
@@ -510,6 +536,8 @@ fn resolve(
             .transpose()?,
         projected,
         files,
+        local_keys,
+        local_root,
     })
 }
 
@@ -580,13 +608,8 @@ pub fn table_root_uri(table_uri: &str) -> Result<String, PlanError> {
         local_path_uri(&format!("{}/{table_uri}", cwd.trim_end_matches('/')))
     };
     let root = TableRoot::parse(&original).map_err(|e| invalid(e.to_string()))?;
-    // The contract's canonical form of a placeholder child tells whether the root is local
-    // (`file:///`, which also covers `file:/p` and `file://localhost/p`) and, through its object
-    // key, the root's decoded path.
-    let probe = root.resolve_file("_").map_err(|e| invalid(e.to_string()))?;
-    let mut uri = if probe.url.starts_with("file:///") {
-        let key = probe.object_key;
-        let path = format!("/{}", key.strip_suffix('_').unwrap_or(&key));
+    let local_dir = local_root_dir(&root).map_err(|e| invalid(e.to_string()))?;
+    let mut uri = if let Some(path) = local_dir {
         let canonical = std::fs::canonicalize(&path)
             .map_err(|e| invalid(format!("cannot resolve local root {path:?}: {e}")))?;
         let canonical = canonical
@@ -612,11 +635,12 @@ fn parse_root(root_uri: &str) -> Result<TableRoot, PlanError> {
 /// Resolves `add.path` and its deletion vector with the shared contract rules
 /// (`axon_scan_task::location`), before any footer read, and returns the file's canonical URL
 /// (emitted as `FileTaskV1.path`) and its object-store location.
+#[allow(clippy::type_complexity)]
 fn resolve_file(
     root_uri: &str,
     root: &TableRoot,
     mut file: LogFile,
-) -> Result<(LogFile, Path), PlanError> {
+) -> Result<((LogFile, Path), Vec<(String, String)>), PlanError> {
     let refused = |path: &str, error: LocationError| match error {
         LocationError::CrossStore => PlanError::CrossStorePath {
             path: path.to_string(),
@@ -632,15 +656,59 @@ fn resolve_file(
     let resolved = root
         .resolve_file(&file.path)
         .map_err(|e| refused(&file.path, e))?;
+    let mut keys = vec![(resolved.url.clone(), resolved.object_key.clone())];
     if let Some(dv) = &file.deletion_vector {
-        root.resolve_deletion_vector(dv)
-            .map_err(|e| refused(&dv.path_or_inline_dv, e))?;
+        if let Some(dv_location) = root
+            .resolve_deletion_vector(dv)
+            .map_err(|e| refused(&dv.path_or_inline_dv, e))?
+        {
+            keys.push((dv.path_or_inline_dv.clone(), dv_location.object_key));
+        }
     }
     let location = Path::parse(&resolved.object_key).map_err(|e| {
         PlanError::InvalidLog(format!("invalid object key {}: {e}", resolved.object_key))
     })?;
     file.path = resolved.url;
-    Ok((file, location))
+    Ok(((file, location), keys))
+}
+
+/// The reason given when a local symlink leaves the table root.
+pub const LOCAL_SYMLINK_ESCAPE: &str =
+    "local symlink escapes the table root — local tables are trusted dev/test targets in M1";
+
+/// Local tables only (trusted dev/test targets in M1): resolves symlinks in the data file's and
+/// deletion vector's paths and refuses any whose canonical path is not strictly below the
+/// canonical table root. A missing file is left to the read that follows. This runs at plan
+/// time only; the window until leaves read the file is accepted for trusted local tables.
+fn check_local_containment(
+    root_dir: &std::path::Path,
+    keys: &[(String, String)],
+    table_root: &str,
+) -> Result<(), PlanError> {
+    for (display, key) in keys {
+        let refused = |reason: String| PlanError::PathOutsideTableRoot {
+            path: display.clone(),
+            reason,
+            table_root: table_root.to_string(),
+        };
+        match std::fs::canonicalize(std::path::Path::new("/").join(key)) {
+            Ok(canonical) if canonical.starts_with(root_dir) && canonical != root_dir => {}
+            Ok(_) => return Err(refused(LOCAL_SYMLINK_ESCAPE.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(refused(format!("cannot resolve local path: {e}"))),
+        }
+    }
+    Ok(())
+}
+
+/// The decoded directory of a local (`file:///`) root, from the contract's canonical form of a
+/// placeholder child (which also covers `file:/p` and `file://localhost/p`); `None` otherwise.
+fn local_root_dir(root: &TableRoot) -> Result<Option<String>, LocationError> {
+    let probe = root.resolve_file("_")?;
+    Ok(probe.url.starts_with("file:///").then(|| {
+        let key = probe.object_key;
+        format!("/{}", key.strip_suffix('_').unwrap_or(&key))
+    }))
 }
 
 fn build_plan(
