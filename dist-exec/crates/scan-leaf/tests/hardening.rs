@@ -11,7 +11,9 @@ use std::sync::Arc;
 
 use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use axon_scan_leaf::{execute_task, ManualClock, ObjectStoreRangeReader, TaskRejected};
+use axon_scan_leaf::{
+    execute_task, ManualClock, MemoryRangeReader, ObjectStoreRangeReader, TaskRejected,
+};
 use axon_scan_task::*;
 use common::*;
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
@@ -259,34 +261,43 @@ fn absolute_file_paths_inside_the_root_read_like_relative_ones() {
 
 #[test]
 fn percent_encoded_partition_directories() {
-    // Partition value "a:b" lives in directory `letter=a%3Ab`; Delta's add.path encodes the `%`.
+    // Partition value "a:b" lives in directory `letter=a%3Ab` and "c d" in `letter=c d`;
+    // Delta's add.path percent-encodes those directory names (`%25`, `%20`).
     let dir = scratch_dir("pct-partition");
-    let part_dir = dir.join("letter=a%3Ab");
-    fs::create_dir_all(&part_dir).unwrap();
-    let batch = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![Field::new(
-            "number",
-            DataType::Int64,
-            true,
-        )])),
-        vec![Arc::new(Int64Array::from(vec![1, 2]))],
-    )
-    .unwrap();
-    write_batch(&part_dir.join(PARQUET), &batch, None);
-    let size = fs::metadata(part_dir.join(PARQUET)).unwrap().len();
+    let parts = [
+        ("letter=a%3Ab", "letter=a%253Ab", "a:b", 1),
+        ("letter=c d", "letter=c%20d", "c d", 2),
+    ];
+    let mut adds = Vec::new();
+    for (disk, encoded, value, n) in parts {
+        let part_dir = dir.join(disk);
+        fs::create_dir_all(&part_dir).unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "number",
+                DataType::Int64,
+                true,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![n * 10, n * 10 + 1]))],
+        )
+        .unwrap();
+        write_batch(&part_dir.join(PARQUET), &batch, None);
+        let size = fs::metadata(part_dir.join(PARQUET)).unwrap().len();
+        adds.push(json!({"add": {"path": format!("{encoded}/{PARQUET}"), "partitionValues": {"letter": value},
+            "size": size, "modificationTime": 0, "dataChange": true}}));
+    }
     let delta_schema = schema(vec![
         delta_field("letter", "string", json!({})),
         delta_field("number", "long", json!({})),
     ]);
     fs::create_dir_all(dir.join("_delta_log")).unwrap();
-    let lines = [
+    let mut lines = vec![
         json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
         json!({"metaData": {"id": "x", "format": {"provider": "parquet", "options": {}},
             "schemaString": delta_schema.to_string(), "partitionColumns": ["letter"],
             "configuration": {}, "createdTime": 0}}),
-        json!({"add": {"path": format!("letter=a%253Ab/{PARQUET}"), "partitionValues": {"letter": "a:b"},
-            "size": size, "modificationTime": 0, "dataChange": true}}),
     ];
+    lines.extend(adds);
     fs::write(
         dir.join("_delta_log/00000000000000000000.json"),
         lines
@@ -298,16 +309,169 @@ fn percent_encoded_partition_directories() {
     .unwrap();
 
     let (task, kernel) = table_task(&dir, &["letter", "number"]);
-    assert_eq!(task.files[0].path, format!("letter=a%253Ab/{PARQUET}"));
+    let mut paths: Vec<&str> = task.files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            format!("letter=a%253Ab/{PARQUET}"),
+            format!("letter=c%20d/{PARQUET}")
+        ]
+    );
     let mut absolute = task.clone();
-    absolute.files[0].path = format!("{}{}", task.table.root_uri, task.files[0].path);
-    // The object store decodes the URL path once: `letter=a%3Ab` on disk.
+    for f in &mut absolute.files {
+        f.path = format!("{}{}", task.table.root_uri, f.path);
+    }
+    let expected = ["a:b|10", "a:b|11", "c d|20", "c d|21"];
+    // Relative and absolute spellings resolve to the same canonical URLs; both the object store
+    // (which decodes the URL path once: `letter=a%3Ab`, `letter=c d` on disk) and a memory store
+    // keyed by those canonical URLs serve them.
     let local = ObjectStoreRangeReader::local();
     for t in [&task, &absolute] {
         let rows_out = ipc_batches(ok(&run(t, &local)));
         assert_same_rows(&rows_out, &kernel.rows);
-        assert_eq!(rows(&rows_out), ["a:b|1", "a:b|2"]);
+        assert_eq!(rows(&rows_out), expected);
+        let mem = memory_reader(&dir);
+        assert_eq!(rows(&ipc_batches(ok(&run(t, &mem)))), expected);
+        let urls: std::collections::BTreeSet<String> =
+            mem.requests().into_iter().map(|(l, _)| l).collect();
+        assert_eq!(
+            urls.into_iter().collect::<Vec<_>>(),
+            [
+                canonical_url(&dir, &format!("letter=a%3Ab/{PARQUET}")),
+                canonical_url(&dir, &format!("letter=c d/{PARQUET}"))
+            ]
+        );
     }
+}
+
+#[test]
+fn bare_roots_resolve_through_execute_task() {
+    // `file:///` root: the file path is the whole absolute path, relative or as a URL.
+    let dir = table_dir("table-without-dv-small");
+    let (task, kernel) = table_task(&dir, &["value"]);
+    let abs_url = canonical_url(&dir, &task.files[0].path);
+    let rel_from_fs_root = abs_url.strip_prefix("file:///").unwrap().to_string();
+    let reader = memory_reader(&dir);
+    for (root, path) in [
+        ("file:///", rel_from_fs_root.clone()),
+        ("file:///", abs_url.clone()),
+        ("file://", rel_from_fs_root.clone()),
+    ] {
+        let mut t = task.clone();
+        t.table.root_uri = root.into();
+        t.files[0].path = path.clone();
+        assert_same_rows(&ipc_batches(ok(&run(&t, &reader))), &kernel.rows);
+        assert!(
+            reader.requests().iter().all(|(l, _)| *l == abs_url),
+            "{root} {path}"
+        );
+    }
+
+    // Bucket root, with a 'u' deletion vector stored directly under it.
+    let dir = table_dir("table-with-dv-small");
+    let (task, kernel) = table_task(&dir, &["value"]);
+    let dv_file = "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin";
+    let mut mem = MemoryRangeReader::new();
+    mem.insert(
+        format!("s3://bucket/{}", task.files[0].path),
+        fs::read(dir.join(&task.files[0].path)).unwrap(),
+    );
+    mem.insert(
+        format!("s3://bucket/{dv_file}"),
+        fs::read(dir.join(dv_file)).unwrap(),
+    );
+    for (root, path) in [
+        ("s3://bucket", task.files[0].path.clone()),
+        ("s3://bucket/", task.files[0].path.clone()),
+        (
+            "S3://bucket/",
+            format!("s3://bucket/{}", task.files[0].path),
+        ),
+    ] {
+        let mut t = task.clone();
+        t.table.root_uri = root.into();
+        t.files[0].path = path.clone();
+        let result = run(&t, &mem);
+        assert_same_rows(&ipc_batches(ok(&result)), &kernel.rows);
+        assert_eq!(result.metrics.rows_after_dv, 8, "{root} {path}");
+    }
+    // Cross-store and outside-root spellings under a bucket root fail before any read.
+    for bad in [
+        "s3://other/x.parquet",
+        "gs://bucket/x.parquet",
+        "s3://bucket",
+        "../x.parquet",
+    ] {
+        let mut t = task.clone();
+        t.table.root_uri = "s3://bucket".into();
+        t.files[0].path = bad.into();
+        let fresh = MemoryRangeReader::new();
+        assert_eq!(
+            err(&run(&t, &fresh)).kind,
+            LeafErrorKindV1::InvalidTask,
+            "{bad}"
+        );
+        assert!(fresh.requests().is_empty());
+    }
+}
+
+#[test]
+fn deletion_vector_parsing_consults_the_task_clock_per_container() {
+    // A 300,000-row file and two valid DVs that differ only in their number of dense bitmap
+    // containers (1 vs 4). The run that parses 3 more containers reads the clock exactly 3 more
+    // times: the executor wires the task deadline into DV parsing.
+    let rows_n = 300_000i64;
+    let dir = scratch_dir("dv-clock");
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+        vec![Arc::new(Int64Array::from(vec![7i64; rows_n as usize]))],
+    )
+    .unwrap();
+    write_batch(&dir.join(PARQUET), &batch, None);
+    let fields = vec![delta_field("id", "long", json!({}))];
+    let reads_with = |containers: u16| -> (u64, LeafResultV1) {
+        let dense: Vec<u16> = (0..6000).collect();
+        let body: Vec<(u16, u32, Body32)> = (0..containers)
+            .map(|k| (k, 6000, Body32::Bits(bits32(dense.iter().copied()))))
+            .collect();
+        let payload = dv_payload32(&portable32(&body, false, Some(0)), &[]);
+        fs::write(
+            dir.join("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"),
+            stored_dv(&payload, crc32_bitwise(&payload)),
+        )
+        .unwrap();
+        let mut t = hand_task(
+            &dir,
+            ColumnMappingModeV1::None,
+            schema(fields.clone()),
+            schema(fields.clone()),
+            &[],
+        );
+        t.table.reader_features = vec!["deletionVectors".into()];
+        t.aggregate = Some(agg(&[], &[(AggFuncV1::CountStar, None)]));
+        t.files[0].deletion_vector = Some(DeletionVectorDescriptorV1 {
+            storage_type: DvStorageTypeV1::Uuid,
+            path_or_inline_dv: "vBn[lx{q8@P<9BNH/isA".into(),
+            offset: Some(1),
+            size_in_bytes: payload.len() as i32,
+            cardinality: 6000 * i64::from(containers),
+        });
+        let clock = ManualClock::ticking(0, 1);
+        let result = run_with_clock(&t, &memory_reader(&dir), &clock);
+        (axon_scan_leaf::Clock::now_ms(&clock), result)
+    };
+    let (one, r1) = reads_with(1);
+    let (four, r4) = reads_with(4);
+    assert_eq!(
+        groups(ok(&r1))[0].states,
+        vec![AggStateV1::Count(rows_n as u64 - 6000)]
+    );
+    assert_eq!(
+        groups(ok(&r4))[0].states,
+        vec![AggStateV1::Count(rows_n as u64 - 24_000)]
+    );
+    assert_eq!(four - one, 3);
 }
 
 #[test]
@@ -351,6 +515,10 @@ fn deletion_vector_locations_must_stay_in_the_root() {
         (DvStorageTypeV1::Uuid, format!("..{uuid}")),
         (DvStorageTypeV1::Uuid, format!("%2e%2e{uuid}")),
         (DvStorageTypeV1::Uuid, format!("x:{uuid}")),
+        // The shared contract also rejects encoded separators and colons, and empty segments.
+        (DvStorageTypeV1::Uuid, format!("a%2Fb{uuid}")),
+        (DvStorageTypeV1::Uuid, format!("a%3Ab{uuid}")),
+        (DvStorageTypeV1::Uuid, format!("ab/{uuid}")),
         // 'p' outside the root.
         (
             DvStorageTypeV1::AbsolutePath,
@@ -374,8 +542,8 @@ fn deletion_vector_locations_must_stay_in_the_root() {
         );
         assert!(reader.requests().is_empty());
     }
-    // Protocol-valid prefixes (any safe relative path, `/` included) are directories under the
-    // root: the DV is requested there (and is absent in this fixture, hence Io).
+    // Safe relative prefixes (`/` included) are directories under the root: the DV is
+    // requested there at its canonical URL (and is absent in this fixture, hence Io).
     for prefix in ["ab", "a_b", "ab/cd"] {
         let mut t = task.clone();
         t.files[0]

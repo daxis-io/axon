@@ -17,7 +17,7 @@ use axon_scan_task::{DeletionVectorDescriptorV1, DvStorageTypeV1};
 use roaring::RoaringTreemap;
 
 use crate::error::{LeafError, Result};
-use crate::location::{has_scheme, TableRoot};
+use axon_scan_task::location::TableRoot;
 
 const PORTABLE_MAGIC: u32 = 1_681_511_377;
 const NATIVE_MAGIC: u32 = 1_681_511_376;
@@ -36,7 +36,9 @@ pub(crate) enum DvSource {
     },
 }
 
-/// Validates a descriptor and resolves where its bytes live. No I/O.
+/// Validates a descriptor and resolves where its bytes live. No I/O. `'u'` and `'p'` locations
+/// come from the shared contract (`axon_scan_task::location`); a location it rejects is
+/// `InvalidTask`. Inline (`'i'`) payloads are Z85-decoded here.
 pub(crate) fn source(desc: &DeletionVectorDescriptorV1, root: &TableRoot) -> Result<DvSource> {
     if desc.size_in_bytes < 0 || desc.cardinality < 0 || desc.offset.is_some_and(|o| o < 0) {
         return Err(LeafError::invalid(
@@ -69,30 +71,33 @@ pub(crate) fn source(desc: &DeletionVectorDescriptorV1, root: &TableRoot) -> Res
             }
             Ok(DvSource::Inline(bytes[..size].to_vec()))
         }
-        DvStorageTypeV1::Uuid => {
-            let rel = uuid_relative_path(&desc.path_or_inline_dv).map_err(LeafError::invalid)?;
-            file(root.resolve(&rel)?)
-        }
-        DvStorageTypeV1::AbsolutePath => {
-            if !has_scheme(&desc.path_or_inline_dv) {
-                return Err(LeafError::invalid(format!(
-                    "absolute deletion vector path {:?} is not a URI",
+        DvStorageTypeV1::Uuid | DvStorageTypeV1::AbsolutePath => {
+            match root.resolve_deletion_vector(desc) {
+                Ok(Some(location)) => file(location.url),
+                Ok(None) => Err(LeafError::internal(
+                    "external deletion vector without a location",
+                )),
+                Err(e) => Err(LeafError::invalid(format!(
+                    "deletion vector location {:?}: {e}",
                     desc.path_or_inline_dv
-                )));
+                ))),
             }
-            file(root.resolve(&desc.path_or_inline_dv)?)
         }
     }
 }
 
 /// Decodes `magic || treemap` (the inline payload, or a stored DV after its size field).
-pub(crate) fn decode_bitmap(payload: &[u8], bounds: DvBounds) -> Result<RoaringTreemap> {
+pub(crate) fn decode_bitmap(
+    payload: &[u8],
+    bounds: DvBounds,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<RoaringTreemap> {
     if payload.len() < 4 {
         return Err(LeafError::corrupt("deletion vector shorter than its magic"));
     }
     let magic = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     match magic {
-        PORTABLE_MAGIC => parse_bitmap_array(&payload[4..], bounds),
+        PORTABLE_MAGIC => parse_bitmap_array(&payload[4..], bounds, check),
         NATIVE_MAGIC => Err(LeafError::unsupported(
             "native roaring serialization in deletion vectors",
         )),
@@ -174,7 +179,11 @@ pub(crate) const MAX_BUCKET_KEY: u32 = 0x7FFF_FFFF;
 /// `RoaringTreemap::deserialize_from` nor `RoaringBitmap::deserialize_from` is used: the first
 /// lets a repeated key replace an earlier bucket, and the second ignores container offsets and
 /// does not check a run container's declared cardinality.
-pub(crate) fn parse_bitmap_array(data: &[u8], bounds: DvBounds) -> Result<RoaringTreemap> {
+pub(crate) fn parse_bitmap_array(
+    data: &[u8],
+    bounds: DvBounds,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<RoaringTreemap> {
     let mut r = Reader { data, pos: 0 };
     let count = r.u64()?;
     // Every bucket takes at least a 4-byte key and an 8-byte (cookie + size) bitmap header.
@@ -188,6 +197,7 @@ pub(crate) fn parse_bitmap_array(data: &[u8], bounds: DvBounds) -> Result<Roarin
     let mut last: Option<u32> = None;
     let mut seen = 0u64;
     for _ in 0..count {
+        check()?;
         let key = r.u32()?;
         if key > MAX_BUCKET_KEY {
             return Err(bitmap_error(format!(
@@ -200,8 +210,13 @@ pub(crate) fn parse_bitmap_array(data: &[u8], bounds: DvBounds) -> Result<Roarin
             )));
         }
         last = Some(key);
-        let (bitmap, used) =
-            parse_bitmap32(&data[r.pos..], u64::from(key) << 32, bounds, &mut seen)?;
+        let (bitmap, used) = parse_bitmap32(
+            &data[r.pos..],
+            u64::from(key) << 32,
+            bounds,
+            &mut seen,
+            check,
+        )?;
         r.pos += used;
         buckets.push((key, bitmap));
     }
@@ -245,6 +260,14 @@ const BITMAP_WORDS: usize = 1024;
 /// - **Bounds:** every position (`high | key << 16 | low`) must be below `bounds.rows`, and the
 ///   running count of positions across buckets (`seen`) may not exceed `bounds.cardinality`.
 ///   Both are checked before a container is materialised.
+/// - **Time:** `check` (the task deadline) runs before every container, so work between checks
+///   is bounded by one container (at most 8 KiB of input). Containers are materialised in
+///   bulk: bitmap words straight from their little-endian bytes, arrays by `append`, runs by
+///   `insert_range`, never one set bit at a time.
+/// - **Memory:** besides the input (already counted against `max_buffered_bytes` when it was
+///   fetched) and the output bitmap (bounded above, and counted by the executor while the
+///   file is scanned), the parser keeps at most 65,536 headers (512 KiB), 65,536 offsets
+///   (256 KiB) and one container's array or run list (at most 256 KiB): under 1 MiB.
 ///
 /// The parse is not exact on its own: the caller detects trailing bytes after the last bitmap.
 pub(crate) fn parse_bitmap32(
@@ -252,6 +275,7 @@ pub(crate) fn parse_bitmap32(
     high: u64,
     bounds: DvBounds,
     seen: &mut u64,
+    check: &mut dyn FnMut() -> Result<()>,
 ) -> Result<(roaring::RoaringBitmap, usize)> {
     let mut r = Reader { data, pos: 0 };
     let cookie = r.u32()?;
@@ -292,6 +316,7 @@ pub(crate) fn parse_bitmap32(
     };
     let mut bitmap = roaring::RoaringBitmap::new();
     for (i, (key, cardinality)) in headers.iter().copied().enumerate() {
+        check()?;
         if let Some(offset) = offsets.get(i) {
             if *offset as usize != r.pos {
                 return Err(bitmap_error(format!(
@@ -303,10 +328,11 @@ pub(crate) fn parse_bitmap32(
         let is_run = runs.is_some_and(|bits| (bits[i / 8] >> (i % 8)) & 1 == 1);
         let base = u32::from(key) << 16;
         // Validate the container completely before materialising any of it.
-        enum Parsed {
+        enum Parsed<'a> {
             Runs(Vec<(u16, u16)>),
             Values(Vec<u16>),
-            Words(Vec<u64>),
+            /// The 8 KiB of little-endian words, as LSB-0 bytes.
+            Words(&'a [u8]),
         }
         let (parsed, decoded, max_low) = if is_run {
             let n = r.u16()? as usize;
@@ -326,8 +352,7 @@ pub(crate) fn parse_bitmap32(
                 total += end - start + 1;
                 list.push((start as u16, end as u16));
             }
-            let max_low = prev_end.unwrap_or(0);
-            (Parsed::Runs(list), total, max_low)
+            (Parsed::Runs(list), total, prev_end.unwrap_or(0))
         } else if cardinality <= ARRAY_MAX_CARDINALITY {
             let mut values = Vec::with_capacity(cardinality as usize);
             for _ in 0..cardinality {
@@ -342,16 +367,16 @@ pub(crate) fn parse_bitmap32(
             let max_low = values.last().copied().map(u32::from).unwrap_or(0);
             (Parsed::Values(values), cardinality, max_low)
         } else {
-            let words = (0..BITMAP_WORDS)
-                .map(|_| r.u64())
-                .collect::<Result<Vec<_>>>()?;
-            let total: u32 = words.iter().map(|w| w.count_ones()).sum();
-            let max_low = words
-                .iter()
-                .rposition(|w| *w != 0)
-                .map(|wi| (wi * 64 + 63 - words[wi].leading_zeros() as usize) as u32)
+            let raw = r.take(BITMAP_WORDS * 8)?;
+            let word =
+                |c: &[u8]| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            let total: u32 = raw.chunks_exact(8).map(|c| word(c).count_ones()).sum();
+            let max_low = raw
+                .chunks_exact(8)
+                .rposition(|c| word(c) != 0)
+                .map(|wi| (wi * 64 + 63 - word(&raw[wi * 8..]).leading_zeros() as usize) as u32)
                 .unwrap_or(0);
-            (Parsed::Words(words), total, max_low)
+            (Parsed::Words(raw), total, max_low)
         };
         if decoded != cardinality {
             return Err(bitmap_error(format!(
@@ -379,22 +404,14 @@ pub(crate) fn parse_bitmap32(
                 }
             }
             Parsed::Values(values) => {
-                for v in values {
-                    bitmap
-                        .try_push(base | u32::from(v))
-                        .map_err(|_| bitmap_error("array values out of order"))?;
-                }
+                bitmap
+                    .append(values.into_iter().map(|v| base | u32::from(v)))
+                    .map_err(|_| bitmap_error("array values out of order"))?;
             }
-            Parsed::Words(words) => {
-                for (wi, mut w) in words.into_iter().enumerate() {
-                    while w != 0 {
-                        let bit = w.trailing_zeros();
-                        bitmap
-                            .try_push(base | (wi as u32 * 64 + bit))
-                            .map_err(|_| bitmap_error("bitmap values out of order"))?;
-                        w &= w - 1;
-                    }
-                }
+            Parsed::Words(raw) => {
+                // One container in bulk: `base` is a multiple of 65,536, so the 65,536 bits
+                // land exactly in this key's container.
+                bitmap |= roaring::RoaringBitmap::from_lsb0_bytes(base, raw);
             }
         }
     }
@@ -402,7 +419,12 @@ pub(crate) fn parse_bitmap32(
 }
 
 /// Parses a stored DV given the bytes starting at its `dataSize` field.
-pub(crate) fn decode_stored(bytes: &[u8], size: u32, bounds: DvBounds) -> Result<RoaringTreemap> {
+pub(crate) fn decode_stored(
+    bytes: &[u8],
+    size: u32,
+    bounds: DvBounds,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<RoaringTreemap> {
     let size = size as usize;
     if bytes.len() != size + 8 {
         return Err(LeafError::corrupt(format!(
@@ -426,7 +448,8 @@ pub(crate) fn decode_stored(bytes: &[u8], size: u32, bounds: DvBounds) -> Result
             "deletion vector CRC mismatch: stored {stored:#010x}, computed {actual:#010x}"
         )));
     }
-    decode_bitmap(payload, bounds)
+    check()?;
+    decode_bitmap(payload, bounds, check)
 }
 
 const Z85_ALPHABET: &[u8; 85] =
@@ -456,48 +479,6 @@ pub(crate) fn z85_decode(text: &str) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&value.to_be_bytes());
     }
     Ok(out)
-}
-
-/// `<random prefix><20-char z85 UUID>` to `<prefix>/deletion_vector_<uuid>.bin` (no prefix: no
-/// directory), as the protocol and the kernel derive it. The protocol does not restrict the
-/// prefix's characters (writers use short random strings), so any prefix is accepted that keeps
-/// the derived path a plain relative reference: no `:` (a first segment with `:` parses as a URL
-/// scheme, e.g. `s3:`), no leading `/`, and no `?`, `#`, `\` or NUL. `/` is allowed and makes
-/// nested directories. Dot and empty segments, encoded or not (`..`, `%2e%2e`, `a//b`), and
-/// anything outside the table root are rejected afterwards by `TableRoot::resolve`, which
-/// checks the derived path after strict percent-decoding.
-pub(crate) fn uuid_relative_path(encoded: &str) -> Result<String, String> {
-    let bytes = encoded.as_bytes();
-    if bytes.len() < 20 {
-        return Err(format!(
-            "'u' deletion vector path {encoded:?} is shorter than 20 characters"
-        ));
-    }
-    let split = bytes.len() - 20;
-    let prefix = std::str::from_utf8(&bytes[..split])
-        .map_err(|_| "deletion vector path prefix is not UTF-8".to_string())?;
-    if prefix.starts_with('/') || prefix.contains([':', '?', '#', '\\', '\0']) {
-        return Err(format!(
-            "'u' deletion vector prefix {prefix:?} is not a plain relative path"
-        ));
-    }
-    let uuid_text = std::str::from_utf8(&bytes[split..])
-        .map_err(|_| "deletion vector UUID is not UTF-8".to_string())?;
-    let uuid = z85_decode(uuid_text)?;
-    let hex: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
-    let uuid = format!(
-        "{}-{}-{}-{}-{}",
-        &hex[0..8],
-        &hex[8..12],
-        &hex[12..16],
-        &hex[16..20],
-        &hex[20..32]
-    );
-    Ok(if prefix.is_empty() {
-        format!("deletion_vector_{uuid}.bin")
-    } else {
-        format!("{prefix}/deletion_vector_{uuid}.bin")
-    })
 }
 
 /// CRC-32/ISO-HDLC (the zlib/IEEE CRC), as used by Delta deletion vectors.
@@ -550,75 +531,6 @@ mod tests {
         assert!(z85_decode("#####").is_err());
     }
 
-    #[test]
-    fn uuid_paths_match_kernel_examples() {
-        // Examples from delta_kernel's `DeletionVectorDescriptor::relative_path` docs.
-        assert_eq!(
-            uuid_relative_path("ab^-aqEH.-t@S}K{vb[*k^").unwrap(),
-            "ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin"
-        );
-        assert_eq!(
-            uuid_relative_path("vBn[lx{q8@P<9BNH/isA").unwrap(),
-            "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"
-        );
-        assert!(uuid_relative_path("short").is_err());
-        for prefix in [
-            "s3://other/",
-            "s3:",
-            "x:y",
-            "/",
-            "/a",
-            "a?b",
-            "a#b",
-            "a\\b",
-            "a\0b",
-        ] {
-            let encoded = format!("{prefix}vBn[lx{{q8@P<9BNH/isA");
-            assert!(uuid_relative_path(&encoded).is_err(), "{prefix:?}");
-        }
-    }
-
-    fn u_dv(path: &str) -> DeletionVectorDescriptorV1 {
-        DeletionVectorDescriptorV1 {
-            storage_type: DvStorageTypeV1::Uuid,
-            path_or_inline_dv: format!("{path}vBn[lx{{q8@P<9BNH/isA"),
-            offset: Some(1),
-            size_in_bytes: 36,
-            cardinality: 2,
-        }
-    }
-
-    #[test]
-    fn uuid_prefixes_are_safe_relative_paths_under_the_root() {
-        let root = TableRoot::parse("s3://bucket/t/").unwrap();
-        let file = "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin";
-        for (prefix, dir) in [
-            ("", ""),
-            ("a_b", "a_b/"),
-            ("ab/cd", "ab/cd/"),
-            ("a.b", "a.b/"),
-            ("a%2Fb", "a%2Fb/"),
-        ] {
-            match source(&u_dv(prefix), &root).unwrap() {
-                DvSource::File { location, .. } => {
-                    assert_eq!(location, format!("s3://bucket/t/{dir}{file}"), "{prefix}")
-                }
-                other => panic!("{other:?}"),
-            }
-        }
-        for prefix in [
-            "..", "../", "%2e%2e", "%2E%2e/", "ab/../..", "a//b", ".", "s3:", "s3://x/", "%zz",
-            "%+2",
-        ] {
-            let e = source(&u_dv(prefix), &root).unwrap_err();
-            assert_eq!(
-                e.kind,
-                axon_scan_task::LeafErrorKindV1::InvalidTask,
-                "{prefix}"
-            );
-        }
-    }
-
     fn bucket(key: u32, values: &[u32]) -> Vec<u8> {
         let mut out = key.to_le_bytes().to_vec();
         let bitmap: roaring::RoaringBitmap = values.iter().copied().collect();
@@ -636,15 +548,17 @@ mod tests {
     fn bitmap_array_is_parsed_strictly() {
         // Valid: ascending keys, including a high-32 bucket.
         let ok = array(2, &[bucket(0, &[1, 7]), bucket(1, &[5])]);
-        let parsed = parse_bitmap_array(&ok, DvBounds::unbounded()).unwrap();
+        let parsed = parse_bitmap_array(&ok, DvBounds::unbounded(), &mut || Ok(())).unwrap();
         assert_eq!(parsed.iter().collect::<Vec<_>>(), vec![1, 7, (1 << 32) + 5]);
         // Matches roaring's own serialization of the same set.
         let mut expected = Vec::new();
         parsed.serialize_into(&mut expected).unwrap();
         assert_eq!(expected, ok);
-        assert!(parse_bitmap_array(&array(0, &[]), DvBounds::unbounded())
-            .unwrap()
-            .is_empty());
+        assert!(
+            parse_bitmap_array(&array(0, &[]), DvBounds::unbounded(), &mut || Ok(()))
+                .unwrap()
+                .is_empty()
+        );
 
         let cases = [
             (
@@ -666,7 +580,7 @@ mod tests {
             ("short count", vec![1, 0, 0]),
         ];
         for (name, bytes) in cases {
-            let e = parse_bitmap_array(&bytes, DvBounds::unbounded()).unwrap_err();
+            let e = parse_bitmap_array(&bytes, DvBounds::unbounded(), &mut || Ok(())).unwrap_err();
             assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::Corrupt, "{name}");
         }
         // roaring's own treemap deserializer would have let the duplicate's second bucket win.
@@ -757,7 +671,7 @@ mod tests {
     }
 
     fn parse(bytes: &[u8]) -> Result<Vec<u64>> {
-        parse_bitmap_array(bytes, DvBounds::unbounded()).map(|t| t.iter().collect())
+        parse_bitmap_array(bytes, DvBounds::unbounded(), &mut || Ok(())).map(|t| t.iter().collect())
     }
 
     fn bits_of(values: &[u16]) -> Vec<u64> {
@@ -1007,12 +921,15 @@ mod tests {
             cardinality: 65_536,
             rows: 65_536,
         };
-        assert_eq!(parse_bitmap_array(&full, ok).unwrap().len(), 65_536);
+        assert_eq!(
+            parse_bitmap_array(&full, ok, &mut || Ok(())).unwrap().len(),
+            65_536
+        );
         let few_rows = DvBounds {
             cardinality: 65_536,
             rows: 65_535,
         };
-        assert!(parse_bitmap_array(&full, few_rows)
+        assert!(parse_bitmap_array(&full, few_rows, &mut || Ok(()))
             .unwrap_err()
             .message
             .contains("row"));
@@ -1020,10 +937,92 @@ mod tests {
             cardinality: 65_535,
             rows: 1 << 20,
         };
-        assert!(parse_bitmap_array(&full, low_card)
+        assert!(parse_bitmap_array(&full, low_card, &mut || Ok(()))
             .unwrap_err()
             .message
             .contains("cardinality"));
+    }
+
+    /// The values RoaringFormatSpec's testdata/README.md documents for both Java files.
+    fn spec_expected() -> Vec<u64> {
+        (0..100_000)
+            .step_by(1000)
+            .chain((100_000..200_000).map(|k| 3 * k))
+            .chain(700_000..800_000)
+            .collect()
+    }
+
+    #[test]
+    fn java_roaring_format_spec_files_decode() {
+        let files: [(&str, &[u8], u32); 2] = [
+            (
+                "bitmapwithoutruns.bin",
+                include_bytes!("../tests/data/roaring-format-spec/bitmapwithoutruns.bin"),
+                SERIAL_COOKIE_NO_RUNCONTAINER,
+            ),
+            (
+                "bitmapwithruns.bin",
+                include_bytes!("../tests/data/roaring-format-spec/bitmapwithruns.bin"),
+                SERIAL_COOKIE,
+            ),
+        ];
+        let expected = spec_expected();
+        assert_eq!(expected.len(), 200_100);
+        for (name, bytes, cookie) in files {
+            // The file exercises the cookie it claims (with runs: run bitset + offsets).
+            assert_eq!(
+                u32::from_le_bytes(bytes[..4].try_into().unwrap()) & 0xFFFF,
+                cookie,
+                "{name}"
+            );
+            let mut seen = 0;
+            let (bitmap, used) =
+                parse_bitmap32(bytes, 0, DvBounds::unbounded(), &mut seen, &mut || Ok(())).unwrap();
+            assert_eq!(used, bytes.len(), "{name}: every byte consumed");
+            assert_eq!(seen, 200_100, "{name}");
+            assert_eq!(
+                bitmap.iter().map(u64::from).collect::<Vec<_>>(),
+                expected,
+                "{name}"
+            );
+            // And as the single bucket of a Delta RoaringBitmapArray (high key 3).
+            let parsed = parse(&one_bucket(3, bytes)).unwrap();
+            assert_eq!(parsed.len(), expected.len(), "{name}");
+            assert!(
+                parsed
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| *a == (3u64 << 32) | *b),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn deadline_expires_mid_parse_of_a_dense_dv() {
+        use crate::clock::{Clock, Deadline, ManualClock};
+        // 100 dense bitmap containers of 6,000 set bits: 600,000 positions, 800 KiB of words.
+        let dense = bits_of(&(0..6000).collect::<Vec<u16>>());
+        let containers: Vec<(u16, u32, Body)> = (0..100u16)
+            .map(|k| (k, 6000, Body::Bits(dense.clone())))
+            .collect();
+        let data = one_bucket(0, &ser32(&containers, false, Offsets::Auto));
+        assert_eq!(
+            parse(&data).unwrap().len(),
+            600_000,
+            "decodes fully without a deadline"
+        );
+
+        // A clock that advances 1 ms per reading, against a 10 ms budget.
+        let clock = ManualClock::ticking(0, 1);
+        let deadline = Deadline::start(&clock, 10);
+        let e = parse_bitmap_array(&data, DvBounds::unbounded(), &mut || deadline.check(&clock))
+            .unwrap_err();
+        assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::LimitExceeded);
+        assert!(e.message.contains("deadline"), "{}", e.message);
+        // One reading to start, then one check per bucket and per container: the parse stopped
+        // at the 10th check (the 9th container), nowhere near the 100th.
+        assert_eq!(clock.now_ms(), 11);
     }
 
     #[test]
@@ -1037,20 +1036,33 @@ mod tests {
         stored.extend_from_slice(&crc32(&payload).to_be_bytes());
         let size = payload.len() as u32;
         assert_eq!(
-            decode_stored(&stored, size, DvBounds::unbounded()).unwrap(),
+            decode_stored(&stored, size, DvBounds::unbounded(), &mut || Ok(())).unwrap(),
             bitmap
         );
 
         let mut bad_crc = stored.clone();
         *bad_crc.last_mut().unwrap() ^= 1;
-        assert!(decode_stored(&bad_crc, size, DvBounds::unbounded())
-            .unwrap_err()
-            .message
-            .contains("CRC"));
+        assert!(
+            decode_stored(&bad_crc, size, DvBounds::unbounded(), &mut || Ok(()))
+                .unwrap_err()
+                .message
+                .contains("CRC")
+        );
         let mut bad_size = stored.clone();
         bad_size[3] ^= 1;
-        assert!(decode_stored(&bad_size, size, DvBounds::unbounded()).is_err());
-        assert!(decode_stored(&stored[..stored.len() - 1], size, DvBounds::unbounded()).is_err());
-        assert!(decode_bitmap(&NATIVE_MAGIC.to_le_bytes(), DvBounds::unbounded()).is_err());
+        assert!(decode_stored(&bad_size, size, DvBounds::unbounded(), &mut || Ok(())).is_err());
+        assert!(decode_stored(
+            &stored[..stored.len() - 1],
+            size,
+            DvBounds::unbounded(),
+            &mut || Ok(())
+        )
+        .is_err());
+        assert!(decode_bitmap(
+            &NATIVE_MAGIC.to_le_bytes(),
+            DvBounds::unbounded(),
+            &mut || Ok(())
+        )
+        .is_err());
     }
 }

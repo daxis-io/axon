@@ -28,53 +28,17 @@ On native, the future returned by `execute_task` is `Send`.
 
 ## Locations
 
-`location` is an absolute URI. It names an object strictly below `table.root_uri`. The rules:
+All location rules come from the shared contract, `axon_scan_task::location`, which the coordinator uses too. The leaf does no root, path, `'u'`-prefix or percent-decoding work of its own.
 
-- A data file `path` may be an absolute, percent-encoded URL inside the root, which is what the coordinator emits. It may also be relative to the root, as in the Delta log. An absolute URL is used as given, with no double prefixing; a relative path is joined to the root.
-- A `'u'` deletion vector resolves to `<prefix>/deletion_vector_<uuid>.bin` under the root. The protocol does not restrict the random prefix, so any prefix is accepted if the derived path is a plain relative reference that passes the containment checks below. That means:
-  - `a_b` and `ab/cd` are allowed; `/` makes nested directories
-  - the prefix may not contain `:`, because a first segment such as `s3:` parses as a URL scheme
-  - the prefix may not start with `/`, or contain `?`, `#`, `\` or NUL
-  - after decoding, the path may not contain `..`, `%2e%2e` or empty segments
-- A `'p'` deletion vector must also lie inside the root.
-- The root must satisfy the root rules in [Path rules](#path-rules-mirrored-by-the-coordinator). Normalising it keeps `scheme://authority` and the root slash.
-- Containment is checked on the canonical form. That is the URL path percent-decoded exactly once, which is the object key. The checks:
-  - the scheme must match, ignoring case
-  - the authority must match exactly
-  - the decoded path must sit under the decoded root path
-  - no empty, `.` or `..` segment, backslash, NUL, query or fragment
-  - every `%` must be followed by exactly two ASCII hex digits, so `%+2`, `%2`, `%zz` and `%%` are rejected; the decoded bytes must be UTF-8
-- A violation is `InvalidTask`, raised before any I/O. So `..`, `%2e%2e`, `a%2F..%2F..` and `s3://other/` cannot escape.
-- Readers decode the URL path once. For example, `letter=a%253Ab/x.parquet` is the key `letter=a%3Ab/x.parquet`.
+- `TableRoot::parse(root_uri)` validates the root.
+- `resolve_file(path)` resolves each data file, given either as a relative encoded path or as an absolute URL inside the root.
+- `resolve_deletion_vector(dv)` resolves each `'u'` and `'p'` deletion vector. `'i'` deletion vectors have no location; the leaf Z85-decodes them.
+- `RangeReader::get_range` receives the canonical absolute URL, `ResolvedLocation.url`. Canonical means a lowercase scheme and every segment decoded once, then re-encoded with the RFC 3986 `pchar` set.
+- The object key is the URL path decoded once. `ObjectStoreRangeReader` derives it from the URL. For example, `letter=a%253Ab/x.parquet` has the key `letter=a%3Ab/x.parquet`, and `letter=c%20d/x.parquet` has the key `letter=c d/x.parquet`.
+- `ScanTaskV1::validate()` applies the contract to every file and deletion vector before compilation. So a location the contract rejects is `InvalidTask`, raised before any I/O. That covers an invalid root, cross-store, outside-root, a dot or empty segment, a bad escape, and an unsafe `'u'` prefix such as `a%2Fb`, `x:` or `ab/`.
+- See the contract's module docs and `crates/scan-task/tests/location.rs` for the exact rules.
 
 A `RangeReader` must return exactly the requested bytes with one ranged GET. It must never issue HEAD or list requests. Object sizes come from the task.
-
-## Path rules (mirrored by the coordinator)
-
-These rules are what the leaf implements, in `src/location.rs` and `dv::uuid_relative_path`. Every violation is `InvalidTask`, raised before any I/O.
-
-1. **Decoding.** A URL path is percent-decoded exactly once, and the result is the object key. Every `%` must be followed by exactly two ASCII hex digits (`0-9a-fA-F`). So `%+2`, `%-2`, `%2`, `%`, `%zz` and `%%` are rejected. The decoded bytes must be UTF-8.
-2. **Table root.**
-   - The form is `scheme://authority`, optionally followed by `/segment/...`.
-   - It may end with at most one `/`.
-   - Each encoded segment must be non-empty. After decoding, a segment must not be empty, `.` or `..`, and must not contain `/`, `\` or NUL. An encoded slash (`%2F`, `%2f`) would change the segment structure, so it is rejected.
-   - Accepted: `s3://bucket`, `s3://bucket/`, `file:///`, `file://`, `file:///data/t`, `file:///data/t/`, `s3://b/my%20table`.
-   - Rejected: `s3://bucket//`, `file:///data/t//`, `s3://b//t`, `file:////x`, `s3://bucket/t%2F`, `s3://b/a%2Fb`, `s3://b/%2e%2e`.
-   - The normalised base is `scheme://authority/` plus each encoded segment followed by `/`. So `file:///` joins `x` as `file:///x`, and `s3://bucket` joins it as `s3://bucket/x`.
-3. **Locations** (data-file `path`, `'u'` and `'p'` deletion vectors).
-   - A location is either an absolute URL used as given, or a relative path. A relative path must be non-empty, must not start with `/`, and is appended to the base.
-   - The URL must have no query or fragment.
-   - The scheme must match the root's, ignoring case, and the authority must match exactly.
-   - The decoded path must start with the decoded root path.
-   - The part after the root must be one or more segments. None may be empty, `.` or `..`, or contain `\` or NUL.
-   - A `%2F` inside a location decodes to a real `/` in the object key. That is allowed, and it is checked as a segment boundary.
-4. **`'u'` deletion-vector prefix.**
-   - `pathOrInlineDv` is `<prefix><20-char z85 UUID>`, and the derived path is `<prefix>/deletion_vector_<uuid>.bin` (just `deletion_vector_<uuid>.bin` with no prefix).
-   - The prefix may be any string, `/` included, as long as it:
-     - contains no `:`, because a first segment such as `s3:` would parse as a URL scheme;
-     - does not start with `/`;
-     - contains no `?`, `#`, `\` or NUL.
-   - The derived path must then pass rule 3 as a relative location. So `a_b`, `ab/cd`, `a.b` and `a%2Fb` are accepted, and `..`, `%2e%2e`, `a//b` and `ab/../..` are rejected.
 
 ## Implementations
 
@@ -156,6 +120,12 @@ The bitmap is then parsed by hand, following Delta's "Deletion Vector Format" an
   - the running number of positions may not exceed the descriptor's `cardinality`.
 - Afterwards, the decoded set's size must equal `cardinality` exactly, and the per-row-group checks above apply.
 - Inline DVs go through the same parse.
+- **Time.** The task deadline is checked before the CRC, before every bucket and before every container. So the work between checks is at most one container, 8 KiB of input. Containers are materialised in bulk: a bitmap container straight from its little-endian words (`RoaringBitmap::from_lsb0_bytes`), arrays with `append` and runs with `insert_range`. Nothing is built one set bit at a time.
+- **Memory.**
+  - The DV bytes are counted against `max_buffered_bytes` when they are fetched.
+  - The parser's own temporaries stay under 1 MiB: at most 65,536 headers (512 KiB), 65,536 offsets (256 KiB) and one container's array or run list (256 KiB).
+  - The decoded bitmap is bounded by `cardinality` and the file's row count. Once decoded, its serialized size counts against `max_buffered_bytes`, as retained bytes added to every later fetch and push check, for as long as the file is scanned. It is included in `peak_buffered_bytes`.
+- **Interoperability.** The two Java-written files from RoaringFormatSpec's `testdata` are vendored in `tests/data/roaring-format-spec/` (Apache-2.0; see the README there). One uses run containers and offsets, the other does not. Both decode exactly to their documented 200,100 values, consuming every byte.
 
 ## Logical reconstruction (transforms)
 
