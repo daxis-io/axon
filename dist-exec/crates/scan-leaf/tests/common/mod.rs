@@ -33,7 +33,37 @@ pub fn table_dir(name: &str) -> PathBuf {
 /// `file:///abs/dir/`
 pub fn table_uri(dir: &Path) -> String {
     let abs = dir.canonicalize().expect("table dir");
-    format!("file://{}/", abs.display())
+    let encoded: Vec<String> = abs
+        .to_string_lossy()
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(encode_segment)
+        .collect();
+    format!("file:///{}/", encoded.join("/"))
+}
+
+/// Percent-encodes one path segment (RFC 3986 `pchar`s stay literal).
+pub fn encode_segment(segment: &str) -> String {
+    let mut out = String::new();
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The canonical URL the leaf hands its `RangeReader` for a file below `dir`, computed by the
+/// shared location contract from the file's (encoded) relative path.
+pub fn canonical_url(dir: &Path, rel_fs_path: &str) -> String {
+    let rel: Vec<String> = rel_fs_path.split('/').map(encode_segment).collect();
+    axon_scan_task::location::TableRoot::parse(&table_uri(dir))
+        .unwrap()
+        .resolve_file(&rel.join("/"))
+        .unwrap()
+        .url
 }
 
 /// A unique scratch directory for generated tables.
@@ -276,7 +306,6 @@ pub fn memory_reader(dir: &Path) -> MemoryRangeReader {
 }
 
 pub fn load_into(reader: &mut MemoryRangeReader, dir: &Path) {
-    let root = table_uri(dir);
     let base = dir.canonicalize().unwrap();
     let mut stack = vec![base.clone()];
     while let Some(d) = stack.pop() {
@@ -286,7 +315,7 @@ pub fn load_into(reader: &mut MemoryRangeReader, dir: &Path) {
                 stack.push(p);
             } else {
                 let rel = p.strip_prefix(&base).unwrap().to_string_lossy().to_string();
-                reader.insert(format!("{root}{rel}"), fs::read(&p).unwrap());
+                reader.insert(canonical_url(dir, &rel), fs::read(&p).unwrap());
             }
         }
     }
