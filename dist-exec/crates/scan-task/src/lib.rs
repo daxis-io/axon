@@ -1,0 +1,337 @@
+//! Versioned coordinator-to-leaf scan tasks and results.
+//!
+//! Schemas carry Delta schema JSON; transforms carry kernel `Expression` JSON;
+//! predicates carry kernel `Predicate` JSON. These values are opaque to this crate.
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+
+pub const CONTRACT_VERSION: u32 = 1;
+
+fn version<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+    let v = u32::deserialize(d)?;
+    if v != CONTRACT_VERSION {
+        return Err(serde::de::Error::custom(format!(
+            "unsupported contract version {v}"
+        )));
+    }
+    Ok(v)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScanTaskV1 {
+    #[serde(deserialize_with = "version")]
+    pub contract_version: u32,
+    pub query_id: String,
+    pub task_id: String,
+    pub attempt: u32,
+    pub table: TableRefV1,
+    pub physical_schema: Value,
+    pub logical_schema: Value,
+    pub physical_predicate: Option<Value>,
+    pub files: Vec<FileTaskV1>,
+    pub projection: Vec<String>,
+    pub residual_filter: Option<Value>,
+    pub aggregate: Option<PartialAggSpecV1>,
+    pub limits: TaskLimitsV1,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableRefV1 {
+    pub root_uri: String,
+    pub snapshot_version: u64,
+    pub column_mapping_mode: ColumnMappingModeV1,
+    pub reader_features: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ColumnMappingModeV1 {
+    None,
+    Id,
+    Name,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileTaskV1 {
+    pub path: String,
+    pub size: u64,
+    pub modification_time: i64,
+    pub num_records: Option<u64>,
+    pub partition_values: BTreeMap<String, Option<String>>,
+    pub deletion_vector: Option<DeletionVectorDescriptorV1>,
+    pub transform: Option<Value>,
+    pub row_groups: Vec<RowGroupRefV1>,
+}
+/// `first_row_index` is relative to the original file, including rows deleted by its DV.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowGroupRefV1 {
+    pub index: u32,
+    pub first_row_index: u64,
+    pub num_rows: u64,
+}
+/// Uses the exact Delta log `add.deletionVector` field names.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DeletionVectorDescriptorV1 {
+    pub storage_type: DvStorageTypeV1,
+    pub path_or_inline_dv: String,
+    pub offset: Option<i32>,
+    pub size_in_bytes: i32,
+    pub cardinality: i64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DvStorageTypeV1 {
+    #[serde(rename = "u")]
+    Uuid,
+    #[serde(rename = "i")]
+    Inline,
+    #[serde(rename = "p")]
+    AbsolutePath,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartialAggSpecV1 {
+    pub group_by: Vec<String>,
+    pub aggs: Vec<AggSpecV1>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AggSpecV1 {
+    pub func: AggFuncV1,
+    pub column: Option<String>,
+    pub alias: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AggFuncV1 {
+    CountStar,
+    Count,
+    Sum,
+    Min,
+    Max,
+    Avg,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskLimitsV1 {
+    pub max_buffered_bytes: u64,
+    pub max_groups: u64,
+    pub max_output_bytes: u64,
+    pub deadline_ms: u64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeafResultV1 {
+    #[serde(deserialize_with = "version")]
+    pub contract_version: u32,
+    pub query_id: String,
+    pub task_id: String,
+    pub attempt: u32,
+    pub outcome: Result<LeafPayloadV1, LeafErrorV1>,
+    pub metrics: LeafMetricsV1,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeafErrorV1 {
+    pub kind: LeafErrorKindV1,
+    pub message: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeafErrorKindV1 {
+    LimitExceeded,
+    UnsupportedFeature,
+    Io,
+    Corrupt,
+    InvalidTask,
+    Internal,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeafMetricsV1 {
+    pub rows_read: u64,
+    pub rows_after_dv: u64,
+    pub rows_after_filter: u64,
+    pub bytes_fetched: u64,
+    pub row_groups_read: u64,
+    pub peak_buffered_bytes: u64,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum LeafPayloadV1 {
+    PartialAggregates { groups: Vec<GroupStateV1> },
+    ArrowIpc { base64: String },
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GroupStateV1 {
+    pub keys: Vec<ScalarV1>,
+    pub states: Vec<AggStateV1>,
+}
+/// Float64 uses JSON numbers for finite values and strings `NaN`, `Infinity`, `-Infinity` otherwise.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum ScalarV1 {
+    Null,
+    Boolean(bool),
+    Int64(i64),
+    Float64(#[serde(with = "float")] f64),
+    Decimal128 {
+        value: String,
+        precision: u8,
+        scale: i8,
+    },
+    Utf8(String),
+    Binary(String),
+    Date32(i32),
+    TimestampMicros {
+        value: i64,
+        tz: Option<String>,
+    },
+}
+/// Merge matching states associatively and commutatively. Int64 sum overflow is an error, never wrapping.
+/// Average merges its sum and count independently; a null sum represents no non-null inputs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum AggStateV1 {
+    Count(u64),
+    Sum(Option<ScalarV1>),
+    Min(Option<ScalarV1>),
+    Max(Option<ScalarV1>),
+    Avg { sum: Option<ScalarV1>, count: u64 },
+}
+mod float {
+    use serde::{Deserialize, Deserializer, Serializer};
+    pub fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
+        if v.is_nan() {
+            s.serialize_str("NaN")
+        } else if *v == f64::INFINITY {
+            s.serialize_str("Infinity")
+        } else if *v == f64::NEG_INFINITY {
+            s.serialize_str("-Infinity")
+        } else {
+            s.serialize_f64(*v)
+        }
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Number(f64),
+            Text(String),
+        }
+        match Repr::deserialize(d)? {
+            Repr::Number(n) => Ok(n),
+            Repr::Text(s) => match s.as_str() {
+                "NaN" => Ok(f64::NAN),
+                "Infinity" => Ok(f64::INFINITY),
+                "-Infinity" => Ok(f64::NEG_INFINITY),
+                _ => Err(serde::de::Error::custom("invalid float")),
+            },
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ValidationError {
+    #[error("task has no files")]
+    EmptyFiles,
+    #[error("file {0} has no row groups")]
+    EmptyRowGroups(String),
+    #[error("file {0} has invalid row group ordering or overlap")]
+    InvalidRowGroups(String),
+    #[error("all limits must be positive")]
+    InvalidLimits,
+    #[error("column {0} is not projected")]
+    ColumnNotProjected(String),
+    #[error("invalid column for aggregate {0}")]
+    InvalidAggregateColumn(String),
+    #[error("duplicate aggregate alias {0}")]
+    DuplicateAlias(String),
+}
+impl ScanTaskV1 {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.files.is_empty() {
+            return Err(ValidationError::EmptyFiles);
+        }
+        for file in &self.files {
+            if file.row_groups.is_empty() {
+                return Err(ValidationError::EmptyRowGroups(file.path.clone()));
+            }
+            for pair in file.row_groups.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                if a.index >= b.index
+                    || a.first_row_index >= b.first_row_index
+                    || a.first_row_index
+                        .checked_add(a.num_rows)
+                        .is_none_or(|end| end > b.first_row_index)
+                {
+                    return Err(ValidationError::InvalidRowGroups(file.path.clone()));
+                }
+            }
+            if file
+                .row_groups
+                .last()
+                .is_some_and(|r| r.first_row_index.checked_add(r.num_rows).is_none())
+            {
+                return Err(ValidationError::InvalidRowGroups(file.path.clone()));
+            }
+        }
+        let l = &self.limits;
+        if l.max_buffered_bytes == 0
+            || l.max_groups == 0
+            || l.max_output_bytes == 0
+            || l.deadline_ms == 0
+        {
+            return Err(ValidationError::InvalidLimits);
+        }
+        if let Some(agg) = &self.aggregate {
+            for col in &agg.group_by {
+                if !self.projection.contains(col) {
+                    return Err(ValidationError::ColumnNotProjected(col.clone()));
+                }
+            }
+            let mut aliases = HashSet::new();
+            for a in &agg.aggs {
+                if (a.func == AggFuncV1::CountStar) != a.column.is_none() {
+                    return Err(ValidationError::InvalidAggregateColumn(a.alias.clone()));
+                }
+                if let Some(col) = &a.column {
+                    if !self.projection.contains(col) {
+                        return Err(ValidationError::ColumnNotProjected(col.clone()));
+                    }
+                }
+                if !aliases.insert(&a.alias) {
+                    return Err(ValidationError::DuplicateAlias(a.alias.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A malformed JSON document, unknown field, or unsupported contract version.
+#[derive(Debug, thiserror::Error)]
+pub enum DecodeError {
+    #[error("unsupported contract version {0}")]
+    UnsupportedVersion(u64),
+    #[error("invalid contract JSON: {0}")]
+    InvalidJson(#[from] serde_json::Error),
+}
+fn decode<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, DecodeError> {
+    let value: Value = serde_json::from_str(json)?;
+    if let Some(v) = value.get("contract_version").and_then(Value::as_u64) {
+        if v != u64::from(CONTRACT_VERSION) {
+            return Err(DecodeError::UnsupportedVersion(v));
+        }
+    }
+    Ok(serde_json::from_value(value)?)
+}
+impl ScanTaskV1 {
+    pub fn from_json(json: &str) -> Result<Self, DecodeError> {
+        decode(json)
+    }
+}
+impl LeafResultV1 {
+    pub fn from_json(json: &str) -> Result<Self, DecodeError> {
+        decode(json)
+    }
+}

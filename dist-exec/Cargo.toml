@@ -1,0 +1,38 @@
+[workspace]
+members = ["crates/*"]
+exclude = ["vendor/delta_kernel"]
+resolver = "2"
+
+[workspace.dependencies]
+delta_kernel = { version = "=0.30.1", default-features = false }
+delta_kernel_default_engine = "=0.30.1"
+datafusion = "56.0.0"
+arrow = { version = "60.2.0", default-features = false }
+arrow-arith = "60"
+arrow-array = "60"
+arrow-buffer = "60"
+arrow-cast = "60"
+arrow-csv = "60"
+arrow-data = "60"
+arrow-ipc = "60"
+arrow-json = "60"
+arrow-ord = "60"
+arrow-row = "60"
+arrow-string = "60"
+arrow-schema = "60"
+arrow-select = "60"
+parquet = { version = "60", default-features = false, features = ["arrow", "async", "snap", "zstd", "lz4"] }
+object_store = "0.14.2"
+futures = "0.3.34"
+tokio = "1.54.1"
+roaring = "0.11.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+base64 = "0.23.1"
+worker = "0.9.0"
+uuid = { version = "1", features = ["js"] }
+getrandom = { version = "0.3", features = ["wasm_js"] }
+
+[patch.crates-io]
+delta_kernel = { path = "vendor/delta_kernel" }

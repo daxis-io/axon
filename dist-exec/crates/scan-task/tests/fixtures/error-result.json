@@ -1,0 +1,20 @@
+{
+  "contract_version": 1,
+  "query_id": "q",
+  "task_id": "t",
+  "attempt": 0,
+  "outcome": {
+    "Err": {
+      "kind": "LimitExceeded",
+      "message": "too many groups"
+    }
+  },
+  "metrics": {
+    "rows_read": 10,
+    "rows_after_dv": 8,
+    "rows_after_filter": 8,
+    "bytes_fetched": 200,
+    "row_groups_read": 1,
+    "peak_buffered_bytes": 80
+  }
+}
