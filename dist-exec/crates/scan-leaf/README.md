@@ -28,24 +28,16 @@ On native, the future returned by `execute_task` is `Send`.
 
 ## Locations
 
-`location` is an absolute URI. It names an object strictly below `table.root_uri`. The rules:
+All location rules come from the shared contract, `axon_scan_task::location`, which the coordinator uses too. The leaf does no root, path, `'u'`-prefix or percent-decoding work of its own.
 
-- A data file `path` may be an absolute, percent-encoded URL inside the root, which is what the coordinator emits. It may also be relative to the root, as in the Delta log. An absolute URL is used as given, with no double prefixing; a relative path is joined to the root.
-- A `'u'` deletion vector resolves to `<prefix>/deletion_vector_<uuid>.bin` under the root. The protocol does not restrict the random prefix, so any prefix is accepted if the derived path is a plain relative reference that passes the containment checks below. That means:
-  - `a_b` and `ab/cd` are allowed; `/` makes nested directories
-  - the prefix may not contain `:`, because a first segment such as `s3:` parses as a URL scheme
-  - the prefix may not start with `/`, or contain `?`, `#`, `\` or NUL
-  - after decoding, the path may not contain `..`, `%2e%2e` or empty segments
-- A `'p'` deletion vector must also lie inside the root.
-- The root is normalised with its structure kept: `scheme://authority` and the root slash survive. So `file:///` joins `x` as `file:///x`, and `s3://bucket` and `s3://bucket/` join as `s3://bucket/x`. An empty segment inside the root, such as `s3://b//t`, is `InvalidTask`.
-- Containment is checked on the canonical form. That is the URL path percent-decoded exactly once, which is the object key. The checks:
-  - the scheme must match, ignoring case
-  - the authority must match exactly
-  - the decoded path must sit under the decoded root path
-  - no empty, `.` or `..` segment, backslash, NUL, query or fragment
-  - every `%` must be followed by exactly two ASCII hex digits, so `%+2`, `%2`, `%zz` and `%%` are rejected; the decoded bytes must be UTF-8
-- A violation is `InvalidTask`, raised before any I/O. So `..`, `%2e%2e`, `a%2F..%2F..` and `s3://other/` cannot escape.
-- Readers decode the URL path once. For example, `letter=a%253Ab/x.parquet` is the key `letter=a%3Ab/x.parquet`.
+- `TableRoot::parse(root_uri)` validates the root.
+- `resolve_file(path)` resolves each data file, given either as a relative encoded path or as an absolute URL inside the root.
+- `resolve_deletion_vector(dv)` resolves each `'u'` and `'p'` deletion vector. `'i'` deletion vectors have no location; the leaf Z85-decodes them.
+- `RangeReader::get_range` receives the canonical absolute URL, `ResolvedLocation.url`. Canonical means a lowercase scheme and every segment decoded once, then re-encoded with the RFC 3986 `pchar` set.
+- The object key is the URL path decoded once. `ObjectStoreRangeReader` derives it from the URL. For example, `letter=a%253Ab/x.parquet` has the key `letter=a%3Ab/x.parquet`, and `letter=c%20d/x.parquet` has the key `letter=c d/x.parquet`.
+- `ScanTaskV1::validate()` applies the contract to every file and deletion vector before compilation. So a location the contract rejects is `InvalidTask`, raised before any I/O. That covers an invalid root, cross-store, outside-root, a dot or empty segment, a bad escape, and an unsafe `'u'` prefix such as `a%2Fb`, `x:` or `ab/`.
+- See the contract's module docs and `crates/scan-task/tests/location.rs` for the exact rules.
+- `hardening::contract_accepted_locations_are_readable_through_the_object_store` checks that whatever the contract accepts, the reader can use. Each form is checked in both relative and absolute spelling: spaces, `%25`, `%3A`, unicode, `=`, `+`, `~` and a double-encoded `%253A`. Each must resolve to the expected object key, be served by `ObjectStoreRangeReader`, and read through `execute_task`.
 
 A `RangeReader` must return exactly the requested bytes with one ranged GET. It must never issue HEAD or list requests. Object sizes come from the task.
 
@@ -61,8 +53,8 @@ A `RangeReader` must return exactly the requested bytes with one ranged GET. It 
 
 1. The deadline clock starts at entry, before anything else. Then the task is validated with `ScanTaskV1::validate`, its reader features are checked, and its schemas, predicate, transforms, literals and locations are compiled. All of this happens before any I/O, so a bad task fails with `InvalidTask` or `UnsupportedFeature` without reading anything. Malformed input is reported as a typed error, never a panic. Empty column paths, invalid decimal literals and schemas, and bad percent-escapes are all `InvalidTask`.
 2. Each file goes through these steps:
-   - The deletion vector is read, if the file has one.
    - The Parquet footer is read. The decoder asks for a speculative suffix of 64 KiB or less, then requests only what else it needs. The page index is skipped.
+   - The deletion vector is read, if the file has one. This comes after the footer, so the file's row count can bound the parse.
    - The task's row groups are checked against the footer. Each `first_row_index` must equal the row group's real file-relative start, and its `num_rows` must match.
    - Each task row group is decoded with `ParquetPushDecoder`. Only the projected root columns are read. Requested ranges are coalesced: ranges up to 32 KiB apart are merged into one GET, merged GETs are at most 8 MiB, and up to 4 run concurrently.
    - `max_buffered_bytes` is enforced before each fetch, on the transient footprint: what is already buffered, plus every byte about to be read (coalescing gaps included), plus every requested range that is only part of a fetched buffer. Such a range is copied out, so no slice keeps a coalesced allocation alive once the fetch returns. That footprint is what `peak_buffered_bytes` reports. The limit is checked again on `buffered_bytes()` after each push.
@@ -100,13 +92,67 @@ Before the bitmap is parsed, these are checked:
 - the little-endian magic is 1681511377 (portable format)
 - the big-endian CRC-32 over the magic and bitmap matches
 
-The 64-bit `RoaringBitmapArray` is then parsed by hand rather than with `RoaringTreemap::deserialize_from`. That function lets a repeated key silently replace an earlier bucket, so a DV with a valid CRC and matching cardinality could resurrect deleted rows. The layout is a little-endian u64 bucket count, then for each bucket a little-endian u32 high key followed by a portable 32-bit RoaringBitmap. The parse requires:
+The bitmap is then parsed by hand, following Delta's "Deletion Vector Format" and RoaringFormatSpec. roaring's deserializers are not used. `RoaringTreemap::deserialize_from` lets a repeated key replace an earlier bucket. `RoaringBitmap::deserialize_from` ignores container offsets and never checks a run container's declared cardinality. Either could let a CRC-valid DV with a matching descriptor cardinality resurrect deleted rows. Every rule below is enforced, and any violation is `Corrupt`.
 
-- keys strictly ascending, so distinct
-- a bucket count that fits the payload, at 12 or more bytes per bucket
-- the payload consumed exactly, with no trailing bytes
+**64-bit `RoaringBitmapArray`**
 
-Each 32-bit bitmap is read with roaring's checked deserializer, which rejects unsorted container keys and malformed containers. Any failure is `Corrupt`. Inline DVs use the same parse.
+- The layout is a u64 LE bucket count, then for each bucket a u32 LE high key followed by a portable 32-bit bitmap.
+- Keys are strictly ascending, so distinct, and at most `0x7FFF_FFFF`: the most significant bit must be clear.
+- The bucket count fits the payload, at 12 or more bytes per bucket.
+- Empty buckets are allowed; Delta writes them.
+- The payload is consumed exactly, with no trailing bytes.
+
+**Portable 32-bit bitmap (RoaringFormatSpec)**
+
+- **Cookie.** Either:
+  - `12346` (no run containers), followed by a u32 container count of at most 65,536; or
+  - `12347 | (count - 1) << 16`, followed by a run-container bitset of `ceil(count / 8)` bytes. The padding bits past the last container must be zero.
+  - Any other cookie is rejected.
+- **Descriptive header.** Each container has a u16 key and a u16 `cardinality - 1`. Keys must be strictly ascending.
+- **Offset header.** It is present for cookie `12346`, or for `12347` with at least 4 containers. Each u32 offset, measured from the start of the bitmap, must equal the container's actual byte position. So a missing or wrong offset header is rejected.
+- **Containers.** Each is read in order, and its decoded cardinality must equal its header.
+  - Run (bit set): a u16 run count, then `(start, length - 1)` u16 pairs. Runs must be sorted and non-overlapping, meaning each start is greater than the previous end, and none may extend past 65,535. Adjacent runs are accepted and denote one merged range. An empty run container fails the cardinality check.
+  - Array (no run bit, cardinality ≤ 4,096): strictly increasing u16 values, so sorted and unique.
+  - Bitmap (no run bit, cardinality > 4,096): 1,024 u64 words whose popcount equals the cardinality.
+  - Without a run bit, a container's kind is set by its cardinality. A body of the wrong kind is therefore misread, and the bitmap no longer lines up: the offsets, cardinalities or trailing-byte check fail.
+  - Every container's bytes are accounted for: the next container's offset, or the next bucket and the final exactness check.
+- **Bounds.** These are checked before a container is materialised, so a small DV cannot expand without limit:
+  - every position must be below the file's row count, which is why the footer is read first;
+  - the running number of positions may not exceed the descriptor's `cardinality`.
+- Afterwards, the decoded set's size must equal `cardinality` exactly, and the per-row-group checks above apply.
+- Inline DVs go through the same parse.
+- **Time.** The task deadline is checked at each of these points, so no step does more than about 64 KiB of work between checks:
+  - before each 64 KiB chunk of an inline DV's Z85 text as it is validated and decoded;
+  - before each 64 KiB chunk of the incrementally computed CRC, which includes the first one;
+  - before every bucket;
+  - every 2,048 header entries and every 2,048 offsets (8 KiB each);
+  - before every container, whose largest array or bitmap body is 8 KiB;
+  - every 2,048 runs (8 KiB), both while a run container is parsed and while it is materialised.
+
+  Containers are materialised in bulk: a bitmap container straight from its little-endian words (`RoaringBitmap::from_lsb0_bytes`), arrays with `append` and runs with `insert_range`. Nothing is built one set bit at a time.
+- **Memory.** DV memory is charged against `max_buffered_bytes` before it is allocated, and only one file's DV is decoded at a time:
+  - **Inline DVs stay encoded in the plan.** Compilation runs only O(1) checks:
+    - the length is a multiple of 5;
+    - the padded length fits `sizeInBytes`;
+    - `sizeInBytes` fits the budget.
+
+    A payload larger than the whole budget is `LimitExceeded` with no I/O. At scan time, each file's text is decoded before that file is read at all, after its decoded size is reserved. Decoding runs in 64 KiB chunks with a deadline check per chunk, validates the alphabet through a 256-entry lookup table, and writes into one preallocated buffer. So an invalid character is `Corrupt` with no read of the data file. The payload stays charged as retained while the footer is read, and is released with the file, so many individually admissible inline DVs never accumulate.
+  - **Reservation.** Before a stored DV is fetched, or any DV's bitmap is built, the executor reserves the input bytes plus a bound on the decoded bitmap, which coexist while the bitmap is built. The input bytes are the single read from the version byte through the CRC, or, for an inline DV, the decoded payload that is already held. If the reservation does not fit, the result is `LimitExceeded` before the fetch or decode. The reservation is recorded in `peak_buffered_bytes`.
+  - **Bound formula.** With `n = min(cardinality, rows)` positions in `K = min(n, ceil(rows / 2^16))` containers and `B = min(K, ceil(rows / 2^32))` non-empty buckets, the bound is `8 + 12*B + 11*K + 4*n`. That is:
+    - 8 bytes for the bucket count;
+    - 12 per bucket;
+    - 11 per container: header, offset, at most one run-bitset bit, and a run count;
+    - container data of at most 4 bytes per position.
+
+    The data figure must cover every container kind roaring 0.11.5 can be left with by this decoder's materialisation:
+    - arrays take 2 bytes per value;
+    - a bitmap holds over 4,096 values in 8 KiB;
+    - run stores take 4 bytes per run. `insert_range` makes a fresh container a run store when its first range spans more than 2 values, and later ranges stay separate runs, so a fragmented run container approaches 4 bytes per value.
+
+    Empty buckets, which Delta writes, are dropped so they do not count.
+  - **After decoding.** The reservation is replaced by the bitmap's actual retained size, measured as roaring's serialized size. The bitmap stays charged, as retained bytes added to every later fetch and push check, until its file is done. It is then released.
+  - **Proxies, not exact measurement.** Heap use is bounded through documented proxies, not measured byte-for-byte. Roaring's serialized size tracks its heap within a small constant factor. The parser's own temporaries are also not separately charged: at most 65,536 headers, 65,536 offsets and one container's array or run list, under 1 MiB.
+- **Interoperability.** The two Java-written files from RoaringFormatSpec's `testdata` are vendored in `tests/data/roaring-format-spec/` (Apache-2.0; see the README there). One uses run containers and offsets, the other does not. Both decode exactly to their documented 200,100 values, consuming every byte.
 
 ## Logical reconstruction (transforms)
 
@@ -141,7 +187,8 @@ This is the same rule the coordinator uses.
 - Nested fields missing from older files are filled with nulls.
 - Only conversions that preserve every value are applied. Anything that would change a value fails:
   - **Integers:** storage narrower than or equal to the target is converted by Arrow's checked cast, which errors on out-of-range values (for example a `byte` stored as INT32).
-  - **Timestamps:** converted to microseconds exactly, not with Arrow's cast, which truncates nanoseconds even when `safe` is off. Seconds and milliseconds scale up with overflow checks. Nanoseconds are divided only when every value is a whole number of microseconds (`v % 1000 == 0`, negatives included). A sub-microsecond value, or an overflow, is `Corrupt`: the file holds values a Delta microsecond `timestamp` or `timestamp_ntz` cannot represent. The stored instants or wall-clock values are kept, and the zone is tagged per the Delta type.
+  - **Timestamps:** converted to microseconds exactly, not with Arrow's cast, which truncates nanoseconds even when `safe` is off. Seconds and milliseconds scale up with overflow checks. Nanoseconds are divided only when every value is a whole number of microseconds (`v % 1000 == 0`, negatives included). A sub-microsecond value, or an overflow, is `Corrupt`: the file holds values a Delta microsecond `timestamp` or `timestamp_ntz` cannot represent.
+  - **Timezone retagging:** only the unit changes; the stored integer is never shifted. The output zone label comes from the Delta type, whatever the Parquet column says. A Delta `timestamp` becomes `Timestamp(µs, "UTC")`, and a `timestamp_ntz` becomes `Timestamp(µs)` with no zone. That includes Parquet `isAdjustedToUTC=false` columns and INT96. For example, a Parquet `TIMESTAMP(NANOS, isAdjustedToUTC=false)` value of `1_000_000_000` under a Delta `timestamp` column reads as `1_000_000 µs` labelled UTC. It is relabelled, not converted from any local zone. This matches Delta, where `timestamp` values are stored as UTC instants.
   - **Decimals:** storage width may differ only at the same precision and scale.
   - **Encodings:** string and binary encodings are converted. Dictionaries are unpacked to their value type first.
 - Type widening (int to long, float to double, decimal precision, date to `timestamp_ntz`) is `UnsupportedFeature`, and so is Date64 to Date32, which would truncate.

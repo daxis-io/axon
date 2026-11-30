@@ -22,8 +22,8 @@ use crate::agg::AggPlan;
 use crate::dv::{self, DvSource};
 use crate::error::{LeafError, Result};
 use crate::filter::{self, Pred};
-use crate::location::TableRoot;
 use crate::schema::{arrow_field, parse_partition_value, physical_name};
+use axon_scan_task::location::TableRoot;
 
 /// Reader features this leaf honours. Any other reader feature fails closed, including
 /// `typeWidening` (Milestone 1 reads no widened files). Log-only features (handled by the
@@ -164,11 +164,24 @@ pub(crate) fn compile(task: &ScanTaskV1) -> Result<Plan> {
         }
     };
 
-    let root = TableRoot::parse(&task.table.root_uri)?;
+    // Locations follow the shared contract (`axon_scan_task::location`); `validate()` above has
+    // already applied it to every file and deletion vector, so these cannot fail here.
+    let root = TableRoot::parse(&task.table.root_uri)
+        .map_err(|e| LeafError::invalid(format!("table root_uri: {e}")))?;
     let files = task
         .files
         .iter()
-        .map(|f| compile_file(&root, f, &physical, &logical, &mode, &work))
+        .map(|f| {
+            compile_file(
+                &root,
+                task.limits.max_buffered_bytes,
+                f,
+                &physical,
+                &logical,
+                &mode,
+                &work,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
 
     Ok(Plan {
@@ -185,17 +198,22 @@ pub(crate) fn compile(task: &ScanTaskV1) -> Result<Plan> {
 
 fn compile_file(
     root: &TableRoot,
+    max_buffered: u64,
     file: &FileTaskV1,
     physical: &StructType,
     logical: &StructType,
     mode: &ColumnMappingModeV1,
     work: &[usize],
 ) -> Result<FilePlan> {
-    let location = root.resolve(&file.path)?;
+    // The canonical absolute URL is what the RangeReader receives.
+    let location = root
+        .resolve_file(&file.path)
+        .map_err(|e| LeafError::invalid(format!("file location {:?}: {e}", file.path)))?
+        .url;
     let dv = file
         .deletion_vector
         .as_ref()
-        .map(|d| dv::source(d, root))
+        .map(|d| dv::source(d, root, max_buffered))
         .transpose()?;
     let all = logical_sources(file, physical, logical, mode)?;
     let sources: Vec<Source> = work.iter().map(|i| all[*i].clone()).collect();

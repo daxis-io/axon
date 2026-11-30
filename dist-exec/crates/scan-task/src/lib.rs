@@ -2,6 +2,8 @@
 //!
 //! Schemas carry Delta schema JSON; transforms carry kernel `Expression` JSON;
 //! predicates carry kernel `Predicate` JSON. These values are opaque to this crate.
+pub mod location;
+
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -281,6 +283,12 @@ mod float {
 }
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ValidationError {
+    #[error("invalid table root: {0}")]
+    InvalidTableRoot(location::LocationError),
+    #[error("invalid file location {0}: {1}")]
+    InvalidFileLocation(String, location::LocationError),
+    #[error("invalid deletion vector location {0}: {1}")]
+    InvalidDeletionVectorLocation(String, location::LocationError),
     #[error("task has no files")]
     EmptyFiles,
     #[error("file {0} has no row groups")]
@@ -320,7 +328,19 @@ impl ScanTaskV1 {
         if self.files.is_empty() {
             return Err(ValidationError::EmptyFiles);
         }
+        let root = location::TableRoot::parse(&self.table.root_uri)
+            .map_err(ValidationError::InvalidTableRoot)?;
         for file in &self.files {
+            root.resolve_file(&file.path)
+                .map_err(|error| ValidationError::InvalidFileLocation(file.path.clone(), error))?;
+            if let Some(dv) = &file.deletion_vector {
+                root.resolve_deletion_vector(dv).map_err(|error| {
+                    ValidationError::InvalidDeletionVectorLocation(
+                        dv.path_or_inline_dv.clone(),
+                        error,
+                    )
+                })?;
+            }
             if file.row_groups.is_empty() {
                 return Err(ValidationError::EmptyRowGroups(file.path.clone()));
             }

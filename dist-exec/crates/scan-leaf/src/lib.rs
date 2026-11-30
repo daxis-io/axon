@@ -15,7 +15,6 @@ mod error;
 mod exec;
 mod filter;
 mod io;
-mod location;
 #[cfg(feature = "native")]
 mod native;
 mod plan;

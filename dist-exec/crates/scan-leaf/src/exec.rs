@@ -28,7 +28,7 @@ use roaring::RoaringTreemap;
 
 use crate::agg::Aggregator;
 use crate::clock::{Clock, Deadline};
-use crate::dv::{self, DvSource, VERSION_BYTE_COALESCE};
+use crate::dv::{self, DvBounds, DvSource, VERSION_BYTE_COALESCE};
 use crate::error::{LeafError, Result, TaskRejected};
 use crate::filter::keep_mask;
 use crate::io::{coalesce, RangeReader};
@@ -103,6 +103,9 @@ struct Ctx<'a> {
     deadline: Deadline,
     limits: &'a TaskLimitsV1,
     metrics: &'a mut LeafMetricsV1,
+    /// Bytes held for the whole file scan outside the decoder: the decoded deletion vector
+    /// (its serialized size). Counted in every fetch's footprint and in the peak.
+    retained: u64,
 }
 
 impl Ctx<'_> {
@@ -131,6 +134,7 @@ impl Ctx<'_> {
             .filter(|r| r.start < r.end && !merged.contains(r))
             .map(|r| r.end - r.start)
             .sum();
+        let held = held.saturating_add(self.retained);
         let transient = held.saturating_add(incoming).saturating_add(copied);
         let max = self.limits.max_buffered_bytes;
         if transient > max {
@@ -190,6 +194,7 @@ async fn run(
         deadline,
         limits: &task.limits,
         metrics,
+        retained: 0,
     };
     ctx.deadline.check(clock)?;
     let mut sink = match &plan.output {
@@ -233,9 +238,44 @@ async fn read_metadata(ctx: &mut Ctx<'_>, location: &str, size: u64) -> Result<P
     }
 }
 
-async fn load_dv(ctx: &mut Ctx<'_>, src: &DvSource) -> Result<RoaringTreemap> {
+/// Loads and decodes a DV. Before any fetch or parse it reserves the input bytes plus
+/// [`dv::decoded_bound`] (they coexist while the bitmap is built) against `max_buffered_bytes`,
+/// on top of anything already retained, and records that reservation in the peak.
+async fn load_dv(
+    ctx: &mut Ctx<'_>,
+    src: &DvSource,
+    inline: Option<&[u8]>,
+    bounds: DvBounds,
+) -> Result<RoaringTreemap> {
+    let input = match src {
+        // Already decoded (see `decode_inline_before_footer`) and counted in `retained`.
+        DvSource::Inline { .. } => 0,
+        DvSource::File { start, size, .. } => {
+            let framed = 8 + u64::from(*size);
+            if *start < VERSION_BYTE_COALESCE {
+                start + framed
+            } else {
+                1 + framed
+            }
+        }
+    };
+    let decoded = dv::decoded_bound(bounds.cardinality, bounds.rows);
+    let reserve = ctx.retained.saturating_add(input).saturating_add(decoded);
+    if reserve > ctx.limits.max_buffered_bytes {
+        return Err(LeafError::limit(format!(
+            "deletion vector needs {input} input bytes + up to {decoded} decoded bytes \
+             (holding {}), exceeding max_buffered_bytes {}",
+            ctx.retained, ctx.limits.max_buffered_bytes
+        )));
+    }
+    ctx.note_buffered(reserve);
     match src {
-        DvSource::Inline(bytes) => dv::decode_bitmap(bytes),
+        DvSource::Inline { .. } => {
+            let bytes =
+                inline.ok_or_else(|| LeafError::internal("inline deletion vector not decoded"))?;
+            let (deadline, clock) = (&ctx.deadline, ctx.clock);
+            dv::decode_bitmap(bytes, bounds, &mut || deadline.check(clock))
+        }
         DvSource::File {
             location,
             start,
@@ -260,7 +300,8 @@ async fn load_dv(ctx: &mut Ctx<'_>, src: &DvSource) -> Result<RoaringTreemap> {
                     "{location}: unsupported deletion vector file version {version}"
                 )));
             }
-            dv::decode_stored(&stored, *size)
+            let (deadline, clock) = (&ctx.deadline, ctx.clock);
+            dv::decode_stored(&stored, *size, bounds, &mut || deadline.check(clock))
         }
     }
 }
@@ -319,6 +360,33 @@ enum Root {
     RowIndex,
 }
 
+/// Reserves, validates and decodes an inline DV's Z85 text (chunked, under the deadline),
+/// before any read of its data file. The decoded payload is added to `ctx.retained`.
+fn decode_inline_before_footer(
+    ctx: &mut Ctx<'_>,
+    fp: &FilePlan,
+    file: &FileTaskV1,
+) -> Result<Option<Vec<u8>>> {
+    let (Some(DvSource::Inline { size }), Some(desc)) = (&fp.dv, &file.deletion_vector) else {
+        return Ok(None);
+    };
+    let input = u64::from(*size);
+    let reserve = ctx.retained.saturating_add(input);
+    if reserve > ctx.limits.max_buffered_bytes {
+        return Err(LeafError::limit(format!(
+            "deletion vector needs {input} input bytes, exceeding max_buffered_bytes {}",
+            ctx.limits.max_buffered_bytes
+        )));
+    }
+    ctx.note_buffered(reserve);
+    let (deadline, clock) = (&ctx.deadline, ctx.clock);
+    let bytes = dv::decode_inline(&desc.path_or_inline_dv, *size, &mut || {
+        deadline.check(clock)
+    })?;
+    ctx.retained = reserve;
+    Ok(Some(bytes))
+}
+
 async fn scan_file(
     ctx: &mut Ctx<'_>,
     plan: &Plan,
@@ -326,14 +394,38 @@ async fn scan_file(
     fp: &FilePlan,
     sink: &mut Sink,
 ) -> Result<()> {
+    // An inline DV's text is validated and decoded before the file is touched, so a malformed
+    // payload fails without reading it. Its bytes stay charged as retained while the footer is
+    // read.
     ctx.deadline.check(ctx.clock)?;
-    let dv = match &fp.dv {
-        Some(src) => Some(load_dv(ctx, src).await?),
-        None => None,
-    };
+    let inline = decode_inline_before_footer(ctx, fp, file)?;
+    // The footer comes next so the file's row count can bound the bitmap while it is parsed.
     ctx.deadline.check(ctx.clock)?;
     let metadata = Arc::new(read_metadata(ctx, &fp.location, file.size).await?);
     let total_rows = check_row_groups(file, &metadata)?;
+    ctx.deadline.check(ctx.clock)?;
+    let dv = match (&fp.dv, &file.deletion_vector) {
+        (Some(src), Some(desc)) => {
+            let bounds = DvBounds {
+                cardinality: u64::try_from(desc.cardinality).unwrap_or(0),
+                rows: total_rows,
+            };
+            let bitmap = load_dv(ctx, src, inline.as_deref(), bounds).await?;
+            drop(inline);
+            // The decoded DV lives for the whole file scan: from here on its actual retained
+            // size (serialized size, the documented proxy) replaces the reservation.
+            ctx.retained = bitmap.serialized_size() as u64;
+            ctx.note_buffered(ctx.retained);
+            if ctx.retained > ctx.limits.max_buffered_bytes {
+                return Err(LeafError::limit(format!(
+                    "decoded deletion vector takes {} bytes, max_buffered_bytes {}",
+                    ctx.retained, ctx.limits.max_buffered_bytes
+                )));
+            }
+            Some(bitmap)
+        }
+        _ => None,
+    };
     if let (Some(bitmap), Some(desc)) = (&dv, &file.deletion_vector) {
         if bitmap.len() != desc.cardinality as u64 {
             return Err(LeafError::corrupt(format!(
@@ -418,7 +510,7 @@ async fn scan_file(
                     let held = decoder.buffered_bytes();
                     let data = ctx.fetch(&fp.location, &ranges, held).await?;
                     decoder.push_ranges(ranges, data)?;
-                    let buffered = decoder.buffered_bytes();
+                    let buffered = decoder.buffered_bytes().saturating_add(ctx.retained);
                     ctx.note_buffered(buffered);
                     if buffered > ctx.limits.max_buffered_bytes {
                         return Err(LeafError::limit(format!(
@@ -457,6 +549,7 @@ async fn scan_file(
         deleted_in_file += deleted;
         ctx.metrics.row_groups_read += 1;
     }
+    ctx.retained = 0;
     if let (true, Some(desc)) = (covers_file, &file.deletion_vector) {
         if deleted_in_file != desc.cardinality as u64 {
             return Err(LeafError::corrupt(format!(
