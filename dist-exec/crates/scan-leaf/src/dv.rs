@@ -17,7 +17,7 @@ use axon_scan_task::{DeletionVectorDescriptorV1, DvStorageTypeV1};
 use roaring::RoaringTreemap;
 
 use crate::error::{LeafError, Result};
-use crate::io::{has_scheme, resolve_location};
+use crate::location::{has_scheme, TableRoot};
 
 const PORTABLE_MAGIC: u32 = 1_681_511_377;
 const NATIVE_MAGIC: u32 = 1_681_511_376;
@@ -37,7 +37,7 @@ pub(crate) enum DvSource {
 }
 
 /// Validates a descriptor and resolves where its bytes live. No I/O.
-pub(crate) fn source(desc: &DeletionVectorDescriptorV1, table_root: &str) -> Result<DvSource> {
+pub(crate) fn source(desc: &DeletionVectorDescriptorV1, root: &TableRoot) -> Result<DvSource> {
     if desc.size_in_bytes < 0 || desc.cardinality < 0 || desc.offset.is_some_and(|o| o < 0) {
         return Err(LeafError::invalid(
             "deletion vector size, cardinality and offset must be non-negative",
@@ -71,7 +71,7 @@ pub(crate) fn source(desc: &DeletionVectorDescriptorV1, table_root: &str) -> Res
         }
         DvStorageTypeV1::Uuid => {
             let rel = uuid_relative_path(&desc.path_or_inline_dv).map_err(LeafError::invalid)?;
-            file(resolve_location(table_root, &rel).map_err(LeafError::invalid)?)
+            file(root.resolve(&rel)?)
         }
         DvStorageTypeV1::AbsolutePath => {
             if !has_scheme(&desc.path_or_inline_dv) {
@@ -80,7 +80,7 @@ pub(crate) fn source(desc: &DeletionVectorDescriptorV1, table_root: &str) -> Res
                     desc.path_or_inline_dv
                 )));
             }
-            file(desc.path_or_inline_dv.clone())
+            file(root.resolve(&desc.path_or_inline_dv)?)
         }
     }
 }
@@ -161,7 +161,9 @@ pub(crate) fn z85_decode(text: &str) -> Result<Vec<u8>, String> {
 }
 
 /// `<random prefix><20-char z85 UUID>` to `<prefix>/deletion_vector_<uuid>.bin` (no prefix: no
-/// directory).
+/// directory). The protocol's random prefix is a short alphanumeric directory name; anything
+/// else (separators, `%`, `:`, dots) is rejected so a crafted prefix cannot form an absolute URL,
+/// a traversal or an encoded path.
 pub(crate) fn uuid_relative_path(encoded: &str) -> Result<String, String> {
     let bytes = encoded.as_bytes();
     if bytes.len() < 20 {
@@ -172,6 +174,11 @@ pub(crate) fn uuid_relative_path(encoded: &str) -> Result<String, String> {
     let split = bytes.len() - 20;
     let prefix = std::str::from_utf8(&bytes[..split])
         .map_err(|_| "deletion vector path prefix is not UTF-8".to_string())?;
+    if !prefix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!(
+            "'u' deletion vector prefix {prefix:?} is not alphanumeric"
+        ));
+    }
     let uuid_text = std::str::from_utf8(&bytes[split..])
         .map_err(|_| "deletion vector UUID is not UTF-8".to_string())?;
     let uuid = z85_decode(uuid_text)?;
@@ -253,6 +260,10 @@ mod tests {
             "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"
         );
         assert!(uuid_relative_path("short").is_err());
+        for prefix in ["s3://other/", "../", "a/b", "%2e%2e", "a.b", "x:", "/"] {
+            let encoded = format!("{prefix}vBn[lx{{q8@P<9BNH/isA");
+            assert!(uuid_relative_path(&encoded).is_err(), "{prefix}");
+        }
     }
 
     #[test]

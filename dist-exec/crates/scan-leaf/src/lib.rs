@@ -15,13 +15,14 @@ mod error;
 mod exec;
 mod filter;
 mod io;
+mod location;
 #[cfg(feature = "native")]
 mod native;
 mod plan;
 mod schema;
 
 pub use clock::{Clock, ManualClock};
-pub use error::LeafError;
+pub use error::{LeafError, TaskRejected};
 pub use exec::{
     execute_task, BATCH_ROWS, COALESCE_MAX_GAP, COALESCE_MAX_LEN, FETCH_CONCURRENCY,
     FOOTER_PREFETCH,

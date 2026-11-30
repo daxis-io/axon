@@ -3,7 +3,9 @@
 The leaf executor for `ScanTaskV1`. It builds for native targets and for `wasm32-unknown-unknown`. On wasm32 the Worker shim (milestone PR 5) wraps it.
 
 ```rust
-pub async fn execute_task(task: &ScanTaskV1, io: &dyn RangeReader, clock: &dyn Clock) -> LeafResultV1;
+pub async fn execute_task(task: &ScanTaskV1, io: &dyn RangeReader, clock: &dyn Clock)
+    -> Result<LeafResultV1, TaskRejected>;
+pub enum TaskRejected { UnsupportedVersion(u32), EmptyQueryId, EmptyTaskId }
 
 pub trait RangeReader: MaybeSendSync {
     fn get_range<'a>(&'a self, location: &'a str, range: Range<u64>) -> RangeFuture<'a>;
@@ -22,7 +24,23 @@ pub trait Clock: MaybeSendSync {
 
 On native, the future returned by `execute_task` is `Send`.
 
-`location` is an absolute URI. For data files it is `table.root_uri` joined with the file's `path`, keeping the log's percent-encoding. For `'u'` deletion vectors it is the derived `deletion_vector_<uuid>.bin` path. For absolute paths it is the path as given. A relative path may not escape the table root.
+`execute_task` returns `Err(TaskRejected)` only when the task's identity cannot be echoed in a valid result. That happens when the contract version is not 1 or the query or task id is empty, which is exactly what `LeafResultV1::validate` checks for identity. The Worker shim maps it to HTTP 400. Every other bad task, including one that `ScanTaskV1::validate` rejects, yields an `Ok` result whose outcome is `InvalidTask`. Every `Ok` result passes `LeafResultV1::validate()`. If a payload would not, the outcome becomes `Internal`.
+
+## Locations
+
+`location` is an absolute URI. It names an object strictly below `table.root_uri`. The rules:
+
+- A data file `path` may be an absolute, percent-encoded URL inside the root, which is what the coordinator emits. It may also be relative to the root, as in the Delta log. An absolute URL is used as given, with no double prefixing; a relative path is joined to the root.
+- A `'u'` deletion vector resolves to `<prefix>/deletion_vector_<uuid>.bin` under the root. Its random prefix must be ASCII alphanumeric.
+- A `'p'` deletion vector must also lie inside the root.
+- Containment is checked on the canonical form. That is the URL path percent-decoded exactly once, which is the object key. The checks:
+  - the scheme must match, ignoring case
+  - the authority must match exactly
+  - the decoded path must sit under the decoded root path
+  - no empty, `.` or `..` segment, backslash, NUL, query or fragment
+  - percent-escapes must be strictly valid
+- A violation is `InvalidTask`, raised before any I/O. So `..`, `%2e%2e`, `a%2F..%2F..` and `s3://other/` cannot escape.
+- Readers decode the URL path once. For example, `letter=a%253Ab/x.parquet` is the key `letter=a%3Ab/x.parquet`.
 
 A `RangeReader` must return exactly the requested bytes with one ranged GET. It must never issue HEAD or list requests. Object sizes come from the task.
 
@@ -36,13 +54,14 @@ A `RangeReader` must return exactly the requested bytes with one ranged GET. It 
 
 ## Behaviour
 
-1. The task is validated with `ScanTaskV1::validate`, its reader features are checked, and its schemas, predicate and transforms are compiled. All of this happens before any I/O, so a bad task fails with `InvalidTask` or `UnsupportedFeature` without reading anything.
+1. The deadline clock starts at entry, before anything else. Then the task is validated with `ScanTaskV1::validate`, its reader features are checked, and its schemas, predicate, transforms, literals and locations are compiled. All of this happens before any I/O, so a bad task fails with `InvalidTask` or `UnsupportedFeature` without reading anything. Malformed input is reported as a typed error, never a panic. Empty column paths, invalid decimal literals and schemas, and bad percent-escapes are all `InvalidTask`.
 2. Each file goes through these steps:
    - The deletion vector is read, if the file has one.
    - The Parquet footer is read. The decoder asks for a speculative suffix of 64 KiB or less, then requests only what else it needs. The page index is skipped.
    - The task's row groups are checked against the footer. Each `first_row_index` must equal the row group's real file-relative start, and its `num_rows` must match.
    - Each task row group is decoded with `ParquetPushDecoder`. Only the projected root columns are read. Requested ranges are coalesced: ranges up to 32 KiB apart are merged into one GET, merged GETs are at most 8 MiB, and up to 4 run concurrently.
-   - `max_buffered_bytes` is enforced before each fetch, counting what is already buffered plus the coalesced bytes about to be read. It is checked again on `buffered_bytes()` after each push.
+   - `max_buffered_bytes` is enforced before each fetch, on the transient footprint: what is already buffered, plus every byte about to be read (coalescing gaps included), plus every requested range that is only part of a fetched buffer. Such a range is copied out, so no slice keeps a coalesced allocation alive once the fetch returns. That footprint is what `peak_buffered_bytes` reports. The limit is checked again on `buffered_bytes()` after each push.
+   - The deadline is checked before the DV read, before the footer read, before each row group, before each fetch and after each batch.
 3. Each decoded batch goes through these steps in order:
    1. The deletion vector is applied at row position `first_row_index + offset`, which is file-relative.
    2. The logical columns are built.
@@ -62,7 +81,7 @@ Deletion vectors are implemented here rather than through `DeletionVectorDescrip
 |---|---|
 | `'i'` | Z85 decode, then truncate to `sizeInBytes`. Z85 pads the payload. |
 | `'u'` | The path is decoded from a z85 UUID with an optional prefix directory, then resolved against the table root. |
-| `'p'` | The absolute URI is used as given. |
+| `'p'` | The absolute URI is used as given, but it must lie inside the table root. |
 
 A stored DV takes one ranged read:
 
@@ -90,11 +109,29 @@ With no transform, logical columns are matched to physical columns by physical n
 
 Column mapping:
 
-- Name mode matches on `delta.columnMapping.physicalName`.
-- Id mode matches on the parquet field id when the file has ids, and falls back to the name otherwise.
+Columns are matched strictly by the table's mode, with no fallback:
+
+| Mode | Matches on |
+|---|---|
+| `None` | the logical name |
+| `Name` | the physical name, which is the physical-schema field name (`delta.columnMapping.physicalName`) |
+| `Id` | the parquet field id only: `parquet.field.id`, else `delta.columnMapping.id` on the physical-schema field |
+
+In Id mode:
+
+- If any file column at the level being matched lacks a field id, the file is `Corrupt`. This follows Delta's column-mapping reader requirements: refuse the file rather than guess by name.
+- A physical-schema field with no id is `InvalidTask`.
+- An id that the file does not contain is a column added later, so it reads as nulls. If that column is non-nullable, the file is `Corrupt`.
+
+This is the same rule the coordinator uses.
 - Nested struct, list and map fields are renamed to their logical names.
 - Nested fields missing from older files are filled with nulls.
-- Permitted casts: integer and float widening, Delta type widening, timestamp unit and zone normalisation, and string, binary and dictionary encodings. Any other cast is `UnsupportedFeature`.
+- Only value-preserving encodings are cast:
+  - integer storage that is narrower than or equal to the target, checked (for example a `byte` stored as INT32)
+  - timestamp unit and zone normalisation (for example INT96 nanoseconds)
+  - decimal storage width at the same precision and scale
+  - string, binary and dictionary encodings
+- Type widening (int to long, float to double, decimal precision, date to `timestamp_ntz`) is `UnsupportedFeature`.
 
 Arrow types:
 
@@ -105,7 +142,7 @@ Arrow types:
 | arrays | `List<element>` |
 | maps | `Map<key_value{key, value}>` |
 
-Supported reader features: `deletionVectors`, `columnMapping`, `timestampNtz`, `typeWidening`, `typeWidening-preview`, `v2Checkpoint`, `vacuumProtocolCheck`. Any other is `UnsupportedFeature`.
+Supported reader features: `deletionVectors`, `columnMapping`, `timestampNtz`, `v2Checkpoint`, `vacuumProtocolCheck`. Any other is `UnsupportedFeature`, including `typeWidening` and `typeWidening-preview`, as on the coordinator.
 
 ## Residual filter
 
@@ -137,10 +174,10 @@ With `aggregate` set, the result is `PartialAggregates`.
 | `COUNT(*)` | count of rows |
 | `COUNT(col)` | count of non-null values; any column type |
 | `SUM`, `AVG` | integers: checked Int64. Floats: Float64. `decimal(p, s)`: checked `Decimal128(min(38, p + 10), s)`. Overflow is `ArithmeticOverflow` |
-| `MIN`, `MAX` | input type, widened to Int64 or Float64. Nulls are ignored. Floats are ordered by `total_cmp` with NaN greatest |
+| `MIN`, `MAX` | input type, widened to Int64 or Float64. Nulls are ignored. Floats are ordered by `f64::total_cmp`, with only NaN canonicalised (to positive NaN, the greatest). Signed zeros stay distinct: `MIN(-0.0, 0.0)` is `-0.0` and `MAX` is `0.0` |
 
 - Empty states are `None`.
-- Group keys are `ScalarV1`, and null keys form their own group.
+- Group keys are `ScalarV1`, and null keys form their own group. Float keys canonicalise NaN (one group) and zero (`-0.0` groups with `0.0`, keyed `0.0`). This differs on purpose from the MIN/MAX ordering.
 - A global aggregate always returns one group.
 - More than `max_groups` groups is `LimitExceeded`.
 - Decimals are canonical unscaled strings. Binary values are standard padded base64.
@@ -149,10 +186,19 @@ Without `aggregate`, the projected rows are returned as an Arrow IPC stream in s
 
 `max_output_bytes` caps the serialized payload:
 
-- Arrow IPC: the base64 length, checked after each batch.
+- Arrow IPC: the base64 length. The IPC stream is written into a bounded buffer, with a raw budget of `floor(max / 4) * 3` bytes. A write that would pass the budget, whether the schema, a batch or the end-of-stream marker, fails with `LimitExceeded` before it is buffered.
 - Aggregates: the JSON length.
 
-`deadline_ms` is a budget measured from the first clock reading. It is checked before each fetch and after each batch. Every successful result passes `LeafResultV1::validate()` before it is returned; one that fails becomes `Internal`.
+`deadline_ms` is a budget measured from entry, the first clock reading before validation.
+
+## Contract notes for the reducer (PR 4)
+
+These are the leaf's semantics. A DataFusion 56 oracle has to be configured or adapted to match them.
+
+- **Decimal `SUM` and `AVG` state:** `Decimal128(min(38, p + 10), s)` for a `decimal(p, s)` input. The scale is the same as the input's. The value is a canonical unscaled base-10 integer string. A sum with more than `min(38, p + 10)` digits is `ArithmeticOverflow`; it is never rounded or set to null. DataFusion's `sum(decimal(p, s))` also returns `decimal(min(38, p + 10), s)`, so states merge into the same type.
+- **`AVG`:** the state is `{sum, count}` with the sum types above. The reducer divides.
+- **`IN` in a residual filter:** SQL three-valued semantics, which is what DataFusion implements. `x IN (list)` is NULL when `x` is NULL, or when nothing matches and the list contains NULL. So `NOT IN` drops those rows. The kernel's own `In` is null-tolerant and differs here.
+- **`MIN` / `MAX` floats:** `total_cmp` with NaN greatest and `-0.0 < 0.0`.
 
 ## Metrics
 

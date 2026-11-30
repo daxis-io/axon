@@ -2,6 +2,7 @@
 //! filter and partial aggregation / Arrow IPC output.
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use arrow_array::{
@@ -28,7 +29,7 @@ use roaring::RoaringTreemap;
 use crate::agg::Aggregator;
 use crate::clock::{Clock, Deadline};
 use crate::dv::{self, DvSource, VERSION_BYTE_COALESCE};
-use crate::error::{LeafError, Result};
+use crate::error::{LeafError, Result, TaskRejected};
 use crate::filter::keep_mask;
 use crate::io::{coalesce, RangeReader};
 use crate::plan::{self, FilePlan, Output, Plan, Source};
@@ -48,13 +49,26 @@ pub const BATCH_ROWS: usize = 8192;
 /// Executes one scan task. Never panics on bad input: every failure becomes a typed
 /// `LeafErrorV1`, and metrics reflect the work done up to that point.
 ///
-/// The task is validated and compiled before any I/O (`InvalidTask` / `UnsupportedFeature`).
-/// `deadline_ms` is a budget from the first `clock` reading.
+/// Returns `Err(TaskRejected)` only when the task's identity (contract version, query id, task
+/// id) cannot be echoed in a valid `LeafResultV1`. Every `Ok` result passes
+/// `LeafResultV1::validate()`. Otherwise the task is validated and compiled before any I/O
+/// (`InvalidTask` / `UnsupportedFeature`). `deadline_ms` is a budget measured from entry (the
+/// first `clock` reading, before validation) and is checked before every I/O phase.
 pub async fn execute_task(
     task: &ScanTaskV1,
     io: &dyn RangeReader,
     clock: &dyn Clock,
-) -> LeafResultV1 {
+) -> std::result::Result<LeafResultV1, TaskRejected> {
+    let deadline = Deadline::start(clock, task.limits.deadline_ms);
+    if task.contract_version != CONTRACT_VERSION {
+        return Err(TaskRejected::UnsupportedVersion(task.contract_version));
+    }
+    if task.query_id.is_empty() {
+        return Err(TaskRejected::EmptyQueryId);
+    }
+    if task.task_id.is_empty() {
+        return Err(TaskRejected::EmptyTaskId);
+    }
     let mut metrics = LeafMetricsV1 {
         rows_read: 0,
         rows_after_dv: 0,
@@ -63,7 +77,7 @@ pub async fn execute_task(
         row_groups_read: 0,
         peak_buffered_bytes: 0,
     };
-    let outcome = run(task, io, clock, &mut metrics)
+    let outcome = run(task, io, clock, deadline, &mut metrics)
         .await
         .map_err(LeafErrorV1::from);
     let mut result = LeafResultV1 {
@@ -74,13 +88,13 @@ pub async fn execute_task(
         outcome,
         metrics,
     };
-    if result.outcome.is_ok() {
-        if let Err(e) = result.validate() {
-            result.outcome =
-                Err(LeafError::internal(format!("produced an invalid result: {e}")).into());
-        }
+    if let Err(e) = result.validate() {
+        // Identity was checked above, so only a payload can fail; an error outcome is valid.
+        result.outcome =
+            Err(LeafError::internal(format!("produced an invalid result: {e}")).into());
     }
-    result
+    debug_assert!(result.validate().is_ok());
+    Ok(result)
 }
 
 struct Ctx<'a> {
@@ -97,8 +111,12 @@ impl Ctx<'_> {
     }
 
     /// Fetches `ranges` of `location` with coalesced, bounded-concurrency range reads and returns
-    /// one buffer per requested range. `held` is what is already buffered; the fetch is refused
-    /// up front if `held` plus the bytes it would read exceed `max_buffered_bytes`.
+    /// one buffer per requested range. `held` is what is already buffered.
+    ///
+    /// A requested range that is only part of a fetched buffer is copied out, so no slice keeps a
+    /// coalesced allocation (gaps, neighbours) alive after this returns. The transient footprint
+    /// is therefore `held` + every fetched byte + every copied byte; the fetch is refused before
+    /// any read if that would exceed `max_buffered_bytes`, and it is recorded as the peak.
     async fn fetch(
         &mut self,
         location: &str,
@@ -108,13 +126,20 @@ impl Ctx<'_> {
         self.deadline.check(self.clock)?;
         let merged = coalesce(ranges, COALESCE_MAX_GAP, COALESCE_MAX_LEN);
         let incoming: u64 = merged.iter().map(|r| r.end - r.start).sum();
+        let copied: u64 = ranges
+            .iter()
+            .filter(|r| r.start < r.end && !merged.contains(r))
+            .map(|r| r.end - r.start)
+            .sum();
+        let transient = held.saturating_add(incoming).saturating_add(copied);
         let max = self.limits.max_buffered_bytes;
-        if held.saturating_add(incoming) > max {
+        if transient > max {
             return Err(LeafError::limit(format!(
-                "buffering {} more bytes (holding {held}) would exceed max_buffered_bytes {max}",
-                incoming
+                "reading {incoming} bytes (+{copied} copied out, holding {held}) would exceed \
+                 max_buffered_bytes {max}"
             )));
         }
+        self.note_buffered(transient);
         let io = self.io;
         let fetched: Vec<Bytes> =
             futures::stream::iter(merged.iter().cloned().map(|r| io.get_range(location, r)))
@@ -141,7 +166,11 @@ impl Ctx<'_> {
                     .position(|m| m.start <= r.start && r.end <= m.end)
                     .ok_or_else(|| LeafError::internal("coalesced range missing"))?;
                 let m = &merged[i];
-                Ok(fetched[i].slice((r.start - m.start) as usize..(r.end - m.start) as usize))
+                if m == r {
+                    return Ok(fetched[i].clone());
+                }
+                let (a, b) = ((r.start - m.start) as usize, (r.end - m.start) as usize);
+                Ok(Bytes::copy_from_slice(&fetched[i][a..b]))
             })
             .collect()
     }
@@ -151,23 +180,25 @@ async fn run(
     task: &ScanTaskV1,
     io: &dyn RangeReader,
     clock: &dyn Clock,
+    deadline: Deadline,
     metrics: &mut LeafMetricsV1,
 ) -> Result<LeafPayloadV1> {
     let plan = plan::compile(task)?;
     let mut ctx = Ctx {
         io,
         clock,
-        deadline: Deadline::start(clock, task.limits.deadline_ms),
+        deadline,
         limits: &task.limits,
         metrics,
     };
+    ctx.deadline.check(clock)?;
     let mut sink = match &plan.output {
         Output::Aggregate(a) => Sink::Agg(Aggregator::new(a.clone(), task.limits.max_groups)?),
-        Output::Rows { columns, schema } => Sink::Rows(IpcSink::new(
+        Output::Rows { columns, schema } => Sink::Rows(Box::new(IpcSink::new(
             columns.clone(),
             schema.clone(),
             task.limits.max_output_bytes,
-        )?),
+        )?)),
     };
     for (file, fp) in task.files.iter().zip(&plan.files) {
         scan_file(&mut ctx, &plan, file, fp, &mut sink).await?;
@@ -187,14 +218,12 @@ async fn read_metadata(ctx: &mut Ctx<'_>, location: &str, size: u64) -> Result<P
     let mut held = suffix;
     let data = ctx.fetch(location, std::slice::from_ref(&first), 0).await?;
     decoder.push_ranges(vec![first], data)?;
-    ctx.note_buffered(held);
     loop {
         match decoder.try_decode()? {
             DecodeResult::NeedsData(ranges) => {
                 let data = ctx.fetch(location, &ranges, held).await?;
                 held += ranges.iter().map(|r| r.end - r.start).sum::<u64>();
                 decoder.push_ranges(ranges, data)?;
-                ctx.note_buffered(held);
             }
             DecodeResult::Data(metadata) => return Ok(metadata),
             DecodeResult::Finished => {
@@ -220,9 +249,11 @@ async fn load_dv(ctx: &mut Ctx<'_>, src: &DvSource) -> Result<RoaringTreemap> {
                     .remove(0);
                 (all[0], all.slice(*start as usize..))
             } else {
-                let mut parts = ctx.fetch(location, &[0..1, *start..end], 0).await?;
-                let stored = parts.pop().expect("two ranges");
-                (parts[0][0], stored)
+                let parts = ctx.fetch(location, &[0..1, *start..end], 0).await?;
+                match parts.as_slice() {
+                    [version, stored] if !version.is_empty() => (version[0], stored.clone()),
+                    _ => return Err(LeafError::internal("deletion vector read shape")),
+                }
             };
             if version != 1 {
                 return Err(LeafError::corrupt(format!(
@@ -295,10 +326,12 @@ async fn scan_file(
     fp: &FilePlan,
     sink: &mut Sink,
 ) -> Result<()> {
+    ctx.deadline.check(ctx.clock)?;
     let dv = match &fp.dv {
         Some(src) => Some(load_dv(ctx, src).await?),
         None => None,
     };
+    ctx.deadline.check(ctx.clock)?;
     let metadata = Arc::new(read_metadata(ctx, &fp.location, file.size).await?);
     let total_rows = check_row_groups(file, &metadata)?;
     if let (Some(bitmap), Some(desc)) = (&dv, &file.deletion_vector) {
@@ -329,7 +362,7 @@ async fn scan_file(
             wanted.push((*pi, None));
             continue;
         }
-        let root = find_field(&file_fields, pf, &plan.mode);
+        let root = find_field(&file_fields, pf, &plan.mode)?;
         if let Some(r) = root {
             roots_needed.push(r);
         } else if !pf.is_nullable() {
@@ -366,6 +399,7 @@ async fn scan_file(
     let covers_file = file.row_groups.len() == metadata.num_row_groups();
     let mut deleted_in_file = 0u64;
     for rg in &file.row_groups {
+        ctx.deadline.check(ctx.clock)?;
         let mut decoder = ParquetPushDecoderBuilder::new_with_metadata(reader_md.clone())
             .with_projection(mask.clone())
             .with_row_groups(vec![rg.index as usize])
@@ -561,43 +595,80 @@ fn materialize(
 
 enum Sink {
     Agg(Aggregator),
-    Rows(IpcSink),
+    Rows(Box<IpcSink>),
+}
+
+/// The IPC byte budget: the largest raw length whose standard padded base64 encoding fits in
+/// `max_output_bytes` (base64 of `n` bytes is `4 * ceil(n / 3)`).
+fn raw_output_limit(max_output_bytes: u64) -> usize {
+    usize::try_from((max_output_bytes / 4).saturating_mul(3)).unwrap_or(usize::MAX)
+}
+
+/// A `Write` sink that refuses any write that would take it past `limit` bytes, so the IPC stream
+/// (schema, batches and end-of-stream marker) can never grow beyond `max_output_bytes` of base64.
+/// Capacity never exceeds the limit either.
+struct BoundedBuf {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: Arc<AtomicBool>,
+}
+
+impl std::io::Write for BoundedBuf {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let needed = self.buf.len().saturating_add(data.len());
+        if needed > self.limit {
+            self.exceeded.store(true, Ordering::SeqCst);
+            return Err(std::io::Error::other("max_output_bytes"));
+        }
+        if needed > self.buf.capacity() {
+            let target = needed.saturating_mul(2).max(4096).min(self.limit);
+            self.buf.reserve_exact(target - self.buf.len());
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 struct IpcSink {
-    writer: StreamWriter<Vec<u8>>,
+    writer: StreamWriter<BoundedBuf>,
+    exceeded: Arc<AtomicBool>,
     columns: Vec<usize>,
     schema: SchemaRef,
     max: u64,
 }
 
-/// Length of the standard padded base64 encoding of `n` bytes.
-fn base64_len(n: u64) -> u64 {
-    n.div_ceil(3) * 4
-}
-
 impl IpcSink {
     fn new(columns: Vec<usize>, schema: SchemaRef, max: u64) -> Result<Self> {
-        let writer = StreamWriter::try_new(Vec::new(), &schema)?;
-        let sink = Self {
+        let exceeded = Arc::new(AtomicBool::new(false));
+        let buf = BoundedBuf {
+            buf: Vec::new(),
+            limit: raw_output_limit(max),
+            exceeded: exceeded.clone(),
+        };
+        let writer =
+            StreamWriter::try_new(buf, &schema).map_err(|e| output_error(&exceeded, max, e))?;
+        Ok(Self {
             writer,
+            exceeded,
             columns,
             schema,
             max,
-        };
-        sink.check()?;
-        Ok(sink)
+        })
     }
+}
 
-    fn check(&self) -> Result<()> {
-        let encoded = base64_len(self.writer.get_ref().len() as u64);
-        if encoded > self.max {
-            return Err(LeafError::limit(format!(
-                "Arrow IPC output reached {encoded} base64 bytes, max_output_bytes {}",
-                self.max
-            )));
-        }
-        Ok(())
+/// Maps a writer error to `LimitExceeded` when the bounded buffer refused a write.
+fn output_error(exceeded: &AtomicBool, max: u64, e: arrow_schema::ArrowError) -> LeafError {
+    if exceeded.load(Ordering::SeqCst) {
+        LeafError::limit(format!(
+            "Arrow IPC output would exceed max_output_bytes {max} (as base64)"
+        ))
+    } else {
+        LeafError::internal(format!("Arrow IPC writer: {e}"))
     }
 }
 
@@ -614,8 +685,9 @@ impl Sink {
                     s.columns.iter().map(|c| work.column(*c).clone()).collect(),
                     &RecordBatchOptions::new().with_row_count(Some(work.num_rows())),
                 )?;
-                s.writer.write(&out)?;
-                s.check()
+                s.writer
+                    .write(&out)
+                    .map_err(|e| output_error(&s.exceeded, s.max, e))
             }
         }
     }
@@ -626,9 +698,10 @@ impl Sink {
                 groups: agg.finish(),
             },
             Sink::Rows(mut s) => {
-                s.writer.finish()?;
-                s.check()?;
-                let bytes = s.writer.into_inner()?;
+                s.writer
+                    .finish()
+                    .map_err(|e| output_error(&s.exceeded, s.max, e))?;
+                let bytes = s.writer.into_inner()?.buf;
                 LeafPayloadV1::ArrowIpc {
                     base64: base64::engine::general_purpose::STANDARD.encode(bytes),
                 }
