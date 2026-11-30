@@ -14,20 +14,20 @@
 //!   schema holds the requested projection plus every top-level column the predicate references,
 //!   in table order; `projection` names the output columns only. Physical columns match Parquet
 //!   root fields per column mapping mode: `None` by name, `Name` by physical name, `Id` by field
-//!   id only, never by name. In `Id` mode a file column without a field id at a level the scan
-//!   reads fails the plan with [`PlanError::MissingFieldId`].
+//!   id only, never by name. In `Id` mode every file must carry field ids on all columns and
+//!   nested struct fields, whatever the projection, or the plan fails with
+//!   [`PlanError::MissingFieldId`].
 //! * `physical_predicate`: the kernel's physical (column-mapped) form of the predicate, kernel
 //!   `Predicate` serde JSON. It is a best-effort pruning hint; it may name partition columns that
 //!   do not exist in the data files.
 //! * `residual_filter`: the request predicate in logical column names, kernel `Predicate` serde
 //!   JSON. Kernel file skipping is best-effort, so leaves must evaluate it on every logical row
 //!   after deletion vectors and the transform have been applied.
-//! * Per file: `path` is the file's **absolute URL**: `add.path` resolved against
-//!   `table.root_uri` with URL join semantics (still percent-encoded; percent-decode the URL path
-//!   to get the object key). Every data file and `p`/`u` deletion vector is checked at plan time
-//!   with the leaves' containment rule: strictly below `table.root_uri` after one strict
-//!   percent-decode, with no dot or empty segments, `\`, NUL, `?` or `#` (refused, never
-//!   normalised). Another scheme or authority is [`PlanError::CrossStorePath`]; anything else
+//! * Per file: `path` is the file's **canonical absolute URL**, `ResolvedLocation::url` from
+//!   `TableRoot::resolve_file` (percent-encoded; its once-decoded path is the object key). Roots, files and deletion vectors follow the shared contract
+//!   (`axon_scan_task::location`): the root is validated on its original spelling (see
+//!   [`table_root_uri`]); each file and deletion vector is resolved before any footer read.
+//!   Another scheme or authority is [`PlanError::CrossStorePath`]; anything else outside the root
 //!   is [`PlanError::PathOutsideTableRoot`]. Then the log's `size`, `modificationTime` and
 //!   `stats.numRecords` (absent or malformed stats become `null`; footers drive sizing either
 //!   way), `partition_values`
@@ -45,7 +45,6 @@
 //! byte-identical scans in one query describe identical work and get identical ids.
 
 mod footer;
-mod location;
 mod packing;
 mod protocol;
 mod scan_files;
@@ -54,8 +53,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axon_scan_task::{
-    ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1, PartialAggSpecV1, RowGroupRefV1, ScanTaskV1,
-    TableRefV1, TaskLimitsV1, ValidationError, CONTRACT_VERSION,
+    ColumnMappingModeV1, FileTaskV1, PartialAggSpecV1, RowGroupRefV1, ScanTaskV1, TableRefV1,
+    TaskLimitsV1, ValidationError, CONTRACT_VERSION,
 };
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{Engine, KernelError, Predicate, Snapshot};
@@ -69,8 +68,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::footer::{ColumnMatch, FooterInfo, ProjectedColumns};
-use crate::location::{Refusal, TableRoot};
 use crate::scan_files::{LogFile, PartitionKeys};
+use axon_scan_task::location::{LocationError, TableRoot};
 
 pub use axon_scan_task;
 pub use protocol::SUPPORTED_READER_FEATURES;
@@ -172,18 +171,18 @@ pub enum PlanError {
         reason: String,
         table_root: String,
     },
-    /// A data file or deletion vector in the table's store is not strictly below the table root
-    /// after one percent-decode, or is not canonical (dot or empty segments, `\`, NUL, `?`,
-    /// `#`). Raised before any footer read; leaves enforce the same rule.
+    /// A data file or deletion vector is not a valid location strictly below the table root
+    /// under `axon_scan_task::location` (for example dot or empty segments, decoded `/`, `\`,
+    /// NUL, `?` or `#`, or a relative `p` vector). Raised before any footer read.
     #[error("{path} is not strictly below table root {table_root}: {reason}")]
     PathOutsideTableRoot {
         path: String,
         reason: String,
         table_root: String,
     },
-    /// Column mapping `Id`: a data file column at a level the scan reads carries no Parquet
-    /// field id, so the file cannot be read by id (Delta forbids falling back to names). Leaves
-    /// report the same file as `Corrupt`.
+    /// Column mapping `Id`: a data file column (top-level, or a nested struct field) carries no
+    /// Parquet field id, so the file cannot be read by id (Delta forbids falling back to names).
+    /// Checked for every file whatever the projection; leaves report the same file as `Corrupt`.
     #[error("{path}: column {column} has no parquet field id (column mapping mode id)")]
     MissingFieldId { path: String, column: String },
     #[error("reading {path}: {source}")]
@@ -230,16 +229,20 @@ impl std::fmt::Debug for ScanCoordinator {
 
 impl ScanCoordinator {
     /// A coordinator using the kernel default engine and an object store derived from the URI
-    /// (a local path, `file://`, `s3://`, `gs://`, `az://`, ...).
+    /// (`file://`, `s3://`, `gs://`, `az://`, ... or a local path; see [`table_root_uri`]).
     pub fn try_new(table_uri: &str) -> Result<Self, PlanError> {
-        let url = delta_kernel::try_parse_uri(table_uri)?;
+        let root_uri = table_root_uri(table_uri)?;
+        let url = Url::parse(&root_uri).map_err(|e| {
+            PlanError::InvalidRequest(format!("table root {root_uri:?} is not a URL: {e}"))
+        })?;
         let store = store_from_url(&url)?;
         let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
-        Ok(Self::new(url.as_str(), engine, store))
+        Ok(Self::new(root_uri, engine, store))
     }
 
     /// A coordinator with a caller-supplied engine and store. `store` must resolve object paths
-    /// the way the kernel default engine does: the URL path of each file, rooted at the store.
+    /// the way the kernel default engine does: the decoded URL path of each file, rooted at the
+    /// store. `table_uri` is validated when a scan is planned.
     pub fn new(
         table_uri: impl Into<String>,
         engine: Arc<dyn Engine>,
@@ -269,12 +272,13 @@ impl ScanCoordinator {
     /// Resolves the snapshot once and emits validated tasks in a deterministic order.
     pub async fn plan_scan(&self, request: ScanRequest) -> Result<ScanPlan, PlanError> {
         validate_request(&request)?;
+        // The root is validated on its original spelling before the kernel or `Url` sees it.
+        let root_uri = table_root_uri(&self.table_uri)?;
         let engine = self.engine.clone();
-        let table_uri = self.table_uri.clone();
         let blocking_request = request.clone();
         // The kernel API is synchronous and drives its own I/O; keep it off the async workers.
         let resolved = tokio::task::spawn_blocking(move || {
-            resolve(engine.as_ref(), &table_uri, &blocking_request)
+            resolve(engine.as_ref(), &root_uri, &blocking_request)
         })
         .await
         .map_err(|e| PlanError::Internal(format!("snapshot resolution task failed: {e}")))??;
@@ -458,15 +462,10 @@ fn resolve(
     for metadata in scan.scan_metadata(engine)? {
         scan_files::collect_batch(&metadata?, &partition_keys, &mut files)?;
     }
-    let table_root = snapshot.table_root();
-    let root = TableRoot::parse(table_root.as_str()).map_err(|reason| {
-        PlanError::InvalidRequest(format!(
-            "table root {table_root} is not canonical: {reason}"
-        ))
-    })?;
+    let root = parse_root(table_uri)?;
     let mut files = files
         .into_iter()
-        .map(|file| resolve_file(table_root, &root, file))
+        .map(|file| resolve_file(table_uri, &root, file))
         .collect::<Result<Vec<_>, PlanError>>()?;
     files.sort_by(|a, b| a.0.path.cmp(&b.0.path));
     if let Some(pair) = files.windows(2).find(|w| w[0].0.path == w[1].0.path) {
@@ -478,7 +477,7 @@ fn resolve(
 
     Ok(Resolved {
         snapshot_version: snapshot.version(),
-        table_root: table_root.to_string(),
+        table_root: table_uri.to_string(),
         column_mapping_mode,
         reader_features,
         physical_schema: to_json("physical schema", scan.physical_schema().as_ref())?,
@@ -497,44 +496,96 @@ fn resolve(
     })
 }
 
-/// Checks `add.path` (and a `p`/`u` deletion vector) against the table root exactly as leaves do,
-/// then resolves the file to its absolute URL and object location.
+/// The bytes of a path segment that stay unescaped in a `file://` root (RFC 3986 `pchar`
+/// without `%`), as `axon_scan_task::location` writes canonical URLs.
+fn encode_local_segment(segment: &str) -> String {
+    let mut encoded = String::with_capacity(segment.len());
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@".contains(&b) {
+            encoded.push(char::from(b));
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    encoded
+}
+
+/// The table root URI a scan is planned against, validated on the caller's original spelling
+/// with [`TableRoot::parse`] before any `Url` parsing or normalisation.
+///
+/// A `scheme://` URI is used exactly as written (plus one trailing `/` if it has none). A local
+/// path (absolute, or relative to the current directory) becomes `file:///` followed by its
+/// segments, each percent-encoded and otherwise unchanged: `.`/`..` are not resolved, symlinks
+/// are not followed, and repeated `/` are not collapsed, so a path with dot or empty segments is
+/// rejected rather than normalised. Errors are [`PlanError::InvalidRequest`].
+pub fn table_root_uri(table_uri: &str) -> Result<String, PlanError> {
+    let invalid =
+        |reason: String| PlanError::InvalidRequest(format!("table root {table_uri:?}: {reason}"));
+    let mut uri = if table_uri.contains("://") {
+        table_uri.to_string()
+    } else {
+        let absolute = if table_uri.starts_with('/') {
+            table_uri.to_string()
+        } else {
+            let cwd = std::env::current_dir()
+                .map_err(|e| invalid(format!("no current directory: {e}")))?;
+            let cwd = cwd
+                .to_str()
+                .ok_or_else(|| invalid("current directory is not UTF-8".into()))?;
+            format!("{}/{table_uri}", cwd.trim_end_matches('/'))
+        };
+        let body = &absolute[1..];
+        let body = body.strip_suffix('/').unwrap_or(body);
+        if body.is_empty() {
+            "file:///".to_string()
+        } else {
+            let segments: Vec<String> = body.split('/').map(encode_local_segment).collect();
+            format!("file:///{}", segments.join("/"))
+        }
+    };
+    TableRoot::parse(&uri).map_err(|e| invalid(e.to_string()))?;
+    if !uri.ends_with('/') {
+        uri.push('/');
+    }
+    Ok(uri)
+}
+
+fn parse_root(root_uri: &str) -> Result<TableRoot, PlanError> {
+    TableRoot::parse(root_uri)
+        .map_err(|e| PlanError::InvalidRequest(format!("table root {root_uri:?}: {e}")))
+}
+
+/// Resolves `add.path` and its deletion vector with the shared contract rules
+/// (`axon_scan_task::location`), before any footer read, and returns the file's canonical URL
+/// (emitted as `FileTaskV1.path`) and its object-store location.
 fn resolve_file(
-    table_root: &Url,
+    root_uri: &str,
     root: &TableRoot,
     mut file: LogFile,
 ) -> Result<(LogFile, Path), PlanError> {
-    let refused = |path: &str, refusal: Refusal| match refusal {
-        Refusal::OtherStore(reason) => PlanError::CrossStorePath {
+    let refused = |path: &str, error: LocationError| match error {
+        LocationError::CrossStore => PlanError::CrossStorePath {
             path: path.to_string(),
-            reason,
-            table_root: table_root.to_string(),
+            reason: error.to_string(),
+            table_root: root_uri.to_string(),
         },
-        Refusal::OutsideRoot(reason) => PlanError::PathOutsideTableRoot {
+        LocationError::OutsideRoot | LocationError::Invalid(_) => PlanError::PathOutsideTableRoot {
             path: path.to_string(),
-            reason,
-            table_root: table_root.to_string(),
+            reason: error.to_string(),
+            table_root: root_uri.to_string(),
         },
     };
-    root.check(&file.path)
-        .map_err(|refusal| refused(&file.path, refusal))?;
+    let resolved = root
+        .resolve_file(&file.path)
+        .map_err(|e| refused(&file.path, e))?;
     if let Some(dv) = &file.deletion_vector {
-        let checked = match dv.storage_type {
-            DvStorageTypeV1::AbsolutePath => root.check(&dv.path_or_inline_dv).map(|_| ()),
-            DvStorageTypeV1::Uuid => root.check_uuid_dv(&dv.path_or_inline_dv),
-            DvStorageTypeV1::Inline => Ok(()),
-        };
-        checked.map_err(|refusal| refused(&dv.path_or_inline_dv, refusal))?;
+        root.resolve_deletion_vector(dv)
+            .map_err(|e| refused(&dv.path_or_inline_dv, e))?;
     }
-    let url = table_root
-        .join(&file.path)
-        .map_err(|e| PlanError::InvalidLog(format!("cannot resolve path {}: {e}", file.path)))?;
-    // The emitted URL must pass the same check the leaf will apply to it.
-    root.contains(url.as_str())
-        .map_err(|refusal| refused(url.as_str(), refusal))?;
-    let location = Path::from_url_path(url.path())
-        .map_err(|e| PlanError::InvalidLog(format!("invalid object path {}: {e}", file.path)))?;
-    file.path = url.to_string();
+    let location = Path::parse(&resolved.object_key).map_err(|e| {
+        PlanError::InvalidLog(format!("invalid object key {}: {e}", resolved.object_key))
+    })?;
+    file.path = resolved.url;
     Ok((file, location))
 }
 

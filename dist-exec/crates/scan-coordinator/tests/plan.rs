@@ -1048,9 +1048,198 @@ async fn id_mode_files_without_field_ids_fail_closed_at_plan_time() {
         }
         other => panic!("expected MissingFieldId, got {other:?}"),
     }
-    // With no data columns projected nothing is matched, as in the leaf.
-    let plan = plan_scan(dir.to_str().unwrap(), request(&[]))
+    // Every file is checked whatever the projection: COUNT(*) fails closed too.
+    let (result, _) = plan_dir_recorded(&dir, request(&[])).await;
+    assert!(
+        matches!(&result, Err(PlanError::MissingFieldId { column, .. }) if column == "id"),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn id_mode_unprojected_nested_field_without_an_id_fails_closed() {
+    use arrow_array::{Int64Array, RecordBatch, StringArray, StructArray};
+    use arrow_schema::{DataType as ArrowType, Field, Fields, Schema};
+    use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+    let with_id = |field: Field, id: Option<i32>| match id {
+        Some(id) => field.with_metadata(std::collections::HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            id.to_string(),
+        )])),
+        None => field,
+    };
+    // `s.b` is the only column without a field id; the scan projects only `id` (or nothing).
+    let children = Fields::from(vec![
+        with_id(Field::new("a", ArrowType::Utf8, true), Some(3)),
+        with_id(Field::new("b", ArrowType::Utf8, true), None),
+    ]);
+    let schema = Arc::new(Schema::new(vec![
+        with_id(Field::new("id", ArrowType::Int64, true), Some(1)),
+        with_id(
+            Field::new("s", ArrowType::Struct(children.clone()), true),
+            Some(2),
+        ),
+    ]));
+    let s = StructArray::new(
+        children,
+        vec![
+            Arc::new(StringArray::from(vec!["x", "y"])),
+            Arc::new(StringArray::from(vec!["p", "q"])),
+        ],
+        None,
+    );
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from(vec![1, 2])), Arc::new(s)],
+    )
+    .unwrap();
+    let name = "id-mode-nested-missing";
+    let file = "part-nested.parquet";
+    let dir = temp_dir(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("_delta_log")).unwrap();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(dir.join(file)).unwrap(), schema, None).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let size = std::fs::metadata(dir.join(file)).unwrap().len();
+    let cm = |name: &str, id: i64| json!({"delta.columnMapping.id": id, "delta.columnMapping.physicalName": name});
+    let schema = json!({"type": "struct", "fields": [
+        {"name": "id", "type": "long", "nullable": true, "metadata": cm("id", 1)},
+        {"name": "s", "type": {"type": "struct", "fields": [
+            {"name": "a", "type": "string", "nullable": true, "metadata": cm("a", 3)},
+            {"name": "b", "type": "string", "nullable": true, "metadata": cm("b", 4)},
+        ]}, "nullable": true, "metadata": cm("s", 2)},
+    ]});
+    let actions = [
+        json!({"protocol": {"minReaderVersion": 2, "minWriterVersion": 5}}),
+        json!({"metaData": {"id": name, "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema.to_string(), "partitionColumns": [],
+            "configuration": {"delta.columnMapping.mode": "id",
+                "delta.columnMapping.maxColumnId": "4"},
+            "createdTime": 1_700_000_000_000i64}}),
+        add_action(file, size, None, None),
+    ];
+    let lines: Vec<String> = actions.iter().map(Value::to_string).collect();
+    std::fs::write(
+        dir.join("_delta_log/00000000000000000000.json"),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
+    for projection in [&["id"][..], &[][..]] {
+        let result = plan_scan(dir.to_str().unwrap(), request(projection)).await;
+        assert!(
+            matches!(&result, Err(PlanError::MissingFieldId { column, .. }) if column == "s.b"),
+            "{projection:?}: {result:?}"
+        );
+    }
+}
+
+/// Plans `table_uri` with recording stores built from a valid URL of the same table; returns
+/// the result and every recorded read and listing.
+async fn plan_uri_recorded(
+    table_uri: &str,
+    store_url: &str,
+) -> (Result<ScanPlan, PlanError>, Vec<String>) {
+    let url = object_store::signer::Url::parse(store_url).unwrap();
+    let store = store_from_url(&url).unwrap();
+    let engine_store = Arc::new(RecordingStore::new(store.clone()));
+    let footer_store = Arc::new(RecordingStore::new(store));
+    let engine = Arc::new(DefaultEngineBuilder::new(engine_store.clone()).build());
+    let result = ScanCoordinator::new(table_uri, engine, footer_store.clone())
+        .plan_scan(request(&["id"]))
+        .await;
+    let mut io = Vec::new();
+    for store in [&engine_store, &footer_store] {
+        io.extend(store.gets.lock().unwrap().iter().map(|g| g.path.clone()));
+        io.extend(store.lists.lock().unwrap().iter().cloned());
+    }
+    (result, io)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn table_roots_are_validated_on_their_original_spelling_before_any_io() {
+    let real = table_path(MULTI_RG);
+    let parent = std::path::Path::new(&real)
+        .parent()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let good_url = axon_scan_coordinator::table_root_uri(&real).unwrap();
+    assert_eq!(good_url, format!("file://{real}/"));
+    for bad in [
+        // Dot segments that would normalise back to the real table.
+        format!("{parent}/{MULTI_RG}/../{MULTI_RG}"),
+        format!("{parent}/./{MULTI_RG}"),
+        format!("file://{parent}/{MULTI_RG}/../{MULTI_RG}/"),
+        format!("file://{parent}/%2e%2e/data/{MULTI_RG}/"),
+        // Empty segments and more than one trailing slash.
+        format!("{parent}//{MULTI_RG}"),
+        format!("file://{real}//"),
+        // An encoded separator.
+        format!("file://{parent}%2F{MULTI_RG}/"),
+    ] {
+        let (result, io) = plan_uri_recorded(&bad, &good_url).await;
+        assert!(
+            matches!(result, Err(PlanError::InvalidRequest(_))),
+            "{bad}: {result:?}"
+        );
+        assert!(
+            io.is_empty(),
+            "{bad}: I/O before rejecting the root: {io:?}"
+        );
+        assert!(
+            matches!(
+                plan_scan(&bad, request(&["id"])).await,
+                Err(PlanError::InvalidRequest(_))
+            ),
+            "{bad}"
+        );
+    }
+    // Local paths, relative ones included, become file:// roots without normalisation.
+    let relative = plan_scan(&format!("tests/data/{MULTI_RG}"), request(&["id"]))
         .await
         .unwrap();
-    assert_eq!(plan.stats.rows, 10);
+    assert_eq!(relative.table_root, good_url);
+    assert_contract_round_trip(&relative);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn relative_p_dvs_and_decoded_query_or_fragment_paths_are_rejected_before_any_read() {
+    let size = small_file_size();
+    // (b) A `p` deletion vector must be an absolute URL.
+    let name = "relative-p-dv";
+    let dv = json!({"storageType": "p", "pathOrInlineDv": "dv.bin",
+        "offset": 1, "sizeInBytes": 34, "cardinality": 1});
+    let mut actions = protocol_and_metadata(name);
+    actions.push(add_action(SMALL_FILE, size, None, Some(dv)));
+    let dir = temp_table(name, &[SMALL_FILE], &actions);
+    let (result, reads) = plan_dir_recorded(&dir, request(&["id"])).await;
+    assert!(
+        matches!(&result, Err(PlanError::PathOutsideTableRoot { path, .. }) if path == "dv.bin"),
+        "{result:?}"
+    );
+    assert!(reads.iter().all(|r| !r.ends_with(SMALL_FILE)), "{reads:?}");
+
+    // (c) `?` and `#` are refused after the single decode, as are their raw forms.
+    for (name, path) in [
+        ("decoded-query", "a%3Fb.parquet"),
+        ("decoded-fragment", "a%23b.parquet"),
+        ("raw-query", "a?b.parquet"),
+        ("raw-fragment", "a#b.parquet"),
+    ] {
+        let mut actions = protocol_and_metadata(name);
+        actions.push(add_action(path, size, None, None));
+        let dir = temp_table(name, &[SMALL_FILE], &actions);
+        let (result, reads) = plan_dir_recorded(&dir, request(&["id"])).await;
+        assert!(
+            matches!(&result, Err(PlanError::PathOutsideTableRoot { path: p, .. }) if p == path),
+            "{name}: {result:?}"
+        );
+        assert!(
+            reads.iter().all(|r| !r.contains(".parquet")),
+            "{name}: footer read before rejecting: {reads:?}"
+        );
+    }
 }
