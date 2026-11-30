@@ -350,6 +350,13 @@ impl GroupReducer {
         }
         Ok(())
     }
+    /// Groups held.
+    pub fn len(&self) -> usize {
+        self.groups.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+    }
     pub fn into_groups(self) -> Vec<GroupStateV1> {
         self.groups.into_values().collect()
     }
