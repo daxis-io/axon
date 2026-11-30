@@ -13,9 +13,10 @@ axon-scan-task = { path = "../scan-task" }
 delta_kernel = { workspace = true, features = ["internal-api"] }
 delta_kernel_default_engine.workspace = true
 # `cloud-base` (already enabled through the kernel's object_store features) exports
-# `object_store::signer::Url`, used to compare file URLs with the table root's store.
+# `object_store::signer::Url`, used to resolve `add.path` against the table root.
 object_store = { workspace = true, features = ["cloud-base"] }
 parquet.workspace = true
+arrow-schema.workspace = true
 futures.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 serde.workspace = true
@@ -25,4 +26,3 @@ thiserror.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 arrow-array.workspace = true
-arrow-schema.workspace = true

@@ -792,7 +792,7 @@ async fn id_mode_sizes_physical_columns_by_parquet_field_id() {
     for field in task.physical_schema["fields"].as_array().unwrap() {
         assert!(field["metadata"]["parquet.field.id"].is_i64(), "{field}");
     }
-    // The data files carry field ids, so sizing went through id matching, not the fallback.
+    // The data files carry field ids (Id mode never matches by name).
     let file = std::fs::File::open(format!(
         "{}/{}",
         table_path(table),
@@ -954,4 +954,103 @@ async fn stats_or_dv_contradicting_the_footer_fail_closed() {
             "{dir:?}: {result:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn same_store_paths_outside_the_root_are_rejected_before_any_read() {
+    let size = small_file_size();
+    // Shallow-clone style: an absolute URL to a sibling table in the same store.
+    let source = temp_table(
+        "clone-source",
+        &[SMALL_FILE],
+        &protocol_and_metadata("source"),
+    );
+    let sibling = object_store::signer::Url::from_file_path(source.join(SMALL_FILE))
+        .unwrap()
+        .to_string();
+    let cases = [
+        ("outside-sibling", sibling.clone()),
+        // Dot segments are refused, never normalised, even when they land back inside the root.
+        ("outside-dot-inside", format!("sub/../{SMALL_FILE}")),
+        (
+            "outside-dot-encoded",
+            format!(
+                "%2e%2e/outside-dot-encoded-{}/{SMALL_FILE}",
+                std::process::id()
+            ),
+        ),
+        ("outside-dot-current", format!("./{SMALL_FILE}")),
+        ("outside-empty-segment", format!("sub//{SMALL_FILE}")),
+        ("outside-backslash", format!("sub%5C{SMALL_FILE}")),
+    ];
+    for (name, path) in cases {
+        let mut actions = protocol_and_metadata(name);
+        actions.push(add_action(&path, size, None, None));
+        let dir = temp_table(name, &[SMALL_FILE], &actions);
+        let (result, reads) = plan_dir_recorded(&dir, request(&["id"])).await;
+        match result {
+            Err(PlanError::PathOutsideTableRoot { path: refused, .. }) => {
+                assert_eq!(refused, path, "{name}")
+            }
+            other => panic!("{name}: expected PathOutsideTableRoot, got {other:?}"),
+        }
+        assert!(
+            reads.iter().all(|r| !r.ends_with(SMALL_FILE)),
+            "{name}: read before refusing: {reads:?}"
+        );
+    }
+
+    // A `p` deletion vector in the same store but outside the root fails the same way.
+    let name = "outside-dv";
+    let dv_path = object_store::signer::Url::from_file_path(source.join("dv.bin"))
+        .unwrap()
+        .to_string();
+    let dv = json!({"storageType": "p", "pathOrInlineDv": dv_path,
+        "offset": 1, "sizeInBytes": 34, "cardinality": 1});
+    let mut actions = protocol_and_metadata(name);
+    actions.push(add_action(SMALL_FILE, size, None, Some(dv)));
+    let dir = temp_table(name, &[SMALL_FILE], &actions);
+    let (result, _) = plan_dir_recorded(&dir, request(&["id"])).await;
+    assert!(
+        matches!(&result, Err(PlanError::PathOutsideTableRoot { path, .. }) if *path == dv_path),
+        "{result:?}"
+    );
+}
+
+/// An Id-mode table over the `multi-rg-dv` files, which carry no Parquet field ids.
+fn id_mode_table_without_file_ids(name: &str) -> std::path::PathBuf {
+    let field = |name: &str, kind: &str, id: i64| {
+        json!({"name": name, "type": kind, "nullable": true, "metadata": {
+            "delta.columnMapping.id": id, "delta.columnMapping.physicalName": name}})
+    };
+    let schema = json!({"type": "struct",
+        "fields": [field("id", "long", 1), field("value", "string", 2)]});
+    let actions = [
+        json!({"protocol": {"minReaderVersion": 2, "minWriterVersion": 5}}),
+        json!({"metaData": {"id": name, "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema.to_string(), "partitionColumns": [],
+            "configuration": {"delta.columnMapping.mode": "id",
+                "delta.columnMapping.maxColumnId": "2"},
+            "createdTime": 1_700_000_000_000i64}}),
+        add_action(SMALL_FILE, small_file_size(), None, None),
+    ];
+    temp_table(name, &[SMALL_FILE], &actions)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn id_mode_files_without_field_ids_fail_closed_at_plan_time() {
+    let dir = id_mode_table_without_file_ids("id-mode-no-file-ids");
+    let result = plan_scan(dir.to_str().unwrap(), request(&["value"])).await;
+    match result {
+        Err(PlanError::MissingFieldId { path, column }) => {
+            assert!(path.ends_with(SMALL_FILE), "{path}");
+            assert_eq!(column, "id", "the first file column without an id");
+        }
+        other => panic!("expected MissingFieldId, got {other:?}"),
+    }
+    // With no data columns projected nothing is matched, as in the leaf.
+    let plan = plan_scan(dir.to_str().unwrap(), request(&[]))
+        .await
+        .unwrap();
+    assert_eq!(plan.stats.rows, 10);
 }
