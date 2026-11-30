@@ -97,25 +97,38 @@ pub(crate) struct TableRoot {
 }
 
 impl TableRoot {
+    /// A root is `scheme://authority`, optionally followed by `/` and non-empty segments, with at
+    /// most one trailing `/`. Its encoded and decoded forms must have the same segments: no
+    /// empty segment (`s3://bucket//`, `file:///data/t///`), no encoded `/` (`%2F`), and no dot
+    /// or invalid segment after the single strict decode.
     pub(crate) fn parse(root_uri: &str) -> Result<Self, String> {
         let (scheme, authority, path) = split(root_uri)?;
-        let decoded = percent_decode(path)?;
-        // One leading slash (the root) and any trailing slashes are structural; whatever is
-        // between must be valid segments (so `s3://b//t` and `file:////x` are refused).
-        let inner = decoded.strip_prefix('/').unwrap_or(&decoded);
-        let inner = inner.trim_end_matches('/');
-        if !inner.is_empty() {
-            check_segments(inner, "table root")?;
+        // `path` is empty or starts with `/`; `""` and `"/"` are the bare root.
+        let body = path.strip_prefix('/').unwrap_or(path);
+        let body = body.strip_suffix('/').unwrap_or(body);
+        if body.is_empty() && path.len() > 1 {
+            return Err(format!("table root {root_uri:?} has an empty path segment"));
         }
+        let decoded = percent_decode(body)?;
+        if !body.is_empty() {
+            if body.to_ascii_lowercase().contains("%2f") {
+                return Err(format!("table root {root_uri:?} has an encoded '/'"));
+            }
+            check_segments(&decoded, "table root")?;
+        }
+        let (base, decoded_path) = if body.is_empty() {
+            (format!("{scheme}://{authority}/"), "/".to_string())
+        } else {
+            (
+                format!("{scheme}://{authority}/{body}/"),
+                format!("/{decoded}/"),
+            )
+        };
         Ok(Self {
-            base: format!("{scheme}://{authority}{}/", path.trim_end_matches('/')),
+            base,
             scheme: scheme.to_ascii_lowercase(),
             authority: authority.to_string(),
-            decoded_path: if inner.is_empty() {
-                "/".to_string()
-            } else {
-                format!("/{inner}/")
-            },
+            decoded_path,
         })
     }
 
@@ -422,7 +435,7 @@ mod tests {
                 assert!(r.check(bad).is_err(), "{root_uri} {bad}");
             }
         }
-        for root_uri in ["s3://bucket/", "s3://bucket", "s3://bucket//"] {
+        for root_uri in ["s3://bucket/", "s3://bucket"] {
             let r = TableRoot::parse(root_uri).unwrap();
             assert_eq!(r.check("x").unwrap(), "s3://bucket/x");
             assert_eq!(r.check("t/p.parquet").unwrap(), "s3://bucket/t/p.parquet");
@@ -436,10 +449,46 @@ mod tests {
                 assert!(r.check(bad).is_err(), "{root_uri} {bad}");
             }
         }
-        let r = TableRoot::parse("file:///data/t///").unwrap();
-        assert_eq!(r.check("x").unwrap(), "file:///data/t/x");
-        // Empty segments inside a root are refused.
-        for bad in ["s3://b//t", "file:////x", "s3://b/t//u/"] {
+        for root_uri in ["file:///data/t/", "file:///data/t"] {
+            let r = TableRoot::parse(root_uri).unwrap();
+            assert_eq!(r.check("x").unwrap(), "file:///data/t/x");
+        }
+    }
+
+    #[test]
+    fn roots_have_the_same_segments_encoded_and_decoded() {
+        for ok in [
+            "s3://bucket",
+            "s3://bucket/",
+            "file:///",
+            "file://",
+            "file:///data/t/",
+            "s3://b/t%20x/",
+            "s3://b/a%252Fb/",
+        ] {
+            assert!(TableRoot::parse(ok).is_ok(), "{ok}");
+        }
+        let encoded = TableRoot::parse("s3://b/a%252Fb/").unwrap();
+        assert_eq!(encoded.check("x").unwrap(), "s3://b/a%252Fb/x");
+        for bad in [
+            // More than one trailing slash, or empty segments.
+            "s3://bucket//",
+            "file:///data/t///",
+            "file:///data/t//",
+            "s3://b//t",
+            "file:////x",
+            "s3://b/t//u/",
+            // An encoded '/' (or other segment change) after the single decode.
+            "s3://bucket/t%2F",
+            "s3://bucket/t%2f/u/",
+            "s3://b/%2e%2e/",
+            "s3://b/t/../u",
+            "s3://b/t%5Cu/",
+            "s3://b/t%00/",
+            "s3://b/t%zz/",
+            "s3://b/t?x",
+            "relative/root",
+        ] {
             assert!(TableRoot::parse(bad).is_err(), "{bad}");
         }
     }

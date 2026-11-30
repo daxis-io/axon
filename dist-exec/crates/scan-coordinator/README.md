@@ -41,7 +41,10 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    `<prefix>/deletion_vector_<uuid>.bin` (UUID z85-decoded) must then pass the same check, so
    `..`, `%2e%2e` and empty segments are `PathOutsideTableRoot`. Percent-escapes need exactly
    two ASCII hex digits (`%+2`, `%2`, `%zz` are refused), and a bare root keeps its slash
-   (`file:///` + `x` is `file:///x`). `FileTaskV1.path` is the file's absolute, still
+   (`file:///` + `x` is `file:///x`). The table root itself may end with at most one `/` and
+   must have the same segments encoded and decoded: no empty segment (`s3://bucket//`,
+   `file:///data/t///`), no encoded `/` (`s3://bucket/t%2F`) and no dot or invalid segment;
+   `s3://bucket`, `s3://bucket/`, `file:///` and `file:///data/t/` are valid. `FileTaskV1.path` is the file's absolute, still
    percent-encoded URL; the object key is its percent-decoded URL path, and URL-joining it onto
    `root_uri` is a no-op.
 5. Each footer is read with a suffix range request sized from `add.size` (no HEAD), using the
