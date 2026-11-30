@@ -49,20 +49,26 @@ fn parse_uri(s: &str) -> std::result::Result<Uri<'_>, String> {
     })
 }
 
-/// Strict single percent-decoding: every `%` must start a two-hex-digit escape and the result
-/// must be UTF-8.
+/// Strict single percent-decoding: every `%` must be followed by exactly two ASCII hex digits
+/// (`0-9`, `a-f`, `A-F`; no sign, no shorter escape) and the result must be UTF-8.
 pub(crate) fn percent_decode(s: &str) -> std::result::Result<String, String> {
+    fn hex(b: Option<&u8>) -> Option<u8> {
+        match b? {
+            d @ b'0'..=b'9' => Some(d - b'0'),
+            d @ b'a'..=b'f' => Some(d - b'a' + 10),
+            d @ b'A'..=b'F' => Some(d - b'A' + 10),
+            _ => None,
+        }
+    }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let hex = bytes
-                .get(i + 1..i + 3)
-                .and_then(|h| std::str::from_utf8(h).ok())
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-                .ok_or_else(|| format!("invalid percent-escape in {s:?}"))?;
-            out.push(hex);
+            let (Some(hi), Some(lo)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) else {
+                return Err(format!("invalid percent-escape in {s:?}"));
+            };
+            out.push(hi * 16 + lo);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -84,7 +90,8 @@ fn check_segments(rel: &str, what: &str) -> std::result::Result<(), String> {
 /// A validated table root.
 #[derive(Debug, Clone)]
 pub(crate) struct TableRoot {
-    /// The root URI without trailing slashes, used to join relative paths.
+    /// `scheme://authority/encoded/root/path/`, always ending in exactly one `/`, used to join
+    /// relative paths. A bare root keeps its root slash: `file:///`, `s3://bucket/`.
     base: String,
     scheme: String,
     authority: String,
@@ -97,17 +104,21 @@ impl TableRoot {
         let invalid = |m: String| LeafError::invalid(format!("table root_uri: {m}"));
         let uri = parse_uri(root_uri).map_err(invalid)?;
         let decoded = percent_decode(uri.path).map_err(invalid)?;
-        let trimmed = decoded.trim_matches('/');
-        if !trimmed.is_empty() {
-            check_segments(trimmed, "table root").map_err(invalid)?;
+        // One leading slash (the root) and any trailing slashes are structural; whatever is
+        // between must be valid segments (so `s3://b//t` and `file:////x` are rejected).
+        let inner = decoded.strip_prefix('/').unwrap_or(&decoded);
+        let inner = inner.trim_end_matches('/');
+        if !inner.is_empty() {
+            check_segments(inner, "table root").map_err(invalid)?;
         }
-        let decoded_path = if trimmed.is_empty() {
+        let decoded_path = if inner.is_empty() {
             "/".to_string()
         } else {
-            format!("/{trimmed}/")
+            format!("/{inner}/")
         };
+        let encoded = uri.path.trim_end_matches('/');
         Ok(Self {
-            base: root_uri.trim_end_matches('/').to_string(),
+            base: format!("{}://{}{encoded}/", uri.scheme, uri.authority),
             scheme: uri.scheme.to_ascii_lowercase(),
             authority: uri.authority.to_string(),
             decoded_path,
@@ -125,7 +136,7 @@ impl TableRoot {
                     "invalid relative path {path:?}"
                 )));
             }
-            format!("{}/{path}", self.base)
+            format!("{}{path}", self.base)
         };
         self.check_contained(&location)
             .map_err(|m| LeafError::invalid(format!("{path:?}: {m}")))?;
@@ -219,8 +230,54 @@ mod tests {
     #[test]
     fn percent_decoding_is_strict_and_single() {
         assert_eq!(percent_decode("a%253Ab").unwrap(), "a%3Ab");
-        assert_eq!(percent_decode("%41%7e").unwrap(), "A~");
-        assert!(percent_decode("%4").is_err());
-        assert!(percent_decode("%c3%28").is_err());
+        assert_eq!(percent_decode("%41%7e%7E").unwrap(), "A~~");
+        for bad in [
+            "%+2", "%-2", "%2", "%", "%zz", "%%", "%%41", "% 2", "%c3%28",
+        ] {
+            assert!(percent_decode(bad).is_err(), "{bad}");
+        }
+        let r = root();
+        for bad in ["a%+2b", "a%2", "a%zz", "a%%"] {
+            assert!(r.resolve(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bare_roots_keep_their_root_slash() {
+        for root_uri in ["file:///", "file://"] {
+            let r = TableRoot::parse(root_uri).unwrap();
+            assert_eq!(r.resolve("x").unwrap(), "file:///x");
+            assert_eq!(r.resolve("a/b.parquet").unwrap(), "file:///a/b.parquet");
+            assert_eq!(r.resolve("file:///x").unwrap(), "file:///x");
+            assert_eq!(r.resolve("file:///a/b").unwrap(), "file:///a/b");
+            for bad in [
+                "file:///",
+                "file:////x",
+                "file://host/x",
+                "s3://b/x",
+                "../x",
+            ] {
+                assert!(r.resolve(bad).is_err(), "{root_uri} {bad}");
+            }
+        }
+        for root_uri in ["s3://bucket/", "s3://bucket", "s3://bucket//"] {
+            let r = TableRoot::parse(root_uri).unwrap();
+            assert_eq!(r.resolve("x").unwrap(), "s3://bucket/x");
+            assert_eq!(r.resolve("t/p.parquet").unwrap(), "s3://bucket/t/p.parquet");
+            assert_eq!(r.resolve("s3://bucket/x").unwrap(), "s3://bucket/x");
+            for bad in [
+                "s3://bucket",
+                "s3://bucket/",
+                "s3://bucket2/x",
+                "s3://bucket//x",
+            ] {
+                assert!(r.resolve(bad).is_err(), "{root_uri} {bad}");
+            }
+        }
+        // Non-bare roots also normalise trailing slashes without losing structure.
+        let r = TableRoot::parse("file:///data/t///").unwrap();
+        assert_eq!(r.resolve("x").unwrap(), "file:///data/t/x");
+        assert!(TableRoot::parse("s3://b//t").is_err());
+        assert!(TableRoot::parse("file:////x").is_err());
     }
 }

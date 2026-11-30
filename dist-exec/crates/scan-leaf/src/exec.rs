@@ -12,8 +12,8 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::SchemaRef;
 use arrow_select::filter::filter as filter_array;
 use axon_scan_task::{
-    FileTaskV1, LeafErrorV1, LeafMetricsV1, LeafPayloadV1, LeafResultV1, ScanTaskV1, TaskLimitsV1,
-    CONTRACT_VERSION,
+    ColumnMappingModeV1, FileTaskV1, LeafErrorV1, LeafMetricsV1, LeafPayloadV1, LeafResultV1,
+    ScanTaskV1, TaskLimitsV1, CONTRACT_VERSION,
 };
 use base64::Engine as _;
 use bytes::Bytes;
@@ -354,6 +354,10 @@ async fn scan_file(
 
     let reader_md = ArrowReaderMetadata::try_new(metadata.clone(), ArrowReaderOptions::new())?;
     let file_fields = reader_md.schema().fields().clone();
+    if plan.mode == ColumnMappingModeV1::Id {
+        // Every file, whatever the projection (COUNT(*) included).
+        crate::schema::check_file_field_ids(&file_fields)?;
+    }
     let mut wanted: Vec<(usize, Option<usize>)> = Vec::new(); // (physical idx, arrow root)
     let mut roots_needed = Vec::new();
     for pi in &fp.physical {

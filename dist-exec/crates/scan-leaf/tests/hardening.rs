@@ -154,6 +154,40 @@ fn id_mode_file_without_field_ids_fails_closed() {
 }
 
 #[test]
+fn id_mode_field_id_checks_apply_to_count_star() {
+    // COUNT(*) reads no column, yet an id-mode file without field ids is still refused.
+    for (with_ids, expect_ok) in [(false, false), (true, true)] {
+        let dir = id_table(&format!("id-count-{with_ids}"), with_ids);
+        let mut t = mapped(ColumnMappingModeV1::Id, &dir, 1);
+        t.projection.clear();
+        t.aggregate = Some(agg(&[], &[(AggFuncV1::CountStar, None)]));
+        let result = run(&t, &memory_reader(&dir));
+        if expect_ok {
+            assert_eq!(groups(ok(&result))[0].states, vec![AggStateV1::Count(3)]);
+        } else {
+            assert_eq!(err(&result).kind, LeafErrorKindV1::Corrupt);
+        }
+    }
+    // A physical schema without ids is rejected before I/O, even for COUNT(*).
+    let dir = id_table("id-count-schema", true);
+    let mut t = hand_task(
+        &dir,
+        ColumnMappingModeV1::Id,
+        schema(vec![delta_field("col-a", "long", json!({}))]),
+        schema(vec![delta_field(
+            "a",
+            "long",
+            json!({"delta.columnMapping.physicalName": "col-a"}),
+        )]),
+        &[],
+    );
+    t.aggregate = Some(agg(&[], &[(AggFuncV1::CountStar, None)]));
+    let reader = memory_reader(&dir);
+    assert_eq!(err(&run(&t, &reader)).kind, LeafErrorKindV1::InvalidTask);
+    assert!(reader.requests().is_empty());
+}
+
+#[test]
 fn id_mode_physical_field_without_id_is_invalid() {
     let dir = id_table("id-no-physical-id", true);
     let task = hand_task(
@@ -311,7 +345,10 @@ fn deletion_vector_locations_must_stay_in_the_root() {
         // Crafted 'u' prefixes: absolute URL, traversal, separators, encodings.
         (DvStorageTypeV1::Uuid, format!("s3://other/{uuid}")),
         (DvStorageTypeV1::Uuid, format!("../{uuid}")),
-        (DvStorageTypeV1::Uuid, format!("a/b{uuid}")),
+        (DvStorageTypeV1::Uuid, format!("ab/../..{uuid}")),
+        (DvStorageTypeV1::Uuid, format!("a//b{uuid}")),
+        (DvStorageTypeV1::Uuid, format!("s3:{uuid}")),
+        (DvStorageTypeV1::Uuid, format!("..{uuid}")),
         (DvStorageTypeV1::Uuid, format!("%2e%2e{uuid}")),
         (DvStorageTypeV1::Uuid, format!("x:{uuid}")),
         // 'p' outside the root.
@@ -337,22 +374,26 @@ fn deletion_vector_locations_must_stay_in_the_root() {
         );
         assert!(reader.requests().is_empty());
     }
-    // An alphanumeric prefix is a directory under the root.
-    let mut t = task.clone();
-    t.files[0]
-        .deletion_vector
-        .as_mut()
-        .unwrap()
-        .path_or_inline_dv = format!("ab{uuid}");
-    let reader = memory_reader(&dir);
-    assert_eq!(err(&run(&t, &reader)).kind, LeafErrorKindV1::Io); // ab/deletion_vector_... absent
-    assert!(reader
-        .requests()
-        .iter()
-        .any(|(l, _)| l.starts_with(&format!(
-            "{}ab/deletion_vector_61d16c75",
-            task.table.root_uri
-        ))));
+    // Protocol-valid prefixes (any safe relative path, `/` included) are directories under the
+    // root: the DV is requested there (and is absent in this fixture, hence Io).
+    for prefix in ["ab", "a_b", "ab/cd"] {
+        let mut t = task.clone();
+        t.files[0]
+            .deletion_vector
+            .as_mut()
+            .unwrap()
+            .path_or_inline_dv = format!("{prefix}{uuid}");
+        let reader = memory_reader(&dir);
+        assert_eq!(err(&run(&t, &reader)).kind, LeafErrorKindV1::Io, "{prefix}");
+        let expected = format!("{}{prefix}/deletion_vector_61d16c75", task.table.root_uri);
+        assert!(
+            reader
+                .requests()
+                .iter()
+                .any(|(l, _)| l.starts_with(&expected)),
+            "{prefix}"
+        );
+    }
 }
 
 // ---- B3: coalesced reads account for what they retain -------------------------------------
@@ -835,5 +876,115 @@ fn malformed_deletion_vectors_fail_closed() {
         );
         let e = err(&run(&t, &memory_reader(&dir))).clone();
         assert_eq!(e.kind, kind, "{name}: {}", e.message);
+    }
+}
+
+// ---- B9: the 64-bit bitmap array is parsed strictly --------------------------------------------
+
+/// `magic || u64 count || (u32 key || 32-bit bitmap)*` with arbitrary (possibly invalid) buckets.
+fn raw_bitmap_array(buckets: &[(u32, &[u32])], trailing: &[u8]) -> Vec<u8> {
+    let mut out = PORTABLE_MAGIC.to_le_bytes().to_vec();
+    out.extend_from_slice(&(buckets.len() as u64).to_le_bytes());
+    for (key, values) in buckets {
+        out.extend_from_slice(&key.to_le_bytes());
+        let bitmap: roaring::RoaringBitmap = values.iter().copied().collect();
+        bitmap.serialize_into(&mut out).unwrap();
+    }
+    out.extend_from_slice(trailing);
+    out
+}
+
+#[test]
+fn crafted_bitmap_arrays_cannot_resurrect_deleted_rows() {
+    // Row 5 is deleted in the first bucket; a duplicate key-0 bucket would replace it with {7}
+    // under a lenient decoder. The CRC is valid and cardinality 1 matches the surviving bucket,
+    // so only the strict parse stops row 5 from coming back.
+    let cases: [(&str, Vec<u8>, i64); 3] = [
+        (
+            "duplicate key",
+            raw_bitmap_array(&[(0, &[5]), (0, &[7])], &[]),
+            1,
+        ),
+        (
+            "descending keys",
+            raw_bitmap_array(&[(1, &[5]), (0, &[7])], &[]),
+            2,
+        ),
+        (
+            "trailing bytes",
+            raw_bitmap_array(&[(0, &[5])], &[0, 0, 0, 0]),
+            1,
+        ),
+    ];
+    for (name, payload, cardinality) in cases {
+        let file = stored_dv(&payload, crc32_bitwise(&payload));
+        let (dir, t) = dv_table(
+            &format!("dv-crafted-{}", name.replace(' ', "-")),
+            file,
+            payload.len() as i32,
+            cardinality,
+        );
+        let e = err(&run(&t, &memory_reader(&dir))).clone();
+        assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{name}: {}", e.message);
+        assert!(e.message.contains("bitmap"), "{name}: {}", e.message);
+    }
+    // The same layout with distinct ascending keys is accepted.
+    let payload = raw_bitmap_array(&[(0, &[5, 7])], &[]);
+    let (dir, t) = dv_table(
+        "dv-crafted-ok",
+        stored_dv(&payload, crc32_bitwise(&payload)),
+        payload.len() as i32,
+        2,
+    );
+    let result = run(&t, &memory_reader(&dir));
+    assert_eq!(result.metrics.rows_after_dv, 298);
+}
+
+// ---- B10: nanosecond timestamps convert exactly ---------------------------------------------
+
+#[test]
+fn nanosecond_parquet_timestamps_are_exact_or_rejected() {
+    use arrow_array::{Array as _, TimestampNanosecondArray};
+    let write = |name: &str, values: Vec<i64>| {
+        let dir = scratch_dir(name);
+        let array = TimestampNanosecondArray::from(values).with_timezone("UTC");
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "ts",
+                array.data_type().clone(),
+                true,
+            )])),
+            vec![Arc::new(array)],
+        )
+        .unwrap();
+        write_batch(&dir.join(PARQUET), &batch, None);
+        let fields = vec![delta_field("ts", "timestamp", json!({}))];
+        let t = hand_task(
+            &dir,
+            ColumnMappingModeV1::None,
+            schema(fields.clone()),
+            schema(fields),
+            &["ts"],
+        );
+        (dir, t)
+    };
+    let (dir, t) = write("ts-exact", vec![1_000, -2_000, 1_700_000_000_123_456_000]);
+    let batches = ipc_batches(ok(&run(&t, &memory_reader(&dir))));
+    let col = batches[0].column(0);
+    assert_eq!(
+        col.data_type(),
+        &DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into()))
+    );
+    let micros: Vec<i64> = col
+        .as_any()
+        .downcast_ref::<arrow_array::TimestampMicrosecondArray>()
+        .unwrap()
+        .values()
+        .to_vec();
+    assert_eq!(micros, vec![1, -2, 1_700_000_000_123_456]);
+    for (name, v) in [("ts-pos", 1_001i64), ("ts-neg", -1_001), ("ts-small", 1)] {
+        let (dir, t) = write(name, vec![2_000, v]);
+        let e = err(&run(&t, &memory_reader(&dir))).clone();
+        assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{v}: {}", e.message);
     }
 }

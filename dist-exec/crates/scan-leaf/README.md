@@ -31,14 +31,19 @@ On native, the future returned by `execute_task` is `Send`.
 `location` is an absolute URI. It names an object strictly below `table.root_uri`. The rules:
 
 - A data file `path` may be an absolute, percent-encoded URL inside the root, which is what the coordinator emits. It may also be relative to the root, as in the Delta log. An absolute URL is used as given, with no double prefixing; a relative path is joined to the root.
-- A `'u'` deletion vector resolves to `<prefix>/deletion_vector_<uuid>.bin` under the root. Its random prefix must be ASCII alphanumeric.
+- A `'u'` deletion vector resolves to `<prefix>/deletion_vector_<uuid>.bin` under the root. The protocol does not restrict the random prefix, so any prefix is accepted if the derived path is a plain relative reference that passes the containment checks below. That means:
+  - `a_b` and `ab/cd` are allowed; `/` makes nested directories
+  - the prefix may not contain `:`, because a first segment such as `s3:` parses as a URL scheme
+  - the prefix may not start with `/`, or contain `?`, `#`, `\` or NUL
+  - after decoding, the path may not contain `..`, `%2e%2e` or empty segments
 - A `'p'` deletion vector must also lie inside the root.
+- The root is normalised with its structure kept: `scheme://authority` and the root slash survive. So `file:///` joins `x` as `file:///x`, and `s3://bucket` and `s3://bucket/` join as `s3://bucket/x`. An empty segment inside the root, such as `s3://b//t`, is `InvalidTask`.
 - Containment is checked on the canonical form. That is the URL path percent-decoded exactly once, which is the object key. The checks:
   - the scheme must match, ignoring case
   - the authority must match exactly
   - the decoded path must sit under the decoded root path
   - no empty, `.` or `..` segment, backslash, NUL, query or fragment
-  - percent-escapes must be strictly valid
+  - every `%` must be followed by exactly two ASCII hex digits, so `%+2`, `%2`, `%zz` and `%%` are rejected; the decoded bytes must be UTF-8
 - A violation is `InvalidTask`, raised before any I/O. So `..`, `%2e%2e`, `a%2F..%2F..` and `s3://other/` cannot escape.
 - Readers decode the URL path once. For example, `letter=a%253Ab/x.parquet` is the key `letter=a%3Ab/x.parquet`.
 
@@ -88,12 +93,20 @@ A stored DV takes one ranged read:
 - Offset under 64 KiB: one read of `[0, offset + 4 + sizeInBytes + 4)`, which includes the version byte.
 - Otherwise: two ranges, the version byte and the DV itself.
 
-Before the bitmap is deserialized with `roaring::RoaringTreemap::deserialize_from`, these are checked:
+Before the bitmap is parsed, these are checked:
 
 - the version byte is 1
 - the big-endian size equals `sizeInBytes`
 - the little-endian magic is 1681511377 (portable format)
 - the big-endian CRC-32 over the magic and bitmap matches
+
+The 64-bit `RoaringBitmapArray` is then parsed by hand rather than with `RoaringTreemap::deserialize_from`. That function lets a repeated key silently replace an earlier bucket, so a DV with a valid CRC and matching cardinality could resurrect deleted rows. The layout is a little-endian u64 bucket count, then for each bucket a little-endian u32 high key followed by a portable 32-bit RoaringBitmap. The parse requires:
+
+- keys strictly ascending, so distinct
+- a bucket count that fits the payload, at 12 or more bytes per bucket
+- the payload consumed exactly, with no trailing bytes
+
+Each 32-bit bitmap is read with roaring's checked deserializer, which rejects unsorted container keys and malformed containers. Any failure is `Corrupt`. Inline DVs use the same parse.
 
 ## Logical reconstruction (transforms)
 
@@ -119,19 +132,19 @@ Columns are matched strictly by the table's mode, with no fallback:
 
 In Id mode:
 
-- If any file column at the level being matched lacks a field id, the file is `Corrupt`. This follows Delta's column-mapping reader requirements: refuse the file rather than guess by name.
-- A physical-schema field with no id is `InvalidTask`.
+- Every file is checked, whatever the projection, `COUNT(*)` included. Each root and every struct child must carry a parquet field id, including structs inside lists and maps; list element and map key/value wrappers are exempt. Otherwise the file is `Corrupt`. This follows Delta's column-mapping reader requirements: refuse the file rather than guess by name. The coordinator rejects such files at plan time.
+- Every physical-schema field must carry an id, checked recursively at compile time. Otherwise the task is `InvalidTask`.
 - An id that the file does not contain is a column added later, so it reads as nulls. If that column is non-nullable, the file is `Corrupt`.
 
 This is the same rule the coordinator uses.
 - Nested struct, list and map fields are renamed to their logical names.
 - Nested fields missing from older files are filled with nulls.
-- Only value-preserving encodings are cast:
-  - integer storage that is narrower than or equal to the target, checked (for example a `byte` stored as INT32)
-  - timestamp unit and zone normalisation (for example INT96 nanoseconds)
-  - decimal storage width at the same precision and scale
-  - string, binary and dictionary encodings
-- Type widening (int to long, float to double, decimal precision, date to `timestamp_ntz`) is `UnsupportedFeature`.
+- Only conversions that preserve every value are applied. Anything that would change a value fails:
+  - **Integers:** storage narrower than or equal to the target is converted by Arrow's checked cast, which errors on out-of-range values (for example a `byte` stored as INT32).
+  - **Timestamps:** converted to microseconds exactly, not with Arrow's cast, which truncates nanoseconds even when `safe` is off. Seconds and milliseconds scale up with overflow checks. Nanoseconds are divided only when every value is a whole number of microseconds (`v % 1000 == 0`, negatives included). A sub-microsecond value, or an overflow, is `Corrupt`: the file holds values a Delta microsecond `timestamp` or `timestamp_ntz` cannot represent. The stored instants or wall-clock values are kept, and the zone is tagged per the Delta type.
+  - **Decimals:** storage width may differ only at the same precision and scale.
+  - **Encodings:** string and binary encodings are converted. Dictionaries are unpacked to their value type first.
+- Type widening (int to long, float to double, decimal precision, date to `timestamp_ntz`) is `UnsupportedFeature`, and so is Date64 to Date32, which would truncate.
 
 Arrow types:
 
