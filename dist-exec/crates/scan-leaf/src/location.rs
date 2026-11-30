@@ -100,28 +100,54 @@ pub(crate) struct TableRoot {
 }
 
 impl TableRoot {
+    /// Validates and normalises a table root. The encoded and decoded forms must describe the
+    /// same segment structure, so a root:
+    ///
+    /// - is `scheme://authority` optionally followed by `/segment/...`, and may end with at most
+    ///   one `/` (`s3://bucket`, `s3://bucket/`, `file:///`, `file:///data/t/`);
+    /// - has no empty segment (`s3://bucket//`, `file:///data/t//`, `s3://b//t` are rejected);
+    /// - has no segment whose strict single decoding is empty, `.`, `..`, or contains `/`, `\`
+    ///   or NUL. That rules out an encoded slash (`%2F`, `%2f`), which would change the segment
+    ///   structure after decoding.
+    ///
+    /// The normalised base is `scheme://authority/` plus the encoded segments, each followed by
+    /// `/`. It always ends in exactly one `/`, and a bare root keeps its root slash.
     pub(crate) fn parse(root_uri: &str) -> Result<Self> {
-        let invalid = |m: String| LeafError::invalid(format!("table root_uri: {m}"));
+        let invalid = |m: String| LeafError::invalid(format!("table root_uri {root_uri:?}: {m}"));
         let uri = parse_uri(root_uri).map_err(invalid)?;
-        let decoded = percent_decode(uri.path).map_err(invalid)?;
-        // One leading slash (the root) and any trailing slashes are structural; whatever is
-        // between must be valid segments (so `s3://b//t` and `file:////x` are rejected).
-        let inner = decoded.strip_prefix('/').unwrap_or(&decoded);
-        let inner = inner.trim_end_matches('/');
-        if !inner.is_empty() {
-            check_segments(inner, "table root").map_err(invalid)?;
+        let mut encoded_segments: Vec<&str> = Vec::new();
+        let mut decoded_segments: Vec<String> = Vec::new();
+        if !uri.path.is_empty() && uri.path != "/" {
+            let body = uri.path.strip_prefix('/').unwrap_or(uri.path);
+            let body = body.strip_suffix('/').unwrap_or(body);
+            for seg in body.split('/') {
+                let decoded = percent_decode(seg).map_err(invalid)?;
+                if seg.is_empty()
+                    || decoded.is_empty()
+                    || decoded == "."
+                    || decoded == ".."
+                    || decoded.contains(['/', '\\', '\0'])
+                {
+                    return Err(invalid(format!(
+                        "segment {seg:?} is empty, a dot segment, or decodes to a separator"
+                    )));
+                }
+                encoded_segments.push(seg);
+                decoded_segments.push(decoded);
+            }
         }
-        let decoded_path = if inner.is_empty() {
-            "/".to_string()
-        } else {
-            format!("/{inner}/")
-        };
-        let encoded = uri.path.trim_end_matches('/');
+        let join = |segs: &[&str]| segs.iter().map(|s| format!("{s}/")).collect::<String>();
+        let decoded_refs: Vec<&str> = decoded_segments.iter().map(String::as_str).collect();
         Ok(Self {
-            base: format!("{}://{}{encoded}/", uri.scheme, uri.authority),
+            base: format!(
+                "{}://{}/{}",
+                uri.scheme,
+                uri.authority,
+                join(&encoded_segments)
+            ),
             scheme: uri.scheme.to_ascii_lowercase(),
             authority: uri.authority.to_string(),
-            decoded_path,
+            decoded_path: format!("/{}", join(&decoded_refs)),
         })
     }
 
@@ -246,6 +272,7 @@ mod tests {
     fn bare_roots_keep_their_root_slash() {
         for root_uri in ["file:///", "file://"] {
             let r = TableRoot::parse(root_uri).unwrap();
+            assert_eq!(r.base, "file:///");
             assert_eq!(r.resolve("x").unwrap(), "file:///x");
             assert_eq!(r.resolve("a/b.parquet").unwrap(), "file:///a/b.parquet");
             assert_eq!(r.resolve("file:///x").unwrap(), "file:///x");
@@ -260,8 +287,9 @@ mod tests {
                 assert!(r.resolve(bad).is_err(), "{root_uri} {bad}");
             }
         }
-        for root_uri in ["s3://bucket/", "s3://bucket", "s3://bucket//"] {
+        for root_uri in ["s3://bucket/", "s3://bucket"] {
             let r = TableRoot::parse(root_uri).unwrap();
+            assert_eq!(r.base, "s3://bucket/");
             assert_eq!(r.resolve("x").unwrap(), "s3://bucket/x");
             assert_eq!(r.resolve("t/p.parquet").unwrap(), "s3://bucket/t/p.parquet");
             assert_eq!(r.resolve("s3://bucket/x").unwrap(), "s3://bucket/x");
@@ -274,10 +302,42 @@ mod tests {
                 assert!(r.resolve(bad).is_err(), "{root_uri} {bad}");
             }
         }
-        // Non-bare roots also normalise trailing slashes without losing structure.
-        let r = TableRoot::parse("file:///data/t///").unwrap();
-        assert_eq!(r.resolve("x").unwrap(), "file:///data/t/x");
-        assert!(TableRoot::parse("s3://b//t").is_err());
-        assert!(TableRoot::parse("file:////x").is_err());
+        for (root_uri, base) in [
+            ("file:///data/t/", "file:///data/t/"),
+            ("file:///data/t", "file:///data/t/"),
+            ("s3://b/my%20table", "s3://b/my%20table/"),
+        ] {
+            let r = TableRoot::parse(root_uri).unwrap();
+            assert_eq!(r.base, base, "{root_uri}");
+            assert_eq!(r.resolve("x").unwrap(), format!("{base}x"));
+        }
+    }
+
+    #[test]
+    fn roots_with_empty_or_encoded_separator_segments_are_rejected() {
+        for bad in [
+            "s3://bucket//",
+            "s3://bucket///",
+            "file:///data/t//",
+            "file:///data/t///",
+            "s3://b//t",
+            "file:////x",
+            "s3://bucket/t%2F",
+            "s3://bucket/t%2f",
+            "s3://b/a%2Fb",
+            "s3://b/a%5Cb",
+            "s3://b/a%00b",
+            "s3://b/%2e%2e",
+            "s3://b/t/./u",
+            "s3://b/t/%zz",
+            "s3://b/t/%+2",
+        ] {
+            let e = TableRoot::parse(bad).unwrap_err();
+            assert_eq!(
+                e.kind,
+                axon_scan_task::LeafErrorKindV1::InvalidTask,
+                "{bad}"
+            );
+        }
     }
 }

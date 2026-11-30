@@ -988,3 +988,305 @@ fn nanosecond_parquet_timestamps_are_exact_or_rejected() {
         assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{v}: {}", e.message);
     }
 }
+
+// ---- B14: the portable 32-bit format is validated completely (CRC-valid malformed DVs) -----
+
+/// Container bodies for hand-built portable 32-bit bitmaps.
+enum Body32 {
+    Array(Vec<u16>),
+    Bits(Vec<u64>),
+    /// `(start, length - 1)` pairs.
+    Run(Vec<(u16, u16)>),
+}
+
+fn bits32(values: impl IntoIterator<Item = u16>) -> Vec<u64> {
+    let mut w = vec![0u64; 1024];
+    values
+        .into_iter()
+        .for_each(|v| w[v as usize / 64] |= 1 << (v % 64));
+    w
+}
+
+/// Serializes `(key, header cardinality, body)` containers per RoaringFormatSpec.
+/// `offsets`: None = omit the offset header, Some(d) = add `d` to the last container's offset.
+fn portable32(
+    containers: &[(u16, u32, Body32)],
+    run_cookie: bool,
+    offsets: Option<i64>,
+) -> Vec<u8> {
+    let size = containers.len();
+    let mut out = Vec::new();
+    if run_cookie {
+        out.extend_from_slice(&(12347u32 | ((size as u32 - 1) << 16)).to_le_bytes());
+        let mut bits = vec![0u8; size.div_ceil(8)];
+        for (i, (_, _, b)) in containers.iter().enumerate() {
+            if matches!(b, Body32::Run(_)) {
+                bits[i / 8] |= 1 << (i % 8);
+            }
+        }
+        out.extend_from_slice(&bits);
+    } else {
+        out.extend_from_slice(&12346u32.to_le_bytes());
+        out.extend_from_slice(&(size as u32).to_le_bytes());
+    }
+    for (k, c, _) in containers {
+        out.extend_from_slice(&k.to_le_bytes());
+        out.extend_from_slice(&((c - 1) as u16).to_le_bytes());
+    }
+    let bodies: Vec<Vec<u8>> = containers
+        .iter()
+        .map(|(_, _, b)| {
+            let mut v = Vec::new();
+            match b {
+                Body32::Array(a) => a.iter().for_each(|x| v.extend_from_slice(&x.to_le_bytes())),
+                Body32::Bits(w) => w.iter().for_each(|x| v.extend_from_slice(&x.to_le_bytes())),
+                Body32::Run(r) => {
+                    v.extend_from_slice(&(r.len() as u16).to_le_bytes());
+                    r.iter().for_each(|(s, l)| {
+                        v.extend_from_slice(&s.to_le_bytes());
+                        v.extend_from_slice(&l.to_le_bytes());
+                    });
+                }
+            }
+            v
+        })
+        .collect();
+    if let Some(delta) = offsets.filter(|_| !run_cookie || size >= 4) {
+        let mut at = out.len() + 4 * size;
+        for (i, b) in bodies.iter().enumerate() {
+            let shift = if i + 1 == size { delta } else { 0 };
+            out.extend_from_slice(&((at as i64 + shift) as u32).to_le_bytes());
+            at += b.len();
+        }
+    }
+    bodies.iter().for_each(|b| out.extend_from_slice(b));
+    out
+}
+
+/// `magic || one bucket (key 0) || trailing`.
+fn dv_payload32(bitmap32: &[u8], trailing: &[u8]) -> Vec<u8> {
+    let mut out = PORTABLE_MAGIC.to_le_bytes().to_vec();
+    out.extend_from_slice(&1u64.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(bitmap32);
+    out.extend_from_slice(trailing);
+    out
+}
+
+#[test]
+fn crc_valid_malformed_portable_bitmaps_are_corrupt() {
+    use Body32::*;
+    let four = |first: Body32, card: u32| {
+        vec![
+            (0, card, first),
+            (1, 1, Array(vec![1])),
+            (2, 1, Array(vec![2])),
+            (3, 1, Array(vec![3])),
+        ]
+    };
+    // Each declares cardinality 2 in the descriptor where that is what the header claims.
+    let cases: Vec<(&str, Vec<u8>, i64)> = vec![
+        (
+            "bad offset",
+            dv_payload32(&portable32(&four(Array(vec![5]), 1), false, Some(1)), &[]),
+            4,
+        ),
+        (
+            "missing offsets (no-run cookie)",
+            dv_payload32(&portable32(&four(Array(vec![5]), 1), false, None), &[]),
+            4,
+        ),
+        (
+            "missing offsets (run cookie, 4 containers)",
+            dv_payload32(&portable32(&four(Run(vec![(5, 0)]), 1), true, None), &[]),
+            4,
+        ),
+        (
+            "run cardinality mismatch",
+            dv_payload32(
+                &portable32(&[(0, 2, Run(vec![(5, 2)]))], true, Some(0)),
+                &[],
+            ),
+            2,
+        ),
+        (
+            "unsorted array values",
+            dv_payload32(
+                &portable32(&[(0, 2, Array(vec![9, 5]))], false, Some(0)),
+                &[],
+            ),
+            2,
+        ),
+        (
+            "duplicate array values",
+            dv_payload32(
+                &portable32(&[(0, 2, Array(vec![5, 5]))], false, Some(0)),
+                &[],
+            ),
+            2,
+        ),
+        (
+            "overlapping runs",
+            dv_payload32(
+                &portable32(&[(0, 6, Run(vec![(5, 3), (7, 1)]))], true, Some(0)),
+                &[],
+            ),
+            6,
+        ),
+        (
+            "wrong container kind",
+            dv_payload32(
+                &portable32(&[(0, 2, Bits(bits32([5, 6])))], false, Some(0)),
+                &[],
+            ),
+            2,
+        ),
+        (
+            "trailing bytes",
+            dv_payload32(
+                &portable32(&[(0, 2, Array(vec![5, 6]))], false, Some(0)),
+                &[0, 0],
+            ),
+            2,
+        ),
+    ];
+    for (name, payload, cardinality) in cases {
+        let file = stored_dv(&payload, crc32_bitwise(&payload));
+        let (dir, t) = dv_table(
+            &format!("dv32-{}", name.replace([' ', '(', ')', ','], "-")),
+            file,
+            payload.len() as i32,
+            cardinality,
+        );
+        let e = err(&run(&t, &memory_reader(&dir))).clone();
+        assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{name}: {}", e.message);
+    }
+    // The same builder produces a DV the leaf accepts when nothing is broken.
+    let payload = dv_payload32(
+        &portable32(&[(0, 3, Run(vec![(5, 1), (99, 0)]))], true, Some(0)),
+        &[],
+    );
+    let (dir, t) = dv_table(
+        "dv32-ok",
+        stored_dv(&payload, crc32_bitwise(&payload)),
+        payload.len() as i32,
+        3,
+    );
+    let result = run(&t, &memory_reader(&dir));
+    let ids: Vec<u64> = rows(&ipc_batches(ok(&result)))
+        .iter()
+        .map(|r| r.parse().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 297);
+    assert!([5, 6, 99].iter().all(|d| !ids.contains(d)));
+}
+
+// ---- Id mode: nested list/map field ids are checked for COUNT(*) too --------------------------
+
+fn with_id(f: Field, id: Option<i64>) -> Field {
+    match id {
+        Some(id) => f.with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            id.to_string(),
+        )])),
+        None => f,
+    }
+}
+
+/// Roots `l: list<struct<x>>` (id 1, x id 2) and `m: map<int, struct<y>>` (id 3, y id 4);
+/// `drop` removes one nested id.
+fn nested_id_table(name: &str, drop: Option<&str>) -> std::path::PathBuf {
+    use arrow_array::builder::{
+        Int32Builder, Int64Builder, ListBuilder, MapBuilder, StructBuilder,
+    };
+    use arrow_array::Array as _;
+    let id = |n: &str, v: i64| if drop == Some(n) { None } else { Some(v) };
+    let x = with_id(Field::new("x", DataType::Int64, true), id("x", 2));
+    let y = with_id(Field::new("y", DataType::Int64, true), id("y", 4));
+    let mut l = ListBuilder::new(StructBuilder::new(
+        vec![x.clone()],
+        vec![Box::new(Int64Builder::new())],
+    ))
+    .with_field(Field::new(
+        "element",
+        DataType::Struct(vec![x.clone()].into()),
+        true,
+    ));
+    let mut m = MapBuilder::new(
+        None,
+        Int32Builder::new(),
+        StructBuilder::new(vec![y.clone()], vec![Box::new(Int64Builder::new())]),
+    )
+    .with_values_field(Field::new(
+        "value",
+        DataType::Struct(vec![y.clone()].into()),
+        true,
+    ));
+    for i in 0..3i64 {
+        let s = l.values();
+        s.field_builder::<Int64Builder>(0).unwrap().append_value(i);
+        s.append(true);
+        l.append(true);
+        m.keys().append_value(i as i32);
+        let v = m.values();
+        v.field_builder::<Int64Builder>(0)
+            .unwrap()
+            .append_value(i * 10);
+        v.append(true);
+        m.append(true).unwrap();
+    }
+    let (l, m) = (l.finish(), m.finish());
+    let schema = Arc::new(Schema::new(vec![
+        with_id(Field::new("l", l.data_type().clone(), true), Some(1)),
+        with_id(Field::new("m", m.data_type().clone(), true), Some(3)),
+    ]));
+    let batch = RecordBatch::try_new(schema, vec![Arc::new(l), Arc::new(m)]).unwrap();
+    let dir = scratch_dir(name);
+    write_batch(&dir.join(PARQUET), &batch, None);
+    dir
+}
+
+#[test]
+fn id_mode_count_star_checks_nested_list_and_map_field_ids() {
+    let meta = |id: i64, name: &str| json!({"delta.columnMapping.id": id, "parquet.field.id": id, "delta.columnMapping.physicalName": name});
+    let physical = schema(vec![
+        json!({"name": "l", "nullable": true, "metadata": meta(1, "l"), "type": {"type": "array", "containsNull": true,
+            "elementType": {"type": "struct", "fields": [delta_field("x", "long", meta(2, "x"))]}}}),
+        json!({"name": "m", "nullable": true, "metadata": meta(3, "m"), "type": {"type": "map", "keyType": "integer", "valueContainsNull": true,
+            "valueType": {"type": "struct", "fields": [delta_field("y", "long", meta(4, "y"))]}}}),
+    ]);
+    for (drop, expect_ok) in [(None, true), (Some("x"), false), (Some("y"), false)] {
+        let dir = nested_id_table(&format!("nested-ids-{drop:?}"), drop);
+        let mut t = hand_task(
+            &dir,
+            ColumnMappingModeV1::Id,
+            physical.clone(),
+            physical.clone(),
+            &[],
+        );
+        t.aggregate = Some(agg(&[], &[(AggFuncV1::CountStar, None)]));
+        let result = run(&t, &memory_reader(&dir));
+        if expect_ok {
+            assert_eq!(
+                groups(ok(&result))[0].states,
+                vec![AggStateV1::Count(3)],
+                "{drop:?}"
+            );
+        } else {
+            let e = err(&result).clone();
+            assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{drop:?}: {}", e.message);
+            assert!(e.message.contains("no parquet field id"));
+        }
+    }
+    // With ids everywhere, the nested columns also read and match by id.
+    let dir = nested_id_table("nested-ids-read", None);
+    let t = hand_task(
+        &dir,
+        ColumnMappingModeV1::Id,
+        physical.clone(),
+        physical,
+        &["l", "m"],
+    );
+    let out = rows(&ipc_batches(ok(&run(&t, &memory_reader(&dir)))));
+    assert_eq!(out.len(), 3);
+}

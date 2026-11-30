@@ -86,13 +86,13 @@ pub(crate) fn source(desc: &DeletionVectorDescriptorV1, root: &TableRoot) -> Res
 }
 
 /// Decodes `magic || treemap` (the inline payload, or a stored DV after its size field).
-pub(crate) fn decode_bitmap(payload: &[u8]) -> Result<RoaringTreemap> {
+pub(crate) fn decode_bitmap(payload: &[u8], bounds: DvBounds) -> Result<RoaringTreemap> {
     if payload.len() < 4 {
         return Err(LeafError::corrupt("deletion vector shorter than its magic"));
     }
     let magic = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     match magic {
-        PORTABLE_MAGIC => parse_bitmap_array(&payload[4..]),
+        PORTABLE_MAGIC => parse_bitmap_array(&payload[4..], bounds),
         NATIVE_MAGIC => Err(LeafError::unsupported(
             "native roaring serialization in deletion vectors",
         )),
@@ -102,6 +102,65 @@ pub(crate) fn decode_bitmap(payload: &[u8]) -> Result<RoaringTreemap> {
     }
 }
 
+/// Limits a decoded DV must respect while it is parsed, so a crafted DV cannot expand into an
+/// unbounded bitmap: no more set positions than the descriptor's `cardinality`, and none at or
+/// beyond the file's row count.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DvBounds {
+    pub cardinality: u64,
+    pub rows: u64,
+}
+
+impl DvBounds {
+    #[cfg(test)]
+    pub(crate) fn unbounded() -> Self {
+        Self {
+            cardinality: u64::MAX,
+            rows: u64::MAX,
+        }
+    }
+}
+
+/// Little-endian reader over a byte slice; running out of bytes is `Corrupt`.
+struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .filter(|e| *e <= self.data.len())
+            .ok_or_else(|| bitmap_error(format!("truncated at byte {}", self.pos)))?;
+        let out = &self.data[self.pos..end];
+        self.pos = end;
+        Ok(out)
+    }
+    fn u16(&mut self) -> Result<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+}
+
+fn bitmap_error(m: impl std::fmt::Display) -> LeafError {
+    LeafError::corrupt(format!("invalid deletion vector bitmap: {m}"))
+}
+
+/// The largest high-32 key Delta allows: the most significant bit must be clear.
+pub(crate) const MAX_BUCKET_KEY: u32 = 0x7FFF_FFFF;
+
 /// Parses Delta's portable `RoaringBitmapArray` (the bytes after the magic) strictly:
 ///
 /// ```text
@@ -109,57 +168,241 @@ pub(crate) fn decode_bitmap(payload: &[u8]) -> Result<RoaringTreemap> {
 /// repeated: u32 LE high-32 key, then a portable 32-bit RoaringBitmap of the low 32 bits
 /// ```
 ///
-/// Keys must be strictly ascending (distinct), the count must fit the payload, and the payload
-/// must be consumed exactly. `RoaringTreemap::deserialize_from` is not used because it accepts a
-/// repeated key (the later bucket silently replaces the earlier one), which would let a crafted
-/// DV with a valid CRC and a matching cardinality resurrect deleted rows. Each 32-bit bitmap is
-/// read with roaring's checked deserializer, which rejects unsorted container keys and
-/// malformed containers.
-pub(crate) fn parse_bitmap_array(data: &[u8]) -> Result<RoaringTreemap> {
-    use std::io::Read as _;
-    let bad = |m: String| LeafError::corrupt(format!("invalid deletion vector bitmap: {m}"));
-    let (count, rest) = match data.split_first_chunk::<8>() {
-        Some((count, rest)) => (u64::from_le_bytes(*count), rest),
-        None => return Err(bad("shorter than its bucket count".into())),
-    };
+/// Keys must be strictly ascending (distinct) and at most `0x7FFF_FFFF` (Delta requires the
+/// most significant bit clear), the count must fit the payload, every 32-bit bitmap must pass
+/// [`parse_bitmap32`], and the payload must be consumed exactly. Neither
+/// `RoaringTreemap::deserialize_from` nor `RoaringBitmap::deserialize_from` is used: the first
+/// lets a repeated key replace an earlier bucket, and the second ignores container offsets and
+/// does not check a run container's declared cardinality.
+pub(crate) fn parse_bitmap_array(data: &[u8], bounds: DvBounds) -> Result<RoaringTreemap> {
+    let mut r = Reader { data, pos: 0 };
+    let count = r.u64()?;
     // Every bucket takes at least a 4-byte key and an 8-byte (cookie + size) bitmap header.
-    if count > rest.len() as u64 / 12 {
-        return Err(bad(format!(
-            "{count} buckets cannot fit in {} bytes",
-            rest.len()
+    let rest = (data.len() - r.pos) as u64;
+    if count > rest / 12 {
+        return Err(bitmap_error(format!(
+            "{count} buckets cannot fit in {rest} bytes"
         )));
     }
-    let mut cursor = std::io::Cursor::new(rest);
     let mut buckets = Vec::with_capacity(count as usize);
     let mut last: Option<u32> = None;
+    let mut seen = 0u64;
     for _ in 0..count {
-        let mut key = [0u8; 4];
-        cursor
-            .read_exact(&mut key)
-            .map_err(|e| bad(format!("bucket key: {e}")))?;
-        let key = u32::from_le_bytes(key);
-        if last.is_some_and(|l| key <= l) {
-            return Err(bad(format!(
-                "bucket keys are not strictly ascending ({key} after {})",
-                last.unwrap_or_default()
+        let key = r.u32()?;
+        if key > MAX_BUCKET_KEY {
+            return Err(bitmap_error(format!(
+                "bucket key {key:#x} has its most significant bit set"
+            )));
+        }
+        if let Some(prev) = last.filter(|l| key <= *l) {
+            return Err(bitmap_error(format!(
+                "bucket keys are not strictly ascending ({key} after {prev})"
             )));
         }
         last = Some(key);
-        let bitmap = roaring::RoaringBitmap::deserialize_from(&mut cursor)
-            .map_err(|e| bad(format!("bucket {key}: {e}")))?;
+        let (bitmap, used) =
+            parse_bitmap32(&data[r.pos..], u64::from(key) << 32, bounds, &mut seen)?;
+        r.pos += used;
         buckets.push((key, bitmap));
     }
-    if cursor.position() != rest.len() as u64 {
-        return Err(bad(format!(
+    if r.pos != data.len() {
+        return Err(bitmap_error(format!(
             "{} trailing bytes",
-            rest.len() as u64 - cursor.position()
+            data.len() - r.pos
         )));
     }
     Ok(RoaringTreemap::from_bitmaps(buckets))
 }
 
+const SERIAL_COOKIE_NO_RUNCONTAINER: u32 = 12346;
+const SERIAL_COOKIE: u32 = 12347;
+const NO_OFFSET_THRESHOLD: usize = 4;
+const MAX_CONTAINERS: usize = 1 << 16;
+const ARRAY_MAX_CARDINALITY: u32 = 4096;
+const BITMAP_WORDS: usize = 1024;
+
+/// Parses one portable 32-bit RoaringBitmap (RoaringFormatSpec) at the start of `data` and
+/// returns it with the number of bytes it occupies. Every rule of the format is checked:
+///
+/// - **Cookie:** `12346` (no run containers) followed by a u32 container count of at most
+///   65,536; or `12347 | (count - 1) << 16` followed by a run-container bitset of
+///   `ceil(count / 8)` bytes, whose padding bits past the last container must be zero.
+/// - **Descriptive header:** per container a u16 key and a u16 `cardinality - 1`. Keys must be
+///   strictly ascending.
+/// - **Offset header:** present for cookie `12346`, or for `12347` with at least 4 containers.
+///   Each u32 offset, measured from the start of this bitmap, must equal the container's actual
+///   byte position.
+/// - **Containers:** they are read in order, and each decoded cardinality must equal its header.
+///   - Run (bit set): a u16 run count, then `(start, length - 1)` u16 pairs. Runs must be sorted
+///     and non-overlapping (each start greater than the previous end), may not pass 65,535, and
+///     adjacent runs denote one merged range.
+///   - Array (no run bit, cardinality ≤ 4,096): strictly increasing u16 values.
+///   - Bitmap (no run bit, cardinality > 4,096): 1,024 u64 words whose popcount is the
+///     cardinality.
+///
+///   A non-run container's kind is fixed by its cardinality, so an inconsistent kind surfaces as
+///   a size, offset or cardinality mismatch.
+/// - **Bounds:** every position (`high | key << 16 | low`) must be below `bounds.rows`, and the
+///   running count of positions across buckets (`seen`) may not exceed `bounds.cardinality`.
+///   Both are checked before a container is materialised.
+///
+/// The parse is not exact on its own: the caller detects trailing bytes after the last bitmap.
+pub(crate) fn parse_bitmap32(
+    data: &[u8],
+    high: u64,
+    bounds: DvBounds,
+    seen: &mut u64,
+) -> Result<(roaring::RoaringBitmap, usize)> {
+    let mut r = Reader { data, pos: 0 };
+    let cookie = r.u32()?;
+    let (size, runs, has_offsets) = if cookie == SERIAL_COOKIE_NO_RUNCONTAINER {
+        let size = r.u32()? as usize;
+        if size > MAX_CONTAINERS {
+            return Err(bitmap_error(format!("{size} containers (more than 65536)")));
+        }
+        (size, None, true)
+    } else if cookie & 0xFFFF == SERIAL_COOKIE {
+        let size = (cookie >> 16) as usize + 1;
+        let bitset = r.take(size.div_ceil(8))?;
+        let used_bits = size % 8;
+        if used_bits != 0 && bitset[bitset.len() - 1] >> used_bits != 0 {
+            return Err(bitmap_error("run bitset padding bits are set"));
+        }
+        (size, Some(bitset), size >= NO_OFFSET_THRESHOLD)
+    } else {
+        return Err(bitmap_error(format!("unknown cookie {cookie:#x}")));
+    };
+    let mut headers = Vec::with_capacity(size);
+    for _ in 0..size {
+        let key = r.u16()?;
+        let cardinality = u32::from(r.u16()?) + 1;
+        if let Some(&(prev, _)) = headers.last() {
+            if key <= prev {
+                return Err(bitmap_error(format!(
+                    "container keys are not strictly ascending ({key} after {prev})"
+                )));
+            }
+        }
+        headers.push((key, cardinality));
+    }
+    let offsets = if has_offsets {
+        (0..size).map(|_| r.u32()).collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let mut bitmap = roaring::RoaringBitmap::new();
+    for (i, (key, cardinality)) in headers.iter().copied().enumerate() {
+        if let Some(offset) = offsets.get(i) {
+            if *offset as usize != r.pos {
+                return Err(bitmap_error(format!(
+                    "container {i} offset {offset} but its data starts at byte {}",
+                    r.pos
+                )));
+            }
+        }
+        let is_run = runs.is_some_and(|bits| (bits[i / 8] >> (i % 8)) & 1 == 1);
+        let base = u32::from(key) << 16;
+        // Validate the container completely before materialising any of it.
+        enum Parsed {
+            Runs(Vec<(u16, u16)>),
+            Values(Vec<u16>),
+            Words(Vec<u64>),
+        }
+        let (parsed, decoded, max_low) = if is_run {
+            let n = r.u16()? as usize;
+            let mut list = Vec::with_capacity(n);
+            let mut total = 0u32;
+            let mut prev_end: Option<u32> = None;
+            for _ in 0..n {
+                let start = u32::from(r.u16()?);
+                let end = start + u32::from(r.u16()?);
+                if end > 0xFFFF {
+                    return Err(bitmap_error(format!("run {start}..={end} passes 65535")));
+                }
+                if prev_end.is_some_and(|p| start <= p) {
+                    return Err(bitmap_error("runs overlap or are not sorted"));
+                }
+                prev_end = Some(end);
+                total += end - start + 1;
+                list.push((start as u16, end as u16));
+            }
+            let max_low = prev_end.unwrap_or(0);
+            (Parsed::Runs(list), total, max_low)
+        } else if cardinality <= ARRAY_MAX_CARDINALITY {
+            let mut values = Vec::with_capacity(cardinality as usize);
+            for _ in 0..cardinality {
+                let v = r.u16()?;
+                if values.last().is_some_and(|last| v <= *last) {
+                    return Err(bitmap_error(
+                        "array container values are not strictly increasing",
+                    ));
+                }
+                values.push(v);
+            }
+            let max_low = values.last().copied().map(u32::from).unwrap_or(0);
+            (Parsed::Values(values), cardinality, max_low)
+        } else {
+            let words = (0..BITMAP_WORDS)
+                .map(|_| r.u64())
+                .collect::<Result<Vec<_>>>()?;
+            let total: u32 = words.iter().map(|w| w.count_ones()).sum();
+            let max_low = words
+                .iter()
+                .rposition(|w| *w != 0)
+                .map(|wi| (wi * 64 + 63 - words[wi].leading_zeros() as usize) as u32)
+                .unwrap_or(0);
+            (Parsed::Words(words), total, max_low)
+        };
+        if decoded != cardinality {
+            return Err(bitmap_error(format!(
+                "container {key} declares cardinality {cardinality} but holds {decoded}"
+            )));
+        }
+        let max_position = high | u64::from(base | max_low);
+        if max_position >= bounds.rows {
+            return Err(bitmap_error(format!(
+                "deletes row {max_position} of a {}-row file",
+                bounds.rows
+            )));
+        }
+        *seen += u64::from(decoded);
+        if *seen > bounds.cardinality {
+            return Err(bitmap_error(format!(
+                "holds more than the descriptor's cardinality {}",
+                bounds.cardinality
+            )));
+        }
+        match parsed {
+            Parsed::Runs(list) => {
+                for (start, end) in list {
+                    bitmap.insert_range(base | u32::from(start)..=base | u32::from(end));
+                }
+            }
+            Parsed::Values(values) => {
+                for v in values {
+                    bitmap
+                        .try_push(base | u32::from(v))
+                        .map_err(|_| bitmap_error("array values out of order"))?;
+                }
+            }
+            Parsed::Words(words) => {
+                for (wi, mut w) in words.into_iter().enumerate() {
+                    while w != 0 {
+                        let bit = w.trailing_zeros();
+                        bitmap
+                            .try_push(base | (wi as u32 * 64 + bit))
+                            .map_err(|_| bitmap_error("bitmap values out of order"))?;
+                        w &= w - 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok((bitmap, r.pos))
+}
+
 /// Parses a stored DV given the bytes starting at its `dataSize` field.
-pub(crate) fn decode_stored(bytes: &[u8], size: u32) -> Result<RoaringTreemap> {
+pub(crate) fn decode_stored(bytes: &[u8], size: u32, bounds: DvBounds) -> Result<RoaringTreemap> {
     let size = size as usize;
     if bytes.len() != size + 8 {
         return Err(LeafError::corrupt(format!(
@@ -183,7 +426,7 @@ pub(crate) fn decode_stored(bytes: &[u8], size: u32) -> Result<RoaringTreemap> {
             "deletion vector CRC mismatch: stored {stored:#010x}, computed {actual:#010x}"
         )));
     }
-    decode_bitmap(payload)
+    decode_bitmap(payload, bounds)
 }
 
 const Z85_ALPHABET: &[u8; 85] =
@@ -393,13 +636,15 @@ mod tests {
     fn bitmap_array_is_parsed_strictly() {
         // Valid: ascending keys, including a high-32 bucket.
         let ok = array(2, &[bucket(0, &[1, 7]), bucket(1, &[5])]);
-        let parsed = parse_bitmap_array(&ok).unwrap();
+        let parsed = parse_bitmap_array(&ok, DvBounds::unbounded()).unwrap();
         assert_eq!(parsed.iter().collect::<Vec<_>>(), vec![1, 7, (1 << 32) + 5]);
         // Matches roaring's own serialization of the same set.
         let mut expected = Vec::new();
         parsed.serialize_into(&mut expected).unwrap();
         assert_eq!(expected, ok);
-        assert!(parse_bitmap_array(&array(0, &[])).unwrap().is_empty());
+        assert!(parse_bitmap_array(&array(0, &[]), DvBounds::unbounded())
+            .unwrap()
+            .is_empty());
 
         let cases = [
             (
@@ -421,13 +666,364 @@ mod tests {
             ("short count", vec![1, 0, 0]),
         ];
         for (name, bytes) in cases {
-            let e = parse_bitmap_array(&bytes).unwrap_err();
+            let e = parse_bitmap_array(&bytes, DvBounds::unbounded()).unwrap_err();
             assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::Corrupt, "{name}");
         }
         // roaring's own treemap deserializer would have let the duplicate's second bucket win.
         let dup = array(2, &[bucket(0, &[1]), bucket(0, &[2])]);
         let lenient = RoaringTreemap::deserialize_from(&dup[..]).unwrap();
         assert_eq!(lenient.iter().collect::<Vec<_>>(), vec![2]);
+    }
+
+    // ---- Portable 32-bit format (RoaringFormatSpec) -------------------------------------
+
+    #[derive(Clone)]
+    enum Body {
+        Array(Vec<u16>),
+        Bits(Vec<u64>),
+        /// `(start, length - 1)` pairs, as serialized.
+        Run(Vec<(u16, u16)>),
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Offsets {
+        Auto,
+        Omit,
+        Shift(usize, i64),
+    }
+
+    fn body_bytes(b: &Body) -> Vec<u8> {
+        let mut out = Vec::new();
+        match b {
+            Body::Array(v) => v
+                .iter()
+                .for_each(|x| out.extend_from_slice(&x.to_le_bytes())),
+            Body::Bits(w) => w
+                .iter()
+                .for_each(|x| out.extend_from_slice(&x.to_le_bytes())),
+            Body::Run(r) => {
+                out.extend_from_slice(&(r.len() as u16).to_le_bytes());
+                for (s, l) in r {
+                    out.extend_from_slice(&s.to_le_bytes());
+                    out.extend_from_slice(&l.to_le_bytes());
+                }
+            }
+        }
+        out
+    }
+
+    /// Serializes containers `(key, header cardinality, body)` per the spec, with knobs to break it.
+    fn ser32(containers: &[(u16, u32, Body)], run_cookie: bool, offsets: Offsets) -> Vec<u8> {
+        let size = containers.len();
+        let mut out = Vec::new();
+        if run_cookie {
+            out.extend_from_slice(&(12347u32 | ((size as u32 - 1) << 16)).to_le_bytes());
+            let mut bits = vec![0u8; size.div_ceil(8)];
+            for (i, (_, _, b)) in containers.iter().enumerate() {
+                if matches!(b, Body::Run(_)) {
+                    bits[i / 8] |= 1 << (i % 8);
+                }
+            }
+            out.extend_from_slice(&bits);
+        } else {
+            out.extend_from_slice(&12346u32.to_le_bytes());
+            out.extend_from_slice(&(size as u32).to_le_bytes());
+        }
+        for (k, card, _) in containers {
+            out.extend_from_slice(&k.to_le_bytes());
+            out.extend_from_slice(&((card - 1) as u16).to_le_bytes());
+        }
+        let bodies: Vec<Vec<u8>> = containers.iter().map(|(_, _, b)| body_bytes(b)).collect();
+        if (!run_cookie || size >= 4) && offsets != Offsets::Omit {
+            let mut at = out.len() + 4 * size;
+            for (i, b) in bodies.iter().enumerate() {
+                let shift = match offsets {
+                    Offsets::Shift(j, d) if j == i => d,
+                    _ => 0,
+                };
+                out.extend_from_slice(&((at as i64 + shift) as u32).to_le_bytes());
+                at += b.len();
+            }
+        }
+        bodies.iter().for_each(|b| out.extend_from_slice(b));
+        out
+    }
+
+    fn one_bucket(key: u32, bitmap32: &[u8]) -> Vec<u8> {
+        let mut out = 1u64.to_le_bytes().to_vec();
+        out.extend_from_slice(&key.to_le_bytes());
+        out.extend_from_slice(bitmap32);
+        out
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Vec<u64>> {
+        parse_bitmap_array(bytes, DvBounds::unbounded()).map(|t| t.iter().collect())
+    }
+
+    fn bits_of(values: &[u16]) -> Vec<u64> {
+        let mut w = vec![0u64; 1024];
+        values
+            .iter()
+            .for_each(|v| w[*v as usize / 64] |= 1 << (v % 64));
+        w
+    }
+
+    #[test]
+    fn valid_portable_bitmaps_of_every_container_kind() {
+        let dense: Vec<u16> = (0..5000).map(|i| i * 3).collect();
+        let cases: Vec<(&str, Vec<u8>, Vec<u64>)> = vec![
+            (
+                "array",
+                ser32(&[(0, 3, Body::Array(vec![1, 5, 9]))], false, Offsets::Auto),
+                vec![1, 5, 9],
+            ),
+            (
+                "bitmap",
+                ser32(
+                    &[(1, 5000, Body::Bits(bits_of(&dense)))],
+                    false,
+                    Offsets::Auto,
+                ),
+                dense.iter().map(|v| (1 << 16) + u64::from(*v)).collect(),
+            ),
+            (
+                "runs, no offsets (< 4 containers)",
+                ser32(
+                    &[(0, 11, Body::Run(vec![(0, 9), (20, 0)]))],
+                    true,
+                    Offsets::Auto,
+                ),
+                (0..10).chain([20]).collect(),
+            ),
+            (
+                "adjacent runs denote one range",
+                ser32(
+                    &[(0, 10, Body::Run(vec![(0, 4), (5, 4)]))],
+                    true,
+                    Offsets::Auto,
+                ),
+                (0..10).collect(),
+            ),
+            (
+                "run cookie with offsets (>= 4 containers), mixed kinds",
+                ser32(
+                    &[
+                        (0, 2, Body::Run(vec![(7, 1)])),
+                        (2, 1, Body::Array(vec![3])),
+                        (3, 5000, Body::Bits(bits_of(&dense))),
+                        (9, 65536, Body::Run(vec![(0, 65535)])),
+                    ],
+                    true,
+                    Offsets::Auto,
+                ),
+                [7u64, 8, (2 << 16) + 3]
+                    .into_iter()
+                    .chain(dense.iter().map(|v| (3 << 16) + u64::from(*v)))
+                    .chain((9u64 << 16)..(10 << 16))
+                    .collect(),
+            ),
+            (
+                "empty bucket (Delta writes them)",
+                ser32(&[], false, Offsets::Auto),
+                vec![],
+            ),
+        ];
+        for (name, b32, expected) in cases {
+            assert_eq!(parse(&one_bucket(0, &b32)).unwrap(), expected, "{name}");
+        }
+        // roaring-rs's own serialization, with and without run containers, round-trips.
+        let mut rb: roaring::RoaringBitmap = (0..70_000u32).step_by(7).collect();
+        rb.insert_range(200_000..=260_000);
+        rb.extend([1 << 20, (1 << 20) + 1, 5 << 24]);
+        for optimize in [false, true] {
+            let mut rb = rb.clone();
+            if optimize {
+                rb.optimize();
+            }
+            let mut b32 = Vec::new();
+            rb.serialize_into(&mut b32).unwrap();
+            let expected: Vec<u64> = rb.iter().map(|v| (5u64 << 32) | u64::from(v)).collect();
+            assert_eq!(
+                parse(&one_bucket(5, &b32)).unwrap(),
+                expected,
+                "optimize {optimize}"
+            );
+        }
+    }
+
+    #[test]
+    fn malformed_portable_bitmaps_are_corrupt() {
+        let arr = |v: Vec<u16>| Body::Array(v);
+        let four = |first: Body, card: u32| {
+            vec![
+                (0, card, first),
+                (1, 1, arr(vec![1])),
+                (2, 1, arr(vec![2])),
+                (3, 1, arr(vec![3])),
+            ]
+        };
+        // 5001 set bits under a header cardinality of 5000.
+        let bad_bits = bits_of(&(0..5001).collect::<Vec<u16>>());
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            (
+                "unknown cookie",
+                [99u32.to_le_bytes(), 0u32.to_le_bytes()].concat(),
+            ),
+            (
+                "too many containers",
+                [12346u32.to_le_bytes(), 65_537u32.to_le_bytes()].concat(),
+            ),
+            ("run bitset padding set", {
+                let mut b = ser32(&[(0, 1, Body::Run(vec![(0, 0)]))], true, Offsets::Auto);
+                b[4] |= 0x80;
+                b
+            }),
+            (
+                "container keys descending",
+                ser32(
+                    &[(2, 1, arr(vec![1])), (1, 1, arr(vec![1]))],
+                    false,
+                    Offsets::Auto,
+                ),
+            ),
+            (
+                "container keys duplicate",
+                ser32(
+                    &[(1, 1, arr(vec![1])), (1, 1, arr(vec![2]))],
+                    false,
+                    Offsets::Auto,
+                ),
+            ),
+            (
+                "wrong offset",
+                ser32(&four(arr(vec![0]), 1), false, Offsets::Shift(2, 2)),
+            ),
+            (
+                "offsets missing (no-run cookie)",
+                ser32(&four(arr(vec![0]), 1), false, Offsets::Omit),
+            ),
+            (
+                "offsets missing (run cookie, 4 containers)",
+                ser32(&four(Body::Run(vec![(0, 0)]), 1), true, Offsets::Omit),
+            ),
+            (
+                "run cardinality mismatch",
+                ser32(&[(0, 10, Body::Run(vec![(0, 10)]))], true, Offsets::Auto),
+            ),
+            (
+                "empty run container",
+                ser32(&[(0, 1, Body::Run(vec![]))], true, Offsets::Auto),
+            ),
+            (
+                "overlapping runs",
+                ser32(
+                    &[(0, 13, Body::Run(vec![(0, 9), (5, 2)]))],
+                    true,
+                    Offsets::Auto,
+                ),
+            ),
+            (
+                "unsorted runs",
+                ser32(
+                    &[(0, 2, Body::Run(vec![(20, 0), (0, 0)]))],
+                    true,
+                    Offsets::Auto,
+                ),
+            ),
+            (
+                "run past 65535",
+                ser32(
+                    &[(0, 11, Body::Run(vec![(65_530, 10)]))],
+                    true,
+                    Offsets::Auto,
+                ),
+            ),
+            (
+                "unsorted array",
+                ser32(&[(0, 2, arr(vec![5, 1]))], false, Offsets::Auto),
+            ),
+            (
+                "duplicate array value",
+                ser32(&[(0, 2, arr(vec![1, 1]))], false, Offsets::Auto),
+            ),
+            (
+                "bitmap popcount mismatch",
+                ser32(&[(0, 5000, Body::Bits(bad_bits))], false, Offsets::Auto),
+            ),
+            // A bitmap body under an array-sized cardinality: kind follows cardinality, so the
+            // body is misread and the stream no longer lines up.
+            (
+                "wrong container kind",
+                ser32(
+                    &[(0, 10, Body::Bits(bits_of(&(0..10).collect::<Vec<_>>())))],
+                    false,
+                    Offsets::Auto,
+                ),
+            ),
+            (
+                "array-kind body under bitmap cardinality",
+                ser32(&[(0, 5000, arr((0..5000).collect()))], false, Offsets::Auto),
+            ),
+            ("truncated container", {
+                let b = ser32(&[(0, 3, arr(vec![1, 2, 3]))], false, Offsets::Auto);
+                b[..b.len() - 1].to_vec()
+            }),
+        ];
+        for (name, b32) in cases {
+            let e = parse(&one_bucket(0, &b32)).unwrap_err();
+            assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::Corrupt, "{name}");
+        }
+        // Trailing bytes after the last bitmap.
+        let mut b = one_bucket(0, &ser32(&[(0, 1, arr(vec![1]))], false, Offsets::Auto));
+        b.push(0);
+        assert!(parse(&b).is_err());
+    }
+
+    #[test]
+    fn bucket_keys_must_have_the_high_bit_clear() {
+        let b32 = ser32(&[(0, 1, Body::Array(vec![1]))], false, Offsets::Auto);
+        assert_eq!(
+            parse(&one_bucket(MAX_BUCKET_KEY, &b32)).unwrap(),
+            vec![(0x7FFF_FFFFu64 << 32) | 1]
+        );
+        let e = parse(&one_bucket(0x8000_0000, &b32)).unwrap_err();
+        assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::Corrupt);
+        assert!(e.message.contains("most significant bit"), "{}", e.message);
+        assert!(parse(&one_bucket(u32::MAX, &b32)).is_err());
+    }
+
+    #[test]
+    fn parsing_is_bounded_by_rows_and_cardinality() {
+        // A 12-byte run container naming 65,536 rows cannot expand past the file or descriptor.
+        let full = one_bucket(
+            0,
+            &ser32(
+                &[(0, 65_536, Body::Run(vec![(0, 65_535)]))],
+                true,
+                Offsets::Auto,
+            ),
+        );
+        let ok = DvBounds {
+            cardinality: 65_536,
+            rows: 65_536,
+        };
+        assert_eq!(parse_bitmap_array(&full, ok).unwrap().len(), 65_536);
+        let few_rows = DvBounds {
+            cardinality: 65_536,
+            rows: 65_535,
+        };
+        assert!(parse_bitmap_array(&full, few_rows)
+            .unwrap_err()
+            .message
+            .contains("row"));
+        let low_card = DvBounds {
+            cardinality: 65_535,
+            rows: 1 << 20,
+        };
+        assert!(parse_bitmap_array(&full, low_card)
+            .unwrap_err()
+            .message
+            .contains("cardinality"));
     }
 
     #[test]
@@ -440,18 +1036,21 @@ mod tests {
         stored.extend_from_slice(&payload);
         stored.extend_from_slice(&crc32(&payload).to_be_bytes());
         let size = payload.len() as u32;
-        assert_eq!(decode_stored(&stored, size).unwrap(), bitmap);
+        assert_eq!(
+            decode_stored(&stored, size, DvBounds::unbounded()).unwrap(),
+            bitmap
+        );
 
         let mut bad_crc = stored.clone();
         *bad_crc.last_mut().unwrap() ^= 1;
-        assert!(decode_stored(&bad_crc, size)
+        assert!(decode_stored(&bad_crc, size, DvBounds::unbounded())
             .unwrap_err()
             .message
             .contains("CRC"));
         let mut bad_size = stored.clone();
         bad_size[3] ^= 1;
-        assert!(decode_stored(&bad_size, size).is_err());
-        assert!(decode_stored(&stored[..stored.len() - 1], size).is_err());
-        assert!(decode_bitmap(&NATIVE_MAGIC.to_le_bytes()).is_err());
+        assert!(decode_stored(&bad_size, size, DvBounds::unbounded()).is_err());
+        assert!(decode_stored(&stored[..stored.len() - 1], size, DvBounds::unbounded()).is_err());
+        assert!(decode_bitmap(&NATIVE_MAGIC.to_le_bytes(), DvBounds::unbounded()).is_err());
     }
 }

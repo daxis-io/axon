@@ -28,7 +28,7 @@ use roaring::RoaringTreemap;
 
 use crate::agg::Aggregator;
 use crate::clock::{Clock, Deadline};
-use crate::dv::{self, DvSource, VERSION_BYTE_COALESCE};
+use crate::dv::{self, DvBounds, DvSource, VERSION_BYTE_COALESCE};
 use crate::error::{LeafError, Result, TaskRejected};
 use crate::filter::keep_mask;
 use crate::io::{coalesce, RangeReader};
@@ -233,9 +233,9 @@ async fn read_metadata(ctx: &mut Ctx<'_>, location: &str, size: u64) -> Result<P
     }
 }
 
-async fn load_dv(ctx: &mut Ctx<'_>, src: &DvSource) -> Result<RoaringTreemap> {
+async fn load_dv(ctx: &mut Ctx<'_>, src: &DvSource, bounds: DvBounds) -> Result<RoaringTreemap> {
     match src {
-        DvSource::Inline(bytes) => dv::decode_bitmap(bytes),
+        DvSource::Inline(bytes) => dv::decode_bitmap(bytes, bounds),
         DvSource::File {
             location,
             start,
@@ -260,7 +260,7 @@ async fn load_dv(ctx: &mut Ctx<'_>, src: &DvSource) -> Result<RoaringTreemap> {
                     "{location}: unsupported deletion vector file version {version}"
                 )));
             }
-            dv::decode_stored(&stored, *size)
+            dv::decode_stored(&stored, *size, bounds)
         }
     }
 }
@@ -326,14 +326,21 @@ async fn scan_file(
     fp: &FilePlan,
     sink: &mut Sink,
 ) -> Result<()> {
-    ctx.deadline.check(ctx.clock)?;
-    let dv = match &fp.dv {
-        Some(src) => Some(load_dv(ctx, src).await?),
-        None => None,
-    };
+    // The footer comes first so the file's row count can bound the DV while it is parsed.
     ctx.deadline.check(ctx.clock)?;
     let metadata = Arc::new(read_metadata(ctx, &fp.location, file.size).await?);
     let total_rows = check_row_groups(file, &metadata)?;
+    ctx.deadline.check(ctx.clock)?;
+    let dv = match (&fp.dv, &file.deletion_vector) {
+        (Some(src), Some(desc)) => {
+            let bounds = DvBounds {
+                cardinality: u64::try_from(desc.cardinality).unwrap_or(0),
+                rows: total_rows,
+            };
+            Some(load_dv(ctx, src, bounds).await?)
+        }
+        _ => None,
+    };
     if let (Some(bitmap), Some(desc)) = (&dv, &file.deletion_vector) {
         if bitmap.len() != desc.cardinality as u64 {
             return Err(LeafError::corrupt(format!(
