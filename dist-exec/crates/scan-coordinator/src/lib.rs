@@ -527,6 +527,18 @@ fn encode_local_segment(segment: &str) -> String {
     encoded
 }
 
+/// Whether `input` starts with an RFC 3986 scheme (`alpha *( alpha / digit / "+" / "-" / "." )`
+/// followed by `:` in its first segment), as `axon_scan_task::location` detects absolute URLs.
+fn has_uri_scheme(input: &str) -> bool {
+    let first = input.split('/').next().unwrap_or_default();
+    first.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+    })
+}
+
 /// `file:///` plus the segments of the absolute local `path`, each percent-encoded and otherwise
 /// unchanged: `.`/`..` are not resolved and empty segments (repeated or trailing `/`) are kept,
 /// so [`TableRoot::parse`] judges the path exactly as spelled.
@@ -540,12 +552,13 @@ fn local_path_uri(path: &str) -> String {
 /// use exactly this root.
 ///
 /// 1. The caller's original spelling is validated with [`TableRoot::parse`] before any `Url`
-///    parsing or normalisation. A `scheme://` URI is taken as written. A local path (absolute,
+///    parsing or normalisation. A URI (anything starting with an RFC 3986 scheme and `:`, e.g.
+///    `s3://b/t`, `file:///t` or `file:/t`) is taken as written. A local path (absolute,
 ///    or relative to the current directory) becomes `file:///` plus its percent-encoded
 ///    segments, keeping dot segments and repeated or trailing `/`, so `/t/../u`, `/t//u` and
 ///    `/t//` are rejected rather than normalised (`/t` and `/t/` are accepted).
-/// 2. A local root (`file` scheme, empty or `localhost` authority) is then canonicalised
-///    **once**: symlinks are resolved here, the canonical path is re-encoded and validated, and
+/// 2. A local root (`file` scheme with an empty or `localhost` authority, or `file:/p`) is then
+///    canonicalised **once**: symlinks are resolved here, the canonical path is re-encoded and validated, and
 ///    that URL is what the kernel, the footer reader and the tasks see. The kernel canonicalises
 ///    local roots too; planning checks that it resolved the same root (see `resolve`), so a
 ///    symlink retargeted mid-plan cannot mix one table's log with another table's files.
@@ -554,7 +567,7 @@ fn local_path_uri(path: &str) -> String {
 pub fn table_root_uri(table_uri: &str) -> Result<String, PlanError> {
     let invalid =
         |reason: String| PlanError::InvalidRequest(format!("table root {table_uri:?}: {reason}"));
-    let original = if table_uri.contains("://") {
+    let original = if has_uri_scheme(table_uri) {
         table_uri.to_string()
     } else if table_uri.starts_with('/') {
         local_path_uri(table_uri)
@@ -567,17 +580,12 @@ pub fn table_root_uri(table_uri: &str) -> Result<String, PlanError> {
         local_path_uri(&format!("{}/{table_uri}", cwd.trim_end_matches('/')))
     };
     let root = TableRoot::parse(&original).map_err(|e| invalid(e.to_string()))?;
-    let (scheme, rest) = original.split_once("://").unwrap_or_default();
-    let authority = rest.split('/').next().unwrap_or_default();
-    let local =
-        scheme.eq_ignore_ascii_case("file") && matches!(authority, "" | "localhost" | "LOCALHOST");
-    let mut uri = if local {
-        // The decoded root path, through the contract's own decoding: the object key of a
-        // placeholder child, without the placeholder.
-        let key = root
-            .resolve_file("_")
-            .map_err(|e| invalid(e.to_string()))?
-            .object_key;
+    // The contract's canonical form of a placeholder child tells whether the root is local
+    // (`file:///`, which also covers `file:/p` and `file://localhost/p`) and, through its object
+    // key, the root's decoded path.
+    let probe = root.resolve_file("_").map_err(|e| invalid(e.to_string()))?;
+    let mut uri = if probe.url.starts_with("file:///") {
+        let key = probe.object_key;
         let path = format!("/{}", key.strip_suffix('_').unwrap_or(&key));
         let canonical = std::fs::canonicalize(&path)
             .map_err(|e| invalid(format!("cannot resolve local root {path:?}: {e}")))?;

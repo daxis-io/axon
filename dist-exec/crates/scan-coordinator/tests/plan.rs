@@ -1394,3 +1394,26 @@ async fn root_with_space_percent_and_unicode_plans_end_to_end() {
     assert_eq!(plan.stats.rows_deleted_by_dv, 5);
     assert_contract_round_trip(&plan);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_uri_spellings_of_a_local_root_resolve_to_one_canonical_root() {
+    let real = table_path(MULTI_RG);
+    let canonical = format!("file://{real}/");
+    for spelling in [
+        real.clone(),
+        format!("file://{real}"),
+        format!("file://{real}/"),
+        // RFC 3986 single-slash and localhost forms (contract d84a91b).
+        format!("file:{real}"),
+        format!("file://localhost{real}/"),
+    ] {
+        assert_eq!(
+            axon_scan_coordinator::table_root_uri(&spelling).unwrap(),
+            canonical,
+            "{spelling}"
+        );
+        let plan = plan_scan(&spelling, request(&["id"])).await.unwrap();
+        assert_eq!(plan.table_root, canonical, "{spelling}");
+        assert_contract_round_trip(&plan);
+    }
+}
