@@ -1,0 +1,839 @@
+//! Regression tests for the PR #152 review: strict column matching (B1/X2), table-root
+//! containment and absolute paths (B2/X1), retained-buffer accounting (B3), bounded IPC output
+//! (B4), malformed tasks (B5), deadline from entry (B7), identity rejection (B8), type widening
+//! (N1) and malformed deletion vectors (N2).
+mod common;
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Arc;
+
+use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use axon_scan_leaf::{execute_task, ManualClock, ObjectStoreRangeReader, TaskRejected};
+use axon_scan_task::*;
+use common::*;
+use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
+use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use serde_json::{json, Value};
+
+const PARQUET: &str = "part-00000.parquet";
+
+fn field(name: &str, t: DataType, id: Option<i64>) -> Field {
+    let f = Field::new(name, t, true);
+    match id {
+        Some(id) => f.with_metadata(HashMap::from([(
+            PARQUET_FIELD_ID_META_KEY.to_string(),
+            id.to_string(),
+        )])),
+        None => f,
+    }
+}
+
+fn write_batch(path: &Path, batch: &RecordBatch, rows_per_group: Option<usize>) {
+    let props = WriterProperties::builder()
+        .set_max_row_group_row_count(rows_per_group)
+        .build();
+    let mut w =
+        ArrowWriter::try_new(fs::File::create(path).unwrap(), batch.schema(), Some(props)).unwrap();
+    w.write(batch).unwrap();
+    w.close().unwrap();
+}
+
+fn delta_field(name: &str, t: &str, meta: Value) -> Value {
+    json!({"name": name, "type": t, "nullable": true, "metadata": meta})
+}
+
+fn schema(fields: Vec<Value>) -> Value {
+    json!({"type": "struct", "fields": fields})
+}
+
+/// A one-file task over `dir/PARQUET` built by hand (no transform).
+fn hand_task(
+    dir: &Path,
+    mode: ColumnMappingModeV1,
+    physical: Value,
+    logical: Value,
+    projection: &[&str],
+) -> ScanTaskV1 {
+    let file = dir.join(PARQUET);
+    ScanTaskV1 {
+        contract_version: CONTRACT_VERSION,
+        query_id: "q".into(),
+        task_id: "t".into(),
+        attempt: 0,
+        table: TableRefV1 {
+            root_uri: table_uri(dir),
+            snapshot_version: 0,
+            column_mapping_mode: mode,
+            reader_features: vec![],
+        },
+        physical_schema: physical,
+        logical_schema: logical,
+        physical_predicate: None,
+        files: vec![FileTaskV1 {
+            path: PARQUET.into(),
+            size: fs::metadata(&file).unwrap().len(),
+            modification_time: 0,
+            num_records: None,
+            partition_values: Default::default(),
+            deletion_vector: None,
+            transform: None,
+            row_groups: row_groups(&file),
+        }],
+        projection: projection.iter().map(|s| s.to_string()).collect(),
+        residual_filter: None,
+        aggregate: None,
+        limits: limits(),
+    }
+}
+
+// ---- B1 / X2: strict per-mode column matching ---------------------------------------------
+
+/// File columns: `col-a` (field id 2) = 1,2,3 and `col-b` (field id 1) = 10,20,30.
+fn id_table(name: &str, with_ids: bool) -> std::path::PathBuf {
+    let dir = scratch_dir(name);
+    let schema = Arc::new(Schema::new(vec![
+        field("col-a", DataType::Int64, with_ids.then_some(2)),
+        field("col-b", DataType::Int64, with_ids.then_some(1)),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(Int64Array::from(vec![10, 20, 30])),
+        ],
+    )
+    .unwrap();
+    write_batch(&dir.join(PARQUET), &batch, None);
+    dir
+}
+
+/// Logical column `a` -> physical `col-a` carrying field id `id`.
+fn mapped(mode: ColumnMappingModeV1, dir: &Path, id: i64) -> ScanTaskV1 {
+    let meta = json!({"delta.columnMapping.id": id, "delta.columnMapping.physicalName": "col-a"});
+    let mut pmeta = meta.clone();
+    pmeta["parquet.field.id"] = json!(id);
+    hand_task(
+        dir,
+        mode,
+        schema(vec![delta_field("col-a", "long", pmeta)]),
+        schema(vec![delta_field("a", "long", meta)]),
+        &["a"],
+    )
+}
+
+fn values(result: &LeafResultV1) -> Vec<String> {
+    rows(&ipc_batches(ok(result)))
+}
+
+#[test]
+fn id_mode_matches_by_field_id_not_by_name() {
+    let dir = id_table("id-conflict", true);
+    let reader = memory_reader(&dir);
+    // Physical name says col-a, field id 1 says col-b: the id wins.
+    let result = run(&mapped(ColumnMappingModeV1::Id, &dir, 1), &reader);
+    assert_eq!(values(&result), ["10", "20", "30"]);
+    // An id the file does not have is a column added later: nulls, not a name match.
+    let result = run(&mapped(ColumnMappingModeV1::Id, &dir, 7), &reader);
+    assert_eq!(values(&result), ["", "", ""]);
+}
+
+#[test]
+fn id_mode_file_without_field_ids_fails_closed() {
+    let dir = id_table("id-missing", false);
+    let e = err(&run(
+        &mapped(ColumnMappingModeV1::Id, &dir, 1),
+        &memory_reader(&dir),
+    ))
+    .clone();
+    assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{}", e.message);
+    assert!(e.message.contains("no parquet field id"));
+}
+
+#[test]
+fn id_mode_physical_field_without_id_is_invalid() {
+    let dir = id_table("id-no-physical-id", true);
+    let task = hand_task(
+        &dir,
+        ColumnMappingModeV1::Id,
+        schema(vec![delta_field("col-a", "long", json!({}))]),
+        schema(vec![delta_field(
+            "a",
+            "long",
+            json!({"delta.columnMapping.physicalName": "col-a"}),
+        )]),
+        &["a"],
+    );
+    assert_eq!(
+        err(&run(&task, &memory_reader(&dir))).kind,
+        LeafErrorKindV1::InvalidTask
+    );
+}
+
+#[test]
+fn name_and_none_modes_never_match_by_id() {
+    let dir = id_table("name-mode", true);
+    let reader = memory_reader(&dir);
+    // Name mode: physical name col-a is read even though its id (2) differs from the schema's.
+    assert_eq!(
+        values(&run(&mapped(ColumnMappingModeV1::Name, &dir, 1), &reader)),
+        ["1", "2", "3"]
+    );
+    // A physical name absent from the file reads nulls, even when an id would match.
+    let meta = json!({"delta.columnMapping.id": 1, "delta.columnMapping.physicalName": "col-z"});
+    let task = hand_task(
+        &dir,
+        ColumnMappingModeV1::Name,
+        schema(vec![delta_field("col-z", "long", meta.clone())]),
+        schema(vec![delta_field("a", "long", meta)]),
+        &["a"],
+    );
+    assert_eq!(values(&run(&task, &reader)), ["", "", ""]);
+    // None mode: the logical name is the file column name.
+    let task = hand_task(
+        &dir,
+        ColumnMappingModeV1::None,
+        schema(vec![delta_field("col-b", "long", json!({}))]),
+        schema(vec![delta_field("col-b", "long", json!({}))]),
+        &["col-b"],
+    );
+    assert_eq!(values(&run(&task, &reader)), ["10", "20", "30"]);
+}
+
+// ---- B2 / X1: locations, containment, absolute paths ---------------------------------------
+
+#[test]
+fn absolute_file_paths_inside_the_root_read_like_relative_ones() {
+    let dir = table_dir("table-with-dv-small");
+    let (mut task, kernel) = table_task(&dir, &["value"]);
+    let root = task.table.root_uri.clone();
+    for f in &mut task.files {
+        f.path = format!("{root}{}", f.path); // what the coordinator now emits
+    }
+    let reader = memory_reader(&dir);
+    let result = run(&task, &reader);
+    assert_same_rows(&ipc_batches(ok(&result)), &kernel.rows);
+    // No double prefixing: every request names an object that exists.
+    assert!(reader
+        .requests()
+        .iter()
+        .all(|(l, _)| reader.object_size(l).is_some()));
+}
+
+#[test]
+fn percent_encoded_partition_directories() {
+    // Partition value "a:b" lives in directory `letter=a%3Ab`; Delta's add.path encodes the `%`.
+    let dir = scratch_dir("pct-partition");
+    let part_dir = dir.join("letter=a%3Ab");
+    fs::create_dir_all(&part_dir).unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new(
+            "number",
+            DataType::Int64,
+            true,
+        )])),
+        vec![Arc::new(Int64Array::from(vec![1, 2]))],
+    )
+    .unwrap();
+    write_batch(&part_dir.join(PARQUET), &batch, None);
+    let size = fs::metadata(part_dir.join(PARQUET)).unwrap().len();
+    let delta_schema = schema(vec![
+        delta_field("letter", "string", json!({})),
+        delta_field("number", "long", json!({})),
+    ]);
+    fs::create_dir_all(dir.join("_delta_log")).unwrap();
+    let lines = [
+        json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+        json!({"metaData": {"id": "x", "format": {"provider": "parquet", "options": {}},
+            "schemaString": delta_schema.to_string(), "partitionColumns": ["letter"],
+            "configuration": {}, "createdTime": 0}}),
+        json!({"add": {"path": format!("letter=a%253Ab/{PARQUET}"), "partitionValues": {"letter": "a:b"},
+            "size": size, "modificationTime": 0, "dataChange": true}}),
+    ];
+    fs::write(
+        dir.join("_delta_log/00000000000000000000.json"),
+        lines
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+
+    let (task, kernel) = table_task(&dir, &["letter", "number"]);
+    assert_eq!(task.files[0].path, format!("letter=a%253Ab/{PARQUET}"));
+    let mut absolute = task.clone();
+    absolute.files[0].path = format!("{}{}", task.table.root_uri, task.files[0].path);
+    // The object store decodes the URL path once: `letter=a%3Ab` on disk.
+    let local = ObjectStoreRangeReader::local();
+    for t in [&task, &absolute] {
+        let rows_out = ipc_batches(ok(&run(t, &local)));
+        assert_same_rows(&rows_out, &kernel.rows);
+        assert_eq!(rows(&rows_out), ["a:b|1", "a:b|2"]);
+    }
+}
+
+#[test]
+fn locations_outside_the_table_root_are_rejected_before_io() {
+    let dir = table_dir("table-with-dv-small");
+    let (task, _) = table_task(&dir, &["value"]);
+    let root = task.table.root_uri.clone();
+    let sibling = format!("{}2/{}", root.trim_end_matches('/'), task.files[0].path);
+    let bad_paths = [
+        "s3://other-bucket/x.parquet".to_string(),
+        "file://host/x.parquet".to_string(),
+        "file:///etc/passwd".to_string(),
+        sibling,
+        "../x.parquet".to_string(),
+        "%2e%2e/x.parquet".to_string(),
+        "a%2F..%2F..%2Fx.parquet".to_string(),
+        format!("{root}%2e%2e/x.parquet"),
+    ];
+    for bad in bad_paths {
+        let mut t = task.clone();
+        t.files[0].path = bad.clone();
+        let reader = memory_reader(&dir);
+        let e = err(&run(&t, &reader)).clone();
+        assert_eq!(e.kind, LeafErrorKindV1::InvalidTask, "{bad}: {}", e.message);
+        assert!(reader.requests().is_empty(), "{bad}");
+    }
+}
+
+#[test]
+fn deletion_vector_locations_must_stay_in_the_root() {
+    let dir = table_dir("table-with-dv-small");
+    let (task, _) = table_task(&dir, &["value"]);
+    let uuid = "vBn[lx{q8@P<9BNH/isA";
+    let cases: Vec<(DvStorageTypeV1, String)> = vec![
+        // Crafted 'u' prefixes: absolute URL, traversal, separators, encodings.
+        (DvStorageTypeV1::Uuid, format!("s3://other/{uuid}")),
+        (DvStorageTypeV1::Uuid, format!("../{uuid}")),
+        (DvStorageTypeV1::Uuid, format!("a/b{uuid}")),
+        (DvStorageTypeV1::Uuid, format!("%2e%2e{uuid}")),
+        (DvStorageTypeV1::Uuid, format!("x:{uuid}")),
+        // 'p' outside the root.
+        (
+            DvStorageTypeV1::AbsolutePath,
+            "file:///tmp/deletion_vector.bin".into(),
+        ),
+        (DvStorageTypeV1::AbsolutePath, "s3://other/t/dv.bin".into()),
+        (DvStorageTypeV1::AbsolutePath, "relative/dv.bin".into()),
+    ];
+    for (kind, path) in cases {
+        let mut t = task.clone();
+        let dv = t.files[0].deletion_vector.as_mut().unwrap();
+        dv.storage_type = kind.clone();
+        dv.path_or_inline_dv = path.clone();
+        let reader = memory_reader(&dir);
+        let e = err(&run(&t, &reader)).clone();
+        assert_eq!(
+            e.kind,
+            LeafErrorKindV1::InvalidTask,
+            "{kind:?} {path}: {}",
+            e.message
+        );
+        assert!(reader.requests().is_empty());
+    }
+    // An alphanumeric prefix is a directory under the root.
+    let mut t = task.clone();
+    t.files[0]
+        .deletion_vector
+        .as_mut()
+        .unwrap()
+        .path_or_inline_dv = format!("ab{uuid}");
+    let reader = memory_reader(&dir);
+    assert_eq!(err(&run(&t, &reader)).kind, LeafErrorKindV1::Io); // ab/deletion_vector_... absent
+    assert!(reader
+        .requests()
+        .iter()
+        .any(|(l, _)| l.starts_with(&format!(
+            "{}ab/deletion_vector_61d16c75",
+            task.table.root_uri
+        ))));
+}
+
+// ---- B3: coalesced reads account for what they retain -------------------------------------
+
+#[test]
+fn coalesced_reads_count_gap_bytes_and_copies() {
+    let dir = scratch_dir("coalesce");
+    let n = 100;
+    let pad = |c: char| (0..n).map(|i| format!("{c}{i:0>48}")).collect::<Vec<_>>();
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("pad1", DataType::Utf8, true),
+            Field::new("pad2", DataType::Utf8, true),
+            Field::new("v", DataType::Int64, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from((0..3 * n as i64).collect::<Vec<_>>())),
+            Arc::new(StringArray::from([pad('x'), pad('y'), pad('z')].concat())),
+            Arc::new(StringArray::from([pad('p'), pad('q'), pad('r')].concat())),
+            Arc::new(Int64Array::from(
+                (0..3 * n as i64).map(|i| i * 2).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    write_batch(&dir.join(PARQUET), &batch, Some(n));
+    let fields = vec![
+        delta_field("id", "long", json!({})),
+        delta_field("pad1", "string", json!({})),
+        delta_field("pad2", "string", json!({})),
+        delta_field("v", "long", json!({})),
+    ];
+    let task = hand_task(
+        &dir,
+        ColumnMappingModeV1::None,
+        schema(fields.clone()),
+        schema(fields),
+        &["id", "v"],
+    );
+    assert_eq!(task.files[0].row_groups.len(), 3);
+
+    // Footer: the id and v chunks of each row group are separated by the pad chunks (< 32 KiB).
+    let reader = SerializedFileReader::new(fs::File::open(dir.join(PARQUET)).unwrap()).unwrap();
+    let mut need = 0;
+    for rg in reader.metadata().row_groups() {
+        let (id_start, id_len) = rg.column(0).byte_range();
+        let (v_start, v_len) = rg.column(3).byte_range();
+        let merged = v_start + v_len - id_start;
+        assert!(merged - id_len - v_len < 32 * 1024);
+        // One coalesced GET (gaps included) plus the copied-out id and v chunks.
+        need = need.max(merged + id_len + v_len);
+    }
+
+    let mem = memory_reader(&dir);
+    let mut t = task.clone();
+    t.limits.max_buffered_bytes = need;
+    let result = run(&t, &mem);
+    assert_eq!(total_rows(&ipc_batches(ok(&result))), 3 * n);
+    assert_eq!(result.metrics.peak_buffered_bytes, need);
+    // Counting only the visible slices would have accepted one byte less.
+    t.limits.max_buffered_bytes = need - 1;
+    let tight = memory_reader(&dir);
+    let e = err(&run(&t, &tight)).clone();
+    assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{}", e.message);
+    assert!(e.message.contains("copied out"), "{}", e.message);
+    // Refused before reading: no data GET was issued for the refused step.
+    assert!(tight.requests().iter().all(|(_, r)| r.end - r.start < need));
+}
+
+// ---- B4: Arrow IPC output is bounded while it is written ----------------------------------
+
+#[test]
+fn one_large_batch_is_bounded_including_end_of_stream() {
+    let dir = scratch_dir("ipc-bound");
+    let n = 5_000;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from((0..n).collect::<Vec<i64>>())),
+            Arc::new(StringArray::from(
+                (0..n).map(|i| format!("row-{i}")).collect::<Vec<_>>(),
+            )),
+        ],
+    )
+    .unwrap();
+    write_batch(&dir.join(PARQUET), &batch, None);
+    let fields = vec![
+        delta_field("id", "long", json!({})),
+        delta_field("s", "string", json!({})),
+    ];
+    let task = hand_task(
+        &dir,
+        ColumnMappingModeV1::None,
+        schema(fields.clone()),
+        schema(fields),
+        &["id", "s"],
+    );
+    let reader = memory_reader(&dir);
+    let full = run(&task, &reader);
+    let LeafPayloadV1::ArrowIpc { base64 } = ok(&full) else {
+        panic!()
+    };
+    assert_eq!(ipc_batches(ok(&full)).len(), 1, "a single large batch");
+    let size = base64.len() as u64;
+    let b64 = |raw: u64| raw.div_ceil(3) * 4;
+
+    let with = |max: u64| {
+        let mut t = task.clone();
+        t.limits.max_output_bytes = max;
+        run(&t, &reader)
+    };
+    ok(&with(size)); // exactly enough
+    for max in [size - 1, b64(base64_raw_len(base64) - 8), 1_000, 4] {
+        // ...one byte less, room for everything but the 8-byte end-of-stream marker, room for the
+        // schema but not the batch, and not even room for the schema.
+        let e = err(&with(max)).clone();
+        assert_eq!(
+            e.kind,
+            LeafErrorKindV1::LimitExceeded,
+            "max {max}: {}",
+            e.message
+        );
+        assert!(e.message.contains("max_output_bytes"));
+    }
+}
+
+fn base64_raw_len(b64: &str) -> u64 {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .unwrap()
+        .len() as u64
+}
+
+// ---- B5: malformed tasks are typed errors, never panics -----------------------------------
+
+type Mutation = Box<dyn Fn(&mut ScanTaskV1)>;
+
+#[test]
+fn malformed_tasks_are_typed_errors() {
+    let dir = table_dir("basic_partitioned");
+    let (task, _) = table_task(&dir, &["letter", "number"]);
+    let empty = json!({"Column": {"path": []}});
+    let bad_decimal =
+        json!({"Literal": {"Decimal": {"bits": 1, "ty": {"precision": 99, "scale": 2}}}});
+    let cases: Vec<(&str, Mutation, LeafErrorKindV1)> = vec![
+        (
+            "empty boolean column",
+            Box::new(|t| {
+                t.residual_filter = Some(json!({"BooleanExpression": {"Column": {"path": []}}}))
+            }),
+            LeafErrorKindV1::InvalidTask,
+        ),
+        (
+            "empty IS NULL column",
+            Box::new(move |t| {
+                t.residual_filter = Some(json!({"Unary": {"op": "IsNull", "expr": empty.clone()}}))
+            }),
+            LeafErrorKindV1::InvalidTask,
+        ),
+        (
+            "empty transform column",
+            Box::new(|t| {
+                t.files[0].transform = Some(
+                    json!({"StructPatch": {"input_path": null, "field_patches": {}, "prepended_fields": [{"Column": {"path": []}}], "appended_fields": []}}),
+                )
+            }),
+            LeafErrorKindV1::InvalidTask,
+        ),
+        (
+            "invalid decimal literal",
+            Box::new(move |t| {
+                t.residual_filter = Some(bin("Equal", col("number"), bad_decimal.clone()))
+            }),
+            LeafErrorKindV1::InvalidTask,
+        ),
+        (
+            "schema not a struct",
+            Box::new(|t| t.physical_schema = json!([1, 2])),
+            LeafErrorKindV1::InvalidTask,
+        ),
+        (
+            "bad decimal type in schema",
+            Box::new(|t| {
+                t.logical_schema = schema(vec![delta_field("letter", "decimal(99,2)", json!({}))])
+            }),
+            LeafErrorKindV1::InvalidTask,
+        ),
+        (
+            "bad root uri",
+            Box::new(|t| t.table.root_uri = "not a uri".into()),
+            LeafErrorKindV1::InvalidTask,
+        ),
+        (
+            "bad percent escape",
+            Box::new(|t| t.files[0].path = "letter=a/%zz.parquet".into()),
+            LeafErrorKindV1::InvalidTask,
+        ),
+        (
+            "z85 garbage inline DV",
+            Box::new(|t| {
+                t.files[0].deletion_vector = Some(DeletionVectorDescriptorV1 {
+                    storage_type: DvStorageTypeV1::Inline,
+                    path_or_inline_dv: "~~~~~".into(),
+                    offset: None,
+                    size_in_bytes: 4,
+                    cardinality: 0,
+                })
+            }),
+            LeafErrorKindV1::Corrupt,
+        ),
+        (
+            "negative DV size",
+            Box::new(|t| {
+                t.files[0].deletion_vector = Some(DeletionVectorDescriptorV1 {
+                    storage_type: DvStorageTypeV1::Inline,
+                    path_or_inline_dv: String::new(),
+                    offset: None,
+                    size_in_bytes: -1,
+                    cardinality: 0,
+                })
+            }),
+            LeafErrorKindV1::InvalidTask,
+        ),
+    ];
+    for (name, mutate, kind) in cases {
+        let mut t = task.clone();
+        mutate(&mut t);
+        let reader = memory_reader(&dir);
+        let e = err(&run(&t, &reader)).clone();
+        assert_eq!(e.kind, kind, "{name}: {}", e.message);
+        assert!(reader.requests().is_empty(), "{name}: I/O before rejecting");
+    }
+}
+
+// ---- B7: the deadline budget starts at entry ------------------------------------------------
+
+#[test]
+fn deadline_starts_at_entry_and_is_checked_before_io() {
+    let dir = table_dir("table-with-dv-small");
+    let (task, _) = table_task(&dir, &["value"]);
+    // An invalid task still reads the clock exactly once, at entry, before validation.
+    let mut invalid = task.clone();
+    invalid.logical_schema = json!({});
+    let clock = ManualClock::ticking(0, 1);
+    err(&run_with_clock(&invalid, &memory_reader(&dir), &clock));
+    assert_eq!(axon_scan_leaf::Clock::now_ms(&clock), 1);
+    // A budget spent by the time validation finishes stops the task before any read.
+    let mut t = task.clone();
+    t.limits.deadline_ms = 5;
+    let reader = memory_reader(&dir);
+    let e = err(&run_with_clock(&t, &reader, &ManualClock::ticking(0, 10))).clone();
+    assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded);
+    assert!(e.message.contains("deadline"));
+    assert!(reader.requests().is_empty());
+}
+
+// ---- B8: identities that cannot be echoed are rejected, everything else is a valid result --
+
+#[test]
+fn unechoable_identity_is_rejected_without_a_result() {
+    let dir = table_dir("table-with-dv-small");
+    let (task, _) = table_task(&dir, &["value"]);
+    let reader = memory_reader(&dir);
+    let clock = ManualClock::new(0);
+    let reject = |t: &ScanTaskV1| futures::executor::block_on(execute_task(t, &reader, &clock));
+    let mut t = task.clone();
+    t.query_id.clear();
+    assert_eq!(reject(&t).unwrap_err(), TaskRejected::EmptyQueryId);
+    let mut t = task.clone();
+    t.task_id.clear();
+    assert_eq!(reject(&t).unwrap_err(), TaskRejected::EmptyTaskId);
+    let mut t = task.clone();
+    t.contract_version = 2;
+    assert_eq!(reject(&t).unwrap_err(), TaskRejected::UnsupportedVersion(2));
+    assert!(reader.requests().is_empty());
+    // Any other invalid task (even one ScanTaskV1::validate rejects) is a valid InvalidTask result.
+    let mut t = task.clone();
+    t.files.clear();
+    let result = reject(&t).unwrap();
+    result.validate().unwrap();
+    assert_eq!(err(&result).kind, LeafErrorKindV1::InvalidTask);
+}
+
+// ---- N1: type widening fails closed ---------------------------------------------------------
+
+#[test]
+fn type_widening_is_rejected() {
+    let dir = table_dir("table-without-dv-small");
+    let (task, _) = table_task(&dir, &["value"]);
+    for feature in ["typeWidening", "typeWidening-preview"] {
+        let mut t = task.clone();
+        t.table.reader_features.push(feature.into());
+        let reader = memory_reader(&dir);
+        assert_eq!(
+            err(&run(&t, &reader)).kind,
+            LeafErrorKindV1::UnsupportedFeature,
+            "{feature}"
+        );
+        assert!(reader.requests().is_empty());
+    }
+    // A file whose physical type is narrower than the schema's (a widened column) is not read.
+    let dir = scratch_dir("widened");
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("x", DataType::Int32, true)])),
+        vec![Arc::new(Int32Array::from(vec![1, 2]))],
+    )
+    .unwrap();
+    write_batch(&dir.join(PARQUET), &batch, None);
+    let fields = vec![delta_field("x", "long", json!({}))];
+    let t = hand_task(
+        &dir,
+        ColumnMappingModeV1::None,
+        schema(fields.clone()),
+        schema(fields),
+        &["x"],
+    );
+    let e = err(&run(&t, &memory_reader(&dir))).clone();
+    assert_eq!(e.kind, LeafErrorKindV1::UnsupportedFeature, "{}", e.message);
+}
+
+// ---- N2: malformed and 64-bit deletion vectors ----------------------------------------------
+
+/// A 3-row-group, 300-row table (ids 0..300) whose 'u' DV file is written from `stored` bytes.
+fn dv_table(
+    name: &str,
+    stored: Vec<u8>,
+    size: i32,
+    cardinality: i64,
+) -> (std::path::PathBuf, ScanTaskV1) {
+    let dir = scratch_dir(name);
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+        vec![Arc::new(Int64Array::from((0..300).collect::<Vec<i64>>()))],
+    )
+    .unwrap();
+    write_batch(&dir.join(PARQUET), &batch, Some(100));
+    fs::write(
+        dir.join("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"),
+        stored,
+    )
+    .unwrap();
+    let fields = vec![delta_field("id", "long", json!({}))];
+    let mut t = hand_task(
+        &dir,
+        ColumnMappingModeV1::None,
+        schema(fields.clone()),
+        schema(fields),
+        &["id"],
+    );
+    t.table.reader_features = vec!["deletionVectors".into()];
+    t.files[0].deletion_vector = Some(DeletionVectorDescriptorV1 {
+        storage_type: DvStorageTypeV1::Uuid,
+        path_or_inline_dv: "vBn[lx{q8@P<9BNH/isA".into(),
+        offset: Some(1),
+        size_in_bytes: size,
+        cardinality,
+    });
+    (dir, t)
+}
+
+fn stored_dv(payload: &[u8], crc: u32) -> Vec<u8> {
+    let mut file = vec![1u8];
+    file.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    file.extend_from_slice(payload);
+    file.extend_from_slice(&crc.to_be_bytes());
+    file
+}
+
+#[test]
+fn deletion_vector_with_high_32_bit_positions() {
+    // Position 2^32 + 5 decodes exactly (treemap high key 1) and lies beyond a 300-row file.
+    let deleted = [5u64, (1 << 32) + 5];
+    let payload = dv_payload(&deleted);
+    let (dir, t) = dv_table(
+        "dv-high-bits",
+        stored_dv(&payload, crc32_bitwise(&payload)),
+        payload.len() as i32,
+        2,
+    );
+    let e = err(&run(&t, &memory_reader(&dir))).clone();
+    assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{}", e.message);
+    assert!(
+        e.message.contains(&((1u64 << 32) + 5).to_string()),
+        "{}",
+        e.message
+    );
+    // Low positions spanning row groups apply exactly.
+    let deleted = [5u64, 99, 100, 299];
+    let payload = dv_payload(&deleted);
+    let (dir, t) = dv_table(
+        "dv-low-bits",
+        stored_dv(&payload, crc32_bitwise(&payload)),
+        payload.len() as i32,
+        4,
+    );
+    let result = run(&t, &memory_reader(&dir));
+    let ids: Vec<u64> = rows(&ipc_batches(ok(&result)))
+        .iter()
+        .map(|r| r.parse().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 296);
+    assert!(deleted.iter().all(|d| !ids.contains(d)));
+}
+
+#[test]
+fn malformed_deletion_vectors_fail_closed() {
+    let payload = dv_payload(&[1, 2]);
+    let crc = crc32_bitwise(&payload);
+    let size = payload.len() as i32;
+    let mut bad_magic = payload.clone();
+    bad_magic[0] ^= 0xFF;
+    let mut bad_bitmap = payload.clone();
+    bad_bitmap.truncate(payload.len() - 3);
+    let cases: Vec<(&str, Vec<u8>, i32, i64, LeafErrorKindV1)> = vec![
+        (
+            "bad magic",
+            stored_dv(&bad_magic, crc32_bitwise(&bad_magic)),
+            size,
+            2,
+            LeafErrorKindV1::Corrupt,
+        ),
+        (
+            "bad CRC",
+            stored_dv(&payload, crc ^ 1),
+            size,
+            2,
+            LeafErrorKindV1::Corrupt,
+        ),
+        (
+            "bad version",
+            {
+                let mut f = stored_dv(&payload, crc);
+                f[0] = 2;
+                f
+            },
+            size,
+            2,
+            LeafErrorKindV1::Corrupt,
+        ),
+        (
+            "size mismatch",
+            stored_dv(&payload, crc),
+            size - 1,
+            2,
+            LeafErrorKindV1::Corrupt,
+        ),
+        (
+            "truncated bitmap",
+            stored_dv(&bad_bitmap, crc32_bitwise(&bad_bitmap)),
+            bad_bitmap.len() as i32,
+            2,
+            LeafErrorKindV1::Corrupt,
+        ),
+        (
+            "truncated file",
+            stored_dv(&payload, crc)[..10].to_vec(),
+            size,
+            2,
+            LeafErrorKindV1::Io,
+        ),
+        (
+            "cardinality mismatch",
+            stored_dv(&payload, crc),
+            size,
+            3,
+            LeafErrorKindV1::Corrupt,
+        ),
+    ];
+    for (name, file, size, cardinality, kind) in cases {
+        let (dir, t) = dv_table(
+            &format!("dv-bad-{}", name.replace(' ', "-")),
+            file,
+            size,
+            cardinality,
+        );
+        let e = err(&run(&t, &memory_reader(&dir))).clone();
+        assert_eq!(e.kind, kind, "{name}: {}", e.message);
+    }
+}

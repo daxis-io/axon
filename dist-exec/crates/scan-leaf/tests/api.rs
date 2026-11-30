@@ -25,7 +25,7 @@ fn execute_future_is_send_on_native() {
         })
         .await
     });
-    ok(&result.unwrap());
+    ok(&result.unwrap().unwrap());
 }
 
 #[test]
@@ -85,7 +85,9 @@ fn invalid_tasks_fail_before_io() {
     ];
     for (t, kind) in cases {
         let reader = memory_reader(&dir);
-        let result = futures::executor::block_on(execute_task(&t, &reader, &ManualClock::new(0)));
+        let result =
+            futures::executor::block_on(execute_task(&t, &reader, &ManualClock::new(0))).unwrap();
+        result.validate().unwrap();
         assert_eq!(err(&result).kind, kind, "{:?}", result.outcome);
         assert!(
             reader.requests().is_empty(),

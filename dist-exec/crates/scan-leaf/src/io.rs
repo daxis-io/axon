@@ -139,38 +139,6 @@ pub(crate) fn coalesce(ranges: &[Range<u64>], max_gap: u64, max_len: u64) -> Vec
     out
 }
 
-/// True when `path` is an absolute URI (`scheme://...`).
-pub(crate) fn has_scheme(path: &str) -> bool {
-    match path.find("://") {
-        Some(i) if i > 0 => {
-            let scheme = &path[..i];
-            scheme.starts_with(|c: char| c.is_ascii_alphabetic())
-                && scheme
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-        }
-        _ => false,
-    }
-}
-
-/// Resolves a Delta `path` (relative to the table root, or an absolute URI) into the location
-/// handed to [`RangeReader::get_range`]. Relative paths may not escape the table root.
-pub(crate) fn resolve_location(root_uri: &str, path: &str) -> Result<String, String> {
-    if has_scheme(path) {
-        return Ok(path.to_string());
-    }
-    if path.is_empty() || path.starts_with('/') || path.contains(['?', '#']) {
-        return Err(format!("invalid relative path {path:?}"));
-    }
-    if path.split('/').any(|seg| seg == ".." || seg == ".") {
-        return Err(format!("relative path {path:?} escapes the table root"));
-    }
-    if !has_scheme(root_uri) {
-        return Err(format!("table root {root_uri:?} is not an absolute URI"));
-    }
-    Ok(format!("{}/{}", root_uri.trim_end_matches('/'), path))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,26 +152,6 @@ mod tests {
         assert_eq!(coalesce(&[0..10, 15..20], 5, 15), vec![0..10, 15..20]);
         // Overlaps always merge; empty ranges are dropped.
         assert_eq!(coalesce(&[0..10, 5..8, 3..3], 0, 1), vec![0..10]);
-    }
-
-    #[test]
-    fn resolves_locations() {
-        assert_eq!(
-            resolve_location("file:///t/", "a%3Db/p.parquet").unwrap(),
-            "file:///t/a%3Db/p.parquet"
-        );
-        assert_eq!(
-            resolve_location("s3://b/t", "p.parquet").unwrap(),
-            "s3://b/t/p.parquet"
-        );
-        assert_eq!(
-            resolve_location("s3://b/t", "s3://other/x.parquet").unwrap(),
-            "s3://other/x.parquet"
-        );
-        for bad in ["", "/abs", "../x", "a/../../x", "a/./b", "x?y"] {
-            assert!(resolve_location("s3://b/t", bad).is_err(), "{bad}");
-        }
-        assert!(resolve_location("relative/root", "x").is_err());
     }
 
     #[test]

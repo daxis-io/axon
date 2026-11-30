@@ -27,7 +27,10 @@ pub unsafe extern "C" fn axon_scan_leaf_probe(ptr: *const u8, len: usize) -> usi
     loop {
         // The in-memory reader is always ready, so this completes without a real executor.
         if let Poll::Ready(result) = fut.as_mut().poll(&mut cx) {
-            return serde_json::to_vec(&result).map(|v| v.len()).unwrap_or(0);
+            return match result {
+                Ok(result) => serde_json::to_vec(&result).map(|v| v.len()).unwrap_or(0),
+                Err(_rejected) => 0,
+            };
         }
     }
 }

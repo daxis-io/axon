@@ -22,17 +22,16 @@ use crate::agg::AggPlan;
 use crate::dv::{self, DvSource};
 use crate::error::{LeafError, Result};
 use crate::filter::{self, Pred};
-use crate::io::resolve_location;
+use crate::location::TableRoot;
 use crate::schema::{arrow_field, parse_partition_value, physical_name};
 
-/// Reader features this leaf honours. Any other reader feature fails closed. Log-only features
-/// (handled by the coordinator) are accepted because they do not change data files.
+/// Reader features this leaf honours. Any other reader feature fails closed, including
+/// `typeWidening` (Milestone 1 reads no widened files). Log-only features (handled by the
+/// coordinator) are accepted because they do not change data files.
 pub const SUPPORTED_READER_FEATURES: &[&str] = &[
     "deletionVectors",
     "columnMapping",
     "timestampNtz",
-    "typeWidening",
-    "typeWidening-preview",
     "v2Checkpoint",
     "vacuumProtocolCheck",
 ];
@@ -162,10 +161,11 @@ pub(crate) fn compile(task: &ScanTaskV1) -> Result<Plan> {
         }
     };
 
+    let root = TableRoot::parse(&task.table.root_uri)?;
     let files = task
         .files
         .iter()
-        .map(|f| compile_file(task, f, &physical, &logical, &mode, &work))
+        .map(|f| compile_file(&root, f, &physical, &logical, &mode, &work))
         .collect::<Result<Vec<_>>>()?;
 
     Ok(Plan {
@@ -181,19 +181,18 @@ pub(crate) fn compile(task: &ScanTaskV1) -> Result<Plan> {
 }
 
 fn compile_file(
-    task: &ScanTaskV1,
+    root: &TableRoot,
     file: &FileTaskV1,
     physical: &StructType,
     logical: &StructType,
     mode: &ColumnMappingModeV1,
     work: &[usize],
 ) -> Result<FilePlan> {
-    let location =
-        resolve_location(&task.table.root_uri, &file.path).map_err(LeafError::invalid)?;
+    let location = root.resolve(&file.path)?;
     let dv = file
         .deletion_vector
         .as_ref()
-        .map(|d| dv::source(d, &task.table.root_uri))
+        .map(|d| dv::source(d, root))
         .transpose()?;
     let all = logical_sources(file, physical, logical, mode)?;
     let sources: Vec<Source> = work.iter().map(|i| all[*i].clone()).collect();
@@ -322,8 +321,14 @@ fn field_source(e: &Expression, physical: &StructType) -> Result<Source> {
             Scalar::Struct(_) | Scalar::Array(_) | Scalar::Map(_) => {
                 Err(LeafError::unsupported("nested literal in transform"))
             }
-            s => Ok(Source::Literal(s.clone())),
+            s => {
+                crate::schema::scalar_array(s, 1)?; // validates the literal before any I/O
+                Ok(Source::Literal(s.clone()))
+            }
         },
+        Expression::Column(c) if c.path().is_empty() => Err(LeafError::invalid(
+            "transform references an empty column path",
+        )),
         Expression::Column(c) if c.path().len() == 1 => physical
             .fields()
             .position(|pf| *pf.name() == c.path()[0])

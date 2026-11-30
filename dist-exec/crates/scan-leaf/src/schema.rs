@@ -99,11 +99,9 @@ pub(crate) fn physical_name(f: &StructField, mode: &ColumnMappingModeV1) -> Stri
     f.name().clone()
 }
 
-/// Under id mode, the parquet field id of a physical-schema field.
-fn field_id(f: &StructField, mode: &ColumnMappingModeV1) -> Option<i64> {
-    if *mode != ColumnMappingModeV1::Id {
-        return None;
-    }
+/// The parquet field id a physical-schema field carries (`parquet.field.id`, else
+/// `delta.columnMapping.id`).
+fn field_id(f: &StructField) -> Option<i64> {
     [
         ColumnMetadataKey::ParquetFieldId,
         ColumnMetadataKey::ColumnMappingId,
@@ -121,41 +119,63 @@ fn arrow_field_id(f: &Field) -> Option<i64> {
         .and_then(|v| v.parse().ok())
 }
 
-/// Index of the Arrow field matching a physical-schema field: by parquet field id under id mode
-/// (when the file carries ids), otherwise by physical name.
+/// Finds the file column (among `fields`, one struct level) for a physical-schema field, by the
+/// table's column-mapping mode and nothing else:
+///
+/// - `None`: the field's (logical) name. `Name`: its physical name (the physical-schema name).
+/// - `Id`: its parquet field id only. Every file column at this level must carry a field id; a
+///   file without them is `Corrupt` (Delta's column-mapping reader requirements: refuse such a
+///   file rather than guess by name). A physical field without an id is `InvalidTask`.
+///
+/// `Ok(None)` means the file has no such column (it was added later): the caller null-fills it.
 pub(crate) fn find_field(
     fields: &Fields,
     physical: &StructField,
     mode: &ColumnMappingModeV1,
-) -> Option<usize> {
-    if let Some(id) = field_id(physical, mode) {
-        if fields.iter().any(|f| arrow_field_id(f).is_some()) {
-            return fields.iter().position(|f| arrow_field_id(f) == Some(id));
+) -> Result<Option<usize>> {
+    match mode {
+        ColumnMappingModeV1::None | ColumnMappingModeV1::Name => {
+            Ok(fields.iter().position(|f| f.name() == physical.name()))
+        }
+        ColumnMappingModeV1::Id => {
+            let id = field_id(physical).ok_or_else(|| {
+                LeafError::invalid(format!(
+                    "column mapping mode id: physical field {} has no field id",
+                    physical.name()
+                ))
+            })?;
+            if let Some(f) = fields.iter().find(|f| arrow_field_id(f).is_none()) {
+                return Err(LeafError::corrupt(format!(
+                    "column mapping mode id: file column {} has no parquet field id",
+                    f.name()
+                )));
+            }
+            Ok(fields.iter().position(|f| arrow_field_id(f) == Some(id)))
         }
     }
-    fields.iter().position(|f| f.name() == physical.name())
 }
 
 fn conform_error(from: &ArrowType, to: &ArrowType) -> LeafError {
     LeafError::unsupported(format!("cannot read parquet type {from} as {to}"))
 }
 
-/// Whether a decoded parquet type may be cast into the expected Delta-derived Arrow type: integer
-/// and float widening, Delta type widening (int to decimal/double, date to timestamp_ntz),
-/// timestamp unit/zone normalisation, and string/binary/dictionary encodings.
+/// Physical encodings that differ from the Delta-derived Arrow type without changing values:
+/// narrower-or-equal integer storage (e.g. a `byte` stored as unannotated INT32; checked, never
+/// widening), timestamp unit/zone normalisation (e.g. INT96 nanoseconds), decimal storage width
+/// at the same precision and scale, and string/binary/dictionary encodings. Type widening
+/// (int to long, float to double, decimal precision, date to timestamp_ntz) is deliberately
+/// absent: `typeWidening` is not a supported reader feature in Milestone 1.
 fn castable(from: &ArrowType, to: &ArrowType) -> bool {
     use ArrowType::*;
-    let int = |t: &ArrowType| t.is_integer();
+    let width = |t: &ArrowType| t.primitive_width().unwrap_or(usize::MAX);
     match (from, to) {
-        (Dictionary(_, v), _) => castable(v, to) || v.as_ref() == to,
-        (f, t) if int(f) && (int(t) || t.is_floating() || matches!(t, Decimal128(..))) => true,
-        (Float16 | Float32, Float32 | Float64) => true,
-        (Decimal128(..) | Decimal32(..) | Decimal64(..), Decimal128(..)) => true,
+        (Dictionary(_, v), _) => v.as_ref() == to || castable(v, to),
+        (f, t) if f.is_integer() && t.is_integer() => width(f) >= width(t),
+        (Decimal32(p1, s1) | Decimal64(p1, s1), Decimal128(p2, s2)) => p1 == p2 && s1 == s2,
         (Timestamp(..), Timestamp(TimeUnit::Microsecond, _)) => true,
-        (Date32 | Date64, Date32) => true,
-        (Date32, Timestamp(TimeUnit::Microsecond, None)) => true,
+        (Date64, Date32) => true,
         (LargeUtf8 | Utf8View, Utf8) => true,
-        (LargeBinary | BinaryView | FixedSizeBinary(_), Binary) => true,
+        (LargeBinary | BinaryView, Binary) => true,
         _ => false,
     }
 }
@@ -184,7 +204,7 @@ pub(crate) fn conform(
             let mut fields = Vec::with_capacity(ls.num_fields());
             let mut columns = Vec::with_capacity(ls.num_fields());
             for (pf, lf) in ps.fields().zip(ls.fields()) {
-                let col = match find_field(sa.fields(), pf, mode) {
+                let col = match find_field(sa.fields(), pf, mode)? {
                     Some(i) => conform(sa.column(i).clone(), pf.data_type(), lf.data_type(), mode)?,
                     None if lf.is_nullable() => {
                         new_null_array(&arrow_type(lf.data_type())?, sa.len())
@@ -208,18 +228,16 @@ pub(crate) fn conform(
             Ok(Arc::new(out))
         }
         (DataType::Array(pa), DataType::Array(la)) => {
-            let array = if matches!(array.data_type(), ArrowType::LargeList(_)) {
-                let target = ArrowType::List(Arc::new(Field::new(
-                    LIST_ITEM,
-                    match array.data_type() {
-                        ArrowType::LargeList(f) => f.data_type().clone(),
-                        _ => unreachable!(),
-                    },
-                    true,
-                )));
-                cast_with_options(&array, &target, &strict())?
-            } else {
-                array
+            let array = match array.data_type() {
+                ArrowType::LargeList(f) => {
+                    let target = ArrowType::List(Arc::new(Field::new(
+                        LIST_ITEM,
+                        f.data_type().clone(),
+                        true,
+                    )));
+                    cast_with_options(&array, &target, &strict())?
+                }
+                _ => array,
             };
             let list = array.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
                 conform_error(
@@ -318,10 +336,20 @@ pub(crate) fn scalar_array(s: &Scalar, n: usize) -> Result<ArrayRef> {
         Scalar::TimestampNtz(v) => Arc::new(TimestampMicrosecondArray::from_value(*v, n)),
         Scalar::Date(v) => Arc::new(Date32Array::from_value(*v, n)),
         Scalar::Binary(v) => Arc::new(BinaryArray::from_iter_values(std::iter::repeat_n(v, n))),
-        Scalar::Decimal(d) => Arc::new(
-            Decimal128Array::from_value(d.bits(), n)
-                .with_precision_and_scale(d.precision(), d.scale() as i8)?,
-        ),
+        Scalar::Decimal(d) => {
+            // A decimal literal's type deserializes field by field, unchecked: validate it.
+            let (p, sc) = (d.precision(), d.scale());
+            if !(1..=38).contains(&p) || sc > p {
+                return Err(LeafError::invalid(format!(
+                    "decimal literal type ({p}, {sc})"
+                )));
+            }
+            let a =
+                Decimal128Array::from_value(d.bits(), n).with_precision_and_scale(p, sc as i8)?;
+            a.validate_decimal_precision(p)
+                .map_err(|e| LeafError::invalid(format!("decimal literal: {e}")))?;
+            Arc::new(a)
+        }
         Scalar::Null(dt) => new_null_array(&arrow_type(dt)?, n),
         other => {
             return Err(LeafError::unsupported(format!(
@@ -405,7 +433,13 @@ mod tests {
     #[test]
     fn casts_are_whitelisted() {
         use ArrowType::*;
-        assert!(castable(&Int32, &Int64));
+        // Narrower-or-equal integer storage only; widening is type widening (unsupported).
+        assert!(castable(&Int32, &Int8));
+        assert!(!castable(&Int32, &Int64));
+        assert!(!castable(&Float32, &Float64));
+        assert!(!castable(&Decimal128(5, 2), &Decimal128(10, 2)));
+        assert!(!castable(&Date32, &Timestamp(TimeUnit::Microsecond, None)));
+        assert!(castable(&Decimal64(10, 2), &Decimal128(10, 2)));
         assert!(castable(
             &Timestamp(TimeUnit::Nanosecond, None),
             &Timestamp(TimeUnit::Microsecond, Some(UTC.into()))
