@@ -238,7 +238,31 @@ async fn read_metadata(ctx: &mut Ctx<'_>, location: &str, size: u64) -> Result<P
     }
 }
 
+/// Loads and decodes a DV. Before any fetch or parse it reserves the input bytes plus
+/// [`dv::decoded_bound`] (they coexist while the bitmap is built) against `max_buffered_bytes`,
+/// on top of anything already retained, and records that reservation in the peak.
 async fn load_dv(ctx: &mut Ctx<'_>, src: &DvSource, bounds: DvBounds) -> Result<RoaringTreemap> {
+    let input = match src {
+        DvSource::Inline(bytes) => bytes.len() as u64,
+        DvSource::File { start, size, .. } => {
+            let framed = 8 + u64::from(*size);
+            if *start < VERSION_BYTE_COALESCE {
+                start + framed
+            } else {
+                1 + framed
+            }
+        }
+    };
+    let decoded = dv::decoded_bound(bounds.cardinality, bounds.rows);
+    let reserve = ctx.retained.saturating_add(input).saturating_add(decoded);
+    if reserve > ctx.limits.max_buffered_bytes {
+        return Err(LeafError::limit(format!(
+            "deletion vector needs {input} input bytes + up to {decoded} decoded bytes, \
+             exceeding max_buffered_bytes {}",
+            ctx.limits.max_buffered_bytes
+        )));
+    }
+    ctx.note_buffered(reserve);
     match src {
         DvSource::Inline(bytes) => {
             let (deadline, clock) = (&ctx.deadline, ctx.clock);
@@ -347,7 +371,8 @@ async fn scan_file(
                 rows: total_rows,
             };
             let bitmap = load_dv(ctx, src, bounds).await?;
-            // The decoded DV lives for the whole file scan: count it against the budget.
+            // The decoded DV lives for the whole file scan: from here on its actual retained
+            // size (serialized size, the documented proxy) replaces the reservation.
             ctx.retained = bitmap.serialized_size() as u64;
             ctx.note_buffered(ctx.retained);
             if ctx.retained > ctx.limits.max_buffered_bytes {
