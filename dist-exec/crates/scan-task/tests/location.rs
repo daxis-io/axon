@@ -1,0 +1,300 @@
+use axon_scan_task::{
+    location::{LocationError, TableRoot},
+    DeletionVectorDescriptorV1, DvStorageTypeV1,
+};
+
+fn dv(kind: DvStorageTypeV1, path: &str) -> DeletionVectorDescriptorV1 {
+    DeletionVectorDescriptorV1 {
+        storage_type: kind,
+        path_or_inline_dv: path.into(),
+        offset: None,
+        size_in_bytes: 4,
+        cardinality: 1,
+    }
+}
+fn root() -> TableRoot {
+    TableRoot::parse("s3://bucket/tables/t1/").unwrap()
+}
+
+#[test]
+fn relative_and_absolute_locations_are_canonical_and_decoded_once() {
+    let r = root();
+    for (path, url, key) in [
+        (
+            "a.parquet",
+            "s3://bucket/tables/t1/a.parquet",
+            "tables/t1/a.parquet",
+        ),
+        (
+            "letter=a%253Ab/p.parquet",
+            "s3://bucket/tables/t1/letter=a%253Ab/p.parquet",
+            "tables/t1/letter=a%3Ab/p.parquet",
+        ),
+        (
+            "S3://bucket/tables/t1/%41%7e%7E",
+            "s3://bucket/tables/t1/A~~",
+            "tables/t1/A~~",
+        ),
+        (
+            "s3://bucket/tables/t1/letter=a%253Ab/p.parquet",
+            "s3://bucket/tables/t1/letter=a%253Ab/p.parquet",
+            "tables/t1/letter=a%3Ab/p.parquet",
+        ),
+    ] {
+        let resolved = r.resolve_file(path).unwrap();
+        assert_eq!(resolved.url, url);
+        assert_eq!(resolved.object_key, key);
+    }
+    let r = TableRoot::parse("file:///data/my%20table").unwrap();
+    assert_eq!(
+        r.resolve_file("file:///data/my table/x").unwrap().url,
+        "file:///data/my%20table/x"
+    );
+    assert_eq!(r.resolve_file("x").unwrap().object_key, "data/my table/x");
+}
+
+#[test]
+fn roots_preserve_bare_and_encoded_roots_and_reject_invalid_spellings() {
+    for (base, expected) in [
+        ("file:///", "file:///x"),
+        ("file://", "file:///x"),
+        ("s3://bucket", "s3://bucket/x"),
+        ("s3://bucket/", "s3://bucket/x"),
+        ("file:///data/t/", "file:///data/t/x"),
+        ("file:///data/t", "file:///data/t/x"),
+        ("s3://b/t%20x/", "s3://b/t%20x/x"),
+        ("s3://b/a%252Fb/", "s3://b/a%252Fb/x"),
+    ] {
+        assert_eq!(
+            TableRoot::parse(base)
+                .unwrap()
+                .resolve_file("x")
+                .unwrap()
+                .url,
+            expected,
+            "{base}"
+        );
+    }
+    for bad in [
+        "relative/root",
+        "s3://",
+        "s3://bucket//",
+        "s3://bucket///",
+        "file:///data/t//",
+        "file:///data/t///",
+        "s3://b//t",
+        "file:////x",
+        "s3://b/t//u/",
+        "s3://bucket/t%2F",
+        "s3://bucket/t%2f/u/",
+        "s3://b/a%2Fb",
+        "s3://b/a%5Cb",
+        "s3://b/a%00b",
+        "s3://b/%2e%2e/",
+        "s3://b/t/../u",
+        "s3://b/t/./u",
+        "s3://b/t%zz/",
+        "s3://b/t/%+2",
+        "s3://b/t?x",
+        "s3://b/t#x",
+        "s3://b/t%3Fx",
+        "s3://b/t%23x",
+    ] {
+        assert!(TableRoot::parse(bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn rejects_cross_store_and_unsafe_or_outside_paths() {
+    let r = root();
+    for bad in [
+        "s3://other/tables/t1/x",
+        "gs://bucket/tables/t1/x",
+        "s3://user@bucket/tables/t1/x",
+        "s3://user:secret@bucket/tables/t1/x",
+        "s3://bucket:443/tables/t1/x",
+        "s3://BUCKET/tables/t1/x",
+    ] {
+        assert_eq!(r.resolve_file(bad), Err(LocationError::CrossStore), "{bad}");
+    }
+    assert_eq!(
+        TableRoot::parse("http://host/t/")
+            .unwrap()
+            .resolve_file("http://host:80/t/x"),
+        Err(LocationError::CrossStore)
+    );
+    for bad in [
+        "",
+        "/abs",
+        "../x",
+        "a/../x",
+        "a/../../x",
+        "a/./b",
+        "./a",
+        "a//b",
+        "a/",
+        "%2e%2e/x",
+        "%2E%2E/x",
+        "a%2F..%2F..%2Fx",
+        "x%5C..%5Cy",
+        "x\\y",
+        "x%00y",
+        "x?y",
+        "x#y",
+        "x%3Fy",
+        "x%23y",
+        "%zz",
+        "%ff",
+        "%+2",
+        "%-2",
+        "%2",
+        "%",
+        "%%",
+        "%%41",
+        "% 2",
+        "%c3%28",
+        "s3://bucket/tables/t10/x",
+        "s3://bucket/tables/t1",
+        "s3://bucket/tables/t1/",
+        "s3://bucket/tables/t1/%2e%2e/t2/x",
+        "s3://bucket/tables/t1/a/../b",
+        "s3://bucket/tables/t2/x",
+    ] {
+        assert!(r.resolve_file(bad).is_err(), "{bad:?}");
+    }
+    for base in ["file:///", "file://"] {
+        let r = TableRoot::parse(base).unwrap();
+        for bad in [
+            "file:///",
+            "file:////x",
+            "file://host/x",
+            "s3://b/x",
+            "../x",
+        ] {
+            assert!(r.resolve_file(bad).is_err(), "{base} {bad}");
+        }
+    }
+    for base in ["s3://bucket", "s3://bucket/"] {
+        let r = TableRoot::parse(base).unwrap();
+        for bad in [
+            "s3://bucket",
+            "s3://bucket/",
+            "s3://bucket2/x",
+            "s3://bucket//x",
+        ] {
+            assert!(r.resolve_file(bad).is_err(), "{base} {bad}");
+        }
+    }
+}
+
+#[test]
+fn deletion_vector_uuid_examples_and_prefixes() {
+    let r = root();
+    const UUID: &str = "vBn[lx{q8@P<9BNH/isA";
+    for (encoded, path) in [
+        (
+            "ab^-aqEH.-t@S}K{vb[*k^",
+            "ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin",
+        ),
+        (
+            UUID,
+            "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin",
+        ),
+    ] {
+        let result = r
+            .resolve_deletion_vector(&dv(DvStorageTypeV1::Uuid, encoded))
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.url, format!("s3://bucket/tables/t1/{path}"));
+        assert_eq!(result.object_key, format!("tables/t1/{path}"));
+    }
+    for prefix in ["", "ab", "a_b", "ab/cd", "a.b", "a%20b"] {
+        assert!(
+            r.resolve_deletion_vector(&dv(DvStorageTypeV1::Uuid, &format!("{prefix}{UUID}")))
+                .is_ok(),
+            "{prefix:?}"
+        );
+    }
+    for prefix in [
+        "s3://other/",
+        "s3:",
+        "x:y",
+        "a/x:y",
+        "/",
+        "/a",
+        "a?b",
+        "a#b",
+        "a\\b",
+        "a\0b",
+        "..",
+        "../",
+        "a/..",
+        ".",
+        "./a",
+        "%2e%2e",
+        "%2E%2E/a",
+        "a%2F..",
+        "a%2Fb",
+        "a/",
+        "a//b",
+        "a%5Cb",
+        "a%00b",
+        "%zz",
+        "%+2",
+        "a%2",
+        "x%3Ay",
+        "x%3Fy",
+        "x%23y",
+    ] {
+        assert!(
+            r.resolve_deletion_vector(&dv(DvStorageTypeV1::Uuid, &format!("{prefix}{UUID}")))
+                .is_err(),
+            "{prefix:?}"
+        );
+    }
+    for bad in [
+        "short",
+        "~~~~~~~~~~~~~~~~~~~~",
+        "#####vBn[lx{q8@P<9BN",
+        "####################",
+    ] {
+        assert!(
+            r.resolve_deletion_vector(&dv(DvStorageTypeV1::Uuid, bad))
+                .is_err(),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn deletion_vector_inline_and_absolute_rules() {
+    let r = root();
+    assert_eq!(
+        r.resolve_deletion_vector(&dv(DvStorageTypeV1::Inline, "arbitrary inline bytes"))
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        r.resolve_deletion_vector(&dv(
+            DvStorageTypeV1::AbsolutePath,
+            "s3://bucket/tables/t1/dv.bin"
+        ))
+        .unwrap()
+        .unwrap()
+        .object_key,
+        "tables/t1/dv.bin"
+    );
+    for bad in [
+        "dv.bin",
+        "/dv.bin",
+        "s3://other/tables/t1/dv",
+        "s3://bucket/tables/t1/%3F",
+        "s3://bucket/tables/t1/%23",
+    ] {
+        assert!(
+            r.resolve_deletion_vector(&dv(DvStorageTypeV1::AbsolutePath, bad))
+                .is_err(),
+            "{bad}"
+        );
+    }
+}
