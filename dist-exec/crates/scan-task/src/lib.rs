@@ -2,6 +2,7 @@
 //!
 //! Schemas carry Delta schema JSON; transforms carry kernel `Expression` JSON;
 //! predicates carry kernel `Predicate` JSON. These values are opaque to this crate.
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -29,10 +30,13 @@ pub struct ScanTaskV1 {
     pub table: TableRefV1,
     pub physical_schema: Value,
     pub logical_schema: Value,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub physical_predicate: Option<Value>,
     pub files: Vec<FileTaskV1>,
     pub projection: Vec<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub residual_filter: Option<Value>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub aggregate: Option<PartialAggSpecV1>,
     pub limits: TaskLimitsV1,
 }
@@ -56,9 +60,12 @@ pub struct FileTaskV1 {
     pub path: String,
     pub size: u64,
     pub modification_time: i64,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub num_records: Option<u64>,
     pub partition_values: BTreeMap<String, Option<String>>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub deletion_vector: Option<DeletionVectorDescriptorV1>,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub transform: Option<Value>,
     pub row_groups: Vec<RowGroupRefV1>,
 }
@@ -76,6 +83,7 @@ pub struct RowGroupRefV1 {
 pub struct DeletionVectorDescriptorV1 {
     pub storage_type: DvStorageTypeV1,
     pub path_or_inline_dv: String,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub offset: Option<i32>,
     pub size_in_bytes: i32,
     pub cardinality: i64,
@@ -99,6 +107,7 @@ pub struct PartialAggSpecV1 {
 #[serde(deny_unknown_fields)]
 pub struct AggSpecV1 {
     pub func: AggFuncV1,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub column: Option<String>,
     pub alias: String,
 }
@@ -144,6 +153,7 @@ pub enum LeafErrorKindV1 {
     Corrupt,
     InvalidTask,
     Internal,
+    ArithmeticOverflow,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,6 +178,7 @@ pub struct GroupStateV1 {
     pub states: Vec<AggStateV1>,
 }
 /// Float64 uses JSON numbers for finite values and strings `NaN`, `Infinity`, `-Infinity` otherwise.
+/// Decimal128 `value` is the unscaled i128 in base 10; Binary uses standard padded base64.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ScalarV1 {
@@ -185,11 +196,15 @@ pub enum ScalarV1 {
     Date32(i32),
     TimestampMicros {
         value: i64,
+        #[serde(deserialize_with = "Option::deserialize")]
         tz: Option<String>,
     },
 }
-/// Merge matching states associatively and commutatively. Int64 sum overflow is an error, never wrapping.
-/// Average merges its sum and count independently; a null sum represents no non-null inputs.
+/// Empty Sum/Min/Max/Avg states use `None`, never `Some(ScalarV1::Null)`.
+/// Min/Max ignore nulls and compare Float64 using `f64::total_cmp` after canonicalizing
+/// NaN to positive NaN, which sorts greatest. Count and Int64 Sum use checked arithmetic;
+/// overflow returns `ArithmeticOverflow`. Float sums are order-dependent due to rounding.
+/// Average merges its sum and count independently.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum AggStateV1 {
@@ -197,7 +212,11 @@ pub enum AggStateV1 {
     Sum(Option<ScalarV1>),
     Min(Option<ScalarV1>),
     Max(Option<ScalarV1>),
-    Avg { sum: Option<ScalarV1>, count: u64 },
+    Avg {
+        #[serde(deserialize_with = "Option::deserialize")]
+        sum: Option<ScalarV1>,
+        count: u64,
+    },
 }
 mod float {
     use serde::{Deserialize, Deserializer, Serializer};
@@ -236,8 +255,24 @@ pub enum ValidationError {
     EmptyFiles,
     #[error("file {0} has no row groups")]
     EmptyRowGroups(String),
-    #[error("file {0} has invalid row group ordering or overlap")]
-    InvalidRowGroups(String),
+    #[error("unsupported contract version {0}")]
+    UnsupportedVersion(u32),
+    #[error("query and task ids must be non-empty")]
+    EmptyId,
+    #[error("file {0} has non-increasing row group indices")]
+    RowGroupOrdering(String),
+    #[error("file {0} has non-increasing row group starts")]
+    RowGroupStart(String),
+    #[error("file {0} has overlapping row groups")]
+    RowGroupOverlap(String),
+    #[error("file {0} has a row group position overflow")]
+    RowGroupOverflow(String),
+    #[error("invalid decimal128")]
+    InvalidDecimal,
+    #[error("invalid standard padded base64")]
+    InvalidBase64,
+    #[error("aggregate empty state must be None")]
+    NullAggregateState,
     #[error("all limits must be positive")]
     InvalidLimits,
     #[error("column {0} is not projected")]
@@ -249,6 +284,7 @@ pub enum ValidationError {
 }
 impl ScanTaskV1 {
     pub fn validate(&self) -> Result<(), ValidationError> {
+        validate_identity(self.contract_version, &self.query_id, &self.task_id)?;
         if self.files.is_empty() {
             return Err(ValidationError::EmptyFiles);
         }
@@ -256,23 +292,22 @@ impl ScanTaskV1 {
             if file.row_groups.is_empty() {
                 return Err(ValidationError::EmptyRowGroups(file.path.clone()));
             }
-            for pair in file.row_groups.windows(2) {
-                let (a, b) = (&pair[0], &pair[1]);
-                if a.index >= b.index
-                    || a.first_row_index >= b.first_row_index
-                    || a.first_row_index
-                        .checked_add(a.num_rows)
-                        .is_none_or(|end| end > b.first_row_index)
-                {
-                    return Err(ValidationError::InvalidRowGroups(file.path.clone()));
+            for row in &file.row_groups {
+                if row.first_row_index.checked_add(row.num_rows).is_none() {
+                    return Err(ValidationError::RowGroupOverflow(file.path.clone()));
                 }
             }
-            if file
-                .row_groups
-                .last()
-                .is_some_and(|r| r.first_row_index.checked_add(r.num_rows).is_none())
-            {
-                return Err(ValidationError::InvalidRowGroups(file.path.clone()));
+            for pair in file.row_groups.windows(2) {
+                let (a, b) = (&pair[0], &pair[1]);
+                if a.index >= b.index {
+                    return Err(ValidationError::RowGroupOrdering(file.path.clone()));
+                }
+                if a.first_row_index >= b.first_row_index {
+                    return Err(ValidationError::RowGroupStart(file.path.clone()));
+                }
+                if a.first_row_index + a.num_rows > b.first_row_index {
+                    return Err(ValidationError::RowGroupOverlap(file.path.clone()));
+                }
             }
         }
         let l = &self.limits;
@@ -317,13 +352,15 @@ pub enum DecodeError {
     InvalidJson(#[from] serde_json::Error),
 }
 fn decode<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, DecodeError> {
-    let value: Value = serde_json::from_str(json)?;
-    if let Some(v) = value.get("contract_version").and_then(Value::as_u64) {
-        if v != u64::from(CONTRACT_VERSION) {
-            return Err(DecodeError::UnsupportedVersion(v));
-        }
+    #[derive(Deserialize)]
+    struct VersionProbe {
+        contract_version: u64,
     }
-    Ok(serde_json::from_value(value)?)
+    let probe: VersionProbe = serde_json::from_str(json)?;
+    if probe.contract_version != u64::from(CONTRACT_VERSION) {
+        return Err(DecodeError::UnsupportedVersion(probe.contract_version));
+    }
+    Ok(serde_json::from_str(json)?)
 }
 impl ScanTaskV1 {
     pub fn from_json(json: &str) -> Result<Self, DecodeError> {
@@ -333,5 +370,83 @@ impl ScanTaskV1 {
 impl LeafResultV1 {
     pub fn from_json(json: &str) -> Result<Self, DecodeError> {
         decode(json)
+    }
+}
+
+fn validate_identity(version: u32, query_id: &str, task_id: &str) -> Result<(), ValidationError> {
+    if version != CONTRACT_VERSION {
+        return Err(ValidationError::UnsupportedVersion(version));
+    }
+    if query_id.is_empty() || task_id.is_empty() {
+        return Err(ValidationError::EmptyId);
+    }
+    Ok(())
+}
+fn validate_base64(value: &str) -> Result<(), ValidationError> {
+    let bytes = STANDARD
+        .decode(value)
+        .map_err(|_| ValidationError::InvalidBase64)?;
+    if STANDARD.encode(bytes) != value {
+        return Err(ValidationError::InvalidBase64);
+    }
+    Ok(())
+}
+impl ScalarV1 {
+    /// Validate decimal bounds and standard padded base64 binary values.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        match self {
+            Self::Decimal128 {
+                value,
+                precision,
+                scale,
+            } => {
+                value
+                    .parse::<i128>()
+                    .map_err(|_| ValidationError::InvalidDecimal)?;
+                if !(1..=38).contains(precision)
+                    || *scale < 0
+                    || *scale as u8 > *precision
+                    || value.trim_start_matches(['-', '+']).len() > usize::from(*precision)
+                {
+                    return Err(ValidationError::InvalidDecimal);
+                }
+                Ok(())
+            }
+            Self::Binary(value) => validate_base64(value),
+            _ => Ok(()),
+        }
+    }
+}
+impl LeafResultV1 {
+    /// Validate identity and payload values before consuming a result.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        validate_identity(self.contract_version, &self.query_id, &self.task_id)?;
+        match &self.outcome {
+            Ok(LeafPayloadV1::ArrowIpc { base64 }) => validate_base64(base64)?,
+            Ok(LeafPayloadV1::PartialAggregates { groups }) => {
+                for group in groups {
+                    for key in &group.keys {
+                        key.validate()?;
+                    }
+                    for state in &group.states {
+                        let value = match state {
+                            AggStateV1::Count(_) => continue,
+                            AggStateV1::Sum(v)
+                            | AggStateV1::Min(v)
+                            | AggStateV1::Max(v)
+                            | AggStateV1::Avg { sum: v, .. } => v,
+                        };
+                        if let Some(value) = value {
+                            if matches!(value, ScalarV1::Null) {
+                                return Err(ValidationError::NullAggregateState);
+                            }
+                            value.validate()?;
+                        }
+                    }
+                }
+            }
+            Err(_) => (),
+        }
+        Ok(())
     }
 }

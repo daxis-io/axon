@@ -258,6 +258,16 @@ impl PartialOrd for FileMeta {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn local_file_url(path: &std::path::Path) -> KernelResult<Url> {
+    Url::from_file_path(path).map_err(|_| KernelError::generic(format!("Invalid path: {path:?}")))
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn local_file_url(path: &std::path::Path) -> KernelResult<Url> {
+    Err(KernelError::generic(format!("Invalid path: {path:?}")))
+}
+
 impl TryFrom<DirEntry> for FileMeta {
     type Error = KernelError;
 
@@ -269,11 +279,7 @@ impl TryFrom<DirEntry> for FileMeta {
             .map_err(|_| {
                 KernelError::generic("Failed to convert file timestamp to milliseconds")
             })?;
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-        let location: Url = return Err(KernelError::generic(format!("Invalid path: {:?}", ent.path())));
-        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-        let location = Url::from_file_path(ent.path())
-            .map_err(|_| KernelError::generic(format!("Invalid path: {:?}", ent.path())))?;
+        let location = local_file_url(&ent.path())?;
         let last_modified = last_modified.as_millis().try_into().map_err(|_| {
             KernelError::generic(format!(
                 "Failed to convert file modification time {:?} into i64",

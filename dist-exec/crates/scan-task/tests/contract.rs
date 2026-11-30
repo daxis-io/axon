@@ -97,7 +97,7 @@ fn validation_rejects_each_invalid_rule() {
     t.files[0].row_groups.push(r);
     assert!(matches!(
         t.validate(),
-        Err(ValidationError::InvalidRowGroups(_))
+        Err(ValidationError::RowGroupOrdering(_))
     ));
     let mut t = task();
     t.files[0].row_groups.push(RowGroupRefV1 {
@@ -107,13 +107,13 @@ fn validation_rejects_each_invalid_rule() {
     });
     assert!(matches!(
         t.validate(),
-        Err(ValidationError::InvalidRowGroups(_))
+        Err(ValidationError::RowGroupOverlap(_))
     ));
     let mut t = task();
     t.files[0].row_groups[0].first_row_index = u64::MAX;
     assert!(matches!(
         t.validate(),
-        Err(ValidationError::InvalidRowGroups(_))
+        Err(ValidationError::RowGroupOverflow(_))
     ));
     for field in 0..4 {
         let mut t = task();
@@ -188,4 +188,205 @@ fn validation_rejects_each_invalid_rule() {
         t.validate(),
         Err(ValidationError::DuplicateAlias(_))
     ));
+}
+
+#[test]
+fn finite_float_bits_round_trip() {
+    let mut bits = 0x1234_5678_9abc_def0_u64;
+    let mut samples = vec![
+        0.0_f64.to_bits(),
+        (-0.0_f64).to_bits(),
+        1,
+        0x8000_0000_0000_0001,
+        f64::MAX.to_bits(),
+        f64::MIN.to_bits(),
+        1.0715660391465826e-75_f64.to_bits(),
+    ];
+    for _ in 0..10000 {
+        bits ^= bits << 13;
+        bits ^= bits >> 7;
+        bits ^= bits << 17;
+        samples.push(bits);
+    }
+    for bits in samples {
+        let n = f64::from_bits(bits);
+        if !n.is_finite() {
+            continue;
+        }
+        let json = serde_json::to_string(&ScalarV1::Float64(n)).unwrap();
+        let ScalarV1::Float64(got) = serde_json::from_str(&json).unwrap() else {
+            panic!()
+        };
+        assert_eq!(got.to_bits(), bits, "{json}");
+    }
+}
+
+#[test]
+fn duplicate_and_missing_fields_are_rejected() {
+    let duplicate = PLAIN.replacen(
+        "\"contract_version\":1",
+        "\"contract_version\":2,\"contract_version\":1",
+        1,
+    );
+    assert!(ScanTaskV1::from_json(&duplicate).is_err());
+    let mut value: Value = serde_json::from_str(PLAIN).unwrap();
+    value["files"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("deletion_vector");
+    assert!(ScanTaskV1::from_json(&value.to_string()).is_err());
+}
+
+#[test]
+fn row_group_rules_report_the_specific_error() {
+    let row = |index, first_row_index, num_rows| RowGroupRefV1 {
+        index,
+        first_row_index,
+        num_rows,
+    };
+    for (rows, expected) in [
+        (
+            vec![row(1, 0, 10), row(0, 10, 10)],
+            ValidationError::RowGroupOrdering("part.parquet".into()),
+        ),
+        (
+            vec![row(0, 10, 0), row(1, 10, 5)],
+            ValidationError::RowGroupStart("part.parquet".into()),
+        ),
+        (
+            vec![row(0, 0, 11), row(1, 10, 5)],
+            ValidationError::RowGroupOverlap("part.parquet".into()),
+        ),
+        (
+            vec![row(0, u64::MAX, 1)],
+            ValidationError::RowGroupOverflow("part.parquet".into()),
+        ),
+    ] {
+        let mut t = task();
+        t.files[0].row_groups = rows;
+        assert_eq!(t.validate(), Err(expected));
+    }
+}
+
+#[test]
+fn nullable_fields_must_be_present() {
+    let base: Value = serde_json::from_str(PLAIN).unwrap();
+    for field in ["physical_predicate", "residual_filter", "aggregate"] {
+        let mut v = base.clone();
+        v.as_object_mut().unwrap().remove(field);
+        assert!(ScanTaskV1::from_json(&v.to_string()).is_err(), "{field}");
+    }
+    for field in ["num_records", "deletion_vector", "transform"] {
+        let mut v = base.clone();
+        v["files"][0].as_object_mut().unwrap().remove(field);
+        assert!(ScanTaskV1::from_json(&v.to_string()).is_err(), "{field}");
+    }
+    let mut v: Value = serde_json::from_str(include_str!("fixtures/dv-split.json")).unwrap();
+    v["files"][0]["deletion_vector"]
+        .as_object_mut()
+        .unwrap()
+        .remove("offset");
+    assert!(ScanTaskV1::from_json(&v.to_string()).is_err());
+    let mut v = base;
+    v["aggregate"] = json!({"group_by":[],"aggs":[{"func":"CountStar","alias":"n"}]});
+    assert!(ScanTaskV1::from_json(&v.to_string()).is_err());
+    assert!(serde_json::from_value::<ScalarV1>(json!({"TimestampMicros":{"value":1}})).is_err());
+    assert!(serde_json::from_value::<AggStateV1>(json!({"Avg":{"count":0}})).is_err());
+}
+
+#[test]
+fn nested_unknown_fields_are_rejected() {
+    let mut v: Value = serde_json::from_str(include_str!("fixtures/dv-split.json")).unwrap();
+    v["files"][0]["deletion_vector"]["extra"] = json!(1);
+    assert!(ScanTaskV1::from_json(&v.to_string()).is_err());
+    assert!(serde_json::from_value::<ScalarV1>(
+        json!({"Decimal128":{"value":"1","precision":1,"scale":0,"extra":0}})
+    )
+    .is_err());
+    let mut v: Value = serde_json::from_str(include_str!("fixtures/error-result.json")).unwrap();
+    v["outcome"]["Err"]["extra"] = json!(1);
+    assert!(LeafResultV1::from_json(&v.to_string()).is_err());
+}
+
+#[test]
+fn validates_identity_and_decimal() {
+    let mut t = task();
+    t.contract_version = 2;
+    assert_eq!(t.validate(), Err(ValidationError::UnsupportedVersion(2)));
+    let mut result = LeafResultV1::from_json(include_str!("fixtures/partial-result.json")).unwrap();
+    result.contract_version = 2;
+    assert_eq!(
+        result.validate(),
+        Err(ValidationError::UnsupportedVersion(2))
+    );
+    result.contract_version = 1;
+    result.task_id.clear();
+    assert_eq!(result.validate(), Err(ValidationError::EmptyId));
+    let decimal = |value: &str, precision, scale| ScalarV1::Decimal128 {
+        value: value.into(),
+        precision,
+        scale,
+    };
+    for valid in [
+        decimal("-123", 3, 2),
+        decimal("0", 1, 0),
+        decimal("99999999999999999999999999999999999999", 38, 38),
+    ] {
+        assert_eq!(valid.validate(), Ok(()));
+    }
+    for invalid in [
+        decimal("x", 3, 0),
+        decimal("1234", 3, 0),
+        decimal("0001", 3, 0),
+        decimal("1", 0, 0),
+        decimal("1", 39, 0),
+        decimal("1", 3, -1),
+        decimal("1", 3, 4),
+        decimal("170141183460469231731687303715884105728", 38, 0),
+    ] {
+        assert_eq!(invalid.validate(), Err(ValidationError::InvalidDecimal));
+    }
+}
+
+#[test]
+fn validates_payload_base64_and_null_aggregate_states() {
+    let mut result = LeafResultV1::from_json(include_str!("fixtures/partial-result.json")).unwrap();
+    assert_eq!(result.validate(), Ok(()));
+    for bad in ["?", "YQ", "YQ=", "YQ===", "-_=="] {
+        result.outcome = Ok(LeafPayloadV1::ArrowIpc { base64: bad.into() });
+        assert_eq!(result.validate(), Err(ValidationError::InvalidBase64));
+        assert_eq!(
+            ScalarV1::Binary(bad.into()).validate(),
+            Err(ValidationError::InvalidBase64)
+        );
+    }
+    assert_eq!(ScalarV1::Binary("YQ==".into()).validate(), Ok(()));
+    result.outcome = Ok(LeafPayloadV1::ArrowIpc {
+        base64: "YQ==".into(),
+    });
+    assert_eq!(result.validate(), Ok(()));
+    for state in [
+        AggStateV1::Sum(Some(ScalarV1::Null)),
+        AggStateV1::Min(Some(ScalarV1::Null)),
+        AggStateV1::Max(Some(ScalarV1::Null)),
+        AggStateV1::Avg {
+            sum: Some(ScalarV1::Null),
+            count: 1,
+        },
+    ] {
+        result.outcome = Ok(LeafPayloadV1::PartialAggregates {
+            groups: vec![GroupStateV1 {
+                keys: vec![],
+                states: vec![state],
+            }],
+        });
+        assert_eq!(result.validate(), Err(ValidationError::NullAggregateState));
+    }
+    result.outcome = Ok(LeafPayloadV1::PartialAggregates {
+        groups: vec![GroupStateV1 {
+            keys: vec![ScalarV1::Binary("!".into())],
+            states: vec![],
+        }],
+    });
+    assert_eq!(result.validate(), Err(ValidationError::InvalidBase64));
 }
