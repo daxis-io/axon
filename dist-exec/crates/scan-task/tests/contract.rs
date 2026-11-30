@@ -476,3 +476,69 @@ fn average_sum_and_count_must_agree() {
         assert_eq!(result.validate().is_ok(), valid);
     }
 }
+
+#[test]
+fn task_validation_rejects_unsafe_locations() {
+    for root in [
+        "s3://bucket/t/../u",
+        "s3://bucket/t%2F",
+        "s3://bucket/t%3F",
+        "s3://bucket/t%23",
+        "s3://bucket/t//",
+    ] {
+        let mut t = task();
+        t.table.root_uri = root.into();
+        assert!(t.validate().is_err(), "{root}");
+    }
+    for path in ["../x", "x%3F", "x%23", "s3://other/table/x"] {
+        let mut t = task();
+        t.files[0].path = path.into();
+        assert!(t.validate().is_err(), "{path}");
+    }
+    let mut t = task();
+    t.files[0].deletion_vector = Some(DeletionVectorDescriptorV1 {
+        storage_type: DvStorageTypeV1::AbsolutePath,
+        path_or_inline_dv: "dv.bin".into(),
+        offset: None,
+        size_in_bytes: 1,
+        cardinality: 1,
+    });
+    assert!(t.validate().is_err());
+}
+
+#[test]
+fn task_validation_checks_each_file_and_deletion_vector_with_typed_errors() {
+    use axon_scan_task::location::LocationError;
+    let mut t = task();
+    t.table.root_uri = "s3://bucket/t%2F".into();
+    assert!(matches!(
+        t.validate(),
+        Err(ValidationError::InvalidTableRoot(LocationError::Invalid(_)))
+    ));
+    let mut t = task();
+    let mut second = t.files[0].clone();
+    second.path = "s3://other/table/file".into();
+    t.files.push(second);
+    assert_eq!(
+        t.validate(),
+        Err(ValidationError::InvalidFileLocation(
+            LocationError::CrossStore
+        ))
+    );
+    let mut t = task();
+    let mut second = t.files[0].clone();
+    second.deletion_vector = Some(DeletionVectorDescriptorV1 {
+        storage_type: DvStorageTypeV1::Uuid,
+        path_or_inline_dv: "a%3FvBn[lx{q8@P<9BNH/isA".into(),
+        offset: None,
+        size_in_bytes: 1,
+        cardinality: 1,
+    });
+    t.files.push(second);
+    assert!(matches!(
+        t.validate(),
+        Err(ValidationError::InvalidDeletionVectorLocation(
+            LocationError::Invalid(_)
+        ))
+    ));
+}
