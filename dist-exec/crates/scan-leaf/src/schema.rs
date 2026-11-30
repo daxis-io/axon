@@ -155,29 +155,134 @@ pub(crate) fn find_field(
     }
 }
 
+/// Id mode, file side: every field that column matching can consult — each root and,
+/// recursively, every struct child (including structs inside lists and maps) — must carry a
+/// parquet field id, else the file is `Corrupt`. List element and map key/value wrapper fields
+/// are positional and exempt. Applied to every file regardless of projection, so `COUNT(*)`
+/// cannot read an id-less file either (the coordinator rejects such files at plan time).
+pub(crate) fn check_file_field_ids(fields: &Fields) -> Result<()> {
+    for f in fields {
+        if arrow_field_id(f).is_none() {
+            return Err(LeafError::corrupt(format!(
+                "column mapping mode id: file column {} has no parquet field id",
+                f.name()
+            )));
+        }
+        check_nested_file_ids(f.data_type())?;
+    }
+    Ok(())
+}
+
+fn check_nested_file_ids(t: &ArrowType) -> Result<()> {
+    match t {
+        ArrowType::Struct(fields) => check_file_field_ids(fields),
+        ArrowType::List(f) | ArrowType::LargeList(f) | ArrowType::FixedSizeList(f, _) => {
+            check_nested_file_ids(f.data_type())
+        }
+        ArrowType::Map(entries, _) => match entries.data_type() {
+            ArrowType::Struct(kv) => kv
+                .iter()
+                .try_for_each(|f| check_nested_file_ids(f.data_type())),
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Id mode, task side: every physical-schema field (recursively, except metadata columns) must
+/// carry a field id, else the task is `InvalidTask`.
+pub(crate) fn check_physical_field_ids(schema: &StructType) -> Result<()> {
+    fn walk(t: &DataType) -> Result<()> {
+        match t {
+            DataType::Struct(s) => check_physical_field_ids(s),
+            DataType::Array(a) => walk(a.element_type()),
+            DataType::Map(m) => walk(m.key_type()).and_then(|_| walk(m.value_type())),
+            _ => Ok(()),
+        }
+    }
+    for f in schema.fields() {
+        if f.is_metadata_column() {
+            continue;
+        }
+        if field_id(f).is_none() {
+            return Err(LeafError::invalid(format!(
+                "column mapping mode id: physical field {} has no field id",
+                f.name()
+            )));
+        }
+        walk(f.data_type())?;
+    }
+    Ok(())
+}
+
 fn conform_error(from: &ArrowType, to: &ArrowType) -> LeafError {
     LeafError::unsupported(format!("cannot read parquet type {from} as {to}"))
 }
 
-/// Physical encodings that differ from the Delta-derived Arrow type without changing values:
-/// narrower-or-equal integer storage (e.g. a `byte` stored as unannotated INT32; checked, never
-/// widening), timestamp unit/zone normalisation (e.g. INT96 nanoseconds), decimal storage width
-/// at the same precision and scale, and string/binary/dictionary encodings. Type widening
-/// (int to long, float to double, decimal precision, date to timestamp_ntz) is deliberately
-/// absent: `typeWidening` is not a supported reader feature in Milestone 1.
+/// Physical encodings that Arrow's checked cast converts without changing any value (it errors
+/// instead): narrower-or-equal integer storage (e.g. a `byte` stored as unannotated INT32; never
+/// widening), decimal storage width at the same precision and scale, and string/binary
+/// encodings. Dictionaries are unpacked first, and timestamps go through
+/// [`timestamp_to_micros`]. Type widening (int to long, float to double, decimal precision,
+/// date to timestamp_ntz) is deliberately absent: `typeWidening` is not a supported reader
+/// feature in Milestone 1. Date64 is absent because its cast to Date32 truncates.
 fn castable(from: &ArrowType, to: &ArrowType) -> bool {
     use ArrowType::*;
     let width = |t: &ArrowType| t.primitive_width().unwrap_or(usize::MAX);
     match (from, to) {
-        (Dictionary(_, v), _) => v.as_ref() == to || castable(v, to),
         (f, t) if f.is_integer() && t.is_integer() => width(f) >= width(t),
         (Decimal32(p1, s1) | Decimal64(p1, s1), Decimal128(p2, s2)) => p1 == p2 && s1 == s2,
-        (Timestamp(..), Timestamp(TimeUnit::Microsecond, _)) => true,
-        (Date64, Date32) => true,
         (LargeUtf8 | Utf8View, Utf8) => true,
         (LargeBinary | BinaryView, Binary) => true,
         _ => false,
     }
+}
+
+/// Converts any timestamp unit to microseconds exactly, tagging the target zone (the stored
+/// values are UTC instants or wall-clock values either way; only the unit changes). Seconds and
+/// milliseconds scale up with overflow checks; nanoseconds divide only when every value is a
+/// whole number of microseconds (`v % 1000 == 0`, negatives included). Anything else would
+/// silently truncate (Arrow's cast truncates even when not `safe`), so it is `Corrupt`: the file
+/// holds values a Delta `timestamp`/`timestamp_ntz` (microsecond precision) cannot represent.
+pub(crate) fn timestamp_to_micros(
+    array: &ArrayRef,
+    unit: &TimeUnit,
+    tz: Option<Arc<str>>,
+) -> Result<ArrayRef> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{
+        TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
+    };
+    use arrow_schema::ArrowError;
+    let inexact = |what: String| ArrowError::ComputeError(what);
+    let out: std::result::Result<TimestampMicrosecondArray, ArrowError> = match unit {
+        TimeUnit::Microsecond => Ok(array
+            .as_primitive::<arrow_array::types::TimestampMicrosecondType>()
+            .clone()),
+        TimeUnit::Millisecond => array
+            .as_primitive::<TimestampMillisecondType>()
+            .try_unary(|v| {
+                v.checked_mul(1_000)
+                    .ok_or_else(|| inexact(format!("timestamp {v} ms overflows microseconds")))
+            }),
+        TimeUnit::Second => array.as_primitive::<TimestampSecondType>().try_unary(|v| {
+            v.checked_mul(1_000_000)
+                .ok_or_else(|| inexact(format!("timestamp {v} s overflows microseconds")))
+        }),
+        TimeUnit::Nanosecond => array
+            .as_primitive::<TimestampNanosecondType>()
+            .try_unary(|v| {
+                if v % 1_000 == 0 {
+                    Ok(v / 1_000)
+                } else {
+                    Err(inexact(format!(
+                        "timestamp {v} ns is not a whole number of microseconds"
+                    )))
+                }
+            }),
+    };
+    let out = out.map_err(|e| LeafError::corrupt(format!("timestamp column: {e}")))?;
+    Ok(Arc::new(out.with_timezone_opt(tz)))
 }
 
 /// Converts a decoded physical array into the logical type: renames nested fields to logical
@@ -297,8 +402,23 @@ pub(crate) fn conform(
         }
         (DataType::Primitive(_), DataType::Primitive(_)) => {
             let expected = arrow_type(logical)?;
+            // Unpacking a dictionary to its value type is exact.
+            let array = match array.data_type() {
+                ArrowType::Dictionary(_, value) => {
+                    let value = value.as_ref().clone();
+                    cast_with_options(&array, &value, &strict())?
+                }
+                _ => array,
+            };
             if array.data_type() == &expected {
                 Ok(array)
+            } else if let (
+                ArrowType::Timestamp(unit, _),
+                ArrowType::Timestamp(TimeUnit::Microsecond, tz),
+            ) = (array.data_type(), &expected)
+            {
+                let unit = *unit;
+                timestamp_to_micros(&array, &unit, tz.clone())
             } else if castable(array.data_type(), &expected) {
                 cast_with_options(&array, &expected, &strict())
                     .map_err(|e| LeafError::corrupt(format!("cannot convert column: {e}")))
@@ -430,9 +550,82 @@ mod tests {
         );
     }
 
+    fn micros(a: &ArrayRef) -> Vec<Option<i64>> {
+        use arrow_array::cast::AsArray;
+        a.as_primitive::<arrow_array::types::TimestampMicrosecondType>()
+            .iter()
+            .collect()
+    }
+
+    #[test]
+    fn timestamps_convert_exactly_or_fail_closed() {
+        use arrow_array::{
+            TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
+        };
+        let ts = DataType::TIMESTAMP;
+        let mode = ColumnMappingModeV1::None;
+        // Exact nanosecond multiples, including negatives and nulls, divide exactly.
+        let ns: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![
+            Some(1_000),
+            Some(-2_000),
+            Some(0),
+            None,
+            Some(-1_000_000),
+        ]));
+        let out = conform(ns, &ts, &ts, &mode).unwrap();
+        assert_eq!(
+            out.data_type(),
+            &ArrowType::Timestamp(TimeUnit::Microsecond, Some(UTC.into()))
+        );
+        assert_eq!(
+            micros(&out),
+            vec![Some(1), Some(-2), Some(0), None, Some(-1_000)]
+        );
+        // Sub-microsecond values would truncate: rejected, positive and negative.
+        for v in [1_001i64, 1, -1, -1_001, 999] {
+            let ns: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![Some(2_000), Some(v)]));
+            let e = conform(ns, &ts, &ts, &mode).unwrap_err();
+            assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::Corrupt, "{v}");
+        }
+        // Arrow's own cast would have truncated 1_001 ns to 1 us even with safe: false.
+        let ns: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![1_001]));
+        let truncated = cast_with_options(&ns, &arrow_type(&ts).unwrap(), &strict()).unwrap();
+        assert_eq!(micros(&truncated), vec![Some(1)]);
+        // Coarser units scale up, with overflow checked.
+        let ms: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![
+            Some(1),
+            Some(-1),
+            None,
+        ]));
+        assert_eq!(
+            micros(&conform(ms, &ts, &ts, &mode).unwrap()),
+            vec![Some(1_000), Some(-1_000), None]
+        );
+        let s: ArrayRef = Arc::new(TimestampSecondArray::from(vec![2]));
+        assert_eq!(
+            micros(&conform(s, &ts, &ts, &mode).unwrap()),
+            vec![Some(2_000_000)]
+        );
+        let s: ArrayRef = Arc::new(TimestampSecondArray::from(vec![i64::MAX]));
+        assert_eq!(
+            conform(s, &ts, &ts, &mode).unwrap_err().kind,
+            axon_scan_task::LeafErrorKindV1::Corrupt
+        );
+        // timestamp_ntz keeps no zone.
+        let ntz = DataType::TIMESTAMP_NTZ;
+        let ns: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![3_000]));
+        let out = conform(ns, &ntz, &ntz, &mode).unwrap();
+        assert_eq!(
+            out.data_type(),
+            &ArrowType::Timestamp(TimeUnit::Microsecond, None)
+        );
+        assert_eq!(micros(&out), vec![Some(3)]);
+    }
+
     #[test]
     fn casts_are_whitelisted() {
         use ArrowType::*;
+        assert!(!castable(&Date64, &Date32));
         // Narrower-or-equal integer storage only; widening is type widening (unsupported).
         assert!(castable(&Int32, &Int8));
         assert!(!castable(&Int32, &Int64));
@@ -440,7 +633,8 @@ mod tests {
         assert!(!castable(&Decimal128(5, 2), &Decimal128(10, 2)));
         assert!(!castable(&Date32, &Timestamp(TimeUnit::Microsecond, None)));
         assert!(castable(&Decimal64(10, 2), &Decimal128(10, 2)));
-        assert!(castable(
+        // Timestamps never use Arrow's (truncating) cast; see timestamp_to_micros.
+        assert!(!castable(
             &Timestamp(TimeUnit::Nanosecond, None),
             &Timestamp(TimeUnit::Microsecond, Some(UTC.into()))
         ));
