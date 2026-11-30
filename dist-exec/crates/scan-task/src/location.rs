@@ -1,0 +1,274 @@
+//! Table-root and Delta file location rules shared by coordinators and leaves.
+//!
+//! Paths are decoded exactly once. Returned URLs use canonical percent encoding, and object keys
+//! contain the decoded full path without the leading slash (including the table-root segments).
+//! Absolute files and `p` deletion vectors outside the table root are valid in Delta (for example,
+//! shallow clones) but unsupported in M1. Root folders containing `?` or `#` are also unsupported.
+use crate::{DeletionVectorDescriptorV1, DvStorageTypeV1};
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LocationError {
+    #[error("invalid location: {0}")]
+    Invalid(String),
+    #[error("location uses a different scheme or authority")]
+    CrossStore,
+    #[error("location is not strictly below the table root")]
+    OutsideRoot,
+}
+
+/// A canonical absolute URL and its once-decoded object-store key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLocation {
+    pub url: String,
+    pub object_key: String,
+}
+
+/// A table root validated before any path normalization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRoot {
+    scheme: String,
+    authority: String,
+    segments: Vec<String>,
+}
+
+fn invalid(message: &str) -> LocationError {
+    LocationError::Invalid(message.into())
+}
+
+fn scheme_prefix(input: &str) -> Option<(&str, &str)> {
+    let first = input.split('/').next().unwrap_or("");
+    let colon = first.find(':')?;
+    let scheme = &first[..colon];
+    if !scheme
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_alphabetic)
+        || !scheme
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some((scheme, &input[colon + 1..]))
+}
+
+fn split_url(url: &str) -> Result<(&str, &str, &str), LocationError> {
+    let (scheme, rest) = scheme_prefix(url).ok_or_else(|| invalid("expected an absolute URL"))?;
+    let (authority, path) = if let Some(rest) = rest.strip_prefix("//") {
+        rest.split_at(rest.find('/').unwrap_or(rest.len()))
+    } else if scheme.eq_ignore_ascii_case("file") && rest.starts_with('/') {
+        ("", rest)
+    } else {
+        return Err(invalid("URL requires an authority"));
+    };
+    if (authority.is_empty() && !scheme.eq_ignore_ascii_case("file"))
+        || authority
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '?' | '#' | '\\'))
+    {
+        return Err(invalid("invalid URL authority"));
+    }
+    let authority =
+        if scheme.eq_ignore_ascii_case("file") && authority.eq_ignore_ascii_case("localhost") {
+            ""
+        } else {
+            authority
+        };
+    Ok((scheme, authority, path))
+}
+
+fn decode_segment(segment: &str) -> Result<String, LocationError> {
+    let bytes = segment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = |b: u8| -> Option<u8> {
+                match b {
+                    b'0'..=b'9' => Some(b - b'0'),
+                    b'a'..=b'f' => Some(b - b'a' + 10),
+                    b'A'..=b'F' => Some(b - b'A' + 10),
+                    _ => None,
+                }
+            };
+            let (Some(a), Some(b)) = (
+                bytes.get(i + 1).and_then(|b| hex(*b)),
+                bytes.get(i + 2).and_then(|b| hex(*b)),
+            ) else {
+                return Err(invalid("invalid percent escape"));
+            };
+            decoded.push(a * 16 + b);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(decoded).map_err(|_| invalid("path is not UTF-8"))?;
+    if decoded.is_empty()
+        || decoded == "."
+        || decoded == ".."
+        || decoded.contains(['/', '\\', '?', '#'])
+        || decoded.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(invalid("empty, dot, or forbidden path segment"));
+    }
+    Ok(decoded)
+}
+
+fn segments(path: &str) -> Result<Vec<String>, LocationError> {
+    path.split('/').map(decode_segment).collect()
+}
+
+fn encode_segment(segment: &str) -> String {
+    use std::fmt::Write;
+    let mut encoded = String::new();
+    for b in segment.bytes() {
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+            )
+        {
+            encoded.push(char::from(b));
+        } else {
+            write!(encoded, "%{b:02X}").expect("writing to String cannot fail");
+        }
+    }
+    encoded
+}
+
+impl TableRoot {
+    /// Validate the root's original spelling, including at most one trailing slash.
+    pub fn parse(root_uri: &str) -> Result<Self, LocationError> {
+        let (scheme, authority, path) = split_url(root_uri)?;
+        let body = path.strip_prefix('/').unwrap_or(path);
+        let body = body.strip_suffix('/').unwrap_or(body);
+        let parts = if body.is_empty() {
+            if path.len() > 1 {
+                return Err(invalid("multiple root slashes"));
+            }
+            Vec::new()
+        } else {
+            segments(body)?
+        };
+        Ok(Self {
+            scheme: scheme.to_ascii_lowercase(),
+            authority: authority.into(),
+            segments: parts,
+        })
+    }
+
+    /// Resolve a relative encoded path or an absolute URL strictly below this root.
+    pub fn resolve_file(&self, path: &str) -> Result<ResolvedLocation, LocationError> {
+        let parts = if scheme_prefix(path).is_some() || path.contains("://") {
+            let (scheme, authority, path) = split_url(path)?;
+            if !scheme.eq_ignore_ascii_case(&self.scheme) || authority != self.authority {
+                return Err(LocationError::CrossStore);
+            }
+            let body = path.strip_prefix('/').unwrap_or(path);
+            let parts = segments(body)?;
+            if parts.len() <= self.segments.len() || !parts.starts_with(&self.segments) {
+                return Err(LocationError::OutsideRoot);
+            }
+            parts
+        } else {
+            if path.starts_with('/') {
+                return Err(invalid("relative path starts with slash"));
+            }
+            let mut parts = self.segments.clone();
+            parts.extend(segments(path)?);
+            parts
+        };
+        let object_key = parts.join("/");
+        let encoded = parts
+            .iter()
+            .map(|s| encode_segment(s))
+            .collect::<Vec<_>>()
+            .join("/");
+        Ok(ResolvedLocation {
+            url: format!("{}://{}/{}", self.scheme, self.authority, encoded),
+            object_key,
+        })
+    }
+
+    /// Resolve an external deletion vector; inline vectors have no location.
+    pub fn resolve_deletion_vector(
+        &self,
+        dv: &DeletionVectorDescriptorV1,
+    ) -> Result<Option<ResolvedLocation>, LocationError> {
+        match dv.storage_type {
+            DvStorageTypeV1::Inline => Ok(None),
+            DvStorageTypeV1::AbsolutePath => {
+                if scheme_prefix(&dv.path_or_inline_dv).is_none() {
+                    return Err(invalid("absolute deletion vector requires a URL"));
+                }
+                self.resolve_file(&dv.path_or_inline_dv).map(Some)
+            }
+            DvStorageTypeV1::Uuid => {
+                let text = &dv.path_or_inline_dv;
+                let split = text
+                    .len()
+                    .checked_sub(20)
+                    .ok_or_else(|| invalid("UUID Z85 suffix is too short"))?;
+                let (prefix, encoded) = (
+                    text.get(..split)
+                        .ok_or_else(|| invalid("invalid UUID boundary"))?,
+                    text.get(split..)
+                        .ok_or_else(|| invalid("invalid UUID boundary"))?,
+                );
+                if !prefix.is_empty() {
+                    for part in segments(prefix)? {
+                        if part.contains(':') {
+                            return Err(invalid("colon in deletion vector prefix"));
+                        }
+                    }
+                }
+                const ALPHABET: &[u8; 85] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+                let mut uuid = [0u8; 16];
+                for (i, chunk) in encoded.as_bytes().chunks_exact(5).enumerate() {
+                    let mut n = 0u64;
+                    for c in chunk {
+                        let digit = ALPHABET
+                            .iter()
+                            .position(|v| v == c)
+                            .ok_or_else(|| invalid("invalid Z85 character"))?;
+                        n = n * 85 + digit as u64;
+                    }
+                    let n = u32::try_from(n).map_err(|_| invalid("Z85 group overflow"))?;
+                    uuid[i * 4..i * 4 + 4].copy_from_slice(&n.to_be_bytes());
+                }
+                let hex = uuid.iter().map(|b| format!("{b:02x}")).collect::<String>();
+                let file = format!(
+                    "deletion_vector_{}-{}-{}-{}-{}.bin",
+                    &hex[..8],
+                    &hex[8..12],
+                    &hex[12..16],
+                    &hex[16..20],
+                    &hex[20..]
+                );
+                let path = if prefix.is_empty() {
+                    file
+                } else {
+                    format!("{prefix}/{file}")
+                };
+                self.resolve_file(&path).map(Some)
+            }
+        }
+    }
+}
