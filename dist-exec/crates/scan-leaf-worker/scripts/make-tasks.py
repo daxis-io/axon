@@ -29,7 +29,7 @@ for directory in dirs:
     task = {'contract_version': 1, 'query_id': 'smoke', 'task_id': name, 'attempt': 0,
         'table': {'root_uri': root, 'snapshot_version': 0, 'column_mapping_mode': 'None', 'reader_features': protocol.get('readerFeatures', [])},
         'physical_schema': schema, 'logical_schema': schema, 'physical_predicate': None,
-        'files': [{'path': root + add['path'], 'size': add['size'], 'modification_time': add['modificationTime'],
+        'files': [{'path': add['path'] if name == 'table-without-dv-small' else root + add['path'], 'size': add['size'], 'modification_time': add['modificationTime'],
                    'num_records': json.loads(add['stats'])['numRecords'], 'partition_values': add['partitionValues'],
                    'deletion_vector': dv, 'transform': None, 'row_groups': groups}],
         'projection': [column], 'residual_filter': None,

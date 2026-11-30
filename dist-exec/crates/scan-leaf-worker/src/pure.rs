@@ -15,6 +15,27 @@ mod tests {
         assert_eq!(key("s3://bucket/", "s3://bucket/bad%zz"), None);
     }
     #[test]
+    fn canonical_partition_paths_decode_once_and_stay_under_prefix() {
+        assert_eq!(
+            key(
+                "s3://bucket/table%3A2026/",
+                "s3://bucket/table:2026/part%20one/data.parquet"
+            ),
+            Some("table:2026/part one/data.parquet".into())
+        );
+        assert_eq!(
+            key(
+                "s3://bucket/table%3A2026/",
+                "s3://bucket/table:2026-evil/file"
+            ),
+            None
+        );
+        assert_eq!(
+            key("s3://bucket/", "s3://bucket/part%2520one/file"),
+            Some("part%20one/file".into())
+        );
+    }
+    #[test]
     fn secrets_body_limits_and_gate() {
         assert!(secret_eq(b"secret", b"secret"));
         assert!(!secret_eq(b"secret", b"secreT"));
@@ -34,39 +55,14 @@ mod tests {
 use std::cell::{Cell, RefCell};
 
 pub fn key(prefix: &str, location: &str) -> Option<String> {
-    if !valid_prefix(prefix) {
+    if !valid_prefix(prefix) || !(location.starts_with("s3://") || location.starts_with("r2://")) {
         return None;
     }
-    let rest = location.strip_prefix(prefix)?;
-    let authority_end = prefix.find("://")? + 3;
-    if prefix[authority_end..].starts_with('/') || prefix[authority_end..].is_empty() {
-        return None;
-    }
-    let path = &location[authority_end..];
-    let path = path.split_once('/')?.1;
-    if rest.contains(['?', '#', '\\']) || rest.is_empty() {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(path.len());
-    let mut chars = path.bytes();
-    while let Some(c) = chars.next() {
-        if c == b'%' {
-            let hi = (chars.next()? as char).to_digit(16)?;
-            let lo = (chars.next()? as char).to_digit(16)?;
-            bytes.push((hi * 16 + lo) as u8);
-        } else {
-            bytes.push(c);
-        }
-    }
-    let decoded = String::from_utf8(bytes).ok()?;
-    if decoded
-        .split('/')
-        .any(|p| p.is_empty() || p == "." || p == "..")
-        || decoded.contains(['\\', '\0'])
-    {
-        return None;
-    }
-    Some(decoded)
+    axon_scan_task::location::TableRoot::parse(prefix)
+        .ok()?
+        .resolve_file(location)
+        .ok()
+        .map(|location| location.object_key)
 }
 
 pub fn secret_eq(expected: &[u8], actual: &[u8]) -> bool {
@@ -83,16 +79,13 @@ pub fn valid_prefix(prefix: &str) -> bool {
     let Some(rest) = rest else {
         return false;
     };
-    if !rest.ends_with('/') || rest.contains(['?', '#', '\\', '%', '@', ':']) {
-        return false;
-    }
-    let mut parts = rest.split('/');
-    let bucket = parts.next().unwrap_or_default();
-    !bucket.is_empty()
-        && parts.clone().next_back() == Some("")
-        && parts.all(|p| p != "." && p != "..")
-        && !rest.contains("//")
+    let authority = rest.split('/').next().unwrap_or_default();
+    prefix.ends_with('/')
+        && !authority.is_empty()
+        && !authority.contains(['@', ':', '%'])
+        && axon_scan_task::location::TableRoot::parse(prefix).is_ok()
 }
+
 pub fn body_length_ok(length: Option<&str>, max: usize) -> bool {
     length.is_none_or(|s| s.parse::<usize>().is_ok_and(|n| n <= max))
 }
