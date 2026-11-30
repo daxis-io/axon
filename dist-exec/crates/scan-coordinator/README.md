@@ -34,12 +34,17 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    segments, more than one trailing `/` and an encoded `/` (`%2F`) are `InvalidRequest`, never
    normalised. A local path (absolute, or relative to the current directory) becomes
    `file:///` plus its segments, each percent-encoded and otherwise unchanged (see
-   `table_root_uri`): no `..` resolution, no symlink canonicalisation. Every `add.path` goes
+   `table_root_uri`): no `..` resolution and trailing slashes kept, so `/t` and `/t/` are
+   accepted while `/t//` and `/t///` are not. A local root is then canonicalised **once**
+   (symlinks resolved), re-validated, and that single root is what the kernel replays, what
+   footers are read from and what tasks carry; after log replay the planner checks the kernel
+   resolved the same root, so a symlink retargeted mid-plan cannot mix two tables. Every `add.path` goes
    through `TableRoot::resolve_file` and every deletion vector through
    `resolve_deletion_vector` before any footer read: another scheme or authority is
-   `PlanError::CrossStorePath`; anything outside the root or invalid (dot or empty segments,
+   `PlanError::CrossStorePath` and anything outside the root or invalid (dot or empty segments,
    decoded `/`, `\`, NUL, `?` or `#`, a relative `p` vector, an unsafe `u` prefix) is
-   `PlanError::PathOutsideTableRoot`. `FileTaskV1.path` is `ResolvedLocation.url` (canonical,
+   `PlanError::PathOutsideTableRoot`; both mean the table is **unsupported in Milestone 1**
+   (for example a `SHALLOW CLONE` whose files live in its source table). `FileTaskV1.path` is `ResolvedLocation.url` (canonical,
    percent-encoded); footers are read at its `object_key`.
 5. Each footer is read with a suffix range request sized from `add.size` (no HEAD), using the
    Parquet metadata push decoder. Row groups give `num_rows`, file-relative `first_row_index` and

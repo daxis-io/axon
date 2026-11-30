@@ -162,19 +162,28 @@ pub enum PlanError {
     Kernel(#[from] KernelError),
     #[error("invalid Delta log: {0}")]
     InvalidLog(String),
-    /// A data file or deletion vector names another object store than the table root: the
-    /// scheme differs (case-insensitively) or the authority differs as written (userinfo, host
-    /// case or an explicit port all count). Milestone 1 plans only same-store files.
-    #[error("{path} is outside the store of table root {table_root}: {reason}")]
+    /// **Unsupported in Milestone 1:** a data file or deletion vector names another object store
+    /// than the table root (another scheme, compared case-insensitively, or another authority
+    /// as written), as tables made with `SHALLOW CLONE` or imported files can. Raised before any
+    /// footer read.
+    #[error(
+        "{path} is outside the store of table root {table_root} ({reason}); files outside the \
+         table root (e.g. SHALLOW CLONE) are unsupported in Milestone 1"
+    )]
     CrossStorePath {
         path: String,
         reason: String,
         table_root: String,
     },
-    /// A data file or deletion vector is not a valid location strictly below the table root
-    /// under `axon_scan_task::location` (for example dot or empty segments, decoded `/`, `\`,
-    /// NUL, `?` or `#`, or a relative `p` vector). Raised before any footer read.
-    #[error("{path} is not strictly below table root {table_root}: {reason}")]
+    /// **Unsupported in Milestone 1:** a data file or deletion vector is not a valid location
+    /// strictly below the table root under `axon_scan_task::location`: it lives elsewhere in
+    /// the same store (e.g. a `SHALLOW CLONE` pointing at its source table) or is not canonical
+    /// (dot or empty segments, decoded `/`, `\`, NUL, `?` or `#`, a relative `p` vector).
+    /// Raised before any footer read.
+    #[error(
+        "{path} is not a valid location strictly below table root {table_root} ({reason}); \
+         files outside the table root (e.g. SHALLOW CLONE) are unsupported in Milestone 1"
+    )]
     PathOutsideTableRoot {
         path: String,
         reason: String,
@@ -389,6 +398,15 @@ fn resolve(
         builder = builder.at_version(version);
     }
     let snapshot = builder.build(engine).map_err(snapshot_error)?;
+    // Log replay must have used the same root as footer reads and tasks will.
+    let root = parse_root(table_uri)?;
+    let kernel_root = snapshot.table_root().as_str();
+    if TableRoot::parse(kernel_root).ok().as_ref() != Some(&root) {
+        return Err(PlanError::InvalidRequest(format!(
+            "the kernel resolved table root {table_uri:?} to {kernel_root:?}; \
+             the root changed while planning"
+        )));
+    }
 
     let config = snapshot.table_configuration();
     let protocol = config.protocol();
@@ -462,7 +480,6 @@ fn resolve(
     for metadata in scan.scan_metadata(engine)? {
         scan_files::collect_batch(&metadata?, &partition_keys, &mut files)?;
     }
-    let root = parse_root(table_uri)?;
     let mut files = files
         .into_iter()
         .map(|file| resolve_file(table_uri, &root, file))
@@ -510,40 +527,69 @@ fn encode_local_segment(segment: &str) -> String {
     encoded
 }
 
-/// The table root URI a scan is planned against, validated on the caller's original spelling
-/// with [`TableRoot::parse`] before any `Url` parsing or normalisation.
+/// `file:///` plus the segments of the absolute local `path`, each percent-encoded and otherwise
+/// unchanged: `.`/`..` are not resolved and empty segments (repeated or trailing `/`) are kept,
+/// so [`TableRoot::parse`] judges the path exactly as spelled.
+fn local_path_uri(path: &str) -> String {
+    let body = path.strip_prefix('/').unwrap_or(path);
+    let segments: Vec<String> = body.split('/').map(encode_local_segment).collect();
+    format!("file:///{}", segments.join("/"))
+}
+
+/// The table root URI a scan is planned against. Log replay, footer reads and every emitted task
+/// use exactly this root.
 ///
-/// A `scheme://` URI is used exactly as written (plus one trailing `/` if it has none). A local
-/// path (absolute, or relative to the current directory) becomes `file:///` followed by its
-/// segments, each percent-encoded and otherwise unchanged: `.`/`..` are not resolved, symlinks
-/// are not followed, and repeated `/` are not collapsed, so a path with dot or empty segments is
-/// rejected rather than normalised. Errors are [`PlanError::InvalidRequest`].
+/// 1. The caller's original spelling is validated with [`TableRoot::parse`] before any `Url`
+///    parsing or normalisation. A `scheme://` URI is taken as written. A local path (absolute,
+///    or relative to the current directory) becomes `file:///` plus its percent-encoded
+///    segments, keeping dot segments and repeated or trailing `/`, so `/t/../u`, `/t//u` and
+///    `/t//` are rejected rather than normalised (`/t` and `/t/` are accepted).
+/// 2. A local root (`file` scheme, empty or `localhost` authority) is then canonicalised
+///    **once**: symlinks are resolved here, the canonical path is re-encoded and validated, and
+///    that URL is what the kernel, the footer reader and the tasks see. The kernel canonicalises
+///    local roots too; planning checks that it resolved the same root (see `resolve`), so a
+///    symlink retargeted mid-plan cannot mix one table's log with another table's files.
+///
+/// The result ends in exactly one `/`. Errors are [`PlanError::InvalidRequest`].
 pub fn table_root_uri(table_uri: &str) -> Result<String, PlanError> {
     let invalid =
         |reason: String| PlanError::InvalidRequest(format!("table root {table_uri:?}: {reason}"));
-    let mut uri = if table_uri.contains("://") {
+    let original = if table_uri.contains("://") {
         table_uri.to_string()
+    } else if table_uri.starts_with('/') {
+        local_path_uri(table_uri)
     } else {
-        let absolute = if table_uri.starts_with('/') {
-            table_uri.to_string()
-        } else {
-            let cwd = std::env::current_dir()
-                .map_err(|e| invalid(format!("no current directory: {e}")))?;
-            let cwd = cwd
-                .to_str()
-                .ok_or_else(|| invalid("current directory is not UTF-8".into()))?;
-            format!("{}/{table_uri}", cwd.trim_end_matches('/'))
-        };
-        let body = &absolute[1..];
-        let body = body.strip_suffix('/').unwrap_or(body);
-        if body.is_empty() {
-            "file:///".to_string()
-        } else {
-            let segments: Vec<String> = body.split('/').map(encode_local_segment).collect();
-            format!("file:///{}", segments.join("/"))
-        }
+        let cwd =
+            std::env::current_dir().map_err(|e| invalid(format!("no current directory: {e}")))?;
+        let cwd = cwd
+            .to_str()
+            .ok_or_else(|| invalid("current directory is not UTF-8".into()))?;
+        local_path_uri(&format!("{}/{table_uri}", cwd.trim_end_matches('/')))
     };
-    TableRoot::parse(&uri).map_err(|e| invalid(e.to_string()))?;
+    let root = TableRoot::parse(&original).map_err(|e| invalid(e.to_string()))?;
+    let (scheme, rest) = original.split_once("://").unwrap_or_default();
+    let authority = rest.split('/').next().unwrap_or_default();
+    let local =
+        scheme.eq_ignore_ascii_case("file") && matches!(authority, "" | "localhost" | "LOCALHOST");
+    let mut uri = if local {
+        // The decoded root path, through the contract's own decoding: the object key of a
+        // placeholder child, without the placeholder.
+        let key = root
+            .resolve_file("_")
+            .map_err(|e| invalid(e.to_string()))?
+            .object_key;
+        let path = format!("/{}", key.strip_suffix('_').unwrap_or(&key));
+        let canonical = std::fs::canonicalize(&path)
+            .map_err(|e| invalid(format!("cannot resolve local root {path:?}: {e}")))?;
+        let canonical = canonical
+            .to_str()
+            .ok_or_else(|| invalid("canonical local root is not UTF-8".into()))?;
+        let uri = local_path_uri(canonical);
+        TableRoot::parse(&uri).map_err(|e| invalid(format!("canonical root {uri:?}: {e}")))?;
+        uri
+    } else {
+        original
+    };
     if !uri.ends_with('/') {
         uri.push('/');
     }
