@@ -3,9 +3,9 @@ mod pure;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
-    use super::pure::{clamp, key, secret_eq, within_limit, Gate};
-    use axon_scan_leaf::{Bytes, Clock, IoError, RangeFuture, RangeReader};
-    use axon_scan_task::{LeafResultV1, ScanTaskV1};
+    use super::pure::{body_chunk_ok, body_length_ok, clamp, key, secret_eq, Config, Gate};
+    use axon_scan_leaf::{Bytes, Clock, IoError, RangeFuture, RangeReader, TaskRejected};
+    use axon_scan_task::{DecodeError, ScanTaskV1};
     use futures::StreamExt;
     use std::{ops::Range, rc::Rc};
     use worker::*;
@@ -56,25 +56,13 @@ mod worker_impl {
             js_sys::Date::now() as u64
         }
     }
-    async fn execute(task: &ScanTaskV1, reader: &R2Reader) -> LeafResultV1 {
-        axon_scan_leaf::execute_task(task, reader, &WallClock).await
-    }
-    fn positive<T: std::str::FromStr + PartialOrd + Default>(
-        env: &Env,
-        name: &str,
-        default: T,
-    ) -> Option<T> {
-        match env.var(name) {
-            Ok(v) => v
-                .to_string()
-                .parse::<T>()
-                .ok()
-                .filter(|v| *v > T::default()),
-            Err(_) => Some(default),
-        }
-    }
     fn error(status: u16, code: &str) -> Result<Response> {
         Ok(Response::from_json(&serde_json::json!({"error": code}))?.with_status(status))
+    }
+    fn method_not_allowed(allow: &str) -> Result<Response> {
+        let mut response = error(405, "method_not_allowed")?;
+        response.headers_mut().set("Allow", allow)?;
+        Ok(response)
     }
     #[event(fetch)]
     async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
@@ -86,80 +74,102 @@ mod worker_impl {
             return if req.method() == Method::Get {
                 Response::ok("ok")
             } else {
-                error(405, "method_not_allowed")
+                method_not_allowed("GET")
             };
         }
         if req.method() != Method::Post {
-            return error(405, "method_not_allowed");
+            return method_not_allowed("POST");
         }
         let secret = match env.secret("LEAF_SHARED_SECRET") {
             Ok(s) if !s.to_string().is_empty() => s.to_string(),
             _ => return error(503, "secret_not_configured"),
         };
-        let supplied = req
-            .headers()
-            .get("x-leaf-shared-secret")?
-            .unwrap_or_default();
+        let supplied = match req.headers().get("x-leaf-shared-secret") {
+            Ok(value) => value.unwrap_or_default(),
+            Err(_) => return error(400, "invalid_task_json"),
+        };
         if !secret_eq(secret.as_bytes(), supplied.as_bytes()) {
             return error(401, "unauthorized");
         }
-        let max_concurrent = match positive(&env, "MAX_CONCURRENT_SCANS", 1usize) {
-            Some(v) => v,
+        let prefix = env.var("TABLE_URI_PREFIX").ok().map(|v| v.to_string());
+        let concurrency = env.var("MAX_CONCURRENT_SCANS").ok().map(|v| v.to_string());
+        let ceiling = env.var("MAX_BUFFERED_BYTES").ok().map(|v| v.to_string());
+        let lease = env.var("MAX_SCAN_LEASE_MS").ok().map(|v| v.to_string());
+        let config = match Config::parse(
+            prefix.as_deref(),
+            concurrency.as_deref(),
+            ceiling.as_deref(),
+            lease.as_deref(),
+        ) {
+            Some(c) => c,
             None => return error(503, "invalid_config"),
         };
-        let ceiling = match positive(&env, "MAX_BUFFERED_BYTES", 16 * 1024 * 1024u64) {
-            Some(v) => v,
-            None => return error(503, "invalid_config"),
-        };
-        if ceiling < max_concurrent as u64 {
-            return error(503, "invalid_config");
-        }
         let gate = GATE.with(Rc::clone);
-        let _permit = match gate.acquire(max_concurrent) {
+        let expires_at = WallClock.now_ms().saturating_add(config.lease_ms);
+        let _permit = match gate.acquire(config.concurrency, WallClock.now_ms(), config.lease_ms) {
             Some(p) => p,
             None => {
-                let headers = Headers::new();
-                headers.set("Retry-After", "1")?;
-                return Ok(error(503, "busy")?.with_headers(headers));
+                let mut response = error(503, "busy")?;
+                response.headers_mut().set("Retry-After", "1")?;
+                return Ok(response);
             }
         };
-        if let Some(length) = req.headers().get("content-length")? {
-            if length
-                .parse::<usize>()
-                .map_or(true, |n| !within_limit(n, MAX_BODY))
-            {
-                return error(413, "body_too_large");
-            }
+        let length = match req.headers().get("content-length") {
+            Ok(v) => v,
+            Err(_) => return error(400, "invalid_task_json"),
+        };
+        if !body_length_ok(length.as_deref(), MAX_BODY) {
+            return error(413, "body_too_large");
         }
-        let mut stream = req.stream()?;
+        let mut stream = match req.stream() {
+            Ok(stream) => stream,
+            Err(_) => return error(400, "invalid_task_json"),
+        };
         let mut body = Vec::new();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            if !within_limit(body.len().saturating_add(chunk.len()), MAX_BODY) {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(_) => return error(400, "invalid_task_json"),
+            };
+            if !body_chunk_ok(body.len(), chunk.len(), MAX_BODY) {
                 return error(413, "body_too_large");
             }
             body.extend_from_slice(&chunk);
         }
-        let mut task = match std::str::from_utf8(&body)
-            .ok()
-            .and_then(|s| ScanTaskV1::from_json(s).ok())
-        {
-            Some(t) => t,
-            None => return error(400, "invalid_task_json"),
+        let json = match std::str::from_utf8(&body) {
+            Ok(json) => json,
+            Err(_) => return error(400, "invalid_task_json"),
         };
+        let mut task = match ScanTaskV1::from_json(json) {
+            Ok(task) => task,
+            Err(DecodeError::UnsupportedVersion(_)) => {
+                return error(400, "unsupported_contract_version")
+            }
+            Err(_) => return error(400, "invalid_task_json"),
+        };
+        let remaining = expires_at.saturating_sub(WallClock.now_ms());
+        if remaining == 0 {
+            return error(503, "lease_expired");
+        }
+        task.limits.deadline_ms = clamp(task.limits.deadline_ms, remaining);
         task.limits.max_buffered_bytes = clamp(
             task.limits.max_buffered_bytes,
-            ceiling / max_concurrent as u64,
+            config.ceiling / config.concurrency as u64,
         );
-        let prefix = match env.var("TABLE_URI_PREFIX") {
-            Ok(v) => v.to_string(),
-            Err(_) => return error(503, "invalid_config"),
-        };
         let bucket = match env.bucket("TABLES") {
             Ok(b) => b,
             Err(_) => return error(503, "invalid_config"),
         };
-        let result = execute(&task, &R2Reader { bucket, prefix }).await;
-        Response::from_json(&result)
+        let reader = R2Reader {
+            bucket,
+            prefix: config.prefix,
+        };
+        match axon_scan_leaf::execute_task(&task, &reader, &WallClock).await {
+            Ok(result) => Response::from_json(&result),
+            Err(TaskRejected::UnsupportedVersion(_)) => error(400, "unsupported_contract_version"),
+            Err(TaskRejected::EmptyQueryId | TaskRejected::EmptyTaskId) => {
+                error(400, "invalid_task_identity")
+            }
+        }
     }
 }
