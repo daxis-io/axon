@@ -1,0 +1,46 @@
+[package]
+name = "axon-scan-leaf"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Leaf executor for ScanTaskV1: Parquet + Delta deletion vectors + partial aggregation, native and wasm32."
+
+[features]
+default = []
+# Native-only helpers: an object_store-backed RangeReader and a std::time-backed Clock.
+# Never enable on wasm32-unknown-unknown (std::time panics there).
+native = ["dep:object_store"]
+
+[dependencies]
+axon-scan-task = { path = "../scan-task" }
+delta_kernel.workspace = true
+arrow-arith.workspace = true
+arrow-array.workspace = true
+arrow-buffer.workspace = true
+arrow-cast.workspace = true
+arrow-ipc.workspace = true
+arrow-ord.workspace = true
+arrow-schema.workspace = true
+arrow-select.workspace = true
+parquet.workspace = true
+bytes.workspace = true
+futures.workspace = true
+roaring.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+object_store = { workspace = true, optional = true }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+uuid.workspace = true
+getrandom.workspace = true
+
+# Native-only: the kernel default engine is the independent test oracle and does not build on wasm.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Self-dependency so integration tests exercise the `native` feature under plain `cargo test`.
+axon-scan-leaf = { path = ".", features = ["native"] }
+delta_kernel_default_engine.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[[example]]
+name = "wasm_probe"
+crate-type = ["cdylib"]

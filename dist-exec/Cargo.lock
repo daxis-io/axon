@@ -405,6 +405,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-dist-harness"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-cast",
+ "arrow-schema",
+ "axon-scan-coordinator",
+ "axon-scan-leaf",
+ "axon-scan-reducer",
+ "axon-scan-task",
+ "datafusion",
+ "delta_kernel",
+ "delta_kernel_default_engine",
+ "futures",
+ "object_store",
+ "parquet",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "axon-kernel-wasm-check"
 version = "0.1.0"
 dependencies = [
@@ -455,6 +478,53 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "axon-scan-leaf"
+version = "0.1.0"
+dependencies = [
+ "arrow-arith",
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-cast",
+ "arrow-ipc",
+ "arrow-ord",
+ "arrow-schema",
+ "arrow-select",
+ "axon-scan-leaf",
+ "axon-scan-task",
+ "base64",
+ "bytes",
+ "delta_kernel",
+ "delta_kernel_default_engine",
+ "futures",
+ "getrandom 0.3.4",
+ "object_store",
+ "parquet",
+ "roaring",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "axon-scan-reducer"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-cast",
+ "arrow-ipc",
+ "arrow-schema",
+ "arrow-select",
+ "axon-scan-task",
+ "base64",
+ "blake3",
+ "datafusion-common",
+ "datafusion-functions-aggregate-common",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

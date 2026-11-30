@@ -1,0 +1,32 @@
+//! Leaf executor for `ScanTaskV1`, built for native targets and wasm32-unknown-unknown.
+//!
+//! [`execute_task`] reads only the task's row groups of each Parquet file through a
+//! caller-supplied [`RangeReader`] (ranged GETs only, never HEAD), applies the file's Delta
+//! deletion vector at file-relative row positions before anything else sees the rows,
+//! reconstructs the logical schema (column mapping, partition values), applies the residual
+//! filter, and returns partial aggregates or Arrow IPC rows, all within the task's limits.
+//!
+//! Time comes from an injected [`Clock`]; nothing reachable on wasm32 calls `std::time`.
+//! Feature `native` adds [`ObjectStoreRangeReader`] and [`SystemClock`].
+mod agg;
+mod clock;
+mod dv;
+mod error;
+mod exec;
+mod filter;
+mod io;
+#[cfg(feature = "native")]
+mod native;
+mod plan;
+mod schema;
+
+pub use clock::{Clock, ManualClock};
+pub use error::{LeafError, TaskRejected};
+pub use exec::{
+    execute_task, BATCH_ROWS, COALESCE_MAX_GAP, COALESCE_MAX_LEN, FETCH_CONCURRENCY,
+    FOOTER_PREFETCH,
+};
+pub use io::{Bytes, IoError, MaybeSendSync, MemoryRangeReader, RangeFuture, RangeReader};
+#[cfg(feature = "native")]
+pub use native::{ObjectStoreRangeReader, SystemClock};
+pub use plan::SUPPORTED_READER_FEATURES;
