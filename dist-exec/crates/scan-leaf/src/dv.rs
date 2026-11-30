@@ -92,8 +92,7 @@ pub(crate) fn decode_bitmap(payload: &[u8]) -> Result<RoaringTreemap> {
     }
     let magic = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
     match magic {
-        PORTABLE_MAGIC => RoaringTreemap::deserialize_from(&payload[4..])
-            .map_err(|e| LeafError::corrupt(format!("invalid deletion vector bitmap: {e}"))),
+        PORTABLE_MAGIC => parse_bitmap_array(&payload[4..]),
         NATIVE_MAGIC => Err(LeafError::unsupported(
             "native roaring serialization in deletion vectors",
         )),
@@ -101,6 +100,62 @@ pub(crate) fn decode_bitmap(payload: &[u8]) -> Result<RoaringTreemap> {
             "invalid deletion vector magic {other}"
         ))),
     }
+}
+
+/// Parses Delta's portable `RoaringBitmapArray` (the bytes after the magic) strictly:
+///
+/// ```text
+/// u64 LE   bucket count
+/// repeated: u32 LE high-32 key, then a portable 32-bit RoaringBitmap of the low 32 bits
+/// ```
+///
+/// Keys must be strictly ascending (distinct), the count must fit the payload, and the payload
+/// must be consumed exactly. `RoaringTreemap::deserialize_from` is not used because it accepts a
+/// repeated key (the later bucket silently replaces the earlier one), which would let a crafted
+/// DV with a valid CRC and a matching cardinality resurrect deleted rows. Each 32-bit bitmap is
+/// read with roaring's checked deserializer, which rejects unsorted container keys and
+/// malformed containers.
+pub(crate) fn parse_bitmap_array(data: &[u8]) -> Result<RoaringTreemap> {
+    use std::io::Read as _;
+    let bad = |m: String| LeafError::corrupt(format!("invalid deletion vector bitmap: {m}"));
+    let (count, rest) = match data.split_first_chunk::<8>() {
+        Some((count, rest)) => (u64::from_le_bytes(*count), rest),
+        None => return Err(bad("shorter than its bucket count".into())),
+    };
+    // Every bucket takes at least a 4-byte key and an 8-byte (cookie + size) bitmap header.
+    if count > rest.len() as u64 / 12 {
+        return Err(bad(format!(
+            "{count} buckets cannot fit in {} bytes",
+            rest.len()
+        )));
+    }
+    let mut cursor = std::io::Cursor::new(rest);
+    let mut buckets = Vec::with_capacity(count as usize);
+    let mut last: Option<u32> = None;
+    for _ in 0..count {
+        let mut key = [0u8; 4];
+        cursor
+            .read_exact(&mut key)
+            .map_err(|e| bad(format!("bucket key: {e}")))?;
+        let key = u32::from_le_bytes(key);
+        if last.is_some_and(|l| key <= l) {
+            return Err(bad(format!(
+                "bucket keys are not strictly ascending ({key} after {})",
+                last.unwrap_or_default()
+            )));
+        }
+        last = Some(key);
+        let bitmap = roaring::RoaringBitmap::deserialize_from(&mut cursor)
+            .map_err(|e| bad(format!("bucket {key}: {e}")))?;
+        buckets.push((key, bitmap));
+    }
+    if cursor.position() != rest.len() as u64 {
+        return Err(bad(format!(
+            "{} trailing bytes",
+            rest.len() as u64 - cursor.position()
+        )));
+    }
+    Ok(RoaringTreemap::from_bitmaps(buckets))
 }
 
 /// Parses a stored DV given the bytes starting at its `dataSize` field.
@@ -161,9 +216,13 @@ pub(crate) fn z85_decode(text: &str) -> Result<Vec<u8>, String> {
 }
 
 /// `<random prefix><20-char z85 UUID>` to `<prefix>/deletion_vector_<uuid>.bin` (no prefix: no
-/// directory). The protocol's random prefix is a short alphanumeric directory name; anything
-/// else (separators, `%`, `:`, dots) is rejected so a crafted prefix cannot form an absolute URL,
-/// a traversal or an encoded path.
+/// directory), as the protocol and the kernel derive it. The protocol does not restrict the
+/// prefix's characters (writers use short random strings), so any prefix is accepted that keeps
+/// the derived path a plain relative reference: no `:` (a first segment with `:` parses as a URL
+/// scheme, e.g. `s3:`), no leading `/`, and no `?`, `#`, `\` or NUL. `/` is allowed and makes
+/// nested directories. Dot and empty segments, encoded or not (`..`, `%2e%2e`, `a//b`), and
+/// anything outside the table root are rejected afterwards by `TableRoot::resolve`, which
+/// checks the derived path after strict percent-decoding.
 pub(crate) fn uuid_relative_path(encoded: &str) -> Result<String, String> {
     let bytes = encoded.as_bytes();
     if bytes.len() < 20 {
@@ -174,9 +233,9 @@ pub(crate) fn uuid_relative_path(encoded: &str) -> Result<String, String> {
     let split = bytes.len() - 20;
     let prefix = std::str::from_utf8(&bytes[..split])
         .map_err(|_| "deletion vector path prefix is not UTF-8".to_string())?;
-    if !prefix.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if prefix.starts_with('/') || prefix.contains([':', '?', '#', '\\', '\0']) {
         return Err(format!(
-            "'u' deletion vector prefix {prefix:?} is not alphanumeric"
+            "'u' deletion vector prefix {prefix:?} is not a plain relative path"
         ));
     }
     let uuid_text = std::str::from_utf8(&bytes[split..])
@@ -260,10 +319,115 @@ mod tests {
             "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"
         );
         assert!(uuid_relative_path("short").is_err());
-        for prefix in ["s3://other/", "../", "a/b", "%2e%2e", "a.b", "x:", "/"] {
+        for prefix in [
+            "s3://other/",
+            "s3:",
+            "x:y",
+            "/",
+            "/a",
+            "a?b",
+            "a#b",
+            "a\\b",
+            "a\0b",
+        ] {
             let encoded = format!("{prefix}vBn[lx{{q8@P<9BNH/isA");
-            assert!(uuid_relative_path(&encoded).is_err(), "{prefix}");
+            assert!(uuid_relative_path(&encoded).is_err(), "{prefix:?}");
         }
+    }
+
+    fn u_dv(path: &str) -> DeletionVectorDescriptorV1 {
+        DeletionVectorDescriptorV1 {
+            storage_type: DvStorageTypeV1::Uuid,
+            path_or_inline_dv: format!("{path}vBn[lx{{q8@P<9BNH/isA"),
+            offset: Some(1),
+            size_in_bytes: 36,
+            cardinality: 2,
+        }
+    }
+
+    #[test]
+    fn uuid_prefixes_are_safe_relative_paths_under_the_root() {
+        let root = TableRoot::parse("s3://bucket/t/").unwrap();
+        let file = "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin";
+        for (prefix, dir) in [
+            ("", ""),
+            ("a_b", "a_b/"),
+            ("ab/cd", "ab/cd/"),
+            ("a.b", "a.b/"),
+            ("a%2Fb", "a%2Fb/"),
+        ] {
+            match source(&u_dv(prefix), &root).unwrap() {
+                DvSource::File { location, .. } => {
+                    assert_eq!(location, format!("s3://bucket/t/{dir}{file}"), "{prefix}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        for prefix in [
+            "..", "../", "%2e%2e", "%2E%2e/", "ab/../..", "a//b", ".", "s3:", "s3://x/", "%zz",
+            "%+2",
+        ] {
+            let e = source(&u_dv(prefix), &root).unwrap_err();
+            assert_eq!(
+                e.kind,
+                axon_scan_task::LeafErrorKindV1::InvalidTask,
+                "{prefix}"
+            );
+        }
+    }
+
+    fn bucket(key: u32, values: &[u32]) -> Vec<u8> {
+        let mut out = key.to_le_bytes().to_vec();
+        let bitmap: roaring::RoaringBitmap = values.iter().copied().collect();
+        bitmap.serialize_into(&mut out).unwrap();
+        out
+    }
+
+    fn array(count: u64, buckets: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = count.to_le_bytes().to_vec();
+        buckets.iter().for_each(|b| out.extend_from_slice(b));
+        out
+    }
+
+    #[test]
+    fn bitmap_array_is_parsed_strictly() {
+        // Valid: ascending keys, including a high-32 bucket.
+        let ok = array(2, &[bucket(0, &[1, 7]), bucket(1, &[5])]);
+        let parsed = parse_bitmap_array(&ok).unwrap();
+        assert_eq!(parsed.iter().collect::<Vec<_>>(), vec![1, 7, (1 << 32) + 5]);
+        // Matches roaring's own serialization of the same set.
+        let mut expected = Vec::new();
+        parsed.serialize_into(&mut expected).unwrap();
+        assert_eq!(expected, ok);
+        assert!(parse_bitmap_array(&array(0, &[])).unwrap().is_empty());
+
+        let cases = [
+            (
+                "duplicate key",
+                array(2, &[bucket(0, &[1]), bucket(0, &[2])]),
+            ),
+            (
+                "descending keys",
+                array(2, &[bucket(1, &[1]), bucket(0, &[2])]),
+            ),
+            ("trailing bytes", [ok.clone(), vec![0]].concat()),
+            (
+                "count overrun",
+                array(3, &[bucket(0, &[1]), bucket(1, &[2])]),
+            ),
+            ("huge count", array(u64::MAX, &[bucket(0, &[1])])),
+            ("count under", array(1, &[bucket(0, &[1]), bucket(1, &[2])])),
+            ("truncated bucket", ok[..ok.len() - 1].to_vec()),
+            ("short count", vec![1, 0, 0]),
+        ];
+        for (name, bytes) in cases {
+            let e = parse_bitmap_array(&bytes).unwrap_err();
+            assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::Corrupt, "{name}");
+        }
+        // roaring's own treemap deserializer would have let the duplicate's second bucket win.
+        let dup = array(2, &[bucket(0, &[1]), bucket(0, &[2])]);
+        let lenient = RoaringTreemap::deserialize_from(&dup[..]).unwrap();
+        assert_eq!(lenient.iter().collect::<Vec<_>>(), vec![2]);
     }
 
     #[test]

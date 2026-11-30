@@ -103,6 +103,9 @@ pub(crate) fn compile(task: &ScanTaskV1) -> Result<Plan> {
     let mode = task.table.column_mapping_mode.clone();
     let physical = parse_schema(&task.physical_schema, "physical_schema")?;
     let logical = parse_schema(&task.logical_schema, "logical_schema")?;
+    if mode == ColumnMappingModeV1::Id {
+        crate::schema::check_physical_field_ids(&physical)?;
+    }
     let filter = task
         .residual_filter
         .as_ref()
