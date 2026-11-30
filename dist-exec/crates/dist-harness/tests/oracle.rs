@@ -137,7 +137,16 @@ async fn aggregates_match_kernel_scan_and_datafusion() {
                 let plan = axon_scan_coordinator::plan_scan(&uri, request.clone())
                     .await
                     .unwrap();
-                let ids = plan
+                if size == 1 && table == "multi-rg-dv" {
+                    assert!(plan.stats.split_files > 0);
+                }
+                if size == 1
+                    && grouped
+                    && matches!(table, "basic_partitioned" | "dv-with-columnmapping")
+                {
+                    assert!(plan.tasks.len() > 1);
+                }
+                let ids: std::collections::BTreeSet<_> = plan
                     .tasks
                     .iter()
                     .map(|task| task.task.task_id.clone())
@@ -145,13 +154,15 @@ async fn aggregates_match_kernel_scan_and_datafusion() {
                 let options = HarnessOptions {
                     max_concurrency: 2,
                     fault_injection: FaultInjection {
-                        fail_first: ids,
+                        fail_first: ids.clone(),
+                        duplicate_late: ids,
                         duplicate: plan
                             .tasks
                             .iter()
                             .map(|task| task.task.task_id.clone())
                             .collect(),
                     },
+                    ..HarnessOptions::default()
                 };
                 let (actual, metrics) = run_query(&uri, request, options)
                     .await
@@ -162,13 +173,13 @@ async fn aggregates_match_kernel_scan_and_datafusion() {
                         .schema()
                         .fields()
                         .iter()
-                        .map(|f| f.data_type())
+                        .map(|f| (f.data_type(), f.is_nullable()))
                         .collect::<Vec<_>>(),
                     oracle[0]
                         .schema()
                         .fields()
                         .iter()
-                        .map(|f| f.data_type())
+                        .map(|f| (f.data_type(), f.is_nullable()))
                         .collect::<Vec<_>>(),
                     "{table}"
                 );
@@ -304,7 +315,7 @@ async fn residual_filters_match_datafusion_sql_null_logic() {
                 let plan = axon_scan_coordinator::plan_scan(&uri, request.clone())
                     .await
                     .unwrap();
-                let ids = plan
+                let ids: std::collections::BTreeSet<_> = plan
                     .tasks
                     .iter()
                     .map(|task| task.task.task_id.clone())
@@ -312,13 +323,15 @@ async fn residual_filters_match_datafusion_sql_null_logic() {
                 let options = HarnessOptions {
                     max_concurrency: 2,
                     fault_injection: FaultInjection {
-                        fail_first: ids,
+                        fail_first: ids.clone(),
+                        duplicate_late: ids,
                         duplicate: plan
                             .tasks
                             .iter()
                             .map(|task| task.task.task_id.clone())
                             .collect(),
                     },
+                    ..HarnessOptions::default()
                 };
                 let (actual, _) = run_query(&uri, request, options)
                     .await
@@ -327,4 +340,420 @@ async fn residual_filters_match_datafusion_sql_null_logic() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn row_mode_matches_kernel_datafusion_for_nested_column_mapping() {
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scan-coordinator/tests/data");
+    for (table, columns) in [
+        ("table-with-dv-small", vec!["value"]),
+        ("table-without-dv-small", vec!["value"]),
+        ("basic_partitioned", vec!["letter", "number"]),
+        ("multi-rg-dv", vec!["id", "value"]),
+        ("dv-with-columnmapping", vec!["part", "col1"]),
+        ("v2-checkpoints-parquet-with-sidecars", vec!["id"]),
+        (
+            "table-with-columnmapping-mode-name",
+            vec!["nested_struct", "array_of_structs", "map_of_rows"],
+        ),
+        (
+            "table-with-columnmapping-mode-id",
+            vec!["nested_struct", "array_of_structs", "map_of_rows"],
+        ),
+    ] {
+        let dir = root.join(table).canonicalize().unwrap();
+        let uri = format!("file://{}/", dir.display());
+        let url = delta_kernel::try_parse_uri(&uri).unwrap();
+        let engine = Arc::new(DefaultEngineBuilder::new(store_from_url(&url).unwrap()).build());
+        let snapshot = Snapshot::builder_for(&uri).build(engine.as_ref()).unwrap();
+        let scan = snapshot
+            .clone()
+            .scan_builder()
+            .with_schema(snapshot.schema().project(&columns).unwrap())
+            .build()
+            .unwrap();
+        let batches: Vec<RecordBatch> = scan
+            .execute(engine)
+            .unwrap()
+            .map(|d| RecordBatch::from(*ArrowEngineData::try_from_engine_data(d.unwrap()).unwrap()))
+            .collect();
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "t",
+            Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap()),
+        )
+        .unwrap();
+        let sql = format!(
+            "SELECT {} FROM t",
+            columns
+                .iter()
+                .map(|name| format!("\"{name}\""))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let expected = ctx.sql(&sql).await.unwrap().collect().await.unwrap();
+        for size in [1, 1024, u64::MAX] {
+            let request = ScanRequest {
+                query_id: format!("rows-{table}-{size}"),
+                snapshot_version: None,
+                projection: columns.iter().map(|s| (*s).into()).collect(),
+                predicate: None,
+                aggregate: None,
+                limits: TaskLimitsV1 {
+                    max_buffered_bytes: 64 << 20,
+                    max_groups: 1000,
+                    max_output_bytes: 64 << 20,
+                    deadline_ms: 60_000,
+                },
+                target_task_bytes: size,
+            };
+            let plan = axon_scan_coordinator::plan_scan(&uri, request.clone())
+                .await
+                .unwrap();
+            let ids: std::collections::BTreeSet<_> =
+                plan.tasks.iter().map(|t| t.task.task_id.clone()).collect();
+            let options = HarnessOptions {
+                fault_injection: FaultInjection {
+                    fail_first: ids.clone(),
+                    duplicate_late: ids.clone(),
+                    duplicate: ids,
+                },
+                ..Default::default()
+            };
+            let (actual, _) = run_query(&uri, request, options)
+                .await
+                .unwrap_or_else(|e| panic!("{table}: {e}"));
+            assert_eq!(rows(&[actual]), rows(&expected), "{table}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn min_max_grouped_non_numeric_types_match_datafusion() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../scan-coordinator/tests/data/table-with-columnmapping-mode-name")
+        .canonicalize()
+        .unwrap();
+    let uri = format!("file://{}/", root.display());
+    for column in [
+        "StringType",
+        "BinaryType",
+        "BooleanType",
+        "DateType",
+        "TimestampType",
+    ] {
+        let url = delta_kernel::try_parse_uri(&uri).unwrap();
+        let engine = Arc::new(DefaultEngineBuilder::new(store_from_url(&url).unwrap()).build());
+        let snapshot = Snapshot::builder_for(&uri).build(engine.as_ref()).unwrap();
+        let scan = snapshot
+            .clone()
+            .scan_builder()
+            .with_schema(snapshot.schema().project(&[column]).unwrap())
+            .build()
+            .unwrap();
+        let batches: Vec<RecordBatch> = scan
+            .execute(engine)
+            .unwrap()
+            .map(|d| RecordBatch::from(*ArrowEngineData::try_from_engine_data(d.unwrap()).unwrap()))
+            .collect();
+        let ctx = SessionContext::new();
+        ctx.register_table(
+            "t",
+            Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap()),
+        )
+        .unwrap();
+        let expected = ctx.sql(&format!("SELECT \"{column}\", MIN(\"{column}\") AS lo, MAX(\"{column}\") AS hi FROM t GROUP BY \"{column}\"")).await.unwrap().collect().await.unwrap();
+        for size in [1, u64::MAX] {
+            let request = ScanRequest {
+                query_id: format!("types-{column}-{size}"),
+                snapshot_version: None,
+                projection: vec![column.into()],
+                predicate: None,
+                aggregate: Some(PartialAggSpecV1 {
+                    group_by: vec![column.into()],
+                    aggs: [AggFuncV1::Min, AggFuncV1::Max]
+                        .into_iter()
+                        .zip(["lo", "hi"])
+                        .map(|(func, alias)| AggSpecV1 {
+                            func,
+                            column: Some(column.into()),
+                            alias: alias.into(),
+                        })
+                        .collect(),
+                }),
+                limits: TaskLimitsV1 {
+                    max_buffered_bytes: 64 << 20,
+                    max_groups: 1000,
+                    max_output_bytes: 64 << 20,
+                    deadline_ms: 60_000,
+                },
+                target_task_bytes: size,
+            };
+            let (actual, _) = run_query(&uri, request, HarnessOptions::default())
+                .await
+                .unwrap_or_else(|e| panic!("{column}: {e}"));
+            assert_eq!(rows(&[actual]), rows(&expected), "{column}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn empty_plan_produces_one_global_aggregate_row() {
+    use arrow_array::{Array, Int64Array};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../scan-coordinator/tests/data/table-without-dv-small")
+        .canonicalize()
+        .unwrap();
+    let uri = format!("file://{}/", dir.display());
+    let request = ScanRequest {
+        query_id: "empty-global".into(),
+        snapshot_version: None,
+        projection: vec!["value".into()],
+        predicate: Some(delta_kernel::Predicate::FALSE),
+        aggregate: Some(PartialAggSpecV1 {
+            group_by: vec![],
+            aggs: vec![
+                AggSpecV1 {
+                    func: AggFuncV1::CountStar,
+                    column: None,
+                    alias: "n".into(),
+                },
+                AggSpecV1 {
+                    func: AggFuncV1::Sum,
+                    column: Some("value".into()),
+                    alias: "s".into(),
+                },
+            ],
+        }),
+        limits: TaskLimitsV1 {
+            max_buffered_bytes: 64 << 20,
+            max_groups: 1000,
+            max_output_bytes: 64 << 20,
+            deadline_ms: 60_000,
+        },
+        target_task_bytes: 1,
+    };
+    assert!(axon_scan_coordinator::plan_scan(&uri, request.clone())
+        .await
+        .unwrap()
+        .tasks
+        .is_empty());
+    let (actual, metrics) = run_query(&uri, request, HarnessOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(metrics.tasks, 0);
+    assert_eq!(actual.num_rows(), 1);
+    assert_eq!(
+        actual
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        0
+    );
+    assert!(actual.column(1).is_null(0));
+}
+
+#[tokio::test]
+async fn high_precision_decimal_average_matches_datafusion() {
+    use arrow_array::Decimal128Array;
+    use arrow_schema::{DataType, Field, Schema};
+    use axon_scan_task::{AggStateV1, GroupStateV1, ScalarV1};
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "x",
+        DataType::Decimal128(36, 2),
+        true,
+    )]));
+    let array = Decimal128Array::from(vec![Some(200), Some(300)])
+        .with_precision_and_scale(36, 2)
+        .unwrap();
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(array)]).unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_table(
+        "t",
+        Arc::new(MemTable::try_new(schema.clone(), vec![vec![batch]]).unwrap()),
+    )
+    .unwrap();
+    let expected = ctx
+        .sql("SELECT SUM(x) AS s, AVG(x) AS a FROM t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let spec = PartialAggSpecV1 {
+        group_by: vec![],
+        aggs: [AggFuncV1::Sum, AggFuncV1::Avg]
+            .into_iter()
+            .zip(["s", "a"])
+            .map(|(func, alias)| AggSpecV1 {
+                func,
+                column: Some("x".into()),
+                alias: alias.into(),
+            })
+            .collect(),
+    };
+    let scalar = ScalarV1::Decimal128 {
+        value: "500".into(),
+        precision: 38,
+        scale: 2,
+    };
+    let actual = axon_scan_reducer::finalize_aggregates(
+        schema,
+        &spec,
+        vec![GroupStateV1 {
+            keys: vec![],
+            states: vec![
+                AggStateV1::Sum(Some(scalar.clone())),
+                AggStateV1::Avg {
+                    sum: Some(scalar),
+                    count: 2,
+                },
+            ],
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        actual
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.data_type())
+            .collect::<Vec<_>>(),
+        expected[0]
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.data_type())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(rows(&[actual]), rows(&expected));
+}
+
+#[tokio::test]
+async fn high_precision_decimal_scan_matches_kernel_and_datafusion() {
+    use arrow_array::Decimal128Array;
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("_delta_log")).unwrap();
+    let uri = format!("file://{}/", dir.path().canonicalize().unwrap().display());
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "x",
+        DataType::Decimal128(36, 2),
+        true,
+    )]));
+    let values = Decimal128Array::from(vec![Some(200), Some(300)])
+        .with_precision_and_scale(36, 2)
+        .unwrap();
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+    let file = dir.path().join("part.parquet");
+    let properties = WriterProperties::builder()
+        .set_max_row_group_row_count(Some(1))
+        .build();
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(&file).unwrap(),
+        schema,
+        Some(properties),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let delta_schema = json!({"type":"struct", "fields":[{"name":"x", "type":"decimal(36,2)", "nullable":true, "metadata":{}}]}).to_string();
+    let actions = [
+        json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2}}),
+        json!({"metaData":{"id":"decimal-test","format":{"provider":"parquet","options":{}},"schemaString":delta_schema,"partitionColumns":[],"configuration":{}}}),
+        json!({"add":{"path":"part.parquet","partitionValues":{},"size":std::fs::metadata(file).unwrap().len(),"modificationTime":0,"dataChange":true,"stats":json!({"numRecords":2}).to_string()}}),
+    ];
+    std::fs::write(
+        dir.path().join("_delta_log/00000000000000000000.json"),
+        actions
+            .iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let url = delta_kernel::try_parse_uri(&uri).unwrap();
+    let engine = Arc::new(DefaultEngineBuilder::new(store_from_url(&url).unwrap()).build());
+    let snapshot = Snapshot::builder_for(&uri).build(engine.as_ref()).unwrap();
+    let scan = snapshot.scan_builder().build().unwrap();
+    let batches: Vec<RecordBatch> = scan
+        .execute(engine)
+        .unwrap()
+        .map(|d| RecordBatch::from(*ArrowEngineData::try_from_engine_data(d.unwrap()).unwrap()))
+        .collect();
+    let ctx = SessionContext::new();
+    ctx.register_table(
+        "t",
+        Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap()),
+    )
+    .unwrap();
+    let expected = ctx
+        .sql("SELECT SUM(x) AS s, AVG(x) AS a FROM t")
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let aggs = [AggFuncV1::Sum, AggFuncV1::Avg]
+        .into_iter()
+        .zip(["s", "a"])
+        .map(|(func, alias)| AggSpecV1 {
+            func,
+            column: Some("x".into()),
+            alias: alias.into(),
+        })
+        .collect();
+    let request = ScanRequest {
+        query_id: "decimal36".into(),
+        snapshot_version: None,
+        projection: vec!["x".into()],
+        predicate: None,
+        aggregate: Some(PartialAggSpecV1 {
+            group_by: vec![],
+            aggs,
+        }),
+        limits: TaskLimitsV1 {
+            max_buffered_bytes: 64 << 20,
+            max_groups: 1000,
+            max_output_bytes: 64 << 20,
+            deadline_ms: 60_000,
+        },
+        target_task_bytes: 1,
+    };
+    let plan = axon_scan_coordinator::plan_scan(&uri, request.clone())
+        .await
+        .unwrap();
+    assert_eq!(plan.tasks.len(), 2);
+    let ids: std::collections::BTreeSet<_> =
+        plan.tasks.iter().map(|t| t.task.task_id.clone()).collect();
+    let options = HarnessOptions {
+        fault_injection: FaultInjection {
+            fail_first: ids.clone(),
+            duplicate: ids.clone(),
+            duplicate_late: ids,
+        },
+        ..Default::default()
+    };
+    let (actual, _) = run_query(&uri, request, options).await.unwrap();
+    assert_eq!(
+        actual
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.data_type())
+            .collect::<Vec<_>>(),
+        expected[0]
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.data_type())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(rows(&[actual]), rows(&expected));
 }

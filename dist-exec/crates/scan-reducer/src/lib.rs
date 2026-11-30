@@ -34,7 +34,7 @@ pub struct Reducer {
     query: String,
     planned: BTreeSet<String>,
     results: BTreeMap<String, LeafPayloadV1>,
-    released: BTreeSet<String>,
+    released: BTreeMap<String, blake3::Hash>,
     failed: bool,
 }
 
@@ -48,7 +48,7 @@ impl Reducer {
             query: query.into(),
             planned: tasks.into_iter().map(Into::into).collect(),
             results: BTreeMap::new(),
-            released: BTreeSet::new(),
+            released: BTreeMap::new(),
             failed: false,
         }
     }
@@ -68,13 +68,15 @@ impl Reducer {
             return Err(ReduceError::UnexpectedTask(result.task_id));
         }
         let payload = result.outcome.map_err(ReduceError::Leaf)?;
-        if self.released.contains(&result.task_id) {
-            return Err(ReduceError::ConflictingAttempt(result.task_id));
+        if let Some(previous) = self.released.get(&result.task_id) {
+            return if *previous == payload_digest(&payload)? {
+                Ok(())
+            } else {
+                Err(ReduceError::ConflictingAttempt(result.task_id))
+            };
         }
         if let Some(previous) = self.results.get(&result.task_id) {
-            if serde_json::to_vec(previous).map_err(|_| ReduceError::IncompatibleState)?
-                != serde_json::to_vec(&payload).map_err(|_| ReduceError::IncompatibleState)?
-            {
+            if !payloads_equal(previous, &payload)? {
                 return Err(ReduceError::ConflictingAttempt(result.task_id));
             }
         } else {
@@ -83,10 +85,11 @@ impl Reducer {
         Ok(())
     }
 
-    /// Release a verified payload after it is merged. Later attempts for this task fail closed.
+    /// Release a verified payload after it is merged, retaining its digest for later deliveries.
     pub fn take_payload(&mut self, task_id: &str) -> Option<LeafPayloadV1> {
+        let digest = payload_digest(self.results.get(task_id)?).ok()?;
         let result = self.results.remove(task_id)?;
-        self.released.insert(task_id.to_string());
+        self.released.insert(task_id.to_string(), digest);
         Some(result)
     }
 
@@ -103,18 +106,34 @@ impl Reducer {
         if self.query != other.query || self.planned != other.planned {
             return Err(ReduceError::IncompatibleState);
         }
-        if !self.released.is_empty() || !other.released.is_empty() {
-            return Err(ReduceError::IncompatibleState);
-        }
-        for (id, payload) in other.results {
-            if let Some(previous) = self.results.get(&id) {
-                if serde_json::to_vec(previous).map_err(|_| ReduceError::IncompatibleState)?
-                    != serde_json::to_vec(&payload).map_err(|_| ReduceError::IncompatibleState)?
-                {
-                    return Err(ReduceError::ConflictingAttempt(id));
+        for (id, digest) in &other.released {
+            if self.released.contains_key(id) {
+                return Err(ReduceError::ConflictingAttempt(id.clone()));
+            }
+            if let Some(payload) = self.results.get(id) {
+                if payload_digest(payload)? != *digest {
+                    return Err(ReduceError::ConflictingAttempt(id.clone()));
                 }
-            } else {
-                self.results.insert(id, payload);
+            }
+        }
+        for (id, payload) in &other.results {
+            if let Some(digest) = self.released.get(id) {
+                if payload_digest(payload)? != *digest {
+                    return Err(ReduceError::ConflictingAttempt(id.clone()));
+                }
+            } else if let Some(previous) = self.results.get(id) {
+                if !payloads_equal(previous, payload)? {
+                    return Err(ReduceError::ConflictingAttempt(id.clone()));
+                }
+            }
+        }
+        for id in other.released.keys() {
+            self.results.remove(id);
+        }
+        self.released.extend(other.released);
+        for (id, payload) in other.results {
+            if !self.released.contains_key(&id) {
+                self.results.entry(id).or_insert(payload);
             }
         }
         Ok(())
@@ -125,11 +144,38 @@ impl Reducer {
             return Err(ReduceError::PreviousFailure);
         }
         for id in &self.planned {
-            if !self.results.contains_key(id) && !self.released.contains(id) {
+            if !self.results.contains_key(id) && !self.released.contains_key(id) {
                 return Err(ReduceError::MissingTask(id.clone()));
             }
         }
         Ok(self.results.into_values().collect())
+    }
+}
+
+fn payload_digest(payload: &LeafPayloadV1) -> Result<blake3::Hash, ReduceError> {
+    let mut hash = blake3::Hasher::new();
+    match payload {
+        LeafPayloadV1::ArrowIpc { base64 } => {
+            hash.update(b"ipc:");
+            hash.update(base64.as_bytes());
+        }
+        LeafPayloadV1::PartialAggregates { .. } => {
+            hash.update(b"groups:");
+            hash.update(&serde_json::to_vec(payload).map_err(|_| ReduceError::IncompatibleState)?);
+        }
+    }
+    Ok(hash.finalize())
+}
+
+fn payloads_equal(a: &LeafPayloadV1, b: &LeafPayloadV1) -> Result<bool, ReduceError> {
+    match (a, b) {
+        (LeafPayloadV1::ArrowIpc { base64: a }, LeafPayloadV1::ArrowIpc { base64: b }) => {
+            Ok(a == b)
+        }
+        _ => Ok(
+            serde_json::to_vec(a).map_err(|_| ReduceError::IncompatibleState)?
+                == serde_json::to_vec(b).map_err(|_| ReduceError::IncompatibleState)?,
+        ),
     }
 }
 
@@ -327,6 +373,21 @@ fn extremum(a: &mut Option<ScalarV1>, b: Option<ScalarV1>, max: bool) -> Result<
     Ok(())
 }
 
+fn strip_metadata(field: &arrow_schema::Field) -> arrow_schema::Field {
+    use arrow_schema::DataType;
+    use std::sync::Arc;
+    let datatype = match field.data_type() {
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.iter().map(|f| Arc::new(strip_metadata(f))).collect())
+        }
+        DataType::List(f) => DataType::List(Arc::new(strip_metadata(f))),
+        DataType::LargeList(f) => DataType::LargeList(Arc::new(strip_metadata(f))),
+        DataType::Map(f, sorted) => DataType::Map(Arc::new(strip_metadata(f)), *sorted),
+        other => other.clone(),
+    };
+    arrow_schema::Field::new(field.name(), datatype, field.is_nullable())
+}
+
 /// Decode and concatenate row payloads, bounded by the total IPC byte size.
 pub fn concatenate_rows(
     schema: std::sync::Arc<arrow_schema::Schema>,
@@ -334,6 +395,13 @@ pub fn concatenate_rows(
     max_bytes: usize,
 ) -> Result<arrow_array::RecordBatch, ReduceError> {
     use base64::Engine as _;
+    let schema = std::sync::Arc::new(arrow_schema::Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| strip_metadata(f))
+            .collect::<Vec<_>>(),
+    ));
     let mut size = 0usize;
     let mut batches = Vec::new();
     for payload in payloads {
@@ -360,11 +428,32 @@ pub fn concatenate_rows(
         }
         let reader = arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(bytes), None)
             .map_err(|e| ReduceError::Arrow(e.to_string()))?;
-        if reader.schema().as_ref() != schema.as_ref() {
+        let actual = reader.schema();
+        let clean = arrow_schema::Schema::new(
+            actual
+                .fields()
+                .iter()
+                .map(|f| strip_metadata(f))
+                .collect::<Vec<_>>(),
+        );
+        if &clean != schema.as_ref() {
             return Err(ReduceError::Arrow("schema mismatch".into()));
         }
         for batch in reader {
-            batches.push(batch.map_err(|e| ReduceError::Arrow(e.to_string()))?);
+            let batch = batch.map_err(|e| ReduceError::Arrow(e.to_string()))?;
+            let columns = batch
+                .columns()
+                .iter()
+                .zip(schema.fields())
+                .map(|(array, field)| {
+                    arrow_cast::cast(array, field.data_type())
+                        .map_err(|e| ReduceError::Arrow(e.to_string()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            batches.push(
+                arrow_array::RecordBatch::try_new(schema.clone(), columns)
+                    .map_err(|e| ReduceError::Arrow(e.to_string()))?,
+            );
         }
     }
     arrow_select::concat::concat_batches(&schema, &batches)
@@ -433,7 +522,11 @@ pub fn finalize_aggregates(
             (AggFuncV1::Min | AggFuncV1::Max, Some(t)) => t.clone(),
             _ => return Err(ReduceError::IncompatibleState),
         };
-        fields.push(Field::new(&agg.alias, output, true));
+        fields.push(Field::new(
+            &agg.alias,
+            output,
+            !matches!(agg.func, AggFuncV1::Count | AggFuncV1::CountStar),
+        ));
     }
     if groups.is_empty() && spec.group_by.is_empty() {
         let states = spec
@@ -477,7 +570,39 @@ pub fn finalize_aggregates(
                 (AggFuncV1::Sum, AggStateV1::Sum(v))
                 | (AggFuncV1::Min, AggStateV1::Min(v))
                 | (AggFuncV1::Max, AggStateV1::Max(v)) => scalar_value(v, ty)?,
-                (AggFuncV1::Avg, AggStateV1::Avg { sum, count }) => average_value(sum, count, ty)?,
+                (AggFuncV1::Avg, AggStateV1::Avg { sum, count }) => {
+                    let column = agg
+                        .column
+                        .as_deref()
+                        .ok_or(ReduceError::IncompatibleState)?;
+                    let input_type = input
+                        .field_with_name(column)
+                        .map_err(|_| ReduceError::IncompatibleState)?
+                        .data_type();
+                    if let Some(value) = &sum {
+                        let valid = match (input_type, value) {
+                            (
+                                DataType::Int8
+                                | DataType::Int16
+                                | DataType::Int32
+                                | DataType::Int64,
+                                ScalarV1::Int64(_),
+                            ) => true,
+                            (DataType::Float32 | DataType::Float64, ScalarV1::Float64(_)) => true,
+                            (
+                                DataType::Decimal128(p, s),
+                                ScalarV1::Decimal128 {
+                                    precision, scale, ..
+                                },
+                            ) => *precision == p.saturating_add(10).min(38) && scale == s,
+                            _ => false,
+                        };
+                        if !valid {
+                            return Err(ReduceError::IncompatibleState);
+                        }
+                    }
+                    average_value(sum, count, ty)?
+                }
                 _ => return Err(ReduceError::IncompatibleState),
             };
             columns[col].push(value);
@@ -530,8 +655,36 @@ fn scalar_value(
             S::TimestampMicrosecond(Some(value), tz.map(Into::into))
         }
     };
-    v.cast_to(target)
-        .map_err(|e| ReduceError::Arrow(e.to_string()))
+    use arrow_schema::DataType;
+    let compatible = match (&v, target) {
+        (S::Boolean(_), DataType::Boolean)
+        | (S::Utf8(_), DataType::Utf8)
+        | (S::Binary(_), DataType::Binary)
+        | (S::Date32(_), DataType::Date32) => true,
+        (S::Int64(_), DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64) => true,
+        (S::Float64(_), DataType::Float32 | DataType::Float64) => true,
+        (S::Decimal128(_, p, s), DataType::Decimal128(tp, ts)) => p == tp && s == ts,
+        (
+            S::TimestampMicrosecond(_, tz),
+            DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, target_tz),
+        ) => tz == target_tz,
+        _ => false,
+    };
+    if !compatible {
+        return Err(ReduceError::IncompatibleState);
+    }
+    if let (S::Float64(Some(n)), DataType::Float32) = (&v, target) {
+        if !n.is_nan() && f64::from(*n as f32) != *n {
+            return Err(ReduceError::IncompatibleState);
+        }
+    }
+    let result = v
+        .cast_to(target)
+        .map_err(|e| ReduceError::Arrow(e.to_string()))?;
+    if result.is_null() {
+        return Err(ReduceError::ArithmeticOverflow);
+    }
+    Ok(result)
 }
 
 fn average_value(

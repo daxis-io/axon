@@ -17,3 +17,4 @@ datafusion-common = "56.0.0"
 arrow-cast.workspace = true
 arrow-buffer.workspace = true
 datafusion-functions-aggregate-common = "56.0.0"
+blake3 = "1"

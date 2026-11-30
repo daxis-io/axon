@@ -51,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rows_per_file = option("--rows", 1000);
     let row_group = option("--row-group", 250);
     let width = option("--width", 128);
-    assert!(files > 0 && rows_per_file > 1 && row_group > 0);
+    assert!(files > 0 && rows_per_file > 1 && row_group > 0 && row_group < rows_per_file);
     let dir = tempfile::tempdir()?;
     fs::create_dir(dir.path().join("_delta_log"))?;
     let uri = format!("file://{}/", dir.path().canonicalize()?.display());
@@ -63,7 +63,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut bytes = Vec::new();
     let mut writer = StreamingDeletionVectorWriter::new(&mut bytes);
     let mut dv = KernelDeletionVector::new();
-    dv.add_deleted_row_indexes([0u64, 1]);
+    dv.add_deleted_row_indexes([0u64, row_group as u64, (rows_per_file - 1) as u64]);
     let desc = writer.write_deletion_vector(dv)?;
     writer.finalize()?;
     fs::write(dir.path().join("dv.bin"), bytes)?;
@@ -167,14 +167,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 max_output_bytes: 256 << 20,
                 deadline_ms: 60_000,
             },
-            target_task_bytes: 32 << 10,
+            target_task_bytes: 1,
         };
+        let plan = axon_scan_coordinator::plan_scan(&uri, request.clone()).await?;
+        assert!(plan.stats.split_files > 0, "the DV must span tasks");
         let start = Instant::now();
         let (actual, metrics) = run_query(&uri, request, HarnessOptions::default()).await?;
         let elapsed = start.elapsed();
         assert_eq!(rows(&[actual]), rows(&expected));
         println!(
-            "workload={} tasks={} bytes_fetched={} peak_buffered={} wall_ms={}",
+            "workload={} tasks={} bytes_fetched={} peak_task_buffered={} wall_ms={}",
             if grouped { "grouped" } else { "wide" },
             metrics.tasks,
             metrics.bytes_fetched,

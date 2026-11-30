@@ -520,6 +520,7 @@ dependencies = [
  "arrow-select",
  "axon-scan-task",
  "base64",
+ "blake3",
  "datafusion-common",
  "datafusion-functions-aggregate-common",
  "serde_json",
