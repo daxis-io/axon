@@ -36,6 +36,16 @@ for directory in dirs:
         'aggregate': {'group_by': [], 'aggs': [{'func': 'CountStar', 'column': None, 'alias': 'count'}, {'func': 'Sum', 'column': column, 'alias': 'sum'}]},
         'limits': {'max_buffered_bytes': 67108864, 'max_groups': 100, 'max_output_bytes': 1048576, 'deadline_ms': 60000}}
     (out / f'{name}.json').write_text(json.dumps(task))
+    if name == 'table-with-dv-small':
+        # Contract version 2: COUNT(DISTINCT) and output hash partitioning, global and grouped.
+        for suffix, group_by in (('', []), ('-grouped', [column])):
+            v2 = dict(task, contract_version=2, task_id=f'v2{suffix}',
+                      aggregate={'group_by': group_by, 'aggs': [
+                          {'func': 'CountStar', 'column': None, 'alias': 'count'},
+                          {'func': 'CountDistinct', 'column': column, 'alias': 'distinct'}]},
+                      output_partitioning={'num_partitions': 4, 'hash': 'axon-key-hash-v1'},
+                      limits=dict(task['limits'], max_distinct_values=1000))
+            (out / f'v2{suffix}.json').write_text(json.dumps(v2))
     if split:
         for group in groups:
             task['files'][0]['row_groups'] = [group]
