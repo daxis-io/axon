@@ -91,7 +91,9 @@ pub(crate) fn try_parse_uri(uri: impl AsRef<str>) -> KernelResult<Url> {
                 KernelError::InvalidTableLocation(msg)
             })?;
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            return Err(KernelError::InvalidTableLocation(format!("local paths unsupported on wasm32-unknown-unknown: {path:?}")));
+            return Err(KernelError::InvalidTableLocation(format!(
+                "local paths unsupported on wasm32-unknown-unknown: {path:?}"
+            )));
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Url::from_directory_path(path.clone()).map_err(|_| {
                 let msg = format!(

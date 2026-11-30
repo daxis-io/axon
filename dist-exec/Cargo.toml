@@ -25,13 +25,15 @@ parquet = { version = "60", default-features = false, features = ["arrow", "asyn
 object_store = "0.14.2"
 futures = "0.3.34"
 tokio = "1.54.1"
+# Kernel uses roaring 0.11; keep bitmap types compatible.
 roaring = "0.11.2"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 thiserror = "2.0.21"
 base64 = "0.23.1"
 worker = "0.9.0"
 uuid = { version = "1", features = ["js"] }
+# Kernel rand 0.9 uses getrandom 0.3 for wasm.
 getrandom = { version = "0.3", features = ["wasm_js"] }
 
 [patch.crates-io]
