@@ -522,6 +522,7 @@ fn task_validation_checks_each_file_and_deletion_vector_with_typed_errors() {
     assert_eq!(
         t.validate(),
         Err(ValidationError::InvalidFileLocation(
+            "s3://other/table/file".into(),
             LocationError::CrossStore
         ))
     );
@@ -538,7 +539,30 @@ fn task_validation_checks_each_file_and_deletion_vector_with_typed_errors() {
     assert!(matches!(
         t.validate(),
         Err(ValidationError::InvalidDeletionVectorLocation(
-            LocationError::Invalid(_)
-        ))
+            path, LocationError::Invalid(_)
+        )) if path == "a%3FvBn[lx{q8@P<9BNH/isA"
     ));
+}
+
+#[test]
+fn task_validation_accepts_single_slash_file_uris() {
+    let mut t = task();
+    t.table.root_uri = "file:///tmp/t/".into();
+    t.files[0].path = "file:/tmp/t/x.parquet".into();
+    t.files[0].deletion_vector = Some(DeletionVectorDescriptorV1 {
+        storage_type: DvStorageTypeV1::AbsolutePath,
+        path_or_inline_dv: "file:/tmp/t/dv.bin".into(),
+        offset: None,
+        size_in_bytes: 1,
+        cardinality: 1,
+    });
+    assert_eq!(t.validate(), Ok(()));
+    t.files[0].path = "file:/other/x".into();
+    assert_eq!(
+        t.validate(),
+        Err(ValidationError::InvalidFileLocation(
+            "file:/other/x".into(),
+            axon_scan_task::location::LocationError::OutsideRoot
+        ))
+    );
 }
