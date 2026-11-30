@@ -1,0 +1,227 @@
+//! Shared helpers for the coordinator integration tests.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::{Arc, Mutex};
+
+use axon_scan_coordinator::{ScanPlan, ScanRequest};
+use axon_scan_task::{ScanTaskV1, TaskLimitsV1};
+use futures::future::BoxFuture;
+use futures::stream::BoxStream;
+use object_store::path::Path;
+use object_store::{
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
+use serde_json::Value;
+
+pub fn table_path(name: &str) -> String {
+    format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+pub fn limits() -> TaskLimitsV1 {
+    TaskLimitsV1 {
+        max_buffered_bytes: 64 << 20,
+        max_groups: 10_000,
+        max_output_bytes: 64 << 20,
+        deadline_ms: 30_000,
+    }
+}
+
+pub fn request(projection: &[&str]) -> ScanRequest {
+    ScanRequest {
+        query_id: "q-test".to_string(),
+        snapshot_version: None,
+        projection: projection.iter().map(|s| s.to_string()).collect(),
+        predicate: None,
+        aggregate: None,
+        limits: limits(),
+        target_task_bytes: 128 << 20,
+    }
+}
+
+pub fn all_tasks(plan: &ScanPlan) -> Vec<&ScanTaskV1> {
+    plan.tasks.iter().map(|t| &t.task).collect()
+}
+
+/// Asserts every task validates, survives a JSON round trip through the contract crate and
+/// shares the plan's snapshot-wide state.
+pub fn assert_contract_round_trip(plan: &ScanPlan) {
+    let first = plan.tasks.first().map(|t| &t.task);
+    for planned in &plan.tasks {
+        let task = &planned.task;
+        task.validate().expect("emitted task validates");
+        let json = serde_json::to_string(task).unwrap();
+        let decoded = ScanTaskV1::from_json(&json).expect("contract decodes emitted JSON");
+        assert_eq!(&decoded, task);
+        decoded.validate().unwrap();
+        assert_eq!(task.table.snapshot_version, plan.snapshot_version);
+        assert_eq!(task.table.root_uri, plan.table_root);
+        assert_eq!(task.table.reader_features, plan.reader_features);
+        assert_eq!(task.attempt, 0);
+        if let Some(first) = first {
+            assert_eq!(task.physical_schema, first.physical_schema);
+            assert_eq!(task.logical_schema, first.logical_schema);
+            assert_eq!(task.physical_predicate, first.physical_predicate);
+            assert_eq!(task.residual_filter, first.residual_filter);
+            assert_eq!(task.table, first.table);
+        }
+    }
+}
+
+/// Live `add` actions after replaying JSON commits `0..=version`, keyed by path, holding the raw
+/// `deletionVector` JSON (or `Value::Null`). Only for tables without checkpoints in that range.
+pub fn replay_json_log(table: &str, version: u64) -> BTreeMap<String, Value> {
+    let mut live: BTreeMap<(String, String), Value> = BTreeMap::new();
+    let dv_key = |dv: Option<&Value>| match dv {
+        Some(dv) if !dv.is_null() => format!(
+            "{}|{}|{}",
+            dv["storageType"], dv["pathOrInlineDv"], dv["offset"]
+        ),
+        _ => String::new(),
+    };
+    for v in 0..=version {
+        let path = format!("{}/_delta_log/{v:020}.json", table_path(table));
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
+        for line in text.lines().filter(|l| !l.trim().is_empty()) {
+            let action: Value = serde_json::from_str(line).unwrap();
+            if let Some(remove) = action.get("remove") {
+                let key = (
+                    remove["path"].as_str().unwrap().to_string(),
+                    dv_key(remove.get("deletionVector")),
+                );
+                live.remove(&key);
+            }
+            if let Some(add) = action.get("add") {
+                let dv = add.get("deletionVector").cloned().unwrap_or(Value::Null);
+                let key = (add["path"].as_str().unwrap().to_string(), dv_key(Some(&dv)));
+                live.insert(key, dv);
+            }
+        }
+    }
+    let mut by_path = BTreeMap::new();
+    for ((path, _), dv) in live {
+        assert!(
+            by_path.insert(path.clone(), dv).is_none(),
+            "{path} live twice"
+        );
+    }
+    by_path
+}
+
+/// One recorded `get_opts` call.
+#[derive(Debug, Clone)]
+pub struct RecordedGet {
+    pub path: String,
+    pub head: bool,
+    pub range: Option<GetRange>,
+}
+
+/// Delegating store that records every read so tests can prove footer I/O shape.
+#[derive(Debug)]
+pub struct RecordingStore {
+    pub inner: Arc<dyn ObjectStore>,
+    pub gets: Mutex<Vec<RecordedGet>>,
+}
+
+impl RecordingStore {
+    pub fn new(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            gets: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl fmt::Display for RecordingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RecordingStore({})", self.inner)
+    }
+}
+
+// `ObjectStore` is an `async_trait`; these are its desugared signatures.
+impl ObjectStore for RecordingStore {
+    fn put_opts<'a, 'b, 'c>(
+        &'a self,
+        location: &'b Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> BoxFuture<'c, object_store::Result<PutResult>>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        self.inner.put_opts(location, payload, opts)
+    }
+
+    fn put_multipart_opts<'a, 'b, 'c>(
+        &'a self,
+        location: &'b Path,
+        opts: PutMultipartOptions,
+    ) -> BoxFuture<'c, object_store::Result<Box<dyn MultipartUpload>>>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        self.inner.put_multipart_opts(location, opts)
+    }
+
+    fn get_opts<'a, 'b, 'c>(
+        &'a self,
+        location: &'b Path,
+        options: GetOptions,
+    ) -> BoxFuture<'c, object_store::Result<GetResult>>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        self.gets.lock().unwrap().push(RecordedGet {
+            path: location.to_string(),
+            head: options.head,
+            range: options.range.clone(),
+        });
+        self.inner.get_opts(location, options)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    fn list_with_delimiter<'a, 'b, 'c>(
+        &'a self,
+        prefix: Option<&'b Path>,
+    ) -> BoxFuture<'c, object_store::Result<ListResult>>
+    where
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
+    {
+        self.inner.list_with_delimiter(prefix)
+    }
+
+    fn copy_opts<'a, 'b, 'c, 'd>(
+        &'a self,
+        from: &'b Path,
+        to: &'c Path,
+        options: CopyOptions,
+    ) -> BoxFuture<'d, object_store::Result<()>>
+    where
+        'a: 'd,
+        'b: 'd,
+        'c: 'd,
+        Self: 'd,
+    {
+        self.inner.copy_opts(from, to, options)
+    }
+}
