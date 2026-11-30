@@ -783,6 +783,18 @@ impl ScanTask {
             ScanTask::V2(t) => t.limits.deadline_ms = ms,
         }
     }
+    pub fn as_v1(&self) -> Option<&ScanTaskV1> {
+        match self {
+            ScanTask::V1(t) => Some(t),
+            ScanTask::V2(_) => None,
+        }
+    }
+    pub fn as_v2(&self) -> Option<&ScanTaskV2> {
+        match self {
+            ScanTask::V1(_) => None,
+            ScanTask::V2(t) => Some(t),
+        }
+    }
     /// The task's output partitioning (always `None` for version 1).
     pub fn output_partitioning(&self) -> Option<OutputPartitioningV2> {
         match self {

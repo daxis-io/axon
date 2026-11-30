@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use axon_scan_coordinator::{plan_scan, Placement, PlanError, ScanCoordinator, ScanPlan};
-use axon_scan_task::{AggFuncV1, AggSpecV1, ColumnMappingModeV1, PartialAggSpecV1, RowGroupRefV1};
+use axon_scan_task::{
+    AggFuncV1, AggSpecV1, ColumnMappingModeV1, PartialAggSpecV1, PartialAggSpecV2, RowGroupRefV1,
+};
 use common::*;
 use delta_kernel::object_store::GetRange;
 use delta_kernel::{Expression, Predicate, Snapshot};
@@ -58,7 +60,7 @@ fn row_group_layout(plan: &ScanPlan) -> Vec<(usize, String, u32, u64, u64)> {
         .iter()
         .enumerate()
         .flat_map(|(i, t)| {
-            t.task.files.iter().flat_map(move |f| {
+            t.task.v1().files.iter().flat_map(move |f| {
                 f.row_groups.iter().map(move |rg| {
                     let path = relative(plan, &f.path).to_string();
                     (i, path, rg.index, rg.first_row_index, rg.num_rows)
@@ -73,7 +75,7 @@ async fn pinned_and_latest_versions() {
     let latest = plan("table-with-dv-small", request(&["value"])).await;
     assert_eq!(latest.snapshot_version, 1);
     assert_eq!(latest.reader_features, ["deletionVectors"]);
-    let dv = latest.tasks[0].task.files[0].deletion_vector.as_ref();
+    let dv = latest.tasks[0].task.v1().files[0].deletion_vector.as_ref();
     assert_eq!(dv.map(|d| d.cardinality), Some(2));
     assert_contract_round_trip(&latest);
 
@@ -81,11 +83,11 @@ async fn pinned_and_latest_versions() {
     pinned_request.snapshot_version = Some(0);
     let pinned = plan("table-with-dv-small", pinned_request).await;
     assert_eq!(pinned.snapshot_version, 0);
-    assert!(pinned.tasks[0].task.files[0].deletion_vector.is_none());
+    assert!(pinned.tasks[0].task.v1().files[0].deletion_vector.is_none());
     assert!(pinned
         .tasks
         .iter()
-        .all(|t| t.task.table.snapshot_version == 0));
+        .all(|t| t.task.v1().table.snapshot_version == 0));
     assert_contract_round_trip(&pinned);
 
     // The synthetic table: the DV only exists from version 1.
@@ -153,7 +155,7 @@ async fn dv_descriptors_match_the_raw_log_exactly() {
 /// Every file's DV JSON keyed by task path; split slices must agree.
 fn plan_dvs(plan: &ScanPlan) -> BTreeMap<String, Value> {
     let mut dvs = BTreeMap::new();
-    for file in plan.tasks.iter().flat_map(|t| &t.task.files) {
+    for file in plan.tasks.iter().flat_map(|t| &t.task.v1().files) {
         let dv = serde_json::to_value(&file.deletion_vector).unwrap();
         if let Some(previous) = dvs.insert(file.path.clone(), dv.clone()) {
             assert_eq!(
@@ -244,7 +246,7 @@ async fn dv_descriptors_from_a_checkpoint_match_the_raw_actions_exactly() {
         assert!(plan
             .tasks
             .iter()
-            .flat_map(|t| &t.task.files)
+            .flat_map(|t| &t.task.v1().files)
             .all(|f| f.partition_values.keys().eq([partition_key])));
         assert_contract_round_trip(&plan);
     }
@@ -253,10 +255,10 @@ async fn dv_descriptors_from_a_checkpoint_match_the_raw_actions_exactly() {
 #[tokio::test(flavor = "multi_thread")]
 async fn partition_values_and_transforms_are_shipped() {
     let plan = plan("basic_partitioned", request(&["letter", "number"])).await;
-    let task = &plan.tasks[0].task;
+    let task = plan.tasks[0].task.v1();
     assert_eq!(field_names(&task.logical_schema), ["letter", "number"]);
     assert_eq!(field_names(&task.physical_schema), ["number"]);
-    let files: Vec<_> = plan.tasks.iter().flat_map(|t| &t.task.files).collect();
+    let files: Vec<_> = plan.tasks.iter().flat_map(|t| &t.task.v1().files).collect();
     assert_eq!(files.len(), 6);
     for file in &files {
         let letter = file.partition_values.get("letter").expect("explicit key");
@@ -284,12 +286,12 @@ async fn predicate_prunes_files_and_ships_the_residual_filter() {
     let mut req = request(&["number"]);
     req.predicate = Some(predicate.clone());
     let plan = plan("basic_partitioned", req).await;
-    let files: Vec<_> = plan.tasks.iter().flat_map(|t| &t.task.files).collect();
+    let files: Vec<_> = plan.tasks.iter().flat_map(|t| &t.task.v1().files).collect();
     assert_eq!(files.len(), 2);
     assert!(files
         .iter()
         .all(|f| relative(&plan, &f.path).starts_with("letter=a/")));
-    let task = &plan.tasks[0].task;
+    let task = plan.tasks[0].task.v1();
     // The predicate column is read but not output.
     assert_eq!(task.projection, ["number"]);
     assert_eq!(field_names(&task.logical_schema), ["letter", "number"]);
@@ -309,7 +311,7 @@ async fn predicate_prunes_files_and_ships_the_residual_filter() {
 async fn column_mapping_ships_physical_names_and_sizes_physical_columns() {
     let table = "table-with-columnmapping-mode-name";
     let two = plan(table, request(&["IntegerType", "StringType"])).await;
-    let task = &two.tasks[0].task;
+    let task = two.tasks[0].task.v1();
     assert_eq!(task.table.column_mapping_mode, ColumnMappingModeV1::Name);
     assert_eq!(two.reader_features, ["columnMapping"]);
     assert_eq!(
@@ -345,7 +347,7 @@ async fn multi_row_group_file_splits_with_file_relative_row_indexes() {
     for file in split
         .tasks
         .iter()
-        .flat_map(|t| &t.task.files)
+        .flat_map(|t| &t.task.v1().files)
         .filter(|f| relative(&split, &f.path) == MULTI_RG_FILE)
     {
         let dv = file
@@ -367,7 +369,7 @@ async fn multi_row_group_file_splits_with_file_relative_row_indexes() {
     let mut req = request(&["id", "value"]);
     req.target_task_bytes = narrow;
     let packed = plan(MULTI_RG, req).await;
-    let first: Vec<u32> = packed.tasks[0].task.files[0]
+    let first: Vec<u32> = packed.tasks[0].task.v1().files[0]
         .row_groups
         .iter()
         .map(|rg| rg.index)
@@ -414,7 +416,7 @@ async fn oversize_row_group_is_placed_native() {
         .collect();
     assert_eq!(native.len(), 1);
     assert_eq!(plan_wide.stats.native_tasks, 1);
-    let native_files = &native[0].task.files;
+    let native_files = &native[0].task.v1().files;
     assert_eq!(native_files.len(), 1);
     assert_eq!(relative(&plan_wide, &native_files[0].path), MULTI_RG_FILE);
     assert_eq!(native_files[0].row_groups.len(), 1);
@@ -544,7 +546,7 @@ async fn planning_issues_no_head_and_footers_use_bounded_ranges_from_the_log_siz
 #[tokio::test(flavor = "multi_thread")]
 async fn aggregate_and_limits_pass_through() {
     let mut req = request(&["id"]);
-    req.aggregate = Some(PartialAggSpecV1 {
+    req.aggregate = Some(PartialAggSpecV2::from(PartialAggSpecV1 {
         group_by: vec![],
         aggs: vec![
             AggSpecV1 {
@@ -558,13 +560,18 @@ async fn aggregate_and_limits_pass_through() {
                 alias: "s".into(),
             },
         ],
-    });
+    }));
     req.target_task_bytes = 1;
     let plan = plan(MULTI_RG, req.clone()).await;
     for t in &plan.tasks {
-        assert_eq!(t.task.aggregate, req.aggregate);
-        assert_eq!(t.task.limits, req.limits);
-        assert_eq!(t.task.query_id, req.query_id);
+        assert_eq!(
+            t.task.v1().aggregate,
+            req.aggregate
+                .clone()
+                .map(|a| PartialAggSpecV1::try_from(a).unwrap())
+        );
+        assert_eq!(t.task.v1().limits, req.limits.to_v1());
+        assert_eq!(t.task.v1().query_id, req.query_id);
     }
     assert_contract_round_trip(&plan);
 }
@@ -579,9 +586,13 @@ async fn plans_are_deterministic() {
         let a = plan(table, req.clone()).await;
         let b = plan(table, req).await;
         assert_eq!(a, b, "{table}");
-        let ids: HashSet<_> = a.tasks.iter().map(|t| &t.task.task_id).collect();
+        let ids: HashSet<_> = a.tasks.iter().map(|t| &t.task.v1().task_id).collect();
         assert_eq!(ids.len(), a.tasks.len(), "{table}: task ids are unique");
-        let ordered: Vec<_> = a.tasks.iter().map(|t| t.task.task_id.clone()).collect();
+        let ordered: Vec<_> = a
+            .tasks
+            .iter()
+            .map(|t| t.task.v1().task_id.clone())
+            .collect();
         let mut sorted = ordered.clone();
         sorted.sort();
         assert_eq!(ordered, sorted, "{table}: task ids sort in plan order");
@@ -632,10 +643,10 @@ async fn invalid_requests_are_rejected() {
     req.limits.deadline_ms = 0;
     invalid(plan_scan(&table, req).await);
     let mut req = request(&["id"]);
-    req.aggregate = Some(PartialAggSpecV1 {
+    req.aggregate = Some(PartialAggSpecV2::from(PartialAggSpecV1 {
         group_by: vec!["value".into()],
         aggs: vec![],
-    });
+    }));
     invalid(plan_scan(&table, req).await);
 }
 
@@ -660,7 +671,7 @@ async fn percent_encoded_paths_and_timestamp_ntz_partitions() {
     let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
     let plan = plan(table, request(&columns)).await;
     assert_eq!(plan.reader_features, ["timestampNtz"]);
-    let files: Vec<_> = plan.tasks.iter().flat_map(|t| &t.task.files).collect();
+    let files: Vec<_> = plan.tasks.iter().flat_map(|t| &t.task.v1().files).collect();
     // add.path stays URL-encoded; the footer read decoded it to the on-disk name.
     assert!(files.iter().any(|f| f.path.contains("%253A")));
     assert!(files.iter().all(|f| !f.row_groups.is_empty()));
@@ -769,7 +780,7 @@ async fn task_paths_are_absolute_urls_in_the_table_store() {
     let paths: Vec<&str> = plan
         .tasks
         .iter()
-        .flat_map(|t| &t.task.files)
+        .flat_map(|t| &t.task.v1().files)
         .map(|f| f.path.as_str())
         .collect();
     let relative_url = resolve(&plan.table_root, SMALL_FILE);
@@ -786,7 +797,7 @@ async fn id_mode_sizes_physical_columns_by_parquet_field_id() {
     use parquet::file::reader::{FileReader, SerializedFileReader};
     let table = "table-with-columnmapping-mode-id";
     let two = plan(table, request(&["IntegerType", "StringType"])).await;
-    let task = &two.tasks[0].task;
+    let task = two.tasks[0].task.v1();
     assert_eq!(task.table.column_mapping_mode, ColumnMappingModeV1::Id);
     assert_eq!(two.reader_features, ["columnMapping"]);
     for field in task.physical_schema["fields"].as_array().unwrap() {
@@ -834,7 +845,7 @@ async fn task_ids_are_scoped_to_table_root_and_request() {
     };
     let id = |plan: &ScanPlan| {
         assert_eq!(plan.tasks.len(), 1);
-        plan.tasks[0].task.task_id.clone()
+        plan.tasks[0].task.v1().task_id.clone()
     };
     let base = request(&["id"]);
     let mut ids = HashSet::new();
@@ -860,14 +871,14 @@ async fn task_ids_are_scoped_to_table_root_and_request() {
     r.query_id = "another-query".into();
     variants.push(r);
     let mut r = base.clone();
-    r.aggregate = Some(PartialAggSpecV1 {
+    r.aggregate = Some(PartialAggSpecV2::from(PartialAggSpecV1 {
         group_by: vec![],
         aggs: vec![AggSpecV1 {
             func: AggFuncV1::CountStar,
             column: None,
             alias: "n".into(),
         }],
-    });
+    }));
     variants.push(r);
     for variant in variants {
         let plan = plan_at(a.clone(), variant.clone()).await;
@@ -894,7 +905,7 @@ async fn absent_and_malformed_stats_fall_back_to_footer_sizing() {
         let plan = plan_scan(dir.to_str().unwrap(), request(&["id"]))
             .await
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let file = &plan.tasks[0].task.files[0];
+        let file = &plan.tasks[0].task.v1().files[0];
         assert_eq!(file.num_records, None, "{name}");
         assert_eq!(
             file.row_groups,
@@ -920,7 +931,7 @@ async fn absent_and_malformed_stats_fall_back_to_footer_sizing() {
         .await
         .unwrap();
     assert_eq!(plan.stats.rows_deleted_by_dv, 3);
-    let dv = plan.tasks[0].task.files[0]
+    let dv = plan.tasks[0].task.v1().files[0]
         .deletion_vector
         .as_ref()
         .unwrap();
@@ -1346,7 +1357,7 @@ async fn symlinked_root_binds_log_footers_and_tasks_to_one_target() {
     assert!(via_link
         .tasks
         .iter()
-        .flat_map(|t| &t.task.files)
+        .flat_map(|t| &t.task.v1().files)
         .all(|f| f.path.starts_with(&a_root)));
     assert_contract_round_trip(&via_link);
 
@@ -1385,7 +1396,7 @@ async fn root_with_space_percent_and_unicode_plans_end_to_end() {
     assert_eq!(footer_reads.len(), 2);
     // Emitted file URLs resolve through the contract to the same object keys.
     let root = axon_scan_task::location::TableRoot::parse(&plan.table_root).unwrap();
-    for file in plan.tasks.iter().flat_map(|t| &t.task.files) {
+    for file in plan.tasks.iter().flat_map(|t| &t.task.v1().files) {
         assert!(file.path.starts_with(&plan.table_root));
         let resolved = root.resolve_file(&file.path).unwrap();
         assert_eq!(resolved.url, file.path);

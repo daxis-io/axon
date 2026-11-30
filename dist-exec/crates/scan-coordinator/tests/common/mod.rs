@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use axon_scan_coordinator::{ScanPlan, ScanRequest};
-use axon_scan_task::{ScanTaskV1, TaskLimitsV1};
+use axon_scan_task::{ScanTask, ScanTaskV1, TaskLimitsV2};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use object_store::path::Path;
@@ -118,12 +118,13 @@ pub fn temp_table(name: &str, files: &[&str], actions: &[Value]) -> std::path::P
     dir
 }
 
-pub fn limits() -> TaskLimitsV1 {
-    TaskLimitsV1 {
+pub fn limits() -> TaskLimitsV2 {
+    TaskLimitsV2 {
         max_buffered_bytes: 64 << 20,
         max_groups: 10_000,
         max_output_bytes: 64 << 20,
         deadline_ms: 30_000,
+        max_distinct_values: 100_000,
     }
 }
 
@@ -135,25 +136,37 @@ pub fn request(projection: &[&str]) -> ScanRequest {
         predicate: None,
         aggregate: None,
         limits: limits(),
+        output_partitions: None,
         target_task_bytes: 128 << 20,
     }
 }
 
+/// The version 1 task a request without version 2 features plans.
+pub trait V1Task {
+    fn v1(&self) -> &ScanTaskV1;
+}
+impl V1Task for ScanTask {
+    fn v1(&self) -> &ScanTaskV1 {
+        self.as_v1().expect("a version 1 task")
+    }
+}
+
 pub fn all_tasks(plan: &ScanPlan) -> Vec<&ScanTaskV1> {
-    plan.tasks.iter().map(|t| &t.task).collect()
+    plan.tasks.iter().map(|t| t.task.v1()).collect()
 }
 
 /// Asserts every task validates, survives a JSON round trip through the contract crate and
 /// shares the plan's snapshot-wide state.
 pub fn assert_contract_round_trip(plan: &ScanPlan) {
-    let first = plan.tasks.first().map(|t| &t.task);
+    let first = plan.tasks.first().map(|t| t.task.v1());
     for planned in &plan.tasks {
-        let task = &planned.task;
+        let task = planned.task.v1();
         task.validate().expect("emitted task validates");
         let json = serde_json::to_string(task).unwrap();
         let decoded = ScanTaskV1::from_json(&json).expect("contract decodes emitted JSON");
         assert_eq!(&decoded, task);
         decoded.validate().unwrap();
+        assert_eq!(ScanTask::from_json(&json).unwrap(), planned.task);
         assert_eq!(task.table.snapshot_version, plan.snapshot_version);
         assert_eq!(task.table.root_uri, plan.table_root);
         assert_eq!(task.table.reader_features, plan.reader_features);
