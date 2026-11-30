@@ -444,15 +444,22 @@ impl Aggregator {
             ids
         };
         for (a_idx, agg) in self.plan.aggs.clone().iter().enumerate() {
+            if matches!(agg.func, AggFuncV1::CountStar | AggFuncV1::Count) {
+                // COUNT(*) counts rows; COUNT(col) counts non-null values of any type.
+                let col = agg.col.map(|i| &columns[i]);
+                for (r, g) in group_ids.iter().enumerate() {
+                    if col.is_some_and(|c| c.is_null(r)) {
+                        continue;
+                    }
+                    if let Acc::Count(c) = &mut self.groups[*g].1[a_idx] {
+                        *c = c.checked_add(1).ok_or_else(|| overflow("count"))?;
+                    }
+                }
+                continue;
+            }
             let input = agg.col.map(|i| Col::new(&columns[i])).transpose()?;
             for (r, g) in group_ids.iter().enumerate() {
                 let acc = &mut self.groups[*g].1[a_idx];
-                if agg.func == AggFuncV1::CountStar {
-                    if let Acc::Count(c) = acc {
-                        *c = c.checked_add(1).ok_or_else(|| overflow("count"))?;
-                    }
-                    continue;
-                }
                 let Some(v) = input.as_ref().and_then(|c| c.get(r)) else {
                     continue; // Aggregates other than COUNT(*) ignore nulls.
                 };

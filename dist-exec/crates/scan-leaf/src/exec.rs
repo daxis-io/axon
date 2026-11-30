@@ -133,6 +133,9 @@ impl Ctx<'_> {
         ranges
             .iter()
             .map(|r| {
+                if r.start >= r.end {
+                    return Ok(Bytes::new());
+                }
                 let i = merged
                     .iter()
                     .position(|m| m.start <= r.start && r.end <= m.end)
@@ -176,7 +179,10 @@ async fn run(
 async fn read_metadata(ctx: &mut Ctx<'_>, location: &str, size: u64) -> Result<ParquetMetaData> {
     let mut decoder =
         ParquetMetaDataPushDecoder::try_new(size)?.with_page_index_policy(PageIndexPolicy::Skip);
-    let suffix = size.min(FOOTER_PREFETCH);
+    // Speculatively read the footer tail, but never more than the buffering budget allows.
+    let suffix = size
+        .min(FOOTER_PREFETCH)
+        .min(ctx.limits.max_buffered_bytes.max(8));
     let first = size - suffix..size;
     let mut held = suffix;
     let data = ctx.fetch(location, std::slice::from_ref(&first), 0).await?;

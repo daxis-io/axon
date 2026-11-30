@@ -246,3 +246,46 @@ fn kernel_built_predicates_round_trip_into_the_leaf() {
     assert_eq!(result.metrics.rows_after_filter, expected.len() as u64);
     assert_eq!(result.metrics.rows_after_dv, 6);
 }
+
+#[test]
+fn count_star_and_partition_only_projections_read_no_data_columns() {
+    let dir = table_dir("basic_partitioned");
+    let reader = memory_reader(&dir);
+    // The kernel's default engine itself crashes on a partition-only projection (empty physical
+    // schema), so take the kernel's schemas/transforms from a wider scan and narrow the task.
+    let (task, kernel) = table_task(&dir, &["letter", "number"]);
+    let letters: Vec<String> = rows(&kernel.rows)
+        .iter()
+        .map(|r| r.split_once('|').unwrap().0.to_string())
+        .collect();
+
+    // COUNT(*) with an empty projection: no data columns, row counts still exact.
+    let mut count = task.clone();
+    count.projection.clear();
+    count.aggregate = Some(agg(&[], &[(AggFuncV1::CountStar, None)]));
+    let result = run(&count, &reader);
+    assert_eq!(
+        groups(ok(&result))[0].states,
+        vec![AggStateV1::Count(letters.len() as u64)]
+    );
+    assert_eq!(result.metrics.rows_read, letters.len() as u64);
+
+    // A partition-only projection returns the injected values per row.
+    let mut only = task.clone();
+    only.projection = vec!["letter".into()];
+    let mut got = rows(&ipc_batches(ok(&run(&only, &reader))));
+    got.sort();
+    let mut expected = letters.clone();
+    expected.sort();
+    assert_eq!(got, expected);
+
+    // COUNT over a nested column counts non-null values.
+    let cm = table_dir("table-with-columnmapping-mode-name");
+    let (mut task, kernel) = table_task(&cm, &["nested_struct"]);
+    task.aggregate = Some(agg(&[], &[(AggFuncV1::Count, Some("nested_struct"))]));
+    let non_null = total_rows(&kernel.rows) - null_count(&kernel.rows, "nested_struct");
+    assert_eq!(
+        groups(ok(&run(&task, &memory_reader(&cm))))[0].states,
+        vec![AggStateV1::Count(non_null as u64)]
+    );
+}

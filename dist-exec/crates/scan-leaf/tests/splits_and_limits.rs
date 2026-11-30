@@ -437,14 +437,22 @@ fn limits_fail_with_limit_exceeded() {
     let peak = ok_result.metrics.peak_buffered_bytes;
     assert!(peak > 0);
 
-    // Buffered bytes: exactly the observed peak is enough; one byte less is not.
+    // Buffered bytes: exactly the observed peak is enough. (The footer prefetch shrinks to fit
+    // the budget, so the peak can move; what must fail is a budget below the projected column
+    // chunks of one row group, which the decoder needs at once.)
     let mut t = task.clone();
     t.limits.max_buffered_bytes = peak;
     ok(&run(&t, &reader));
-    t.limits.max_buffered_bytes = peak - 1;
-    let e = err(&run(&t, &reader)).clone();
+    t.limits.max_buffered_bytes = 1_024;
+    let tiny = memory_reader(&dir);
+    let e = err(&run(&t, &tiny)).clone();
     assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{}", e.message);
     assert!(e.message.contains("max_buffered_bytes"));
+    // Refused before fetching: no single read exceeded the budget.
+    assert!(tiny
+        .requests()
+        .iter()
+        .all(|(_, r)| r.end - r.start <= 1_024));
 
     // Groups.
     let mut t = task.clone();
