@@ -28,13 +28,28 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    predicate; `scan_metadata()` + `visit_scan_files()` give each file. The exact DV descriptor is
    read from the `deletionVector.*` columns of `ScanMetadata::scan_files` and cross-checked
    against the kernel's `DvInfo`, because `DvInfo::deletion_vector` is `pub(crate)`.
-4. Each footer is read with a suffix range request sized from `add.size` (no HEAD), using the
+4. Each `add.path` is resolved against the table root to an absolute URL. A file (or `p`-type
+   DV) whose scheme or authority differs from the table root's is rejected with
+   `PlanError::CrossStorePath` before any read: Milestone 1 plans same-store files only.
+   `FileTaskV1.path` is that absolute URL (percent-encoded; the object key is its
+   percent-decoded URL path). URL-joining it onto `root_uri` is a no-op, so leaves that join
+   keep working.
+5. Each footer is read with a suffix range request sized from `add.size` (no HEAD), using the
    Parquet metadata push decoder. Row groups give `num_rows`, file-relative `first_row_index` and
-   projected compressed/uncompressed bytes (physical columns matched by name or field id).
-5. Files sorted by path, row groups in file order, are packed until the next row group would push
+   projected compressed/uncompressed bytes of the physical columns, matched per column mapping
+   mode: `None` by logical name, `Name` by physical name, `Id` by `parquet.field.id` only (by
+   physical name only if the file has no field ids at all). Leaves must use the same rule.
+   `stats.numRecords` is advisory: absent or malformed stats become `num_records: null` and
+   sizing comes from the footer. Without a DV a present `numRecords` must equal the footer's
+   rows, and a DV's cardinality may never exceed them (`PlanError::FileMismatch`).
+6. Files sorted by URL, row groups in file order, are packed until the next row group would push
    a task past `target_task_bytes`. A row group whose projected uncompressed bytes exceed
    `limits.max_buffered_bytes` is isolated in a `Placement::Native` task.
-6. Every task is checked with `ScanTaskV1::validate()`; task ids are `<seq>-<fnv64>`.
+7. Every task is checked with `ScanTaskV1::validate()`. Task ids are `<seq>-<fnv64>`, where the
+   fingerprint covers the query id, table root, snapshot version, request (projection,
+   predicate, aggregate, limits, target bytes) and the task's files and row groups: ids are
+   unique within a `query_id` across scans that differ in any of these, and identical scans
+   get identical ids.
 
 ## Reader feature allowlist
 
@@ -43,7 +58,7 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
 | `deletionVectors` | Exact DV descriptor per file; positions stay file-relative across splits. |
 | `columnMapping` | Physical schema (names, field ids), logical schema, mode and transform are shipped. |
 | `timestampNtz` | A column type only; partition values arrive as typed literals in the transform. |
-| `v2Checkpoint` | Only the coordinator replays the log (through the kernel). |
+| `v2Checkpoint` | Only the coordinator replays the log (through the kernel); tested on a v2 checkpoint with sidecars. |
 | `vacuumProtocolCheck` | VACUUM-only; no read semantics. |
 
 Reader version 1 has no features and version 2 implies `columnMapping`; versions above 3 are

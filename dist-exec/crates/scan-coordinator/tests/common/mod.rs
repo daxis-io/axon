@@ -10,14 +10,94 @@ use axon_scan_task::{ScanTaskV1, TaskLimitsV1};
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use object_store::path::Path;
+use object_store::signer::Url;
 use object_store::{
     CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 
 pub fn table_path(name: &str) -> String {
     format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+/// `raw` (an `add.path`) resolved against a plan's table root, as tasks carry it.
+pub fn resolve(table_root: &str, raw: &str) -> String {
+    Url::parse(table_root)
+        .unwrap()
+        .join(raw)
+        .unwrap()
+        .to_string()
+}
+
+/// A task file path relative to the plan's table root.
+pub fn relative<'a>(plan: &ScanPlan, path: &'a str) -> &'a str {
+    path.strip_prefix(plan.table_root.as_str())
+        .unwrap_or_else(|| panic!("{path} is not under {}", plan.table_root))
+}
+
+/// Protocol (reader 3, `deletionVectors`) and metadata for an `id: long, value: string` table,
+/// the schema of the `multi-rg-dv` files.
+pub fn protocol_and_metadata(id: &str) -> Vec<Value> {
+    let schema = json!({"type": "struct", "fields": [
+        {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "value", "type": "string", "nullable": true, "metadata": {}},
+    ]});
+    vec![
+        json!({"protocol": {"minReaderVersion": 3, "minWriterVersion": 7,
+            "readerFeatures": ["deletionVectors"], "writerFeatures": ["deletionVectors"]}}),
+        json!({"metaData": {"id": id, "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema.to_string(), "partitionColumns": [],
+            "configuration": {}, "createdTime": 1_700_000_000_000i64}}),
+    ]
+}
+
+/// An `add` action; `stats` and `deletion_vector` are omitted when `None`.
+pub fn add_action(path: &str, size: u64, stats: Option<&str>, dv: Option<Value>) -> Value {
+    let mut add = json!({"path": path, "partitionValues": {}, "size": size,
+        "modificationTime": 1_700_000_000_000i64, "dataChange": true});
+    if let Some(stats) = stats {
+        add["stats"] = json!(stats);
+    }
+    if let Some(dv) = dv {
+        add["deletionVector"] = dv;
+    }
+    json!({ "add": add })
+}
+
+/// Where [`temp_table`] creates the table called `name`.
+pub fn temp_dir(name: &str) -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("{name}-{}", std::process::id()))
+}
+
+pub const SMALL_FILE: &str = "part-00001-single-rg.snappy.parquet";
+
+pub fn small_file_size() -> u64 {
+    std::fs::metadata(format!("{}/{SMALL_FILE}", table_path("multi-rg-dv")))
+        .unwrap()
+        .len()
+}
+
+/// A fresh single-commit table under the cargo tmp dir holding copies of `multi-rg-dv` files.
+pub fn temp_table(name: &str, files: &[&str], actions: &[Value]) -> std::path::PathBuf {
+    let dir = temp_dir(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("_delta_log")).unwrap();
+    for file in files {
+        std::fs::copy(
+            format!("{}/{file}", table_path("multi-rg-dv")),
+            dir.join(file),
+        )
+        .unwrap();
+    }
+    let lines: Vec<String> = actions.iter().map(Value::to_string).collect();
+    std::fs::write(
+        dir.join("_delta_log/00000000000000000000.json"),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
+    dir
 }
 
 pub fn limits() -> TaskLimitsV1 {
@@ -123,6 +203,8 @@ pub struct RecordedGet {
 pub struct RecordingStore {
     pub inner: Arc<dyn ObjectStore>,
     pub gets: Mutex<Vec<RecordedGet>>,
+    /// Prefixes passed to `list` / `list_with_delimiter`.
+    pub lists: Mutex<Vec<String>>,
 }
 
 impl RecordingStore {
@@ -130,6 +212,7 @@ impl RecordingStore {
         Self {
             inner,
             gets: Mutex::new(Vec::new()),
+            lists: Mutex::new(Vec::new()),
         }
     }
 }
@@ -195,6 +278,10 @@ impl ObjectStore for RecordingStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.lists
+            .lock()
+            .unwrap()
+            .push(prefix.map(Path::to_string).unwrap_or_default());
         self.inner.list(prefix)
     }
 
@@ -207,6 +294,10 @@ impl ObjectStore for RecordingStore {
         'b: 'c,
         Self: 'c,
     {
+        self.lists
+            .lock()
+            .unwrap()
+            .push(prefix.map(Path::to_string).unwrap_or_default());
         self.inner.list_with_delimiter(prefix)
     }
 

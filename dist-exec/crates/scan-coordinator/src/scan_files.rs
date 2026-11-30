@@ -22,7 +22,8 @@ use crate::PlanError;
 /// One file selected by the kernel scan, with everything a leaf needs except row groups.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LogFile {
-    /// `add.path`, exactly as written in the log (relative paths stay URL-encoded).
+    /// `add.path` as written in the log until the planner resolves it to the file's absolute URL
+    /// (see `resolve_file`).
     pub path: String,
     pub size: u64,
     pub modification_time: i64,

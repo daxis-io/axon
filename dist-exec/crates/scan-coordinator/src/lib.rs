@@ -12,19 +12,34 @@
 //!
 //! * `physical_schema` / `logical_schema`: kernel `StructType` (Delta schema) JSON. The logical
 //!   schema holds the requested projection plus every top-level column the predicate references,
-//!   in table order; `projection` names the output columns only.
+//!   in table order; `projection` names the output columns only. Physical columns match Parquet
+//!   root fields per column mapping mode: `None` by name, `Name` by physical name, `Id` by
+//!   `parquet.field.id` only (by physical name only when the file has no field ids at all).
 //! * `physical_predicate`: the kernel's physical (column-mapped) form of the predicate, kernel
 //!   `Predicate` serde JSON. It is a best-effort pruning hint; it may name partition columns that
 //!   do not exist in the data files.
 //! * `residual_filter`: the request predicate in logical column names, kernel `Predicate` serde
 //!   JSON. Kernel file skipping is best-effort, so leaves must evaluate it on every logical row
 //!   after deletion vectors and the transform have been applied.
-//! * Per file: `path` exactly as in `add.path` (resolve it against `table.root_uri` with URL join
-//!   semantics), the log's `size`, `modificationTime` and `stats.numRecords`, `partition_values`
+//! * Per file: `path` is the file's **absolute URL**: `add.path` resolved against
+//!   `table.root_uri` with URL join semantics (still percent-encoded; percent-decode the URL path
+//!   to get the object key). It always has the same scheme and authority as `table.root_uri`:
+//!   files (and `p`-type deletion vectors) in any other store are rejected with
+//!   [`PlanError::CrossStorePath`]. Then the log's `size`, `modificationTime` and
+//!   `stats.numRecords` (absent or malformed stats become `null`; footers drive sizing either
+//!   way), `partition_values`
 //!   keyed exactly as `add.partitionValues` (physical names under column mapping) with every
 //!   partition column present and nulls explicit, the exact `add.deletionVector` descriptor, the
 //!   kernel transform (`Expression` serde JSON, partition values embedded as typed literals), and
 //!   the assigned row groups with file-relative `first_row_index`.
+//!
+//! # Task identity
+//!
+//! `task_id` is `<sequence>-<fingerprint>`. The sequence orders tasks within a plan. The FNV-1a
+//! fingerprint covers the query id, table root, snapshot version, the request (projection,
+//! predicate, aggregate, limits, target bytes) and the task's files and row groups. Task ids are
+//! therefore unique within a `query_id` across scans that differ in any of those inputs; two
+//! byte-identical scans in one query describe identical work and get identical ids.
 
 mod footer;
 mod packing;
@@ -35,8 +50,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axon_scan_task::{
-    ColumnMappingModeV1, FileTaskV1, PartialAggSpecV1, RowGroupRefV1, ScanTaskV1, TableRefV1,
-    TaskLimitsV1, ValidationError, CONTRACT_VERSION,
+    ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1, PartialAggSpecV1, RowGroupRefV1, ScanTaskV1,
+    TableRefV1, TaskLimitsV1, ValidationError, CONTRACT_VERSION,
 };
 use delta_kernel::schema::{ColumnMetadataKey, MetadataValue};
 use delta_kernel::table_features::ColumnMappingMode;
@@ -45,11 +60,12 @@ use delta_kernel_default_engine::storage::store_from_url;
 use delta_kernel_default_engine::DefaultEngineBuilder;
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
+use object_store::signer::Url;
 use object_store::ObjectStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::footer::{FooterInfo, ProjectedColumns};
+use crate::footer::{ColumnMatch, FooterInfo, ProjectedColumns};
 use crate::scan_files::{LogFile, PartitionKeys};
 
 pub use axon_scan_task;
@@ -143,6 +159,14 @@ pub enum PlanError {
     Kernel(#[from] KernelError),
     #[error("invalid Delta log: {0}")]
     InvalidLog(String),
+    /// A data file or deletion vector resolves outside the table root's object store (another
+    /// scheme, bucket, host or account). Milestone 1 plans only same-store files.
+    #[error("{path} resolves to {resolved}, outside the store of table root {table_root}")]
+    CrossStorePath {
+        path: String,
+        resolved: String,
+        table_root: String,
+    },
     #[error("reading {path}: {source}")]
     ObjectStore {
         path: String,
@@ -310,7 +334,7 @@ struct Resolved {
     physical_predicate: Option<Value>,
     residual_filter: Option<Value>,
     projected: ProjectedColumns,
-    /// Files sorted by `add.path`, with their object-store locations.
+    /// Files sorted by resolved URL (`LogFile::path`), with their object-store locations.
     files: Vec<(LogFile, Path)>,
 }
 
@@ -403,7 +427,14 @@ fn resolve(
         .with_predicate(request.predicate.clone().map(Arc::new))
         .build()?;
 
-    let mut projected = ProjectedColumns::default();
+    let mut projected = ProjectedColumns {
+        matching: match mode {
+            ColumnMappingMode::Id => ColumnMatch::FieldId,
+            ColumnMappingMode::None | ColumnMappingMode::Name => ColumnMatch::Name,
+        },
+        names: HashSet::new(),
+        field_ids: HashSet::new(),
+    };
     for field in scan.physical_schema().fields() {
         projected.names.insert(field.name().clone());
         if let Some(MetadataValue::Number(id)) =
@@ -419,26 +450,18 @@ fn resolve(
     for metadata in scan.scan_metadata(engine)? {
         scan_files::collect_batch(&metadata?, &partition_keys, &mut files)?;
     }
-    files.sort_by(|a, b| a.path.cmp(&b.path));
-    if let Some(pair) = files.windows(2).find(|w| w[0].path == w[1].path) {
+    let table_root = snapshot.table_root();
+    let mut files = files
+        .into_iter()
+        .map(|file| resolve_file(table_root, file))
+        .collect::<Result<Vec<_>, PlanError>>()?;
+    files.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    if let Some(pair) = files.windows(2).find(|w| w[0].0.path == w[1].0.path) {
         return Err(PlanError::InvalidLog(format!(
             "file {} selected twice",
-            pair[0].path
+            pair[0].0.path
         )));
     }
-    let table_root = snapshot.table_root();
-    let files = files
-        .into_iter()
-        .map(|file| {
-            let url = table_root.join(&file.path).map_err(|e| {
-                PlanError::InvalidLog(format!("cannot resolve path {}: {e}", file.path))
-            })?;
-            let location = Path::from_url_path(url.path()).map_err(|e| {
-                PlanError::InvalidLog(format!("invalid object path {}: {e}", file.path))
-            })?;
-            Ok((file, location))
-        })
-        .collect::<Result<Vec<_>, PlanError>>()?;
 
     Ok(Resolved {
         snapshot_version: snapshot.version(),
@@ -459,6 +482,49 @@ fn resolve(
         projected,
         files,
     })
+}
+
+/// Scheme and authority: two URLs with the same key live in the same object store.
+fn store_key(url: &Url) -> (&str, &str, Option<&str>, Option<&str>, Option<u16>) {
+    (
+        url.scheme(),
+        url.username(),
+        url.password(),
+        url.host_str(),
+        url.port_or_known_default(),
+    )
+}
+
+/// Resolves `add.path` to an absolute URL in the table root's store and its object location.
+fn resolve_file(table_root: &Url, mut file: LogFile) -> Result<(LogFile, Path), PlanError> {
+    let cross_store = |path: &str, resolved: &Url| PlanError::CrossStorePath {
+        path: path.to_string(),
+        resolved: resolved.to_string(),
+        table_root: table_root.to_string(),
+    };
+    let url = table_root
+        .join(&file.path)
+        .map_err(|e| PlanError::InvalidLog(format!("cannot resolve path {}: {e}", file.path)))?;
+    if store_key(&url) != store_key(table_root) {
+        return Err(cross_store(&file.path, &url));
+    }
+    if let Some(dv) = &file.deletion_vector {
+        if dv.storage_type == DvStorageTypeV1::AbsolutePath {
+            let dv_url = Url::parse(&dv.path_or_inline_dv).map_err(|e| {
+                PlanError::InvalidLog(format!(
+                    "deletion vector path {} of {}: {e}",
+                    dv.path_or_inline_dv, file.path
+                ))
+            })?;
+            if store_key(&dv_url) != store_key(table_root) {
+                return Err(cross_store(&dv.path_or_inline_dv, &dv_url));
+            }
+        }
+    }
+    let location = Path::from_url_path(url.path())
+        .map_err(|e| PlanError::InvalidLog(format!("invalid object path {}: {e}", file.path)))?;
+    file.path = url.to_string();
+    Ok((file, location))
 }
 
 fn build_plan(
@@ -494,6 +560,7 @@ fn build_plan(
         column_mapping_mode: resolved.column_mapping_mode.clone(),
         reader_features: resolved.reader_features.clone(),
     };
+    let plan_identity = plan_identity(request, &resolved)?;
     let mut tasks_per_file = vec![0u32; resolved.files.len()];
     let mut tasks = Vec::with_capacity(drafts.len());
     for (seq, draft) in drafts.into_iter().enumerate() {
@@ -527,7 +594,7 @@ fn build_plan(
             stats.row_groups += slice.row_groups.len() as u64;
             stats.rows += slice.row_groups.iter().map(|rg| rg.num_rows).sum::<u64>();
         }
-        let task_id = task_id(seq, resolved.snapshot_version, &files);
+        let task_id = task_id(seq, &plan_identity, &files);
         let task = ScanTaskV1 {
             contract_version: CONTRACT_VERSION,
             query_id: request.query_id.clone(),
@@ -600,9 +667,40 @@ fn check_footer(file: &LogFile, footer: &FooterInfo) -> Result<(), PlanError> {
     Ok(())
 }
 
-/// `<sequence>-<fingerprint>`: the sequence orders tasks; the fingerprint (FNV-1a over the snapshot
-/// version and each file's path and row-group indexes) ties the id to its content.
-fn task_id(seq: usize, snapshot_version: u64, files: &[FileTaskV1]) -> String {
+/// Canonical bytes of everything that scopes a plan's task ids: query id, table root, snapshot
+/// version and the request.
+fn plan_identity(request: &ScanRequest, resolved: &Resolved) -> Result<Vec<u8>, PlanError> {
+    #[derive(Serialize)]
+    struct Identity<'a> {
+        scheme: &'static str,
+        query_id: &'a str,
+        table_root: &'a str,
+        snapshot_version: u64,
+        projection: &'a [String],
+        predicate: &'a Option<Value>,
+        aggregate: &'a Option<PartialAggSpecV1>,
+        limits: &'a TaskLimitsV1,
+        target_task_bytes: u64,
+    }
+    serde_json::to_vec(&Identity {
+        scheme: "axon-scan-coordinator/task-id/1",
+        query_id: &request.query_id,
+        table_root: &resolved.table_root,
+        snapshot_version: resolved.snapshot_version,
+        projection: &request.projection,
+        predicate: &resolved.residual_filter,
+        aggregate: &request.aggregate,
+        limits: &request.limits,
+        target_task_bytes: request.target_task_bytes,
+    })
+    .map_err(|source| PlanError::Serialize {
+        what: "task identity".to_string(),
+        source,
+    })
+}
+
+/// `<sequence>-<fingerprint>`; see the crate docs for the identity scope.
+fn task_id(seq: usize, plan_identity: &[u8], files: &[FileTaskV1]) -> String {
     const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
     const PRIME: u64 = 0x0000_0100_0000_01b3;
     let mut hash = OFFSET;
@@ -612,7 +710,8 @@ fn task_id(seq: usize, snapshot_version: u64, files: &[FileTaskV1]) -> String {
             hash = hash.wrapping_mul(PRIME);
         }
     };
-    feed(&snapshot_version.to_le_bytes());
+    feed(&(plan_identity.len() as u64).to_le_bytes());
+    feed(plan_identity);
     for file in files {
         feed(file.path.as_bytes());
         feed(&[0]);

@@ -12,7 +12,9 @@ axon-scan-task = { path = "../scan-task" }
 # `#[internal_api]` in kernel 0.30.1.
 delta_kernel = { workspace = true, features = ["internal-api"] }
 delta_kernel_default_engine.workspace = true
-object_store.workspace = true
+# `cloud-base` (already enabled through the kernel's object_store features) exports
+# `object_store::signer::Url`, used to compare file URLs with the table root's store.
+object_store = { workspace = true, features = ["cloud-base"] }
 parquet.workspace = true
 futures.workspace = true
 tokio = { workspace = true, features = ["rt"] }

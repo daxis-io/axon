@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use axon_scan_coordinator::{plan_scan, Placement, PlanError, ScanCoordinator, ScanPlan};
-use axon_scan_task::{AggFuncV1, AggSpecV1, ColumnMappingModeV1, PartialAggSpecV1};
+use axon_scan_task::{AggFuncV1, AggSpecV1, ColumnMappingModeV1, PartialAggSpecV1, RowGroupRefV1};
 use common::*;
 use delta_kernel::object_store::GetRange;
 use delta_kernel::{Expression, Predicate, Snapshot};
 use delta_kernel_default_engine::storage::store_from_url;
 use delta_kernel_default_engine::DefaultEngineBuilder;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const MULTI_RG: &str = "multi-rg-dv";
 const MULTI_RG_FILE: &str = "part-00000-multi-rg.snappy.parquet";
@@ -22,9 +22,11 @@ const SUPPORTED_TABLES: &[&str] = &[
     "dv-with-columnmapping",
     "multi-rg-dv",
     "parquet_row_group_skipping",
+    "table-with-columnmapping-mode-id",
     "table-with-columnmapping-mode-name",
     "table-with-dv-small",
     "table-without-dv-small",
+    "v2-checkpoints-parquet-with-sidecars",
     "with-short-dv",
 ];
 
@@ -57,9 +59,10 @@ fn row_group_layout(plan: &ScanPlan) -> Vec<(usize, String, u32, u64, u64)> {
         .enumerate()
         .flat_map(|(i, t)| {
             t.task.files.iter().flat_map(move |f| {
-                f.row_groups
-                    .iter()
-                    .map(move |rg| (i, f.path.clone(), rg.index, rg.first_row_index, rg.num_rows))
+                f.row_groups.iter().map(move |rg| {
+                    let path = relative(plan, &f.path).to_string();
+                    (i, path, rg.index, rg.first_row_index, rg.num_rows)
+                })
             })
         })
         .collect()
@@ -138,14 +141,8 @@ async fn dv_descriptors_match_the_raw_log_exactly() {
         req.snapshot_version = Some(version);
         req.target_task_bytes = 1;
         let plan = plan(table, req).await;
-        let mut actual: BTreeMap<String, Value> = BTreeMap::new();
-        for file in plan.tasks.iter().flat_map(|t| &t.task.files) {
-            let dv = serde_json::to_value(&file.deletion_vector).unwrap();
-            if let Some(previous) = actual.insert(file.path.clone(), dv.clone()) {
-                assert_eq!(previous, dv, "{table}: split slices disagree on the DV");
-            }
-        }
-        let expected = replay_json_log(table, version);
+        let actual = plan_dvs(&plan);
+        let expected = resolve_keys(&plan, replay_json_log(table, version));
         assert_eq!(actual, expected, "{table}@{version}");
         with_dv += expected.values().filter(|v| !v.is_null()).count();
         assert_contract_round_trip(&plan);
@@ -153,18 +150,104 @@ async fn dv_descriptors_match_the_raw_log_exactly() {
     assert!(with_dv >= 5, "the fixtures must exercise real DVs");
 }
 
+/// Every file's DV JSON keyed by task path; split slices must agree.
+fn plan_dvs(plan: &ScanPlan) -> BTreeMap<String, Value> {
+    let mut dvs = BTreeMap::new();
+    for file in plan.tasks.iter().flat_map(|t| &t.task.files) {
+        let dv = serde_json::to_value(&file.deletion_vector).unwrap();
+        if let Some(previous) = dvs.insert(file.path.clone(), dv.clone()) {
+            assert_eq!(
+                previous, dv,
+                "split slices disagree on the DV of {}",
+                file.path
+            );
+        }
+    }
+    dvs
+}
+
+/// Re-keys raw `add.path`s by their resolved URL, as tasks carry them.
+fn resolve_keys(plan: &ScanPlan, raw: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    raw.into_iter()
+        .map(|(path, dv)| (resolve(&plan.table_root, &path), dv))
+        .collect()
+}
+
+/// `add.path -> add.deletionVector` (JSON, or null) decoded straight from a checkpoint parquet.
+fn checkpoint_dvs(table: &str, checkpoint: &str) -> BTreeMap<String, Value> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Int32Type, Int64Type};
+    use arrow_array::Array;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+    let path = format!("{}/_delta_log/{checkpoint}", table_path(table));
+    let reader = ParquetRecordBatchReaderBuilder::try_new(std::fs::File::open(path).unwrap())
+        .unwrap()
+        .build()
+        .unwrap();
+    let mut out = BTreeMap::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        let add = batch.column_by_name("add").unwrap().as_struct();
+        let paths = add.column_by_name("path").unwrap().as_string::<i32>();
+        let dv = add.column_by_name("deletionVector").unwrap().as_struct();
+        let column = |name: &str| dv.column_by_name(name).unwrap().clone();
+        let (storage, inline) = (column("storageType"), column("pathOrInlineDv"));
+        let (storage, inline) = (storage.as_string::<i32>(), inline.as_string::<i32>());
+        let offset = column("offset");
+        let offset = offset.as_primitive::<Int32Type>();
+        let size = column("sizeInBytes");
+        let size = size.as_primitive::<Int32Type>();
+        let cardinality = column("cardinality");
+        let cardinality = cardinality.as_primitive::<Int64Type>();
+        for row in 0..batch.num_rows() {
+            if add.is_null(row) || paths.is_null(row) {
+                continue;
+            }
+            let value = if dv.is_null(row) || storage.is_null(row) {
+                Value::Null
+            } else {
+                json!({
+                    "storageType": storage.value(row),
+                    "pathOrInlineDv": inline.value(row),
+                    "offset": (!offset.is_null(row)).then(|| offset.value(row)),
+                    "sizeInBytes": size.value(row),
+                    "cardinality": cardinality.value(row),
+                })
+            };
+            out.insert(paths.value(row).to_string(), value);
+        }
+    }
+    out
+}
+
 #[tokio::test(flavor = "multi_thread")]
-async fn latest_dv_column_mapping_table_reads_through_a_checkpoint() {
-    let plan = plan("dv-with-columnmapping", request(&[])).await;
-    assert_eq!(plan.snapshot_version, 15);
-    assert_eq!(plan.reader_features, ["columnMapping", "deletionVectors"]);
-    let files: Vec<_> = plan.tasks.iter().flat_map(|t| &t.task.files).collect();
-    let partition_key = "col-60c949ca-b8bc-4330-b931-b73fb4c60037";
-    assert!(files
-        .iter()
-        .all(|f| f.partition_values.keys().eq([partition_key])));
-    assert!(files.iter().any(|f| f.deletion_vector.is_some()));
-    assert_contract_round_trip(&plan);
+async fn dv_descriptors_from_a_checkpoint_match_the_raw_actions_exactly() {
+    let table = "dv-with-columnmapping";
+    // The classic checkpoint at version 10 serves that version entirely; 15 adds JSON 11..=15.
+    let checkpoint = checkpoint_dvs(table, "00000000000000000010.checkpoint.parquet");
+    assert!(checkpoint.values().filter(|v| !v.is_null()).count() >= 2);
+    for version in [10, 15] {
+        let mut req = request(&[]);
+        req.snapshot_version = Some(version);
+        req.target_task_bytes = 1;
+        let plan = plan(table, req).await;
+        assert_eq!(plan.reader_features, ["columnMapping", "deletionVectors"]);
+        let actual = plan_dvs(&plan);
+        // The raw actions that the checkpoint encodes, replayed from the JSON commits.
+        let expected = resolve_keys(&plan, replay_json_log(table, version));
+        assert_eq!(actual, expected, "@{version}");
+        if version == 10 {
+            assert_eq!(actual, resolve_keys(&plan, checkpoint.clone()));
+        }
+        let partition_key = "col-60c949ca-b8bc-4330-b931-b73fb4c60037";
+        assert!(plan
+            .tasks
+            .iter()
+            .flat_map(|t| &t.task.files)
+            .all(|f| f.partition_values.keys().eq([partition_key])));
+        assert_contract_round_trip(&plan);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -183,10 +266,12 @@ async fn partition_values_and_transforms_are_shipped() {
         let text = transform.to_string();
         match letter {
             Some(letter) => {
-                assert!(file.path.starts_with(&format!("letter={letter}/")));
+                assert!(relative(&plan, &file.path).starts_with(&format!("letter={letter}/")));
                 assert!(text.contains(&format!("\"{letter}\"")), "{text}");
             }
-            None => assert!(file.path.starts_with("letter=__HIVE_DEFAULT_PARTITION__/")),
+            None => assert!(
+                relative(&plan, &file.path).starts_with("letter=__HIVE_DEFAULT_PARTITION__/")
+            ),
         }
     }
     assert!(plan.stats.projected_compressed_bytes > 0);
@@ -201,7 +286,9 @@ async fn predicate_prunes_files_and_ships_the_residual_filter() {
     let plan = plan("basic_partitioned", req).await;
     let files: Vec<_> = plan.tasks.iter().flat_map(|t| &t.task.files).collect();
     assert_eq!(files.len(), 2);
-    assert!(files.iter().all(|f| f.path.starts_with("letter=a/")));
+    assert!(files
+        .iter()
+        .all(|f| relative(&plan, &f.path).starts_with("letter=a/")));
     let task = &plan.tasks[0].task;
     // The predicate column is read but not output.
     assert_eq!(task.projection, ["number"]);
@@ -259,7 +346,7 @@ async fn multi_row_group_file_splits_with_file_relative_row_indexes() {
         .tasks
         .iter()
         .flat_map(|t| &t.task.files)
-        .filter(|f| f.path == MULTI_RG_FILE)
+        .filter(|f| relative(&split, &f.path) == MULTI_RG_FILE)
     {
         let dv = file
             .deletion_vector
@@ -329,7 +416,7 @@ async fn oversize_row_group_is_placed_native() {
     assert_eq!(plan_wide.stats.native_tasks, 1);
     let native_files = &native[0].task.files;
     assert_eq!(native_files.len(), 1);
-    assert_eq!(native_files[0].path, MULTI_RG_FILE);
+    assert_eq!(relative(&plan_wide, &native_files[0].path), MULTI_RG_FILE);
     assert_eq!(native_files[0].row_groups.len(), 1);
     assert_eq!(native_files[0].row_groups[0].index, 2);
     assert_eq!(native_files[0].row_groups[0].first_row_index, 50);
@@ -356,11 +443,41 @@ async fn oversize_row_group_is_placed_native() {
     assert_eq!(narrow.stats.native_tasks, 0);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn footers_use_bounded_ranges_from_the_log_size_and_no_head() {
-    let url = delta_kernel::try_parse_uri(table_path(MULTI_RG)).unwrap();
+/// Plans `table` with recording stores under both the kernel engine and the footer reader.
+async fn plan_recorded(
+    table: &str,
+    projection: &[&str],
+    prefetch: u64,
+) -> (ScanPlan, Arc<RecordingStore>, Arc<RecordingStore>) {
+    let url = delta_kernel::try_parse_uri(table_path(table)).unwrap();
     let store = store_from_url(&url).unwrap();
-    let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
+    let engine_store = Arc::new(RecordingStore::new(store.clone()));
+    let footer_store = Arc::new(RecordingStore::new(store));
+    let engine = Arc::new(DefaultEngineBuilder::new(engine_store.clone()).build());
+    let coordinator = ScanCoordinator::new(url.as_str(), engine, footer_store.clone())
+        .with_footer_prefetch_bytes(prefetch);
+    let plan = coordinator.plan_scan(request(projection)).await.unwrap();
+    (plan, engine_store, footer_store)
+}
+
+/// Kernel I/O during planning: LIST of `_delta_log/` and GETs of log objects (commit JSON,
+/// `_last_checkpoint`, checkpoint parts and sidecars). It never issues HEAD and never touches
+/// data files; only the footer reader does, with bounded ranges.
+fn assert_kernel_io(engine_store: &RecordingStore) -> Vec<RecordedGet> {
+    let gets = engine_store.gets.lock().unwrap().clone();
+    assert!(!gets.is_empty());
+    for get in &gets {
+        assert!(!get.head, "kernel issued HEAD: {get:?}");
+        assert!(get.path.contains("/_delta_log/"), "kernel read {get:?}");
+    }
+    for prefix in engine_store.lists.lock().unwrap().iter() {
+        assert!(prefix.contains("_delta_log"), "kernel listed {prefix}");
+    }
+    gets
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn planning_issues_no_head_and_footers_use_bounded_ranges_from_the_log_size() {
     let sizes: BTreeMap<String, u64> = replay_json_log(MULTI_RG, 1)
         .keys()
         .map(|p| {
@@ -372,12 +489,11 @@ async fn footers_use_bounded_ranges_from_the_log_size_and_no_head() {
         .collect();
 
     for (prefetch, requests_per_file) in [(64, 2), (1 << 20, 1)] {
-        let recording = Arc::new(RecordingStore::new(store.clone()));
-        let coordinator = ScanCoordinator::new(url.as_str(), engine.clone(), recording.clone())
-            .with_footer_prefetch_bytes(prefetch);
-        let plan = coordinator.plan_scan(request(&["id"])).await.unwrap();
+        let (plan, engine_store, footer_store) = plan_recorded(MULTI_RG, &["id"], prefetch).await;
         assert_eq!(plan.stats.footer_requests, 2 * requests_per_file);
-        let gets = recording.gets.lock().unwrap().clone();
+        assert_kernel_io(&engine_store);
+        let gets = footer_store.gets.lock().unwrap().clone();
+        assert!(footer_store.lists.lock().unwrap().is_empty());
         assert_eq!(gets.len() as u64, plan.stats.footer_requests);
         for get in &gets {
             assert!(!get.head, "HEAD request issued: {get:?}");
@@ -398,6 +514,30 @@ async fn footers_use_bounded_ranges_from_the_log_size_and_no_head() {
                 .unwrap();
             assert!(matches!(&first.range, Some(GetRange::Bounded(r)) if r.end == *size));
         }
+    }
+
+    // Checkpointed logs too: classic, multi-part and v2 with sidecars.
+    for table in [
+        "dv-with-columnmapping",
+        "parquet_row_group_skipping",
+        "v2-checkpoints-parquet-with-sidecars",
+    ] {
+        let (plan, engine_store, footer_store) = plan_recorded(table, &[], 64 * 1024).await;
+        let kernel_gets = assert_kernel_io(&engine_store);
+        assert!(
+            kernel_gets.iter().any(|g| g.path.contains(".checkpoint.")),
+            "{table}: planned through its checkpoint"
+        );
+        if table == "v2-checkpoints-parquet-with-sidecars" {
+            assert!(kernel_gets
+                .iter()
+                .any(|g| g.path.contains("/_delta_log/_sidecars/")));
+        }
+        let footer_gets = footer_store.gets.lock().unwrap().clone();
+        assert_eq!(footer_gets.len() as u64, plan.stats.footer_requests);
+        assert!(footer_gets
+            .iter()
+            .all(|g| !g.head && matches!(g.range, Some(GetRange::Bounded(_)))));
     }
 }
 
@@ -531,4 +671,287 @@ async fn percent_encoded_paths_and_timestamp_ntz_partitions() {
     assert!(files.iter().any(|f| f.partition_values[key].is_none()));
     assert!(files.iter().all(|f| f.transform.is_some()));
     assert_contract_round_trip(&plan);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn v2_checkpoint_with_sidecars_plans_exactly_the_live_files() {
+    let table = "v2-checkpoints-parquet-with-sidecars";
+    let plan = plan(table, request(&["id"])).await;
+    assert_eq!(plan.snapshot_version, 6);
+    assert_eq!(plan.reader_features, ["v2Checkpoint"]);
+    // `add.path`s like `test%25file%25prefix-...` stay encoded in the task URL.
+    let expected = resolve_keys(&plan, replay_json_log(table, 6));
+    assert_eq!(expected.len(), 101);
+    assert_eq!(plan_dvs(&plan), expected);
+    assert_eq!(plan.stats.files, 101);
+    assert_contract_round_trip(&plan);
+}
+
+/// Plans `dir` with recording stores; returns the result and every object path either store read.
+async fn plan_dir_recorded(
+    dir: &std::path::Path,
+    request: axon_scan_coordinator::ScanRequest,
+) -> (Result<ScanPlan, PlanError>, Vec<String>) {
+    let url = delta_kernel::try_parse_uri(dir.to_str().unwrap()).unwrap();
+    let store = store_from_url(&url).unwrap();
+    let engine_store = Arc::new(RecordingStore::new(store.clone()));
+    let footer_store = Arc::new(RecordingStore::new(store));
+    let engine = Arc::new(DefaultEngineBuilder::new(engine_store.clone()).build());
+    let result = ScanCoordinator::new(url.as_str(), engine, footer_store.clone())
+        .plan_scan(request)
+        .await;
+    let mut reads: Vec<String> = Vec::new();
+    for store in [&engine_store, &footer_store] {
+        reads.extend(store.gets.lock().unwrap().iter().map(|g| g.path.clone()));
+    }
+    (result, reads)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_store_paths_are_rejected_without_reading_them() {
+    let size = small_file_size();
+    let cases = [
+        // Same object path as the table's own copy, in another bucket / scheme.
+        ("cross-scheme", "s3://other-bucket"),
+        // Same scheme, another authority.
+        ("cross-host", "file://otherhost"),
+    ];
+    for (name, other_store) in cases {
+        let abs = temp_dir(name).join(SMALL_FILE);
+        let foreign = format!("{other_store}{}", abs.to_str().unwrap());
+        let mut actions = protocol_and_metadata(name);
+        actions.push(add_action(&foreign, size, None, None));
+        let dir = temp_table(name, &[SMALL_FILE], &actions);
+        assert!(
+            abs.exists(),
+            "the table store holds an object at the same path"
+        );
+        let (result, reads) = plan_dir_recorded(&dir, request(&["id"])).await;
+        match result {
+            Err(PlanError::CrossStorePath { path, .. }) => assert_eq!(path, foreign),
+            other => panic!("{name}: expected CrossStorePath, got {other:?}"),
+        }
+        assert!(
+            reads.iter().all(|r| !r.ends_with(SMALL_FILE)),
+            "{name}: the table-store object was read: {reads:?}"
+        );
+    }
+
+    // A `p` deletion vector in another store fails closed as well.
+    let name = "cross-store-dv";
+    let mut actions = protocol_and_metadata(name);
+    let dv = json!({"storageType": "p", "pathOrInlineDv": "s3://other-bucket/dv.bin",
+        "offset": 1, "sizeInBytes": 34, "cardinality": 1});
+    actions.push(add_action(SMALL_FILE, size, None, Some(dv)));
+    let dir = temp_table(name, &[SMALL_FILE], &actions);
+    let (result, _) = plan_dir_recorded(&dir, request(&["id"])).await;
+    assert!(
+        matches!(&result, Err(PlanError::CrossStorePath { path, .. }) if path == "s3://other-bucket/dv.bin"),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_paths_are_absolute_urls_in_the_table_store() {
+    use object_store::signer::Url;
+    let name = "same-store-absolute";
+    let abs = temp_dir(name).join(MULTI_RG_FILE);
+    let absolute = Url::from_file_path(&abs).unwrap().to_string();
+    let multi_size = std::fs::metadata(format!("{}/{MULTI_RG_FILE}", table_path(MULTI_RG)))
+        .unwrap()
+        .len();
+    let mut actions = protocol_and_metadata(name);
+    actions.push(add_action(&absolute, multi_size, None, None));
+    actions.push(add_action(SMALL_FILE, small_file_size(), None, None));
+    let dir = temp_table(name, &[MULTI_RG_FILE, SMALL_FILE], &actions);
+    let (result, reads) = plan_dir_recorded(&dir, request(&["id"])).await;
+    let plan = result.unwrap();
+    let paths: Vec<&str> = plan
+        .tasks
+        .iter()
+        .flat_map(|t| &t.task.files)
+        .map(|f| f.path.as_str())
+        .collect();
+    let relative_url = resolve(&plan.table_root, SMALL_FILE);
+    assert!(paths.contains(&absolute.as_str()));
+    assert!(paths.contains(&relative_url.as_str()));
+    assert!(paths.iter().all(|p| p.starts_with("file:///")));
+    assert!(reads.iter().any(|r| r.ends_with(MULTI_RG_FILE)));
+    assert_eq!(plan.stats.row_groups, 5);
+    assert_contract_round_trip(&plan);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn id_mode_sizes_physical_columns_by_parquet_field_id() {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    let table = "table-with-columnmapping-mode-id";
+    let two = plan(table, request(&["IntegerType", "StringType"])).await;
+    let task = &two.tasks[0].task;
+    assert_eq!(task.table.column_mapping_mode, ColumnMappingModeV1::Id);
+    assert_eq!(two.reader_features, ["columnMapping"]);
+    for field in task.physical_schema["fields"].as_array().unwrap() {
+        assert!(field["metadata"]["parquet.field.id"].is_i64(), "{field}");
+    }
+    // The data files carry field ids, so sizing went through id matching, not the fallback.
+    let file = std::fs::File::open(format!(
+        "{}/{}",
+        table_path(table),
+        relative(&two, &task.files[0].path)
+    ))
+    .unwrap();
+    let reader = SerializedFileReader::new(file).unwrap();
+    let schema = reader.metadata().file_metadata().schema_descr();
+    assert!(schema
+        .root_schema()
+        .get_fields()
+        .iter()
+        .all(|f| f.get_basic_info().has_id()));
+    assert!(two.stats.projected_compressed_bytes > 0);
+    let columns = all_columns(table);
+    let columns: Vec<&str> = columns.iter().map(String::as_str).collect();
+    let all = plan(table, request(&columns)).await;
+    assert!(all.stats.projected_compressed_bytes > two.stats.projected_compressed_bytes);
+    assert_contract_round_trip(&two);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn task_ids_are_scoped_to_table_root_and_request() {
+    let file_actions = || {
+        let mut actions = protocol_and_metadata("same-id");
+        actions.push(add_action(
+            SMALL_FILE,
+            small_file_size(),
+            Some(r#"{"numRecords":10}"#),
+            None,
+        ));
+        actions
+    };
+    // Byte-identical logs and files under two roots.
+    let a = temp_table("ids-a", &[SMALL_FILE], &file_actions());
+    let b = temp_table("ids-b", &[SMALL_FILE], &file_actions());
+    let plan_at = |dir: std::path::PathBuf, req: axon_scan_coordinator::ScanRequest| async move {
+        plan_scan(dir.to_str().unwrap(), req).await.unwrap()
+    };
+    let id = |plan: &ScanPlan| {
+        assert_eq!(plan.tasks.len(), 1);
+        plan.tasks[0].task.task_id.clone()
+    };
+    let base = request(&["id"]);
+    let mut ids = HashSet::new();
+    assert!(ids.insert(id(&plan_at(a.clone(), base.clone()).await)));
+    assert!(ids.insert(id(&plan_at(b.clone(), base.clone()).await)));
+    let mut variants = Vec::new();
+    let mut r = base.clone();
+    r.projection = vec!["value".into()];
+    variants.push(r);
+    let mut r = base.clone();
+    r.predicate = Some(Predicate::gt(
+        Expression::column(["id"]),
+        Expression::literal(0i64),
+    ));
+    variants.push(r);
+    let mut r = base.clone();
+    r.limits.max_groups += 1;
+    variants.push(r);
+    let mut r = base.clone();
+    r.target_task_bytes += 1;
+    variants.push(r);
+    let mut r = base.clone();
+    r.query_id = "another-query".into();
+    variants.push(r);
+    let mut r = base.clone();
+    r.aggregate = Some(PartialAggSpecV1 {
+        group_by: vec![],
+        aggs: vec![AggSpecV1 {
+            func: AggFuncV1::CountStar,
+            column: None,
+            alias: "n".into(),
+        }],
+    });
+    variants.push(r);
+    for variant in variants {
+        let plan = plan_at(a.clone(), variant.clone()).await;
+        assert!(ids.insert(id(&plan)), "{variant:?} reused a task id");
+    }
+    // The same scan again is the same work with the same id.
+    assert!(!ids.insert(id(&plan_at(a, base).await)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn absent_and_malformed_stats_fall_back_to_footer_sizing() {
+    let cases = [
+        ("stats-absent", None),
+        ("stats-malformed", Some("{not json")),
+        (
+            "stats-without-num-records",
+            Some(r#"{"minValues":{"id":100}}"#),
+        ),
+    ];
+    for (name, stats) in cases {
+        let mut actions = protocol_and_metadata(name);
+        actions.push(add_action(SMALL_FILE, small_file_size(), stats, None));
+        let dir = temp_table(name, &[SMALL_FILE], &actions);
+        let plan = plan_scan(dir.to_str().unwrap(), request(&["id"]))
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let file = &plan.tasks[0].task.files[0];
+        assert_eq!(file.num_records, None, "{name}");
+        assert_eq!(
+            file.row_groups,
+            [RowGroupRefV1 {
+                index: 0,
+                first_row_index: 0,
+                num_rows: 10
+            }],
+            "{name}: row groups come from the footer"
+        );
+        assert!(plan.tasks[0].projected_compressed_bytes > 0, "{name}");
+        assert_contract_round_trip(&plan);
+    }
+
+    // Without stats a DV is still bounded by the footer's rows.
+    let name = "stats-absent-dv";
+    let dv = json!({"storageType": "i", "pathOrInlineDv": "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
+        "sizeInBytes": 40, "cardinality": 3});
+    let mut actions = protocol_and_metadata(name);
+    actions.push(add_action(SMALL_FILE, small_file_size(), None, Some(dv)));
+    let dir = temp_table(name, &[SMALL_FILE], &actions);
+    let plan = plan_scan(dir.to_str().unwrap(), request(&["id"]))
+        .await
+        .unwrap();
+    assert_eq!(plan.stats.rows_deleted_by_dv, 3);
+    let dv = plan.tasks[0].task.files[0]
+        .deletion_vector
+        .as_ref()
+        .unwrap();
+    assert_eq!(dv.offset, None);
+    assert_contract_round_trip(&plan);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_or_dv_contradicting_the_footer_fail_closed() {
+    let wrong_count = {
+        let mut actions = protocol_and_metadata("stats-wrong");
+        actions.push(add_action(
+            SMALL_FILE,
+            small_file_size(),
+            Some(r#"{"numRecords":999}"#),
+            None,
+        ));
+        temp_table("stats-wrong", &[SMALL_FILE], &actions)
+    };
+    let too_many_deleted = {
+        let dv = json!({"storageType": "i", "pathOrInlineDv": "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
+            "sizeInBytes": 40, "cardinality": 11});
+        let mut actions = protocol_and_metadata("dv-too-large");
+        actions.push(add_action(SMALL_FILE, small_file_size(), None, Some(dv)));
+        temp_table("dv-too-large", &[SMALL_FILE], &actions)
+    };
+    for dir in [wrong_count, too_many_deleted] {
+        let result = plan_scan(dir.to_str().unwrap(), request(&["id"])).await;
+        assert!(
+            matches!(result, Err(PlanError::FileMismatch { .. })),
+            "{dir:?}: {result:?}"
+        );
+    }
 }
