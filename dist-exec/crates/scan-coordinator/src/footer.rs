@@ -8,9 +8,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow_schema::{DataType as ArrowType, Field, Fields};
-use delta_kernel::schema::{
-    ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructField, StructType,
-};
+use delta_kernel::schema::{ColumnMetadataKey, MetadataValue, SchemaRef, StructField};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::{parquet_to_arrow_schema, PARQUET_FIELD_ID_META_KEY};
@@ -25,10 +23,10 @@ pub(crate) enum ColumnMatch {
     /// Column mapping `None` (logical name) or `Name` (physical name): match by name only;
     /// Parquet field ids are ignored.
     Name,
-    /// Column mapping `Id`: match by Parquet field id only, never by name. A file column without
-    /// a field id at a level the scan reads makes the file unreadable
-    /// ([`FooterIssue::MissingFieldId`]); a projected id absent from the file (a column added
-    /// later) is null-filled by leaves and sized as 0 bytes.
+    /// Column mapping `Id`: match by Parquet field id only, never by name. Every file must carry
+    /// field ids on all its columns, whatever the projection ([`FooterIssue::MissingFieldId`]);
+    /// a projected id absent from the file (a column added later) is null-filled by leaves and
+    /// sized as 0 bytes.
     FieldId,
 }
 
@@ -36,8 +34,6 @@ pub(crate) enum ColumnMatch {
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectedColumns {
     matching: ColumnMatch,
-    /// The kernel physical read schema.
-    physical: SchemaRef,
     /// Physical names (equal to logical names without column mapping).
     names: HashSet<String>,
     /// Field ids of the physical columns (`parquet.field.id`, else `delta.columnMapping.id`).
@@ -70,7 +66,6 @@ impl ProjectedColumns {
         let field_ids = physical.fields().filter_map(kernel_field_id).collect();
         Self {
             matching,
-            physical,
             names,
             field_ids,
         }
@@ -98,49 +93,34 @@ impl From<String> for FooterIssue {
     }
 }
 
-/// Column mapping `Id`, mirroring the leaf: wherever physical fields are matched against file
-/// columns (the root, and every struct reached through a matched column, including list
-/// elements and map keys and values), every file column at that level must carry a field id.
-/// Returns the first offending file column.
-fn missing_field_id(file: &Fields, physical: &StructType, path: &str) -> Option<String> {
-    if physical.num_fields() == 0 {
-        return None;
-    }
-    let qualified = |name: &str| {
-        if path.is_empty() {
-            name.to_string()
+/// Column mapping `Id`, as the leaf requires of every file regardless of projection: every
+/// top-level column and every nested struct field (struct children inside lists and maps
+/// included) carries a Parquet field id. List-element and map entry/key/value wrapper fields
+/// are exempt. Returns the first offending column, dotted from the root.
+fn missing_field_id(columns: &Fields, path: &str) -> Option<String> {
+    columns.iter().find_map(|column| {
+        let name = if path.is_empty() {
+            column.name().clone()
         } else {
-            format!("{path}.{name}")
+            format!("{path}.{}", column.name())
+        };
+        if arrow_field_id(column).is_none() {
+            return Some(name);
         }
-    };
-    if let Some(column) = file.iter().find(|f| arrow_field_id(f).is_none()) {
-        return Some(qualified(column.name()));
-    }
-    physical.fields().find_map(|wanted| {
-        let id = kernel_field_id(wanted)?;
-        let column = file.iter().find(|f| arrow_field_id(f) == Some(id))?;
-        missing_in_type(
-            column.data_type(),
-            wanted.data_type(),
-            &qualified(column.name()),
-        )
+        missing_in_type(column.data_type(), &name)
     })
 }
 
-fn missing_in_type(file: &ArrowType, physical: &DataType, path: &str) -> Option<String> {
-    match (physical, file) {
-        (DataType::Struct(wanted), ArrowType::Struct(columns)) => {
-            missing_field_id(columns, wanted, path)
+fn missing_in_type(data_type: &ArrowType, path: &str) -> Option<String> {
+    match data_type {
+        ArrowType::Struct(columns) => missing_field_id(columns, path),
+        ArrowType::List(item) | ArrowType::LargeList(item) | ArrowType::FixedSizeList(item, _) => {
+            missing_in_type(item.data_type(), path)
         }
-        (
-            DataType::Array(wanted),
-            ArrowType::List(item) | ArrowType::LargeList(item) | ArrowType::FixedSizeList(item, _),
-        ) => missing_in_type(item.data_type(), wanted.element_type(), path),
-        (DataType::Map(wanted), ArrowType::Map(entries, _)) => match entries.data_type() {
-            ArrowType::Struct(kv) if kv.len() == 2 => {
-                missing_in_type(kv[0].data_type(), wanted.key_type(), path)
-                    .or_else(|| missing_in_type(kv[1].data_type(), wanted.value_type(), path))
-            }
+        ArrowType::Map(entries, _) => match entries.data_type() {
+            ArrowType::Struct(kv) => kv
+                .iter()
+                .find_map(|part| missing_in_type(part.data_type(), path)),
             _ => None,
         },
         _ => None,
@@ -256,7 +236,7 @@ pub(crate) fn summarize(
     if projected.matching == ColumnMatch::FieldId {
         let arrow = parquet_to_arrow_schema(schema, metadata.file_metadata().key_value_metadata())
             .map_err(|e| FooterIssue::Invalid(format!("arrow schema: {e}")))?;
-        if let Some(column) = missing_field_id(arrow.fields(), &projected.physical, "") {
+        if let Some(column) = missing_field_id(arrow.fields(), "") {
             return Err(FooterIssue::MissingFieldId(column));
         }
     }
@@ -464,9 +444,12 @@ mod tests {
             summarize(&mixed, &p).unwrap_err(),
             FooterIssue::MissingFieldId("col-a".into())
         );
-        // Nothing projected: nothing is matched, so nothing to refuse (as in the leaf).
+        // Every file is checked, whatever the projection (COUNT(*) included).
         let empty = projected(ColumnMatch::FieldId, vec![]);
-        assert_eq!(sized(&without_ids, &empty), 0);
+        assert_eq!(
+            summarize(&without_ids, &empty).unwrap_err(),
+            FooterIssue::MissingFieldId("col-a".into())
+        );
         // Name mode never needs ids.
         let by_name = projected(
             ColumnMatch::Name,
@@ -526,11 +509,69 @@ mod tests {
             summarize(&file, &p).unwrap_err(),
             FooterIssue::MissingFieldId("s.b".into())
         );
-        // Not projected: the struct is never descended into.
+        // An unprojected nested field without an id fails the file too.
         let only_c = projected(
             ColumnMatch::FieldId,
             vec![physical("c", DataType::STRING, Some(8))],
         );
-        assert_eq!(sized(&file, &only_c), chunks(&file, "c"));
+        assert_eq!(
+            summarize(&file, &only_c).unwrap_err(),
+            FooterIssue::MissingFieldId("s.b".into())
+        );
+        let none = projected(ColumnMatch::FieldId, vec![]);
+        assert_eq!(
+            summarize(&file, &none).unwrap_err(),
+            FooterIssue::MissingFieldId("s.b".into())
+        );
+        // With ids everywhere, an unprojected struct is fine and sizes as 0 bytes.
+        let complete = nested_file(true, true);
+        assert_eq!(sized(&complete, &only_c), chunks(&complete, "c"));
+    }
+
+    fn id(field: Field, id: Option<i32>) -> Arc<Field> {
+        Arc::new(with_id(field, id))
+    }
+
+    #[test]
+    fn id_check_covers_structs_in_lists_and_maps_but_not_wrappers() {
+        let item = |child_id: Option<i32>| {
+            Field::new(
+                "item",
+                ArrowType::Struct(Fields::from(vec![id(
+                    Field::new("x", ArrowType::Int64, true),
+                    child_id,
+                )])),
+                true,
+            )
+        };
+        // List element wrapper without an id: exempt; its struct child must carry one.
+        let list = |child_id| {
+            Fields::from(vec![id(
+                Field::new("l", ArrowType::List(Arc::new(item(child_id))), true),
+                Some(1),
+            )])
+        };
+        assert_eq!(missing_field_id(&list(Some(2)), ""), None);
+        assert_eq!(missing_field_id(&list(None), ""), Some("l.x".into()));
+        // Map entries/key/value wrappers without ids: exempt; a struct value's children are not.
+        let map = |child_id| {
+            let entries = Field::new(
+                "entries",
+                ArrowType::Struct(Fields::from(vec![
+                    Field::new("key", ArrowType::Utf8, false),
+                    item(child_id).with_name("value"),
+                ])),
+                false,
+            );
+            Fields::from(vec![id(
+                Field::new("m", ArrowType::Map(Arc::new(entries), false), true),
+                Some(1),
+            )])
+        };
+        assert_eq!(missing_field_id(&map(Some(2)), ""), None);
+        assert_eq!(missing_field_id(&map(None), ""), Some("m.x".into()));
+        // A top-level column without an id.
+        let top = Fields::from(vec![id(Field::new("t", ArrowType::Int64, true), None)]);
+        assert_eq!(missing_field_id(&top, ""), Some("t".into()));
     }
 }

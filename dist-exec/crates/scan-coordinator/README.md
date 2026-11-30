@@ -28,35 +28,30 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    predicate; `scan_metadata()` + `visit_scan_files()` give each file. The exact DV descriptor is
    read from the `deletionVector.*` columns of `ScanMetadata::scan_files` and cross-checked
    against the kernel's `DvInfo`, because `DvInfo::deletion_vector` is `pub(crate)`.
-4. Every `add.path` and every `p`/`u` deletion vector is checked, before any footer read, with
-   the leaves' containment rule: the location must be **strictly below** the table root after
-   one strict percent-decode, compared segment by segment. Dot segments (`.`, `..`, `%2e%2e`),
-   empty segments, `\`, NUL, `?` and `#` are refused, never normalised away. The scheme is
-   compared case-insensitively and the authority exactly as written (userinfo, host case and
-   explicit ports all count). Another scheme or authority is `PlanError::CrossStorePath`;
-   anything else is `PlanError::PathOutsideTableRoot` (for example a shallow-clone-style
-   absolute path to a sibling table). A `u` deletion vector's random prefix is not restricted to alphanumerics
-   (the protocol allows any characters): it may not contain `:` anywhere (`s3:`), start with
-   `/`, or contain `?`, `#`, `\` or NUL; `/` is allowed (`ab/cd`, `a%2Fb`). The derived
-   `<prefix>/deletion_vector_<uuid>.bin` (UUID z85-decoded) must then pass the same check, so
-   `..`, `%2e%2e` and empty segments are `PathOutsideTableRoot`. Percent-escapes need exactly
-   two ASCII hex digits (`%+2`, `%2`, `%zz` are refused), and a bare root keeps its slash
-   (`file:///` + `x` is `file:///x`). The table root itself may end with at most one `/` and
-   must have the same segments encoded and decoded: no empty segment (`s3://bucket//`,
-   `file:///data/t///`), no encoded `/` (`s3://bucket/t%2F`) and no dot or invalid segment;
-   `s3://bucket`, `s3://bucket/`, `file:///` and `file:///data/t/` are valid. `FileTaskV1.path` is the file's absolute, still
-   percent-encoded URL; the object key is its percent-decoded URL path, and URL-joining it onto
-   `root_uri` is a no-op.
+4. Locations follow the shared contract, `axon_scan_task::location`; the coordinator has no
+   rules of its own. The caller's table URI is validated on its **original spelling** with
+   `TableRoot::parse` before the kernel or any `Url` parser sees it, so `t/../u`, `.`, empty
+   segments, more than one trailing `/` and an encoded `/` (`%2F`) are `InvalidRequest`, never
+   normalised. A local path (absolute, or relative to the current directory) becomes
+   `file:///` plus its segments, each percent-encoded and otherwise unchanged (see
+   `table_root_uri`): no `..` resolution, no symlink canonicalisation. Every `add.path` goes
+   through `TableRoot::resolve_file` and every deletion vector through
+   `resolve_deletion_vector` before any footer read: another scheme or authority is
+   `PlanError::CrossStorePath`; anything outside the root or invalid (dot or empty segments,
+   decoded `/`, `\`, NUL, `?` or `#`, a relative `p` vector, an unsafe `u` prefix) is
+   `PlanError::PathOutsideTableRoot`. `FileTaskV1.path` is `ResolvedLocation.url` (canonical,
+   percent-encoded); footers are read at its `object_key`.
 5. Each footer is read with a suffix range request sized from `add.size` (no HEAD), using the
    Parquet metadata push decoder. Row groups give `num_rows`, file-relative `first_row_index` and
    projected compressed/uncompressed bytes of the physical columns (all leaves of a projected
    struct, list or map column), matched per column mapping mode: `None` by logical name, `Name`
-   by physical name, `Id` by field id only, **never by name**. In `Id` mode, a file column
-   without a Parquet field id at any level the scan reads (the root, and every struct reached
-   through a projected column, including list elements and map keys and values) fails the plan
-   with `PlanError::MissingFieldId`; leaves report the same file as `Corrupt`. A projected id
-   absent from a file (a column added later) is not an error: leaves null-fill it and it is
-   sized as 0 bytes.
+   by physical name, `Id` by field id only, **never by name**. In `Id` mode **every file** is
+   checked whatever the projection (`COUNT(*)` included): every top-level column and every
+   nested struct field, struct children inside lists and maps included, must carry a Parquet
+   field id (list-element and map entry/key/value wrappers are exempt); otherwise the plan
+   fails with `PlanError::MissingFieldId`, as leaves report `Corrupt`. A projected id absent
+   from a file (a column added later) is not an error: leaves null-fill it and it is sized as
+   0 bytes.
    `stats.numRecords` is advisory: absent or malformed stats become `num_records: null` and
    sizing comes from the footer. Without a DV a present `numRecords` must equal the footer's
    rows, and a DV's cardinality may never exceed them (`PlanError::FileMismatch`).
