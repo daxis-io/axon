@@ -35,11 +35,13 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    compared case-insensitively and the authority exactly as written (userinfo, host case and
    explicit ports all count). Another scheme or authority is `PlanError::CrossStorePath`;
    anything else is `PlanError::PathOutsideTableRoot` (for example a shallow-clone-style
-   absolute path to a sibling table). A `u` deletion vector's random prefix may be any safe
-   relative path (the protocol allows more than alphanumerics, for example `a_b`): not a URL,
-   no `:` in its first decoded segment, and the same decode and segment rules, with
-   `<prefix>/deletion_vector_<uuid>.bin` strictly below the root; `..`, `s3:`, `%2e%2e` or
-   empty segments are `PathOutsideTableRoot`. `FileTaskV1.path` is the file's absolute, still
+   absolute path to a sibling table). A `u` deletion vector's random prefix is not restricted to alphanumerics
+   (the protocol allows any characters): it may not contain `:` anywhere (`s3:`), start with
+   `/`, or contain `?`, `#`, `\` or NUL; `/` is allowed (`ab/cd`, `a%2Fb`). The derived
+   `<prefix>/deletion_vector_<uuid>.bin` (UUID z85-decoded) must then pass the same check, so
+   `..`, `%2e%2e` and empty segments are `PathOutsideTableRoot`. Percent-escapes need exactly
+   two ASCII hex digits (`%+2`, `%2`, `%zz` are refused), and a bare root keeps its slash
+   (`file:///` + `x` is `file:///x`). `FileTaskV1.path` is the file's absolute, still
    percent-encoded URL; the object key is its percent-decoded URL path, and URL-joining it onto
    `root_uri` is a no-op.
 5. Each footer is read with a suffix range request sized from `add.size` (no HEAD), using the

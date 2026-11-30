@@ -45,19 +45,26 @@ fn split(s: &str) -> Result<(&str, &str, &str), String> {
     Ok((&s[..i], authority, path))
 }
 
-/// Strict single percent-decoding: every `%` starts a two-hex-digit escape; the result is UTF-8.
+/// Strict single percent-decoding: every `%` is followed by exactly two ASCII hex digits
+/// (`0-9`, `a-f`, `A-F`; no sign, no shorter escape); the result is UTF-8.
 fn percent_decode(s: &str) -> Result<String, String> {
+    fn hex(b: Option<&u8>) -> Option<u8> {
+        match b? {
+            d @ b'0'..=b'9' => Some(d - b'0'),
+            d @ b'a'..=b'f' => Some(d - b'a' + 10),
+            d @ b'A'..=b'F' => Some(d - b'A' + 10),
+            _ => None,
+        }
+    }
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            let byte = bytes
-                .get(i + 1..i + 3)
-                .and_then(|h| std::str::from_utf8(h).ok())
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-                .ok_or_else(|| format!("invalid percent-escape in {s:?}"))?;
-            out.push(byte);
+            let (Some(hi), Some(lo)) = (hex(bytes.get(i + 1)), hex(bytes.get(i + 2))) else {
+                return Err(format!("invalid percent-escape in {s:?}"));
+            };
+            out.push(hi * 16 + lo);
             i += 3;
         } else {
             out.push(bytes[i]);
@@ -80,7 +87,8 @@ fn check_segments(rel: &str, what: &str) -> Result<(), String> {
 /// A validated table root.
 #[derive(Debug, Clone)]
 pub(crate) struct TableRoot {
-    /// The root URI without trailing slashes, for joining relative paths.
+    /// `scheme://authority/encoded/root/path/`, always ending in exactly one `/`, for joining
+    /// relative paths. A bare root keeps its root slash: `file:///`, `s3://bucket/`.
     base: String,
     scheme: String,
     authority: String,
@@ -92,18 +100,21 @@ impl TableRoot {
     pub(crate) fn parse(root_uri: &str) -> Result<Self, String> {
         let (scheme, authority, path) = split(root_uri)?;
         let decoded = percent_decode(path)?;
-        let trimmed = decoded.trim_matches('/');
-        if !trimmed.is_empty() {
-            check_segments(trimmed, "table root")?;
+        // One leading slash (the root) and any trailing slashes are structural; whatever is
+        // between must be valid segments (so `s3://b//t` and `file:////x` are refused).
+        let inner = decoded.strip_prefix('/').unwrap_or(&decoded);
+        let inner = inner.trim_end_matches('/');
+        if !inner.is_empty() {
+            check_segments(inner, "table root")?;
         }
         Ok(Self {
-            base: root_uri.trim_end_matches('/').to_string(),
+            base: format!("{scheme}://{authority}{}/", path.trim_end_matches('/')),
             scheme: scheme.to_ascii_lowercase(),
             authority: authority.to_string(),
-            decoded_path: if trimmed.is_empty() {
+            decoded_path: if inner.is_empty() {
                 "/".to_string()
             } else {
-                format!("/{trimmed}/")
+                format!("/{inner}/")
             },
         })
     }
@@ -118,7 +129,7 @@ impl TableRoot {
                 "invalid relative path {path:?}"
             )));
         } else {
-            format!("{}/{path}", self.base)
+            format!("{}{path}", self.base)
         };
         self.contains(&location)?;
         Ok(location)
@@ -140,46 +151,82 @@ impl TableRoot {
     }
 }
 
+const Z85_ALPHABET: &[u8; 85] =
+    b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+
+/// Z85 decoding of a `'u'` deletion vector's UUID: 5-character groups, each a big-endian `u32`.
+fn z85_decode(text: &str) -> Result<Vec<u8>, String> {
+    let mut table = [u8::MAX; 256];
+    for (i, c) in Z85_ALPHABET.iter().enumerate() {
+        table[usize::from(*c)] = i as u8;
+    }
+    let bytes = text.as_bytes();
+    if !bytes.len().is_multiple_of(5) {
+        return Err(format!("z85 length {} is not a multiple of 5", bytes.len()));
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 5 * 4);
+    for chunk in bytes.chunks_exact(5) {
+        let mut value: u64 = 0;
+        for c in chunk {
+            let digit = table[usize::from(*c)];
+            if digit == u8::MAX {
+                return Err(format!("invalid z85 character {:?}", *c as char));
+            }
+            value = value * 85 + u64::from(digit);
+        }
+        let value = u32::try_from(value).map_err(|_| "z85 group overflows u32".to_string())?;
+        out.extend_from_slice(&value.to_be_bytes());
+    }
+    Ok(out)
+}
+
+/// `<random prefix><20-char z85 UUID>` to `<prefix>/deletion_vector_<uuid>.bin` (no prefix: no
+/// directory), as the protocol, the kernel and the leaf derive it. The protocol does not
+/// restrict the prefix's characters, so any prefix is accepted that keeps the derived path a
+/// plain relative reference: no `:` anywhere (a first segment with `:` parses as a scheme, e.g.
+/// `s3:`), no leading `/`, and no `?`, `#`, `\` or NUL. `/` is allowed and makes nested
+/// directories. Dot and empty segments, encoded or not (`..`, `%2e%2e`, `a//b`), and anything
+/// outside the table root are refused afterwards by [`TableRoot::check`] on the derived path.
+fn uuid_relative_path(encoded: &str) -> Result<String, String> {
+    let bytes = encoded.as_bytes();
+    if bytes.len() < 20 {
+        return Err(format!(
+            "'u' deletion vector path {encoded:?} is shorter than 20 characters"
+        ));
+    }
+    let split = bytes.len() - 20;
+    let prefix = std::str::from_utf8(&bytes[..split])
+        .map_err(|_| "deletion vector path prefix is not UTF-8".to_string())?;
+    if prefix.starts_with('/') || prefix.contains([':', '?', '#', '\\', '\0']) {
+        return Err(format!(
+            "'u' deletion vector prefix {prefix:?} is not a plain relative path"
+        ));
+    }
+    let uuid_text = std::str::from_utf8(&bytes[split..])
+        .map_err(|_| "deletion vector UUID is not UTF-8".to_string())?;
+    let uuid = z85_decode(uuid_text)?;
+    let hex: String = uuid.iter().map(|b| format!("{b:02x}")).collect();
+    let uuid = format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    );
+    Ok(if prefix.is_empty() {
+        format!("deletion_vector_{uuid}.bin")
+    } else {
+        format!("{prefix}/deletion_vector_{uuid}.bin")
+    })
+}
+
 impl TableRoot {
-    /// Checks a `'u'` deletion vector, `<random prefix><20-char z85 UUID>`, whose file is
-    /// `<prefix>/deletion_vector_<uuid>.bin` below the root (no prefix: directly below it).
-    ///
-    /// The protocol does not restrict the prefix to alphanumerics (`a_b` is valid), so any
-    /// prefix is accepted that forms a safe relative path: not a URL, no `:` in its first
-    /// decoded segment (it would read as a scheme), and, after the same single strict
-    /// percent-decode, no dot or empty segments, `\`, NUL, `?` or `#`, with the derived location
-    /// strictly below the root. The UUID part never enters the path (the file name uses the
-    /// decoded UUID), so a fixed file name stands in for it.
+    /// Checks a `'u'` deletion vector exactly as leaves locate it: derive its relative path,
+    /// then apply [`TableRoot::check`] to that path.
     pub(crate) fn check_uuid_dv(&self, path_or_inline_dv: &str) -> Result<(), Refusal> {
-        const Z85_UUID_LEN: usize = 20;
-        const FILE: &str = "deletion_vector_00000000-0000-0000-0000-000000000000.bin";
-        let split = path_or_inline_dv
-            .len()
-            .checked_sub(Z85_UUID_LEN)
-            .filter(|&i| path_or_inline_dv.is_char_boundary(i))
-            .ok_or_else(|| Refusal::OutsideRoot("'u' deletion vector path is too short".into()))?;
-        let prefix = &path_or_inline_dv[..split];
-        if prefix.is_empty() {
-            return self.check(FILE).map(|_| ());
-        }
-        let refuse = |why: &str| {
-            Refusal::OutsideRoot(format!("'u' deletion vector prefix {prefix:?} {why}"))
-        };
-        if has_scheme(prefix) {
-            return Err(refuse("is a URL"));
-        }
-        let first = prefix.split('/').next().unwrap_or_default();
-        if percent_decode(first)
-            .map_err(Refusal::OutsideRoot)?
-            .contains(':')
-        {
-            return Err(refuse("has a scheme-like first segment"));
-        }
-        self.check(&format!("{prefix}/{FILE}"))
-            .map(|_| ())
-            .map_err(|refusal| match refusal {
-                Refusal::OutsideRoot(why) | Refusal::OtherStore(why) => refuse(&why),
-            })
+        let rel = uuid_relative_path(path_or_inline_dv).map_err(Refusal::OutsideRoot)?;
+        self.check(&rel).map(|_| ())
     }
 }
 
@@ -286,13 +333,32 @@ mod tests {
     #[test]
     fn uuid_dv_prefixes_must_form_safe_relative_paths() {
         const UUID: &str = "vBn[lx{q8@P<9BNH/isA";
+        // Examples from delta_kernel's `DeletionVectorDescriptor::relative_path` docs.
+        assert_eq!(
+            uuid_relative_path("ab^-aqEH.-t@S}K{vb[*k^").unwrap(),
+            "ab/deletion_vector_d2c639aa-8816-431a-aaf6-d3fe2512ff61.bin"
+        );
+        assert_eq!(
+            uuid_relative_path(UUID).unwrap(),
+            "deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"
+        );
         let r = root();
-        for ok in ["", "ab", "a_b", "a-b.c", "a/b", "a%20b", "a/x:y"] {
+        for ok in ["", "ab", "a_b", "ab/cd", "a.b", "a%2Fb", "a%20b", "x%3Ay"] {
             assert!(r.check_uuid_dv(&format!("{ok}{UUID}")).is_ok(), "{ok:?}");
         }
-        // The kernel's reference descriptors.
-        assert!(r.check_uuid_dv("ab^-aqEH.-t@S}K{vb[*k^").is_ok());
         for bad in [
+            // Not a plain relative reference.
+            "s3://other/",
+            "s3:",
+            "x:y",
+            "a/x:y",
+            "/",
+            "/a",
+            "a?b",
+            "a#b",
+            "a\\b",
+            "a\0b",
+            // Dot, empty or invalid segments once derived and decoded once.
             "..",
             "../",
             "a/..",
@@ -301,22 +367,13 @@ mod tests {
             "%2e%2e",
             "%2E%2E/a",
             "a%2F..",
-            "s3:",
-            "s3:x",
-            "s3%3A",
-            "x%3Ay",
-            "s3://other/",
-            "file:///x",
-            "/",
-            "/a",
             "a/",
             "a//b",
-            "a\\b",
             "a%5Cb",
             "a%00b",
-            "a?b",
-            "a#b",
             "%zz",
+            "%+2",
+            "a%2",
         ] {
             assert!(
                 matches!(
@@ -326,6 +383,64 @@ mod tests {
                 "{bad:?}"
             );
         }
-        assert!(r.check_uuid_dv("short").is_err());
+        // Too short, or a UUID part that is not z85.
+        for bad in ["short", "~~~~~~~~~~~~~~~~~~~~", "#####vBn[lx{q8@P<9BN"] {
+            assert!(r.check_uuid_dv(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn percent_decoding_is_strict_and_single() {
+        assert_eq!(percent_decode("a%253Ab").unwrap(), "a%3Ab");
+        assert_eq!(percent_decode("%41%7e%7E").unwrap(), "A~~");
+        for bad in [
+            "%+2", "%-2", "%2", "%", "%zz", "%%", "%%41", "% 2", "%c3%28",
+        ] {
+            assert!(percent_decode(bad).is_err(), "{bad}");
+        }
+        let r = root();
+        for bad in ["a%+2b", "a%2", "a%zz", "a%%"] {
+            assert!(r.check(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn bare_roots_keep_their_root_slash() {
+        for root_uri in ["file:///", "file://"] {
+            let r = TableRoot::parse(root_uri).unwrap();
+            assert_eq!(r.check("x").unwrap(), "file:///x");
+            assert_eq!(r.check("a/b.parquet").unwrap(), "file:///a/b.parquet");
+            assert_eq!(r.check("file:///x").unwrap(), "file:///x");
+            assert_eq!(r.check("file:///a/b").unwrap(), "file:///a/b");
+            for bad in [
+                "file:///",
+                "file:////x",
+                "file://host/x",
+                "s3://b/x",
+                "../x",
+            ] {
+                assert!(r.check(bad).is_err(), "{root_uri} {bad}");
+            }
+        }
+        for root_uri in ["s3://bucket/", "s3://bucket", "s3://bucket//"] {
+            let r = TableRoot::parse(root_uri).unwrap();
+            assert_eq!(r.check("x").unwrap(), "s3://bucket/x");
+            assert_eq!(r.check("t/p.parquet").unwrap(), "s3://bucket/t/p.parquet");
+            assert_eq!(r.check("s3://bucket/x").unwrap(), "s3://bucket/x");
+            for bad in [
+                "s3://bucket",
+                "s3://bucket/",
+                "s3://bucket2/x",
+                "s3://bucket//x",
+            ] {
+                assert!(r.check(bad).is_err(), "{root_uri} {bad}");
+            }
+        }
+        let r = TableRoot::parse("file:///data/t///").unwrap();
+        assert_eq!(r.check("x").unwrap(), "file:///data/t/x");
+        // Empty segments inside a root are refused.
+        for bad in ["s3://b//t", "file:////x", "s3://b/t//u/"] {
+            assert!(TableRoot::parse(bad).is_err(), "{bad}");
+        }
     }
 }
