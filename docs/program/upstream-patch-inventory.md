@@ -25,7 +25,7 @@ requires annotated `axon-wasm-v1.0.1-rc.1` and `axon-wasm-v1.0.1` tags. Source p
 
 | Patch | Local Path | Owner | Upstream Disposition | Removal Condition | Tracking Issue |
 | --- | --- | --- | --- | --- | --- |
-| Delta Kernel 0.30.1 wasm local-file URL guards | [`dist-exec/vendor`](../../dist-exec/vendor) | Runtime / engine team | `temporary` | Adopt a compatible upstream Kernel release with target-safe local paths and pass native and wasm checks. | [daxis-io/delta-kernel-rs#2](https://github.com/daxis-io/delta-kernel-rs/pull/2) |
+| Delta Kernel 0.30.1 wasm local-file URL guards | [`dist-exec/vendor`](../../dist-exec/vendor) | Runtime / engine team | `temporary` | Adopt a compatible upstream Kernel release with target-safe local paths and pass native and wasm checks. | none yet |
 
 This small 0.30.1 patch is separate from the older POC target-safety fork below; it does not replace or incorporate that fork's broader changes.
 
