@@ -12,8 +12,9 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::SchemaRef;
 use arrow_select::filter::filter as filter_array;
 use axon_scan_task::{
-    ColumnMappingModeV1, FileTaskV1, LeafErrorV1, LeafMetricsV1, LeafPayloadV1, LeafResultV1,
-    ScanTaskV1, TaskLimitsV1, CONTRACT_VERSION,
+    partition_of, ColumnMappingModeV1, FileTaskV1, GroupStateV2, LeafErrorV1, LeafMetricsV1,
+    LeafPayloadV1, LeafPayloadV2, LeafResult, LeafResultV1, LeafResultV2, PartitionV2, ScanTask,
+    ScanTaskV1, ScanTaskV2, TaskLimitsV2, CONTRACT_VERSION, CONTRACT_VERSION_V2,
 };
 use base64::Engine as _;
 use bytes::Bytes;
@@ -26,7 +27,7 @@ use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataP
 use parquet::DecodeResult;
 use roaring::RoaringTreemap;
 
-use crate::agg::Aggregator;
+use crate::agg::{Aggregator, Semantics};
 use crate::clock::{Clock, Deadline};
 use crate::dv::{self, DvBounds, DvSource, VERSION_BYTE_COALESCE};
 use crate::error::{LeafError, Result, TaskRejected};
@@ -46,7 +47,7 @@ pub const FOOTER_PREFETCH: u64 = 64 * 1024;
 /// Rows per decoded batch.
 pub const BATCH_ROWS: usize = 8192;
 
-/// Executes one scan task. Never panics on bad input: every failure becomes a typed
+/// Executes one version 1 scan task. Never panics on bad input: every failure becomes a typed
 /// `LeafErrorV1`, and metrics reflect the work done up to that point.
 ///
 /// Returns `Err(TaskRejected)` only when the task's identity (contract version, query id, task
@@ -60,24 +61,14 @@ pub async fn execute_task(
     clock: &dyn Clock,
 ) -> std::result::Result<LeafResultV1, TaskRejected> {
     let deadline = Deadline::start(clock, task.limits.deadline_ms);
-    if task.contract_version != CONTRACT_VERSION {
-        return Err(TaskRejected::UnsupportedVersion(task.contract_version));
-    }
-    if task.query_id.is_empty() {
-        return Err(TaskRejected::EmptyQueryId);
-    }
-    if task.task_id.is_empty() {
-        return Err(TaskRejected::EmptyTaskId);
-    }
-    let mut metrics = LeafMetricsV1 {
-        rows_read: 0,
-        rows_after_dv: 0,
-        rows_after_filter: 0,
-        bytes_fetched: 0,
-        row_groups_read: 0,
-        peak_buffered_bytes: 0,
-    };
-    let outcome = run(task, io, clock, deadline, &mut metrics)
+    check_identity(
+        CONTRACT_VERSION,
+        task.contract_version,
+        &task.query_id,
+        &task.task_id,
+    )?;
+    let mut metrics = empty_metrics();
+    let outcome = run_v1(task, io, clock, deadline, &mut metrics)
         .await
         .map_err(LeafErrorV1::from);
     let mut result = LeafResultV1 {
@@ -97,18 +88,172 @@ pub async fn execute_task(
     Ok(result)
 }
 
+/// Executes one version 2 scan task with the same guarantees as [`execute_task`]: hash-partitioned
+/// output when `output_partitioning` is set, exact `CountDistinct` under `max_distinct_values`
+/// (distinct sets are charged against `max_buffered_bytes`), and DataFusion-compatible decimal
+/// `Avg` states. Every `Ok` result passes `LeafResultV2::validate()`, so each partition holds only
+/// groups whose keys hash to it.
+pub async fn execute_task_v2(
+    task: &ScanTaskV2,
+    io: &dyn RangeReader,
+    clock: &dyn Clock,
+) -> std::result::Result<LeafResultV2, TaskRejected> {
+    let deadline = Deadline::start(clock, task.limits.deadline_ms);
+    check_identity(
+        CONTRACT_VERSION_V2,
+        task.contract_version,
+        &task.query_id,
+        &task.task_id,
+    )?;
+    let mut metrics = empty_metrics();
+    let outcome = run_v2(task, io, clock, deadline, &mut metrics)
+        .await
+        .map_err(LeafErrorV1::from);
+    let mut result = LeafResultV2 {
+        contract_version: CONTRACT_VERSION_V2,
+        query_id: task.query_id.clone(),
+        task_id: task.task_id.clone(),
+        attempt: task.attempt,
+        outcome,
+        metrics,
+    };
+    if let Err(e) = result.validate() {
+        result.outcome =
+            Err(LeafError::internal(format!("produced an invalid result: {e}")).into());
+    }
+    debug_assert!(result.validate().is_ok());
+    Ok(result)
+}
+
+/// Executes a task of any supported contract version and answers in that version.
+pub async fn execute(
+    task: &ScanTask,
+    io: &dyn RangeReader,
+    clock: &dyn Clock,
+) -> std::result::Result<LeafResult, TaskRejected> {
+    match task {
+        ScanTask::V1(t) => execute_task(t, io, clock).await.map(LeafResult::V1),
+        ScanTask::V2(t) => execute_task_v2(t, io, clock).await.map(LeafResult::V2),
+    }
+}
+
+fn check_identity(
+    expected: u32,
+    version: u32,
+    query_id: &str,
+    task_id: &str,
+) -> std::result::Result<(), TaskRejected> {
+    if version != expected {
+        return Err(TaskRejected::UnsupportedVersion(version));
+    }
+    if query_id.is_empty() {
+        return Err(TaskRejected::EmptyQueryId);
+    }
+    if task_id.is_empty() {
+        return Err(TaskRejected::EmptyTaskId);
+    }
+    Ok(())
+}
+
+fn empty_metrics() -> LeafMetricsV1 {
+    LeafMetricsV1 {
+        rows_read: 0,
+        rows_after_dv: 0,
+        rows_after_filter: 0,
+        bytes_fetched: 0,
+        row_groups_read: 0,
+        peak_buffered_bytes: 0,
+    }
+}
+
+/// A version 1 task in the version 2 shape the executor runs. Version 1 has no distinct
+/// aggregates or partitioning, so the distinct limit is never consulted.
+fn upcast(task: &ScanTaskV1) -> ScanTaskV2 {
+    ScanTaskV2 {
+        contract_version: CONTRACT_VERSION_V2,
+        query_id: task.query_id.clone(),
+        task_id: task.task_id.clone(),
+        attempt: task.attempt,
+        table: task.table.clone(),
+        physical_schema: task.physical_schema.clone(),
+        logical_schema: task.logical_schema.clone(),
+        physical_predicate: task.physical_predicate.clone(),
+        files: task.files.clone(),
+        projection: task.projection.clone(),
+        residual_filter: task.residual_filter.clone(),
+        aggregate: task.aggregate.clone().map(Into::into),
+        output_partitioning: None,
+        limits: TaskLimitsV2::from_v1(&task.limits, u64::MAX),
+    }
+}
+
+async fn run_v1(
+    task: &ScanTaskV1,
+    io: &dyn RangeReader,
+    clock: &dyn Clock,
+    deadline: Deadline,
+    metrics: &mut LeafMetricsV1,
+) -> Result<LeafPayloadV1> {
+    task.validate()
+        .map_err(|e| LeafError::invalid(e.to_string()))?;
+    let payload = run(&upcast(task), Semantics::V1, io, clock, deadline, metrics).await?;
+    let payload = LeafPayloadV1::try_from(payload)
+        .map_err(|e| LeafError::internal(format!("version 1 payload: {e}")))?;
+    if let LeafPayloadV1::PartialAggregates { .. } = &payload {
+        check_output_size(serde_json::to_vec(&payload), task.limits.max_output_bytes)?;
+    }
+    Ok(payload)
+}
+
+async fn run_v2(
+    task: &ScanTaskV2,
+    io: &dyn RangeReader,
+    clock: &dyn Clock,
+    deadline: Deadline,
+    metrics: &mut LeafMetricsV1,
+) -> Result<LeafPayloadV2> {
+    task.validate()
+        .map_err(|e| LeafError::invalid(e.to_string()))?;
+    let payload = run(task, Semantics::V2, io, clock, deadline, metrics).await?;
+    if !matches!(payload, LeafPayloadV2::ArrowIpc { .. }) {
+        check_output_size(serde_json::to_vec(&payload), task.limits.max_output_bytes)?;
+    }
+    Ok(payload)
+}
+
+/// `max_output_bytes` for aggregate payloads: their JSON length.
+fn check_output_size(json: serde_json::Result<Vec<u8>>, max_output_bytes: u64) -> Result<()> {
+    let size = json
+        .map_err(|e| LeafError::internal(format!("serialize payload: {e}")))?
+        .len() as u64;
+    if size > max_output_bytes {
+        return Err(LeafError::limit(format!(
+            "partial aggregates serialize to {size} bytes, max_output_bytes {max_output_bytes}"
+        )));
+    }
+    Ok(())
+}
+
 struct Ctx<'a> {
     io: &'a dyn RangeReader,
     clock: &'a dyn Clock,
     deadline: Deadline,
-    limits: &'a TaskLimitsV1,
+    limits: &'a TaskLimitsV2,
     metrics: &'a mut LeafMetricsV1,
     /// Bytes held for the whole file scan outside the decoder: the decoded deletion vector
     /// (its serialized size). Counted in every fetch's footprint and in the peak.
     retained: u64,
+    /// Bytes held by aggregation state for the whole task: distinct sets (see
+    /// [`crate::agg::DISTINCT_VALUE_BYTES`]); zero without CountDistinct.
+    state: u64,
 }
 
 impl Ctx<'_> {
+    /// Everything held outside the decoder: retained file bytes plus aggregation state.
+    fn held(&self) -> u64 {
+        self.retained.saturating_add(self.state)
+    }
+
     fn note_buffered(&mut self, bytes: u64) {
         self.metrics.peak_buffered_bytes = self.metrics.peak_buffered_bytes.max(bytes);
     }
@@ -134,7 +279,7 @@ impl Ctx<'_> {
             .filter(|r| r.start < r.end && !merged.contains(r))
             .map(|r| r.end - r.start)
             .sum();
-        let held = held.saturating_add(self.retained);
+        let held = held.saturating_add(self.held());
         let transient = held.saturating_add(incoming).saturating_add(copied);
         let max = self.limits.max_buffered_bytes;
         if transient > max {
@@ -180,14 +325,17 @@ impl Ctx<'_> {
     }
 }
 
+/// Runs a validated task; the caller converts the payload to the task's version and checks
+/// aggregate payloads against `max_output_bytes`.
 async fn run(
-    task: &ScanTaskV1,
+    task: &ScanTaskV2,
+    semantics: Semantics,
     io: &dyn RangeReader,
     clock: &dyn Clock,
     deadline: Deadline,
     metrics: &mut LeafMetricsV1,
-) -> Result<LeafPayloadV1> {
-    let plan = plan::compile(task)?;
+) -> Result<LeafPayloadV2> {
+    let plan = plan::compile(task, semantics)?;
     let mut ctx = Ctx {
         io,
         clock,
@@ -195,10 +343,18 @@ async fn run(
         limits: &task.limits,
         metrics,
         retained: 0,
+        state: 0,
     };
     ctx.deadline.check(clock)?;
     let mut sink = match &plan.output {
-        Output::Aggregate(a) => Sink::Agg(Aggregator::new(a.clone(), task.limits.max_groups)?),
+        Output::Aggregate(a) => Sink::Agg {
+            agg: Aggregator::new(
+                a.clone(),
+                task.limits.max_groups,
+                task.limits.max_distinct_values,
+            )?,
+            partitions: task.output_partitioning.map(|p| p.num_partitions),
+        },
         Output::Rows { columns, schema } => Sink::Rows(Box::new(IpcSink::new(
             columns.clone(),
             schema.clone(),
@@ -209,7 +365,7 @@ async fn run(
         scan_file(&mut ctx, &plan, file, fp, &mut sink).await?;
     }
     ctx.deadline.check(clock)?;
-    sink.finish(task.limits.max_output_bytes)
+    sink.finish()
 }
 
 async fn read_metadata(ctx: &mut Ctx<'_>, location: &str, size: u64) -> Result<ParquetMetaData> {
@@ -217,7 +373,7 @@ async fn read_metadata(ctx: &mut Ctx<'_>, location: &str, size: u64) -> Result<P
         ParquetMetaDataPushDecoder::try_new(size)?.with_page_index_policy(PageIndexPolicy::Skip);
     // Speculatively read the footer tail, sized to the budget left after what is already
     // retained (a file's inline DV payload), never below the 8-byte trailer.
-    let remaining = ctx.limits.max_buffered_bytes.saturating_sub(ctx.retained);
+    let remaining = ctx.limits.max_buffered_bytes.saturating_sub(ctx.held());
     let suffix = size.min(FOOTER_PREFETCH).min(remaining.max(8));
     let first = size - suffix..size;
     let tail = ctx
@@ -282,12 +438,13 @@ async fn load_dv(
         }
     };
     let decoded = dv::decoded_bound(bounds.cardinality, bounds.rows);
-    let reserve = ctx.retained.saturating_add(input).saturating_add(decoded);
+    let reserve = ctx.held().saturating_add(input).saturating_add(decoded);
     if reserve > ctx.limits.max_buffered_bytes {
         return Err(LeafError::limit(format!(
             "deletion vector needs {input} input bytes + up to {decoded} decoded bytes \
              (holding {}), exceeding max_buffered_bytes {}",
-            ctx.retained, ctx.limits.max_buffered_bytes
+            ctx.held(),
+            ctx.limits.max_buffered_bytes
         )));
     }
     ctx.note_buffered(reserve);
@@ -394,7 +551,7 @@ fn decode_inline_before_footer(
     };
     // The decoder allocates the padded Z85 output (at most 3 bytes over `sizeInBytes`).
     let input = (desc.path_or_inline_dv.len() / 5 * 4) as u64;
-    let reserve = ctx.retained.saturating_add(input);
+    let reserve = ctx.held().saturating_add(input);
     if reserve > ctx.limits.max_buffered_bytes {
         return Err(LeafError::limit(format!(
             "deletion vector needs {input} input bytes, exceeding max_buffered_bytes {}",
@@ -406,7 +563,7 @@ fn decode_inline_before_footer(
     let bytes = dv::decode_inline(&desc.path_or_inline_dv, *size, &mut || {
         deadline.check(clock)
     })?;
-    ctx.retained = reserve;
+    ctx.retained = ctx.retained.saturating_add(input);
     Ok(Some(bytes))
 }
 
@@ -438,11 +595,14 @@ async fn scan_file(
             // The decoded DV lives for the whole file scan: from here on its actual retained
             // size (serialized size, the documented proxy) replaces the reservation.
             ctx.retained = bitmap.serialized_size() as u64;
-            ctx.note_buffered(ctx.retained);
-            if ctx.retained > ctx.limits.max_buffered_bytes {
+            ctx.note_buffered(ctx.held());
+            if ctx.held() > ctx.limits.max_buffered_bytes {
                 return Err(LeafError::limit(format!(
-                    "decoded deletion vector takes {} bytes, max_buffered_bytes {}",
-                    ctx.retained, ctx.limits.max_buffered_bytes
+                    "decoded deletion vector takes {} bytes (holding {} total), \
+                     max_buffered_bytes {}",
+                    ctx.retained,
+                    ctx.held(),
+                    ctx.limits.max_buffered_bytes
                 )));
             }
             Some(bitmap)
@@ -533,7 +693,7 @@ async fn scan_file(
                     let held = decoder.buffered_bytes();
                     let data = ctx.fetch(&fp.location, &ranges, held).await?;
                     decoder.push_ranges(ranges, data)?;
-                    let buffered = decoder.buffered_bytes().saturating_add(ctx.retained);
+                    let buffered = decoder.buffered_bytes().saturating_add(ctx.held());
                     ctx.note_buffered(buffered);
                     if buffered > ctx.limits.max_buffered_bytes {
                         return Err(LeafError::limit(format!(
@@ -661,6 +821,20 @@ fn process_batch(
     };
     ctx.metrics.rows_after_filter += work.num_rows() as u64;
     sink.push(&work)?;
+    let state = sink.state_bytes();
+    if state != ctx.state {
+        // Distinct sets live for the whole task: charge them like retained bytes.
+        ctx.state = state;
+        ctx.note_buffered(ctx.held());
+        if ctx.held() > ctx.limits.max_buffered_bytes {
+            return Err(LeafError::limit(format!(
+                "aggregation state holds {state} bytes (holding {} total), \
+                 max_buffered_bytes {}",
+                ctx.held(),
+                ctx.limits.max_buffered_bytes
+            )));
+        }
+    }
     ctx.deadline.check(ctx.clock)?;
     Ok(deleted)
 }
@@ -714,7 +888,11 @@ fn materialize(
 }
 
 enum Sink {
-    Agg(Aggregator),
+    Agg {
+        agg: Aggregator,
+        /// `output_partitioning.num_partitions`, or `None` for one unpartitioned group list.
+        partitions: Option<u32>,
+    },
     Rows(Box<IpcSink>),
 }
 
@@ -793,9 +971,16 @@ fn output_error(exceeded: &AtomicBool, max: u64, e: arrow_schema::ArrowError) ->
 }
 
 impl Sink {
+    fn state_bytes(&self) -> u64 {
+        match self {
+            Sink::Agg { agg, .. } => agg.state_bytes(),
+            Sink::Rows(_) => 0,
+        }
+    }
+
     fn push(&mut self, work: &RecordBatch) -> Result<()> {
         match self {
-            Sink::Agg(agg) => agg.update(work.columns(), work.num_rows()),
+            Sink::Agg { agg, .. } => agg.update(work.columns(), work.num_rows()),
             Sink::Rows(s) => {
                 if work.num_rows() == 0 {
                     return Ok(());
@@ -812,31 +997,46 @@ impl Sink {
         }
     }
 
-    fn finish(self, max_output_bytes: u64) -> Result<LeafPayloadV1> {
-        let payload = match self {
-            Sink::Agg(agg) => LeafPayloadV1::PartialAggregates {
+    fn finish(self) -> Result<LeafPayloadV2> {
+        Ok(match self {
+            Sink::Agg {
+                agg,
+                partitions: None,
+            } => LeafPayloadV2::PartialAggregates {
                 groups: agg.finish(),
+            },
+            Sink::Agg {
+                agg,
+                partitions: Some(n),
+            } => LeafPayloadV2::PartitionedAggregates {
+                num_partitions: n,
+                partitions: route(agg.finish(), n),
             },
             Sink::Rows(mut s) => {
                 s.writer
                     .finish()
                     .map_err(|e| output_error(&s.exceeded, s.max, e))?;
                 let bytes = s.writer.into_inner()?.buf;
-                LeafPayloadV1::ArrowIpc {
+                LeafPayloadV2::ArrowIpc {
                     base64: base64::engine::general_purpose::STANDARD.encode(bytes),
                 }
             }
-        };
-        if let LeafPayloadV1::PartialAggregates { .. } = &payload {
-            let size = serde_json::to_vec(&payload)
-                .map_err(|e| LeafError::internal(format!("serialize payload: {e}")))?
-                .len() as u64;
-            if size > max_output_bytes {
-                return Err(LeafError::limit(format!(
-                    "partial aggregates serialize to {size} bytes, max_output_bytes {max_output_bytes}"
-                )));
-            }
-        }
-        Ok(payload)
+        })
     }
+}
+
+/// Routes each group to `partition_of(keys, n)`: non-empty partitions in ascending order, each
+/// keeping the groups' first-seen order (so a retried task reproduces the same payload).
+fn route(groups: Vec<GroupStateV2>, n: u32) -> Vec<PartitionV2> {
+    let mut partitions: std::collections::BTreeMap<u32, Vec<GroupStateV2>> = Default::default();
+    for group in groups {
+        partitions
+            .entry(partition_of(&group.keys, n))
+            .or_default()
+            .push(group);
+    }
+    partitions
+        .into_iter()
+        .map(|(partition, groups)| PartitionV2 { partition, groups })
+        .collect()
 }
