@@ -140,23 +140,47 @@ impl TableRoot {
     }
 }
 
-/// The relative location of a `'u'` deletion vector, `<prefix>/deletion_vector_<uuid>.bin`, is
-/// below the root by construction once its random prefix is plain alphanumeric (as the protocol
-/// writes it); anything else could form a separator, dot segment or URL and is refused.
-pub(crate) fn check_uuid_dv_prefix(path_or_inline_dv: &str) -> Result<(), Refusal> {
-    const Z85_UUID_LEN: usize = 20;
-    let split = path_or_inline_dv
-        .len()
-        .checked_sub(Z85_UUID_LEN)
-        .filter(|&i| path_or_inline_dv.is_char_boundary(i))
-        .ok_or_else(|| Refusal::OutsideRoot("'u' deletion vector path is too short".into()))?;
-    let prefix = &path_or_inline_dv[..split];
-    if !prefix.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(Refusal::OutsideRoot(format!(
-            "'u' deletion vector prefix {prefix:?} is not alphanumeric"
-        )));
+impl TableRoot {
+    /// Checks a `'u'` deletion vector, `<random prefix><20-char z85 UUID>`, whose file is
+    /// `<prefix>/deletion_vector_<uuid>.bin` below the root (no prefix: directly below it).
+    ///
+    /// The protocol does not restrict the prefix to alphanumerics (`a_b` is valid), so any
+    /// prefix is accepted that forms a safe relative path: not a URL, no `:` in its first
+    /// decoded segment (it would read as a scheme), and, after the same single strict
+    /// percent-decode, no dot or empty segments, `\`, NUL, `?` or `#`, with the derived location
+    /// strictly below the root. The UUID part never enters the path (the file name uses the
+    /// decoded UUID), so a fixed file name stands in for it.
+    pub(crate) fn check_uuid_dv(&self, path_or_inline_dv: &str) -> Result<(), Refusal> {
+        const Z85_UUID_LEN: usize = 20;
+        const FILE: &str = "deletion_vector_00000000-0000-0000-0000-000000000000.bin";
+        let split = path_or_inline_dv
+            .len()
+            .checked_sub(Z85_UUID_LEN)
+            .filter(|&i| path_or_inline_dv.is_char_boundary(i))
+            .ok_or_else(|| Refusal::OutsideRoot("'u' deletion vector path is too short".into()))?;
+        let prefix = &path_or_inline_dv[..split];
+        if prefix.is_empty() {
+            return self.check(FILE).map(|_| ());
+        }
+        let refuse = |why: &str| {
+            Refusal::OutsideRoot(format!("'u' deletion vector prefix {prefix:?} {why}"))
+        };
+        if has_scheme(prefix) {
+            return Err(refuse("is a URL"));
+        }
+        let first = prefix.split('/').next().unwrap_or_default();
+        if percent_decode(first)
+            .map_err(Refusal::OutsideRoot)?
+            .contains(':')
+        {
+            return Err(refuse("has a scheme-like first segment"));
+        }
+        self.check(&format!("{prefix}/{FILE}"))
+            .map(|_| ())
+            .map_err(|refusal| match refusal {
+                Refusal::OutsideRoot(why) | Refusal::OtherStore(why) => refuse(&why),
+            })
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -260,13 +284,48 @@ mod tests {
     }
 
     #[test]
-    fn uuid_dv_prefixes_must_be_alphanumeric() {
-        assert!(check_uuid_dv_prefix("vBn[lx{q8@P<9BNH/isA").is_ok());
-        assert!(check_uuid_dv_prefix("ab^-aqEH.-t@S}K{vb[*k^").is_ok());
-        for prefix in ["s3://other/", "../", "a/b", "%2e%2e", "a.b", "x:", "/"] {
-            let encoded = format!("{prefix}vBn[lx{{q8@P<9BNH/isA");
-            assert!(check_uuid_dv_prefix(&encoded).is_err(), "{prefix}");
+    fn uuid_dv_prefixes_must_form_safe_relative_paths() {
+        const UUID: &str = "vBn[lx{q8@P<9BNH/isA";
+        let r = root();
+        for ok in ["", "ab", "a_b", "a-b.c", "a/b", "a%20b", "a/x:y"] {
+            assert!(r.check_uuid_dv(&format!("{ok}{UUID}")).is_ok(), "{ok:?}");
         }
-        assert!(check_uuid_dv_prefix("short").is_err());
+        // The kernel's reference descriptors.
+        assert!(r.check_uuid_dv("ab^-aqEH.-t@S}K{vb[*k^").is_ok());
+        for bad in [
+            "..",
+            "../",
+            "a/..",
+            ".",
+            "./a",
+            "%2e%2e",
+            "%2E%2E/a",
+            "a%2F..",
+            "s3:",
+            "s3:x",
+            "s3%3A",
+            "x%3Ay",
+            "s3://other/",
+            "file:///x",
+            "/",
+            "/a",
+            "a/",
+            "a//b",
+            "a\\b",
+            "a%5Cb",
+            "a%00b",
+            "a?b",
+            "a#b",
+            "%zz",
+        ] {
+            assert!(
+                matches!(
+                    r.check_uuid_dv(&format!("{bad}{UUID}")),
+                    Err(Refusal::OutsideRoot(_))
+                ),
+                "{bad:?}"
+            );
+        }
+        assert!(r.check_uuid_dv("short").is_err());
     }
 }

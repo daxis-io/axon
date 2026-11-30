@@ -521,7 +521,7 @@ fn resolve_file(
     if let Some(dv) = &file.deletion_vector {
         let checked = match dv.storage_type {
             DvStorageTypeV1::AbsolutePath => root.check(&dv.path_or_inline_dv).map(|_| ()),
-            DvStorageTypeV1::Uuid => location::check_uuid_dv_prefix(&dv.path_or_inline_dv),
+            DvStorageTypeV1::Uuid => root.check_uuid_dv(&dv.path_or_inline_dv),
             DvStorageTypeV1::Inline => Ok(()),
         };
         checked.map_err(|refusal| refused(&dv.path_or_inline_dv, refusal))?;
