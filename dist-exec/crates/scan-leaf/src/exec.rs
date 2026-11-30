@@ -215,14 +215,36 @@ async fn run(
 async fn read_metadata(ctx: &mut Ctx<'_>, location: &str, size: u64) -> Result<ParquetMetaData> {
     let mut decoder =
         ParquetMetaDataPushDecoder::try_new(size)?.with_page_index_policy(PageIndexPolicy::Skip);
-    // Speculatively read the footer tail, but never more than the buffering budget allows.
-    let suffix = size
-        .min(FOOTER_PREFETCH)
-        .min(ctx.limits.max_buffered_bytes.max(8));
+    // Speculatively read the footer tail, sized to the budget left after what is already
+    // retained (a file's inline DV payload), never below the 8-byte trailer.
+    let remaining = ctx.limits.max_buffered_bytes.saturating_sub(ctx.retained);
+    let suffix = size.min(FOOTER_PREFETCH).min(remaining.max(8));
     let first = size - suffix..size;
-    let mut held = suffix;
-    let data = ctx.fetch(location, std::slice::from_ref(&first), 0).await?;
-    decoder.push_ranges(vec![first], data)?;
+    let tail = ctx
+        .fetch(location, std::slice::from_ref(&first), 0)
+        .await?
+        .remove(0);
+    // The trailer gives the exact footer length (metadata length + 8).
+    let n = tail.len();
+    let footer_len = u64::from(u32::from_le_bytes([
+        tail[n - 8],
+        tail[n - 7],
+        tail[n - 6],
+        tail[n - 5],
+    ])) + 8;
+    let mut held = if footer_len <= suffix || footer_len > size {
+        // The suffix holds the whole footer (or the trailer is malformed: the decoder says so).
+        decoder.push_ranges(vec![first], vec![tail])?;
+        suffix
+    } else {
+        // Fall back to one exact read of the footer, releasing the speculative suffix first.
+        // This fails with LimitExceeded only if the footer itself cannot fit.
+        drop(tail);
+        let exact = size - footer_len..size;
+        let data = ctx.fetch(location, std::slice::from_ref(&exact), 0).await?;
+        decoder.push_ranges(vec![exact], data)?;
+        footer_len
+    };
     loop {
         match decoder.try_decode()? {
             DecodeResult::NeedsData(ranges) => {
@@ -370,7 +392,8 @@ fn decode_inline_before_footer(
     let (Some(DvSource::Inline { size }), Some(desc)) = (&fp.dv, &file.deletion_vector) else {
         return Ok(None);
     };
-    let input = u64::from(*size);
+    // The decoder allocates the padded Z85 output (at most 3 bytes over `sizeInBytes`).
+    let input = (desc.path_or_inline_dv.len() / 5 * 4) as u64;
     let reserve = ctx.retained.saturating_add(input);
     if reserve > ctx.limits.max_buffered_bytes {
         return Err(LeafError::limit(format!(

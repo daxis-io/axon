@@ -1526,7 +1526,8 @@ fn deletion_vector_memory_is_reserved_before_fetch_and_parse() {
         t.serialized_size() as u64
     };
     let stored_input = 1 + 4 + payload.len() as u64 + 4; // version byte .. CRC, one GET
-    for (inline, input) in [(false, stored_input), (true, payload.len() as u64)] {
+                                                         // An inline DV charges its padded decoded length.
+    for (inline, input) in [(false, stored_input), (true, padded.len() as u64)] {
         let reader = memory_reader(&dir);
         let full = run(&task(inline), &reader);
         assert_eq!(
@@ -1705,7 +1706,7 @@ fn many_inline_dvs_are_decoded_one_file_at_a_time() {
             f
         })
         .collect();
-    let per_file = payload.len() as u64 + (8 + 12 + 11 * 5 + 4 * 24_000);
+    let per_file = padded.len() as u64 + (8 + 12 + 11 * 5 + 4 * 24_000);
     let limit = per_file + 16 * 1024;
     assert!(
         files_n as u64 * payload.len() as u64 > limit,
@@ -1765,4 +1766,115 @@ fn invalid_inline_alphabet_is_corrupt_before_any_data_read() {
         "read before validating: {:?}",
         reader.requests()
     );
+}
+
+// ---- R8: the footer read fits beside a retained inline DV --------------------------------------
+
+#[test]
+fn inline_dv_with_a_data_file_larger_than_the_budget() {
+    // Four row groups of 5,000 plain-encoded int64s (about 40 KiB each, 160 KiB in all) and a
+    // small inline DV. The minimal budget is the largest of three moments:
+    // - inline payload + exact footer;
+    // - inline payload + decoded-bitmap bound;
+    // - retained bitmap + one row group's column chunk.
+    // It is well under both the file size and 64 KiB + payload, so a speculative footer suffix
+    // sized against the whole budget would have been refused.
+    let dir = scratch_dir("inline-big-file");
+    let rows_n = 20_000i64;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+        vec![Arc::new(Int64Array::from((0..rows_n).collect::<Vec<_>>()))],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_dictionary_enabled(false)
+        .set_max_row_group_row_count(Some(5_000))
+        .build();
+    let mut w = ArrowWriter::try_new(
+        fs::File::create(dir.join(PARQUET)).unwrap(),
+        batch.schema(),
+        Some(props),
+    )
+    .unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+    let file_bytes = fs::read(dir.join(PARQUET)).unwrap();
+    let n = file_bytes.len();
+    let footer_len = u64::from(u32::from_le_bytes(
+        file_bytes[n - 8..n - 4].try_into().unwrap(),
+    )) + 8;
+    let reader = SerializedFileReader::new(fs::File::open(dir.join(PARQUET)).unwrap()).unwrap();
+    let max_chunk = reader
+        .metadata()
+        .row_groups()
+        .iter()
+        .map(|rg| rg.column(0).byte_range().1)
+        .max()
+        .unwrap();
+    assert_eq!(reader.metadata().num_row_groups(), 4);
+
+    let deleted = [1u64, 5, 15_000];
+    let payload = dv_payload(&deleted);
+    let mut padded = payload.clone();
+    while !padded.len().is_multiple_of(4) {
+        padded.push(0);
+    }
+    let actual = deleted
+        .iter()
+        .copied()
+        .collect::<roaring::RoaringTreemap>()
+        .serialized_size() as u64;
+    // 8 + 12*B + 11*K + 4*n with n = 3, K = 1, B = 1.
+    let bound = 8 + 12 + 11 + 4 * 3u64;
+    let held = padded.len() as u64;
+    let needed = (held + footer_len)
+        .max(held + bound)
+        .max(actual + max_chunk);
+    assert!(
+        (n as u64) > needed,
+        "the data file is larger than the budget"
+    );
+    assert!(
+        needed < 65_536 + held,
+        "a whole-budget speculative suffix would not fit"
+    );
+
+    let fields = vec![delta_field("id", "long", json!({}))];
+    // SUM(id) reads the column, one row group at a time.
+    let mut t = hand_task(
+        &dir,
+        ColumnMappingModeV1::None,
+        schema(fields.clone()),
+        schema(fields),
+        &["id"],
+    );
+    t.table.reader_features = vec!["deletionVectors".into()];
+    t.aggregate = Some(agg(
+        &[],
+        &[(AggFuncV1::CountStar, None), (AggFuncV1::Sum, Some("id"))],
+    ));
+    t.files[0].deletion_vector = Some(DeletionVectorDescriptorV1 {
+        storage_type: DvStorageTypeV1::Inline,
+        path_or_inline_dv: z85_encode(&padded),
+        offset: None,
+        size_in_bytes: payload.len() as i32,
+        cardinality: deleted.len() as i64,
+    });
+
+    t.limits.max_buffered_bytes = needed;
+    let result = run(&t, &memory_reader(&dir));
+    let sum: i64 = (0..rows_n).sum::<i64>() - (1 + 5 + 15_000);
+    assert_eq!(
+        groups(ok(&result))[0].states,
+        vec![
+            AggStateV1::Count(rows_n as u64 - 3),
+            AggStateV1::Sum(Some(ScalarV1::Int64(sum)))
+        ]
+    );
+    assert!(result.metrics.peak_buffered_bytes <= needed);
+    assert_eq!(result.metrics.row_groups_read, 4);
+
+    t.limits.max_buffered_bytes = needed - 1;
+    let e = err(&run(&t, &memory_reader(&dir))).clone();
+    assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{}", e.message);
 }
