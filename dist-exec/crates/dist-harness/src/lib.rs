@@ -152,6 +152,9 @@ impl Reduction {
     }
 }
 
+/// One finalized partition.
+type Reduced = Result<(RecordBatch, PartitionMetrics), ReduceError>;
+
 /// Reduces and finalizes partitions on at most `concurrency` threads, returning batches and
 /// metrics in partition order. Partitions are independent, so any order and overlap is valid.
 fn reduce_partitions(
@@ -163,8 +166,7 @@ fn reduce_partitions(
     use std::sync::Mutex;
     let n = parts.len();
     let queue = Mutex::new(parts.into_iter().enumerate().rev().collect::<Vec<_>>());
-    let done: Mutex<Vec<Option<Result<(RecordBatch, PartitionMetrics), ReduceError>>>> =
-        Mutex::new((0..n).map(|_| None).collect());
+    let done: Mutex<Vec<Option<Reduced>>> = Mutex::new((0..n).map(|_| None).collect());
     std::thread::scope(|scope| {
         for _ in 0..concurrency.clamp(1, n.max(1)) {
             scope.spawn(|| loop {

@@ -1059,7 +1059,7 @@ mod tests {
                 .with_precision_and_scale(38, 2)
                 .unwrap(),
         );
-        agg.update(&[col.clone()], 20).unwrap();
+        agg.update(std::slice::from_ref(&col), 20).unwrap();
         let expected = (i256::from_i128(big) * i256::from_i128(20)).to_string();
         assert_eq!(
             agg.finish().remove(0).states[0],
