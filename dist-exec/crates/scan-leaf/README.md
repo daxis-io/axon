@@ -37,6 +37,7 @@ All location rules come from the shared contract, `axon_scan_task::location`, wh
 - The object key is the URL path decoded once. `ObjectStoreRangeReader` derives it from the URL. For example, `letter=a%253Ab/x.parquet` has the key `letter=a%3Ab/x.parquet`, and `letter=c%20d/x.parquet` has the key `letter=c d/x.parquet`.
 - `ScanTaskV1::validate()` applies the contract to every file and deletion vector before compilation. So a location the contract rejects is `InvalidTask`, raised before any I/O. That covers an invalid root, cross-store, outside-root, a dot or empty segment, a bad escape, and an unsafe `'u'` prefix such as `a%2Fb`, `x:` or `ab/`.
 - See the contract's module docs and `crates/scan-task/tests/location.rs` for the exact rules.
+- `hardening::contract_accepted_locations_are_readable_through_the_object_store` checks that whatever the contract accepts, the reader can use. Each form is checked in both relative and absolute spelling: spaces, `%25`, `%3A`, unicode, `=`, `+`, `~` and a double-encoded `%253A`. Each must resolve to the expected object key, be served by `ObjectStoreRangeReader`, and read through `execute_task`.
 
 A `RangeReader` must return exactly the requested bytes with one ranged GET. It must never issue HEAD or list requests. Object sizes come from the task.
 
@@ -120,11 +121,20 @@ The bitmap is then parsed by hand, following Delta's "Deletion Vector Format" an
   - the running number of positions may not exceed the descriptor's `cardinality`.
 - Afterwards, the decoded set's size must equal `cardinality` exactly, and the per-row-group checks above apply.
 - Inline DVs go through the same parse.
-- **Time.** The task deadline is checked before the CRC, before every bucket and before every container. So the work between checks is at most one container, 8 KiB of input. Containers are materialised in bulk: a bitmap container straight from its little-endian words (`RoaringBitmap::from_lsb0_bytes`), arrays with `append` and runs with `insert_range`. Nothing is built one set bit at a time.
-- **Memory.**
-  - The DV bytes are counted against `max_buffered_bytes` when they are fetched.
-  - The parser's own temporaries stay under 1 MiB: at most 65,536 headers (512 KiB), 65,536 offsets (256 KiB) and one container's array or run list (256 KiB).
-  - The decoded bitmap is bounded by `cardinality` and the file's row count. Once decoded, its serialized size counts against `max_buffered_bytes`, as retained bytes added to every later fetch and push check, for as long as the file is scanned. It is included in `peak_buffered_bytes`.
+- **Time.** The task deadline is checked at each of these points, so no step does more than about 64 KiB of work between checks:
+  - before each 64 KiB chunk of the incrementally computed CRC, which includes the first one;
+  - before every bucket;
+  - every 2,048 header entries and every 2,048 offsets (8 KiB each);
+  - before every container, whose largest array or bitmap body is 8 KiB;
+  - every 2,048 runs (8 KiB), both while a run container is parsed and while it is materialised.
+
+  Containers are materialised in bulk: a bitmap container straight from its little-endian words (`RoaringBitmap::from_lsb0_bytes`), arrays with `append` and runs with `insert_range`. Nothing is built one set bit at a time.
+- **Memory.** DV memory is charged against `max_buffered_bytes` before it is allocated:
+  - **Inline input.** The decoded Z85 payload is charged when the task is compiled, before it is decoded. If it exceeds the budget on its own, the result is `LimitExceeded` with no I/O.
+  - **Reservation.** Before a stored DV is fetched, or any DV is parsed, the executor reserves the input bytes plus a bound on the decoded bitmap, which coexist while the bitmap is built. The input bytes are the single read from the version byte through the CRC, or the inline payload. If the reservation does not fit, the result is `LimitExceeded` before the fetch or parse. The reservation is recorded in `peak_buffered_bytes`.
+  - **Bound formula.** With `n = min(cardinality, rows)` positions in `K = min(n, ceil(rows / 2^16))` containers and `B = min(K, ceil(rows / 2^32))` non-empty buckets, the bound is `8 + 12*B + 9*K + 2*n`. That is: 8 bytes for the bucket count, 12 per bucket, 9 per container (header, offset, at most one run-bitset bit), and container data of at most 2 bytes per position. A bitmap holds over 4,096 values in 8 KiB, and the only run container this decoder produces is a full one, 6 bytes. Empty buckets, which Delta writes, are dropped so they do not count.
+  - **After parsing.** The reservation is replaced by the bitmap's actual retained size, measured as roaring's serialized size. That proxy tracks heap use within a small constant factor. The bitmap stays charged, as retained bytes added to every later fetch and push check, for as long as its file is scanned.
+  - **Parser temporaries.** The parser also holds at most 65,536 headers, 65,536 offsets and one container's array or run list. That stays under 1 MiB and is not separately charged.
 - **Interoperability.** The two Java-written files from RoaringFormatSpec's `testdata` are vendored in `tests/data/roaring-format-spec/` (Apache-2.0; see the README there). One uses run containers and offsets, the other does not. Both decode exactly to their documented 200,100 values, consuming every byte.
 
 ## Logical reconstruction (transforms)

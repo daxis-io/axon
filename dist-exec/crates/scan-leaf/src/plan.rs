@@ -171,7 +171,17 @@ pub(crate) fn compile(task: &ScanTaskV1) -> Result<Plan> {
     let files = task
         .files
         .iter()
-        .map(|f| compile_file(&root, f, &physical, &logical, &mode, &work))
+        .map(|f| {
+            compile_file(
+                &root,
+                task.limits.max_buffered_bytes,
+                f,
+                &physical,
+                &logical,
+                &mode,
+                &work,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
 
     Ok(Plan {
@@ -188,6 +198,7 @@ pub(crate) fn compile(task: &ScanTaskV1) -> Result<Plan> {
 
 fn compile_file(
     root: &TableRoot,
+    max_buffered: u64,
     file: &FileTaskV1,
     physical: &StructType,
     logical: &StructType,
@@ -202,7 +213,7 @@ fn compile_file(
     let dv = file
         .deletion_vector
         .as_ref()
-        .map(|d| dv::source(d, root))
+        .map(|d| dv::source(d, root, max_buffered))
         .transpose()?;
     let all = logical_sources(file, physical, logical, mode)?;
     let sources: Vec<Source> = work.iter().map(|i| all[*i].clone()).collect();

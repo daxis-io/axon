@@ -39,7 +39,12 @@ pub(crate) enum DvSource {
 /// Validates a descriptor and resolves where its bytes live. No I/O. `'u'` and `'p'` locations
 /// come from the shared contract (`axon_scan_task::location`); a location it rejects is
 /// `InvalidTask`. Inline (`'i'`) payloads are Z85-decoded here.
-pub(crate) fn source(desc: &DeletionVectorDescriptorV1, root: &TableRoot) -> Result<DvSource> {
+/// `max_buffered` bounds the inline payload, which is checked before it is decoded.
+pub(crate) fn source(
+    desc: &DeletionVectorDescriptorV1,
+    root: &TableRoot,
+    max_buffered: u64,
+) -> Result<DvSource> {
     if desc.size_in_bytes < 0 || desc.cardinality < 0 || desc.offset.is_some_and(|o| o < 0) {
         return Err(LeafError::invalid(
             "deletion vector size, cardinality and offset must be non-negative",
@@ -59,6 +64,14 @@ pub(crate) fn source(desc: &DeletionVectorDescriptorV1, root: &TableRoot) -> Res
                 return Err(LeafError::invalid(
                     "inline deletion vectors must not carry an offset",
                 ));
+            }
+            // Charge the decoded inline payload before allocating it.
+            let decoded_len = (desc.path_or_inline_dv.len() / 5 * 4) as u64;
+            if decoded_len.max(u64::from(size)) > max_buffered {
+                return Err(LeafError::limit(format!(
+                    "inline deletion vector of {} bytes exceeds max_buffered_bytes {max_buffered}",
+                    decoded_len.max(u64::from(size))
+                )));
             }
             let bytes = z85_decode(&desc.path_or_inline_dv).map_err(LeafError::corrupt)?;
             let size = size as usize;
@@ -218,7 +231,9 @@ pub(crate) fn parse_bitmap_array(
             check,
         )?;
         r.pos += used;
-        buckets.push((key, bitmap));
+        if !bitmap.is_empty() {
+            buckets.push((key, bitmap));
+        }
     }
     if r.pos != data.len() {
         return Err(bitmap_error(format!(
@@ -297,7 +312,10 @@ pub(crate) fn parse_bitmap32(
         return Err(bitmap_error(format!("unknown cookie {cookie:#x}")));
     };
     let mut headers = Vec::with_capacity(size);
-    for _ in 0..size {
+    for i in 0..size {
+        if i % ENTRIES_PER_CHECK == 0 {
+            check()?;
+        }
         let key = r.u16()?;
         let cardinality = u32::from(r.u16()?) + 1;
         if let Some(&(prev, _)) = headers.last() {
@@ -309,11 +327,15 @@ pub(crate) fn parse_bitmap32(
         }
         headers.push((key, cardinality));
     }
-    let offsets = if has_offsets {
-        (0..size).map(|_| r.u32()).collect::<Result<Vec<_>>>()?
-    } else {
-        Vec::new()
-    };
+    let mut offsets = Vec::with_capacity(if has_offsets { size } else { 0 });
+    if has_offsets {
+        for i in 0..size {
+            if i % ENTRIES_PER_CHECK == 0 {
+                check()?;
+            }
+            offsets.push(r.u32()?);
+        }
+    }
     let mut bitmap = roaring::RoaringBitmap::new();
     for (i, (key, cardinality)) in headers.iter().copied().enumerate() {
         check()?;
@@ -339,7 +361,10 @@ pub(crate) fn parse_bitmap32(
             let mut list = Vec::with_capacity(n);
             let mut total = 0u32;
             let mut prev_end: Option<u32> = None;
-            for _ in 0..n {
+            for j in 0..n {
+                if j > 0 && j % ENTRIES_PER_CHECK == 0 {
+                    check()?;
+                }
                 let start = u32::from(r.u16()?);
                 let end = start + u32::from(r.u16()?);
                 if end > 0xFFFF {
@@ -399,7 +424,10 @@ pub(crate) fn parse_bitmap32(
         }
         match parsed {
             Parsed::Runs(list) => {
-                for (start, end) in list {
+                for (j, (start, end)) in list.into_iter().enumerate() {
+                    if j > 0 && j % ENTRIES_PER_CHECK == 0 {
+                        check()?;
+                    }
                     bitmap.insert_range(base | u32::from(start)..=base | u32::from(end));
                 }
             }
@@ -442,14 +470,48 @@ pub(crate) fn decode_stored(
     let payload = &bytes[4..4 + size];
     let tail = &bytes[4 + size..];
     let stored = u32::from_be_bytes([tail[0], tail[1], tail[2], tail[3]]);
-    let actual = crc32(payload);
+    // The CRC is computed in bounded chunks with a deadline check before each one.
+    let mut state = CRC_INIT;
+    for chunk in payload.chunks(CRC_CHUNK) {
+        check()?;
+        state = crc32_update(state, chunk);
+    }
+    let actual = !state;
     if stored != actual {
         return Err(LeafError::corrupt(format!(
             "deletion vector CRC mismatch: stored {stored:#010x}, computed {actual:#010x}"
         )));
     }
-    check()?;
     decode_bitmap(payload, bounds, check)
+}
+
+/// CRC input processed between deadline checks.
+pub(crate) const CRC_CHUNK: usize = 64 * 1024;
+/// Header entries, offsets or runs (4 bytes each, so 8 KiB) processed between deadline checks.
+pub(crate) const ENTRIES_PER_CHECK: usize = 2048;
+
+/// Upper bound on a decoded DV's retained size, before parsing. The executor reserves this.
+///
+/// The proxy for retained size is roaring's serialized size, which tracks its heap use within a
+/// small constant factor. With `n = min(cardinality, rows)` set positions in
+/// `K = min(n, ceil(rows / 2^16))` containers and `B = min(K, ceil(rows / 2^32))` non-empty
+/// buckets, the bound is `8 + 12*B + 9*K + 2*n`:
+///
+/// - 8 bytes of bucket count;
+/// - 12 bytes per bucket (key, plus cookie and size);
+/// - 9 bytes per container (key and cardinality, an offset, and at most one run-bitset bit);
+/// - container data: an array uses 2 bytes per value; a bitmap holds over 4,096 values in
+///   8,192 bytes, under 2 per value; the only run container this decoder can produce is a full
+///   one, 6 bytes for 65,536 values.
+///
+/// Empty buckets are dropped when the treemap is built, so they do not count.
+pub(crate) fn decoded_bound(cardinality: u64, rows: u64) -> u64 {
+    let n = cardinality.min(rows);
+    let containers = n.min(rows.div_ceil(1 << 16));
+    let buckets = containers.min(rows.div_ceil(1 << 32));
+    8u64.saturating_add(12u64.saturating_mul(buckets))
+        .saturating_add(9u64.saturating_mul(containers))
+        .saturating_add(2u64.saturating_mul(n))
 }
 
 const Z85_ALPHABET: &[u8; 85] =
@@ -482,7 +544,15 @@ pub(crate) fn z85_decode(text: &str) -> Result<Vec<u8>, String> {
 }
 
 /// CRC-32/ISO-HDLC (the zlib/IEEE CRC), as used by Delta deletion vectors.
+#[cfg(test)]
 pub(crate) fn crc32(data: &[u8]) -> u32 {
+    !crc32_update(CRC_INIT, data)
+}
+
+const CRC_INIT: u32 = 0xFFFF_FFFF;
+
+/// Folds `data` into a running (pre-inverted) CRC-32 state.
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0u32; 256];
         let mut i = 0;
@@ -502,11 +572,10 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
         }
         table
     };
-    let mut crc = 0xFFFF_FFFFu32;
     for b in data {
         crc = TABLE[((crc ^ u32::from(*b)) & 0xFF) as usize] ^ (crc >> 8);
     }
-    crc ^ 0xFFFF_FFFF
+    crc
 }
 
 #[cfg(test)]
@@ -1023,6 +1092,164 @@ mod tests {
         // One reading to start, then one check per bucket and per container: the parse stopped
         // at the 10th check (the 9th container), nowhere near the 100th.
         assert_eq!(clock.now_ms(), 11);
+    }
+
+    /// A real task deadline over a clock that advances 1 ms per reading. After a failure,
+    /// `now_ms()` equals the number of readings so far: 1 at start plus one per check.
+    fn ticking_deadline(budget_ms: u64) -> (crate::clock::ManualClock, crate::clock::Deadline) {
+        let clock = crate::clock::ManualClock::ticking(0, 1);
+        let deadline = crate::clock::Deadline::start(&clock, budget_ms);
+        (clock, deadline)
+    }
+
+    fn assert_deadline(e: LeafError) {
+        assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::LimitExceeded);
+        assert!(e.message.contains("deadline"), "{}", e.message);
+    }
+
+    #[test]
+    fn deadline_expires_during_the_crc_of_a_large_stored_dv() {
+        use crate::clock::Clock;
+        // 1 MiB payload: 16 CRC chunks of 64 KiB. Checks: one per chunk, before it is hashed.
+        let payload = vec![7u8; 16 * CRC_CHUNK];
+        let mut stored = (payload.len() as u32).to_be_bytes().to_vec();
+        stored.extend_from_slice(&payload);
+        stored.extend_from_slice(&crc32(&payload).to_be_bytes());
+        let (clock, deadline) = ticking_deadline(5);
+        let e = decode_stored(
+            &stored,
+            payload.len() as u32,
+            DvBounds::unbounded(),
+            &mut || deadline.check(&clock),
+        )
+        .unwrap_err();
+        assert_deadline(e);
+        // Failed at the 5th check: before hashing chunk 5 of 16.
+        assert_eq!(clock.now_ms(), 6);
+    }
+
+    #[test]
+    fn deadline_expires_inside_a_large_header() {
+        use crate::clock::Clock;
+        // 65,536 single-value containers: 256 KiB of header plus 256 KiB of offsets, checked
+        // every 2,048 entries (8 KiB): 32 header checks, then 32 offset checks.
+        let containers: Vec<(u16, u32, Body)> = (0..=u16::MAX)
+            .map(|k| (k, 1, Body::Array(vec![1])))
+            .collect();
+        let data = one_bucket(0, &ser32(&containers, false, Offsets::Auto));
+        assert_eq!(parse(&data).unwrap().len(), 65_536);
+        // Check 1 is the bucket, checks 2..=33 the header entries, 34..=65 the offsets.
+        let (clock, deadline) = ticking_deadline(5);
+        let e = parse_bitmap_array(&data, DvBounds::unbounded(), &mut || deadline.check(&clock))
+            .unwrap_err();
+        assert_deadline(e);
+        assert_eq!(clock.now_ms(), 6, "stopped in the header");
+        let (clock, deadline) = ticking_deadline(40);
+        assert_deadline(
+            parse_bitmap_array(&data, DvBounds::unbounded(), &mut || deadline.check(&clock))
+                .unwrap_err(),
+        );
+        assert_eq!(clock.now_ms(), 41, "stopped in the offsets");
+    }
+
+    #[test]
+    fn deadline_expires_inside_a_large_run_container() {
+        use crate::clock::Clock;
+        // One run container of 16,384 single-value runs (64 KiB of run data), checked every
+        // 2,048 runs while parsing (7 checks) and again while materialising (7 checks).
+        let runs: Vec<(u16, u16)> = (0..16_384u32).map(|j| ((4 * j) as u16, 0)).collect();
+        let data = one_bucket(
+            0,
+            &ser32(&[(0, 16_384, Body::Run(runs))], true, Offsets::Auto),
+        );
+        assert_eq!(parse(&data).unwrap().len(), 16_384);
+        // Checks: 1 bucket, 2 header, 3 container, 4..=10 run parsing, 11..=17 materialising.
+        let (clock, deadline) = ticking_deadline(6);
+        assert_deadline(
+            parse_bitmap_array(&data, DvBounds::unbounded(), &mut || deadline.check(&clock))
+                .unwrap_err(),
+        );
+        assert_eq!(clock.now_ms(), 7, "stopped while parsing runs");
+        let (clock, deadline) = ticking_deadline(14);
+        assert_deadline(
+            parse_bitmap_array(&data, DvBounds::unbounded(), &mut || deadline.check(&clock))
+                .unwrap_err(),
+        );
+        assert_eq!(clock.now_ms(), 15, "stopped while materialising runs");
+        // With room for every check, the parse completes: 17 checks in all.
+        let (clock, deadline) = ticking_deadline(18);
+        parse_bitmap_array(&data, DvBounds::unbounded(), &mut || deadline.check(&clock)).unwrap();
+        assert_eq!(clock.now_ms(), 18);
+    }
+
+    #[test]
+    fn decoded_bound_covers_the_retained_size() {
+        // The bound holds for each container kind roaring can end up with.
+        let dense: Vec<u16> = (0..6000).collect();
+        let cases: Vec<(Vec<u8>, u64)> = vec![
+            (
+                one_bucket(
+                    0,
+                    &ser32(&[(0, 3, Body::Array(vec![1, 5, 9]))], false, Offsets::Auto),
+                ),
+                1 << 16,
+            ),
+            (
+                one_bucket(
+                    0,
+                    &ser32(
+                        &[(0, 6000, Body::Bits(bits_of(&dense)))],
+                        false,
+                        Offsets::Auto,
+                    ),
+                ),
+                1 << 16,
+            ),
+            (
+                one_bucket(
+                    0,
+                    &ser32(
+                        &[(0, 65_536, Body::Run(vec![(0, 65_535)]))],
+                        true,
+                        Offsets::Auto,
+                    ),
+                ),
+                1 << 16,
+            ),
+            (
+                one_bucket(
+                    0,
+                    &ser32(
+                        &(0..40u16)
+                            .map(|k| (k, 2, Body::Array(vec![0, 9])))
+                            .collect::<Vec<_>>(),
+                        false,
+                        Offsets::Auto,
+                    ),
+                ),
+                40 << 16,
+            ),
+        ];
+        for (data, rows) in cases {
+            let t = parse_bitmap_array(&data, DvBounds::unbounded(), &mut || Ok(())).unwrap();
+            let bound = decoded_bound(t.len(), rows);
+            assert!(
+                t.serialized_size() as u64 <= bound,
+                "{} > {bound}",
+                t.serialized_size()
+            );
+        }
+        // Empty buckets (which Delta writes) are dropped, so they cost nothing.
+        let empty_then_one = [
+            2u64.to_le_bytes().to_vec(),
+            0u32.to_le_bytes().to_vec(),
+            ser32(&[], false, Offsets::Auto),
+            1u32.to_le_bytes().to_vec(),
+            ser32(&[(0, 1, Body::Array(vec![3]))], false, Offsets::Auto),
+        ]
+        .concat();
+        let t = parse_bitmap_array(&empty_then_one, DvBounds::unbounded(), &mut || Ok(())).unwrap();
+        assert_eq!(t.bitmaps().count(), 1);
     }
 
     #[test]

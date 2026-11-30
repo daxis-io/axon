@@ -1458,3 +1458,195 @@ fn id_mode_count_star_checks_nested_list_and_map_field_ids() {
     let out = rows(&ipc_batches(ok(&run(&t, &memory_reader(&dir)))));
     assert_eq!(out.len(), 3);
 }
+
+// ---- B17b: DV memory is reserved before it is fetched or parsed --------------------------------
+
+#[test]
+fn deletion_vector_memory_is_reserved_before_fetch_and_parse() {
+    // A 300,000-row file and a DV of 4 dense bitmap containers (24,000 positions).
+    let rows_n = 300_000u64;
+    let dir = scratch_dir("dv-reserve");
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+        vec![Arc::new(Int64Array::from(vec![7i64; rows_n as usize]))],
+    )
+    .unwrap();
+    write_batch(&dir.join(PARQUET), &batch, None);
+    let dense: Vec<u16> = (0..6000).collect();
+    let body: Vec<(u16, u32, Body32)> = (0..4u16)
+        .map(|k| (k, 6000, Body32::Bits(bits32(dense.iter().copied()))))
+        .collect();
+    let payload = dv_payload32(&portable32(&body, false, Some(0)), &[]);
+    fs::write(
+        dir.join("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"),
+        stored_dv(&payload, crc32_bitwise(&payload)),
+    )
+    .unwrap();
+    let mut padded = payload.clone();
+    while !padded.len().is_multiple_of(4) {
+        padded.push(0);
+    }
+    let fields = vec![delta_field("id", "long", json!({}))];
+    let task = |inline: bool| {
+        let mut t = hand_task(
+            &dir,
+            ColumnMappingModeV1::None,
+            schema(fields.clone()),
+            schema(fields.clone()),
+            &[],
+        );
+        t.table.reader_features = vec!["deletionVectors".into()];
+        t.aggregate = Some(agg(&[], &[(AggFuncV1::CountStar, None)]));
+        t.files[0].deletion_vector = Some(DeletionVectorDescriptorV1 {
+            storage_type: if inline {
+                DvStorageTypeV1::Inline
+            } else {
+                DvStorageTypeV1::Uuid
+            },
+            path_or_inline_dv: if inline {
+                z85_encode(&padded)
+            } else {
+                "vBn[lx{q8@P<9BNH/isA".into()
+            },
+            offset: if inline { None } else { Some(1) },
+            size_in_bytes: payload.len() as i32,
+            cardinality: 24_000,
+        });
+        t
+    };
+    // Documented bound: 8 + 12*B + 9*K + 2*n with n = 24,000, K = min(n, ceil(rows / 2^16)) = 5,
+    // B = 1.
+    let bound = 8 + 12 + 9 * 5 + 2 * 24_000u64;
+    // The actual retained bitmap (serialized size), for the coexistence check.
+    let actual = {
+        let mut t = roaring::RoaringTreemap::new();
+        for k in 0..4u64 {
+            t.extend(dense.iter().map(|v| (k << 16) | u64::from(*v)));
+        }
+        t.serialized_size() as u64
+    };
+    let stored_input = 1 + 4 + payload.len() as u64 + 4; // version byte .. CRC, one GET
+    for (inline, input) in [(false, stored_input), (true, payload.len() as u64)] {
+        let reader = memory_reader(&dir);
+        let full = run(&task(inline), &reader);
+        assert_eq!(
+            groups(ok(&full))[0].states,
+            vec![AggStateV1::Count(rows_n - 24_000)],
+            "inline {inline}"
+        );
+        // The reservation (input + decoded bound) is the peak, and covers input + bitmap.
+        let peak = full.metrics.peak_buffered_bytes;
+        assert_eq!(peak, input + bound, "inline {inline}");
+        assert!(input + actual <= peak && actual <= bound, "inline {inline}");
+
+        // One byte short: refused before the DV is fetched or decoded.
+        let mut t = task(inline);
+        t.limits.max_buffered_bytes = peak - 1;
+        let tight = memory_reader(&dir);
+        let e = err(&run(&t, &tight)).clone();
+        assert_eq!(
+            e.kind,
+            LeafErrorKindV1::LimitExceeded,
+            "inline {inline}: {}",
+            e.message
+        );
+        assert!(e.message.contains("deletion vector needs"), "{}", e.message);
+        assert!(
+            tight.requests().iter().all(|(l, _)| !l.ends_with(".bin")),
+            "inline {inline}"
+        );
+        // Exactly enough succeeds.
+        t.limits.max_buffered_bytes = peak;
+        ok(&run(&t, &memory_reader(&dir)));
+    }
+    // An inline payload larger than the whole budget is refused before it is even decoded,
+    // with no I/O at all.
+    let mut t = task(true);
+    t.limits.max_buffered_bytes = payload.len() as u64 - 1;
+    let none = memory_reader(&dir);
+    let e = err(&run(&t, &none)).clone();
+    assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{}", e.message);
+    assert!(none.requests().is_empty());
+}
+
+// ---- I1: every contract-accepted location form is usable by the object-store reader ----------
+
+#[test]
+fn contract_accepted_locations_are_readable_through_the_object_store() {
+    use axon_scan_leaf::RangeReader;
+    use axon_scan_task::location::TableRoot;
+    let dir = scratch_dir("i1-forms");
+    let root_uri = table_uri(&dir);
+    let root = TableRoot::parse(&root_uri).unwrap();
+    let base_key = dir
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .trim_start_matches('/')
+        .to_string();
+    // (directory name on disk, how a Delta path spells it)
+    let forms = [
+        ("a b", "a%20b"),
+        ("100%", "100%25"),
+        ("x:y", "x%3Ay"),
+        ("ünï", "%C3%BCn%C3%AF"),
+        ("日本", "%E6%97%A5%E6%9C%AC"),
+        ("k=v", "k=v"),
+        ("a+b", "a+b"),
+        ("letter=a%3Ab", "letter=a%253Ab"),
+        ("p q=r+s:t%u~", "p%20q=r+s%3At%25u~"),
+    ];
+    let local = ObjectStoreRangeReader::local();
+    // `hand_task` sizes the root-level file; each task below replaces that entry.
+    let placeholder = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)])),
+        vec![Arc::new(Int64Array::from(vec![0i64]))],
+    )
+    .unwrap();
+    write_batch(&dir.join(PARQUET), &placeholder, None);
+    for (i, (disk, spelled)) in forms.iter().enumerate() {
+        let part = dir.join(disk);
+        fs::create_dir_all(&part).unwrap();
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)])),
+            vec![Arc::new(Int64Array::from(vec![i as i64]))],
+        )
+        .unwrap();
+        write_batch(&part.join(PARQUET), &batch, None);
+        let bytes = fs::read(part.join(PARQUET)).unwrap();
+        for path in [
+            format!("{spelled}/{PARQUET}"),
+            format!("{root_uri}{spelled}/{PARQUET}"),
+        ] {
+            // The contract decodes once to the on-disk key...
+            let loc = root
+                .resolve_file(&path)
+                .unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(
+                loc.object_key,
+                format!("{base_key}/{disk}/{PARQUET}"),
+                "{path}"
+            );
+            // ...and the object-store reader maps the canonical URL back to that same object.
+            let got = futures::executor::block_on(local.get_range(&loc.url, 0..bytes.len() as u64))
+                .unwrap_or_else(|e| panic!("{path} -> {}: {e}", loc.url));
+            assert_eq!(got.as_ref(), bytes.as_slice(), "{path}");
+            // End to end through execute_task.
+            let mut t = hand_task(
+                &dir,
+                ColumnMappingModeV1::None,
+                schema(vec![delta_field("v", "long", json!({}))]),
+                schema(vec![delta_field("v", "long", json!({}))]),
+                &["v"],
+            );
+            t.files[0].path = path.clone();
+            t.files[0].size = bytes.len() as u64;
+            t.files[0].row_groups = row_groups(&part.join(PARQUET));
+            assert_eq!(
+                rows(&ipc_batches(ok(&run(&t, &local)))),
+                [i.to_string()],
+                "{path}"
+            );
+        }
+    }
+}
