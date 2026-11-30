@@ -5,7 +5,8 @@ root=$PWD
 worker="$root/crates/scan-leaf-worker"
 export CARGO_INCREMENTAL=0
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$(git rev-parse --path-format=absolute --git-common-dir)/../target}
-export PATH="/tmp/polly-research/bin/bin:$PATH"
+command -v worker-build >/dev/null || { echo "error: worker-build 0.9.0 must be on PATH" >&2; exit 1; }
+if command -v cargo-shared >/dev/null; then cargo_cmd=(cargo shared); else cargo_cmd=(cargo); fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/axon-http-fanout.XXXXXX")
 pids=()
 cleanup() {
@@ -16,7 +17,7 @@ cleanup() {
 trap cleanup EXIT
 mkdir -p "$tmp/tmp" "$tmp/state" "$tmp/store"
 (cd "$worker" && npm ci)
-TMPDIR="$tmp/tmp" cargo shared test -p axon-scan-leaf --test splits_and_limits row_group_splits_union_to_the_single_task_result --locked >/dev/null
+TMPDIR="$tmp/tmp" "${cargo_cmd[@]}" test -p axon-scan-leaf --test splits_and_limits row_group_splits_union_to_the_single_task_result --locked >/dev/null
 split=$(find "$tmp/tmp" -maxdepth 1 -type d -name '*-splits' -print -quit)
 [[ -n "$split" ]] || { echo 'split fixture missing' >&2; exit 1; }
 data="$root/crates/scan-leaf/tests/data"
@@ -33,8 +34,8 @@ done
 cp -R "$tmp/state" "$tmp/state-0"
 cp -R "$tmp/state" "$tmp/state-1"
 (cd "$worker" && worker-build --profile release-worker --no-opt -- --locked)
-cargo shared build -p axon-leaf-client --example fanout --locked
-cargo shared build -p axon-native-executor --locked
+"${cargo_cmd[@]}" build -p axon-leaf-client --example fanout --locked
+"${cargo_cmd[@]}" build -p axon-native-executor --locked
 ports=($(python3 -c 'import socket; ss=[socket.socket() for _ in range(5)]; [s.bind(("127.0.0.1",0)) for s in ss]; print(*(s.getsockname()[1] for s in ss))'))
 for i in 0 1; do
 cat >"$tmp/wrangler-$i.toml" <<CONFIG
@@ -50,7 +51,7 @@ CONFIG
 (cd "$tmp" && exec "$wrangler" dev --config "$tmp/wrangler-$i.toml" --local --ip 127.0.0.1 --port "${ports[$i]}" --inspector-port "${ports[$((i+3))]}" --persist-to "$tmp/state-$i" --var LEAF_SHARED_SECRET:smoke-secret) >"$tmp/worker-$i.log" 2>&1 &
 pids+=("$!")
 done
-LEAF_SHARED_SECRET=smoke-secret TABLE_URI_PREFIX=s3://tables/ LOCAL_STORE_ROOT="$tmp/store" LISTEN_ADDR="127.0.0.1:${ports[2]}" "$CARGO_TARGET_DIR/debug/axon-native-executor" >"$tmp/native.log" 2>&1 &
+LEAF_SHARED_SECRET=smoke-secret TABLE_URI_PREFIX=s3://tables/ ALLOW_ROOT_PREFIX=1 ENABLE_TEST_LOCAL_STORE=1 LOCAL_STORE_ROOT="$tmp/store" LISTEN_ADDR="127.0.0.1:${ports[2]}" "$CARGO_TARGET_DIR/debug/axon-native-executor" >"$tmp/native.log" 2>&1 &
 pids+=("$!")
 for i in 0 1 2; do
     for _ in {1..120}; do
@@ -81,5 +82,6 @@ assert sum(x[1][1]['Sum']['Int64'] for x in parts) == states[1]['Sum']['Int64']
 print('split tasks: merged counts and sum equal single task')
 for i in range(2):
     assert 'POST /scan 200' in (p / f'worker-{i}.log').read_text(), f'worker {i} did not serve a scan'
+assert 'scan completed' in (p / 'native.log').read_text(), 'native executor did not serve a scan'
 print('both Workers and the native executor served fan-out requests')
 PY

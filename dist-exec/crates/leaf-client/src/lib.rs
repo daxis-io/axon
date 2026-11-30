@@ -14,6 +14,8 @@ pub enum ClientError {
     Transport(#[from] reqwest::Error),
     #[error("leaf returned HTTP {status}: {code}")]
     Http { status: u16, code: String },
+    #[error("task deadline elapsed")]
+    Deadline,
     #[error("response exceeds size limit")]
     ResponseTooLarge,
     #[error("invalid leaf result: {0}")]
@@ -26,9 +28,8 @@ struct Endpoint {
 pub struct LeafClient {
     http: reqwest::Client,
     endpoints: Vec<Endpoint>,
-    secret: String,
+    secret: reqwest::header::HeaderValue,
     next: AtomicUsize,
-    pub max_response_bytes: usize,
     pub timeout_slack: Duration,
     pub max_retries: u32,
 }
@@ -57,6 +58,9 @@ impl LeafClient {
                 gate: Semaphore::new(concurrency),
             });
         }
+        let mut secret = reqwest::header::HeaderValue::from_str(&secret)
+            .map_err(|_| ClientError::InvalidConfig)?;
+        secret.set_sensitive(true);
         Ok(Self {
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -64,28 +68,57 @@ impl LeafClient {
             endpoints: pool,
             secret,
             next: AtomicUsize::new(0),
-            max_response_bytes: 16 * 1024 * 1024,
             timeout_slack: Duration::from_secs(5),
             max_retries: 3,
         })
     }
     pub async fn execute(&self, task: &ScanTaskV1) -> Result<LeafResultV1, ClientError> {
+        let budget = Duration::from_millis(task.limits.deadline_ms);
+        let start = tokio::time::Instant::now();
+        tokio::time::timeout(
+            budget.saturating_add(self.timeout_slack),
+            self.execute_inner(task, start, budget),
+        )
+        .await
+        .map_err(|_| ClientError::Deadline)?
+    }
+    async fn execute_inner(
+        &self,
+        task: &ScanTaskV1,
+        start: tokio::time::Instant,
+        budget: Duration,
+    ) -> Result<LeafResultV1, ClientError> {
+        let max_response_bytes = task
+            .limits
+            .max_output_bytes
+            .saturating_mul(4)
+            .saturating_div(3)
+            .saturating_add(64 * 1024)
+            .clamp(1024 * 1024, 64 * 1024 * 1024) as usize;
         for attempt in 0..=self.max_retries {
-            let index = self.next.fetch_add(1, Ordering::Relaxed) % self.endpoints.len();
-            let endpoint = &self.endpoints[index];
-            let permit = endpoint
-                .gate
-                .acquire()
-                .await
-                .map_err(|_| ClientError::InvalidConfig)?;
+            if attempt > 0 && start.elapsed() >= budget {
+                return Err(ClientError::Deadline);
+            }
+            let first = self.next.fetch_add(1, Ordering::Relaxed) % self.endpoints.len();
+            let (endpoint, permit) = 'select: loop {
+                for offset in 0..self.endpoints.len() {
+                    let endpoint = &self.endpoints[(first + offset) % self.endpoints.len()];
+                    if let Ok(permit) = endpoint.gate.try_acquire() {
+                        break 'select (endpoint, permit);
+                    }
+                }
+                if start.elapsed() >= budget {
+                    return Err(ClientError::Deadline);
+                }
+                tokio::time::sleep(
+                    Duration::from_millis(5).min(budget.saturating_sub(start.elapsed())),
+                )
+                .await;
+            };
             let response = self
                 .http
                 .post(&endpoint.url)
-                .header("x-leaf-shared-secret", &self.secret)
-                .timeout(
-                    Duration::from_millis(task.limits.deadline_ms)
-                        .saturating_add(self.timeout_slack),
-                )
+                .header("x-leaf-shared-secret", self.secret.clone())
                 .json(task)
                 .send()
                 .await;
@@ -93,7 +126,12 @@ impl LeafClient {
                 Ok(r) => r,
                 Err(e) if e.is_connect() && attempt < self.max_retries => {
                     drop(permit);
-                    tokio::time::sleep(Duration::from_millis(100 * (1 << attempt.min(5)))).await;
+                    let delay = Duration::from_millis(100 * (1 << attempt.min(5)))
+                        .min(budget.saturating_sub(start.elapsed()));
+                    if delay.is_zero() {
+                        return Err(ClientError::Deadline);
+                    }
+                    tokio::time::sleep(delay).await;
                     continue;
                 }
                 Err(e) => return Err(e.into()),
@@ -106,7 +144,7 @@ impl LeafClient {
                 .and_then(|v| v.parse::<u64>().ok());
             if response
                 .content_length()
-                .is_some_and(|n| n > self.max_response_bytes as u64)
+                .is_some_and(|n| n > max_response_bytes as u64)
             {
                 return Err(ClientError::ResponseTooLarge);
             }
@@ -114,26 +152,29 @@ impl LeafClient {
             let mut stream = response.bytes_stream();
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk?;
-                if chunk.len() > self.max_response_bytes.saturating_sub(body.len()) {
+                if chunk.len() > max_response_bytes.saturating_sub(body.len()) {
                     return Err(ClientError::ResponseTooLarge);
                 }
                 body.extend_from_slice(&chunk);
             }
             drop(permit);
-            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && attempt < self.max_retries {
-                tokio::time::sleep(
-                    retry_after
-                        .map(Duration::from_secs)
-                        .unwrap_or_else(|| Duration::from_millis(100 * (1 << attempt.min(5)))),
-                )
-                .await;
-                continue;
-            }
             if !status.is_success() {
                 let code = serde_json::from_slice::<serde_json::Value>(&body)
                     .ok()
                     .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
                     .unwrap_or_else(|| "invalid_error_response".into());
+                if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    && code == "busy"
+                    && attempt < self.max_retries
+                {
+                    let delay =
+                        retry_delay(retry_after, attempt, budget.saturating_sub(start.elapsed()));
+                    if delay.is_zero() {
+                        return Err(ClientError::Deadline);
+                    }
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
                 return Err(ClientError::Http {
                     status: status.as_u16(),
                     code,
@@ -153,5 +194,28 @@ impl LeafClient {
             return Ok(result);
         }
         unreachable!()
+    }
+}
+
+fn retry_delay(retry_after: Option<u64>, attempt: u32, remaining: Duration) -> Duration {
+    retry_after
+        .map(|s| Duration::from_secs(s.min(30)))
+        .unwrap_or_else(|| Duration::from_millis(100 * (1 << attempt.min(5))))
+        .min(remaining)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn retry_after_is_capped_by_30_seconds_and_remaining_budget() {
+        assert_eq!(
+            retry_delay(Some(u64::MAX), 0, Duration::from_secs(60)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            retry_delay(Some(20), 0, Duration::from_secs(3)),
+            Duration::from_secs(3)
+        );
     }
 }

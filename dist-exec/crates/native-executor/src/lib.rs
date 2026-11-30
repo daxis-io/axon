@@ -4,13 +4,13 @@ use axon_scan_leaf::{
 use axon_scan_task::location::TableRoot;
 use axon_scan_task::{DecodeError, ScanTaskV1};
 use axum::{
-    body::to_bytes,
     extract::{Request, State},
     http::{header, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::any,
     Json, Router,
 };
+use futures::StreamExt;
 use std::ops::Range;
 use std::{
     sync::Arc,
@@ -23,25 +23,30 @@ pub struct Config {
     pub secret: String,
     pub reader: ObjectStoreRangeReader,
     pub prefix: String,
-    pub concurrency: usize,
+    pub allow_root_prefix: bool,
+    concurrency: usize,
     pub max_buffered_bytes: u64,
     pub max_body_bytes: usize,
     pub timeout: Duration,
     gate: Arc<Semaphore>,
 }
 impl Config {
-    pub fn new(secret: String, reader: ObjectStoreRangeReader) -> Self {
+    pub fn new(secret: String, reader: ObjectStoreRangeReader, prefix: String) -> Self {
         let concurrency = std::thread::available_parallelism().map_or(1, usize::from);
         Self {
             secret,
             reader,
-            prefix: "file:///".into(),
+            prefix,
+            allow_root_prefix: false,
             concurrency,
             max_buffered_bytes: 1 << 30,
             max_body_bytes: 1 << 20,
             timeout: Duration::from_secs(120),
             gate: Arc::new(Semaphore::new(concurrency)),
         }
+    }
+    pub fn concurrency(&self) -> usize {
+        self.concurrency
     }
     pub fn set_concurrency(&mut self, concurrency: usize) {
         self.concurrency = concurrency;
@@ -73,6 +78,27 @@ impl RangeReader for ScopedReader<'_> {
         })
     }
 }
+pub fn validate_prefix(prefix: &str, allow_root: bool) -> Option<TableRoot> {
+    if !prefix.ends_with('/') {
+        return None;
+    }
+    let path = if let Some(rest) = prefix.strip_prefix("file:///") {
+        rest
+    } else {
+        let rest = prefix
+            .strip_prefix("s3://")
+            .or_else(|| prefix.strip_prefix("r2://"))?;
+        let (authority, path) = rest.split_once('/')?;
+        if authority.is_empty() || authority.contains(['@', ':', '%']) {
+            return None;
+        }
+        path
+    };
+    if path.is_empty() && !allow_root {
+        return None;
+    }
+    TableRoot::parse(prefix).ok()
+}
 pub fn app(config: Arc<Config>) -> Router {
     Router::new()
         .route("/scan", any(scan))
@@ -94,10 +120,13 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
     if config.secret.is_empty() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "secret_not_configured");
     }
-    let supplied = req
-        .headers()
-        .get("x-leaf-shared-secret")
-        .map_or(&b""[..], |h| h.as_bytes());
+    let supplied = match req.headers().get("x-leaf-shared-secret") {
+        Some(value) => match value.to_str() {
+            Ok(value) => value.as_bytes(),
+            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_task_json"),
+        },
+        None => &b""[..],
+    };
     if !bool::from(config.secret.as_bytes().ct_eq(supplied)) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
@@ -114,9 +143,9 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
             .insert(header::RETRY_AFTER, "1".parse().unwrap());
         return response;
     };
-    let root = match TableRoot::parse(&config.prefix) {
-        Ok(root) if config.prefix.ends_with('/') => root,
-        _ => return error(StatusCode::SERVICE_UNAVAILABLE, "invalid_config"),
+    let root = match validate_prefix(&config.prefix, config.allow_root_prefix) {
+        Some(root) => root,
+        None => return error(StatusCode::SERVICE_UNAVAILABLE, "invalid_config"),
     };
     let start = Instant::now();
     let result = tokio::time::timeout(config.timeout, async {
@@ -124,15 +153,20 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
             .headers()
             .get(header::CONTENT_LENGTH)
             .map(|h| h.to_str().ok().and_then(|s| s.parse::<usize>().ok()));
-        if length.is_some_and(|n| n.is_none_or(|n| n > config.max_body_bytes.saturating_mul(2))) {
+        if length.is_some_and(|n| n.is_none_or(|n| n > config.max_body_bytes)) {
             return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
         }
-        let body = match to_bytes(req.into_body(), config.max_body_bytes.saturating_mul(2)).await {
-            Ok(b) => b,
-            Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large"),
-        };
-        if body.len() > config.max_body_bytes {
-            return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+        let mut body = Vec::new();
+        let mut stream = req.into_body().into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_task_json"),
+            };
+            if chunk.len() > config.max_body_bytes.saturating_sub(body.len()) {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+            }
+            body.extend_from_slice(&chunk);
         }
         let mut task = match std::str::from_utf8(&body).ok().map(ScanTaskV1::from_json) {
             Some(Ok(t)) => t,
@@ -146,6 +180,7 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
             .saturating_sub(start.elapsed())
             .as_millis()
             .min(u64::MAX as u128) as u64;
+        let remaining = remaining.saturating_sub((remaining / 2).min(100));
         if remaining == 0 {
             return error(StatusCode::SERVICE_UNAVAILABLE, "lease_expired");
         }
@@ -164,7 +199,10 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
         )
         .await
         {
-            Ok(result) => Json(result).into_response(),
+            Ok(result) => {
+                eprintln!("scan completed");
+                Json(result).into_response()
+            }
             Err(TaskRejected::UnsupportedVersion(_)) => {
                 error(StatusCode::BAD_REQUEST, "unsupported_contract_version")
             }
