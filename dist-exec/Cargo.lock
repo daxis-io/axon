@@ -468,6 +468,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-scan-leaf-worker"
+version = "0.1.0"
+dependencies = [
+ "axon-scan-leaf",
+ "axon-scan-task",
+ "futures",
+ "js-sys",
+ "serde_json",
+ "subtle",
+ "worker",
+]
+
+[[package]]
 name = "axon-scan-task"
 version = "0.1.0"
 dependencies = [
