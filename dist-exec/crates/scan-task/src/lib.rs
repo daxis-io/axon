@@ -54,6 +54,35 @@ pub enum ColumnMappingModeV1 {
     Id,
     Name,
 }
+fn partition_values<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, Option<String>>, D::Error> {
+    struct PartitionVisitor;
+    impl<'de> serde::de::Visitor<'de> for PartitionVisitor {
+        type Value = BTreeMap<String, Option<String>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a map of unique partition names to nullable values")
+        }
+
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut values = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, Option<String>>()? {
+                if values.insert(key.clone(), value).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate partition key {key}"
+                    )));
+                }
+            }
+            Ok(values)
+        }
+    }
+    deserializer.deserialize_map(PartitionVisitor)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileTaskV1 {
@@ -62,6 +91,7 @@ pub struct FileTaskV1 {
     pub modification_time: i64,
     #[serde(deserialize_with = "Option::deserialize")]
     pub num_records: Option<u64>,
+    #[serde(deserialize_with = "partition_values")]
     pub partition_values: BTreeMap<String, Option<String>>,
     #[serde(deserialize_with = "Option::deserialize")]
     pub deletion_vector: Option<DeletionVectorDescriptorV1>,
@@ -83,7 +113,7 @@ pub struct RowGroupRefV1 {
 pub struct DeletionVectorDescriptorV1 {
     pub storage_type: DvStorageTypeV1,
     pub path_or_inline_dv: String,
-    #[serde(deserialize_with = "Option::deserialize")]
+    #[serde(default)]
     pub offset: Option<i32>,
     pub size_in_bytes: i32,
     pub cardinality: i64,
@@ -178,7 +208,7 @@ pub struct GroupStateV1 {
     pub states: Vec<AggStateV1>,
 }
 /// Float64 uses JSON numbers for finite values and strings `NaN`, `Infinity`, `-Infinity` otherwise.
-/// Decimal128 `value` is the unscaled i128 in base 10; Binary uses standard padded base64.
+/// Decimal128 `value` is the canonical unscaled i128 in base 10; Binary uses standard padded base64.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ScalarV1 {
@@ -204,7 +234,7 @@ pub enum ScalarV1 {
 /// Min/Max ignore nulls and compare Float64 using `f64::total_cmp` after canonicalizing
 /// NaN to positive NaN, which sorts greatest. Count and Int64 Sum use checked arithmetic;
 /// overflow returns `ArithmeticOverflow`. Float sums are order-dependent due to rounding.
-/// Average merges its sum and count independently.
+/// Average merges its sum and count independently; its sum is None exactly when count is zero.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum AggStateV1 {
@@ -273,6 +303,8 @@ pub enum ValidationError {
     InvalidBase64,
     #[error("aggregate empty state must be None")]
     NullAggregateState,
+    #[error("average sum and count are inconsistent")]
+    InvalidAverageState,
     #[error("all limits must be positive")]
     InvalidLimits,
     #[error("column {0} is not projected")]
@@ -400,10 +432,11 @@ impl ScalarV1 {
                 precision,
                 scale,
             } => {
-                value
+                let parsed = value
                     .parse::<i128>()
                     .map_err(|_| ValidationError::InvalidDecimal)?;
-                if !(1..=38).contains(precision)
+                if parsed.to_string() != *value
+                    || !(1..=38).contains(precision)
                     || *scale < 0
                     || *scale as u8 > *precision
                     || value.trim_start_matches(['-', '+']).len() > usize::from(*precision)
@@ -429,6 +462,11 @@ impl LeafResultV1 {
                         key.validate()?;
                     }
                     for state in &group.states {
+                        if let AggStateV1::Avg { sum, count } = state {
+                            if sum.is_none() != (*count == 0) {
+                                return Err(ValidationError::InvalidAverageState);
+                            }
+                        }
                         let value = match state {
                             AggStateV1::Count(_) => continue,
                             AggStateV1::Sum(v)
