@@ -285,10 +285,10 @@ mod float {
 pub enum ValidationError {
     #[error("invalid table root: {0}")]
     InvalidTableRoot(location::LocationError),
-    #[error("invalid file location: {0}")]
-    InvalidFileLocation(location::LocationError),
-    #[error("invalid deletion vector location: {0}")]
-    InvalidDeletionVectorLocation(location::LocationError),
+    #[error("invalid file location {0}: {1}")]
+    InvalidFileLocation(String, location::LocationError),
+    #[error("invalid deletion vector location {0}: {1}")]
+    InvalidDeletionVectorLocation(String, location::LocationError),
     #[error("task has no files")]
     EmptyFiles,
     #[error("file {0} has no row groups")]
@@ -332,10 +332,14 @@ impl ScanTaskV1 {
             .map_err(ValidationError::InvalidTableRoot)?;
         for file in &self.files {
             root.resolve_file(&file.path)
-                .map_err(ValidationError::InvalidFileLocation)?;
+                .map_err(|error| ValidationError::InvalidFileLocation(file.path.clone(), error))?;
             if let Some(dv) = &file.deletion_vector {
-                root.resolve_deletion_vector(dv)
-                    .map_err(ValidationError::InvalidDeletionVectorLocation)?;
+                root.resolve_deletion_vector(dv).map_err(|error| {
+                    ValidationError::InvalidDeletionVectorLocation(
+                        dv.path_or_inline_dv.clone(),
+                        error,
+                    )
+                })?;
             }
             if file.row_groups.is_empty() {
                 return Err(ValidationError::EmptyRowGroups(file.path.clone()));

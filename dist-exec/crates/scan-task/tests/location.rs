@@ -298,3 +298,77 @@ fn deletion_vector_inline_and_absolute_rules() {
         );
     }
 }
+
+#[test]
+fn single_slash_file_uris_and_scheme_detection() {
+    let r = TableRoot::parse("file:///tmp/t/").unwrap();
+    assert_eq!(
+        r.resolve_file("file:/tmp/t/x.parquet").unwrap().url,
+        "file:///tmp/t/x.parquet"
+    );
+    assert_eq!(
+        r.resolve_file("file:/other/x"),
+        Err(LocationError::OutsideRoot)
+    );
+    assert!(matches!(
+        r.resolve_file("a:b/x.parquet"),
+        Err(LocationError::Invalid(_))
+    ));
+    assert_eq!(
+        r.resolve_deletion_vector(&dv(DvStorageTypeV1::AbsolutePath, "file:/tmp/t/dv.bin"))
+            .unwrap()
+            .unwrap()
+            .url,
+        "file:///tmp/t/dv.bin"
+    );
+    assert_eq!(
+        r.resolve_file("file://localhost/tmp/t/x").unwrap().url,
+        "file:///tmp/t/x"
+    );
+    assert_eq!(
+        TableRoot::parse("file:/tmp/t/")
+            .unwrap()
+            .resolve_file("x")
+            .unwrap()
+            .url,
+        "file:///tmp/t/x"
+    );
+    assert_eq!(
+        TableRoot::parse("file://localhost/tmp/t")
+            .unwrap()
+            .resolve_file("file:/tmp/t/x")
+            .unwrap()
+            .url,
+        "file:///tmp/t/x"
+    );
+    assert_eq!(
+        r.resolve_file("col=val:x/p.parquet").unwrap().object_key,
+        "tmp/t/col=val:x/p.parquet"
+    );
+    assert_eq!(
+        r.resolve_file("1foo:bar/x").unwrap().object_key,
+        "tmp/t/1foo:bar/x"
+    );
+}
+
+#[test]
+fn rejects_control_characters_and_invalid_authorities() {
+    for bad in [
+        "s3://bucket?x/t",
+        "s3://bucket#x/t",
+        "s 3://bucket/t",
+        "s3://bucket/t/%01",
+        "s3://bucket/t/%7F",
+        "s3://bucket/t/\u{1f}",
+    ] {
+        assert!(TableRoot::parse(bad).is_err(), "{bad:?}");
+    }
+    let r = root();
+    for bad in ["a%01b", "a%1Fb", "a%7Fb", "a\u{7f}b", "a\u{1}b"] {
+        assert!(r.resolve_file(bad).is_err(), "{bad:?}");
+    }
+    for i in 0..=31 {
+        let path = format!("a%{i:02X}b");
+        assert!(r.resolve_file(&path).is_err(), "{path}");
+    }
+}
