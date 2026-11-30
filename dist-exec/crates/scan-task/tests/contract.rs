@@ -286,7 +286,7 @@ fn nullable_fields_must_be_present() {
         .as_object_mut()
         .unwrap()
         .remove("offset");
-    assert!(ScanTaskV1::from_json(&v.to_string()).is_err());
+    assert!(ScanTaskV1::from_json(&v.to_string()).is_ok());
     let mut v = base;
     v["aggregate"] = json!({"group_by":[],"aggs":[{"func":"CountStar","alias":"n"}]});
     assert!(ScanTaskV1::from_json(&v.to_string()).is_err());
@@ -389,4 +389,90 @@ fn validates_payload_base64_and_null_aggregate_states() {
         }],
     });
     assert_eq!(result.validate(), Err(ValidationError::InvalidBase64));
+}
+
+#[test]
+fn inline_deletion_vector_accepts_missing_offset() {
+    let descriptor =
+        r#"{"storageType":"i","pathOrInlineDv":"abcde","sizeInBytes":4,"cardinality":1}"#;
+    let dv: DeletionVectorDescriptorV1 = serde_json::from_str(descriptor).unwrap();
+    assert_eq!(dv.offset, None);
+    assert_eq!(serde_json::to_value(dv).unwrap()["offset"], Value::Null);
+}
+
+#[test]
+fn rejects_noncanonical_decimal_and_duplicate_partitions() {
+    for value in ["+1", "001", "-0", "+0"] {
+        let scalar = ScalarV1::Decimal128 {
+            value: value.into(),
+            precision: 3,
+            scale: 0,
+        };
+        assert_eq!(
+            scalar.validate(),
+            Err(ValidationError::InvalidDecimal),
+            "{value}"
+        );
+    }
+    let duplicate = PLAIN.replace(
+        "\"partition_values\":{}",
+        "\"partition_values\":{\"region\":\"a\",\"region\":\"b\"}",
+    );
+    assert!(ScanTaskV1::from_json(&duplicate).is_err());
+}
+
+#[test]
+fn result_validates_query_id_and_all_aggregate_values() {
+    let mut result = LeafResultV1::from_json(include_str!("fixtures/partial-result.json")).unwrap();
+    result.query_id.clear();
+    assert_eq!(result.validate(), Err(ValidationError::EmptyId));
+    result.query_id = "q".into();
+    for (value, expected) in [
+        (ScalarV1::Binary("?".into()), ValidationError::InvalidBase64),
+        (
+            ScalarV1::Decimal128 {
+                value: "123".into(),
+                precision: 2,
+                scale: 0,
+            },
+            ValidationError::InvalidDecimal,
+        ),
+    ] {
+        for state in [
+            AggStateV1::Sum(Some(value.clone())),
+            AggStateV1::Min(Some(value.clone())),
+            AggStateV1::Max(Some(value.clone())),
+            AggStateV1::Avg {
+                sum: Some(value.clone()),
+                count: 1,
+            },
+        ] {
+            result.outcome = Ok(LeafPayloadV1::PartialAggregates {
+                groups: vec![GroupStateV1 {
+                    keys: vec![],
+                    states: vec![state],
+                }],
+            });
+            assert_eq!(result.validate(), Err(expected.clone()));
+        }
+    }
+}
+
+#[test]
+fn average_sum_and_count_must_agree() {
+    let mut result = LeafResultV1::from_json(include_str!("fixtures/partial-result.json")).unwrap();
+    for (sum, count, valid) in [
+        (None, 0, true),
+        (Some(ScalarV1::Int64(2)), 1, true),
+        (None, 1, false),
+        (Some(ScalarV1::Int64(2)), 0, false),
+    ] {
+        result.outcome = Ok(LeafPayloadV1::PartialAggregates {
+            groups: vec![GroupStateV1 {
+                keys: vec![],
+                states: vec![AggStateV1::Avg { sum, count }],
+            }],
+        });
+        assert_eq!(result.validate().is_ok(), valid);
+    }
 }
