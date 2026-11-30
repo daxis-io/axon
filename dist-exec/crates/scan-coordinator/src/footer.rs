@@ -7,8 +7,13 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use arrow_schema::{DataType as ArrowType, Field, Fields};
+use delta_kernel::schema::{
+    ColumnMetadataKey, DataType, MetadataValue, SchemaRef, StructField, StructType,
+};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
+use parquet::arrow::{parquet_to_arrow_schema, PARQUET_FIELD_ID_META_KEY};
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder};
 use parquet::DecodeResult;
 
@@ -20,31 +25,125 @@ pub(crate) enum ColumnMatch {
     /// Column mapping `None` (logical name) or `Name` (physical name): match by name only;
     /// Parquet field ids are ignored.
     Name,
-    /// Column mapping `Id`: match by Parquet field id only. Only when the file carries no field
-    /// id on any root field (a writer that omitted ids) does matching fall back to the physical
-    /// name.
+    /// Column mapping `Id`: match by Parquet field id only, never by name. A file column without
+    /// a field id at a level the scan reads makes the file unreadable
+    /// ([`FooterIssue::MissingFieldId`]); a projected id absent from the file (a column added
+    /// later) is null-filled by leaves and sized as 0 bytes.
     FieldId,
 }
 
 /// The projected physical columns of a scan.
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectedColumns {
-    pub matching: ColumnMatch,
+    matching: ColumnMatch,
+    /// The kernel physical read schema.
+    physical: SchemaRef,
     /// Physical names (equal to logical names without column mapping).
-    pub names: HashSet<String>,
-    /// `parquet.field.id`s of the physical columns (column mapping `Id` only).
-    pub field_ids: HashSet<i32>,
+    names: HashSet<String>,
+    /// Field ids of the physical columns (`parquet.field.id`, else `delta.columnMapping.id`).
+    field_ids: HashSet<i64>,
+}
+
+/// The field id of a physical-schema field, as leaves read it.
+fn kernel_field_id(field: &StructField) -> Option<i64> {
+    [
+        ColumnMetadataKey::ParquetFieldId,
+        ColumnMetadataKey::ColumnMappingId,
+    ]
+    .iter()
+    .find_map(|key| match field.get_config_value(key) {
+        Some(MetadataValue::Number(id)) => Some(*id),
+        _ => None,
+    })
+}
+
+fn arrow_field_id(field: &Field) -> Option<i64> {
+    field
+        .metadata()
+        .get(PARQUET_FIELD_ID_META_KEY)
+        .and_then(|id| id.parse().ok())
 }
 
 impl ProjectedColumns {
-    fn matches(&self, name: &str, field_id: Option<i32>, file_has_field_ids: bool) -> bool {
+    pub(crate) fn new(matching: ColumnMatch, physical: SchemaRef) -> Self {
+        let names = physical.fields().map(|f| f.name().clone()).collect();
+        let field_ids = physical.fields().filter_map(kernel_field_id).collect();
+        Self {
+            matching,
+            physical,
+            names,
+            field_ids,
+        }
+    }
+
+    fn matches(&self, name: &str, field_id: Option<i64>) -> bool {
         match self.matching {
             ColumnMatch::Name => self.names.contains(name),
-            ColumnMatch::FieldId if file_has_field_ids => {
-                field_id.is_some_and(|id| self.field_ids.contains(&id))
-            }
-            ColumnMatch::FieldId => self.names.contains(name),
+            ColumnMatch::FieldId => field_id.is_some_and(|id| self.field_ids.contains(&id)),
         }
+    }
+}
+
+/// Why a footer cannot be planned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FooterIssue {
+    Invalid(String),
+    /// Column mapping `Id`: this file column has no Parquet field id.
+    MissingFieldId(String),
+}
+
+impl From<String> for FooterIssue {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+/// Column mapping `Id`, mirroring the leaf: wherever physical fields are matched against file
+/// columns (the root, and every struct reached through a matched column, including list
+/// elements and map keys and values), every file column at that level must carry a field id.
+/// Returns the first offending file column.
+fn missing_field_id(file: &Fields, physical: &StructType, path: &str) -> Option<String> {
+    if physical.num_fields() == 0 {
+        return None;
+    }
+    let qualified = |name: &str| {
+        if path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{path}.{name}")
+        }
+    };
+    if let Some(column) = file.iter().find(|f| arrow_field_id(f).is_none()) {
+        return Some(qualified(column.name()));
+    }
+    physical.fields().find_map(|wanted| {
+        let id = kernel_field_id(wanted)?;
+        let column = file.iter().find(|f| arrow_field_id(f) == Some(id))?;
+        missing_in_type(
+            column.data_type(),
+            wanted.data_type(),
+            &qualified(column.name()),
+        )
+    })
+}
+
+fn missing_in_type(file: &ArrowType, physical: &DataType, path: &str) -> Option<String> {
+    match (physical, file) {
+        (DataType::Struct(wanted), ArrowType::Struct(columns)) => {
+            missing_field_id(columns, wanted, path)
+        }
+        (
+            DataType::Array(wanted),
+            ArrowType::List(item) | ArrowType::LargeList(item) | ArrowType::FixedSizeList(item, _),
+        ) => missing_in_type(item.data_type(), wanted.element_type(), path),
+        (DataType::Map(wanted), ArrowType::Map(entries, _)) => match entries.data_type() {
+            ArrowType::Struct(kv) if kv.len() == 2 => {
+                missing_in_type(kv[0].data_type(), wanted.key_type(), path)
+                    .or_else(|| missing_in_type(kv[1].data_type(), wanted.value_type(), path))
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -132,7 +231,14 @@ pub(crate) async fn read_footer(
             }
         }
     };
-    let (total_rows, row_groups) = summarize(&metadata, &projected).map_err(footer_err)?;
+    let (total_rows, row_groups) =
+        summarize(&metadata, &projected).map_err(|issue| match issue {
+            FooterIssue::Invalid(message) => footer_err(message),
+            FooterIssue::MissingFieldId(column) => PlanError::MissingFieldId {
+                path: display_path.clone(),
+                column,
+            },
+        })?;
     Ok(FooterInfo {
         total_rows,
         row_groups,
@@ -145,16 +251,23 @@ pub(crate) async fn read_footer(
 pub(crate) fn summarize(
     metadata: &ParquetMetaData,
     projected: &ProjectedColumns,
-) -> Result<(u64, Vec<RowGroupInfo>), String> {
+) -> Result<(u64, Vec<RowGroupInfo>), FooterIssue> {
     let schema = metadata.file_metadata().schema_descr();
-    let roots = schema.root_schema().get_fields();
-    let file_has_field_ids = roots.iter().any(|f| f.get_basic_info().has_id());
-    let projected_roots: Vec<bool> = roots
+    if projected.matching == ColumnMatch::FieldId {
+        let arrow = parquet_to_arrow_schema(schema, metadata.file_metadata().key_value_metadata())
+            .map_err(|e| FooterIssue::Invalid(format!("arrow schema: {e}")))?;
+        if let Some(column) = missing_field_id(arrow.fields(), &projected.physical, "") {
+            return Err(FooterIssue::MissingFieldId(column));
+        }
+    }
+    let projected_roots: Vec<bool> = schema
+        .root_schema()
+        .get_fields()
         .iter()
         .map(|field| {
             let info = field.get_basic_info();
-            let id = info.has_id().then(|| info.id());
-            projected.matches(field.name(), id, file_has_field_ids)
+            let id = info.has_id().then(|| i64::from(info.id()));
+            projected.matches(field.name(), id)
         })
         .collect();
     let projected_leaves: Vec<bool> = (0..schema.num_columns())
@@ -168,11 +281,11 @@ pub(crate) fn summarize(
         let num_rows = u64::try_from(rg.num_rows())
             .map_err(|_| format!("row group {index} has a negative row count"))?;
         if rg.columns().len() != projected_leaves.len() {
-            return Err(format!(
+            return Err(FooterIssue::Invalid(format!(
                 "row group {index} has {} column chunks, schema has {} leaves",
                 rg.columns().len(),
                 projected_leaves.len()
-            ));
+            )));
         }
         let mut compressed = 0u64;
         let mut uncompressed = 0u64;
@@ -199,9 +312,9 @@ pub(crate) fn summarize(
     let declared = u64::try_from(metadata.file_metadata().num_rows())
         .map_err(|_| "negative file row count".to_string())?;
     if declared != next_row {
-        return Err(format!(
+        return Err(FooterIssue::Invalid(format!(
             "footer declares {declared} rows but its row groups hold {next_row}"
-        ));
+        )));
     }
     Ok((next_row, row_groups))
 }
@@ -215,35 +328,32 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use arrow_array::{ArrayRef, RecordBatch, StringArray};
-    use arrow_schema::{DataType, Field, Schema};
+    use arrow_array::{ArrayRef, RecordBatch, StringArray, StructArray};
+    use arrow_schema::{DataType as ArrowType, Field, Fields, Schema};
+    use delta_kernel::schema::{DataType, MetadataValue, StructField, StructType};
     use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 
     use super::*;
 
-    /// A one-row-group file whose string columns are `(name, field id, bytes per value)`.
-    fn metadata(columns: &[(&str, Option<i32>, usize)]) -> ParquetMetaData {
-        let fields: Vec<Field> = columns
-            .iter()
-            .map(|(name, id, _)| {
-                let field = Field::new(*name, DataType::Utf8, true);
-                match id {
-                    Some(id) => field.with_metadata(HashMap::from([(
-                        PARQUET_FIELD_ID_META_KEY.to_string(),
-                        id.to_string(),
-                    )])),
-                    None => field,
-                }
-            })
-            .collect();
+    const ROWS: usize = 20;
+
+    fn with_id(field: Field, id: Option<i32>) -> Field {
+        match id {
+            Some(id) => field.with_metadata(HashMap::from([(
+                PARQUET_FIELD_ID_META_KEY.to_string(),
+                id.to_string(),
+            )])),
+            None => field,
+        }
+    }
+
+    fn strings(width: usize) -> ArrayRef {
+        let values: Vec<String> = (0..ROWS).map(|i| format!("{i:0>width$}")).collect();
+        Arc::new(StringArray::from(values))
+    }
+
+    fn write(fields: Vec<Field>, arrays: Vec<ArrayRef>) -> ParquetMetaData {
         let schema = Arc::new(Schema::new(fields));
-        let arrays: Vec<ArrayRef> = columns
-            .iter()
-            .map(|(_, _, width)| {
-                let values: Vec<String> = (0..20).map(|i| format!("{i:0>width$}")).collect();
-                Arc::new(StringArray::from(values)) as ArrayRef
-            })
-            .collect();
         let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
         let mut bytes = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut bytes, schema, None).unwrap();
@@ -258,12 +368,30 @@ mod tests {
         }
     }
 
-    fn projected(matching: ColumnMatch, names: &[&str], ids: &[i32]) -> ProjectedColumns {
-        ProjectedColumns {
-            matching,
-            names: names.iter().map(|s| s.to_string()).collect(),
-            field_ids: ids.iter().copied().collect(),
+    /// A one-row-group file whose string columns are `(name, field id, bytes per value)`.
+    fn metadata(columns: &[(&str, Option<i32>, usize)]) -> ParquetMetaData {
+        let fields = columns
+            .iter()
+            .map(|(name, id, _)| with_id(Field::new(*name, ArrowType::Utf8, true), *id))
+            .collect();
+        let arrays = columns
+            .iter()
+            .map(|(_, _, width)| strings(*width))
+            .collect();
+        write(fields, arrays)
+    }
+
+    /// A kernel physical field, with a `parquet.field.id` when `id` is set.
+    fn physical(name: &str, data_type: DataType, id: Option<i64>) -> StructField {
+        let field = StructField::nullable(name, data_type);
+        match id {
+            Some(id) => field.with_metadata([("parquet.field.id", MetadataValue::Number(id))]),
+            None => field,
         }
+    }
+
+    fn projected(matching: ColumnMatch, fields: Vec<StructField>) -> ProjectedColumns {
+        ProjectedColumns::new(matching, Arc::new(StructType::try_new(fields).unwrap()))
     }
 
     fn sized(metadata: &ParquetMetaData, projected: &ProjectedColumns) -> u64 {
@@ -274,45 +402,135 @@ mod tests {
             .sum()
     }
 
-    /// Uncompressed bytes of each column chunk, by column name.
-    fn chunk(metadata: &ParquetMetaData, name: &str) -> u64 {
-        let rg = &metadata.row_groups()[0];
-        let chunk = rg
+    /// Uncompressed bytes of the column chunks under root column `root`.
+    fn chunks(metadata: &ParquetMetaData, root: &str) -> u64 {
+        metadata.row_groups()[0]
             .columns()
             .iter()
-            .find(|c| c.column_descr().name() == name)
-            .unwrap();
-        chunk.uncompressed_size() as u64
+            .filter(|c| c.column_descr().path().parts()[0] == root)
+            .map(|c| c.uncompressed_size() as u64)
+            .sum()
     }
 
     #[test]
     fn id_mode_matches_field_ids_not_reused_names() {
-        // `col-b` reuses the physical name of the projected column but carries another id.
+        // `col-b` reuses the projected column's physical name but carries another id.
         let md = metadata(&[("col-a", Some(1), 500), ("col-b", Some(2), 5)]);
-        let (a, b) = (chunk(&md, "col-a"), chunk(&md, "col-b"));
+        let (a, b) = (chunks(&md, "col-a"), chunks(&md, "col-b"));
         assert!(a > 10 * b);
-        // Projected column: physical name `col-b`, field id 1.
-        let p = projected(ColumnMatch::FieldId, &["col-b"], &[1]);
+        let p = projected(
+            ColumnMatch::FieldId,
+            vec![physical("col-b", DataType::STRING, Some(1))],
+        );
         assert_eq!(sized(&md, &p), a, "only the field with id 1 counts");
-        let p = projected(ColumnMatch::FieldId, &["col-a"], &[3]);
+    }
+
+    #[test]
+    fn id_mode_sizes_an_id_absent_from_the_file_as_zero() {
+        // A column added after the file was written: leaves null-fill it.
+        let md = metadata(&[("col-a", Some(1), 500), ("col-b", Some(2), 5)]);
+        let p = projected(
+            ColumnMatch::FieldId,
+            vec![physical("col-a", DataType::STRING, Some(3))],
+        );
         assert_eq!(sized(&md, &p), 0, "a name match alone never counts");
     }
 
     #[test]
     fn name_mode_ignores_field_ids() {
         let md = metadata(&[("col-a", Some(1), 500), ("col-b", Some(2), 5)]);
-        let p = projected(ColumnMatch::Name, &["col-b"], &[1]);
-        assert_eq!(sized(&md, &p), chunk(&md, "col-b"));
+        let p = projected(
+            ColumnMatch::Name,
+            vec![physical("col-b", DataType::STRING, Some(1))],
+        );
+        assert_eq!(sized(&md, &p), chunks(&md, "col-b"));
     }
 
     #[test]
-    fn id_mode_falls_back_to_names_only_when_the_file_has_no_ids() {
+    fn id_mode_files_without_field_ids_fail_closed() {
+        let p = projected(
+            ColumnMatch::FieldId,
+            vec![physical("col-b", DataType::STRING, Some(2))],
+        );
+        // No field ids at all: never read by name.
         let without_ids = metadata(&[("col-a", None, 500), ("col-b", None, 5)]);
-        let p = projected(ColumnMatch::FieldId, &["col-b"], &[1]);
-        assert_eq!(sized(&without_ids, &p), chunk(&without_ids, "col-b"));
-        // Once any root field carries an id, id-less fields no longer match by name.
-        let mixed = metadata(&[("col-a", Some(1), 500), ("col-b", None, 5)]);
-        let p = projected(ColumnMatch::FieldId, &["col-b"], &[7]);
-        assert_eq!(sized(&mixed, &p), 0);
+        assert_eq!(
+            summarize(&without_ids, &p).unwrap_err(),
+            FooterIssue::MissingFieldId("col-a".into())
+        );
+        // One root column without an id is enough, even when it is not projected.
+        let mixed = metadata(&[("col-a", None, 500), ("col-b", Some(2), 5)]);
+        assert_eq!(
+            summarize(&mixed, &p).unwrap_err(),
+            FooterIssue::MissingFieldId("col-a".into())
+        );
+        // Nothing projected: nothing is matched, so nothing to refuse (as in the leaf).
+        let empty = projected(ColumnMatch::FieldId, vec![]);
+        assert_eq!(sized(&without_ids, &empty), 0);
+        // Name mode never needs ids.
+        let by_name = projected(
+            ColumnMatch::Name,
+            vec![physical("col-b", DataType::STRING, None)],
+        );
+        assert_eq!(sized(&without_ids, &by_name), chunks(&without_ids, "col-b"));
+    }
+
+    /// `s: struct<a: string (wide), b: string>` (ids 5, 6, 7 when `ids`) and `c: string` (id 8).
+    fn nested_file(ids: bool, child_b_id: bool) -> ParquetMetaData {
+        let id = |n: i32| ids.then_some(n);
+        let children = Fields::from(vec![
+            with_id(Field::new("a", ArrowType::Utf8, true), id(6)),
+            with_id(
+                Field::new("b", ArrowType::Utf8, true),
+                id(7).filter(|_| child_b_id),
+            ),
+        ]);
+        let s = StructArray::new(children.clone(), vec![strings(400), strings(3)], None);
+        write(
+            vec![
+                with_id(Field::new("s", ArrowType::Struct(children), true), id(5)),
+                with_id(Field::new("c", ArrowType::Utf8, true), id(8)),
+            ],
+            vec![Arc::new(s), strings(3)],
+        )
+    }
+
+    fn nested_physical(ids: bool) -> StructField {
+        let id = |n: i64| ids.then_some(n);
+        let inner = StructType::try_new([
+            physical("a", DataType::STRING, id(6)),
+            physical("b", DataType::STRING, id(7)),
+        ])
+        .unwrap();
+        physical("s", DataType::Struct(Box::new(inner)), id(5))
+    }
+
+    #[test]
+    fn struct_columns_size_all_their_leaves_in_name_and_id_mode() {
+        let by_name = nested_file(false, false);
+        let p = projected(ColumnMatch::Name, vec![nested_physical(false)]);
+        let s = chunks(&by_name, "s");
+        assert!(s > 4 * chunks(&by_name, "c"));
+        assert_eq!(sized(&by_name, &p), s, "both struct leaves, not `c`");
+
+        let by_id = nested_file(true, true);
+        let p = projected(ColumnMatch::FieldId, vec![nested_physical(true)]);
+        assert_eq!(sized(&by_id, &p), chunks(&by_id, "s"));
+    }
+
+    #[test]
+    fn id_mode_refuses_a_nested_column_without_a_field_id() {
+        let file = nested_file(true, false);
+        let p = projected(ColumnMatch::FieldId, vec![nested_physical(true)]);
+        assert_eq!(
+            summarize(&file, &p).unwrap_err(),
+            FooterIssue::MissingFieldId("s.b".into())
+        );
+        // Not projected: the struct is never descended into.
+        let only_c = projected(
+            ColumnMatch::FieldId,
+            vec![physical("c", DataType::STRING, Some(8))],
+        );
+        assert_eq!(sized(&file, &only_c), chunks(&file, "c"));
     }
 }

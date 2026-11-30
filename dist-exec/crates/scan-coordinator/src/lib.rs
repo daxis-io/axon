@@ -13,8 +13,9 @@
 //! * `physical_schema` / `logical_schema`: kernel `StructType` (Delta schema) JSON. The logical
 //!   schema holds the requested projection plus every top-level column the predicate references,
 //!   in table order; `projection` names the output columns only. Physical columns match Parquet
-//!   root fields per column mapping mode: `None` by name, `Name` by physical name, `Id` by
-//!   `parquet.field.id` only (by physical name only when the file has no field ids at all).
+//!   root fields per column mapping mode: `None` by name, `Name` by physical name, `Id` by field
+//!   id only, never by name. In `Id` mode a file column without a field id at a level the scan
+//!   reads fails the plan with [`PlanError::MissingFieldId`].
 //! * `physical_predicate`: the kernel's physical (column-mapped) form of the predicate, kernel
 //!   `Predicate` serde JSON. It is a best-effort pruning hint; it may name partition columns that
 //!   do not exist in the data files.
@@ -23,9 +24,11 @@
 //!   after deletion vectors and the transform have been applied.
 //! * Per file: `path` is the file's **absolute URL**: `add.path` resolved against
 //!   `table.root_uri` with URL join semantics (still percent-encoded; percent-decode the URL path
-//!   to get the object key). It always has the same scheme and authority as `table.root_uri`:
-//!   files (and `p`-type deletion vectors) in any other store are rejected with
-//!   [`PlanError::CrossStorePath`]. Then the log's `size`, `modificationTime` and
+//!   to get the object key). Every data file and `p`/`u` deletion vector is checked at plan time
+//!   with the leaves' containment rule: strictly below `table.root_uri` after one strict
+//!   percent-decode, with no dot or empty segments, `\`, NUL, `?` or `#` (refused, never
+//!   normalised). Another scheme or authority is [`PlanError::CrossStorePath`]; anything else
+//!   is [`PlanError::PathOutsideTableRoot`]. Then the log's `size`, `modificationTime` and
 //!   `stats.numRecords` (absent or malformed stats become `null`; footers drive sizing either
 //!   way), `partition_values`
 //!   keyed exactly as `add.partitionValues` (physical names under column mapping) with every
@@ -42,6 +45,7 @@
 //! byte-identical scans in one query describe identical work and get identical ids.
 
 mod footer;
+mod location;
 mod packing;
 mod protocol;
 mod scan_files;
@@ -53,7 +57,6 @@ use axon_scan_task::{
     ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1, PartialAggSpecV1, RowGroupRefV1, ScanTaskV1,
     TableRefV1, TaskLimitsV1, ValidationError, CONTRACT_VERSION,
 };
-use delta_kernel::schema::{ColumnMetadataKey, MetadataValue};
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{Engine, KernelError, Predicate, Snapshot};
 use delta_kernel_default_engine::storage::store_from_url;
@@ -66,6 +69,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::footer::{ColumnMatch, FooterInfo, ProjectedColumns};
+use crate::location::{Refusal, TableRoot};
 use crate::scan_files::{LogFile, PartitionKeys};
 
 pub use axon_scan_task;
@@ -159,14 +163,29 @@ pub enum PlanError {
     Kernel(#[from] KernelError),
     #[error("invalid Delta log: {0}")]
     InvalidLog(String),
-    /// A data file or deletion vector resolves outside the table root's object store (another
-    /// scheme, bucket, host or account). Milestone 1 plans only same-store files.
-    #[error("{path} resolves to {resolved}, outside the store of table root {table_root}")]
+    /// A data file or deletion vector names another object store than the table root: the
+    /// scheme differs (case-insensitively) or the authority differs as written (userinfo, host
+    /// case or an explicit port all count). Milestone 1 plans only same-store files.
+    #[error("{path} is outside the store of table root {table_root}: {reason}")]
     CrossStorePath {
         path: String,
-        resolved: String,
+        reason: String,
         table_root: String,
     },
+    /// A data file or deletion vector in the table's store is not strictly below the table root
+    /// after one percent-decode, or is not canonical (dot or empty segments, `\`, NUL, `?`,
+    /// `#`). Raised before any footer read; leaves enforce the same rule.
+    #[error("{path} is not strictly below table root {table_root}: {reason}")]
+    PathOutsideTableRoot {
+        path: String,
+        reason: String,
+        table_root: String,
+    },
+    /// Column mapping `Id`: a data file column at a level the scan reads carries no Parquet
+    /// field id, so the file cannot be read by id (Delta forbids falling back to names). Leaves
+    /// report the same file as `Corrupt`.
+    #[error("{path}: column {column} has no parquet field id (column mapping mode id)")]
+    MissingFieldId { path: String, column: String },
     #[error("reading {path}: {source}")]
     ObjectStore {
         path: String,
@@ -427,33 +446,27 @@ fn resolve(
         .with_predicate(request.predicate.clone().map(Arc::new))
         .build()?;
 
-    let mut projected = ProjectedColumns {
-        matching: match mode {
+    let projected = ProjectedColumns::new(
+        match mode {
             ColumnMappingMode::Id => ColumnMatch::FieldId,
             ColumnMappingMode::None | ColumnMappingMode::Name => ColumnMatch::Name,
         },
-        names: HashSet::new(),
-        field_ids: HashSet::new(),
-    };
-    for field in scan.physical_schema().fields() {
-        projected.names.insert(field.name().clone());
-        if let Some(MetadataValue::Number(id)) =
-            field.get_config_value(&ColumnMetadataKey::ParquetFieldId)
-        {
-            if let Ok(id) = i32::try_from(*id) {
-                projected.field_ids.insert(id);
-            }
-        }
-    }
+        scan.physical_schema().clone(),
+    );
 
     let mut files = Vec::new();
     for metadata in scan.scan_metadata(engine)? {
         scan_files::collect_batch(&metadata?, &partition_keys, &mut files)?;
     }
     let table_root = snapshot.table_root();
+    let root = TableRoot::parse(table_root.as_str()).map_err(|reason| {
+        PlanError::InvalidRequest(format!(
+            "table root {table_root} is not canonical: {reason}"
+        ))
+    })?;
     let mut files = files
         .into_iter()
-        .map(|file| resolve_file(table_root, file))
+        .map(|file| resolve_file(table_root, &root, file))
         .collect::<Result<Vec<_>, PlanError>>()?;
     files.sort_by(|a, b| a.0.path.cmp(&b.0.path));
     if let Some(pair) = files.windows(2).find(|w| w[0].0.path == w[1].0.path) {
@@ -484,43 +497,41 @@ fn resolve(
     })
 }
 
-/// Scheme and authority: two URLs with the same key live in the same object store.
-fn store_key(url: &Url) -> (&str, &str, Option<&str>, Option<&str>, Option<u16>) {
-    (
-        url.scheme(),
-        url.username(),
-        url.password(),
-        url.host_str(),
-        url.port_or_known_default(),
-    )
-}
-
-/// Resolves `add.path` to an absolute URL in the table root's store and its object location.
-fn resolve_file(table_root: &Url, mut file: LogFile) -> Result<(LogFile, Path), PlanError> {
-    let cross_store = |path: &str, resolved: &Url| PlanError::CrossStorePath {
-        path: path.to_string(),
-        resolved: resolved.to_string(),
-        table_root: table_root.to_string(),
+/// Checks `add.path` (and a `p`/`u` deletion vector) against the table root exactly as leaves do,
+/// then resolves the file to its absolute URL and object location.
+fn resolve_file(
+    table_root: &Url,
+    root: &TableRoot,
+    mut file: LogFile,
+) -> Result<(LogFile, Path), PlanError> {
+    let refused = |path: &str, refusal: Refusal| match refusal {
+        Refusal::OtherStore(reason) => PlanError::CrossStorePath {
+            path: path.to_string(),
+            reason,
+            table_root: table_root.to_string(),
+        },
+        Refusal::OutsideRoot(reason) => PlanError::PathOutsideTableRoot {
+            path: path.to_string(),
+            reason,
+            table_root: table_root.to_string(),
+        },
     };
+    root.check(&file.path)
+        .map_err(|refusal| refused(&file.path, refusal))?;
+    if let Some(dv) = &file.deletion_vector {
+        let checked = match dv.storage_type {
+            DvStorageTypeV1::AbsolutePath => root.check(&dv.path_or_inline_dv).map(|_| ()),
+            DvStorageTypeV1::Uuid => location::check_uuid_dv_prefix(&dv.path_or_inline_dv),
+            DvStorageTypeV1::Inline => Ok(()),
+        };
+        checked.map_err(|refusal| refused(&dv.path_or_inline_dv, refusal))?;
+    }
     let url = table_root
         .join(&file.path)
         .map_err(|e| PlanError::InvalidLog(format!("cannot resolve path {}: {e}", file.path)))?;
-    if store_key(&url) != store_key(table_root) {
-        return Err(cross_store(&file.path, &url));
-    }
-    if let Some(dv) = &file.deletion_vector {
-        if dv.storage_type == DvStorageTypeV1::AbsolutePath {
-            let dv_url = Url::parse(&dv.path_or_inline_dv).map_err(|e| {
-                PlanError::InvalidLog(format!(
-                    "deletion vector path {} of {}: {e}",
-                    dv.path_or_inline_dv, file.path
-                ))
-            })?;
-            if store_key(&dv_url) != store_key(table_root) {
-                return Err(cross_store(&dv.path_or_inline_dv, &dv_url));
-            }
-        }
-    }
+    // The emitted URL must pass the same check the leaf will apply to it.
+    root.contains(url.as_str())
+        .map_err(|refusal| refused(url.as_str(), refusal))?;
     let location = Path::from_url_path(url.path())
         .map_err(|e| PlanError::InvalidLog(format!("invalid object path {}: {e}", file.path)))?;
     file.path = url.to_string();
