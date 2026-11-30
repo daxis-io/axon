@@ -1,0 +1,9 @@
+# Cloudflare Worker scan leaf
+
+`POST /scan` accepts a version-gated `ScanTaskV1` JSON body (at most 1 MiB) and returns the leaf's `LeafResultV1` JSON. Invalid JSON, contract versions and decoding errors return HTTP 400 with `{"error":"invalid_task_json"}`. Execution errors are carried by the leaf result. `GET /healthz` returns `ok`. Unknown paths return 404; unsupported methods return 405.
+
+Supply the Worker secret `LEAF_SHARED_SECRET` in the `x-leaf-shared-secret` header. Missing or empty secret configuration returns 503; missing or incorrect credentials return 401. Configure `TABLE_URI_PREFIX` as an absolute `s3://bucket/` or `r2://bucket/` prefix and bind the corresponding bucket as `TABLES`. Locations must start with the prefix; object keys are the percent-decoded URL path. Only ranged R2 GETs are used.
+
+`MAX_CONCURRENT_SCANS` defaults to 1. Saturation returns 503 with `Retry-After: 1`. `MAX_BUFFERED_BYTES` defaults to 16777216 and is divided by the concurrency limit before clamping each task's `max_buffered_bytes`. This is a budget for leaf buffers, not a cap on the whole isolate: decoded batches, outputs, WASM, and runtime memory also consume the 128 MiB shared isolate limit. Invalid configuration returns 503.
+
+For local testing, install Rust 1.95, wasm32-unknown-unknown, clang for wasm, worker-build 0.9.0, wasm-bindgen-cli 0.2.130, and Node, then run `npm ci` and `scripts/smoke.sh`. On macOS export `CC_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/clang` and `AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar`. The smoke test uses wrangler local R2 and needs no Cloudflare account; it runs the existing split-DV fixture generator test and deletes its own temporary data. `release-worker` is a workspace profile because Cargo profiles are workspace-wide.

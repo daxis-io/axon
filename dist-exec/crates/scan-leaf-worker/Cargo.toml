@@ -1,0 +1,19 @@
+[package]
+name = "axon-scan-leaf-worker"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+subtle = "2.6"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+axon-scan-leaf = { path = "../scan-leaf" }
+axon-scan-task = { path = "../scan-task" }
+worker.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+js-sys = "0.3"

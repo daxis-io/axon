@@ -34,3 +34,34 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo check -p axon-scan-task --target wasm32-unknown-unknown --locked
       - run: cargo check -p axon-kernel-wasm-check --target wasm32-unknown-unknown --locked
+
+  worker:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dist-exec
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: cargo install worker-build --version 0.9.0 --locked
+      - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - run: npm ci
+        working-directory: dist-exec/crates/scan-leaf-worker
+      - run: cargo check -p axon-scan-leaf-worker --target wasm32-unknown-unknown --locked
+      - run: crates/scan-leaf/scripts/check-wasm.sh
+      - run: crates/scan-leaf-worker/scripts/smoke.sh
+      - name: Check Worker WASM time guard and size
+        run: |
+          wasm=crates/scan-leaf-worker/build/index_bg.wasm
+          ! LC_ALL=C grep -a -q 'time not implemented on this platform' "$wasm"
+          bytes=$(wc -c < "$wasm")
+          test "$bytes" -lt 67108864
+          gzip -c "$wasm" | wc -c
+          echo "Worker WASM: $bytes bytes (limit 67108864)"
