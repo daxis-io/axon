@@ -70,7 +70,8 @@ pub(crate) fn source(
                     "inline deletion vectors must not carry an offset",
                 ));
             }
-            // Cheap checks only; nothing is decoded or allocated here.
+            // O(1) checks only; nothing is scanned, decoded or allocated here. The alphabet is
+            // validated while the text is decoded at scan time, under the deadline.
             let text = desc.path_or_inline_dv.as_bytes();
             let decoded_len = (text.len() / 5 * 4) as u64;
             if decoded_len.max(u64::from(size)) > max_buffered {
@@ -87,12 +88,6 @@ pub(crate) fn source(
                 return Err(LeafError::corrupt(format!(
                     "inline deletion vector of {} Z85 characters cannot hold sizeInBytes {size}",
                     text.len()
-                )));
-            }
-            if let Some(c) = text.iter().find(|c| z85_digit(**c).is_none()) {
-                return Err(LeafError::corrupt(format!(
-                    "invalid z85 character {:?} in inline deletion vector",
-                    *c as char
                 )));
             }
             Ok(DvSource::Inline { size })
@@ -535,16 +530,15 @@ pub(crate) fn decoded_bound(cardinality: u64, rows: u64) -> u64 {
 const Z85_ALPHABET: &[u8; 85] =
     b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
 
-fn z85_digit(c: u8) -> Option<u8> {
-    Z85_ALPHABET.iter().position(|a| *a == c).map(|d| d as u8)
-}
-
 /// Z85 characters decoded between deadline checks: 64 KiB of input, rounded down to whole
 /// 5-character groups.
 pub(crate) const INLINE_CHUNK_CHARS: usize = 64 * 1024 / 5 * 5;
 
-/// Decodes an inline DV's Z85 text into its `size` payload bytes, in chunks of
-/// [`INLINE_CHUNK_CHARS`] with a deadline check before each chunk.
+/// Validates and decodes an inline DV's Z85 text into its `size` payload bytes. The text is
+/// processed in chunks of [`INLINE_CHUNK_CHARS`] with a deadline check before each chunk. Each
+/// character is looked up in a 256-entry table (O(1)), so an invalid character is `Corrupt`
+/// as soon as its chunk is reached. Output goes straight into one preallocated buffer, with no
+/// per-chunk allocation.
 pub(crate) fn decode_inline(
     text: &str,
     size: u32,
@@ -554,9 +548,8 @@ pub(crate) fn decode_inline(
     let mut out = Vec::with_capacity(text.len() / 5 * 4);
     for chunk in text.as_bytes().chunks(INLINE_CHUNK_CHARS) {
         check()?;
-        let chunk = std::str::from_utf8(chunk)
-            .map_err(|_| LeafError::corrupt("inline deletion vector is not ASCII"))?;
-        out.extend(z85_decode(chunk).map_err(LeafError::corrupt)?);
+        z85_decode_into(chunk, &mut out)
+            .map_err(|e| LeafError::corrupt(format!("inline deletion vector: {e}")))?;
     }
     if out.len() < size || out.len() - size >= 4 {
         return Err(LeafError::corrupt(format!(
@@ -569,20 +562,34 @@ pub(crate) fn decode_inline(
 }
 
 /// Decodes Z85 (ZeroMQ base-85) text; the length must be a multiple of five.
+#[cfg(test)]
 pub(crate) fn z85_decode(text: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(text.len() / 5 * 4);
+    z85_decode_into(text.as_bytes(), &mut out)?;
+    Ok(out)
+}
+
+/// Z85 digit of each byte value, or `u8::MAX` when the byte is not in the alphabet.
+const Z85_DECODE: [u8; 256] = {
     let mut table = [u8::MAX; 256];
-    for (i, c) in Z85_ALPHABET.iter().enumerate() {
-        table[*c as usize] = i as u8;
+    let mut i = 0;
+    while i < Z85_ALPHABET.len() {
+        table[Z85_ALPHABET[i] as usize] = i as u8;
+        i += 1;
     }
-    let bytes = text.as_bytes();
+    table
+};
+
+/// Appends the decoding of `bytes` (a multiple of 5 characters) to `out`, using
+/// [`Z85_DECODE`] for O(1) lookup per character.
+fn z85_decode_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
     if !bytes.len().is_multiple_of(5) {
         return Err(format!("z85 length {} is not a multiple of 5", bytes.len()));
     }
-    let mut out = Vec::with_capacity(bytes.len() / 5 * 4);
-    for chunk in bytes.chunks_exact(5) {
+    for group in bytes.chunks_exact(5) {
         let mut value: u64 = 0;
-        for c in chunk {
-            let digit = table[*c as usize];
+        for c in group {
+            let digit = Z85_DECODE[*c as usize];
             if digit == u8::MAX {
                 return Err(format!("invalid z85 character {:?}", *c as char));
             }
@@ -591,7 +598,7 @@ pub(crate) fn z85_decode(text: &str) -> Result<Vec<u8>, String> {
         let value = u32::try_from(value).map_err(|_| "z85 group overflows u32".to_string())?;
         out.extend_from_slice(&value.to_be_bytes());
     }
-    Ok(out)
+    Ok(())
 }
 
 /// CRC-32/ISO-HDLC (the zlib/IEEE CRC), as used by Delta deletion vectors.
@@ -1189,10 +1196,26 @@ mod tests {
         let text = z85_encode_for_test(&payload);
         let size = payload.len() as u32;
         assert_eq!(decode_inline(&text, size, &mut || Ok(())).unwrap(), payload);
+
+        // An invalid character late in the text (in the last chunk): validation is part of the
+        // chunked decode, so it is only found when that chunk is reached.
+        let mut bad = text.clone().into_bytes();
+        let late = bad.len() - 3;
+        bad[late] = b'~';
+        let bad = String::from_utf8(bad).unwrap();
+        let e = decode_inline(&bad, size, &mut || Ok(())).unwrap_err();
+        assert_eq!(
+            e.kind,
+            axon_scan_task::LeafErrorKindV1::Corrupt,
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("invalid z85 character"), "{}", e.message);
+        // Under a deadline that expires mid-decode, the deadline wins: the decode stops before
+        // chunk 5 of 16 and never reaches the invalid character.
         let (clock, deadline) = ticking_deadline(5);
-        let e = decode_inline(&text, size, &mut || deadline.check(&clock)).unwrap_err();
+        let e = decode_inline(&bad, size, &mut || deadline.check(&clock)).unwrap_err();
         assert_deadline(e);
-        // Failed at the 5th check: before decoding chunk 5 of 16.
         assert_eq!(clock.now_ms(), 6);
         // Malformed text and a wrong size are Corrupt.
         assert!(decode_inline("~~~~~", 4, &mut || Ok(())).is_err());

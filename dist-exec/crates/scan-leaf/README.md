@@ -122,7 +122,7 @@ The bitmap is then parsed by hand, following Delta's "Deletion Vector Format" an
 - Afterwards, the decoded set's size must equal `cardinality` exactly, and the per-row-group checks above apply.
 - Inline DVs go through the same parse.
 - **Time.** The task deadline is checked at each of these points, so no step does more than about 64 KiB of work between checks:
-  - before each 64 KiB chunk of an inline DV's Z85 text as it is decoded;
+  - before each 64 KiB chunk of an inline DV's Z85 text as it is validated and decoded;
   - before each 64 KiB chunk of the incrementally computed CRC, which includes the first one;
   - before every bucket;
   - every 2,048 header entries and every 2,048 offsets (8 KiB each);
@@ -131,14 +131,13 @@ The bitmap is then parsed by hand, following Delta's "Deletion Vector Format" an
 
   Containers are materialised in bulk: a bitmap container straight from its little-endian words (`RoaringBitmap::from_lsb0_bytes`), arrays with `append` and runs with `insert_range`. Nothing is built one set bit at a time.
 - **Memory.** DV memory is charged against `max_buffered_bytes` before it is allocated, and only one file's DV is decoded at a time:
-  - **Inline DVs stay encoded in the plan.** Compilation runs cheap checks only, and decodes nothing:
+  - **Inline DVs stay encoded in the plan.** Compilation runs only O(1) checks:
     - the length is a multiple of 5;
     - the padded length fits `sizeInBytes`;
-    - every character is in the Z85 alphabet;
     - `sizeInBytes` fits the budget.
 
-    A payload larger than the whole budget is `LimitExceeded` with no I/O. The text is decoded at scan time, for that file only, under the reservation below, and released with the file. So many individually admissible inline DVs never accumulate.
-  - **Reservation.** Before a stored DV is fetched, or any DV is decoded, the executor reserves the input bytes plus a bound on the decoded bitmap, which coexist while the bitmap is built. The input bytes are the single read from the version byte through the CRC, or the decoded inline payload. If the reservation does not fit, the result is `LimitExceeded` before the fetch or decode. The reservation is recorded in `peak_buffered_bytes`.
+    A payload larger than the whole budget is `LimitExceeded` with no I/O. At scan time, each file's text is decoded before that file is read at all, after its decoded size is reserved. Decoding runs in 64 KiB chunks with a deadline check per chunk, validates the alphabet through a 256-entry lookup table, and writes into one preallocated buffer. So an invalid character is `Corrupt` with no read of the data file. The payload stays charged as retained while the footer is read, and is released with the file, so many individually admissible inline DVs never accumulate.
+  - **Reservation.** Before a stored DV is fetched, or any DV's bitmap is built, the executor reserves the input bytes plus a bound on the decoded bitmap, which coexist while the bitmap is built. The input bytes are the single read from the version byte through the CRC, or, for an inline DV, the decoded payload that is already held. If the reservation does not fit, the result is `LimitExceeded` before the fetch or decode. The reservation is recorded in `peak_buffered_bytes`.
   - **Bound formula.** With `n = min(cardinality, rows)` positions in `K = min(n, ceil(rows / 2^16))` containers and `B = min(K, ceil(rows / 2^32))` non-empty buckets, the bound is `8 + 12*B + 11*K + 4*n`. That is:
     - 8 bytes for the bucket count;
     - 12 per bucket;

@@ -1731,3 +1731,38 @@ fn many_inline_dvs_are_decoded_one_file_at_a_time() {
     assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{}", e.message);
     assert!(none.requests().is_empty());
 }
+
+// ---- B19b: inline Z85 is validated at scan time, before any read of the file ------------------
+
+#[test]
+fn invalid_inline_alphabet_is_corrupt_before_any_data_read() {
+    // A well-formed length and size (so compilation accepts it) with an invalid character near
+    // the end: Corrupt, found while the text is decoded, before the data file is touched.
+    let dir = table_dir("table-without-dv-small");
+    let (mut task, _) = table_task(&dir, &["value"]);
+    let payload = dv_payload(&[1, 2]);
+    let mut padded = payload.clone();
+    while !padded.len().is_multiple_of(4) {
+        padded.push(0);
+    }
+    let mut text = z85_encode(&padded).into_bytes();
+    let late = text.len() - 2;
+    text[late] = b'~';
+    task.table.reader_features = vec!["deletionVectors".into()];
+    task.files[0].deletion_vector = Some(DeletionVectorDescriptorV1 {
+        storage_type: DvStorageTypeV1::Inline,
+        path_or_inline_dv: String::from_utf8(text).unwrap(),
+        offset: None,
+        size_in_bytes: payload.len() as i32,
+        cardinality: 2,
+    });
+    let reader = memory_reader(&dir);
+    let e = err(&run(&task, &reader)).clone();
+    assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{}", e.message);
+    assert!(e.message.contains("invalid z85 character"), "{}", e.message);
+    assert!(
+        reader.requests().is_empty(),
+        "read before validating: {:?}",
+        reader.requests()
+    );
+}
