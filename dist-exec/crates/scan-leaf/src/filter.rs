@@ -89,6 +89,11 @@ fn compile(p: &Predicate) -> Result<Pred> {
                     {
                         return Err(LeafError::unsupported("IN list with nested literals"));
                     }
+                    for e in &elems {
+                        if !matches!(e, Scalar::Null(_)) {
+                            scalar_array(e, 1)?; // validates the literal before any I/O
+                        }
+                    }
                     Pred::In(operand(left)?, elems)
                 }
                 _ => {
@@ -111,9 +116,18 @@ fn compile(p: &Predicate) -> Result<Pred> {
     })
 }
 
+fn column_path(c: &delta_kernel::expressions::ColumnName) -> Result<Vec<String>> {
+    if c.path().is_empty() {
+        return Err(LeafError::invalid(
+            "residual filter references an empty column path",
+        ));
+    }
+    Ok(c.path().to_vec())
+}
+
 fn compile_bool_expr(e: &Expression) -> Result<Pred> {
     match e {
-        Expression::Column(c) => Ok(Pred::BoolColumn(c.path().to_vec())),
+        Expression::Column(c) => Ok(Pred::BoolColumn(column_path(c)?)),
         Expression::Literal(Scalar::Boolean(b)) => Ok(Pred::Const(Some(*b))),
         Expression::Literal(Scalar::Null(_)) => Ok(Pred::Const(None)),
         Expression::Predicate(p) => compile(p),
@@ -125,12 +139,15 @@ fn compile_bool_expr(e: &Expression) -> Result<Pred> {
 
 fn operand(e: &Expression) -> Result<Operand> {
     match e {
-        Expression::Column(c) if !c.path().is_empty() => Ok(Operand::Column(c.path().to_vec())),
+        Expression::Column(c) => Ok(Operand::Column(column_path(c)?)),
         Expression::Literal(s) => match s {
             Scalar::Struct(_) | Scalar::Array(_) | Scalar::Map(_) => Err(LeafError::unsupported(
                 "nested literals in residual filter comparisons",
             )),
-            s => Ok(Operand::Literal(s.clone())),
+            s => {
+                scalar_array(s, 1)?; // validates the literal before any I/O
+                Ok(Operand::Literal(s.clone()))
+            }
         },
         other => Err(LeafError::unsupported(format!(
             "operand {other} in residual filter (only columns and literals)"
@@ -143,14 +160,12 @@ impl Pred {
     pub(crate) fn columns(&self, out: &mut BTreeSet<String>) {
         let operand = |o: &Operand, out: &mut BTreeSet<String>| {
             if let Operand::Column(path) = o {
-                out.insert(path[0].clone());
+                out.extend(path.first().cloned());
             }
         };
         match self {
             Pred::Const(_) => {}
-            Pred::BoolColumn(path) => {
-                out.insert(path[0].clone());
-            }
+            Pred::BoolColumn(path) => out.extend(path.first().cloned()),
             Pred::Not(p) => p.columns(out),
             Pred::IsNull(o) | Pred::In(o, _) => operand(o, out),
             Pred::Cmp(_, l, r) => {
@@ -204,12 +219,14 @@ impl Pred {
                 // A NULL probe is unknown even against an empty list.
                 let null_probe = is_null(value.as_ref())?;
                 let unknown = BooleanArray::new_null(n);
-                arrow_select::zip::zip(&null_probe, &unknown, &acc).map(|a| {
-                    a.as_any()
+                {
+                    let zipped = arrow_select::zip::zip(&null_probe, &unknown, &acc)?;
+                    zipped
+                        .as_any()
                         .downcast_ref::<BooleanArray>()
                         .cloned()
-                        .expect("zip of booleans")
-                })?
+                        .ok_or_else(|| LeafError::internal("IN produced a non-boolean array"))?
+                }
             }
             Pred::And(ps) => ps
                 .iter()
@@ -235,11 +252,9 @@ fn eval_operand(o: &Operand, batch: &RecordBatch) -> Result<ArrayRef> {
 /// Resolves a (possibly nested) logical column path.
 pub(crate) fn column(batch: &RecordBatch, path: &[String]) -> Result<ArrayRef> {
     let missing = || LeafError::invalid(format!("unknown column {}", path.join(".")));
-    let mut col = batch
-        .column_by_name(&path[0])
-        .cloned()
-        .ok_or_else(missing)?;
-    for name in &path[1..] {
+    let (first, rest) = path.split_first().ok_or_else(missing)?;
+    let mut col = batch.column_by_name(first).cloned().ok_or_else(missing)?;
+    for name in rest {
         let s = col
             .as_any()
             .downcast_ref::<StructArray>()
@@ -412,6 +427,24 @@ mod tests {
             eval(json!({"Not": in_pred(json!([{"Integer": 1}]))})),
             vec![Some(false), Some(true), None, Some(true)]
         );
+    }
+
+    #[test]
+    fn empty_column_paths_are_invalid_not_panics() {
+        let empty = json!({"Column": {"path": []}});
+        for p in [
+            json!({"BooleanExpression": empty}),
+            json!({"Unary": {"op": "IsNull", "expr": empty}}),
+            bin("Equal", empty.clone(), json!({"Literal": {"Long": 1}})),
+            json!({"Not": {"BooleanExpression": empty}}),
+        ] {
+            let err = parse(&p).unwrap_err();
+            assert_eq!(
+                err.kind,
+                axon_scan_task::LeafErrorKindV1::InvalidTask,
+                "{p}"
+            );
+        }
     }
 
     #[test]

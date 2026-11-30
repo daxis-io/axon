@@ -79,22 +79,40 @@ enum Val {
     Ts(i64),
 }
 
-fn canonical_f64(v: f64) -> f64 {
+/// Min/Max ordering: only NaN is canonicalised (to positive NaN, which `total_cmp` sorts
+/// greatest). Signed zeros stay distinct, so `-0.0 < +0.0`.
+fn canonical_nan(v: f64) -> f64 {
     if v.is_nan() {
         f64::NAN.copysign(1.0)
-    } else if v == 0.0 {
-        0.0
     } else {
         v
     }
 }
 
+/// Group-key equality: all NaNs are one group and `-0.0` groups with `+0.0`.
+fn canonical_key(v: f64) -> f64 {
+    if v == 0.0 {
+        0.0
+    } else {
+        canonical_nan(v)
+    }
+}
+
 impl Val {
+    /// A group-key value (zero and NaN canonicalised).
+    fn key(v: ValRef<'_>) -> Self {
+        match v {
+            ValRef::Float(f) => Val::Float(canonical_key(f).to_bits()),
+            other => Self::from_ref(other),
+        }
+    }
+
+    /// A Min/Max state value (only NaN canonicalised).
     fn from_ref(v: ValRef<'_>) -> Self {
         match v {
             ValRef::Bool(b) => Val::Bool(b),
             ValRef::Int(i) => Val::Int(i),
-            ValRef::Float(f) => Val::Float(canonical_f64(f).to_bits()),
+            ValRef::Float(f) => Val::Float(canonical_nan(f).to_bits()),
             ValRef::Decimal(d) => Val::Decimal(d),
             ValRef::Str(s) => Val::Str(s.to_string()),
             ValRef::Bin(b) => Val::Bin(b.to_vec()),
@@ -103,12 +121,12 @@ impl Val {
         }
     }
 
-    /// Total order within one kind; floats by `total_cmp` after canonicalisation.
+    /// Total order within one kind; floats by `total_cmp` with only NaN canonicalised.
     fn cmp_ref(&self, other: ValRef<'_>) -> std::cmp::Ordering {
         match (self, other) {
             (Val::Bool(a), ValRef::Bool(b)) => a.cmp(&b),
             (Val::Int(a), ValRef::Int(b)) => a.cmp(&b),
-            (Val::Float(a), ValRef::Float(b)) => f64::from_bits(*a).total_cmp(&canonical_f64(b)),
+            (Val::Float(a), ValRef::Float(b)) => f64::from_bits(*a).total_cmp(&canonical_nan(b)),
             (Val::Decimal(a), ValRef::Decimal(b)) => a.cmp(&b),
             (Val::Str(a), ValRef::Str(b)) => a.as_str().cmp(b),
             (Val::Bin(a), ValRef::Bin(b)) => a.as_slice().cmp(b),
@@ -437,7 +455,7 @@ impl Aggregator {
             for r in 0..rows {
                 let key = keys
                     .iter()
-                    .map(|c| c.get(r).map(Val::from_ref).unwrap_or(Val::Null))
+                    .map(|c| c.get(r).map(Val::key).unwrap_or(Val::Null))
                     .collect();
                 ids.push(self.group_for(key)?);
             }
@@ -609,6 +627,59 @@ mod tests {
             groups[1].states[2],
             AggStateV1::Sum(Some(ScalarV1::Int64(12)))
         );
+    }
+
+    #[test]
+    fn signed_zero_orders_for_min_max_but_groups_together() {
+        use AggFuncV1::*;
+        let bits = |s: &AggStateV1| match s {
+            AggStateV1::Min(Some(ScalarV1::Float64(v)))
+            | AggStateV1::Max(Some(ScalarV1::Float64(v))) => v.to_bits(),
+            other => panic!("{other:?}"),
+        };
+        for order in [[-0.0, 0.0], [0.0, -0.0]] {
+            let plan = AggPlan::compile(&spec(&[], &[(Min, Some("f")), (Max, Some("f"))]), lookup)
+                .unwrap();
+            let mut agg = Aggregator::new(plan, 1).unwrap();
+            let cols = columns(
+                vec![None, None],
+                vec![None, None],
+                order.iter().map(|v| Some(*v)).collect(),
+            );
+            agg.update(&cols, 2).unwrap();
+            let g = agg.finish();
+            assert_eq!(
+                bits(&g[0].states[0]),
+                (-0.0f64).to_bits(),
+                "min of {order:?}"
+            );
+            assert_eq!(bits(&g[0].states[1]), 0.0f64.to_bits(), "max of {order:?}");
+
+            // As group keys, -0.0 and +0.0 are one group (keyed +0.0).
+            let plan = AggPlan::compile(&spec(&["f"], &[(CountStar, None)]), lookup).unwrap();
+            let mut agg = Aggregator::new(plan, 10).unwrap();
+            agg.update(&cols, 2).unwrap();
+            let g = agg.finish();
+            assert_eq!(g.len(), 1);
+            assert_eq!(g[0].keys, vec![ScalarV1::Float64(0.0)]);
+            assert_eq!(g[0].states, vec![AggStateV1::Count(2)]);
+        }
+        // NaN (either sign) is the greatest value and one group.
+        let plan = AggPlan::compile(&spec(&["f"], &[(Max, Some("f"))]), lookup).unwrap();
+        let mut agg = Aggregator::new(plan, 10).unwrap();
+        let neg_nan = f64::NAN.copysign(-1.0);
+        let cols = columns(
+            vec![None, None],
+            vec![None, None],
+            vec![Some(neg_nan), Some(f64::NAN)],
+        );
+        agg.update(&cols, 2).unwrap();
+        let g = agg.finish();
+        assert_eq!(g.len(), 1);
+        let AggStateV1::Max(Some(ScalarV1::Float64(m))) = g[0].states[0] else {
+            panic!()
+        };
+        assert!(m.is_nan() && m.is_sign_positive());
     }
 
     #[test]

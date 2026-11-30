@@ -75,3 +75,26 @@ impl From<crate::io::IoError> for LeafError {
         LeafError::io(e.to_string())
     }
 }
+
+/// The task's identity cannot be echoed in a valid `LeafResultV1` (`LeafResultV1::validate`
+/// requires contract version 1 and non-empty query and task ids), so `execute_task` produces no
+/// result at all. Every other invalid task yields an `InvalidTask` result. The Worker shim maps
+/// this to HTTP 400.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskRejected {
+    UnsupportedVersion(u32),
+    EmptyQueryId,
+    EmptyTaskId,
+}
+
+impl std::fmt::Display for TaskRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaskRejected::UnsupportedVersion(v) => write!(f, "unsupported contract version {v}"),
+            TaskRejected::EmptyQueryId => f.write_str("query_id is empty"),
+            TaskRejected::EmptyTaskId => f.write_str("task_id is empty"),
+        }
+    }
+}
+
+impl std::error::Error for TaskRejected {}

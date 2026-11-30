@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch};
 use arrow_schema::{DataType, Field};
-use axon_scan_leaf::{execute_task, ManualClock, MemoryRangeReader, RangeReader};
+use axon_scan_leaf::{execute_task, Clock, ManualClock, MemoryRangeReader, RangeReader};
 use axon_scan_task::*;
 use base64::Engine as _;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
@@ -211,9 +211,26 @@ pub fn file_task(dir: &Path, add: &Value, transform: Option<Value>) -> FileTaskV
         partition_values: serde_json::from_value(add["partitionValues"].clone()).unwrap(),
         deletion_vector: dv_descriptor(add),
         transform,
-        row_groups: row_groups(&dir.join(&path)),
+        row_groups: row_groups(&dir.join(percent_decode(&path))),
         path,
     }
+}
+
+/// Decodes a Delta `add.path` once into the relative filesystem path.
+pub fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
 }
 
 /// A task over every active file of a table, using the kernel's schemas and transforms.
@@ -279,15 +296,11 @@ pub fn run(task: &ScanTaskV1, io: &dyn RangeReader) -> LeafResultV1 {
     run_with_clock(task, io, &ManualClock::new(0))
 }
 
-pub fn run_with_clock(
-    task: &ScanTaskV1,
-    io: &dyn RangeReader,
-    clock: &ManualClock,
-) -> LeafResultV1 {
-    let result = futures::executor::block_on(execute_task(task, io, clock));
-    if result.outcome.is_ok() {
-        result.validate().expect("leaf produced an invalid result");
-    }
+pub fn run_with_clock(task: &ScanTaskV1, io: &dyn RangeReader, clock: &dyn Clock) -> LeafResultV1 {
+    let result =
+        futures::executor::block_on(execute_task(task, io, clock)).expect("task identity rejected");
+    // Every result the leaf returns, success or error, must validate.
+    result.validate().expect("leaf produced an invalid result");
     // Results must survive the wire format bit-exactly (compared as JSON: NaN != NaN).
     let json = serde_json::to_string(&result).unwrap();
     let back = LeafResultV1::from_json(&json).unwrap();
