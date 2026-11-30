@@ -71,6 +71,24 @@ pub fn temp_dir(name: &str) -> std::path::PathBuf {
         .join(format!("{name}-{}", std::process::id()))
 }
 
+/// Recursively copies the committed table `table` into `dst` (created fresh).
+pub fn copy_table(table: &str, dst: &std::path::Path) {
+    fn copy(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let target = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dst);
+    copy(std::path::Path::new(&table_path(table)), dst);
+}
+
 pub const SMALL_FILE: &str = "part-00001-single-rg.snappy.parquet";
 
 pub fn small_file_size() -> u64 {
@@ -198,13 +216,24 @@ pub struct RecordedGet {
     pub range: Option<GetRange>,
 }
 
+/// Runs once, before the store's first read.
+pub type Hook = Box<dyn FnOnce() + Send>;
+
 /// Delegating store that records every read so tests can prove footer I/O shape.
-#[derive(Debug)]
 pub struct RecordingStore {
     pub inner: Arc<dyn ObjectStore>,
     pub gets: Mutex<Vec<RecordedGet>>,
     /// Prefixes passed to `list` / `list_with_delimiter`.
     pub lists: Mutex<Vec<String>>,
+    pub before_first_get: Mutex<Option<Hook>>,
+}
+
+impl fmt::Debug for RecordingStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecordingStore")
+            .field("inner", &self.inner)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RecordingStore {
@@ -213,6 +242,7 @@ impl RecordingStore {
             inner,
             gets: Mutex::new(Vec::new()),
             lists: Mutex::new(Vec::new()),
+            before_first_get: Mutex::new(None),
         }
     }
 }
@@ -262,6 +292,9 @@ impl ObjectStore for RecordingStore {
         'b: 'c,
         Self: 'c,
     {
+        if let Some(hook) = self.before_first_get.lock().unwrap().take() {
+            hook();
+        }
         self.gets.lock().unwrap().push(RecordedGet {
             path: location.to_string(),
             head: options.head,

@@ -2,6 +2,8 @@
 //!
 //! Paths are decoded exactly once. Returned URLs use canonical percent encoding, and object keys
 //! contain the decoded full path without the leading slash (including the table-root segments).
+//! Absolute files and `p` deletion vectors outside the table root are valid in Delta (for example,
+//! shallow clones) but unsupported in M1. Root folders containing `?` or `#` are also unsupported.
 use crate::{DeletionVectorDescriptorV1, DvStorageTypeV1};
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -33,10 +35,10 @@ fn invalid(message: &str) -> LocationError {
     LocationError::Invalid(message.into())
 }
 
-fn split_url(url: &str) -> Result<(&str, &str, &str), LocationError> {
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| invalid("expected an absolute URL"))?;
+fn scheme_prefix(input: &str) -> Option<(&str, &str)> {
+    let first = input.split('/').next().unwrap_or("");
+    let colon = first.find(':')?;
+    let scheme = &first[..colon];
     if !scheme
         .as_bytes()
         .first()
@@ -45,9 +47,20 @@ fn split_url(url: &str) -> Result<(&str, &str, &str), LocationError> {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
     {
-        return Err(invalid("invalid URL scheme"));
+        return None;
     }
-    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    Some((scheme, &input[colon + 1..]))
+}
+
+fn split_url(url: &str) -> Result<(&str, &str, &str), LocationError> {
+    let (scheme, rest) = scheme_prefix(url).ok_or_else(|| invalid("expected an absolute URL"))?;
+    let (authority, path) = if let Some(rest) = rest.strip_prefix("//") {
+        rest.split_at(rest.find('/').unwrap_or(rest.len()))
+    } else if scheme.eq_ignore_ascii_case("file") && rest.starts_with('/') {
+        ("", rest)
+    } else {
+        return Err(invalid("URL requires an authority"));
+    };
     if (authority.is_empty() && !scheme.eq_ignore_ascii_case("file"))
         || authority
             .chars()
@@ -55,6 +68,12 @@ fn split_url(url: &str) -> Result<(&str, &str, &str), LocationError> {
     {
         return Err(invalid("invalid URL authority"));
     }
+    let authority =
+        if scheme.eq_ignore_ascii_case("file") && authority.eq_ignore_ascii_case("localhost") {
+            ""
+        } else {
+            authority
+        };
     Ok((scheme, authority, path))
 }
 
@@ -89,7 +108,8 @@ fn decode_segment(segment: &str) -> Result<String, LocationError> {
     if decoded.is_empty()
         || decoded == "."
         || decoded == ".."
-        || decoded.contains(['/', '\\', '\0', '?', '#'])
+        || decoded.contains(['/', '\\', '?', '#'])
+        || decoded.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err(invalid("empty, dot, or forbidden path segment"));
     }
@@ -156,7 +176,7 @@ impl TableRoot {
 
     /// Resolve a relative encoded path or an absolute URL strictly below this root.
     pub fn resolve_file(&self, path: &str) -> Result<ResolvedLocation, LocationError> {
-        let parts = if path.contains("://") {
+        let parts = if scheme_prefix(path).is_some() || path.contains("://") {
             let (scheme, authority, path) = split_url(path)?;
             if !scheme.eq_ignore_ascii_case(&self.scheme) || authority != self.authority {
                 return Err(LocationError::CrossStore);
@@ -195,7 +215,7 @@ impl TableRoot {
         match dv.storage_type {
             DvStorageTypeV1::Inline => Ok(None),
             DvStorageTypeV1::AbsolutePath => {
-                if !dv.path_or_inline_dv.contains("://") {
+                if scheme_prefix(&dv.path_or_inline_dv).is_none() {
                     return Err(invalid("absolute deletion vector requires a URL"));
                 }
                 self.resolve_file(&dv.path_or_inline_dv).map(Some)

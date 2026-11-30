@@ -1243,3 +1243,177 @@ async fn relative_p_dvs_and_decoded_query_or_fragment_paths_are_rejected_before_
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_root_trailing_slashes_are_judged_as_spelled() {
+    let real = table_path(MULTI_RG);
+    let expected = format!("file://{real}/");
+    for ok in [real.clone(), format!("{real}/")] {
+        assert_eq!(
+            axon_scan_coordinator::table_root_uri(&ok).unwrap(),
+            expected,
+            "{ok}"
+        );
+        assert_eq!(
+            plan_scan(&ok, request(&["id"])).await.unwrap().table_root,
+            expected
+        );
+    }
+    for bad in [format!("{real}//"), format!("{real}///")] {
+        assert!(
+            matches!(
+                axon_scan_coordinator::table_root_uri(&bad),
+                Err(PlanError::InvalidRequest(_))
+            ),
+            "{bad}"
+        );
+        let (result, io) = plan_uri_recorded(&bad, &expected).await;
+        assert!(
+            matches!(result, Err(PlanError::InvalidRequest(_))),
+            "{bad}: {result:?}"
+        );
+        assert!(io.is_empty(), "{bad}: {io:?}");
+    }
+}
+
+/// Plans `table_uri` with a recording engine store and a recording footer store whose first read
+/// runs `hook`; returns the result and the paths each store read.
+async fn plan_with_hook(
+    table_uri: &str,
+    projection: &[&str],
+    hook: Option<Hook>,
+) -> (Result<ScanPlan, PlanError>, Vec<String>, Vec<String>) {
+    let url = object_store::signer::Url::parse("file:///").unwrap();
+    let store = store_from_url(&url).unwrap();
+    let engine_store = Arc::new(RecordingStore::new(store.clone()));
+    let footer_store = Arc::new(RecordingStore::new(store));
+    *footer_store.before_first_get.lock().unwrap() = hook;
+    let engine = Arc::new(DefaultEngineBuilder::new(engine_store.clone()).build());
+    let result = ScanCoordinator::new(table_uri, engine, footer_store.clone())
+        .plan_scan(request(projection))
+        .await;
+    let paths = |store: &RecordingStore| -> Vec<String> {
+        store
+            .gets
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|g| g.path.clone())
+            .collect()
+    };
+    (result, paths(&engine_store), paths(&footer_store))
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn symlinked_root_binds_log_footers_and_tasks_to_one_target() {
+    let base = temp_dir("symlink-root");
+    let _ = std::fs::remove_dir_all(&base);
+    let (a, b, link) = (base.join("a"), base.join("b"), base.join("link"));
+    copy_table(MULTI_RG, &a);
+    copy_table("table-without-dv-small", &b);
+    std::os::unix::fs::symlink(&a, &link).unwrap();
+    let a_str = a.to_str().unwrap().to_string();
+    let link_str = link.to_str().unwrap().to_string();
+
+    // The symlink resolves once, to its target's canonical root.
+    let a_root = axon_scan_coordinator::table_root_uri(&a_str).unwrap();
+    assert_eq!(
+        axon_scan_coordinator::table_root_uri(&link_str).unwrap(),
+        a_root
+    );
+    let direct = plan_scan(&a_str, request(&["id"])).await.unwrap();
+
+    // Retarget the link to another table between log replay and the first footer read.
+    let retarget: Hook = {
+        let (link, b) = (link.clone(), b.clone());
+        Box::new(move || {
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&b, &link).unwrap();
+        })
+    };
+    let (result, kernel_reads, footer_reads) =
+        plan_with_hook(&link_str, &["id"], Some(retarget)).await;
+    let via_link = result.unwrap();
+    // Log replay, footer reads and tasks all used the original target, never the link.
+    assert_eq!(via_link, direct, "the plan is exactly the target's plan");
+    assert_eq!(via_link.table_root, a_root);
+    let a_key = a_str.trim_start_matches('/');
+    for read in kernel_reads.iter().chain(&footer_reads) {
+        assert!(read.starts_with(a_key), "read outside the target: {read}");
+    }
+    assert_eq!(footer_reads.len() as u64, via_link.stats.footer_requests);
+    assert!(via_link
+        .tasks
+        .iter()
+        .flat_map(|t| &t.task.files)
+        .all(|f| f.path.starts_with(&a_root)));
+    assert_contract_round_trip(&via_link);
+
+    // Planned again, the link now resolves to the other table.
+    let retargeted = plan_scan(&link_str, request(&[])).await.unwrap();
+    assert_eq!(
+        retargeted.table_root,
+        axon_scan_coordinator::table_root_uri(b.to_str().unwrap()).unwrap()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn root_with_space_percent_and_unicode_plans_end_to_end() {
+    let dir = temp_dir("e2e").join("my table 100% ünïcödé");
+    copy_table(MULTI_RG, &dir);
+    let local = dir.to_str().unwrap().to_string();
+    let (result, kernel_reads, footer_reads) = plan_with_hook(&local, &["id"], None).await;
+    let plan = result.unwrap();
+    // The emitted root is the canonical percent-encoded spelling of the same directory.
+    assert!(
+        plan.table_root
+            .ends_with("/my%20table%20100%25%20%C3%BCn%C3%AFc%C3%B6d%C3%A9/"),
+        "{}",
+        plan.table_root
+    );
+    assert_eq!(
+        axon_scan_coordinator::table_root_uri(&plan.table_root).unwrap(),
+        plan.table_root
+    );
+    // Kernel log reads and footer reads name objects in that directory, decoded once.
+    let key = local.trim_start_matches('/');
+    assert!(kernel_reads.iter().any(|r| r.contains("/_delta_log/")));
+    for read in kernel_reads.iter().chain(&footer_reads) {
+        assert!(read.starts_with(key), "{read} is not under {key}");
+    }
+    assert_eq!(footer_reads.len(), 2);
+    // Emitted file URLs resolve through the contract to the same object keys.
+    let root = axon_scan_task::location::TableRoot::parse(&plan.table_root).unwrap();
+    for file in plan.tasks.iter().flat_map(|t| &t.task.files) {
+        assert!(file.path.starts_with(&plan.table_root));
+        let resolved = root.resolve_file(&file.path).unwrap();
+        assert_eq!(resolved.url, file.path);
+        assert!(footer_reads.contains(&resolved.object_key), "{resolved:?}");
+    }
+    assert_eq!(plan.stats.rows_deleted_by_dv, 5);
+    assert_contract_round_trip(&plan);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn file_uri_spellings_of_a_local_root_resolve_to_one_canonical_root() {
+    let real = table_path(MULTI_RG);
+    let canonical = format!("file://{real}/");
+    for spelling in [
+        real.clone(),
+        format!("file://{real}"),
+        format!("file://{real}/"),
+        // RFC 3986 single-slash and localhost forms (contract d84a91b).
+        format!("file:{real}"),
+        format!("file://localhost{real}/"),
+    ] {
+        assert_eq!(
+            axon_scan_coordinator::table_root_uri(&spelling).unwrap(),
+            canonical,
+            "{spelling}"
+        );
+        let plan = plan_scan(&spelling, request(&["id"])).await.unwrap();
+        assert_eq!(plan.table_root, canonical, "{spelling}");
+        assert_contract_round_trip(&plan);
+    }
+}
