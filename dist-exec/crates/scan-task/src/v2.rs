@@ -524,8 +524,8 @@ impl TaskLimitsV2 {
 }
 
 /// Whether two values have the same contract type (variant, decimal precision and scale,
-/// timestamp zone).
-fn same_type(a: &ScalarV1, b: &ScalarV1) -> bool {
+/// timestamp zone), as every value of one distinct set must.
+pub fn same_scalar_type(a: &ScalarV1, b: &ScalarV1) -> bool {
     match (a, b) {
         (
             ScalarV1::Decimal128 {
@@ -560,7 +560,7 @@ pub fn validate_distinct_values(values: &[ScalarV1]) -> Result<(), ValidationErr
             }
             _ => value.validate()?,
         }
-        if !same_type(value, &values[0]) {
+        if !same_scalar_type(value, &values[0]) {
             return Err(ValidationError::InvalidDistinctValues("mixed value types"));
         }
         current.clear();
