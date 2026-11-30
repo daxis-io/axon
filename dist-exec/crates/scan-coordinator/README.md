@@ -1,8 +1,13 @@
 # axon-scan-coordinator
 
 Native-only coordinator for Milestone 1 Delta scan fan-out. It resolves one Delta snapshot with
-`delta_kernel` 0.30.1 and the default engine, then emits `axon_scan_task::ScanTaskV1` tasks that
-every leaf and every retry share. Leaves never read `_delta_log`.
+`delta_kernel` 0.30.1 and the default engine, then emits `axon_scan_task::ScanTask` tasks that
+every leaf and every retry share. Leaves never read `_delta_log`. A plan is contract version 1
+unless the request sets `output_partitions` or uses `AggFuncV2::CountDistinct`; then every task
+is `ScanTaskV2` (`plan.contract_version == 2`). Version 1 tasks and task ids are exactly what
+they were before version 2 existed; `max_distinct_values` is not part of a version 1 task or its
+id, while version 2 ids use their own identity scheme, which includes partitioning and the
+distinct limit.
 
 ```rust
 let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
@@ -10,11 +15,12 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
     snapshot_version: None,              // or Some(v) to pin
     projection: vec!["id".into()],       // logical, top-level; empty = no data columns
     predicate: None,                     // kernel Predicate, logical names
-    aggregate: None,                     // PartialAggSpecV1, columns must be projected
-    limits,                              // TaskLimitsV1, copied into every task
+    aggregate: None,                     // PartialAggSpecV2, columns must be projected
+    limits,                              // TaskLimitsV2, copied into every task
+    output_partitions: None,             // Some(1..=4096): hash-partition groups (version 2)
     target_task_bytes: 128 << 20,        // projected compressed bytes per task
 }).await?;
-// plan.snapshot_version, plan.tasks[i].{task, placement}, plan.stats
+// plan.contract_version, plan.snapshot_version, plan.tasks[i].{task, placement}, plan.stats
 ```
 
 `ScanCoordinator::new(table_uri, engine, store)` accepts a custom kernel engine and object store
@@ -73,7 +79,9 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
 6. Files sorted by URL, row groups in file order, are packed until the next row group would push
    a task past `target_task_bytes`. A row group whose projected uncompressed bytes exceed
    `limits.max_buffered_bytes` is isolated in a `Placement::Native` task.
-7. Every task is checked with `ScanTaskV1::validate()`. Task ids are `<seq>-<fnv64>`, where the
+7. Every task is checked with `ScanTask::validate()` for its version; `output_partitions` outside
+   1–4096 or without an aggregate, a zero limit and `COUNT(DISTINCT)` without a column are
+   `InvalidRequest` before planning. Task ids are `<seq>-<fnv64>`, where the
    fingerprint covers the query id, table root, snapshot version, request (projection,
    predicate, aggregate, limits, target bytes) and the task's files and row groups: ids are
    unique within a `query_id` across scans that differ in any of these, and identical scans
