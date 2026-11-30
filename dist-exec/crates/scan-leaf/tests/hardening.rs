@@ -1514,9 +1514,9 @@ fn deletion_vector_memory_is_reserved_before_fetch_and_parse() {
         });
         t
     };
-    // Documented bound: 8 + 12*B + 9*K + 2*n with n = 24,000, K = min(n, ceil(rows / 2^16)) = 5,
+    // Documented bound: 8 + 12*B + 11*K + 4*n with n = 24,000, K = min(n, ceil(rows / 2^16)) = 5,
     // B = 1.
-    let bound = 8 + 12 + 9 * 5 + 2 * 24_000u64;
+    let bound = 8 + 12 + 11 * 5 + 4 * 24_000u64;
     // The actual retained bitmap (serialized size), for the coexistence check.
     let actual = {
         let mut t = roaring::RoaringTreemap::new();
@@ -1649,4 +1649,85 @@ fn contract_accepted_locations_are_readable_through_the_object_store() {
             );
         }
     }
+}
+
+// ---- B18: inline DVs are decoded per file at scan time, never all at once ----------------------
+
+#[test]
+fn many_inline_dvs_are_decoded_one_file_at_a_time() {
+    // Ten 300,000-row files, each with an inline DV of 4 dense containers. One file's
+    // reservation (decoded payload + bitmap bound) fits the budget; all ten payloads together
+    // do not, so the task only succeeds if the payloads are decoded lazily and released per
+    // file.
+    let files_n = 10usize;
+    let rows_n = 300_000u64;
+    let dir = scratch_dir("many-inline");
+    let dense: Vec<u16> = (0..6000).collect();
+    let body: Vec<(u16, u32, Body32)> = (0..4u16)
+        .map(|k| (k, 6000, Body32::Bits(bits32(dense.iter().copied()))))
+        .collect();
+    let payload = dv_payload32(&portable32(&body, false, Some(0)), &[]);
+    let mut padded = payload.clone();
+    while !padded.len().is_multiple_of(4) {
+        padded.push(0);
+    }
+    let text = z85_encode(&padded);
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+        vec![Arc::new(Int64Array::from(vec![7i64; rows_n as usize]))],
+    )
+    .unwrap();
+    write_batch(&dir.join(PARQUET), &batch, None);
+    let fields = vec![delta_field("id", "long", json!({}))];
+    let mut t = hand_task(
+        &dir,
+        ColumnMappingModeV1::None,
+        schema(fields.clone()),
+        schema(fields),
+        &[],
+    );
+    t.table.reader_features = vec!["deletionVectors".into()];
+    t.aggregate = Some(agg(&[], &[(AggFuncV1::CountStar, None)]));
+    let template = t.files[0].clone();
+    t.files = (0..files_n)
+        .map(|i| {
+            let name = format!("file-{i:02}.parquet");
+            fs::copy(dir.join(PARQUET), dir.join(&name)).unwrap();
+            let mut f = template.clone();
+            f.path = name;
+            f.deletion_vector = Some(DeletionVectorDescriptorV1 {
+                storage_type: DvStorageTypeV1::Inline,
+                path_or_inline_dv: text.clone(),
+                offset: None,
+                size_in_bytes: payload.len() as i32,
+                cardinality: 24_000,
+            });
+            f
+        })
+        .collect();
+    let per_file = payload.len() as u64 + (8 + 12 + 11 * 5 + 4 * 24_000);
+    let limit = per_file + 16 * 1024;
+    assert!(
+        files_n as u64 * payload.len() as u64 > limit,
+        "the payloads together exceed the budget"
+    );
+    t.limits.max_buffered_bytes = limit;
+    let result = run(&t, &memory_reader(&dir));
+    assert_eq!(
+        groups(ok(&result))[0].states,
+        vec![AggStateV1::Count(files_n as u64 * (rows_n - 24_000))]
+    );
+    assert!(
+        result.metrics.peak_buffered_bytes <= limit,
+        "{} > {limit}",
+        result.metrics.peak_buffered_bytes
+    );
+    assert_eq!(result.metrics.peak_buffered_bytes, per_file);
+
+    // A single inline DV over the whole budget is refused at compile time: no I/O at all.
+    t.limits.max_buffered_bytes = payload.len() as u64 - 1;
+    let none = memory_reader(&dir);
+    let e = err(&run(&t, &none)).clone();
+    assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{}", e.message);
+    assert!(none.requests().is_empty());
 }

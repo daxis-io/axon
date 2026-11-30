@@ -27,7 +27,12 @@ pub(crate) const VERSION_BYTE_COALESCE: u64 = 64 * 1024;
 /// Where a DV's bytes come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DvSource {
-    Inline(Vec<u8>),
+    /// An inline DV, validated but still encoded: the plan never holds decoded bytes. The Z85
+    /// text stays in the task and is decoded at scan time, for one file at a time.
+    Inline {
+        /// `sizeInBytes`: the unpadded decoded length.
+        size: u32,
+    },
     File {
         location: String,
         /// Start of the `dataSize` field.
@@ -65,24 +70,32 @@ pub(crate) fn source(
                     "inline deletion vectors must not carry an offset",
                 ));
             }
-            // Charge the decoded inline payload before allocating it.
-            let decoded_len = (desc.path_or_inline_dv.len() / 5 * 4) as u64;
+            // Cheap checks only; nothing is decoded or allocated here.
+            let text = desc.path_or_inline_dv.as_bytes();
+            let decoded_len = (text.len() / 5 * 4) as u64;
             if decoded_len.max(u64::from(size)) > max_buffered {
                 return Err(LeafError::limit(format!(
                     "inline deletion vector of {} bytes exceeds max_buffered_bytes {max_buffered}",
                     decoded_len.max(u64::from(size))
                 )));
             }
-            let bytes = z85_decode(&desc.path_or_inline_dv).map_err(LeafError::corrupt)?;
-            let size = size as usize;
             // Z85 pads to a multiple of four bytes; `sizeInBytes` is the unpadded length.
-            if bytes.len() < size || bytes.len() - size >= 4 {
+            if !text.len().is_multiple_of(5)
+                || decoded_len < u64::from(size)
+                || decoded_len - u64::from(size) >= 4
+            {
                 return Err(LeafError::corrupt(format!(
-                    "inline deletion vector decodes to {} bytes, sizeInBytes is {size}",
-                    bytes.len()
+                    "inline deletion vector of {} Z85 characters cannot hold sizeInBytes {size}",
+                    text.len()
                 )));
             }
-            Ok(DvSource::Inline(bytes[..size].to_vec()))
+            if let Some(c) = text.iter().find(|c| z85_digit(**c).is_none()) {
+                return Err(LeafError::corrupt(format!(
+                    "invalid z85 character {:?} in inline deletion vector",
+                    *c as char
+                )));
+            }
+            Ok(DvSource::Inline { size })
         }
         DvStorageTypeV1::Uuid | DvStorageTypeV1::AbsolutePath => {
             match root.resolve_deletion_vector(desc) {
@@ -493,16 +506,21 @@ pub(crate) const ENTRIES_PER_CHECK: usize = 2048;
 /// Upper bound on a decoded DV's retained size, before parsing. The executor reserves this.
 ///
 /// The proxy for retained size is roaring's serialized size, which tracks its heap use within a
-/// small constant factor. With `n = min(cardinality, rows)` set positions in
-/// `K = min(n, ceil(rows / 2^16))` containers and `B = min(K, ceil(rows / 2^32))` non-empty
-/// buckets, the bound is `8 + 12*B + 9*K + 2*n`:
+/// small constant factor. It is a documented proxy, not a byte-for-byte measurement. With
+/// `n = min(cardinality, rows)` set positions in `K = min(n, ceil(rows / 2^16))` containers and
+/// `B = min(K, ceil(rows / 2^32))` non-empty buckets, the bound is
+/// `8 + 12*B + 11*K + 4*n`. It must hold for every container kind this decoder's
+/// materialisation can leave in roaring 0.11.5:
 ///
-/// - 8 bytes of bucket count;
-/// - 12 bytes per bucket (key, plus cookie and size);
-/// - 9 bytes per container (key and cardinality, an offset, and at most one run-bitset bit);
-/// - container data: an array uses 2 bytes per value; a bitmap holds over 4,096 values in
-///   8,192 bytes, under 2 per value; the only run container this decoder can produce is a full
-///   one, 6 bytes for 65,536 values.
+/// - 8 bytes for the bucket count and 12 per bucket (key, cookie, size);
+/// - 9 per container (key and cardinality, an offset, at most one run-bitset bit), plus 2 for
+///   a run container's run count;
+/// - container data of at most 4 bytes per position:
+///   - an array uses 2 per value;
+///   - a bitmap holds over 4,096 values in 8,192 bytes, under 2 per value;
+///   - a run store uses 4 per run, with at most one run per value. `insert_range` turns a fresh
+///     container into a run store whenever its first range spans more than 2 values, and later
+///     ranges stay separate runs. So a fragmented run container approaches 4 bytes per value.
 ///
 /// Empty buckets are dropped when the treemap is built, so they do not count.
 pub(crate) fn decoded_bound(cardinality: u64, rows: u64) -> u64 {
@@ -510,12 +528,45 @@ pub(crate) fn decoded_bound(cardinality: u64, rows: u64) -> u64 {
     let containers = n.min(rows.div_ceil(1 << 16));
     let buckets = containers.min(rows.div_ceil(1 << 32));
     8u64.saturating_add(12u64.saturating_mul(buckets))
-        .saturating_add(9u64.saturating_mul(containers))
-        .saturating_add(2u64.saturating_mul(n))
+        .saturating_add(11u64.saturating_mul(containers))
+        .saturating_add(4u64.saturating_mul(n))
 }
 
 const Z85_ALPHABET: &[u8; 85] =
     b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+
+fn z85_digit(c: u8) -> Option<u8> {
+    Z85_ALPHABET.iter().position(|a| *a == c).map(|d| d as u8)
+}
+
+/// Z85 characters decoded between deadline checks: 64 KiB of input, rounded down to whole
+/// 5-character groups.
+pub(crate) const INLINE_CHUNK_CHARS: usize = 64 * 1024 / 5 * 5;
+
+/// Decodes an inline DV's Z85 text into its `size` payload bytes, in chunks of
+/// [`INLINE_CHUNK_CHARS`] with a deadline check before each chunk.
+pub(crate) fn decode_inline(
+    text: &str,
+    size: u32,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<u8>> {
+    let size = size as usize;
+    let mut out = Vec::with_capacity(text.len() / 5 * 4);
+    for chunk in text.as_bytes().chunks(INLINE_CHUNK_CHARS) {
+        check()?;
+        let chunk = std::str::from_utf8(chunk)
+            .map_err(|_| LeafError::corrupt("inline deletion vector is not ASCII"))?;
+        out.extend(z85_decode(chunk).map_err(LeafError::corrupt)?);
+    }
+    if out.len() < size || out.len() - size >= 4 {
+        return Err(LeafError::corrupt(format!(
+            "inline deletion vector decodes to {} bytes, sizeInBytes is {size}",
+            out.len()
+        )));
+    }
+    out.truncate(size);
+    Ok(out)
+}
 
 /// Decodes Z85 (ZeroMQ base-85) text; the length must be a multiple of five.
 pub(crate) fn z85_decode(text: &str) -> Result<Vec<u8>, String> {
@@ -1129,6 +1180,40 @@ mod tests {
     }
 
     #[test]
+    fn inline_text_decodes_in_chunks_under_the_deadline() {
+        use crate::clock::Clock;
+        // 16 chunks of Z85 text.
+        let payload: Vec<u8> = (0..(16 * INLINE_CHUNK_CHARS / 5 * 4))
+            .map(|i| i as u8)
+            .collect();
+        let text = z85_encode_for_test(&payload);
+        let size = payload.len() as u32;
+        assert_eq!(decode_inline(&text, size, &mut || Ok(())).unwrap(), payload);
+        let (clock, deadline) = ticking_deadline(5);
+        let e = decode_inline(&text, size, &mut || deadline.check(&clock)).unwrap_err();
+        assert_deadline(e);
+        // Failed at the 5th check: before decoding chunk 5 of 16.
+        assert_eq!(clock.now_ms(), 6);
+        // Malformed text and a wrong size are Corrupt.
+        assert!(decode_inline("~~~~~", 4, &mut || Ok(())).is_err());
+        assert!(decode_inline(&text, size + 4, &mut || Ok(())).is_err());
+    }
+
+    fn z85_encode_for_test(bytes: &[u8]) -> String {
+        let mut out = String::new();
+        for chunk in bytes.chunks(4) {
+            let mut v = u64::from(u32::from_be_bytes(chunk.try_into().unwrap()));
+            let mut digits = [0u8; 5];
+            for d in digits.iter_mut().rev() {
+                *d = Z85_ALPHABET[(v % 85) as usize];
+                v /= 85;
+            }
+            out.push_str(std::str::from_utf8(&digits).unwrap());
+        }
+        out
+    }
+
+    #[test]
     fn deadline_expires_inside_a_large_header() {
         use crate::clock::Clock;
         // 65,536 single-value containers: 256 KiB of header plus 256 KiB of offsets, checked
@@ -1239,6 +1324,21 @@ mod tests {
                 t.serialized_size()
             );
         }
+        // A fragmented run container: a first run of 3 values makes roaring keep a run store,
+        // and the 2,000 separate single-value runs after it stay separate runs, so the body
+        // costs about 4 bytes per value, not 2.
+        let mut runs = vec![(0u16, 2u16)];
+        runs.extend((0..2000u16).map(|j| (10 + 2 * j, 0)));
+        let n = 3 + 2000;
+        let data = one_bucket(0, &ser32(&[(0, n, Body::Run(runs))], true, Offsets::Auto));
+        let t = parse_bitmap_array(&data, DvBounds::unbounded(), &mut || Ok(())).unwrap();
+        let actual = t.serialized_size() as u64;
+        assert!(
+            actual > 8 + 12 + 9 + 2 * u64::from(n),
+            "{actual}: the previous 2-bytes-per-value bound would undercount"
+        );
+        let bound = decoded_bound(t.len(), 1 << 16);
+        assert!(actual <= bound, "{actual} > {bound}");
         // Empty buckets (which Delta writes) are dropped, so they cost nothing.
         let empty_then_one = [
             2u64.to_le_bytes().to_vec(),

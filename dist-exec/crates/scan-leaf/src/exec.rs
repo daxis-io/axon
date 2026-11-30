@@ -12,8 +12,8 @@ use arrow_ipc::writer::StreamWriter;
 use arrow_schema::SchemaRef;
 use arrow_select::filter::filter as filter_array;
 use axon_scan_task::{
-    ColumnMappingModeV1, FileTaskV1, LeafErrorV1, LeafMetricsV1, LeafPayloadV1, LeafResultV1,
-    ScanTaskV1, TaskLimitsV1, CONTRACT_VERSION,
+    ColumnMappingModeV1, DeletionVectorDescriptorV1, FileTaskV1, LeafErrorV1, LeafMetricsV1,
+    LeafPayloadV1, LeafResultV1, ScanTaskV1, TaskLimitsV1, CONTRACT_VERSION,
 };
 use base64::Engine as _;
 use bytes::Bytes;
@@ -241,9 +241,14 @@ async fn read_metadata(ctx: &mut Ctx<'_>, location: &str, size: u64) -> Result<P
 /// Loads and decodes a DV. Before any fetch or parse it reserves the input bytes plus
 /// [`dv::decoded_bound`] (they coexist while the bitmap is built) against `max_buffered_bytes`,
 /// on top of anything already retained, and records that reservation in the peak.
-async fn load_dv(ctx: &mut Ctx<'_>, src: &DvSource, bounds: DvBounds) -> Result<RoaringTreemap> {
+async fn load_dv(
+    ctx: &mut Ctx<'_>,
+    src: &DvSource,
+    desc: &DeletionVectorDescriptorV1,
+    bounds: DvBounds,
+) -> Result<RoaringTreemap> {
     let input = match src {
-        DvSource::Inline(bytes) => bytes.len() as u64,
+        DvSource::Inline { size } => u64::from(*size),
         DvSource::File { start, size, .. } => {
             let framed = 8 + u64::from(*size);
             if *start < VERSION_BYTE_COALESCE {
@@ -264,9 +269,13 @@ async fn load_dv(ctx: &mut Ctx<'_>, src: &DvSource, bounds: DvBounds) -> Result<
     }
     ctx.note_buffered(reserve);
     match src {
-        DvSource::Inline(bytes) => {
+        DvSource::Inline { size } => {
+            // Decoded only now, for this file, under the reservation and the deadline.
             let (deadline, clock) = (&ctx.deadline, ctx.clock);
-            dv::decode_bitmap(bytes, bounds, &mut || deadline.check(clock))
+            let bytes = dv::decode_inline(&desc.path_or_inline_dv, *size, &mut || {
+                deadline.check(clock)
+            })?;
+            dv::decode_bitmap(&bytes, bounds, &mut || deadline.check(clock))
         }
         DvSource::File {
             location,
@@ -370,7 +379,7 @@ async fn scan_file(
                 cardinality: u64::try_from(desc.cardinality).unwrap_or(0),
                 rows: total_rows,
             };
-            let bitmap = load_dv(ctx, src, bounds).await?;
+            let bitmap = load_dv(ctx, src, desc, bounds).await?;
             // The decoded DV lives for the whole file scan: from here on its actual retained
             // size (serialized size, the documented proxy) replaces the reservation.
             ctx.retained = bitmap.serialized_size() as u64;
