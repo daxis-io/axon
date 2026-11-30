@@ -1,0 +1,96 @@
+# axon-scan-coordinator
+
+Native-only coordinator for Milestone 1 Delta scan fan-out. It resolves one Delta snapshot with
+`delta_kernel` 0.30.1 and the default engine, then emits `axon_scan_task::ScanTaskV1` tasks that
+every leaf and every retry share. Leaves never read `_delta_log`.
+
+```rust
+let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
+    query_id: "q1".into(),
+    snapshot_version: None,              // or Some(v) to pin
+    projection: vec!["id".into()],       // logical, top-level; empty = no data columns
+    predicate: None,                     // kernel Predicate, logical names
+    aggregate: None,                     // PartialAggSpecV1, columns must be projected
+    limits,                              // TaskLimitsV1, copied into every task
+    target_task_bytes: 128 << 20,        // projected compressed bytes per task
+}).await?;
+// plan.snapshot_version, plan.tasks[i].{task, placement}, plan.stats
+```
+
+`ScanCoordinator::new(table_uri, engine, store)` accepts a custom kernel engine and object store
+(the store resolves each file's URL path, like the default engine's store).
+
+## Pipeline
+
+1. `Snapshot::builder_for(uri).at_version(v)` resolves the snapshot once; the version is recorded.
+2. The reader protocol is checked against `SUPPORTED_READER_FEATURES` (fail closed, below).
+3. The scan is built with the read schema (projection plus predicate columns, table order) and the
+   predicate; `scan_metadata()` + `visit_scan_files()` give each file. The exact DV descriptor is
+   read from the `deletionVector.*` columns of `ScanMetadata::scan_files` and cross-checked
+   against the kernel's `DvInfo`, because `DvInfo::deletion_vector` is `pub(crate)`.
+4. Locations follow the shared contract, `axon_scan_task::location`; the coordinator has no
+   rules of its own. The caller's table URI is validated on its **original spelling** with
+   `TableRoot::parse` before the kernel or any `Url` parser sees it, so `t/../u`, `.`, empty
+   segments, more than one trailing `/` and an encoded `/` (`%2F`) are `InvalidRequest`, never
+   normalised. A local path (absolute, or relative to the current directory) becomes
+   `file:///` plus its segments, each percent-encoded and otherwise unchanged (see
+   `table_root_uri`): no `..` resolution and trailing slashes kept, so `/t` and `/t/` are
+   accepted while `/t//` and `/t///` are not. A local root is then canonicalised **once**
+   (symlinks resolved), re-validated, and that single root is what the kernel replays, what
+   footers are read from and what tasks carry; after log replay the planner checks the kernel
+   resolved the same root, so a symlink retargeted mid-plan cannot mix two tables. Every `add.path` goes
+   through `TableRoot::resolve_file` and every deletion vector through
+   `resolve_deletion_vector` before any footer read: another scheme or authority is
+   `PlanError::CrossStorePath` and anything outside the root or invalid (dot or empty segments,
+   decoded `/`, `\`, NUL, `?` or `#`, a relative `p` vector, an unsafe `u` prefix) is
+   `PlanError::PathOutsideTableRoot`; both mean the table is **unsupported in Milestone 1**
+   (for example a `SHALLOW CLONE` whose files live in its source table). `FileTaskV1.path` is `ResolvedLocation.url` (canonical,
+   percent-encoded); footers are read at its `object_key`.
+   **Trust model for local tables.** In Milestone 1 a local filesystem table is a *trusted*
+   dev/test target; production tables live in object stores (R2, S3, ...), which have no
+   symlinks. As cheap defence in depth, when the root is local the planner resolves symlinks
+   in every data file's and `p`/`u` deletion vector's path immediately before that file's
+   footer read, and refuses any whose canonical path is not strictly below the canonical root
+   (`PathOutsideTableRoot`, reason `local symlink escapes the table root — local tables are
+   trusted dev/test targets in M1`); a missing file keeps its usual error. This is checked at
+   plan time only: the window between planning and leaf reads (TOCTOU) is accepted for trusted
+   local tables, and race-free containment against an adversarial local filesystem is out of
+   scope for M1.
+5. Each footer is read with a suffix range request sized from `add.size` (no HEAD), using the
+   Parquet metadata push decoder. Row groups give `num_rows`, file-relative `first_row_index` and
+   projected compressed/uncompressed bytes of the physical columns (all leaves of a projected
+   struct, list or map column), matched per column mapping mode: `None` by logical name, `Name`
+   by physical name, `Id` by field id only, **never by name**. In `Id` mode **every file** is
+   checked whatever the projection (`COUNT(*)` included): every top-level column and every
+   nested struct field, struct children inside lists and maps included, must carry a Parquet
+   field id (list-element and map entry/key/value wrappers are exempt); otherwise the plan
+   fails with `PlanError::MissingFieldId`, as leaves report `Corrupt`. A projected id absent
+   from a file (a column added later) is not an error: leaves null-fill it and it is sized as
+   0 bytes.
+   `stats.numRecords` is advisory: absent or malformed stats become `num_records: null` and
+   sizing comes from the footer. Without a DV a present `numRecords` must equal the footer's
+   rows, and a DV's cardinality may never exceed them (`PlanError::FileMismatch`).
+6. Files sorted by URL, row groups in file order, are packed until the next row group would push
+   a task past `target_task_bytes`. A row group whose projected uncompressed bytes exceed
+   `limits.max_buffered_bytes` is isolated in a `Placement::Native` task.
+7. Every task is checked with `ScanTaskV1::validate()`. Task ids are `<seq>-<fnv64>`, where the
+   fingerprint covers the query id, table root, snapshot version, request (projection,
+   predicate, aggregate, limits, target bytes) and the task's files and row groups: ids are
+   unique within a `query_id` across scans that differ in any of these, and identical scans
+   get identical ids.
+
+## Reader feature allowlist
+
+| Feature | Why it is safe for Milestone 1 leaves |
+|---|---|
+| `deletionVectors` | Exact DV descriptor per file; positions stay file-relative across splits. |
+| `columnMapping` | Physical schema (names, field ids), logical schema, mode and transform are shipped. |
+| `timestampNtz` | A column type only; partition values arrive as typed literals in the transform. |
+| `v2Checkpoint` | Only the coordinator replays the log (through the kernel); tested on a v2 checkpoint with sidecars. |
+| `vacuumProtocolCheck` | VACUUM-only; no read semantics. |
+
+Reader version 1 has no features and version 2 implies `columnMapping`; versions above 3 are
+rejected. Anything else (for example `typeWidening`, `variantType`, `geospatial`,
+`catalogManaged`, unknown names) fails with `PlanError::UnsupportedFeature`. Features the kernel
+itself cannot read are rejected while the snapshot is built and are reported the same way with
+`feature: "kernel"`.

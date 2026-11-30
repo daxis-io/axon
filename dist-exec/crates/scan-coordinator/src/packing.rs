@@ -1,0 +1,185 @@
+//! Deterministic row-group packing.
+//!
+//! Files are visited in path order and row groups in file order. Row groups accumulate into the
+//! current task until adding the next one would exceed `target_task_bytes` of projected
+//! compressed bytes; a file can therefore span several tasks. A row group whose projected
+//! uncompressed bytes exceed `max_buffered_bytes` cannot fit a leaf's memory floor, so it is
+//! isolated in its own task placed on a native worker.
+
+use crate::footer::RowGroupInfo;
+use crate::Placement;
+
+/// The row groups of one file assigned to one task, in file order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileSlice {
+    /// Index into the planner's sorted file list.
+    pub file: usize,
+    pub row_groups: Vec<RowGroupInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TaskDraft {
+    pub slices: Vec<FileSlice>,
+    pub placement: Placement,
+    pub projected_compressed_bytes: u64,
+    pub projected_uncompressed_bytes: u64,
+    pub max_row_group_uncompressed_bytes: u64,
+}
+
+impl TaskDraft {
+    fn empty() -> Self {
+        Self {
+            slices: Vec::new(),
+            placement: Placement::Leaf,
+            projected_compressed_bytes: 0,
+            projected_uncompressed_bytes: 0,
+            max_row_group_uncompressed_bytes: 0,
+        }
+    }
+
+    fn push(&mut self, file: usize, rg: RowGroupInfo) {
+        self.projected_compressed_bytes += rg.projected_compressed_bytes;
+        self.projected_uncompressed_bytes += rg.projected_uncompressed_bytes;
+        self.max_row_group_uncompressed_bytes = self
+            .max_row_group_uncompressed_bytes
+            .max(rg.projected_uncompressed_bytes);
+        match self.slices.last_mut() {
+            Some(slice) if slice.file == file => slice.row_groups.push(rg),
+            _ => self.slices.push(FileSlice {
+                file,
+                row_groups: vec![rg],
+            }),
+        }
+    }
+}
+
+/// Packs `files` (each a list of row groups in file order) into tasks.
+///
+/// Row groups with zero rows carry no data and are dropped; a file left without row groups
+/// produces no task.
+pub(crate) fn pack(
+    files: &[Vec<RowGroupInfo>],
+    target_task_bytes: u64,
+    max_buffered_bytes: u64,
+) -> Vec<TaskDraft> {
+    let mut tasks = Vec::new();
+    let mut current = TaskDraft::empty();
+    for (file, row_groups) in files.iter().enumerate() {
+        for rg in row_groups.iter().copied().filter(|rg| rg.num_rows > 0) {
+            if rg.projected_uncompressed_bytes > max_buffered_bytes {
+                if !current.slices.is_empty() {
+                    tasks.push(std::mem::replace(&mut current, TaskDraft::empty()));
+                }
+                let mut native = TaskDraft::empty();
+                native.placement = Placement::Native;
+                native.push(file, rg);
+                tasks.push(native);
+                continue;
+            }
+            let would_be = current
+                .projected_compressed_bytes
+                .saturating_add(rg.projected_compressed_bytes);
+            if !current.slices.is_empty() && would_be > target_task_bytes {
+                tasks.push(std::mem::replace(&mut current, TaskDraft::empty()));
+            }
+            current.push(file, rg);
+        }
+    }
+    if !current.slices.is_empty() {
+        tasks.push(current);
+    }
+    tasks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rgs(sizes: &[(u64, u64, u64)]) -> Vec<RowGroupInfo> {
+        let mut first = 0;
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &(rows, compressed, uncompressed))| {
+                let rg = RowGroupInfo {
+                    index: i as u32,
+                    first_row_index: first,
+                    num_rows: rows,
+                    projected_compressed_bytes: compressed,
+                    projected_uncompressed_bytes: uncompressed,
+                };
+                first += rows;
+                rg
+            })
+            .collect()
+    }
+
+    fn shape(tasks: &[TaskDraft]) -> Vec<Vec<(usize, Vec<u32>)>> {
+        tasks
+            .iter()
+            .map(|t| {
+                t.slices
+                    .iter()
+                    .map(|s| (s.file, s.row_groups.iter().map(|r| r.index).collect()))
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn splits_a_file_across_tasks_at_row_group_boundaries() {
+        let files = vec![rgs(&[(10, 40, 80), (10, 40, 80), (10, 40, 80)])];
+        let tasks = pack(&files, 100, 1_000);
+        assert_eq!(
+            shape(&tasks),
+            vec![vec![(0, vec![0, 1])], vec![(0, vec![2])]]
+        );
+        assert_eq!(tasks[1].slices[0].row_groups[0].first_row_index, 20);
+        assert!(tasks.iter().all(|t| t.placement == Placement::Leaf));
+    }
+
+    #[test]
+    fn packs_small_files_together() {
+        let files = vec![
+            rgs(&[(1, 10, 10)]),
+            rgs(&[(1, 10, 10)]),
+            rgs(&[(1, 90, 90)]),
+        ];
+        let tasks = pack(&files, 25, 1_000);
+        assert_eq!(
+            shape(&tasks),
+            vec![vec![(0, vec![0]), (1, vec![0])], vec![(2, vec![0])]]
+        );
+        assert_eq!(tasks[0].projected_compressed_bytes, 20);
+    }
+
+    #[test]
+    fn oversize_row_group_is_isolated_on_native() {
+        let files = vec![rgs(&[(5, 10, 10), (5, 10, 5_000), (5, 10, 10)])];
+        let tasks = pack(&files, 1_000, 100);
+        assert_eq!(
+            shape(&tasks),
+            vec![vec![(0, vec![0])], vec![(0, vec![1])], vec![(0, vec![2])]]
+        );
+        let placements: Vec<_> = tasks.iter().map(|t| t.placement).collect();
+        assert_eq!(
+            placements,
+            vec![Placement::Leaf, Placement::Native, Placement::Leaf]
+        );
+        assert_eq!(tasks[1].max_row_group_uncompressed_bytes, 5_000);
+    }
+
+    #[test]
+    fn empty_row_groups_and_files_are_dropped() {
+        let files = vec![rgs(&[(0, 0, 0)]), rgs(&[(0, 0, 0), (3, 1, 1)]), Vec::new()];
+        let tasks = pack(&files, 100, 100);
+        assert_eq!(shape(&tasks), vec![vec![(1, vec![1])]]);
+    }
+
+    #[test]
+    fn a_row_group_larger_than_the_target_still_gets_a_task() {
+        let files = vec![rgs(&[(1, 500, 10), (1, 500, 10)])];
+        let tasks = pack(&files, 100, 1_000);
+        assert_eq!(shape(&tasks), vec![vec![(0, vec![0])], vec![(0, vec![1])]]);
+    }
+}
