@@ -24,6 +24,7 @@ arrow-select = "60"
 parquet = { version = "60", default-features = false, features = ["arrow", "async", "snap", "zstd", "lz4"] }
 object_store = "0.14.2"
 futures = "0.3.34"
+bytes = "1.12.2"
 tokio = "1.54.1"
 # Kernel uses roaring 0.11; keep bitmap types compatible.
 roaring = "0.11.2"
