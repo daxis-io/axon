@@ -510,9 +510,12 @@ fn resolve(
     for metadata in scan.scan_metadata(engine)? {
         scan_files::collect_batch(&metadata?, &partition_keys, &mut files)?;
     }
-    let alias = alias.map(RootAlias::new).transpose().map_err(|e| {
-        PlanError::InvalidRequest(format!("table root alias of {table_uri:?}: {e}"))
-    })?;
+    let alias = alias
+        .map(|spelling| RootAlias::new(spelling, &root))
+        .transpose()
+        .map_err(|e| {
+            PlanError::InvalidRequest(format!("table root alias of {table_uri:?}: {e}"))
+        })?;
     let mut files = files
         .into_iter()
         .map(|file| resolve_file(table_uri, &root, alias.as_ref(), file))
@@ -604,9 +607,9 @@ fn local_path_uri(path: &str) -> String {
 /// 3. When a local root's original spelling differs from its canonical path (a symlinked root
 ///    or ancestor, e.g. macOS `/tmp` -> `/private/tmp`), an absolute data-file or `p`
 ///    deletion-vector location in the log that is lexically below **either** spelling is
-///    rebased onto the canonical root (its remainder below that spelling, resolved below the
-///    canonical root with the shared contract), then gets the usual plan-time symlink-escape
-///    check. Tasks carry the canonical URL; a rebased `p` vector is re-spelled to its canonical
+///    rebased onto the canonical root (an absolute URL: the canonical root's URL plus the
+///    segments below that spelling in the contract's canonical encoding, validated with the
+///    shared contract), then gets the usual plan-time symlink-escape check. Tasks carry the canonical URL; a rebased `p` vector is re-spelled to its canonical
 ///    URL, the rest of its descriptor exact. Any other absolute location (e.g. a third spelling
 ///    through another symlink) keeps today's errors. Object-store roots are unaffected.
 ///
@@ -670,20 +673,34 @@ fn plan_roots(table_uri: &str) -> Result<PlanRoots, PlanError> {
 struct RootAlias {
     root: TableRoot,
     /// The contract's canonical URL of the alias root, ending in `/`.
-    url_prefix: String,
+    alias_prefix: String,
+    /// The contract's canonical URL of the canonical root, ending in `/`.
+    canonical_prefix: String,
+}
+
+/// The shared contract's canonical URL of `root`, ending in `/` (from a placeholder child).
+fn canonical_root_url(root: &TableRoot) -> Result<String, LocationError> {
+    let probe = root.resolve_file("_")?.url;
+    Ok(probe.strip_suffix('_').unwrap_or(&probe).to_string())
 }
 
 impl RootAlias {
-    fn new(spelling: &str) -> Result<Self, LocationError> {
+    fn new(spelling: &str, canonical: &TableRoot) -> Result<Self, LocationError> {
         let root = TableRoot::parse(spelling)?;
-        let probe = root.resolve_file("_")?.url;
-        let url_prefix = probe.strip_suffix('_').unwrap_or(&probe).to_string();
-        Ok(Self { root, url_prefix })
+        Ok(Self {
+            alias_prefix: canonical_root_url(&root)?,
+            canonical_prefix: canonical_root_url(canonical)?,
+            root,
+        })
     }
 
     /// `path` rebased onto `canonical` when it is an absolute URL lexically strictly below this
-    /// spelling: its remainder below the alias, resolved below the canonical root with the
-    /// shared contract. `None` when `path` is relative or not below the alias.
+    /// spelling; `None` when `path` is relative or not below the alias.
+    ///
+    /// The rebased location is composed as an **absolute** URL: the canonical root's URL plus
+    /// the segments below the alias exactly as the contract's canonical form encodes them (no
+    /// decode or re-encode), then validated with the shared contract. A relative remainder is
+    /// never resolved, since a first segment such as `a:b.parquet` would read as a scheme.
     fn rebase(
         &self,
         canonical: &TableRoot,
@@ -693,8 +710,9 @@ impl RootAlias {
             return None;
         }
         let below = self.root.resolve_file(path).ok()?;
-        let remainder = below.url.strip_prefix(&self.url_prefix)?;
-        Some(canonical.resolve_file(remainder))
+        // Whole segments: both URLs come from the contract's encoder and the prefix ends in `/`.
+        let segments = below.url.strip_prefix(&self.alias_prefix)?;
+        Some(canonical.resolve_file(&format!("{}{segments}", self.canonical_prefix)))
     }
 }
 

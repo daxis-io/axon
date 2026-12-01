@@ -1654,3 +1654,124 @@ async fn local_root_through_a_symlinked_ancestor_rebases_absolute_log_paths() {
         assert!(footer_reads.is_empty(), "{table}: {footer_reads:?}");
     }
 }
+
+/// `real/<name>` (a table) reached as `alias/<name>`, with `alias -> real`; returns the base
+/// directory and the alias spelling of the table as a `file:` directory URL ending in `/`.
+#[cfg(unix)]
+fn alias_layout(test: &str) -> std::path::PathBuf {
+    let base = temp_dir(test);
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("real")).unwrap();
+    std::os::unix::fs::symlink(base.join("real"), base.join("alias")).unwrap();
+    base
+}
+
+#[cfg(unix)]
+fn dir_url(dir: std::path::PathBuf) -> String {
+    object_store::signer::Url::from_directory_path(dir)
+        .unwrap()
+        .to_string()
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn alias_rebasing_keeps_colons_in_first_segments() {
+    let base = alias_layout("alias-colons");
+    let canonical = base.join("real/t");
+    let spelled = dir_url(base.join("alias/t"));
+    let multi_size = std::fs::metadata(format!("{}/{MULTI_RG_FILE}", table_path(MULTI_RG)))
+        .unwrap()
+        .len();
+    // Absolute data files and a `p` DV whose first segment below the root contains a colon,
+    // spelled through the alias (`%3A` is ':').
+    let dv = json!({"storageType": "p", "pathOrInlineDv": format!("{spelled}a%3Ab.bin"),
+        "offset": 1, "sizeInBytes": 42, "cardinality": 5});
+    write_table(
+        &canonical,
+        "t",
+        vec![
+            add_action(
+                &format!("{spelled}a%3Ab.parquet"),
+                multi_size,
+                None,
+                Some(dv),
+            ),
+            add_action(
+                &format!("{spelled}x%3Ay/part.parquet"),
+                small_file_size(),
+                None,
+                None,
+            ),
+        ],
+    );
+    std::fs::create_dir_all(canonical.join("x:y")).unwrap();
+    std::fs::copy(canonical.join(MULTI_RG_FILE), canonical.join("a:b.parquet")).unwrap();
+    std::fs::copy(
+        canonical.join(SMALL_FILE),
+        canonical.join("x:y/part.parquet"),
+    )
+    .unwrap();
+    std::fs::copy(canonical.join(MULTI_RG_DV_FILE), canonical.join("a:b.bin")).unwrap();
+
+    let (result, _, footer_reads) =
+        plan_with_hook(base.join("alias/t").to_str().unwrap(), &["id"], None).await;
+    let plan = result.unwrap();
+    let root = axon_scan_coordinator::table_root_uri(canonical.to_str().unwrap()).unwrap();
+    assert_eq!(plan.table_root, root);
+    // The canonical URLs the shared contract gives the same objects below the canonical root.
+    let contract = axon_scan_task::location::TableRoot::parse(&root).unwrap();
+    let canonical_url = |rel: &str| contract.resolve_file(rel).unwrap().url;
+    let files: Vec<_> = plan.tasks.iter().flat_map(|t| &t.task.files).collect();
+    let mut paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let mut expected = [
+        canonical_url("a%3Ab.parquet"),
+        canonical_url("x%3Ay/part.parquet"),
+    ];
+    expected.sort_unstable();
+    assert_eq!(paths, expected);
+    let dv = files
+        .iter()
+        .find_map(|f| f.deletion_vector.as_ref())
+        .unwrap();
+    assert_eq!(dv.path_or_inline_dv, canonical_url("a%3Ab.bin"));
+    let key = canonical.to_str().unwrap().trim_start_matches('/');
+    assert!(
+        footer_reads.iter().all(|r| r.starts_with(key)),
+        "{footer_reads:?}"
+    );
+    assert_eq!(plan.stats.rows_deleted_by_dv, 5);
+    assert_contract_round_trip(&plan);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn alias_dot_segments_and_sibling_prefixes_are_rejected() {
+    let base = alias_layout("alias-dots-siblings");
+    // Real tables t1 (the root), t2 and t10 (a sibling sharing the root's prefix).
+    for name in ["t2", "t10"] {
+        write_table(&base.join("real").join(name), name, vec![]);
+    }
+    let t1 = dir_url(base.join("alias/t1"));
+    let alias = dir_url(base.join("alias"));
+    for (test, path) in [
+        ("dot", format!("{t1}../t2/{SMALL_FILE}")),
+        ("encoded-dot", format!("{t1}%2e%2e/t2/{SMALL_FILE}")),
+        ("current-dot", format!("{t1}./{SMALL_FILE}")),
+        ("sibling-prefix", format!("{alias}t10/{SMALL_FILE}")),
+    ] {
+        write_table(
+            &base.join("real/t1"),
+            "t1",
+            vec![add_action(&path, small_file_size(), None, None)],
+        );
+        let (result, _, footer_reads) =
+            plan_with_hook(base.join("alias/t1").to_str().unwrap(), &["id"], None).await;
+        assert!(
+            matches!(&result, Err(PlanError::PathOutsideTableRoot { path: p, .. }) if *p == path),
+            "{test}: {result:?}"
+        );
+        assert!(footer_reads.is_empty(), "{test}: {footer_reads:?}");
+    }
+}
