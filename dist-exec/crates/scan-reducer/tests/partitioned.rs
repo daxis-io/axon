@@ -213,7 +213,7 @@ fn partitioned_reduction_is_exactly_once_per_task_and_matches_one_reducer() {
     let parts = partitioned.finish().unwrap();
     assert_eq!(parts.len(), n as usize);
     let input: u64 = parts.iter().map(|p| p.metrics().input_groups).sum();
-    assert_eq!(input, 100, "each task's groups are queued once");
+    assert_eq!(input, 100, "each task's groups are merged once");
     let (batch, peaks) = finalize_all(parts);
     assert_eq!(peaks.iter().sum::<u64>(), 75);
     assert!(peaks.iter().all(|p| *p < 75));
@@ -302,23 +302,19 @@ fn caps_apply_per_partition() {
     let (batch, peaks) = finalize_all(p.finish().unwrap());
     assert_eq!(batch.num_rows(), 64);
     assert_eq!(*peaks.iter().max().unwrap(), max);
-    // One fewer than the busiest partition needs fails that partition's reduction.
+    // One fewer than the busiest partition needs fails as that slice is merged, and poisons the
+    // reducer.
     let mut p = PartitionedReducer::new("q", ["a"], n, limits(max - 1, 1000)).unwrap();
-    p.add(result("a", 0, n, groups.clone())).unwrap();
-    let errors: Vec<_> = p
-        .finish()
-        .unwrap()
-        .into_iter()
-        .filter_map(|part| part.finalize(schema(), &spec()).err())
-        .collect();
-    assert!(!errors.is_empty());
-    assert!(errors.iter().all(|e| matches!(e, ReduceError::GroupLimit)));
+    assert!(matches!(
+        p.add(result("a", 0, n, groups.clone())),
+        Err(ReduceError::GroupLimit)
+    ));
+    assert!(matches!(p.finish(), Err(ReduceError::PreviousFailure)));
     let mut p = PartitionedReducer::new("q", ["a"], n, limits(1000, max - 1)).unwrap();
-    p.add(result("a", 0, n, groups)).unwrap();
-    assert!(p.finish().unwrap().into_iter().any(|part| matches!(
-        part.finalize(schema(), &spec()),
+    assert!(matches!(
+        p.add(result("a", 0, n, groups)),
         Err(ReduceError::DistinctLimit)
-    )));
+    ));
 }
 
 #[test]
@@ -479,4 +475,38 @@ fn v2_finalize_checks_datafusion_average_state_types() {
         finalize_aggregates_v2(schema(36), &spec, overflow),
         Err(ReduceError::ArithmeticOverflow)
     ));
+}
+
+#[test]
+fn merged_state_is_independent_of_task_count() {
+    // Every task returns the same 32 groups with the same distinct values. Merging each slice as
+    // it arrives keeps every partition at one task's worth of state, for 50 tasks or 500.
+    let n = 8;
+    let groups: Vec<_> = (0..32).map(|k| group(k, 1, &[k % 4, 100 + k])).collect();
+    let run = |tasks: usize| {
+        let ids: Vec<String> = (0..tasks).map(|t| format!("t{t}")).collect();
+        // Caps fit one task's state, never the sum over tasks.
+        let mut p = PartitionedReducer::new("q", ids.clone(), n, limits(32, 64)).unwrap();
+        for id in &ids {
+            p.add(result(id, 0, n, groups.clone())).unwrap();
+            // A retried delivery of the same task adds nothing.
+            p.add(result(id, 1, n, groups.clone())).unwrap();
+        }
+        let metrics = p.metrics();
+        let (batch, _) = finalize_all(p.finish().unwrap());
+        (metrics, batch)
+    };
+    let (small, small_batch) = run(50);
+    let (large, large_batch) = run(500);
+    for (a, b) in small.iter().zip(&large) {
+        assert_eq!(a.peak_groups, b.peak_groups);
+        assert_eq!(a.peak_distinct_values, b.peak_distinct_values);
+        assert_eq!(a.peak_state_bytes, b.peak_state_bytes);
+        assert_eq!(b.input_slices, 10 * a.input_slices);
+    }
+    assert_eq!(large.iter().map(|m| m.peak_groups).sum::<u64>(), 32);
+    assert_eq!(large.iter().map(|m| m.input_groups).sum::<u64>(), 500 * 32);
+    let expect = |tasks: i64| -> Vec<(i64, i64, i64)> { (0..32).map(|k| (k, tasks, 2)).collect() };
+    assert_eq!(sorted_rows(&small_batch), expect(50));
+    assert_eq!(sorted_rows(&large_batch), expect(500));
 }

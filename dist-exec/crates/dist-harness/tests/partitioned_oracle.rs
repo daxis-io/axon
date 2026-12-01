@@ -261,6 +261,16 @@ async fn high_cardinality_group_by_is_bounded_per_partition() {
         let options = faulty_options(&uri, &req).await;
         let (actual, metrics) = run_query(&uri, req, options).await.unwrap();
         print_partitions(&format!("P={p}"), &metrics, groups);
+        eprintln!("  exchange: {:?}", metrics.exchange);
+        assert!(metrics.exchange.peak_queued_slices <= 64);
+        assert_eq!(
+            metrics.exchange.slices,
+            metrics
+                .partitions
+                .iter()
+                .map(|m| m.input_slices)
+                .sum::<u64>()
+        );
         assert_eq!(metrics.contract_version, 2);
         assert_eq!(metrics.retries, metrics.tasks);
         assert!(metrics.tasks >= 32, "one row group per task");
@@ -595,4 +605,99 @@ fn datafusion_56_decimal_state_types_are_the_contract_v2_types() {
             assert_eq!(result, sum_state);
         }
     }
+}
+
+/// `files` files of ten 32-row row groups; every row group holds keys 0..32 with the same `v`
+/// values, so every task (one row group each) returns the same 32 groups and distinct values.
+fn repeated_groups_table(files: usize) -> (tempfile::TempDir, String) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let batches: Vec<RecordBatch> = (0..files)
+        .map(|_| {
+            let k: Int64Array = (0..320).map(|r| Some(r % 32)).collect();
+            let v: Int64Array = (0..320)
+                .map(|r| (r % 32 != 7).then_some((r % 32) % 5 + (r / 32) % 2))
+                .collect();
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(k), Arc::new(v)]).unwrap()
+        })
+        .collect();
+    let delta_schema = json!({"type":"struct","fields":[
+        {"name":"k","type":"long","nullable":true,"metadata":{}},
+        {"name":"v","type":"long","nullable":true,"metadata":{}}]});
+    write_table(&batches, delta_schema, 32, None)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exchange_and_reducer_state_stay_bounded_as_tasks_grow() {
+    const QUEUED_SLICES: usize = 4;
+    const QUEUED_BYTES: u64 = 8 << 10;
+    let aggregate = spec(
+        &["k"],
+        &[
+            (AggFuncV2::CountStar, None, "n"),
+            (AggFuncV2::CountDistinct, Some("v"), "d"),
+            (AggFuncV2::Sum, Some("v"), "s"),
+        ],
+    );
+    let mut runs = Vec::new();
+    for files in [5usize, 50] {
+        let (_dir, uri) = repeated_groups_table(files);
+        let expected = oracle(
+            &uri,
+            "SELECT k, COUNT(*) AS n, COUNT(DISTINCT v) AS d, SUM(v) AS s FROM t GROUP BY k",
+        )
+        .await;
+        // Caps fit one task's 32 groups and their distinct values, never the sum over tasks.
+        let req = request(
+            format!("bounded-{files}"),
+            &["k", "v"],
+            aggregate.clone(),
+            Some(8),
+            32,
+            64,
+            1,
+        );
+        let mut options = faulty_options(&uri, &req).await;
+        options.fault_injection.fail_first.clear();
+        options.reducer_concurrency = 2;
+        options.max_queued_slices = QUEUED_SLICES;
+        options.max_queued_bytes = QUEUED_BYTES;
+        let (actual, metrics) = run_query(&uri, req, options).await.unwrap();
+        assert_eq!(metrics.tasks, 10 * files as u64);
+        assert_eq!(rows(&[actual]), rows(&expected), "{files} files");
+        let exchange = metrics.exchange;
+        eprintln!(
+            "tasks={} exchange: slices={} bytes={} peak_queued_slices={} peak_queued_bytes={} \
+             partition peak_state_bytes={:?}",
+            metrics.tasks,
+            exchange.slices,
+            exchange.bytes,
+            exchange.peak_queued_slices,
+            exchange.peak_queued_bytes,
+            metrics
+                .partitions
+                .iter()
+                .map(|p| p.peak_state_bytes)
+                .collect::<Vec<_>>()
+        );
+        // Every accepted slice crossed the exchange once (duplicate deliveries add none) ...
+        let merged: u64 = metrics.partitions.iter().map(|p| p.input_slices).sum();
+        assert_eq!(exchange.slices, merged);
+        assert!(exchange.slices >= metrics.tasks);
+        // ... while the queue never held more than its bounds ...
+        assert!(exchange.peak_queued_slices <= QUEUED_SLICES as u64);
+        assert!(exchange.peak_queued_bytes <= QUEUED_BYTES);
+        runs.push(metrics);
+    }
+    // ... and merged state per partition is the same for 50 tasks and for 500.
+    let (small, large) = (&runs[0], &runs[1]);
+    for (a, b) in small.partitions.iter().zip(&large.partitions) {
+        assert_eq!(a.peak_groups, b.peak_groups);
+        assert_eq!(a.peak_distinct_values, b.peak_distinct_values);
+        assert_eq!(a.peak_state_bytes, b.peak_state_bytes);
+        assert_eq!(b.input_slices, 10 * a.input_slices);
+    }
+    assert_eq!(large.max_reducer_groups(), small.max_reducer_groups());
 }

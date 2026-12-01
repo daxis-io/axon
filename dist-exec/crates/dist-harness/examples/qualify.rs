@@ -274,6 +274,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             metrics.max_partition_distinct_values(),
             elapsed.as_millis()
         );
+        println!(
+            "  exchange slices={} bytes={} peak_queued_slices={} peak_queued_bytes={}",
+            metrics.exchange.slices,
+            metrics.exchange.bytes,
+            metrics.exchange.peak_queued_slices,
+            metrics.exchange.peak_queued_bytes
+        );
         println!("  partition_peak_groups={peak_groups:?}");
         println!("  partition_peak_distinct_values={peak_distinct:?}");
     }

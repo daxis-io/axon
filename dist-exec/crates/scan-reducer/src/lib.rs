@@ -7,9 +7,10 @@ mod partitioned;
 mod v2;
 
 pub use partitioned::{
-    concatenate_partitions, PartitionMetrics, PartitionReducer, PartitionedReducer, ReducerLimits,
+    concatenate_partitions, PartitionLedger, PartitionMetrics, PartitionReducer,
+    PartitionedReducer, ReducerLimits,
 };
-pub use v2::{finalize_aggregates_v2, GroupReducerV2};
+pub use v2::{finalize_aggregates_v2, group_state_bytes, slice_bytes, GroupReducerV2};
 
 use axon_scan_task::{
     LeafErrorV1, LeafPayloadV1, LeafPayloadV2, LeafResultV1, LeafResultV2, ValidationError,

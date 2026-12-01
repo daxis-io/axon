@@ -1,25 +1,30 @@
 //! Local bounded fan-out. Native placements use the same native leaf in milestone 1.
 //!
 //! Version 1 plans reduce every task's groups in one [`GroupReducer`]. Version 2 plans with
-//! `output_partitions` reduce through a [`PartitionedReducer`]: each task is accounted for once,
-//! its partition slices are queued per partition, and the partitions are then reduced and
-//! finalized concurrently (at most `HarnessOptions.reducer_concurrency` at a time), each holding
-//! only its own groups, and concatenated.
+//! `output_partitions` reduce through hash partitions: a [`PartitionLedger`] accounts for each
+//! task exactly once, and each accepted slice crosses a bounded exchange (at most
+//! `HarnessOptions.max_queued_slices` slices and `max_queued_bytes` bytes queued, with
+//! backpressure) to its partition's reducer, which merges it at once. Partition reducers run on
+//! at most `reducer_concurrency` threads, each holding only its own groups under its own caps;
+//! they finalize independently and are concatenated.
+mod exchange;
+
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema};
 use axon_scan_coordinator::{plan_scan, Placement, ScanRequest};
 use axon_scan_leaf::{IoError, ObjectStoreRangeReader, RangeFuture, RangeReader, SystemClock};
 use axon_scan_reducer::{
     concatenate_partitions, concatenate_rows, finalize_aggregates, finalize_aggregates_v2,
-    GroupReducer, GroupReducerV2, PartitionMetrics, PartitionReducer, PartitionedReducer,
-    ReduceError, Reducer, ReducerLimits,
+    GroupReducer, GroupReducerV2, PartitionLedger, PartitionMetrics, PartitionedReducer, Reducer,
+    ReducerLimits,
 };
 use axon_scan_task::{
     LeafErrorKindV1, LeafMetricsV1, LeafPayloadV1, LeafPayloadV2, LeafResult, PartialAggSpecV1,
-    PartialAggSpecV2, ScanTask,
+    ScanTask,
 };
 use delta_kernel::{engine::arrow_conversion::TryIntoArrow, Snapshot};
 use delta_kernel_default_engine::{storage::store_from_url, DefaultEngineBuilder};
+pub use exchange::ExchangeMetrics;
 use futures::{stream, StreamExt};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -35,8 +40,13 @@ pub struct HarnessOptions {
     pub max_retries: u32,
     pub native_max_buffered_bytes: u64,
     pub fault_injection: FaultInjection,
-    /// Partition reductions that run at once (version 2 partitioned plans).
+    /// Partition reducer threads (version 2 partitioned plans).
     pub reducer_concurrency: usize,
+    /// Most partition slices queued between acceptance and merge.
+    pub max_queued_slices: usize,
+    /// Most bytes ([`axon_scan_reducer::group_state_bytes`] units) queued between acceptance and
+    /// merge; a single larger slice is admitted only into an otherwise byte-empty queue.
+    pub max_queued_bytes: u64,
 }
 impl Default for HarnessOptions {
     fn default() -> Self {
@@ -46,6 +56,8 @@ impl Default for HarnessOptions {
             native_max_buffered_bytes: 256 << 20,
             fault_injection: FaultInjection::default(),
             reducer_concurrency: 4,
+            max_queued_slices: 64,
+            max_queued_bytes: 64 << 20,
         }
     }
 }
@@ -62,6 +74,8 @@ pub struct Metrics {
     pub contract_version: u32,
     /// One entry per partition, in partition order, for partitioned plans; empty otherwise.
     pub partitions: Vec<PartitionMetrics>,
+    /// The partition exchange, for partitioned plans.
+    pub exchange: ExchangeMetrics,
     /// Groups the one reducer held, for unpartitioned aggregate plans.
     pub reducer_groups: u64,
 }
@@ -107,12 +121,16 @@ enum Reduction {
         tasks: Reducer<axon_scan_task::LeafResultV2>,
         groups: GroupReducerV2,
     },
-    Partitioned(PartitionedReducer),
+    Partitioned {
+        ledger: PartitionLedger,
+        exchange: exchange::Exchange,
+    },
 }
 
 impl Reduction {
-    /// Accounts for one delivery exactly once and merges (or queues) its payload.
-    fn add(&mut self, result: LeafResult) -> Result<(), HarnessError> {
+    /// Accounts for one delivery exactly once and merges its payload (partitioned slices cross
+    /// the bounded exchange). Returns `false` once a partition reducer has failed.
+    async fn add(&mut self, result: LeafResult) -> Result<bool, HarnessError> {
         let mismatch = || HarnessError::Execution("result version differs from the plan".into());
         match (self, result) {
             (Reduction::V1 { tasks, groups }, LeafResult::V1(result)) => {
@@ -121,7 +139,7 @@ impl Reduction {
                 if let Some(groups) = groups {
                     // A released task's duplicate has no payload left to merge.
                     let Some(payload) = tasks.take_payload(&task_id) else {
-                        return Ok(());
+                        return Ok(true);
                     };
                     let LeafPayloadV1::PartialAggregates { groups: partial } = payload else {
                         return Err(HarnessError::Execution("expected aggregate payload".into()));
@@ -130,13 +148,13 @@ impl Reduction {
                         groups.add(group)?;
                     }
                 }
-                Ok(())
+                Ok(true)
             }
             (Reduction::V2 { tasks, groups }, LeafResult::V2(result)) => {
                 let task_id = result.task_id.clone();
                 tasks.add(result)?;
                 let Some(payload) = tasks.take_payload(&task_id) else {
-                    return Ok(());
+                    return Ok(true);
                 };
                 let LeafPayloadV2::PartialAggregates { groups: partial } = payload else {
                     return Err(HarnessError::Execution("expected aggregate payload".into()));
@@ -144,44 +162,19 @@ impl Reduction {
                 for group in partial {
                     groups.add(group)?;
                 }
-                Ok(())
+                Ok(true)
             }
-            (Reduction::Partitioned(reducer), LeafResult::V2(result)) => Ok(reducer.add(result)?),
+            (Reduction::Partitioned { ledger, exchange }, LeafResult::V2(result)) => {
+                for slice in ledger.accept(result)? {
+                    if !exchange.send(slice).await? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
             _ => Err(mismatch()),
         }
     }
-}
-
-/// One finalized partition.
-type Reduced = Result<(RecordBatch, PartitionMetrics), ReduceError>;
-
-/// Reduces and finalizes partitions on at most `concurrency` threads, returning batches and
-/// metrics in partition order. Partitions are independent, so any order and overlap is valid.
-fn reduce_partitions(
-    parts: Vec<PartitionReducer>,
-    input: Arc<Schema>,
-    spec: &PartialAggSpecV2,
-    concurrency: usize,
-) -> Result<Vec<(RecordBatch, PartitionMetrics)>, ReduceError> {
-    use std::sync::Mutex;
-    let n = parts.len();
-    let queue = Mutex::new(parts.into_iter().enumerate().rev().collect::<Vec<_>>());
-    let done: Mutex<Vec<Option<Reduced>>> = Mutex::new((0..n).map(|_| None).collect());
-    std::thread::scope(|scope| {
-        for _ in 0..concurrency.clamp(1, n.max(1)) {
-            scope.spawn(|| loop {
-                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).pop();
-                let Some((index, part)) = next else { break };
-                let reduced = part.finalize(input.clone(), spec);
-                done.lock().unwrap_or_else(|e| e.into_inner())[index] = Some(reduced);
-            });
-        }
-    });
-    done.into_inner()
-        .unwrap_or_else(|e| e.into_inner())
-        .into_iter()
-        .map(|r| r.unwrap_or(Err(ReduceError::IncompatibleState)))
-        .collect()
 }
 
 struct FailOnce<'a> {
@@ -257,15 +250,29 @@ pub async fn run_query(
             tasks: Reducer::new(&request.query_id, ids),
             groups: GroupReducerV2::new(max_groups, limits.max_distinct_values),
         },
-        (_, Some(n)) => Reduction::Partitioned(PartitionedReducer::new(
-            &request.query_id,
-            ids,
-            n,
-            ReducerLimits {
+        (_, Some(n)) => {
+            let spec = request
+                .aggregate
+                .clone()
+                .ok_or_else(|| HarnessError::Execution("missing aggregate".into()))?;
+            let reducer_limits = ReducerLimits {
                 max_groups: limits.max_groups,
                 max_distinct_values: limits.max_distinct_values,
-            },
-        )?),
+            };
+            let (ledger, parts) =
+                PartitionedReducer::new(&request.query_id, ids, n, reducer_limits)?.into_parts();
+            Reduction::Partitioned {
+                ledger,
+                exchange: exchange::Exchange::start(
+                    parts,
+                    options.reducer_concurrency,
+                    input.clone(),
+                    spec,
+                    options.max_queued_slices,
+                    options.max_queued_bytes,
+                )?,
+            }
+        }
     };
     let mut metrics = Metrics {
         tasks: plan.tasks.len() as u64,
@@ -331,13 +338,23 @@ pub async fn run_query(
         }
         attempts.push(result.metrics().clone());
         accumulate(&mut metrics, &attempts, retries)?;
+        let mut deliveries = vec![result.clone()];
         if duplicate {
-            reduction.add(result.clone())?;
+            deliveries.push(result.clone());
         }
-        let late_result = late.then(|| result.clone());
-        reduction.add(result)?;
-        if let Some(result) = late_result {
-            reduction.add(result)?;
+        if late {
+            deliveries.push(result);
+        }
+        let mut running = true;
+        for delivery in deliveries {
+            running = reduction.add(delivery).await?;
+            if !running {
+                break;
+            }
+        }
+        if !running {
+            // A partition reducer failed; `finish` below reports why.
+            break;
         }
     }
     let batch = match reduction {
@@ -378,13 +395,11 @@ pub async fn run_query(
             metrics.reducer_groups = groups.len() as u64;
             finalize_aggregates_v2(input, spec, groups.into_groups())?
         }
-        Reduction::Partitioned(reducer) => {
-            let spec = request
-                .aggregate
-                .as_ref()
-                .ok_or_else(|| HarnessError::Execution("missing aggregate".into()))?;
-            let parts = reducer.finish()?;
-            let reduced = reduce_partitions(parts, input, spec, options.reducer_concurrency)?;
+        Reduction::Partitioned { ledger, exchange } => {
+            // A partition reducer's own error comes first; then every task must be accounted for.
+            let (reduced, exchange) = exchange.finish().await?;
+            ledger.finish()?;
+            metrics.exchange = exchange;
             let schema = reduced
                 .first()
                 .map(|(batch, _)| batch.schema())

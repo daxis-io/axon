@@ -18,7 +18,60 @@ pub struct GroupReducerV2 {
     max_groups: usize,
     max_distinct_values: u64,
     distinct_values: u64,
+    /// [`group_state_bytes`] of every held group.
+    state_bytes: u64,
     groups: BTreeMap<Vec<u8>, GroupStateV2>,
+}
+
+/// Charged per group, and per key, state or distinct value inside it, by [`group_state_bytes`].
+const STATE_GROUP_BYTES: u64 = 64;
+const STATE_VALUE_BYTES: u64 = 32;
+
+fn scalar_bytes(v: &ScalarV1) -> u64 {
+    STATE_VALUE_BYTES
+        + match v {
+            ScalarV1::Utf8(s) | ScalarV1::Binary(s) => s.len() as u64,
+            ScalarV1::Decimal128 { value, .. } => value.len() as u64,
+            ScalarV1::TimestampMicros { tz: Some(tz), .. } => tz.len() as u64,
+            _ => 0,
+        }
+}
+
+fn sum_bytes(v: &Option<SumValueV2>) -> u64 {
+    STATE_VALUE_BYTES
+        + match v {
+            Some(SumValueV2::Decimal128 { value, .. } | SumValueV2::Decimal256 { value, .. }) => {
+                value.len() as u64
+            }
+            _ => 0,
+        }
+}
+
+/// The bytes a group state is accounted as holding: a fixed proxy (64 per group, 32 per key,
+/// state or distinct value, plus their text bytes), the same on every target. Reducers report
+/// merged state and the exchange its queued slices in these units.
+pub fn group_state_bytes(group: &GroupStateV2) -> u64 {
+    let keys: u64 = group.keys.iter().map(scalar_bytes).sum();
+    let states: u64 = group
+        .states
+        .iter()
+        .map(|s| match s {
+            AggStateV2::Count(_) => STATE_VALUE_BYTES,
+            AggStateV2::Sum(v) | AggStateV2::Avg { sum: v, .. } => sum_bytes(v),
+            AggStateV2::Min(v) | AggStateV2::Max(v) => {
+                STATE_VALUE_BYTES + v.as_ref().map_or(0, scalar_bytes)
+            }
+            AggStateV2::CountDistinct { values } => {
+                STATE_VALUE_BYTES + values.iter().map(scalar_bytes).sum::<u64>()
+            }
+        })
+        .sum();
+    STATE_GROUP_BYTES + keys + states
+}
+
+/// [`group_state_bytes`] of a slice of groups.
+pub fn slice_bytes(groups: &[GroupStateV2]) -> u64 {
+    groups.iter().map(group_state_bytes).sum()
 }
 
 impl GroupReducerV2 {
@@ -27,8 +80,14 @@ impl GroupReducerV2 {
             max_groups,
             max_distinct_values,
             distinct_values: 0,
+            state_bytes: 0,
             groups: BTreeMap::new(),
         }
+    }
+
+    /// [`group_state_bytes`] of the held groups.
+    pub fn state_bytes(&self) -> u64 {
+        self.state_bytes
     }
 
     /// Groups held.
@@ -67,7 +126,10 @@ impl GroupReducerV2 {
                 .collect::<Result<Vec<_>, _>>()?;
             let total = self.checked_distinct(added)?;
             if let Some(existing) = self.groups.get_mut(&key) {
+                let before = group_state_bytes(existing);
                 existing.states = merged;
+                let after = group_state_bytes(existing);
+                self.state_bytes = self.state_bytes - before + after;
             }
             self.distinct_values = total;
         } else {
@@ -83,6 +145,7 @@ impl GroupReducerV2 {
                 })
                 .sum();
             self.distinct_values = self.checked_distinct(added)?;
+            self.state_bytes += group_state_bytes(&group);
             self.groups.insert(key, group);
         }
         Ok(())
