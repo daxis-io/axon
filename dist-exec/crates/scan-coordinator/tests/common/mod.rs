@@ -17,8 +17,18 @@ use object_store::{
 };
 use serde_json::{json, Value};
 
+/// `dir` with every symlink resolved. The planner emits canonical local roots, so tests build
+/// paths from canonical bases and pass whether or not the checkout or `CARGO_TARGET_TMPDIR` sits
+/// below a symlinked ancestor (e.g. macOS `/tmp` -> `/private/tmp`).
+pub fn canonical_dir(dir: &str) -> std::path::PathBuf {
+    std::fs::canonicalize(dir).unwrap_or_else(|e| panic!("{dir}: {e}"))
+}
+
 pub fn table_path(name: &str) -> String {
-    format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))
+    format!(
+        "{}/tests/data/{name}",
+        canonical_dir(env!("CARGO_MANIFEST_DIR")).display()
+    )
 }
 
 /// `raw` (an `add.path`) resolved against a plan's table root, as tasks carry it.
@@ -67,8 +77,7 @@ pub fn add_action(path: &str, size: u64, stats: Option<&str>, dv: Option<Value>)
 
 /// Where [`temp_table`] creates the table called `name`.
 pub fn temp_dir(name: &str) -> std::path::PathBuf {
-    std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("{name}-{}", std::process::id()))
+    canonical_dir(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()))
 }
 
 /// Recursively copies the committed table `table` into `dst` (created fresh).
