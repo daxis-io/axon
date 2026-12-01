@@ -1,3 +1,4 @@
+mod server;
 use axon_native_executor::{app, validate_prefix, Config};
 use axon_scan_leaf::ObjectStoreRangeReader;
 use object_store::aws::AmazonS3Builder;
@@ -105,41 +106,35 @@ async fn main() -> Result<(), Box<dyn Error>> {
     .map_err(|_| "listener bind failed")?;
     let max_connections: usize = setting("MAX_CONNECTIONS", 1024)?;
     let header_timeout: u64 = setting("HEADER_TIMEOUT_MS", 10_000)?;
-    let drain_timeout: u64 = setting("SHUTDOWN_DRAIN_MS", 30_000)?;
+    let drain_timeout: u64 = setting(
+        "SHUTDOWN_DRAIN_MS",
+        config.timeout.as_millis().min(u64::MAX as u128) as u64,
+    )?;
     if max_connections == 0 || header_timeout == 0 || drain_timeout == 0 {
         return Err("invalid connection limits".into());
     }
-    let gate = Arc::new(tokio::sync::Semaphore::new(max_connections));
     let router = app(Arc::new(config));
-    let mut tasks = tokio::task::JoinSet::new();
-    let signal = shutdown();
-    tokio::pin!(signal);
-    loop {
-        tokio::select! {
-            _ = &mut signal => break,
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
-            accepted = listener.accept() => {
-                let (stream, _) = accepted?;
-                let Ok(permit) = gate.clone().try_acquire_owned() else { continue; };
-                let service = hyper_util::service::TowerToHyperService::new(router.clone());
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    let mut builder = hyper::server::conn::http1::Builder::new();
-                    builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_millis(header_timeout));
-                    let _ = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service).await;
-                });
+    let log_scans = env::var("LEAF_LOG_LEVEL").is_ok_and(|v| v == "debug");
+    let router = router.layer(axum::middleware::from_fn(
+        move |request: axum::extract::Request, next: axum::middleware::Next| async move {
+            let scan =
+                request.uri().path() == "/scan" && request.method() == axum::http::Method::POST;
+            let response = next.run(request).await;
+            if log_scans && scan && response.status().is_success() {
+                eprintln!("scan completed");
             }
-        }
-    }
-    if tokio::time::timeout(Duration::from_millis(drain_timeout), async {
-        while tasks.join_next().await.is_some() {}
-    })
-    .await
-    .is_err()
-    {
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-    }
+            response
+        },
+    ));
+    server::serve(
+        listener,
+        router,
+        shutdown(),
+        max_connections,
+        Duration::from_millis(header_timeout),
+        Duration::from_millis(drain_timeout),
+    )
+    .await;
     Ok(())
 }
 
@@ -153,5 +148,217 @@ async fn shutdown() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod server_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn accept_error_does_not_stop_server() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, signal) = tokio::sync::oneshot::channel();
+        let acceptor = server::FailOnce::new(listener);
+        let task = tokio::spawn(server::serve(
+            acceptor,
+            axum::Router::new().route("/", axum::routing::get(|| async { "ok" })),
+            async {
+                let _ = signal.await;
+            },
+            1,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        ));
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200"));
+        stop.send(()).unwrap();
+        task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn shutdown_closes_listener_and_keepalive_but_drains_inflight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = axum::Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/hold",
+                axum::routing::get({
+                    let started = started.clone();
+                    let release = release.clone();
+                    let calls = calls.clone();
+                    move || {
+                        let started = started.clone();
+                        let release = release.clone();
+                        let calls = calls.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            started.notify_one();
+                            release.notified().await;
+                            "finished"
+                        }
+                    }
+                }),
+            );
+        let (stop, signal) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server::serve(
+            listener,
+            router,
+            async {
+                let _ = signal.await;
+            },
+            4,
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        ));
+        let mut idle = tokio::net::TcpStream::connect(addr).await.unwrap();
+        idle.write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0; 1024];
+        let mut initial = Vec::new();
+        while !initial.ends_with(b"\r\n\r\nok") {
+            let n = tokio::time::timeout(Duration::from_secs(1), idle.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_ne!(n, 0);
+            initial.extend_from_slice(&buf[..n]);
+        }
+        assert!(std::str::from_utf8(&initial)
+            .unwrap()
+            .starts_with("HTTP/1.1 200"));
+        let mut inflight = tokio::net::TcpStream::connect(addr).await.unwrap();
+        inflight
+            .write_all(b"GET /hold HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        started.notified().await;
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if tokio::net::TcpStream::connect(addr).await.is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let _ = idle
+            .write_all(b"GET /hold HTTP/1.1\r\nhost: localhost\r\n\r\n")
+            .await;
+        let n = tokio::time::timeout(Duration::from_secs(1), idle.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert_eq!(n, 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        release.notify_one();
+        let n = tokio::time::timeout(Duration::from_secs(1), inflight.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 200"));
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn connection_cap_and_header_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, signal) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server::serve(
+            listener,
+            axum::Router::new().route("/", axum::routing::get(|| async { "ok" })),
+            async {
+                let _ = signal.await;
+            },
+            1,
+            Duration::from_millis(250),
+            Duration::from_secs(1),
+        ));
+        let mut first = tokio::net::TcpStream::connect(addr).await.unwrap();
+        first.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
+        let mut second = tokio::net::TcpStream::connect(addr).await.unwrap();
+        second
+            .write_all(b"GET / HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0; 1024];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), second.read(&mut buf))
+                .await
+                .is_err()
+        );
+        let n = tokio::time::timeout(Duration::from_secs(2), first.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap_or(0);
+        assert!(
+            n == 0
+                || !std::str::from_utf8(&buf[..n])
+                    .unwrap()
+                    .starts_with("HTTP/1.1 200")
+        );
+        let n = tokio::time::timeout(Duration::from_secs(2), second.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 200"));
+        stop.send(()).unwrap();
+        task.await.unwrap();
+    }
+    #[tokio::test]
+    async fn header_timeout_closes_silent_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, signal) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(server::serve(
+            listener,
+            axum::Router::new(),
+            async {
+                let _ = signal.await;
+            },
+            1,
+            Duration::from_millis(250),
+            Duration::from_secs(1),
+        ));
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut buf = [0; 1024];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .expect("silent connection was not closed")
+            .unwrap_or(0);
+        assert!(
+            n == 0
+                || !std::str::from_utf8(&buf[..n])
+                    .unwrap()
+                    .starts_with("HTTP/1.1 200")
+        );
+        stop.send(()).unwrap();
+        task.await.unwrap();
     }
 }

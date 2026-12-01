@@ -180,7 +180,8 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
             .saturating_sub(start.elapsed())
             .as_millis()
             .min(u64::MAX as u128) as u64;
-        let remaining = remaining.saturating_sub((remaining / 2).min(100));
+        let grace = (remaining / 10).clamp(100, 2_000).min(remaining / 2);
+        let remaining = remaining.saturating_sub(grace);
         if remaining == 0 {
             return error(StatusCode::SERVICE_UNAVAILABLE, "lease_expired");
         }
@@ -199,10 +200,7 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
         )
         .await
         {
-            Ok(result) => {
-                eprintln!("scan completed");
-                Json(result).into_response()
-            }
+            Ok(result) => Json(result).into_response(),
             Err(TaskRejected::UnsupportedVersion(_)) => {
                 error(StatusCode::BAD_REQUEST, "unsupported_contract_version")
             }

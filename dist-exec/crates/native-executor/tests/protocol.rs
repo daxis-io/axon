@@ -146,18 +146,22 @@ async fn saturation_returns_busy_and_client_retries() {
     let mut held = tokio::net::TcpStream::connect(addr).await.unwrap();
     held.write_all(b"POST /scan HTTP/1.1\r\nhost: localhost\r\nx-leaf-shared-secret: secret\r\ncontent-length: 100\r\n\r\n{").await.unwrap();
     // A held, incomplete request occupies the only permit; probe until it is observed.
-    let response = loop {
-        let response = reqwest::Client::new()
-            .post(format!("http://{addr}/scan"))
-            .header("x-leaf-shared-secret", "secret")
-            .send()
-            .await
-            .unwrap();
-        if response.status() == 503 {
-            break response;
+    let response = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let response = reqwest::Client::new()
+                .post(format!("http://{addr}/scan"))
+                .header("x-leaf-shared-secret", "secret")
+                .send()
+                .await
+                .unwrap();
+            if response.status() == 503 {
+                break response;
+            }
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
-    };
+    })
+    .await
+    .expect("server never became saturated");
     seen.notified().await;
     assert_eq!(response.headers()["retry-after"], "1");
     assert_eq!(
@@ -187,13 +191,19 @@ async fn expired_scan_deadline_returns_limit_exceeded() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(axum::serve(listener, app(Arc::new(config))).into_future());
-    let client =
-        axon_leaf_client::LeafClient::new(vec![format!("http://{addr}")], "secret".into(), 1)
-            .unwrap();
     let mut task = fixture();
     task.files = vec![task.files[0].clone(); 1000];
     task.limits.deadline_ms = 1;
-    let result = client.execute(&task).await.unwrap();
+    let result: axon_scan_task::LeafResultV1 = reqwest::Client::new()
+        .post(format!("http://{addr}/scan"))
+        .header("x-leaf-shared-secret", "secret")
+        .json(&task)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
     let error = result.outcome.unwrap_err();
     assert_eq!(error.kind, axon_scan_task::LeafErrorKindV1::LimitExceeded);
     assert!(error.message.contains("deadline"), "{}", error.message);
@@ -549,5 +559,139 @@ async fn non_utf8_secret_header_returns_invalid_json() {
     .unwrap();
     let response = std::str::from_utf8(&response[..n]).unwrap();
     assert!(response.starts_with("HTTP/1.1 400"), "{response:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn chunked_body_over_limit_returns_413() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut config = Config::new(
+        "secret".into(),
+        axon_scan_leaf::ObjectStoreRangeReader::local(),
+        fixture().table.root_uri,
+    );
+    config.max_body_bytes = 5;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(axum::serve(listener, app(Arc::new(config))).into_future());
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stream.write_all(b"POST /scan HTTP/1.1\r\nhost: localhost\r\nx-leaf-shared-secret: secret\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n").await.unwrap();
+    let mut response = [0; 1024];
+    let n = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        stream.read(&mut response),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(std::str::from_utf8(&response[..n])
+        .unwrap()
+        .starts_with("HTTP/1.1 413"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn client_sends_remaining_budget_after_retry() {
+    use axum::{routing::post, Json, Router};
+    let task = fixture();
+    let result = axon_scan_leaf::execute_task(
+        &task,
+        &axon_scan_leaf::ObjectStoreRangeReader::local(),
+        &axon_scan_leaf::SystemClock::default(),
+    )
+    .await
+    .unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = seen.clone();
+    let router = Router::new().route(
+        "/scan",
+        post(move |Json(task): Json<axon_scan_task::ScanTaskV1>| {
+            let seen = captured.clone();
+            let result = result.clone();
+            async move {
+                let first = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(task.limits.deadline_ms);
+                    seen.len() == 1
+                };
+                if first {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        [("retry-after", "0")],
+                        Json(serde_json::json!({"error":"busy"})),
+                    )
+                } else {
+                    (
+                        axum::http::StatusCode::OK,
+                        [("retry-after", "0")],
+                        Json(serde_json::to_value(result).unwrap()),
+                    )
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(axum::serve(listener, router).into_future());
+    let client =
+        axon_leaf_client::LeafClient::new(vec![format!("http://{addr}")], "secret".into(), 1)
+            .unwrap();
+    assert!(client.execute(&task).await.unwrap().outcome.is_ok());
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1] < seen[0], "{seen:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn client_pool_wait_respects_remaining_deadline() {
+    use axum::{routing::post, Json, Router};
+    let task = fixture();
+    let result = axon_scan_leaf::execute_task(
+        &task,
+        &axon_scan_leaf::ObjectStoreRangeReader::local(),
+        &axon_scan_leaf::SystemClock::default(),
+    )
+    .await
+    .unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let notify = entered.clone();
+    let hold = release.clone();
+    let router = Router::new().route(
+        "/scan",
+        post(move || {
+            let notify = notify.clone();
+            let hold = hold.clone();
+            let result = result.clone();
+            async move {
+                notify.notify_one();
+                hold.notified().await;
+                Json(result)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(axum::serve(listener, router).into_future());
+    let client = Arc::new(
+        axon_leaf_client::LeafClient::new(vec![format!("http://{addr}")], "secret".into(), 1)
+            .unwrap(),
+    );
+    let c = client.clone();
+    let t = task.clone();
+    let first = tokio::spawn(async move { c.execute(&t).await });
+    entered.notified().await;
+    let mut waiting = task;
+    waiting.limits.deadline_ms = 50;
+    assert!(matches!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), client.execute(&waiting))
+            .await
+            .unwrap(),
+        Err(axon_leaf_client::ClientError::Deadline)
+    ));
+    release.notify_one();
+    assert!(first.await.unwrap().unwrap().outcome.is_ok());
     server.abort();
 }

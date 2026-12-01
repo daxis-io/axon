@@ -14,7 +14,7 @@ object_store = { workspace = true, features = ["aws"] }
 subtle = "2.6"
 futures.workspace = true
 hyper = { version = "1", features = ["server", "http1"] }
-hyper-util = { version = "0.1", features = ["tokio", "service"] }
+hyper-util = { version = "0.1", features = ["tokio", "service", "server-graceful"] }
 
 [dev-dependencies]
 axon-leaf-client = { path = "../leaf-client" }
