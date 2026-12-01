@@ -4,7 +4,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use axon_scan_reducer::{
-    GroupReducerV2, PartitionedReducer, ReduceError, ReducerLimits, ReducibleResult,
+    GroupReducerV2, PartitionedReducer, PayloadShape, ReduceError, Reducer, ReducerLimits,
+    ReducibleResult,
 };
 use axon_scan_task::{
     partition_of, AggStateV2, GroupStateV2, LeafMetricsV1, LeafPayloadV1, LeafPayloadV2,
@@ -240,4 +241,63 @@ fn streamed_digests_equal_the_buffered_digests() {
         <axon_scan_task::LeafResultV1 as ReducibleResult>::digest(&v1).unwrap(),
         expected.finalize()
     );
+}
+
+#[test]
+fn wrong_shape_payloads_are_rejected_before_validation_or_digest() {
+    // 8 MB of valid, canonical base64 rows sent to a partitioned reducer.
+    let rows = "AAAA".repeat(2_000_000);
+    let mut ipc = partitioned("a", 0, 4, vec![]);
+    ipc.outcome = Ok(LeafPayloadV2::ArrowIpc {
+        base64: rows.clone(),
+    });
+    ipc.validate().unwrap();
+    let caps = ReducerLimits {
+        max_groups: 10,
+        max_distinct_values: 10,
+    };
+    let mut p = PartitionedReducer::new("q", ["a", "b"], 4, caps).unwrap();
+    let (outcome, peak) = peak_allocation(|| p.add(ipc));
+    eprintln!("8 MB ArrowIpc payload to PartitionedReducer::add: peak {peak} bytes");
+    assert!(matches!(outcome, Err(ReduceError::IncompatibleState)));
+    assert!(peak < 1 << 10, "allocated {peak} bytes");
+    // Like every rejected delivery, a wrong-shape delivery poisons the reducer.
+    assert!(p.metrics().iter().all(|m| m.input_slices == 0));
+    let ok = partitioned("b", 0, 4, vec![keyed_group(2, 0..3)]);
+    assert!(matches!(p.add(ok), Err(ReduceError::PreviousFailure)));
+    assert!(matches!(p.finish(), Err(ReduceError::PreviousFailure)));
+
+    // A version 1 aggregate reducer that expects aggregates rejects rows the same way.
+    let v1 = axon_scan_task::LeafResultV1 {
+        contract_version: axon_scan_task::CONTRACT_VERSION,
+        query_id: "q".into(),
+        task_id: "a".into(),
+        attempt: 0,
+        outcome: Ok(LeafPayloadV1::ArrowIpc {
+            base64: rows.clone(),
+        }),
+        metrics: LeafMetricsV1 {
+            rows_read: 0,
+            rows_after_dv: 0,
+            rows_after_filter: 0,
+            bytes_fetched: 0,
+            row_groups_read: 0,
+            peak_buffered_bytes: 0,
+        },
+    };
+    let mut r = Reducer::new("q", ["a"]).expect_shape(PayloadShape::Aggregates);
+    let delivery = v1.clone();
+    let (outcome, peak) = peak_allocation(|| r.add(delivery));
+    eprintln!("8 MB ArrowIpc payload to a v1 aggregate Reducer: peak {peak} bytes");
+    assert!(matches!(outcome, Err(ReduceError::IncompatibleState)));
+    assert!(peak < 1 << 10, "allocated {peak} bytes");
+    assert!(r.finish().is_err());
+
+    // A rows reducer accepts it, and canonical-base64 validation no longer copies it.
+    let mut r = Reducer::new("q", ["a"]).expect_shape(PayloadShape::Rows);
+    let (outcome, peak) = peak_allocation(|| r.add(v1));
+    eprintln!("8 MB ArrowIpc payload accepted by a v1 rows Reducer: peak {peak} bytes");
+    outcome.unwrap();
+    assert!(peak < 1 << 10, "allocated {peak} bytes");
+    assert_eq!(r.finish().unwrap().len(), 1);
 }

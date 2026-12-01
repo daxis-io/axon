@@ -15,8 +15,8 @@ use axon_scan_coordinator::{plan_scan, Placement, ScanRequest};
 use axon_scan_leaf::{IoError, ObjectStoreRangeReader, RangeFuture, RangeReader, SystemClock};
 use axon_scan_reducer::{
     concatenate_partitions, concatenate_rows, finalize_aggregates, finalize_aggregates_v2,
-    GroupReducer, GroupReducerV2, PartitionLedger, PartitionMetrics, PartitionedReducer, Reducer,
-    ReducerLimits,
+    GroupReducer, GroupReducerV2, PartitionLedger, PartitionMetrics, PartitionedReducer,
+    PayloadShape, Reducer, ReducerLimits,
 };
 use axon_scan_task::{
     LeafErrorKindV1, LeafMetricsV1, LeafPayloadV1, LeafPayloadV2, LeafResult, PartialAggSpecV1,
@@ -240,14 +240,21 @@ pub async fn run_query(
     let max_groups = usize::try_from(limits.max_groups).unwrap_or(usize::MAX);
     let mut reduction = match (plan.contract_version, request.output_partitions) {
         (1, _) => Reduction::V1 {
-            tasks: Reducer::new(&request.query_id, ids),
+            // A delivery of the wrong shape is rejected before validation (see `expect_shape`).
+            tasks: Reducer::new(&request.query_id, ids).expect_shape(
+                if request.aggregate.is_some() {
+                    PayloadShape::Aggregates
+                } else {
+                    PayloadShape::Rows
+                },
+            ),
             groups: request
                 .aggregate
                 .as_ref()
                 .map(|_| GroupReducer::new(max_groups)),
         },
         (_, None) => Reduction::V2 {
-            tasks: Reducer::new(&request.query_id, ids),
+            tasks: Reducer::new(&request.query_id, ids).expect_shape(PayloadShape::Aggregates),
             groups: GroupReducerV2::new(max_groups, limits.max_distinct_values),
         },
         (_, Some(n)) => {

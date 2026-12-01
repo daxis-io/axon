@@ -49,9 +49,22 @@ pub enum ReduceError {
     WrongPartition { partition: u32, expected: u32 },
 }
 
+/// The shape of a successful payload, for [`Reducer::expect_shape`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PayloadShape {
+    /// `ArrowIpc` rows.
+    Rows,
+    /// Unpartitioned `PartialAggregates`.
+    Aggregates,
+    /// `PartitionedAggregates` (version 2).
+    PartitionedAggregates,
+}
+
 /// A versioned leaf result whose payload a [`Reducer`] accounts for exactly once.
 pub trait ReducibleResult {
     type Payload;
+    /// The shape of a successful payload; `None` for a failed outcome.
+    fn payload_shape(&self) -> Option<PayloadShape>;
     fn validate(&self) -> Result<(), ValidationError>;
     fn query_id(&self) -> &str;
     fn task_id(&self) -> &str;
@@ -64,6 +77,13 @@ pub trait ReducibleResult {
 
 impl ReducibleResult for LeafResultV1 {
     type Payload = LeafPayloadV1;
+    fn payload_shape(&self) -> Option<PayloadShape> {
+        match &self.outcome {
+            Ok(LeafPayloadV1::ArrowIpc { .. }) => Some(PayloadShape::Rows),
+            Ok(LeafPayloadV1::PartialAggregates { .. }) => Some(PayloadShape::Aggregates),
+            Err(_) => None,
+        }
+    }
     fn validate(&self) -> Result<(), ValidationError> {
         LeafResultV1::validate(self)
     }
@@ -86,6 +106,16 @@ impl ReducibleResult for LeafResultV1 {
 
 impl ReducibleResult for LeafResultV2 {
     type Payload = LeafPayloadV2;
+    fn payload_shape(&self) -> Option<PayloadShape> {
+        match &self.outcome {
+            Ok(LeafPayloadV2::ArrowIpc { .. }) => Some(PayloadShape::Rows),
+            Ok(LeafPayloadV2::PartialAggregates { .. }) => Some(PayloadShape::Aggregates),
+            Ok(LeafPayloadV2::PartitionedAggregates { .. }) => {
+                Some(PayloadShape::PartitionedAggregates)
+            }
+            Err(_) => None,
+        }
+    }
     fn validate(&self) -> Result<(), ValidationError> {
         LeafResultV2::validate(self)
     }
@@ -134,6 +164,8 @@ pub struct Reducer<R: ReducibleResult = LeafResultV1> {
     results: BTreeMap<String, R::Payload>,
     released: BTreeMap<String, blake3::Hash>,
     failed: bool,
+    /// When set, a successful payload of another shape is rejected before validation.
+    shape: Option<PayloadShape>,
 }
 
 impl<R: ReducibleResult> Reducer<R> {
@@ -148,6 +180,7 @@ impl<R: ReducibleResult> Reducer<R> {
             results: BTreeMap::new(),
             released: BTreeMap::new(),
             failed: false,
+            shape: None,
         }
     }
 
@@ -157,7 +190,20 @@ impl<R: ReducibleResult> Reducer<R> {
         outcome
     }
 
+    /// Accepts only successful payloads of `shape`: any other successful payload is
+    /// `IncompatibleState`, rejected before validation or digesting so its size costs nothing.
+    /// Failed outcomes are handled as before.
+    pub fn expect_shape(mut self, shape: PayloadShape) -> Self {
+        self.shape = Some(shape);
+        self
+    }
+
     fn add_inner(&mut self, result: R) -> Result<(), ReduceError> {
+        if let (Some(expected), Some(actual)) = (self.shape, result.payload_shape()) {
+            if expected != actual {
+                return Err(ReduceError::IncompatibleState);
+            }
+        }
         result.validate()?;
         if result.query_id() != self.query {
             return Err(ReduceError::UnexpectedQuery(result.query_id().to_string()));
@@ -202,7 +248,7 @@ impl<R: ReducibleResult> Reducer<R> {
         if other.failed {
             return Err(ReduceError::PreviousFailure);
         }
-        if self.query != other.query || self.planned != other.planned {
+        if self.query != other.query || self.planned != other.planned || self.shape != other.shape {
             return Err(ReduceError::IncompatibleState);
         }
         for (id, digest) in &other.released {

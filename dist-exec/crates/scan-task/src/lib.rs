@@ -8,7 +8,6 @@ mod v2;
 pub use key_hash::{partition_of, KEY_HASH_V1};
 pub use v2::*;
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -474,11 +473,40 @@ pub(crate) fn validate_identity(
     }
     Ok(())
 }
+/// Canonical standard padded base64 (exactly what decoding then re-encoding reproduces),
+/// checked without allocating: a length that is a multiple of 4, only `A–Z a–z 0–9 + /` before
+/// at most two trailing `=`, and zero unused bits in the last encoded character before padding.
 pub(crate) fn validate_base64(value: &str) -> Result<(), ValidationError> {
-    let bytes = STANDARD
-        .decode(value)
-        .map_err(|_| ValidationError::InvalidBase64)?;
-    if STANDARD.encode(bytes) != value {
+    fn sextet(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = value.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(ValidationError::InvalidBase64);
+    }
+    let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if padding > 2 {
+        return Err(ValidationError::InvalidBase64);
+    }
+    let data = &bytes[..bytes.len() - padding];
+    let mut last = 0u8;
+    for b in data {
+        last = sextet(*b).ok_or(ValidationError::InvalidBase64)?;
+    }
+    // One `=` leaves 2 unused bits in the last character, two leave 4; they must be zero.
+    let unused_mask = match padding {
+        1 => 0b0000_0011,
+        2 => 0b0000_1111,
+        _ => 0,
+    };
+    if last & unused_mask != 0 {
         return Err(ValidationError::InvalidBase64);
     }
     Ok(())

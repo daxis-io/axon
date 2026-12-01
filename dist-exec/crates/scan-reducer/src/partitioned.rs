@@ -25,7 +25,7 @@ use axon_scan_task::{
 };
 
 use crate::v2::{distinct_total, StagedGroups};
-use crate::{finalize, GroupReducerV2, ReduceError, Reducer, Semantics};
+use crate::{finalize, GroupReducerV2, PayloadShape, ReduceError, Reducer, Semantics};
 
 /// Caps that apply to each partition reducer separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,8 +197,9 @@ impl PartitionReducer {
 /// matching duplicate, before or after release, adds nothing; a conflicting delivery, a failure
 /// or an invalid result is an error and poisons [`Self::finish`]).
 ///
-/// Before a result is validated or digested, allocation-free checks reject a payload that could
-/// never fit: another partition count, a partition out of range, a slice with more groups than
+/// Before a result is validated or digested, allocation-free checks reject a successful payload
+/// of another shape (rows or unpartitioned aggregates) and a payload that could never fit:
+/// another partition count, a partition out of range, a slice with more groups than
 /// `max_groups`, or a group or slice with more distinct values than `max_distinct_values`. They
 /// compare against the whole cap, not what is left of it, so an identical duplicate of an
 /// accepted task is never refused; the remaining budgets are enforced, without allocating past
@@ -225,22 +226,24 @@ impl PartitionLedger {
             return Err(ReduceError::IncompatibleState);
         }
         Ok(Self {
-            tasks: Reducer::new(query, tasks),
+            tasks: Reducer::new(query, tasks).expect_shape(PayloadShape::PartitionedAggregates),
             num_partitions,
             limits,
             failed: false,
         })
     }
 
-    /// Rejects, without allocating, a partitioned payload that cannot fit the caps (see the type
-    /// docs). Other outcomes are left to validation.
+    /// Rejects, without allocating, a successful payload of another shape than
+    /// `PartitionedAggregates` and a partitioned payload that cannot fit the caps (see the type
+    /// docs). Failed outcomes are left to the ledger.
     fn precheck(&self, result: &LeafResultV2) -> Result<(), ReduceError> {
-        let Ok(LeafPayloadV2::PartitionedAggregates {
-            num_partitions,
-            partitions,
-        }) = &result.outcome
-        else {
-            return Ok(());
+        let (num_partitions, partitions) = match &result.outcome {
+            Ok(LeafPayloadV2::PartitionedAggregates {
+                num_partitions,
+                partitions,
+            }) => (num_partitions, partitions),
+            Ok(_) => return Err(ReduceError::IncompatibleState),
+            Err(_) => return Ok(()),
         };
         if *num_partitions != self.num_partitions {
             return Err(ReduceError::IncompatibleState);
