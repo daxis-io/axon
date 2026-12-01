@@ -260,7 +260,7 @@ pub async fn run_query(
                 max_distinct_values: limits.max_distinct_values,
             };
             let (ledger, parts) =
-                PartitionedReducer::new(&request.query_id, ids, n, reducer_limits)?.into_parts();
+                PartitionedReducer::new(&request.query_id, ids, n, reducer_limits)?.into_parts()?;
             Reduction::Partitioned {
                 ledger,
                 exchange: exchange::Exchange::start(

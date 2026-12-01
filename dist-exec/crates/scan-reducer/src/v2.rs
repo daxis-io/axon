@@ -104,58 +104,86 @@ impl GroupReducerV2 {
         self.distinct_values
     }
 
-    pub fn add(&mut self, mut group: GroupStateV2) -> Result<(), ReduceError> {
-        group.validate()?;
-        for key in &mut group.keys {
-            if let ScalarV1::Float64(v) = key {
-                *v = f64::from_bits(canonical_f64_bits(*v));
-            }
-        }
-        let mut key = Vec::new();
-        encode_key(&group.keys, &mut key);
-        if let Some(existing) = self.groups.get(&key) {
-            if existing.states.len() != group.states.len() {
-                return Err(ReduceError::IncompatibleState);
-            }
-            let mut added = 0u64;
-            let merged = existing
-                .states
-                .iter()
-                .zip(group.states)
-                .map(|(left, right)| merge_state(left, right, &mut added))
-                .collect::<Result<Vec<_>, _>>()?;
-            let total = self.checked_distinct(added)?;
-            if let Some(existing) = self.groups.get_mut(&key) {
-                let before = group_state_bytes(existing);
-                existing.states = merged;
-                let after = group_state_bytes(existing);
-                self.state_bytes = self.state_bytes - before + after;
-            }
-            self.distinct_values = total;
-        } else {
-            if self.groups.len() >= self.max_groups {
-                return Err(ReduceError::GroupLimit);
-            }
-            let added = group
-                .states
-                .iter()
-                .map(|s| match s {
-                    AggStateV2::CountDistinct { values } => values.len() as u64,
-                    _ => 0,
-                })
-                .sum();
-            self.distinct_values = self.checked_distinct(added)?;
-            self.state_bytes += group_state_bytes(&group);
-            self.groups.insert(key, group);
-        }
+    /// Merges one group. Atomic: on any error the reducer is unchanged.
+    pub fn add(&mut self, group: GroupStateV2) -> Result<(), ReduceError> {
+        let staged = self.stage(std::iter::once(group))?;
+        self.commit(staged);
         Ok(())
     }
 
-    fn checked_distinct(&self, added: u64) -> Result<u64, ReduceError> {
-        self.distinct_values
-            .checked_add(added)
-            .filter(|total| *total <= self.max_distinct_values)
-            .ok_or(ReduceError::DistinctLimit)
+    /// Computes the merge of `groups` against the current state without applying it. Every
+    /// budget is checked before the state it guards is built: a group whose own distinct values
+    /// exceed `max_distinct_values` is refused before it is validated or merged; a new group is
+    /// refused at `max_groups` before it is admitted; and a distinct-set union is given only the
+    /// remaining distinct budget, so it stops at the first value past the cap and never reserves
+    /// more than the existing set plus that budget. Staged groups are merged copies of the groups
+    /// they touch (bounded by the same caps) until [`Self::commit`].
+    pub(crate) fn stage(
+        &self,
+        groups: impl IntoIterator<Item = GroupStateV2>,
+    ) -> Result<StagedGroups, ReduceError> {
+        let mut staged = StagedGroups {
+            updates: BTreeMap::new(),
+            groups: self.groups.len(),
+            distinct_values: self.distinct_values,
+            state_bytes: self.state_bytes,
+        };
+        for mut group in groups {
+            let own = distinct_total(&group);
+            if own > self.max_distinct_values {
+                return Err(ReduceError::DistinctLimit);
+            }
+            group.validate()?;
+            for key in &mut group.keys {
+                if let ScalarV1::Float64(v) = key {
+                    *v = f64::from_bits(canonical_f64_bits(*v));
+                }
+            }
+            let mut key = Vec::new();
+            encode_key(&group.keys, &mut key);
+            let remaining = self.max_distinct_values - staged.distinct_values;
+            let existing = staged.updates.get(&key).or_else(|| self.groups.get(&key));
+            let (merged, added, before_bytes) = match existing {
+                Some(existing) => {
+                    if existing.states.len() != group.states.len() {
+                        return Err(ReduceError::IncompatibleState);
+                    }
+                    let mut left = remaining;
+                    let states = existing
+                        .states
+                        .iter()
+                        .zip(group.states)
+                        .map(|(a, b)| merge_state(a, b, &mut left))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let merged = GroupStateV2 {
+                        keys: existing.keys.clone(),
+                        states,
+                    };
+                    (merged, remaining - left, group_state_bytes(existing))
+                }
+                None => {
+                    if staged.groups >= self.max_groups {
+                        return Err(ReduceError::GroupLimit);
+                    }
+                    if own > remaining {
+                        return Err(ReduceError::DistinctLimit);
+                    }
+                    staged.groups += 1;
+                    (group, own, 0)
+                }
+            };
+            staged.distinct_values += added;
+            staged.state_bytes = staged.state_bytes - before_bytes + group_state_bytes(&merged);
+            staged.updates.insert(key, merged);
+        }
+        Ok(staged)
+    }
+
+    /// Applies a staged merge computed against the current state.
+    pub(crate) fn commit(&mut self, staged: StagedGroups) {
+        self.groups.extend(staged.updates);
+        self.distinct_values = staged.distinct_values;
+        self.state_bytes = staged.state_bytes;
     }
 
     pub fn merge(&mut self, other: Self) -> Result<(), ReduceError> {
@@ -171,8 +199,46 @@ impl GroupReducerV2 {
     }
 }
 
-/// Merges `b` into a copy of `a`; `added` grows by the distinct values `b` contributes.
-fn merge_state(a: &AggStateV2, b: AggStateV2, added: &mut u64) -> Result<AggStateV2, ReduceError> {
+/// A merge computed by [`GroupReducerV2::stage`], applied by [`GroupReducerV2::commit`].
+pub(crate) struct StagedGroups {
+    updates: BTreeMap<Vec<u8>, GroupStateV2>,
+    groups: usize,
+    distinct_values: u64,
+    state_bytes: u64,
+}
+
+impl StagedGroups {
+    /// Groups after the merge.
+    pub(crate) fn groups(&self) -> usize {
+        self.groups
+    }
+    pub(crate) fn distinct_values(&self) -> u64 {
+        self.distinct_values
+    }
+    pub(crate) fn state_bytes(&self) -> u64 {
+        self.state_bytes
+    }
+}
+
+/// The distinct values a group carries across its `CountDistinct` states.
+pub(crate) fn distinct_total(group: &GroupStateV2) -> u64 {
+    group
+        .states
+        .iter()
+        .map(|s| match s {
+            AggStateV2::CountDistinct { values } => values.len() as u64,
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Merges `b` into a copy of `a`. A distinct union may add at most `remaining` new values; it
+/// consumes what it adds and fails with `DistinctLimit` at the first value past the budget.
+fn merge_state(
+    a: &AggStateV2,
+    b: AggStateV2,
+    remaining: &mut u64,
+) -> Result<AggStateV2, ReduceError> {
     Ok(match (a, b) {
         (AggStateV2::Count(a), AggStateV2::Count(b)) => {
             AggStateV2::Count(a.checked_add(b).ok_or(ReduceError::ArithmeticOverflow)?)
@@ -198,9 +264,9 @@ fn merge_state(a: &AggStateV2, b: AggStateV2, added: &mut u64) -> Result<AggStat
             AggStateV2::Max(a)
         }
         (AggStateV2::CountDistinct { values: a }, AggStateV2::CountDistinct { values: b }) => {
-            let (values, new) = union_sorted(a, b)?;
-            *added = added.checked_add(new).ok_or(ReduceError::DistinctLimit)?;
-            AggStateV2::CountDistinct { values }
+            AggStateV2::CountDistinct {
+                values: union_sorted(a, b, remaining)?,
+            }
         }
         _ => return Err(ReduceError::IncompatibleState),
     })
@@ -223,8 +289,14 @@ impl EncodedOrder {
 }
 
 /// The exact union of two distinct sets, each sorted strictly ascending by canonical encoding
-/// (contract validation), and how many values `b` added.
-fn union_sorted(a: &[ScalarV1], b: Vec<ScalarV1>) -> Result<(Vec<ScalarV1>, u64), ReduceError> {
+/// (contract validation). At most `remaining` values of `b` may be new: each new value consumes
+/// one, the first past the budget is `DistinctLimit`, and the output never reserves more than
+/// `len(a) + min(len(b), remaining)` values.
+fn union_sorted(
+    a: &[ScalarV1],
+    b: Vec<ScalarV1>,
+    remaining: &mut u64,
+) -> Result<Vec<ScalarV1>, ReduceError> {
     if let (Some(x), Some(y)) = (a.first(), b.first()) {
         if !same_scalar_type(x, y) {
             return Err(ReduceError::IncompatibleState);
@@ -234,8 +306,8 @@ fn union_sorted(a: &[ScalarV1], b: Vec<ScalarV1>) -> Result<(Vec<ScalarV1>, u64)
         a: Vec::new(),
         b: Vec::new(),
     };
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let mut added = 0u64;
+    let budget = usize::try_from(*remaining).unwrap_or(usize::MAX);
+    let mut out = Vec::with_capacity(a.len() + b.len().min(budget));
     let mut left = a.iter().peekable();
     for value in b {
         while let Some(x) = left.next_if(|x| order.cmp(x, &value) == Ordering::Less) {
@@ -247,12 +319,15 @@ fn union_sorted(a: &[ScalarV1], b: Vec<ScalarV1>) -> Result<(Vec<ScalarV1>, u64)
         {
             out.push(value);
         } else {
+            if *remaining == 0 {
+                return Err(ReduceError::DistinctLimit);
+            }
+            *remaining -= 1;
             out.push(value);
-            added += 1;
         }
     }
     out.extend(left.cloned());
-    Ok((out, added))
+    Ok(out)
 }
 
 /// `10^precision` for Decimal256 digit checks.

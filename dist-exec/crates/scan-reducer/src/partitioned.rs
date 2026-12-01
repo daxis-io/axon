@@ -6,7 +6,12 @@
 //! released payloads, missing and conflicting tasks) and releases the slices of each task's first
 //! verified delivery. Each slice is merged into its [`PartitionReducer`] as it arrives, so a
 //! reducer holds only merged state: at most `max_groups` groups and `max_distinct_values`
-//! distinct values, however many tasks repeat the same groups. Nothing is queued here; a caller
+//! distinct values, however many tasks repeat the same groups. Every cap is checked before the
+//! state it guards is built (see `GroupReducerV2`), and a slice applies entirely or not at all.
+//!
+//! Failure is sticky. Once a partition reducer, the ledger or a [`PartitionedReducer`] fails,
+//! it stays failed: every later `add`, `finish`, `into_parts` and `finalize` returns an error,
+//! so a failed reduction can never yield finalizable state. Nothing is queued here; a caller
 //! that runs reducers elsewhere (other threads, other Workers) bounds its own queue (see
 //! `axon-dist-harness`). Partition outputs are disjoint by key, so the final result is their
 //! concatenation in any order.
@@ -19,6 +24,7 @@ use axon_scan_task::{
     MAX_OUTPUT_PARTITIONS,
 };
 
+use crate::v2::{distinct_total, StagedGroups};
 use crate::{finalize, GroupReducerV2, ReduceError, Reducer, Semantics};
 
 /// Caps that apply to each partition reducer separately.
@@ -49,8 +55,16 @@ pub struct PartitionMetrics {
 pub struct PartitionReducer {
     partition: u32,
     num_partitions: u32,
+    limits: ReducerLimits,
     groups: GroupReducerV2,
     metrics: PartitionMetrics,
+    poisoned: bool,
+}
+
+/// A slice merge computed by [`PartitionReducer::stage_slice`], not yet applied.
+pub(crate) struct StagedSlice {
+    groups: StagedGroups,
+    input_groups: u64,
 }
 
 impl PartitionReducer {
@@ -65,6 +79,7 @@ impl PartitionReducer {
         Ok(Self {
             partition,
             num_partitions,
+            limits,
             groups: GroupReducerV2::new(
                 usize::try_from(limits.max_groups).unwrap_or(usize::MAX),
                 limits.max_distinct_values,
@@ -73,6 +88,7 @@ impl PartitionReducer {
                 partition,
                 ..PartitionMetrics::default()
             },
+            poisoned: false,
         })
     }
 
@@ -80,31 +96,73 @@ impl PartitionReducer {
         self.partition
     }
 
-    /// Merges one task's slice of this partition now.
+    /// Merges one task's slice of this partition now, entirely or not at all. Any error
+    /// poisons the reducer.
     pub fn add_slice(&mut self, groups: Vec<GroupStateV2>) -> Result<(), ReduceError> {
-        self.metrics.input_slices += 1;
-        self.metrics.input_groups += groups.len() as u64;
-        for group in groups {
-            self.add(group)?;
+        match self.stage_slice(groups) {
+            Ok(staged) => {
+                self.commit_slice(staged);
+                Ok(())
+            }
+            Err(e) => {
+                self.poisoned = true;
+                Err(e)
+            }
         }
-        Ok(())
     }
 
-    /// Merges one group now; it must hash to this partition.
+    /// Merges one group now (a one-group slice); it must hash to this partition.
     pub fn add(&mut self, group: GroupStateV2) -> Result<(), ReduceError> {
-        let expected = partition_of(&group.keys, self.num_partitions);
-        if expected != self.partition {
-            return Err(ReduceError::WrongPartition {
-                partition: self.partition,
-                expected,
-            });
+        self.add_slice(vec![group])
+    }
+
+    /// Computes a slice's merge without applying it. A slice whose own distinct values exceed
+    /// the partition's `max_distinct_values`, or that holds a group of another partition, is
+    /// refused before any state is built.
+    pub(crate) fn stage_slice(
+        &self,
+        groups: Vec<GroupStateV2>,
+    ) -> Result<StagedSlice, ReduceError> {
+        if self.poisoned {
+            return Err(ReduceError::PreviousFailure);
         }
-        self.groups.add(group)?;
+        let distinct = groups
+            .iter()
+            .map(distinct_total)
+            .fold(0u64, u64::saturating_add);
+        if distinct > self.limits.max_distinct_values {
+            return Err(ReduceError::DistinctLimit);
+        }
+        for group in &groups {
+            let expected = partition_of(&group.keys, self.num_partitions);
+            if expected != self.partition {
+                return Err(ReduceError::WrongPartition {
+                    partition: self.partition,
+                    expected,
+                });
+            }
+        }
+        let input_groups = groups.len() as u64;
+        Ok(StagedSlice {
+            groups: self.groups.stage(groups)?,
+            input_groups,
+        })
+    }
+
+    /// Applies a merge staged against the current state.
+    pub(crate) fn commit_slice(&mut self, staged: StagedSlice) {
         let m = &mut self.metrics;
-        m.peak_groups = m.peak_groups.max(self.groups.len() as u64);
-        m.peak_distinct_values = m.peak_distinct_values.max(self.groups.distinct_values());
-        m.peak_state_bytes = m.peak_state_bytes.max(self.groups.state_bytes());
-        Ok(())
+        m.input_slices += 1;
+        m.input_groups += staged.input_groups;
+        m.peak_groups = m.peak_groups.max(staged.groups.groups() as u64);
+        m.peak_distinct_values = m.peak_distinct_values.max(staged.groups.distinct_values());
+        m.peak_state_bytes = m.peak_state_bytes.max(staged.groups.state_bytes());
+        self.groups.commit(staged.groups);
+    }
+
+    /// Marks the reducer failed: every later merge and `finalize` is an error.
+    pub(crate) fn poison(&mut self) {
+        self.poisoned = true;
     }
 
     pub fn metrics(&self) -> PartitionMetrics {
@@ -112,6 +170,7 @@ impl PartitionReducer {
     }
 
     /// Finalizes this partition's groups to SQL types, independently of every other partition.
+    /// A poisoned reducer (one whose merge failed) returns `PreviousFailure`.
     /// A global aggregate (no `group_by`) yields its one row from the partition its empty key
     /// hashes to (a default row when no task ran) and no rows from every other partition.
     pub fn finalize(
@@ -119,6 +178,9 @@ impl PartitionReducer {
         input: Arc<Schema>,
         spec: &PartialAggSpecV2,
     ) -> Result<(RecordBatch, PartitionMetrics), ReduceError> {
+        if self.poisoned {
+            return Err(ReduceError::PreviousFailure);
+        }
         let metrics = self.metrics;
         let global_home = partition_of(&[], self.num_partitions);
         let batch = finalize(input, spec, self.groups.into_groups(), Semantics::V2)?;
@@ -188,6 +250,11 @@ impl PartitionLedger {
         Ok(partitions)
     }
 
+    /// Marks the ledger failed, so [`Self::finish`] reports it.
+    pub(crate) fn poison(&mut self) {
+        self.failed = true;
+    }
+
     /// Checks that no delivery failed and every planned task was accounted for.
     pub fn finish(self) -> Result<(), ReduceError> {
         if self.failed {
@@ -198,8 +265,10 @@ impl PartitionLedger {
 }
 
 /// `P` independent partition reducers behind one [`PartitionLedger`], merging each accepted
-/// slice into its partition as it arrives. [`Self::into_parts`] hands the ledger and the
-/// reducers to a caller that merges partitions concurrently.
+/// slice into its partition as it arrives. A task applies atomically: all of its slices are
+/// staged against their partitions' caps first, and committed only if every one fits. Any
+/// failure poisons the reducer, its ledger and every partition. [`Self::into_parts`] hands the
+/// ledger and the reducers to a caller that merges partitions concurrently.
 pub struct PartitionedReducer {
     ledger: PartitionLedger,
     partitions: Vec<PartitionReducer>,
@@ -231,16 +300,37 @@ impl PartitionedReducer {
     }
 
     /// Accounts for one delivery exactly once and merges the slices of a task's first verified
-    /// delivery into their partitions. Any error poisons [`Self::finish`].
+    /// delivery into their partitions, all of them or none. Any error is sticky: it poisons the
+    /// reducer, the ledger and every partition, and every later call fails.
     pub fn add(&mut self, result: LeafResultV2) -> Result<(), ReduceError> {
+        if self.failed {
+            return Err(ReduceError::PreviousFailure);
+        }
         let outcome = self.add_inner(result);
-        self.failed |= outcome.is_err();
+        if outcome.is_err() {
+            self.failed = true;
+            self.ledger.poison();
+            self.partitions
+                .iter_mut()
+                .for_each(PartitionReducer::poison);
+        }
         outcome
     }
 
     fn add_inner(&mut self, result: LeafResultV2) -> Result<(), ReduceError> {
-        for slice in self.ledger.accept(result)? {
-            self.partitions[slice.partition as usize].add_slice(slice.groups)?;
+        let slices = self.ledger.accept(result)?;
+        // Stage every slice (distinct partitions, validated) before committing any.
+        let mut staged = Vec::with_capacity(slices.len());
+        for slice in slices {
+            let partition = slice.partition as usize;
+            let part = self
+                .partitions
+                .get(partition)
+                .ok_or(ReduceError::IncompatibleState)?;
+            staged.push((partition, part.stage_slice(slice.groups)?));
+        }
+        for (partition, slice) in staged {
+            self.partitions[partition].commit_slice(slice);
         }
         Ok(())
     }
@@ -264,8 +354,12 @@ impl PartitionedReducer {
     }
 
     /// The ledger and the partition reducers, for a caller that merges partitions concurrently.
-    pub fn into_parts(self) -> (PartitionLedger, Vec<PartitionReducer>) {
-        (self.ledger, self.partitions)
+    /// A failed reducer has no parts to give: `PreviousFailure`.
+    pub fn into_parts(self) -> Result<(PartitionLedger, Vec<PartitionReducer>), ReduceError> {
+        if self.failed {
+            return Err(ReduceError::PreviousFailure);
+        }
+        Ok((self.ledger, self.partitions))
     }
 }
 
