@@ -53,8 +53,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axon_scan_task::{
-    ColumnMappingModeV1, FileTaskV1, PartialAggSpecV1, RowGroupRefV1, ScanTaskV1, TableRefV1,
-    TaskLimitsV1, ValidationError, CONTRACT_VERSION,
+    ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1, PartialAggSpecV1, RowGroupRefV1, ScanTaskV1,
+    TableRefV1, TaskLimitsV1, ValidationError, CONTRACT_VERSION,
 };
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{Engine, KernelError, Predicate, Snapshot};
@@ -69,7 +69,7 @@ use serde_json::Value;
 
 use crate::footer::{ColumnMatch, FooterInfo, ProjectedColumns};
 use crate::scan_files::{LogFile, PartitionKeys};
-use axon_scan_task::location::{LocationError, TableRoot};
+use axon_scan_task::location::{LocationError, ResolvedLocation, TableRoot};
 
 pub use axon_scan_task;
 pub use protocol::SUPPORTED_READER_FEATURES;
@@ -252,7 +252,9 @@ impl ScanCoordinator {
         })?;
         let store = store_from_url(&url)?;
         let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
-        Ok(Self::new(root_uri, engine, store))
+        // Keep the caller's spelling: each plan canonicalises it and rebases log paths spelled
+        // through it (see `table_root_uri`).
+        Ok(Self::new(table_uri, engine, store))
     }
 
     /// A coordinator with a caller-supplied engine and store. `store` must resolve object paths
@@ -288,12 +290,17 @@ impl ScanCoordinator {
     pub async fn plan_scan(&self, request: ScanRequest) -> Result<ScanPlan, PlanError> {
         validate_request(&request)?;
         // The root is validated on its original spelling before the kernel or `Url` sees it.
-        let root_uri = table_root_uri(&self.table_uri)?;
+        let roots = plan_roots(&self.table_uri)?;
         let engine = self.engine.clone();
         let blocking_request = request.clone();
         // The kernel API is synchronous and drives its own I/O; keep it off the async workers.
         let resolved = tokio::task::spawn_blocking(move || {
-            resolve(engine.as_ref(), &root_uri, &blocking_request)
+            resolve(
+                engine.as_ref(),
+                &roots.canonical,
+                roots.alias.as_deref(),
+                &blocking_request,
+            )
         })
         .await
         .map_err(|e| PlanError::Internal(format!("snapshot resolution task failed: {e}")))??;
@@ -413,6 +420,7 @@ fn snapshot_error(error: KernelError) -> PlanError {
 fn resolve(
     engine: &dyn Engine,
     table_uri: &str,
+    alias: Option<&str>,
     request: &ScanRequest,
 ) -> Result<Resolved, PlanError> {
     let mut builder = Snapshot::builder_for(table_uri);
@@ -502,9 +510,12 @@ fn resolve(
     for metadata in scan.scan_metadata(engine)? {
         scan_files::collect_batch(&metadata?, &partition_keys, &mut files)?;
     }
+    let alias = alias.map(RootAlias::new).transpose().map_err(|e| {
+        PlanError::InvalidRequest(format!("table root alias of {table_uri:?}: {e}"))
+    })?;
     let mut files = files
         .into_iter()
-        .map(|file| resolve_file(table_uri, &root, file))
+        .map(|file| resolve_file(table_uri, &root, alias.as_ref(), file))
         .collect::<Result<Vec<_>, PlanError>>()?;
     files.sort_by(|a, b| a.0 .0.path.cmp(&b.0 .0.path));
     if let Some(pair) = files.windows(2).find(|w| w[0].0 .0.path == w[1].0 .0.path) {
@@ -590,9 +601,31 @@ fn local_path_uri(path: &str) -> String {
 ///    that URL is what the kernel, the footer reader and the tasks see. The kernel canonicalises
 ///    local roots too; planning checks that it resolved the same root (see `resolve`), so a
 ///    symlink retargeted mid-plan cannot mix one table's log with another table's files.
+/// 3. When a local root's original spelling differs from its canonical path (a symlinked root
+///    or ancestor, e.g. macOS `/tmp` -> `/private/tmp`), an absolute data-file or `p`
+///    deletion-vector location in the log that is lexically below **either** spelling is
+///    rebased onto the canonical root (its remainder below that spelling, resolved below the
+///    canonical root with the shared contract), then gets the usual plan-time symlink-escape
+///    check. Tasks carry the canonical URL; a rebased `p` vector is re-spelled to its canonical
+///    URL, the rest of its descriptor exact. Any other absolute location (e.g. a third spelling
+///    through another symlink) keeps today's errors. Object-store roots are unaffected.
 ///
 /// The result ends in exactly one `/`. Errors are [`PlanError::InvalidRequest`].
 pub fn table_root_uri(table_uri: &str) -> Result<String, PlanError> {
+    plan_roots(table_uri).map(|roots| roots.canonical)
+}
+
+/// The roots one plan uses.
+struct PlanRoots {
+    /// The canonical root URI ([`table_root_uri`]): log replay, footer reads and tasks use it.
+    canonical: String,
+    /// The caller's validated spelling of a local root when it differs from the canonical root
+    /// (a symlinked root or ancestor, e.g. macOS `/tmp`), so absolute log paths written under it
+    /// can be rebased onto the canonical root.
+    alias: Option<String>,
+}
+
+fn plan_roots(table_uri: &str) -> Result<PlanRoots, PlanError> {
     let invalid =
         |reason: String| PlanError::InvalidRequest(format!("table root {table_uri:?}: {reason}"));
     let original = if has_uri_scheme(table_uri) {
@@ -609,6 +642,7 @@ pub fn table_root_uri(table_uri: &str) -> Result<String, PlanError> {
     };
     let root = TableRoot::parse(&original).map_err(|e| invalid(e.to_string()))?;
     let local_dir = local_root_dir(&root).map_err(|e| invalid(e.to_string()))?;
+    let local = local_dir.is_some();
     let mut uri = if let Some(path) = local_dir {
         let canonical = std::fs::canonicalize(&path)
             .map_err(|e| invalid(format!("cannot resolve local root {path:?}: {e}")))?;
@@ -619,12 +653,49 @@ pub fn table_root_uri(table_uri: &str) -> Result<String, PlanError> {
         TableRoot::parse(&uri).map_err(|e| invalid(format!("canonical root {uri:?}: {e}")))?;
         uri
     } else {
-        original
+        original.clone()
     };
     if !uri.ends_with('/') {
         uri.push('/');
     }
-    Ok(uri)
+    let alias = (local && TableRoot::parse(&uri).ok().as_ref() != Some(&root)).then_some(original);
+    Ok(PlanRoots {
+        canonical: uri,
+        alias,
+    })
+}
+
+/// A local root's original spelling, whose absolute locations are rebased onto the canonical
+/// root.
+struct RootAlias {
+    root: TableRoot,
+    /// The contract's canonical URL of the alias root, ending in `/`.
+    url_prefix: String,
+}
+
+impl RootAlias {
+    fn new(spelling: &str) -> Result<Self, LocationError> {
+        let root = TableRoot::parse(spelling)?;
+        let probe = root.resolve_file("_")?.url;
+        let url_prefix = probe.strip_suffix('_').unwrap_or(&probe).to_string();
+        Ok(Self { root, url_prefix })
+    }
+
+    /// `path` rebased onto `canonical` when it is an absolute URL lexically strictly below this
+    /// spelling: its remainder below the alias, resolved below the canonical root with the
+    /// shared contract. `None` when `path` is relative or not below the alias.
+    fn rebase(
+        &self,
+        canonical: &TableRoot,
+        path: &str,
+    ) -> Option<Result<ResolvedLocation, LocationError>> {
+        if !has_uri_scheme(path) {
+            return None;
+        }
+        let below = self.root.resolve_file(path).ok()?;
+        let remainder = below.url.strip_prefix(&self.url_prefix)?;
+        Some(canonical.resolve_file(remainder))
+    }
 }
 
 fn parse_root(root_uri: &str) -> Result<TableRoot, PlanError> {
@@ -639,6 +710,7 @@ fn parse_root(root_uri: &str) -> Result<TableRoot, PlanError> {
 fn resolve_file(
     root_uri: &str,
     root: &TableRoot,
+    alias: Option<&RootAlias>,
     mut file: LogFile,
 ) -> Result<((LogFile, Path), Vec<(String, String)>), PlanError> {
     let refused = |path: &str, error: LocationError| match error {
@@ -653,16 +725,33 @@ fn resolve_file(
             table_root: root_uri.to_string(),
         },
     };
-    let resolved = root
-        .resolve_file(&file.path)
-        .map_err(|e| refused(&file.path, e))?;
+    // Below the canonical root, or an absolute URL below the caller's spelling of a local root
+    // (rebased onto the canonical root); anything else keeps the canonical root's error.
+    let rebased = |path: &str, error: LocationError| match alias.and_then(|a| a.rebase(root, path))
+    {
+        Some(Ok(location)) => Ok(location),
+        Some(Err(rebase_error)) => Err(refused(path, rebase_error)),
+        None => Err(refused(path, error)),
+    };
+    let resolved = match root.resolve_file(&file.path) {
+        Ok(location) => location,
+        Err(error) => rebased(&file.path, error)?,
+    };
     let mut keys = vec![(resolved.url.clone(), resolved.object_key.clone())];
-    if let Some(dv) = &file.deletion_vector {
-        if let Some(dv_location) = root
-            .resolve_deletion_vector(dv)
-            .map_err(|e| refused(&dv.path_or_inline_dv, e))?
-        {
-            keys.push((dv.path_or_inline_dv.clone(), dv_location.object_key));
+    if let Some(dv) = file.deletion_vector.as_mut() {
+        let location = match root.resolve_deletion_vector(dv) {
+            Ok(location) => location,
+            Err(error) if dv.storage_type == DvStorageTypeV1::AbsolutePath => {
+                let location = rebased(&dv.path_or_inline_dv, error)?;
+                // Re-spell the `p` vector onto the canonical root: the same file, in the
+                // spelling leaves resolve against `root_uri`; the rest of the descriptor is exact.
+                dv.path_or_inline_dv = location.url.clone();
+                Some(location)
+            }
+            Err(error) => return Err(refused(&dv.path_or_inline_dv, error)),
+        };
+        if let Some(location) = location {
+            keys.push((dv.path_or_inline_dv.clone(), location.object_key));
         }
     }
     let location = Path::parse(&resolved.object_key).map_err(|e| {
