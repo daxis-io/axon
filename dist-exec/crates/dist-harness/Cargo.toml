@@ -15,6 +15,8 @@ delta_kernel.workspace = true
 delta_kernel_default_engine.workspace = true
 object_store = { workspace = true, features = ["cloud-base"] }
 futures.workspace = true
+# Async backpressure for the bounded partition exchange.
+tokio = { workspace = true, features = ["sync"] }
 thiserror.workspace = true
 
 [dev-dependencies]

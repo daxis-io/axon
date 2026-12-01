@@ -2,9 +2,12 @@
 //!
 //! Schemas carry Delta schema JSON; transforms carry kernel `Expression` JSON;
 //! predicates carry kernel `Predicate` JSON. These values are opaque to this crate.
+pub mod key_hash;
 pub mod location;
+mod v2;
+pub use key_hash::{partition_of, KEY_HASH_V1};
+pub use v2::*;
 
-use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
@@ -250,7 +253,7 @@ pub enum AggStateV1 {
         count: u64,
     },
 }
-mod float {
+pub(crate) mod float {
     use serde::{Deserialize, Deserializer, Serializer};
     pub fn serialize<S: Serializer>(v: &f64, s: S) -> Result<S::Ok, S::Error> {
         if v.is_nan() {
@@ -321,47 +324,28 @@ pub enum ValidationError {
     InvalidAggregateColumn(String),
     #[error("duplicate aggregate alias {0}")]
     DuplicateAlias(String),
+    #[error("output partitioning requires an aggregate")]
+    PartitioningWithoutAggregate,
+    #[error("num_partitions {0} is outside 1..=4096")]
+    InvalidPartitionCount(u32),
+    #[error("partition {0} is out of range or not strictly ascending")]
+    InvalidPartition(u32),
+    #[error("partition {0} is empty; empty partitions are omitted")]
+    EmptyPartition(u32),
+    #[error("a group in partition {partition} hashes to partition {expected}")]
+    GroupInWrongPartition { partition: u32, expected: u32 },
+    #[error("invalid distinct value set: {0}")]
+    InvalidDistinctValues(&'static str),
 }
 impl ScanTaskV1 {
     pub fn validate(&self) -> Result<(), ValidationError> {
-        validate_identity(self.contract_version, &self.query_id, &self.task_id)?;
-        if self.files.is_empty() {
-            return Err(ValidationError::EmptyFiles);
-        }
-        let root = location::TableRoot::parse(&self.table.root_uri)
-            .map_err(ValidationError::InvalidTableRoot)?;
-        for file in &self.files {
-            root.resolve_file(&file.path)
-                .map_err(|error| ValidationError::InvalidFileLocation(file.path.clone(), error))?;
-            if let Some(dv) = &file.deletion_vector {
-                root.resolve_deletion_vector(dv).map_err(|error| {
-                    ValidationError::InvalidDeletionVectorLocation(
-                        dv.path_or_inline_dv.clone(),
-                        error,
-                    )
-                })?;
-            }
-            if file.row_groups.is_empty() {
-                return Err(ValidationError::EmptyRowGroups(file.path.clone()));
-            }
-            for row in &file.row_groups {
-                if row.first_row_index.checked_add(row.num_rows).is_none() {
-                    return Err(ValidationError::RowGroupOverflow(file.path.clone()));
-                }
-            }
-            for pair in file.row_groups.windows(2) {
-                let (a, b) = (&pair[0], &pair[1]);
-                if a.index >= b.index {
-                    return Err(ValidationError::RowGroupOrdering(file.path.clone()));
-                }
-                if a.first_row_index >= b.first_row_index {
-                    return Err(ValidationError::RowGroupStart(file.path.clone()));
-                }
-                if a.first_row_index + a.num_rows > b.first_row_index {
-                    return Err(ValidationError::RowGroupOverlap(file.path.clone()));
-                }
-            }
-        }
+        validate_identity(
+            CONTRACT_VERSION,
+            self.contract_version,
+            &self.query_id,
+            &self.task_id,
+        )?;
+        validate_files(&self.table, &self.files)?;
         let l = &self.limits;
         if l.max_buffered_bytes == 0
             || l.max_groups == 0
@@ -395,6 +379,49 @@ impl ScanTaskV1 {
     }
 }
 
+/// The file rules shared by every contract version: at least one file, a valid root, contained
+/// file and deletion-vector locations, and ordered, non-overlapping row groups.
+pub(crate) fn validate_files(
+    table: &TableRefV1,
+    files: &[FileTaskV1],
+) -> Result<(), ValidationError> {
+    if files.is_empty() {
+        return Err(ValidationError::EmptyFiles);
+    }
+    let root =
+        location::TableRoot::parse(&table.root_uri).map_err(ValidationError::InvalidTableRoot)?;
+    for file in files {
+        root.resolve_file(&file.path)
+            .map_err(|error| ValidationError::InvalidFileLocation(file.path.clone(), error))?;
+        if let Some(dv) = &file.deletion_vector {
+            root.resolve_deletion_vector(dv).map_err(|error| {
+                ValidationError::InvalidDeletionVectorLocation(dv.path_or_inline_dv.clone(), error)
+            })?;
+        }
+        if file.row_groups.is_empty() {
+            return Err(ValidationError::EmptyRowGroups(file.path.clone()));
+        }
+        for row in &file.row_groups {
+            if row.first_row_index.checked_add(row.num_rows).is_none() {
+                return Err(ValidationError::RowGroupOverflow(file.path.clone()));
+            }
+        }
+        for pair in file.row_groups.windows(2) {
+            let (a, b) = (&pair[0], &pair[1]);
+            if a.index >= b.index {
+                return Err(ValidationError::RowGroupOrdering(file.path.clone()));
+            }
+            if a.first_row_index >= b.first_row_index {
+                return Err(ValidationError::RowGroupStart(file.path.clone()));
+            }
+            if a.first_row_index + a.num_rows > b.first_row_index {
+                return Err(ValidationError::RowGroupOverlap(file.path.clone()));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A malformed JSON document, unknown field, or unsupported contract version.
 #[derive(Debug, thiserror::Error)]
 pub enum DecodeError {
@@ -404,12 +431,19 @@ pub enum DecodeError {
     InvalidJson(#[from] serde_json::Error),
 }
 fn decode<T: serde::de::DeserializeOwned>(json: &str) -> Result<T, DecodeError> {
+    decode_version(json, CONTRACT_VERSION)
+}
+/// Decodes a document of exactly contract version `expected`.
+pub(crate) fn decode_version<T: serde::de::DeserializeOwned>(
+    json: &str,
+    expected: u32,
+) -> Result<T, DecodeError> {
     #[derive(Deserialize)]
     struct VersionProbe {
         contract_version: u64,
     }
     let probe: VersionProbe = serde_json::from_str(json)?;
-    if probe.contract_version != u64::from(CONTRACT_VERSION) {
+    if probe.contract_version != u64::from(expected) {
         return Err(DecodeError::UnsupportedVersion(probe.contract_version));
     }
     Ok(serde_json::from_str(json)?)
@@ -425,8 +459,13 @@ impl LeafResultV1 {
     }
 }
 
-fn validate_identity(version: u32, query_id: &str, task_id: &str) -> Result<(), ValidationError> {
-    if version != CONTRACT_VERSION {
+pub(crate) fn validate_identity(
+    expected: u32,
+    version: u32,
+    query_id: &str,
+    task_id: &str,
+) -> Result<(), ValidationError> {
+    if version != expected {
         return Err(ValidationError::UnsupportedVersion(version));
     }
     if query_id.is_empty() || task_id.is_empty() {
@@ -434,11 +473,40 @@ fn validate_identity(version: u32, query_id: &str, task_id: &str) -> Result<(), 
     }
     Ok(())
 }
-fn validate_base64(value: &str) -> Result<(), ValidationError> {
-    let bytes = STANDARD
-        .decode(value)
-        .map_err(|_| ValidationError::InvalidBase64)?;
-    if STANDARD.encode(bytes) != value {
+/// Canonical standard padded base64 (exactly what decoding then re-encoding reproduces),
+/// checked without allocating: a length that is a multiple of 4, only `A–Z a–z 0–9 + /` before
+/// at most two trailing `=`, and zero unused bits in the last encoded character before padding.
+pub(crate) fn validate_base64(value: &str) -> Result<(), ValidationError> {
+    fn sextet(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = value.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(ValidationError::InvalidBase64);
+    }
+    let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+    if padding > 2 {
+        return Err(ValidationError::InvalidBase64);
+    }
+    let data = &bytes[..bytes.len() - padding];
+    let mut last = 0u8;
+    for b in data {
+        last = sextet(*b).ok_or(ValidationError::InvalidBase64)?;
+    }
+    // One `=` leaves 2 unused bits in the last character, two leave 4; they must be zero.
+    let unused_mask = match padding {
+        1 => 0b0000_0011,
+        2 => 0b0000_1111,
+        _ => 0,
+    };
+    if last & unused_mask != 0 {
         return Err(ValidationError::InvalidBase64);
     }
     Ok(())
@@ -451,29 +519,41 @@ impl ScalarV1 {
                 value,
                 precision,
                 scale,
-            } => {
-                let parsed = value
-                    .parse::<i128>()
-                    .map_err(|_| ValidationError::InvalidDecimal)?;
-                if parsed.to_string() != *value
-                    || !(1..=38).contains(precision)
-                    || *scale < 0
-                    || *scale as u8 > *precision
-                    || value.trim_start_matches(['-', '+']).len() > usize::from(*precision)
-                {
-                    return Err(ValidationError::InvalidDecimal);
-                }
-                Ok(())
-            }
+            } => validate_decimal128(value, *precision, *scale),
             Self::Binary(value) => validate_base64(value),
             _ => Ok(()),
         }
     }
 }
+/// A canonical Decimal128: an i128 in canonical base-10 text, precision 1–38, scale
+/// 0–precision, at most `precision` digits.
+pub(crate) fn validate_decimal128(
+    value: &str,
+    precision: u8,
+    scale: i8,
+) -> Result<(), ValidationError> {
+    let parsed = value
+        .parse::<i128>()
+        .map_err(|_| ValidationError::InvalidDecimal)?;
+    if parsed.to_string() != value
+        || !(1..=38).contains(&precision)
+        || scale < 0
+        || scale as u8 > precision
+        || value.trim_start_matches(['-', '+']).len() > usize::from(precision)
+    {
+        return Err(ValidationError::InvalidDecimal);
+    }
+    Ok(())
+}
 impl LeafResultV1 {
     /// Validate identity and payload values before consuming a result.
     pub fn validate(&self) -> Result<(), ValidationError> {
-        validate_identity(self.contract_version, &self.query_id, &self.task_id)?;
+        validate_identity(
+            CONTRACT_VERSION,
+            self.contract_version,
+            &self.query_id,
+            &self.task_id,
+        )?;
         match &self.outcome {
             Ok(LeafPayloadV1::ArrowIpc { base64 }) => validate_base64(base64)?,
             Ok(LeafPayloadV1::PartialAggregates { groups }) => {

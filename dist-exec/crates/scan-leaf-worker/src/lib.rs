@@ -5,7 +5,7 @@ mod pure;
 mod worker_impl {
     use super::pure::{body_chunk_ok, body_length_ok, clamp, key, secret_eq, Config, Gate};
     use axon_scan_leaf::{Bytes, Clock, IoError, RangeFuture, RangeReader, TaskRejected};
-    use axon_scan_task::{DecodeError, ScanTaskV1};
+    use axon_scan_task::{DecodeError, ScanTask};
     use futures::StreamExt;
     use std::{ops::Range, rc::Rc};
     use worker::*;
@@ -140,7 +140,8 @@ mod worker_impl {
             Ok(json) => json,
             Err(_) => return error(400, "invalid_task_json"),
         };
-        let mut task = match ScanTaskV1::from_json(json) {
+        // Contract versions 1 and 2; the result answers in the task's version.
+        let mut task = match ScanTask::from_json(json) {
             Ok(task) => task,
             Err(DecodeError::UnsupportedVersion(_)) => {
                 return error(400, "unsupported_contract_version")
@@ -151,11 +152,11 @@ mod worker_impl {
         if remaining == 0 {
             return error(503, "lease_expired");
         }
-        task.limits.deadline_ms = clamp(task.limits.deadline_ms, remaining);
-        task.limits.max_buffered_bytes = clamp(
-            task.limits.max_buffered_bytes,
+        task.set_deadline_ms(clamp(task.deadline_ms(), remaining));
+        task.set_max_buffered_bytes(clamp(
+            task.max_buffered_bytes(),
             config.ceiling / config.concurrency as u64,
-        );
+        ));
         let bucket = match env.bucket("TABLES") {
             Ok(b) => b,
             Err(_) => return error(503, "invalid_config"),
@@ -164,7 +165,7 @@ mod worker_impl {
             bucket,
             prefix: config.prefix,
         };
-        match axon_scan_leaf::execute_task(&task, &reader, &WallClock).await {
+        match axon_scan_leaf::execute(&task, &reader, &WallClock).await {
             Ok(result) => Response::from_json(&result),
             Err(TaskRejected::UnsupportedVersion(_)) => error(400, "unsupported_contract_version"),
             Err(TaskRejected::EmptyQueryId | TaskRejected::EmptyTaskId) => {

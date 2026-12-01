@@ -1,4 +1,4 @@
-//! Compiles a `ScanTaskV1` into an executable plan before any I/O. Every rejection of the task's
+//! Compiles a validated scan task into an executable plan before any I/O. Every rejection of the task's
 //! shape happens here, so a bad task never costs a range read.
 //!
 //! Logical reconstruction (the per-file `transform`): the kernel emits a top-level
@@ -14,11 +14,11 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arrow_schema::{Schema, SchemaRef};
-use axon_scan_task::{ColumnMappingModeV1, FileTaskV1, ScanTaskV1};
+use axon_scan_task::{ColumnMappingModeV1, FileTaskV1, ScanTaskV2};
 use delta_kernel::expressions::{Expression, Scalar};
 use delta_kernel::schema::{MetadataColumnSpec, StructType};
 
-use crate::agg::AggPlan;
+use crate::agg::{AggPlan, Semantics};
 use crate::dv::{self, DvSource};
 use crate::error::{LeafError, Result};
 use crate::filter::{self, Pred};
@@ -92,9 +92,9 @@ fn parse_schema(json: &serde_json::Value, what: &str) -> Result<StructType> {
         .map_err(|e| LeafError::invalid(format!("{what} is not a Delta schema: {e}")))
 }
 
-pub(crate) fn compile(task: &ScanTaskV1) -> Result<Plan> {
-    task.validate()
-        .map_err(|e| LeafError::invalid(e.to_string()))?;
+/// Compiles a task the caller has already validated against its own contract version (a
+/// version 1 task arrives upcast to the version 2 shape; `semantics` keeps its state types).
+pub(crate) fn compile(task: &ScanTaskV2, semantics: Semantics) -> Result<Plan> {
     for feature in &task.table.reader_features {
         if !SUPPORTED_READER_FEATURES.contains(&feature.as_str()) {
             return Err(LeafError::unsupported(format!("reader feature {feature}")));
@@ -144,7 +144,7 @@ pub(crate) fn compile(task: &ScanTaskV1) -> Result<Plan> {
     };
 
     let output = match &task.aggregate {
-        Some(spec) => Output::Aggregate(AggPlan::compile(spec, |name| {
+        Some(spec) => Output::Aggregate(AggPlan::compile(spec, semantics, |name| {
             let p = work_pos(name)?;
             Ok((p, work_schema.field(p).data_type().clone()))
         })?),

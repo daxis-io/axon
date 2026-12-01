@@ -1,13 +1,13 @@
-//! A wasm32 link probe: exports one function that runs `execute_task` over an in-memory reader.
-//! Building it as a `cdylib` for wasm32-unknown-unknown links everything `execute_task` can reach,
-//! so `scripts/check-wasm.sh` can assert that no `std::time` panic path survives dead-code
-//! elimination. Native builds compile it too, which keeps it type-checked by clippy and tests.
+//! A wasm32 link probe: exports one function that runs `execute` (contract versions 1 and 2) over
+//! an in-memory reader. Building it as a `cdylib` for wasm32-unknown-unknown links everything
+//! `execute` can reach, so `scripts/check-wasm.sh` can assert that no `std::time` panic path
+//! survives dead-code elimination. Native builds compile it too, which keeps it type-checked by clippy and tests.
 use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll};
 
-use axon_scan_leaf::{execute_task, ManualClock, MemoryRangeReader};
-use axon_scan_task::ScanTaskV1;
+use axon_scan_leaf::{execute, ManualClock, MemoryRangeReader};
+use axon_scan_task::ScanTask;
 
 /// Runs a task given as JSON bytes against an empty store and returns the result JSON length.
 ///
@@ -16,12 +16,12 @@ use axon_scan_task::ScanTaskV1;
 #[no_mangle]
 pub unsafe extern "C" fn axon_scan_leaf_probe(ptr: *const u8, len: usize) -> usize {
     let json = unsafe { std::slice::from_raw_parts(ptr, len) };
-    let Ok(task) = ScanTaskV1::from_json(&String::from_utf8_lossy(json)) else {
+    let Ok(task) = ScanTask::from_json(&String::from_utf8_lossy(json)) else {
         return 0;
     };
     let reader = MemoryRangeReader::new();
     let clock = ManualClock::new(0);
-    let mut fut = pin!(execute_task(&task, &reader, &clock));
+    let mut fut = pin!(execute(&task, &reader, &clock));
     let waker = futures::task::noop_waker();
     let mut cx = Context::from_waker(&waker);
     loop {

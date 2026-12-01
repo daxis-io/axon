@@ -1,7 +1,7 @@
 use arrow_array::Int64Array;
 use axon_dist_harness::{run_query, HarnessOptions};
 use axon_scan_coordinator::ScanRequest;
-use axon_scan_task::{AggFuncV1, AggSpecV1, PartialAggSpecV1, TaskLimitsV1};
+use axon_scan_task::{AggFuncV1, AggSpecV1, PartialAggSpecV1, TaskLimitsV2};
 
 #[tokio::test]
 async fn counts_rows_after_deletion_vector() {
@@ -15,20 +15,25 @@ async fn counts_rows_after_deletion_vector() {
         snapshot_version: None,
         projection: vec!["value".into()],
         predicate: None,
-        aggregate: Some(PartialAggSpecV1 {
-            group_by: vec![],
-            aggs: vec![AggSpecV1 {
-                func: AggFuncV1::CountStar,
-                column: None,
-                alias: "n".into(),
-            }],
-        }),
-        limits: TaskLimitsV1 {
+        aggregate: Some(
+            PartialAggSpecV1 {
+                group_by: vec![],
+                aggs: vec![AggSpecV1 {
+                    func: AggFuncV1::CountStar,
+                    column: None,
+                    alias: "n".into(),
+                }],
+            }
+            .into(),
+        ),
+        limits: TaskLimitsV2 {
             max_buffered_bytes: 64 << 20,
             max_groups: 1000,
             max_output_bytes: 64 << 20,
             deadline_ms: 60_000,
+            max_distinct_values: 1 << 20,
         },
+        output_partitions: None,
         target_task_bytes: 1,
     };
     let (batch, metrics) = run_query(&uri, request, HarnessOptions::default())
@@ -60,31 +65,43 @@ async fn duplicate_delivery_and_injected_retry_do_not_double_count() {
         snapshot_version: None,
         projection: vec!["value".into()],
         predicate: None,
-        aggregate: Some(PartialAggSpecV1 {
-            group_by: vec![],
-            aggs: vec![AggSpecV1 {
-                func: AggFuncV1::CountStar,
-                column: None,
-                alias: "n".into(),
-            }],
-        }),
-        limits: TaskLimitsV1 {
+        aggregate: Some(
+            PartialAggSpecV1 {
+                group_by: vec![],
+                aggs: vec![AggSpecV1 {
+                    func: AggFuncV1::CountStar,
+                    column: None,
+                    alias: "n".into(),
+                }],
+            }
+            .into(),
+        ),
+        limits: TaskLimitsV2 {
             max_buffered_bytes: 64 << 20,
             max_groups: 1000,
             max_output_bytes: 64 << 20,
             deadline_ms: 60_000,
+            max_distinct_values: 1 << 20,
         },
+        output_partitions: None,
         target_task_bytes: 1,
     };
     let plan = plan_scan(&uri, request.clone()).await.unwrap();
-    let ids: std::collections::BTreeSet<_> =
-        plan.tasks.iter().map(|t| t.task.task_id.clone()).collect();
+    let ids: std::collections::BTreeSet<_> = plan
+        .tasks
+        .iter()
+        .map(|t| t.task.task_id().to_string())
+        .collect();
     let options = HarnessOptions {
         max_concurrency: 2,
         fault_injection: FaultInjection {
             fail_first: ids.clone(),
             duplicate_late: ids,
-            duplicate: plan.tasks.iter().map(|t| t.task.task_id.clone()).collect(),
+            duplicate: plan
+                .tasks
+                .iter()
+                .map(|t| t.task.task_id().to_string())
+                .collect(),
         },
         ..HarnessOptions::default()
     };
@@ -116,12 +133,14 @@ async fn total_row_output_is_bounded_across_tasks() {
         projection: vec!["id".into()],
         predicate: None,
         aggregate: None,
-        limits: TaskLimitsV1 {
+        limits: TaskLimitsV2 {
             max_buffered_bytes: 64 << 20,
             max_groups: 1000,
             max_output_bytes: 64 << 20,
             deadline_ms: 60_000,
+            max_distinct_values: 1 << 20,
         },
+        output_partitions: None,
         target_task_bytes: 1,
     };
     let plan = axon_scan_coordinator::plan_scan(&uri, request.clone())
@@ -131,7 +150,7 @@ async fn total_row_output_is_bounded_across_tasks() {
     let mut sizes = Vec::new();
     for task in &plan.tasks {
         let result = execute_task(
-            &task.task,
+            task.task.as_v1().unwrap(),
             &ObjectStoreRangeReader::local(),
             &SystemClock::default(),
         )
@@ -165,20 +184,25 @@ async fn group_limit_applies_to_union_of_leaf_groups() {
         snapshot_version: None,
         projection: vec!["letter".into(), "number".into()],
         predicate: None,
-        aggregate: Some(PartialAggSpecV1 {
-            group_by: vec!["letter".into()],
-            aggs: vec![AggSpecV1 {
-                func: AggFuncV1::CountStar,
-                column: None,
-                alias: "n".into(),
-            }],
-        }),
-        limits: TaskLimitsV1 {
+        aggregate: Some(
+            PartialAggSpecV1 {
+                group_by: vec!["letter".into()],
+                aggs: vec![AggSpecV1 {
+                    func: AggFuncV1::CountStar,
+                    column: None,
+                    alias: "n".into(),
+                }],
+            }
+            .into(),
+        ),
+        limits: TaskLimitsV2 {
             max_buffered_bytes: 64 << 20,
             max_groups: 1,
             max_output_bytes: 64 << 20,
             deadline_ms: 60_000,
+            max_distinct_values: 1 << 20,
         },
+        output_partitions: None,
         target_task_bytes: 1,
     };
     assert!(matches!(
@@ -246,20 +270,25 @@ async fn native_placement_uses_larger_buffer_and_matches_kernel_rows() {
         snapshot_version: None,
         projection: vec!["value".into()],
         predicate: None,
-        aggregate: Some(PartialAggSpecV1 {
-            group_by: vec![],
-            aggs: vec![AggSpecV1 {
-                func: AggFuncV1::CountStar,
-                column: None,
-                alias: "n".into(),
-            }],
-        }),
-        limits: TaskLimitsV1 {
+        aggregate: Some(
+            PartialAggSpecV1 {
+                group_by: vec![],
+                aggs: vec![AggSpecV1 {
+                    func: AggFuncV1::CountStar,
+                    column: None,
+                    alias: "n".into(),
+                }],
+            }
+            .into(),
+        ),
+        limits: TaskLimitsV2 {
             max_buffered_bytes: 20000,
             max_groups: 1000,
             max_output_bytes: 64 << 20,
             deadline_ms: 60_000,
+            max_distinct_values: 1 << 20,
         },
+        output_partitions: None,
         target_task_bytes: 1,
     };
     let plan = axon_scan_coordinator::plan_scan(&uri, request.clone())
@@ -299,20 +328,25 @@ async fn exhausted_real_io_failure_is_returned() {
         snapshot_version: None,
         projection: vec!["value".into()],
         predicate: None,
-        aggregate: Some(PartialAggSpecV1 {
-            group_by: vec![],
-            aggs: vec![AggSpecV1 {
-                func: AggFuncV1::CountStar,
-                column: None,
-                alias: "n".into(),
-            }],
-        }),
-        limits: TaskLimitsV1 {
+        aggregate: Some(
+            PartialAggSpecV1 {
+                group_by: vec![],
+                aggs: vec![AggSpecV1 {
+                    func: AggFuncV1::CountStar,
+                    column: None,
+                    alias: "n".into(),
+                }],
+            }
+            .into(),
+        ),
+        limits: TaskLimitsV2 {
             max_buffered_bytes: 64 << 20,
             max_groups: 1000,
             max_output_bytes: 64 << 20,
             deadline_ms: 60_000,
+            max_distinct_values: 1 << 20,
         },
+        output_partitions: None,
         target_task_bytes: 1,
     };
     let plan = axon_scan_coordinator::plan_scan(&uri, request.clone())
@@ -321,7 +355,11 @@ async fn exhausted_real_io_failure_is_returned() {
     let options = HarnessOptions {
         max_retries: 0,
         fault_injection: axon_dist_harness::FaultInjection {
-            fail_first: plan.tasks.iter().map(|t| t.task.task_id.clone()).collect(),
+            fail_first: plan
+                .tasks
+                .iter()
+                .map(|t| t.task.task_id().to_string())
+                .collect(),
             ..Default::default()
         },
         ..Default::default()
