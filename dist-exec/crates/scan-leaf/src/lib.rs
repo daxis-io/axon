@@ -21,7 +21,7 @@ mod native;
 mod plan;
 mod schema;
 
-pub use agg::DISTINCT_VALUE_BYTES;
+pub use agg::{DISTINCT_VALUE_BYTES, GROUP_BYTES, GROUP_SLOT_BYTES};
 pub use clock::{Clock, ManualClock};
 pub use error::{LeafError, TaskRejected};
 pub use exec::{

@@ -279,6 +279,16 @@ pub(crate) enum Semantics {
 /// `max_buffered_bytes`: a fixed proxy for the hash-set slot and owned value, the same on every
 /// target so limits do not depend on pointer width.
 pub const DISTINCT_VALUE_BYTES: u64 = 48;
+/// Charged per new group under contract version 2: a fixed proxy for its hash-table entry and
+/// group-list slot.
+pub const GROUP_BYTES: u64 = 64;
+/// Charged per key value and per aggregate state of a new group under contract version 2, plus
+/// twice the key's string or binary bytes (the key is held by the index and the group list).
+pub const GROUP_SLOT_BYTES: u64 = 32;
+/// Finalization checks the deadline before every this many groups (version 2).
+const FINISH_CHECK_GROUPS: usize = 1024;
+/// Finalization checks the deadline every this many values of one distinct set (version 2).
+const FINISH_CHECK_VALUES: usize = 4096;
 
 /// One aggregate: function, working-column index, input kind and output kind.
 #[derive(Debug, Clone)]
@@ -294,6 +304,7 @@ struct AggCol {
 pub(crate) struct AggPlan {
     keys: Vec<(usize, Kind)>,
     aggs: Vec<AggCol>,
+    semantics: Semantics,
 }
 
 fn sum_kind(k: &Kind) -> Option<Kind> {
@@ -392,7 +403,11 @@ impl AggPlan {
                 out,
             });
         }
-        Ok(Self { keys, aggs })
+        Ok(Self {
+            keys,
+            aggs,
+            semantics,
+        })
     }
 
     fn new_accs(&self) -> Vec<Acc> {
@@ -427,8 +442,13 @@ pub(crate) struct Aggregator {
     max_distinct_values: u64,
     /// Distinct values held across every group and CountDistinct aggregate.
     distinct_values: u64,
-    /// [`DISTINCT_VALUE_BYTES`] per held value plus its string or binary bytes.
-    distinct_bytes: u64,
+    /// Bytes charged for held state: every distinct value ([`DISTINCT_VALUE_BYTES`] plus its
+    /// string or binary bytes) and, under version 2, every group ([`GROUP_BYTES`] and
+    /// [`GROUP_SLOT_BYTES`]). Version 1 charges nothing.
+    charged: u64,
+    /// The most `charged` may reach: what `max_buffered_bytes` leaves after retained file
+    /// bytes. Checked before each new group or distinct value is inserted.
+    budget: u64,
 }
 
 fn overflow(what: &str) -> LeafError {
@@ -512,12 +532,7 @@ fn sum_scalar(sum: &Sum, kind: &Option<Kind>) -> Option<SumValueV2> {
 
 /// The bytes charged for one held distinct value.
 fn distinct_value_bytes(v: &Val) -> u64 {
-    DISTINCT_VALUE_BYTES
-        + match v {
-            Val::Str(s) => s.len() as u64,
-            Val::Bin(b) => b.len() as u64,
-            _ => 0,
-        }
+    DISTINCT_VALUE_BYTES + heap_bytes(v)
 }
 
 impl Aggregator {
@@ -529,7 +544,8 @@ impl Aggregator {
             max_groups,
             max_distinct_values,
             distinct_values: 0,
-            distinct_bytes: 0,
+            charged: 0,
+            budget: u64::MAX,
         };
         if agg.plan.keys.is_empty() {
             // A global aggregate always produces exactly one group, even over no rows.
@@ -548,10 +564,38 @@ impl Aggregator {
                 self.max_groups
             )));
         }
+        if self.plan.semantics == Semantics::V2 {
+            let bytes = GROUP_BYTES
+                + GROUP_SLOT_BYTES * (key.len() + self.plan.aggs.len()) as u64
+                + 2 * key.iter().map(heap_bytes).sum::<u64>();
+            self.charge(bytes, "a new group")?;
+        }
         let i = self.groups.len();
         self.groups.push((key.clone(), self.plan.new_accs()));
         self.index.insert(key, i);
         Ok(i)
+    }
+
+    /// Charges `bytes` of new state, failing before anything is inserted if that would pass the
+    /// budget.
+    fn charge(&mut self, bytes: u64, what: &str) -> Result<()> {
+        let total = self.charged.saturating_add(bytes);
+        if total > self.budget {
+            return Err(LeafError::limit(format!(
+                "{what} would raise aggregation state to {total} bytes, over the {} bytes \
+                 max_buffered_bytes leaves for it",
+                self.budget
+            )));
+        }
+        self.charged = total;
+        Ok(())
+    }
+
+    /// Sets the most bytes aggregation state may hold (`max_buffered_bytes` minus retained
+    /// file bytes); every new group (version 2) and distinct value is checked against it before
+    /// it is inserted.
+    pub(crate) fn set_byte_budget(&mut self, budget: u64) {
+        self.budget = budget;
     }
 
     /// Folds a filtered working batch into the table.
@@ -598,9 +642,11 @@ impl Aggregator {
                             self.max_distinct_values
                         )));
                     }
+                    self.charge(distinct_value_bytes(&v), "a new distinct value")?;
                     self.distinct_values += 1;
-                    self.distinct_bytes =
-                        self.distinct_bytes.saturating_add(distinct_value_bytes(&v));
+                    let Acc::Distinct(set) = &mut self.groups[*g].1[a_idx] else {
+                        return Err(LeafError::internal("distinct state mismatch"));
+                    };
                     set.insert(v);
                 }
                 continue;
@@ -648,60 +694,86 @@ impl Aggregator {
         Ok(())
     }
 
-    /// Bytes held by distinct sets, charged against `max_buffered_bytes` (zero without
-    /// CountDistinct, so version 1 accounting is unchanged).
+    /// Bytes charged for held state (zero under version 1, which charges nothing).
     pub(crate) fn state_bytes(&self) -> u64 {
-        self.distinct_bytes
+        self.charged
     }
 
-    pub(crate) fn finish(self) -> Vec<GroupStateV2> {
+    /// Converts the table to contract groups. `check` (the deadline under version 2) runs before
+    /// every [`FINISH_CHECK_GROUPS`] groups and through large distinct sets, so finalization
+    /// stops promptly once the deadline passes.
+    pub(crate) fn finish(self, check: &mut dyn FnMut() -> Result<()>) -> Result<Vec<GroupStateV2>> {
         let plan = self.plan;
-        self.groups
-            .into_iter()
-            .map(|(key, accs)| GroupStateV2 {
+        let mut out = Vec::with_capacity(self.groups.len());
+        for (i, (key, accs)) in self.groups.into_iter().enumerate() {
+            if i % FINISH_CHECK_GROUPS == 0 {
+                check()?;
+            }
+            let mut states = Vec::with_capacity(accs.len());
+            for (acc, a) in accs.iter().zip(&plan.aggs) {
+                let kind = a.out.clone().unwrap_or(Kind::Int);
+                states.push(match acc {
+                    Acc::Count(c) => AggStateV2::Count(*c),
+                    Acc::Sum(s) => AggStateV2::Sum(sum_scalar(s, &a.out)),
+                    Acc::Avg(s, c) => AggStateV2::Avg {
+                        sum: sum_scalar(s, &a.out),
+                        count: *c,
+                    },
+                    Acc::Min(m) => AggStateV2::Min(m.as_ref().map(|v| v.to_scalar(&kind))),
+                    Acc::Max(m) => AggStateV2::Max(m.as_ref().map(|v| v.to_scalar(&kind))),
+                    Acc::Distinct(set) => AggStateV2::CountDistinct {
+                        values: sorted_distinct(set, &kind, check)?,
+                    },
+                });
+            }
+            out.push(GroupStateV2 {
                 keys: key
                     .iter()
                     .zip(&plan.keys)
                     .map(|(v, (_, k))| v.to_scalar(k))
                     .collect(),
-                states: accs
-                    .iter()
-                    .zip(&plan.aggs)
-                    .map(|(acc, a)| {
-                        let kind = a.out.clone().unwrap_or(Kind::Int);
-                        match acc {
-                            Acc::Count(c) => AggStateV2::Count(*c),
-                            Acc::Sum(s) => AggStateV2::Sum(sum_scalar(s, &a.out)),
-                            Acc::Avg(s, c) => AggStateV2::Avg {
-                                sum: sum_scalar(s, &a.out),
-                                count: *c,
-                            },
-                            Acc::Min(m) => AggStateV2::Min(m.as_ref().map(|v| v.to_scalar(&kind))),
-                            Acc::Max(m) => AggStateV2::Max(m.as_ref().map(|v| v.to_scalar(&kind))),
-                            Acc::Distinct(set) => AggStateV2::CountDistinct {
-                                values: sorted_distinct(set, &kind),
-                            },
-                        }
-                    })
-                    .collect(),
-            })
-            .collect()
+                states,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// String or binary bytes a value owns.
+fn heap_bytes(v: &Val) -> u64 {
+    match v {
+        Val::Str(s) => s.len() as u64,
+        Val::Bin(b) => b.len() as u64,
+        _ => 0,
     }
 }
 
 /// The contract order of a distinct set: ascending by canonical `axon-key-hash-v1` encoding.
-fn sorted_distinct(set: &HashSet<Val>, kind: &Kind) -> Vec<ScalarV1> {
-    let mut values: Vec<(Vec<u8>, ScalarV1)> = set
-        .iter()
-        .map(|v| {
-            let scalar = v.to_scalar(kind);
-            let mut bytes = Vec::new();
-            encode_value(&scalar, &mut bytes);
-            (bytes, scalar)
-        })
-        .collect();
+/// `check` runs every [`FINISH_CHECK_VALUES`] values and around the sort of a large set.
+fn sorted_distinct(
+    set: &HashSet<Val>,
+    kind: &Kind,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<ScalarV1>> {
+    let mut values: Vec<(Vec<u8>, ScalarV1)> = Vec::with_capacity(set.len());
+    for (i, v) in set.iter().enumerate() {
+        if i > 0 && i % FINISH_CHECK_VALUES == 0 {
+            check()?;
+        }
+        let scalar = v.to_scalar(kind);
+        let mut bytes = Vec::new();
+        encode_value(&scalar, &mut bytes);
+        values.push((bytes, scalar));
+    }
+    let large = values.len() >= FINISH_CHECK_VALUES;
+    if large {
+        check()?;
+    }
     values.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    values.into_iter().map(|(_, v)| v).collect()
+    if large {
+        check()?;
+    }
+    Ok(values.into_iter().map(|(_, v)| v).collect())
 }
 
 #[cfg(test)]
@@ -769,7 +841,7 @@ mod tests {
             vec![Some(2.0), Some(f64::NAN), Some(-1.0), None],
         );
         agg.update(&cols, 4).unwrap();
-        let groups = agg.finish();
+        let groups = agg.finish(&mut || Ok(())).unwrap();
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].keys, vec![ScalarV1::Utf8("a".into())]);
         assert_eq!(
@@ -820,7 +892,7 @@ mod tests {
                 order.iter().map(|v| Some(*v)).collect(),
             );
             agg.update(&cols, 2).unwrap();
-            let g = agg.finish();
+            let g = agg.finish(&mut || Ok(())).unwrap();
             assert_eq!(
                 bits(&g[0].states[0]),
                 (-0.0f64).to_bits(),
@@ -833,7 +905,7 @@ mod tests {
                 .unwrap();
             let mut agg = Aggregator::new(plan, 10, u64::MAX).unwrap();
             agg.update(&cols, 2).unwrap();
-            let g = agg.finish();
+            let g = agg.finish(&mut || Ok(())).unwrap();
             assert_eq!(g.len(), 1);
             assert_eq!(g[0].keys, vec![ScalarV1::Float64(0.0)]);
             assert_eq!(g[0].states, vec![AggStateV2::Count(2)]);
@@ -849,7 +921,7 @@ mod tests {
             vec![Some(neg_nan), Some(f64::NAN)],
         );
         agg.update(&cols, 2).unwrap();
-        let g = agg.finish();
+        let g = agg.finish(&mut || Ok(())).unwrap();
         assert_eq!(g.len(), 1);
         let AggStateV2::Max(Some(ScalarV1::Float64(m))) = g[0].states[0] else {
             panic!()
@@ -875,7 +947,7 @@ mod tests {
         )
         .unwrap();
         let agg = Aggregator::new(plan, 1, u64::MAX).unwrap();
-        let groups = agg.finish();
+        let groups = agg.finish(&mut || Ok(())).unwrap();
         assert_eq!(groups.len(), 1);
         assert_eq!(
             groups[0].states,
@@ -963,8 +1035,10 @@ mod tests {
         agg.update(&cols, 6).unwrap();
         // Floats: {0.0, NaN}; ints: {1, 256} in group "a"; one of each in the null group.
         assert_eq!(agg.distinct_values, 6);
-        assert_eq!(agg.state_bytes(), 6 * DISTINCT_VALUE_BYTES);
-        let groups = agg.finish();
+        // Two groups (keys "a" and null; one key, two aggregates each) plus six values.
+        let groups = 2 * (GROUP_BYTES + 3 * GROUP_SLOT_BYTES) + 2;
+        assert_eq!(agg.state_bytes(), groups + 6 * DISTINCT_VALUE_BYTES);
+        let groups = agg.finish(&mut || Ok(())).unwrap();
         let AggStateV2::CountDistinct { values } = &groups[0].states[0] else {
             panic!()
         };
@@ -997,7 +1071,121 @@ mod tests {
             vec![None, None, None],
         );
         agg.update(&cols, 3).unwrap();
-        assert_eq!(agg.state_bytes(), DISTINCT_VALUE_BYTES + 3);
+        // The global group (no keys, one aggregate) and one 3-byte value.
+        assert_eq!(
+            agg.state_bytes(),
+            GROUP_BYTES + GROUP_SLOT_BYTES + DISTINCT_VALUE_BYTES + 3
+        );
+    }
+
+    #[test]
+    fn budget_is_checked_before_each_new_distinct_value_and_group() {
+        use AggFuncV2::*;
+        // One batch of 1000 unique 1 KiB strings crosses the budget part way through.
+        let big: Vec<String> = (0..1000)
+            .map(|i| format!("{i:04}{}", "x".repeat(1020)))
+            .collect();
+        let cols = columns(
+            big.iter().map(|s| Some(s.as_str())).collect(),
+            (0..1000).map(Some).collect(),
+            vec![None; 1000],
+        );
+        let per_value = DISTINCT_VALUE_BYTES + 1024;
+        let global = GROUP_BYTES + GROUP_SLOT_BYTES;
+        let budget = global + 100 * per_value + per_value / 2;
+        let plan = AggPlan::compile(
+            &spec(&[], &[(CountDistinct, Some("g"))]),
+            Semantics::V2,
+            lookup,
+        )
+        .unwrap();
+        let mut agg = Aggregator::new(plan, 1, u64::MAX).unwrap();
+        agg.set_byte_budget(budget);
+        let err = agg.update(&cols, 1000).unwrap_err();
+        assert_eq!(err.kind, axon_scan_task::LeafErrorKindV1::LimitExceeded);
+        assert!(err.message.contains("new distinct value"), "{err:?}");
+        // Exactly the values that fit were admitted; the 101st was refused before insertion.
+        assert_eq!(agg.distinct_values, 100);
+        assert_eq!(agg.state_bytes(), global + 100 * per_value);
+        assert!(agg.state_bytes() <= budget);
+
+        // New groups are charged (version 2) and refused the same way.
+        let plan =
+            AggPlan::compile(&spec(&["g"], &[(CountStar, None)]), Semantics::V2, lookup).unwrap();
+        let per_group = GROUP_BYTES + 2 * GROUP_SLOT_BYTES + 2 * 1024;
+        let mut agg = Aggregator::new(plan, 10_000, u64::MAX).unwrap();
+        agg.set_byte_budget(10 * per_group + 1);
+        let err = agg.update(&cols, 1000).unwrap_err();
+        assert!(err.message.contains("new group"), "{err:?}");
+        assert_eq!(agg.groups.len(), 10);
+        assert_eq!(agg.state_bytes(), 10 * per_group);
+
+        // Version 1 charges nothing, so its accounting is unchanged.
+        let plan =
+            AggPlan::compile(&spec(&["g"], &[(CountStar, None)]), Semantics::V1, lookup).unwrap();
+        let mut agg = Aggregator::new(plan, 10_000, u64::MAX).unwrap();
+        agg.set_byte_budget(0);
+        agg.update(&cols, 1000).unwrap();
+        assert_eq!(agg.state_bytes(), 0);
+    }
+
+    #[test]
+    fn finalization_runs_the_check_and_stops_on_its_error() {
+        use AggFuncV2::*;
+        let plan = AggPlan::compile(
+            &spec(&["i"], &[(CountDistinct, Some("i"))]),
+            Semantics::V2,
+            lookup,
+        )
+        .unwrap();
+        let mut agg = Aggregator::new(plan, 10_000, u64::MAX).unwrap();
+        let n = 3000;
+        let cols = columns(
+            vec![None; n],
+            (0..n as i64).map(Some).collect(),
+            vec![None; n],
+        );
+        agg.update(&cols, n).unwrap();
+        let mut calls = 0;
+        let groups = agg
+            .finish(&mut || {
+                calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(groups.len(), n);
+        assert_eq!(calls, n.div_ceil(FINISH_CHECK_GROUPS));
+        // A failing check aborts finalization.
+        let plan = AggPlan::compile(
+            &spec(&[], &[(CountDistinct, Some("i"))]),
+            Semantics::V2,
+            lookup,
+        )
+        .unwrap();
+        let mut agg = Aggregator::new(plan, 1, u64::MAX).unwrap();
+        let n = 3 * FINISH_CHECK_VALUES;
+        let cols = columns(
+            vec![None; n],
+            (0..n as i64).map(Some).collect(),
+            vec![None; n],
+        );
+        agg.update(&cols, n).unwrap();
+        let mut calls = 0;
+        let err = agg
+            .finish(&mut || {
+                calls += 1;
+                if calls == 3 {
+                    Err(LeafError::limit("deadline"))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(err.message, "deadline");
+        assert_eq!(
+            calls, 3,
+            "one group check, then one per 4096 values of the set"
+        );
     }
 
     #[test]
@@ -1024,7 +1212,8 @@ mod tests {
                     .with_precision_and_scale(p, 2)
                     .unwrap(),
             );
-            agg.update(&[col], n).map(|_| agg.finish().remove(0).states)
+            agg.update(&[col], n)
+                .map(|_| agg.finish(&mut || Ok(())).unwrap().remove(0).states)
         };
         let big = 10i128.pow(37) - 1;
         // p = 25: Decimal128(38, s) average sum; Sum stays Decimal128(35, s).
@@ -1062,7 +1251,7 @@ mod tests {
         agg.update(std::slice::from_ref(&col), 20).unwrap();
         let expected = (i256::from_i128(big) * i256::from_i128(20)).to_string();
         assert_eq!(
-            agg.finish().remove(0).states[0],
+            agg.finish(&mut || Ok(())).unwrap().remove(0).states[0],
             AggStateV2::Avg {
                 sum: Some(SumValueV2::Decimal256 {
                     value: expected,

@@ -121,6 +121,12 @@ pub async fn execute_task_v2(
         result.outcome =
             Err(LeafError::internal(format!("produced an invalid result: {e}")).into());
     }
+    // The last word: a payload finished after the deadline is not a success.
+    if result.outcome.is_ok() {
+        if let Err(e) = deadline.check(clock) {
+            result.outcome = Err(e.into());
+        }
+    }
     debug_assert!(result.validate().is_ok());
     Ok(result)
 }
@@ -216,7 +222,10 @@ async fn run_v2(
         .map_err(|e| LeafError::invalid(e.to_string()))?;
     let payload = run(task, Semantics::V2, io, clock, deadline, metrics).await?;
     if !matches!(payload, LeafPayloadV2::ArrowIpc { .. }) {
+        // Serialization is one call: bound it by checks on both sides.
+        deadline.check(clock)?;
         check_output_size(serde_json::to_vec(&payload), task.limits.max_output_bytes)?;
+        deadline.check(clock)?;
     }
     Ok(payload)
 }
@@ -361,11 +370,20 @@ async fn run(
             task.limits.max_output_bytes,
         )?)),
     };
+    // A global aggregate's group exists before any row.
+    ctx.state = sink.state_bytes();
     for (file, fp) in task.files.iter().zip(&plan.files) {
         scan_file(&mut ctx, &plan, file, fp, &mut sink).await?;
     }
     ctx.deadline.check(clock)?;
-    sink.finish()
+    // Version 2 finalization (distinct-set sorting, routing) runs under the deadline; version 1
+    // keeps its original check points.
+    let deadline = ctx.deadline;
+    let mut check = || match semantics {
+        Semantics::V1 => Ok(()),
+        Semantics::V2 => deadline.check(clock),
+    };
+    sink.finish(&mut check)
 }
 
 async fn read_metadata(ctx: &mut Ctx<'_>, location: &str, size: u64) -> Result<ParquetMetaData> {
@@ -820,6 +838,9 @@ fn process_batch(
         None => work,
     };
     ctx.metrics.rows_after_filter += work.num_rows() as u64;
+    // New groups (version 2) and distinct values are checked against what the buffer budget
+    // leaves after retained file bytes before each is inserted.
+    sink.set_byte_budget(ctx.limits.max_buffered_bytes.saturating_sub(ctx.retained));
     sink.push(&work)?;
     let state = sink.state_bytes();
     if state != ctx.state {
@@ -971,6 +992,12 @@ fn output_error(exceeded: &AtomicBool, max: u64, e: arrow_schema::ArrowError) ->
 }
 
 impl Sink {
+    fn set_byte_budget(&mut self, budget: u64) {
+        if let Sink::Agg { agg, .. } = self {
+            agg.set_byte_budget(budget);
+        }
+    }
+
     fn state_bytes(&self) -> u64 {
         match self {
             Sink::Agg { agg, .. } => agg.state_bytes(),
@@ -997,20 +1024,20 @@ impl Sink {
         }
     }
 
-    fn finish(self) -> Result<LeafPayloadV2> {
+    fn finish(self, check: &mut dyn FnMut() -> Result<()>) -> Result<LeafPayloadV2> {
         Ok(match self {
             Sink::Agg {
                 agg,
                 partitions: None,
             } => LeafPayloadV2::PartialAggregates {
-                groups: agg.finish(),
+                groups: agg.finish(check)?,
             },
             Sink::Agg {
                 agg,
                 partitions: Some(n),
             } => LeafPayloadV2::PartitionedAggregates {
                 num_partitions: n,
-                partitions: route(agg.finish(), n),
+                partitions: route(agg.finish(check)?, n, check)?,
             },
             Sink::Rows(mut s) => {
                 s.writer
@@ -1027,16 +1054,24 @@ impl Sink {
 
 /// Routes each group to `partition_of(keys, n)`: non-empty partitions in ascending order, each
 /// keeping the groups' first-seen order (so a retried task reproduces the same payload).
-fn route(groups: Vec<GroupStateV2>, n: u32) -> Vec<PartitionV2> {
+/// `check` runs before every 1024 groups.
+fn route(
+    groups: Vec<GroupStateV2>,
+    n: u32,
+    check: &mut dyn FnMut() -> Result<()>,
+) -> Result<Vec<PartitionV2>> {
     let mut partitions: std::collections::BTreeMap<u32, Vec<GroupStateV2>> = Default::default();
-    for group in groups {
+    for (i, group) in groups.into_iter().enumerate() {
+        if i % 1024 == 0 {
+            check()?;
+        }
         partitions
             .entry(partition_of(&group.keys, n))
             .or_default()
             .push(group);
     }
-    partitions
+    Ok(partitions
         .into_iter()
         .map(|(partition, groups)| PartitionV2 { partition, groups })
-        .collect()
+        .collect())
 }

@@ -2,7 +2,10 @@
 //! cap and its memory accounting, and version dispatch.
 mod common;
 
-use axon_scan_leaf::{execute, execute_task_v2, ManualClock, TaskRejected, DISTINCT_VALUE_BYTES};
+use axon_scan_leaf::{
+    execute, execute_task_v2, Clock, ManualClock, TaskRejected, DISTINCT_VALUE_BYTES, GROUP_BYTES,
+    GROUP_SLOT_BYTES,
+};
 use axon_scan_task::*;
 use common::*;
 
@@ -258,7 +261,11 @@ fn v2_without_new_features_matches_v1_payloads() {
             groups: groups.clone()
         }
     );
-    assert_eq!(v1.metrics, upgraded.metrics);
+    // Version 2 also charges its 8 groups against the buffer budget; nothing else differs.
+    let mut v1_metrics = v1.metrics.clone();
+    v1_metrics.peak_buffered_bytes = upgraded.metrics.peak_buffered_bytes;
+    assert_eq!(v1_metrics, upgraded.metrics);
+    assert!(upgraded.metrics.peak_buffered_bytes > v1.metrics.peak_buffered_bytes);
     // Row mode is identical too.
     task.aggregate = None;
     let v1 = run(&task, &io);
@@ -302,4 +309,136 @@ fn dispatch_and_identity_rejection() {
     let r = run_v2(&bad, &io);
     assert_eq!(r.outcome.unwrap_err().kind, LeafErrorKindV1::InvalidTask);
     assert_eq!(r.metrics.bytes_fetched, 0);
+}
+
+/// One file, one 1000-row row group of unique 1 KiB strings `s` and keys `k` (2000 distinct).
+fn wide_values_table(name: &str) -> std::path::PathBuf {
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use parquet::arrow::ArrowWriter;
+    use std::sync::Arc;
+    let dir = scratch_dir(name);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, true),
+        Field::new("k", DataType::Int64, true),
+    ]));
+    let values: Vec<String> = (0..1000)
+        .map(|i| format!("{i:04}{}", "x".repeat(1020)))
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from(values)),
+            Arc::new(Int64Array::from_iter_values(0..1000)),
+        ],
+    )
+    .unwrap();
+    let path = dir.join("part.parquet");
+    // Snappy keeps the fetched pages far smaller than the decoded strings.
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_compression(parquet::basic::Compression::SNAPPY)
+        .build();
+    let mut writer =
+        ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema, Some(props)).unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let size = std::fs::metadata(&path).unwrap().len();
+    let add = serde_json::json!({"path": "part.parquet", "partitionValues": {}, "size": size,
+        "modificationTime": 0, "dataChange": true,
+        "stats": serde_json::json!({"numRecords": 1000}).to_string()});
+    let schema = serde_json::json!({"type": "struct", "fields": [
+        {"name": "s", "type": "string", "nullable": true, "metadata": {}},
+        {"name": "k", "type": "long", "nullable": true, "metadata": {}}]});
+    write_log(&dir, &schema, &[add]);
+    dir
+}
+
+#[test]
+fn a_batch_crossing_the_budget_fails_before_the_crossing_value_is_held() {
+    let dir = wide_values_table("v2-wide-values");
+    let (task, _) = table_task(&dir, &["s", "k"]);
+    let io = memory_reader(&dir);
+    let distinct = spec(&[], &[(AggFuncV2::CountDistinct, Some("s"))]);
+    // Everything fits: the decoder's peak and the whole distinct set.
+    let ok = run_v2(&v2(&task, Some(distinct.clone()), None, 10_000), &io);
+    assert!(ok.outcome.is_ok(), "{:?}", ok.outcome);
+    let per_value = DISTINCT_VALUE_BYTES + 1024;
+    let global = GROUP_BYTES + GROUP_SLOT_BYTES;
+    // The single decoded batch holds all 1000 values; a budget for 300 of them (above the
+    // decoder's own peak) must stop the batch part way, before the 301st value is held.
+    let counting = spec(&[], &[(AggFuncV2::CountStar, None)]);
+    let decoder_peak = run_v2(&v2(&task, Some(counting), None, 10_000), &io)
+        .metrics
+        .peak_buffered_bytes;
+    let limit = global + 300 * per_value + per_value / 2;
+    assert!(decoder_peak < limit, "decoder peak {decoder_peak}");
+    let mut tight = v2(&task, Some(distinct), None, 10_000);
+    tight.limits.max_buffered_bytes = limit;
+    let r = run_v2(&tight, &io);
+    let error = r.outcome.as_ref().unwrap_err();
+    assert_eq!(error.kind, LeafErrorKindV1::LimitExceeded, "{error:?}");
+    assert!(error.message.contains("new distinct value"), "{error:?}");
+    assert_eq!(
+        r.metrics.rows_read, 1000,
+        "one batch, refused part way through it"
+    );
+    assert!(
+        r.metrics.peak_buffered_bytes <= limit,
+        "peak {} over limit {limit}",
+        r.metrics.peak_buffered_bytes
+    );
+    // The same holds for new groups: 1000 groups of 1 KiB keys against room for about 300.
+    let grouped = spec(&["s"], &[(AggFuncV2::CountStar, None)]);
+    let per_group = GROUP_BYTES + 2 * GROUP_SLOT_BYTES + 2 * 1024;
+    let mut tight = v2(&task, Some(grouped), None, 10_000);
+    tight.limits.max_buffered_bytes = 300 * per_group + per_group / 2;
+    assert!(decoder_peak < tight.limits.max_buffered_bytes);
+    let r = run_v2(&tight, &io);
+    let error = r.outcome.as_ref().unwrap_err();
+    assert!(error.message.contains("new group"), "{error:?}");
+    assert!(r.metrics.peak_buffered_bytes <= tight.limits.max_buffered_bytes);
+}
+
+#[test]
+fn the_deadline_holds_through_finalization() {
+    // 1000 groups with distinct sets, 8 partitions: finalization converts, routes and serializes.
+    let dir = wide_values_table("v2-deadline-finalization");
+    let (task, _) = table_task(&dir, &["s", "k"]);
+    let io = memory_reader(&dir);
+    let aggregate = spec(
+        &["k"],
+        &[
+            (AggFuncV2::CountStar, None),
+            (AggFuncV2::CountDistinct, Some("s")),
+        ],
+    );
+    let task = v2(&task, Some(aggregate), Some(8), 10_000);
+    let run_at = |deadline_ms: u64| {
+        let mut t = task.clone();
+        t.limits.deadline_ms = deadline_ms;
+        // Each clock reading advances 1 ms: every deadline check costs one tick.
+        let clock = ManualClock::ticking(0, 1);
+        let r = futures::executor::block_on(execute_task_v2(&t, &io, &clock)).unwrap();
+        (r, clock.now_ms())
+    };
+    // With ample time the task succeeds; `readings` is how many clock readings it took, so a
+    // budget of exactly `readings` ms is the least that succeeds.
+    let (ok, readings) = run_at(1_000_000);
+    assert!(ok.outcome.is_ok(), "{:?}", ok.outcome);
+    assert!(run_at(readings).0.outcome.is_ok());
+    // The last five readings are version 2 finalization: converting groups (one check per 1024
+    // groups), routing them, before and after serialization, and the final check after the
+    // result is validated. A deadline expiring at any of them fails the task although every row
+    // was read and every earlier check passed.
+    for missing in 1..=5u64 {
+        let (r, _) = run_at(readings - missing);
+        let error = r.outcome.as_ref().unwrap_err();
+        assert_eq!(error.kind, LeafErrorKindV1::LimitExceeded);
+        assert!(error.message.contains("deadline exceeded"), "{error:?}");
+        assert_eq!(
+            r.metrics.rows_read, 1000,
+            "the scan completed; finalization expired"
+        );
+        assert_eq!(r.metrics.row_groups_read, 1);
+    }
 }
