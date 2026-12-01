@@ -196,14 +196,27 @@ impl PartitionReducer {
 /// Exactly-once accounting for partitioned results: each planned task is accepted once (a
 /// matching duplicate, before or after release, adds nothing; a conflicting delivery, a failure
 /// or an invalid result is an error and poisons [`Self::finish`]).
+///
+/// Before a result is validated or digested, allocation-free checks reject a payload that could
+/// never fit: another partition count, a partition out of range, a slice with more groups than
+/// `max_groups`, or a group or slice with more distinct values than `max_distinct_values`. They
+/// compare against the whole cap, not what is left of it, so an identical duplicate of an
+/// accepted task is never refused; the remaining budgets are enforced, without allocating past
+/// them, when the slices are merged.
 pub struct PartitionLedger {
     tasks: Reducer<LeafResultV2>,
     num_partitions: u32,
+    limits: ReducerLimits,
     failed: bool,
 }
 
 impl PartitionLedger {
-    pub fn new<I, S>(query: &str, tasks: I, num_partitions: u32) -> Result<Self, ReduceError>
+    pub fn new<I, S>(
+        query: &str,
+        tasks: I,
+        num_partitions: u32,
+        limits: ReducerLimits,
+    ) -> Result<Self, ReduceError>
     where
         I: IntoIterator<Item = S>,
         S: Into<String>,
@@ -214,8 +227,43 @@ impl PartitionLedger {
         Ok(Self {
             tasks: Reducer::new(query, tasks),
             num_partitions,
+            limits,
             failed: false,
         })
+    }
+
+    /// Rejects, without allocating, a partitioned payload that cannot fit the caps (see the type
+    /// docs). Other outcomes are left to validation.
+    fn precheck(&self, result: &LeafResultV2) -> Result<(), ReduceError> {
+        let Ok(LeafPayloadV2::PartitionedAggregates {
+            num_partitions,
+            partitions,
+        }) = &result.outcome
+        else {
+            return Ok(());
+        };
+        if *num_partitions != self.num_partitions {
+            return Err(ReduceError::IncompatibleState);
+        }
+        for slice in partitions {
+            if slice.partition >= self.num_partitions {
+                return Err(ReduceError::IncompatibleState);
+            }
+            if slice.groups.len() as u64 > self.limits.max_groups {
+                return Err(ReduceError::GroupLimit);
+            }
+            let mut distinct = 0u64;
+            for group in &slice.groups {
+                let own = distinct_total(group);
+                distinct = distinct.saturating_add(own);
+                if own > self.limits.max_distinct_values
+                    || distinct > self.limits.max_distinct_values
+                {
+                    return Err(ReduceError::DistinctLimit);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn num_partitions(&self) -> u32 {
@@ -232,6 +280,10 @@ impl PartitionLedger {
     }
 
     fn accept_inner(&mut self, result: LeafResultV2) -> Result<Vec<PartitionV2>, ReduceError> {
+        if self.failed {
+            return Err(ReduceError::PreviousFailure);
+        }
+        self.precheck(&result)?;
         let task_id = result.task_id.clone();
         self.tasks.add(result)?;
         let Some(payload) = self.tasks.take_payload(&task_id) else {
@@ -287,7 +339,7 @@ impl PartitionedReducer {
         S: Into<String>,
     {
         Ok(Self {
-            ledger: PartitionLedger::new(query, tasks, num_partitions)?,
+            ledger: PartitionLedger::new(query, tasks, num_partitions, limits)?,
             partitions: (0..num_partitions)
                 .map(|p| PartitionReducer::new(p, num_partitions, limits))
                 .collect::<Result<_, _>>()?,

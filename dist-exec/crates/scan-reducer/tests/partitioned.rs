@@ -594,18 +594,35 @@ fn spanning_task(task: &str) -> (LeafResultV2, Vec<GroupStateV2>) {
     (result(task, 0, n, groups.clone()), groups)
 }
 
+/// A task with one group in partition 7 under a key the spanning task does not use.
+fn filler(task: &str) -> LeafResultV2 {
+    let (_, used) = spanning_task("x");
+    let key = (10_000..)
+        .find(|k| {
+            partition_of(&[ScalarV1::Int64(*k)], 8) == 7
+                && used.iter().all(|g| g.keys != vec![ScalarV1::Int64(*k)])
+        })
+        .unwrap();
+    result(task, 0, 8, vec![group(key, 1, &[key])])
+}
+
 #[test]
 fn a_failed_task_applies_nothing_and_no_partial_result_is_obtainable() {
     let n = 8;
-    let caps = limits(2, 100);
-    // finish(): the failing task left no slice applied anywhere, and the failure is sticky.
+    // Partition 7 already holds one group. The spanning task's slice for it (three new groups)
+    // passes the per-slice checks (3 <= max_groups) but crosses max_groups = 3 when staged,
+    // after its slices for partitions 0..6 staged without error.
+    let caps = limits(3, 100);
     let (task, _) = spanning_task("a");
-    let mut p = PartitionedReducer::new("q", ["a", "b"], n, caps).unwrap();
+    let mut p = PartitionedReducer::new("q", ["z", "a", "b"], n, caps).unwrap();
+    p.add(filler("z")).unwrap();
+    let before = p.metrics();
     assert!(matches!(p.add(task.clone()), Err(ReduceError::GroupLimit)));
-    assert!(p
-        .metrics()
-        .iter()
-        .all(|m| m.input_slices == 0 && m.peak_groups == 0));
+    assert_eq!(
+        p.metrics(),
+        before,
+        "no slice of the failed task was applied"
+    );
     let ok = result("b", 0, n, vec![group(1, 1, &[1])]);
     assert!(matches!(
         p.add(ok.clone()),
@@ -613,24 +630,36 @@ fn a_failed_task_applies_nothing_and_no_partial_result_is_obtainable() {
     ));
     assert!(matches!(p.finish(), Err(ReduceError::PreviousFailure)));
     // into_parts(): a failed reducer has no ledger or partitions to give.
-    let mut p = PartitionedReducer::new("q", ["a", "b"], n, caps).unwrap();
-    p.add(ok.clone()).unwrap();
+    let mut p = PartitionedReducer::new("q", ["z", "a"], n, caps).unwrap();
+    p.add(filler("z")).unwrap();
     assert!(p.add(task.clone()).is_err());
     assert!(matches!(p.into_parts(), Err(ReduceError::PreviousFailure)));
+    // A slice with more groups than max_groups is refused at the ledger, before validation.
+    let mut p = PartitionedReducer::new("q", ["a"], n, limits(2, 100)).unwrap();
+    assert!(matches!(p.add(task.clone()), Err(ReduceError::GroupLimit)));
+    assert!(p.metrics().iter().all(|m| m.input_slices == 0));
+    assert!(matches!(p.finish(), Err(ReduceError::PreviousFailure)));
     // The parts of a healthy reducer, poisoned by a failed slice, still cannot be finalized.
-    let p = PartitionedReducer::new("q", ["a"], n, caps).unwrap();
+    let p = PartitionedReducer::new("q", ["z", "a"], n, caps).unwrap();
     let (mut ledger, mut parts) = p.into_parts().unwrap();
-    let slices = ledger.accept(task).unwrap();
+    for slice in ledger.accept(filler("z")).unwrap() {
+        parts[slice.partition as usize]
+            .add_slice(slice.groups)
+            .unwrap();
+    }
     let mut failed = None;
-    for slice in slices {
+    for slice in ledger.accept(task).unwrap() {
         let partition = slice.partition as usize;
         if parts[partition].add_slice(slice.groups).is_err() {
             failed = Some(partition);
         }
     }
-    let failed = failed.expect("the three-group slice exceeds max_groups = 2");
-    assert_eq!(failed, 7);
-    let part = parts.remove(failed);
+    assert_eq!(
+        failed,
+        Some(7),
+        "the three-group slice crosses max_groups = 3"
+    );
+    let part = parts.remove(7);
     assert!(matches!(
         part.finalize(schema(), &spec()),
         Err(ReduceError::PreviousFailure)

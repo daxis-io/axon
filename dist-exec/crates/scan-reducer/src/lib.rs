@@ -107,9 +107,9 @@ impl ReducibleResult for LeafResultV2 {
             }
             _ => {
                 hash.update(b"v2:aggregates:");
-                hash.update(
-                    &serde_json::to_vec(payload).map_err(|_| ReduceError::IncompatibleState)?,
-                );
+                // Streamed into the hasher: no JSON buffer of the (untrusted) payload is built.
+                serde_json::to_writer(&mut hash, payload)
+                    .map_err(|_| ReduceError::IncompatibleState)?;
             }
         }
         Ok(hash.finalize())
@@ -119,10 +119,8 @@ impl ReducibleResult for LeafResultV2 {
             (LeafPayloadV2::ArrowIpc { base64: a }, LeafPayloadV2::ArrowIpc { base64: b }) => {
                 Ok(a == b)
             }
-            _ => Ok(
-                serde_json::to_vec(a).map_err(|_| ReduceError::IncompatibleState)?
-                    == serde_json::to_vec(b).map_err(|_| ReduceError::IncompatibleState)?,
-            ),
+            // Equal JSON, compared through streamed digests rather than two JSON buffers.
+            _ => Ok(Self::digest(a)? == Self::digest(b)?),
         }
     }
 }
@@ -262,7 +260,9 @@ fn payload_digest(payload: &LeafPayloadV1) -> Result<blake3::Hash, ReduceError> 
         }
         LeafPayloadV1::PartialAggregates { .. } => {
             hash.update(b"groups:");
-            hash.update(&serde_json::to_vec(payload).map_err(|_| ReduceError::IncompatibleState)?);
+            // The same bytes as before, streamed into the hasher instead of buffered.
+            serde_json::to_writer(&mut hash, payload)
+                .map_err(|_| ReduceError::IncompatibleState)?;
         }
     }
     Ok(hash.finalize())
@@ -273,10 +273,8 @@ fn payloads_equal(a: &LeafPayloadV1, b: &LeafPayloadV1) -> Result<bool, ReduceEr
         (LeafPayloadV1::ArrowIpc { base64: a }, LeafPayloadV1::ArrowIpc { base64: b }) => {
             Ok(a == b)
         }
-        _ => Ok(
-            serde_json::to_vec(a).map_err(|_| ReduceError::IncompatibleState)?
-                == serde_json::to_vec(b).map_err(|_| ReduceError::IncompatibleState)?,
-        ),
+        // Equal JSON, compared through streamed digests rather than two JSON buffers.
+        _ => Ok(payload_digest(a)? == payload_digest(b)?),
     }
 }
 
