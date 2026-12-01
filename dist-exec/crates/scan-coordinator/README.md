@@ -44,7 +44,13 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    accepted while `/t//` and `/t///` are not. A local root is then canonicalised **once**
    (symlinks resolved), re-validated, and that single root is what the kernel replays, what
    footers are read from and what tasks carry; after log replay the planner checks the kernel
-   resolved the same root, so a symlink retargeted mid-plan cannot mix two tables. Every `add.path` goes
+   resolved the same root, so a symlink retargeted mid-plan cannot mix two tables. When the
+   caller's spelling of a local root differs from the canonical one (a symlinked root or
+   ancestor, e.g. macOS `/tmp` -> `/private/tmp`), absolute data-file and `p` deletion-vector
+   locations in the log that are lexically below **either** spelling are rebased onto the
+   canonical root and then checked as usual; tasks carry the canonical URL, and a rebased `p`
+   vector is re-spelled to its canonical URL (its other fields exact). Any other absolute
+   location, including a third symlinked spelling, keeps today's errors. Every `add.path` goes
    through `TableRoot::resolve_file` and every deletion vector through
    `resolve_deletion_vector` before any footer read: another scheme or authority is
    `PlanError::CrossStorePath` and anything outside the root or invalid (dot or empty segments,
