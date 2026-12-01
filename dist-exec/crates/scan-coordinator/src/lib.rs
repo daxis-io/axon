@@ -62,8 +62,8 @@ use std::sync::Arc;
 
 use axon_scan_task::{
     ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1, KeyHashV2, OutputPartitioningV2,
-    PartialAggSpecV1, PartialAggSpecV2, RowGroupRefV1, ScanTask, ScanTaskV1, ScanTaskV2, TableRefV1,
-    TaskLimitsV1, TaskLimitsV2, ValidationError, CONTRACT_VERSION, CONTRACT_VERSION_V2,
+    PartialAggSpecV1, PartialAggSpecV2, RowGroupRefV1, ScanTask, ScanTaskV1, ScanTaskV2,
+    TableRefV1, TaskLimitsV1, TaskLimitsV2, ValidationError, CONTRACT_VERSION, CONTRACT_VERSION_V2,
     MAX_OUTPUT_PARTITIONS,
 };
 use delta_kernel::table_features::ColumnMappingMode;
