@@ -440,6 +440,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-scan-coordinator"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "axon-scan-task",
+ "delta_kernel",
+ "delta_kernel_default_engine",
+ "futures",
+ "object_store",
+ "parquet",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "axon-scan-task"
 version = "0.1.0"
 dependencies = [
