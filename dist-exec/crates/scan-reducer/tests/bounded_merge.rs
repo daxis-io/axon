@@ -1,0 +1,303 @@
+//! Allocation bounds of distinct-set merges: an untrusted result can only make the reducer
+//! allocate within the distinct budget, never in proportion to the set it sends.
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+use axon_scan_reducer::{
+    GroupReducerV2, PartitionedReducer, PayloadShape, ReduceError, Reducer, ReducerLimits,
+    ReducibleResult,
+};
+use axon_scan_task::{
+    partition_of, AggStateV2, GroupStateV2, LeafMetricsV1, LeafPayloadV1, LeafPayloadV2,
+    LeafResultV2, PartitionV2, ScalarV1, CONTRACT_VERSION_V2,
+};
+
+/// Counts the bytes allocated by the current thread while tracking is on (live and peak).
+struct Counting;
+
+thread_local! {
+    static TRACKING: Cell<bool> = const { Cell::new(false) };
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+fn record(delta: isize) {
+    if TRACKING.with(Cell::get) {
+        let live = LIVE.with(|l| {
+            l.set(l.get() + delta);
+            l.get()
+        });
+        PEAK.with(|p| p.set(p.get().max(live)));
+    }
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record(layout.size() as isize);
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        record(-(layout.size() as isize));
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record(new_size as isize - layout.size() as isize);
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// Peak bytes allocated (net of frees) by `f` on this thread.
+fn peak_allocation<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    LIVE.with(|l| l.set(0));
+    PEAK.with(|p| p.set(0));
+    TRACKING.with(|t| t.set(true));
+    let out = f();
+    TRACKING.with(|t| t.set(false));
+    (out, PEAK.with(Cell::get).max(0) as usize)
+}
+
+fn group(values: impl Iterator<Item = i64>) -> GroupStateV2 {
+    keyed_group(1, values)
+}
+
+fn keyed_group(key: i64, values: impl Iterator<Item = i64>) -> GroupStateV2 {
+    // Int64 values encode little-endian, so ascending encoding order is ascending by bytes:
+    // sort by the encoding.
+    let mut values: Vec<ScalarV1> = values.map(ScalarV1::Int64).collect();
+    values.sort_by_key(|v| {
+        let mut b = Vec::new();
+        axon_scan_task::key_hash::encode_value(v, &mut b);
+        b
+    });
+    GroupStateV2 {
+        keys: vec![ScalarV1::Int64(key)],
+        states: vec![AggStateV2::CountDistinct { values }],
+    }
+}
+
+/// A valid partitioned result routing `groups` into `n` partitions.
+fn partitioned(task: &str, attempt: u32, n: u32, groups: Vec<GroupStateV2>) -> LeafResultV2 {
+    let mut slices: std::collections::BTreeMap<u32, Vec<GroupStateV2>> = Default::default();
+    for g in groups {
+        slices.entry(partition_of(&g.keys, n)).or_default().push(g);
+    }
+    let result = LeafResultV2 {
+        contract_version: CONTRACT_VERSION_V2,
+        query_id: "q".into(),
+        task_id: task.into(),
+        attempt,
+        outcome: Ok(LeafPayloadV2::PartitionedAggregates {
+            num_partitions: n,
+            partitions: slices
+                .into_iter()
+                .map(|(partition, groups)| PartitionV2 { partition, groups })
+                .collect(),
+        }),
+        metrics: LeafMetricsV1 {
+            rows_read: 0,
+            rows_after_dv: 0,
+            rows_after_filter: 0,
+            bytes_fetched: 0,
+            row_groups_read: 0,
+            peak_buffered_bytes: 0,
+        },
+    };
+    result.validate().unwrap();
+    result
+}
+
+#[test]
+fn distinct_unions_allocate_within_the_budget_not_the_incoming_set() {
+    let value = std::mem::size_of::<ScalarV1>();
+    // An existing group with 1,000 values, a cap of 1,010: 10 values of budget left.
+    let mut r = GroupReducerV2::new(10, 1_010);
+    r.add(group(0..1_000)).unwrap();
+
+    // 100,000 new values (a ~4 MB set) against a 1,010 cap: refused before anything is built.
+    let huge = group(1_000_000..1_100_000);
+    let (outcome, peak) = peak_allocation(|| r.add(huge));
+    assert!(matches!(outcome, Err(ReduceError::DistinctLimit)));
+    eprintln!("100,000-value set vs cap 1,010: peak allocation {peak} bytes");
+    assert!(
+        peak < 64 << 10,
+        "refusing a huge set allocated {peak} bytes"
+    );
+
+    // 1,000 new values (within the cap on its own) against 10 values of remaining budget: the
+    // union reserves at most the existing set plus the budget and stops at the 11th new value.
+    let wide = group(2_000_000..2_001_000);
+    let (outcome, peak) = peak_allocation(|| r.add(wide));
+    assert!(matches!(outcome, Err(ReduceError::DistinctLimit)));
+    let bounded = (1_000 + 10) * value;
+    let unbounded = (1_000 + 1_000) * value;
+    eprintln!("1,000 new values vs 10 remaining: peak allocation {peak} bytes (budget bound {bounded}, full union {unbounded})");
+    assert!(
+        peak <= bounded + (16 << 10),
+        "union allocated {peak} bytes; the budget allows {bounded}, the full union {unbounded}"
+    );
+    assert!(peak < unbounded);
+
+    // Nothing changed.
+    assert_eq!(r.distinct_values(), 1_000);
+    let groups = r.into_groups();
+    let AggStateV2::CountDistinct { values } = &groups[0].states[0] else {
+        panic!()
+    };
+    assert_eq!(values.len(), 1_000);
+}
+
+#[test]
+fn partitioned_add_rejects_oversized_payloads_before_validation_or_digest() {
+    let n = 4;
+    // A valid result whose one group carries 200,000 distinct values (megabytes as JSON) against
+    // a partition cap of 1,000: refused before it is validated, digested or merged.
+    let huge = partitioned("a", 0, n, vec![keyed_group(1, 0..200_000)]);
+    let caps = ReducerLimits {
+        max_groups: 100,
+        max_distinct_values: 1_000,
+    };
+    let mut p = PartitionedReducer::new("q", ["a", "b"], n, caps).unwrap();
+    let (outcome, peak) = peak_allocation(|| p.add(huge));
+    eprintln!(
+        "200,000-value payload vs cap 1,000 through PartitionedReducer::add: peak {peak} bytes"
+    );
+    assert!(matches!(outcome, Err(ReduceError::DistinctLimit)));
+    assert!(peak < 1 << 10, "allocated {peak} bytes");
+    assert!(p
+        .metrics()
+        .iter()
+        .all(|m| m.input_slices == 0 && m.peak_groups == 0));
+    // The reducer is poisoned: nothing more is accepted and nothing can be finished.
+    let ok = partitioned("b", 0, n, vec![keyed_group(2, 0..3)]);
+    assert!(matches!(p.add(ok), Err(ReduceError::PreviousFailure)));
+    assert!(matches!(p.finish(), Err(ReduceError::PreviousFailure)));
+
+    // A normal payload within the caps is accepted, ...
+    let caps = ReducerLimits {
+        max_groups: 100,
+        max_distinct_values: 100_000,
+    };
+    let normal = partitioned(
+        "a",
+        0,
+        n,
+        vec![keyed_group(1, 0..50_000), keyed_group(2, 0..10)],
+    );
+    let mut p = PartitionedReducer::new("q", ["a"], n, caps).unwrap();
+    p.add(normal.clone()).unwrap();
+    let merged = p.metrics();
+    // ... an identical retry is deduplicated by digest without buffering the payload's JSON
+    // (about 0.7 MB here), adding nothing, ...
+    let mut retry = normal.clone();
+    retry.attempt = 1;
+    let (outcome, peak) = peak_allocation(|| p.add(retry));
+    eprintln!("duplicate delivery of a 50,010-value payload: peak {peak} bytes");
+    outcome.unwrap();
+    assert!(peak < 16 << 10, "allocated {peak} bytes");
+    assert_eq!(p.metrics(), merged);
+    // ... and a different payload for the same task is still a conflict.
+    let conflict = partitioned(
+        "a",
+        2,
+        n,
+        vec![keyed_group(1, 0..50_001), keyed_group(2, 0..10)],
+    );
+    assert!(matches!(
+        p.add(conflict),
+        Err(ReduceError::ConflictingAttempt(_))
+    ));
+}
+
+#[test]
+fn streamed_digests_equal_the_buffered_digests() {
+    let payload = partitioned(
+        "a",
+        0,
+        8,
+        vec![keyed_group(1, 0..100), keyed_group(2, 0..5)],
+    )
+    .outcome
+    .unwrap();
+    let mut expected = blake3::Hasher::new();
+    expected.update(b"v2:aggregates:");
+    expected.update(&serde_json::to_vec(&payload).unwrap());
+    assert_eq!(
+        <LeafResultV2 as ReducibleResult>::digest(&payload).unwrap(),
+        expected.finalize()
+    );
+    let v1 = LeafPayloadV1::PartialAggregates {
+        groups: vec![axon_scan_task::GroupStateV1 {
+            keys: vec![ScalarV1::Utf8("k".into())],
+            states: vec![axon_scan_task::AggStateV1::Count(3)],
+        }],
+    };
+    let mut expected = blake3::Hasher::new();
+    expected.update(b"groups:");
+    expected.update(&serde_json::to_vec(&v1).unwrap());
+    assert_eq!(
+        <axon_scan_task::LeafResultV1 as ReducibleResult>::digest(&v1).unwrap(),
+        expected.finalize()
+    );
+}
+
+#[test]
+fn wrong_shape_payloads_are_rejected_before_validation_or_digest() {
+    // 8 MB of valid, canonical base64 rows sent to a partitioned reducer.
+    let rows = "AAAA".repeat(2_000_000);
+    let mut ipc = partitioned("a", 0, 4, vec![]);
+    ipc.outcome = Ok(LeafPayloadV2::ArrowIpc {
+        base64: rows.clone(),
+    });
+    ipc.validate().unwrap();
+    let caps = ReducerLimits {
+        max_groups: 10,
+        max_distinct_values: 10,
+    };
+    let mut p = PartitionedReducer::new("q", ["a", "b"], 4, caps).unwrap();
+    let (outcome, peak) = peak_allocation(|| p.add(ipc));
+    eprintln!("8 MB ArrowIpc payload to PartitionedReducer::add: peak {peak} bytes");
+    assert!(matches!(outcome, Err(ReduceError::IncompatibleState)));
+    assert!(peak < 1 << 10, "allocated {peak} bytes");
+    // Like every rejected delivery, a wrong-shape delivery poisons the reducer.
+    assert!(p.metrics().iter().all(|m| m.input_slices == 0));
+    let ok = partitioned("b", 0, 4, vec![keyed_group(2, 0..3)]);
+    assert!(matches!(p.add(ok), Err(ReduceError::PreviousFailure)));
+    assert!(matches!(p.finish(), Err(ReduceError::PreviousFailure)));
+
+    // A version 1 aggregate reducer that expects aggregates rejects rows the same way.
+    let v1 = axon_scan_task::LeafResultV1 {
+        contract_version: axon_scan_task::CONTRACT_VERSION,
+        query_id: "q".into(),
+        task_id: "a".into(),
+        attempt: 0,
+        outcome: Ok(LeafPayloadV1::ArrowIpc {
+            base64: rows.clone(),
+        }),
+        metrics: LeafMetricsV1 {
+            rows_read: 0,
+            rows_after_dv: 0,
+            rows_after_filter: 0,
+            bytes_fetched: 0,
+            row_groups_read: 0,
+            peak_buffered_bytes: 0,
+        },
+    };
+    let mut r = Reducer::new("q", ["a"]).expect_shape(PayloadShape::Aggregates);
+    let delivery = v1.clone();
+    let (outcome, peak) = peak_allocation(|| r.add(delivery));
+    eprintln!("8 MB ArrowIpc payload to a v1 aggregate Reducer: peak {peak} bytes");
+    assert!(matches!(outcome, Err(ReduceError::IncompatibleState)));
+    assert!(peak < 1 << 10, "allocated {peak} bytes");
+    assert!(r.finish().is_err());
+
+    // A rows reducer accepts it, and canonical-base64 validation no longer copies it.
+    let mut r = Reducer::new("q", ["a"]).expect_shape(PayloadShape::Rows);
+    let (outcome, peak) = peak_allocation(|| r.add(v1));
+    eprintln!("8 MB ArrowIpc payload accepted by a v1 rows Reducer: peak {peak} bytes");
+    outcome.unwrap();
+    assert!(peak < 1 << 10, "allocated {peak} bytes");
+    assert_eq!(r.finish().unwrap().len(), 1);
+}

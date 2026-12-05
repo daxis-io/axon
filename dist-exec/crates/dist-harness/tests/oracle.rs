@@ -1,7 +1,7 @@
 use arrow_array::RecordBatch;
 use axon_dist_harness::{run_query, FaultInjection, HarnessOptions};
 use axon_scan_coordinator::ScanRequest;
-use axon_scan_task::{AggFuncV1, AggSpecV1, PartialAggSpecV1, TaskLimitsV1};
+use axon_scan_task::{AggFuncV1, AggSpecV1, PartialAggSpecV1, TaskLimitsV2};
 use datafusion::{datasource::MemTable, prelude::SessionContext};
 use delta_kernel::{engine::arrow_data::ArrowEngineData, Snapshot};
 use delta_kernel_default_engine::{storage::store_from_url, DefaultEngineBuilder};
@@ -122,16 +122,21 @@ async fn aggregates_match_kernel_scan_and_datafusion() {
                     snapshot_version: None,
                     projection: projection.iter().map(|name| (*name).to_string()).collect(),
                     predicate: None,
-                    aggregate: Some(PartialAggSpecV1 {
-                        group_by: group.clone(),
-                        aggs,
-                    }),
-                    limits: TaskLimitsV1 {
+                    aggregate: Some(
+                        PartialAggSpecV1 {
+                            group_by: group.clone(),
+                            aggs,
+                        }
+                        .into(),
+                    ),
+                    limits: TaskLimitsV2 {
                         max_buffered_bytes: 64 << 20,
                         max_groups: 1000,
                         max_output_bytes: 64 << 20,
                         deadline_ms: 60_000,
+                        max_distinct_values: 1 << 20,
                     },
+                    output_partitions: None,
                     target_task_bytes: size,
                 };
                 let plan = axon_scan_coordinator::plan_scan(&uri, request.clone())
@@ -149,7 +154,7 @@ async fn aggregates_match_kernel_scan_and_datafusion() {
                 let ids: std::collections::BTreeSet<_> = plan
                     .tasks
                     .iter()
-                    .map(|task| task.task.task_id.clone())
+                    .map(|task| task.task.task_id().to_string())
                     .collect();
                 let options = HarnessOptions {
                     max_concurrency: 2,
@@ -159,7 +164,7 @@ async fn aggregates_match_kernel_scan_and_datafusion() {
                         duplicate: plan
                             .tasks
                             .iter()
-                            .map(|task| task.task.task_id.clone())
+                            .map(|task| task.task.task_id().to_string())
                             .collect(),
                     },
                     ..HarnessOptions::default()
@@ -296,20 +301,25 @@ async fn residual_filters_match_datafusion_sql_null_logic() {
                     snapshot_version: None,
                     projection: vec![column.into()],
                     predicate: Some(predicate.clone()),
-                    aggregate: Some(PartialAggSpecV1 {
-                        group_by: vec![],
-                        aggs: vec![AggSpecV1 {
-                            func: AggFuncV1::CountStar,
-                            column: None,
-                            alias: "n".into(),
-                        }],
-                    }),
-                    limits: TaskLimitsV1 {
+                    aggregate: Some(
+                        PartialAggSpecV1 {
+                            group_by: vec![],
+                            aggs: vec![AggSpecV1 {
+                                func: AggFuncV1::CountStar,
+                                column: None,
+                                alias: "n".into(),
+                            }],
+                        }
+                        .into(),
+                    ),
+                    limits: TaskLimitsV2 {
                         max_buffered_bytes: 64 << 20,
                         max_groups: 1000,
                         max_output_bytes: 64 << 20,
                         deadline_ms: 60_000,
+                        max_distinct_values: 1 << 20,
                     },
+                    output_partitions: None,
                     target_task_bytes: size,
                 };
                 let plan = axon_scan_coordinator::plan_scan(&uri, request.clone())
@@ -318,7 +328,7 @@ async fn residual_filters_match_datafusion_sql_null_logic() {
                 let ids: std::collections::BTreeSet<_> = plan
                     .tasks
                     .iter()
-                    .map(|task| task.task.task_id.clone())
+                    .map(|task| task.task.task_id().to_string())
                     .collect();
                 let options = HarnessOptions {
                     max_concurrency: 2,
@@ -328,7 +338,7 @@ async fn residual_filters_match_datafusion_sql_null_logic() {
                         duplicate: plan
                             .tasks
                             .iter()
-                            .map(|task| task.task.task_id.clone())
+                            .map(|task| task.task.task_id().to_string())
                             .collect(),
                     },
                     ..HarnessOptions::default()
@@ -400,19 +410,24 @@ async fn row_mode_matches_kernel_datafusion_for_nested_column_mapping() {
                 projection: columns.iter().map(|s| (*s).into()).collect(),
                 predicate: None,
                 aggregate: None,
-                limits: TaskLimitsV1 {
+                limits: TaskLimitsV2 {
                     max_buffered_bytes: 64 << 20,
                     max_groups: 1000,
                     max_output_bytes: 64 << 20,
                     deadline_ms: 60_000,
+                    max_distinct_values: 1 << 20,
                 },
+                output_partitions: None,
                 target_task_bytes: size,
             };
             let plan = axon_scan_coordinator::plan_scan(&uri, request.clone())
                 .await
                 .unwrap();
-            let ids: std::collections::BTreeSet<_> =
-                plan.tasks.iter().map(|t| t.task.task_id.clone()).collect();
+            let ids: std::collections::BTreeSet<_> = plan
+                .tasks
+                .iter()
+                .map(|t| t.task.task_id().to_string())
+                .collect();
             let options = HarnessOptions {
                 fault_injection: FaultInjection {
                     fail_first: ids.clone(),
@@ -470,24 +485,29 @@ async fn min_max_grouped_non_numeric_types_match_datafusion() {
                 snapshot_version: None,
                 projection: vec![column.into()],
                 predicate: None,
-                aggregate: Some(PartialAggSpecV1 {
-                    group_by: vec![column.into()],
-                    aggs: [AggFuncV1::Min, AggFuncV1::Max]
-                        .into_iter()
-                        .zip(["lo", "hi"])
-                        .map(|(func, alias)| AggSpecV1 {
-                            func,
-                            column: Some(column.into()),
-                            alias: alias.into(),
-                        })
-                        .collect(),
-                }),
-                limits: TaskLimitsV1 {
+                aggregate: Some(
+                    PartialAggSpecV1 {
+                        group_by: vec![column.into()],
+                        aggs: [AggFuncV1::Min, AggFuncV1::Max]
+                            .into_iter()
+                            .zip(["lo", "hi"])
+                            .map(|(func, alias)| AggSpecV1 {
+                                func,
+                                column: Some(column.into()),
+                                alias: alias.into(),
+                            })
+                            .collect(),
+                    }
+                    .into(),
+                ),
+                limits: TaskLimitsV2 {
                     max_buffered_bytes: 64 << 20,
                     max_groups: 1000,
                     max_output_bytes: 64 << 20,
                     deadline_ms: 60_000,
+                    max_distinct_values: 1 << 20,
                 },
+                output_partitions: None,
                 target_task_bytes: size,
             };
             let (actual, _) = run_query(&uri, request, HarnessOptions::default())
@@ -511,27 +531,32 @@ async fn empty_plan_produces_one_global_aggregate_row() {
         snapshot_version: None,
         projection: vec!["value".into()],
         predicate: Some(delta_kernel::Predicate::FALSE),
-        aggregate: Some(PartialAggSpecV1 {
-            group_by: vec![],
-            aggs: vec![
-                AggSpecV1 {
-                    func: AggFuncV1::CountStar,
-                    column: None,
-                    alias: "n".into(),
-                },
-                AggSpecV1 {
-                    func: AggFuncV1::Sum,
-                    column: Some("value".into()),
-                    alias: "s".into(),
-                },
-            ],
-        }),
-        limits: TaskLimitsV1 {
+        aggregate: Some(
+            PartialAggSpecV1 {
+                group_by: vec![],
+                aggs: vec![
+                    AggSpecV1 {
+                        func: AggFuncV1::CountStar,
+                        column: None,
+                        alias: "n".into(),
+                    },
+                    AggSpecV1 {
+                        func: AggFuncV1::Sum,
+                        column: Some("value".into()),
+                        alias: "s".into(),
+                    },
+                ],
+            }
+            .into(),
+        ),
+        limits: TaskLimitsV2 {
             max_buffered_bytes: 64 << 20,
             max_groups: 1000,
             max_output_bytes: 64 << 20,
             deadline_ms: 60_000,
+            max_distinct_values: 1 << 20,
         },
+        output_partitions: None,
         target_task_bytes: 1,
     };
     assert!(axon_scan_coordinator::plan_scan(&uri, request.clone())
@@ -714,24 +739,32 @@ async fn high_precision_decimal_scan_matches_kernel_and_datafusion() {
         snapshot_version: None,
         projection: vec!["x".into()],
         predicate: None,
-        aggregate: Some(PartialAggSpecV1 {
-            group_by: vec![],
-            aggs,
-        }),
-        limits: TaskLimitsV1 {
+        aggregate: Some(
+            PartialAggSpecV1 {
+                group_by: vec![],
+                aggs,
+            }
+            .into(),
+        ),
+        limits: TaskLimitsV2 {
             max_buffered_bytes: 64 << 20,
             max_groups: 1000,
             max_output_bytes: 64 << 20,
             deadline_ms: 60_000,
+            max_distinct_values: 1 << 20,
         },
+        output_partitions: None,
         target_task_bytes: 1,
     };
     let plan = axon_scan_coordinator::plan_scan(&uri, request.clone())
         .await
         .unwrap();
     assert_eq!(plan.tasks.len(), 2);
-    let ids: std::collections::BTreeSet<_> =
-        plan.tasks.iter().map(|t| t.task.task_id.clone()).collect();
+    let ids: std::collections::BTreeSet<_> = plan
+        .tasks
+        .iter()
+        .map(|t| t.task.task_id().to_string())
+        .collect();
     let options = HarnessOptions {
         fault_injection: FaultInjection {
             fail_first: ids.clone(),

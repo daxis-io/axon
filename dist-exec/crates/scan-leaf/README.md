@@ -1,10 +1,14 @@
 # axon-scan-leaf
 
-The leaf executor for `ScanTaskV1`. It builds for native targets and for `wasm32-unknown-unknown`. On wasm32 the Worker shim (milestone PR 5) wraps it.
+The leaf executor for `ScanTaskV1` and `ScanTaskV2`. It builds for native targets and for `wasm32-unknown-unknown`. On wasm32 the Worker shim (milestone PR 5) wraps it.
 
 ```rust
 pub async fn execute_task(task: &ScanTaskV1, io: &dyn RangeReader, clock: &dyn Clock)
     -> Result<LeafResultV1, TaskRejected>;
+pub async fn execute_task_v2(task: &ScanTaskV2, io: &dyn RangeReader, clock: &dyn Clock)
+    -> Result<LeafResultV2, TaskRejected>;
+pub async fn execute(task: &ScanTask, io: &dyn RangeReader, clock: &dyn Clock)
+    -> Result<LeafResult, TaskRejected>; // answers in the task's version
 pub enum TaskRejected { UnsupportedVersion(u32), EmptyQueryId, EmptyTaskId }
 
 pub trait RangeReader: MaybeSendSync {
@@ -24,7 +28,7 @@ pub trait Clock: MaybeSendSync {
 
 On native, the future returned by `execute_task` is `Send`.
 
-`execute_task` returns `Err(TaskRejected)` only when the task's identity cannot be echoed in a valid result. That happens when the contract version is not 1 or the query or task id is empty, which is exactly what `LeafResultV1::validate` checks for identity. The Worker shim maps it to HTTP 400. Every other bad task, including one that `ScanTaskV1::validate` rejects, yields an `Ok` result whose outcome is `InvalidTask`. Every `Ok` result passes `LeafResultV1::validate()`. If a payload would not, the outcome becomes `Internal`.
+`execute_task` returns `Err(TaskRejected)` only when the task's identity cannot be echoed in a valid result. That happens when the contract version is not 1 (2 for `execute_task_v2`) or the query or task id is empty, which is exactly what `LeafResultV1::validate` (`LeafResultV2::validate`) checks for identity. The Worker shim maps it to HTTP 400. Every other bad task, including one that `ScanTaskV1::validate` rejects, yields an `Ok` result whose outcome is `InvalidTask`. Every `Ok` result passes `LeafResultV1::validate()`. If a payload would not, the outcome becomes `Internal`.
 
 ## Locations
 
@@ -236,6 +240,8 @@ With `aggregate` set, the result is `PartialAggregates`.
 | `SUM`, `AVG` | integers: checked Int64. Floats: Float64. `decimal(p, s)`: checked `Decimal128(min(38, p + 10), s)`. Overflow is `ArithmeticOverflow` |
 | `MIN`, `MAX` | input type, widened to Int64 or Float64. Nulls are ignored. Floats are ordered by `f64::total_cmp`, with only NaN canonicalised (to positive NaN, the greatest). Signed zeros stay distinct: `MIN(-0.0, 0.0)` is `-0.0` and `MAX` is `0.0` |
 
+| `COUNT(DISTINCT col)` (v2) | the exact set of distinct non-null values, canonicalized like group keys and sorted by canonical encoding |
+
 - Empty states are `None`.
 - Group keys are `ScalarV1`, and null keys form their own group. Float keys canonicalise NaN (one group) and zero (`-0.0` groups with `0.0`, keyed `0.0`). This differs on purpose from the MIN/MAX ordering.
 - A global aggregate always returns one group.
@@ -259,6 +265,17 @@ These are the leaf's semantics. A DataFusion 56 oracle has to be configured or a
 - **`AVG`:** the state is `{sum, count}` with the sum types above. The reducer divides.
 - **`IN` in a residual filter:** SQL three-valued semantics, which is what DataFusion implements. `x IN (list)` is NULL when `x` is NULL, or when nothing matches and the list contains NULL. So `NOT IN` drops those rows. The kernel's own `In` is null-tolerant and differs here.
 - **`MIN` / `MAX` floats:** `total_cmp` with NaN greatest and `-0.0 < 0.0`.
+
+## Contract version 2
+
+`execute_task_v2` runs a version 2 task through the same pipeline; `execute_task` runs a version 1 task through it with version 1 state types and returns byte-identical version 1 results.
+
+- **Partitioned output.** With `output_partitioning`, every finished group goes to `partition_of(keys, num_partitions)`. The payload is `PartitionedAggregates`: non-empty partitions in ascending order, each keeping first-seen group order, so a retried task reproduces the same payload. Without it the payload is `PartialAggregates`.
+- **`CountDistinct`.** Each group keeps a hash set of canonical values (`-0.0` is `0.0`, NaNs are one value). `max_distinct_values` bounds the values held across every group and aggregate of the task: one more is `LimitExceeded`.
+- **Aggregation memory (version 2).** Held state is charged against `max_buffered_bytes` with fixed proxies that are the same on every target: `DISTINCT_VALUE_BYTES` (48) per distinct value plus its string or binary bytes, and `GROUP_BYTES` (64) plus `GROUP_SLOT_BYTES` (32) per key and per aggregate plus twice the key's string or binary bytes per group. Before each new group or distinct value is inserted, the aggregator checks it against what `max_buffered_bytes` leaves after retained file bytes, so a batch that would cross the budget stops at the value that would cross it (`LimitExceeded`), holding at most that one transient value beyond what was admitted. The charged state stays held for the rest of the task: every later fetch and push check includes it, and it appears in `peak_buffered_bytes`. Version 1 charges nothing, so its accounting and metrics are unchanged.
+- **Deadline through finalization (version 2).** After the scan, converting groups (a check per 1,024 groups, and per 4,096 values and around the sort of a large distinct set), routing groups to partitions (a check per 1,024 groups) and serializing the payload (checks before and after) all run under the deadline, and a final check after the result is validated turns a late success into `LimitExceeded`. Version 1 keeps its original check points.
+- **Decimal `AVG`.** The version 2 sum state is DataFusion 56's `avg` state: `Decimal128(38, s)` for `p <= 25`, else `Decimal256(76, s)`, accumulated with checked `i256` arithmetic. `SUM` keeps `Decimal128(min(38, p + 10), s)`.
+- `wasm32` still builds; `scripts/check-wasm.sh` links the version-dispatching `execute`.
 
 ## Metrics
 

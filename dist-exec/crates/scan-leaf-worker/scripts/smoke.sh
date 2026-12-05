@@ -62,7 +62,7 @@ done
 status=$(curl -s -o "$tmp/error.json" -w '%{http_code}' -H 'x-leaf-shared-secret: smoke-secret' -X POST "$url/scan")
 [[ $status == 400 ]]
 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["error"] == "invalid_task_json"' "$tmp/error.json"
-status=$(curl -s -o "$tmp/error.json" -w '%{http_code}' -H 'x-leaf-shared-secret: smoke-secret' -d '{"contract_version":2}' "$url/scan")
+status=$(curl -s -o "$tmp/error.json" -w '%{http_code}' -H 'x-leaf-shared-secret: smoke-secret' -d '{"contract_version":3}' "$url/scan")
 [[ $status == 400 ]]
 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["error"] == "unsupported_contract_version"' "$tmp/error.json"
 python3 - "$tmp" <<'PYTASK'
@@ -73,7 +73,7 @@ PYTASK
 status=$(curl -s -o "$tmp/error.json" -w '%{http_code}' -H 'x-leaf-shared-secret: smoke-secret' --data-binary "@$tmp/bad-identity.json" "$url/scan")
 [[ $status == 400 ]]
 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["error"] == "invalid_task_identity"' "$tmp/error.json"
-for name in table-with-dv-small table-without-dv-small split split-0 split-1 split-2; do
+for name in table-with-dv-small table-without-dv-small split split-0 split-1 split-2 v2 v2-grouped; do
     curl -fsS -H 'x-leaf-shared-secret: smoke-secret' -H 'content-type: application/json' --data-binary "@$tmp/$name.json" "$url/scan" >"$tmp/$name.result"
 done
 python3 - "$tmp" <<'PY'
@@ -95,5 +95,16 @@ assert sum(x[0]['rows_after_dv'] for x in parts) == m['rows_after_dv']
 assert sum(x[1][0]['Count'] for x in parts) == states[0]['Count']
 assert sum(x[1][1]['Sum']['Int64'] for x in parts) == states[1]['Sum']['Int64']
 print('split tasks: merged counts and sum equal single task')
-print('healthz: ok; missing/wrong secret: 401; empty body/version/identity: 400')
+for name in ('v2', 'v2-grouped'):
+    r = json.loads((p / f'{name}.result').read_text())
+    assert r['contract_version'] == 2, r
+    out = r['outcome']['Ok']['PartitionedAggregates']
+    assert out['num_partitions'] == 4
+    groups = [g for part in out['partitions'] for g in part['groups']]
+    assert [part['partition'] for part in out['partitions']] == sorted({part['partition'] for part in out['partitions']})
+    count = sum(g['states'][0]['Count'] for g in groups)
+    distinct = sorted(v['Int64'] for g in groups for v in g['states'][1]['CountDistinct']['values'])
+    assert count == 8 and distinct == list(range(1, 9)), (name, count, distinct)
+    print(f'{name}: v2 partitions={[part["partition"] for part in out["partitions"]]} groups={len(groups)} count={count} distinct={len(distinct)}')
+print('healthz: ok; missing/wrong secret: 401; empty body/unsupported version 3/identity: 400')
 PY
