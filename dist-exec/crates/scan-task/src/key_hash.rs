@@ -60,77 +60,33 @@ pub fn canonical_f64_bits(v: f64) -> u64 {
     }
 }
 
-fn put_len(out: &mut Vec<u8>, len: usize) {
-    out.extend_from_slice(&(len as u64).to_le_bytes());
+/// Where the canonical encoding goes: a buffer, or straight into the hash. Streaming the
+/// encoding into the hash keeps `key_hash` and `partition_of` allocation-free, whatever the
+/// size of the key, while hashing exactly the bytes `encode_key` produces.
+trait Sink {
+    fn put(&mut self, bytes: &[u8]);
 }
 
-fn put_text(out: &mut Vec<u8>, text: &str) {
-    put_len(out, text.len());
-    out.extend_from_slice(text.as_bytes());
+impl Sink for Vec<u8> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
 }
 
-/// Appends the canonical encoding of one value (see the module docs).
-pub fn encode_value(value: &ScalarV1, out: &mut Vec<u8>) {
-    match value {
-        ScalarV1::Null => out.push(0x00),
-        ScalarV1::Boolean(b) => out.extend_from_slice(&[0x01, u8::from(*b)]),
-        ScalarV1::Int64(v) => {
-            out.push(0x02);
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        ScalarV1::Float64(v) => {
-            out.push(0x03);
-            out.extend_from_slice(&canonical_f64_bits(*v).to_le_bytes());
-        }
-        ScalarV1::Decimal128 {
-            value,
-            precision,
-            scale,
-        } => {
-            out.extend_from_slice(&[0x04, *precision, *scale as u8]);
-            put_text(out, value);
-        }
-        ScalarV1::Utf8(s) => {
-            out.push(0x05);
-            put_text(out, s);
-        }
-        ScalarV1::Binary(b64) => {
-            out.push(0x06);
-            put_text(out, b64);
-        }
-        ScalarV1::Date32(d) => {
-            out.push(0x07);
-            out.extend_from_slice(&d.to_le_bytes());
-        }
-        ScalarV1::TimestampMicros { value, tz } => {
-            out.push(0x08);
-            out.extend_from_slice(&value.to_le_bytes());
-            match tz {
-                None => out.push(0x00),
-                Some(tz) => {
-                    out.push(0x01);
-                    put_text(out, tz);
-                }
-            }
+/// 64-bit FNV-1a state.
+struct Fnv1a(u64);
+
+impl Sink for Fnv1a {
+    fn put(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 ^= u64::from(*b);
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
         }
     }
 }
 
-/// Appends the canonical encoding of a key tuple: `u32le(count)` then each value.
-pub fn encode_key(keys: &[ScalarV1], out: &mut Vec<u8>) {
-    out.extend_from_slice(&(keys.len() as u32).to_le_bytes());
-    for key in keys {
-        encode_value(key, out);
-    }
-}
-
-/// 64-bit FNV-1a followed by the MurmurHash3 `fmix64` finalizer.
-pub fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut h = FNV_OFFSET;
-    for b in bytes {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
+/// The MurmurHash3 `fmix64` finalizer.
+fn fmix64(mut h: u64) -> u64 {
     h ^= h >> 33;
     h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
     h ^= h >> 33;
@@ -139,16 +95,92 @@ pub fn hash_bytes(bytes: &[u8]) -> u64 {
     h
 }
 
-/// `axon-key-hash-v1` of a group-key tuple.
+fn put_text(out: &mut impl Sink, text: &str) {
+    out.put(&(text.len() as u64).to_le_bytes());
+    out.put(text.as_bytes());
+}
+
+fn write_value(value: &ScalarV1, out: &mut impl Sink) {
+    match value {
+        ScalarV1::Null => out.put(&[0x00]),
+        ScalarV1::Boolean(b) => out.put(&[0x01, u8::from(*b)]),
+        ScalarV1::Int64(v) => {
+            out.put(&[0x02]);
+            out.put(&v.to_le_bytes());
+        }
+        ScalarV1::Float64(v) => {
+            out.put(&[0x03]);
+            out.put(&canonical_f64_bits(*v).to_le_bytes());
+        }
+        ScalarV1::Decimal128 {
+            value,
+            precision,
+            scale,
+        } => {
+            out.put(&[0x04, *precision, *scale as u8]);
+            put_text(out, value);
+        }
+        ScalarV1::Utf8(s) => {
+            out.put(&[0x05]);
+            put_text(out, s);
+        }
+        ScalarV1::Binary(b64) => {
+            out.put(&[0x06]);
+            put_text(out, b64);
+        }
+        ScalarV1::Date32(d) => {
+            out.put(&[0x07]);
+            out.put(&d.to_le_bytes());
+        }
+        ScalarV1::TimestampMicros { value, tz } => {
+            out.put(&[0x08]);
+            out.put(&value.to_le_bytes());
+            match tz {
+                None => out.put(&[0x00]),
+                Some(tz) => {
+                    out.put(&[0x01]);
+                    put_text(out, tz);
+                }
+            }
+        }
+    }
+}
+
+fn write_key(keys: &[ScalarV1], out: &mut impl Sink) {
+    out.put(&(keys.len() as u32).to_le_bytes());
+    for key in keys {
+        write_value(key, out);
+    }
+}
+
+/// Appends the canonical encoding of one value (see the module docs).
+pub fn encode_value(value: &ScalarV1, out: &mut Vec<u8>) {
+    write_value(value, out);
+}
+
+/// Appends the canonical encoding of a key tuple: `u32le(count)` then each value.
+pub fn encode_key(keys: &[ScalarV1], out: &mut Vec<u8>) {
+    write_key(keys, out);
+}
+
+/// 64-bit FNV-1a followed by the MurmurHash3 `fmix64` finalizer.
+pub fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = Fnv1a(FNV_OFFSET);
+    h.put(bytes);
+    fmix64(h.0)
+}
+
+/// `axon-key-hash-v1` of a group-key tuple: `hash_bytes` of its canonical encoding, streamed
+/// into the hash without materializing the encoding (no allocation).
 pub fn key_hash(keys: &[ScalarV1]) -> u64 {
-    let mut bytes = Vec::with_capacity(4 + 16 * keys.len());
-    encode_key(keys, &mut bytes);
-    hash_bytes(&bytes)
+    let mut h = Fnv1a(FNV_OFFSET);
+    write_key(keys, &mut h);
+    fmix64(h.0)
 }
 
 /// The output partition of a group-key tuple: `key_hash(keys) % num_partitions`. A
 /// `num_partitions` of 0 is treated as 1 so the function is total; contract validation only
-/// admits 1 through [`crate::MAX_OUTPUT_PARTITIONS`].
+/// admits 1 through [`crate::MAX_OUTPUT_PARTITIONS`]. Allocation-free.
 pub fn partition_of(keys: &[ScalarV1], num_partitions: u32) -> u32 {
     (key_hash(keys) % u64::from(num_partitions.max(1))) as u32
 }
