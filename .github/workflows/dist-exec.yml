@@ -1,0 +1,75 @@
+name: dist-exec
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'dist-exec/**'
+      - '.github/workflows/dist-exec.yml'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+  pull_request:
+    paths:
+      - 'dist-exec/**'
+      - '.github/workflows/dist-exec.yml'
+      - 'Cargo.toml'
+      - 'rust-toolchain.toml'
+      - '.cargo/**'
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dist-exec
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - run: cargo check -p axon-scan-task --target wasm32-unknown-unknown --locked
+      - run: cargo check -p axon-kernel-wasm-check --target wasm32-unknown-unknown --locked
+
+  worker:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dist-exec
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: cargo install worker-build --version 0.9.0 --locked
+      - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - run: npm ci
+        working-directory: dist-exec/crates/scan-leaf-worker
+      - run: cargo clippy -p axon-scan-leaf-worker --target wasm32-unknown-unknown --locked -- -D warnings
+      - run: crates/scan-leaf/scripts/check-wasm.sh
+      - run: crates/scan-leaf-worker/scripts/smoke.sh
+      - name: Check Worker WASM time guard and size
+        run: |
+          wasm=crates/scan-leaf-worker/build/index_bg.wasm
+          test -s "$wasm"
+          LC_ALL=C grep -a -q '__wbindgen_start' "$wasm"
+          LC_ALL=C grep -a -q 'peak_buffered_bytes' "$wasm"
+          if LC_ALL=C grep -a -q 'time not implemented on this platform' "$wasm"; then
+            echo "::error::std::time reachable in worker wasm"
+            exit 1
+          fi
+          bytes=$(wc -c < "$wasm")
+          gzip_bytes=$(gzip -c "$wasm" | wc -c)
+          echo "Worker WASM raw: $bytes bytes (limit 67108864)"
+          echo "Worker WASM gzip: $gzip_bytes bytes (no compressed limit)"
+          test "$bytes" -le 67108864

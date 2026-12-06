@@ -1,0 +1,49 @@
+{
+  "contract_version": 2,
+  "query_id": "q",
+  "task_id": "t",
+  "attempt": 0,
+  "outcome": {
+    "Ok": {
+      "PartitionedAggregates": {
+        "num_partitions": 8,
+        "partitions": [
+          {
+            "partition": 0,
+            "groups": [
+              {
+                "keys": ["Null"],
+                "states": [
+                  {"Count": 1},
+                  {"CountDistinct": {"values": []}},
+                  {"Avg": {"sum": null, "count": 0}}
+                ]
+              }
+            ]
+          },
+          {
+            "partition": 1,
+            "groups": [
+              {
+                "keys": [{"Utf8": "a"}],
+                "states": [
+                  {"Count": 3},
+                  {"CountDistinct": {"values": [{"Decimal128": {"value": "1", "precision": 36, "scale": 0}}, {"Decimal128": {"value": "2", "precision": 36, "scale": 0}}]}},
+                  {"Avg": {"sum": {"Decimal256": {"value": "123456789012345678901234567890123456789012", "precision": 76, "scale": 0}}, "count": 3}}
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "metrics": {
+    "rows_read": 10,
+    "rows_after_dv": 4,
+    "rows_after_filter": 4,
+    "bytes_fetched": 200,
+    "row_groups_read": 1,
+    "peak_buffered_bytes": 80
+  }
+}

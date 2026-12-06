@@ -1,0 +1,13 @@
+[package]
+name = "axon-leaf-client"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+axon-scan-task = { path = "../scan-task" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
+tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
+serde_json.workspace = true
+thiserror.workspace = true
+futures.workspace = true
