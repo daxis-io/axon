@@ -6,8 +6,8 @@ mod r2_store;
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
     use super::pure::{
-        body_chunk_ok, body_length_ok, clamp, lease_remaining, output_root, read_header, secret_eq,
-        Config, Gate, Prefix, Rejection, SECRET_HEADER,
+        body_chunk_ok, body_length_ok, clamp, lease_remaining, output_setting, read_header,
+        secret_eq, Config, Gate, Prefix, Rejection, SECRET_HEADER,
     };
     use super::r2_store::R2CommitStore;
     use axon_scan_leaf::{
@@ -219,12 +219,14 @@ mod worker_impl {
             }
             Err(_) => return error(400, "invalid_task_json"),
         };
+        // As on the native executor: identity, then the output.
+        if task.identity.validate().is_err() {
+            return error(400, "invalid_task_identity");
+        }
         let output = env.var("OUTPUT_URI_PREFIX").ok().map(|v| v.to_string());
-        let Some(root) = output
-            .as_deref()
-            .and_then(|output| output_root(output, &config.prefix))
-        else {
-            return error(503, "output_not_configured");
+        let root = match output_setting(output.as_deref(), &config.prefix) {
+            Ok(root) => root,
+            Err(rejection) => return reject(rejection),
         };
         let store = match env.bucket("OUTPUT") {
             Ok(bucket) => R2CommitStore { bucket },
@@ -256,7 +258,11 @@ mod worker_impl {
             &store,
             &root,
             &WallClock,
-            ExportOptions::default(),
+            ExportOptions {
+                // `bytes.to_vec()` for the binding, then the binding's JavaScript copy.
+                upload_copies: 2,
+                ..ExportOptions::default()
+            },
         )
         .await
         {

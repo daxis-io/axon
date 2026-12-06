@@ -228,10 +228,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     } else {
         return Err("TABLE_URI_PREFIX must be file:///, s3:// or r2://".into());
     };
-    let output = output_config(&uri)?;
+    // An unusable output configuration disables only `/v3/tasks` (503 `invalid_output_config`);
+    // `/scan` keeps serving.
+    let output = output_config(&uri);
     let mut config = Config::new(secret, reader, uri);
     config.allow_root_prefix = allow_root;
-    config.output = output;
+    match output {
+        Ok(output) => config.output = output,
+        Err(e) => {
+            eprintln!("POST /v3/tasks is disabled: {e}");
+            config.output_error = Some(e.to_string());
+        }
+    }
     let concurrency = setting("MAX_CONCURRENT_SCANS", config.concurrency())?;
     config.set_concurrency(concurrency);
     config.max_buffered_bytes = setting("MAX_BUFFERED_BYTES", config.max_buffered_bytes)?;

@@ -36,6 +36,9 @@ pub struct Config {
     pub allow_root_prefix: bool,
     /// Version 3 exports; `None` answers `/v3/tasks` with 503 `output_not_configured`.
     pub output: Option<OutputConfig>,
+    /// Why the configured output is unusable (an invalid or overlapping `OUTPUT_URI_PREFIX`):
+    /// `/v3/tasks` answers 503 `invalid_output_config` while `/scan` keeps serving.
+    pub output_error: Option<String>,
     concurrency: usize,
     pub max_buffered_bytes: u64,
     pub max_body_bytes: usize,
@@ -51,6 +54,7 @@ impl Config {
             prefix,
             allow_root_prefix: false,
             output: None,
+            output_error: None,
             concurrency,
             max_buffered_bytes: 1 << 30,
             max_body_bytes: 1 << 20,
@@ -118,7 +122,8 @@ pub fn validate_output_prefix(output: &str, table: &str, allow_root: bool) -> Op
     validate_prefix(output, allow_root)?;
     let root = OutputRootV3::parse(output).ok()?;
     let table = TableRoot::parse(table).ok()?;
-    if root.table_root().contains_root(&table) || table.contains_root(root.table_root()) {
+    // `s3://` and `r2://` can name the same bucket: compare physical stores, not spellings.
+    if root.table_root().physically_overlaps(&table) {
         return None;
     }
     Some(root)
@@ -258,24 +263,28 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
     if config.secret.is_empty() {
         return error(StatusCode::SERVICE_UNAVAILABLE, "secret_not_configured");
     }
+    // The order of checks matches the Worker's `/v3/tasks`: credentials, executor
+    // configuration, admission, body, contract version and identity, then the output.
     let supplied = match req.headers().get("x-leaf-shared-secret") {
         Some(value) => match value.to_str() {
             Ok(value) => value.as_bytes(),
-            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_task_json"),
+            // An unreadable credential is a failed authentication, as on the Worker.
+            Err(_) => return error(StatusCode::UNAUTHORIZED, "unauthorized"),
         },
         None => &b""[..],
     };
     if !bool::from(config.secret.as_bytes().ct_eq(supplied)) {
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
-    if config.concurrency == 0
-        || config.max_buffered_bytes < config.concurrency as u64
-        || config.timeout.is_zero()
-    {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "invalid_config");
-    }
-    let Some(output) = &config.output else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "output_not_configured");
+    let root = match validate_prefix(&config.prefix, config.allow_root_prefix) {
+        Some(root)
+            if config.concurrency > 0
+                && config.max_buffered_bytes >= config.concurrency as u64
+                && !config.timeout.is_zero() =>
+        {
+            root
+        }
+        _ => return error(StatusCode::SERVICE_UNAVAILABLE, "invalid_config"),
     };
     let Ok(_permit) = config.gate.try_acquire() else {
         let mut response = error(StatusCode::SERVICE_UNAVAILABLE, "busy");
@@ -283,10 +292,6 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
             .headers_mut()
             .insert(header::RETRY_AFTER, "1".parse().unwrap());
         return response;
-    };
-    let root = match validate_prefix(&config.prefix, config.allow_root_prefix) {
-        Some(root) => root,
-        None => return error(StatusCode::SERVICE_UNAVAILABLE, "invalid_config"),
     };
     let start = Instant::now();
     let result = tokio::time::timeout(config.timeout, async {
@@ -318,6 +323,16 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
                 return error(StatusCode::BAD_REQUEST, "unsupported_contract_version")
             }
             _ => return error(StatusCode::BAD_REQUEST, "invalid_task_json"),
+        };
+        if task.identity.validate().is_err() {
+            return error(StatusCode::BAD_REQUEST, "invalid_task_identity");
+        }
+        let output = match (&config.output, &config.output_error) {
+            (_, Some(_)) => return error(StatusCode::SERVICE_UNAVAILABLE, "invalid_output_config"),
+            (Some(output), None) => output,
+            (None, None) => {
+                return error(StatusCode::SERVICE_UNAVAILABLE, "output_not_configured")
+            }
         };
         let remaining = config
             .timeout

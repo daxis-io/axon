@@ -2,10 +2,12 @@
 //! commit protocol (execution record, stage registration, fence grants, acceptance, seal,
 //! publication, cancellation). The export driver speaks only this adapter's types, so a change
 //! to the protocol's API changes this file.
-use axon_object_commit::{CommitStore, CoordError, Coordinator, CoordinatorOptions};
+use axon_object_commit::{
+    AttemptWriter, CommitStore, CoordError, Coordinator, CoordinatorOptions, WriterOptions,
+};
 use axon_scan_task::v3::{
-    CompletionReceiptRefV3, ExecutionStateV3, ObjectRefV3, OutputRootV3, StagePlanV3,
-    TaskIdentityV3,
+    CompletionReceiptRefV3, ExecutionStateV3, ObjectRefV3, OutputRootV3, SealTotalsV3,
+    SinkSpecV3, StagePlanV3, StageSealV3, TaskIdentityV3, MAX_STAGE_OUTCOME_BYTES_V3,
 };
 
 /// Wall-clock milliseconds since the Unix epoch, for leases and the execution deadline.
@@ -129,5 +131,46 @@ impl<'a> Commit<'a> {
             }
             Err(e) => Err(message(e)),
         }
+    }
+
+    /// Completes a known-empty task as its executor would: an empty receipt (no parts, no
+    /// pages) written create-only through the commit protocol's writer under `authorized`.
+    pub(crate) async fn write_empty_receipt(
+        &self,
+        store: &(dyn CommitStore + '_),
+        identity: TaskIdentityV3,
+        sink: &SinkSpecV3,
+        authorized: &OutputRootV3,
+    ) -> Result<CompletionReceiptRefV3, String> {
+        AttemptWriter::for_sink(store, identity, sink, authorized, WriterOptions::default())
+            .map_err(|e| e.to_string())?
+            .finish()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// The published seal's totals and winner count, read back (bounded by the reference's size)
+    /// and verified (size, SHA-256, document validation): the export's totals come from what is
+    /// frozen, not from what this coordinator happened to observe.
+    pub(crate) async fn sealed_totals(
+        &self,
+        store: &(dyn CommitStore + '_),
+        seal: &ObjectRefV3,
+    ) -> Result<(SealTotalsV3, u64), String> {
+        if seal.bytes > MAX_STAGE_OUTCOME_BYTES_V3 {
+            return Err(format!("seal {} is over its ceiling", seal.key));
+        }
+        let stored = store
+            .get(&seal.key, seal.bytes)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("seal {} is missing", seal.key))?;
+        if !axon_object_commit::checksum::verifies(&stored.bytes, seal) {
+            return Err(format!("seal {} fails its size or SHA-256", seal.key));
+        }
+        let text = std::str::from_utf8(&stored.bytes).map_err(|e| e.to_string())?;
+        let seal = StageSealV3::from_json(text).map_err(|e| e.to_string())?;
+        seal.validate().map_err(|e| e.to_string())?;
+        Ok((seal.totals, seal.winners.len() as u64))
     }
 }

@@ -420,16 +420,14 @@ impl LeafClient {
                     if code == "lease_expired" {
                         // The lease may have run out mid-execution, after parts were written:
                         // the resend is a new invocation.
-                        dispatched.identity.invocation_id =
-                            format!("{}-r{}", task.identity.invocation_id, resend + 1);
+                        dispatched.identity.invocation_id = fresh_invocation_id()?;
                     }
                     // `busy` was refused at admission: the same invocation is resent.
                     retry_after
                 }
                 Err(ClientError::Transport(e)) if !e.is_builder() && resend < self.max_retries => {
                     // The copy may still be running: the resend is a new invocation.
-                    dispatched.identity.invocation_id =
-                        format!("{}-r{}", task.identity.invocation_id, resend + 1);
+                    dispatched.identity.invocation_id = fresh_invocation_id()?;
                     None
                 }
                 Err(error) => return Err(error),
@@ -539,6 +537,21 @@ fn decode_result(task: &ScanTask, body: &[u8]) -> Result<LeafResult, ClientError
         return Err(ClientError::InvalidResult("identity mismatch".into()));
     }
     Ok(result)
+}
+
+/// A fresh invocation id for a resend after an ambiguous failure: `r` and 32 random hex digits
+/// (128 bits), so it is valid whatever the original id's length and cannot collide with another
+/// caller's invocation on the same fence.
+pub fn fresh_invocation_id() -> Result<String, ClientError> {
+    let mut random = [0u8; 16];
+    getrandom::fill(&mut random)
+        .map_err(|e| ClientError::InvalidResult(format!("no randomness for an invocation id: {e}")))?;
+    let mut id = String::with_capacity(33);
+    id.push('r');
+    for b in random {
+        id.push_str(&format!("{b:02x}"));
+    }
+    Ok(id)
 }
 
 fn retry_delay(retry_after: Option<u64>, attempt: u32, remaining: Duration) -> Duration {

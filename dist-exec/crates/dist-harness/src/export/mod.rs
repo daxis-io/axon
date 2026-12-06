@@ -115,7 +115,7 @@ pub struct ExportSummary {
     pub attempts: u64,
     /// Invocations dispatched (duplicates included).
     pub invocations: u64,
-    /// Receipts accepted (exactly one per task).
+    /// Accepted winners in the published seal (exactly one per planned task).
     pub accepted: u64,
     /// Receipts offered and refused: losing duplicates and stale fences.
     pub refused: u64,
@@ -125,6 +125,9 @@ pub struct ExportSummary {
     pub redelivered: u64,
     /// Attempts after the first.
     pub retries: u64,
+    /// HTTP resends the client made within invocations (its dispatch history, beyond the first
+    /// request of each).
+    pub http_resends: u64,
     /// Bytes of every task result the coordinator received.
     pub coordinator_payload_bytes: u64,
     /// The largest single result: the coordinator's per-task bound.
@@ -161,6 +164,8 @@ pub enum ExportError {
 /// One invocation's answer, as the coordinator receives it.
 struct Answer {
     result: TaskResultV3,
+    /// HTTP requests the client sent for this invocation (its resends included); 0 in process.
+    http_requests: u64,
     payload_bytes: u64,
     endpoint: Option<String>,
     wall: Duration,
@@ -170,6 +175,7 @@ struct Answer {
 #[derive(Default)]
 struct TaskReport {
     totals: Option<axon_scan_task::v3::ManifestTotalsV3>,
+    http_resends: u64,
     attempts: u64,
     invocations: u64,
     refused: u64,
@@ -194,6 +200,7 @@ fn counter(metrics: &Option<serde_json::Value>, name: &str) -> u64 {
 impl TaskReport {
     fn note(&mut self, answer: &Answer) {
         self.invocations += 1;
+        self.http_resends += answer.http_requests.saturating_sub(1);
         self.payload_bytes += answer.payload_bytes;
         self.max_result_bytes = self.max_result_bytes.max(answer.payload_bytes);
         let m = &answer.metrics;
@@ -254,6 +261,7 @@ impl Run<'_> {
                 let metrics = serde_json::from_str(&outcome.metrics.header_json(&[])).ok();
                 Ok(Answer {
                     result: outcome.result,
+                    http_requests: 0,
                     payload_bytes: payload.len() as u64,
                     endpoint: None,
                     wall: started.elapsed(),
@@ -271,8 +279,9 @@ impl Run<'_> {
                     }
                 };
                 let _slot = pool.acquire_call_slot().await;
-                let (response, _) = pool.execute_v3(&envelope).await?;
+                let (response, dispatches) = pool.execute_v3(&envelope).await?;
                 Ok(Answer {
+                    http_requests: dispatches.len() as u64,
                     metrics: response
                         .export_metrics
                         .as_deref()
@@ -283,6 +292,45 @@ impl Run<'_> {
                     wall: started.elapsed(),
                 })
             }
+        }
+    }
+
+    /// Completes the known-empty task of an export whose snapshot selects no files: the
+    /// coordinator writes its empty receipt through the commit protocol's writer and accepts it.
+    async fn empty_task(
+        &self,
+        empty: &axon_scan_coordinator::EmptyExportTask,
+    ) -> Result<(), ExportError> {
+        let plan = self.plan;
+        let Some(fence) = self
+            .commit
+            .begin(&plan.execution_id, &plan.stage_id, &empty.task_id)
+            .await
+            .map_err(ExportError::Commit)?
+        else {
+            return Ok(());
+        };
+        let identity = axon_scan_task::v3::TaskIdentityV3 {
+            execution_id: plan.execution_id.clone(),
+            plan_digest: plan.plan_digest.clone(),
+            stage_id: plan.stage_id.clone(),
+            task_id: empty.task_id.clone(),
+            fence,
+            invocation_id: format!("f{fence}-i1"),
+        };
+        let receipt = self
+            .commit
+            .write_empty_receipt(self.output, identity.clone(), &empty.sink, self.authorized)
+            .await
+            .map_err(ExportError::Commit)?;
+        match self
+            .commit
+            .offer(&identity, &receipt)
+            .await
+            .map_err(ExportError::Commit)?
+        {
+            Offer::Accepted { .. } => Ok(()),
+            Offer::Lost(reason) => Err(ExportError::Commit(reason)),
         }
     }
 
@@ -332,11 +380,14 @@ impl Run<'_> {
             for answer in answers {
                 let answer = match answer {
                     Ok(answer) => answer,
-                    // A transport failure after the client's own resends: retry at a new fence.
-                    Err(ExportError::Http(e)) => {
+                    // A transient failure after the client's own resends (no complete answer,
+                    // the call deadline, or a 503): retry at a new fence.
+                    Err(ExportError::Http(e)) if transient(&e) => {
                         last_error = Some(e.to_string());
                         continue;
                     }
+                    // Anything else (authentication, a refused task, an invalid answer) does
+                    // not change at a new fence.
                     Err(e) => return Err(e),
                 };
                 report.note(&answer);
@@ -396,6 +447,15 @@ impl Run<'_> {
     }
 }
 
+/// Client errors worth a new attempt: no complete answer, the call deadline, or a 503.
+fn transient(e: &axon_leaf_client::ClientError) -> bool {
+    use axon_leaf_client::ClientError;
+    matches!(
+        e,
+        ClientError::Transport(_) | ClientError::Deadline | ClientError::Http { status: 503, .. }
+    )
+}
+
 /// Plans and runs an export of `request` through `spec`, reading the table through
 /// `table_store` (mapped as for [`crate::run_query_with_store`]) and committing through `output`,
 /// whose keys address `authorized` (which must contain `spec.output_root`).
@@ -429,6 +489,17 @@ pub async fn run_export(
             authorized.url()
         )));
     }
+    // Before anything is registered: every sink root is authorized, has no reserved segment
+    // below the authorized root and shares no objects with the table.
+    for sink in plan
+        .tasks
+        .iter()
+        .map(|t| &t.sink)
+        .chain(plan.empty.iter().map(|e| &e.sink))
+    {
+        axon_scan_leaf::export::check_sink_root(sink, &authorized, &plan.table_root)
+            .map_err(|e| ExportError::Plan(e.to_string()))?;
+    }
     let mut url = delta_kernel::try_parse_uri(&plan.table_root)
         .map_err(|e| ExportError::Plan(e.to_string()))?;
     url.set_path("/");
@@ -439,11 +510,6 @@ pub async fn run_export(
     let inspector = axon_scan_leaf::export::ParquetPartInspector;
     let commit = Commit::new(output.as_ref(), root, &clock, &inspector, options.lease_ms);
     let deadline_at_ms = commit::now_ms().saturating_add(options.deadline_ms);
-    let stage = plan.stage_plan();
-    commit
-        .start(&stage, deadline_at_ms)
-        .await
-        .map_err(ExportError::Commit)?;
     let run = Run {
         plan: &plan,
         options: &options,
@@ -454,9 +520,10 @@ pub async fn run_export(
         deadline_at_ms,
     };
     let mut summary = ExportSummary {
-        tasks: plan.tasks.len() as u64,
+        tasks: (plan.tasks.len() + usize::from(plan.empty.is_some())) as u64,
         ..ExportSummary::default()
     };
+    // Placement prerequisites are checked before the execution is started.
     for index in 0..plan.tasks.len() {
         match run.placement(index) {
             Placement::Leaf => summary.placement.leaf += 1,
@@ -471,57 +538,70 @@ pub async fn run_export(
             return Err(ExportError::MissingNativePool);
         }
     }
-    let mut reports = stream::iter(0..plan.tasks.len())
-        .map(|index| run.task(index))
-        .buffer_unordered(options.max_concurrency);
-    let mut failure = None;
-    while let Some(report) = reports.next().await {
-        let report = match report {
-            Ok(report) => report,
-            Err(e) => {
-                failure = Some(e);
-                break;
-            }
-        };
-        if let Some(t) = report.totals {
-            summary.accepted += 1;
-            summary.parts += t.parts;
-            summary.rows += t.rows;
-            summary.bytes += t.bytes;
-        }
-        summary.attempts += report.attempts;
-        summary.retries += report.attempts.saturating_sub(1);
-        summary.invocations += report.invocations;
-        summary.refused += report.refused;
-        summary.dropped += report.dropped;
-        summary.redelivered += report.redelivered;
-        summary.coordinator_payload_bytes += report.payload_bytes;
-        summary.max_result_bytes = summary.max_result_bytes.max(report.max_result_bytes);
-        summary.peak_sink_bytes = summary.peak_sink_bytes.max(report.peak_sink_bytes);
-        summary.max_part_bytes = summary.max_part_bytes.max(report.max_part_bytes);
-        summary.peak_task_buffered = summary.peak_task_buffered.max(report.peak_task_buffered);
-        for (url, e) in report.endpoints {
-            let total = summary.endpoints.entry(url).or_default();
-            total.receipts += e.receipts;
-            total.peak_sink_bytes = total.peak_sink_bytes.max(e.peak_sink_bytes);
-            total.max_part_bytes = total.max_part_bytes.max(e.max_part_bytes);
-            total.wasm_memory_bytes = total.wasm_memory_bytes.max(e.wasm_memory_bytes);
-            total.wall += e.wall;
-        }
-    }
-    drop(reports);
-    if let Some(e) = failure {
-        // Nothing of a failed export may ever become visible.
+    let stage = plan.stage_plan();
+    let outcome = async {
         commit
-            .cancel(&plan.execution_id, &format!("export failed: {e}"))
+            .start(&stage, deadline_at_ms)
             .await
             .map_err(ExportError::Commit)?;
-        return Err(e);
+        if let Some(empty) = &plan.empty {
+            run.empty_task(empty).await?;
+        }
+        let mut reports = stream::iter(0..plan.tasks.len())
+            .map(|index| run.task(index))
+            .buffer_unordered(options.max_concurrency);
+        while let Some(report) = reports.next().await {
+            let report = report?;
+            summary.attempts += report.attempts;
+            summary.retries += report.attempts.saturating_sub(1);
+            summary.invocations += report.invocations;
+            summary.http_resends += report.http_resends;
+            summary.refused += report.refused;
+            summary.dropped += report.dropped;
+            summary.redelivered += report.redelivered;
+            summary.coordinator_payload_bytes += report.payload_bytes;
+            summary.max_result_bytes = summary.max_result_bytes.max(report.max_result_bytes);
+            summary.peak_sink_bytes = summary.peak_sink_bytes.max(report.peak_sink_bytes);
+            summary.max_part_bytes = summary.max_part_bytes.max(report.max_part_bytes);
+            summary.peak_task_buffered =
+                summary.peak_task_buffered.max(report.peak_task_buffered);
+            for (url, e) in report.endpoints {
+                let total = summary.endpoints.entry(url).or_default();
+                total.receipts += e.receipts;
+                total.peak_sink_bytes = total.peak_sink_bytes.max(e.peak_sink_bytes);
+                total.max_part_bytes = total.max_part_bytes.max(e.max_part_bytes);
+                total.wasm_memory_bytes = total.wasm_memory_bytes.max(e.wasm_memory_bytes);
+                total.wall += e.wall;
+            }
+        }
+        drop(reports);
+        let seal = commit
+            .seal_and_publish(&plan.execution_id, &plan.stage_id)
+            .await
+            .map_err(ExportError::Commit)?;
+        // The export's totals are the frozen winners', read back from the verified seal.
+        let (totals, winners) = commit
+            .sealed_totals(output.as_ref(), &seal)
+            .await
+            .map_err(ExportError::Commit)?;
+        summary.accepted = winners;
+        summary.parts = totals.parts;
+        summary.rows = totals.rows;
+        summary.bytes = totals.bytes;
+        Ok::<_, ExportError>(seal)
     }
-    let seal = commit
-        .seal_and_publish(&plan.execution_id, &plan.stage_id)
-        .await
-        .map_err(ExportError::Commit)?;
+    .await;
+    let seal = match outcome {
+        Ok(seal) => seal,
+        Err(e) => {
+            // Nothing of a failed export may ever become visible: any failure after the
+            // execution may have started cancels it (a no-op if it never started).
+            let _ = commit
+                .cancel(&plan.execution_id, &format!("export failed: {e}"))
+                .await;
+            return Err(e);
+        }
+    };
     summary.wall = started.elapsed();
     Ok((
         SealedExport {

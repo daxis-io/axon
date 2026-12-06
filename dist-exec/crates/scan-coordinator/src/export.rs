@@ -71,7 +71,21 @@ impl ExportTask {
     }
 }
 
-/// A planned export: one stage of `ScanToObjects` tasks.
+/// The task id of a known-empty export's single task.
+pub const EMPTY_TASK_ID: &str = "empty";
+
+/// The single task of an export whose snapshot selects no files (an empty table, or a predicate
+/// that prunes every file). Its output is known to be empty: the coordinator completes it itself
+/// by writing an empty receipt (zero parts) through the commit protocol's writer, then accepts,
+/// seals and publishes it like any task, so the export still publishes a verified zero-row
+/// result.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmptyExportTask {
+    pub task_id: String,
+    pub sink: SinkSpecV3,
+}
+
+/// A planned export: one stage of `ScanToObjects` tasks, or one known-empty task.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportPlan {
     pub execution_id: String,
@@ -86,6 +100,8 @@ pub struct ExportPlan {
     /// Every task's sink caps; the stage plan carries them and acceptance enforces them.
     pub limits: SinkLimitsV3,
     pub tasks: Vec<ExportTask>,
+    /// Set exactly when `tasks` is empty.
+    pub empty: Option<EmptyExportTask>,
     pub stats: PlanStats,
 }
 
@@ -105,8 +121,10 @@ impl ExportPlan {
             tasks: self
                 .tasks
                 .iter()
-                .map(|t| PlannedTaskV3 {
-                    task_id: t.scan.task_id.clone(),
+                .map(|t| t.scan.task_id.clone())
+                .chain(self.empty.iter().map(|e| e.task_id.clone()))
+                .map(|task_id| PlannedTaskV3 {
+                    task_id,
                     output_partition: None,
                 })
                 .collect(),
@@ -201,14 +219,64 @@ impl ScanCoordinator {
         OutputRootV3::parse(&spec.output_root)
             .map_err(|e| invalid(format!("export output root: {e}")))?;
         let limits = request.limits.clone();
+        let query_id = request.query_id.clone();
+        let projection = request.projection.clone();
         let plan = self.plan_scan(request).await?;
-        if plan.tasks.is_empty() {
-            return Err(invalid(
-                "the snapshot selects no files: there is nothing to export".into(),
-            ));
+        // The output may not share objects with the table under any spelling (`s3://` and
+        // `r2://` name the same bucket).
+        let output = OutputRootV3::parse(&spec.output_root)
+            .map_err(|e| invalid(format!("export output root: {e}")))?;
+        let table = axon_scan_task::location::TableRoot::parse(&plan.table_root)
+            .map_err(|e| invalid(format!("table root: {e}")))?;
+        if output.table_root().physically_overlaps(&table) {
+            return Err(invalid(format!(
+                "export output root {} shares objects with table root {}",
+                output.url(),
+                table.url()
+            )));
         }
+        let sink_for = |placement: Placement| {
+            let mut sink = SinkSpecV3 {
+                output: OutputKindV3::ParquetExport,
+                output_root: spec.output_root.clone(),
+                partitioning: spec.partitioning.clone(),
+                schema_fingerprint: String::new(),
+                part_target_bytes: spec.part_target_bytes.unwrap_or(match placement {
+                    Placement::Leaf => DEFAULT_PART_TARGET_BYTES_WORKER,
+                    Placement::Native => DEFAULT_PART_TARGET_BYTES_NATIVE,
+                }),
+                limits: spec.limits.clone(),
+            };
+            sink.part_target_bytes = sink.part_target_bytes.min(sink.limits.max_bytes);
+            sink
+        };
+        // The output schema comes from the plan's template, so it is known (and fingerprinted)
+        // even when the snapshot selects no files.
+        let probe = ScanTaskV2 {
+            contract_version: CONTRACT_VERSION_V2,
+            query_id: query_id.clone(),
+            task_id: EMPTY_TASK_ID.into(),
+            attempt: 0,
+            table: plan.template.table.clone(),
+            physical_schema: plan.template.physical_schema.clone(),
+            logical_schema: plan.template.logical_schema.clone(),
+            physical_predicate: None,
+            files: Vec::new(),
+            projection,
+            residual_filter: plan.template.residual_filter.clone(),
+            aggregate: None,
+            output_partitioning: None,
+            limits: limits.clone(),
+        };
+        let mut empty_sink = sink_for(Placement::Leaf);
+        let fingerprint = export_fingerprint(&probe, &empty_sink)
+            .map_err(|e| invalid(format!("export schema: {e}")))?;
+        empty_sink.schema_fingerprint = fingerprint.clone();
+        let empty = plan.tasks.is_empty().then(|| EmptyExportTask {
+            task_id: EMPTY_TASK_ID.into(),
+            sink: empty_sink,
+        });
         let mut tasks = Vec::with_capacity(plan.tasks.len());
-        let mut fingerprint: Option<String> = None;
         for planned in plan.tasks {
             let scan = match planned.task {
                 ScanTask::V1(task) => as_v2(task, &limits),
@@ -218,35 +286,15 @@ impl ScanCoordinator {
                     ))
                 }
             };
-            let mut sink = SinkSpecV3 {
-                output: OutputKindV3::ParquetExport,
-                output_root: spec.output_root.clone(),
-                partitioning: spec.partitioning.clone(),
-                schema_fingerprint: String::new(),
-                part_target_bytes: spec.part_target_bytes.unwrap_or(match planned.placement {
-                    Placement::Leaf => DEFAULT_PART_TARGET_BYTES_WORKER,
-                    Placement::Native => DEFAULT_PART_TARGET_BYTES_NATIVE,
-                }),
-                limits: spec.limits.clone(),
-            };
-            sink.part_target_bytes = sink.part_target_bytes.min(sink.limits.max_bytes);
-            let fp = match &fingerprint {
-                Some(fp) => fp.clone(),
-                None => {
-                    let fp = export_fingerprint(&scan, &sink)
-                        .map_err(|e| invalid(format!("export schema: {e}")))?;
-                    fingerprint = Some(fp.clone());
-                    fp
-                }
-            };
-            sink.schema_fingerprint = fp;
+            let mut sink = sink_for(planned.placement);
+            sink.schema_fingerprint = fingerprint.clone();
             tasks.push(ExportTask {
                 scan,
                 placement: planned.placement,
                 sink,
             });
         }
-        let schema_fingerprint = fingerprint.unwrap_or_default();
+        let schema_fingerprint = fingerprint;
         let mut digest_input = Vec::new();
         for (what, bytes) in [
             ("table", plan.table_root.as_bytes().to_vec()),
@@ -267,7 +315,18 @@ impl ScanCoordinator {
             digest_input.extend_from_slice(&(json.len() as u64).to_le_bytes());
             digest_input.extend_from_slice(&json);
         }
-        let execution_id = tasks[0].scan.query_id.clone();
+        if let Some(empty) = &empty {
+            let json = serde_json::to_vec(&(&empty.task_id, &empty.sink)).map_err(|source| {
+                PlanError::Serialize {
+                    what: "empty export task".into(),
+                    source,
+                }
+            })?;
+            digest_input.extend_from_slice(b"empty");
+            digest_input.extend_from_slice(&(json.len() as u64).to_le_bytes());
+            digest_input.extend_from_slice(&json);
+        }
+        let execution_id = query_id;
         let export = ExportPlan {
             execution_id,
             plan_digest: sha256_hex(&digest_input),
@@ -279,6 +338,7 @@ impl ScanCoordinator {
             partitioning: spec.partitioning,
             limits: spec.limits,
             tasks,
+            empty,
             stats: plan.stats,
         };
         // Every envelope must validate (output root not overlapping the table, partition

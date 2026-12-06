@@ -103,10 +103,23 @@ impl Prefix {
 /// address the `OUTPUT` R2 binding.
 pub fn output_root(output: &str, table: &Prefix) -> Option<OutputRootV3> {
     let prefix = Prefix::parse(output)?;
-    if prefix.root.contains_root(&table.root) || table.root.contains_root(&prefix.root) {
+    // `s3://` and `r2://` can name the same bucket: compare physical stores, not spellings.
+    if prefix.root.physically_overlaps(&table.root) {
         return None;
     }
     OutputRootV3::parse(output).ok()
+}
+
+/// The output of `POST /v3/tasks`, checked after the task decodes (as on the native executor):
+/// no `OUTPUT_URI_PREFIX` (or no `OUTPUT` binding) is 503 `output_not_configured`; a prefix that
+/// is invalid or overlaps the tables is 503 `invalid_output_config`.
+pub fn output_setting(output: Option<&str>, table: &Prefix) -> Result<OutputRootV3, Rejection> {
+    match output {
+        None | Some("") => Err(Rejection::new(503, "output_not_configured")),
+        Some(output) => {
+            output_root(output, table).ok_or(Rejection::new(503, "invalid_output_config"))
+        }
+    }
 }
 
 /// A refused request exactly as the Worker answers it: the HTTP status, the
@@ -367,6 +380,26 @@ mod review_tests {
         assert!(message.contains("invalid percent escape"), "{message}");
     }
     #[test]
+    fn output_settings_distinguish_absent_from_invalid() {
+        let tables = Prefix::parse("s3://tables/").unwrap();
+        assert_eq!(
+            output_setting(None, &tables).unwrap_err(),
+            Rejection::new(503, "output_not_configured")
+        );
+        assert_eq!(
+            output_setting(Some(""), &tables).unwrap_err(),
+            Rejection::new(503, "output_not_configured")
+        );
+        for invalid in ["s3://exports", "r2://tables/out/", "s3://tables/x/"] {
+            assert_eq!(
+                output_setting(Some(invalid), &tables).unwrap_err(),
+                Rejection::new(503, "invalid_output_config"),
+                "{invalid}"
+            );
+        }
+        assert!(output_setting(Some("r2://exports/e2e/"), &tables).is_ok());
+    }
+    #[test]
     fn output_roots_are_bucket_prefixes_outside_the_tables() {
         let tables = Prefix::parse("s3://tables/qualify/").unwrap();
         let out = output_root("s3://exports/e2e/", &tables).unwrap();
@@ -376,6 +409,9 @@ mod review_tests {
             "s3://tables/",
             "s3://tables/qualify/",
             "s3://tables/qualify/out/",
+            // The same bucket under the other spelling is the same physical store.
+            "r2://tables/",
+            "r2://tables/qualify/out/",
             "s3://exports/e2e",
             "S3://exports/",
             "s3://user@exports/",

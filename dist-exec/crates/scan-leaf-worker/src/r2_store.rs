@@ -30,7 +30,7 @@ impl CommitStore for R2CommitStore {
             let op = "put_if_absent";
             let put = self
                 .bucket
-                .put(key, bytes.to_vec())
+                .put(key, Vec::<u8>::from(bytes))
                 .only_if(Conditional {
                     etag_does_not_match: Some("*".into()),
                     ..Conditional::default()
@@ -102,7 +102,7 @@ impl CommitStore for R2CommitStore {
             let op = "put_if_match";
             let put = self
                 .bucket
-                .put(key, bytes.to_vec())
+                .put(key, Vec::<u8>::from(bytes))
                 .only_if(Conditional {
                     etag_matches: Some(etag.0.clone()),
                     ..Conditional::default()
