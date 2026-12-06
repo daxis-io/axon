@@ -1,6 +1,6 @@
 # Shipping size of the registered Delta facade
 
-The selected #165 registered facade transfers **5,196,403 bytes** at Brotli quality 11. The original speed-optimized proof measured 10,345,021 compressed bytes at the same quality. The #171 proof worker at `e27767fa` ran both packages. The deployed editor uses a separate runtime. [Original proof measurement](../qualification/README.md#identity-and-size)
+The selected #165 registered facade transfers **5,196,403 bytes** at Brotli quality 11. The original speed-optimized proof measured 10,345,021 compressed bytes at the same quality. The #171 lifecycle worker at `f3c45829` ran both packages. The deployed editor uses a separate runtime. [Original proof measurement](../qualification/README.md#identity-and-size)
 
 **The 1,095,053 bytes of headroom apply only to this artifact and dependency graph.** The 6,291,456-byte gate passed for Kernel `ce6b798ab6de5e508a219f44e4a9a26b59a61f94`, delta-rs `fb524abf2c71227186560ea022fff78cc297c618`, DataFusion 54.0.0, semantic consumer Cargo.lock SHA-256 `66cbc63e0aa77cced2aa4b64c0b369ed402ec6c31bc632d48d648086669973f3`, and decoded WASM SHA-256 `3999516180e56df7266ab00bf5664bf6d302357da923e229d63718ccd61141b3`. Any change to Kernel, delta-rs, DataFusion, the resolved graph or the toolchain requires a fresh Brotli q11 measurement and fresh registered-corpus and worker/S3 checks in all three browsers.
 
@@ -20,54 +20,49 @@ The selected package’s Brotli SHA-256 is `345022594a60fbd4e3d0b10705225589825f
 
 ## Browser results
 
-Chromium 143.0.7499.4, Firefox 144.0.2 and WebKit 26.0 each reported 5,196,403 encoded and 38,732,076 decoded WASM body bytes on loopback during the 162 registered-corpus cases. The separate 57-observation worker/S3 run served the same decoded WASM uncompressed. In both runs each browser hashed and compiled the response and passed the module to the #171 worker. The registered facade opened the requested Delta version and returned core's `DeltaScan` provider. [Facade entry](../src/browser.rs) · [Wire and Arrow receipts](receipts.tar.gz)
+Chromium 143.0.7499.4, Firefox 144.0.2 and WebKit 26.0 each reported 5,196,403 encoded and 38,732,076 decoded WASM body bytes on loopback during the 162 registered-corpus cases. The separate 69-observation lifecycle run served the same decoded WASM uncompressed. The original module passed the same 162 cases and 69 observations with that worker. Each browser measured its 10,345,021-byte Brotli body and 123,235,921-byte decoded module. In both runs each browser hashed and compiled the response and passed the module to the #171 worker. The registered facade opened the requested Delta version and returned core's `DeltaScan` provider. [Facade entry](../src/browser.rs) · [Current wire, Arrow and lifecycle receipts](lifecycle-receipts.tar.gz)
 
 | Gate on the production-profile artifact | Observed in each browser |
 | --- | --- |
 | #165 registered corpus | All 54 cases passed. The 31 positive reads matched the independent row and schema oracles and the #165 IPC digests. The 22 missing/corrupt controls and malformed V2 open rejection passed. |
 | Checkpoint-tail version 6 | Rows `(1,value_1)` through `(4,value_4)`, IPC SHA-256 `30c48459e4ff0ba521b3648edc14b533d91299ed6c3fbb0d1f30279069e470fd`. The 1,596 data GETs across the positive corpus in all three browsers matched #165's HTTP 206 subranges, including offsets and lengths. |
-| #171 fault handling and Arrow transfer | Six failed or cancelled reads returned zero IPC. Each reopened the partitioned table on the same worker and returned the four expected rows. Each of three wide reads transferred 5,627,208 bytes across four detached buffers with identical IPC. |
+| #171 fault handling and Arrow transfer | Six failed or cancelled reads returned zero IPC. Each reopened the partitioned table on the same worker and returned the four expected rows. A synthetic worker error and an unhandled rejection each returned zero IPC and retired their worker. Generations 2 and 3 each reopened the table and returned the same four rows. Each of three wide reads transferred 5,627,208 bytes across four detached buffers with identical IPC. |
 | Public S3 range-backed lookup | The pinned inventory and fetched log checksums matched. Four 206 responses read 56,238 bytes of a 10,242,424-byte Parquet file. PyArrow decoded `event_id = 20000000001`. The 520-byte IPC stream matched SHA-256 `04528381e14528c4b975002d843c311a105d70f7eceb82972e9572cc271ccf6a`. |
 
-Both the retained release input and the semantic package kept their original digests after qualification. The proof used Axon base `e27767fafe4aeae92750d3351ab277a0aff54c5a` and fixture revision `8d52f15dfd303e1dec500afc5fd4d3cc29d414e2`. The worker SHA-256 stayed `8a402f0edb38c30435b27b63eaa5040b0b76641592e9db48988189b9eb82551d`. The inherited #171 runner still rejects a replacement module when invoked with its default #165 digest. [Worker and expected rows](../qualification/runtime.py)
+The current reference is #171 commit `f3c45829c5226b747fdc35c9144d3eb69a40a275`, worker SHA-256 `5431fb6343c623921aa06d503d5ff5c81705f43d269cb13e82eb293b505322bd`. Both modules used fixture revision `8d52f15dfd303e1dec500afc5fd4d3cc29d414e2`. The checker compares their 69 observations separately to #171's original-module lifecycle reference, including worker generations, IPC digests, buffer transfers, closed parked reads and public S3 responses. [Reference receipts](../qualification/lifecycle-receipts.tar.gz) · [Worker and row assertions](../qualification/runtime.py)
 
-## Repeat the browser and size checks
+## Repeat the current browser and size checks
 
-Run from the Axon worktree root with Git (including fixture commit `8d52f15`), tar, jq, Python 3.11+, uv, Brotli CLI 1.2.0 and the three Playwright 1.57.0 browser binaries. uv resolves Playwright 1.57.0 and PyArrow 22.0.0 from the runner scripts. The candidate archive contains the exact compressed module and its matching bindgen JavaScript. Use a new scratch directory for each run. The public S3 case requires network access.
+Run from this checkout's root with Bash, Git (including the worker and fixture commits above), tar, shasum, jq, Python 3.11+, uv and Brotli CLI 1.2.0. The runner uses Playwright 1.57.0, PyArrow 22.0.0 and all three browser binaries. The S3 lookup needs public network access. If the browsers are missing, install them once with `uv run --python 3.11 --with playwright==1.57.0 playwright install chromium firefox webkit`.
+
+Each command takes a new output directory. The first extracts the published candidate. The second copies the retained #165 reference package from the sibling worktree. Substitute its location if needed. Both commands run the compressed 162-case corpus and the uncompressed 69-observation worker/S3 suite, then verify the bytes and results against their pins.
+
+```sh
+set -eu
+OUT=$(mktemp -d)
+bash poc/roeap-browser/size/replay.sh z "$OUT/z"
+bash poc/roeap-browser/size/replay.sh baseline "$OUT/original" ../roeap-core-browser-proof/.proof/pkg-semantic
+```
+
+## Verify the retained observations offline
+
+The current archive contains fresh Arrow streams, corpus rows and worker JSONL for both modules. Its SHA-256 is `65b833fa2e7e06f5f3a9b673173e3af916bed202b20c10a0f3cc10ef30358c85`. The historical archive retains all four transformed packages' 162-case corpus and 57 worker/S3 observations at `e27767fafe4aeae92750d3351ab277a0aff54c5a`, worker SHA-256 `8a402f0edb38c30435b27b63eaa5040b0b76641592e9db48988189b9eb82551d`. Its archive SHA-256 remains `4e7a1a2743c228862801ecce75206147adf3724bc42d862278555b3b482a8535`. Use the historical checkout at `87311464b8da8c5ea82293babff76bd42254a09a` for a fresh run with that worker and its matching driver. [Historical live commands](https://github.com/daxis-io/axon/blob/87311464b8da8c5ea82293babff76bd42254a09a/poc/roeap-browser/size/README.md#repeat-the-browser-and-size-checks)
+
+The checker selects the per-browser reference by worker revision. Both references use the #165 registered row and IPC oracles. The selected `z` package must satisfy the 6,291,456-byte cap. The offline commands also verify its actual WASM, compressed body and glue.
 
 ```sh
 set -eu
 S=poc/roeap-browser/size
-P=poc/roeap-browser
-mkdir -p .proof
-OUT=$(mktemp -d "$PWD/.proof/size-replay.XXXXXX")
+OUT=$(mktemp -d)
+mkdir "$OUT/current" "$OUT/historical"
 tar -xf "$S/candidate.tar.gz" -C "$OUT"
 brotli -d "$OUT/pkg/proof_bg.wasm.br"
-brotli -q 11 -c "$OUT/pkg/proof_bg.wasm" | cmp - "$OUT/pkg/proof_bg.wasm.br"
-wc -c "$OUT/pkg/proof_bg.wasm" "$OUT/pkg/proof_bg.wasm.br"
-
-if [ ! -d .proof/apps/axon-web/tests/fixtures ]; then
-  git archive 8d52f15dfd303e1dec500afc5fd4d3cc29d414e2 apps/axon-web/tests/fixtures | tar -x -C .proof
-fi
-# Once per host if needed
-uv run --python 3.11 --with playwright==1.57.0 playwright install chromium firefox webkit
-
-uv run --python 3.11 "$P/qualify.py" --mode registered --pkg "$OUT/pkg" \
-  --brotli "$OUT/pkg/proof_bg.wasm.br" --out "$OUT/corpus"
-PIN=$(jq -r '.z.sha256' "$S/sizes.json")
-uv run --python 3.11 "$P/qualification/runtime.py" --pkg "$OUT/pkg" \
-  --expected-wasm-sha256 "$PIN" --hosted --out "$OUT/worker.jsonl"
-python3 "$S/check.py" z "$OUT/corpus" --worker "$OUT/worker.jsonl" --pkg "$OUT/pkg"
-```
-
-All four transformed packages passed the same 162 registered cases and 57 worker/S3 observations per package. The receipt archive SHA-256 is `4e7a1a2743c228862801ecce75206147adf3724bc42d862278555b3b482a8535`. It can be checked offline with tar and Python 3.11+. The checker enforces the 6,291,456-byte cap for the selected `z` receipt and compares it with the observed encoded size. With `--pkg` it also checks the actual file size and hashes. The checker compares every successful selection's Arrow stream to the #165 receipt, checks the raw rows, versions, schemas and data GETs, and matches the #171 worker and S3 observations by browser and case.
-
-```sh
-S=poc/roeap-browser/size
-OUT=$(mktemp -d)
-tar -xf "$S/receipts.tar.gz" -C "$OUT"
+tar -xf "$S/lifecycle-receipts.tar.gz" -C "$OUT/current"
+tar -xf "$S/receipts.tar.gz" -C "$OUT/historical"
+python3 "$S/check.py" z "$OUT/current/z-wire" --worker "$OUT/current/z-worker.jsonl" --worker-reference f3c45829 --pkg "$OUT/pkg"
+python3 "$S/check.py" baseline "$OUT/current/baseline-wire" --worker "$OUT/current/baseline-worker.jsonl" --worker-reference f3c45829
 for variant in stripped postlink z z-oz; do
-  python3 "$S/check.py" "$variant" "$OUT/$variant-wire" --worker "$OUT/$variant-worker.jsonl"
+  python3 "$S/check.py" "$variant" "$OUT/historical/$variant-wire" --worker "$OUT/historical/$variant-worker.jsonl" --worker-reference e27767fa
 done
 ```
 

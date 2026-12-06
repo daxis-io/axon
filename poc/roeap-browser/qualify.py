@@ -95,10 +95,12 @@ def load_inputs():
     return routes, cases + controls
 
 
-def server(routes, requests, pkg, *, brotli=None):
+def server(routes, requests, pkg, *, brotli=None, worker=None):
+    if worker is None:
+        worker = (HERE / "worker.js").read_bytes()
     assets = {
         "/": (b"<!doctype html>", "text/html"),
-        "/worker.js": ((HERE / "worker.js").read_bytes(), "text/javascript"),
+        "/worker.js": (worker, "text/javascript"),
         "/pkg/proof.js": ((pkg / "proof.js").read_bytes(), "text/javascript"),
         "/pkg/proof_bg.wasm": (
             (brotli or pkg / "proof_bg.wasm").read_bytes(), "application/wasm"
@@ -277,7 +279,9 @@ def main():
     args.out.mkdir(parents=True, exist_ok=False)
     routes, cases = load_inputs()
     traffic = []
-    http = server(routes, traffic, args.pkg, brotli=args.brotli)
+    worker = (HERE / "worker.js").read_bytes()
+    worker_sha = sha256(worker)
+    http = server(routes, traffic, args.pkg, brotli=args.brotli, worker=worker)
     threading.Thread(target=http.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{http.server_port}"
     failures = 0
@@ -344,6 +348,7 @@ def main():
                     "fixture": prefix,
                     "oracle_sha256": oracle_sha,
                     "wasm_sha256": digest,
+                    "worker_sha256": worker_sha,
                     **({"wasm_body_bytes": transfer} if transfer else {}),
                     "result": result,
                     "network": list(traffic),

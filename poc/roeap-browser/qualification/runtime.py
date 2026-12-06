@@ -199,6 +199,7 @@ def main():
     parser.add_argument(
         "--expected-wasm-sha256", default=WASM, help="pin the browser-loaded module"
     )
+    parser.add_argument("--expected-worker-sha256", help="pin the served worker source")
     parser.add_argument("--baseline", action="store_true")
     parser.add_argument(
         "--hosted", action="store_true", help="also read the public pinned S3 fixture"
@@ -213,6 +214,9 @@ def main():
         if args.baseline
         else (ROOT / worker_path).read_bytes()
     )
+    worker_sha = qualify.sha256(worker)
+    if args.expected_worker_sha256:
+        require(worker_sha == args.expected_worker_sha256, "unexpected worker source")
     routes, cases = qualify.load_inputs()
     by_id = {case.get("id"): (case, prefix, logs) for case, prefix, logs, _, _ in cases}
     traffic, control = [], {}
@@ -231,7 +235,7 @@ def main():
                 "browser": name,
                 "browser_version": browser.version,
                 "wasm": digest,
-                "worker": qualify.sha256(worker),
+                "worker": worker_sha,
                 "glue": qualify.sha256((args.pkg / "proof.js").read_bytes()),
                 "fixture_rev": qualify.FIXTURE_REV,
             }

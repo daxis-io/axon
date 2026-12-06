@@ -9,6 +9,20 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 BROTLI_BUDGET_BYTES = 6_291_456
+WORKERS = {
+    "e27767fa": (
+        "receipts.tar.gz",
+        "candidate-final.jsonl",
+        57,
+        "8a402f0edb38c30435b27b63eaa5040b0b76641592e9db48988189b9eb82551d",
+    ),
+    "f3c45829": (
+        "lifecycle-receipts.tar.gz",
+        "candidate.jsonl",
+        69,
+        "5431fb6343c623921aa06d503d5ff5c81705f43d269cb13e82eb293b505322bd",
+    ),
+}
 
 
 def require(condition, context):
@@ -38,7 +52,7 @@ def data_ranges(requests, path_field):
     )
 
 
-def check_corpus(directory, pin):
+def check_corpus(directory, pin, revision):
     original = reference(
         "evidence/kernel-semantic-browser.tar.gz", "registered-semantic/cases.jsonl"
     )
@@ -50,6 +64,11 @@ def check_corpus(directory, pin):
     streams = ranges = 0
     for key, row in actual.items():
         old = original[key]
+        # The 57-observation campaign predates worker identity on the corpus rows.
+        if revision == "f3c45829" or "worker_sha256" in row:
+            require(
+                row.get("worker_sha256") == WORKERS[revision][3], (key, "corpus worker")
+            )
         require(
             row["wasm_sha256"] == pin["sha256"] and row["mode"] == "registered",
             (key, "module"),
@@ -84,20 +103,25 @@ def check_corpus(directory, pin):
     )
 
 
-def check_worker(path, wasm, glue):
-    original = reference("qualification/receipts.tar.gz", "candidate-final.jsonl")
+def check_worker(path, wasm, glue, revision):
+    archive, member, count, worker_sha = WORKERS[revision]
+    original = reference(Path("qualification") / archive, member)
     with path.open() as src:
         actual = indexed(src)
-    require(actual.keys() == original.keys() and len(actual) == 57, "worker case set")
+    require(
+        actual.keys() == original.keys() and len(actual) == count, "worker case set"
+    )
     for key, row in actual.items():
         old = original[key]
         require(row["wasm"] == wasm and row["glue"] == glue, (key, "package"))
         require(
-            row["worker"] == old["worker"] and row["fixture_rev"] == old["fixture_rev"],
+            row["worker"] == old["worker"] == worker_sha
+            and row["fixture_rev"] == old["fixture_rev"],
             key,
         )
         if row["case"] == "s3-discovery":
-            require(row["listed"] == old["listed"], (key, "S3 fixture"))
+            for field in ("listed", "list_url", "fixture_manifest_sha256"):
+                require(row[field] == old[field], (key, field))
             continue
         result, expected = row["result"], old["result"]
         for field in (
@@ -107,26 +131,65 @@ def check_worker(path, wasm, glue):
             "provider",
             "batches",
             "transferred_bytes",
+            "sender_bytes_after_post",
+            "boxed_elements",
+            "worker_generation",
+            "id",
+            "cancelled",
+            "unusable",
+            "version",
         ):
             require(result.get(field) == expected.get(field), (key, field))
-        if "error" in expected:
+        require(("error" in result) == ("error" in expected), (key, "terminal"))
+        if expected.get("unusable"):
+            require(result["error"] == expected["error"], (key, "fatal signal"))
+        if revision == "f3c45829" and row["case"] in (
+            "cancel-data",
+            "cancel-sidecar",
+            "error",
+            "unhandledrejection",
+        ):
+            events = row["fault_events"]
+            held = [e["connection"] for e in events if "held" in e]
+            closed = [
+                e["connection"] for e in events if e.get("closure") in ("eof", "reset")
+            ]
             require(
-                "error" in result and result["cancelled"] == expected["cancelled"], key
+                len(held)
+                == len(set(held))
+                == (2 if row["case"] == "cancel-sidecar" else 1)
+                and Counter(held) == Counter(closed)
+                and result["fetch_restored"]
+                and result["fetch_aborted"],
+                (key, "parked read cleanup"),
             )
         if row["case"] == "anonymous-s3-lookup":
+            actual_logs, expected_logs = (
+                {r["url"]: r["sha256"] for r in reply["remote"] if "sha256" in r}
+                for reply in (result, expected)
+            )
+            require(actual_logs == expected_logs, (key, "S3 log bodies"))
             require(
                 data_ranges(result["remote"], "url")
                 == data_ranges(expected["remote"], "url"),
                 (key, "S3 ranges"),
             )
-    print(f"{path.name}: 57 worker and S3 observations matched")
+    print(f"{path.name}: {count} worker and S3 observations matched {revision}")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("variant", choices=("stripped", "postlink", "z", "z-oz"))
+    parser.add_argument(
+        "variant", choices=("baseline", "stripped", "postlink", "z", "z-oz")
+    )
     parser.add_argument("corpus", type=Path)
     parser.add_argument("--worker", type=Path)
+    parser.add_argument(
+        "--worker-reference",
+        choices=WORKERS,
+        default="e27767fa",
+        help="pinned worker revision (default: historical size receipts)",
+    )
     parser.add_argument(
         "--pkg", type=Path, help="also verify the raw module, Brotli stream and glue"
     )
@@ -155,6 +218,8 @@ if __name__ == "__main__":
             (args.pkg / "proof_bg.wasm.br").stat().st_size == pin["br_bytes"],
             "Brotli size",
         )
-    check_corpus(args.corpus, pin)
+    check_corpus(args.corpus, pin, args.worker_reference)
     if args.worker:
-        check_worker(args.worker, pin["sha256"], pin["glue_sha256"])
+        check_worker(
+            args.worker, pin["sha256"], pin["glue_sha256"], args.worker_reference
+        )
