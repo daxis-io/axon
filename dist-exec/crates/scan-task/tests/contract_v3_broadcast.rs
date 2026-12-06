@@ -523,8 +523,10 @@ fn probe_split_operator_rules() {
         })
     };
     split(0, 2).validate().unwrap();
-    split(63, 64).validate().unwrap();
-    for (index, count) in [(0, 0), (0, 1), (2, 2), (0, 65)] {
+    split(15, 16).validate().unwrap();
+    assert_eq!(MAX_PROBE_SPLITS_V3, 16);
+    // More than 16 sub-tasks of one partition is invalid, whatever the index.
+    for (index, count) in [(0, 0), (0, 1), (2, 2), (0, 17), (16, 17), (63, 64)] {
         assert!(split(index, count).validate().is_err(), "{index}/{count}");
     }
     // Otherwise the `HashJoin` rules: both inputs of the partition, the output partition.

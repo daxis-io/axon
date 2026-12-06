@@ -41,7 +41,8 @@ pub struct SkewSpec {
     /// A partition whose probe side (sealed exchange bytes) exceeds this is split. A
     /// work-balancing target, not a memory cap: the probe side is streamed.
     pub max_probe_bytes: u64,
-    /// The most sub-tasks of one partition (1 disables splitting; at most 64).
+    /// The most sub-tasks of one partition (1 disables splitting; at most 16,
+    /// [`MAX_PROBE_SPLITS_V3`]).
     pub max_splits: u32,
 }
 
@@ -58,7 +59,7 @@ impl SkewSpec {
     pub(crate) fn validate(&self) -> Result<(), PlanError> {
         if self.max_probe_bytes == 0 || !(1..=MAX_PROBE_SPLITS_V3).contains(&self.max_splits) {
             return Err(PlanError::InvalidRequest(
-                "skew controls need a positive max_probe_bytes and 1..=64 max_splits".into(),
+                "skew controls need a positive max_probe_bytes and 1..=16 max_splits".into(),
             ));
         }
         Ok(())
@@ -148,7 +149,7 @@ impl JoinPlan {
                 load.bytes
                     .div_ceil(self.skew.max_probe_bytes)
                     .min(load.parts)
-                    .min(u64::from(self.skew.max_splits))
+                    .min(u64::from(self.skew.max_splits.min(MAX_PROBE_SPLITS_V3)))
                     .max(1)
             })
             .collect();
@@ -297,7 +298,20 @@ fn fit_task_cap(wanted: &[u64], max: u64) -> Vec<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::fit_task_cap;
+    use super::{fit_task_cap, SkewSpec};
+
+    #[test]
+    fn at_most_sixteen_sub_tasks_per_partition() {
+        let spec = |max_splits| SkewSpec {
+            max_probe_bytes: 1,
+            max_splits,
+        };
+        assert!(spec(1).validate().is_ok());
+        assert!(spec(16).validate().is_ok());
+        for refused in [0, 17, 64] {
+            assert!(spec(refused).validate().is_err(), "{refused}");
+        }
+    }
 
     #[test]
     fn split_counts_fit_the_stage_task_cap() {

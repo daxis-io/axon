@@ -26,8 +26,8 @@
 //! hash partition that reads the **whole build side** of the partition but only a share of its
 //! **probe side**: the partition's probe parts in the consumer's canonical order (the seal's
 //! winners in order; each winner's manifest pages from the last to the first; entries in page
-//! order), numbered from 0, of which sub-task `index` of `count` reads those whose number is
-//! `index` modulo `count`. The `count` sub-tasks of a partition are separate tasks of the join
+//! order), numbered from 0, of which sub-task `index` of `count` (2..=16) reads those whose
+//! number is `index` modulo `count`. The `count` sub-tasks of a partition are separate tasks of the join
 //! stage (each fenced, each with its own receipt), all writing output partition `partition`;
 //! together they read every probe part exactly once and each build row `count` times, which is
 //! exact for an inner join (every output row pairs one probe row with one build row).
@@ -40,8 +40,9 @@ use super::{
 };
 use crate::{location, ScanTaskV2, ValidationError};
 
-/// The most sub-tasks one hot partition's probe side is split into.
-pub const MAX_PROBE_SPLITS_V3: u32 = 64;
+/// The most sub-tasks one hot partition's probe side is split into (the planner never plans
+/// more, and a task naming more is invalid).
+pub const MAX_PROBE_SPLITS_V3: u32 = 16;
 
 /// Caps of one `BroadcastJoin` task. The join runs in DataFusion 56 under a bounded memory
 /// pool, as a `HashJoin` does.
@@ -115,7 +116,7 @@ impl BroadcastJoinLimitsV3 {
 pub struct ProbeSplitV3 {
     /// 0..count.
     pub index: u32,
-    /// 2..=64 sub-tasks of the partition.
+    /// 2..=16 sub-tasks of the partition.
     pub count: u32,
 }
 
@@ -123,7 +124,7 @@ impl ProbeSplitV3 {
     pub fn validate(&self) -> Result<(), ValidationErrorV3> {
         if !(2..=MAX_PROBE_SPLITS_V3).contains(&self.count) || self.index >= self.count {
             return Err(ValidationErrorV3::InvalidJoinOperator(
-                "a probe split is index 0..count of 2..=64 sub-tasks",
+                "a probe split is index 0..count of 2..=16 sub-tasks",
             ));
         }
         Ok(())
