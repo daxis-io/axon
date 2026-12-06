@@ -720,6 +720,23 @@ fn sort_batch_rows(limits: &SortLimitsV3, widest: u64, batch_rows: u64) -> Resul
 const TOPK_ROW_BYTES: u64 = 40;
 /// What one owned row-format key costs beyond its bytes: it is its own allocation.
 const KEY_ALLOCATION_BYTES: u64 = 16;
+/// The key data DataFusion 56's TopK allocates per batch row when it is built
+/// (`ESTIMATED_BYTES_PER_ROW`: `row_converter.empty_rows(batch_size, 20 * batch_size)`).
+const TOPK_SCRATCH_BYTES_PER_ROW: u64 = 20;
+
+/// The key scratch DataFusion 56's TopK allocates when it is built, before its reservation
+/// sees it (`TopK::try_new`: arrow-row's `empty_rows(batch_size, 20 * batch_size)`, whatever its
+/// `k`, even over an empty input), and keeps for its lifetime: `20 x batch_rows` bytes of key
+/// data and `batch_rows + 1` `usize` offsets. Each batch's keys are re-encoded into it
+/// (`Vec::resize`, which grows to at most twice what it must hold), so its data is bounded by
+/// `batch_rows x max(20, 2 x widest key)`.
+fn topk_key_scratch(batch_rows: u64, key: u64) -> u64 {
+    let data = batch_rows.saturating_mul(TOPK_SCRATCH_BYTES_PER_ROW.max(key.saturating_mul(2)));
+    let offsets = batch_rows
+        .saturating_add(1)
+        .saturating_mul(std::mem::size_of::<usize>() as u64);
+    data.saturating_add(offsets)
+}
 
 /// An upper bound of one key value's arrow-row encoding: a null byte and the value for a
 /// fixed-width type; for a `len`-byte string or binary, arrow-row 60's variable encoding
@@ -789,7 +806,8 @@ const TOPK_EMIT_COPIES_OUTSIDE_POOL: u64 = 2;
 /// - in the pool: the TopK heap's backing (`TOPK_ROW_BYTES` × the next power of two of `rows`,
 ///   allocated by doubling before the heap reserves it), every retained row's owned row-format
 ///   key (the widest observed key plus its allocation), the retained rows' payload (the widest
-///   observed row each) and the key converter's scratch rows (one batch of keys);
+///   observed row each) and the key `scratch` (a sort: the TopK's, [`topk_key_scratch`],
+///   allocated when it is built, even when it keeps no rows; a merge: one batch of keys);
 /// - outside the pool ([`TOPK_EMIT_COPIES_OUTSIDE_POOL`]): the emitted rows interleaved into
 ///   one batch and the output path's copy.
 ///
@@ -801,16 +819,15 @@ fn admit_top_k(
     what: &str,
     rows: u64,
     widths: Widths,
-    batch_rows: u64,
+    scratch: u64,
 ) -> Result<(), LeafError> {
-    if rows == 0 || widths.row == 0 {
-        return Ok(());
-    }
-    let slots = rows.checked_next_power_of_two().unwrap_or(u64::MAX);
+    let slots = match rows {
+        0 => 0,
+        rows => rows.checked_next_power_of_two().unwrap_or(u64::MAX),
+    };
     let heap = slots.saturating_mul(TOPK_ROW_BYTES);
     let keys = rows.saturating_mul(widths.key.saturating_add(KEY_ALLOCATION_BYTES));
     let payload = rows.saturating_mul(widths.row);
-    let scratch = batch_rows.saturating_mul(widths.key);
     let pool = heap
         .saturating_add(keys)
         .saturating_add(payload)
@@ -1166,7 +1183,9 @@ impl Sorter<'_> {
                 Some(rows) => rows,
                 None => self.exchange_rows(&sealed, Some(&tasks), held).await?,
             };
-            admit_top_k(&self.limits, "a top-k", fetch.min(rows), widths, batch_rows)?;
+            // DataFusion's TopK allocates its key scratch when it is built: admitted first.
+            let scratch = topk_key_scratch(batch_rows, widths.key);
+            admit_top_k(&self.limits, "a top-k", fetch.min(rows), widths, scratch)?;
         }
         let (context, pool) = self.context(batch_rows)?;
         let (tx, rx) = mpsc::channel(CHANNEL_BATCHES);
@@ -1288,7 +1307,8 @@ impl Sorter<'_> {
                     .map(|p| p.entry().rows)
                     .sum();
                 let keep = fetch.saturating_add(spec.offset).min(rows);
-                admit_top_k(&self.limits, "a merge", keep, widths, batch_rows)?;
+                let scratch = batch_rows.saturating_mul(widths.key);
+                admit_top_k(&self.limits, "a merge", keep, widths, scratch)?;
             }
             let (context, pool) = self.context(batch_rows)?;
             let ordering =

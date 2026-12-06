@@ -297,7 +297,66 @@ async fn measured_heap_stays_within_the_documented_bound() {
     assert!(metrics.spill_count > 0, "the hot partition spilled");
     top_k_and_merge_fetch(&scratch).await;
     top_k_heap_capacity(&scratch).await;
+    top_k_key_scratch(&scratch).await;
     merge_cursor_holds(&scratch).await;
+}
+
+/// Q1: DataFusion 56's TopK allocates its key scratch when it is built, before its reservation
+/// sees it: `empty_rows(batch_size, 20 x batch_size)`, 20 bytes of key data and one `usize`
+/// offset per batch row (224 KiB at 8,192 rows), whatever its `k`. M10: `LIMIT 1` over 8,192-row
+/// `Int8` batches under a 128 KiB pool: declined at admission (typed `LimitExceeded`, the key
+/// scratch named) before the TopK is built, so DataFusion never ran (pool peak 0). bfb9312
+/// admitted it (it counted one byte-wide key per batch row, 16 KiB) and built the TopK.
+async fn top_k_key_scratch(scratch: &tempfile::TempDir) {
+    let tiny = vec![field("b", RowTypeV3::Int8)];
+    let run = SortedRunSpecV3 {
+        fields: tiny.clone(),
+        order: vec![asc("b")],
+    };
+    let input = exchange(tiny.clone(), "b", 1);
+    let env = Env::new("m10").await;
+    let parts: Vec<Part> = (0..4i64)
+        .map(|p| {
+            let values: Vec<i8> = (0..8192i64)
+                .map(|i| (((p * 8192 + i) * 7919) % 251 - 125) as i8)
+                .collect();
+            let batch = RecordBatch::try_new(
+                run_schema(&run),
+                vec![Arc::new(arrow_array::Int8Array::from(values))],
+            )
+            .unwrap();
+            exchange_part(&input, 0, batch)
+        })
+        .collect();
+    let seal = env.seal_exchange(&input, vec![("t0".into(), parts)]).await;
+    let l = limits(128 << 10, 3 << 20);
+    let envelope = env
+        .sort_envelope(&input, &seal, &["t0"], &run, Some(1), l.clone())
+        .await;
+    let (result, metrics, heap) = measure_result(
+        "M10 LIMIT 1 x 8,192-row Int8 batches",
+        &env,
+        &envelope,
+        &l,
+        scratch,
+    )
+    .await;
+    let (kind, message) = result.expect_err("refused at admission");
+    assert_eq!(
+        kind,
+        axon_scan_task::LeafErrorKindV1::LimitExceeded,
+        "{message}"
+    );
+    assert!(
+        message.contains("declined at admission") && message.contains("key scratch"),
+        "{message}"
+    );
+    assert_eq!(metrics.batch_rows, 8192, "8,192-row batches");
+    assert_eq!(
+        metrics.peak_pool_bytes, 0,
+        "refused before the TopK was built"
+    );
+    eprintln!("M10: refused, heap {heap} (pool {})", l.max_pool_bytes);
 }
 
 /// P4: a merge at the default fan-in (16) and default limits (96 MiB pool, 32 MiB buffer) over
