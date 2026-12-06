@@ -13,6 +13,8 @@ mod agg;
 mod clock;
 mod dictionary;
 mod dv;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod dv_kernel_diff;
 mod error;
 mod exec;
 pub mod export;

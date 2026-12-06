@@ -16,7 +16,7 @@ use std::sync::Arc;
 use arrow_schema::{Schema, SchemaRef};
 use axon_scan_task::{ColumnMappingModeV1, FileTaskV1, ScanTaskV2};
 use delta_kernel::expressions::{Expression, Scalar};
-use delta_kernel::schema::{MetadataColumnSpec, StructType};
+use delta_kernel::schema::{DataType, MetadataColumnSpec, PrimitiveType, StructType};
 
 use crate::agg::{AggPlan, Semantics};
 use crate::dv::{self, DvSource};
@@ -242,7 +242,8 @@ fn logical_sources(
     logical: &StructType,
     mode: &ColumnMappingModeV1,
 ) -> Result<Vec<Source>> {
-    let sources = match &file.transform {
+    let mut non_finite = 0;
+    let mut sources = match &file.transform {
         None | Some(serde_json::Value::Null) => logical
             .fields()
             .map(|lf| {
@@ -263,7 +264,10 @@ fn logical_sources(
             })
             .collect::<Result<Vec<_>>>()?,
         Some(json) => {
-            let expr: Expression = serde_json::from_value(json.clone()).map_err(|e| {
+            let mut json = json.clone();
+            // Non-finite literals arrive as `{"Float": null}`; see `kernel_json`.
+            non_finite = axon_scan_task::kernel_json::null_non_finite_floats(&mut json);
+            let expr: Expression = axon_scan_task::kernel_json::from_value(&json).map_err(|e| {
                 LeafError::invalid(format!("transform is not a kernel expression: {e}"))
             })?;
             transform_sources(&expr, physical)?
@@ -275,6 +279,9 @@ fn logical_sources(
             sources.len(),
             logical.num_fields()
         )));
+    }
+    if non_finite > 0 {
+        resolve_non_finite_partition_literals(&mut sources, non_finite, file, logical, mode)?;
     }
     for (src, lf) in sources.iter().zip(logical.fields()) {
         if let Source::Literal(s) = src {
@@ -289,6 +296,48 @@ fn logical_sources(
         }
     }
     Ok(sources)
+}
+
+/// Restores the `count` non-finite literals that kernel's serde JSON wrote as `null`
+/// (`axon_scan_task::kernel_json::null_non_finite_floats` made them typed nulls). Kernel builds a
+/// partition column's literal by parsing the file's raw partition value (`parse_scalar`), the
+/// parse [`parse_partition_value`] also uses, so a float or double partition column whose
+/// literal decoded as null takes its value from that parse when the parse is NaN or ±infinity
+/// (and stays null when the raw value is null). Exactly `count` columns must resolve that way;
+/// any other non-finite literal fails closed.
+fn resolve_non_finite_partition_literals(
+    sources: &mut [Source],
+    count: usize,
+    file: &FileTaskV1,
+    logical: &StructType,
+    mode: &ColumnMappingModeV1,
+) -> Result<()> {
+    let mut resolved = 0;
+    for (src, lf) in sources.iter_mut().zip(logical.fields()) {
+        let Source::Literal(Scalar::Null(DataType::Primitive(
+            PrimitiveType::Float | PrimitiveType::Double,
+        ))) = src
+        else {
+            continue;
+        };
+        let Some(raw) = file.partition_values.get(&physical_name(lf, mode)) else {
+            continue;
+        };
+        let parsed = parse_partition_value(raw.as_deref(), lf.data_type())?;
+        if matches!(parsed, Scalar::Float(v) if !v.is_finite())
+            || matches!(parsed, Scalar::Double(v) if !v.is_finite())
+        {
+            *src = Source::Literal(parsed);
+            resolved += 1;
+        }
+    }
+    if resolved != count {
+        return Err(LeafError::invalid(format!(
+            "transform carries {count} non-finite float literals, but {resolved} partition \
+             values parse as NaN or infinity"
+        )));
+    }
+    Ok(())
 }
 
 fn transform_sources(expr: &Expression, physical: &StructType) -> Result<Vec<Source>> {
@@ -406,6 +455,75 @@ mod tests {
             json!({"a": field_patch(false), "ghost": field_patch(false)}),
         ] {
             assert!(transform_sources(&patch(patches), &physical()).is_err());
+        }
+    }
+
+    /// A file of `physical()` partitioned by double `p`, with kernel's transform appending `p`'s
+    /// literal (`literal` JSON) and the raw partition value `raw`.
+    fn partitioned_file(literal: serde_json::Value, raw: Option<&str>) -> (FileTaskV1, StructType) {
+        let logical: StructType = serde_json::from_value(json!({"type": "struct", "fields": [
+            {"name": "a", "type": "long", "nullable": true, "metadata": {}},
+            {"name": "b", "type": "long", "nullable": true, "metadata": {}},
+            {"name": "p", "type": "double", "nullable": true, "metadata": {}},
+        ]}))
+        .unwrap();
+        let file = FileTaskV1 {
+            path: "f.parquet".into(),
+            size: 1,
+            modification_time: 0,
+            num_records: None,
+            partition_values: [("p".to_string(), raw.map(str::to_string))].into(),
+            deletion_vector: None,
+            transform: Some(json!({"StructPatch": {
+                "input_path": null,
+                "field_patches": {},
+                "prepended_fields": [],
+                "appended_fields": [{"Literal": literal}],
+            }})),
+            row_groups: vec![],
+        };
+        (file, logical)
+    }
+
+    fn partition_literal(literal: serde_json::Value, raw: Option<&str>) -> Result<Source> {
+        let (file, logical) = partitioned_file(literal, raw);
+        logical_sources(&file, &physical(), &logical, &ColumnMappingModeV1::None)
+            .map(|mut sources| sources.pop().unwrap())
+    }
+
+    /// Kernel's serde JSON writes a NaN or infinite partition literal as `{"Double": null}`; the
+    /// leaf restores it from the raw partition value kernel parsed it from.
+    #[test]
+    fn non_finite_partition_literals_are_restored_from_the_raw_value() {
+        for (raw, expected) in [
+            ("NaN", f64::NAN),
+            ("Infinity", f64::INFINITY),
+            ("-Infinity", f64::NEG_INFINITY),
+        ] {
+            match partition_literal(json!({"Double": null}), Some(raw)).unwrap() {
+                Source::Literal(Scalar::Double(v)) => {
+                    assert_eq!(v.to_bits(), expected.to_bits(), "{raw}")
+                }
+                other => panic!("{raw}: {other:?}"),
+            }
+        }
+        // A genuine null partition stays null; a finite literal is untouched.
+        assert_eq!(
+            partition_literal(json!({"Null": "double"}), None).unwrap(),
+            Source::Literal(Scalar::Null(DataType::DOUBLE))
+        );
+        assert_eq!(
+            partition_literal(json!({"Double": 1.5}), Some("1.5")).unwrap(),
+            Source::Literal(Scalar::Double(1.5))
+        );
+        // A lost literal whose raw value is finite, or null, disagrees with kernel: fail closed.
+        for raw in [Some("1.5"), None] {
+            let e = partition_literal(json!({"Double": null}), raw).unwrap_err();
+            assert_eq!(
+                e.kind,
+                axon_scan_task::LeafErrorKindV1::InvalidTask,
+                "{raw:?}"
+            );
         }
     }
 

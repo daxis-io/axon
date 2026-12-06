@@ -190,10 +190,11 @@ fn to_log_file(
     }
     let size = u64::try_from(file.size)
         .map_err(|_| PlanError::InvalidLog(format!("negative size for {}", file.path)))?;
+    // Decimal partition values wider than 64 bits travel as digit strings (`kernel_json`).
     let transform = file
         .transform
         .as_deref()
-        .map(serde_json::to_value)
+        .map(axon_scan_task::kernel_json::to_value)
         .transpose()
         .map_err(|source| PlanError::Serialize {
             what: format!("transform of {}", file.path),
@@ -237,4 +238,105 @@ pub(crate) fn kernel_descriptor(
         dv.cardinality,
     )
     .map_err(|e| PlanError::InvalidLog(format!("deletion vector of {path}: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UUID_Z85: &str = "vBn[lx{q8@P<9BNH/isA";
+
+    fn dv(offset: Option<i32>, cardinality: i64) -> DeletionVectorDescriptorV1 {
+        DeletionVectorDescriptorV1 {
+            storage_type: DvStorageTypeV1::Uuid,
+            path_or_inline_dv: UUID_Z85.into(),
+            offset,
+            size_in_bytes: 40,
+            cardinality,
+        }
+    }
+
+    fn scan_file(kernel_dv: Option<&DeletionVectorDescriptorV1>) -> ScanFile {
+        ScanFile {
+            path: "f.parquet".into(),
+            size: 10,
+            modification_time: 0,
+            stats: None,
+            dv_info: kernel_dv
+                .map(|d| DvInfo::from(kernel_descriptor("f.parquet", d).unwrap()))
+                .unwrap_or_default(),
+            transform: None,
+            partition_values: Default::default(),
+        }
+    }
+
+    fn log_file(
+        kernel: Option<&DeletionVectorDescriptorV1>,
+        ours: Option<DeletionVectorDescriptorV1>,
+    ) -> Result<LogFile, PlanError> {
+        let raw = RawDvRow {
+            path: "f.parquet".into(),
+            deletion_vector: ours,
+        };
+        to_log_file(scan_file(kernel), raw, &PartitionKeys(Vec::new()))
+    }
+
+    #[test]
+    fn descriptor_must_equal_the_kernels_dv_info_field_by_field() {
+        let kernel = dv(Some(1), 3);
+        let file = log_file(Some(&kernel), Some(kernel.clone())).unwrap();
+        assert_eq!(file.deletion_vector, Some(kernel.clone()));
+        assert!(file.kernel_deletion_vector.is_some());
+        assert_eq!(log_file(None, None).unwrap().kernel_deletion_vector, None);
+
+        // Fields kernel's accessors do not expose (offset, size, path) are compared too.
+        let mut moved = kernel.clone();
+        moved.offset = Some(5);
+        let mut resized = kernel.clone();
+        resized.size_in_bytes = 41;
+        let mut renamed = kernel.clone();
+        renamed.path_or_inline_dv = format!("ab{UUID_Z85}");
+        for (what, ours, kernel) in [
+            ("offset", Some(moved), Some(&kernel)),
+            ("size", Some(resized), Some(&kernel)),
+            ("path", Some(renamed), Some(&kernel)),
+            ("cardinality", Some(dv(Some(1), 4)), Some(&kernel)),
+            ("presence (ours only)", Some(kernel.clone()), None),
+            ("presence (kernel only)", None, Some(&kernel)),
+        ] {
+            match log_file(kernel, ours) {
+                Err(PlanError::InvalidLog(m)) => assert!(m.contains("DvInfo"), "{what}: {m}"),
+                other => panic!("{what}: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn descriptors_are_validated_by_kernel() {
+        for (what, bad) in [
+            ("inline with an offset", {
+                let mut d = dv(Some(1), 0);
+                d.storage_type = DvStorageTypeV1::Inline;
+                d
+            }),
+            ("negative offset", dv(Some(-1), 1)),
+            ("negative cardinality", dv(Some(1), -1)),
+            ("short u path", {
+                let mut d = dv(Some(1), 1);
+                d.path_or_inline_dv = "abc".into();
+                d
+            }),
+            ("relative p path", {
+                let mut d = dv(Some(1), 1);
+                d.storage_type = DvStorageTypeV1::AbsolutePath;
+                d.path_or_inline_dv = "dv.bin".into();
+                d
+            }),
+        ] {
+            assert!(
+                matches!(kernel_descriptor("f", &bad), Err(PlanError::InvalidLog(_))),
+                "{what}"
+            );
+        }
+    }
 }

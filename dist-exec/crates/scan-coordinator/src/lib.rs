@@ -521,8 +521,10 @@ struct Resolved {
     local_root: Option<std::path::PathBuf>,
 }
 
+/// Kernel JSON for a task field, with decimals wider than 64 bits carried as digit strings
+/// ([`axon_scan_task::kernel_json`]).
 fn to_json<T: Serialize + ?Sized>(what: &str, value: &T) -> Result<Value, PlanError> {
-    serde_json::to_value(value).map_err(|source| PlanError::Serialize {
+    axon_scan_task::kernel_json::to_value(value).map_err(|source| PlanError::Serialize {
         what: what.to_string(),
         source,
     })
@@ -658,6 +660,24 @@ fn resolve(
         .map_err(|e| PlanError::InvalidRequest(format!("table root {table_uri:?}: {e}")))?
         .map(std::path::PathBuf::from);
 
+    // Kernel's serde JSON writes NaN and infinity as null, so a predicate literal of that kind
+    // cannot reach a leaf (partition values in transforms are restored by the leaf from the raw
+    // partition values; a predicate has no such source). Refuse it here, before any footer read.
+    let residual_filter = request
+        .predicate
+        .as_ref()
+        .map(|p| to_json("residual filter", p))
+        .transpose()?;
+    if residual_filter
+        .as_ref()
+        .is_some_and(axon_scan_task::kernel_json::has_non_finite_floats)
+    {
+        return Err(PlanError::UnsupportedFeature {
+            feature: "non-finite float literal".to_string(),
+            reason: "kernel's predicate JSON cannot carry NaN or infinity".to_string(),
+        });
+    }
+
     Ok(Resolved {
         snapshot_version: snapshot.version(),
         table_root: table_uri.to_string(),
@@ -669,11 +689,7 @@ fn resolve(
             .physical_predicate()
             .map(|p| to_json("physical predicate", p.as_ref()))
             .transpose()?,
-        residual_filter: request
-            .predicate
-            .as_ref()
-            .map(|p| to_json("residual filter", p))
-            .transpose()?,
+        residual_filter,
         projected,
         files,
         local_keys,
@@ -1251,4 +1267,70 @@ fn task_id(seq: usize, plan_identity: &[u8], files: &[FileTaskV1]) -> String {
         }
     }
     format!("{seq:05}-{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axon_scan_task::DeletionVectorDescriptorV1;
+
+    fn log_file(dv: DeletionVectorDescriptorV1, kernel: DeletionVectorDescriptorV1) -> LogFile {
+        LogFile {
+            path: "f.parquet".into(),
+            size: 1,
+            modification_time: 0,
+            num_records: None,
+            partition_values: Default::default(),
+            kernel_deletion_vector: Some(scan_files::kernel_descriptor("f", &kernel).unwrap()),
+            deletion_vector: Some(dv),
+            transform: None,
+        }
+    }
+
+    fn uuid_dv(path: &str) -> DeletionVectorDescriptorV1 {
+        DeletionVectorDescriptorV1 {
+            storage_type: DvStorageTypeV1::Uuid,
+            path_or_inline_dv: path.into(),
+            offset: Some(1),
+            size_in_bytes: 40,
+            cardinality: 1,
+        }
+    }
+
+    /// Kernel's `absolute_path` must name the location Axon resolves for the same descriptor.
+    #[test]
+    fn deletion_vector_paths_must_agree_with_kernel() {
+        let root_uri = "s3://bucket/table/";
+        let root = TableRoot::parse(root_uri).unwrap();
+        let kernel_root = Url::parse(root_uri).unwrap();
+        let resolve = |file| resolve_file(root_uri, &root, None, &kernel_root, file);
+
+        // Agreement, with and without a random prefix.
+        for path in [
+            "vBn[lx{q8@P<9BNH/isA",
+            "abvBn[lx{q8@P<9BNH/isA",
+            "a bvBn[lx{q8@P<9BNH/isA",
+        ] {
+            let ((file, _), keys) = resolve(log_file(uuid_dv(path), uuid_dv(path))).unwrap();
+            assert_eq!(keys.len(), 2, "{path}");
+            assert!(keys[1]
+                .1
+                .ends_with("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"));
+            assert_eq!(file.deletion_vector, Some(uuid_dv(path)));
+        }
+        // Kernel derives another object than Axon (a descriptor pair that disagrees).
+        let e = resolve(log_file(
+            uuid_dv("vBn[lx{q8@P<9BNH/isA"),
+            uuid_dv("xxvBn[lx{q8@P<9BNH/isA"),
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(&e, PlanError::InvalidLog(m) if m.contains("kernel derives")),
+            "{e:?}"
+        );
+        // A `p` vector: kernel's URL and Axon's resolution of the same URL agree.
+        let mut p = uuid_dv("s3://bucket/table/dv/x.bin");
+        p.storage_type = DvStorageTypeV1::AbsolutePath;
+        assert!(resolve(log_file(p.clone(), p)).is_ok());
+    }
 }
