@@ -17,6 +17,9 @@
 # distributed inner hash join (both inputs hash-exchanged as Arrow IPC parts by both Workers and
 # the native executor, one DataFusion hash join per partition on the native executor), both
 # through the same shared bucket, each printing `oracle=identical` and per-stage lines.
+# Workload 3B is a broadcast join the planner chooses (the dimension exchanged once by both
+# Workers and the native executor, one fused probe scan + join per fact task on the native
+# executor) and 3S a skewed hash join whose hot partition is split into probe sub-tasks.
 # Workloads 6S (ORDER BY: forced spill, multi-pass merge), 6K (top-k) and 6W (ROW_NUMBER) run
 # their exchanges on both Workers and the native executor and every sort, merge and window on
 # the native executor (spilling under SCRATCH_DIR, which must be empty afterwards).
@@ -51,7 +54,8 @@ trap 'exit 143' TERM
 "${cargo_cmd[@]}" build -p axon-native-executor --locked
 example="$CARGO_TARGET_DIR/debug/examples/e2e_fanout"
 "$example" generate "$tmp/store"
-for file in "$tmp/store/qualify"/*.parquet "$tmp/store/qualify"/*.bin "$tmp/store/export-mem"/*.parquet; do
+for file in "$tmp/store/qualify"/*.parquet "$tmp/store/qualify"/*.bin "$tmp/store/export-mem"/*.parquet \
+    "$tmp/store/broadcast-dim"/*.parquet "$tmp/store/skew-fact"/*.parquet; do
     (cd "$tmp" && "$wrangler" r2 object put "tables/${file#"$tmp/store/"}" --file "$file" --local --persist-to "$tmp/state" >/dev/null)
 done
 (cd "$worker" && worker-build --profile release-worker --no-opt -- --locked)

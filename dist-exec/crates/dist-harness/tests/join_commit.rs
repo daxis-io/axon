@@ -125,6 +125,8 @@ fn input(uri: &str, query_id: &str) -> JoinInput {
 fn spec(root: &str) -> JoinSpec {
     let mut spec = JoinSpec::new(root, 4, &["k"], &["k"]);
     spec.output_names = Some(vec!["lk".into(), "lv".into(), "rk".into(), "rv".into()]);
+    // The hash route's commit semantics (the broadcast route shares them: broadcast_oracle.rs).
+    spec.route = axon_scan_coordinator::JoinRoute::Hash;
     spec
 }
 

@@ -35,7 +35,7 @@ use axon_scan_task::MAX_OUTPUT_PARTITIONS;
 use sha2::{Digest, Sha256};
 
 use crate::export::EmptyExportTask;
-use crate::join::{consumer_part_target, plan_side, ExchangeStage, JoinSpec};
+use crate::join::{consumer_part_target, exchange_stage, scan_side, ExchangeStage, JoinSpec};
 use crate::{PlanError, ScanCoordinator, ScanRequest};
 
 /// The default stage of the row exchange.
@@ -436,6 +436,31 @@ fn placeholder_seal(
         bytes: 1,
         checksum: ChecksumV3::sha256("0".repeat(64)),
     })
+}
+
+/// Plans `request` as a row exchange stage routed on `keys` into `partitions` partitions, as a
+/// join plans each input (`scan_side`, `exchange_stage`), its part target capped at
+/// `max_part_target`.
+#[allow(clippy::too_many_arguments)]
+async fn plan_exchange(
+    coordinator: &ScanCoordinator,
+    request: ScanRequest,
+    stage_id: &str,
+    keys: &[String],
+    partitions: u32,
+    join: &JoinSpec,
+    output: &OutputRootV3,
+    max_part_target: u64,
+) -> Result<ExchangeStage, PlanError> {
+    let scanned = scan_side(coordinator, request, "input", keys, output).await?;
+    exchange_stage(
+        &scanned,
+        stage_id,
+        partitions,
+        OutputKindV3::RowExchange,
+        join,
+        max_part_target,
+    )
 }
 
 /// Checks that every key names a projected column of the exchange.
@@ -860,7 +885,7 @@ pub async fn plan_order_by(
         .validate()
         .map_err(|e| invalid(format!("sort limits: {e}")))?;
     // The routing column: the requested one, else the first projected integer or string column
-    // (`plan_side` picks it). With one partition every row routes to partition 0: the column only
+    // (`scan_side` picks it). With one partition every row routes to partition 0: the column only
     // satisfies the row exchange's routing.
     if request.projection.is_empty() {
         return Err(invalid("ORDER BY needs a projection".into()));
@@ -874,12 +899,12 @@ pub async fn plan_order_by(
         spec.leaf_max_buffered_bytes,
         spec.native_max_buffered_bytes,
     );
-    let exchange = plan_side(
+    let exchange = plan_exchange(
         coordinator,
         request,
-        "input",
         &spec.scan_stage_id,
         &routing,
+        1,
         &join,
         &output,
         // Every sort task reads one exchange within its planned buffer.
@@ -1104,12 +1129,12 @@ pub async fn plan_row_number(
         spec.leaf_max_buffered_bytes,
         spec.native_max_buffered_bytes,
     );
-    let exchange = plan_side(
+    let exchange = plan_exchange(
         coordinator,
         request,
-        "input",
         &spec.scan_stage_id,
         &spec.partition_by,
+        spec.partitions,
         &join,
         &output,
         consumer_part_target(limits.max_buffered_bytes, 1),

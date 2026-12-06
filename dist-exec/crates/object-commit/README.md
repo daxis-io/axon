@@ -207,6 +207,8 @@ Immutable records are created idempotently: an identical existing record is acce
 
 The cursor commits progress only after a step verifies, so it is cancellation-safe. `PartCursor::next_budgeted(reserve)` is `next` with a callback that receives every document it is about to read (a winner's receipt or a manifest page, with its declared size) before the read, so a consumer can reserve its memory first; an error from the callback is returned without reading or advancing. Structural errors are sticky. `Ok(None)` means every receipt verified; output read before that is provisional.
 
+`SealedInput::entries()` returns an `EntryCursor` that walks the same seal, receipts and pages with the same verification and `next_budgeted` reservations, but yields every partition's `(task id, PartEntryV3)`, never a readable part handle: a coordinator's per-partition histogram (the hash join's skew controls) reads manifests only, through it.
+
 `read_part` refuses a `VerifiedPart` bound to another input, seal or partition (`ForeignPart`). It reads within the part budget, then checks size, SHA-256 and the schema fingerprint the bytes declare, through a `PartInspector`; format inspectors come with the sinks in later pull requests. Every failure is a typed `VerifyError` (alias `ConsumeError`).
 
 ### Garbage collection (`sweep_stage`)

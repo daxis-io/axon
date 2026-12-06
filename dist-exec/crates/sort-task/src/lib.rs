@@ -782,9 +782,9 @@ struct Widths {
 /// while it encodes its slices (each slice charged at the whole batch's memory).
 const TOPK_EMIT_COPIES_OUTSIDE_POOL: u64 = 2;
 
-/// Admits a top-k (`what`: a sort's TopK, or a merge keeping its fetch) of `rows` rows (offset
-/// + k, at most its input's) before DataFusion runs, so no allocation can exceed the task's
-/// bound before DataFusion's own reservation sees it:
+/// Admits a top-k (`what`: a sort's TopK, or a merge keeping its fetch) of `rows` rows (the
+/// offset plus k, at most its input's) before DataFusion runs, so no allocation can exceed the
+/// task's bound before DataFusion's own reservation sees it:
 ///
 /// - in the pool: the TopK heap's backing (`TOPK_ROW_BYTES` × the next power of two of `rows`,
 ///   allocated by doubling before the heap reserves it), every retained row's owned row-format

@@ -9,6 +9,7 @@
 //! ROW_NUMBER: sorts, merges and windows on the native executor, contract v3) and workload 4
 //! (partitioned Parquet export, contract v3), all through ONE shared output
 //! bucket, read back and compared with Delta Kernel `Scan::execute` + DataFusion SQL.
+mod join_routes_support;
 mod qualify_support;
 mod sort_support;
 
@@ -143,6 +144,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     EXPORT_MEMORY_ROWS,
                     8192,
                 )?;
+                join_routes_support::write_tables(Path::new(root))?;
                 return write_table(
                     &Path::new(root).join("qualify"),
                     URI,
@@ -521,6 +523,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         target_task_bytes: 1,
     };
     let mut spec = JoinSpec::new(format!("{OUTPUT_ROOT}join/"), 8, &["key"], &["key"]);
+    // Workload 3J is the hash route (3B is the broadcast route, 3S the skewed hash route).
+    spec.route = axon_scan_coordinator::JoinRoute::Hash;
     spec.output_names = Some(
         ["l_id", "l_key", "l_bucket", "r_key", "r_item", "r_payload"]
             .iter()
@@ -616,7 +620,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let identity = axon_scan_task::v3::TaskIdentityV3 {
             execution_id: sealed.execution_id.clone(),
             plan_digest: sealed.plan_digest.clone(),
-            stage_id: sealed.left_stage_id.clone(),
+            // The hash route's inputs are its left then right exchanges.
+            stage_id: sealed.inputs[0].0.clone(),
             task_id: cross_task.clone(),
             fence: 1,
             invocation_id: invocation.into(),
@@ -755,6 +760,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         println!("  endpoint={label} stage=exchange receipts={receipts}");
     }
+
+    // Workloads 3B (broadcast join) and 3S (skewed hash join with probe splitting).
+    let routes = join_routes_support::Ctx {
+        store: store.clone(),
+        output: output.clone(),
+        authorized: authorized.clone(),
+        executor: http.clone(),
+        output_root: OUTPUT_ROOT,
+        qualify_uri: URI,
+        endpoints: [("leaf-1", leaf_a), ("leaf-2", leaf_b), ("native", native)],
+    };
+    join_routes_support::broadcast_workload(&routes).await?;
+    join_routes_support::skew_workload(&routes).await?;
 
     // Workloads 6S, 6K and 6W: ORDER BY (forced spill, multi-pass merge), top-k and
     // ROW_NUMBER through the same shared bucket.
