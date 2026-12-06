@@ -944,18 +944,106 @@ fn a_local_sink_aliasing_the_table_directory_is_refused() {
     let base = scratch_dir("export-local-identity").canonicalize().unwrap();
     let table = base.join("table");
     let out = base.join("out");
-    std::fs::create_dir_all(&table).unwrap();
-    std::fs::create_dir_all(out.join("real")).unwrap();
-    std::os::unix::fs::symlink(&table, out.join("alias")).unwrap();
+    let elsewhere = base.join("elsewhere");
+    for dir in [&table, &elsewhere, &out.join("real"), &out.join("_control")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::os::unix::fs::symlink(&table, out.join("to-table")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, out.join("to-elsewhere")).unwrap();
+    std::os::unix::fs::symlink(out.join("_control"), out.join("to-control")).unwrap();
     let url = |p: &std::path::Path| format!("file://{}/", p.display());
-    let authorized = OutputRootV3::parse(&url(&out)).unwrap();
-    let mut s = sink(PartitioningSpecV3::single());
-    // The task-selected sink directory resolves (through the symlink) into the table: refused,
-    // though no configured prefix overlaps.
-    s.output_root = format!("{}alias/run/", url(&out));
-    let e = check_sink_root(&s, &authorized, &url(&table)).unwrap_err();
-    assert!(e.to_string().contains("same local directory"), "{e}");
-    // A real directory beside the table is fine.
-    s.output_root = format!("{}real/run/", url(&out));
-    check_sink_root(&s, &authorized, &url(&table)).unwrap();
+    let check = |authorized: &std::path::Path, sink_dir: &str| {
+        let mut s = sink(PartitioningSpecV3::single());
+        s.output_root = format!("{}{sink_dir}", url(authorized));
+        check_sink_root(
+            &s,
+            &OutputRootV3::parse(&url(authorized)).unwrap(),
+            &url(&table),
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    };
+    // The task-selected sink directory is resolved (through symlinks) before it is accepted,
+    // though its spelling lies inside the authorized root with no reserved segment.
+    let e = check(&out, "to-table/run/").unwrap_err();
+    assert!(e.contains("outside the authorized output root"), "{e}");
+    let e = check(&out, "to-elsewhere/run/").unwrap_err();
+    assert!(e.contains("outside the authorized output root"), "{e}");
+    let e = check(&out, "to-control/run/").unwrap_err();
+    assert!(e.contains("reserved segment"), "{e}");
+    // Authorized above the table too: the alias resolves inside it, and the table identity check
+    // refuses it.
+    let e = check(&base, "out/to-table/run/").unwrap_err();
+    assert!(e.contains("same local directory"), "{e}");
+    // A real directory is fine.
+    check(&out, "real/run/").unwrap();
+}
+
+#[test]
+fn routing_state_is_counted_once() {
+    use arrow_array::Int64Array;
+    use arrow_schema::{DataType, Field, Schema};
+    use axon_scan_leaf::export::encoder::{Encoder, EncoderLimits};
+    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from_iter_values(0..1_000))],
+    )
+    .unwrap();
+    let partitioning = PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Hash {
+            hash: KeyHashV2::AxonKeyHashV1,
+            columns: vec!["id".into()],
+            num_partitions: 8,
+        },
+    };
+    let encoder = |task_limit: u64| {
+        Encoder::new(
+            &schema,
+            &partitioning,
+            &"f".repeat(64),
+            EncoderLimits {
+                task_limit,
+                budget: 1 << 20,
+                part_target: 1 << 20,
+                max_part_bytes: 2 << 20,
+                max_open_partitions: 8,
+                max_parts: 64,
+                max_bytes: 1 << 30,
+            },
+        )
+        .unwrap()
+    };
+    let probe = encoder(u64::MAX).route(&batch, 0).unwrap();
+    let (held, take) = (probe.held(), probe.take_bytes());
+    // Room for the routing state once (in `outside`, as the sink passes it) and one group.
+    let mut e = encoder(held + take);
+    let mut routed = e.route(&batch, 0).unwrap();
+    assert!(routed.next(&mut e, routed.held()).unwrap().is_some());
+    // One byte less is refused.
+    let mut e = encoder(held + take - 1);
+    let mut routed = e.route(&batch, 0).unwrap();
+    assert!(routed.next(&mut e, routed.held()).is_err());
+}
+
+#[test]
+fn nested_fields_added_after_a_file_was_written_export_in_ranges() {
+    // 512 nullable longs added to a struct after 8,192 rows were written: 32 MiB of nulls if
+    // rebuilt at once. Exported in admitted ranges, identical to the kernel's read.
+    let dir = evolved_table("export-evolved", 8_192, 512);
+    let io = memory_reader(&dir);
+    let (task, kernel) = table_task(&dir, &["id", "s"]);
+    let store = new_store();
+    let mut scan = v2(&task);
+    scan.limits.max_buffered_bytes = 16 << 20;
+    let outcome = export(
+        &envelope(scan, sink(PartitioningSpecV3::single()), "inv-1"),
+        &io,
+        &store,
+    );
+    let (_, batches) = read_back(&store, &receipt(&outcome));
+    assert_same_rows(&batches, &kernel.rows);
+    let scan = outcome.metrics.scan.unwrap();
+    assert!(scan.peak_buffered_bytes <= 16 << 20);
 }

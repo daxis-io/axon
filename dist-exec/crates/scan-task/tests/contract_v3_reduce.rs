@@ -864,8 +864,9 @@ fn aggregate_state_sinks_are_refused_outside_an_aggregate_scan() {
 
 #[test]
 fn count_only_columns_are_fingerprinted_and_read_only_by_count() {
+    let digest = |c: char| c.to_string().repeat(64);
     let list = AggInputTypeV3::CountOnly {
-        canonical_type: r#"{"list":{"name":"element","nullable":true,"type":"int64"}}"#.into(),
+        canonical_type_sha256: digest('a'),
     };
     let spec = |func: AggFuncV2, group_by: Vec<String>| AggStateSpecV3 {
         aggregate: PartialAggSpecV2 {
@@ -887,15 +888,23 @@ fn count_only_columns_are_fingerprinted_and_read_only_by_count() {
         assert!(spec(func, vec![]).validate().is_err(), "{func:?}");
     }
     assert!(spec(AggFuncV2::Count, vec!["l".into()]).validate().is_err());
-    let mut empty = spec(AggFuncV2::Count, vec![]);
-    empty.input_fields[0].data_type = AggInputTypeV3::CountOnly {
-        canonical_type: String::new(),
-    };
-    assert!(empty.validate().is_err());
-    // The type text is fingerprinted.
+    // The type is carried as a fixed-size SHA-256, whatever its width; anything else is invalid.
+    for bad in [
+        String::new(),
+        "A".repeat(64),
+        "a".repeat(63),
+        "a".repeat(5000),
+    ] {
+        let mut s = spec(AggFuncV2::Count, vec![]);
+        s.input_fields[0].data_type = AggInputTypeV3::CountOnly {
+            canonical_type_sha256: bad,
+        };
+        assert!(s.validate().is_err());
+    }
+    // The type's digest is fingerprinted.
     let mut other = spec(AggFuncV2::Count, vec![]);
     other.input_fields[0].data_type = AggInputTypeV3::CountOnly {
-        canonical_type: r#"{"list":{"name":"element","nullable":true,"type":"utf8"}}"#.into(),
+        canonical_type_sha256: digest('b'),
     };
     assert_ne!(
         other.fingerprint(),
@@ -911,4 +920,29 @@ fn count_only_columns_are_fingerprinted_and_read_only_by_count() {
         },
     )
     .unwrap();
+}
+
+#[test]
+fn a_null_key_needs_a_nullable_key_column() {
+    for nullable in [true, false] {
+        let mut spec = typed_spec(AggInputTypeV3::Int8, AggInputTypeV3::Int64, false);
+        spec.input_fields[0].nullable = nullable;
+        let group = |key: ScalarV1| GroupStateV2 {
+            keys: vec![key],
+            states: vec![AggStateV2::CountDistinct {
+                values: vec![ScalarV1::Int64(1)],
+            }],
+        };
+        decode_one(&spec, group(ScalarV1::Int64(-128))).unwrap();
+        let null = decode_one(&spec, group(ScalarV1::Null));
+        if nullable {
+            null.unwrap();
+        } else {
+            // An INT8 NOT NULL key column never yields a NULL group: corrupt at decode.
+            assert!(
+                matches!(null, Err(AggStateError::Shape { ref reason, .. }) if reason.contains("NOT NULL")),
+                "{null:?}"
+            );
+        }
+    }
 }

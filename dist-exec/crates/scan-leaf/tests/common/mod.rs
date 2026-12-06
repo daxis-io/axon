@@ -583,3 +583,52 @@ pub fn write_partitioned_log(
 pub fn array_len(a: &dyn Array) -> usize {
     a.len()
 }
+
+/// An older file whose struct `s` has one field, read under a schema that added `added`
+/// nullable `long` fields to it.
+pub fn evolved_table(name: &str, rows: usize, added: usize) -> std::path::PathBuf {
+    use arrow_array::{Int64Array, StructArray};
+    use arrow_schema::{Fields, Schema};
+    let dir = scratch_dir(name);
+    let inner = Fields::from(vec![Field::new("a", DataType::Int64, true)]);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("s", DataType::Struct(inner.clone()), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+            Arc::new(StructArray::new(
+                inner,
+                vec![Arc::new(Int64Array::from_iter_values(
+                    (0..rows as i64).map(|i| i * 3),
+                ))],
+                None,
+            )),
+        ],
+    )
+    .unwrap();
+    let file = dir.join("part-0.parquet");
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&file).unwrap(), schema, None)
+            .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let mut children = vec![serde_json::json!(
+        {"name": "a", "type": "long", "nullable": true, "metadata": {}})];
+    children.extend((0..added).map(|c| {
+        serde_json::json!({"name": format!("c{c}"), "type": "long", "nullable": true,
+            "metadata": {}})
+    }));
+    let add = serde_json::json!({
+        "path": "part-0.parquet", "partitionValues": {},
+        "size": std::fs::metadata(&file).unwrap().len(), "modificationTime": 0, "dataChange": true,
+        "stats": serde_json::json!({"numRecords": rows}).to_string()});
+    let delta_schema = serde_json::json!({"type": "struct", "fields": [
+        {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "s", "type": {"type": "struct", "fields": children}, "nullable": true,
+            "metadata": {}}]});
+    write_log(&dir, &delta_schema, &[add]);
+    dir
+}

@@ -412,30 +412,47 @@ fn float_keys_are_written_only_in_canonical_form() {
 fn part_boundaries_depend_on_the_sink_spec_only() {
     let dir = table_dir("basic_partitioned");
     let io = memory_reader(&dir);
-    // The same task under two executor buffers that both afford its ceiling writes the same
-    // parts (same boundaries, same bytes).
-    let checksums = |budget: u64| {
-        let mut scan = scan(&dir, Some(4));
-        scan.limits.max_buffered_bytes = budget;
+    let authorized = OutputRootV3::parse("s3://exports/").unwrap();
+    let run_with = |sink_cap: Option<u64>| {
         let store = store();
-        let outcome = run(&envelope(scan, 200, limits(), "inv"), &store, &io);
-        parts(&store, &outcome)
-            .into_iter()
-            .map(|(e, _)| e.checksum)
-            .collect::<Vec<_>>()
+        let outcome = futures::executor::block_on(execute_scan_to_objects(
+            &envelope(scan(&dir, None), 400, limits(), "inv"),
+            &io,
+            &store,
+            &authorized,
+            &ManualClock::new(NOW),
+            ExportOptions {
+                max_sink_bytes: sink_cap,
+                ..ExportOptions::default()
+            },
+        ))
+        .unwrap();
+        match &outcome.result.outcome {
+            Ok(_) => Ok(parts(&store, &outcome)
+                .into_iter()
+                .map(|(e, _)| (e.rows, e.bytes, e.checksum))
+                .collect::<Vec<_>>()),
+            Err(e) => Err(e.clone()),
+        }
     };
-    let small = checksums(256 << 10);
-    assert!(small.len() > 1);
-    assert_eq!(small, checksums(64 << 20));
-    // An executor whose sink budget (half its buffer) cannot hold the task's part ceiling
-    // refuses the task, typed, instead of cutting smaller parts.
-    let mut scan = scan(&dir, Some(4));
-    scan.limits.max_buffered_bytes = 8 << 20;
-    let e = error(&run(
-        &envelope(scan, 4 << 20, limits(), "inv"),
-        &store(),
-        &io,
-    ));
-    assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded);
-    assert!(e.message.contains("does not fit"), "{}", e.message);
+    // The task's 400-byte target (800-byte ceiling), one partition, with the executor's full
+    // budget: several groups per part (a header of about 150 bytes, groups of about 110).
+    let reference = run_with(None).unwrap();
+    eprintln!(
+        "parts (groups, bytes): {:?}",
+        reference.iter().map(|p| (p.0, p.1)).collect::<Vec<_>>()
+    );
+    assert!(reference.len() > 1 && reference.iter().any(|p| p.0 > 2));
+    // An executor sink cap that still affords the ceiling writes the same parts.
+    assert_eq!(run_with(Some(1 << 20)).unwrap(), reference);
+    // A 600-byte cap cannot hold the 800-byte ceiling. The old clamping cut the target to 300
+    // (half the cap) and the ceiling to 600 here, closing parts after fewer groups; now the
+    // executor refuses, typed, and never writes parts other than the task's.
+    match run_with(Some(600)) {
+        Ok(checksums) => assert_eq!(checksums, reference, "other part boundaries"),
+        Err(e) => {
+            assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded);
+            assert!(e.message.contains("does not fit"), "{}", e.message);
+        }
+    }
 }

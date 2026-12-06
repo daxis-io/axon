@@ -328,8 +328,8 @@ pub struct Encoder {
     /// exchange writer its first chunk and schema message (a bound).
     writer_bytes: u64,
     open: Vec<Open>,
-    /// Parts closed and not yet handed out (the halves of a re-encoded oversized part).
-    ready: VecDeque<ReadyPart>,
+    /// A footer-dominated part being re-encoded, one child part at a time.
+    splitting: Option<Splitting>,
     index_bytes: u64,
     parts: u64,
     bytes: u64,
@@ -435,12 +435,21 @@ impl Encoder {
             .iter()
             .map(|f| array_count(f.data_type()))
             .sum();
-        let mut writer_bytes = file_schema
+        let leaves: u64 = file_schema
             .fields()
             .iter()
             .map(|f| leaf_count(f.data_type()))
-            .sum::<u64>()
-            .saturating_mul(WRITER_COLUMN_BYTES);
+            .sum();
+        let mut writer_bytes = leaves.saturating_mul(WRITER_COLUMN_BYTES);
+        // One open Parquet writer's state must fit the writers' half of the sink budget: refused
+        // before any row is read (a row exchange writer has no column writers).
+        if !ipc && writer_bytes > limits.budget / 2 {
+            return Err(LeafError::limit(format!(
+                "one open writer of {leaves} leaf columns holds about {writer_bytes} bytes of \
+                 column-writer state, over the export writers' budget {}",
+                limits.budget / 2
+            )));
+        }
         let partition_columns: Vec<String> = moved
             .iter()
             .map(|i| output.field(*i).name().clone())
@@ -510,7 +519,7 @@ impl Encoder {
             file_arrays,
             writer_bytes,
             open: Vec::new(),
-            ready: VecDeque::new(),
+            splitting: None,
             index_bytes: 0,
             parts: 0,
             bytes: 0,
@@ -542,12 +551,13 @@ impl Encoder {
         self.limits.budget / 2
     }
 
-    /// Bytes held now: open writers, parts not yet handed out and the column-partition index.
+    /// Bytes held now: open writers, the decoded rows of a part being split and the
+    /// column-partition index.
     pub fn held(&self) -> u64 {
         self.open
             .iter()
             .map(|o| o.held)
-            .chain(self.ready.iter().map(|p| p.retained))
+            .chain(self.splitting.iter().map(|s| s.decoded))
             .sum::<u64>()
             .saturating_add(self.index_bytes)
     }
@@ -623,7 +633,7 @@ impl Encoder {
     /// materialized one group at a time by [`Routed::next`], each reserved before its `take`.
     ///
     /// Column partitioning refuses a row whose partition values cannot fit the protocol's
-    /// 1,024-byte encoding before cloning them (their string and binary bytes alone already
+    /// 1,024-byte encoding before cloning them (their strings' escaped JSON and binaries' base64
     /// exceed it), and counts a new partition's exact encoding without building it.
     pub fn route(&mut self, rows: &RecordBatch, outside: u64) -> Result<Routed> {
         let n = rows.num_rows();
@@ -661,8 +671,10 @@ impl Encoder {
                 let mut out = Vec::with_capacity(n);
                 let mut encoded = Vec::new();
                 for row in 0..n {
-                    // The values' own bytes bound their JSON from below: refuse before cloning.
-                    if keys.value_bytes(row) > MAX_PARTITION_VALUES_BYTES_V3 as u64 {
+                    // The values' escaped JSON, counted from the borrowed values, bounds the
+                    // tuple's JSON from below: refuse before cloning.
+                    let cap = MAX_PARTITION_VALUES_BYTES_V3 as u64;
+                    if keys.json_floor(row, cap) > cap {
                         return Err(partition_values_too_large());
                     }
                     let key = keys.key(row);
@@ -689,12 +701,13 @@ impl Encoder {
                             }
                             let entry =
                                 PARTITION_INDEX_BYTES.saturating_add(encoded.len() as u64 * 2);
-                            // Open writers, ready parts and the index (`held`) count too.
+                            // Open writers, a part being split and the index (`held`) count
+                            // too.
                             let held = self
                                 .open
                                 .iter()
                                 .map(|o| o.held)
-                                .chain(self.ready.iter().map(|p| p.retained))
+                                .chain(self.splitting.iter().map(|s| s.decoded))
                                 .sum::<u64>()
                                 .saturating_add(self.index_bytes);
                             let total = outside
@@ -780,7 +793,7 @@ impl Encoder {
         piece: &RecordBatch,
         outside: u64,
     ) -> Result<Option<ReadyPart>> {
-        if let Some(part) = self.ready.pop_front() {
+        if let Some(part) = self.next_split_child(outside)? {
             return Ok(Some(part));
         }
         let position = self.open.iter().position(|o| o.partition == partition);
@@ -929,10 +942,10 @@ impl Encoder {
         Ok(None)
     }
 
-    /// Hands out a part not yet handed out, else closes the open writer with the lowest
-    /// partition, if any (call until `None`).
+    /// Hands out the next child of a part being split, else closes the open writer with the
+    /// lowest partition, if any (call until `None`).
     pub fn close_next(&mut self, outside: u64) -> Result<Option<ReadyPart>> {
-        if let Some(part) = self.ready.pop_front() {
+        if let Some(part) = self.next_split_child(outside)? {
             return Ok(Some(part));
         }
         let lowest = self
@@ -1034,9 +1047,12 @@ impl Encoder {
         })
     }
 
-    /// Re-encodes an oversized multi-row part as parts of half its rows (recursively), in row
-    /// order: the first is returned, the rest wait in `ready`. What it holds at once (the
-    /// decoded rows, the oversized part, and the halves' writers and buffers) is reserved first.
+    /// Starts re-encoding an oversized multi-row part as parts of half its rows (recursively),
+    /// in row order, and returns the first. The rest are encoded one at a time by
+    /// [`Self::next_split_child`] as the caller asks for more (`make_room`, `close_next`), so
+    /// at most one child exists at once: the caller writes each before the next is encoded.
+    /// Decoding (the decoded rows next to the oversized part) is reserved first; the decoded
+    /// rows stay held (in [`Self::held`]) until the last child is handed out.
     fn split(
         &mut self,
         partition: u32,
@@ -1046,7 +1062,7 @@ impl Encoder {
         outside: u64,
     ) -> Result<ReadyPart> {
         let size = buffer.len() as u64;
-        let need = input.saturating_add(size).saturating_mul(2);
+        let need = input.saturating_add(size);
         self.reserve("splitting an oversized part", outside, need)?;
         self.note(need);
         self.stats.split_parts += 1;
@@ -1062,10 +1078,36 @@ impl Encoder {
                 _ => arrow_select::concat::concat_batches(&self.file_schema, &batches)?,
             }
         };
-        let mut done = Vec::new();
-        let mut stack = vec![decoded];
-        while let Some(rows) = stack.pop() {
+        self.splitting = Some(Splitting {
+            partition,
+            decoded: slice_cost(&decoded).max(input),
+            stack: vec![decoded],
+        });
+        self.next_split_child(outside)?
+            .ok_or_else(|| LeafError::internal("an oversized part split into nothing"))
+    }
+
+    /// Encodes and returns the next child of the part being split, if any. Each child's writer
+    /// and output are reserved before they are allocated; a child still over the ceiling is
+    /// halved again (a single row over it is `LimitExceeded`).
+    fn next_split_child(&mut self, outside: u64) -> Result<Option<ReadyPart>> {
+        loop {
+            let Some(split) = &mut self.splitting else {
+                return Ok(None);
+            };
+            let partition = split.partition;
+            let Some(rows) = split.stack.pop() else {
+                self.splitting = None;
+                return Ok(None);
+            };
             let n = rows.num_rows();
+            // The child's pages, its output buffer (pages plus footer) and its writer's state.
+            let need = slice_cost(&rows)
+                .saturating_mul(2)
+                .saturating_add(self.footer_bytes)
+                .saturating_add(self.writer_bytes);
+            self.reserve("encoding a split part", outside, need)?;
+            self.note(need);
             let Format::Parquet(props) = &self.format else {
                 return Err(LeafError::internal("only Parquet parts are split"));
             };
@@ -1078,20 +1120,30 @@ impl Encoder {
             let buffer = writer.into_inner()?;
             if buffer.len() as u64 > self.limits.max_part_bytes && n > 1 {
                 let half = n / 2;
-                // Second half pushed first so parts come out in row order.
-                stack.push(rows.slice(half, n - half));
-                stack.push(rows.slice(0, half));
+                if let Some(split) = &mut self.splitting {
+                    // Second half pushed first so parts come out in row order.
+                    split.stack.push(rows.slice(half, n - half));
+                    split.stack.push(rows.slice(0, half));
+                }
                 continue;
             }
-            done.push(self.admit(partition, n as u64, buffer)?);
+            drop(rows);
+            if self.splitting.as_ref().is_some_and(|s| s.stack.is_empty()) {
+                // The last child: the decoded rows are released with it.
+                self.splitting = None;
+            }
+            return self.admit(partition, n as u64, buffer).map(Some);
         }
-        let mut done = done.into_iter();
-        let first = done
-            .next()
-            .ok_or_else(|| LeafError::internal("an oversized part split into nothing"))?;
-        self.ready.extend(done);
-        Ok(first)
     }
+}
+
+/// A footer-dominated part being re-encoded one child at a time.
+struct Splitting {
+    partition: u32,
+    /// Row ranges still to encode, the next on top (zero-copy slices of the decoded part).
+    stack: Vec<RecordBatch>,
+    /// The decoded rows' bytes, held until the last child is handed out.
+    decoded: u64,
 }
 
 /// The routed pieces of one slice, materialized one partition group at a time.
@@ -1130,9 +1182,15 @@ impl Routed {
         self.held
     }
 
+    /// The most one group's `take` allocates (what [`Self::next`] reserves).
+    pub fn take_bytes(&self) -> u64 {
+        self.take_bytes
+    }
+
     /// The next `(partition, file rows)` piece: the slice itself when it goes to one
-    /// partition, else one group's `take`, reserved against the task limit (with `outside` and
-    /// the routing state) before it is built.
+    /// partition, else one group's `take`, reserved against the task limit before it is built.
+    /// `outside` is everything held outside the encoder, **including** this routing state
+    /// ([`Self::held`]), which is counted once.
     pub fn next(
         &mut self,
         encoder: &mut Encoder,
@@ -1144,11 +1202,7 @@ impl Routed {
         let Some((partition, rows)) = self.groups.pop_front() else {
             return Ok(None);
         };
-        encoder.reserve(
-            "materializing a partition group",
-            outside.saturating_add(self.held),
-            self.take_bytes,
-        )?;
+        encoder.reserve("materializing a partition group", outside, self.take_bytes)?;
         let indices = UInt32Array::from(rows);
         let piece = arrow_select::take::take_record_batch(&self.file, &indices)?;
         Ok(Some((partition, piece)))

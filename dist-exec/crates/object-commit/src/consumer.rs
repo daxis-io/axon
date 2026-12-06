@@ -15,8 +15,9 @@
 use std::collections::VecDeque;
 
 use axon_scan_task::v3::{
-    ChecksumV3, CompletionReceiptV3, ExecutionRecordV3, ExecutionStateV3, OutputRootV3,
-    PartEntryV3, PartitionSchemeV3, SealedInputRefV3, StageSealV3, StageWinnerV3, TaskIdentityV3,
+    ChecksumV3, CompletionReceiptV3, ExecutionRecordV3, ExecutionStateV3, ObjectRefV3,
+    OutputRootV3, PartEntryV3, PartitionSchemeV3, SealedInputRefV3, StageSealV3, StageWinnerV3,
+    TaskIdentityV3,
 };
 
 use crate::doc::Document;
@@ -359,6 +360,21 @@ enum Advance {
 impl<S: CommitStore + ?Sized> PartCursor<'_, '_, S> {
     /// The next part of the partition, or `None` once every winner has been read and verified.
     pub async fn next(&mut self) -> Result<Option<VerifiedPart>, ConsumeError> {
+        self.next_budgeted(|_, _| Ok(())).await
+    }
+
+    /// [`Self::next`], calling `reserve(what, reference)` with every document it is about to
+    /// read (a winner's `"receipt"` or a `"manifest page"`), its declared size included,
+    /// **before** the read, so a caller can reserve what fetching and decoding it will hold.
+    /// An error from `reserve` is returned as is and nothing is read; it is not sticky, and the
+    /// cursor has not advanced. One page's entries stay buffered until they are yielded.
+    pub async fn next_budgeted<F>(
+        &mut self,
+        mut reserve: F,
+    ) -> Result<Option<VerifiedPart>, ConsumeError>
+    where
+        F: FnMut(&'static str, &ObjectRefV3) -> Result<(), ConsumeError>,
+    {
         loop {
             if let Some(error) = &self.failed {
                 return Err(error.clone());
@@ -379,29 +395,37 @@ impl<S: CommitStore + ?Sized> PartCursor<'_, '_, S> {
             }
             // Compute the next step without changing any state; commit it only on success.
             let advance = match &self.current {
-                Some(current) if current.walk.has_next_page() => Advance::Page(
-                    current
-                        .walk
-                        .next_page(
-                            self.input.store,
-                            self.input.options.retries,
-                            &current.receipt,
-                            &self.input.root,
-                        )
-                        .await,
-                ),
+                Some(current) if current.walk.has_next_page() => {
+                    if let Some(page) = current.walk.next_page_ref() {
+                        reserve("manifest page", page)?;
+                    }
+                    Advance::Page(
+                        current
+                            .walk
+                            .next_page(
+                                self.input.store,
+                                self.input.options.retries,
+                                &current.receipt,
+                                &self.input.root,
+                            )
+                            .await,
+                    )
+                }
                 Some(current) => Advance::Finish(
                     current
                         .walk
                         .finish(&current.receipt, &current.winner.receipt.receipt.key),
                 ),
                 None => match self.input.seal.winners.get(self.winner) {
-                    Some(winner) => Advance::Receipt(
-                        self.input
-                            .load_receipt(winner)
-                            .await
-                            .map(|receipt| Box::new((winner.clone(), receipt))),
-                    ),
+                    Some(winner) => {
+                        reserve("receipt", &winner.receipt.receipt)?;
+                        Advance::Receipt(
+                            self.input
+                                .load_receipt(winner)
+                                .await
+                                .map(|receipt| Box::new((winner.clone(), receipt))),
+                        )
+                    }
                     None => Advance::End,
                 },
             };

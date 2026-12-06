@@ -24,7 +24,8 @@ Keep the native executor behind a trusted Containers Worker or on a private netw
    - Permanent client errors (authentication, an invalid answer) are not retried.
    - A known-empty export's single task is completed by the coordinator with an empty receipt.
 4. **Seal and publish.** It seals, reads the seal's totals back and verifies them, then publishes. A failed or unacknowledged publish is settled by the creator:
-   - it reconciles against the record, then cancels unless the record is terminal;
+   - it reconciles against the record; the first successful read classifies every terminal state (this seal published: success; any other: definitive failure, no cancellation);
+   - only a `Running` or unreadable record is cancelled;
    - a cancellation refused because this seal is published (a late-landing publish) is success;
    - when storage prevents establishing either terminal state, the result is `ExportError::OutcomeUnknown`.
 
@@ -66,6 +67,7 @@ Any failure of an execution this caller owns, before it is published, cancels it
   - a publish that lands late (after the protocol gave up and the record read `Running`) is success;
   - a clean failure is cancelled;
   - an unreachable record is `OutcomeUnknown`;
+  - a racing cancellation read once, after which storage fails, is a definitive failure (not `OutcomeUnknown`), with no cancellation attempt;
 - deadlines of 0, `u64::MAX` and over 7 days are refused before anything starts;
 - the seal's totals are read before publication (from the store's operation log); the fault targets exactly the adapter's totals read (the first seal read after its creation, not the protocol's own verification during publish), which cancels instead of publishing;
 - a partition value that cannot rebuild its column (`Int64(300)` for an `Int8` column) is refused through acceptance, and through readback with a visitor that never decodes;
@@ -96,7 +98,7 @@ Any failure after the start is confirmed and before publication cancels the exec
 2. **Ownership.** Through the export's commit adapter (as `run_reduce`): the run commits under its own digest (the plan's bound to a random owner token) and starts an attempt only after confirming it created the execution record (another record under the id is `JoinRunError::Conflict`, never touched); all three stages are registered first.
 3. **Exchanges.** Every scan task of both inputs runs as a `ScanToObjects` task with a row exchange sink on its placement (at most `max_concurrency` in flight across both inputs). Receipts are accepted through `ExchangePartInspector`, which decodes every row exchange part and checks every row's partition. `Io`/`Internal` and transient HTTP failures retry at a new fence. A side whose snapshot selects no files gets one known-empty task. Both stages are sealed, not published, and their totals read back.
 4. **Admission.** A sealed build stage over `P × max_build_bytes` is declined (`JoinRunError::Task { kind: LimitExceeded }`) before any join starts.
-5. **Joins.** One `HashJoin` per partition (`join_concurrency` in flight), always native, each reading only its partition of both seals. A failed or lost join reruns alone at a new fence from the same seals; the exchanges never rerun. The stage is sealed, its totals read back and verified, and only then published; publication is settled (reconciled against the record, else cancelled unless terminal) and is `JoinRunError::OutcomeUnknown` (never cancelled) only if storage prevents establishing either outcome. Only `busy` and `lease_expired` 503s, transport failures and the call deadline are retried at a new fence.
+5. **Joins.** One `HashJoin` per partition (`join_concurrency` in flight), always native, each reading only its partition of both seals. A failed or lost join reruns alone at a new fence from the same seals; the exchanges never rerun. The stage is sealed, its totals read back and verified, and only then published, outside the cancel path: publication settles its own outcome (the first successful read of the record classifies every terminal state, this seal published being success and any other terminal state a definitive failure with no cancellation; only `Running` or an unreadable record is settled by cancelling) and is `JoinRunError::OutcomeUnknown` (never cancelled) only if storage prevents establishing either outcome. Only `busy` and `lease_expired` 503s, transport failures and the call deadline are retried at a new fence.
 
 Any failure after the start is confirmed and before publication cancels the execution. The result is only a `SealedJoin` (the execution, plan digest, three stages, the join spec, the output fingerprint and partitioning, three seal references) and a bounded `JoinSummary`: per stage (`left`, `right`, `join_stage`) the `StageSummary` counters, the build side, per join its fences, endpoint and `JoinMetrics` (build and probe parts, bytes and rows, output rows and bytes, pool and buffer peaks), and exchange receipts per endpoint. `read_join` reads the published result back through `read_export` and decodes it.
 

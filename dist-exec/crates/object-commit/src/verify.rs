@@ -250,6 +250,11 @@ impl ManifestWalk {
         self.next_page.is_some()
     }
 
+    /// The next page's reference (its declared size included), before it is read.
+    pub(crate) fn next_page_ref(&self) -> Option<&ObjectRefV3> {
+        self.next_page.as_ref()
+    }
+
     /// Reads and verifies the next page: its size and SHA-256, identity, derived keys, codec,
     /// partitions and assignment, page order, dense sequences and checked running totals.
     pub(crate) async fn next_page<S: CommitStore + ?Sized>(

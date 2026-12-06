@@ -182,7 +182,8 @@ pub fn moved_columns(sink: &SinkSpecV3) -> Vec<String> {
 /// reserved namespace, such as the coordinator's `_control/` records), and it shares no objects
 /// with the table it reads, comparing physical stores (`s3://` and `r2://` name the same
 /// bucket) and decoded path segments, and (feature `native`) local `file:///` roots by
-/// filesystem identity.
+/// filesystem identity: the resolved sink must lie inside the resolved authorized root, with no
+/// reserved segment below it, and must not nest with the resolved table root.
 pub fn check_sink_root(
     sink: &SinkSpecV3,
     authorized: &OutputRootV3,
@@ -211,7 +212,29 @@ pub fn check_sink_root(
         )));
     }
     // Local roots (trusted dev/test targets) are compared by filesystem identity too: the
-    // actual sink directory, through symlinks and case, must not nest with the table's.
+    // actual sink directory, through symlinks and case, must resolve inside the resolved
+    // authorized root, with no reserved segment below it, and must not nest with the table's.
+    #[cfg(feature = "native")]
+    match crate::native::local_containment(authorized.table_root(), root.table_root()) {
+        crate::native::LocalContainment::Outside(resolved) => {
+            return Err(LeafError::invalid(format!(
+                "output root {} resolves to {}, outside the authorized output root {}",
+                root.url(),
+                resolved.display(),
+                authorized.url()
+            )))
+        }
+        crate::native::LocalContainment::Inside(segments) => {
+            if let Some(segment) = segments.iter().find(|s| s.starts_with('_')) {
+                return Err(LeafError::invalid(format!(
+                    "output root {} resolves to the reserved segment {segment:?} below the \
+                     authorized root",
+                    root.url()
+                )));
+            }
+        }
+        crate::native::LocalContainment::NotLocal => {}
+    }
     #[cfg(feature = "native")]
     if crate::native::local_roots_overlap(root.table_root(), &table) {
         return Err(LeafError::invalid(format!(

@@ -285,6 +285,68 @@ pub(crate) fn timestamp_to_micros(
     Ok(Arc::new(out.with_timezone_opt(tz)))
 }
 
+/// What [`conform`] allocates to null-fill the nested fields of `array` that are missing from
+/// its file (schema evolution), counted without allocating: the same field matching, through
+/// structs, list elements and map entries (each at its own element count).
+pub(crate) fn missing_nested_bytes(
+    array: &dyn Array,
+    physical: &DataType,
+    logical: &DataType,
+    mode: &ColumnMappingModeV1,
+) -> u64 {
+    match (physical, logical) {
+        (DataType::Struct(ps), DataType::Struct(ls)) => {
+            let Some(sa) = array.as_any().downcast_ref::<StructArray>() else {
+                return 0;
+            };
+            ps.fields()
+                .zip(ls.fields())
+                .map(|(pf, lf)| match find_field(sa.fields(), pf, mode) {
+                    Ok(Some(i)) => missing_nested_bytes(
+                        sa.column(i).as_ref(),
+                        pf.data_type(),
+                        lf.data_type(),
+                        mode,
+                    ),
+                    Ok(None) if lf.is_nullable() => arrow_type(lf.data_type())
+                        .map_or(0, |t| crate::dictionary::null_bytes(&t, sa.len() as u64)),
+                    _ => 0,
+                })
+                .sum()
+        }
+        (DataType::Array(pa), DataType::Array(la)) => {
+            let values = match array.data_type() {
+                ArrowType::List(_) => {
+                    let list = arrow_array::cast::AsArray::as_list::<i32>(array);
+                    let o = list.value_offsets();
+                    let (start, end) = (o[0] as usize, o[list.len()] as usize);
+                    list.values().slice(start, end - start)
+                }
+                ArrowType::LargeList(_) => {
+                    let list = arrow_array::cast::AsArray::as_list::<i64>(array);
+                    let o = list.value_offsets();
+                    let (start, end) = (o[0] as usize, o[list.len()] as usize);
+                    list.values().slice(start, end - start)
+                }
+                _ => return 0,
+            };
+            missing_nested_bytes(values.as_ref(), pa.element_type(), la.element_type(), mode)
+        }
+        (DataType::Map(pm), DataType::Map(lm)) => {
+            let Some(map) = array.as_any().downcast_ref::<MapArray>() else {
+                return 0;
+            };
+            let o = map.value_offsets();
+            let (start, end) = (o[0] as usize, o[map.len()] as usize);
+            let keys = map.keys().slice(start, end - start);
+            let values = map.values().slice(start, end - start);
+            missing_nested_bytes(keys.as_ref(), pm.key_type(), lm.key_type(), mode)
+                + missing_nested_bytes(values.as_ref(), pm.value_type(), lm.value_type(), mode)
+        }
+        _ => 0,
+    }
+}
+
 /// Converts a decoded physical array into the logical type: renames nested fields to logical
 /// names, null-fills nested fields missing from older files, and applies permitted casts.
 pub(crate) fn conform(
