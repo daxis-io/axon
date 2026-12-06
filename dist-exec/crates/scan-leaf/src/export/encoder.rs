@@ -33,14 +33,29 @@
 //! capacity of its output buffer. A part is one standalone Parquet file (one row group, plain
 //! encoding, 64 KiB Snappy pages, the Arrow schema and the export schema metadata embedded), with
 //! no Delta transaction and no global order.
+//!
+//! **Row exchange parts.** With [`PartFormat::RowExchange`] a part is instead one
+//! `axon-row-exchange-v1` Arrow IPC stream (no compression, no dictionaries, no field metadata;
+//! the part header in the schema metadata). Each piece is encoded when it is written, into
+//! fixed-capacity chunks ([`CHUNK_BYTES`]) that never reallocate, so an open writer holds the
+//! chunks' capacity (its encoded bytes plus at most one chunk of slack), reserved before the
+//! piece is encoded as an upper bound of its IPC encoding. Closing writes the end-of-stream
+//! marker and copies the chunks into one buffer of the part's exact size, the same close
+//! transient as a Parquet part. Routing, budgets, the part target and the hard ceiling are the
+//! Parquet path's. Encoding is deterministic: the same rows in the same order give the same
+//! bytes (a retried task rewrites identical parts).
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, NullArray, RecordBatch, RecordBatchOptions, UInt32Array};
+use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use axon_scan_task::key_hash::encode_key;
 use axon_scan_task::partition_of;
-use axon_scan_task::v3::{PartitionSchemeV3, PartitioningSpecV3};
+use axon_scan_task::v3::{
+    PartitionSchemeV3, PartitioningSpecV3, RowExchangeHeaderV1, RowExchangeSpecV3,
+    ROW_EXCHANGE_HEADER_KEY,
+};
 use axon_scan_task::ScalarV1;
 use bytes::Bytes;
 use parquet::arrow::{encode_arrow_schema, ArrowWriter};
@@ -70,6 +85,75 @@ const SLICE_FRACTION: u64 = 16;
 /// Uncompressed page buffers are flushed (compressed) at this size, so each column of an open
 /// writer holds at most one small uncompressed page.
 pub const DATA_PAGE_BYTES: usize = 64 * 1024;
+
+/// The chunk size of a row exchange writer's output (see [`Chunks`]).
+pub const CHUNK_BYTES: usize = 16 << 10;
+/// The end-of-stream marker of an Arrow IPC stream (continuation, zero length).
+pub const IPC_EOS: [u8; 8] = [0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0];
+
+/// How a part is encoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PartFormat {
+    /// Standalone Parquet files (exports, reducer and join output).
+    Parquet,
+    /// `axon-row-exchange-v1` Arrow IPC streams of this exchange (its partitioning is the sink's).
+    RowExchange(RowExchangeSpecV3),
+}
+
+/// An upper bound of the Arrow IPC encoding of `piece` as one record batch message: its Arrow
+/// memory, every buffer's alignment padding (64 bytes, up to three buffers a column), and the
+/// message header (16 bytes per field node and buffer, plus framing).
+pub fn ipc_batch_bound(piece: &RecordBatch) -> u64 {
+    let columns = piece.num_columns() as u64;
+    slice_cost(piece)
+        .saturating_add(columns.saturating_mul(3 * 64 + 4 * 16))
+        .saturating_add(1024)
+}
+
+/// An `io::Write` sink of fixed-capacity chunks: a write fills the current chunk, then starts a
+/// new one of `max(rest, CHUNK_BYTES)`. Nothing is ever reallocated, so the held bytes are the
+/// chunks' capacities: the written bytes plus at most one chunk's unused tail.
+#[derive(Debug, Default)]
+pub(crate) struct Chunks {
+    chunks: Vec<Vec<u8>>,
+    len: u64,
+    capacity: u64,
+}
+
+impl Chunks {
+    fn into_bytes(self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(usize::try_from(self.len).unwrap_or(usize::MAX));
+        for chunk in &self.chunks {
+            out.extend_from_slice(chunk);
+        }
+        out
+    }
+}
+
+impl std::io::Write for Chunks {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut rest = buf;
+        if let Some(last) = self.chunks.last_mut() {
+            let room = last.capacity() - last.len();
+            let head = room.min(rest.len());
+            last.extend_from_slice(&rest[..head]);
+            rest = &rest[head..];
+        }
+        if !rest.is_empty() {
+            let capacity = rest.len().max(CHUNK_BYTES);
+            let mut chunk = Vec::with_capacity(capacity);
+            chunk.extend_from_slice(rest);
+            self.capacity = self.capacity.saturating_add(chunk.capacity() as u64);
+            self.chunks.push(chunk);
+        }
+        self.len = self.len.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// The limits one encoder runs under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -177,9 +261,14 @@ enum Router {
     },
 }
 
+enum PartEncoder {
+    Parquet(Box<ArrowWriter<Vec<u8>>>),
+    Ipc(Box<StreamWriter<Chunks>>),
+}
+
 struct Open {
     partition: u32,
-    writer: ArrowWriter<Vec<u8>>,
+    writer: PartEncoder,
     rows: u64,
     held: u64,
     /// Write sequence of the last write, for picking a writer to close.
@@ -188,9 +277,18 @@ struct Open {
 
 impl Open {
     fn measure(&mut self) -> u64 {
-        self.held = (self.writer.memory_size() + self.writer.inner().capacity()) as u64;
+        self.held = match &self.writer {
+            PartEncoder::Parquet(w) => (w.memory_size() + w.inner().capacity()) as u64,
+            PartEncoder::Ipc(w) => w.get_ref().capacity,
+        };
         self.held
     }
+}
+
+enum Format {
+    Parquet(Box<WriterProperties>),
+    /// The exchange spec (for each part's header).
+    Ipc(Box<RowExchangeSpecV3>),
 }
 
 pub struct Encoder {
@@ -199,7 +297,7 @@ pub struct Encoder {
     file_columns: Vec<usize>,
     file_schema: SchemaRef,
     router: Router,
-    props: WriterProperties,
+    format: Format,
     limits: EncoderLimits,
     /// A generous bound on a part's footer: column chunk metadata plus the key-value metadata.
     footer_bytes: u64,
@@ -222,6 +320,37 @@ impl Encoder {
         schema_fingerprint: &str,
         limits: EncoderLimits,
     ) -> Result<Self> {
+        Self::with_format(
+            output,
+            partitioning,
+            schema_fingerprint,
+            limits,
+            PartFormat::Parquet,
+        )
+    }
+
+    /// An encoder of `format` parts. A row exchange routes by its spec's hash partitioning
+    /// (which must be `partitioning`), and its parts hold every output column with no field
+    /// metadata.
+    pub fn with_format(
+        output: &SchemaRef,
+        partitioning: &PartitioningSpecV3,
+        schema_fingerprint: &str,
+        limits: EncoderLimits,
+        format: PartFormat,
+    ) -> Result<Self> {
+        if let PartFormat::RowExchange(spec) = &format {
+            if spec.partitioning() != *partitioning {
+                return Err(LeafError::invalid(
+                    "a row exchange encoder routes by its spec's hash partitioning",
+                ));
+            }
+            if spec.fingerprint() != schema_fingerprint {
+                return Err(LeafError::invalid(
+                    "a row exchange encoder writes its spec's schema fingerprint",
+                ));
+            }
+        }
         let index = |name: &String| {
             output.index_of(name).map_err(|_| {
                 LeafError::invalid(format!("partition column {name} is not projected"))
@@ -256,12 +385,21 @@ impl Encoder {
         let file_columns: Vec<usize> = (0..output.fields().len())
             .filter(|i| !moved.contains(i))
             .collect();
+        let ipc = matches!(format, PartFormat::RowExchange(_));
         let file_schema = Arc::new(Schema::new(if file_columns.is_empty() {
             vec![Field::new(ROW_PLACEHOLDER, DataType::Null, true)]
         } else {
             file_columns
                 .iter()
-                .map(|i| output.field(*i).clone())
+                .map(|i| {
+                    let f = output.field(*i);
+                    if ipc {
+                        // Exchange parts carry no field metadata (canonical, deterministic).
+                        Field::new(f.name(), f.data_type().clone(), f.is_nullable())
+                    } else {
+                        f.clone()
+                    }
+                })
                 .collect::<Vec<Field>>()
         }));
         let partition_columns: Vec<String> = moved
@@ -303,6 +441,10 @@ impl Encoder {
             .set_created_by("axon-scan-leaf export".into())
             .set_key_value_metadata(Some(metadata))
             .build();
+        let format = match format {
+            PartFormat::Parquet => Format::Parquet(Box::new(props)),
+            PartFormat::RowExchange(spec) => Format::Ipc(Box::new(spec)),
+        };
         if limits.budget < 2
             || limits.part_target == 0
             || limits.max_part_bytes == 0
@@ -318,7 +460,7 @@ impl Encoder {
             file_columns,
             file_schema,
             router,
-            props,
+            format,
             limits,
             footer_bytes,
             open: Vec::new(),
@@ -594,7 +736,7 @@ impl Encoder {
             self.stats.open_partition_flushes += 1;
             return self.close(victim, outside).map(Some);
         }
-        let incoming = slice_cost(piece);
+        let incoming = self.incoming(piece, position.is_none());
         // The hard part ceiling: this writer closes before the piece would take it past it.
         if let Some(i) = position {
             let o = &self.open[i];
@@ -633,6 +775,44 @@ impl Encoder {
         Ok(None)
     }
 
+    /// The bytes encoding `piece` may add to a writer: its Arrow memory for a Parquet writer
+    /// (an upper bound of its encoded pages in practice; writer state is measured after the
+    /// write), and an upper bound of its IPC encoding plus one chunk for a row exchange writer
+    /// (with the schema message and a first chunk when the writer is opened).
+    fn incoming(&self, piece: &RecordBatch, opening: bool) -> u64 {
+        match &self.format {
+            Format::Parquet(_) => slice_cost(piece),
+            Format::Ipc(_) => {
+                let open = if opening {
+                    (CHUNK_BYTES as u64).saturating_add(self.footer_bytes)
+                } else {
+                    0
+                };
+                ipc_batch_bound(piece)
+                    .saturating_add(CHUNK_BYTES as u64)
+                    .saturating_add(open)
+            }
+        }
+    }
+
+    fn open_writer(&self, partition: u32) -> Result<PartEncoder> {
+        Ok(match &self.format {
+            Format::Parquet(props) => PartEncoder::Parquet(Box::new(ArrowWriter::try_new(
+                Vec::new(),
+                self.file_schema.clone(),
+                Some(props.as_ref().clone()),
+            )?)),
+            Format::Ipc(spec) => {
+                let header = RowExchangeHeaderV1::new(spec, partition).to_json();
+                let schema = Schema::new_with_metadata(
+                    self.file_schema.fields().clone(),
+                    HashMap::from([(ROW_EXCHANGE_HEADER_KEY.to_string(), header)]),
+                );
+                PartEncoder::Ipc(Box::new(StreamWriter::try_new(Chunks::default(), &schema)?))
+            }
+        })
+    }
+
     /// Encodes `piece` into `partition` (after [`Self::make_room`]); returns the part if the
     /// writer reached the part target.
     pub fn write(
@@ -647,11 +827,7 @@ impl Encoder {
         let i = match self.open.iter().position(|o| o.partition == partition) {
             Some(i) => i,
             None => {
-                let writer = ArrowWriter::try_new(
-                    Vec::new(),
-                    self.file_schema.clone(),
-                    Some(self.props.clone()),
-                )?;
+                let writer = self.open_writer(partition)?;
                 self.open.push(Open {
                     partition,
                     writer,
@@ -666,7 +842,10 @@ impl Encoder {
         };
         self.writes += 1;
         let o = &mut self.open[i];
-        o.writer.write(piece)?;
+        match &mut o.writer {
+            PartEncoder::Parquet(w) => w.write(piece)?,
+            PartEncoder::Ipc(w) => w.write(piece)?,
+        }
         o.rows += piece.num_rows() as u64;
         o.touched = self.writes;
         let held = o.measure();
@@ -689,28 +868,61 @@ impl Encoder {
     }
 
     fn close(&mut self, i: usize, outside: u64) -> Result<ReadyPart> {
+        if matches!(self.open[i].writer, PartEncoder::Ipc(_)) {
+            return self.close_ipc(i, outside);
+        }
         // The output buffer is sized once for the row group and footer (the buffered pages are
         // copied into it): that is the close transient, reserved before it is allocated.
-        let need =
-            (self.open[i].writer.in_progress_size() as u64).saturating_add(self.footer_bytes);
+        let PartEncoder::Parquet(writer) = &self.open[i].writer else {
+            return Err(LeafError::internal("a Parquet writer was expected"));
+        };
+        let need = (writer.in_progress_size() as u64).saturating_add(self.footer_bytes);
         self.reserve("closing a part", outside, need)?;
-        let mut open = self.open.remove(i);
-        open.writer
+        let open = self.open.remove(i);
+        let PartEncoder::Parquet(mut writer) = open.writer else {
+            return Err(LeafError::internal("a Parquet writer was expected"));
+        };
+        writer
             .inner_mut()
             .reserve_exact(usize::try_from(need).unwrap_or(usize::MAX));
-        let reserved = (open.writer.memory_size() + open.writer.inner().capacity()) as u64;
+        let reserved = (writer.memory_size() + writer.inner().capacity()) as u64;
         self.note(reserved);
-        open.writer.finish()?;
+        writer.finish()?;
         // The writer is finished: take its buffer (`into_inner` would finish it again).
-        let buffer = std::mem::take(open.writer.inner_mut());
-        drop(open.writer);
+        let buffer = std::mem::take(writer.inner_mut());
+        drop(writer);
+        self.finish_part(open.partition, open.rows, buffer)
+    }
+
+    /// Closes a row exchange writer: the end-of-stream marker (at most one new chunk), then one
+    /// buffer of the part's exact size that the chunks are copied into, reserved first.
+    fn close_ipc(&mut self, i: usize, outside: u64) -> Result<ReadyPart> {
+        let PartEncoder::Ipc(writer) = &self.open[i].writer else {
+            return Err(LeafError::internal("a row exchange writer was expected"));
+        };
+        let len = writer.get_ref().len.saturating_add(IPC_EOS.len() as u64);
+        let need = len.saturating_add(CHUNK_BYTES as u64);
+        self.reserve("closing a part", outside, need)?;
+        let open = self.open.remove(i);
+        let PartEncoder::Ipc(mut writer) = open.writer else {
+            return Err(LeafError::internal("a row exchange writer was expected"));
+        };
+        writer.finish()?;
+        let chunks = (*writer).into_inner()?;
+        self.note(chunks.capacity.saturating_add(chunks.len));
+        let buffer = chunks.into_bytes();
+        self.finish_part(open.partition, open.rows, buffer)
+    }
+
+    /// Checks a closed part against the hard ceiling and the sink caps.
+    fn finish_part(&mut self, partition: u32, rows: u64, buffer: Vec<u8>) -> Result<ReadyPart> {
         let size = buffer.len() as u64;
         self.note(buffer.capacity() as u64);
         if size > self.limits.max_part_bytes {
             return Err(LeafError::limit(format!(
-                "a part of {} rows encodes to {size} bytes, over the hard part ceiling {} \
+                "a part of {rows} rows encodes to {size} bytes, over the hard part ceiling {} \
                  (part_target_bytes is advisory; a single row and the footer must fit)",
-                open.rows, self.limits.max_part_bytes
+                self.limits.max_part_bytes
             )));
         }
         let parts = self.parts + 1;
@@ -732,9 +944,9 @@ impl Encoder {
         self.stats.max_part_bytes = self.stats.max_part_bytes.max(size);
         let retained = buffer.capacity() as u64;
         Ok(ReadyPart {
-            partition: open.partition,
-            partition_values: self.values(open.partition),
-            rows: open.rows,
+            partition,
+            partition_values: self.values(partition),
+            rows,
             bytes: Bytes::from(buffer),
             retained,
         })

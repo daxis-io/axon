@@ -11,7 +11,7 @@ use arrow_array::{
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::SchemaRef;
 use arrow_select::filter::filter as filter_array;
-use axon_scan_task::v3::SinkSpecV3;
+use axon_scan_task::v3::{OutputKindV3, SinkSpecV3};
 use axon_scan_task::{
     partition_of, ColumnMappingModeV1, FileTaskV1, GroupStateV2, LeafErrorV1, LeafMetricsV1,
     LeafPayloadV1, LeafPayloadV2, LeafResult, LeafResultV1, LeafResultV2, PartitionV2, ScanTask,
@@ -32,7 +32,7 @@ use crate::agg::{Aggregator, Semantics};
 use crate::clock::{Clock, Deadline};
 use crate::dv::{self, DvBounds, DvSource, VERSION_BYTE_COALESCE};
 use crate::error::{LeafError, Result, TaskRejected};
-use crate::export::encoder::{slice_cost, Encoder, EncoderLimits, ReadyPart};
+use crate::export::encoder::{slice_cost, Encoder, EncoderLimits, PartFormat, ReadyPart};
 use crate::export::{moved_columns, schema_fingerprint, ExportMetrics, ExportOptions, PartWriter};
 use crate::filter::keep_mask;
 use crate::io::{coalesce, RangeReader};
@@ -1354,7 +1354,17 @@ pub(crate) async fn run_export(
             ))
         }
     };
-    let fingerprint = schema_fingerprint(schema.fields(), &moved_columns(sink))?;
+    // A row exchange's fingerprint is its spec's (fields, keys and routing); an export's is
+    // its output schema's.
+    let format = if sink.output == OutputKindV3::RowExchange {
+        PartFormat::RowExchange(crate::export::sink_row_exchange_spec(task, sink)?)
+    } else {
+        PartFormat::Parquet
+    };
+    let fingerprint = match &format {
+        PartFormat::RowExchange(spec) => spec.fingerprint(),
+        PartFormat::Parquet => schema_fingerprint(schema.fields(), &moved_columns(sink))?,
+    };
     if fingerprint != sink.schema_fingerprint {
         return Err(LeafError::invalid(format!(
             "the scan's output schema has fingerprint {fingerprint}, the sink expects {}",
@@ -1373,11 +1383,12 @@ pub(crate) async fn run_export(
         max_parts: sink.limits.max_parts,
         max_bytes: sink.limits.max_bytes,
     };
-    let encoder = Encoder::new(
+    let encoder = Encoder::with_format(
         &schema,
         &sink.partitioning,
         &sink.schema_fingerprint,
         limits,
+        format,
     )?;
     export.sink_budget = limits.budget;
     export.part_target = encoder.part_target();

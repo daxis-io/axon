@@ -1,6 +1,7 @@
-//! Contract version 3 `ScanToObjects` with a Parquet export sink or an aggregate-state exchange
+//! Contract version 3 `ScanToObjects` with a Parquet export sink, an aggregate-state exchange
 //! sink ([`agg_state`]: workload 3 over object storage, read by native `FinalAggregate`
-//! reducers).
+//! reducers) or a row exchange sink ([`row_exchange`]: hash-partitioned Arrow IPC parts read by
+//! native `HashJoin` tasks).
 //!
 //! [`execute_scan_to_objects`] runs the embedded version 2 scan through the same pipeline as
 //! [`crate::execute_task_v2`] (footer, deletion vector, row-group decode, logical
@@ -25,6 +26,7 @@ pub mod agg_state;
 mod commit;
 pub mod encoder;
 pub mod inspect;
+pub mod row_exchange;
 pub mod schema;
 
 use arrow_schema::SchemaRef;
@@ -39,9 +41,14 @@ pub use agg_state::{
     agg_state_spec, arrow_input_type, AggStatePartInspector, ExchangePartInspector,
 };
 pub use commit::ParquetPartInspector;
-pub use encoder::{check_partitioning, EncoderStats, ReadyPart};
+pub use encoder::{check_partitioning, EncoderStats, PartFormat, ReadyPart};
 pub use inspect::{
     check_partition_value, decode_part, inspect_entry, inspect_part, scalar_column, PartSchema,
+};
+pub use row_exchange::{
+    decode_part as decode_row_exchange_part, exchange_schema, join_output_schema,
+    row_exchange_spec, sink_row_exchange_spec, RowExchangeHeaderInspector,
+    RowExchangePartInspector,
 };
 pub use schema::{canonical_schema, schema_fingerprint};
 
@@ -287,8 +294,8 @@ async fn run(
         match &task.task {
             TaskKindV3::ScanToObjects { scan, sink } => (scan.as_ref(), sink),
             TaskKindV3::RunPartition { .. } => return Err(LeafError::unsupported(
-                "RunPartition operators (FinalAggregate reducers) run only on native placement; \
-                 a leaf runs ScanToObjects tasks",
+                "RunPartition operators (FinalAggregate reducers, HashJoin) run only on native \
+                 placement; a leaf runs ScanToObjects tasks",
             )),
         };
     if sink.output == OutputKindV3::ArrowIpcExchange {
