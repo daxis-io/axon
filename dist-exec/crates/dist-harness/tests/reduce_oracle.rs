@@ -1932,3 +1932,111 @@ async fn count_of_a_wide_struct_column_crosses_the_exchange() {
         assert_eq!(rows(&[got.batch]), rows(&expected), "{sql}");
     }
 }
+
+/// Cancels the execution (as another authority would) just before the publication CAS reaches
+/// the store, so that CAS fails its precondition; records any cancellation the run writes.
+struct CancelledFirst {
+    inner: Arc<dyn CommitStore>,
+    run_cancelled: std::sync::atomic::AtomicBool,
+}
+
+impl CommitStore for CancelledFirst {
+    fn put_if_absent<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfAbsent> {
+        self.inner.put_if_absent(key, bytes)
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        max: u64,
+    ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+        self.inner.get(key, max)
+    }
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+        etag: &'a axon_object_commit::ETag,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfMatch> {
+        use std::sync::atomic::Ordering;
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        if key.ends_with("_execution.json") && text.contains("\"Cancelled\"") {
+            self.run_cancelled.store(true, Ordering::SeqCst);
+        }
+        if key.ends_with("_execution.json") && text.contains("\"Published\"") {
+            return Box::pin(async move {
+                let stored = self.inner.get(key, 1 << 20).await?.expect("the record");
+                let mut record =
+                    ExecutionRecordV3::from_json(std::str::from_utf8(&stored.bytes).unwrap())
+                        .unwrap();
+                record.state = ExecutionStateV3::Cancelled {
+                    reason: "cancelled by another authority".into(),
+                    at_ms: 1,
+                    fenced: true,
+                };
+                let cancelled = axon_object_commit::doc::encode(key, &record).unwrap();
+                self.inner
+                    .put_if_match(key, cancelled, &stored.etag)
+                    .await?;
+                self.inner.put_if_match(key, bytes, etag).await
+            });
+        }
+        self.inner.put_if_match(key, bytes, etag)
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+        self.inner.delete(key)
+    }
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+        self.inner.list(prefix)
+    }
+    fn backend(&self) -> String {
+        "cancelled-first".into()
+    }
+}
+
+/// A publication that finds the execution already terminal (cancelled) on its first read is a
+/// definitive failure (`Commit`), not `OutcomeUnknown`, and the run writes no cancellation of
+/// its own (#162 round 4 settlement, inherited through its adapter).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_publication_finding_the_execution_terminal_fails_definitively() {
+    let (_dir, uri) = high_cardinality_table();
+    let (inner, authorized) = output();
+    let store = Arc::new(CancelledFirst {
+        inner: inner.clone(),
+        run_cancelled: false.into(),
+    });
+    let root = format!("{AUTHORIZED}terminal/");
+    let err = run_reduce(
+        &uri,
+        request(
+            "terminal",
+            &["k", "v"],
+            high_cardinality_aggregate(),
+            1 << 20,
+            1 << 22,
+            1,
+        ),
+        ReduceSpec::new(root.clone(), 4),
+        ReduceOptions::default(),
+        table_store(&uri),
+        store.clone(),
+        authorized,
+    )
+    .await
+    .expect_err("the execution was cancelled before publication");
+    assert!(matches!(err, ReduceRunError::Commit(_)), "{err}");
+    assert!(
+        !store
+            .run_cancelled
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "no cancellation attempt after a terminal first read"
+    );
+    let record = execution_record(inner.as_ref(), &root, "terminal").await;
+    assert!(matches!(record.state, ExecutionStateV3::Cancelled { .. }));
+}

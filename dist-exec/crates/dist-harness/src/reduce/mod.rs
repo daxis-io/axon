@@ -848,23 +848,6 @@ pub async fn run_reduce(
             stage.rows = totals.rows;
             stage.bytes = totals.bytes;
         }
-        // Settled publication: a failed or unacknowledged publish is reconciled against the
-        // record, then settled by cancelling unless terminal (a cancellation refused because
-        // this seal is published is success); only if neither outcome can be established is
-        // it `OutcomeUnknown`, which is never cancelled.
-        match stages
-            .publish(&plan.execution_id, &plan.final_stage_id, &seal)
-            .await
-        {
-            Ok(()) => {}
-            Err(ExportError::OutcomeUnknown(reason)) => {
-                return Err(ReduceRunError::OutcomeUnknown {
-                    sealed: Box::new(sealed_reference(partial_seal, seal)),
-                    reason,
-                })
-            }
-            Err(e) => return Err(ReduceRunError::from_commit(e)),
-        }
         summary.final_stage.wall = stage_started.elapsed();
         summary.reducers = reducers;
         Ok::<_, ReduceRunError>((partial_seal, seal))
@@ -872,18 +855,33 @@ pub async fn run_reduce(
     .await;
     let (partial_seal, seal) = match outcome {
         Ok(seals) => seals,
-        // A publication whose outcome could not be established is reported, never cancelled
-        // again.
-        Err(e @ ReduceRunError::OutcomeUnknown { .. }) => return Err(e),
         Err(e) => {
-            // This run created the execution and it is not published (a publish that landed
-            // is settled as success above): cancel it so nothing of it can become visible.
+            // This run created the execution and nothing of it was published: cancel it so
+            // nothing of it can become visible.
             let _ = stages
                 .cancel(&plan.execution_id, &format!("reduce failed: {e}"))
                 .await;
             return Err(e);
         }
     };
+    // Publication settles its own outcome, as an export's does: a failed or unacknowledged
+    // publish is reconciled against the record (this seal published is success; any other
+    // terminal state is a definitive failure, with no cancellation attempt), and only while the
+    // record reads `Running` or cannot be read is it settled by cancelling; if neither outcome
+    // can be established it is `OutcomeUnknown`. Nothing after it cancels.
+    match stages
+        .publish(&plan.execution_id, &plan.final_stage_id, &seal)
+        .await
+    {
+        Ok(()) => {}
+        Err(ExportError::OutcomeUnknown(reason)) => {
+            return Err(ReduceRunError::OutcomeUnknown {
+                sealed: Box::new(sealed_reference(partial_seal, seal)),
+                reason,
+            })
+        }
+        Err(e) => return Err(ReduceRunError::from_commit(e)),
+    }
     summary.wall = started.elapsed();
     Ok((sealed_reference(partial_seal, seal), summary))
 }
