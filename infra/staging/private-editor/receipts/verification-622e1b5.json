@@ -1,0 +1,175 @@
+{
+  "schema": "axon.private-editor-staging-verification.v1",
+  "origin": "https://axon-private-editor-staging-msitlguas-daxis-tech.vercel.app",
+  "checks": {
+    "withoutDeploymentAccess": {
+      "index": 302,
+      "module": 302,
+      "plan": 401,
+      "stagingHealth": 302
+    },
+    "anonymousStorageStatus": [
+      403,
+      403
+    ],
+    "unauthenticatedBroker": {
+      "noSession": 401,
+      "forgedSession": 401,
+      "noOperatorKey": 401,
+      "wrongOperatorKey": 401
+    },
+    "snapshotScope": {
+      "laterCommit": 403,
+      "removedFile": 403,
+      "traversal": 403,
+      "changedPin": 403,
+      "changedName": 403,
+      "otherExecution": 403,
+      "inScopeHead": 200
+    },
+    "tableScope": {
+      "listedCommits": [
+        6,
+        7,
+        8
+      ],
+      "checkpoint": true,
+      "sidecar": true,
+      "laterReadable": [
+        {
+          "version": 7,
+          "bytes": 532,
+          "sha256": "d37f36419c4fe4ea41d1eeb5c563856694cdec476dbdf32fc1cfbbed64747cc5"
+        },
+        {
+          "version": 8,
+          "bytes": 163,
+          "sha256": "d3589581bb6fb75ec68bba7967e870596bcaa40fbc53590549088a986f6049ba"
+        }
+      ],
+      "literalPercentDataRange": 206,
+      "traversal": 403
+    },
+    "renewal": {
+      "approved": {
+        "firstGrantLifetimeMs": 8379,
+        "renewalStatus": 200,
+        "exactRetryStatus": 206,
+        "operations": [
+          {
+            "action": "plan",
+            "status": 200,
+            "generation": 1
+          },
+          {
+            "action": "range",
+            "status": 206,
+            "generation": 1,
+            "start": 0,
+            "end": 761
+          },
+          {
+            "action": "range",
+            "status": 403,
+            "generation": 1,
+            "code": "grant_expired",
+            "start": 0,
+            "end": 760
+          },
+          {
+            "action": "plan",
+            "status": 200,
+            "generation": 2
+          },
+          {
+            "action": "range",
+            "status": 206,
+            "generation": 2,
+            "start": 0,
+            "end": 760
+          }
+        ],
+        "layers": {
+          "broker": {
+            "requests": 5,
+            "requestBodyBytes": 128,
+            "responseBodyBytes": 2529
+          },
+          "storage": {
+            "requests": 2,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 1521
+          },
+          "cdn": null
+        }
+      },
+      "denied": {
+        "firstGrantLifetimeMs": 8415,
+        "renewalStatus": 403,
+        "exactRetryStatus": null,
+        "operations": [
+          {
+            "action": "plan",
+            "status": 200,
+            "generation": 1
+          },
+          {
+            "action": "range",
+            "status": 206,
+            "generation": 1,
+            "start": 0,
+            "end": 761
+          },
+          {
+            "action": "range",
+            "status": 403,
+            "generation": 1,
+            "code": "grant_expired",
+            "start": 0,
+            "end": 760
+          },
+          {
+            "action": "plan",
+            "status": 403,
+            "generation": 2
+          }
+        ],
+        "layers": {
+          "broker": {
+            "requests": 4,
+            "requestBodyBytes": 128,
+            "responseBodyBytes": 1295
+          },
+          "storage": {
+            "requests": 1,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 761
+          },
+          "cdn": null
+        }
+      }
+    },
+    "armOneShot": true,
+    "revokedSessionRejected": 401
+  },
+  "module": {
+    "path": "assets/delta-facade-26909a99f44e0a05.wasm.br",
+    "wireBytes": 5198389,
+    "wireSha256": "28ace3d8e80daa22d52897d9c0c4a94606ac1005039eff704ab3e58c3f4c19a1",
+    "decodedSha256": "26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a",
+    "cdnCache": "MISS"
+  },
+  "build": {
+    "sourceCommit": "f4b6516a33259a9b1806e24607df16cfaac8fbd6",
+    "manifestSha256": "ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a",
+    "verifiedPaths": 58
+  },
+  "deployment": {
+    "stagingCommit": "622e1b57b99ceee0789996fe9d52322af79db92e",
+    "authority": "mock_broker",
+    "oidcRoleStorageHead": 200
+  },
+  "fixtureRevision": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+  "fullName": "axon_staging.analytics.orders",
+  "verifiedAt": "2026-12-06T20:44:26.689Z"
+}
