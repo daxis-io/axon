@@ -314,3 +314,74 @@ fn inspectors_check_parts_against_their_entries() {
         spec().fingerprint()
     );
 }
+
+/// A part has one accepted byte form, and every value is checked against its field: the same
+/// rows written with another IPC alignment, an empty record batch, or a NULL in a non-nullable
+/// field are refused.
+#[test]
+fn one_byte_form_and_values_checked_against_the_schema() {
+    let spec = spec();
+    let header = RowExchangeHeaderV1::new(&spec, 1).to_json();
+    let schema = |spec: &RowExchangeSpecV3, header: String| {
+        arrow_schema::Schema::new_with_metadata(
+            exchange_schema(spec).fields().clone(),
+            std::collections::HashMap::from([(ROW_EXCHANGE_HEADER_KEY.to_string(), header)]),
+        )
+    };
+    let expected = Some(ExpectedPart {
+        spec: &spec,
+        partition: 1,
+    });
+    // The same rows at 8-byte alignment decode but are not the canonical (64-byte) encoding.
+    let options =
+        arrow_ipc::writer::IpcWriteOptions::try_new(8, false, arrow_ipc::MetadataVersion::V5)
+            .unwrap();
+    let mut w = arrow_ipc::writer::StreamWriter::try_new_with_options(
+        Vec::new(),
+        &schema(&spec, header.clone()),
+        options,
+    )
+    .unwrap();
+    w.write(&rows(1, 7)).unwrap();
+    w.finish().unwrap();
+    let aligned8 = Bytes::from(w.into_inner().unwrap());
+    assert_ne!(aligned8, encode_part(&spec, 1, &[rows(1, 7)]).unwrap());
+    assert!(corrupt(decode_part(&aligned8, expected)).contains("canonical"));
+    // An empty record batch between two others.
+    let with_empty = encode_part(
+        &spec,
+        1,
+        &[
+            rows(1, 2),
+            RecordBatch::new_empty(exchange_schema(&spec)),
+            rows(1, 2),
+        ],
+    )
+    .unwrap();
+    assert!(corrupt(decode_part(&with_empty, expected)).contains("empty record batch"));
+    // A NULL in a field the spec declares non-nullable.
+    let mut strict = spec.clone();
+    strict.fields[2].nullable = false;
+    let header = RowExchangeHeaderV1::new(&strict, 1).to_json();
+    let batch = rows(1, 3);
+    let mut values = batch.columns().to_vec();
+    values[2] = Arc::new(
+        Decimal128Array::from(vec![Some(1i128), None, Some(3)])
+            .with_precision_and_scale(10, 2)
+            .unwrap(),
+    );
+    let batch = RecordBatch::try_new(batch.schema(), values).unwrap();
+    let mut w =
+        arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema(&strict, header)).unwrap();
+    w.write(&batch).unwrap();
+    w.finish().unwrap();
+    let nulls = Bytes::from(w.into_inner().unwrap());
+    let message = corrupt(decode_part(
+        &nulls,
+        Some(ExpectedPart {
+            spec: &strict,
+            partition: 1,
+        }),
+    ));
+    assert!(message.contains("non-nullable"), "{message}");
+}

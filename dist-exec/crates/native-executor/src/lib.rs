@@ -4,7 +4,7 @@ use axon_scan_leaf::{
     SystemClock, TaskRejected, TaskRejectedV3,
 };
 use axon_scan_task::location::TableRoot;
-use axon_scan_task::v3::{OperatorSpecV3, OutputRootV3, TaskEnvelopeV3, TaskKindV3};
+use axon_scan_task::v3::{OperatorSpecV3, OutputKindV3, OutputRootV3, TaskEnvelopeV3, TaskKindV3};
 use axon_scan_task::{DecodeError, ScanTask};
 use axum::{
     extract::{Request, State},
@@ -432,9 +432,16 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
                 }
             };
         }
-        if let TaskKindV3::ScanToObjects { scan, .. } = &mut task.task {
+        let mut max_task_bytes = None;
+        if let TaskKindV3::ScanToObjects { scan, sink } = &mut task.task {
             scan.limits.deadline_ms = scan.limits.deadline_ms.min(remaining);
-            scan.limits.max_buffered_bytes = scan.limits.max_buffered_bytes.min(share);
+            if sink.output == OutputKindV3::RowExchange {
+                // A row exchange is never shrunk (its parts depend only on the task): the leaf
+                // refuses one over this share.
+                max_task_bytes = Some(share);
+            } else {
+                scan.limits.max_buffered_bytes = scan.limits.max_buffered_bytes.min(share);
+            }
         }
         let reader = ScopedReader {
             reader: &config.reader,
@@ -446,7 +453,10 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
             output.store.as_ref(),
             &output.root,
             &EpochClock,
-            ExportOptions::default(),
+            ExportOptions {
+                max_task_bytes,
+                ..ExportOptions::default()
+            },
         )
         .await
         {

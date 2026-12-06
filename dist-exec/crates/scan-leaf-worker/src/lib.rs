@@ -14,7 +14,7 @@ mod worker_impl {
         Bytes, Clock, ExportOptions, IoError, RangeFuture, RangeReader, TaskRejected,
         TaskRejectedV3,
     };
-    use axon_scan_task::v3::{TaskEnvelopeV3, TaskKindV3};
+    use axon_scan_task::v3::{OutputKindV3, TaskEnvelopeV3, TaskKindV3};
     use axon_scan_task::{DecodeError, ScanTask};
     use futures::StreamExt;
     use std::{ops::Range, rc::Rc};
@@ -236,12 +236,17 @@ mod worker_impl {
             Ok(remaining) => remaining,
             Err(rejection) => return reject(rejection),
         };
-        if let TaskKindV3::ScanToObjects { scan, .. } = &mut task.task {
+        let share = config.ceiling / config.concurrency as u64;
+        let mut max_task_bytes = None;
+        if let TaskKindV3::ScanToObjects { scan, sink } = &mut task.task {
             scan.limits.deadline_ms = clamp(scan.limits.deadline_ms, remaining);
-            scan.limits.max_buffered_bytes = clamp(
-                scan.limits.max_buffered_bytes,
-                config.ceiling / config.concurrency as u64,
-            );
+            if sink.output == OutputKindV3::RowExchange {
+                // A row exchange is never shrunk (its parts depend only on the task): the leaf
+                // refuses one over this share.
+                max_task_bytes = Some(share);
+            } else {
+                scan.limits.max_buffered_bytes = clamp(scan.limits.max_buffered_bytes, share);
+            }
         }
         let tables = match env.bucket("TABLES") {
             Ok(b) => b,
@@ -261,6 +266,7 @@ mod worker_impl {
             ExportOptions {
                 // `bytes.to_vec()` for the binding, then the binding's JavaScript copy.
                 upload_copies: 2,
+                max_task_bytes,
                 ..ExportOptions::default()
             },
         )

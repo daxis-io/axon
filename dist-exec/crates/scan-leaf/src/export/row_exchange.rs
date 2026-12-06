@@ -8,9 +8,14 @@
 //!
 //! [`decode_part`] trusts nothing a part says without checking it: the header (canonical, codec,
 //! a valid spec whose fingerprint is the declared one, the partition), the stream's schema
-//! against the spec's fields (names, types, nullability, no field metadata), the end-of-stream
-//! marker with nothing after it, at least one row, and **every row's coerced key against the
-//! part's partition**. Acceptance ([`RowExchangePartInspector`]) and the join both run it, so a
+//! against the spec's fields (names, types, nullability, no field metadata), every value against
+//! its field (Arrow's validation: offsets, UTF-8, and no NULL in a non-nullable field), no empty
+//! record batch, the end-of-stream marker with nothing after it, at least one row, **every row's
+//! coerced key against the part's partition**, and that the bytes are **the canonical
+//! encoding** of what they decode to (re-encoded by the sink's writer and compared, without
+//! buffering the copy), so a part has exactly one accepted byte form for its record batches.
+//! Rows are an unordered multiset: there is no ordering or uniqueness invariant within or across
+//! a task's parts beyond the manifest's (dense sequences, totals), which the consumer checks. Acceptance ([`RowExchangePartInspector`]) and the join both run it, so a
 //! wrong-partition row is refused before a winner is frozen and again before it is joined.
 use std::sync::Arc;
 
@@ -203,6 +208,9 @@ pub fn decode_part(bytes: &Bytes, expected: Option<ExpectedPart<'_>>) -> Result<
         let h = header
             .as_ref()
             .ok_or_else(|| corrupt("a record batch before the schema"))?;
+        if batch.num_rows() == 0 {
+            return Err(corrupt("an empty record batch"));
+        }
         check_rows_partition(&h.spec, &batch, h.partition, rows)?;
         rows = rows.saturating_add(batch.num_rows() as u64);
         batches.push(batch);
@@ -217,11 +225,69 @@ pub fn decode_part(bytes: &Bytes, expected: Option<ExpectedPart<'_>>) -> Result<
     if rows == 0 {
         return Err(corrupt("a part holds at least one row"));
     }
+    check_canonical(bytes, &header, &batches)?;
     Ok(DecodedPart {
         header,
         batches,
         rows,
     })
+}
+
+/// An `io::Write` that compares what is written with `expected`, allocating nothing.
+struct Compare<'a> {
+    expected: &'a [u8],
+    at: usize,
+    same: bool,
+}
+
+impl std::io::Write for Compare<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let end = self.at.saturating_add(buf.len());
+        if self.same && self.expected.get(self.at..end) != Some(buf) {
+            self.same = false;
+        }
+        self.at = end;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Re-encodes `batches` exactly as the sink does (the header in the schema metadata, one IPC
+/// message per batch, the end-of-stream marker) and compares the result with `bytes`.
+fn check_canonical(
+    bytes: &[u8],
+    header: &RowExchangeHeaderV1,
+    batches: &[RecordBatch],
+) -> Result<()> {
+    let schema = Schema::new_with_metadata(
+        exchange_schema(&header.spec).fields().clone(),
+        std::collections::HashMap::from([(ROW_EXCHANGE_HEADER_KEY.to_string(), header.to_json())]),
+    );
+    let compare = Compare {
+        expected: bytes,
+        at: 0,
+        same: true,
+    };
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(compare, &schema)
+        .map_err(|e| corrupt(format!("re-encoding: {e}")))?;
+    for batch in batches {
+        writer
+            .write(batch)
+            .map_err(|e| corrupt(format!("re-encoding: {e}")))?;
+    }
+    writer
+        .finish()
+        .map_err(|e| corrupt(format!("re-encoding: {e}")))?;
+    let compare = writer
+        .into_inner()
+        .map_err(|e| corrupt(format!("re-encoding: {e}")))?;
+    if !compare.same || compare.at != bytes.len() {
+        return Err(corrupt("the part is not in canonical encoding"));
+    }
+    Ok(())
 }
 
 /// Checks a part's stream schema: one metadata entry (the canonical header), and exactly the

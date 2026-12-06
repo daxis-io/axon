@@ -108,8 +108,6 @@ pub struct JoinOptions {
     pub join_concurrency: usize,
     /// New attempts (fences) after a retryable failure, per task.
     pub max_retries: u32,
-    /// Native exchange tasks run with at least this `max_buffered_bytes`.
-    pub native_max_buffered_bytes: u64,
     /// The execution deadline, from the start of the run: 1 ms through
     /// [`MAX_EXPORT_DEADLINE_MS`] (seven days), as for an export.
     pub deadline_ms: u64,
@@ -127,7 +125,6 @@ impl Default for JoinOptions {
             max_concurrency: 8,
             join_concurrency: 4,
             max_retries: 2,
-            native_max_buffered_bytes: 256 << 20,
             deadline_ms: 600_000,
             lease_ms: 120_000,
             faults: JoinFaults::default(),
@@ -575,7 +572,8 @@ impl Run<'_> {
             lose_first: f.lose_first_answer.contains(&task_id),
             kill_first: false,
         };
-        let native_floor = self.options.native_max_buffered_bytes;
+        // The envelope is the plan's, unchanged: its buffer is fixed by placement at planning,
+        // so every attempt (on any executor) writes the same bytes.
         let report = self
             .drive(
                 &stage.stage_id,
@@ -584,16 +582,8 @@ impl Run<'_> {
                 Some(side),
                 faults,
                 |fence, invocation| {
-                    let mut envelope = plan
-                        .exchange_envelope(side, index, fence, invocation, self.deadline_at_ms)
-                        .map_err(|e| JoinRunError::Invalid(e.to_string()))?;
-                    if placement == Placement::Native {
-                        if let TaskKindV3::ScanToObjects { scan, .. } = &mut envelope.task {
-                            scan.limits.max_buffered_bytes =
-                                scan.limits.max_buffered_bytes.max(native_floor);
-                        }
-                    }
-                    Ok(envelope)
+                    plan.exchange_envelope(side, index, fence, invocation, self.deadline_at_ms)
+                        .map_err(|e| JoinRunError::Invalid(e.to_string()))
                 },
             )
             .await?;

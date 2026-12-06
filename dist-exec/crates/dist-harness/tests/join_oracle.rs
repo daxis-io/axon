@@ -1291,7 +1291,17 @@ async fn a_retried_exchange_task_writes_byte_identical_parts() {
     let reader =
         |uri: &str| axon_scan_leaf::ObjectStoreRangeReader::new(table_store(uri), "file:///");
     let mut attempts = Vec::new();
-    for (fence, invocation) in [(1, "a"), (2, "b")] {
+    // The same task under two executors' options (no caps; a Worker-like store with two
+    // upload copies and generous caps): the plan fixed its buffer, so the bytes are the same.
+    let generous = axon_scan_leaf::ExportOptions {
+        upload_copies: 2,
+        max_task_bytes: Some(1 << 30),
+        max_sink_bytes: Some(1 << 30),
+    };
+    for (fence, invocation, options) in [
+        (1, "a", axon_scan_leaf::ExportOptions::default()),
+        (2, "b", generous),
+    ] {
         let envelope = plan
             .exchange_envelope(JoinSideV3::Left, 0, fence, invocation, u64::MAX / 2)
             .unwrap();
@@ -1301,7 +1311,7 @@ async fn a_retried_exchange_task_writes_byte_identical_parts() {
             out.0.as_ref(),
             &out.1,
             &axon_scan_leaf::EpochClock,
-            axon_scan_leaf::ExportOptions::default(),
+            options,
         )
         .await
         .unwrap();
@@ -1330,6 +1340,59 @@ async fn a_retried_exchange_task_writes_byte_identical_parts() {
         attempts[0], attempts[1],
         "a retried exchange task rewrites identical parts"
     );
+    // The plan fixed the task's buffer by placement (a Worker task at most 16 MiB).
+    let task = &plan.stage(JoinSideV3::Left).tasks[0];
+    assert_eq!(task.placement, axon_scan_coordinator::Placement::Leaf);
+    assert_eq!(task.scan.limits.max_buffered_bytes, 16 << 20);
+    // An executor whose share (or sink cap) is below the task's budget refuses it, typed, and
+    // writes nothing, rather than shrinking it into other bytes.
+    for (fence, options) in [
+        (
+            3,
+            axon_scan_leaf::ExportOptions {
+                max_task_bytes: Some(8 << 20),
+                ..axon_scan_leaf::ExportOptions::default()
+            },
+        ),
+        (
+            4,
+            axon_scan_leaf::ExportOptions {
+                max_sink_bytes: Some(4 << 20),
+                ..axon_scan_leaf::ExportOptions::default()
+            },
+        ),
+    ] {
+        let envelope = plan
+            .exchange_envelope(JoinSideV3::Left, 0, fence, "c", u64::MAX / 2)
+            .unwrap();
+        let outcome = axon_scan_leaf::execute_scan_to_objects(
+            &envelope,
+            &reader(&left),
+            out.0.as_ref(),
+            &out.1,
+            &axon_scan_leaf::EpochClock,
+            options,
+        )
+        .await
+        .unwrap();
+        let error = outcome.result.outcome.unwrap_err();
+        assert_eq!(
+            error.kind,
+            LeafErrorKindV1::LimitExceeded,
+            "{}",
+            error.message
+        );
+        assert!(
+            error.message.contains("refused rather than shrunk"),
+            "{}",
+            error.message
+        );
+        let prefix = OutputRootV3::parse(&plan.output_root)
+            .unwrap()
+            .attempt_prefix(&envelope.identity)
+            .unwrap();
+        assert!(out.0.list(&prefix).await.unwrap().is_empty());
+    }
 }
 
 #[tokio::test]

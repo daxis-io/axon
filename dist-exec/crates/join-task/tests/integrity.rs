@@ -526,3 +526,45 @@ async fn over_budget_build_sides_fail_typed_without_a_receipt() {
     assert_eq!(kind, LeafErrorKindV1::LimitExceeded);
     assert!(message.contains("memory pool"), "{message}");
 }
+
+/// Read budgets are caps, not corruption: a part over `max_part_bytes` is refused before it is
+/// read, and the seals, receipts and pages are reserved at three times their declared size
+/// before they are read, so a buffer that cannot hold them fails typed, with no receipt.
+#[tokio::test(flavor = "multi_thread")]
+async fn read_budgets_are_typed_caps() {
+    let l = part(&left(), left_rows(&keys(PARTITION, 400, 1)));
+    let r = part(&right(), right_rows(&keys(PARTITION, 400, 1)));
+    let small_part = l.bytes.len() as u64 / 2;
+    let case_p = case(
+        "part-budget",
+        vec![l],
+        vec![r],
+        HashJoinLimitsV3 {
+            max_part_bytes: small_part,
+            ..limits()
+        },
+    )
+    .await;
+    let (kind, message) = run(&case_p).await.expect_err("refused");
+    assert_eq!(kind, LeafErrorKindV1::LimitExceeded, "{message}");
+    assert!(message.contains("over max_part_bytes"), "{message}");
+    // A buffer below three times the seals' declared size.
+    let l = part(&left(), left_rows(&keys(PARTITION, 4, 1)));
+    let r = part(&right(), right_rows(&keys(PARTITION, 4, 1)));
+    let case_d = case(
+        "doc-budget",
+        vec![l],
+        vec![r],
+        HashJoinLimitsV3 {
+            max_buffered_bytes: 1024,
+            ..limits()
+        },
+    )
+    .await;
+    let (kind, message) = run(&case_d).await.expect_err("refused");
+    assert_eq!(kind, LeafErrorKindV1::LimitExceeded, "{message}");
+    assert!(
+        message.contains("seal") || message.contains("receipt"),
+        "{message}"
+    );
+}

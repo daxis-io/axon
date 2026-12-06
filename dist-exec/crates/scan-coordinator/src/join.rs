@@ -61,6 +61,11 @@ pub const DEFAULT_JOIN_OUTPUT_ROWS: u64 = 1 << 32;
 pub const DEFAULT_JOIN_OUTPUT_BYTES: u64 = 64 << 30;
 /// The default accounting bound of a join's output path.
 pub const DEFAULT_JOIN_BUFFERED_BYTES: u64 = 256 << 20;
+/// The default `max_buffered_bytes` of an exchange task placed on a Worker (at most): the
+/// Worker's default per-task share (16 MiB `MAX_BUFFERED_BYTES`, one scan at a time).
+pub const DEFAULT_EXCHANGE_LEAF_BUFFERED_BYTES: u64 = 16 << 20;
+/// The default `max_buffered_bytes` of an exchange task placed natively (at least).
+pub const DEFAULT_EXCHANGE_NATIVE_BUFFERED_BYTES: u64 = 128 << 20;
 
 /// How a distributed join is planned.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +94,13 @@ pub struct JoinSpec {
     pub join: Option<HashJoinLimitsV3>,
     /// `None`: 4 MiB for Worker tasks, 32 MiB for native tasks and joins.
     pub part_target_bytes: Option<u64>,
+    /// An exchange task's `max_buffered_bytes` is fixed in the plan by its placement: at most
+    /// `leaf_max_buffered_bytes` on a Worker, at least `native_max_buffered_bytes` natively
+    /// (starting from the request's). Executors never shrink an exchange task (its parts depend
+    /// only on the task, so a retry rewrites identical bytes anywhere); one whose share is
+    /// smaller refuses it with `LimitExceeded`.
+    pub leaf_max_buffered_bytes: u64,
+    pub native_max_buffered_bytes: u64,
 }
 
 impl JoinSpec {
@@ -120,6 +132,8 @@ impl JoinSpec {
             },
             join: None,
             part_target_bytes: None,
+            leaf_max_buffered_bytes: DEFAULT_EXCHANGE_LEAF_BUFFERED_BYTES,
+            native_max_buffered_bytes: DEFAULT_EXCHANGE_NATIVE_BUFFERED_BYTES,
         }
     }
 
@@ -496,13 +510,24 @@ async fn plan_side(
     };
     let mut tasks = Vec::with_capacity(plan.tasks.len());
     for planned in plan.tasks {
-        let scan = match planned.task {
+        let mut scan = match planned.task {
             ScanTask::V1(task) => as_v2(task, &limits),
             ScanTask::V2(_) => {
                 return Err(PlanError::Internal(
                     "a row plan produced a version 2 task".into(),
                 ))
             }
+        };
+        // The task's buffer is fixed here, by placement: executors refuse rather than shrink it.
+        scan.limits.max_buffered_bytes = match planned.placement {
+            Placement::Leaf => scan
+                .limits
+                .max_buffered_bytes
+                .min(spec.leaf_max_buffered_bytes),
+            Placement::Native => scan
+                .limits
+                .max_buffered_bytes
+                .max(spec.native_max_buffered_bytes),
         };
         tasks.push(ExchangeTask {
             sink: sink(planned.placement),

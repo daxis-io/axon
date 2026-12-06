@@ -87,6 +87,12 @@ pub struct ExportOptions {
     /// part's buffer), 2 for the Worker's R2 binding (a Rust copy handed to JavaScript and the
     /// JavaScript copy the binding uploads).
     pub upload_copies: u64,
+    /// The executor's per-task buffer share. A row exchange task is never shrunk to it: its
+    /// parts must depend only on the task (a retried task rewrites identical bytes on any
+    /// executor), so one whose `max_buffered_bytes` exceeds the share, or whose sink budget
+    /// (`max_buffered_bytes / 2`) exceeds `max_sink_bytes`, is refused with `LimitExceeded`.
+    /// Executors clamp other tasks themselves before the call.
+    pub max_task_bytes: Option<u64>,
 }
 
 /// What one export invocation did. Not part of the contract: executors report it out of band
@@ -336,6 +342,27 @@ async fn run(
         return Err(LeafError::unsupported(
             "Arrow IPC exchange sinks are not supported by this executor",
         ));
+    }
+    if sink.output == OutputKindV3::RowExchange {
+        // Every budget-dependent choice (decoded batch sizes, slices, flushes, part boundaries)
+        // sees the task's own `max_buffered_bytes`: an executor that cannot provide it refuses
+        // the task rather than shrinking it, so its bytes depend on the task alone.
+        let budget = scan.limits.max_buffered_bytes;
+        if let Some(share) = options.max_task_bytes.filter(|share| *share < budget) {
+            return Err(LeafError::limit(format!(
+                "the row exchange task needs max_buffered_bytes {budget}, over this executor's \
+                 per-task share of {share} (exchange parts depend only on the task, so it is \
+                 refused rather than shrunk)"
+            )));
+        }
+        if let Some(cap) = options.max_sink_bytes.filter(|cap| *cap < budget / 2) {
+            return Err(LeafError::limit(format!(
+                "the row exchange task's sink budget of {} bytes is over this executor's sink \
+                 cap of {cap} (exchange parts depend only on the task, so it is refused rather \
+                 than shrunk)",
+                budget / 2
+            )));
+        }
     }
     let root = check_sink_root(sink, authorized, &scan.table.root_uri)?;
     // Part keys are fixed-width under the invocation's prefix: the manifest is charged by it.

@@ -63,8 +63,8 @@ use axon_scan_leaf::export::{
 use axon_scan_leaf::{Clock, LeafError, TaskRejectedV3};
 use axon_scan_task::v3::{
     CompletionReceiptRefV3, HashJoinLimitsV3, HashJoinSpecV3, JoinKeyTypeV3, JoinSideV3,
-    OperatorSpecV3, OutputKindV3, OutputRootV3, RowExchangeSpecV3, SealedInputRefV3, SinkSpecV3,
-    TaskEnvelopeV3, TaskKindV3, TaskOutputV3, TaskResultV3, CONTRACT_VERSION_V3,
+    ObjectRefV3, OperatorSpecV3, OutputKindV3, OutputRootV3, RowExchangeSpecV3, SealedInputRefV3,
+    SinkSpecV3, TaskEnvelopeV3, TaskKindV3, TaskOutputV3, TaskResultV3, CONTRACT_VERSION_V3,
 };
 use axon_scan_task::{LeafErrorKindV1, LeafErrorV1};
 use datafusion::common::{JoinType, NullEquality};
@@ -89,6 +89,10 @@ use tokio::sync::mpsc;
 pub const CHANNEL_BATCHES: usize = 2;
 /// Reserved for the manifest pages the output writer buffers.
 const MANIFEST_PAGE_RESERVE: u64 = 1 << 20;
+/// Reading a protocol document (an input's seal, a winner's receipt, a manifest page) holds at
+/// most this many times its declared size: its bytes and the decoded document. Reserved before
+/// the document is read (as the reducer does).
+pub const DOCUMENT_DECODE_FACTOR: u64 = 3;
 
 /// Test-only fault injection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -243,6 +247,10 @@ fn limit(message: impl Into<String>) -> LeafError {
 }
 
 fn consume_error(e: ConsumeError) -> LeafError {
+    if let ConsumeError::TooLarge { .. } = e {
+        // A verified object over the join's read budget is a cap, not corruption.
+        return limit(format!("sealed input: {e}"));
+    }
     if e.is_structural() {
         error(LeafErrorKindV1::Corrupt, format!("sealed input: {e}"))
     } else {
@@ -441,11 +449,20 @@ struct Input<'a> {
     reference: &'a SealedInputRefV3,
 }
 
-/// The output path's held bytes, shared by the probe reader and the output writer (one task,
-/// polled together).
+/// What the join accounts against `limits.max_buffered_bytes`, shared by both input readers and
+/// the output writer (one task, polled together): everything outside DataFusion's pool.
 #[derive(Default)]
 struct Held {
-    /// The probe parts in flight (two at most).
+    /// Both inputs' seals, held for the whole join (declared sizes).
+    seals: AtomicU64,
+    /// Each reader's current receipt and manifest page (declared sizes).
+    build_docs: AtomicU64,
+    probe_docs: AtomicU64,
+    /// The build part being verified and handed over (twice its size: the part and the
+    /// canonical re-encoding's transient), until DataFusion's pool holds its batches.
+    build: AtomicU64,
+    /// The probe parts in flight: the previous part's batches next to the current part, which
+    /// counts twice while it is verified.
     probe: AtomicU64,
     /// The joined batch being encoded, the encoder, the manifest reserve and the receipt.
     output: AtomicU64,
@@ -453,19 +470,63 @@ struct Held {
 }
 
 impl Held {
+    fn total(&self) -> u64 {
+        let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let documents = load(&self.seals)
+            .saturating_add(load(&self.build_docs))
+            .saturating_add(load(&self.probe_docs))
+            .saturating_mul(DOCUMENT_DECODE_FACTOR);
+        documents
+            .saturating_add(load(&self.build))
+            .saturating_add(load(&self.probe))
+            .saturating_add(load(&self.output))
+    }
+
     fn check(&self, what: &str, max: u64) -> Result<(), LeafError> {
-        let probe = self.probe.load(Ordering::Relaxed);
-        let output = self.output.load(Ordering::Relaxed);
-        let total = probe.saturating_add(output);
+        let total = self.total();
         if total > max {
             return Err(limit(format!(
-                "{what} would hold {total} bytes (probe parts {probe}, output {output}), over \
+                "{what} would hold {total} accounted bytes (documents at \
+                 {DOCUMENT_DECODE_FACTOR}x their size, the parts in flight and the output), over \
                  max_buffered_bytes {max}"
             )));
         }
         self.peak.fetch_max(total, Ordering::Relaxed);
         Ok(())
     }
+
+    /// Reserves a receipt or manifest page a cursor is about to read in `slot` (the receipt
+    /// and its current page), refusing it as `TooLarge` when it does not fit.
+    fn reserve_document(
+        &self,
+        slot: &AtomicU64,
+        receipt: &mut u64,
+        what: &'static str,
+        object: &ObjectRefV3,
+        max: u64,
+    ) -> Result<(), ConsumeError> {
+        let documents = if what == "receipt" {
+            *receipt = object.bytes;
+            object.bytes
+        } else {
+            receipt.saturating_add(object.bytes)
+        };
+        slot.store(documents, Ordering::Relaxed);
+        self.check(&format!("reading a {what}"), max)
+            .map_err(|_| ConsumeError::TooLarge {
+                what,
+                key: object.key.clone(),
+                limit: max,
+                size: self.total(),
+            })
+    }
+}
+
+/// Which input a reader feeds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Build,
+    Probe,
 }
 
 struct Joiner<'a> {
@@ -554,23 +615,30 @@ impl Joiner<'_> {
             spec: spec.side(probe_side),
             reference: input(probe_side)?,
         };
-        let build_sealed = self.open(&build, &limits).await?;
-        let probe_sealed = self.open(&probe, &limits).await?;
+        let held = Held::default();
+        let build_sealed = self.open(&build, &limits, &held).await?;
+        let probe_sealed = self.open(&probe, &limits, &held).await?;
         // Admission: the build partition's size from its manifests alone.
-        self.admit(&build_sealed, &limits).await?;
+        self.admit(&build_sealed, &limits, &held).await?;
         self.check_deadline()?;
-        self.join(
-            spec,
-            partition,
-            sink,
-            &out_schema,
-            &fingerprint,
-            &limits,
-            (&build, &build_sealed),
-            (&probe, &probe_sealed),
-            metrics,
-        )
-        .await
+        let receipt = self
+            .join(
+                spec,
+                partition,
+                sink,
+                &out_schema,
+                &fingerprint,
+                &limits,
+                (&build, &build_sealed),
+                (&probe, &probe_sealed),
+                &held,
+                metrics,
+            )
+            .await;
+        metrics.peak_buffered_bytes = metrics
+            .peak_buffered_bytes
+            .max(held.peak.load(Ordering::Relaxed));
+        receipt
     }
 
     /// Opens one input bound to its partition and checks that it is a row exchange of its
@@ -579,8 +647,17 @@ impl Joiner<'_> {
         &'s self,
         input: &Input<'_>,
         limits: &HashJoinLimitsV3,
+        held: &Held,
     ) -> Result<Sealed<'s>, LeafError> {
         let id = &self.task.identity;
+        // The seal (every winner, up to the document ceiling) is read and decoded when the input
+        // opens and held for the whole join: reserved from its declared size before it is read.
+        held.seals
+            .fetch_add(input.reference.seal.bytes, Ordering::Relaxed);
+        held.check(
+            &format!("opening the {} input's seal", input.name),
+            limits.max_buffered_bytes,
+        )?;
         let sealed = SealedInput::open_with(
             self.store,
             input.reference,
@@ -612,11 +689,27 @@ impl Joiner<'_> {
 
     /// Declines, before any part is read, a build partition whose manifest entries add up to
     /// more than `max_build_bytes`.
-    async fn admit(&self, build: &Sealed<'_>, limits: &HashJoinLimitsV3) -> Result<(), LeafError> {
+    async fn admit(
+        &self,
+        build: &Sealed<'_>,
+        limits: &HashJoinLimitsV3,
+        held: &Held,
+    ) -> Result<(), LeafError> {
         let mut cursor = build.parts();
         let mut bytes = 0u64;
         let mut parts = 0u64;
-        while let Some(part) = cursor.next().await.map_err(consume_error)? {
+        let mut receipt = 0u64;
+        let max = limits.max_buffered_bytes;
+        loop {
+            // Every receipt and manifest page is reserved from its declared size before it is
+            // read.
+            let next = cursor
+                .next_budgeted(|what, object| {
+                    held.reserve_document(&held.build_docs, &mut receipt, what, object, max)
+                })
+                .await
+                .map_err(consume_error)?;
+            let Some(part) = next else { break };
             bytes = bytes.saturating_add(part.entry().bytes);
             parts += 1;
             if bytes > limits.max_build_bytes {
@@ -628,6 +721,7 @@ impl Joiner<'_> {
                 )));
             }
         }
+        held.build_docs.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -640,9 +734,16 @@ impl Joiner<'_> {
         input: &Input<'_>,
         sealed: &Sealed<'_>,
         sender: mpsc::Sender<BatchResult>,
-        held: Option<(&Held, u64)>,
+        role: Role,
+        held: &Held,
+        limits: &HashJoinLimitsV3,
         failed: &AtomicBool,
     ) -> Result<SideMetrics, LeafError> {
+        let max = limits.max_buffered_bytes;
+        let docs = match role {
+            Role::Build => &held.build_docs,
+            Role::Probe => &held.probe_docs,
+        };
         let mut metrics = SideMetrics::default();
         let mut sender = Some(sender);
         let outcome = async {
@@ -650,13 +751,22 @@ impl Joiner<'_> {
             let mut ledger: HashSet<String> = HashSet::new();
             let mut tasks: HashSet<String> = HashSet::new();
             let mut previous = 0u64;
+            let mut receipt = 0u64;
             let mut cursor = sealed.parts();
             loop {
                 if failed.load(Ordering::Relaxed) {
                     return Ok(());
                 }
                 self.check_deadline()?;
-                let Some(part) = cursor.next().await.map_err(consume_error)? else {
+                // Every receipt and manifest page is reserved from its declared size before it
+                // is read; a page's entries stay buffered until they are yielded.
+                let next = cursor
+                    .next_budgeted(|what, object| {
+                        held.reserve_document(docs, &mut receipt, what, object, max)
+                    })
+                    .await
+                    .map_err(consume_error)?;
+                let Some(part) = next else {
                     break;
                 };
                 let entry = part.entry().clone();
@@ -667,12 +777,23 @@ impl Joiner<'_> {
                     ));
                 }
                 tasks.insert(part.task_id().to_string());
-                if let Some((held, max)) = held {
-                    // The previous part's batches may still be in flight next to this one.
-                    held.probe
-                        .store(previous.saturating_add(entry.bytes), Ordering::Relaxed);
-                    held.check("reading a probe part", max)?;
+                // A verified part over the read budget is a cap, refused before it is read.
+                if entry.bytes > limits.max_part_bytes {
+                    return Err(limit(format!(
+                        "{} part {} has {} bytes, over max_part_bytes {}",
+                        input.name, entry.key, entry.bytes, limits.max_part_bytes
+                    )));
                 }
+                // The part counts twice while it is verified (its bytes and the canonical
+                // re-encoding's transient); a probe part's predecessor may still be in flight.
+                let reading = entry.bytes.saturating_mul(2);
+                match role {
+                    Role::Build => held.build.store(reading, Ordering::Relaxed),
+                    Role::Probe => held
+                        .probe
+                        .store(previous.saturating_add(reading), Ordering::Relaxed),
+                }
+                held.check(&format!("reading a {} part", input.name), max)?;
                 let bytes = sealed
                     .read_part(&part, &inspector)
                     .await
@@ -702,6 +823,10 @@ impl Joiner<'_> {
                 metrics.parts += 1;
                 metrics.bytes += bytes.len() as u64;
                 metrics.rows += decoded.rows;
+                if role == Role::Probe {
+                    held.probe
+                        .store(previous.saturating_add(entry.bytes), Ordering::Relaxed);
+                }
                 previous = entry.bytes;
                 for batch in decoded.batches {
                     if let Some(tx) = &sender {
@@ -712,7 +837,12 @@ impl Joiner<'_> {
                         }
                     }
                 }
+                if role == Role::Build {
+                    // Handed over: DataFusion's pool holds the build batches now.
+                    held.build.store(0, Ordering::Relaxed);
+                }
             }
+            docs.store(0, Ordering::Relaxed);
             metrics.tasks = tasks.len() as u64;
             Ok(())
         }
@@ -744,6 +874,7 @@ impl Joiner<'_> {
         limits: &HashJoinLimitsV3,
         (build, build_sealed): (&Input<'_>, &Sealed<'_>),
         (probe, probe_sealed): (&Input<'_>, &Sealed<'_>),
+        held: &Held,
         metrics: &mut JoinMetrics,
     ) -> Result<CompletionReceiptRefV3, LeafError> {
         let pool = Arc::new(PeakPool {
@@ -786,7 +917,6 @@ impl Joiner<'_> {
                 )
                 .with_runtime(runtime),
         );
-        let held = Held::default();
         let failed = AtomicBool::new(false);
         let mut writer = AttemptWriter::new(
             self.store,
@@ -798,12 +928,22 @@ impl Joiner<'_> {
             },
         )
         .map_err(|e| error(e.kind(), e.to_string()))?;
-        let build_fut = self.feed(build, build_sealed, build_tx, None, &failed);
+        let build_fut = self.feed(
+            build,
+            build_sealed,
+            build_tx,
+            Role::Build,
+            held,
+            limits,
+            &failed,
+        );
         let probe_fut = self.feed(
             probe,
             probe_sealed,
             probe_tx,
-            Some((&held, limits.max_buffered_bytes)),
+            Role::Probe,
+            held,
+            limits,
             &failed,
         );
         let output = async {
@@ -815,7 +955,7 @@ impl Joiner<'_> {
                     sink,
                     fingerprint,
                     limits,
-                    &held,
+                    held,
                     &mut writer,
                     metrics,
                 )
@@ -828,9 +968,6 @@ impl Joiner<'_> {
         let (build_result, probe_result, output_result) =
             futures::join!(build_fut, probe_fut, output);
         metrics.peak_pool_bytes = pool.peak.load(Ordering::Relaxed) as u64;
-        metrics.peak_buffered_bytes = metrics
-            .peak_buffered_bytes
-            .max(held.peak.load(Ordering::Relaxed));
         // An input failure is the cause of any join failure it provoked.
         let build_metrics = build_result?;
         let probe_metrics = probe_result?;
