@@ -627,7 +627,7 @@ pub enum OperatorSpecV3 {
     /// `partition`. Native placement only: a Worker refuses it with a typed `UnsupportedFeature`
     /// error.
     HashJoin {
-        spec: HashJoinSpecV3,
+        spec: Box<HashJoinSpecV3>,
         partition: u32,
         limits: HashJoinLimitsV3,
     },

@@ -231,7 +231,7 @@ fn hash_join_task() -> TaskEnvelopeV3 {
                 },
             },
             operator: OperatorSpecV3::HashJoin {
-                spec,
+                spec: Box::new(spec),
                 partition: 3,
                 limits: limits(),
             },
@@ -326,7 +326,9 @@ fn row_exchange_specs_validate_and_fingerprint_everything() {
         s.key_columns = vec!["amount".into()];
         s.routing.key_types = vec![JoinKeyTypeV3::Int64];
     }));
-    bad(with(|s| s.key_columns = vec!["region".into(), "region".into()]));
+    bad(with(|s| {
+        s.key_columns = vec!["region".into(), "region".into()]
+    }));
     bad(with(|s| s.key_columns.clear()));
     // Fields: unique names, valid types, 1..=256 of them.
     bad(with(|s| s.fields[2].name = "customer".into()));
@@ -450,7 +452,10 @@ fn row_exchange_sinks_need_rows_and_hash_partitioning() {
         Err(ValidationErrorV3::ColumnNotProjected(_))
     ));
     // Codec and key derivation.
-    assert_eq!(OutputKindV3::RowExchange.codec(), PartCodecV3::RowExchangeV1);
+    assert_eq!(
+        OutputKindV3::RowExchange.codec(),
+        PartCodecV3::RowExchangeV1
+    );
     let key = root()
         .part(&identity("left", "t"), 5, 7, PartCodecV3::RowExchangeV1)
         .unwrap()
@@ -541,8 +546,7 @@ fn hash_join_operator_rules() {
         }
     }));
     refused(with(|t| {
-        if let PartitionSchemeV3::Hash { num_partitions, .. } =
-            &mut parts(t).3.partitioning.scheme
+        if let PartitionSchemeV3::Hash { num_partitions, .. } = &mut parts(t).3.partitioning.scheme
         {
             *num_partitions = 16;
         }

@@ -100,7 +100,9 @@ impl RowRoutingV3 {
             return bad("routing needs 1..=32 key columns");
         }
         if !(1..=MAX_OUTPUT_PARTITIONS).contains(&self.num_partitions) {
-            return Err(ValidationErrorV3::InvalidPartitionCount(self.num_partitions));
+            return Err(ValidationErrorV3::InvalidPartitionCount(
+                self.num_partitions,
+            ));
         }
         Ok(())
     }
