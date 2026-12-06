@@ -25,7 +25,7 @@ use axon_scan_task::v3::TaskIdentityV3;
 use axon_scan_task::v3::{
     HashJoinSpecV3, JoinSideV3, ObjectRefV3, OperatorSpecV3, PlannedTaskV3, ProbeSplitV3,
     SealedInputRefV3, StagePlanV3, TaskEnvelopeV3, TaskKindV3, CONTRACT_VERSION_V3,
-    MAX_PROBE_SPLITS_V3,
+    MAX_PROBE_SPLITS_V3, MAX_STAGE_TASKS_V3,
 };
 
 use crate::{JoinPlan, PlanError};
@@ -132,7 +132,38 @@ impl JoinPlan {
             splits: BTreeMap::new(),
             hot_probe: Vec::new(),
         };
-        for join in &self.joins {
+        // One sub-task per `max_probe_bytes` of probe, at most one per probe part and
+        // `max_splits` per partition.
+        let wanted: Vec<u64> = self
+            .joins
+            .iter()
+            .map(|join| {
+                let load = probe
+                    .get(join.partition as usize)
+                    .copied()
+                    .unwrap_or_default();
+                if load.bytes <= self.skew.max_probe_bytes {
+                    return 1;
+                }
+                load.bytes
+                    .div_ceil(self.skew.max_probe_bytes)
+                    .min(load.parts)
+                    .min(u64::from(self.skew.max_splits))
+                    .max(1)
+            })
+            .collect();
+        // The stage holds at most MAX_STAGE_TASKS_V3 tasks: when the extra sub-tasks would pass
+        // it, every split partition's extra share is scaled down alike (deterministically).
+        let room = (MAX_STAGE_TASKS_V3 as u64).saturating_sub(self.joins.len() as u64);
+        let extra: u64 = wanted.iter().map(|w| w - 1).sum();
+        let scaled = |w: u64| {
+            if extra <= room {
+                w
+            } else {
+                1 + (w - 1) * room / extra
+            }
+        };
+        for (join, wanted) in self.joins.iter().zip(&wanted) {
             let load = probe
                 .get(join.partition as usize)
                 .copied()
@@ -146,9 +177,7 @@ impl JoinPlan {
                 continue;
             }
             layout.hot_probe.push(join.partition);
-            // One sub-task per `max_probe_bytes` of probe, at most one per probe part.
-            let wanted = load.bytes.div_ceil(self.skew.max_probe_bytes);
-            let count = wanted.min(load.parts).min(u64::from(self.skew.max_splits)) as u32;
+            let count = scaled(*wanted) as u32;
             if count < 2 {
                 layout.units.push(JoinUnit {
                     task_id: join.task_id.clone(),

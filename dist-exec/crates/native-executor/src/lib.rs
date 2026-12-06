@@ -385,7 +385,8 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
             let mut pool = share - share / 4;
             if let OperatorSpecV3::BroadcastJoin { probe, .. } = operator {
                 probe.limits.deadline_ms = probe.limits.deadline_ms.min(remaining);
-                probe.limits.max_buffered_bytes = probe.limits.max_buffered_bytes.min(share / 4);
+                probe.limits.max_buffered_bytes =
+                    probe.limits.max_buffered_bytes.min((share / 4).max(1));
                 pool -= share / 4;
             }
             task.deadline_at_ms = task.deadline_at_ms.min(lease_end);
