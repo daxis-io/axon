@@ -108,7 +108,7 @@ pub struct OrderBySpec {
     /// The cap of `offset + k` at admission ([`PlanError::InvalidTopK`] beyond it).
     pub max_top_k_rows: u64,
     /// The stage 1 exchange's routing column (an integer or string column of the projection);
-    /// `None` takes the first one.
+    /// `None` takes the first projected integer or string column, whatever its position.
     pub routing_column: Option<String>,
     pub scan_stage_id: String,
     pub sort_stage_id: String,
@@ -858,14 +858,13 @@ pub async fn plan_order_by(
     limits
         .validate()
         .map_err(|e| invalid(format!("sort limits: {e}")))?;
-    // The routing column: the requested one, else the first projected column; it must be an
-    // integer or string column. With one partition every row routes to partition 0: the column
-    // only satisfies the row exchange's routing.
-    let routing = spec
-        .routing_column
-        .clone()
-        .or_else(|| request.projection.first().cloned())
-        .ok_or_else(|| invalid("ORDER BY needs a projection".into()))?;
+    // The routing column: the requested one, else the first projected integer or string column
+    // (`plan_side` picks it). With one partition every row routes to partition 0: the column only
+    // satisfies the row exchange's routing.
+    if request.projection.is_empty() {
+        return Err(invalid("ORDER BY needs a projection".into()));
+    }
+    let routing: Vec<String> = spec.routing_column.iter().cloned().collect();
     let join = exchange_spec(
         &spec.output_root,
         1,
@@ -879,7 +878,7 @@ pub async fn plan_order_by(
         request,
         "input",
         &spec.scan_stage_id,
-        std::slice::from_ref(&routing),
+        &routing,
         &join,
         &output,
         // Every sort task reads one exchange within its planned buffer.
@@ -890,7 +889,8 @@ pub async fn plan_order_by(
         PlanError::UnsupportedJoinKey { column, reason, .. } => PlanError::UnsupportedSortKey {
             column,
             reason: format!(
-                "the exchange of an ORDER BY routes on a projected integer or string column                  (set routing_column): {reason}"
+                "the exchange of an ORDER BY routes on a projected integer or string column \
+                 (project one, or set routing_column): {reason}"
             ),
         },
         other => other,

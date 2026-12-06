@@ -1765,3 +1765,278 @@ async fn default_settings_read_a_native_exchange_of_narrow_rows() {
     );
     scratch.assert_clean("narrow defaults");
 }
+
+/// NB1: the ORDER BY exchange routes on the first projected integer or string column wherever it
+/// is: a `(price double, id bigint)` projection routes on `id` and sorts by `price`. A
+/// projection with no such column (floats only) is a typed planning refusal (a keyless exchange
+/// is not supported yet).
+#[tokio::test(flavor = "multi_thread")]
+async fn order_by_routes_on_the_first_eligible_projected_column() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("price", DataType::Float64, true),
+        Field::new("id", DataType::Int64, true),
+    ]));
+    let batches: Vec<RecordBatch> = (0..2i64)
+        .map(|f| {
+            let ids: Vec<i64> = (f * 500..(f + 1) * 500).collect();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Float64Array::from(
+                        ids.iter()
+                            .map(|i| (i % 17 != 0).then(|| ((i * 31) % 113) as f64 / 4.0))
+                            .collect::<Vec<_>>(),
+                    )),
+                    Arc::new(Int64Array::from(ids)),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let (_dir, uri) = write_table(
+        &batches,
+        delta_schema(&[("price", "double"), ("id", "long")]),
+        250,
+        None,
+    );
+    let scratch = Scratch::new();
+    let out = output();
+    let order = vec![key("price", true, false), asc("id")];
+    let (got, _, summary) = order_by(
+        &uri,
+        &["price", "id"],
+        OrderBySpec::new(format!("{AUTHORIZED}eligible/"), order.clone(), 3),
+        scratch.options(),
+        &out,
+    )
+    .await
+    .unwrap();
+    let expected = oracle(&uri, None, &order_sql(&["price", "id"], &order)).await;
+    assert_same_sequence("first eligible column", &got, &expected);
+    assert!(summary.exchange.tasks > 1);
+    // Floats only: refused before anything starts.
+    let error = run_order_by(
+        input(&uri, request("floats-only", &["price"])),
+        OrderBySpec::new(format!("{AUTHORIZED}floats-only/"), vec![asc("price")], 2),
+        scratch.options(),
+        out.0.clone(),
+        out.1.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SortRunError::Plan(PlanError::UnsupportedSortKey { .. })
+        ),
+        "{error}"
+    );
+    scratch.assert_clean("eligible");
+}
+
+/// `(g, payload)` rows of a batch (`g` int, `payload` string).
+fn group_rows(batch: &RecordBatch) -> Vec<(Option<i32>, String)> {
+    use arrow_array::cast::AsArray as _;
+    let g = batch
+        .column_by_name("g")
+        .unwrap()
+        .as_primitive::<arrow_array::types::Int32Type>();
+    let payload = batch.column_by_name("payload").unwrap().as_string::<i32>();
+    (0..batch.num_rows())
+        .map(|i| {
+            (
+                (!arrow_array::Array::is_null(g, i)).then(|| g.value(i)),
+                payload.value(i).to_string(),
+            )
+        })
+        .collect()
+}
+
+/// TEST GAP 2: a top-k cut through tie groups that span runs, with no unique tie key. Groups of
+/// `g` (300, 900, 200, 1,200, 400 rows) are spread over four files (four runs); `ORDER BY g`
+/// with an OFFSET inside a group and a LIMIT ending inside the same or the next group. The
+/// boundary groups' row counts equal the oracle's, every returned boundary row belongs to its
+/// original group, and every whole group matches as a multiset.
+#[tokio::test(flavor = "multi_thread")]
+async fn top_k_cuts_tie_groups_that_span_runs() {
+    use std::collections::BTreeMap;
+    let sizes = [300usize, 900, 200, 1200, 400];
+    let mut rows: Vec<(i32, String)> = Vec::new();
+    for (g, &n) in sizes.iter().enumerate() {
+        for i in 0..n {
+            rows.push((g as i32, format!("g{g}-r{i}")));
+        }
+    }
+    // Interleave the groups over four files, so every group spans every run.
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("g", DataType::Int32, true),
+        Field::new("payload", DataType::Utf8, true),
+    ]));
+    let batches: Vec<RecordBatch> = (0..4)
+        .map(|f| {
+            let mine: Vec<&(i32, String)> = rows.iter().skip(f).step_by(4).collect();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(
+                        mine.iter().map(|r| r.0).collect::<Vec<_>>(),
+                    )),
+                    Arc::new(StringArray::from(
+                        mine.iter().map(|r| r.1.clone()).collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let (_dir, uri) = write_table(
+        &batches,
+        delta_schema(&[("g", "integer"), ("payload", "string")]),
+        300,
+        None,
+    );
+    let original: BTreeMap<Option<i32>, Vec<String>> = kernel_scan(&uri, None)
+        .iter()
+        .flat_map(group_rows)
+        .fold(BTreeMap::new(), |mut m, (g, p)| {
+            m.entry(g).or_insert_with(Vec::new).push(p);
+            m
+        });
+    let scratch = Scratch::new();
+    // Group 1 spans [300, 1200), group 3 [1400, 2600).
+    for (offset, limit) in [(700u64, 300u64), (1000, 600)] {
+        let out = output();
+        let mut spec = OrderBySpec::new(
+            format!("{AUTHORIZED}tie-cut-{offset}-{limit}/"),
+            vec![asc("g")],
+            4,
+        );
+        spec.fan_in = 2;
+        spec.offset = offset;
+        spec.limit = Some(limit);
+        spec.sort = Some(small_limits(256 << 10));
+        let (got, _, summary) = order_by(&uri, &["g", "payload"], spec, scratch.options(), &out)
+            .await
+            .unwrap();
+        assert_eq!(summary.runs, 4);
+        let expected = oracle(
+            &uri,
+            None,
+            &format!(
+                "SELECT g, payload FROM t ORDER BY g ASC NULLS LAST LIMIT {limit} OFFSET {offset}"
+            ),
+        )
+        .await;
+        let ours = group_rows(&got);
+        let theirs: Vec<_> = expected.iter().flat_map(group_rows).collect();
+        assert_eq!(ours.len(), theirs.len(), "offset {offset} limit {limit}");
+        // The keys are in order, and each key's count is the oracle's (the cut positions).
+        assert!(ours.windows(2).all(|w| w[0].0 <= w[1].0));
+        let counts = |rows: &[(Option<i32>, String)]| {
+            rows.iter().fold(BTreeMap::new(), |mut m, (g, _)| {
+                *m.entry(*g).or_insert(0usize) += 1;
+                m
+            })
+        };
+        assert_eq!(counts(&ours), counts(&theirs), "boundary-key counts");
+        let first = ours.first().unwrap().0;
+        let last = ours.last().unwrap().0;
+        for (g, payload) in &ours {
+            assert!(
+                original[g].contains(payload),
+                "{payload} is not in its original group {g:?}"
+            );
+        }
+        // Whole groups (not cut) are identical multisets.
+        for g in counts(&ours).keys().filter(|g| **g != first && **g != last) {
+            let mut a: Vec<_> = ours.iter().filter(|r| r.0 == *g).map(|r| &r.1).collect();
+            let mut b: Vec<_> = theirs.iter().filter(|r| r.0 == *g).map(|r| &r.1).collect();
+            a.sort();
+            b.sort();
+            assert_eq!(a, b, "group {g:?}");
+        }
+        // Each cut group really was cut.
+        assert!(counts(&ours)[&first] < original[&first].len());
+        assert!(counts(&ours)[&last] < original[&last].len());
+    }
+    scratch.assert_clean("tie cut");
+}
+
+/// TEST GAP 3: ROW_NUMBER over composite PARTITION BY keys `(g string, p int)` with partial
+/// NULLs (either key, both, neither), at P = 8: identical to the oracle, and every output row,
+/// hashed independently with `partition_of` over its coerced keys, is in its part's partition.
+#[tokio::test(flavor = "multi_thread")]
+async fn row_number_over_composite_partition_keys_with_partial_nulls() {
+    use arrow_array::cast::AsArray as _;
+    use axon_scan_task::{partition_of, ScalarV1};
+    let (_dir, uri) = window_table();
+    let scratch = Scratch::new();
+    let out = output();
+    let columns = ["id", "p", "g", "o"];
+    let mut spec = RowNumberSpec::new(
+        format!("{AUTHORIZED}composite/"),
+        8,
+        &["g", "p"],
+        vec![key("o", true, true)],
+        vec![asc("id")],
+    );
+    spec.output_name = "rn".into();
+    let (sealed, _) = run_row_number(
+        input(&uri, request("composite", &columns)),
+        spec,
+        scratch.options(),
+        out.0.clone(),
+        out.1.clone(),
+    )
+    .await
+    .unwrap();
+    let (got, parts, _) = read_row_number(out.0.as_ref(), &sealed, &out.1)
+        .await
+        .unwrap();
+    let expected = oracle(
+        &uri,
+        None,
+        "SELECT id, p, g, o, ROW_NUMBER() OVER (PARTITION BY g, p ORDER BY o DESC NULLS FIRST, \
+         id ASC NULLS LAST) AS rn FROM t",
+    )
+    .await;
+    assert!(
+        typed_multiset(&expected[0].schema(), std::slice::from_ref(&got))
+            == typed_multiset(&expected[0].schema(), &expected),
+        "composite keys: typed rows differ"
+    );
+    let mut nulls = [0usize; 4];
+    for part in &parts {
+        for batch in &part.batches {
+            let p = batch
+                .column_by_name("p")
+                .unwrap()
+                .as_primitive::<arrow_array::types::Int32Type>();
+            let g = batch.column_by_name("g").unwrap().as_string::<i32>();
+            for i in 0..batch.num_rows() {
+                let gk = if arrow_array::Array::is_null(g, i) {
+                    ScalarV1::Null
+                } else {
+                    ScalarV1::Utf8(g.value(i).to_string())
+                };
+                let pk = if arrow_array::Array::is_null(p, i) {
+                    ScalarV1::Null
+                } else {
+                    ScalarV1::Int64(i64::from(p.value(i)))
+                };
+                nulls[usize::from(gk == ScalarV1::Null) * 2 + usize::from(pk == ScalarV1::Null)] +=
+                    1;
+                assert_eq!(
+                    partition_of(&[gk, pk], 8),
+                    part.partition,
+                    "a row in the wrong partition"
+                );
+            }
+        }
+    }
+    assert!(
+        nulls.iter().all(|n| *n > 0),
+        "every NULL combination occurs: {nulls:?}"
+    );
+    scratch.assert_clean("composite");
+}

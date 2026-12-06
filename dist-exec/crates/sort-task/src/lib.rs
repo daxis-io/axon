@@ -739,7 +739,9 @@ fn merge_batch_rows(
     let rows = per_cursor / widest;
     if rows == 0 {
         return Err(limit(format!(
-            "one row of up to {widest} bytes does not fit a merge cursor's share of the pool              ({per_cursor} bytes: max_pool_bytes / (fan-in {fan_in} + 1) /              {MERGE_CURSOR_COPIES})"
+            "one row of up to {widest} bytes does not fit a merge cursor's share of the pool \
+             ({per_cursor} bytes: max_pool_bytes / (fan-in {fan_in} + 1) / \
+             {MERGE_CURSOR_COPIES})"
         )));
     }
     Ok(rows.min(batch_rows))

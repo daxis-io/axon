@@ -441,8 +441,9 @@ pub(crate) fn consumer_part_target(max_buffered_bytes: u64, inputs: u64) -> u64 
     (max_buffered_bytes / 2 / (inputs.max(1) * EXCHANGE_PART_HOLD) / 2).max(1)
 }
 
-/// One input planned as an exchange stage (no fingerprint check against the other side yet).
-/// Its sinks' part target is at most `max_part_target` (see [`consumer_part_target`]).
+/// One input planned as an exchange stage (no fingerprint check against the other side yet),
+/// routed on `keys` (none: the first projected column the exchange can route). Its sinks' part
+/// target is at most `max_part_target` (see [`consumer_part_target`]).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn plan_side(
     coordinator: &ScanCoordinator,
@@ -490,6 +491,27 @@ pub(crate) async fn plan_side(
         aggregate: None,
         output_partitioning: None,
         limits: limits.clone(),
+    };
+    // No key named (an ORDER BY's one-partition exchange): route on the first projected column
+    // the exchange can route (an integer or string column), found from the schema alone.
+    let first_routable: Vec<String>;
+    let keys = if keys.is_empty() {
+        first_routable = projection
+            .iter()
+            .find(|c| row_exchange_spec(&probe, std::slice::from_ref(c), spec.partitions).is_ok())
+            .cloned()
+            .into_iter()
+            .collect();
+        if first_routable.is_empty() {
+            return Err(PlanError::UnsupportedJoinKey {
+                side: side.into(),
+                column: "*".into(),
+                reason: "no projected integer or string column to route the exchange on".into(),
+            });
+        }
+        first_routable.as_slice()
+    } else {
+        keys
     };
     for key in keys {
         if !projection.contains(key) {
