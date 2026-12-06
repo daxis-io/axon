@@ -1,0 +1,129 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Axon private editor staging (daxis-io/axon#175). Private synthetic Delta fixture, broker state
+  and a broker role that only the named Vercel project's preview deployments can assume.
+  Disposable; see infra/staging/private-editor/README.md for teardown.
+
+Parameters:
+  Stamp:
+    Type: String
+    AllowedPattern: '^[0-9]{8}t[0-9]{4}z$'
+    Description: UTC creation stamp, for example 20261206t2130z
+  VercelProject:
+    Type: String
+    Default: axon-private-editor-staging
+
+Resources:
+  FixtureBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      BucketName: !Sub 'axon-private-editor-stg-${AWS::AccountId}-${Stamp}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  FixtureBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FixtureBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt FixtureBucket.Arn
+              - !Sub '${FixtureBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  StateTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Delete
+    Properties:
+      TableName: !Sub 'axon-private-editor-stg-${Stamp}'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: pk
+          AttributeType: S
+        - AttributeName: sk
+          AttributeType: S
+      KeySchema:
+        - AttributeName: pk
+          KeyType: HASH
+        - AttributeName: sk
+          KeyType: RANGE
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  VercelOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://oidc.vercel.com/daxis-tech
+      ClientIdList:
+        - https://vercel.com/daxis-tech
+
+  BrokerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'axon-private-editor-stg-broker-${Stamp}'
+      Description: Staging broker for daxis-io/axon#175. Preview deployments of one Vercel project only.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Ref VercelOidcProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                oidc.vercel.com/daxis-tech:aud: https://vercel.com/daxis-tech
+                oidc.vercel.com/daxis-tech:sub: !Sub 'owner:daxis-tech:project:${VercelProject}:environment:preview'
+      Policies:
+        - PolicyName: read-fixture-and-broker-state
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListOnlyTheFixtureLog
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !GetAtt FixtureBucket.Arn
+                Condition:
+                  StringEquals:
+                    s3:prefix: orders/_delta_log/
+              - Sid: ReadOnlyTheFixtureTable
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub '${FixtureBucket.Arn}/orders/*'
+              - Sid: BrokerState
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:Query
+                Resource: !GetAtt StateTable.Arn
+
+Outputs:
+  Bucket:
+    Value: !Ref FixtureBucket
+  Table:
+    Value: !Ref StateTable
+  RoleArn:
+    Value: !GetAtt BrokerRole.Arn
+  OidcProviderArn:
+    Value: !Ref VercelOidcProvider
