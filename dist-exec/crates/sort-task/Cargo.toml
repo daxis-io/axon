@@ -23,3 +23,4 @@ axon-object-commit = { path = "../object-commit", features = ["native"] }
 axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
 object_store.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+arrow-array.workspace = true

@@ -650,6 +650,10 @@ fn output_batch_rows(limits: &SortLimitsV3, columns: u64, widest: u64) -> Result
     Ok(rows.min(ceiling))
 }
 
+/// Spill files one external merge pass reads at once (`max_spill_merge_fan_in`): with sort
+/// batches of at most an eighth of the pool, half the pool.
+const SPILL_MERGE_FAN_IN: usize = (SORT_BATCH_SHARE / 2) as usize;
+
 /// A sort's input batches are at most this share of its pool: the sorter reserves about twice a
 /// batch to insert it, keeps a quarter of the pool for its spill merge, and must hold several
 /// batches before a spill makes progress.
@@ -776,9 +780,13 @@ impl Sorter<'_> {
             inner: GreedyMemoryPool::new(pool_bytes),
             peak: AtomicUsize::new(0),
         });
+        // A spill merge reads one batch of every spill file it opens: at most
+        // SPILL_MERGE_FAN_IN files at once keeps it within half the pool (each sort batch is at
+        // most an eighth of it), merging in more passes instead of more memory.
         let disk = DiskManagerBuilder::default()
             .with_mode(DiskManagerMode::Directories(vec![self.scratch.clone()]))
-            .with_max_temp_directory_size(self.limits.max_scratch_bytes);
+            .with_max_temp_directory_size(self.limits.max_scratch_bytes)
+            .with_max_spill_merge_fan_in(SPILL_MERGE_FAN_IN);
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(pool.clone())
             .with_disk_manager_builder(disk)

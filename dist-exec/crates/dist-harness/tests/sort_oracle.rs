@@ -1357,3 +1357,230 @@ async fn window_faults_rerun_only_their_partition() {
     assert_eq!(stage.refused, 1, "the duplicate invocation lost");
     scratch.assert_clean("window faults");
 }
+
+/// Placement: the leaf executor (what a Worker runs) answers a `SortRun`, `MergeRuns` or
+/// `RowNumber` with a typed `UnsupportedFeature`; the sort executor refuses a scan and a join's
+/// operator, and the join and reduce executors refuse a sort.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_leaf_refuses_sort_operators_and_executors_refuse_each_other() {
+    use axon_scan_coordinator::{plan_order_by, plan_row_number, ScanCoordinator};
+    let (_dir, uri) = window_table();
+    let store = store_from_url(&delta_kernel::try_parse_uri(&uri).unwrap()).unwrap();
+    let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
+    let coordinator = ScanCoordinator::new(&uri, engine, store);
+    let root = format!("{AUTHORIZED}placement/");
+    let mut spec = OrderBySpec::new(&root, vec![asc("o"), asc("id")], 4);
+    spec.fan_in = 2;
+    let sort = plan_order_by(&coordinator, request("placement", &["id", "o"]), spec)
+        .await
+        .unwrap();
+    let window = plan_row_number(
+        &coordinator,
+        request("placement", &["id", "p", "o"]),
+        RowNumberSpec::new(&root, 4, &["p"], vec![asc("o")], vec![asc("id")]),
+    )
+    .await
+    .unwrap();
+    let seal = |stage: &str| axon_scan_task::v3::ObjectRefV3 {
+        key: OutputRootV3::parse(&root)
+            .unwrap()
+            .stage_seal("placement", stage)
+            .unwrap()
+            .object_key,
+        bytes: 1,
+        checksum: axon_scan_task::v3::ChecksumV3::sha256("0".repeat(64)),
+    };
+    let envelopes = [
+        sort.sort_envelope(0, 1, "inv", u64::MAX / 2, &seal("scan"))
+            .unwrap(),
+        sort.merge_envelope(0, 0, 1, "inv", u64::MAX / 2, &seal("sort"))
+            .unwrap(),
+        window
+            .window_envelope(0, 1, "inv", u64::MAX / 2, &seal("scan"))
+            .unwrap(),
+    ];
+    let out = output();
+    let clock = axon_scan_leaf::ManualClock::new(1);
+    for envelope in &envelopes {
+        let outcome = axon_scan_leaf::execute_scan_to_objects(
+            envelope,
+            &axon_scan_leaf::MemoryRangeReader::default(),
+            out.0.as_ref(),
+            &out.1,
+            &clock,
+            axon_scan_leaf::ExportOptions::default(),
+        )
+        .await
+        .unwrap();
+        let error = outcome.result.outcome.unwrap_err();
+        assert_eq!(error.kind, LeafErrorKindV1::UnsupportedFeature);
+        assert!(
+            error.message.contains("native placement"),
+            "{}",
+            error.message
+        );
+        let joined = axon_join_task::execute_run_partition(
+            envelope,
+            out.0.as_ref(),
+            &out.1,
+            &clock,
+            axon_join_task::JoinOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            joined.result.outcome.unwrap_err().kind,
+            LeafErrorKindV1::UnsupportedFeature
+        );
+        let reduced = axon_reduce_task::execute_run_partition(
+            envelope,
+            out.0.as_ref(),
+            &out.1,
+            &clock,
+            axon_reduce_task::ReduceOptions::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reduced.result.outcome.unwrap_err().kind,
+            LeafErrorKindV1::UnsupportedFeature
+        );
+    }
+    let scan = sort.exchange_envelope(0, 1, "inv", u64::MAX / 2).unwrap();
+    let outcome = axon_sort_task::execute_run_partition(
+        &scan,
+        out.0.as_ref(),
+        &out.1,
+        &clock,
+        axon_sort_task::SortOptions::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        outcome.result.outcome.unwrap_err().kind,
+        LeafErrorKindV1::UnsupportedFeature
+    );
+}
+
+/// Every stage over HTTP executors into one store: the exchange on two "leaf" executors and the
+/// native one, every sort, merge and window on the native executor (with its scratch directory
+/// removed after each task), with a lost merge answer and a duplicate window delivery.
+#[tokio::test(flavor = "multi_thread")]
+async fn order_by_and_row_number_run_over_http_executors_into_one_store() {
+    use axon_dist_harness::Executor;
+    use axon_leaf_client::LeafClient;
+    use axon_native_executor::{app, Config, OutputConfig};
+    use std::future::IntoFuture;
+    const SECRET: &str = "sort-secret";
+    let (_dir, uri) = window_table();
+    let (store, authorized) = output();
+    let path = uri.trim_end_matches('/');
+    let prefix = format!("{}/", &path[..path.rfind('/').unwrap()]);
+    let scratch = Scratch::new();
+    let mut servers = Vec::new();
+    for i in 0..3 {
+        let mut config = Config::new(
+            SECRET.into(),
+            axon_scan_leaf::ObjectStoreRangeReader::local(),
+            prefix.clone(),
+        );
+        config.set_concurrency(2);
+        config.output = Some(OutputConfig {
+            root: authorized.clone(),
+            store: store.clone(),
+        });
+        if i == 2 {
+            config.scratch_root = Some(scratch.0.path().to_path_buf());
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, app(Arc::new(config))).into_future());
+        servers.push(url);
+    }
+    let executor = Executor::Http {
+        leaf_pool: Arc::new(LeafClient::new(servers[..2].to_vec(), SECRET.into(), 1).unwrap()),
+        native_pool: Some(Arc::new(
+            LeafClient::new(vec![servers[2].clone()], SECRET.into(), 2).unwrap(),
+        )),
+    };
+    let native = format!("{}/v3/tasks", servers[2]);
+    let out = (store, authorized);
+    // ORDER BY: 4 runs, fan-in 2.
+    let order = vec![key("o", true, false), asc("id")];
+    let columns = ["id", "p", "o", "payload"];
+    let mut spec = OrderBySpec::new(format!("{AUTHORIZED}http-sort/"), order.clone(), 4);
+    spec.fan_in = 2;
+    spec.sort = Some(small_limits(256 << 10));
+    let options = SortRunOptions {
+        executor: executor.clone(),
+        native_every: Some(3),
+        faults: SortFaults {
+            lose_first_answer: ["merge-1-00001".to_string()].into(),
+            ..SortFaults::default()
+        },
+        ..SortRunOptions::default()
+    };
+    let (got, _, summary) = order_by(&uri, &columns, spec, options, &out).await.unwrap();
+    print("http order by", &summary);
+    let expected = oracle(&uri, None, &order_sql(&columns, &order)).await;
+    assert_same_sequence("http order by", &got, &expected);
+    assert!(summary.exchange.placement.leaf > 0 && summary.exchange.placement.native > 0);
+    assert!(summary
+        .tasks
+        .iter()
+        .all(|t| t.endpoint.as_deref() == Some(native.as_str())));
+    assert_eq!(
+        summary
+            .tasks
+            .iter()
+            .find(|t| t.task_id == "merge-1-00001")
+            .unwrap()
+            .attempts,
+        2
+    );
+    // ROW_NUMBER over P = 8.
+    let spec = RowNumberSpec::new(
+        format!("{AUTHORIZED}http-window/"),
+        8,
+        &["p"],
+        vec![asc("o")],
+        vec![asc("id")],
+    );
+    let options = SortRunOptions {
+        executor,
+        faults: SortFaults {
+            duplicate_delivery: ["window-00004".to_string()].into(),
+            ..SortFaults::default()
+        },
+        ..SortRunOptions::default()
+    };
+    let (sealed, summary) = run_row_number(
+        input(&uri, request("http-window", &columns)),
+        spec,
+        options,
+        out.0.clone(),
+        out.1.clone(),
+    )
+    .await
+    .unwrap();
+    let (got, _, _) = read_row_number(out.0.as_ref(), &sealed, &out.1)
+        .await
+        .unwrap();
+    let expected = oracle(
+        &uri,
+        None,
+        "SELECT id, p, o, payload, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC NULLS LAST, id ASC) AS row_number FROM t",
+    )
+    .await;
+    assert!(
+        typed_multiset(&expected[0].schema(), std::slice::from_ref(&got))
+            == typed_multiset(&expected[0].schema(), &expected),
+        "http window: typed rows differ"
+    );
+    assert!(summary
+        .tasks
+        .iter()
+        .all(|t| t.endpoint.as_deref() == Some(native.as_str())));
+    assert_eq!(summary.stage("window").unwrap().redelivered, 1);
+    scratch.assert_clean("native executor scratch");
+}
