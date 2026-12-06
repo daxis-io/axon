@@ -521,6 +521,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "subtle",
+ "tempfile",
  "tokio",
 ]
 
@@ -667,6 +668,7 @@ dependencies = [
  "bytes",
  "datafusion",
  "futures",
+ "libc",
  "object_store",
  "serde_json",
  "tempfile",

@@ -18,6 +18,10 @@ serde_json.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["sync"] }
 
+[target.'cfg(unix)'.dependencies]
+# kill(pid, 0): whether a scratch directory's owner process is alive.
+libc = "0.2"
+
 [dev-dependencies]
 axon-object-commit = { path = "../object-commit", features = ["native"] }
 axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }

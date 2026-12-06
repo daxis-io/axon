@@ -131,6 +131,11 @@ impl Env {
         let store: Arc<dyn CommitStore> = Arc::new(ObjectStoreCommitStore::new(Arc::new(
             object_store::memory::InMemory::new(),
         )));
+        Self::with_store(id, store).await
+    }
+
+    /// An execution in `store` (a local file system store can be shared with a child process).
+    pub async fn with_store(id: &str, store: Arc<dyn CommitStore>) -> Self {
         let root = OutputRootV3::parse(ROOT).unwrap();
         let env = Self {
             store,

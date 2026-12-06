@@ -95,11 +95,13 @@ use futures::StreamExt;
 use tokio::sync::mpsc;
 
 mod read;
+pub mod scratch;
 
 use read::{
     collect_runs, open, ChannelPartition, ExchangeReader, Held, Item, PartCharge, ReadMetrics,
     ReadPart, RunReader, Sealed,
 };
+pub use scratch::{sweep_abandoned as sweep_abandoned_scratch, ScratchOwner, SweepReport};
 
 /// Decoded batches buffered between a reader and DataFusion (a sort or window input).
 pub const CHANNEL_BATCHES: usize = 2;
@@ -132,6 +134,9 @@ pub enum SortFault {
     /// the receipt, if the task writes fewer): parts are left behind, no receipt exists, and the
     /// invocation answers `Internal`, so the coordinator reruns the task at a new fence.
     KillAfterOutputParts(u64),
+    /// Hang forever after this many output batches (a spilling sort is then mid-merge, its spill
+    /// files on disk): for a test that kills the process.
+    HangAfterOutputBatches(u64),
 }
 
 /// Executor-side options.
@@ -447,7 +452,30 @@ async fn run(
     if let Some(cap) = options.max_scratch_bytes {
         limits.max_scratch_bytes = limits.max_scratch_bytes.min(cap);
     }
-    let scratch = scratch_dir(options)?;
+    // A fresh, owned scratch directory, after removing this task's lower-fence leftovers; what
+    // they still hold counts against the quota.
+    let root = options
+        .scratch_root
+        .clone()
+        .unwrap_or_else(std::env::temp_dir);
+    let scratch::TaskScratch {
+        dir: scratch,
+        leftover_bytes,
+    } = scratch::create(&root, &task.identity).map_err(|e| {
+        error(
+            LeafErrorKindV1::Internal,
+            format!("creating a scratch directory under {}: {e}", root.display()),
+        )
+    })?;
+    if leftover_bytes >= limits.max_scratch_bytes {
+        let _ = scratch.close();
+        return Err(limit(format!(
+            "the scratch quota is exhausted: lower-fence directories of this task that could not \
+             be removed hold {leftover_bytes} bytes of max_scratch_bytes {}",
+            limits.max_scratch_bytes
+        )));
+    }
+    limits.max_scratch_bytes -= leftover_bytes;
     let sorter = Sorter {
         task,
         store,
@@ -490,29 +518,6 @@ async fn run(
         )
     })?;
     Ok(receipt)
-}
-
-/// A fresh scratch directory for one invocation.
-fn scratch_dir(options: &SortOptions) -> Result<tempfile::TempDir, LeafError> {
-    let root = options
-        .scratch_root
-        .clone()
-        .unwrap_or_else(std::env::temp_dir);
-    std::fs::create_dir_all(&root).map_err(|e| {
-        error(
-            LeafErrorKindV1::Internal,
-            format!("creating the scratch root {}: {e}", root.display()),
-        )
-    })?;
-    tempfile::Builder::new()
-        .prefix("axon-sort-")
-        .tempdir_in(&root)
-        .map_err(|e| {
-            error(
-                LeafErrorKindV1::Internal,
-                format!("creating a scratch directory under {}: {e}", root.display()),
-            )
-        })
 }
 
 /// A memory pool that records its peak reservation.
@@ -1417,6 +1422,7 @@ impl Sorter<'_> {
         let fixed = axon_scan_task::v3::MAX_RECEIPT_BYTES_V3.saturating_add(MANIFEST_PAGE_RESERVE);
         let mut emitted = 0u64;
         let mut order_bytes = 0u64;
+        let mut batches = 0u64;
         let outcome = async {
             loop {
                 let next = stream.next().await;
@@ -1425,6 +1431,12 @@ impl Sorter<'_> {
                 let batch = batch.map_err(|e| datafusion_error(&e))?;
                 if batch.num_rows() == 0 {
                     continue;
+                }
+                batches += 1;
+                if let Some(SortFault::HangAfterOutputBatches(n)) = self.options.fault {
+                    if batches > n {
+                        futures::future::pending::<()>().await;
+                    }
                 }
                 self.check_deadline()?;
                 let batch = RecordBatch::try_new(output.schema.clone(), batch.columns().to_vec())

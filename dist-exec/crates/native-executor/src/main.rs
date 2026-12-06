@@ -249,6 +249,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     config.max_body_bytes = setting("MAX_BODY_BYTES", config.max_body_bytes)?;
     config.timeout = Duration::from_millis(setting("REQUEST_TIMEOUT_MS", 120_000)?);
     config.scratch_root = env::var_os("SCRATCH_DIR").map(std::path::PathBuf::from);
+    // Spill directories of sort tasks a killed executor left behind (their owner process is
+    // gone) are reclaimed before this one serves; live owners' directories are never touched.
+    let scratch_root = config
+        .scratch_root
+        .clone()
+        .unwrap_or_else(std::env::temp_dir);
+    match axon_sort_task::sweep_abandoned_scratch(&scratch_root) {
+        Ok(report) => {
+            if !report.removed.is_empty() || !report.failed.is_empty() {
+                eprintln!(
+                    "scratch {}: reclaimed {} abandoned sort directories, {} could not be removed",
+                    scratch_root.display(),
+                    report.removed.len(),
+                    report.failed.len()
+                );
+            }
+        }
+        Err(e) => eprintln!("scratch {}: sweep failed: {e}", scratch_root.display()),
+    }
     if env::var_os("MAX_SCRATCH_BYTES").is_some() {
         config.max_scratch_bytes = Some(setting("MAX_SCRATCH_BYTES", 0u64)?);
     }
