@@ -455,6 +455,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-dist-bench"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-cast",
+ "arrow-schema",
+ "axon-dist-datagen",
+ "axon-dist-harness",
+ "axon-front-door",
+ "axon-object-commit",
+ "axon-scan-leaf",
+ "axon-scan-task",
+ "clap",
+ "datafusion",
+ "delta_kernel",
+ "delta_kernel_default_engine",
+ "futures",
+ "object_store",
+ "parquet",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "axon-dist-datagen"
 version = "0.1.0"
 dependencies = [

@@ -2,16 +2,9 @@
 // bindings (no Cloudflare account, no network): `node --test test/`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker, {
-  COORDINATOR_HEADER,
-  CoordinatorContainer,
-  Execution,
-  LEAF_HEADER,
-  NativeExecutor,
-  secretEquals,
-  stopRecordKey,
-  validExecutionId,
-} from "../src/index.js";
+import worker, { CoordinatorContainer, Execution, NativeExecutor } from "../src/index.js";
+import { COORDINATOR_HEADER, LEAF_HEADER, secretEquals, stopRecordKey, validExecutionId } from "../src/lib.js";
+import * as entry from "../src/index.js";
 
 const COORDINATOR_SECRET = "coordinator-secret";
 const LEAF_SECRET = "leaf-secret";
@@ -52,6 +45,11 @@ function query(id = "q-1", secret = COORDINATOR_SECRET) {
     body: JSON.stringify({ execution_id: id, deadline_ms: 1000, query: {} }),
   });
 }
+
+test("the entry module exports only the handler and the Durable Object classes", () => {
+  // workerd treats every export of the entry module as an entrypoint.
+  assert.deepEqual(Object.keys(entry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "default"]);
+});
 
 test("secrets compare exactly and never match when empty", () => {
   assert.ok(secretEquals("abc", "abc"));

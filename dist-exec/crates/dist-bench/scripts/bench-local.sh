@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# The LOCAL / DRY-RUN qualification: the production topology on loopback, a scorecard through
+# it, and a STOP rehearsal. No Cloudflare account, no deployment, no container runtime:
+#
+#   wrangler dev --local (one session, Miniflare): test router + scan Workers leaf-0, leaf-1 +
+#     the front door Worker (Execution DO per execution, CoordinatorContainer and
+#     NativeExecutor classes stubbed to loopback HTTP targets), local R2 buckets `tables` and
+#     `exports` (Miniflare's S3 endpoint serves `exports` to the processes below)
+#   axon-native-executor (the Containers image's binary, as a process; SCRATCH_DIR dedicated)
+#   axon-front-door serve (the CoordinatorContainer image's binary, as a process)
+#
+# Usage: crates/dist-bench/scripts/bench-local.sh   (from dist-exec/ or anywhere)
+# Settings (environment):
+#   BENCH_WORK_DIR   work directory (fixtures, local R2 state, logs; deleted by the teardown)
+#   BENCH_ROWS / BENCH_FILES   fact rows and files (default 750000 / 24)
+#   BENCH_REPS / BENCH_CONCURRENCY / BENCH_WORKLOADS   matrix (default 3 / 1,8 / all)
+#   BENCH_PROFILE    cargo profile of the binaries (default release)
+#   BENCH_OUT        where the scorecard JSON and markdown go (default $BENCH_WORK_DIR/out)
+#   BENCH_KEEP=1     leave the stack running (teardown-local.sh stops it later)
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+root=$PWD
+worker="$root/crates/scan-leaf-worker"
+door="$root/crates/front-door"
+router="$root/crates/dist-harness/scripts/e2e-router.js"
+for tool in worker-build wasm-bindgen python3 curl lsof; do
+    command -v "$tool" >/dev/null || { echo "error: $tool must be on PATH" >&2; exit 1; }
+done
+wrangler="$worker/node_modules/.bin/wrangler"
+[[ -x "$wrangler" ]] || { echo "error: run npm ci in crates/scan-leaf-worker first" >&2; exit 1; }
+profile=${BENCH_PROFILE:-release}
+work=${BENCH_WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/axon-bench.XXXXXX")}
+mkdir -p "$work"
+touch "$work/.axon-bench-work"
+out=${BENCH_OUT:-$work/out}
+mkdir -p "$out" "$work/store" "$work/state" "$work/scratch-native" "$work/logs"
+chmod 700 "$work/scratch-native"
+: >"$work/pids"
+: >"$work/ports"
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')}
+export WRANGLER_SEND_METRICS=false
+# Per-run secrets for the loopback stack only (never printed, never reused).
+export LEAF_SHARED_SECRET="leaf-$$-$RANDOM-$RANDOM"
+export COORDINATOR_SECRET="coordinator-$$-$RANDOM-$RANDOM"
+export E2E_S3_ACCESS_KEY_ID="bench-$$-$RANDOM" E2E_S3_SECRET_ACCESS_KEY="bench-secret-$$-$RANDOM-$RANDOM"
+teardown() {
+    if [[ "${BENCH_KEEP:-0}" != 1 ]]; then
+        "$root/crates/dist-bench/scripts/teardown-local.sh" "$work"
+    fi
+}
+trap teardown EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+dir_profile=$profile
+[[ "$profile" == dev ]] && dir_profile=debug
+cargo build --profile "$profile" --locked -p axon-native-executor -p axon-front-door -p axon-dist-bench
+bin="$CARGO_TARGET_DIR/$dir_profile"
+(cd "$worker" && worker-build --profile release-worker --no-opt -- --locked)
+
+# Fixtures: datagen `fact` (Zipf key, 1% DVs) and the 256-row `dim`.
+rows=${BENCH_ROWS:-750000}
+files=${BENCH_FILES:-24}
+"$bin/axon-dist-bench" fixtures --dir "$work/store" --rows "$rows" --files "$files" >"$work/logs/fixtures.json"
+du -sh "$work/store"
+# The Workers read the tables through local R2 (`tables`); the native executor and the
+# coordinator read the same files from $work/store (LOCAL_STORE_ROOT maps the bucket to it).
+(cd "$work/store" && find fact dim -type f ! -name 'datagen-manifest.json' | sort) >"$work/logs/objects.txt"
+while IFS= read -r key; do
+    (cd "$work" && "$wrangler" r2 object put "tables/$key" --file "$work/store/$key" --local --persist-to "$work/state" >/dev/null)
+done <"$work/logs/objects.txt"
+echo "uploaded $(wc -l <"$work/logs/objects.txt" | tr -d ' ') table objects to local R2"
+
+ports=($(python3 -c 'import socket; ss=[socket.socket() for _ in range(4)]; [s.bind(("127.0.0.1",0)) for s in ss]; print(*(s.getsockname()[1] for s in ss))'))
+base="http://127.0.0.1:${ports[0]}"
+native="http://127.0.0.1:${ports[2]}"
+coordinator="http://127.0.0.1:${ports[3]}"
+printf '%s\n' "${ports[@]}" >"$work/ports"
+cat >"$work/router.toml" <<CONFIG
+name = "axon-bench-router"
+main = "$router"
+compatibility_date = "2026-11-01"
+[[services]]
+binding = "LEAF_0"
+service = "axon-bench-leaf-0"
+[[services]]
+binding = "LEAF_1"
+service = "axon-bench-leaf-1"
+[[services]]
+binding = "FRONT_DOOR"
+service = "axon-bench-front-door"
+CONFIG
+for i in 0 1; do
+    cat >"$work/leaf-$i.toml" <<CONFIG
+name = "axon-bench-leaf-$i"
+main = "$worker/build/index.js"
+compatibility_date = "2026-11-01"
+[vars]
+TABLE_URI_PREFIX = "s3://tables/"
+OUTPUT_URI_PREFIX = "s3://exports/bench/"
+LEAF_SHARED_SECRET = "$LEAF_SHARED_SECRET"
+# As the hosted shape: one task per isolate with the whole 16 MiB buffer (the planner's leaf
+# floor), so no planned leaf task is over the Worker's per-task share.
+MAX_CONCURRENT_SCANS = "1"
+MAX_BUFFERED_BYTES = "16777216"
+[[r2_buckets]]
+binding = "TABLES"
+bucket_name = "tables"
+[[r2_buckets]]
+binding = "OUTPUT"
+bucket_name = "exports"
+local_dev = { experimental_s3_credentials = { accessKeyId = "$E2E_S3_ACCESS_KEY_ID", secretAccessKey = "$E2E_S3_SECRET_ACCESS_KEY" } }
+CONFIG
+done
+# The front door Worker with its Containers classes stubbed to the loopback processes.
+cat >"$work/front-door.toml" <<CONFIG
+name = "axon-bench-front-door"
+main = "$door/worker/src/index.js"
+compatibility_date = "2026-11-01"
+[vars]
+COORDINATOR_SECRET = "$COORDINATOR_SECRET"
+LEAF_SHARED_SECRET = "$LEAF_SHARED_SECRET"
+OUTPUT_URI_PREFIX = "s3://exports/bench/"
+LOCAL_CONTAINER_STUBS = "1"
+COORDINATOR_URL = "$coordinator"
+NATIVE_EXECUTOR_URL = "$native"
+NATIVE_INSTANCES = "1"
+[[r2_buckets]]
+binding = "CONTROL"
+bucket_name = "exports"
+[[durable_objects.bindings]]
+name = "EXECUTION"
+class_name = "Execution"
+[[durable_objects.bindings]]
+name = "COORDINATOR"
+class_name = "CoordinatorContainer"
+[[durable_objects.bindings]]
+name = "NATIVE_EXECUTOR"
+class_name = "NativeExecutor"
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Execution", "CoordinatorContainer", "NativeExecutor"]
+CONFIG
+(cd "$work" && exec "$wrangler" dev --config "$work/router.toml" --config "$work/leaf-0.toml" --config "$work/leaf-1.toml" --config "$work/front-door.toml" --local --ip 127.0.0.1 --port "${ports[0]}" --inspector-port "${ports[1]}" --persist-to "$work/state") >"$work/logs/wrangler.log" 2>&1 &
+echo "$!" >>"$work/pids"
+s3="$base/cdn-cgi/local/r2/s3"
+output_env=(OUTPUT_URI_PREFIX=s3://exports/bench/ OUTPUT_AWS_ENDPOINT="$s3" OUTPUT_AWS_REGION=auto
+    OUTPUT_AWS_ACCESS_KEY_ID="$E2E_S3_ACCESS_KEY_ID" OUTPUT_AWS_SECRET_ACCESS_KEY="$E2E_S3_SECRET_ACCESS_KEY" OUTPUT_AWS_ALLOW_HTTP=true)
+env TABLE_URI_PREFIX=s3://tables/ ALLOW_ROOT_PREFIX=1 ENABLE_TEST_LOCAL_STORE=1 LOCAL_STORE_ROOT="$work/store" \
+    "${output_env[@]}" MAX_CONCURRENT_SCANS=4 MAX_QUEUED_TASKS=16 QUEUE_WAIT_MS=60000 STOP_CHECK_MS=250 \
+    SCRATCH_DIR="$work/scratch-native" LISTEN_ADDR="127.0.0.1:${ports[2]}" \
+    "$bin/axon-native-executor" >"$work/logs/native.log" 2>&1 &
+echo "$!" >>"$work/pids"
+env TABLES="fact=s3://tables/fact/,dim=s3://tables/dim/" ENABLE_TEST_LOCAL_STORE=1 TABLE_LOCAL_STORE_ROOT="$work/store" \
+    "${output_env[@]}" LEAF_ENDPOINTS="$base/leaf-0,$base/leaf-1" NATIVE_ENDPOINTS="$base/front-door/native" \
+    LEAF_CONCURRENCY=1 NATIVE_CONCURRENCY=4 MAX_CONCURRENT_EXECUTIONS=8 MAX_QUEUED_EXECUTIONS=8 MAX_PLANNING=8 \
+    PRICING_CONFIG="$door/config/pricing.json" SPEND_GUARD_CONFIG="$door/config/spend-guard.local.json" \
+    STOP_POLL_MS=250 LISTEN_ADDR="127.0.0.1:${ports[3]}" \
+    "$bin/axon-front-door" serve >"$work/logs/coordinator.log" 2>&1 &
+echo "$!" >>"$work/pids"
+for url in "$base/leaf-0/healthz" "$base/leaf-1/healthz" "$base/front-door/healthz" "$native/healthz" "$coordinator/healthz"; do
+    for _ in {1..120}; do
+        if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then break; fi
+        sleep 1
+    done
+    curl -fsS --max-time 2 "$url" >/dev/null || { tail -50 "$work"/logs/*.log >&2; exit 1; }
+done
+echo "stack up: wrangler $("$wrangler" --version 2>/dev/null | tail -1) (local only) at $base; native $native; coordinator $coordinator"
+
+# Every hop refuses a missing or wrong credential.
+for path in /front-door/v1/queries /front-door/v1/metrics; do
+    for secret in "" wrong; do
+        status=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "x-axon-coordinator-secret: $secret" "$base$path")
+        [[ $status == 401 ]] || { echo "error: $path with a bad coordinator secret answered $status" >&2; exit 1; }
+    done
+done
+for url in "$base/front-door/native/v3/tasks" "$base/leaf-0/v3/tasks" "$native/v3/tasks" "$coordinator/v1/queries"; do
+    status=$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'x-leaf-shared-secret: wrong' -H 'x-axon-coordinator-secret: wrong' -d '{}' "$url")
+    [[ $status == 401 ]] || { echo "error: $url with wrong secrets answered $status" >&2; exit 1; }
+done
+echo "auth: 401 at the front door Worker, its native route, a scan Worker, the native executor and the coordinator"
+
+export BENCH_OUTPUT_ACCESS_KEY_ID="$E2E_S3_ACCESS_KEY_ID" BENCH_OUTPUT_SECRET_ACCESS_KEY="$E2E_S3_SECRET_ACCESS_KEY"
+set +e
+"$bin/axon-dist-bench" run --target local --front-door "$base/front-door" \
+    --metrics "front-door=front-door=$base/front-door" --metrics "leaf-0=worker=$base/leaf-0" \
+    --metrics "leaf-1=worker=$base/leaf-1" --metrics "native=native=$native" \
+    --tables-dir "$work/store" --output-root s3://exports/bench/ --output-s3-endpoint "$s3" \
+    --workloads "${BENCH_WORKLOADS:-W1,W2,W3,W4,J,B,S,O,K,R}" --reps "${BENCH_REPS:-3}" \
+    --concurrency "${BENCH_CONCURRENCY:-1,8}" --pricing "$door/config/pricing.json" \
+    --dataset "$work/store/bench-dataset.json" --json "$out/scorecard.json" --markdown "$out/scorecard.md" \
+    | tee "$out/bench.log"
+bench=${PIPESTATUS[0]}
+set -e
+
+# STOP rehearsal: a long multi-stage query (a hash join of every column) runs, STOP is set, it is
+# cancelled with nothing published, new queries and executor tasks are refused, executors
+# drain; resume restores service.
+stop_env=(env "${output_env[@]}")
+long='{"execution_id":"stop-rehearsal-1","deadline_ms":600000,"query":{"kind":"join","spec":{"left":{"table":"fact","projection":["id","bucket","region","key","item","event_ts","reading","amount","label","payload"]},"right":{"table":"fact","projection":["id","payload"]},"left_keys":["id"],"right_keys":["id"],"partitions":8,"route":"hash","output_names":["id","bucket","region","key","item","event_ts","reading","amount","label","payload","r_id","r_payload"]}}}'
+curl -s -o "$out/stop-running.json" -w '%{http_code}' -H "x-axon-coordinator-secret: $COORDINATOR_SECRET" -H 'content-type: application/json' -d "$long" "$base/front-door/v1/queries" >"$out/stop-running.status" &
+running=$!
+for _ in {1..400}; do
+    if curl -fsS -H "x-axon-coordinator-secret: $COORDINATOR_SECRET" "$coordinator/v1/queries/stop-rehearsal-1" 2>/dev/null | grep -q '"running"'; then break; fi
+    sleep 0.02
+done
+"${stop_env[@]}" "$bin/axon-front-door" stop --owner dry-run-operator --reason "STOP rehearsal" | tee "$out/stop.log"
+wait "$running" || true
+next='{"execution_id":"stop-rehearsal-2","deadline_ms":60000,"query":{"kind":"aggregate","spec":{"input":{"table":"fact","projection":["key","id"]},"group_by":["key"],"aggregates":[{"func":"count_star","alias":"n"}],"partitions":2}}}'
+refused=$(curl -s -o "$out/stop-refused.json" -w '%{http_code}' -H "x-axon-coordinator-secret: $COORDINATOR_SECRET" -H 'content-type: application/json' -d "$next" "$base/front-door/v1/queries")
+leaf=$(curl -s -o /dev/null -w '%{http_code}' -H "x-leaf-shared-secret: $LEAF_SHARED_SECRET" -d '{}' "$base/leaf-0/v3/tasks")
+nat=$(curl -s -o /dev/null -w '%{http_code}' -H "x-leaf-shared-secret: $LEAF_SHARED_SECRET" -d '{}' "$native/v3/tasks")
+drained=no
+for _ in {1..300}; do
+    if curl -fsS -H "x-leaf-shared-secret: $LEAF_SHARED_SECRET" "$native/v1/metrics" | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["in_flight"] == 0 else 1)'; then drained=yes; break; fi
+    sleep 0.2
+done
+record=$(curl -fsS -H "x-axon-coordinator-secret: $COORDINATOR_SECRET" "$coordinator/v1/queries/stop-rehearsal-1")
+"${stop_env[@]}" "$bin/axon-front-door" resume | tee -a "$out/stop.log"
+sleep 0.5
+resumed=$(curl -s -o "$out/stop-resumed.json" -w '%{http_code}' -H "x-axon-coordinator-secret: $COORDINATOR_SECRET" -H 'content-type: application/json' -d "${next/stop-rehearsal-2/stop-rehearsal-3}" "$base/front-door/v1/queries")
+python3 - "$out" "$(cat "$out/stop-running.status")" "$refused" "$leaf" "$nat" "$drained" "$resumed" "$record" <<'PY' | tee "$out/stop-rehearsal.txt"
+import json, pathlib, sys
+out = pathlib.Path(sys.argv[1])
+running, refused, leaf, native, drained, resumed, record = sys.argv[2:9]
+running_body = json.loads((out / 'stop-running.json').read_text() or '{}')
+refused_body = json.loads((out / 'stop-refused.json').read_text() or '{}')
+record = json.loads(record)
+checks = {
+    'running query cancelled (503 stopped)': running == '503' and running_body.get('error') == 'stopped',
+    'execution finished as stopped, nothing published': record.get('state') == 'finished' and record.get('answer', {}).get('error') == 'stopped',
+    'new query refused at the front door (503 stopped)': refused == '503' and refused_body.get('error') == 'stopped',
+    'scan Worker refuses tasks (503)': leaf == '503',
+    'native executor refuses tasks (503)': native == '503',
+    'native executor drained (in_flight 0)': drained == 'yes',
+    'resume: a query publishes (200)': resumed == '200',
+}
+for name, ok in checks.items():
+    print(f"stop-rehearsal {'ok  ' if ok else 'FAIL'} {name}")
+print(f"stop-rehearsal running answer: {running_body.get('error')}: {running_body.get('message', '')[:160]}")
+sys.exit(0 if all(checks.values()) else 1)
+PY
+stop_ok=${PIPESTATUS[0]}
+du -sh "$work/state" "$work/store" | tee "$out/disk.txt"
+echo "bench exit=$bench stop_rehearsal_exit=$stop_ok scorecard=$out/scorecard.md"
+[[ $bench == 0 && $stop_ok == 0 ]]

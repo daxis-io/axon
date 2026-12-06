@@ -23,71 +23,17 @@
 // its CONTROL R2 binding (when bound): present means 503 stopped; unreadable means 503
 // stop_unknown (fail closed). The coordinator and every executor check the same record.
 
-export const COORDINATOR_HEADER = "x-axon-coordinator-secret";
-export const LEAF_HEADER = "x-leaf-shared-secret";
-const MAX_QUERY_BYTES = 64 * 1024;
-
-export function json(value, status = 200, headers = {}) {
-  return new Response(JSON.stringify(value), {
-    status,
-    headers: { "content-type": "application/json", ...headers },
-  });
-}
-
-function refuse(status, error, headers = {}) {
-  return json({ error }, status, headers);
-}
-
-// Constant-time comparison of two strings (as UTF-8 bytes).
-export function secretEquals(expected, supplied) {
-  if (typeof expected !== "string" || typeof supplied !== "string") return false;
-  if (expected.length === 0 || supplied.length === 0) return false;
-  const a = new TextEncoder().encode(expected);
-  const b = new TextEncoder().encode(supplied);
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < Math.max(a.length, b.length); i++) {
-    diff |= (a[i % a.length] ?? 0) ^ (b[i % b.length] ?? 0);
-  }
-  return diff === 0;
-}
-
-function authorized(request, secret, header) {
-  return secretEquals(secret, request.headers.get(header) ?? "");
-}
-
-// `<OUTPUT_URI_PREFIX>_ops/stop.json` as a bucket key (the Rust `stop_record_key`).
-export function stopRecordKey(outputPrefix) {
-  if (typeof outputPrefix !== "string" || !outputPrefix.endsWith("/")) return null;
-  const match = outputPrefix.match(/^(?:s3|r2):\/\/[^/]+\/(.*)$/);
-  if (!match) return null;
-  return `${match[1]}_ops/stop.json`;
-}
-
-// null when running; a refusal Response when stopped or unknown.
-export async function stopRefusal(env) {
-  if (!env.CONTROL) return null;
-  const key = stopRecordKey(env.OUTPUT_URI_PREFIX);
-  if (key === null) return refuse(503, "stop_unknown", { "retry-after": "5" });
-  try {
-    const head = await env.CONTROL.head(key);
-    return head ? refuse(503, "stopped", { "retry-after": "5" }) : null;
-  } catch {
-    return refuse(503, "stop_unknown", { "retry-after": "5" });
-  }
-}
-
-export function validExecutionId(id) {
-  return typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id) && !id.startsWith("_");
-}
-
-function isLoopback(url) {
-  try {
-    const host = new URL(url).hostname;
-    return host === "localhost" || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host);
-  } catch {
-    return false;
-  }
-}
+import {
+  COORDINATOR_HEADER,
+  LEAF_HEADER,
+  MAX_QUERY_BYTES,
+  authorized,
+  isLoopback,
+  json,
+  refuse,
+  stopRefusal,
+  validExecutionId,
+} from "./lib.js";
 
 // Forwards `request` to the process behind a Containers class: the container's port when the
 // runtime provides one (hosted), else a loopback stub target (local dry run only).
@@ -282,8 +228,8 @@ export default {
     if (!authorized(request, env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
       return refuse(401, "unauthorized");
     }
-    if (path === "/v1/metrics") {
-      return coordinator(env).fetch(new Request("https://coordinator/v1/metrics", request));
+    if (path === "/v1/metrics" || path === "/v1/estimates") {
+      return coordinator(env).fetch(new Request(`https://coordinator${path}`, request));
     }
     if (path === "/v1/queries") {
       if (request.method !== "POST") return refuse(405, "method_not_allowed", { allow: "POST" });

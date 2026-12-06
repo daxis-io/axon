@@ -387,7 +387,12 @@ impl FrontDoor {
             self.forget(&id);
             response
         };
-        let Ok(_planning) = self.planning.try_acquire() else {
+        // Planning capacity: wait for a planner at most the queue wait (and never past the
+        // deadline), else `503 busy`.
+        let wait = self.config.queue_wait.min(Duration::from_millis(
+            deadline_at_ms.saturating_sub(now_ms()),
+        ));
+        let Ok(Ok(_planning)) = tokio::time::timeout(wait, self.planning.acquire()).await else {
             self.admission.refused_busy.fetch_add(1, Ordering::Relaxed);
             return Err(refuse(reply(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -553,6 +558,98 @@ impl FrontDoor {
         }
         .await;
         Ok(reply(outcome.0, outcome.1, None))
+    }
+
+    /// `POST /v1/estimates`: plans a query (metadata only) and answers its estimate and the
+    /// per-execution check, without admitting or running anything. Clients (the scorecard's
+    /// spend cap) use it to price a query before sending it.
+    async fn estimate_only(self: Arc<Self>, headers: HeaderMap, request: Request) -> Response {
+        if !self.authenticated(&headers) {
+            return error(StatusCode::UNAUTHORIZED, "unauthorized", None);
+        }
+        let Ok(bytes) = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES).await else {
+            return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", None);
+        };
+        let query: QueryRequestV1 = match serde_json::from_slice(&bytes) {
+            Ok(q) => q,
+            Err(e) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    Some(e.to_string()),
+                )
+            }
+        };
+        if !valid_execution_id(&query.execution_id) || query.deadline_ms == 0 {
+            return error(StatusCode::BAD_REQUEST, "invalid_request", None);
+        }
+        let Ok(_planning) = self.planning.try_acquire() else {
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                body("busy", None, None),
+                Some(self.config.retry_after_secs),
+            );
+        };
+        let door = self.clone();
+        let handle = tokio::runtime::Handle::current();
+        // Planning futures run on a blocking thread, as an execution's actor does.
+        let planned = tokio::task::spawn_blocking(move || {
+            handle.block_on(async move {
+                let root = format!(
+                    "{}x/{}/",
+                    door.config.run.authorized.url(),
+                    query.execution_id
+                );
+                let limits = door
+                    .config
+                    .guard
+                    .per_execution
+                    .lowered_by(query.budget.as_ref());
+                plan(
+                    &query.query,
+                    &query.execution_id,
+                    &door.config.catalog,
+                    &door.config.run.table_store,
+                    &root,
+                    &door.config.defaults,
+                    query.deadline_ms,
+                )
+                .await
+                .map(|(_, shape)| {
+                    let e = estimate(
+                        &shape,
+                        &door.config.pricing,
+                        limits.max_retries,
+                        query.deadline_ms as f64 / 1000.0,
+                    );
+                    let refusal = check(&e, &limits).err();
+                    (e, limits, refusal)
+                })
+            })
+        })
+        .await;
+        match planned {
+            Ok(Ok((estimate, limits, refusal))) => Json(serde_json::json!({
+                "estimate": estimate,
+                "limits": limits,
+                "within_limits": refusal.is_none(),
+                "refusal": refusal,
+            }))
+            .into_response(),
+            Ok(Err(e)) => {
+                let (status, code) = match &e {
+                    PlanFailure::UnknownTable(_) => (StatusCode::NOT_FOUND, "unknown_table"),
+                    PlanFailure::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+                    PlanFailure::Plan(_) => (StatusCode::UNPROCESSABLE_ENTITY, "plan_refused"),
+                };
+                error(status, code, Some(e.to_string()))
+            }
+            Err(e) => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "estimate_failed",
+                Some(e.to_string()),
+            ),
+        }
     }
 
     fn coordinator_ops(&self) -> axon_object_commit::OpSnapshot {
@@ -723,6 +820,17 @@ pub fn app(door: Arc<FrontDoor>) -> Router {
                         return method_not_allowed("POST");
                     }
                     door.query(headers, request).await
+                },
+            ),
+        )
+        .route(
+            "/v1/estimates",
+            any(
+                |State(door): State<Arc<FrontDoor>>, headers: HeaderMap, request: Request| async move {
+                    if request.method() != Method::POST {
+                        return method_not_allowed("POST");
+                    }
+                    door.estimate_only(headers, request).await
                 },
             ),
         )

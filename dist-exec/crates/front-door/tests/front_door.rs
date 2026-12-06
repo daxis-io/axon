@@ -80,6 +80,20 @@ async fn a_query_publishes_and_answers_with_the_manifest_reference_only() {
     let mut stack = Stack::new(4).await;
     let executor = stack.executor_url.clone();
     let (url, _door) = stack.front_door(&executor, LEAF_SECRET, 2, 2, None).await;
+    // An estimate plans without admitting or running anything.
+    let estimate: serde_json::Value = reqwest::Client::new()
+        .post(format!("{url}/v1/estimates"))
+        .header("x-axon-coordinator-secret", COORDINATOR_SECRET)
+        .json(&aggregate_query("agg-1", 60_000))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(estimate["within_limits"], true, "{estimate}");
+    assert!(estimate["estimate"]["worst_case_usd"].as_f64().unwrap() > 0.0);
+    assert_eq!(stack.execution_state("agg-1").await, None);
     let (status, _, answer) = post_query(
         &url,
         Some(COORDINATOR_SECRET),

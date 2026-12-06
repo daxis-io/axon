@@ -78,6 +78,8 @@ pub struct ExecutorCounters {
     pub refused_busy: AtomicU64,
     pub refused_stopped: AtomicU64,
     pub refused_unauthorized: AtomicU64,
+    /// Milliseconds admitted requests held a slot (the Container-seconds a scorecard prices).
+    pub busy_ms: AtomicU64,
     /// Table reads (ranged GETs through the scoped reader).
     pub table: OpCounts,
     /// Output store operations (`/v3/tasks`).
@@ -220,6 +222,15 @@ async fn stop_gate(config: &Config) -> Option<Response> {
     }
 }
 
+/// Adds the time an admitted request holds its slot to `busy_ms` when dropped.
+struct Busy<'a>(&'a AtomicU64, Instant);
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0
+            .fetch_add(self.1.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
 /// Bounded admission: a free slot at once; otherwise, while fewer than `max_queued` requests
 /// wait, wait up to `queue_wait` for one; otherwise (or on timeout) `503 busy` with
 /// `Retry-After`.
@@ -354,6 +365,7 @@ async fn metrics(State(config): State<Arc<Config>>, req: Request) -> Response {
         "refused_busy": c.refused_busy.load(Ordering::Relaxed),
         "refused_stopped": c.refused_stopped.load(Ordering::Relaxed),
         "refused_unauthorized": c.refused_unauthorized.load(Ordering::Relaxed),
+        "busy_ms": c.busy_ms.load(Ordering::Relaxed),
         "stopped": stopped,
         "table": c.table.snapshot(),
         "output": c.output.snapshot(),
@@ -423,6 +435,7 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
         Ok(permit) => permit,
         Err(busy) => return busy,
     };
+    let _busy = Busy(&config.counters.busy_ms, Instant::now());
     let root = match validate_prefix(&config.prefix, config.allow_root_prefix) {
         Some(root) => root,
         None => return error(StatusCode::SERVICE_UNAVAILABLE, "invalid_config"),
@@ -549,6 +562,7 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         Ok(permit) => permit,
         Err(busy) => return busy,
     };
+    let _busy = Busy(&config.counters.busy_ms, Instant::now());
     let start = Instant::now();
     let result = tokio::time::timeout(config.timeout, async {
         let length = req
