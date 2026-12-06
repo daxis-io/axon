@@ -59,6 +59,7 @@ mod packing;
 mod protocol;
 mod reduce;
 mod scan_files;
+mod sort;
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -99,6 +100,13 @@ pub use protocol::SUPPORTED_READER_FEATURES;
 pub use reduce::{
     PartialTask, ReducePlan, ReduceSpec, ReducerTask, DEFAULT_REDUCER_BUFFERED_BYTES,
     DEFAULT_REDUCER_PART_BYTES, FINAL_STAGE_ID, PARTIAL_STAGE_ID,
+};
+pub use sort::{
+    default_sort_limits, plan_order_by, plan_row_number, MergePass, MergeTask, OrderBySpec,
+    RowNumberSpec, SortPlan, SortTask, WindowPlan, WindowTask, DEFAULT_MAX_TOP_K_ROWS,
+    DEFAULT_MERGE_FAN_IN, DEFAULT_SORT_BATCH_ROWS, DEFAULT_SORT_BUFFERED_BYTES,
+    DEFAULT_SORT_PART_BYTES, DEFAULT_SORT_POOL_BYTES, DEFAULT_SORT_SCRATCH_BYTES,
+    MERGE_STAGE_PREFIX, RESULT_STAGE_ID, SORT_SCAN_STAGE_ID, SORT_STAGE_ID, WINDOW_STAGE_ID,
 };
 
 /// Default suffix length read to fetch a Parquet footer in one request.
@@ -289,6 +297,24 @@ pub enum PlanError {
         right_column: String,
         right_type: String,
     },
+    /// A sort key that is not a projected column, or an `ORDER BY` exchange routing column that
+    /// is not a projected integer or string column. Raised at planning.
+    #[error("unsupported sort key {column}: {reason}")]
+    UnsupportedSortKey { column: String, reason: String },
+    /// A `PARTITION BY` key the row exchange cannot route (the join's key rules: a projected
+    /// integer or string column). Raised at planning.
+    #[error("unsupported PARTITION BY key {column}: {reason}")]
+    UnsupportedPartitionKey { column: String, reason: String },
+    /// `ROW_NUMBER()` without declared tie-breaker columns: rows tied on the `ORDER BY` keys
+    /// would be numbered in an arbitrary order, so the result would not be deterministic.
+    #[error(
+        "ROW_NUMBER needs declared tie-breaker columns: without them rows tied on the ORDER BY          keys are numbered in an arbitrary order"
+    )]
+    MissingTieBreaker,
+    /// A top-k outside its admission bounds: `k = 0`, or `offset + k` over the cap (top-k
+    /// memory is proportional to it).
+    #[error("invalid top-k: {0}")]
+    InvalidTopK(String),
 }
 
 /// Plans scans of one Delta table.

@@ -423,7 +423,7 @@ fn json(what: &str, value: &impl serde::Serialize) -> Result<Vec<u8>, PlanError>
 }
 
 /// One input planned as an exchange stage (no fingerprint check against the other side yet).
-async fn plan_side(
+pub(crate) async fn plan_side(
     coordinator: &ScanCoordinator,
     request: ScanRequest,
     side: &str,

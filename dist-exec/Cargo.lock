@@ -420,6 +420,7 @@ dependencies = [
  "axon-scan-leaf",
  "axon-scan-reducer",
  "axon-scan-task",
+ "axon-sort-task",
  "axum",
  "bytes",
  "datafusion",
@@ -651,6 +652,24 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+]
+
+[[package]]
+name = "axon-sort-task"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "axon-object-commit",
+ "axon-scan-leaf",
+ "axon-scan-task",
+ "bytes",
+ "datafusion",
+ "futures",
+ "object_store",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

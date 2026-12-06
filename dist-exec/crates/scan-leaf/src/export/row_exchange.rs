@@ -149,8 +149,16 @@ pub struct ExpectedPart<'a> {
     pub partition: u32,
 }
 
+/// What this codec's errors name.
+const PART: &str = "row exchange part";
+
 fn corrupt(message: impl Into<String>) -> LeafError {
-    LeafError::corrupt(format!("row exchange part: {}", message.into()))
+    corrupt_as(PART, message)
+}
+
+/// A `Corrupt` error of a `what` part (the codecs that share the Arrow IPC framing).
+pub(crate) fn corrupt_as(what: &str, message: impl Into<String>) -> LeafError {
+    LeafError::corrupt(format!("{what}: {}", message.into()))
 }
 
 /// Checks every row of `batch` against `partition`: the coerced key of each row hashes there.
@@ -186,15 +194,54 @@ pub fn check_rows_partition(
 /// Decodes and verifies one part (see the module docs). With `expected`, the header's spec and
 /// partition must be exactly those. Every failure is a typed `Corrupt`.
 pub fn decode_part(bytes: &Bytes, expected: Option<ExpectedPart<'_>>) -> Result<DecodedPart> {
+    let (header, batches, rows) = decode_stream(
+        bytes,
+        PART,
+        |schema| check_schema(schema, expected),
+        |h: &RowExchangeHeaderV1, batch, first| {
+            check_rows_partition(&h.spec, batch, h.partition, first)
+        },
+        |h| {
+            Schema::new_with_metadata(
+                exchange_schema(&h.spec).fields().clone(),
+                std::collections::HashMap::from([(
+                    ROW_EXCHANGE_HEADER_KEY.to_string(),
+                    h.to_json(),
+                )]),
+            )
+        },
+    )?;
+    Ok(DecodedPart {
+        header,
+        batches,
+        rows,
+    })
+}
+
+/// Decodes and verifies one Arrow IPC part of a codec that shares the row exchange's framing
+/// (`axon-row-exchange-v1`, `axon-sorted-run-v1`; `what` names it in errors): the end-of-stream
+/// marker, every message header before any body (`check_messages`), the header (`header`, from
+/// the stream schema), no empty record batch, every value against its field, each batch through
+/// `rows` (with the index of its first row), nothing after the stream, at least one row, and the
+/// **canonical encoding**: the batches, in canonical form, re-encoded under `schema(header)` must
+/// reproduce the part exactly. Every failure is a typed `Corrupt`.
+pub(crate) fn decode_stream<H>(
+    bytes: &Bytes,
+    what: &str,
+    mut header_of: impl FnMut(&SchemaRef) -> Result<H>,
+    mut rows_of: impl FnMut(&H, &RecordBatch, u64) -> Result<()>,
+    schema: impl FnOnce(&H) -> Schema,
+) -> Result<(H, Vec<RecordBatch>, u64)> {
+    let corrupt = |message: String| corrupt_as(what, message);
     if !bytes.ends_with(&IPC_EOS) {
-        return Err(corrupt("no end-of-stream marker"));
+        return Err(corrupt("no end-of-stream marker".into()));
     }
     // Every message header is checked before any body is decoded: nothing is decompressed,
     // and no dictionary or foreign message is read.
-    check_messages(bytes, None)?;
+    check_messages(bytes, None, what)?;
     let mut buffer = Buffer::from(bytes.clone());
     let mut decoder = StreamDecoder::new();
-    let mut header: Option<RowExchangeHeaderV1> = None;
+    let mut header: Option<H> = None;
     let mut batches = Vec::new();
     let mut rows = 0u64;
     loop {
@@ -203,18 +250,18 @@ pub fn decode_part(bytes: &Bytes, expected: Option<ExpectedPart<'_>>) -> Result<
             .map_err(|e| corrupt(format!("Arrow IPC: {e}")))?;
         if header.is_none() {
             if let Some(schema) = decoder.schema() {
-                header = Some(check_schema(&schema, expected)?);
+                header = Some(header_of(&schema)?);
             }
         }
         let Some(batch) = batch else { break };
         let h = header
             .as_ref()
-            .ok_or_else(|| corrupt("a record batch before the schema"))?;
+            .ok_or_else(|| corrupt("a record batch before the schema".into()))?;
         if batch.num_rows() == 0 {
-            return Err(corrupt("an empty record batch"));
+            return Err(corrupt("an empty record batch".into()));
         }
-        check_values(&batch)?;
-        check_rows_partition(&h.spec, &batch, h.partition, rows)?;
+        check_values(&batch, what)?;
+        rows_of(h, &batch, rows)?;
         rows = rows.saturating_add(batch.num_rows() as u64);
         batches.push(batch);
     }
@@ -222,18 +269,14 @@ pub fn decode_part(bytes: &Bytes, expected: Option<ExpectedPart<'_>>) -> Result<
         .finish()
         .map_err(|e| corrupt(format!("Arrow IPC: {e}")))?;
     if !buffer.is_empty() {
-        return Err(corrupt("bytes after the end of the stream"));
+        return Err(corrupt("bytes after the end of the stream".into()));
     }
-    let header = header.ok_or_else(|| corrupt("no schema message"))?;
+    let header = header.ok_or_else(|| corrupt("no schema message".into()))?;
     if rows == 0 {
-        return Err(corrupt("a part holds at least one row"));
+        return Err(corrupt("a part holds at least one row".into()));
     }
-    check_canonical(bytes, &header, &batches)?;
-    Ok(DecodedPart {
-        header,
-        batches,
-        rows,
-    })
+    check_canonical(bytes, &schema(&header), &batches, what)?;
+    Ok((header, batches, rows))
 }
 
 /// An `io::Write` that compares what is written with `expected`, allocating nothing.
@@ -258,17 +301,15 @@ impl std::io::Write for Compare<'_> {
     }
 }
 
-/// Re-encodes `batches` exactly as the sink does (the header in the schema metadata, one IPC
+/// Re-encodes `batches` exactly as the sink does (the header in `schema`'s metadata, one IPC
 /// message per batch, the end-of-stream marker) and compares the result with `bytes`.
 fn check_canonical(
     bytes: &[u8],
-    header: &RowExchangeHeaderV1,
+    schema: &Schema,
     batches: &[RecordBatch],
+    what: &str,
 ) -> Result<()> {
-    let schema = Schema::new_with_metadata(
-        exchange_schema(&header.spec).fields().clone(),
-        std::collections::HashMap::from([(ROW_EXCHANGE_HEADER_KEY.to_string(), header.to_json())]),
-    );
+    let corrupt = |message: String| corrupt_as(what, message);
     // The batches are compared in their canonical physical form (zeroed or empty values under
     // NULL, fresh bitmaps): any other bytes under a NULL or beyond a bitmap's length differ.
     let compare = Compare {
@@ -276,7 +317,7 @@ fn check_canonical(
         at: 0,
         same: true,
     };
-    let mut writer = arrow_ipc::writer::StreamWriter::try_new(compare, &schema)
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(compare, schema)
         .map_err(|e| corrupt(format!("re-encoding: {e}")))?;
     for batch in batches {
         writer
@@ -290,7 +331,7 @@ fn check_canonical(
         .into_inner()
         .map_err(|e| corrupt(format!("re-encoding: {e}")))?;
     if !compare.same || compare.at != bytes.len() {
-        return Err(corrupt("the part is not in canonical encoding"));
+        return Err(corrupt("the part is not in canonical encoding".into()));
     }
     Ok(())
 }
@@ -300,7 +341,7 @@ fn check_canonical(
 /// uncompressed record batch of metadata version 5 without custom metadata (no dictionary or
 /// other message); bodies lie inside the part, and the end-of-stream marker ends it. With
 /// `limit`, only the first `limit` messages are checked.
-fn check_messages(bytes: &[u8], limit: Option<usize>) -> Result<()> {
+fn check_messages(bytes: &[u8], limit: Option<usize>, what: &str) -> Result<()> {
     let mut at = 0usize;
     let mut index = 0usize;
     loop {
@@ -309,17 +350,18 @@ fn check_messages(bytes: &[u8], limit: Option<usize>) -> Result<()> {
         }
         let frame = bytes
             .get(at..at.saturating_add(8))
-            .ok_or_else(|| corrupt("a message frame is cut short"))?;
+            .ok_or_else(|| corrupt_as(what, "a message frame is cut short"))?;
         if frame[..4] != IPC_EOS[..4] {
-            return Err(corrupt("a message lacks its continuation marker"));
+            return Err(corrupt_as(what, "a message lacks its continuation marker"));
         }
         let length = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
         if length == 0 {
             if at + 8 != bytes.len() {
-                return Err(corrupt("bytes after the end of the stream"));
+                return Err(corrupt_as(what, "bytes after the end of the stream"));
             }
             if index < 2 {
-                return Err(corrupt(
+                return Err(corrupt_as(
+                    what,
                     "a part holds at least one row (a schema and a record batch)",
                 ));
             }
@@ -328,59 +370,67 @@ fn check_messages(bytes: &[u8], limit: Option<usize>) -> Result<()> {
         let start = at + 8;
         let metadata = bytes
             .get(start..start.saturating_add(length))
-            .ok_or_else(|| corrupt("a message header exceeds the part"))?;
+            .ok_or_else(|| corrupt_as(what, "a message header exceeds the part"))?;
         let message = arrow_ipc::root_as_message(metadata)
-            .map_err(|e| corrupt(format!("message {index} header: {e}")))?;
+            .map_err(|e| corrupt_as(what, format!("message {index} header: {e}")))?;
         if message.version() != arrow_ipc::MetadataVersion::V5 {
-            return Err(corrupt(format!(
-                "message {index} is not metadata version 5"
-            )));
+            return Err(corrupt_as(
+                what,
+                format!("message {index} is not metadata version 5"),
+            ));
         }
         if message.custom_metadata().is_some() {
-            return Err(corrupt(format!("message {index} carries custom metadata")));
+            return Err(corrupt_as(
+                what,
+                format!("message {index} carries custom metadata"),
+            ));
         }
         let header = message.header_type();
         match (index, header) {
             (0, arrow_ipc::MessageHeader::Schema) => {}
-            (0, _) => return Err(corrupt("the first message is not the schema")),
+            (0, _) => return Err(corrupt_as(what, "the first message is not the schema")),
             (_, arrow_ipc::MessageHeader::RecordBatch) => {
-                let batch = message
-                    .header_as_record_batch()
-                    .ok_or_else(|| corrupt(format!("message {index} has no record batch")))?;
+                let batch = message.header_as_record_batch().ok_or_else(|| {
+                    corrupt_as(what, format!("message {index} has no record batch"))
+                })?;
                 if batch.compression().is_some() {
-                    return Err(corrupt(format!(
-                        "message {index} is compressed (parts are uncompressed)"
-                    )));
+                    return Err(corrupt_as(
+                        what,
+                        format!("message {index} is compressed (parts are uncompressed)"),
+                    ));
                 }
             }
             (_, other) => {
-                return Err(corrupt(format!(
-                    "message {index} is a {:?}, not a record batch",
-                    other.variant_name().unwrap_or("unknown message")
-                )))
+                return Err(corrupt_as(
+                    what,
+                    format!(
+                        "message {index} is a {:?}, not a record batch",
+                        other.variant_name().unwrap_or("unknown message")
+                    ),
+                ))
             }
         }
         let body = usize::try_from(message.bodyLength())
-            .map_err(|_| corrupt(format!("message {index} has a negative body length")))?;
+            .map_err(|_| corrupt_as(what, format!("message {index} has a negative body length")))?;
         at = start
             .checked_add(length)
             .and_then(|end| end.checked_add(body))
             .filter(|end| *end <= bytes.len())
-            .ok_or_else(|| corrupt(format!("message {index} body exceeds the part")))?;
+            .ok_or_else(|| corrupt_as(what, format!("message {index} body exceeds the part")))?;
         index += 1;
     }
 }
 
 /// Checks every value of a decoded batch against its field beyond Arrow's own validation (which
 /// refuses a NULL in a non-nullable field): a decimal must fit its precision.
-fn check_values(batch: &RecordBatch) -> Result<()> {
+fn check_values(batch: &RecordBatch, what: &str) -> Result<()> {
     for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
         if let arrow_schema::DataType::Decimal128(precision, _) = field.data_type() {
             use arrow_array::cast::AsArray as _;
             column
                 .as_primitive::<arrow_array::types::Decimal128Type>()
                 .validate_decimal_precision(*precision)
-                .map_err(|e| corrupt(format!("column {}: {e}", field.name())))?;
+                .map_err(|e| corrupt_as(what, format!("column {}: {e}", field.name())))?;
         }
     }
     Ok(())
@@ -455,18 +505,25 @@ pub fn encode_part(
 /// Reads and checks only a part's header (its first IPC message: the schema and metadata),
 /// without its rows: cheap enough for a reader that decodes the part fully next.
 pub fn inspect_header(bytes: &[u8]) -> Result<RowExchangeHeaderV1> {
-    check_messages(bytes, Some(1))?;
+    check_schema(&schema_message(bytes, PART)?, None)
+}
+
+/// Decodes only a part's first IPC message (its header checked first), which must be the
+/// stream schema, for a codec sharing the row exchange's framing (`what` names it in errors).
+pub(crate) fn schema_message(bytes: &[u8], what: &str) -> Result<SchemaRef> {
+    let corrupt = |message: String| corrupt_as(what, message);
+    check_messages(bytes, Some(1), what)?;
     let length = bytes
         .get(4..8)
         .filter(|_| bytes.get(..4) == Some(&IPC_EOS[..4]))
         .and_then(|b| <[u8; 4]>::try_from(b).ok())
         .map(u32::from_le_bytes)
-        .ok_or_else(|| corrupt("no schema message"))?;
+        .ok_or_else(|| corrupt("no schema message".into()))?;
     let end = usize::try_from(length)
         .ok()
         .and_then(|n| n.checked_add(8))
         .filter(|end| *end <= bytes.len())
-        .ok_or_else(|| corrupt("the schema message exceeds the part"))?;
+        .ok_or_else(|| corrupt("the schema message exceeds the part".into()))?;
     let mut buffer = Buffer::from_slice_ref(&bytes[..end]);
     let mut decoder = StreamDecoder::new();
     if decoder
@@ -474,12 +531,11 @@ pub fn inspect_header(bytes: &[u8]) -> Result<RowExchangeHeaderV1> {
         .map_err(|e| corrupt(format!("Arrow IPC: {e}")))?
         .is_some()
     {
-        return Err(corrupt("a record batch before the schema"));
+        return Err(corrupt("a record batch before the schema".into()));
     }
-    let schema = decoder
+    decoder
         .schema()
-        .ok_or_else(|| corrupt("no schema message"))?;
-    check_schema(&schema, None)
+        .ok_or_else(|| corrupt("no schema message".into()))
 }
 
 /// The part inspector of a reader that decodes every part fully itself (a join): it checks the

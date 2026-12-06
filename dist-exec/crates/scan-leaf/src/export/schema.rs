@@ -94,6 +94,9 @@ fn data_type(out: &mut String, t: &DataType) -> Result<()> {
         DataType::Int16 => "\"int16\"",
         DataType::Int32 => "\"int32\"",
         DataType::Int64 => "\"int64\"",
+        // Never a Delta column type: only a window's `ROW_NUMBER()` column (DataFusion 56's
+        // non-null `UInt64`) has it, in a RowNumber task's Parquet parts.
+        DataType::UInt64 => "\"uint64\"",
         DataType::Float32 => "\"float32\"",
         DataType::Float64 => "\"float64\"",
         DataType::Date32 => "\"date32\"",

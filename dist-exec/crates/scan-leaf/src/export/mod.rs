@@ -28,6 +28,7 @@ pub mod encoder;
 pub mod inspect;
 pub mod row_exchange;
 pub mod schema;
+pub mod sorted_run;
 
 use arrow_schema::SchemaRef;
 use axon_object_commit::CommitStore;
@@ -51,6 +52,10 @@ pub use row_exchange::{
     RowExchangePartInspector,
 };
 pub use schema::{canonical_schema, canonical_type, schema_fingerprint};
+pub use sorted_run::{
+    decode_run_part, ordered_output, row_number_output, run_schema, OrderedParquetInspector,
+    RunOrder, SortedRunHeaderInspector, SortedRunPartInspector,
+};
 
 use crate::agg::Semantics;
 use crate::clock::{Clock, Deadline};

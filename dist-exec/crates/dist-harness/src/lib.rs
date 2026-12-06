@@ -11,6 +11,7 @@ mod exchange;
 pub mod export;
 pub mod join;
 pub mod reduce;
+pub mod sort;
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema};
@@ -41,6 +42,11 @@ use object_store::ObjectStore;
 pub use reduce::{
     read_reduce, run_reduce, ReduceFaults, ReduceOptions, ReduceRunError, ReduceSummary,
     ReducedPart, ReducerSummary, SealedReduce, StageSummary,
+};
+pub use sort::{
+    read_row_number, read_sorted, run_order_by, run_row_number, ReadSortError, SealedSort,
+    SealedWindow, SortFaults, SortInput, SortRunError, SortRunOptions, SortSummary,
+    SortTaskSummary, SortedPart,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},

@@ -121,6 +121,21 @@ pub async fn read_export_bounded(
     max_part_bytes: u64,
     visit: &mut dyn FnMut(VerifiedExportPart) -> Result<(), String>,
 ) -> Result<ReadbackTotals, String> {
+    let inspector = axon_scan_leaf::export::ParquetPartInspector;
+    read_export_inspected(store, export, authorized, max_part_bytes, &inspector, visit).await
+}
+
+/// [`read_export_bounded`] with the part inspector that derives each part's fingerprint (an
+/// ordered result's parts declare the ordered fingerprint through
+/// `axon_scan_leaf::export::OrderedParquetInspector`).
+pub async fn read_export_inspected(
+    store: &dyn CommitStore,
+    export: &SealedExport,
+    authorized: &OutputRootV3,
+    max_part_bytes: u64,
+    inspector: &dyn axon_object_commit::PartInspector,
+    visit: &mut dyn FnMut(VerifiedExportPart) -> Result<(), String>,
+) -> Result<ReadbackTotals, String> {
     let root = OutputRootV3::parse(&export.output_root).map_err(|e| e.to_string())?;
     if !authorized.contains(&root) {
         return Err(format!("{} is not inside {}", root.url(), authorized.url()));
@@ -170,7 +185,6 @@ pub async fn read_export_bounded(
     {
         return Err("the seal does not describe this Parquet export".into());
     }
-    let inspector = axon_scan_leaf::export::ParquetPartInspector;
     let mut totals = ReadbackTotals::default();
     for winner in &seal.winners {
         // 3. The receipt, at the key derived from the sealed winner.
@@ -264,8 +278,7 @@ pub async fn read_export_bounded(
                     checksum: entry.checksum.clone(),
                 };
                 let bytes = fetch(store, "part", &object, max_part_bytes).await?;
-                let fingerprint =
-                    axon_object_commit::PartInspector::inspect_entry(&inspector, &entry, &bytes)?;
+                let fingerprint = inspector.inspect_entry(&entry, &bytes)?;
                 if fingerprint != seal.schema_fingerprint {
                     return Err(format!("part {} declares another schema", entry.key));
                 }
