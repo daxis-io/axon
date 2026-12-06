@@ -24,7 +24,7 @@ The host supplies the pinned snapshot descriptor and authorization for browser-r
 
 ## Build and verify from the Axon checkout
 
-Get the qualified prebuilt and release-evidence ZIPs from the same successful main CI run. Obtain their expected SHA-256 digests from GitHub's run artifacts API (`gh api repos/daxis-io/axon/actions/runs/$RUN_ID/artifacts`). The digests are required inputs because the release attestation hashes WASM, not the JS asset archive. The checkout must contain the attested Git commit. The producer reads the SDK and lockfiles directly from that commit, checks the archive digests and both forms of the WASM, and rewrites the three qualified asset URLs for relative hosting. It uses Node, npm, Git, and unzip, with no Rust build.
+Get the qualified prebuilt and release-evidence ZIPs from the same successful main CI run. Obtain their expected SHA-256 digests from GitHub's run artifacts API (`gh api repos/daxis-io/axon/actions/runs/$RUN_ID/artifacts`). The digests are required inputs because the release attestation hashes WASM, not the JS asset archive. The checkout must contain the attested Git commit. The producer reads the SDK and lockfiles directly from that commit, checks the archive digests and both forms of the WASM, and rewrites the three qualified asset URLs for relative hosting. After relocation it checks literal local module and asset references against the packaged siblings and prebuilt archive inventory. This check covers emitted paths in the qualified bundles. Computed runtime URLs are outside its scope. It uses Node, npm, Git, and unzip, with no Rust build.
 
 ```sh
 node packages/browser-engine/pack.mjs "$PREBUILT_ZIP" "$PREBUILT_SHA256" \
@@ -32,4 +32,10 @@ node packages/browser-engine/pack.mjs "$PREBUILT_ZIP" "$PREBUILT_SHA256" \
 node packages/browser-engine/verify.mjs "$NEW_OUTPUT_DIR/axon-browser-engine-0.1.0-preview.1.tgz"
 ```
 
-The verifier needs public npm and public S3 access and Playwright 1.57.0 Chromium (install with `npx --yes playwright@1.57.0 install chromium` if needed). It retains a fresh consumer directory outside the checkout and prints its path. On success, `browser-receipt.json` in that directory records the tarball SHA-256, asset hashes, browser identity, range responses, query results, and refusals. It installs without lifecycle scripts, typechecks and builds the consumer, and uses a loopback static server at a non-root path. No deployment service or provider credentials are used.
+The verifier defaults to Chromium. To qualify all three browsers against one install and build, pass their names explicitly.
+
+```sh
+node packages/browser-engine/verify.mjs "$NEW_OUTPUT_DIR/axon-browser-engine-0.1.0-preview.1.tgz" chromium firefox webkit
+```
+
+The verifier needs public npm and S3 access and the selected Playwright 1.57.0 browsers (install with `npx --yes playwright@1.57.0 install chromium firefox webkit` if needed). A missing browser or failed assertion fails the run. The verifier prints the path to its fresh consumer directory outside the checkout. It installs without lifecycle scripts, typechecks and builds the consumer, and serves it under `/preview/` on loopback. Each passing browser writes a receipt with the tarball SHA-256, asset hashes, browser identity, range responses, query results, and refusals. Chromium writes `browser-receipt.json`, Firefox writes `browser-receipt-firefox.json`, and WebKit writes `browser-receipt-webkit.json`.
