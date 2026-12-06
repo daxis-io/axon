@@ -1273,7 +1273,7 @@ fn array_count(data_type: &DataType) -> u64 {
 /// The bytes a slice may add to a writer: the Arrow memory its rows occupy (an upper bound for
 /// their encoded pages in practice; writer state is measured after the write). Sliced arrays
 /// share their parent's buffers, so only the slice's own range counts.
-pub(crate) fn slice_cost(slice: &RecordBatch) -> u64 {
+pub fn slice_cost(slice: &RecordBatch) -> u64 {
     slice
         .columns()
         .iter()

@@ -26,6 +26,7 @@ pub mod agg_state;
 mod commit;
 pub mod encoder;
 pub mod inspect;
+pub mod probe;
 pub mod row_exchange;
 pub mod schema;
 
@@ -45,6 +46,7 @@ pub use encoder::{check_partitioning, EncoderStats, PartFormat, ReadyPart};
 pub use inspect::{
     check_partition_value, decode_part, inspect_entry, inspect_part, scalar_column, PartSchema,
 };
+pub use probe::{scan_rows, RowConsumer};
 pub use row_exchange::{
     decode_part as decode_row_exchange_part, exchange_schema, join_output_schema,
     row_exchange_spec, sink_row_exchange_spec, RowExchangeHeaderInspector,
@@ -334,8 +336,8 @@ async fn run(
         match &task.task {
             TaskKindV3::ScanToObjects { scan, sink } => (scan.as_ref(), sink),
             TaskKindV3::RunPartition { .. } => return Err(LeafError::unsupported(
-                "RunPartition operators (FinalAggregate reducers, HashJoin) run only on native \
-                 placement; a leaf runs ScanToObjects tasks",
+                "RunPartition operators (FinalAggregate reducers, HashJoin, HashJoinProbeSplit, \
+                 BroadcastJoin) run only on native placement; a leaf runs ScanToObjects tasks",
             )),
         };
     if sink.output == OutputKindV3::ArrowIpcExchange {
@@ -343,7 +345,10 @@ async fn run(
             "Arrow IPC exchange sinks are not supported by this executor",
         ));
     }
-    if sink.output == OutputKindV3::RowExchange {
+    if matches!(
+        sink.output,
+        OutputKindV3::RowExchange | OutputKindV3::BroadcastExchange
+    ) {
         // Every budget-dependent choice (decoded batch sizes, slices, flushes, part boundaries)
         // sees the task's own `max_buffered_bytes`: an executor that cannot provide it refuses
         // the task rather than shrinking it, so its bytes depend on the task alone.

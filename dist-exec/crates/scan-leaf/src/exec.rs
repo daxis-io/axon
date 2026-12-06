@@ -34,6 +34,7 @@ use crate::dictionary;
 use crate::dv::{self, DvBounds, DvSource, VERSION_BYTE_COALESCE};
 use crate::error::{LeafError, Result, TaskRejected};
 use crate::export::encoder::{slice_cost, Encoder, EncoderLimits, PartFormat, ReadyPart};
+use crate::export::probe::RowConsumer;
 use crate::export::{moved_columns, schema_fingerprint, ExportMetrics, ExportOptions, PartWriter};
 use crate::filter::keep_mask;
 use crate::io::{coalesce, RangeReader};
@@ -731,7 +732,9 @@ async fn scan_file(
     );
 
     let covers_file = file.row_groups.len() == metadata.num_row_groups();
-    let export = matches!(&*sink, Sink::Export(_));
+    // A fused probe scan (`Sink::Stream`) decodes exactly as an export does: the same
+    // admissions, so the same memory contract.
+    let export = matches!(&*sink, Sink::Export(_) | Sink::Stream(_));
     // An export admits what rebuilding a row allocates beyond its decoded columns (literals,
     // missing columns, the row index) and decodes dictionary-encoded byte arrays as
     // dictionaries, expanding them itself once their exact size is admitted.
@@ -944,8 +947,14 @@ async fn scan_file(
                             dictionaries.then_some(plain.as_slice()),
                         )?;
                         deleted += removed;
-                        if let (Some(rows), Sink::Export(export)) = (rows, &mut *sink) {
-                            export.push(ctx, rows, held).await?;
+                        match (rows, &mut *sink) {
+                            (Some(rows), Sink::Export(export)) => {
+                                export.push(ctx, rows, held).await?
+                            }
+                            (Some(rows), Sink::Stream(stream)) => {
+                                stream.push(ctx, rows, held).await?
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -1242,7 +1251,7 @@ fn process_batch(
         None => work,
     };
     ctx.metrics.rows_after_filter += work.num_rows() as u64;
-    if let Sink::Export(_) = sink {
+    if let Sink::Export(_) | Sink::Stream(_) = sink {
         return Ok((deleted, Some(work)));
     }
     // New groups (version 2) and distinct values are checked against what the buffer budget
@@ -1324,6 +1333,9 @@ enum Sink<'w> {
     Rows(Box<IpcSink>),
     /// A version 3 export: rows are encoded into parts and written while the scan runs.
     Export(Box<ExportSink<'w>>),
+    /// A fused probe scan: filtered rows go to a consumer (a join's probe side) while the scan
+    /// runs, charged against the scan's budget while the consumer holds them.
+    Stream(Box<StreamSink<'w>>),
 }
 
 /// The IPC byte budget: the largest raw length whose standard padded base64 encoding fits in
@@ -1412,6 +1424,7 @@ impl Sink<'_> {
             Sink::Agg { agg, .. } => agg.state_bytes(),
             Sink::Rows(_) => 0,
             Sink::Export(e) => e.encoder.held(),
+            Sink::Stream(s) => s.consumer.held().saturating_add(s.transient),
         }
     }
 
@@ -1431,7 +1444,9 @@ impl Sink<'_> {
                     .write(&out)
                     .map_err(|e| output_error(&s.exceeded, s.max, e))
             }
-            Sink::Export(_) => Err(LeafError::internal("export rows are pushed asynchronously")),
+            Sink::Export(_) | Sink::Stream(_) => Err(LeafError::internal(
+                "export and stream rows are pushed asynchronously",
+            )),
         }
     }
 
@@ -1459,8 +1474,10 @@ impl Sink<'_> {
                     base64: base64::engine::general_purpose::STANDARD.encode(bytes),
                 }
             }
-            Sink::Export(_) => {
-                return Err(LeafError::internal("an export sink has no inline payload"))
+            Sink::Export(_) | Sink::Stream(_) => {
+                return Err(LeafError::internal(
+                    "an export or stream sink has no inline payload",
+                ))
             }
         })
     }
@@ -1693,6 +1710,111 @@ impl ExportSink<'_> {
     }
 }
 
+/// The fused probe scan's sink: hands each filtered batch (projected to the output schema) to a
+/// [`RowConsumer`]. What the consumer still holds of earlier batches is charged like task state
+/// (every fetch and decode check includes it), and the batch being handed over is charged
+/// before it is handed over, so the scan's whole footprint stays within `max_buffered_bytes`.
+struct StreamSink<'c> {
+    consumer: &'c mut dyn RowConsumer,
+    /// Working-column indices of the output, in projection order.
+    columns: Vec<usize>,
+    schema: SchemaRef,
+    /// The batch being handed over.
+    transient: u64,
+    rows: u64,
+    batches: u64,
+}
+
+impl StreamSink<'_> {
+    fn charge(&self, ctx: &mut Ctx<'_>, decoder: u64) -> Result<()> {
+        ctx.state = self.consumer.held().saturating_add(self.transient);
+        let total = ctx.held().saturating_add(decoder);
+        if total > ctx.limits.max_buffered_bytes {
+            return Err(LeafError::limit(format!(
+                "the probe scan holds {} bytes of rows in flight (holding {total} total),                  max_buffered_bytes {}",
+                ctx.state, ctx.limits.max_buffered_bytes
+            )));
+        }
+        ctx.note_buffered(total);
+        Ok(())
+    }
+
+    async fn push(&mut self, ctx: &mut Ctx<'_>, work: RecordBatch, decoder: u64) -> Result<()> {
+        if work.num_rows() == 0 {
+            return Ok(());
+        }
+        let rows = RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            self.columns
+                .iter()
+                .map(|c| work.column(*c).clone())
+                .collect(),
+            &RecordBatchOptions::new().with_row_count(Some(work.num_rows())),
+        )?;
+        drop(work);
+        // The batch is reserved, next to the decoder's buffers and what the consumer still
+        // holds, before it is handed over.
+        self.transient = slice_cost(&rows);
+        self.charge(ctx, decoder)?;
+        self.rows += rows.num_rows() as u64;
+        self.batches += 1;
+        self.consumer.push(rows).await?;
+        // The consumer accounts for it from here on (`held`).
+        self.transient = 0;
+        self.charge(ctx, 0)?;
+        ctx.deadline.check(ctx.clock)
+    }
+}
+
+/// Runs a validated row scan as a **fused probe scan**: the same file pipeline and admissions as
+/// an export ([`run_export`]: footer, deletion vector, decode, logical reconstruction, residual
+/// filter), with every filtered batch handed to `consumer` instead of an encoder. Returns the
+/// output schema, the rows and the batches handed over.
+pub(crate) async fn run_stream(
+    task: &ScanTaskV2,
+    consumer: &mut dyn RowConsumer,
+    io: &dyn RangeReader,
+    clock: &dyn Clock,
+    deadline: Deadline,
+    metrics: &mut LeafMetricsV1,
+) -> Result<(SchemaRef, u64, u64)> {
+    let plan = plan::compile(task, Semantics::V2)?;
+    let (columns, schema) = match &plan.output {
+        Output::Rows { columns, schema } => (columns.clone(), schema.clone()),
+        Output::Aggregate(_) => {
+            return Err(LeafError::invalid(
+                "a probe scan reads rows, not partial aggregates",
+            ))
+        }
+    };
+    let mut ctx = Ctx {
+        io,
+        clock,
+        deadline,
+        limits: &task.limits,
+        metrics,
+        retained: 0,
+        state: 0,
+    };
+    ctx.deadline.check(clock)?;
+    let mut out = Sink::Stream(Box::new(StreamSink {
+        consumer,
+        columns,
+        schema: schema.clone(),
+        transient: 0,
+        rows: 0,
+        batches: 0,
+    }));
+    for (file, fp) in task.files.iter().zip(&plan.files) {
+        scan_file(&mut ctx, &plan, file, fp, &mut out).await?;
+    }
+    ctx.deadline.check(clock)?;
+    match out {
+        Sink::Stream(s) => Ok((schema, s.rows, s.batches)),
+        _ => Err(LeafError::internal("a probe scan lost its sink")),
+    }
+}
+
 /// Runs a validated version 3 export scan: the same file pipeline as [`run`], with the bounded
 /// export sink after the residual filter. Checks the output schema against the sink's
 /// fingerprint before any I/O.
@@ -1720,7 +1842,10 @@ pub(crate) async fn run_export(
     };
     // A row exchange's fingerprint is its spec's (fields, keys and routing); an export's is
     // its output schema's.
-    let format = if sink.output == OutputKindV3::RowExchange {
+    let format = if matches!(
+        sink.output,
+        OutputKindV3::RowExchange | OutputKindV3::BroadcastExchange
+    ) {
         PartFormat::RowExchange(crate::export::sink_row_exchange_spec(task, sink)?)
     } else {
         PartFormat::Parquet
