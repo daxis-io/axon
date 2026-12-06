@@ -1,6 +1,19 @@
 //! Private, preprovisioned qualification catalog. No endpoint or table URI comes from a query.
 use super::*;
-use std::os::unix::fs::PermissionsExt;
+use axon_scan_task::v3::{ObjectRefV3, SealedInputRefV3};
+
+fn private_file(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o077 == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,12 +35,19 @@ pub(super) struct LocalWorker {
 }
 
 impl LocalWorker {
-    pub fn load(path: &str) -> Result<Self> {
+    pub fn load(path: &str, expected_sha: &str) -> Result<Self> {
         let meta = std::fs::symlink_metadata(path)?;
-        if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 || meta.len() > 65536 {
+        if !private_file(&meta) || meta.len() > 65536 {
             return Err("expected private fixture catalog".into());
         }
-        let catalog: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(65537)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 65536 || sha256_hex(&bytes) != expected_sha {
+            return Err(MISMATCH.into());
+        }
+        let catalog: Self = serde_json::from_slice(&bytes)?;
         if catalog.port == 0
             || !(1..=4).contains(&catalog.fixtures.len())
             || catalog.coordinator_secret.is_empty()
@@ -119,5 +139,86 @@ impl LocalWorker {
         tokio::spawn(door.clone().watch_stop());
         axum::serve(listener, app(door)).await?;
         Ok(())
+    }
+}
+
+fn check_result_size(rows: u64, bytes: u64, parts: u64) -> Result<()> {
+    if rows > 1_000_000 || bytes > MEMORY || parts > 128 {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(())
+}
+
+// Bound the immutable manifest walk before read_reduce fetches or decodes any Parquet part.
+pub(super) async fn result_refs(
+    store: &dyn CommitStore,
+    root: &OutputRootV3,
+    seal: &axon_dist_harness::SealedReduce,
+) -> Result<Vec<ObjectRefV3>> {
+    let input = SealedInputRefV3 {
+        port: 0,
+        input_root: seal.output_root.clone(),
+        stage_id: seal.final_stage_id.clone(),
+        partition: 0,
+        schema_fingerprint: seal.output_fingerprint.clone(),
+        seal: seal.seal.clone(),
+    };
+    let stage = axon_object_commit::SealedInput::open(
+        store,
+        &input,
+        &seal.execution_id,
+        &seal.plan_digest,
+        root,
+    )
+    .await?;
+    let totals = stage.seal().totals;
+    check_result_size(totals.rows, totals.bytes, totals.parts)?;
+    if totals.tasks != 1 {
+        return Err(MISMATCH.into());
+    }
+    let mut entries = stage.entries();
+    let mut refs = Vec::new();
+    let (mut rows, mut bytes) = (0u64, 0u64);
+    while let Some((_, entry)) = entries.next_budgeted(|_, _| Ok(())).await? {
+        rows = rows.checked_add(entry.rows).ok_or(TOO_LARGE)?;
+        bytes = bytes.checked_add(entry.bytes).ok_or(TOO_LARGE)?;
+        check_result_size(rows, bytes, refs.len() as u64 + 1)?;
+        refs.push(ObjectRefV3 {
+            key: entry.key,
+            bytes: entry.bytes,
+            checksum: entry.checksum,
+        });
+    }
+    if (rows, bytes, refs.len() as u64) != (totals.rows, totals.bytes, totals.parts) {
+        return Err(MISMATCH.into());
+    }
+    Ok(refs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refuses_a_different_private_catalog_before_using_its_port() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"{}").unwrap();
+        let refusal = LocalWorker::load(file.path().to_str().unwrap(), &"0".repeat(64))
+            .err()
+            .unwrap();
+        assert_eq!(refusal.to_string(), "SOURCE_IDENTITY_MISMATCH");
+    }
+
+    #[test]
+    fn limits_result_metadata_before_fetching_parts() {
+        assert!(check_result_size(1_000_000, MEMORY, 128).is_ok());
+        for (rows, bytes, parts) in [(1_000_001, 1, 1), (1, MEMORY + 1, 1), (1, 1, 129)] {
+            assert_eq!(
+                check_result_size(rows, bytes, parts)
+                    .unwrap_err()
+                    .to_string(),
+                "RESULT_TOO_LARGE"
+            );
+        }
     }
 }

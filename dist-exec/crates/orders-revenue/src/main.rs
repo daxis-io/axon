@@ -1,6 +1,10 @@
 //! Private single-request local process. The caller supplies a verified, immutable Delta directory.
 mod local_worker;
 use arrow_array::{Array, Date32Array, Int64Array, RecordBatch};
+use axon_front_door::api::{
+    AggFuncV1, AggregateQueryV1, AggregateV1, CmpOpV1, ComparisonV1, InputV1, QuerySpecV1,
+};
+use axon_front_door::budget::RequestBudgetV1;
 use axon_front_door::ops::{CountingObjectStore, TableOps};
 use axon_front_door::{
     app, Catalog, FrontDoor, FrontDoorConfig, ManifestRefV1, PlanDefaults, PricingV1,
@@ -348,12 +352,41 @@ async fn execute(
     if remaining == 0 {
         return Err(Refusal("DEADLINE_EXCEEDED").into());
     }
-    let query = json!({"execution_id":execution_id,"deadline_ms":remaining,
-        "budget":{"max_scan_bytes":8388608,"max_tasks":128,"max_retries":0},
-        "query":{"kind":"aggregate","spec":{"input":{"table":table,"projection":["day","status","amount_cents"],
-            "snapshot_version":req.delta_version,"predicate":[{"column":"day","op":"ge","value":{"date32":start}},
-            {"column":"day","op":"lt","value":{"date32":end}},{"column":"status","op":"eq","value":req.status}]},
-            "group_by":["day","amount_cents"],"aggregates":[{"func":"count_star","alias":"n"}],"partitions":1}}});
+    let compare = |column: &str, op, value| ComparisonV1 {
+        column: column.into(),
+        op,
+        value,
+    };
+    let query = axon_front_door::QueryRequestV1 {
+        execution_id: execution_id.clone(),
+        deadline_ms: remaining,
+        budget: Some(RequestBudgetV1 {
+            max_scan_bytes: Some(8 << 20),
+            max_tasks: Some(128),
+            max_retries: Some(0),
+            ..Default::default()
+        }),
+        query: QuerySpecV1::Aggregate(AggregateQueryV1 {
+            input: InputV1 {
+                table: table.clone(),
+                projection: vec!["day".into(), "status".into(), "amount_cents".into()],
+                snapshot_version: Some(req.delta_version),
+                target_task_bytes: None,
+                predicate: vec![
+                    compare("day", CmpOpV1::Ge, json!({"date32":start})),
+                    compare("day", CmpOpV1::Lt, json!({"date32":end})),
+                    compare("status", CmpOpV1::Eq, req.status.into()),
+                ],
+            },
+            group_by: vec!["day".into(), "amount_cents".into()],
+            aggregates: vec![AggregateV1 {
+                func: AggFuncV1::CountStar,
+                column: None,
+                alias: "n".into(),
+            }],
+            partitions: 1,
+        }),
+    };
     let mut response = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -396,8 +429,12 @@ async fn execute(
     {
         return Err(MISMATCH.into());
     }
-    let (batch, parts, totals) =
-        axon_dist_harness::read_reduce(output.as_ref(), &seal, &root).await?;
+    let refs = if worker {
+        Some(local_worker::result_refs(output.as_ref(), &root, &seal).await?)
+    } else {
+        None
+    };
+    let (batch, _, totals) = axon_dist_harness::read_reduce(output.as_ref(), &seal, &root).await?;
     if totals.rows != answer.metrics.result_rows
         || totals.bytes != answer.metrics.result_bytes
         || totals.parts != answer.metrics.result_parts
@@ -406,13 +443,12 @@ async fn execute(
     }
     let mut config = json!({"engine":"axon/dist-exec","front_door":"POST /v1/queries","executor":"POST /v3/tasks",
         "plan_digest":seal.plan_digest,"seal_sha256":seal.seal.checksum.value,"stages":answer.metrics.stages});
-    if worker {
+    if let Some(refs) = refs {
         config["worker_route"] = json!({"execution_id":execution_id,"catalog_snapshot":table,
             "partial_seal":seal.partial_seal,"final_seal":seal.seal,
-            "parts":parts.iter().map(|p| &p.key).collect::<Vec<_>>(),
+            "parts":refs,
             "verified_rows":totals.rows,"verified_bytes":totals.bytes,
-            "coordinator_ops":answer.coordinator_ops,
-            "spill_count":answer.metrics.spill_count,"spilled_bytes":answer.metrics.spilled_bytes});
+            "coordinator_ops":answer.coordinator_ops});
     }
     Ok(
         json!({"contract":req.contract,"rows":daily(&batch)?,"delta_version":req.delta_version,
@@ -423,18 +459,11 @@ async fn execute(
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let route = match args.as_slice() {
-        [] => None,
-        [mode, file] if mode == "--fixture-coordinator" => {
-            return LocalWorker::load(file)?.serve().await
+    if let [mode, file, sha] = args.as_slice() {
+        if mode == "--fixture-coordinator" {
+            return LocalWorker::load(file, sha)?.serve().await;
         }
-        [mode, file, snapshot, invocation] if mode == "--local-worker" => Some((
-            LocalWorker::load(file)?,
-            snapshot.clone(),
-            invocation.clone(),
-        )),
-        _ => return Err("invalid local adapter arguments".into()),
-    };
+    }
     let mut input = Vec::new();
     io::stdin().take(65537).read_to_end(&mut input)?;
     if input.len() > 65536 {
@@ -463,24 +492,34 @@ async fn main() -> Result<()> {
             }
         }
     }
-    let output =
-        match tokio::time::timeout(Duration::from_millis(req.deadline_ms), execute(req, route))
-            .await
-        {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) => match e.downcast_ref::<Refusal>() {
-                Some(refusal) => json!({"error":refusal.0}),
-                None if matches!(
-                    e.downcast_ref::<delta_kernel::KernelError>(),
-                    Some(delta_kernel::KernelError::Unsupported(_))
-                ) =>
-                {
-                    json!({"error":"UNSUPPORTED_ENFORCEMENT"})
-                }
-                None => return Err(e),
-            },
-            Err(_) => json!({"error":"DEADLINE_EXCEEDED"}),
+    let timeout = Duration::from_millis(req.deadline_ms);
+    let run = async {
+        let route = match args.as_slice() {
+            [] => None,
+            [mode, file, sha, snapshot, invocation] if mode == "--local-worker" => Some((
+                LocalWorker::load(file, sha)?,
+                snapshot.clone(),
+                invocation.clone(),
+            )),
+            _ => return Err("invalid local adapter arguments".into()),
         };
+        execute(req, route).await
+    };
+    let output = match tokio::time::timeout(timeout, run).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => match e.downcast_ref::<Refusal>() {
+            Some(refusal) => json!({"error":refusal.0}),
+            None if matches!(
+                e.downcast_ref::<delta_kernel::KernelError>(),
+                Some(delta_kernel::KernelError::Unsupported(_))
+            ) =>
+            {
+                json!({"error":"UNSUPPORTED_ENFORCEMENT"})
+            }
+            None => return Err(e),
+        },
+        Err(_) => json!({"error":"DEADLINE_EXCEEDED"}),
+    };
     serde_json::to_writer(io::stdout().lock(), &output)?;
     Ok(())
 }
