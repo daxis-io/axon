@@ -4,7 +4,9 @@
 use std::future::IntoFuture;
 use std::sync::Arc;
 
-use axon_native_executor::{app, validate_output_prefix, Config, OutputConfig};
+use axon_native_executor::{
+    app, output_prefix_setting, validate_output_prefix, Config, OutputConfig,
+};
 use axon_object_commit::{CommitStore, MemoryCommitStore};
 use axon_scan_leaf::export::export_fingerprint;
 use axon_scan_task::v3::*;
@@ -328,4 +330,63 @@ async fn an_unusable_output_disables_only_the_v3_route() {
         .unwrap();
     assert_eq!(response.status(), 401);
     server.abort();
+}
+
+/// `OUTPUT_URI_PREFIX` cases shared with the Worker (`scan-leaf-worker/src/pure.rs`
+/// `output_settings_match_the_native_executor`): unset or empty is not configured; anything
+/// unusable is an invalid output configuration.
+const OUTPUT_PARITY: &[(Option<&str>, Option<&str>)] = &[
+    (None, Some("output_not_configured")),
+    (Some(""), Some("output_not_configured")),
+    (Some("s3://exports/e2e/"), None),
+    (Some("r2://exports/e2e/"), None),
+    (Some("s3://exports"), Some("invalid_output_config")),
+    (Some("s3://tables/t/out/"), Some("invalid_output_config")),
+    (Some("r2://tables/t/out/"), Some("invalid_output_config")),
+    (Some("r2://tables/"), Some("invalid_output_config")),
+    (Some("gs://exports/"), Some("invalid_output_config")),
+];
+
+#[test]
+fn output_settings_match_the_worker() {
+    for (output, expected) in OUTPUT_PARITY {
+        let code = match output_prefix_setting(*output, "s3://tables/t/", true) {
+            Ok(None) => Some("output_not_configured"),
+            Ok(Some(_)) => None,
+            Err(code) => Some(code),
+        };
+        assert_eq!(code, *expected, "{output:?}");
+    }
+}
+
+#[test]
+fn local_roots_compare_filesystem_identity() {
+    let dir = tempfile_dir();
+    let table = dir.join("table");
+    std::fs::create_dir_all(&table).unwrap();
+    let alias = dir.join("alias");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&table, &alias).unwrap();
+    let url = |p: &std::path::Path| format!("file://{}/", p.display());
+    let table_url = url(&table);
+    // The same directory through a symlink, below it, or (on case-insensitive volumes) another
+    // spelling of its case.
+    #[cfg(unix)]
+    assert!(validate_output_prefix(&format!("{}out/", url(&alias)), &table_url, false).is_none());
+    assert!(validate_output_prefix(&format!("{table_url}out/"), &table_url, false).is_none());
+    let upper = dir.join("TABLE");
+    assert!(validate_output_prefix(&format!("{}out/", url(&upper)), &table_url, false).is_none());
+    // A sibling is fine, existing or not yet.
+    assert!(validate_output_prefix(&url(&dir.join("exports")), &table_url, false).is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn tempfile_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("axon-native-v3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
 }

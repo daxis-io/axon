@@ -7,10 +7,13 @@
 //! by canonical key (so a retried task writes the same bytes), one canonical JSON line per group
 //! (see `axon_scan_task::v3::agg_state`), closing a part once it reaches the part target.
 //!
-//! Bounds: each line's length is measured before it is encoded, and every growth of the part
-//! buffer, plus the copies an upload makes and the manifest page being built, is reserved
-//! against `max_buffered_bytes` together with the aggregation state still held, before it is
-//! allocated. The hard per-part ceiling is the export's
+//! Bounds (`max_buffered_bytes` is a conservative accounting proxy, reserved before every
+//! allocation that grows with the input): converting the aggregation table to contract groups
+//! is reserved first (the table and the converted groups coexist while it runs), each line's
+//! length is measured before it is encoded, and every growth of the part buffer, the copies an
+//! upload makes, the manifest entry (with its part key), a completed manifest page and finally
+//! the last page and the receipt are reserved together with the converted state still held,
+//! before they are allocated. The hard per-part ceiling is the export's
 //! (`min(2 × part_target, max_bytes, 256 MiB)`, and at most the sink budget); a single group
 //! whose line exceeds it is `LimitExceeded`. The deadline is checked every 1,024 groups and
 //! before every part write.
@@ -33,7 +36,7 @@ use super::{ExportOptions, PartWriter};
 use crate::agg::Semantics;
 use crate::clock::{Clock, Deadline};
 use crate::error::{LeafError, Result};
-use crate::exec::MANIFEST_ENTRY_BYTES;
+use crate::exec::{MANIFEST_ENTRY_BYTES, RECEIPT_BYTES};
 use crate::plan;
 
 /// The longest trailer line (`{"groups":<u64>}\n`).
@@ -147,8 +150,10 @@ pub(crate) struct StateSink<'w> {
     upload_copies: u64,
     /// Aggregation state still held while the sink writes (charged like the scan's state).
     outside: u64,
-    /// A proxy for the manifest page the writer is building (entries since the last page).
+    /// The manifest page the writer is building: the entries since the last page.
     manifest: u64,
+    /// One manifest entry: its fixed charge plus the invocation's (fixed-width) part key.
+    entry_bytes: u64,
     stats: StateSinkStats,
 }
 
@@ -163,6 +168,7 @@ impl<'w> StateSink<'w> {
         max_buffered_bytes: u64,
         sink: &axon_scan_task::v3::SinkSpecV3,
         options: ExportOptions,
+        part_key_bytes: u64,
     ) -> Result<Self> {
         let budget = (max_buffered_bytes / 2)
             .min(options.max_sink_bytes.unwrap_or(u64::MAX))
@@ -189,6 +195,7 @@ impl<'w> StateSink<'w> {
             upload_copies: options.upload_copies,
             outside: 0,
             manifest: 0,
+            entry_bytes: MANIFEST_ENTRY_BYTES.saturating_add(part_key_bytes),
             stats: StateSinkStats::default(),
         })
     }
@@ -350,11 +357,26 @@ impl<'w> StateSink<'w> {
                 self.max_bytes
             )));
         }
-        let copies = size.saturating_mul(self.upload_copies);
+        // Everything the write can hold, reserved before it starts: the upload's copies, the
+        // new manifest entry and, when this part completes a manifest page, the page's JSON
+        // and that upload's copies (the part's retained buffer is `held`).
+        let copies = 1 + self.upload_copies;
+        let flushes =
+            (self.stats.parts + 1).is_multiple_of(axon_scan_task::v3::MAX_PAGE_ENTRIES_V3 as u64);
+        let page = if flushes {
+            self.manifest
+                .saturating_add(self.entry_bytes)
+                .saturating_mul(copies)
+        } else {
+            0
+        };
+        let retained = buf.capacity() as u64;
         self.reserve(
             "uploading a state part",
-            buf.capacity() as u64,
-            copies.saturating_add(MANIFEST_ENTRY_BYTES),
+            retained,
+            size.saturating_mul(self.upload_copies)
+                .saturating_add(self.entry_bytes)
+                .saturating_add(page),
         )?;
         self.stats.parts += 1;
         self.stats.groups += groups;
@@ -366,19 +388,33 @@ impl<'w> StateSink<'w> {
                 partition_values: None,
                 rows: groups,
                 bytes: Bytes::from(buf),
+                retained,
             })
             .await?;
         // The writer buffers one manifest page of 1,024 entries before writing it.
-        self.manifest = if self
-            .stats
-            .parts
-            .is_multiple_of(axon_scan_task::v3::MAX_PAGE_ENTRIES_V3 as u64)
-        {
+        self.manifest = if flushes {
             0
         } else {
-            self.manifest.saturating_add(MANIFEST_ENTRY_BYTES)
+            self.manifest.saturating_add(self.entry_bytes)
         };
         Ok(())
+    }
+
+    /// Reserves the writer's `finish`: the last manifest page's JSON and the receipt, each with
+    /// its upload copies, next to the entries already held.
+    pub(crate) fn reserve_commit(&mut self) -> Result<()> {
+        let copies = 1 + self.upload_copies;
+        let manifest = self.manifest;
+        self.manifest = 0;
+        let outcome = self.reserve(
+            "writing the last manifest page and the receipt",
+            0,
+            manifest
+                .saturating_mul(copies)
+                .saturating_add(RECEIPT_BYTES.saturating_mul(copies)),
+        );
+        self.manifest = manifest;
+        outcome
     }
 }
 

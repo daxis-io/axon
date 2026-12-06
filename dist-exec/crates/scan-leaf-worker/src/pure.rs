@@ -379,6 +379,26 @@ mod review_tests {
         let message = s3.key("s3://tables/t/%zz").unwrap_err().to_string();
         assert!(message.contains("invalid percent escape"), "{message}");
     }
+    /// The same cases as the native executor's `output_settings_match_the_worker`.
+    #[test]
+    fn output_settings_match_the_native_executor() {
+        let tables = Prefix::parse("s3://tables/t/").unwrap();
+        let cases: &[(Option<&str>, Option<&str>)] = &[
+            (None, Some("output_not_configured")),
+            (Some(""), Some("output_not_configured")),
+            (Some("s3://exports/e2e/"), None),
+            (Some("r2://exports/e2e/"), None),
+            (Some("s3://exports"), Some("invalid_output_config")),
+            (Some("s3://tables/t/out/"), Some("invalid_output_config")),
+            (Some("r2://tables/t/out/"), Some("invalid_output_config")),
+            (Some("r2://tables/"), Some("invalid_output_config")),
+            (Some("gs://exports/"), Some("invalid_output_config")),
+        ];
+        for (output, expected) in cases {
+            let code = output_setting(*output, &tables).err().map(|r| r.code);
+            assert_eq!(code, *expected, "{output:?}");
+        }
+    }
     #[test]
     fn output_settings_distinguish_absent_from_invalid() {
         let tables = Prefix::parse("s3://tables/").unwrap();

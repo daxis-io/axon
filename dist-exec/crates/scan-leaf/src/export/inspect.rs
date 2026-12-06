@@ -153,14 +153,76 @@ pub fn inspect_entry(entry: &PartEntryV3, bytes: &[u8]) -> std::result::Result<P
     if schema.rows == 0 {
         return Err("a part has at least one row".into());
     }
-    let values = entry.partition_values.as_ref().map_or(0, Vec::len);
-    if values != schema.partition_columns.len() {
+    let values = entry.partition_values.as_deref().unwrap_or_default();
+    if values.len() != schema.partition_columns.len() {
         return Err(format!(
-            "{values} partition values for {} partition columns",
+            "{} partition values for {} partition columns",
+            values.len(),
             schema.partition_columns.len()
         ));
     }
+    // Each value must rebuild its column exactly as the decoder will (the same check).
+    for (value, column) in values.iter().zip(&schema.partition_columns) {
+        let field = schema
+            .output
+            .field_with_name(column)
+            .map_err(|_| format!("partition column {column} is not an output column"))?;
+        check_partition_value(value, field)?;
+    }
     Ok(schema)
+}
+
+/// Whether a partition value can rebuild `field` exactly: the variant the export writes for the
+/// field's type, integers within the field's width, decimals with the field's precision and
+/// scale (and digits within it), timestamps with the field's zone, and nulls only for nullable
+/// fields. [`inspect_entry`] (so acceptance) and [`decode_part`] apply the same rule.
+pub fn check_partition_value(value: &ScalarV1, field: &Field) -> std::result::Result<(), String> {
+    let dt = field.data_type();
+    let fits = match (value, dt) {
+        (ScalarV1::Null, _) => field.is_nullable(),
+        (ScalarV1::Boolean(_), DataType::Boolean) => true,
+        (ScalarV1::Int64(_), DataType::Int64) => true,
+        (ScalarV1::Int64(v), DataType::Int32) => i32::try_from(*v).is_ok(),
+        (ScalarV1::Int64(v), DataType::Int16) => i16::try_from(*v).is_ok(),
+        (ScalarV1::Int64(v), DataType::Int8) => i8::try_from(*v).is_ok(),
+        (
+            ScalarV1::Decimal128 {
+                value,
+                precision,
+                scale,
+            },
+            DataType::Decimal128(p, s),
+        ) => {
+            precision == p
+                && scale == s
+                && value.parse::<i128>().is_ok_and(|v| {
+                    let digits = v.unsigned_abs().checked_ilog10().map_or(1, |d| d + 1);
+                    digits <= u32::from(*p)
+                })
+        }
+        (ScalarV1::Utf8(_), DataType::Utf8) => true,
+        (ScalarV1::Binary(b), DataType::Binary) => {
+            base64::engine::general_purpose::STANDARD.decode(b).is_ok()
+        }
+        (ScalarV1::Date32(_), DataType::Date32) => true,
+        (ScalarV1::TimestampMicros { tz, .. }, DataType::Timestamp(TimeUnit::Microsecond, z)) => {
+            tz.as_deref() == z.as_deref()
+        }
+        _ => false,
+    };
+    if fits {
+        Ok(())
+    } else {
+        Err(format!(
+            "partition value {value:?} does not fit column {} of type {dt}{}",
+            field.name(),
+            if field.is_nullable() {
+                ""
+            } else {
+                " (not null)"
+            }
+        ))
+    }
 }
 
 fn decode_schema(encoded: &str) -> std::result::Result<Schema, String> {
@@ -227,6 +289,7 @@ pub fn decode_part(
 /// field's width only when the value fits; decimals must carry the field's precision and scale;
 /// timestamps the field's zone. A null needs a nullable field.
 pub fn scalar_column(value: &ScalarV1, field: &Field, n: usize) -> Result<ArrayRef> {
+    check_partition_value(value, field).map_err(LeafError::corrupt)?;
     let dt = field.data_type();
     let mismatch = || {
         LeafError::corrupt(format!(

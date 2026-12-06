@@ -39,8 +39,10 @@ pub use agg_state::{
     agg_state_spec, arrow_input_type, AggStatePartInspector, ExchangePartInspector,
 };
 pub use commit::ParquetPartInspector;
-pub use encoder::{EncoderStats, ReadyPart};
-pub use inspect::{decode_part, inspect_entry, inspect_part, scalar_column, PartSchema};
+pub use encoder::{check_partitioning, EncoderStats, ReadyPart};
+pub use inspect::{
+    check_partition_value, decode_part, inspect_entry, inspect_part, scalar_column, PartSchema,
+};
 pub use schema::{canonical_schema, schema_fingerprint};
 
 use crate::agg::Semantics;
@@ -203,6 +205,12 @@ pub fn check_sink_root(
     Ok(root)
 }
 
+/// Checks `sink`'s partitioning against the output schema of `scan` (no I/O): the check the
+/// coordinator runs at planning for every export, populated or empty.
+pub fn check_export_partitioning(scan: &ScanTaskV2, sink: &SinkSpecV3) -> Result<()> {
+    check_partitioning(&output_schema(scan)?, &sink.partitioning)
+}
+
 /// The schema fingerprint an export of `scan` through `sink`'s partitioning writes.
 pub fn export_fingerprint(scan: &ScanTaskV2, sink: &SinkSpecV3) -> Result<String> {
     schema_fingerprint(output_schema(scan)?.fields(), &moved_columns(sink))
@@ -288,7 +296,13 @@ async fn run(
             "Arrow IPC exchange sinks are not supported by this executor",
         ));
     }
-    check_sink_root(sink, authorized, &scan.table.root_uri)?;
+    let root = check_sink_root(sink, authorized, &scan.table.root_uri)?;
+    // Part keys are fixed-width under the invocation's prefix: the manifest is charged by it.
+    let part_key_bytes = root
+        .part(&task.identity, 0, 0, sink.output.codec())
+        .map_err(|e| LeafError::invalid(e.to_string()))?
+        .object_key
+        .len() as u64;
     let mut writer = commit::CommitWriter::open(store, task, authorized)?;
     let mut leaf = crate::exec::empty_metrics();
     let stats = if sink.output == OutputKindV3::AggregateStateExchange {
@@ -300,6 +314,7 @@ async fn run(
             clock,
             deadline,
             options,
+            part_key_bytes,
             &mut leaf,
             metrics,
         )
@@ -313,6 +328,7 @@ async fn run(
             clock,
             deadline,
             options,
+            part_key_bytes,
             &mut leaf,
             metrics,
         )

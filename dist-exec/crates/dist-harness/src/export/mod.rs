@@ -447,13 +447,19 @@ impl Run<'_> {
     }
 }
 
-/// Client errors worth a new attempt: no complete answer, the call deadline, or a 503.
+/// Client errors worth a new attempt: no complete answer, the call deadline, or a 503 that says
+/// the executor was busy or its lease ran out. Structured 503s for configuration
+/// (`invalid_output_config`, `output_not_configured`, `invalid_config`,
+/// `secret_not_configured`) do not change at a new fence.
 fn transient(e: &axon_leaf_client::ClientError) -> bool {
     use axon_leaf_client::ClientError;
-    matches!(
-        e,
-        ClientError::Transport(_) | ClientError::Deadline | ClientError::Http { status: 503, .. }
-    )
+    match e {
+        ClientError::Transport(_) | ClientError::Deadline => true,
+        ClientError::Http { status: 503, code } => {
+            matches!(code.as_str(), "busy" | "lease_expired")
+        }
+        _ => false,
+    }
 }
 
 /// Plans and runs an export of `request` through `spec`, reading the table through
@@ -539,11 +545,14 @@ pub async fn run_export(
         }
     }
     let stage = plan.stage_plan();
+    // The execution is this caller's only once the start is confirmed: a conflict with another
+    // caller's execution under the same id is returned without touching it.
+    commit
+        .start_owned(&stage, deadline_at_ms)
+        .await
+        .map_err(ExportError::Commit)?;
     let outcome = async {
-        commit
-            .start(&stage, deadline_at_ms)
-            .await
-            .map_err(ExportError::Commit)?;
+        commit.register(&stage).await.map_err(ExportError::Commit)?;
         if let Some(empty) = &plan.empty {
             run.empty_task(empty).await?;
         }
@@ -575,12 +584,17 @@ pub async fn run_export(
         }
         drop(reports);
         let seal = commit
-            .seal_and_publish(&plan.execution_id, &plan.stage_id)
+            .seal(&plan.execution_id, &plan.stage_id)
             .await
             .map_err(ExportError::Commit)?;
-        // The export's totals are the frozen winners', read back from the verified seal.
+        // The export's totals are the frozen winners', read back from the verified seal
+        // **before** publication, so nothing after a successful publish can fail.
         let (totals, winners) = commit
             .sealed_totals(output.as_ref(), &seal)
+            .await
+            .map_err(ExportError::Commit)?;
+        commit
+            .publish(&plan.execution_id, &plan.stage_id, &seal)
             .await
             .map_err(ExportError::Commit)?;
         summary.accepted = winners;
@@ -593,8 +607,8 @@ pub async fn run_export(
     let seal = match outcome {
         Ok(seal) => seal,
         Err(e) => {
-            // Nothing of a failed export may ever become visible: any failure after the
-            // execution may have started cancels it (a no-op if it never started).
+            // This caller owns the execution and it is not published (a publish that landed is
+            // reconciled as success above): cancel it so nothing of it can become visible.
             let _ = commit
                 .cancel(&plan.execution_id, &format!("export failed: {e}"))
                 .await;

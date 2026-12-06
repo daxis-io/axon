@@ -108,6 +108,9 @@ pub struct ReadyPart {
     pub partition_values: Option<Vec<ScalarV1>>,
     pub rows: u64,
     pub bytes: Bytes,
+    /// The bytes the part's buffer retains (its capacity, at least `bytes.len()`): what holding
+    /// it costs until it is written.
+    pub retained: u64,
 }
 
 /// What the encoder did.
@@ -129,6 +132,36 @@ pub struct EncoderStats {
     /// The most the whole task held at a reservation that passed: bytes outside the encoder,
     /// the encoder's and the allocation being reserved. Never above `max_buffered_bytes`.
     pub peak_task_bytes: u64,
+}
+
+/// Checks a partitioning against the output schema it routes: every key column is projected
+/// and has a key type, and column-partition keys round-trip exactly (no floats). The encoder
+/// runs this before any row; the coordinator runs it at planning, also for an export whose
+/// input is empty, so an invalid spec fails the same way whatever the input.
+pub fn check_partitioning(output: &SchemaRef, partitioning: &PartitioningSpecV3) -> Result<()> {
+    let columns = match &partitioning.scheme {
+        PartitionSchemeV3::Single => return Ok(()),
+        PartitionSchemeV3::Hash { columns, .. } | PartitionSchemeV3::Columns { columns } => columns,
+    };
+    let probe = columns
+        .iter()
+        .map(|name| {
+            output
+                .field_with_name(name)
+                .map(|f| arrow_array::new_empty_array(f.data_type()))
+                .map_err(|_| {
+                    LeafError::invalid(format!("partition column {name} is not projected"))
+                })
+        })
+        .collect::<Result<Vec<ArrayRef>>>()?;
+    let keys = KeyReader::new(&probe)?;
+    if matches!(partitioning.scheme, PartitionSchemeV3::Columns { .. }) && keys.has_float() {
+        return Err(LeafError::unsupported(
+            "column partitioning by a float column (its values do not round-trip as partition \
+             keys)",
+        ));
+    }
+    Ok(())
 }
 
 enum Router {
@@ -219,20 +252,7 @@ impl Encoder {
                 )
             }
         };
-        // Key columns must have a key type; column partitions must also round-trip exactly.
-        if let Router::Hash { columns, .. } | Router::Columns { columns, .. } = &router {
-            let probe: Vec<ArrayRef> = columns
-                .iter()
-                .map(|c| arrow_array::new_empty_array(output.field(*c).data_type()))
-                .collect();
-            let keys = KeyReader::new(&probe)?;
-            if matches!(router, Router::Columns { .. }) && keys.has_float() {
-                return Err(LeafError::unsupported(
-                    "column partitioning by a float column (its values do not round-trip as \
-                     partition keys)",
-                ));
-            }
-        }
+        check_partitioning(output, partitioning)?;
         let file_columns: Vec<usize> = (0..output.fields().len())
             .filter(|i| !moved.contains(i))
             .collect();
@@ -371,23 +391,43 @@ impl Encoder {
             .max(1)
     }
 
-    /// Zero-copy slices of `rows`, each at most [`Self::slice_cap`] bytes of Arrow memory
-    /// unless a single row is larger.
-    pub fn slices(&self, rows: &RecordBatch) -> Vec<RecordBatch> {
+    /// Zero-copy slices of `rows` for routing, produced lazily, each about
+    /// [`Self::slice_cap`] bytes of Arrow memory at the batch's average row width. Pieces whose
+    /// actual width is larger are split again by [`Self::fit`] before they are encoded.
+    pub fn slices<'r>(&self, rows: &'r RecordBatch) -> impl Iterator<Item = RecordBatch> + 'r {
         let n = rows.num_rows();
-        if n == 0 {
-            return Vec::new();
-        }
         let memory = slice_cost(rows).max(1);
         let cap = self.slice_cap();
-        if memory <= cap {
-            return vec![rows.clone()];
-        }
-        let per_slice = ((n as u64).saturating_mul(cap) / memory).max(1) as usize;
+        let per_slice = if memory <= cap {
+            n.max(1)
+        } else {
+            ((n as u64).saturating_mul(cap) / memory).max(1) as usize
+        };
         (0..n)
             .step_by(per_slice)
-            .map(|start| rows.slice(start, per_slice.min(n - start)))
-            .collect()
+            .map(move |start| rows.slice(start, per_slice.min(n - start)))
+    }
+
+    /// Splits `piece` into zero-copy halves until each is at most [`Self::slice_cap`] bytes of
+    /// Arrow memory **by its own rows** (not the batch average), or a single row. Skewed widths
+    /// (adjacent wide rows) therefore never make a multi-row part pass the hard ceiling while
+    /// the rows are still at hand; only a single row and the footer over it fail.
+    pub fn fit(&self, piece: RecordBatch) -> Vec<RecordBatch> {
+        let cap = self.slice_cap();
+        let mut out = Vec::new();
+        let mut stack = vec![piece];
+        while let Some(piece) = stack.pop() {
+            let n = piece.num_rows();
+            if n > 1 && slice_cost(&piece) > cap {
+                let half = n / 2;
+                // Second half pushed first so pieces come out in row order.
+                stack.push(piece.slice(half, n - half));
+                stack.push(piece.slice(0, half));
+            } else if n > 0 {
+                out.push(piece);
+            }
+        }
+        out
     }
 
     /// Splits a bounded slice of `rows` (in output-schema order) into `(partition, file rows)`
@@ -403,7 +443,10 @@ impl Encoder {
             // A column projection of the batch: no copy.
             return Ok(vec![(0, self.file_rows(rows)?)]);
         }
-        let routing = slice_cost(rows).saturating_add(4 * n as u64);
+        // Everything routing builds, reserved before any of it exists: the per-partition copies
+        // (`take`, about the slice), the assignment (4 bytes a row), the grouped row indices
+        // (4 bytes a row) and one group header per row at most.
+        let routing = slice_cost(rows).saturating_add(n as u64 * (4 + 4 + 32));
         self.reserve("routing a slice", outside, routing)?;
         let assignment: Vec<u32> = match &mut self.router {
             Router::Single => unreachable!("handled above"),
@@ -448,8 +491,15 @@ impl Encoder {
                             }
                             let entry =
                                 PARTITION_INDEX_BYTES.saturating_add(encoded.len() as u64 * 2);
+                            // Open writers and the index (`held`) count too.
+                            let held = self
+                                .open
+                                .iter()
+                                .map(|o| o.held)
+                                .sum::<u64>()
+                                .saturating_add(self.index_bytes);
                             let total = outside
-                                .saturating_add(self.index_bytes)
+                                .saturating_add(held)
                                 .saturating_add(entry)
                                 .saturating_add(routing);
                             if total > self.limits.task_limit {
@@ -680,11 +730,13 @@ impl Encoder {
         self.parts = parts;
         self.bytes = bytes;
         self.stats.max_part_bytes = self.stats.max_part_bytes.max(size);
+        let retained = buffer.capacity() as u64;
         Ok(ReadyPart {
             partition: open.partition,
             partition_values: self.values(open.partition),
             rows: open.rows,
             bytes: Bytes::from(buffer),
+            retained,
         })
     }
 }

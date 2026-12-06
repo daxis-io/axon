@@ -117,16 +117,67 @@ pub fn validate_prefix(prefix: &str, allow_root: bool) -> Option<TableRoot> {
     TableRoot::parse(prefix).ok()
 }
 /// Checks an output prefix against the table prefix: both are roots under the shared location
-/// rules and neither may contain the other, so an export can never write into a table.
+/// rules and they share no objects, so an export can never write into a table. Object stores are
+/// compared by physical store (`s3://` and `r2://` name the same bucket) and decoded segments;
+/// local `file:///` roots by filesystem identity as well (see [`local_roots_overlap`]).
 pub fn validate_output_prefix(output: &str, table: &str, allow_root: bool) -> Option<OutputRootV3> {
     validate_prefix(output, allow_root)?;
     let root = OutputRootV3::parse(output).ok()?;
     let table = TableRoot::parse(table).ok()?;
-    // `s3://` and `r2://` can name the same bucket: compare physical stores, not spellings.
-    if root.table_root().physically_overlaps(&table) {
+    if root.table_root().physically_overlaps(&table)
+        || local_roots_overlap(root.table_root(), &table)
+    {
         return None;
     }
     Some(root)
+}
+
+/// `OUTPUT_URI_PREFIX` as the Worker reads it: unset or empty is not configured (`Ok(None)`,
+/// `/v3/tasks` answers `output_not_configured`); anything else must be a valid output prefix
+/// (`Err`: `invalid_output_config`).
+pub fn output_prefix_setting(
+    output: Option<&str>,
+    table: &str,
+    allow_root: bool,
+) -> Result<Option<OutputRootV3>, &'static str> {
+    match output {
+        None | Some("") => Ok(None),
+        Some(output) => validate_output_prefix(output, table, allow_root)
+            .map(Some)
+            .ok_or("invalid_output_config"),
+    }
+}
+
+/// The filesystem identity of a local root: its longest existing ancestor canonicalized
+/// (symlinks resolved), with the missing segments appended.
+fn local_identity(root: &TableRoot) -> Option<std::path::PathBuf> {
+    if !root.url().starts_with("file:") {
+        return None;
+    }
+    let path = std::path::PathBuf::from(format!("/{}", root.object_prefix()));
+    let mut existing = path.as_path();
+    let mut missing = Vec::new();
+    while !existing.exists() {
+        missing.push(existing.file_name()?.to_os_string());
+        existing = existing.parent()?;
+    }
+    let mut identity = existing.canonicalize().ok()?;
+    for segment in missing.iter().rev() {
+        identity.push(segment);
+    }
+    Some(identity)
+}
+
+/// True when two local (`file:///`) roots can name the same files: their filesystem identities
+/// nest, compared exactly and case-insensitively (default macOS and Windows volumes ignore case;
+/// on a case-sensitive volume this only refuses more). Local stores are trusted dev/test targets.
+pub fn local_roots_overlap(a: &TableRoot, b: &TableRoot) -> bool {
+    let (Some(a), Some(b)) = (local_identity(a), local_identity(b)) else {
+        return false;
+    };
+    let nested = |x: &std::path::Path, y: &std::path::Path| x.starts_with(y) || y.starts_with(x);
+    let lower = |p: &std::path::Path| std::path::PathBuf::from(p.to_string_lossy().to_lowercase());
+    nested(&a, &b) || nested(&lower(&a), &lower(&b))
 }
 
 pub fn app(config: Arc<Config>) -> Router {

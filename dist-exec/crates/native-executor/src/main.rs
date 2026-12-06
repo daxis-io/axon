@@ -1,5 +1,5 @@
 mod server;
-use axon_native_executor::{app, validate_output_prefix, validate_prefix, Config, OutputConfig};
+use axon_native_executor::{app, output_prefix_setting, validate_prefix, Config, OutputConfig};
 use axon_object_commit::native::ObjectStoreCommitStore;
 use axon_scan_leaf::ObjectStoreRangeReader;
 use object_store::aws::AmazonS3Builder;
@@ -85,13 +85,16 @@ fn setting<T: std::str::FromStr>(name: &str, default: T) -> Result<T, Box<dyn Er
 /// read-write credentials while the tables stay read-only. With `ENABLE_TEST_LOCAL_STORE=1`,
 /// `OUTPUT_LOCAL_STORE_ROOT` maps the output bucket to a local directory.
 fn output_config(table_prefix: &str) -> Result<Option<OutputConfig>, Box<dyn Error>> {
-    let Ok(uri) = env::var("OUTPUT_URI_PREFIX") else {
+    let uri = env::var("OUTPUT_URI_PREFIX").ok();
+    let allow_root = env::var("ALLOW_OUTPUT_ROOT_PREFIX").is_ok_and(|s| s == "1");
+    // Unset or empty is "not configured", as on the Worker.
+    let Some(root) = output_prefix_setting(uri.as_deref(), table_prefix, allow_root).map_err(
+        |_| "invalid OUTPUT_URI_PREFIX (it must be a valid root sharing no objects with TABLE_URI_PREFIX)",
+    )?
+    else {
         return Ok(None);
     };
-    let allow_root = env::var("ALLOW_OUTPUT_ROOT_PREFIX").is_ok_and(|s| s == "1");
-    let root = validate_output_prefix(&uri, table_prefix, allow_root).ok_or(
-        "invalid OUTPUT_URI_PREFIX (it must be a valid root that does not overlap TABLE_URI_PREFIX)",
-    )?;
+    let uri = uri.unwrap_or_default();
     let var = |name: &str| env::var(name).ok().filter(|v| !v.is_empty());
     let store: Arc<dyn object_store::ObjectStore> = if uri.starts_with("file:///") {
         Arc::new(object_store::local::LocalFileSystem::new())

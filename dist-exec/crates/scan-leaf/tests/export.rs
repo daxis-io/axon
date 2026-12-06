@@ -766,3 +766,40 @@ fn the_hard_part_ceiling_splits_parts_or_fails_typed() {
     assert!(e.message.contains("hard part ceiling"), "{e:?}");
     assert!(!store.keys().iter().any(|k| k.ends_with("_receipt.json")));
 }
+
+/// Deterministic high-entropy text (compression cannot shrink it).
+fn noise(len: usize, seed: u64) -> String {
+    let mut state = seed | 1;
+    (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(b'!' + (state % 90) as u8)
+        })
+        .collect()
+}
+
+#[test]
+fn skewed_widths_split_parts_instead_of_failing() {
+    // Two adjacent incompressible 90 KiB rows among short rows: by the batch's average width
+    // they land in one slice, but each fits the 128 KiB ceiling alone. They must go to separate
+    // parts, not fail.
+    let mut rows: Vec<(i64, String)> = (0..2_000).map(|i| (i, format!("s{i}"))).collect();
+    rows.push((2_000, noise(90 << 10, 1)));
+    rows.push((2_001, noise(90 << 10, 2)));
+    rows.extend((2_002..4_000).map(|i| (i, format!("s{i}"))));
+    let dir = rows_table("export-skew", &rows);
+    let io = memory_reader(&dir);
+    let (task, kernel) = table_task(&dir, &["id", "payload"]);
+    let store = new_store();
+    let mut s = sink(PartitioningSpecV3::single());
+    s.part_target_bytes = 64 << 10;
+    let mut scan = v2(&task);
+    scan.limits.max_buffered_bytes = 64 << 20;
+    let outcome = export(&envelope(scan, s, "inv-1"), &io, &store);
+    let (entries, batches) = read_back(&store, &receipt(&outcome));
+    assert_same_rows(&batches, &kernel.rows);
+    assert!(entries.len() >= 2, "{} parts", entries.len());
+    assert!(entries.iter().all(|e| e.bytes <= 128 << 10), "{entries:?}");
+}

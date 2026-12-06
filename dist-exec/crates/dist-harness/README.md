@@ -17,15 +17,15 @@ Keep the native executor behind a trusted Containers Worker or on a private netw
 ### Workload 4: manifest-only Parquet export
 
 `run_export(table_uri, request, ExportSpec, ExportOptions, table_store, output, authorized)` plans the export and runs it.
-1. **Before starting.** It checks every sink root (authorized, no reserved segment, no overlap with the table) and the placement prerequisites (a native pool).
+1. **Before starting.** It checks every sink root (authorized, no reserved segment, no overlap with the table) and the placement prerequisites (a native pool). The coordinator checks the partitioning against the output schema at planning, empty input included. The execution becomes the caller's only once its start is confirmed (a `Running` record with this digest and deadline). A conflict with another caller's execution under the same id is returned without touching it.
 2. **Registration.** It registers the execution and stage in the output `CommitStore`.
 3. **Tasks.** For each task it grants a fence and dispatches one invocation, in process (`execute_scan_to_objects`) or with `LeafClient::execute_v3` to the pool the task's placement selects. It accepts the receipt.
    - It retries `Io`/`Internal` failures, and transient HTTP failures (no complete answer, the call deadline, a 503), at a new fence (`max_retries`).
    - Permanent client errors (authentication, an invalid answer) are not retried.
    - A known-empty export's single task is completed by the coordinator with an empty receipt.
-4. **Seal and publish.** It seals and publishes.
+4. **Seal and publish.** It seals, reads the seal's totals back and verifies them, then publishes. A publish whose acknowledgement is lost is reconciled against the execution record. Nothing runs after a successful publish.
 
-Any failure after the execution may have started cancels it, so a failed export publishes nothing. It returns only a `SealedExport` (execution, plan digest, stage, root, schema fingerprint, seal reference) and an `ExportSummary`:
+Any failure of an execution this caller owns, before it is published, cancels it, so a failed export publishes nothing. Structured 503s retry at a new fence only for `busy` and `lease_expired`. It returns only a `SealedExport` (execution, plan digest, stage, root, schema fingerprint, seal reference) and an `ExportSummary`:
 - accepted winners, parts, rows and bytes, read back from the published seal and verified;
 - placement;
 - attempts, invocations, HTTP resends (the client's dispatch history), refused, dropped and redelivered counts;
@@ -52,7 +52,13 @@ Any failure after the execution may have started cancels it, so a failed export 
 - a task over two manifest pages read back with at most 1,024 entries held, and mismatched references rejected;
 - hash exports read through `SealedInput::open_published` agree with `read_export`;
 - a missing native pool and a reserved output segment fail before the execution starts;
-- a 401 is not retried at a new fence, and the execution is cancelled.
+- a 401 is not retried at a new fence, and the execution is cancelled;
+- a configuration 503 (`invalid_output_config`) is not retried either;
+- a second caller under the same execution id never cancels the first, whether it is running or published;
+- the seal's totals are read before publication (from the store's operation log), and a failed totals read cancels instead of publishing;
+- a partition value that cannot rebuild its column (`Int64(300)` for an `Int8` column) is refused through acceptance, and through readback with a visitor that never decodes;
+- invalid partitioning (a float column partition, an unprojected key) fails at planning for populated, empty and fully pruned inputs;
+- `open_published` agrees with `read_export` per hash partition, duplicate-preserving.
 
 `examples/qualify.rs` workload 4 prints parts, rows, bytes, peak sink buffer, coordinator payload bytes and wall time for column (`bucket`) and hash (`key`) partitioning. `--export-memory-rows N` adds the part-memory measurement at the 4 MiB and 32 MiB targets.
 
