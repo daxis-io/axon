@@ -24,7 +24,12 @@ use crate::{
     MAX_OUTPUT_PARTITIONS,
 };
 
+pub mod agg_state;
 pub mod keys;
+pub use agg_state::{
+    AggInputFieldV3, AggInputTypeV3, AggStateError, AggStatePartHeaderV1, AggStateSpecV3,
+    AggStateTrailerV1, AGG_STATE_CODEC_V1,
+};
 pub use keys::{AttemptObjectV3, OutputRootV3, StageObjectV3};
 
 pub const CONTRACT_VERSION_V3: u32 = 3;
@@ -160,6 +165,10 @@ pub enum ValidationErrorV3 {
     InvalidScalar(ValidationError),
     #[error("invalid stage plan: {0}")]
     InvalidPlan(&'static str),
+    #[error("invalid aggregate-state spec: {0}")]
+    InvalidAggStateSpec(&'static str),
+    #[error("invalid FinalAggregate operator: {0}")]
+    InvalidOperator(&'static str),
 }
 
 /// Identifiers are non-empty, at most [`MAX_ID_BYTES_V3`] bytes, never start with `_`
@@ -297,6 +306,10 @@ pub enum OutputKindV3 {
     ParquetExport,
     /// Bounded Arrow IPC stream parts for a later stage to read.
     ArrowIpcExchange,
+    /// Partial aggregate states for a later `FinalAggregate` stage, one part per group run of
+    /// one partition, in the versioned [`agg_state`] codec (`axon-agg-state-v1`): exact
+    /// distinct sets and Decimal256 average sums, canonical bytes.
+    AggregateStateExchange,
 }
 
 impl OutputKindV3 {
@@ -304,6 +317,7 @@ impl OutputKindV3 {
         match self {
             OutputKindV3::ParquetExport => PartCodecV3::Parquet,
             OutputKindV3::ArrowIpcExchange => PartCodecV3::ArrowIpcStream,
+            OutputKindV3::AggregateStateExchange => PartCodecV3::AggStateV1,
         }
     }
 }
@@ -313,14 +327,24 @@ impl OutputKindV3 {
 pub enum PartCodecV3 {
     Parquet,
     ArrowIpcStream,
+    /// [`agg_state`]: `axon-agg-state-v1` canonical JSON lines.
+    AggStateV1,
 }
 
 impl PartCodecV3 {
+    /// Every codec, for parsing part keys.
+    pub const ALL: [PartCodecV3; 3] = [
+        PartCodecV3::Parquet,
+        PartCodecV3::ArrowIpcStream,
+        PartCodecV3::AggStateV1,
+    ];
+
     /// The part key's file extension.
     pub fn extension(self) -> &'static str {
         match self {
             PartCodecV3::Parquet => "parquet",
             PartCodecV3::ArrowIpcStream => "arrows",
+            PartCodecV3::AggStateV1 => "aggstate",
         }
     }
 }
@@ -560,11 +584,53 @@ impl SealedInputRefV3 {
     }
 }
 
-/// The operator a `RunPartition` task runs. Operators arrive in later pull requests; `Noop`
-/// exists so the envelope, validation and goldens can be exercised now.
+/// The operator a `RunPartition` task runs. `Noop` exercises the envelope (its goldens are
+/// unchanged); `FinalAggregate` is the remote partitioned reducer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum OperatorSpecV3 {
     Noop,
+    /// Final aggregation of one hash partition: merge every sealed `axon-agg-state-v1` part of
+    /// `partition` (exactly once per input task, under `limits`) and write the finalized rows
+    /// as Parquet parts of output partition `partition`. Native placement only: a Worker
+    /// refuses it with a typed `UnsupportedFeature` error.
+    FinalAggregate {
+        /// The aggregate and its input types; its fingerprint
+        /// ([`AggStateSpecV3::fingerprint`]) is the input stage's schema fingerprint.
+        spec: AggStateSpecV3,
+        partition: u32,
+        limits: FinalAggregateLimitsV3,
+    },
+}
+
+/// Caps of one `FinalAggregate` reducer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FinalAggregateLimitsV3 {
+    /// Merged groups the partition may hold.
+    pub max_groups: u64,
+    /// Distinct values held across the partition's groups and `CountDistinct` aggregates.
+    pub max_distinct_values: u64,
+    /// The largest input part read (the consumer's per-part read budget).
+    pub max_part_bytes: u64,
+    /// What the reducer may buffer at once besides its merged state: the input part being read
+    /// and decoded, and the output encoder (open writer and the part being closed).
+    pub max_buffered_bytes: u64,
+}
+
+impl FinalAggregateLimitsV3 {
+    pub fn validate(&self) -> Result<(), ValidationErrorV3> {
+        if self.max_groups == 0
+            || self.max_distinct_values == 0
+            || self.max_part_bytes == 0
+            || self.max_buffered_bytes == 0
+        {
+            return Err(ValidationErrorV3::InvalidOperator(
+                "every reducer limit must be positive",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -622,11 +688,14 @@ impl TaskEnvelopeV3 {
         match &self.task {
             TaskKindV3::ScanToObjects { scan, sink } => self.validate_scan(scan, sink),
             TaskKindV3::RunPartition {
+                operator,
                 inputs,
                 output_partition,
                 sink,
-                ..
-            } => self.validate_run_partition(inputs, *output_partition, sink),
+            } => {
+                self.validate_run_partition(inputs, *output_partition, sink)?;
+                validate_operator(operator, inputs, *output_partition, sink)
+            }
         }
     }
 
@@ -670,6 +739,20 @@ impl TaskEnvelopeV3 {
             return Err(ValidationErrorV3::InvalidSink(
                 "a Parquet export writes rows, not partial aggregate states",
             ));
+        }
+        if sink.output == OutputKindV3::AggregateStateExchange {
+            if scan.aggregate.is_none() {
+                return Err(ValidationErrorV3::InvalidSink(
+                    "an aggregate-state exchange needs an aggregate",
+                ));
+            }
+            if scan.output_partitioning.is_none()
+                && sink.partitioning.scheme != PartitionSchemeV3::Single
+            {
+                return Err(ValidationErrorV3::InvalidSink(
+                    "an unpartitioned aggregate-state exchange writes a single partition",
+                ));
+            }
         }
         if let Some(p) = &scan.output_partitioning {
             let group_by = scan.aggregate.as_ref().map(|a| &a.group_by);
@@ -723,6 +806,50 @@ impl TaskEnvelopeV3 {
             sink.partitioning.check_partition(partition, None)?;
         }
         Ok(())
+    }
+}
+
+/// The operator's own rules on top of the generic `RunPartition` ones.
+fn validate_operator(
+    operator: &OperatorSpecV3,
+    inputs: &[SealedInputRefV3],
+    output_partition: Option<u32>,
+    sink: &SinkSpecV3,
+) -> Result<(), ValidationErrorV3> {
+    let OperatorSpecV3::FinalAggregate {
+        spec,
+        partition,
+        limits,
+    } = operator
+    else {
+        return Ok(());
+    };
+    let bad = |reason| Err(ValidationErrorV3::InvalidOperator(reason));
+    spec.validate()?;
+    limits.validate()?;
+    let fingerprint = spec.fingerprint();
+    for input in inputs {
+        if input.port != 0 || input.partition != *partition {
+            return bad("every input is port 0 and the reducer's own partition");
+        }
+        if input.schema_fingerprint != fingerprint {
+            return bad(
+                "an input's schema fingerprint is not the spec's aggregate-state fingerprint",
+            );
+        }
+    }
+    if output_partition != Some(*partition) {
+        return bad("the output partition is the reducer's partition");
+    }
+    if sink.output != OutputKindV3::ParquetExport {
+        return bad("a FinalAggregate writes finalized rows as Parquet parts");
+    }
+    match &sink.partitioning.scheme {
+        PartitionSchemeV3::Hash { columns, .. } if *columns == spec.aggregate.group_by => Ok(()),
+        PartitionSchemeV3::Single if spec.aggregate.group_by.is_empty() => Ok(()),
+        _ => {
+            bad("the output is hash-partitioned by the group keys (single for a global aggregate)")
+        }
     }
 }
 

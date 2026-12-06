@@ -414,6 +414,7 @@ dependencies = [
  "axon-leaf-client",
  "axon-native-executor",
  "axon-object-commit",
+ "axon-reduce-task",
  "axon-scan-coordinator",
  "axon-scan-leaf",
  "axon-scan-reducer",
@@ -487,6 +488,7 @@ version = "0.1.0"
 dependencies = [
  "axon-leaf-client",
  "axon-object-commit",
+ "axon-reduce-task",
  "axon-scan-leaf",
  "axon-scan-task",
  "axum",
@@ -521,11 +523,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-reduce-task"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "axon-object-commit",
+ "axon-scan-leaf",
+ "axon-scan-reducer",
+ "axon-scan-task",
+ "bytes",
+ "futures",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "axon-scan-coordinator"
 version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "axon-reduce-task",
  "axon-scan-leaf",
  "axon-scan-task",
  "delta_kernel",
@@ -610,6 +629,7 @@ dependencies = [
  "base64",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 

@@ -1,0 +1,5 @@
+{"codec":"axon-agg-state-v1","schema_fingerprint":"18b2aa639d42ca9ef5bb71df0b81207817ef70255b75569297e605295859b02b","partition":2,"num_partitions":4}
+{"keys":[{"Int64":2}],"states":[{"Count":3},{"CountDistinct":{"values":[{"Decimal128":{"value":"100","precision":30,"scale":2}},{"Decimal128":{"value":"-1234567890123456789012345678","precision":30,"scale":2}}]}},{"Avg":{"sum":{"Decimal256":{"value":"-12345678901234567890123456789012345678900","precision":76,"scale":2}},"count":2}}]}
+{"keys":[{"Int64":12}],"states":[{"Count":4},{"CountDistinct":{"values":[{"Decimal128":{"value":"101","precision":30,"scale":2}},{"Decimal128":{"value":"-1234567890123456789012345678","precision":30,"scale":2}}]}},{"Avg":{"sum":{"Decimal256":{"value":"-12345678901234567890123456789012345678901","precision":76,"scale":2}},"count":2}}]}
+{"keys":[{"Int64":16}],"states":[{"Count":5},{"CountDistinct":{"values":[{"Decimal128":{"value":"102","precision":30,"scale":2}},{"Decimal128":{"value":"-1234567890123456789012345678","precision":30,"scale":2}}]}},{"Avg":{"sum":{"Decimal256":{"value":"-12345678901234567890123456789012345678902","precision":76,"scale":2}},"count":2}}]}
+{"groups":3}

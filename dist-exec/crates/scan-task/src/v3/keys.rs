@@ -346,7 +346,7 @@ fn classify_attempt_tail(tail: &[&str]) -> Option<AttemptObjectV3> {
             let partition = parse_fixed(partition, 10).and_then(|p| u32::try_from(p).ok())?;
             let (sequence, extension) = name.split_once('.')?;
             let sequence = parse_fixed(sequence, 20)?;
-            let codec = [PartCodecV3::Parquet, PartCodecV3::ArrowIpcStream]
+            let codec = PartCodecV3::ALL
                 .into_iter()
                 .find(|c| c.extension() == extension)?;
             Some(AttemptObjectV3::Part {
