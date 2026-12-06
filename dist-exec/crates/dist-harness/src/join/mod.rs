@@ -150,6 +150,9 @@ pub struct JoinOptions {
     /// Test-only placement override for the exchanges: every `n`-th task of each input in plan
     /// order (1-based) goes to the native pool whatever its planned placement.
     pub native_every: Option<usize>,
+    /// External cancellation ([`crate::control`]): cancelling it closes the execution through
+    /// the commit adapter, so nothing of it is published.
+    pub control: crate::RunControl,
 }
 
 impl Default for JoinOptions {
@@ -163,12 +166,13 @@ impl Default for JoinOptions {
             lease_ms: 120_000,
             faults: JoinFaults::default(),
             native_every: None,
+            control: crate::RunControl::default(),
         }
     }
 }
 
 /// What a consumer needs to read the published result ([`read_join`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SealedJoin {
     pub execution_id: String,
     pub plan_digest: String,
@@ -285,6 +289,25 @@ pub enum JoinRunError {
     Http(#[from] axon_leaf_client::ClientError),
     #[error("{0}")]
     Execution(String),
+    /// The run was cancelled ([`crate::RunControl`]) before publication; the execution was
+    /// closed `Cancelled` and nothing of it is published.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
+    /// The execution's absolute deadline passed before publication; it was closed
+    /// (`DeadlineExceeded`) and nothing of it is published.
+    #[error("deadline exceeded at {deadline_at_ms} ms")]
+    DeadlineExceeded { deadline_at_ms: u64 },
+}
+
+impl From<crate::control::Interrupt> for JoinRunError {
+    fn from(interrupt: crate::control::Interrupt) -> Self {
+        match interrupt {
+            crate::control::Interrupt::Cancelled(reason) => JoinRunError::Cancelled(reason),
+            crate::control::Interrupt::DeadlineExceeded { deadline_at_ms } => {
+                JoinRunError::DeadlineExceeded { deadline_at_ms }
+            }
+        }
+    }
 }
 
 impl JoinRunError {
@@ -293,6 +316,10 @@ impl JoinRunError {
         match e {
             ExportError::Conflict(m) => JoinRunError::Conflict(m),
             ExportError::Commit(m) => JoinRunError::Commit(m),
+            ExportError::Cancelled(m) => JoinRunError::Cancelled(m),
+            ExportError::DeadlineExceeded { deadline_at_ms } => {
+                JoinRunError::DeadlineExceeded { deadline_at_ms }
+            }
             other => JoinRunError::Commit(other.to_string()),
         }
     }
@@ -1265,9 +1292,26 @@ pub async fn run_join(
         .start_owned(&first_stage, deadline_at_ms)
         .await
         .map_err(JoinRunError::from_commit)?;
-    let outcome = match &routed {
-        RoutedPlan::Hash(plan) => run.hash_route(plan, &mut summary).await,
-        RoutedPlan::Broadcast(plan) => run.broadcast_route(plan, &mut summary).await,
+    let outcome = crate::control::guard(&options.control, deadline_at_ms, async {
+        match &routed {
+            RoutedPlan::Hash(plan) => run.hash_route(plan, &mut summary).await,
+            RoutedPlan::Broadcast(plan) => run.broadcast_route(plan, &mut summary).await,
+        }
+    })
+    .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(interrupt) => {
+            // Interrupted (a cancellation or the deadline): close the execution through the
+            // adapter so nothing of it can be published.
+            let _ = stages.close_interrupted(&execution_id, &interrupt).await;
+            return Err(interrupt.into());
+        }
+    };
+    // A cancellation that arrived after sealing still wins over publication.
+    let outcome = match (outcome, options.control.reason()) {
+        (Ok(_), Some(reason)) => Err(JoinRunError::Cancelled(reason)),
+        (outcome, _) => outcome,
     };
     let (inputs, seal) = match outcome {
         Ok(seals) => seals,
