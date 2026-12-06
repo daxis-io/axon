@@ -2055,11 +2055,12 @@ async fn row_number_over_composite_partition_keys_with_partial_nulls() {
     scratch.assert_clean("composite");
 }
 
-/// P4: at the default fan-in (16) and limits, the planner sizes run parts so a merge cursor can
-/// hold everything it holds at once (the part verified at three times its size, the parts
-/// behind DataFusion's current batch and the channel slot, and those two batch copies: seven
-/// part ceilings) within its share of the cursors' half of the buffer. On 3cbb0ac runs were
-/// sized for four (a 256 KiB ceiling: 16 x 7 x 256 KiB = 28 MiB over the 16 MiB half).
+/// P4, Q4: at the default fan-in (16) and limits, the planner sizes run parts so a merge cursor
+/// can hold everything it holds at once (the part verified at three times its size, the parts
+/// behind DataFusion's current batch and the channel slot, those two batch copies, and the
+/// order check's retained key of the last row: eight part ceilings) within its share of the
+/// cursors' half of the buffer. On 3cbb0ac runs were sized for four (a 256 KiB ceiling:
+/// 16 x 7 x 256 KiB = 28 MiB over the 16 MiB half); bfb9312 sized for seven.
 #[tokio::test(flavor = "multi_thread")]
 async fn run_parts_fit_merge_cursors_at_the_default_fan_in() {
     use axon_scan_coordinator::{
@@ -2089,8 +2090,8 @@ async fn run_parts_fit_merge_cursors_at_the_default_fan_in() {
     {
         let ceiling = (2 * sink.part_target_bytes).min(sink.limits.max_bytes);
         assert!(
-            fan_in * 7 * ceiling <= half,
-            "run part ceiling {ceiling}: {fan_in} cursors holding seven each exceed {half}"
+            fan_in * 8 * ceiling <= half,
+            "run part ceiling {ceiling}: {fan_in} cursors holding eight each exceed {half}"
         );
     }
 }

@@ -66,9 +66,10 @@ pub const DEFAULT_MERGE_FAN_IN: u32 = 16;
 /// The default cap of `offset + k` (top-k memory is proportional to it).
 pub const DEFAULT_MAX_TOP_K_ROWS: u64 = 1 << 20;
 /// What a merge cursor can hold at once, in part ceilings: the part being verified (three times
-/// its size), the parts behind DataFusion's current batch and the channel slot, and those two
-/// batch copies (`axon_sort_task::MERGE_CURSOR_HOLD`).
-const MERGE_PART_FACTOR: u64 = 3 + 2 + 2;
+/// its size), the parts behind DataFusion's current batch and the channel slot, those two batch
+/// copies, and the order check's retained key of the last row
+/// (`axon_sort_task::MERGE_CURSOR_HOLD`).
+const MERGE_PART_FACTOR: u64 = 3 + 2 + 2 + 1;
 
 /// The default per-task caps of sorts, merges and windows.
 pub fn default_sort_limits() -> SortLimitsV3 {

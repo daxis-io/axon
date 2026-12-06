@@ -117,10 +117,12 @@ pub const DOCUMENT_DECODE_FACTOR: u64 = 3;
 pub const PART_VERIFY_FACTOR: u64 = 3;
 /// What one merge cursor can hold at once, in its run's part ceilings: the part being verified
 /// ([`PART_VERIFY_FACTOR`] times its size), the parts behind DataFusion's current batch and the
-/// channel slot (one each), and those two batches' compact copies (each at most a part). The
-/// cursors share half of `max_buffered_bytes`, so a run part may be at most
+/// channel slot (one each), those two batches' compact copies (each at most a part), and the
+/// order check's retained key of the last row (a one-row copy of the key columns only, at most
+/// a part; charged to the cursor as it changes). The cursors share half of
+/// `max_buffered_bytes`, so a run part may be at most
 /// `max_buffered_bytes / 2 / fan-in / MERGE_CURSOR_HOLD`; the planner sizes runs to fit.
-pub const MERGE_CURSOR_HOLD: u64 = PART_VERIFY_FACTOR + 2 + 2;
+pub const MERGE_CURSOR_HOLD: u64 = PART_VERIFY_FACTOR + 2 + 2 + 1;
 /// The output allowance is this share of `max_buffered_bytes`: what one output batch may take as
 /// DataFusion materializes it.
 pub const OUTPUT_ALLOWANCE_SHARE: u64 = 4;

@@ -14,7 +14,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, UInt32Array};
+use arrow_array::{ArrayRef, RecordBatch, UInt32Array};
 use arrow_ord::ord::make_comparator;
 use arrow_schema::{Field, Schema, SchemaRef, SortOptions};
 use axon_object_commit::PartInspector;
@@ -118,12 +118,14 @@ pub struct DecodedRun {
     pub rows: u64,
 }
 
-/// Checks that rows follow an order: within each batch, across batches, and across parts (the
-/// last row seen is kept as a one-row copy, never a view of a part).
+/// Checks that rows follow an order: within each batch, across batches, and across parts. Of
+/// the last row seen it keeps only the order's key columns, as a one-row copy (never a view of a
+/// part, never the row's other columns): what it holds is bounded by the key's width.
 #[derive(Debug, Clone)]
 pub struct RunOrder {
     keys: Vec<(usize, SortOptions)>,
-    last: Option<RecordBatch>,
+    /// The last row's key columns, in the order's key order.
+    last: Option<Vec<ArrayRef>>,
     rows: u64,
 }
 
@@ -161,12 +163,12 @@ impl RunOrder {
         })
     }
 
-    /// Compares row `i` of `a` with row `j` of `b` under the order.
-    fn compare(&self, a: &RecordBatch, i: usize, b: &RecordBatch, j: usize) -> Result<Ordering> {
-        for (column, options) in &self.keys {
-            let cmp = make_comparator(a.column(*column), b.column(*column), *options)
+    /// Compares the retained key columns `last` (one row) with row `j` of `b` under the order.
+    fn compare_last(&self, last: &[ArrayRef], b: &RecordBatch, j: usize) -> Result<Ordering> {
+        for ((column, options), key) in self.keys.iter().zip(last) {
+            let cmp = make_comparator(key.as_ref(), b.column(*column), *options)
                 .map_err(|e| LeafError::internal(format!("comparing sort keys: {e}")))?;
-            match cmp(i, j) {
+            match cmp(0, j) {
                 Ordering::Equal => {}
                 other => return Ok(other),
             }
@@ -182,7 +184,7 @@ impl RunOrder {
             return Ok(());
         }
         if let Some(last) = &self.last {
-            if self.compare(last, 0, batch, 0)? == Ordering::Greater {
+            if self.compare_last(last, batch, 0)? == Ordering::Greater {
                 return Err(corrupt(format!(
                     "{what}: row {} is ordered before the row preceding it (the run's declared \
                      order)",
@@ -227,7 +229,7 @@ impl RunOrder {
             return Ok(());
         };
         if let Some(previous) = &self.last {
-            if self.compare(previous, 0, first, 0)? == Ordering::Greater {
+            if self.compare_last(previous, first, 0)? == Ordering::Greater {
                 return Err(corrupt(format!(
                     "{what} starts before the end of the part preceding it in the run (the \
                      run's declared order)"
@@ -244,17 +246,25 @@ impl RunOrder {
         if n == 0 {
             return Ok(());
         }
-        // A one-row copy: never a view that would keep the whole part alive.
+        // A one-row copy of the key columns only: never a view that would keep the whole part
+        // alive, never the row's other (possibly wide) columns.
         let index = UInt32Array::from(vec![(n - 1) as u32]);
-        self.last = Some(arrow_select::take::take_record_batch(batch, &index)?);
+        let keys = self
+            .keys
+            .iter()
+            .map(|(column, _)| arrow_select::take::take(batch.column(*column), &index, None))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.last = Some(keys);
         Ok(())
     }
 
-    /// The last row's Arrow memory (what the checker holds).
+    /// The retained key columns' Arrow memory (what the checker holds).
     pub fn held_bytes(&self) -> u64 {
-        self.last
-            .as_ref()
-            .map_or(0, |b| b.get_array_memory_size() as u64)
+        self.last.as_ref().map_or(0, |keys| {
+            keys.iter()
+                .map(|key| key.get_array_memory_size() as u64)
+                .sum()
+        })
     }
 }
 

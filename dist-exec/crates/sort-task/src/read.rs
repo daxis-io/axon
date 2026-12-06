@@ -405,7 +405,8 @@ pub(crate) async fn collect_runs(
                 return Err(limit(format!(
                     "run part {} has {} bytes: a cursor holding {}x its run's largest part \
                      (one verified at {PART_VERIFY_FACTOR}x, the parts behind DataFusion's \
-                     current batch and the channel slot, and those two batch copies) exceeds \
+                     current batch and the channel slot, those two batch copies, and the last \
+                     row's retained key) exceeds \
                      the merge's per-cursor budget (max_buffered_bytes / 2 / fan-in), {} bytes \
                      per part",
                     entry.key,
