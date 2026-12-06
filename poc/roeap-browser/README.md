@@ -2,7 +2,7 @@
 
 This standalone Cargo workspace exercises two entry points in dedicated browser workers. The stock path calls Roeap's exported `WasmDeltaTable.open` and streams Arrow IPC through `WasmDeltaTable.query`. The registered path calls `deltalake::open_table` or `deltalake::open_table_with_version`, obtains `DeltaTable::table_provider().await`, downcasts that provider to core's `DeltaScanNext`, registers the same instance with DataFusion and executes the oracle SQL.
 
-The ordinary facade discovers stores by URL scheme. Its built-in factories cover `file` and `memory`; its default WASM `LogStore::engine` is a stub. The bare control exercises discovery with the actual HTTP URL. The registered path uses the existing public factory hooks for a logical `delta+http` URL. Its host adapter delegates storage methods to the default delta-rs log store and supplies Roeap's DataFusion kernel engine. The underlying `FetchObjectStore` uses the original HTTP origin. Each worker owns its registry and a single table.
+The ordinary facade discovers stores by URL scheme. Its built-in factories cover `file` and `memory`; its default WASM `LogStore::engine` is a stub. The bare control exercises discovery with the actual HTTP URL. The registered path uses the existing public factory hooks for a logical `delta+http` URL. Its host adapter delegates storage methods to the default delta-rs log store and supplies Roeap's DataFusion kernel engine. The underlying `FetchObjectStore` uses the original HTTP origin. Each worker owns its registry and a single table. Core constructs its registry key by parsing the scheme followed by `://`. The URL parser requires a host for `http://`, while `delta+http://` is a valid key. [Core registry lookup](https://github.com/roeap/delta-rs/blob/a686c3be5720c036efb80dded5fdaa995ebaab0c/crates/core/src/logstore/mod.rs#L209-L215)
 
 Both paths prime the manifest's log objects into Roeap's `PrimedStore`. Requests for the checkpoint, sidecars, and JSON tail transfer whole objects. The HTTP range gate counts only GETs for ordinary data Parquet. Each successful case must use HTTP 206 for every data GET and transfer at least one proper subrange. The server records the request range, response range, status, object length, and bytes sent.
 
@@ -70,3 +70,43 @@ Two controls in each row could not be credited because their pristine partitione
 tar -xOzf poc/roeap-browser/evidence/roeap-browser.tar.gz registered-reviewed/cases.jsonl |
   jq 'select(.browser == "chromium" and .case == "checkpoint-tail-version-6")'
 ```
+
+## Daxis WASM null-mask change
+
+The Daxis fork at `fb524abf2c71227186560ea022fff78cc297c618` applies the pinned Kernel's existing null-mask helper before the WASM DataFusion engine passes a batch to a row visitor. The fork base is the original Roeap SHA. The optional build replaces only `deltalake-core` and its in-tree derive crate. All other lock entries match the original build, including Kernel and Arrow. The fixed lock SHA-256 is `135e19c13c6204a06aa165f739a2945bf5056625d18b546d9b8cb0492ad14a7e`. [Daxis delta-rs PR #3](https://github.com/daxis-io/delta-rs/pull/3)
+
+Run from the Axon worktree root after installing the tools listed above. The two build variants use distinct root library names so the release modules can coexist in the same Cargo target.
+
+```sh
+poc/roeap-browser/build.sh --fixed
+uv run --python 3.11 poc/roeap-browser/qualify.py --mode registered \
+  --pkg .proof/pkg-fixed --out .proof/run-registered-fixed
+uv run --python 3.11 poc/roeap-browser/qualify.py --mode stock \
+  --pkg .proof/pkg-stock-fixed --out .proof/run-stock-fixed
+```
+
+For the malformed V2 case, the pinned Kernel reads just the sidecar column when collecting sidecar references. Its add visitor detects an add action using the path child's validity. The fixture distinguishes a present action with null children from an absent action. Enforcing that protocol distinction remains a separate Kernel validation issue. [Sidecar projection](https://github.com/roeap/delta-kernel-rs/blob/2cf015496d437859e836aaffa39cc128507b5f52/kernel/src/log_segment/mod.rs#L1051-L1077) · [Kernel add visitor](https://github.com/roeap/delta-kernel-rs/blob/2cf015496d437859e836aaffa39cc128507b5f52/kernel/src/actions/visitors.rs#L162-L168)
+
+| With Daxis core change | Positive selections | Malformed rejection | Missing/corrupt controls |
+| --- | ---: | ---: | ---: |
+| Stock WASM entry point | 31/31 | 0/1 | 19/22 |
+| Registered ordinary facade | 31/31 | 0/1 | 22/22 |
+
+For partitioned version 2, PyArrow decoded six rows with non-nullable `id: int32`, dictionary-encoded string `category` and `value: int32`. The IPC SHA-256 was `418bc906fbc78ab65b6cea5f41c4aafa0b9b5e69b7f2c8ca8370139f4c4e4df2`. Exact version 3 and Latest each returned the four rows with IDs 7–10. Across browsers, the registered path passed 159 of 162 cases. Its three failures were the same malformed checkpoint exercised once in each browser. Every positive IPC digest matched across browsers and across all entry points that passed that selection.
+
+| Browser-loaded release module with Daxis core | Size in bytes | SHA-256 |
+| --- | ---: | --- |
+| Stock binding | 116407911 | `18ab5fc813dc0f0a81bbf32c95742fdbf615c3212c8e4c48d51a89e6c8e077b1` |
+| Registered proof | 123208083 | `bdef7dd78e401e9feb99266d6b17ecf3539e29093b7138c8ebea6537e7ae7f29` |
+
+[Download the Daxis-core run receipts and Arrow streams](evidence/daxis-core-browser.tar.gz). The archive directories are `registered-fixed-final/` and `stock-fixed-final/`.
+
+Both builds ran each core feature check through the standalone consumer in the corresponding workspace. To repeat them directly, use `poc/roeap-browser` for original Roeap and `.proof/trial` for the fetched Daxis core after `build.sh --fixed`.
+
+```sh
+cargo +1.91.1 shared check --locked --no-default-features --lib --target wasm32-unknown-unknown -j 5
+cargo +1.91.1 shared check --locked --features datafusion --lib --target wasm32-unknown-unknown -j 5
+cargo +1.91.1 shared clippy --locked --features facade --lib --target wasm32-unknown-unknown -j 4 -- -D warnings
+```
+
+The browser tests used a same-origin loopback HTTP object server. Production deployment, authenticated cloud stores, performance and writes were outside this run.
