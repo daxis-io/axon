@@ -198,16 +198,25 @@ node infra/staging/private-editor/operator.mjs reconcile --execute
 
 The bound preview is decided by `binding.json` verified against the provider, not by the journal. A run interrupted between writing `binding.json` and journaling it as bound is therefore settled as bound, and its preview is kept. A run interrupted before `binding.json` was written loses its new preview, and the previous binding stays. `retire` only removes previews whose evidence was exported with `export-evidence`. The export is an owner-only JSON of that deployment's sessions (by token digest), executions and ordered operation records. Grant IDs are not exported.
 
+When `binding.json` exists, reconciliation acts only if the provider verifies the binding, or positively confirms that its deployment no longer exists (the CLI's `(404)`). Any other outcome halts reconciliation before anything is removed or journaled, and the preview and journal are preserved. That includes a timeout, a denied or throttled call, malformed output, an unreadable record or a failed check. The deployment named in `binding.json` is never removed, whatever the provider reports.
+
 Reconcile only ever removes deployments of the pinned project that carry this tool's purpose metadata. That covers production promotions and deployments created by an interrupted run, which are found through the journal or the provider listing. Each one's ownership is re-checked by ID before removal. Reconcile never removes the bound deployment. Any foreign deployment or surviving alias makes it refuse.
 
 ## Gates
 
 ```sh
-node --test infra/staging/private-editor/test/*.test.mjs   # 43 offline tests (state, broker, binding, recovery, teardown)
+node --test infra/staging/private-editor/test/*.test.mjs   # 51 offline tests (state, broker, binding, recovery, lookup failures, teardown)
 aws cloudformation validate-template --region us-east-2 \
   --template-body file://infra/staging/private-editor/stack.yaml
 node infra/staging/private-editor/verify.mjs --origin <origin> --expect-commit <sha> --receipt <path>
 ```
+
+## Scoped limits
+
+- **Out-of-bounds range on an armed grant.** The broker validates a range's shape (non-negative start, end after start, at most 4 MiB, visible path), but not its bounds against the object's size, before it reserves an armed first grant's single data range. A range whose start lies beyond the object therefore takes the reservation, then fails with 416 from S3. The same execution's next data range then waits for expiry and must renew.
+  - This affects only the test-only armed renewal mode and the caller's own execution. It exposes no data and grants no access.
+  - The #175 editor derives its ranges from object sizes and does not issue such ranges.
+  - Checking the bounds against the broker's baked inventory before reserving would close it. That needs a broker change and redeploy, which was out of scope while a browser run was in progress.
 
 ## Cost
 
@@ -222,7 +231,16 @@ Everything is serverless and idle-priced: about 45 KB in S3, DynamoDB on demand 
 - the stack's immutable ID (ARN)
 - the stack's bucket
 
-Before any destructive step, that identity and the step list are saved in the retained `journal.json`. Each step is then marked started and done. An interrupted teardown resumes from the journal. On resume, whatever still exists must match the recorded identity: same project and bound deployment, same stack ID, name and bucket, and only pinned fixture objects left. Any mismatch refuses.
+Before any destructive step, that identity and the step list are saved in the retained `journal.json`. Each step is then marked started and done.
+
+Observations distinguish **confirmed absence** from **unknown state**. Only these service answers count as absence:
+
+- Vercel `(404)`
+- CloudFormation `Stack with id … does not exist`, or a stack read by ID in `DELETE_COMPLETE`
+- S3 `NoSuchBucket`
+- IAM `NoSuchEntity`
+
+Anything else halts the run before a plan is built or a step is marked: a timeout, `AccessDenied`, an expired token, throttling, a network error or malformed output. A step is marked done only after a fresh confirming read in the same operation. An effect that cannot be confirmed leaves the step `started` for the next attempt. Credentials are unlinked only after every earlier step is confirmed done. An interrupted teardown resumes from the journal. On resume, whatever still exists must match the recorded identity: same project and bound deployment, same stack ID, name and bucket, and only pinned fixture objects left. Any mismatch refuses.
 
 - **Vercel project:** only this tool's deployments, including the bound one; no aliases or custom domains. The project's own default `axon-private-editor-staging.vercel.app` domain goes with it.
 - **Fixture objects:** only keys of the pinned fixture with matching size and ETag. The first run requires the complete fixture.
