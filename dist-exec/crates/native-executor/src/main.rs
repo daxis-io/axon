@@ -248,6 +248,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     config.max_buffered_bytes = setting("MAX_BUFFERED_BYTES", config.max_buffered_bytes)?;
     config.max_body_bytes = setting("MAX_BODY_BYTES", config.max_body_bytes)?;
     config.timeout = Duration::from_millis(setting("REQUEST_TIMEOUT_MS", 120_000)?);
+    config.scratch_root = env::var_os("SCRATCH_DIR").map(std::path::PathBuf::from);
+    if env::var_os("MAX_SCRATCH_BYTES").is_some() {
+        config.max_scratch_bytes = Some(setting("MAX_SCRATCH_BYTES", 0u64)?);
+    }
     if concurrency == 0
         || config.max_buffered_bytes < concurrency as u64
         || config.max_body_bytes == 0

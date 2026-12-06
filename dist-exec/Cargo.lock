@@ -511,6 +511,7 @@ dependencies = [
  "axon-reduce-task",
  "axon-scan-leaf",
  "axon-scan-task",
+ "axon-sort-task",
  "axum",
  "futures",
  "hyper",

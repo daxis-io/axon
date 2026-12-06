@@ -487,3 +487,873 @@ async fn forced_spill_and_multi_pass_merge_match_the_oracle_sequence() {
     assert_eq!(sealed.stages.len(), 5);
     scratch.assert_clean("forced spill");
 }
+
+fn sql_key(key: &SortKeyV3) -> String {
+    format!(
+        "\"{}\" {} NULLS {}",
+        key.column,
+        if key.descending { "DESC" } else { "ASC" },
+        if key.nulls_first { "FIRST" } else { "LAST" }
+    )
+}
+
+fn order_sql(columns: &[&str], order: &[SortKeyV3]) -> String {
+    format!(
+        "SELECT {} FROM t ORDER BY {}",
+        columns
+            .iter()
+            .map(|c| format!("\"{c}\""))
+            .collect::<Vec<_>>()
+            .join(", "),
+        order.iter().map(sql_key).collect::<Vec<_>>().join(", ")
+    )
+}
+
+/// Every key type (string, int, double with NaN/±0.0/±inf, decimal, date, timestamp) in both
+/// directions and both NULL orders, each with `id` as the tie key (a total order: the sequence
+/// must be the oracle's), and multi-column keys of mixed directions.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_key_type_direction_and_null_order_matches_the_oracle_sequence() {
+    let (_dir, uri) = typed_table(2, 1200, None);
+    let scratch = Scratch::new();
+    let mut cases: Vec<Vec<SortKeyV3>> = Vec::new();
+    for column in ["s", "i", "d", "dec", "day", "ts"] {
+        for (descending, nulls_first) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            cases.push(vec![key(column, descending, nulls_first), asc("id")]);
+        }
+    }
+    cases.push(vec![
+        key("s", true, true),
+        key("dec", false, false),
+        key("d", true, false),
+        asc("id"),
+    ]);
+    cases.push(vec![
+        key("day", true, false),
+        key("i", false, true),
+        key("id", true, false),
+    ]);
+    for (n, order) in cases.into_iter().enumerate() {
+        let out = output();
+        let mut spec = OrderBySpec::new(format!("{AUTHORIZED}matrix-{n}/"), order.clone(), 3);
+        spec.fan_in = 2;
+        spec.sort = Some(small_limits(256 << 10));
+        let (got, _, _) = order_by(&uri, ALL, spec, scratch.options(), &out)
+            .await
+            .unwrap();
+        let expected = oracle(&uri, None, &order_sql(ALL, &order)).await;
+        assert_same_sequence(&format!("{order:?}"), &got, &expected);
+    }
+    scratch.assert_clean("matrix");
+}
+
+/// An order with ties (no tie key): each run of equal keys matches the oracle's as a multiset,
+/// in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_order_with_ties_matches_the_oracle_tie_groups() {
+    let (_dir, uri) = typed_table(3, 1000, None);
+    let scratch = Scratch::new();
+    for order in [
+        vec![key("i", true, false)],
+        vec![key("s", false, true), key("day", true, true)],
+    ] {
+        let out = output();
+        let label = format!("{order:?}");
+        let mut spec = OrderBySpec::new(
+            format!("{AUTHORIZED}ties-{}/", order.len()),
+            order.clone(),
+            4,
+        );
+        spec.fan_in = 3;
+        spec.sort = Some(small_limits(192 << 10));
+        let (got, _, summary) = order_by(&uri, ALL, spec, scratch.options(), &out)
+            .await
+            .unwrap();
+        print(&label, &summary);
+        let expected = oracle(&uri, None, &order_sql(ALL, &order)).await;
+        let keys: Vec<&str> = order.iter().map(|k| k.column.as_str()).collect();
+        assert_same_tie_groups(&label, &got, &expected, &keys);
+    }
+    scratch.assert_clean("ties");
+}
+
+fn fixture(table: &str) -> String {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../scan-coordinator/tests/data")
+        .join(table)
+        .canonicalize()
+        .unwrap();
+    format!("file://{}/", dir.display())
+}
+
+/// Delta fixtures: split row groups with a deletion vector (`multi-rg-dv`, 1000-byte strings),
+/// DVs with column mapping and a partition column, and column mapping by name and by id over
+/// every scalar type (byte through timestamp, float, boolean, binary).
+#[tokio::test(flavor = "multi_thread")]
+async fn delta_fixtures_with_dvs_and_column_mapping_match_the_oracle() {
+    let scratch = Scratch::new();
+    let mapped = [
+        "LongType",
+        "ByteType",
+        "ShortType",
+        "IntegerType",
+        "FloatType",
+        "DoubleType",
+        "decimal",
+        "BooleanType",
+        "StringType",
+        "BinaryType",
+        "DateType",
+        "TimestampType",
+    ];
+    let cases: Vec<(&str, Vec<&str>, Vec<SortKeyV3>)> = vec![
+        (
+            "multi-rg-dv",
+            vec!["id", "value"],
+            vec![key("value", true, false), asc("id")],
+        ),
+        (
+            "dv-with-columnmapping",
+            vec!["part", "col1", "col2"],
+            vec![key("col2", true, true), asc("col1"), asc("part")],
+        ),
+        (
+            "table-with-columnmapping-mode-name",
+            mapped.to_vec(),
+            vec![
+                key("FloatType", true, true),
+                asc("BinaryType"),
+                key("BooleanType", true, false),
+                asc("LongType"),
+            ],
+        ),
+        (
+            "table-with-columnmapping-mode-id",
+            mapped.to_vec(),
+            vec![
+                key("TimestampType", false, true),
+                key("decimal", true, false),
+                asc("ByteType"),
+            ],
+        ),
+    ];
+    for (table, columns, order) in cases {
+        let uri = fixture(table);
+        let out = output();
+        let mut spec = OrderBySpec::new(
+            format!("{AUTHORIZED}{}/", table.to_lowercase()),
+            order.clone(),
+            3,
+        );
+        spec.fan_in = 2;
+        spec.sort = Some(small_limits(64 << 10));
+        let (got, _, summary) = order_by(&uri, &columns, spec, scratch.options(), &out)
+            .await
+            .unwrap();
+        print(table, &summary);
+        let expected = oracle(&uri, None, &order_sql(&columns, &order)).await;
+        let keys: Vec<&str> = order.iter().map(|k| k.column.as_str()).collect();
+        assert_same_tie_groups(table, &got, &expected, &keys);
+        assert!(got.num_rows() > 0, "{table}");
+    }
+    scratch.assert_clean("fixtures");
+}
+
+/// An empty input (a predicate pruning every file by its statistics: one known-empty exchange
+/// task; or filtering every row at the leaves) publishes a verified empty result.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_input_publishes_a_verified_empty_result() {
+    use delta_kernel::expressions::{Expression, Scalar};
+    let scratch = Scratch::new();
+    let small = fixture("table-with-dv-small");
+    let (_dir, typed) = typed_table(2, 400, None);
+    for (uri, column, columns) in [
+        (small.as_str(), "value", vec!["value"]),
+        (typed.as_str(), "id", ALL.to_vec()),
+    ] {
+        let mut req = request("empty", &columns);
+        req.predicate = Some(delta_kernel::Predicate::gt(
+            Expression::column([column]),
+            Expression::Literal(if column == "id" {
+                Scalar::Long(1_000_000)
+            } else {
+                Scalar::Integer(1_000_000)
+            }),
+        ));
+        let out = output();
+        let spec = OrderBySpec::new(format!("{AUTHORIZED}empty-{column}/"), vec![asc(column)], 4);
+        let (sealed, summary) = run_order_by(
+            input(uri, req),
+            spec,
+            scratch.options(),
+            out.0.clone(),
+            out.1.clone(),
+        )
+        .await
+        .unwrap();
+        let (got, parts, _) = read_sorted(out.0.as_ref(), &sealed, &out.1).await.unwrap();
+        print(column, &summary);
+        assert_eq!(got.num_rows(), 0);
+        assert!(parts.is_empty());
+        let expected = oracle(
+            uri,
+            None,
+            &order_sql(&columns, &[asc(column)])
+                .replace(" ORDER BY", &format!(" WHERE {column} > 1000000 ORDER BY")),
+        )
+        .await;
+        assert_eq!(types(&got.schema()), types(&expected[0].schema()));
+    }
+    scratch.assert_clean("empty");
+}
+
+fn append_version(dir: &std::path::Path, version: u64, batch: &RecordBatch, remove: &[&str]) {
+    let path = format!("v{version}.parquet");
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(dir.join(&path)).unwrap(),
+        batch.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+    let size = std::fs::metadata(dir.join(&path)).unwrap().len();
+    let mut actions: Vec<Value> = remove
+        .iter()
+        .map(|p| json!({"remove":{"path":p,"deletionTimestamp":version,"dataChange":true}}))
+        .collect();
+    actions.push(json!({"add":{"path":path,"partitionValues":{},"size":size,"modificationTime":version,"dataChange":true,"stats":json!({"numRecords":batch.num_rows()}).to_string()}}));
+    let log: Vec<String> = actions.iter().map(Value::to_string).collect();
+    std::fs::write(
+        dir.join(format!("_delta_log/{version:020}.json")),
+        log.join("\n") + "\n",
+    )
+    .unwrap();
+}
+
+/// Time travel: a request pinned to version 0 of a two-version table sorts exactly that
+/// snapshot (the oracle at version 0), which differs from the latest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_time_travel_pin_sorts_that_snapshot() {
+    let (dir, uri) = typed_table(1, 600, None);
+    let schema = kernel_scan(&uri, None)[0].schema();
+    let replacement = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("s", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from_iter_values(5000..5100)),
+            Arc::new(StringArray::from_iter_values(
+                (0..100).map(|i| format!("v1-{i}")),
+            )),
+        ],
+    )
+    .unwrap();
+    let _ = schema;
+    append_version(dir.path(), 1, &replacement, &["part-00000.parquet"]);
+    let scratch = Scratch::new();
+    let order = vec![key("s", true, false), asc("id")];
+    let columns = ["id", "s"];
+    let mut req = request("time-travel", &columns);
+    req.snapshot_version = Some(0);
+    let out = output();
+    let (sealed, _) = run_order_by(
+        input(&uri, req),
+        OrderBySpec::new(format!("{AUTHORIZED}time-travel/"), order.clone(), 2),
+        scratch.options(),
+        out.0.clone(),
+        out.1.clone(),
+    )
+    .await
+    .unwrap();
+    let (got, _, _) = read_sorted(out.0.as_ref(), &sealed, &out.1).await.unwrap();
+    let expected = oracle(&uri, Some(0), &order_sql(&columns, &order)).await;
+    assert_same_sequence("version 0", &got, &expected);
+    let latest = oracle(&uri, None, &order_sql(&columns, &order)).await;
+    assert_ne!(
+        typed_sequence(&latest[0].schema(), &latest),
+        typed_sequence(&got.schema(), std::slice::from_ref(&got)),
+        "version 0 differs from the latest"
+    );
+    scratch.assert_clean("time travel");
+}
+
+/// Top-k: `LIMIT k OFFSET o` keeps `o + k` rows per sort and per merge and applies the offset at
+/// the final merge; an offset beyond the row count is an empty result; `OFFSET` alone skips;
+/// `k = 0` and `o + k` over the cap are refused at planning (typed).
+#[tokio::test(flavor = "multi_thread")]
+async fn top_k_with_offset_matches_the_oracle() {
+    let deleted: Vec<u64> = (0..1500).filter(|r| r % 5 == 0).collect();
+    let (_dir, uri) = typed_table(3, 1500, Some(&deleted));
+    let scratch = Scratch::new();
+    let order = vec![key("d", true, false), key("s", false, true), asc("id")];
+    for (offset, limit) in [
+        (0, Some(1)),
+        (11, Some(37)),
+        (0, Some(500)),
+        (100_000, Some(5)),
+        (4000, None),
+    ] {
+        let out = output();
+        let mut spec = OrderBySpec::new(
+            format!("{AUTHORIZED}top-{offset}-{}/", limit.unwrap_or(0)),
+            order.clone(),
+            5,
+        );
+        spec.fan_in = 2;
+        spec.offset = offset;
+        spec.limit = limit;
+        spec.sort = Some(small_limits(256 << 10));
+        let (got, _, summary) = order_by(&uri, ALL, spec, scratch.options(), &out)
+            .await
+            .unwrap();
+        let mut sql = order_sql(ALL, &order);
+        if let Some(k) = limit {
+            sql.push_str(&format!(" LIMIT {k}"));
+        }
+        sql.push_str(&format!(" OFFSET {offset}"));
+        let expected = oracle(&uri, None, &sql).await;
+        let label = format!("offset {offset} limit {limit:?}");
+        assert_same_sequence(&label, &got, &expected);
+        if let Some(k) = limit {
+            // Each run keeps at most offset + k rows: memory proportional to offset + k.
+            let keep = offset + k;
+            for task in summary.tasks_of("sort") {
+                assert!(
+                    task.metrics.output_rows <= keep,
+                    "{label}: a run kept {} rows",
+                    task.metrics.output_rows
+                );
+            }
+        }
+    }
+    for (offset, limit, max) in [(0, Some(0), 1 << 20), (10, Some(100), 50)] {
+        let out = output();
+        let mut spec = OrderBySpec::new(format!("{AUTHORIZED}top-refused/"), order.clone(), 2);
+        spec.offset = offset;
+        spec.limit = limit;
+        spec.max_top_k_rows = max;
+        let error = run_order_by(
+            input(&uri, request("top-refused", ALL)),
+            spec,
+            scratch.options(),
+            out.0.clone(),
+            out.1.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, SortRunError::Plan(PlanError::InvalidTopK(_))),
+            "{error}"
+        );
+    }
+    scratch.assert_clean("top-k");
+}
+
+/// A failed run published nothing: its execution record (under the run's root) is cancelled.
+async fn assert_not_published(
+    out: &(Arc<dyn CommitStore>, OutputRootV3),
+    root: &str,
+    execution: &str,
+) {
+    use axon_scan_task::v3::{ExecutionRecordV3, ExecutionStateV3};
+    let key = OutputRootV3::parse(root)
+        .unwrap()
+        .execution_record(execution)
+        .unwrap()
+        .object_key;
+    let stored = out
+        .0
+        .get(&key, 1 << 20)
+        .await
+        .unwrap()
+        .expect("the execution started");
+    let record = ExecutionRecordV3::from_json(std::str::from_utf8(&stored.bytes).unwrap()).unwrap();
+    assert!(
+        matches!(record.state, ExecutionStateV3::Cancelled { .. }),
+        "{:?}",
+        record.state
+    );
+}
+
+/// Exhausting the scratch quota (a spilling sort with a 4 KiB quota), the pool (a top-k whose
+/// `offset + k` rows cannot fit: TopK does not spill) or a run part over a merge cursor's budget
+/// is a typed `LimitExceeded`; nothing is published and every scratch directory is removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn scratch_and_pool_exhaustion_fail_typed_and_publish_nothing() {
+    let (_dir, uri) = typed_table(2, 4000, None);
+    let scratch = Scratch::new();
+    let order = vec![key("d", false, true), asc("id")];
+    // Scratch quota.
+    let root = format!("{AUTHORIZED}quota/");
+    let out = output();
+    let mut spec = OrderBySpec::new(root.clone(), order.clone(), 2);
+    spec.sort = Some(SortLimitsV3 {
+        max_scratch_bytes: 4 << 10,
+        ..small_limits(128 << 10)
+    });
+    let error = run_order_by(
+        input(&uri, request("quota", ALL)),
+        spec,
+        scratch.options(),
+        out.0.clone(),
+        out.1.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.task_kind(),
+        Some(&LeafErrorKindV1::LimitExceeded),
+        "{error}"
+    );
+    assert!(error.to_string().contains("scratch quota"), "{error}");
+    assert_not_published(&out, &root, "quota").await;
+    scratch.assert_clean("scratch quota");
+    // Pool: a top-k of 6,000 rows under a 96 KiB pool.
+    let root = format!("{AUTHORIZED}pool/");
+    let out = output();
+    let mut spec = OrderBySpec::new(root.clone(), order.clone(), 2);
+    spec.limit = Some(6000);
+    spec.sort = Some(small_limits(96 << 10));
+    let error = run_order_by(
+        input(&uri, request("pool", ALL)),
+        spec,
+        scratch.options(),
+        out.0.clone(),
+        out.1.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.task_kind(),
+        Some(&LeafErrorKindV1::LimitExceeded),
+        "{error}"
+    );
+    assert!(error.to_string().contains("memory pool"), "{error}");
+    assert_not_published(&out, &root, "pool").await;
+    scratch.assert_clean("pool");
+}
+
+/// A run part changed after its stage was sealed fails the merge closed (`Corrupt`); nothing is
+/// published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupt_run_part_fails_closed_and_publishes_nothing() {
+    let (_dir, uri) = typed_table(2, 800, None);
+    let scratch = Scratch::new();
+    let root = format!("{AUTHORIZED}corrupt/");
+    let out = output();
+    let mut options = scratch.options();
+    options.faults.corrupt_run_part = true;
+    let error = run_order_by(
+        input(&uri, request("corrupt", ALL)),
+        OrderBySpec::new(root.clone(), vec![asc("s"), asc("id")], 3),
+        options,
+        out.0.clone(),
+        out.1.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        error.task_kind(),
+        Some(&LeafErrorKindV1::Corrupt),
+        "{error}"
+    );
+    assert_not_published(&out, &root, "corrupt").await;
+    scratch.assert_clean("corrupt");
+}
+
+/// The planned exchange task ids of an ORDER BY over `uri` (fault injection targets them).
+async fn exchange_ids(uri: &str, columns: &[&str], spec: OrderBySpec) -> Vec<String> {
+    use axon_scan_coordinator::{plan_order_by, ScanCoordinator};
+    let store = store_from_url(&delta_kernel::try_parse_uri(uri).unwrap()).unwrap();
+    let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
+    let coordinator = ScanCoordinator::new(uri, engine, store);
+    plan_order_by(&coordinator, request("order-by", columns), spec)
+        .await
+        .unwrap()
+        .exchange
+        .tasks
+        .iter()
+        .map(|t| t.task_id().to_string())
+        .collect()
+}
+
+/// Exactly once: exchange duplicates and a lost answer; a sort task and a merge task killed
+/// mid-run (an output part written, no receipt), a lost final answer, a duplicate merge
+/// delivery. The result is identical; only the faulted tasks rerun, each at fence 2; the killed
+/// attempts' parts stay in the store but no accepted receipt names them.
+#[tokio::test(flavor = "multi_thread")]
+async fn faults_rerun_only_the_failed_task_and_the_result_is_identical() {
+    use axon_dist_harness::ExchangeFaults;
+    let (_dir, uri) = typed_table(3, 1500, None);
+    let scratch = Scratch::new();
+    let order = vec![key("dec", true, true), asc("id")];
+    let make = || {
+        let mut spec = OrderBySpec::new(format!("{AUTHORIZED}faults/"), order.clone(), 4);
+        spec.fan_in = 2;
+        spec.sort = Some(small_limits(256 << 10));
+        spec
+    };
+    let ids = exchange_ids(&uri, ALL, make()).await;
+    let mut options = scratch.options();
+    options.faults = SortFaults {
+        exchange: ExchangeFaults {
+            duplicate_invocation: [ids[0].clone()].into(),
+            lose_first_answer: [ids[1].clone()].into(),
+            duplicate_delivery: [ids[2].clone()].into(),
+            ..ExchangeFaults::default()
+        },
+        kill: ["sort-00001".to_string(), "merge-1-00000".to_string()].into(),
+        lose_first_answer: ["result-00000".to_string()].into(),
+        duplicate_delivery: ["merge-1-00001".to_string()].into(),
+        ..SortFaults::default()
+    };
+    let out = output();
+    let (got, sealed, summary) = order_by(&uri, ALL, make(), options, &out).await.unwrap();
+    print("faults", &summary);
+    let expected = oracle(&uri, None, &order_sql(ALL, &order)).await;
+    assert_same_sequence("faults", &got, &expected);
+    assert_eq!(
+        summary.exchange.attempts,
+        summary.exchange.tasks + 1,
+        "only the lost exchange answer reran"
+    );
+    for task in &summary.tasks {
+        let faulted =
+            ["sort-00001", "merge-1-00000", "result-00000"].contains(&task.task_id.as_str());
+        assert_eq!(
+            task.attempts,
+            if faulted { 2 } else { 1 },
+            "{}",
+            task.task_id
+        );
+        assert_eq!(task.fence, task.attempts, "{}", task.task_id);
+    }
+    assert_eq!(summary.stage("merge-1").unwrap().redelivered, 1);
+    // The killed sort attempt left a part under fence 1; the sealed winner is fence 2.
+    let root = OutputRootV3::parse(&sealed.output_root).unwrap();
+    let killed = axon_scan_task::v3::TaskIdentityV3 {
+        execution_id: sealed.execution_id.clone(),
+        plan_digest: sealed.plan_digest.clone(),
+        stage_id: "sort".into(),
+        task_id: "sort-00001".into(),
+        fence: 1,
+        invocation_id: "f1-i1".into(),
+    };
+    let prefix = root.attempt_prefix(&killed).unwrap();
+    assert!(
+        !out.0.list(&prefix).await.unwrap().is_empty(),
+        "the killed attempt's part stays"
+    );
+    let seal_ref = &sealed.stages.iter().find(|(s, _)| s == "sort").unwrap().1;
+    let seal = out.0.get(&seal_ref.key, 1 << 24).await.unwrap().unwrap();
+    let seal =
+        axon_scan_task::v3::StageSealV3::from_json(std::str::from_utf8(&seal.bytes).unwrap())
+            .unwrap();
+    let winner = seal
+        .winners
+        .iter()
+        .find(|w| w.task_id == "sort-00001")
+        .unwrap();
+    assert_eq!(
+        winner.fence, 2,
+        "no accepted receipt names the killed attempt"
+    );
+    scratch.assert_clean("faults");
+}
+
+/// The window table: a nullable integer partition key with one hot key (a third of the rows),
+/// a nullable string partition key, an order key with ties, and a unique id (the tie key).
+fn window_table() -> (tempfile::TempDir, String) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("p", DataType::Int32, true),
+        Field::new("g", DataType::Utf8, true),
+        Field::new("o", DataType::Float64, true),
+        Field::new("payload", DataType::Utf8, true),
+    ]));
+    let batches: Vec<RecordBatch> = (0..3)
+        .map(|f| {
+            let ids: Vec<i64> = (0..3000).map(|r| (f * 3000 + r) as i64).collect();
+            let p: Int32Array = ids
+                .iter()
+                .map(|&id| match id % 9 {
+                    0..=2 => Some(7),
+                    3 => None,
+                    _ => Some((id % 23) as i32),
+                })
+                .collect();
+            let g: StringArray = ids
+                .iter()
+                .map(|&id| (id % 17 != 0).then(|| format!("g{}", id % 5)))
+                .collect();
+            let o: Float64Array = ids
+                .iter()
+                .map(|&id| (id % 13 != 0).then(|| ((id * 31) % 40) as f64 / 4.0))
+                .collect();
+            let payload: StringArray = ids.iter().map(|&id| Some(format!("{:>40}", id))).collect();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ids)),
+                    Arc::new(p),
+                    Arc::new(g),
+                    Arc::new(o),
+                    Arc::new(payload),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    write_table(
+        &batches,
+        delta_schema(&[
+            ("id", "long"),
+            ("p", "integer"),
+            ("g", "string"),
+            ("o", "double"),
+            ("payload", "string"),
+        ]),
+        1000,
+        Some(&[1, 2, 3, 500, 999, 1000, 1001]),
+    )
+}
+
+/// Every row as its typed encoding, sorted (the window's output order is unspecified).
+fn typed_multiset(schema: &Schema, batches: &[RecordBatch]) -> Vec<Vec<u8>> {
+    let mut rows = typed_sequence(schema, batches);
+    rows.sort();
+    rows
+}
+
+/// ROW_NUMBER() OVER (PARTITION BY p ORDER BY o, id) with NULL partition keys, a hot partition
+/// (a third of the rows, spilling under a small pool), empty partitions (P = 64 > the distinct
+/// keys) and a string partition key, at P = 1, 8 and 64.
+#[tokio::test(flavor = "multi_thread")]
+async fn row_number_matches_the_oracle() {
+    let (_dir, uri) = window_table();
+    let scratch = Scratch::new();
+    let columns = ["id", "p", "g", "o", "payload"];
+    for (partition_by, order, partitions) in [
+        ("p", vec![key("o", false, false)], 8u32),
+        ("p", vec![key("o", true, true)], 1),
+        ("g", vec![key("o", false, true)], 64),
+        ("p", vec![], 64),
+    ] {
+        let out = output();
+        let root = format!(
+            "{AUTHORIZED}window-{partition_by}-{partitions}-{}/",
+            order.len()
+        );
+        let mut spec = RowNumberSpec::new(
+            root,
+            partitions,
+            &[partition_by],
+            order.clone(),
+            vec![asc("id")],
+        );
+        spec.output_name = "rn".into();
+        spec.window = Some(small_limits(128 << 10));
+        let (sealed, summary) = run_row_number(
+            input(&uri, request("window", &columns)),
+            spec,
+            scratch.options(),
+            out.0.clone(),
+            out.1.clone(),
+        )
+        .await
+        .unwrap();
+        let (got, parts, _) = read_row_number(out.0.as_ref(), &sealed, &out.1)
+            .await
+            .unwrap();
+        let window_order: Vec<SortKeyV3> = order.iter().cloned().chain([asc("id")]).collect();
+        let sql =
+            format!(
+            "SELECT {}, ROW_NUMBER() OVER (PARTITION BY {partition_by} ORDER BY {}) AS rn FROM t",
+            columns.join(", "),
+            window_order.iter().map(sql_key).collect::<Vec<_>>().join(", ")
+        );
+        let expected = oracle(&uri, None, &sql).await;
+        let label = format!("PARTITION BY {partition_by} P={partitions} {order:?}");
+        assert_eq!(
+            types(&got.schema()),
+            types(&expected[0].schema()),
+            "{label}: typed schema"
+        );
+        assert!(
+            typed_multiset(&expected[0].schema(), std::slice::from_ref(&got))
+                == typed_multiset(&expected[0].schema(), &expected),
+            "{label}: typed rows differ"
+        );
+        // Every output row's key hashes to its part's partition.
+        for part in &parts {
+            assert_eq!(
+                summary
+                    .tasks
+                    .iter()
+                    .find(|t| t.task_id == part.task_id)
+                    .unwrap()
+                    .metrics
+                    .partition,
+                part.partition
+            );
+        }
+        let spilled: u64 = summary.spilled_bytes();
+        println!(
+            "{label}: windows={} spilled_bytes={spilled} max_pool={}",
+            summary.tasks.len(),
+            summary.max_pool_bytes()
+        );
+        if partitions == 8 && partition_by == "p" {
+            assert!(spilled > 0, "the hot partition spilled");
+        }
+    }
+    scratch.assert_clean("window");
+}
+
+/// The planner refuses, before anything starts: ROW_NUMBER without tie keys, an unsupported
+/// PARTITION BY key type, an unprojected sort key, an unroutable ORDER BY.
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_sort_and_window_requests_are_refused_at_planning() {
+    let (_dir, uri) = window_table();
+    let scratch = Scratch::new();
+    let out = output();
+    let refuse = |spec: RowNumberSpec| {
+        let out = out.clone();
+        let uri = uri.clone();
+        let options = scratch.options();
+        async move {
+            run_row_number(
+                input(&uri, request("refused", &["id", "p", "g", "o"])),
+                spec,
+                options,
+                out.0.clone(),
+                out.1.clone(),
+            )
+            .await
+            .unwrap_err()
+        }
+    };
+    let root = format!("{AUTHORIZED}refused/");
+    let error = refuse(RowNumberSpec::new(&root, 4, &["p"], vec![asc("o")], vec![])).await;
+    assert!(
+        matches!(error, SortRunError::Plan(PlanError::MissingTieBreaker)),
+        "{error}"
+    );
+    let error = refuse(RowNumberSpec::new(
+        &root,
+        4,
+        &["o"],
+        vec![],
+        vec![asc("id")],
+    ))
+    .await;
+    assert!(
+        matches!(
+            error,
+            SortRunError::Plan(PlanError::UnsupportedPartitionKey { .. })
+        ),
+        "{error}"
+    );
+    let error = refuse(RowNumberSpec::new(
+        &root,
+        4,
+        &["p"],
+        vec![asc("payload")],
+        vec![asc("id")],
+    ))
+    .await;
+    assert!(
+        matches!(
+            error,
+            SortRunError::Plan(PlanError::UnsupportedSortKey { .. })
+        ),
+        "{error}"
+    );
+    let mut spec = OrderBySpec::new(&root, vec![asc("o")], 2);
+    spec.routing_column = Some("o".into());
+    let error = run_order_by(
+        input(&uri, request("refused", &["id", "o"])),
+        spec,
+        scratch.options(),
+        out.0.clone(),
+        out.1.clone(),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            SortRunError::Plan(PlanError::UnsupportedSortKey { .. })
+        ),
+        "{error}"
+    );
+    let key = OutputRootV3::parse(&root)
+        .unwrap()
+        .execution_record("refused")
+        .unwrap()
+        .object_key;
+    assert!(
+        out.0.get(&key, 1 << 20).await.unwrap().is_none(),
+        "nothing started"
+    );
+}
+
+/// Exactly once for windows: a lost window answer, a killed window, a duplicate invocation and
+/// delivery; only those partitions rerun.
+#[tokio::test(flavor = "multi_thread")]
+async fn window_faults_rerun_only_their_partition() {
+    let (_dir, uri) = window_table();
+    let scratch = Scratch::new();
+    let columns = ["id", "p", "o"];
+    let mut options = scratch.options();
+    options.faults = SortFaults {
+        kill: ["window-00001".to_string()].into(),
+        lose_first_answer: ["window-00003".to_string()].into(),
+        duplicate_invocation: ["window-00002".to_string()].into(),
+        duplicate_delivery: ["window-00005".to_string()].into(),
+        ..SortFaults::default()
+    };
+    let out = output();
+    let spec = RowNumberSpec::new(
+        format!("{AUTHORIZED}window-faults/"),
+        8,
+        &["p"],
+        vec![asc("o")],
+        vec![asc("id")],
+    );
+    let (sealed, summary) = run_row_number(
+        input(&uri, request("window-faults", &columns)),
+        spec,
+        options,
+        out.0.clone(),
+        out.1.clone(),
+    )
+    .await
+    .unwrap();
+    let (got, _, _) = read_row_number(out.0.as_ref(), &sealed, &out.1)
+        .await
+        .unwrap();
+    let expected = oracle(
+        &uri,
+        None,
+        "SELECT id, p, o, ROW_NUMBER() OVER (PARTITION BY p ORDER BY o ASC NULLS LAST, id ASC) AS row_number FROM t",
+    )
+    .await;
+    assert!(
+        typed_multiset(&expected[0].schema(), std::slice::from_ref(&got))
+            == typed_multiset(&expected[0].schema(), &expected),
+        "typed rows differ"
+    );
+    for task in &summary.tasks {
+        let rerun = ["window-00001", "window-00003"].contains(&task.task_id.as_str());
+        assert_eq!(task.attempts, if rerun { 2 } else { 1 }, "{}", task.task_id);
+    }
+    let stage = summary.stage("window").unwrap();
+    assert_eq!(stage.redelivered, 1);
+    assert_eq!(stage.refused, 1, "the duplicate invocation lost");
+    scratch.assert_clean("window faults");
+}

@@ -11,6 +11,7 @@ axon-object-commit = { path = "../object-commit", features = ["native"] }
 # RunPartition FinalAggregate reducers (native placement only).
 axon-reduce-task = { path = "../reduce-task" }
 axon-join-task = { path = "../join-task" }
+axon-sort-task = { path = "../sort-task" }
 axum = "0.8"
 tokio = { workspace = true, features = ["full"] }
 serde_json.workspace = true
