@@ -58,7 +58,7 @@ Identifiers are 1–128 bytes. They obey the location segment rules (no `/`, `\`
 
 **Tasks.** A `TaskEnvelopeV3` carries `identity`, an absolute `deadline_at_ms` and one `TaskKindV3`:
 
-- `ScanToObjects { scan: ScanTaskV2, sink }`. The scan's `query_id`, `task_id` and `attempt` must equal the identity's execution, task and fence. The output root may not overlap the table root. A Parquet export takes rows, not aggregate states. A partitioned aggregate needs the same hash partitioning in its sink.
+- `ScanToObjects { scan: Box<ScanTaskV2>, sink }`. The scan's `query_id`, `task_id` and `attempt` must equal the identity's execution, task and fence. The output root may not overlap the table root. A Parquet export takes rows, not aggregate states. A partitioned aggregate needs the same hash partitioning in its sink.
 - `RunPartition { operator, inputs, output_partition, sink }`. It takes 1–64 sealed inputs, each with its seal at the derived key, none from its own stage, and no duplicate port, stage and partition. `OperatorSpecV3` has only `Noop` in this pull request; operators arrive with the reducers and joins.
 
 `SinkSpecV3` fixes the sink:
@@ -70,15 +70,24 @@ Identifiers are 1–128 bytes. They obey the location segment rules (no `/`, `\`
 - the part target bytes;
 - caps: `max_parts`, `max_open_partitions` and `max_bytes`.
 
-**Results.** A `TaskResultV3` is `ObjectsWritten { receipt: CompletionReceiptRefV3 }` or a `LeafErrorV1`, and never carries rows. The receipt reference is the receipt's key, size and SHA-256 plus totals (parts, rows, bytes, pages). The receipt names a paged manifest. Each `ManifestPageV3` holds 1–1,024 `PartEntryV3 { key, partition, partition_values, sequence, codec, rows, bytes, checksum: { algorithm: "sha256", value } }` and links the previous page by key, size and checksum. The receipt references the last page, so readers walk pages last to first and verify each one before use.
+**Results.** A `TaskResultV3` is `ObjectsWritten { receipt: CompletionReceiptRefV3 }` or a `LeafErrorV1`, and never carries rows. The receipt reference is the receipt's key, size and SHA-256 plus totals (parts, rows, bytes, pages). The receipt records the task's fixed `output_partition`, if it has one, and names a paged manifest. Each `ManifestPageV3` holds 1–1,024 `PartEntryV3 { key, partition, partition_values, sequence, codec, rows, bytes, checksum: { algorithm: "sha256", value } }` and links the previous page by key, size and checksum. The receipt references the last page, so readers walk pages last to first and verify each one before use. Partition values encode to at most 1 KiB per entry, and partitioning has at most 32 columns of at most 256 bytes.
 
-**Keys.** `v3::keys::OutputRootV3` derives every key from validated identifiers. Each one is percent-encoded with the shared `location::encode_segment` and resolved with `TableRoot::resolve_file`, so every key is strictly below the root. Fences and sequences are 20-digit zero-padded decimals, and partitions and pages 10-digit, so listing order is numeric order:
+**Records.** These are coordinator-only:
+
+- `StagePlanV3`: the planned tasks (`PlannedTaskV3 { task_id, output_partition }`), the stage's output, schema, partitioning and sink caps.
+- `TaskFenceRecordV3`: the fence, a unique `grant_id`, the current and latest lease expiry, the execution's deadline, then a frozen `winner` or a `closed` closure (never both).
+- `StageSealV3`: one winner per planned task. Its closure tombstone `StageClosedV3` shares the seal's key, so a stage is sealed or closed, never both.
+- `ExecutionRecordV3`: the deadline, the registered stages (at most 256) and the state. The state is `Running`, `Published`, or `Cancelled` / `DeadlineExceeded` with `fenced`.
+
+Every stored document type has a byte ceiling (`MAX_*_BYTES_V3`). Writers refuse to create a larger document, and readers bound the store read by it.
+
+**Keys.** `v3::keys::OutputRootV3` derives every key from validated identifiers. Each one is percent-encoded with the shared `location::encode_segment`. The key is built as a canonical absolute URL under the root, so an identifier such as `job:1` is never taken for a URL scheme, and resolved with `TableRoot::resolve_file`, so every key is strictly below the root. Coordinator records live under `_control/`, apart from the data executors write. A deployment can therefore deny executors that prefix: an IAM policy on S3, or a separate bucket on R2. Fences and sequences are 20-digit zero-padded decimals, and partitions and pages 10-digit, so listing order is numeric order:
 
 ```text
-<root>/<execution>/_execution.json                                     execution record (CAS)
-<root>/<execution>/<stage>/_stage.json                                 stage plan (create-only)
-<root>/<execution>/<stage>/_seal.json                                  stage seal (create-only)
-<root>/<execution>/<stage>/<task>/_fence.json                          task fence record (CAS)
+<root>/_control/<execution>/_execution.json                            execution record (CAS)
+<root>/_control/<execution>/<stage>/_stage.json                        stage plan (create-only)
+<root>/_control/<execution>/<stage>/_seal.json                         stage seal or closure (create-only)
+<root>/_control/<execution>/<stage>/<task>/_fence.json                 task fence record (CAS)
 <root>/<execution>/<stage>/<task>/<fence>/<invocation>/_receipt.json            completion receipt
 <root>/<execution>/<stage>/<task>/<fence>/<invocation>/_manifest/<page>.json    manifest page
 <root>/<execution>/<stage>/<task>/<fence>/<invocation>/<partition>/<sequence>.<parquet|arrows>
@@ -91,13 +100,27 @@ Identifiers are 1–128 bytes. They obey the location segment rules (no `/`, `\`
  parts, pages ──create-only──▶ <task>/<fence>/<inv>/...
  receipt ─────create-only──▶ .../_receipt.json   (commit point)
  result { receipt ref } ───────────────────────────────────────────▶ accept: verify receipt,
-                                         _fence.json ◀──CAS── winner (current fence, no winner yet)
-                                         _seal.json  ◀──create── every planned task has a winner
-                                         _execution.json ◀──CAS── Published | Cancelled | DeadlineExceeded
- consumer ──▶ seal ──▶ receipts ──▶ pages ──▶ parts   (size + SHA-256 + identity verified at each step)
+                                                                       every page and every part
+                                 _fence.json ◀──CAS── winner (current fence, open, before deadline)
+                                 _seal.json  ◀──create── exactly the planned tasks' frozen winners
+                             _execution.json ◀──CAS── Published (verified seal, before deadline)
+                             _execution.json ◀──CAS── Cancelled | DeadlineExceeded, then every
+                                 unwon _fence.json ◀──CAS── closed, every missing _seal.json ◀── closure,
+                             _execution.json ◀──CAS── fenced → return
+ consumer ──▶ seal ──▶ receipts ──▶ pages ──▶ parts   (bounded, size + SHA-256 + identity at each step)
 ```
 
-Its guarantees are these. A lost acknowledgement is resolved by reading back, never by overwriting. Stale fences, losers, unplanned tasks and mismatched receipts are rejected. A stage seals only when every planned task, including empty ones, has a winner. Publication, cancellation and the deadline race on one record and exactly one wins. Nothing is visible except through a seal. GC deletes only attempts that can never be accepted, after their lease and a grace period. Local R2 (`wrangler dev --local`) honours create-only and `If-Match` in both `onlyIf` spellings (`crates/object-commit/scripts/r2-conditional-parity.sh`). Hosted R2 parity is a later gate.
+Each transition commits in one store operation on an object that closing fences before it returns, which gives these guarantees:
+
+- At most one winner per task. A winner is frozen only after its receipt, page chain and every part are verified.
+- A seal is exactly the planned tasks' frozen winners. An existing seal is endorsed only if it equals the rebuilt one.
+- Nothing becomes visible after `cancel` or `expire_deadline` returns.
+- Only a verified seal is published.
+- Deadlines are checked at each commit with a clock-skew allowance.
+- A lost acknowledgement is resolved by reading back, never by overwriting. A fence grant is claimed only if its own unique grant id landed.
+- GC deletes only canonical attempt objects of planned tasks that can never be accepted, after the task's latest lease plus a skew allowance. It never deletes records, seals, winners, or another (nested) root's objects.
+
+The crate README's "State machine and invariants" section is the normative description. Local R2 (`wrangler dev --local`) honours create-only, `If-Match` and bounded reads in both `onlyIf` spellings (`crates/object-commit/scripts/r2-conditional-parity.sh`, strict by default). Hosted R2 parity is a later gate.
 
 **Later pull requests** add:
 
