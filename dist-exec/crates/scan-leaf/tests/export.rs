@@ -690,7 +690,6 @@ fn the_task_budget_is_reserved_before_every_allocation() {
                 let (_, batches) = read_back(&store, receipt);
                 assert_same_rows(&batches, &kernel.rows);
             }
-            Ok(_) => unreachable!(),
             Err(e) => {
                 assert!(!fits, "budget {budget}: {e:?}");
                 assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{e:?}");

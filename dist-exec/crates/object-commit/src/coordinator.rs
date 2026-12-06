@@ -732,23 +732,35 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
                 &identity.task_id,
             )?
             .object_key;
+        if let Some(closure) = execution.state.closure() {
+            // Closing or terminal: settle the task first (closing it if open), then classify the
+            // settled record. No fence verdict: a request delivered now gets the same outcome
+            // as any later identical one.
+            return self
+                .settled_task(&execution, identity, &candidate, &fence_key, closure)
+                .await;
+        }
+        // Running: a preliminary verdict before the costly verification.
         let (record, _) = self
             .read::<TaskFenceRecordV3>("task fence record", &fence_key)
             .await?;
         if let Some(done) = Self::admission(&record, identity, &candidate, &fence_key)? {
             return Ok(done);
         }
-        if let Some(closure) = execution.state.closure() {
-            // Closing or terminal: the task gets its decided outcome (closed if still open),
-            // never "terminal" now and a landed winner later.
-            let record = self
-                .close_task(&execution, &identity.stage_id, &identity.task_id, closure)
-                .await?;
-            return Self::admission(&record, identity, &candidate, &fence_key)?
-                .ok_or(CoordError::Contention { key: fence_key });
-        }
         self.verify_attempt(identity, receipt_ref, &plan, assignment)
             .await?;
+        // The checks are complete: re-read the execution state immediately before the winner
+        // CAS. If closing has begun, this call became eligible only after the decision, so it
+        // takes the settled outcome; if it is still running, it races the task's fence as
+        // intended.
+        let execution = self
+            .registered(&identity.execution_id, &identity.stage_id)
+            .await?;
+        if let Some(closure) = execution.state.closure() {
+            return self
+                .settled_task(&execution, identity, &candidate, &fence_key, closure)
+                .await;
+        }
         self.update(
             "task fence record",
             &fence_key,
@@ -770,6 +782,43 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
             },
         )
         .await
+    }
+
+    /// Settles the task (closing it if still open) and classifies the settled record: the
+    /// candidate's own frozen win, another invocation's win, or the closure.
+    async fn settled_task(
+        &self,
+        execution: &ExecutionRecordV3,
+        identity: &TaskIdentityV3,
+        candidate: &StageWinnerV3,
+        key: &str,
+        closure: ClosureV3,
+    ) -> Result<Acceptance, CoordError> {
+        let record = self
+            .close_task(execution, &identity.stage_id, &identity.task_id, closure)
+            .await?;
+        if !record.is_for(
+            &identity.execution_id,
+            &identity.plan_digest,
+            &identity.stage_id,
+            &identity.task_id,
+        ) {
+            return Err(CoordError::Conflict {
+                what: "task fence record",
+                key: key.into(),
+            });
+        }
+        match (record.winner, record.closed) {
+            (Some(winner), _) if winner == *candidate => Ok(Acceptance {
+                winner,
+                newly_accepted: false,
+            }),
+            (Some(winner), _) => Err(CoordError::NotWinner {
+                winner: Box::new(winner),
+            }),
+            (None, Some(closure)) => Err(CoordError::TaskClosed(closure)),
+            (None, None) => Err(CoordError::Contention { key: key.into() }),
+        }
     }
 
     async fn verify_attempt(
@@ -962,25 +1011,46 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
             Err(e) => return Err(e.into()),
         }
         if let Some(closure) = execution.state.closure() {
-            // Closing or terminal: decide the undecided stage as closed (helping close), then
-            // report the stage's one outcome, never "terminal" now and a landed seal later.
-            return match self.close_stage(&execution, stage_id, closure).await? {
-                Some(existing) => {
-                    self.judge_outcome(&execution, stage_id, &key, existing.as_deref())
-                        .await
-                }
-                None => Err(CoordError::StageClosed(closure)),
-            };
+            return self
+                .settled_stage(&execution, stage_id, &key, closure)
+                .await;
         }
         let seal = self.expected_seal(&execution, stage_id).await?;
         // The commit point is the create below; the deadline is checked immediately before it.
         self.deadline_gate(execution.deadline_at_ms)?;
+        // The complete seal is rebuilt: re-read the execution state immediately before the
+        // create. If closing has begun, this call became eligible only after the decision, so it
+        // takes the settled outcome; if it is still running, it races the closure tombstone.
+        let execution = self.registered(execution_id, stage_id).await?;
+        if let Some(closure) = execution.state.closure() {
+            return self
+                .settled_stage(&execution, stage_id, &key, closure)
+                .await;
+        }
         match self.create("stage seal", &key, &seal).await? {
             Ok(bytes) => Ok(object_ref(key, &bytes)),
             Err(existing) => {
                 self.judge_outcome(&execution, stage_id, &key, existing.as_deref())
                     .await
             }
+        }
+    }
+
+    /// Closing or terminal: decides the undecided stage as closed (helping close), then reports
+    /// the stage's one outcome, never "terminal" now and a landed seal later.
+    async fn settled_stage(
+        &self,
+        execution: &ExecutionRecordV3,
+        stage_id: &str,
+        key: &str,
+        closure: ClosureV3,
+    ) -> Result<ObjectRefV3, CoordError> {
+        match self.close_stage(execution, stage_id, closure).await? {
+            Some(existing) => {
+                self.judge_outcome(execution, stage_id, key, existing.as_deref())
+                    .await
+            }
+            None => Err(CoordError::StageClosed(closure)),
         }
     }
 
@@ -1001,19 +1071,21 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
                 reason: "not at the derived seal key",
             });
         }
-        let execution = self.execution(execution_id).await?;
-        if let ExecutionStateV3::Published {
-            stage_id: published_stage,
-            seal: published_seal,
-            ..
-        } = &execution.state
-        {
-            if published_stage == stage_id && published_seal == seal {
+        // Classify one snapshot: a second read could see a concurrent identical publication and
+        // misreport it as terminal.
+        let execution = self.registered(execution_id, stage_id).await?;
+        match &execution.state {
+            ExecutionStateV3::Published {
+                stage_id: published_stage,
+                seal: published_seal,
+                ..
+            } if published_stage == stage_id && published_seal == seal => {
                 // Idempotent: this exact seal is already the result.
                 return Ok(execution);
             }
+            ExecutionStateV3::Running => {}
+            other => return Err(CoordError::ExecutionTerminal(other.clone())),
         }
-        let execution = self.running_with_stage(execution_id, stage_id).await?;
         let stored = verify::fetch(
             self.store,
             self.options.retries,

@@ -84,6 +84,9 @@ pub enum VerifyError {
     UnpartitionedInput,
     #[error("part {key} was not produced by this sealed input's cursor")]
     ForeignPart { key: String },
+    /// The execution has no published result (it is running, closing or closed).
+    #[error("the execution has not published a result: {0:?}")]
+    NotPublished(Box<axon_scan_task::v3::ExecutionStateV3>),
 }
 
 impl VerifyError {

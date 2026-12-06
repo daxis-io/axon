@@ -139,3 +139,12 @@ async fn in_memory_compare_and_swap_maps_to_put_mode_update() {
     store.delete("a/b").await.unwrap();
     store.delete("a/b").await.unwrap();
 }
+
+#[test]
+fn random_instance_ids_are_128_bit_and_distinct() {
+    let a = axon_object_commit::native::random_instance_id();
+    let b = axon_object_commit::native::random_instance_id();
+    assert_eq!(a.len(), 32);
+    assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+    assert_ne!(a, b);
+}

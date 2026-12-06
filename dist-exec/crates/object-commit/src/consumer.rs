@@ -15,9 +15,11 @@
 use std::collections::VecDeque;
 
 use axon_scan_task::v3::{
-    ChecksumV3, CompletionReceiptV3, OutputRootV3, PartEntryV3, PartitionSchemeV3,
-    SealedInputRefV3, StageSealV3, StageWinnerV3, TaskIdentityV3,
+    ChecksumV3, CompletionReceiptV3, ExecutionRecordV3, ExecutionStateV3, OutputRootV3,
+    PartEntryV3, PartitionSchemeV3, SealedInputRefV3, StageSealV3, StageWinnerV3, TaskIdentityV3,
 };
+
+use crate::doc::Document;
 use bytes::Bytes;
 
 use crate::store::CommitStore;
@@ -169,6 +171,60 @@ impl<'s, S: CommitStore + ?Sized> SealedInput<'s, S> {
             binding,
             options,
         })
+    }
+
+    /// Opens one partition of an execution's **published result**: the execution record (read
+    /// within its ceiling) must name this execution and plan and be `Published`, and only its
+    /// exact stage and seal reference are opened. This is how external results must be read; a
+    /// stage of a non-`Running` execution that was not published is never a result, even if it
+    /// was sealed while the execution was closing.
+    pub async fn open_published(
+        store: &'s S,
+        root: &OutputRootV3,
+        execution_id: &str,
+        plan_digest: &str,
+        schema_fingerprint: &str,
+        partition: u32,
+        authorized: &OutputRootV3,
+    ) -> Result<Self, ConsumeError> {
+        if !authorized.contains(root) {
+            return Err(ConsumeError::Unauthorized {
+                input: root.url(),
+                authorized: authorized.url(),
+            });
+        }
+        let key = root.execution_record(execution_id)?.object_key;
+        let stored = crate::store::get_retrying(
+            store,
+            &key,
+            ExecutionRecordV3::MAX_BYTES,
+            ConsumerOptions::default().retries,
+        )
+        .await?
+        .ok_or_else(|| ConsumeError::Missing {
+            what: "execution record",
+            key: key.clone(),
+        })?;
+        let record: ExecutionRecordV3 = crate::doc::decode(&key, &stored.bytes)?;
+        if record.execution_id != execution_id || record.plan_digest != plan_digest {
+            return Err(ConsumeError::IdentityMismatch {
+                what: "execution record",
+                key,
+                reason: "another execution or plan digest",
+            });
+        }
+        let ExecutionStateV3::Published { stage_id, seal, .. } = record.state else {
+            return Err(ConsumeError::NotPublished(Box::new(record.state)));
+        };
+        let input = SealedInputRefV3 {
+            port: 0,
+            input_root: root.url(),
+            stage_id,
+            partition,
+            schema_fingerprint: schema_fingerprint.into(),
+            seal,
+        };
+        Self::open(store, &input, execution_id, plan_digest, authorized).await
     }
 
     pub fn seal(&self) -> &StageSealV3 {

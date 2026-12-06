@@ -7,8 +7,9 @@ description = "Exactly-once object commit protocol for contract version 3 over c
 
 [features]
 default = []
-# Native-only: an object_store-backed CommitStore and a wall clock. Never enable on wasm32.
-native = ["dep:object_store"]
+# Native-only: an object_store-backed CommitStore, a wall clock and OS-random instance ids.
+# Never enable on wasm32.
+native = ["dep:object_store", "dep:getrandom"]
 # The backend-agnostic protocol scenario suite, shared by the in-memory, object_store and
 # local R2 tests.
 conformance = []
@@ -22,6 +23,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 sha2 = "0.11"
 object_store = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 # Self-dependency so integration tests exercise `native` and `conformance` under plain `cargo test`.
