@@ -2424,6 +2424,8 @@ pub struct QueryRequest {
     pub preferred_target: ::buffa::EnumValue<ExecutionTarget>,
     /// Field 5: `options`
     pub options: ::buffa::MessageField<QueryExecutionOptions>,
+    /// Field 6: `parameters`
+    pub parameters: ::buffa::alloc::vec::Vec<QueryParameter>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -2433,6 +2435,7 @@ impl ::core::fmt::Debug for QueryRequest {
             .field("sql", &self.sql)
             .field("preferred_target", &self.preferred_target)
             .field("options", &self.options)
+            .field("parameters", &self.parameters)
             .finish()
     }
 }
@@ -2478,6 +2481,14 @@ impl ::buffa::Message for QueryRequest {
                 += 1u32 + ::buffa::encoding::varint_len(inner_size as u64) as u32
                     + inner_size;
         }
+        for v in &self.parameters {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u32 + ::buffa::encoding::varint_len(inner_size as u64) as u32
+                    + inner_size;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u32;
         size
     }
@@ -2500,6 +2511,10 @@ impl ::buffa::Message for QueryRequest {
         if self.options.is_set() {
             ::buffa::types::put_len_delimited_header(5u32, __cache.consume_next(), buf);
             self.options.write_to(__cache, buf);
+        }
+        for v in &self.parameters {
+            ::buffa::types::put_len_delimited_header(6u32, __cache.consume_next(), buf);
+            v.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -2541,6 +2556,15 @@ impl ::buffa::Message for QueryRequest {
                     ctx,
                 )?;
             }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.parameters.push(elem);
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2552,6 +2576,7 @@ impl ::buffa::Message for QueryRequest {
         self.sql.clear();
         self.preferred_target = ::buffa::EnumValue::from(0);
         self.options = ::buffa::MessageField::none();
+        self.parameters.clear();
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -14750,4 +14775,135 @@ impl ::buffa::ExtensionSet for CancelResponse {
     fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
         &mut self.__buffa_unknown_fields
     }
+}
+/// A non-null positional browser SQL binding. Dates use the YYYY-MM-DD calendar form.
+#[derive(Clone, PartialEq, Default)]
+pub struct QueryParameter {
+    pub value: ::core::option::Option<__buffa::oneof::query_parameter::Value>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for QueryParameter {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("QueryParameter").field("value", &self.value).finish()
+    }
+}
+impl QueryParameter {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/axon.exec.v1.QueryParameter";
+}
+::buffa::impl_default_instance!(QueryParameter);
+impl ::buffa::MessageName for QueryParameter {
+    const PACKAGE: &'static str = "axon.exec.v1";
+    const NAME: &'static str = "QueryParameter";
+    const FULL_NAME: &'static str = "axon.exec.v1.QueryParameter";
+    const TYPE_URL: &'static str = "type.googleapis.com/axon.exec.v1.QueryParameter";
+}
+impl ::buffa::Message for QueryParameter {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// The result is a `u32`; the protobuf specification requires all
+    /// messages to fit within 2 GiB (2,147,483,647 bytes), so a
+    /// compliant message will never overflow this type.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u32;
+        if let ::core::option::Option::Some(ref v) = self.value {
+            match v {
+                __buffa::oneof::query_parameter::Value::Date32(x) => {
+                    size += 1u32 + ::buffa::types::string_encoded_len(x) as u32;
+                }
+                __buffa::oneof::query_parameter::Value::Utf8(x) => {
+                    size += 1u32 + ::buffa::types::string_encoded_len(x) as u32;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u32;
+        size
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::bytes::BufMut,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.value {
+            match v {
+                __buffa::oneof::query_parameter::Value::Date32(x) => {
+                    ::buffa::types::put_string_field(1u32, x, buf);
+                }
+                __buffa::oneof::query_parameter::Value::Utf8(x) => {
+                    ::buffa::types::put_string_field(2u32, x, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.value = ::core::option::Option::Some(
+                    __buffa::oneof::query_parameter::Value::Date32(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                self.value = ::core::option::Option::Some(
+                    __buffa::oneof::query_parameter::Value::Utf8(
+                        ::buffa::types::decode_string(buf)?,
+                    ),
+                );
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.value = ::core::option::Option::None;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for QueryParameter {
+    const PROTO_FQN: &'static str = "axon.exec.v1.QueryParameter";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+pub mod query_parameter {
+    #[allow(unused_imports)]
+    use super::*;
+    #[doc(inline)]
+    pub use super::__buffa::oneof::query_parameter::Value;
+    #[doc(inline)]
+    pub use super::__buffa::view::oneof::query_parameter::Value as ValueView;
 }

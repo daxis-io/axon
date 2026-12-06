@@ -27,9 +27,11 @@ export type WasmPreview = {
   [key: string]: unknown;
 };
 
+export type WasmQueryError = { code: string; message: string; fallback_reason?: unknown };
+
 export type WasmTerminal = {
   status: string;
-  error?: { code: string; message: string };
+  error?: WasmQueryError;
   preview?: WasmPreview;
   response?: { metrics?: Record<string, unknown> };
   result_page?: { ordered: boolean; order_key_columns: number[] };
@@ -51,9 +53,11 @@ export function loadWasmQueryGlue(): void {
   glueLoaded = true;
 }
 
+// `descriptor` adds or replaces fields of the snapshot descriptor, such as its capability reports.
 export async function openProdLikeEvents(
   session: SandboxQuerySession,
   name = 'events',
+  descriptor: Record<string, unknown> = {},
 ): Promise<WasmTable> {
   const tableUri = 'local-delta://prod-like-events';
   const activeFiles = prodLikeActiveAdds().map((add) => {
@@ -73,6 +77,7 @@ export async function openProdLikeEvents(
       snapshot_version: PROD_LIKE_SNAPSHOT_VERSION,
       partition_column_types: { category: 'string' },
       active_files: activeFiles,
+      ...descriptor,
     }),
   );
   return { name, tableUri, snapshotVersion: PROD_LIKE_SNAPSHOT_VERSION };
@@ -214,14 +219,24 @@ function rangeResponse(url: string, body: Uint8Array, range: string | null): Res
   return response;
 }
 
-function startError(error: unknown): { code: string; message: string } {
+function startError(error: unknown): WasmQueryError {
   if (error && typeof error === 'object' && 'code' in error && 'message' in error) {
     return { code: String(error.code), message: String(error.message) };
   }
   if (typeof error === 'string') {
     try {
-      const parsed = JSON.parse(error) as { code?: unknown; message?: unknown };
-      return { code: String(parsed.code), message: String(parsed.message) };
+      const parsed = JSON.parse(error) as {
+        code?: unknown;
+        message?: unknown;
+        fallback_reason?: unknown;
+      };
+      return {
+        code: String(parsed.code),
+        message: String(parsed.message),
+        ...(parsed.fallback_reason === undefined
+          ? {}
+          : { fallback_reason: parsed.fallback_reason }),
+      };
     } catch {
       return { code: 'unknown', message: error };
     }

@@ -2141,6 +2141,19 @@ export async function runQuery(
                     table_uri: state.snapshot.table_uri,
                     snapshot_version: state.snapshot.snapshot_version,
                     sql: query.sql,
+                    parameters: query.parameters.map(({ value }) => {
+                      if (value.case === undefined) {
+                        throw new AxonWorkerError({
+                          request_id: requestId,
+                          error: {
+                            code: 'invalid_request',
+                            target: 'browser_wasm',
+                            message: 'missing SQL parameter value',
+                          },
+                        });
+                      }
+                      return { type: value.case, value: value.value };
+                    }),
                     preferred_target: target,
                     options: queryExecutionOptionsForRequest(query),
                   },
