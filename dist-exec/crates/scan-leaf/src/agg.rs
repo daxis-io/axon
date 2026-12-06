@@ -530,7 +530,8 @@ pub(crate) struct Aggregator {
     distinct_values: u64,
     /// Bytes charged for held state: every distinct value ([`DISTINCT_VALUE_BYTES`] plus its
     /// string or binary bytes) and, under version 2, every group ([`GROUP_BYTES`] and
-    /// [`GROUP_SLOT_BYTES`]). Version 1 charges nothing.
+    /// [`GROUP_SLOT_BYTES`]) and the string or binary bytes of every retained `MIN`/`MAX`
+    /// value. Version 1 charges nothing.
     charged: u64,
     /// The most `charged` may reach: what `max_buffered_bytes` leaves after retained file
     /// bytes. Checked before each new group or distinct value is inserted.
@@ -751,11 +752,37 @@ impl Aggregator {
                 continue;
             }
             let input = agg.col.map(|i| Col::new(&columns[i])).transpose()?;
+            let v2 = self.plan.semantics == Semantics::V2;
             for (r, g) in group_ids.iter().enumerate() {
-                let acc = &mut self.groups[*g].1[a_idx];
                 let Some(v) = input.as_ref().and_then(|c| c.get(r)) else {
                     continue; // Aggregates other than COUNT(*) ignore nulls.
                 };
+                // MIN/MAX of variable-width values (strings, binary) retain the extremum's
+                // bytes: under version 2 their growth is charged before the new value is
+                // copied, and a smaller replacement releases the difference.
+                if let Acc::Min(m) | Acc::Max(m) = &self.groups[*g].1[a_idx] {
+                    let replace = m.as_ref().is_none_or(|cur| match agg.func {
+                        AggFuncV2::Min => cur.cmp_ref(v).is_gt(),
+                        _ => cur.cmp_ref(v).is_lt(),
+                    });
+                    if !replace {
+                        continue;
+                    }
+                    let old = m.as_ref().map_or(0, heap_bytes);
+                    let new = ref_heap_bytes(v);
+                    if v2 {
+                        if new > old {
+                            self.charge(new - old, "a larger MIN/MAX value")?;
+                        } else {
+                            self.charged = self.charged.saturating_sub(old - new);
+                        }
+                    }
+                    if let Acc::Min(m) | Acc::Max(m) = &mut self.groups[*g].1[a_idx] {
+                        *m = Some(Val::from_ref(v));
+                    }
+                    continue;
+                }
+                let acc = &mut self.groups[*g].1[a_idx];
                 match acc {
                     Acc::Count(c) => *c = c.checked_add(1).ok_or_else(|| overflow("count"))?,
                     Acc::Sum(s) => add_sum(s, v, &agg.out)?,
@@ -822,6 +849,15 @@ impl Aggregator {
             });
         }
         Ok(out)
+    }
+}
+
+/// String or binary bytes a borrowed value would own once copied.
+fn ref_heap_bytes(v: ValRef<'_>) -> u64 {
+    match v {
+        ValRef::Str(s) => s.len() as u64,
+        ValRef::Bin(b) => b.len() as u64,
+        _ => 0,
     }
 }
 

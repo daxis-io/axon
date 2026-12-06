@@ -1,17 +1,20 @@
 //! Invoked by scripts/e2e-fanout.sh. Generate the same table as `qualify` (plus a high-entropy
 //! table for export part memory), then run workloads 1–3 over HTTP and against the in-process
-//! executor at the same pinned snapshot, and workload 4 (partitioned Parquet export, contract
-//! v3) through both leaf Workers and the native executor into ONE shared output bucket, read
-//! back and compared with Delta Kernel `Scan::execute` + DataFusion SQL.
+//! executor at the same pinned snapshot, workload 3R (the high-cardinality aggregate through
+//! remote reducers: stage 1 partial states from both leaf Workers and the native executor,
+//! stage 2 FinalAggregate reducers on the native executor, contract v3) and workload 4
+//! (partitioned Parquet export, contract v3), both through ONE shared output bucket, read back
+//! and compared with Delta Kernel `Scan::execute` + DataFusion SQL.
 mod qualify_support;
 
 use axon_dist_harness::{
-    run_export, run_query_with_store, Executor, ExportFaults, ExportOptions, HarnessOptions,
+    read_reduce, run_export, run_query_with_store, run_reduce, Executor, ExportFaults,
+    ExportOptions, HarnessOptions, ReduceFaults, ReduceOptions,
 };
 use axon_leaf_client::LeafClient;
 use axon_object_commit::native::ObjectStoreCommitStore;
 use axon_object_commit::CommitStore;
-use axon_scan_coordinator::{ExportSpec, ScanCoordinator};
+use axon_scan_coordinator::{ExportSpec, ReduceSpec, ScanCoordinator};
 use axon_scan_task::v3::{OutputRootV3, PartitioningSpecV3};
 use datafusion::{datasource::MemTable, prelude::SessionContext};
 use delta_kernel::{engine::arrow_data::ArrowEngineData, Snapshot};
@@ -298,6 +301,132 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             e.wasm_memory_bytes,
             e.wall.as_millis()
         );
+    }
+
+    // Workload 3R: the high-cardinality aggregate through remote reducers. Stage 1 writes
+    // partial aggregate states from both Workers and the native executor into the shared bucket;
+    // stage 2 runs one FinalAggregate reducer per partition on the native executor, reading only
+    // its partition of stage 1's seal; the coordinator publishes stage 2 and this reads it back.
+    let mut request = high_cardinality(8);
+    request.query_id = "e2e-remote-reducers".into();
+    request.snapshot_version = Some(0);
+    let reduce_options = ReduceOptions {
+        executor: http.clone(),
+        native_every: Some(4),
+        faults: ReduceFaults {
+            lose_first_reducer_answer: [2].into(),
+            duplicate_reducer_delivery: [5].into(),
+            ..ReduceFaults::default()
+        },
+        ..ReduceOptions::default()
+    };
+    let start = Instant::now();
+    let (sealed, summary) = run_reduce(
+        URI,
+        request,
+        ReduceSpec::new(format!("{OUTPUT_ROOT}reduce/"), 8),
+        reduce_options,
+        store.clone(),
+        output.clone(),
+        authorized.clone(),
+    )
+    .await?;
+    let wall = start.elapsed();
+    let (batch, parts, totals) = read_reduce(output.as_ref(), &sealed, &authorized).await?;
+    let expected = oracle(
+        store.clone(),
+        URI,
+        "SELECT key, COUNT(*) AS n, COUNT(DISTINCT item) AS d, SUM(id) AS s FROM t GROUP BY key",
+    )
+    .await?;
+    let row_count = batch.num_rows();
+    assert_eq!(rows(&[batch]), expected, "remote-reducers");
+    let (p1, p2) = (&summary.partial, &summary.final_stage);
+    assert_eq!((p1.accepted, p2.accepted), (p1.tasks, 8));
+    assert_eq!((totals.parts, totals.rows), (p2.parts, p2.rows));
+    assert!(p1.placement.leaf > 0 && p1.placement.native > 0);
+    assert_eq!(p1.attempts, p1.tasks, "stage 1 ran once per task");
+    assert_eq!(summary.reducers[2].attempts, 2, "only partition 2 reran");
+    assert!(parts
+        .iter()
+        .all(|p| summary.reducers[p.partition as usize].task_id == p.task_id));
+    println!(
+        "workload=3R-remote-reducers oracle=identical rows={row_count} partitions={} \
+         total_wall_ms={}",
+        sealed.num_partitions,
+        wall.as_millis()
+    );
+    println!(
+        "  stage=partial tasks={} leaf={} native={} attempts={} parts={} groups={} bytes={} \
+         peak_sink_bytes={} max_part_bytes={} peak_task_buffered={} coordinator_payload_bytes={} \
+         max_result_bytes={} wall_ms={}",
+        p1.tasks,
+        p1.placement.leaf,
+        p1.placement.native,
+        p1.attempts,
+        p1.parts,
+        p1.rows,
+        p1.bytes,
+        p1.peak_sink_bytes,
+        p1.max_part_bytes,
+        p1.peak_task_buffered,
+        p1.coordinator_payload_bytes,
+        p1.max_result_bytes,
+        p1.wall.as_millis()
+    );
+    println!(
+        "  stage=final reducers={} attempts={} dropped={} redelivered={} parts={} rows={} \
+         bytes={} coordinator_payload_bytes={} max_result_bytes={} max_reducer_state_bytes={} \
+         wall_ms={}",
+        p2.tasks,
+        p2.attempts,
+        p2.dropped,
+        p2.redelivered,
+        p2.parts,
+        p2.rows,
+        p2.bytes,
+        p2.coordinator_payload_bytes,
+        p2.max_result_bytes,
+        summary.max_reducer_state_bytes(),
+        p2.wall.as_millis()
+    );
+    for r in &summary.reducers {
+        let m = &r.metrics;
+        assert_eq!(
+            r.endpoint.as_deref(),
+            Some(format!("{native}/v3/tasks").as_str()),
+            "reducers run on the native executor"
+        );
+        println!(
+            "  reducer partition={} fence={} attempts={} input_tasks={} input_parts={} \
+             input_bytes={} input_groups={} peak_groups={} peak_distinct_values={} \
+             peak_state_bytes={} peak_buffered_bytes={} output_rows={} output_bytes={}",
+            r.partition,
+            r.fence,
+            r.attempts,
+            m.input_tasks,
+            m.input_parts,
+            m.input_bytes,
+            m.input_groups,
+            m.peak_groups,
+            m.peak_distinct_values,
+            m.peak_state_bytes,
+            m.peak_buffered_bytes,
+            m.output_rows,
+            m.output_bytes
+        );
+    }
+    for (label, url) in [("leaf-1", leaf_a), ("leaf-2", leaf_b), ("native", native)] {
+        let receipts = summary
+            .endpoints
+            .get(&format!("{url}/v3/tasks"))
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            receipts > 0,
+            "{label} wrote partial states to the shared output"
+        );
+        println!("  endpoint={label} stage=partial receipts={receipts}");
     }
 
     // Part memory on the Workers: 4 MiB parts of a high-entropy table, one task per file.

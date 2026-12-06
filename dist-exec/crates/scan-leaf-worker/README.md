@@ -10,7 +10,7 @@ Cancelled requests and memory: when a client disconnects, the request's Rust fut
 
 The gate relies on worker-build's default panic recovery to replace a trapped WASM instance and reset its state. Disabling that recovery with `--no-panic-recovery` or a custom shim breaks that assumption; do not use either without another reset mechanism.
 
-`POST /v3/tasks` (contract version 3, internal) runs one `ScanToObjects` task with a Parquet export sink. Secret, admission, body limit, lease and buffer clamping are those of `/scan`. Version 1 and 2 bodies are `unsupported_contract_version` there, and version 3 bodies stay `unsupported_contract_version` on `/scan`.
+`POST /v3/tasks` (contract version 3, internal) runs one `ScanToObjects` task with a Parquet export sink or an aggregate-state exchange sink (stage 1 of remote partitioned reducers). A `RunPartition` task (a `FinalAggregate` reducer) needs native placement and is answered with a typed `UnsupportedFeature` result. Secret, admission, body limit, lease and buffer clamping are those of `/scan`. Version 1 and 2 bodies are `unsupported_contract_version` there, and version 3 bodies stay `unsupported_contract_version` on `/scan`.
 
 Configure the output separately:
 - `OUTPUT_URI_PREFIX`: an `s3://` or `r2://` bucket prefix with the same syntax rules as `TABLE_URI_PREFIX`. It may not share objects with `TABLE_URI_PREFIX`: `s3://` and `r2://` with the same bucket are one store, and decoded segments are compared.

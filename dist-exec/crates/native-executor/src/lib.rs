@@ -276,9 +276,11 @@ mod axon_leaf_client_paths {
 /// The response header carrying out-of-band export metrics (JSON).
 pub const EXPORT_METRICS_HEADER: &str = "x-axon-export-metrics";
 
-/// `POST /v3/tasks`: one contract version 3 `ScanToObjects` task with a Parquet export sink.
-/// Authentication, admission (`busy`), body limits and the request timeout are those of
-/// `/scan`; the answer is a `TaskResultV3` holding only the receipt reference.
+/// `POST /v3/tasks`: one contract version 3 task: a `ScanToObjects` scan (Parquet export or
+/// aggregate-state exchange sink) or a `RunPartition` `FinalAggregate` reducer over sealed
+/// inputs in the output store. Authentication, admission (`busy`), body limits and the request
+/// timeout are those of `/scan`; the answer is a `TaskResultV3` holding only the receipt
+/// reference, with out-of-band metrics in `x-axon-export-metrics`.
 async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
     if req.method() != Method::POST {
         return method("POST");
@@ -365,12 +367,42 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         if remaining == 0 {
             return error(StatusCode::SERVICE_UNAVAILABLE, "lease_expired");
         }
+        let share = config.max_buffered_bytes / config.concurrency as u64;
+        if let TaskKindV3::RunPartition { .. } = &task.task {
+            // A reducer reads sealed inputs from and writes to the output store only; its
+            // absolute deadline is cut to this request's lease.
+            let lease_end = axon_scan_leaf::Clock::now_ms(&EpochClock).saturating_add(remaining);
+            task.deadline_at_ms = task.deadline_at_ms.min(lease_end);
+            return match axon_reduce_task::execute_run_partition(
+                &task,
+                output.store.as_ref(),
+                &output.root,
+                &EpochClock,
+                axon_reduce_task::ReduceOptions {
+                    max_buffered_bytes: Some(share),
+                    ..axon_reduce_task::ReduceOptions::default()
+                },
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    let mut response = Json(&outcome.result).into_response();
+                    if let Ok(value) = outcome.metrics.header_json().parse() {
+                        response.headers_mut().insert(EXPORT_METRICS_HEADER, value);
+                    }
+                    response
+                }
+                Err(TaskRejectedV3::UnsupportedVersion(_)) => {
+                    error(StatusCode::BAD_REQUEST, "unsupported_contract_version")
+                }
+                Err(TaskRejectedV3::InvalidIdentity(_)) => {
+                    error(StatusCode::BAD_REQUEST, "invalid_task_identity")
+                }
+            };
+        }
         if let TaskKindV3::ScanToObjects { scan, .. } = &mut task.task {
             scan.limits.deadline_ms = scan.limits.deadline_ms.min(remaining);
-            scan.limits.max_buffered_bytes = scan
-                .limits
-                .max_buffered_bytes
-                .min(config.max_buffered_bytes / config.concurrency as u64);
+            scan.limits.max_buffered_bytes = scan.limits.max_buffered_bytes.min(share);
         }
         let reader = ScopedReader {
             reader: &config.reader,

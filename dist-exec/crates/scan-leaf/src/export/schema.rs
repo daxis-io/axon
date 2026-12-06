@@ -12,7 +12,8 @@
 //! ```
 //!
 //! Types: `boolean`, `int8`..`int64`, `float32`, `float64`, `date32`, `utf8`, `binary`,
-//! `{"decimal128":{"precision":p,"scale":s}}`, `{"timestamp":{"unit":"us","tz":null|"UTC"}}`,
+//! `{"decimal128":{"precision":p,"scale":s}}`, `{"decimal256":{"precision":p,"scale":s}}` (finalized
+//! aggregates only), `{"timestamp":{"unit":"us","tz":null|"UTC"}}`,
 //! `{"list":<field>}`, `{"map":{"entries":<field>,"sorted":b}}` and `{"struct":[<field>...]}`
 //! (the types a leaf produces for Delta columns). Any other type is unsupported.
 use arrow_schema::{DataType, Field, Fields, TimeUnit};
@@ -46,6 +47,15 @@ pub fn schema_fingerprint(fields: &Fields, partition_columns: &[String]) -> Resu
     Ok(sha256_hex(
         canonical_schema(fields, partition_columns)?.as_bytes(),
     ))
+}
+
+/// The canonical text of one Arrow type (the `type` of [`canonical_schema`]'s fields), for
+/// columns whose type is fingerprinted but whose values are never exchanged (`COUNT` of a list,
+/// map or struct column).
+pub fn canonical_type(t: &DataType) -> Result<String> {
+    let mut out = String::new();
+    data_type(&mut out, t)?;
+    Ok(out)
 }
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
@@ -92,6 +102,14 @@ fn data_type(out: &mut String, t: &DataType) -> Result<()> {
         DataType::Decimal128(p, s) => {
             out.push_str(&format!(
                 "{{\"decimal128\":{{\"precision\":{p},\"scale\":{s}}}}}"
+            ));
+            return Ok(());
+        }
+        // Never a Delta column type: only finalized aggregates (DataFusion 56's `AVG` of a
+        // decimal with precision above 34) produce it, in a FinalAggregate's Parquet parts.
+        DataType::Decimal256(p, s) => {
+            out.push_str(&format!(
+                "{{\"decimal256\":{{\"precision\":{p},\"scale\":{s}}}}}"
             ));
             return Ok(());
         }

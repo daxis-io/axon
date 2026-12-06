@@ -1,4 +1,6 @@
-//! Contract version 3 `ScanToObjects` with a Parquet export sink.
+//! Contract version 3 `ScanToObjects` with a Parquet export sink or an aggregate-state exchange
+//! sink ([`agg_state`]: workload 3 over object storage, read by native `FinalAggregate`
+//! reducers).
 //!
 //! [`execute_scan_to_objects`] runs the embedded version 2 scan through the same pipeline as
 //! [`crate::execute_task_v2`] (footer, deletion vector, row-group decode, logical
@@ -19,6 +21,7 @@
 //! the Unix epoch (the Worker's `Date.now()`, [`crate::EpochClock`] natively). The task's budget
 //! is the smaller of `scan.limits.deadline_ms` and what remains until `deadline_at_ms`; it is
 //! checked through the scan, before every part write and before the receipt.
+pub mod agg_state;
 mod commit;
 pub mod encoder;
 pub mod inspect;
@@ -32,12 +35,15 @@ use axon_scan_task::v3::{
 };
 use axon_scan_task::{LeafErrorV1, LeafMetricsV1, ScanTaskV2};
 
+pub use agg_state::{
+    agg_state_spec, arrow_input_type, AggStatePartInspector, ExchangePartInspector,
+};
 pub use commit::ParquetPartInspector;
 pub use encoder::{check_partitioning, EncoderStats, ReadyPart};
 pub use inspect::{
     check_partition_value, decode_part, inspect_entry, inspect_part, scalar_column, PartSchema,
 };
-pub use schema::{canonical_schema, schema_fingerprint};
+pub use schema::{canonical_schema, canonical_type, schema_fingerprint};
 
 use crate::agg::Semantics;
 use crate::clock::{Clock, Deadline};
@@ -311,46 +317,57 @@ async fn run(
     deadline.check(clock)?;
     task.validate()
         .map_err(|e| LeafError::invalid(e.to_string()))?;
-    let (scan, sink) = match &task.task {
-        TaskKindV3::ScanToObjects { scan, sink } => (scan.as_ref(), sink),
-        TaskKindV3::RunPartition { .. } => {
-            return Err(LeafError::unsupported(
-                "RunPartition operators are not supported by this executor yet",
-            ))
-        }
-    };
-    if sink.output != OutputKindV3::ParquetExport {
+    let (scan, sink) =
+        match &task.task {
+            TaskKindV3::ScanToObjects { scan, sink } => (scan.as_ref(), sink),
+            TaskKindV3::RunPartition { .. } => return Err(LeafError::unsupported(
+                "RunPartition operators (FinalAggregate reducers) run only on native placement; \
+                 a leaf runs ScanToObjects tasks",
+            )),
+        };
+    if sink.output == OutputKindV3::ArrowIpcExchange {
         return Err(LeafError::unsupported(
-            "only Parquet export sinks are supported by this executor",
+            "Arrow IPC exchange sinks are not supported by this executor",
         ));
     }
     let root = check_sink_root(sink, authorized, &scan.table.root_uri)?;
     // Part keys are fixed-width under the invocation's prefix: the manifest is charged by it.
     let part_key_bytes = root
-        .part(
-            &task.identity,
-            0,
-            0,
-            axon_scan_task::v3::PartCodecV3::Parquet,
-        )
+        .part(&task.identity, 0, 0, sink.output.codec())
         .map_err(|e| LeafError::invalid(e.to_string()))?
         .object_key
         .len() as u64;
     let mut writer = commit::CommitWriter::open(store, task, authorized)?;
     let mut leaf = crate::exec::empty_metrics();
-    let stats = crate::exec::run_export(
-        scan,
-        sink,
-        &mut writer,
-        io,
-        clock,
-        deadline,
-        options,
-        part_key_bytes,
-        &mut leaf,
-        metrics,
-    )
-    .await;
+    let stats = if sink.output == OutputKindV3::AggregateStateExchange {
+        crate::exec::run_agg_exchange(
+            scan,
+            sink,
+            &mut writer,
+            io,
+            clock,
+            deadline,
+            options,
+            part_key_bytes,
+            &mut leaf,
+            metrics,
+        )
+        .await
+    } else {
+        crate::exec::run_export(
+            scan,
+            sink,
+            &mut writer,
+            io,
+            clock,
+            deadline,
+            options,
+            part_key_bytes,
+            &mut leaf,
+            metrics,
+        )
+        .await
+    };
     metrics.scan = Some(leaf);
     stats?;
     deadline.check(clock)?;

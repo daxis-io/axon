@@ -12,7 +12,7 @@
 //! Faults ([`ExportFaults`]) inject concurrent duplicate invocations, duplicate deliveries and
 //! lost answers; exactly one receipt per task is accepted whatever happens. A failure that is not
 //! retryable cancels the execution, so nothing of it can ever be published.
-mod commit;
+pub(crate) mod commit;
 pub mod readback;
 
 use std::collections::{BTreeMap, BTreeSet};

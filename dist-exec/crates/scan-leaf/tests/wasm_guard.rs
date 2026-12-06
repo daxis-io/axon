@@ -10,6 +10,10 @@ const WASM_REACHABLE: &[(&str, &str)] = &[
     ("dv.rs", include_str!("../src/dv.rs")),
     ("error.rs", include_str!("../src/error.rs")),
     ("exec.rs", include_str!("../src/exec.rs")),
+    (
+        "export/agg_state.rs",
+        include_str!("../src/export/agg_state.rs"),
+    ),
     ("export/commit.rs", include_str!("../src/export/commit.rs")),
     (
         "export/encoder.rs",
