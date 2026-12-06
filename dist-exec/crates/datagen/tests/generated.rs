@@ -1,9 +1,7 @@
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Instant};
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
-use axon_dist_datagen::{
-    generate, Config, Group, Manifest, Mapping, Partition, Preset, Shape, MANIFEST_NAME,
-};
+use axon_dist_datagen::{generate, Config, Group, Manifest, Mapping, Preset, Shape, MANIFEST_NAME};
 use axon_dist_harness::{run_query, HarnessOptions, Metrics};
 use axon_scan_coordinator::ScanRequest;
 use axon_scan_task::{AggFuncV2, AggSpecV2, PartialAggSpecV2, TaskLimitsV2};
@@ -368,17 +366,36 @@ async fn grouped_workload(url: &Url, manifest: &Manifest) -> Metrics {
     metrics
 }
 
+fn generate_with_cli(dir: &Path, args: &[&str]) -> Manifest {
+    let status = std::process::Command::new(env!("CARGO_BIN_EXE_axon-dist-datagen"))
+        .arg(make_url(dir).as_str())
+        .args(args)
+        .status()
+        .expect("start the datagen binary");
+    assert!(status.success(), "datagen exited with {status}");
+    serde_json::from_slice(&fs::read(dir.join(MANIFEST_NAME)).unwrap()).unwrap()
+}
+
 #[tokio::test]
 async fn harness_matches_manifest_with_partition_and_dvs() {
     let dir = tempfile::tempdir().unwrap();
-    let url = make_url(dir.path());
-    let config = Config {
-        partition_by: vec![Partition::Region],
-        delete_percent: 20,
-        ..tiny(Preset::Smoke1g)
-    };
-    let manifest = generate(&url, &config).await.unwrap();
-    grouped_workload(&url, &manifest).await;
+    let manifest = generate_with_cli(
+        dir.path(),
+        &[
+            "--rows",
+            "2000",
+            "--files",
+            "4",
+            "--row-group-rows",
+            "50",
+            "--partition-by",
+            "region",
+            "--delete-percent",
+            "20",
+        ],
+    );
+    assert_eq!(manifest.live_rows, 1600);
+    grouped_workload(&make_url(dir.path()), &manifest).await;
 }
 
 #[tokio::test]
@@ -386,8 +403,9 @@ async fn harness_matches_manifest_with_partition_and_dvs() {
 async fn run_smoke() {
     let dir = std::env::var_os("AXON_DATAGEN_SMOKE_DIR").expect("run scripts/smoke.sh");
     let dir = Path::new(&dir);
-    let manifest: Manifest =
-        serde_json::from_slice(&fs::read(dir.join(MANIFEST_NAME)).unwrap()).unwrap();
+    let generation = Instant::now();
+    let manifest = generate_with_cli(dir, &["--preset", "smoke-1g"]);
+    println!("generation_wall_ms={}", generation.elapsed().as_millis());
     let start = Instant::now();
     let metrics = grouped_workload(&make_url(dir), &manifest).await;
     let wall = start.elapsed();
