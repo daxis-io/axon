@@ -19,11 +19,20 @@ use crate::{
     Config, Mapping, Result,
 };
 
-pub(crate) fn table_id(seed: u64, file: u64) -> Uuid {
+pub(crate) fn dv_id(seed: u64, file: u64) -> Uuid {
     Uuid::from_u128((u128::from(mix(seed)) << 64) | u128::from(file))
 }
 
-pub(crate) fn header(config: &Config, layout: &Layout) -> [Value; 2] {
+pub(crate) fn header(
+    config: &Config,
+    layout: &Layout,
+    rows: u64,
+    files: u64,
+) -> Result<[Value; 2]> {
+    let digest = blake3::hash(&serde_json::to_vec(&(config, rows, files))?);
+    let mut id = [0; 16];
+    id.copy_from_slice(&digest.as_bytes()[..16]);
+    let id = uuid::Builder::from_custom_bytes(id).into_uuid();
     let mut features = vec![];
     let mut props = serde_json::Map::new();
     if config.mapping != Mapping::None {
@@ -46,16 +55,16 @@ pub(crate) fn header(config: &Config, layout: &Layout) -> [Value; 2] {
     } else {
         json!({"minReaderVersion": 3, "minWriterVersion": 7, "readerFeatures": features, "writerFeatures": features})
     };
-    [
+    Ok([
         json!({"protocol": protocol}),
         json!({"metaData": {
-            "id": table_id(config.seed, u64::MAX).to_string(),
+            "id": id.to_string(),
             "format": {"provider": "parquet", "options": {}},
             "schemaString": layout.delta.to_string(),
             "partitionColumns": config.partition_by.iter().map(|p| p.column()).collect::<Vec<_>>(),
             "configuration": props,
         }}),
-    ]
+    ])
 }
 
 pub(crate) fn deleted_rows(config: &Config, file: u64, first: u64, rows: u64) -> RoaringTreemap {
@@ -89,17 +98,12 @@ fn is_inline(file: u64) -> bool {
     file % 16 == 1
 }
 
-pub(crate) struct DeletionVector {
-    pub(crate) descriptor: Value,
-    pub(crate) persisted: Option<(String, Vec<u8>)>,
-    pub(crate) kind: char,
-}
-
 pub(crate) fn encode_dv(
-    config: &Config,
     file: u64,
     bitmap: &RoaringTreemap,
-) -> Result<Option<DeletionVector>> {
+    uuid: &Uuid,
+    writer: &mut StreamingDeletionVectorWriter<'_, Vec<u8>>,
+) -> Result<Option<(char, Value)>> {
     if bitmap.is_empty() {
         return Ok(None);
     }
@@ -112,27 +116,21 @@ pub(crate) fn encode_dv(
         let size = bytes.len();
         // Delta's on-disk Z85 form pads the final block, sizeInBytes is unpadded.
         bytes.resize(size.next_multiple_of(4), 0);
-        return Ok(Some(DeletionVector {
-            descriptor: json!({"storageType": "i", "pathOrInlineDv": z85::encode(&bytes), "sizeInBytes": size, "cardinality": bitmap.len()}),
-            persisted: None,
-            kind: 'i',
-        }));
+        return Ok(Some((
+            'i',
+            json!({"storageType": "i", "pathOrInlineDv": z85::encode(&bytes), "sizeInBytes": size, "cardinality": bitmap.len()}),
+        )));
     }
-    let uuid = table_id(config.seed, file);
-    let mut bytes = Vec::new();
-    let mut writer = StreamingDeletionVectorWriter::new(&mut bytes);
     let mut dv = KernelDeletionVector::new();
     dv.add_deleted_row_indexes(bitmap.iter());
     let desc = writer.write_deletion_vector(dv)?;
-    writer.finalize()?;
-    Ok(Some(DeletionVector {
-        descriptor: json!({
+    Ok(Some((
+        'u',
+        json!({
             "storageType": "u", "pathOrInlineDv": z85::encode(uuid.as_bytes()),
             "offset": desc.offset, "sizeInBytes": desc.size_in_bytes, "cardinality": desc.cardinality,
         }),
-        persisted: Some((format!("deletion_vector_{uuid}.bin"), bytes)),
-        kind: 'u',
-    }))
+    )))
 }
 
 pub(crate) fn checkpoint(

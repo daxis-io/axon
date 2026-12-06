@@ -53,6 +53,12 @@ pub struct Column {
     pub nan_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub negative_zero_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finite_sum: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finite_min: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finite_max: Option<String>,
 }
 
 #[derive(Default)]
@@ -85,6 +91,7 @@ struct Accumulator {
     column: Column,
     exact: Range<i128>,
     float: Range<f64>,
+    finite: Range<f64>,
 }
 
 #[derive(Default)]
@@ -172,6 +179,9 @@ impl Oracle {
                     *nans += u64::from(value.is_nan());
                     *negative_zeros += u64::from(value.to_bits() == (-0_f64).to_bits());
                     acc.float.add(value, f64::total_cmp);
+                    if value.is_finite() {
+                        acc.finite.add(value, f64::total_cmp);
+                    }
                 }
             }
         }
@@ -182,6 +192,9 @@ impl Oracle {
             .into_iter()
             .map(|(name, mut acc)| {
                 if acc.column.nan_count.is_some() {
+                    acc.column.finite_sum = acc.finite.min.map(|_| acc.finite.sum.to_string());
+                    acc.column.finite_min = acc.finite.min.map(|x| x.to_string());
+                    acc.column.finite_max = acc.finite.max.map(|x| x.to_string());
                     acc.float.finish(&mut acc.column, |value| value.to_string());
                 } else if name == "amount" {
                     acc.exact.finish(&mut acc.column, |value| {

@@ -11,10 +11,9 @@ use delta_kernel::{engine::arrow_conversion::TryIntoKernel, schema::StructType};
 use parquet::{arrow::PARQUET_FIELD_ID_META_KEY, file::properties::WriterProperties};
 use serde_json::{json, Value};
 
-use crate::{Config, Mapping, Partition, Result, Shape, Skew};
+use crate::{Config, Encoding, Mapping, Partition, Result, Shape, Skew};
 
 const WIDE_COLUMNS: usize = 96;
-const PAYLOAD_BYTES: usize = 256;
 pub(crate) const DECIMAL_SCALE: i8 = 4;
 const DECIMAL_PRECISION: u8 = 28;
 const DECIMAL_BASE: i128 = 10_i128.pow(25);
@@ -204,7 +203,11 @@ pub(crate) fn parquet_properties(config: &Config) -> WriterProperties {
     WriterProperties::builder()
         .set_created_by("axon-dist-datagen".into())
         .set_max_row_group_row_count(Some(config.row_group_rows))
-        .set_dictionary_enabled(false)
+        .set_compression(match config.encoding {
+            Encoding::Uncompressed => parquet::basic::Compression::UNCOMPRESSED,
+            Encoding::Snappy => parquet::basic::Compression::SNAPPY,
+        })
+        .set_dictionary_enabled(config.encoding == Encoding::Snappy)
         .set_key_value_metadata(None)
         .build()
 }
@@ -301,16 +304,16 @@ impl<'a> Rows<'a> {
                 .zip(keep(5))
                 .map(|(r, ok)| ok.then_some(LABELS[(r >> 9) as usize % LABELS.len()])),
         );
-        let mut payload = BinaryBuilder::with_capacity(len, len * PAYLOAD_BYTES);
+        let mut payload = BinaryBuilder::with_capacity(len, len * config.payload_bytes);
+        let mut bytes = vec![0; config.payload_bytes];
         for &r in &random {
-            let mut bytes = [0; PAYLOAD_BYTES];
-            for (lane, chunk) in bytes.chunks_exact_mut(8).enumerate() {
+            for (lane, chunk) in bytes.chunks_mut(8).enumerate() {
                 chunk.copy_from_slice(
                     &mix(r.wrapping_add((lane as u64).wrapping_mul(0x9e3779b97f4a7c15)))
-                        .to_le_bytes(),
+                        .to_le_bytes()[..chunk.len()],
                 );
             }
-            payload.append_value(bytes);
+            payload.append_value(&bytes);
         }
         let mut cols: Vec<ArrayRef> = vec![
             Arc::new(ids),

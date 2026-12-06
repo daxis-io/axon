@@ -5,7 +5,7 @@ mod generator;
 mod oracle;
 mod rows;
 
-pub use config::{Config, Mapping, Partition, Preset, Shape, Skew};
+pub use config::{Config, Encoding, Mapping, Partition, Preset, Shape, Skew};
 pub use generator::generate;
 pub use oracle::{Column, DataFile, Group, Manifest, MANIFEST_NAME};
 

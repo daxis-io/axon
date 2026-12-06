@@ -464,6 +464,7 @@ dependencies = [
  "axon-dist-harness",
  "axon-scan-coordinator",
  "axon-scan-task",
+ "blake3",
  "bytes",
  "clap",
  "datafusion",

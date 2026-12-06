@@ -68,6 +68,18 @@ pub enum Skew {
     Zipf,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Encoding {
+    #[default]
+    Uncompressed,
+    Snappy,
+}
+
+fn default_payload_bytes() -> usize {
+    256
+}
+
 /// The resolved generation knobs. Either rows or target_bytes is required. If both
 /// are set, rows is exact and target_bytes helps choose the file count.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +91,10 @@ pub struct Config {
     pub target_file_bytes: u64,
     pub row_group_rows: usize,
     pub shape: Shape,
+    #[serde(default)]
+    pub encoding: Encoding,
+    #[serde(default = "default_payload_bytes")]
+    pub payload_bytes: usize,
     pub partition_by: Vec<Partition>,
     pub mapping: Mapping,
     pub delete_percent: u8,
@@ -88,6 +104,7 @@ pub struct Config {
     pub remove: bool,
     pub checkpoint: bool,
     /// Required for every destination other than file://.
+    #[serde(skip)]
     pub allow_remote: bool,
 }
 
@@ -143,7 +160,17 @@ impl From<Preset> for Config {
             target_bytes: Some(target),
             files: None,
             target_file_bytes: file,
-            row_group_rows: 8_192,
+            row_group_rows: if matches!(preset, Preset::Q10g) {
+                2_048
+            } else {
+                8_192
+            },
+            encoding: if matches!(preset, Preset::Smoke1g) {
+                Encoding::Uncompressed
+            } else {
+                Encoding::Snappy
+            },
+            payload_bytes: default_payload_bytes(),
             shape,
             partition_by,
             mapping,
@@ -184,6 +211,11 @@ impl Config {
             return Err(
                 "file bytes must be 1..=256 MiB, row group rows 1..=65536, and percentages 0..=100"
                     .into(),
+            );
+        }
+        if self.payload_bytes.saturating_mul(self.row_group_rows) > MAX_FILE_BYTES as usize {
+            return Err(
+                "payload bytes per row group must fit within the 256 MiB file limit".into(),
             );
         }
         if self.partition_by.len() > 1

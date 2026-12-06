@@ -44,14 +44,20 @@ fn make_url(path: &Path) -> Url {
 
 #[tokio::test]
 async fn kernel_reads_the_matrix() {
+    let mut ids = std::collections::BTreeSet::new();
     for preset in [Preset::Smoke1g, Preset::Q10g, Preset::Q100g, Preset::Q1t] {
         let dir = tempfile::tempdir().unwrap();
         let url = make_url(dir.path());
-        let config = tiny(preset);
+        let config = Config {
+            rows: Some(50_000),
+            files: Some(6),
+            row_group_rows: 2_048,
+            ..tiny(preset)
+        };
         let manifest = generate(&url, &config).await.unwrap();
         assert_eq!(
             manifest.live_rows,
-            2_000 - 20 * u64::from(config.delete_percent)
+            50_000 - 500 * u64::from(config.delete_percent)
         );
         for storage in ['i', 'u'] {
             assert_eq!(
@@ -62,15 +68,36 @@ async fn kernel_reads_the_matrix() {
                 config.delete_percent > 0
             );
         }
-        for file in manifest
-            .files
-            .iter()
-            .filter(|file| file.dv_storage == Some('u'))
-        {
-            assert_eq!(
-                fs::read(dir.path().join(file.dv_path.as_ref().unwrap())).unwrap()[0],
-                1
-            );
+        let actions =
+            fs::read_to_string(dir.path().join("_delta_log/00000000000000000000.json")).unwrap();
+        let id = actions
+            .lines()
+            .filter_map(|line| {
+                let action: serde_json::Value = serde_json::from_str(line).unwrap();
+                action["metaData"]["id"].as_str().map(str::to_owned)
+            })
+            .next()
+            .unwrap();
+        assert!(
+            ids.insert(id),
+            "presets with the same seed must have distinct IDs"
+        );
+        if config.delete_percent > 0 {
+            let mut offsets = BTreeMap::<String, Vec<u64>>::new();
+            for action in actions.lines() {
+                let action: serde_json::Value = serde_json::from_str(action).unwrap();
+                let dv = &action["add"]["deletionVector"];
+                if dv["storageType"] == "u" {
+                    offsets
+                        .entry(dv["pathOrInlineDv"].as_str().unwrap().into())
+                        .or_default()
+                        .push(dv["offset"].as_u64().unwrap());
+                }
+            }
+            assert!(offsets.values().any(|v| v == &[1]));
+            assert!(offsets
+                .values()
+                .any(|v| v.len() > 1 && v[0] == 1 && v.windows(2).all(|pair| pair[0] < pair[1])));
         }
         if config.checkpoint {
             let version = manifest.snapshot_version;
@@ -184,6 +211,42 @@ async fn assert_sql_oracle(batches: Vec<RecordBatch>, manifest: &Manifest) {
             }
         }
     }
+    // The float-to-text cast preserves the zero's sign independently of numeric equality.
+    let edge_counts = context
+        .sql(
+            "SELECT COUNT(*) FILTER (WHERE isnan(reading)),
+                COUNT(*) FILTER (WHERE CAST(reading AS VARCHAR) IN ('-0', '-0.0')),
+                SUM(reading) FILTER (WHERE NOT isnan(reading)),
+                MIN(reading) FILTER (WHERE NOT isnan(reading)),
+                MAX(reading) FILTER (WHERE NOT isnan(reading))
+         FROM t",
+        )
+        .await
+        .unwrap()
+        .collect()
+        .await
+        .unwrap();
+    let reading = &manifest.columns["reading"];
+    let batch = &edge_counts[0];
+    assert_eq!(i64_value(batch, 0, 0) as u64, reading.nan_count.unwrap());
+    assert_eq!(
+        i64_value(batch, 1, 0) as u64,
+        reading.negative_zero_count.unwrap()
+    );
+    for (col, expected) in [
+        &reading.finite_sum,
+        &reading.finite_min,
+        &reading.finite_max,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let actual = ScalarValue::try_from_array(batch.column(col + 2), 0).unwrap();
+        assert_eq!(
+            actual,
+            ScalarValue::Float64(expected.as_ref().map(|s| s.parse().unwrap()))
+        );
+    }
     let buckets = context
         .sql("SELECT bucket, COUNT(*), SUM(id) FROM t GROUP BY bucket")
         .await
@@ -207,6 +270,10 @@ async fn assert_sql_oracle(batches: Vec<RecordBatch>, manifest: &Manifest) {
         .collect()
         .await
         .unwrap();
+    assert_eq!(region_groups(&regions), manifest.group_by_region);
+}
+
+fn region_groups(regions: &[RecordBatch]) -> BTreeMap<String, Group> {
     let mut by_region = BTreeMap::new();
     for batch in regions {
         let names = batch
@@ -215,10 +282,10 @@ async fn assert_sql_oracle(batches: Vec<RecordBatch>, manifest: &Manifest) {
             .downcast_ref::<StringArray>()
             .unwrap();
         for row in 0..batch.num_rows() {
-            by_region.insert(names.value(row).to_string(), group(&batch, row));
+            by_region.insert(names.value(row).to_string(), group(batch, row));
         }
     }
-    assert_eq!(by_region, manifest.group_by_region);
+    by_region
 }
 
 fn i64_value(batch: &RecordBatch, col: usize, row: usize) -> i64 {
@@ -269,9 +336,20 @@ async fn same_seed_is_byte_identical_across_paths() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
     let config = tiny(Preset::Q100g);
-    for dir in [&a, &b] {
-        generate(&make_url(dir.path()), &config).await.unwrap();
-    }
+    generate(&make_url(a.path()), &config).await.unwrap();
+    generate(
+        &make_url(b.path()),
+        &Config {
+            allow_remote: true,
+            ..config.clone()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(serde_json::to_value(&config)
+        .unwrap()
+        .get("allow_remote")
+        .is_none());
     let mut original = BTreeMap::new();
     let mut repeated = BTreeMap::new();
     tree(a.path(), a.path(), &mut original);
@@ -315,23 +393,65 @@ async fn byte_target_and_create_only() {
 }
 
 #[tokio::test]
-async fn remote_requires_opt_in_before_store_access() {
-    let url = Url::parse("s3://never-contact-this-bucket/dist-datagen").unwrap();
-    assert!(generate(&url, &Config::default())
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("--allow-remote"));
+async fn qualification_encoding_and_row_group_layout() {
+    use parquet::basic::{Compression, Encoding};
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        target_bytes: Some(8 << 20),
+        payload_bytes: 257,
+        ..Config::from(Preset::Q10g)
+    };
+    let manifest = generate(&make_url(dir.path()), &config).await.unwrap();
+    assert_eq!(manifest.files.len(), 1);
+    let file = fs::File::open(dir.path().join(&manifest.files[0].path)).unwrap();
+    let reader =
+        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+    let metadata = reader.metadata();
+    assert!(metadata.num_row_groups() > 1);
+    assert_eq!(
+        metadata.row_group(0).column(0).compression(),
+        Compression::SNAPPY
+    );
+    assert!(metadata
+        .row_group(0)
+        .columns()
+        .iter()
+        .any(|col| col.encodings().any(|e| e == Encoding::RLE_DICTIONARY)));
+    for batch in scan(&make_url(dir.path()), manifest.snapshot_version) {
+        let payload = batch
+            .column_by_name("payload")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow_array::BinaryArray>()
+            .unwrap();
+        assert!(payload.iter().all(|v| v.unwrap().len() == 257));
+    }
 }
 
-async fn grouped_workload(url: &Url, manifest: &Manifest) -> Metrics {
+#[tokio::test]
+async fn remote_requires_opt_in_before_store_access() {
+    for uri in [
+        "s3://never-contact-this-bucket/dist-datagen",
+        "abfss://fixtures@acct.dfs.core.windows.net/run",
+    ] {
+        let url = Url::parse(uri).unwrap();
+        assert!(generate(&url, &Config::default())
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("--allow-remote"));
+    }
+}
+
+async fn grouped_workload(url: &Url, manifest: &Manifest, column: &str) -> Metrics {
     let request = ScanRequest {
-        query_id: "datagen-grouped".into(),
+        query_id: format!("datagen-grouped-{column}"),
         snapshot_version: Some(manifest.snapshot_version),
-        projection: vec!["id".into(), "bucket".into()],
+        projection: vec!["id".into(), column.into()],
         predicate: None,
         aggregate: Some(PartialAggSpecV2 {
-            group_by: vec!["bucket".into()],
+            group_by: vec![column.into()],
             aggs: vec![
                 AggSpecV2 {
                     func: AggFuncV2::CountStar,
@@ -358,7 +478,12 @@ async fn grouped_workload(url: &Url, manifest: &Manifest) -> Metrics {
     let (actual, metrics) = run_query(url.as_str(), request, HarnessOptions::default())
         .await
         .unwrap();
-    assert_eq!(integer_groups(&[actual]), manifest.group_by_bucket);
+    match column {
+        "bucket" => assert_eq!(integer_groups(&[actual]), manifest.group_by_bucket),
+        "key" => assert_eq!(integer_groups(&[actual]), manifest.group_by_key),
+        "region" => assert_eq!(region_groups(&[actual]), manifest.group_by_region),
+        _ => unreachable!(),
+    }
     assert!(
         metrics.tasks as usize > manifest.files.len(),
         "files must split across row-group tasks"
@@ -395,7 +520,9 @@ async fn harness_matches_manifest_with_partition_and_dvs() {
         ],
     );
     assert_eq!(manifest.live_rows, 1600);
-    grouped_workload(&make_url(dir.path()), &manifest).await;
+    for column in ["bucket", "key", "region"] {
+        grouped_workload(&make_url(dir.path()), &manifest, column).await;
+    }
 }
 
 #[tokio::test]
@@ -406,15 +533,21 @@ async fn run_smoke() {
     let generation = Instant::now();
     let manifest = generate_with_cli(dir, &["--preset", "smoke-1g"]);
     println!("generation_wall_ms={}", generation.elapsed().as_millis());
-    let start = Instant::now();
-    let metrics = grouped_workload(&make_url(dir), &manifest).await;
-    let wall = start.elapsed();
-    let seconds = wall.as_secs_f64();
-    println!(
-        "workload=grouped oracle=match groups={} live_rows={} tasks={} bytes_fetched={} peak_task_buffered={} wall_ms={} live_rows_per_sec={:.0} logical_parquet_mib_per_sec={:.2} fetched_mib_per_sec={:.2}",
-        manifest.group_by_bucket.len(), manifest.live_rows, metrics.tasks, metrics.bytes_fetched,
-        metrics.peak_buffered_bytes, wall.as_millis(), manifest.live_rows as f64 / seconds,
-        manifest.parquet_bytes as f64 / (1 << 20) as f64 / seconds,
-        metrics.bytes_fetched as f64 / (1 << 20) as f64 / seconds,
-    );
+    for (column, groups) in [
+        ("bucket", manifest.group_by_bucket.len()),
+        ("key", manifest.group_by_key.len()),
+        ("region", manifest.group_by_region.len()),
+    ] {
+        let start = Instant::now();
+        let metrics = grouped_workload(&make_url(dir), &manifest, column).await;
+        let wall = start.elapsed();
+        let seconds = wall.as_secs_f64();
+        println!(
+            "workload=grouped column={column} oracle=match groups={groups} live_rows={} tasks={} bytes_fetched={} peak_task_buffered={} wall_ms={} live_rows_per_sec={:.0} logical_parquet_mib_per_sec={:.2} fetched_mib_per_sec={:.2}",
+            manifest.live_rows, metrics.tasks, metrics.bytes_fetched,
+            metrics.peak_buffered_bytes, wall.as_millis(), manifest.live_rows as f64 / seconds,
+            manifest.parquet_bytes as f64 / (1 << 20) as f64 / seconds,
+            metrics.bytes_fetched as f64 / (1 << 20) as f64 / seconds,
+        );
+    }
 }

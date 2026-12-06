@@ -1,4 +1,6 @@
-use axon_dist_datagen::{generate, Config, Mapping, Partition, Preset, Result, Shape, Skew};
+use axon_dist_datagen::{
+    generate, Config, Encoding, Mapping, Partition, Preset, Result, Shape, Skew,
+};
 use clap::{ArgAction, Parser};
 use url::Url;
 
@@ -26,6 +28,12 @@ struct Args {
     row_group_rows: Option<usize>,
     #[arg(long, value_enum)]
     shape: Option<Shape>,
+    /// Parquet compression and dictionary profile
+    #[arg(long, value_enum)]
+    encoding: Option<Encoding>,
+    /// High-entropy payload bytes per physical row
+    #[arg(long)]
+    payload_bytes: Option<usize>,
     /// Comma-separated partition columns (bucket,region), or 'none'
     #[arg(long, value_delimiter = ',')]
     partition_by: Option<Vec<String>>,
@@ -63,6 +71,8 @@ async fn main() -> Result<()> {
         target_file_bytes: a.target_file_bytes.unwrap_or(preset.target_file_bytes),
         row_group_rows: a.row_group_rows.unwrap_or(preset.row_group_rows),
         shape: a.shape.unwrap_or(preset.shape),
+        encoding: a.encoding.unwrap_or(preset.encoding),
+        payload_bytes: a.payload_bytes.unwrap_or(preset.payload_bytes),
         partition_by: match a.partition_by.as_deref() {
             None => preset.partition_by,
             Some([value]) if value == "none" => vec![],

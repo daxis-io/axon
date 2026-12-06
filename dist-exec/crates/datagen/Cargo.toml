@@ -9,6 +9,7 @@ arrow-array.workspace = true
 arrow-buffer.workspace = true
 arrow-schema.workspace = true
 bytes.workspace = true
+blake3 = "1"
 clap = { version = "4.6", features = ["derive"] }
 delta_kernel = { workspace = true, features = ["arrow"] }
 delta_kernel_default_engine.workspace = true
