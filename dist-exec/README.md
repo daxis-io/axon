@@ -212,18 +212,18 @@ The first version 3 workload writes a scan's rows as standalone Parquet parts an
 
   It works for all three partitionings. The protocol's `SealedInput::open_published` serves numbered partitions only (not column partitions), and a test checks the two agree on hash exports.
 
-**Measured** (at the round-3 fix head; debug builds, Apple silicon, heavily loaded host). Two figures per run, plus a heap figure:
+**Measured** (fresh-clone gates at e81d5b3; debug builds, Apple silicon, heavily loaded host). Two figures per run, plus a heap figure:
 - **Sink peak**: the encoder's accounted peak, about 2× the part size (a closing part's pages and its output buffer coexist).
 - **Task peak** (`peak_buffered_bytes`): everything the task held at a passed reservation, upload copies included; never above `max_buffered_bytes`.
 - **Heap high-water**: the guarantee's measure, against the bound `2 × max_buffered_bytes + 8 MiB`.
 
-Parts exceed the advisory target (33.96 MB for 32 MiB) but stay under the hard ceiling (64 MiB).
+Parts exceed the advisory target (33.99 MB for 32 MiB) but stay under the hard ceiling (64 MiB).
 
 | Executor | Target / ceiling / sink budget / task limit | Largest part | Sink peak | Task peak | Heap high-water (bound) |
 |---|---|---|---|---|---|
-| native (`qualify --export-memory-rows 250000`) | 32 MiB / 64 MiB / 128 MiB / 256 MiB | 33.96 MB | 67.8 MB | 68.8 MB | n/a |
-| native, Worker-sized budget | 4 MiB / 8 MiB / 8 MiB / 16 MiB | 4.09 MB | 8.22 MB | 9.18 MB | n/a |
-| Worker, wasm32 (`e2e-fanout.sh`, local Miniflare; 2 upload copies reserved) | 4 MiB / 8 MiB / 8 MiB / 16 MiB | 3.87 MB | 7.75 MB | 12.60 MB | WASM linear memory 15.0 MiB after the task (bound 40 MiB; the binding's JavaScript copy is on the JS heap) |
+| native (`qualify --export-memory-rows 250000`) | 32 MiB / 64 MiB / 128 MiB / 256 MiB | 33.99 MB | 67.9 MB | 69.4 MB | n/a |
+| native, Worker-sized budget | 4 MiB / 8 MiB / 8 MiB / 16 MiB | 4.09 MB | 8.23 MB | 9.72 MB | n/a |
+| Worker, wasm32 (`e2e-fanout.sh`, local Miniflare; 2 upload copies reserved) | 4 MiB / 8 MiB / 8 MiB / 16 MiB | 3.87 MB | 7.75 MB | 13.14 MB | WASM linear memory 15.1 MiB (15,859,712 bytes) after the task (bound 40 MiB; the binding's JavaScript copy is on the JS heap) |
 | native, counting allocator: wide projection (rows up to 8 KiB) | 128 KiB / 256 KiB / 2 MiB / 4 MiB | 0.26 MB | n/a | 2.40 MB | 3.5 MB (16 MiB) |
 | native, counting allocator: 64 hash partitions, variable widths | 256 KiB / 512 KiB / 4 MiB / 8 MiB | 64 KB | n/a | 3.74 MB | 5.5 MB (24 MiB) |
 | native, counting allocator: 3,000 tiny parts, 128-byte ids, 400-byte root path | 64 KiB / 128 KiB / 2 MiB / 4 MiB | 867 B | n/a | 3.62 MB | 8.5 MB, stored manifest pages included (16 MiB) |
