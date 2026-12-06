@@ -4,8 +4,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
 use axon_scan_reducer::{
-    GroupReducerV2, PartitionedReducer, PayloadShape, ReduceError, Reducer, ReducerLimits,
-    ReducibleResult,
+    GroupReducerV2, PartitionReducer, PartitionedReducer, PayloadShape, ReduceError, Reducer,
+    ReducerLimits, ReducibleResult,
 };
 use axon_scan_task::{
     partition_of, AggStateV2, GroupStateV2, LeafMetricsV1, LeafPayloadV1, LeafPayloadV2,
@@ -300,4 +300,78 @@ fn wrong_shape_payloads_are_rejected_before_validation_or_digest() {
     outcome.unwrap();
     assert!(peak < 1 << 10, "allocated {peak} bytes");
     assert_eq!(r.finish().unwrap().len(), 1);
+}
+
+/// `count` groups with distinct 1 KiB string keys (all in one slice, whatever their partitions).
+fn wide_key_groups(count: usize) -> Vec<GroupStateV2> {
+    (0..count)
+        .map(|i| GroupStateV2 {
+            keys: vec![ScalarV1::Utf8(format!("{i:08}{}", "k".repeat(1016)))],
+            states: vec![AggStateV2::Count(1)],
+        })
+        .collect()
+}
+
+#[test]
+fn over_cap_wide_key_slices_are_refused_before_any_key_is_hashed() {
+    let caps = ReducerLimits {
+        max_groups: 16,
+        max_distinct_values: 16,
+    };
+    let mut peaks = Vec::new();
+    for count in [2_000usize, 20_000] {
+        let slice = wide_key_groups(count);
+        let mut part = PartitionReducer::new(0, 8, caps).unwrap();
+        let (outcome, peak) = peak_allocation(|| part.add_slice(slice));
+        eprintln!(
+            "{count} groups of 1 KiB keys (~{} MB) vs max_groups 16 through add_slice: peak {peak} bytes",
+            count / 1000
+        );
+        assert!(
+            matches!(outcome, Err(ReduceError::GroupLimit)),
+            "{outcome:?}"
+        );
+        assert!(peak < 1 << 10, "allocated {peak} bytes");
+        assert_eq!(part.metrics().input_slices, 0);
+        // Like every failed merge, it poisons the partition.
+        assert!(matches!(
+            part.add_slice(vec![]),
+            Err(ReduceError::PreviousFailure)
+        ));
+        peaks.push(peak);
+    }
+    assert_eq!(peaks[0], peaks[1], "independent of the slice's size");
+}
+
+#[test]
+fn partition_of_a_wide_key_allocates_nothing() {
+    let wide = vec![
+        ScalarV1::Utf8("w".repeat(1 << 20)),
+        ScalarV1::Binary("QUFB".repeat(1 << 16)),
+        ScalarV1::Decimal128 {
+            value: "-12345678901234567890".into(),
+            precision: 38,
+            scale: 2,
+        },
+        ScalarV1::TimestampMicros {
+            value: 1,
+            tz: Some("America/New_York".into()),
+        },
+        ScalarV1::Float64(-0.0),
+        ScalarV1::Null,
+    ];
+    let mut encoded = Vec::new();
+    axon_scan_task::key_hash::encode_key(&wide, &mut encoded);
+    let expected = axon_scan_task::key_hash::hash_bytes(&encoded);
+    let ((hash, partition), peak) = peak_allocation(|| {
+        (
+            axon_scan_task::key_hash::key_hash(&wide),
+            partition_of(&wide, 64),
+        )
+    });
+    eprintln!("partition_of on a ~1.3 MB key: peak {peak} bytes");
+    assert_eq!(peak, 0);
+    // Streaming hashes exactly the canonical encoding.
+    assert_eq!(hash, expected);
+    assert_eq!(u64::from(partition), expected % 64);
 }

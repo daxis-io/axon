@@ -116,9 +116,10 @@ impl PartitionReducer {
         self.add_slice(vec![group])
     }
 
-    /// Computes a slice's merge without applying it. A slice whose own distinct values exceed
-    /// the partition's `max_distinct_values`, or that holds a group of another partition, is
-    /// refused before any state is built.
+    /// Computes a slice's merge without applying it. Allocation-free checks run first, before
+    /// any key is hashed or any state is built: a slice with more groups than `max_groups`, or
+    /// whose distinct values (per group or in total) exceed `max_distinct_values`, is refused;
+    /// then a group of another partition is refused.
     pub(crate) fn stage_slice(
         &self,
         groups: Vec<GroupStateV2>,
@@ -126,12 +127,16 @@ impl PartitionReducer {
         if self.poisoned {
             return Err(ReduceError::PreviousFailure);
         }
-        let distinct = groups
-            .iter()
-            .map(distinct_total)
-            .fold(0u64, u64::saturating_add);
-        if distinct > self.limits.max_distinct_values {
-            return Err(ReduceError::DistinctLimit);
+        if groups.len() as u64 > self.limits.max_groups {
+            return Err(ReduceError::GroupLimit);
+        }
+        let mut distinct = 0u64;
+        for group in &groups {
+            let own = distinct_total(group);
+            distinct = distinct.saturating_add(own);
+            if own > self.limits.max_distinct_values || distinct > self.limits.max_distinct_values {
+                return Err(ReduceError::DistinctLimit);
+            }
         }
         for group in &groups {
             let expected = partition_of(&group.keys, self.num_partitions);
