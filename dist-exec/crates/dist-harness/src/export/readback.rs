@@ -183,7 +183,10 @@ pub async fn read_export_bounded(
             invocation_id: winner.invocation_id.clone(),
         };
         identity.validate().map_err(|e| e.to_string())?;
-        let receipt_key = root.receipt(&identity).map_err(|e| e.to_string())?.object_key;
+        let receipt_key = root
+            .receipt(&identity)
+            .map_err(|e| e.to_string())?
+            .object_key;
         if winner.receipt.receipt.key != receipt_key {
             return Err(format!(
                 "receipt of {} is not at its derived key",
@@ -191,7 +194,13 @@ pub async fn read_export_bounded(
             ));
         }
         let receipt = CompletionReceiptV3::from_json(text(
-            &fetch(store, "receipt", &winner.receipt.receipt, MAX_RECEIPT_BYTES_V3).await?,
+            &fetch(
+                store,
+                "receipt",
+                &winner.receipt.receipt,
+                MAX_RECEIPT_BYTES_V3,
+            )
+            .await?,
         )?)
         .map_err(|e| e.to_string())?;
         receipt.validate().map_err(|e| e.to_string())?;
@@ -255,9 +264,8 @@ pub async fn read_export_bounded(
                     checksum: entry.checksum.clone(),
                 };
                 let bytes = fetch(store, "part", &object, max_part_bytes).await?;
-                let fingerprint = axon_object_commit::PartInspector::inspect_entry(
-                    &inspector, &entry, &bytes,
-                )?;
+                let fingerprint =
+                    axon_object_commit::PartInspector::inspect_entry(&inspector, &entry, &bytes)?;
                 if fingerprint != seal.schema_fingerprint {
                     return Err(format!("part {} declares another schema", entry.key));
                 }
@@ -287,7 +295,8 @@ pub async fn read_export_bounded(
         add(&mut totals.bytes, seen.bytes)?;
     }
     let t = &seal.totals;
-    if (totals.tasks, totals.parts, totals.rows, totals.bytes) != (t.tasks, t.parts, t.rows, t.bytes)
+    if (totals.tasks, totals.parts, totals.rows, totals.bytes)
+        != (t.tasks, t.parts, t.rows, t.bytes)
     {
         return Err("parts do not add up to the seal".into());
     }

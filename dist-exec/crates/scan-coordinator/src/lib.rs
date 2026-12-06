@@ -83,7 +83,9 @@ use crate::scan_files::{LogFile, PartitionKeys};
 use axon_scan_task::location::{LocationError, ResolvedLocation, TableRoot};
 
 pub use axon_scan_task;
-pub use export::{EmptyExportTask, ExportPlan, ExportSpec, ExportTask, EMPTY_TASK_ID, EXPORT_STAGE_ID};
+pub use export::{
+    EmptyExportTask, ExportPlan, ExportSpec, ExportTask, EMPTY_TASK_ID, EXPORT_STAGE_ID,
+};
 pub use protocol::SUPPORTED_READER_FEATURES;
 
 /// Default suffix length read to fetch a Parquet footer in one request.

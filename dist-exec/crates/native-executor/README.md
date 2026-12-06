@@ -2,8 +2,17 @@
 
 The binary serves `GET /healthz` and the Worker-compatible `POST /scan` for both V1 and V2, replying in the task’s version. It requires `LEAF_SHARED_SECRET` and `TABLE_URI_PREFIX`, an absolute `file:///.../`, `s3://bucket/.../`, or `r2://bucket/.../` root. A bucket or filesystem root requires explicit `ALLOW_ROOT_PREFIX=1`. The process must have read access to the configured root. S3 credentials, region, and endpoint come from standard `AWS_*` variables supported by `object_store` (for R2 set `AWS_ENDPOINT`, `AWS_REGION=auto`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`). `ENABLE_TEST_LOCAL_STORE=1` enables `LOCAL_STORE_ROOT` to map an S3 bucket to local files for offline smoke tests. S3 requires `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`; set `ALLOW_AWS_METADATA_CREDENTIALS=1` explicitly to allow the SDK credential chain instead.
 
-`POST /v3/tasks` (contract version 3, internal) runs one `ScanToObjects` Parquet export with the same secret, admission, body, timeout and buffer rules as `/scan`. It answers with the `TaskResultV3` (receipt reference only) and an `x-axon-export-metrics` header. It needs `OUTPUT_URI_PREFIX`, the authorized output root: `file:///…/`, `s3://bucket/…/` or `r2://bucket/…/`. That root must not overlap `TABLE_URI_PREFIX`, and a bucket root needs `ALLOW_OUTPUT_ROOT_PREFIX=1`. Without it the route answers 503 `output_not_configured`.
-- Every task's sink root must lie inside it.
+`POST /v3/tasks` (contract version 3, internal) runs one `ScanToObjects` Parquet export with the same secret, admission, body, timeout and buffer rules as `/scan`. It answers with the `TaskResultV3` (receipt reference only) and an `x-axon-export-metrics` header. It needs `OUTPUT_URI_PREFIX`, the authorized output root: `file:///…/`, `s3://bucket/…/` or `r2://bucket/…/`. That root must not share objects with `TABLE_URI_PREFIX`: `s3://` and `r2://` name the same bucket, and decoded segments are compared. A bucket root needs `ALLOW_OUTPUT_ROOT_PREFIX=1`.
+
+Output errors never stop `/scan`. Without `OUTPUT_URI_PREFIX` the route answers 503 `output_not_configured`. An invalid or overlapping one is logged at startup, and the route answers 503 `invalid_output_config`. Errors are checked in the Worker's order:
+1. credentials (an unreadable one is 401);
+2. configuration;
+3. admission;
+4. body;
+5. JSON and contract version;
+6. identity;
+7. the output.
+- Every task's sink root must lie inside it, with no `_`-prefixed (reserved) segment below it.
 - S3 output uses the `AWS_*` settings. `OUTPUT_AWS_ENDPOINT`, `OUTPUT_AWS_REGION`, `OUTPUT_AWS_ACCESS_KEY_ID`, `OUTPUT_AWS_SECRET_ACCESS_KEY` and `OUTPUT_AWS_ALLOW_HTTP=true` override them for the output store alone, so the output can hold read-write credentials while the tables stay read-only.
 - Writes are create-only (`If-None-Match: *`).
 - With `ENABLE_TEST_LOCAL_STORE=1`, `OUTPUT_LOCAL_STORE_ROOT` maps the output bucket to a local directory.

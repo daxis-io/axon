@@ -10,7 +10,7 @@ Endpoints may carry a base path (for example a gateway's `http://host/leaf-1`): 
 
 `execute_v3(&TaskEnvelopeV3)` posts a contract version 3 task to `/v3/tasks`. It validates the `TaskResultV3` against the envelope it sent (identity and the derived receipt key), caps responses at 64 KiB, and returns the response size and the `x-axon-export-metrics` header. Resends:
 - a `503 busy` was refused at admission, so it is resent unchanged;
-- a transport failure or `503 lease_expired` may leave the first copy's parts behind, so that resend uses a new invocation id (`<invocation>-r<n>`).
+- a transport failure or `503 lease_expired` may leave the first copy's parts behind (or the copy still running), so that resend uses a fresh random invocation id (`fresh_invocation_id`: `r` and 128 random bits). The id is valid whatever the original's length and cannot collide with another caller's invocation on the same fence.
 
 Copies never write the same keys, and the result names the copy that answered.
 

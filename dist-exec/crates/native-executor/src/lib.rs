@@ -330,9 +330,7 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         let output = match (&config.output, &config.output_error) {
             (_, Some(_)) => return error(StatusCode::SERVICE_UNAVAILABLE, "invalid_output_config"),
             (Some(output), None) => output,
-            (None, None) => {
-                return error(StatusCode::SERVICE_UNAVAILABLE, "output_not_configured")
-            }
+            (None, None) => return error(StatusCode::SERVICE_UNAVAILABLE, "output_not_configured"),
         };
         let remaining = config
             .timeout

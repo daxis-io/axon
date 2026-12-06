@@ -539,7 +539,9 @@ fn rows_table(name: &str, rows: &[(i64, String)]) -> std::path::PathBuf {
         vec![
             Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
             Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0 % 7))),
-            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1.as_str()))),
+            Arc::new(StringArray::from_iter_values(
+                rows.iter().map(|r| r.1.as_str()),
+            )),
         ],
     )
     .unwrap();
@@ -547,9 +549,12 @@ fn rows_table(name: &str, rows: &[(i64, String)]) -> std::path::PathBuf {
         .set_max_row_group_row_count(Some(1024))
         .build();
     let file = dir.join("part-0.parquet");
-    let mut writer =
-        parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&file).unwrap(), schema, Some(props))
-            .unwrap();
+    let mut writer = parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&file).unwrap(),
+        schema,
+        Some(props),
+    )
+    .unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let add = serde_json::json!({
@@ -578,7 +583,11 @@ fn partition_only_and_empty_projections_keep_their_rows() {
             columns: vec!["bucket".into()],
         },
     };
-    let outcome = export(&envelope(v2(&task), sink(partitioning), "inv-1"), &io, &store);
+    let outcome = export(
+        &envelope(v2(&task), sink(partitioning), "inv-1"),
+        &io,
+        &store,
+    );
     let (entries, batches) = read_back(&store, &receipt(&outcome));
     assert_eq!(entries.len(), 7);
     // Duplicate-preserving: every row of every bucket comes back.
@@ -587,11 +596,19 @@ fn partition_only_and_empty_projections_keep_their_rows() {
     for entry in &entries {
         let bytes = store.peek(&entry.key).unwrap();
         let schema = inspect_part(&bytes).unwrap();
-        assert_eq!(schema.rows, entry.rows, "the footer records the entry's rows");
+        assert_eq!(
+            schema.rows, entry.rows,
+            "the footer records the entry's rows"
+        );
         let reader =
             parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
                 .unwrap();
-        let names: Vec<_> = reader.schema().fields().iter().map(|f| f.name().clone()).collect();
+        let names: Vec<_> = reader
+            .schema()
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
         assert_eq!(names, ["_axon_rows"]);
         // The inspector compares the footer with the manifest entry.
         let mut wrong = entry.clone();
@@ -605,7 +622,11 @@ fn partition_only_and_empty_projections_keep_their_rows() {
     let mut task = task;
     task.projection.clear();
     let store = new_store();
-    let outcome = export(&envelope(v2(&task), sink(PartitioningSpecV3::single()), "inv-2"), &io, &store);
+    let outcome = export(
+        &envelope(v2(&task), sink(PartitioningSpecV3::single()), "inv-2"),
+        &io,
+        &store,
+    );
     let (entries, batches) = read_back(&store, &receipt(&outcome));
     assert_eq!(total_rows(&batches), 5_000 - 5);
     assert_eq!(entries.iter().map(|e| e.rows).sum::<u64>(), 5_000 - 5);
@@ -616,7 +637,11 @@ fn sink_roots_with_reserved_segments_or_physical_overlap_are_refused() {
     let dir = table_dir("table-with-dv-small");
     let (task, _) = table_task(&dir, &["value"]);
     let store = new_store();
-    for root in ["s3://exports/_control/", "s3://exports/out/_x/", "s3://exports/_y/z/"] {
+    for root in [
+        "s3://exports/_control/",
+        "s3://exports/out/_x/",
+        "s3://exports/_y/z/",
+    ] {
         let mut task = envelope(v2(&task), sink(PartitioningSpecV3::single()), "inv-1");
         if let TaskKindV3::ScanToObjects { sink, .. } = &mut task.task {
             sink.output_root = root.into();
@@ -625,7 +650,10 @@ fn sink_roots_with_reserved_segments_or_physical_overlap_are_refused() {
         let e = error(&export(&task, &reader, &store));
         assert_eq!(e.kind, LeafErrorKindV1::InvalidTask, "{root}");
         assert!(e.message.contains("reserved"), "{root}: {e:?}");
-        assert!(reader.requests().is_empty() && store.keys().is_empty(), "{root}");
+        assert!(
+            reader.requests().is_empty() && store.keys().is_empty(),
+            "{root}"
+        );
     }
     // `r2://` and `s3://` name the same bucket: an output under the table is refused even when
     // the spellings differ (contract validation compares spellings only).

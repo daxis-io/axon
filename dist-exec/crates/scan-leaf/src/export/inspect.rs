@@ -118,7 +118,9 @@ pub fn inspect_part(bytes: &[u8]) -> std::result::Result<PartSchema, String> {
     let file_text = canonical_schema(file_schema.fields(), &[]).map_err(|e| e.to_string())?;
     let expected_text = canonical_schema(&expected, &[]).map_err(|e| e.to_string())?;
     if file_text != expected_text {
-        return Err("the file schema is not the output schema without its partition columns".into());
+        return Err(
+            "the file schema is not the output schema without its partition columns".into(),
+        );
     }
     Ok(PartSchema {
         fingerprint: actual,
@@ -273,9 +275,10 @@ pub fn scalar_column(value: &ScalarV1, field: &Field, n: usize) -> Result<ArrayR
             Arc::new(BinaryArray::from_iter_values(std::iter::repeat_n(b, n)))
         }
         (ScalarV1::Date32(d), DataType::Date32) => Arc::new(Date32Array::from_value(*d, n)),
-        (ScalarV1::TimestampMicros { value, tz }, DataType::Timestamp(TimeUnit::Microsecond, z))
-            if tz.as_deref() == z.as_deref() =>
-        {
+        (
+            ScalarV1::TimestampMicros { value, tz },
+            DataType::Timestamp(TimeUnit::Microsecond, z),
+        ) if tz.as_deref() == z.as_deref() => {
             Arc::new(TimestampMicrosecondArray::from_value(*value, n).with_timezone_opt(z.clone()))
         }
         _ => return Err(mismatch()),
@@ -319,10 +322,17 @@ mod tests {
         );
         assert!(scalar_column(&ScalarV1::Int64(300), &field(DataType::Int8, false), 1).is_err());
         assert!(scalar_column(&ScalarV1::Int64(1), &field(DataType::Utf8, false), 1).is_err());
-        assert!(scalar_column(&ScalarV1::Utf8("1".into()), &field(DataType::Int64, false), 1)
-            .is_err());
+        assert!(scalar_column(
+            &ScalarV1::Utf8("1".into()),
+            &field(DataType::Int64, false),
+            1
+        )
+        .is_err());
         assert!(scalar_column(&ScalarV1::Null, &field(DataType::Utf8, false), 1).is_err());
-        assert_eq!(ok(ScalarV1::Null, field(DataType::Utf8, true)).null_count(), 2);
+        assert_eq!(
+            ok(ScalarV1::Null, field(DataType::Utf8, true)).null_count(),
+            2
+        );
         let dec = |p, s| ScalarV1::Decimal128 {
             value: "12345".into(),
             precision: p,
@@ -344,6 +354,8 @@ mod tests {
         let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
         ok(ts(Some("UTC")), field(utc.clone(), true));
         assert!(scalar_column(&ts(None), &field(utc, true), 1).is_err());
-        assert!(scalar_column(&ScalarV1::Float64(1.0), &field(DataType::Float64, true), 1).is_err());
+        assert!(
+            scalar_column(&ScalarV1::Float64(1.0), &field(DataType::Float64, true), 1).is_err()
+        );
     }
 }

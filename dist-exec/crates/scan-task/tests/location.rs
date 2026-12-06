@@ -413,3 +413,38 @@ fn rejects_control_characters_and_invalid_authorities() {
         assert!(r.resolve_file(&path).is_err(), "{path}");
     }
 }
+
+#[test]
+fn physical_overlap_ignores_the_s3_r2_spelling() {
+    use axon_scan_task::location::TableRoot;
+    let root = |s: &str| TableRoot::parse(s).unwrap();
+    let overlaps = |a: &str, b: &str| root(a).physically_overlaps(&root(b));
+    // The same bucket under either spelling, at or below each other.
+    assert!(overlaps("s3://b/t/", "r2://b/t/out/"));
+    assert!(overlaps("r2://b/t/out/", "s3://b/t/"));
+    assert!(overlaps("s3://b/", "r2://b/x/"));
+    assert!(overlaps("s3://b/t/", "s3://b/t/"));
+    // Decoded segments: `t%20x` is the segment `t x`.
+    assert!(overlaps("s3://b/t%20x/", "r2://b/t x/y/"));
+    // Siblings, other buckets and other stores do not overlap.
+    assert!(!overlaps("s3://b/t/", "r2://b/u/"));
+    assert!(!overlaps("s3://b/t/", "r2://c/t/"));
+    assert!(!overlaps("s3://b/t/", "gs://b/t/"));
+    assert!(!overlaps("s3://b/tt/", "s3://b/t/"));
+    assert!(overlaps("file:///a/b/", "file:///a/b/c/"));
+    // `contains_root` still compares spellings.
+    assert!(!root("s3://b/t/").contains_root(&root("r2://b/t/out/")));
+    // Segments below a root.
+    let (base, below, same, other) = (
+        root("s3://b/x/"),
+        root("s3://b/x/_control/y/"),
+        root("s3://b/x/"),
+        root("s3://b/y/"),
+    );
+    assert_eq!(
+        base.relative_segments(&below),
+        Some(&["_control".to_string(), "y".to_string()][..])
+    );
+    assert_eq!(base.relative_segments(&same), Some(&[][..]));
+    assert_eq!(base.relative_segments(&other), None);
+}

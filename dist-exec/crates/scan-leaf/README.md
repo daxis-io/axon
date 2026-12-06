@@ -291,18 +291,32 @@ pub fn export::decode_part(bytes: Bytes, partition_values: Option<&[ScalarV1]>)
 
 A `ScanToObjects` task with a `ParquetExport` sink runs the embedded version 2 scan through the pipeline above. Rows reach the sink after deletion vectors, logical reconstruction and the residual filter (step 3.4). `RunPartition` and Arrow IPC sinks are `UnsupportedFeature`. `Err(TaskRejectedV3)` (version or identity) is the only non-result. Every other failure is a typed `LeafErrorV1` in the `TaskResultV3`.
 
-- **Before any I/O.** The envelope is validated. The writer is opened, and a sink root outside `authorized` is `InvalidTask`. The output schema's fingerprint must equal the sink's, else `InvalidTask`.
+- **Before any I/O.** The envelope is validated, then `check_sink_root`. A sink root is `InvalidTask` when it is outside `authorized`, has a `_`-prefixed (reserved) segment below it, or shares objects with the table (physical stores compared: `s3://` and `r2://` name the same bucket). The writer is opened. The output schema's fingerprint must equal the sink's, else `InvalidTask`.
 - **Schema fingerprint.** SHA-256 of a hand-built canonical text: output fields in projection order (name, nullability and type, recursively; metadata ignored), then the column-partitioning columns. It does not depend on `serde_json` features, so wasm32 and native agree.
 - **Routing** (`export::encoder`). `Single` uses partition 0. `Hash` is `partition_of(keys, n)` with the group-key reader (integers as Int64, canonical floats), so exports and partitioned aggregates agree. `Columns` assigns task-local ordinals in first-seen order and puts typed `partition_values` in the manifest. The columns leave the part files (Delta style), and a float column is `UnsupportedFeature`. More distinct partitions than `max_parts` is `LimitExceeded`.
-- **Encoding.** One `ArrowWriter` per open partition: plain encoding (dictionaries hold about 3× their output), 64 KiB Snappy pages, one row group per part. Key-value metadata carries `axon.schema_fingerprint`, `axon.output_schema` (Arrow IPC, like `ARROW:schema`) and `axon.partition_columns`.
-- **Memory.** The sink budget is `min(max_buffered_bytes / 2, ExportOptions::max_sink_bytes)`. Open writers (`memory_size()` plus buffer capacity) and the partition index share half of it. The part target is capped at that half, and the other half covers a close, which copies pages into the part buffer. Rows are encoded in slices of at most 1/16 of the budget. Before a slice:
-  - the least recently written writer closes when `max_open_partitions` are open and a new partition arrives;
-  - the largest writer closes while the slice would overflow the writers' half;
-  - a single row larger than that half is `LimitExceeded`.
+- **Encoding.** One `ArrowWriter` per open partition: plain encoding (dictionaries hold about 3× their output), 64 KiB Snappy pages, one row group per part. Key-value metadata carries `axon.schema_fingerprint`, `axon.output_schema` (Arrow IPC, like `ARROW:schema`) and `axon.partition_columns`. A part file always records its rows: when no output column remains in it, it holds one all-null placeholder column, `_axon_rows`.
+- **Memory.** Every allocation is reserved against the task's whole `max_buffered_bytes` before it is made. The reservation counts:
+  - what the task holds outside the encoder: decoder buffers, the retained deletion vector, the decoded batch being encoded, routed pieces not yet written, and a proxy for the manifest page being built (512 bytes per entry until each 1,024-entry page is written);
+  - what the encoder holds;
+  - what it is about to allocate.
 
-  A writer reaching the target closes. Every closed part is written (create-only, through `axon-object-commit`'s writer behind `export/commit.rs`) before more rows are encoded. The sink's held bytes are charged like task state, so every fetch check and `peak_buffered_bytes` include them.
+  A reservation that fails is `LimitExceeded`, before the allocation. The task peak is recorded only at reservations that passed, so `peak_buffered_bytes ≤ max_buffered_bytes`.
+  - Routing runs on zero-copy slices of at most `min(budget / 16, max_part_bytes / 2)` bytes of Arrow memory. Its copies and four bytes a row are reserved first.
+  - Closing a part reserves its output buffer (the row group plus a generous footer bound) first.
+  - An upload reserves the part's copies first (`ExportOptions::upload_copies`: 0 for `object_store`, 2 for the Worker's R2 binding).
+  - Within that, the sink budget is `min(max_buffered_bytes / 2, ExportOptions::max_sink_bytes)`. Open writers (`memory_size()` plus buffer capacity) and the partition index share half of it; the other half covers a close, which copies pages into the part buffer. Before each slice, the least recently written writer closes when `max_open_partitions` are open and a new partition arrives, and the largest writer closes while the slice would overflow the writers' half.
+
+  Every closed part is written (create-only, through `axon-object-commit`'s writer behind `export/commit.rs`) before more rows are encoded.
+- **Part size contract.** `part_target_bytes` is advisory: a writer closes once it holds at least the target, capped at the writers' half. The hard per-part ceiling is `max_part_bytes = min(2 × part_target_bytes, max_bytes, 256 MiB)`, where 256 MiB is the commit protocol's default part read budget.
+  - A writer closes before a slice would take it past the ceiling, and slices are at most half of it.
+  - Every encoded part is checked against the ceiling before it is uploaded.
+  - A part still over it (a single row plus the footer) is `LimitExceeded`.
 - **Caps and time.** `max_parts` and `max_bytes` are enforced before a part is written. A failure leaves no receipt. The budget is `min(scan.deadline_ms, deadline_at_ms - now)`. The clock must read epoch milliseconds (`EpochClock` natively, `Date.now()` in the Worker). It is checked through the scan, before every part write and before the receipt.
-- **Readback.** `inspect_part` recomputes the fingerprint from the embedded schema and checks the file schema is the output schema minus the partition columns. `ParquetPartInspector` implements the commit protocol's `PartInspector`, which acceptance and consumers both use. It decodes only the borrowed footer, so inspecting every part stays cheap. `decode_part` rebuilds partition columns from the typed values.
+- **Readback.**
+  - `inspect_part` decodes only the borrowed footer, with overflow-free bounds: the trailer first, then the `u32` length. It recomputes the fingerprint from the embedded schema, checks the file schema is the output schema minus the partition columns (or the placeholder), and reports the footer's rows (checked against the row groups).
+  - `inspect_entry` also checks the footer's rows against the manifest entry, and partition values against partition columns.
+  - `ParquetPartInspector` implements the commit protocol's `PartInspector`: `schema_fingerprint`, plus the `inspect_entry` hook that acceptance and consumers call.
+  - `decode_part` rebuilds partition columns from the typed values. Each value's variant must match its column exactly: `Int64` narrowed only when it fits, exact decimal precision and scale, exact timestamp zone, and nulls only for nullable columns. The decoded rows must be the footer's.
 - **Metrics** (`ExportMetrics`, out of band): parts, rows, bytes, sink budget, effective part target, peak sink bytes, largest part, budget and open-partition flushes, peak open partitions, and the scan's `LeafMetricsV1`. `header_json` renders them for `x-axon-export-metrics`.
 
 `tests/export.rs` covers:
@@ -310,6 +324,10 @@ A `ScanToObjects` task with a `ParquetExport` sink runs the embedded version 2 s
 - column partitions moved out and rebuilt;
 - hash routing equal to `partition_of`;
 - budget, open-partition and part-target flushes on a 40k-row generated table with an inline DV;
+- partition-only and empty projections keep their rows (placeholder column, footer rows checked against entries);
+- reserved sink segments and `s3://`/`r2://` overlap refused before any I/O;
+- variable-width rows into 64 hash partitions under small budgets: `LimitExceeded` or success, never above the budget;
+- the hard part ceiling: parts within `2 × target`, and a single incompressible row over it `LimitExceeded`;
 - `max_parts` and `max_bytes`, fingerprint mismatch, an unauthorized root, a passed deadline (no I/O) and an unechoable identity;
 - empty output (a receipt with no parts);
 - duplicate invocations converging on identical bytes.

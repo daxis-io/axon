@@ -16,18 +16,27 @@ Keep the native executor behind a trusted Containers Worker or on a private netw
 
 ### Workload 4: manifest-only Parquet export
 
-`run_export(table_uri, request, ExportSpec, ExportOptions, table_store, output, authorized)` plans the export and runs it. It registers the execution and stage in the output `CommitStore`. For each task it grants a fence and dispatches one invocation, in process (`execute_scan_to_objects`) or with `LeafClient::execute_v3` to the pool the task's placement selects. It accepts the receipt and retries `Io`/`Internal` failures at a new fence (`max_retries`). Then it seals and publishes. Any other failure cancels the execution, so a failed export publishes nothing. It returns only a `SealedExport` (execution, plan digest, stage, root, schema fingerprint, seal reference) and an `ExportSummary`:
-- parts, rows and bytes;
+`run_export(table_uri, request, ExportSpec, ExportOptions, table_store, output, authorized)` plans the export and runs it.
+1. **Before starting.** It checks every sink root (authorized, no reserved segment, no overlap with the table) and the placement prerequisites (a native pool).
+2. **Registration.** It registers the execution and stage in the output `CommitStore`.
+3. **Tasks.** For each task it grants a fence and dispatches one invocation, in process (`execute_scan_to_objects`) or with `LeafClient::execute_v3` to the pool the task's placement selects. It accepts the receipt.
+   - It retries `Io`/`Internal` failures, and transient HTTP failures (no complete answer, the call deadline, a 503), at a new fence (`max_retries`).
+   - Permanent client errors (authentication, an invalid answer) are not retried.
+   - A known-empty export's single task is completed by the coordinator with an empty receipt.
+4. **Seal and publish.** It seals and publishes.
+
+Any failure after the execution may have started cancels it, so a failed export publishes nothing. It returns only a `SealedExport` (execution, plan digest, stage, root, schema fingerprint, seal reference) and an `ExportSummary`:
+- accepted winners, parts, rows and bytes, read back from the published seal and verified;
 - placement;
-- attempts, invocations, accepted, refused, dropped and redelivered counts;
+- attempts, invocations, HTTP resends (the client's dispatch history), refused, dropped and redelivered counts;
 - `coordinator_payload_bytes` and `max_result_bytes`;
 - the largest sink peak, part and leaf buffer;
 - per-endpoint receipts, sink peaks and WASM memory.
 
-`ExportFaults` injects concurrent duplicate invocations, duplicate deliveries and lost first answers. `native_every` is a test-only placement override. The commit protocol's coordinator is used only through `src/export/commit.rs`. `read_export` verifies, from contract documents and `get` alone:
-- the execution is `Published` with that seal;
-- seal, receipts and pages (size, SHA-256, identity, derived keys, dense sequences, totals);
-- every part (size, SHA-256, schema fingerprint).
+`ExportFaults` injects concurrent duplicate invocations, duplicate deliveries and lost first answers. `native_every` is a test-only placement override. The commit protocol's coordinator is used only through `src/export/commit.rs`. `read_export` verifies, from contract documents and bounded `get` alone, every derived key checked before it is read:
+- the execution record is valid, of this execution and plan digest, and `Published` with that seal;
+- seal, receipts and pages (size, SHA-256, identity, derived keys, dense sequences, totals with checked arithmetic). Each verified page's parts are visited as the page is read, one page held at a time (`max_entries_held`, `max_page_bytes`);
+- every part (size, SHA-256, schema fingerprint, footer rows against the entry, partition values against the columns).
 
 `tests/export_oracle.rs` reads every manifest part back and compares the union as a duplicate-preserving multiset with Kernel `Scan::execute` + DataFusion SQL. Cases:
 - plain, split DVs (`multi-rg-dv` with `split_files > 0`), column mapping name and id, the v2-checkpoint table;
@@ -35,8 +44,15 @@ Keep the native executor behind a trusted Containers Worker or on a private netw
 - empty output: a stage with zero parts is sealed and published;
 - `max_parts`, `max_bytes` and too many column partitions: typed `LimitExceeded`, the execution `Cancelled`, no seal;
 - duplicate invocations, duplicate deliveries and lost answers: exactly one accepted receipt per task, every losing receipt present but invisible, no duplicate rows;
-- flat coordinator payload: 32× the rows leave the largest result within 16 bytes;
-- three native executors over HTTP writing to one shared store.
+- flat coordinator payload: 32× the rows leave the largest result within 16 bytes, and readback holds one page of metadata;
+- three native executors over HTTP writing to one shared store;
+- a projection of only the partition column (placeholder parts, duplicate-preserving rows);
+- typed partition values compared with types and NULL markers: NULL vs `""`, special characters, binary, decimal(10,3), timestamp UTC, date, int;
+- empty table and fully pruned predicate: one known-empty task, sealed and published with zero rows;
+- a task over two manifest pages read back with at most 1,024 entries held, and mismatched references rejected;
+- hash exports read through `SealedInput::open_published` agree with `read_export`;
+- a missing native pool and a reserved output segment fail before the execution starts;
+- a 401 is not retried at a new fence, and the execution is cancelled.
 
 `examples/qualify.rs` workload 4 prints parts, rows, bytes, peak sink buffer, coordinator payload bytes and wall time for column (`bucket`) and hash (`key`) partitioning. `--export-memory-rows N` adds the part-memory measurement at the 4 MiB and 32 MiB targets.
 

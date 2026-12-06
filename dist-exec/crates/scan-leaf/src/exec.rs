@@ -1191,7 +1191,10 @@ impl ExportSink<'_> {
         self.bytes += size;
         self.writer.write_part(part).await?;
         // The writer buffers one manifest page of 1,024 entries before writing it.
-        self.manifest = if self.parts % axon_scan_task::v3::MAX_PAGE_ENTRIES_V3 as u64 == 0 {
+        self.manifest = if self
+            .parts
+            .is_multiple_of(axon_scan_task::v3::MAX_PAGE_ENTRIES_V3 as u64)
+        {
             0
         } else {
             self.manifest.saturating_add(entry)

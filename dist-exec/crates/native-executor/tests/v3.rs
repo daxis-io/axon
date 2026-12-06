@@ -228,4 +228,104 @@ async fn routes_versions_and_configuration_fail_closed() {
     assert!(validate_output_prefix("s3://tables/", "s3://tables/t/", true).is_none());
     assert!(validate_output_prefix("s3://exports/", "s3://tables/t/", false).is_none());
     assert!(validate_output_prefix("s3://exports/", "s3://tables/t/", true).is_some());
+    // `r2://` and `s3://` name the same bucket.
+    assert!(validate_output_prefix("r2://tables/t/out/", "s3://tables/t/", false).is_none());
+    assert!(validate_output_prefix("r2://tables/u/", "s3://tables/t/", false).is_some());
+}
+
+#[tokio::test]
+async fn ambiguous_resends_use_fresh_bounded_invocation_ids() {
+    let store = Arc::new(MemoryCommitStore::new(Arc::new(
+        axon_object_commit::ManualClock::new(1),
+    )));
+    let (url, server) = serve(config(Some(store.clone()))).await;
+    // The first endpoint refuses connections: the resend goes to the live one with a fresh id,
+    // valid even though the original id has the maximum length.
+    let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = format!("http://{}", unused.local_addr().unwrap());
+    drop(unused);
+    let client =
+        axon_leaf_client::LeafClient::new(vec![closed, url.clone()], SECRET.into(), 1).unwrap();
+    let long = "i".repeat(128);
+    let task = envelope("s3://exports/out/q/", &long);
+    task.identity.validate().unwrap();
+    let (response, dispatches) = client.execute_v3(&task).await.unwrap();
+    assert_eq!(dispatches.len(), 2, "one transport failure, one resend");
+    let id = &response.result.identity.invocation_id;
+    assert_ne!(id, &long);
+    assert!(id.starts_with('r') && id.len() == 33, "{id}");
+    response.result.identity.validate().unwrap();
+    assert!(response.result.outcome.is_ok());
+    // Fresh ids never repeat.
+    let ids: std::collections::BTreeSet<String> = (0..64)
+        .map(|_| axon_leaf_client::fresh_invocation_id().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 64);
+
+    // Concurrent invocations of one fence write disjoint keys and both complete.
+    let direct = axon_leaf_client::LeafClient::new(vec![url], SECRET.into(), 2).unwrap();
+    let (first, second) = (
+        envelope("s3://exports/out/c/", "inv-a"),
+        envelope("s3://exports/out/c/", "inv-b"),
+    );
+    let (a, b) = tokio::join!(direct.execute_v3(&first), direct.execute_v3(&second));
+    let key = |r: &axon_leaf_client::V3Response| match &r.result.outcome {
+        Ok(TaskOutputV3::ObjectsWritten { receipt }) => receipt.receipt.key.clone(),
+        other => panic!("{other:?}"),
+    };
+    let (a, b) = (a.unwrap().0, b.unwrap().0);
+    assert_ne!(key(&a), key(&b));
+    server.abort();
+}
+
+#[tokio::test]
+async fn an_unusable_output_disables_only_the_v3_route() {
+    let mut config = config(None);
+    config.output_error = Some("OUTPUT_URI_PREFIX overlaps TABLE_URI_PREFIX".into());
+    let (url, server) = serve(config).await;
+    let v3 = serde_json::to_string(&envelope("s3://exports/out/q/", "inv-1")).unwrap();
+    let (status, _, body) = post(&url, "/v3/tasks", v3).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("invalid_output_config"))
+    );
+    // /scan keeps serving.
+    let client = axon_leaf_client::LeafClient::new(vec![url.clone()], SECRET.into(), 1).unwrap();
+    let mut scan_task: axon_scan_task::ScanTaskV1 =
+        serde_json::from_str(include_str!("data/table-with-dv-small.json")).unwrap();
+    let v2 = scan();
+    scan_task.table = v2.table;
+    scan_task.files = v2.files;
+    assert!(client.execute(&scan_task).await.unwrap().outcome.is_ok());
+    // Version and identity are checked before the output, as on the Worker.
+    let (status, _, body) = post(
+        &url,
+        "/v3/tasks",
+        include_str!("data/table-with-dv-small.json").into(),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("unsupported_contract_version"))
+    );
+    let mut bad = envelope("s3://exports/out/q/", "inv-1");
+    bad.identity.invocation_id = "_reserved".into();
+    let (status, _, body) = post(&url, "/v3/tasks", serde_json::to_string(&bad).unwrap()).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (400, Some("invalid_task_identity"))
+    );
+    // An unreadable credential is a failed authentication, as on the Worker.
+    let response = reqwest::Client::new()
+        .post(format!("{url}/v3/tasks"))
+        .header(
+            "x-leaf-shared-secret",
+            reqwest::header::HeaderValue::from_bytes(b"\xff").unwrap(),
+        )
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+    server.abort();
 }

@@ -544,8 +544,9 @@ fn decode_result(task: &ScanTask, body: &[u8]) -> Result<LeafResult, ClientError
 /// caller's invocation on the same fence.
 pub fn fresh_invocation_id() -> Result<String, ClientError> {
     let mut random = [0u8; 16];
-    getrandom::fill(&mut random)
-        .map_err(|e| ClientError::InvalidResult(format!("no randomness for an invocation id: {e}")))?;
+    getrandom::fill(&mut random).map_err(|e| {
+        ClientError::InvalidResult(format!("no randomness for an invocation id: {e}"))
+    })?;
     let mut id = String::with_capacity(33);
     id.push('r');
     for b in random {

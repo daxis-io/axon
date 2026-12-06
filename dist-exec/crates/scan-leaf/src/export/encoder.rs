@@ -190,9 +190,9 @@ impl Encoder {
         limits: EncoderLimits,
     ) -> Result<Self> {
         let index = |name: &String| {
-            output
-                .index_of(name)
-                .map_err(|_| LeafError::invalid(format!("partition column {name} is not projected")))
+            output.index_of(name).map_err(|_| {
+                LeafError::invalid(format!("partition column {name} is not projected"))
+            })
         };
         let (router, moved) = match &partitioning.scheme {
             PartitionSchemeV3::Single => (Router::Single, Vec::new()),
@@ -350,9 +350,7 @@ impl Encoder {
     /// Refuses an allocation of `incoming` bytes that would take the task past its limit, and
     /// records the task's peak when it fits.
     fn reserve(&mut self, what: &str, outside: u64, incoming: u64) -> Result<()> {
-        let total = outside
-            .saturating_add(self.held())
-            .saturating_add(incoming);
+        let total = outside.saturating_add(self.held()).saturating_add(incoming);
         if total > self.limits.task_limit {
             return Err(LeafError::limit(format!(
                 "{what} needs {incoming} bytes; holding {} in the sink and {outside} outside it \
@@ -556,10 +554,8 @@ impl Encoder {
             }
         }
         let over_writers = self.held().saturating_add(incoming) > self.writer_budget();
-        let over_task = outside
-            .saturating_add(self.held())
-            .saturating_add(incoming)
-            > self.limits.task_limit;
+        let over_task =
+            outside.saturating_add(self.held()).saturating_add(incoming) > self.limits.task_limit;
         if over_writers || over_task {
             let largest = self
                 .open

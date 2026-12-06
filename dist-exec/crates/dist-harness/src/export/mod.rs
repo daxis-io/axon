@@ -563,8 +563,7 @@ pub async fn run_export(
             summary.max_result_bytes = summary.max_result_bytes.max(report.max_result_bytes);
             summary.peak_sink_bytes = summary.peak_sink_bytes.max(report.peak_sink_bytes);
             summary.max_part_bytes = summary.max_part_bytes.max(report.max_part_bytes);
-            summary.peak_task_buffered =
-                summary.peak_task_buffered.max(report.peak_task_buffered);
+            summary.peak_task_buffered = summary.peak_task_buffered.max(report.peak_task_buffered);
             for (url, e) in report.endpoints {
                 let total = summary.endpoints.entry(url).or_default();
                 total.receipts += e.receipts;

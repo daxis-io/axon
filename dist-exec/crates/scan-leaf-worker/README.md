@@ -13,10 +13,23 @@ The gate relies on worker-build's default panic recovery to replace a trapped WA
 `POST /v3/tasks` (contract version 3, internal) runs one `ScanToObjects` task with a Parquet export sink. Secret, admission, body limit, lease and buffer clamping are those of `/scan`. Version 1 and 2 bodies are `unsupported_contract_version` there, and version 3 bodies stay `unsupported_contract_version` on `/scan`.
 
 Configure the output separately:
-- `OUTPUT_URI_PREFIX`: an `s3://` or `r2://` bucket prefix with the same syntax rules as `TABLE_URI_PREFIX`. Neither prefix may contain the other.
+- `OUTPUT_URI_PREFIX`: an `s3://` or `r2://` bucket prefix with the same syntax rules as `TABLE_URI_PREFIX`. It may not share objects with `TABLE_URI_PREFIX`: `s3://` and `r2://` with the same bucket are one store, and decoded segments are compared.
 - an R2 binding `OUTPUT` for that bucket. Object keys are the once-decoded paths below the bucket.
 
-Without both, the route answers 503 `output_not_configured`. Every sink root must lie inside `OUTPUT_URI_PREFIX`; otherwise the result is `InvalidTask` and nothing is written. `R2CommitStore` maps create-only writes to `put(…, { onlyIf: { etagDoesNotMatch: "*" } })` and compare-and-swap to `onlyIf: { etagMatches }`. A part is one known-length `put` of at most the part target (4 MiB by default). The answer is the `TaskResultV3`: the receipt reference, never rows. `x-axon-export-metrics` reports the sink's peak, part sizes and `wasm_memory_bytes`, the WASM linear memory after the task (it only grows, so it is the isolate's high-water mark). In `e2e-fanout.sh`, 4 MiB parts leave it at 15.0–15.6 MiB.
+Errors are checked in this order, the same as the native executor's:
+1. credentials;
+2. configuration;
+3. admission;
+4. body;
+5. JSON and contract version;
+6. identity (`invalid_task_identity`);
+7. the output: 503 `output_not_configured` without `OUTPUT_URI_PREFIX` or the binding, 503 `invalid_output_config` for an unusable prefix.
+
+Every sink root must lie inside `OUTPUT_URI_PREFIX`, with no `_`-prefixed (reserved) segment below it; otherwise the result is `InvalidTask` and nothing is written. `R2CommitStore`:
+- maps create-only writes to `put(…, { onlyIf: { etagDoesNotMatch: "*" } })` and compare-and-swap to `onlyIf: { etagMatches }`;
+- refuses an object larger than a read's limit from its metadata, without reading the body.
+
+**Part size.** A part is one known-length `put`. `part_target_bytes` (4 MiB by default) is advisory. The hard per-part ceiling is `min(2 × part_target_bytes, max_bytes, 256 MiB)`, checked on the encoded part before upload; a single row that cannot fit is `LimitExceeded`. The upload's two copies are reserved against the task's buffer budget before it starts: the Rust buffer handed to the binding and the binding's JavaScript copy. The answer is the `TaskResultV3`: the receipt reference, never rows. `x-axon-export-metrics` reports the sink's peak, part sizes and `wasm_memory_bytes`, the WASM linear memory after the task (it only grows, so it is the isolate's high-water mark). In `e2e-fanout.sh`, 4 MiB parts leave it at 15.0–15.6 MiB.
 
 For local testing, install Rust 1.95, wasm32-unknown-unknown, clang for wasm, worker-build 0.9.0, wasm-bindgen-cli 0.2.130, and Node, then run `npm ci` and `scripts/smoke.sh`. On macOS export `CC_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/clang` and `AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar`. The smoke test uses wrangler local R2 and needs no Cloudflare account; it runs the existing split-DV fixture generator test and deletes its own temporary data. It also runs global and grouped version 2 `COUNT(DISTINCT)` tasks with 4 output partitions and checks the partitioned results. `release-worker` is a workspace profile because Cargo profiles are workspace-wide.
 

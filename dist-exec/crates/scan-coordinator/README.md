@@ -121,5 +121,7 @@ itself cannot read are rejected while the snapshot is built and are reported the
 - the immutable `stage_plan()`;
 - `envelope(index, fence, invocation, deadline_at_ms)` for each dispatched copy (its scan's `attempt` is the fence).
 
-Every envelope and the stage plan are validated at planning: ids, an output root not overlapping the table, partition columns projected. A snapshot that selects no files is refused (`nothing to export`).
+Every envelope and the stage plan are validated at planning: ids, partition columns projected, and an output root sharing no objects with the table. Roots are compared by physical store (`s3://` and `r2://` name the same bucket) and decoded segments.
+
+The output schema and fingerprint come from `ScanPlan::template` (the table, schemas and residual filter every task shares). They are known even when the snapshot selects no files, as for an empty table or a predicate that prunes every file. Such a plan has no scan tasks and one known-empty task, `EmptyExportTask` (`empty`). The coordinator completes it with an empty receipt, so the export still seals and publishes a verified zero-row result.
 

@@ -347,12 +347,13 @@ pub(crate) async fn read_part<S: CommitStore + ?Sized>(
         checksum: entry.checksum.clone(),
     };
     let bytes = fetch(store, retries, "part", &object, budget).await?;
-    let actual = inspector
-        .inspect_entry(entry, &bytes)
-        .map_err(|message| VerifyError::Uninspectable {
-            key: entry.key.clone(),
-            message,
-        })?;
+    let actual =
+        inspector
+            .inspect_entry(entry, &bytes)
+            .map_err(|message| VerifyError::Uninspectable {
+                key: entry.key.clone(),
+                message,
+            })?;
     if actual != schema_fingerprint {
         return Err(VerifyError::SchemaMismatch {
             what: "part",

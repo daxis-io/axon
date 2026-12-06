@@ -6,8 +6,8 @@ use axon_object_commit::{
     AttemptWriter, CommitStore, CoordError, Coordinator, CoordinatorOptions, WriterOptions,
 };
 use axon_scan_task::v3::{
-    CompletionReceiptRefV3, ExecutionStateV3, ObjectRefV3, OutputRootV3, SealTotalsV3,
-    SinkSpecV3, StagePlanV3, StageSealV3, TaskIdentityV3, MAX_STAGE_OUTCOME_BYTES_V3,
+    CompletionReceiptRefV3, ExecutionStateV3, ObjectRefV3, OutputRootV3, SealTotalsV3, SinkSpecV3,
+    StagePlanV3, StageSealV3, TaskIdentityV3, MAX_STAGE_OUTCOME_BYTES_V3,
 };
 
 /// Wall-clock milliseconds since the Unix epoch, for leases and the execution deadline.
@@ -47,8 +47,7 @@ impl<'a> Commit<'a> {
         lease_ms: u64,
     ) -> Self {
         // Unique among live coordinators on any host: every fence grant is identified by it.
-        let mut options =
-            CoordinatorOptions::new(axon_object_commit::native::random_instance_id());
+        let mut options = CoordinatorOptions::new(axon_object_commit::native::random_instance_id());
         options.lease_ms = lease_ms;
         Self {
             inner: Coordinator::new(store, root, clock, inspector, options),

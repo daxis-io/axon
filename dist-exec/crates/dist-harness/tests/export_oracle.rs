@@ -512,6 +512,11 @@ async fn coordinator_payload_stays_flat_as_output_grows() {
             oracle(&uri, "SELECT id, payload FROM t").await
         );
         assert_bounded(&got.summary);
+        // Metadata the readback held at once: one page, whatever the output.
+        let totals = read_export(out.0.as_ref(), &got.sealed, &out.1, |_| Ok(()))
+            .await
+            .unwrap();
+        assert!(totals.max_entries_held <= 1_024 && totals.max_page_bytes <= 8 << 20);
         measured.push(got.summary);
     }
     let (small, large) = (&measured[0], &measured[1]);
@@ -600,4 +605,512 @@ async fn http_executors_write_to_one_shared_output_store() {
         assert!(stats.receipts > 0 && stats.peak_sink_bytes > 0);
     }
     assert_bounded(&got.summary);
+}
+
+/// Rows rendered with their types: nulls are `NULL`, strings and binaries are quoted and
+/// escaped, so `NULL` and `""` (and special characters) stay distinct, unlike display strings.
+fn typed_rows(batches: &[RecordBatch]) -> Vec<Vec<String>> {
+    use arrow_array::cast::AsArray;
+    use arrow_schema::DataType;
+    let mut out = Vec::new();
+    for batch in batches {
+        for row in 0..batch.num_rows() {
+            out.push(
+                batch
+                    .columns()
+                    .iter()
+                    .map(|c| {
+                        if c.is_null(row) {
+                            return "NULL".to_string();
+                        }
+                        match c.data_type() {
+                            DataType::Utf8 => format!("{:?}", c.as_string::<i32>().value(row)),
+                            DataType::Binary => format!("{:?}", c.as_binary::<i32>().value(row)),
+                            t => format!(
+                                "{t}:{}",
+                                arrow_cast::display::array_value_to_string(c.as_ref(), row)
+                                    .unwrap()
+                            ),
+                        }
+                    })
+                    .collect(),
+            );
+        }
+    }
+    out.sort();
+    out
+}
+
+fn types(batches: &[RecordBatch]) -> Vec<arrow_schema::DataType> {
+    batches[0]
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.data_type().clone())
+        .collect()
+}
+
+/// A table whose columns exercise typed partition values: strings with NULL, "", separators,
+/// percent signs and non-ASCII; binary; decimal(10,3); timestamp (UTC); date; int.
+fn typed_table() -> (tempfile::TempDir, String) {
+    use arrow_array::{
+        BinaryArray, Date32Array, Decimal128Array, Int32Array, StringArray,
+        TimestampMicrosecondArray,
+    };
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    let dir = tempfile::tempdir().unwrap();
+    let uri = format!("file://{}/", dir.path().canonicalize().unwrap().display());
+    std::fs::create_dir_all(dir.path().join("_delta_log")).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("s", DataType::Utf8, true),
+        Field::new("b", DataType::Binary, true),
+        Field::new("d", DataType::Decimal128(10, 3), true),
+        Field::new(
+            "t",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            true,
+        ),
+        Field::new("day", DataType::Date32, true),
+        Field::new("n", DataType::Int32, true),
+    ]));
+    let strings = [
+        None,
+        Some(""),
+        Some("a/b=c %2F"),
+        Some("ünï code"),
+        Some(""),
+        None,
+    ];
+    let n = 60;
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(StringArray::from_iter((0..n).map(|i| strings[i % 6]))),
+            Arc::new(BinaryArray::from_iter((0..n).map(|i| match i % 4 {
+                0 => None,
+                1 => Some(&b""[..]),
+                2 => Some(&b"\x00\xff/="[..]),
+                _ => Some(&b"bin"[..]),
+            }))),
+            Arc::new(
+                Decimal128Array::from_iter(
+                    (0..n).map(|i| (i % 5 != 0).then_some((i as i128 % 7) * 1_001 - 2_500)),
+                )
+                .with_precision_and_scale(10, 3)
+                .unwrap(),
+            ),
+            Arc::new(
+                TimestampMicrosecondArray::from_iter(
+                    (0..n).map(|i| (i % 7 != 0).then_some((i as i64 % 3) * 86_400_000_000 - 1)),
+                )
+                .with_timezone("UTC"),
+            ),
+            Arc::new(Date32Array::from_iter(
+                (0..n).map(|i| (i % 9 != 0).then_some(i as i32 % 4 - 1)),
+            )),
+            Arc::new(Int32Array::from_iter(
+                (0..n).map(|i| (i % 8 != 0).then_some(i as i32)),
+            )),
+        ],
+    )
+    .unwrap();
+    let path = dir.path().join("part-0.parquet");
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&path).unwrap(), schema, None)
+            .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let schema_json = serde_json::json!({"type":"struct","fields":[
+        {"name":"s","type":"string","nullable":true,"metadata":{}},
+        {"name":"b","type":"binary","nullable":true,"metadata":{}},
+        {"name":"d","type":"decimal(10,3)","nullable":true,"metadata":{}},
+        {"name":"t","type":"timestamp","nullable":true,"metadata":{}},
+        {"name":"day","type":"date","nullable":true,"metadata":{}},
+        {"name":"n","type":"integer","nullable":true,"metadata":{}}]})
+    .to_string();
+    let actions = [
+        serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2}}),
+        serde_json::json!({"metaData":{"id":"typed","format":{"provider":"parquet","options":{}},"schemaString":schema_json,"partitionColumns":[],"configuration":{}}}),
+        serde_json::json!({"add":{"path":"part-0.parquet","partitionValues":{},"size":std::fs::metadata(&path).unwrap().len(),"modificationTime":0,"dataChange":true,"stats":serde_json::json!({"numRecords":n}).to_string()}}),
+    ];
+    std::fs::write(
+        dir.path().join("_delta_log/00000000000000000000.json"),
+        actions
+            .iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    (dir, uri)
+}
+
+/// An empty table: metadata, no files.
+fn empty_table() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = format!("file://{}/", dir.path().canonicalize().unwrap().display());
+    std::fs::create_dir_all(dir.path().join("_delta_log")).unwrap();
+    let schema_json = serde_json::json!({"type":"struct","fields":[
+        {"name":"id","type":"long","nullable":true,"metadata":{}},
+        {"name":"v","type":"string","nullable":true,"metadata":{}}]})
+    .to_string();
+    let actions = [
+        serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2}}),
+        serde_json::json!({"metaData":{"id":"empty","format":{"provider":"parquet","options":{}},"schemaString":schema_json,"partitionColumns":[],"configuration":{}}}),
+    ];
+    std::fs::write(
+        dir.path().join("_delta_log/00000000000000000000.json"),
+        actions
+            .iter()
+            .map(|a| a.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    (dir, uri)
+}
+
+#[tokio::test]
+async fn typed_partition_values_round_trip_exactly() {
+    let (_dir, uri) = typed_table();
+    let all = ["s", "b", "d", "t", "day", "n"];
+    let expected_batches = {
+        let url = delta_kernel::try_parse_uri(&uri).unwrap();
+        let engine = Arc::new(DefaultEngineBuilder::new(store_from_url(&url).unwrap()).build());
+        let snapshot = Snapshot::builder_for(&uri).build(engine.as_ref()).unwrap();
+        let batches: Vec<RecordBatch> = snapshot
+            .scan_builder()
+            .build()
+            .unwrap()
+            .execute(engine)
+            .unwrap()
+            .map(|d| RecordBatch::from(*ArrowEngineData::try_from_engine_data(d.unwrap()).unwrap()))
+            .collect();
+        let context = SessionContext::new();
+        context
+            .register_table(
+                "t",
+                Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap()),
+            )
+            .unwrap();
+        context
+            .sql("SELECT s, b, d, t, day, n FROM t")
+            .await
+            .unwrap()
+            .collect()
+            .await
+            .unwrap()
+    };
+    // Display strings cannot tell NULL from "": the typed rendering can, and the table has both.
+    let typed = typed_rows(&expected_batches);
+    assert!(typed.iter().any(|r| r[0] == "NULL") && typed.iter().any(|r| r[0] == "\"\""));
+    assert!(typed.iter().any(|r| r[1] == "NULL") && typed.iter().any(|r| r[1] == "[]"));
+    for column in all {
+        let out = output();
+        let got = export(
+            &uri,
+            request(&format!("typed-{column}"), &all, None),
+            spec(&format!("typed-{column}"), columns(&[column])),
+            ExportOptions::default(),
+            &out,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{column}: {e}"));
+        assert_eq!(types(&got.batches), types(&expected_batches), "{column}");
+        assert_eq!(
+            typed_rows(&got.batches),
+            typed_rows(&expected_batches),
+            "{column}"
+        );
+        let values: std::collections::BTreeSet<String> = got
+            .parts
+            .iter()
+            .map(|p| format!("{:?}", p.entry.partition_values))
+            .collect();
+        assert!(values.len() > 2, "{column}: {values:?}");
+    }
+}
+
+#[tokio::test]
+async fn partition_only_projection_keeps_every_row() {
+    // Projecting only the partition column: the parts hold the row placeholder, and the
+    // duplicate-preserving multiset of rows is the oracle's.
+    let (_dir, uri) = generated(400);
+    let out = output();
+    let got = export(
+        &uri,
+        request("bucket-only", &["bucket"], None),
+        spec("bucket-only", columns(&["bucket"])),
+        ExportOptions::default(),
+        &out,
+    )
+    .await
+    .unwrap();
+    let expected = oracle(&uri, "SELECT bucket FROM t").await;
+    assert_eq!(qualify_support::rows(&got.batches), expected);
+    assert_eq!(got.summary.rows as usize, expected.len());
+    assert!(expected.len() > 16, "duplicates are preserved");
+}
+
+#[tokio::test]
+async fn empty_and_fully_pruned_inputs_publish_verified_empty_exports() {
+    use delta_kernel::expressions::{Expression, Scalar};
+    let (_dir, empty_uri) = empty_table();
+    let out = output();
+    let got = export(
+        &empty_uri,
+        request("empty-table", &["id", "v"], None),
+        spec("empty-table", PartitioningSpecV3::single()),
+        ExportOptions::default(),
+        &out,
+    )
+    .await
+    .unwrap();
+    assert_eq!((got.summary.tasks, got.summary.accepted), (1, 1));
+    assert_eq!((got.summary.parts, got.summary.rows), (0, 0));
+    assert!(got.parts.is_empty());
+
+    // Statistics prune every file of the table.
+    let uri = fixture("table-with-dv-small");
+    let predicate = Predicate::gt(
+        Expression::column(["value"]),
+        Expression::Literal(Scalar::Integer(1_000_000)),
+    );
+    let mut req = request("pruned", &["value"], Some(predicate));
+    let plan = axon_scan_coordinator::plan_scan(&uri, req.clone())
+        .await
+        .unwrap();
+    assert!(plan.tasks.is_empty(), "every file is pruned");
+    req.query_id = "pruned".into();
+    let out = output();
+    let got = export(
+        &uri,
+        req,
+        spec("pruned", hash("value", 4)),
+        ExportOptions::default(),
+        &out,
+    )
+    .await
+    .unwrap();
+    assert_eq!((got.summary.tasks, got.summary.rows), (1, 0));
+    assert!(oracle(&uri, "SELECT value FROM t WHERE value > 1000000")
+        .await
+        .is_empty());
+}
+
+#[tokio::test]
+async fn readback_is_page_bounded_and_rejects_mismatched_references() {
+    // One task writing over two pages of parts (column partitions by id).
+    let (_dir, uri) = generated(1_100);
+    let mut req = request("pages", &["id", "item"], None);
+    req.target_task_bytes = u64::MAX;
+    let mut s = spec("pages", columns(&["id"]));
+    s.limits.max_parts = 100_000;
+    s.limits.max_open_partitions = 4;
+    let out = output();
+    let got = export(&uri, req, s, ExportOptions::default(), &out)
+        .await
+        .unwrap();
+    assert!(got.summary.parts > 1_024);
+    let totals = read_export(out.0.as_ref(), &got.sealed, &out.1, |_| Ok(()))
+        .await
+        .unwrap();
+    assert!(totals.pages >= 2, "{totals:?}");
+    assert!(totals.max_entries_held <= 1_024, "{totals:?}");
+    assert!(totals.max_page_bytes <= 8 << 20, "{totals:?}");
+
+    // Mismatched references fail before anything else is read.
+    let mut wrong = got.sealed.clone();
+    wrong.plan_digest = "f".repeat(64);
+    assert!(read_export(out.0.as_ref(), &wrong, &out.1, |_| Ok(()))
+        .await
+        .is_err());
+    let mut wrong = got.sealed.clone();
+    wrong.seal.key = format!("{}x", wrong.seal.key);
+    let error = read_export(out.0.as_ref(), &wrong, &out.1, |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("not published") || error.contains("derived"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn hash_exports_agree_with_the_published_consumer() {
+    // Cross-check: each hash partition read through the commit protocol's published consumer
+    // holds exactly the rows read_export finds in that partition.
+    use axon_object_commit::{ConsumerOptions, SealedInput};
+    let (_dir, uri) = generated(400);
+    let out = output();
+    let got = export(
+        &uri,
+        request("consumer", &["id", "key"], None),
+        spec("consumer", hash("key", 4)),
+        ExportOptions::default(),
+        &out,
+    )
+    .await
+    .unwrap();
+    let _ = ConsumerOptions::default();
+    let root = OutputRootV3::parse(&got.sealed.output_root).unwrap();
+    let inspector = axon_scan_leaf::export::ParquetPartInspector;
+    let mut consumed = Vec::new();
+    for partition in 0..4 {
+        let input = SealedInput::open_published(
+            out.0.as_ref(),
+            &root,
+            &got.sealed.execution_id,
+            &got.sealed.plan_digest,
+            &got.sealed.schema_fingerprint,
+            partition,
+            &out.1,
+        )
+        .await
+        .unwrap();
+        let mut cursor = input.parts();
+        while let Some(part) = cursor.next().await.unwrap() {
+            let bytes = input.read_part(&part, &inspector).await.unwrap();
+            let (_, batches) = decode_part(bytes, None).unwrap();
+            consumed.extend(batches);
+        }
+    }
+    assert_eq!(
+        qualify_support::rows(&consumed),
+        qualify_support::rows(&got.batches)
+    );
+}
+
+#[tokio::test]
+async fn prerequisites_and_reserved_roots_fail_before_the_execution_starts() {
+    let (_dir, uri) = generated(200);
+    let record = |out: &(Arc<dyn CommitStore>, OutputRootV3), case: &str, execution: &str| {
+        let root = OutputRootV3::parse(&format!("{AUTHORIZED}{case}/")).unwrap();
+        let key = root.execution_record(execution).unwrap().object_key;
+        let store = out.0.clone();
+        async move { store.get(&key, 1 << 20).await.unwrap() }
+    };
+    // A native placement without a native pool.
+    let leaf_pool =
+        Arc::new(LeafClient::new(vec!["http://127.0.0.1:9".into()], SECRET.into(), 1).unwrap());
+    let options = ExportOptions {
+        executor: Executor::Http {
+            leaf_pool,
+            native_pool: None,
+        },
+        native_every: Some(1),
+        ..ExportOptions::default()
+    };
+    let out = output();
+    let error = export(
+        &uri,
+        request("no-pool", &["id"], None),
+        spec("no-pool", PartitioningSpecV3::single()),
+        options,
+        &out,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(error, ExportError::MissingNativePool), "{error}");
+    assert!(
+        record(&out, "no-pool", "no-pool").await.is_none(),
+        "never started"
+    );
+
+    // A reserved segment below the authorized root.
+    let out = output();
+    let error = export(
+        &uri,
+        request("reserved", &["id"], None),
+        ExportSpec::new(
+            format!("{AUTHORIZED}_control/"),
+            PartitioningSpecV3::single(),
+        ),
+        ExportOptions::default(),
+        &out,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, ExportError::Plan(m) if m.contains("reserved")),
+        "{error}"
+    );
+    assert!(out.0.list("").await.unwrap().is_empty(), "nothing written");
+}
+
+#[tokio::test]
+async fn permanent_http_errors_are_not_retried_at_a_new_fence() {
+    use axon_native_executor::{app, Config, OutputConfig};
+    let (_dir, uri) = generated(200);
+    let (store, authorized) = output();
+    let prefix = {
+        let path = uri.trim_end_matches('/');
+        format!("{}/", &path[..path.rfind('/').unwrap()])
+    };
+    let mut config = Config::new(
+        SECRET.into(),
+        axon_scan_leaf::ObjectStoreRangeReader::local(),
+        prefix,
+    );
+    config.output = Some(OutputConfig {
+        root: authorized.clone(),
+        store: store.clone(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app(Arc::new(config))).into_future());
+    let wrong = Arc::new(LeafClient::new(vec![url], "wrong-secret".into(), 1).unwrap());
+    let options = ExportOptions {
+        executor: Executor::Http {
+            leaf_pool: wrong,
+            native_pool: None,
+        },
+        max_concurrency: 1,
+        ..ExportOptions::default()
+    };
+    let out = (store.clone(), authorized);
+    let req = request("auth", &["id"], None);
+    let first = axon_scan_coordinator::plan_scan(&uri, req.clone())
+        .await
+        .unwrap()
+        .tasks[0]
+        .task
+        .task_id()
+        .to_string();
+    let error = export(
+        &uri,
+        req,
+        spec("auth", PartitioningSpecV3::single()),
+        options,
+        &out,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(
+            &error,
+            ExportError::Http(axon_leaf_client::ClientError::Http { status: 401, .. })
+        ),
+        "{error}"
+    );
+    let root = OutputRootV3::parse(&format!("{AUTHORIZED}auth/")).unwrap();
+    let key = root
+        .task_fence("auth", "export", &first)
+        .unwrap()
+        .object_key;
+    let fence = store.get(&key, 1 << 20).await.unwrap().unwrap();
+    let fence = axon_scan_task::v3::TaskFenceRecordV3::from_json(
+        std::str::from_utf8(&fence.bytes).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fence.fence, 1, "one attempt: a 401 is not retried");
+    assert!(matches!(
+        execution_state(&out, "auth", "auth").await,
+        ExecutionStateV3::Cancelled { .. }
+    ));
 }
