@@ -75,7 +75,9 @@ impl RowConsumer for ChannelConsumer<'_> {
                     )
                 })?;
             drop(rows);
-            let cost = slice_cost(&batch);
+            // What the batch keeps alive (its buffers whole; the scan hands over compact
+            // batches, so about its own rows).
+            let cost = (batch.get_array_memory_size() as u64).max(slice_cost(&batch));
             let Some(sender) = &self.sender else {
                 // The join needs no more probe rows (its build side is empty); the scan still
                 // runs to the end, so a bad probe file never hides behind an empty result.

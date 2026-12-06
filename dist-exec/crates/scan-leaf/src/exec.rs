@@ -1723,7 +1723,13 @@ struct StreamSink<'c> {
     transient: u64,
     rows: u64,
     batches: u64,
+    /// Views of larger decoded batches copied out before they were handed over.
+    compacted: u64,
 }
+
+/// A view keeps more than its own rows when its arrays point into buffers over twice its size
+/// plus this slack (array headers, padding and allocator rounding stay below it).
+const COMPACT_SLACK_BYTES: u64 = 64 << 10;
 
 impl StreamSink<'_> {
     fn charge(&self, ctx: &mut Ctx<'_>, decoder: u64) -> Result<()> {
@@ -1760,9 +1766,25 @@ impl StreamSink<'_> {
             &RecordBatchOptions::new().with_row_count(Some(work.num_rows())),
         )?;
         drop(work);
+        // A batch the consumer keeps also keeps whatever buffers its arrays point into. A
+        // zero-copy view of a larger decoded batch (a range of it, or rows a filter kept whole)
+        // would pin that whole parent while only its own rows are charged, so such a view is
+        // compacted first: the copy is reserved next to the view (and the decoder's buffers and
+        // what the consumer holds) before it is made, and only the compact batch is handed over.
+        // Every batch handed over is charged at its retained Arrow memory.
+        let own = slice_cost(&rows);
+        let retained = rows.get_array_memory_size() as u64;
+        let rows = if retained > own.saturating_mul(2).saturating_add(COMPACT_SLACK_BYTES) {
+            self.transient = retained.saturating_add(own);
+            self.charge(ctx, decoder)?;
+            self.compacted += 1;
+            crate::export::probe::compact(&rows)?
+        } else {
+            rows
+        };
         // The batch is reserved, next to the decoder's buffers and what the consumer still
         // holds, before it is handed over.
-        self.transient = slice_cost(&rows);
+        self.transient = (rows.get_array_memory_size() as u64).max(slice_cost(&rows));
         self.charge(ctx, decoder)?;
         self.rows += rows.num_rows() as u64;
         self.batches += 1;
@@ -1812,6 +1834,7 @@ pub(crate) async fn run_stream(
         transient: 0,
         rows: 0,
         batches: 0,
+        compacted: 0,
     }));
     for (file, fp) in task.files.iter().zip(&plan.files) {
         scan_file(&mut ctx, &plan, file, fp, &mut out).await?;

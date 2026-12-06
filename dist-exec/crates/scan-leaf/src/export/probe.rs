@@ -24,7 +24,10 @@ pub trait RowConsumer: MaybeSendSync {
     fn push(&mut self, rows: RecordBatch) -> WriteFuture<'_, ()>;
 
     /// The bytes of earlier batches this consumer may still hold (in flight to, or inside, its
-    /// downstream), charged against the scan's `max_buffered_bytes`. A conservative bound.
+    /// downstream), charged against the scan's `max_buffered_bytes`. A conservative bound: a
+    /// held batch's retained Arrow memory (`get_array_memory_size`, its buffers whole). The scan
+    /// hands over only compact batches (a view of a larger decoded batch is copied out first),
+    /// so that is about its own rows.
     fn held(&self) -> u64;
 
     /// Whether the consumer needs no more rows (its downstream failed): the scan then stops at
@@ -61,4 +64,27 @@ pub async fn scan_rows(
         ));
     }
     crate::exec::run_stream(task, consumer, io, clock, deadline, metrics).await
+}
+
+/// A copy of `batch` whose arrays own exactly their rows (no buffer shared with, or pinning, a
+/// larger parent). The caller reserves its size first.
+pub(crate) fn compact(batch: &RecordBatch) -> Result<RecordBatch> {
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| {
+            let data = column.to_data();
+            let mut copy =
+                arrow_data::transform::MutableArrayData::new(vec![&data], false, data.len());
+            copy.try_extend(0, 0, data.len())
+                .map_err(|e| LeafError::internal(format!("compacting a probe batch: {e}")))?;
+            Ok(arrow_array::make_array(copy.freeze()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    RecordBatch::try_new_with_options(
+        batch.schema(),
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|e| LeafError::internal(format!("compacting a probe batch: {e}")))
 }

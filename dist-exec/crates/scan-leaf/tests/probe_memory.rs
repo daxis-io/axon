@@ -75,17 +75,23 @@ fn high_water<R>(f: impl FnOnce() -> R) -> (R, u64) {
 
 /// A commit store that keeps documents but drops part bodies (they are uploads, not memory the
 /// task holds once written), so the measurement is the task's own heap.
-/// The join's probe side as the scan sees it: holds the last four batches.
+/// The join's probe side as the scan sees it (a slow consumer): holds the last four batches,
+/// charges what they retain, and records the most any batch retained beyond its own rows.
 #[derive(Default)]
 struct Window {
     held: VecDeque<RecordBatch>,
     rows: u64,
     peak_held: u64,
+    /// The largest `retained - 2 x own` of any batch handed over (a view pinning a parent).
+    worst_pin: i64,
 }
 
 impl RowConsumer for Window {
     fn push(&mut self, rows: RecordBatch) -> WriteFuture<'_, ()> {
         Box::pin(async move {
+            let own = slice_cost(&rows) as i64;
+            let retained = rows.get_array_memory_size() as i64;
+            self.worst_pin = self.worst_pin.max(retained - 2 * own);
             self.rows += rows.num_rows() as u64;
             self.held.push_back(rows);
             while self.held.len() > 4 {
@@ -97,8 +103,77 @@ impl RowConsumer for Window {
     }
 
     fn held(&self) -> u64 {
-        self.held.iter().map(slice_cost).sum()
+        self.held
+            .iter()
+            .map(|b| (b.get_array_memory_size() as u64).max(slice_cost(b)))
+            .sum()
     }
+}
+
+/// Plain (no dictionary) UTF-8 rows with skewed widths: in every 512-row row group the first
+/// 128 rows hold 8 KiB strings and the rest 16 bytes, so the scan's per-group batch size
+/// (from the average width) decodes batches of the wide rows several times its per-range
+/// allowance, which it reconstructs in ranges: zero-copy views of the decoded batch.
+fn skewed_plain_table(name: &str, groups: usize) -> std::path::PathBuf {
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    let dir = scratch_dir(name);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("key", DataType::Utf8, true),
+        Field::new("payload", DataType::Utf8, true),
+    ]));
+    let rows = groups * 512;
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let payload: Vec<String> = (0..rows)
+        .map(|i| {
+            let len = if i % 512 < 128 { 8192 } else { 16 };
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    char::from(b'!' + (state % 90) as u8)
+                })
+                .collect()
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+            Arc::new(StringArray::from(
+                (0..rows)
+                    .map(|i| format!("k{}", i % 997))
+                    .collect::<Vec<_>>(),
+            )),
+            Arc::new(StringArray::from(payload)),
+        ],
+    )
+    .unwrap();
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_max_row_group_row_count(Some(512))
+        .set_dictionary_enabled(false)
+        .build();
+    let file = dir.join("part-0.parquet");
+    let mut writer = parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&file).unwrap(),
+        schema,
+        Some(props),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let add = serde_json::json!({
+        "path": "part-0.parquet", "partitionValues": {},
+        "size": std::fs::metadata(&file).unwrap().len(), "modificationTime": 0, "dataChange": true,
+        "stats": serde_json::json!({"numRecords": rows}).to_string()});
+    let delta_schema = serde_json::json!({"type": "struct", "fields": [
+        {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "key", "type": "string", "nullable": true, "metadata": {}},
+        {"name": "payload", "type": "string", "nullable": true, "metadata": {}}]});
+    write_log(&dir, &delta_schema, &[add]);
+    dir
 }
 
 /// `id bigint`, `key string` (`k{id % 997}`) and an incompressible `payload` of variable width
@@ -322,6 +397,69 @@ fn measured_fused_probe_scan_heap_stays_within_twice_the_budget_plus_8_mib() {
                 "{}",
                 error.message
             );
+        }
+    }
+}
+
+/// A selective residual filter over large plain UTF-8 batches, with a slow consumer: the rows
+/// the filter keeps whole are zero-copy views of their decoded batch, and the scan's ranges of
+/// a wide decoded batch are views too. Every batch handed over must be compact (retaining at
+/// most twice its own rows plus slack), else the consumer would pin decoded batches the scan no
+/// longer charges; the heap stays within `2 x max_buffered_bytes + 8 MiB`, or the scan fails
+/// typed.
+#[test]
+fn a_slow_consumer_never_pins_decoded_batches_beyond_its_charge() {
+    let dir = skewed_plain_table("probe-mem-pinned", 16);
+    for (budget, ok) in [(4u64 << 20, true), (16u64 << 10, false)] {
+        let mut task = scan(&dir, budget);
+        // Keeps the first four row groups whole (2,048 of 8,192 rows), drops the rest.
+        task.residual_filter = Some(bin("LessThan", col("id"), lit_long(2048)));
+        let io = memory_reader(&dir);
+        let mut window = Window::default();
+        let mut metrics = LeafMetricsV1 {
+            rows_read: 0,
+            rows_after_dv: 0,
+            rows_after_filter: 0,
+            bytes_fetched: 0,
+            row_groups_read: 0,
+            peak_buffered_bytes: 0,
+        };
+        let (outcome, peak) = high_water(|| {
+            futures::executor::block_on(scan_rows(
+                &task,
+                &io,
+                &ManualClock::new(1),
+                u64::MAX / 2,
+                &mut window,
+                &mut metrics,
+            ))
+        });
+        let bound = 2 * budget + (8 << 20);
+        eprintln!(
+            "probe-mem-pinned budget {budget}: heap high-water {peak} bytes (bound {bound}), \
+             accounted peak {}, consumer held at most {}, worst pin {} bytes, rows {}, \
+             outcome {:?}",
+            metrics.peak_buffered_bytes,
+            window.peak_held,
+            window.worst_pin,
+            window.rows,
+            outcome
+                .as_ref()
+                .map(|(_, rows, batches)| (*rows, *batches))
+                .map_err(|e| e.to_string())
+        );
+        assert!(peak <= bound, "heap {peak} > {bound}");
+        assert!(metrics.peak_buffered_bytes <= budget);
+        assert!(
+            window.worst_pin <= 64 << 10,
+            "a handed-over batch retains {} bytes beyond twice its own rows",
+            window.worst_pin
+        );
+        if ok {
+            let (_, rows, _) = outcome.unwrap();
+            assert_eq!((rows, window.rows), (2048, 2048));
+        } else {
+            assert_eq!(outcome.unwrap_err().kind, LeafErrorKindV1::LimitExceeded);
         }
     }
 }
