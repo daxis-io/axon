@@ -9,7 +9,7 @@ import {
   parsePublicObjectStorageTableRoot,
   publicObjectUrlForDeltaPath,
 } from '../src/services/object-storage.ts';
-import { authorizeDeploymentRequests } from './deployment-access.ts';
+import { authorizeDeploymentRequests, observeCrossOriginHeaders } from './deployment-access.ts';
 
 const liveTableUri = process.env.AXON_LIVE_PUBLIC_S3_TABLE_URI;
 const liveRegion = process.env.AXON_LIVE_PUBLIC_S3_REGION;
@@ -742,6 +742,12 @@ test('public S3 evidence requires successful browser WASM execution without fall
     });
 
   expect(buildWithExecution(exampleExecution).execution).toEqual(exampleExecution);
+  expect(
+    buildWithExecution({
+      executed_on: 'browser_wasm',
+      fallback_event_observed: false,
+    }).execution,
+  ).toEqual(exampleExecution);
   expect(() => buildWithExecution({ ...exampleExecution, executed_on: 'native' })).toThrow(
     'browser_wasm',
   );
@@ -802,29 +808,28 @@ test('public S3 query evidence correlates the latest success without inheriting 
   const requestBMetrics = { context: { request_id: 'request-b' }, bytes_fetched: 2 };
   const requestBOwnedMemory = { context: { request_id: 'request-b' }, marker: 'b' };
 
-  expect(
-    correlateCapturedQueryEvidence([
-      { kind: 'range_read_metrics', value: requestAMetrics },
-      { kind: 'owned_memory_metrics', value: requestAOwnedMemory },
-      {
-        kind: 'success',
-        request_id: 'request-a',
-        executed_on: 'browser_wasm',
-        response_fallback_reason: null,
-      },
-      { kind: 'fallback', request_id: 'request-a' },
-      { kind: 'range_read_metrics', value: requestBMetrics },
-      { kind: 'owned_memory_metrics', value: requestBOwnedMemory },
-      {
-        kind: 'success',
-        request_id: 'request-b',
-        snapshot_version: 10,
-        table_uri: pinnedFixtureProvenance.table_uri,
-        executed_on: 'browser_wasm',
-        response_fallback_reason: null,
-      },
-    ]),
-  ).toEqual({
+  const records = [
+    { kind: 'range_read_metrics', value: requestAMetrics },
+    { kind: 'owned_memory_metrics', value: requestAOwnedMemory },
+    {
+      kind: 'success',
+      request_id: 'request-a',
+      executed_on: 'browser_wasm',
+      response_fallback_reason: null,
+    },
+    { kind: 'fallback', request_id: 'request-a' },
+    { kind: 'range_read_metrics', value: requestBMetrics },
+    { kind: 'owned_memory_metrics', value: requestBOwnedMemory },
+    {
+      kind: 'success',
+      request_id: 'request-b',
+      snapshot_version: 10,
+      table_uri: pinnedFixtureProvenance.table_uri,
+      executed_on: 'browser_wasm',
+      response_fallback_reason: null,
+    },
+  ];
+  expect(correlateCapturedQueryEvidence(records)).toEqual({
     metrics: requestBMetrics,
     ownedMemory: requestBOwnedMemory,
     snapshot_version: 10,
@@ -835,6 +840,11 @@ test('public S3 query evidence correlates the latest success without inheriting 
       response_fallback_reason: null,
     },
   });
+  const withFallback = correlateCapturedQueryEvidence([
+    ...records,
+    { kind: 'fallback', request_id: 'request-b' },
+  ]);
+  expect(() => requireBrowserWasmExecution(withFallback?.execution)).toThrow(/no fallback event/);
 });
 
 test('public S3 live evidence requires finite nonnegative cache, readahead, and IPC metrics', () => {
@@ -952,18 +962,22 @@ test('hosted public S3 checkpoint and range query', async ({
   const context = page.context();
   const responses: Response[] = [];
   const pageErrors: string[] = [];
-  let crossOriginBypassRequests = 0;
+  const preCheckpointJson = new Set(
+    logs.filter(({ path }) => /^_delta_log\/0{19}[01]\.json$/.test(path)).map(({ url }) => url),
+  );
+  expect(preCheckpointJson.size).toBe(2);
+  let preCheckpointReads = 0;
   context.on('request', (request) => {
-    if (
-      new URL(request.url()).origin !== deployment.origin &&
-      'x-vercel-protection-bypass' in request.headers()
-    ) {
-      crossOriginBypassRequests += 1;
-    }
+    if (request.method() === 'GET' && preCheckpointJson.has(request.url())) preCheckpointReads += 1;
   });
+  const crossOriginHeaders = observeCrossOriginHeaders(context, deployment.origin);
   context.on('response', (response) => responses.push(response));
   page.on('pageerror', (error) => pageErrors.push(error.message));
-  await authorizeDeploymentRequests(context, deployment.origin, bypass);
+  const assertAuthorizedRequests = await authorizeDeploymentRequests(
+    context,
+    deployment.origin,
+    bypass,
+  );
   await installQueryEvidenceCapture(page);
   await connectPublicS3Table(page);
   await selectPersistedPublicTable(page, 'table');
@@ -1004,7 +1018,9 @@ test('hosted public S3 checkpoint and range query', async ({
   const queryEvidence = await latestCapturedQueryEvidence(page);
   expect(queryEvidence.snapshot_version).toBe(10);
   expect(queryEvidence.table_uri).toBe(tableUri);
-  const execution = projectExecution(queryEvidence.execution);
+  const execution =
+    await test.step('Require correlated browser WASM success without fallback', () =>
+      requireBrowserWasmExecution(queryEvidence.execution));
   const scanDataRangeReads = requiredMetric(queryEvidence.metrics, 'scan_data_range_reads');
   expect(scanDataRangeReads).toBeGreaterThan(0);
 
@@ -1024,19 +1040,24 @@ test('hosted public S3 checkpoint and range query', async ({
     expect(response, `browser read ${path} from S3`).toBeTruthy();
     return { path, status: response!.status() };
   });
-  const activeRanges = responses
-    .slice(scanStart)
-    .filter(
-      (response) =>
-        activeUrls.has(response.url()) &&
-        response.request().method() === 'GET' &&
-        response.request().headers().range?.startsWith('bytes=') &&
-        response.status() === 206 &&
-        /^bytes \d+-\d+\/\d+$/.test(response.headers()['content-range'] ?? ''),
-    );
-  expect(activeRanges.length, 'at least one active Parquet 206 during the query').toBeGreaterThan(
-    0,
-  );
+  const activeRanges = responses.slice(scanStart).filter((response) => {
+    if (
+      !activeUrls.has(response.url()) ||
+      response.request().method() !== 'GET' ||
+      !response.request().headers().range?.startsWith('bytes=') ||
+      response.status() !== 206
+    ) {
+      return false;
+    }
+    const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers()['content-range'] ?? '');
+    if (!match) return false;
+    const [start, end, total] = match.slice(1).map(Number);
+    return Number.isSafeInteger(total) && start <= end && end < total && end - start + 1 < total;
+  });
+  expect(
+    activeRanges.length,
+    'at least one partial active Parquet 206 during the query',
+  ).toBeGreaterThan(0);
   const assetPaths = responses
     .filter(
       (response) =>
@@ -1060,8 +1081,26 @@ test('hosted public S3 checkpoint and range query', async ({
       expect(sha256(await response.body()), path).toBe(digest);
     }),
   );
+  await expect
+    .poll(() => crossOriginHeaders().pending, 'terminal cross-origin header observations')
+    .toBe(0);
+  await page.close();
+  assertAuthorizedRequests();
+  const headerEvidence = crossOriginHeaders();
+  expect(
+    headerEvidence,
+    'all observed cross-origin requests had inspectable headers and no bypass',
+  ).toMatchObject({
+    pending: 0,
+    unavailable: 0,
+    with_bypass_header: 0,
+  });
+  expect(headerEvidence.checked).toBeGreaterThan(0);
+  expect(
+    preCheckpointReads,
+    'browser did not fetch the v0/v1 JSON commits before the v2 checkpoint',
+  ).toBe(0);
   expect(pageErrors).toEqual([]);
-  expect(crossOriginBypassRequests, 'no deployment bypass header on cross-origin requests').toBe(0);
 
   const evidence = {
     schema: 'axon.hosted-public-s3-query.v1',
@@ -1073,14 +1112,15 @@ test('hosted public S3 checkpoint and range query', async ({
     checkpoint_version: 2,
     snapshot_version: queryEvidence.snapshot_version,
     browser_replay_reads: replayReads,
-    active_parquet_206_responses: activeRanges.length,
+    browser_pre_checkpoint_json_reads: preCheckpointReads,
+    active_parquet_partial_206_responses: activeRanges.length,
     sample_active_parquet_range: {
       path: new URL(activeRanges[0].url()).pathname,
       content_range: activeRanges[0].headers()['content-range'],
     },
     scan_data_range_reads: scanDataRangeReads,
     page_errors: pageErrors.length,
-    cross_origin_bypass_requests: crossOriginBypassRequests,
+    cross_origin_headers: headerEvidence,
     worker_asset: workerAsset,
     wasm_asset: wasmAsset,
     execution,
@@ -1507,7 +1547,7 @@ function buildPublicS3PerformanceEvidence(input: {
 }): PublicS3PerformanceEvidence {
   const metrics = projectLiveMetrics(input.metrics);
   const ownedMemory = projectOwnedMemory(input.ownedMemory);
-  const execution = projectExecution(input.execution);
+  const execution = requireBrowserWasmExecution(input.execution);
   const currentComparison = Object.fromEntries(
     comparisonMetricKeys.map((key) => [key, metrics[key]]),
   ) as Record<ComparisonMetricKey, number>;
@@ -1559,7 +1599,7 @@ function buildPublicS3RepeatEvidence(input: {
       scalar_result: run.scalar_result,
       metrics: projectLiveMetrics(run.metrics),
       owned_memory: projectOwnedMemory(run.ownedMemory),
-      execution: projectExecution(run.execution),
+      execution: requireBrowserWasmExecution(run.execution),
     })),
   };
   if (evidence.fixture_provenance) {
@@ -1695,7 +1735,7 @@ function projectOwnedMemory(input: unknown): ProjectedOwnedMemory {
   return { coordinator, datafusion };
 }
 
-function projectExecution(input: unknown): ProjectedExecution {
+function requireBrowserWasmExecution(input: unknown): ProjectedExecution {
   const execution = requiredObject(input, 'execution');
   if (execution.executed_on !== 'browser_wasm') {
     throw new Error("live public S3 evidence requires executed_on 'browser_wasm'");
