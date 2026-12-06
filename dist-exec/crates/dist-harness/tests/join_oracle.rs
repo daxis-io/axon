@@ -311,13 +311,16 @@ fn key(batch: &RecordBatch, columns: &[usize], row: usize) -> Vec<ScalarV1> {
         .collect()
 }
 
+/// Runs a join on the **hash route** (these are its tests; the planner's route choice and the
+/// broadcast route are tested in `broadcast_oracle.rs`) and reads it back, verified.
 async fn join(
     left: JoinInput,
     right: JoinInput,
-    spec: JoinSpec,
+    mut spec: JoinSpec,
     options: JoinOptions,
     out: &(Arc<dyn CommitStore>, OutputRootV3),
 ) -> Result<Joined, JoinRunError> {
+    spec.route = axon_scan_coordinator::JoinRoute::Hash;
     let (sealed, summary) =
         run_join(left, right, spec, options, out.0.clone(), out.1.clone()).await?;
     let (batch, parts, totals) = read_join(out.0.as_ref(), &sealed, &out.1)

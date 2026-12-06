@@ -493,6 +493,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         target_task_bytes: 1,
     };
     let mut spec = JoinSpec::new(format!("{OUTPUT_ROOT}join/"), 8, &["key"], &["key"]);
+    // Workload 3J is the hash route (3B is the broadcast route, 3S the skewed hash route).
+    spec.route = axon_scan_coordinator::JoinRoute::Hash;
     spec.output_names = Some(
         ["l_id", "l_key", "l_bucket", "r_key", "r_item", "r_payload"]
             .iter()
