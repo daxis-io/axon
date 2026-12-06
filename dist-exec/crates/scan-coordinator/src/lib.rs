@@ -52,6 +52,7 @@
 //! their ids, are byte-for-byte what a request without those features always produced (the
 //! version 2 limit `max_distinct_values` is not part of a version 1 task or its identity).
 
+mod export;
 mod footer;
 mod packing;
 mod protocol;
@@ -82,6 +83,9 @@ use crate::scan_files::{LogFile, PartitionKeys};
 use axon_scan_task::location::{LocationError, ResolvedLocation, TableRoot};
 
 pub use axon_scan_task;
+pub use export::{
+    EmptyExportTask, ExportPlan, ExportSpec, ExportTask, EMPTY_TASK_ID, EXPORT_STAGE_ID,
+};
 pub use protocol::SUPPORTED_READER_FEATURES;
 
 /// Default suffix length read to fetch a Parquet footer in one request.
@@ -168,6 +172,18 @@ pub struct ScanPlan {
     pub reader_features: Vec<String>,
     pub tasks: Vec<PlannedTask>,
     pub stats: PlanStats,
+    /// What every task of the plan shares (table, schemas, residual filter), also when the
+    /// snapshot selects no files: an export derives its output schema from it.
+    pub template: PlanTemplate,
+}
+
+/// The parts every task of a plan shares.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlanTemplate {
+    pub table: TableRefV1,
+    pub physical_schema: Value,
+    pub logical_schema: Value,
+    pub residual_filter: Option<Value>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -975,6 +991,12 @@ fn build_plan(
     stats.tasks = tasks.len() as u64;
     stats.split_files = tasks_per_file.iter().filter(|&&n| n > 1).count() as u64;
 
+    let template = PlanTemplate {
+        table,
+        physical_schema: resolved.physical_schema,
+        logical_schema: resolved.logical_schema,
+        residual_filter: resolved.residual_filter,
+    };
     Ok(ScanPlan {
         contract_version: version,
         snapshot_version: resolved.snapshot_version,
@@ -982,6 +1004,7 @@ fn build_plan(
         reader_features: resolved.reader_features,
         tasks,
         stats,
+        template,
     })
 }
 

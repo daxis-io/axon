@@ -77,3 +77,91 @@ impl Clock for SystemClock {
         self.origin.elapsed().as_millis() as u64
     }
 }
+
+/// The system wall clock in milliseconds since the Unix epoch, for version 3 tasks whose
+/// `deadline_at_ms` is absolute. Native only.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EpochClock;
+
+impl Clock for EpochClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
+/// The filesystem identity of a local root: its longest existing ancestor canonicalized
+/// (symlinks resolved), with the missing segments appended.
+fn local_identity(root: &axon_scan_task::location::TableRoot) -> Option<std::path::PathBuf> {
+    if !root.url().starts_with("file:") {
+        return None;
+    }
+    let path = std::path::PathBuf::from(format!("/{}", root.object_prefix()));
+    let mut existing = path.as_path();
+    let mut missing = Vec::new();
+    while !existing.exists() {
+        missing.push(existing.file_name()?.to_os_string());
+        existing = existing.parent()?;
+    }
+    let mut identity = existing.canonicalize().ok()?;
+    for segment in missing.iter().rev() {
+        identity.push(segment);
+    }
+    Some(identity)
+}
+
+/// True when two local (`file:///`) roots can name the same files: their filesystem identities
+/// nest, compared exactly and case-insensitively (default macOS and Windows volumes ignore case;
+/// on a case-sensitive volume this only refuses more). Local stores are trusted dev/test targets.
+pub fn local_roots_overlap(
+    a: &axon_scan_task::location::TableRoot,
+    b: &axon_scan_task::location::TableRoot,
+) -> bool {
+    let (Some(a), Some(b)) = (local_identity(a), local_identity(b)) else {
+        return false;
+    };
+    let nested = |x: &std::path::Path, y: &std::path::Path| x.starts_with(y) || y.starts_with(x);
+    let lower = |p: &std::path::Path| std::path::PathBuf::from(p.to_string_lossy().to_lowercase());
+    nested(&a, &b) || nested(&lower(&a), &lower(&b))
+}
+
+/// Where a local root resolves relative to a local output root, by filesystem identity.
+pub(crate) enum LocalContainment {
+    /// Either root is not local (`file:///`): nothing to compare.
+    NotLocal,
+    /// Inside, with the resolved path segments below the output root.
+    Inside(Vec<String>),
+    /// Outside, at this resolved path.
+    Outside(std::path::PathBuf),
+}
+
+/// Resolves local `inner` against local `outer` by filesystem identity (symlinks resolved;
+/// compared exactly, else case-insensitively): the resolved segments below `outer`, or where it
+/// lands outside.
+pub(crate) fn local_containment(
+    outer: &axon_scan_task::location::TableRoot,
+    inner: &axon_scan_task::location::TableRoot,
+) -> LocalContainment {
+    let (Some(outer), Some(inner)) = (local_identity(outer), local_identity(inner)) else {
+        return LocalContainment::NotLocal;
+    };
+    let lower = |p: &std::path::Path| std::path::PathBuf::from(p.to_string_lossy().to_lowercase());
+    let relative = inner
+        .strip_prefix(&outer)
+        .map(std::path::Path::to_path_buf)
+        .or_else(|_| {
+            lower(&inner)
+                .strip_prefix(lower(&outer))
+                .map(std::path::Path::to_path_buf)
+        });
+    match relative {
+        Ok(relative) => LocalContainment::Inside(
+            relative
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect(),
+        ),
+        Err(_) => LocalContainment::Outside(inner),
+    }
+}

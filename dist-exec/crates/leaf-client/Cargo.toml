@@ -11,3 +11,5 @@ tokio = { workspace = true, features = ["sync", "time", "rt", "macros"] }
 serde_json.workspace = true
 thiserror.workspace = true
 futures.workspace = true
+# Fresh invocation ids for version 3 resends after an ambiguous failure.
+getrandom.workspace = true

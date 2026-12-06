@@ -13,6 +13,9 @@ native = ["dep:object_store"]
 
 [dependencies]
 axon-scan-task = { path = "../scan-task" }
+# Version 3 Parquet export: parts, manifest and receipt go through the commit protocol's writer.
+axon-object-commit = { path = "../object-commit" }
+sha2 = "0.11"
 delta_kernel.workspace = true
 arrow-arith.workspace = true
 arrow-array.workspace = true

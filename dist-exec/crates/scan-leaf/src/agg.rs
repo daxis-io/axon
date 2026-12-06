@@ -250,6 +250,92 @@ impl<'a> Col<'a> {
     }
 }
 
+/// The length of `s` as a quoted, escaped JSON string, counted without building it; counting
+/// stops (returning more than `cap`) once it passes `cap`.
+fn escaped_len(s: &str, cap: u64) -> u64 {
+    struct Count {
+        n: u64,
+        cap: u64,
+    }
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.n = self.n.saturating_add(bytes.len() as u64);
+            if self.n > self.cap {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count { n: 0, cap };
+    match serde_json::to_writer(&mut count, s) {
+        Ok(()) => count.n,
+        Err(_) => cap.saturating_add(1),
+    }
+}
+
+/// Reads row keys from key columns exactly as group keys are read: integers widened to Int64,
+/// floats canonicalised (every NaN is one key, `-0.0` is `0.0`), decimals, strings, binaries,
+/// dates and timestamps as their `ScalarV1`. The version 3 export sink routes rows with it, so a
+/// hash-partitioned export and a hash-partitioned aggregate agree on every key's partition.
+pub(crate) struct KeyReader<'a> {
+    cols: Vec<(Col<'a>, Kind)>,
+}
+
+impl<'a> KeyReader<'a> {
+    pub(crate) fn new(arrays: &'a [ArrayRef]) -> Result<Self> {
+        let cols = arrays
+            .iter()
+            .map(|a| {
+                let k = kind(a.data_type()).ok_or_else(|| {
+                    LeafError::unsupported(format!("partitioning by a {} column", a.data_type()))
+                })?;
+                Ok((Col::new(a)?, k))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { cols })
+    }
+
+    /// True when any key column is a float (whose key canonicalisation is not value-preserving).
+    pub(crate) fn has_float(&self) -> bool {
+        self.cols.iter().any(|(_, k)| *k == Kind::Float)
+    }
+
+    /// A lower bound on the JSON length of row `row`'s key as `ScalarV1` values
+    /// (`[{"Utf8":"..."},...]`), counted from the borrowed values without copying: strings at
+    /// their exact escaped length, binaries at their base64 length, with their framing; other
+    /// values (bounded) count nothing. Counting stops once it passes `cap`.
+    pub(crate) fn json_floor(&self, row: usize, cap: u64) -> u64 {
+        let mut total = 2 + self.cols.len().saturating_sub(1) as u64;
+        for (col, _) in &self.cols {
+            total = total.saturating_add(match col.get(row) {
+                // `{"Utf8":` + the escaped, quoted string + `}`.
+                Some(ValRef::Str(s)) => 9 + escaped_len(s, cap.saturating_sub(total)),
+                // `{"Binary":"` + standard padded base64 + `"}`.
+                Some(ValRef::Bin(b)) => 13 + (b.len() as u64).div_ceil(3) * 4,
+                _ => 0,
+            });
+            if total > cap {
+                break;
+            }
+        }
+        total
+    }
+
+    /// Row `row`'s key tuple; nulls are `ScalarV1::Null`.
+    pub(crate) fn key(&self, row: usize) -> Vec<ScalarV1> {
+        self.cols
+            .iter()
+            .map(|(col, k)| match col.get(row) {
+                Some(v) => Val::key(v).to_scalar(k),
+                None => ScalarV1::Null,
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Sum {
     Int(Option<i64>),

@@ -65,6 +65,14 @@ python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["error"] == "in
 status=$(curl -s -o "$tmp/error.json" -w '%{http_code}' -H 'x-leaf-shared-secret: smoke-secret' -d '{"contract_version":3}' "$url/scan")
 [[ $status == 400 ]]
 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["error"] == "unsupported_contract_version"' "$tmp/error.json"
+# Contract version 3 has its own route: versions 1 and 2 are refused there, and without
+# OUTPUT_URI_PREFIX and an OUTPUT binding a valid version 3 task is refused before execution.
+status=$(curl -s -o "$tmp/error.json" -w '%{http_code}' -H 'x-leaf-shared-secret: smoke-secret' -d '{"contract_version":1}' "$url/v3/tasks")
+[[ $status == 400 ]]
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["error"] == "unsupported_contract_version"' "$tmp/error.json"
+status=$(curl -s -o "$tmp/error.json" -w '%{http_code}' -H 'x-leaf-shared-secret: smoke-secret' --data-binary "@$root/dist-exec/crates/scan-task/tests/fixtures/v3/task-scan-to-objects.json" "$url/v3/tasks")
+[[ $status == 503 ]]
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["error"] == "output_not_configured"' "$tmp/error.json"
 python3 - "$tmp" <<'PYTASK'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1]); task = json.loads((p / 'table-with-dv-small.json').read_text()); task['query_id'] = ''

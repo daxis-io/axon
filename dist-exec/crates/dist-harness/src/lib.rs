@@ -8,6 +8,7 @@
 //! at most `reducer_concurrency` threads, each holding only its own groups under its own caps;
 //! they finalize independently and are concatenated.
 mod exchange;
+pub mod export;
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema};
@@ -26,6 +27,9 @@ use axon_scan_task::{
 use delta_kernel::{engine::arrow_conversion::TryIntoArrow, Snapshot};
 use delta_kernel_default_engine::{storage::store_from_url, DefaultEngineBuilder};
 pub use exchange::ExchangeMetrics;
+pub use export::{
+    read_export, run_export, ExportError, ExportFaults, ExportOptions, ExportSummary, SealedExport,
+};
 use futures::{stream, StreamExt};
 use object_store::ObjectStore;
 use std::{

@@ -1,5 +1,6 @@
 mod server;
-use axon_native_executor::{app, validate_prefix, Config};
+use axon_native_executor::{app, output_prefix_setting, validate_prefix, Config, OutputConfig};
+use axon_object_commit::native::ObjectStoreCommitStore;
 use axon_scan_leaf::ObjectStoreRangeReader;
 use object_store::aws::AmazonS3Builder;
 use std::{env, error::Error, sync::Arc, time::Duration};
@@ -76,6 +77,86 @@ fn setting<T: std::str::FromStr>(name: &str, default: T) -> Result<T, Box<dyn Er
         Err(_) => Err(format!("invalid {name}").into()),
     }
 }
+/// `OUTPUT_URI_PREFIX` for `POST /v3/tasks`: the authorized output root, separate from (and not
+/// overlapping) `TABLE_URI_PREFIX`. `file:///` roots use the local filesystem; `s3://` and
+/// `r2://` roots use S3 with the standard `AWS_*` settings, each overridable for the output
+/// store alone by `OUTPUT_AWS_ENDPOINT`, `OUTPUT_AWS_REGION`, `OUTPUT_AWS_ACCESS_KEY_ID`,
+/// `OUTPUT_AWS_SECRET_ACCESS_KEY` and `OUTPUT_AWS_ALLOW_HTTP`, so the output can use its own
+/// read-write credentials while the tables stay read-only. With `ENABLE_TEST_LOCAL_STORE=1`,
+/// `OUTPUT_LOCAL_STORE_ROOT` maps the output bucket to a local directory.
+fn output_config(table_prefix: &str) -> Result<Option<OutputConfig>, Box<dyn Error>> {
+    let uri = env::var("OUTPUT_URI_PREFIX").ok();
+    let allow_root = env::var("ALLOW_OUTPUT_ROOT_PREFIX").is_ok_and(|s| s == "1");
+    // Unset or empty is "not configured", as on the Worker.
+    let Some(root) = output_prefix_setting(uri.as_deref(), table_prefix, allow_root).map_err(
+        |_| "invalid OUTPUT_URI_PREFIX (it must be a valid root sharing no objects with TABLE_URI_PREFIX)",
+    )?
+    else {
+        return Ok(None);
+    };
+    let uri = uri.unwrap_or_default();
+    let var = |name: &str| env::var(name).ok().filter(|v| !v.is_empty());
+    let store: Arc<dyn object_store::ObjectStore> = if uri.starts_with("file:///") {
+        Arc::new(object_store::local::LocalFileSystem::new())
+    } else {
+        let rest = uri
+            .strip_prefix("s3://")
+            .or_else(|| uri.strip_prefix("r2://"))
+            .ok_or("OUTPUT_URI_PREFIX must be file:///, s3:// or r2://")?;
+        let bucket = rest
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or("missing output bucket")?;
+        if env::var("ENABLE_TEST_LOCAL_STORE").is_ok_and(|s| s == "1") {
+            if let Some(local) = var("OUTPUT_LOCAL_STORE_ROOT") {
+                let dir = std::path::Path::new(&local).join(bucket);
+                std::fs::create_dir_all(&dir).map_err(|_| "invalid OUTPUT_LOCAL_STORE_ROOT")?;
+                let store = object_store::local::LocalFileSystem::new_with_prefix(dir)
+                    .map_err(|_| "invalid OUTPUT_LOCAL_STORE_ROOT")?;
+                return Ok(Some(OutputConfig {
+                    root,
+                    store: Arc::new(ObjectStoreCommitStore::new(Arc::new(store))),
+                }));
+            }
+        }
+        let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+        if let Some(v) = var("OUTPUT_AWS_ENDPOINT") {
+            builder = builder.with_endpoint(v);
+        }
+        if let Some(v) = var("OUTPUT_AWS_REGION") {
+            builder = builder.with_region(v);
+        }
+        if let Some(v) = var("OUTPUT_AWS_ACCESS_KEY_ID") {
+            builder = builder.with_access_key_id(v);
+        }
+        if let Some(v) = var("OUTPUT_AWS_SECRET_ACCESS_KEY") {
+            builder = builder.with_secret_access_key(v);
+        }
+        if var("OUTPUT_AWS_ALLOW_HTTP").is_some_and(|v| v == "true") {
+            builder = builder.with_allow_http(true);
+        }
+        let explicit = ["ACCESS_KEY_ID", "SECRET_ACCESS_KEY"].iter().all(|key| {
+            var(&format!("OUTPUT_AWS_{key}")).is_some() || var(&format!("AWS_{key}")).is_some()
+        });
+        if !explicit && !env::var("ALLOW_AWS_METADATA_CREDENTIALS").is_ok_and(|s| s == "1") {
+            return Err(
+                "explicit output AWS credentials required; metadata credentials require opt-in"
+                    .into(),
+            );
+        }
+        Arc::new(
+            builder
+                .build()
+                .map_err(|_| "invalid output S3 configuration")?,
+        )
+    };
+    Ok(Some(OutputConfig {
+        root,
+        store: Arc::new(ObjectStoreCommitStore::new(store)),
+    }))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let secret =
@@ -150,8 +231,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     } else {
         return Err("TABLE_URI_PREFIX must be file:///, s3:// or r2://".into());
     };
+    // An unusable output configuration disables only `/v3/tasks` (503 `invalid_output_config`);
+    // `/scan` keeps serving.
+    let output = output_config(&uri);
     let mut config = Config::new(secret, reader, uri);
     config.allow_root_prefix = allow_root;
+    match output {
+        Ok(output) => config.output = output,
+        Err(e) => {
+            eprintln!("POST /v3/tasks is disabled: {e}");
+            config.output_error = Some(e.to_string());
+        }
+    }
     let concurrency = setting("MAX_CONCURRENT_SCANS", config.concurrency())?;
     config.set_concurrency(concurrency);
     config.max_buffered_bytes = setting("MAX_BUFFERED_BYTES", config.max_buffered_bytes)?;

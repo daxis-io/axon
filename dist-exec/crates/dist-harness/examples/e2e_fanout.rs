@@ -1,39 +1,93 @@
-//! Invoked by scripts/e2e-fanout.sh. Generate the same table as `qualify`, then run its
-//! workloads over HTTP and against the in-process executor at the same pinned snapshot.
+//! Invoked by scripts/e2e-fanout.sh. Generate the same table as `qualify` (plus a high-entropy
+//! table for export part memory), then run workloads 1–3 over HTTP and against the in-process
+//! executor at the same pinned snapshot, and workload 4 (partitioned Parquet export, contract
+//! v3) through both leaf Workers and the native executor into ONE shared output bucket, read
+//! back and compared with Delta Kernel `Scan::execute` + DataFusion SQL.
 mod qualify_support;
 
-use axon_dist_harness::{run_query_with_store, Executor, HarnessOptions};
+use axon_dist_harness::{
+    run_export, run_query_with_store, Executor, ExportFaults, ExportOptions, HarnessOptions,
+};
 use axon_leaf_client::LeafClient;
-use object_store::local::LocalFileSystem;
+use axon_object_commit::native::ObjectStoreCommitStore;
+use axon_object_commit::CommitStore;
+use axon_scan_coordinator::{ExportSpec, ScanCoordinator};
+use axon_scan_task::v3::{OutputRootV3, PartitioningSpecV3};
+use datafusion::{datasource::MemTable, prelude::SessionContext};
+use delta_kernel::{engine::arrow_data::ArrowEngineData, Snapshot};
+use delta_kernel_default_engine::DefaultEngineBuilder;
+use object_store::{local::LocalFileSystem, ObjectStore};
 use qualify_support::{
-    grouped_or_wide, high_cardinality, rows, write_table, FILES, ROWS_PER_FILE, ROW_GROUP, WIDTH,
+    export_line, export_partitioning, export_request, export_rows, grouped_or_wide,
+    high_cardinality, rows, write_export_table, write_table, FILES, ROWS_PER_FILE, ROW_GROUP,
+    WIDTH,
 };
 use std::{path::Path, sync::Arc, time::Instant};
 
 const URI: &str = "s3://tables/qualify/";
+const EXPORT_MEMORY_URI: &str = "s3://tables/export-mem/";
+const OUTPUT_ROOT: &str = "s3://exports/e2e/";
+/// Rows per file of the export part-memory table (two files of about 7 MiB each).
+const EXPORT_MEMORY_ROWS: usize = 131_072;
+
+/// The oracle: Delta Kernel `Scan::execute` at version 0, then DataFusion SQL.
+async fn oracle(
+    store: Arc<dyn ObjectStore>,
+    uri: &str,
+    sql: &str,
+) -> Result<Vec<Vec<String>>, Box<dyn std::error::Error>> {
+    let engine = Arc::new(DefaultEngineBuilder::new(store).build());
+    let snapshot = Snapshot::builder_for(uri)
+        .at_version(0)
+        .build(engine.as_ref())?;
+    let batches = snapshot
+        .scan_builder()
+        .build()?
+        .execute(engine)?
+        .map(|d| {
+            Ok(arrow_array::RecordBatch::from(
+                *ArrowEngineData::try_from_engine_data(d?)?,
+            ))
+        })
+        .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+    let context = SessionContext::new();
+    context.register_table(
+        "t",
+        Arc::new(MemTable::try_new(batches[0].schema(), vec![batches])?),
+    )?;
+    Ok(rows(&context.sql(sql).await?.collect().await?))
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
-    let (store_root, leaf_a, leaf_b, native) = match args.as_slice() {
-        [mode, root] if mode == "generate" => {
-            return write_table(
-                &Path::new(root).join("qualify"),
-                URI,
-                FILES,
-                ROWS_PER_FILE,
-                ROW_GROUP,
-                WIDTH,
-                FILES * ROWS_PER_FILE / 2,
-            );
-        }
-        [mode, root, leaf_a, leaf_b, native] if mode == "run" => (root, leaf_a, leaf_b, native),
-        _ => {
-            return Err(
-                "expected generate STORE_ROOT or run STORE_ROOT LEAF_A LEAF_B NATIVE".into(),
-            )
-        }
-    };
+    let (store_root, leaf_a, leaf_b, native, s3_endpoint) =
+        match args.as_slice() {
+            [mode, root] if mode == "generate" => {
+                write_export_table(
+                    &Path::new(root).join("export-mem"),
+                    2,
+                    EXPORT_MEMORY_ROWS,
+                    8192,
+                )?;
+                return write_table(
+                    &Path::new(root).join("qualify"),
+                    URI,
+                    FILES,
+                    ROWS_PER_FILE,
+                    ROW_GROUP,
+                    WIDTH,
+                    FILES * ROWS_PER_FILE / 2,
+                );
+            }
+            [mode, root, leaf_a, leaf_b, native, s3] if mode == "run" => {
+                (root, leaf_a, leaf_b, native, s3)
+            }
+            _ => return Err(
+                "expected generate STORE_ROOT or run STORE_ROOT LEAF_A LEAF_B NATIVE S3_ENDPOINT"
+                    .into(),
+            ),
+        };
     let secret = std::env::var("LEAF_SHARED_SECRET")?;
     let leaf_pool = Arc::new(LeafClient::new(
         vec![leaf_a.clone(), leaf_b.clone()],
@@ -41,6 +95,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         1,
     )?);
     let native_pool = Arc::new(LeafClient::new(vec![native.clone()], secret, 2)?);
+    let pools = (leaf_pool.clone(), native_pool.clone());
     let options = HarnessOptions {
         executor: Executor::Http {
             leaf_pool,
@@ -118,6 +173,176 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 stats.wall.as_millis()
             );
         }
+    }
+
+    // Workload 4: partitioned Parquet export through both Workers and the native executor into
+    // ONE shared output bucket (Miniflare's local R2 `exports`: the Workers write through their
+    // R2 binding, the native executor and this coordinator through the same bucket's local S3
+    // endpoint).
+    let s3 = object_store::aws::AmazonS3Builder::new()
+        .with_endpoint(s3_endpoint)
+        .with_bucket_name("exports")
+        .with_region("auto")
+        .with_access_key_id(std::env::var("E2E_S3_ACCESS_KEY_ID")?)
+        .with_secret_access_key(std::env::var("E2E_S3_SECRET_ACCESS_KEY")?)
+        .with_allow_http(true)
+        .build()?;
+    let output: Arc<dyn CommitStore> = Arc::new(ObjectStoreCommitStore::new(Arc::new(s3)));
+    // The coordinator CASes only with ETags the store issued. Miniflare's local S3 endpoint
+    // refuses a syntactically invalid `If-Match` (the probe's synthetic wrong ETag) with a 500,
+    // which fails closed; every check with an issued ETag (current, stale, missing, races) must
+    // be honoured.
+    use axon_object_commit::probe::Outcome;
+    let probe = axon_object_commit::probe::probe(output.as_ref(), "probe/", 4).await;
+    let mut violations = Vec::new();
+    for check in &probe.checks {
+        let ok = match (&check.outcome, check.name) {
+            (Outcome::Honoured, _) => true,
+            (Outcome::Error(e), "if_match_wrong_etag") => e.contains("Invalid ETag"),
+            _ => false,
+        };
+        if !ok {
+            violations.push(format!("{}: {:?}", check.name, check.outcome));
+        }
+    }
+    println!(
+        "shared-output probe backend={} create_only={} issued_etag_cas={} malformed_if_match={}",
+        probe.backend,
+        probe.create_only(),
+        violations.is_empty(),
+        probe
+            .checks
+            .iter()
+            .find(|c| c.name == "if_match_wrong_etag")
+            .map_or("absent", |c| if c.outcome == Outcome::Honoured {
+                "precondition_failed"
+            } else {
+                "refused(500 Invalid ETag)"
+            })
+    );
+    if !violations.is_empty() {
+        return Err(
+            format!("the shared output fails the conditional-write probe: {violations:?}").into(),
+        );
+    }
+    let authorized = OutputRootV3::parse(OUTPUT_ROOT)?;
+    let store: Arc<dyn ObjectStore> = store;
+    let (leaf_pool, native_pool) = pools;
+    let http = Executor::Http {
+        leaf_pool,
+        native_pool: Some(native_pool),
+    };
+    let mut request = export_request("e2e-export", &["id", "bucket", "payload", "key"], 1);
+    request.snapshot_version = Some(0);
+    let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
+    let ids: Vec<String> = ScanCoordinator::new(URI, engine, store.clone())
+        .plan_scan(request.clone())
+        .await?
+        .tasks
+        .iter()
+        .map(|t| t.task.task_id().to_string())
+        .collect();
+    let faults = ExportFaults {
+        duplicate_invocation: [ids[1].clone(), ids[4].clone()].into(),
+        duplicate_delivery: [ids[0].clone()].into(),
+        lose_first_answer: [ids[2].clone()].into(),
+    };
+    let options = ExportOptions {
+        executor: http.clone(),
+        native_every: Some(3),
+        faults,
+        ..ExportOptions::default()
+    };
+    let start = Instant::now();
+    let (sealed, summary) = run_export(
+        URI,
+        request,
+        ExportSpec::new(
+            format!("{OUTPUT_ROOT}partitioned/"),
+            export_partitioning("bucket", None),
+        ),
+        options,
+        store.clone(),
+        output.clone(),
+        authorized.clone(),
+    )
+    .await?;
+    let wall = start.elapsed();
+    let (actual, totals) = export_rows(output.as_ref(), &sealed, &authorized).await?;
+    let expected = oracle(store.clone(), URI, "SELECT id, bucket, payload, key FROM t").await?;
+    assert_eq!(actual, expected, "partitioned-export");
+    assert_eq!((totals.parts, totals.rows), (summary.parts, summary.rows));
+    assert_eq!(summary.accepted, summary.tasks);
+    assert_eq!(
+        (summary.refused, summary.dropped, summary.redelivered),
+        (2, 1, 1)
+    );
+    assert!(summary.placement.leaf > 0 && summary.placement.native > 0);
+    println!(
+        "workload=partitioned-export oracle=identical partitioning=columns(bucket) {} total_wall_ms={}",
+        export_line(&summary),
+        wall.as_millis()
+    );
+    for (label, url) in [("leaf-1", leaf_a), ("leaf-2", leaf_b), ("native", native)] {
+        let e = summary
+            .endpoints
+            .get(&format!("{url}/v3/tasks"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(e.receipts > 0, "{label} wrote to the shared output");
+        println!(
+            "  endpoint={label} receipts={} peak_sink_bytes={} max_part_bytes={} wasm_memory_bytes={} wall_ms={}",
+            e.receipts,
+            e.peak_sink_bytes,
+            e.max_part_bytes,
+            e.wasm_memory_bytes,
+            e.wall.as_millis()
+        );
+    }
+
+    // Part memory on the Workers: 4 MiB parts of a high-entropy table, one task per file.
+    let mut request = export_request("e2e-export-memory", &["id", "payload"], 8 << 20);
+    request.snapshot_version = Some(0);
+    let options = ExportOptions {
+        executor: http,
+        ..ExportOptions::default()
+    };
+    let (sealed, summary) = run_export(
+        EXPORT_MEMORY_URI,
+        request,
+        ExportSpec::new(
+            format!("{OUTPUT_ROOT}memory/"),
+            PartitioningSpecV3::single(),
+        ),
+        options,
+        store.clone(),
+        output.clone(),
+        authorized.clone(),
+    )
+    .await?;
+    let (actual, _) = export_rows(output.as_ref(), &sealed, &authorized).await?;
+    let expected = oracle(
+        store.clone(),
+        EXPORT_MEMORY_URI,
+        "SELECT id, payload FROM t",
+    )
+    .await?;
+    assert_eq!(actual, expected, "export-part-memory");
+    assert!(summary.max_part_bytes > 3 << 20 && summary.max_part_bytes <= (4 << 20) + (256 << 10));
+    println!(
+        "workload=export-part-memory oracle=identical part_target=4194304 {}",
+        export_line(&summary)
+    );
+    for (label, url) in [("leaf-1", leaf_a), ("leaf-2", leaf_b)] {
+        let e = summary
+            .endpoints
+            .get(&format!("{url}/v3/tasks"))
+            .cloned()
+            .unwrap_or_default();
+        println!(
+            "  endpoint={label} receipts={} peak_sink_bytes={} max_part_bytes={} wasm_memory_bytes={}",
+            e.receipts, e.peak_sink_bytes, e.max_part_bytes, e.wasm_memory_bytes
+        );
     }
     Ok(())
 }

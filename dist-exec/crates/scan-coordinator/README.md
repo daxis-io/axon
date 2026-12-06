@@ -108,3 +108,20 @@ rejected. Anything else (for example `typeWidening`, `variantType`, `geospatial`
 `catalogManaged`, unknown names) fails with `PlanError::UnsupportedFeature`. Features the kernel
 itself cannot read are rejected while the snapshot is built and are reported the same way with
 `feature: "kernel"`.
+
+## Export planning (contract version 3)
+
+`ScanCoordinator::plan_export(request, ExportSpec)` plans a manifest-only Parquet export (workload 4). The request has no aggregate and no output partitions. The plan has the same snapshot, task ids and placement as `plan_scan`. Each task becomes the version 2 scan of a `ScanToObjects` envelope plus a `SinkSpecV3`:
+- the spec's output root, partitioning and caps;
+- a part target of 4 MiB for leaf tasks and 32 MiB for native tasks, unless the spec fixes one;
+- the leaf's schema fingerprint (`axon_scan_leaf::export::export_fingerprint`).
+
+`ExportPlan` also has:
+- `plan_digest`: SHA-256 over the table root, stage, snapshot and every task's scan and sink at attempt 0;
+- the immutable `stage_plan()`;
+- `envelope(index, fence, invocation, deadline_at_ms)` for each dispatched copy (its scan's `attempt` is the fence).
+
+Every envelope and the stage plan are validated at planning: ids, partition columns projected, and an output root sharing no objects with the table. Roots are compared by physical store (`s3://` and `r2://` name the same bucket) and decoded segments.
+
+The output schema and fingerprint come from `ScanPlan::template` (the table, schemas and residual filter every task shares). They are known even when the snapshot selects no files, as for an empty table or a predicate that prunes every file. Such a plan has no scan tasks and one known-empty task, `EmptyExportTask` (`empty`). The coordinator completes it with an empty receipt, so the export still seals and publishes a verified zero-row result.
+

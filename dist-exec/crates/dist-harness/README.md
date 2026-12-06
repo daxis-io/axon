@@ -14,6 +14,70 @@ Version 1 plans reduce in one `GroupReducer`; version 2 plans without partitioni
 
 Keep the native executor behind a trusted Containers Worker or on a private network. Use HTTPS for remote endpoints and keep the scan shared secret out of config files and logs. Scope both runtimes to the intended table prefix and give their stores read-only access. Local filesystem and local R2 modes are for trusted fixtures, not an isolation boundary for production tenants. The coordinator plans against a store containing the same snapshot and objects served by both placements.
 
+### Workload 4: manifest-only Parquet export
+
+`run_export(table_uri, request, ExportSpec, ExportOptions, table_store, output, authorized)` plans the export and runs it.
+1. **Before starting.** It checks every sink root (authorized, no reserved segment, no overlap with the table) and the placement prerequisites (a native pool). The coordinator checks the partitioning against the output schema at planning, empty input included. The run commits under its own digest (the plan's, bound to a random per-run owner token), so the execution is provably this run's once a `Running` record with it is read. Another caller's execution under the same id, an identical concurrent run included, is `ExportError::Conflict`, returned without touching it. `deadline_ms` must be in `1..=MAX_EXPORT_DEADLINE_MS`.
+2. **Registration.** It registers the execution and stage in the output `CommitStore`.
+3. **Tasks.** For each task it grants a fence and dispatches one invocation, in process (`execute_scan_to_objects`) or with `LeafClient::execute_v3` to the pool the task's placement selects. It accepts the receipt.
+   - It retries `Io`/`Internal` failures, and transient HTTP failures (no complete answer, the call deadline, a 503), at a new fence (`max_retries`).
+   - Permanent client errors (authentication, an invalid answer) are not retried.
+   - A known-empty export's single task is completed by the coordinator with an empty receipt.
+4. **Seal and publish.** It seals, reads the seal's totals back and verifies them, then publishes. A failed or unacknowledged publish is settled by the creator:
+   - a terminal state the protocol's publish itself reports settles it at once (this seal published: success; anything else: definitive failure), with no re-read or cancellation;
+   - otherwise it reconciles against the record; the first successful read classifies every terminal state (this seal published: success; any other: definitive failure, no cancellation);
+   - only a `Running` or unreadable record is cancelled;
+   - a cancellation refused because this seal is published (a late-landing publish) is success;
+   - when storage prevents establishing either terminal state, the result is `ExportError::OutcomeUnknown`.
+
+   Nothing runs after a successful publish.
+
+Any failure of an execution this caller owns, before it is published, cancels it, so a failed export publishes nothing. Structured 503s retry at a new fence only for `busy` and `lease_expired`. It returns only a `SealedExport` (execution, plan digest, stage, root, schema fingerprint, seal reference) and an `ExportSummary`:
+- accepted winners, parts, rows and bytes, read back from the published seal and verified;
+- placement;
+- attempts, invocations, HTTP resends (the client's dispatch history), refused, dropped and redelivered counts;
+- `coordinator_payload_bytes` and `max_result_bytes`;
+- the largest sink peak, part and leaf buffer;
+- per-endpoint receipts, sink peaks and WASM memory.
+
+`ExportFaults` injects concurrent duplicate invocations, duplicate deliveries and lost first answers. `native_every` is a test-only placement override. The commit protocol's coordinator is used only through `src/export/commit.rs`. `read_export` verifies, from contract documents and bounded `get` alone, every derived key checked before it is read:
+- the execution record is valid, of this execution and plan digest, and `Published` with that seal;
+- seal, receipts and pages (size, SHA-256, identity, derived keys, dense sequences, totals with checked arithmetic). Each verified page's parts are visited as the page is read, one page held at a time (`max_entries_held`, `max_page_bytes`);
+- every part (size, SHA-256, schema fingerprint, footer rows against the entry, partition values against the columns).
+
+`tests/export_oracle.rs` reads every manifest part back and compares the union as a duplicate-preserving multiset with Kernel `Scan::execute` + DataFusion SQL. Cases:
+- plain, split DVs (`multi-rg-dv` with `split_files > 0`), column mapping name and id, the v2-checkpoint table;
+- column partitions (including a partition column under column mapping with DVs) and hash partitions (every row's `partition_of` equals its part's partition);
+- empty output: a stage with zero parts is sealed and published;
+- `max_parts`, `max_bytes` and too many column partitions: typed `LimitExceeded`, the execution `Cancelled`, no seal;
+- duplicate invocations, duplicate deliveries and lost answers: exactly one accepted receipt per task, every losing receipt present but invisible, no duplicate rows;
+- flat coordinator payload: 32× the rows leave the largest result within 16 bytes, and readback holds one page of metadata;
+- three native executors over HTTP writing to one shared store;
+- a projection of only the partition column (placeholder parts, duplicate-preserving rows);
+- typed partition values compared with types and NULL markers: NULL vs `""`, special characters, binary, decimal(10,3), timestamp UTC, date, int;
+- empty table and fully pruned predicate: one known-empty task, sealed and published with zero rows;
+- a task over two manifest pages read back with at most 1,024 entries held, and mismatched references rejected;
+- hash exports read through `SealedInput::open_published` agree with `read_export`;
+- a missing native pool and a reserved output segment fail before the execution starts;
+- a 401 is not retried at a new fence, and the execution is cancelled;
+- a configuration 503 (`invalid_output_config`) is not retried either;
+- a second caller under the same execution id never cancels the first, whether it is running or published;
+- an identical concurrent run (same request, spec and options) while the first is live gets `Conflict` and leaves the live execution untouched; the first publishes;
+- at the adapter: two runs of the identical plan with the identical deadline get distinct run digests, and only the creator owns and cancels the execution;
+- publication settling:
+  - a publish that lands late (after the protocol gave up and the record read `Running`) is success;
+  - a clean failure is cancelled;
+  - an unreachable record is `OutcomeUnknown`;
+  - a racing cancellation read once, after which storage fails, is a definitive failure (not `OutcomeUnknown`), with no cancellation attempt;
+  - a cancellation that wins after the totals were verified, answered by publish itself as `ExecutionTerminal(Cancelled)` with storage failing right after, is a definitive failure settled from that answer;
+- deadlines of 0, `u64::MAX` and over 7 days are refused before anything starts;
+- the seal's totals are read before publication (from the store's operation log); the fault targets exactly the adapter's totals read (the first seal read after its creation, not the protocol's own verification during publish), which cancels instead of publishing;
+- a partition value that cannot rebuild its column (`Int64(300)` for an `Int8` column) is refused through acceptance, and through readback with a visitor that never decodes;
+- invalid partitioning (a float column partition, an unprojected key) fails at planning for populated, empty and fully pruned inputs;
+- `open_published` agrees with `read_export` per hash partition, duplicate-preserving.
+
+`examples/qualify.rs` workload 4 prints parts, rows, bytes, peak sink buffer, coordinator payload bytes and wall time for column (`bucket`) and hash (`key`) partitioning. `--export-memory-rows N` adds the part-memory measurement at the 4 MiB and 32 MiB targets.
+
 ### Local HTTP fan-out
 
 With the [Worker toolchain](../scan-leaf-worker/README.md) on `PATH`, run from `dist-exec/`:
@@ -23,7 +87,27 @@ With the [Worker toolchain](../scan-leaf-worker/README.md) on `PATH`, run from `
 crates/dist-harness/scripts/e2e-fanout.sh
 ```
 
-This generates the synthetic qualification table with split deletion vectors, seeds two isolated local R2 stores, and starts two local Wrangler Workers and one loopback native executor. The grouped and eight-partition high-cardinality workloads go to the Workers. The wide projection exceeds the leaf placement threshold and goes to the native pool. All three compare exact results to the in-process executor at the same pinned snapshot and print placement, endpoint, bytes, buffer, retry, and wall metrics. The script shuts down its servers and removes its temporary fixture. It needs no Cloudflare login or deployment.
+The script generates the synthetic qualification table (split deletion vectors) and a high-entropy export table, and seeds them into local R2.
+
+**Topology.** One `wrangler dev --local` session (Wrangler 4.169.1, Miniflare) runs three Workers:
+- a test-only router (`scripts/e2e-router.js`) as the primary Worker;
+- two leaf Workers, `leaf-0` and `leaf-1`: the same wasm build in separate isolates, reached as `http://127.0.0.1:<port>/leaf-N`.
+
+Two `wrangler dev` sessions never share local storage, so this one session is what lets both leaves bind the same `tables` and `exports` buckets. `exports` has experimental local S3 credentials (`local_dev.experimental_s3_credentials`), so Miniflare also serves it at `/cdn-cgi/local/r2/s3`. Through that endpoint the loopback native executor (`OUTPUT_AWS_ENDPOINT`) and the harness's coordinator reach the same objects the Workers write through their R2 binding.
+
+**Probe.** The coordinator probes the endpoint first:
+- create-only and every compare-and-swap with an issued ETag (current, stale, missing, races) are honoured;
+- a syntactically invalid `If-Match` is refused with a 500 (`Invalid ETag`), which fails closed and never occurs in the protocol.
+
+**Workloads 1–3.** The grouped and eight-partition high-cardinality workloads go to the Workers. The wide projection exceeds the leaf placement threshold and goes to the native pool. Each compares exact results to the in-process executor at the same pinned snapshot.
+
+**Workload 4.**
+- `partitioned-export` exports the qualification table partitioned by `bucket`. Every third task goes to the native executor and the rest to the Workers, with two duplicate invocations, one lost answer and one duplicate delivery. All three executors must write receipts to the shared bucket.
+- `export-part-memory` exports the high-entropy table in 4 MiB parts on the Workers and reports WASM memory.
+
+Both read every part back from the shared bucket and compare with Kernel + DataFusion (`oracle=identical`).
+
+The script prints placement, endpoint, bytes, buffer, sink, retry and wall metrics. It shuts down its servers and removes its temporary fixture. It needs no Cloudflare login or deployment.
 
 
 The oracle tests load the kernel's native `Scan::execute` rows into DataFusion 56. `tests/partitioned_oracle.rs` covers version 2: a generated 131,072-row DV table with 109,911 groups (`GROUP BY k` with `COUNT(*)`, `COUNT(DISTINCT v)`, `SUM(v)`) at `P` = 1, 8 and 64, asserting every partition's peak groups are within 10% of `total / P` and that a 16,384-group per-reducer cap fails unpartitioned but succeeds at `P` = 8 and 64; 50 and 500 tasks that all repeat the same 32 groups through a 4-slice, 8 KiB exchange, asserting the queue never exceeds its bounds and every partition's merged state is identical for both task counts; global and grouped `COUNT(DISTINCT)` over the Delta fixtures (deletion vectors, split files, NULLs, every column type) with retries and duplicate deliveries; 40-digit decimal `AVG` sums (version 1 overflows, version 2 matches DataFusion); and DataFusion 56's decimal `SUM`/`AVG` state types for every precision. `tests/v1_golden.rs` pins version 1 tasks and results to the pre-v2 output. Floating sums and averages depend on reduction order; integer and decimal results are exact. The residual `IN` implementation uses SQL null semantics, while the kernel's own `IN` is null-tolerant; the oracle applies SQL filters to the kernel's unfiltered scan.

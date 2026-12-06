@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds axon-scan-leaf for wasm32-unknown-unknown (the feature set the Worker shim uses: no
-# `native`) and proves no std::time panic path is reachable from `execute` (contract v1 and v2).
+# `native`) and proves no std::time panic path is reachable from `execute` (contract v1 and v2)
+# or from `execute_scan_to_objects` (contract v3 Parquet export).
 #
 # The `wasm_probe` example is a cdylib exporting one function that runs `execute`; the
 # linker keeps exactly what that call graph can reach. std's wasm32-unknown-unknown

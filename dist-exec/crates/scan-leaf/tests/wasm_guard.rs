@@ -6,9 +6,21 @@ use std::path::Path;
 const WASM_REACHABLE: &[(&str, &str)] = &[
     ("agg.rs", include_str!("../src/agg.rs")),
     ("clock.rs", include_str!("../src/clock.rs")),
+    ("dictionary.rs", include_str!("../src/dictionary.rs")),
     ("dv.rs", include_str!("../src/dv.rs")),
     ("error.rs", include_str!("../src/error.rs")),
     ("exec.rs", include_str!("../src/exec.rs")),
+    ("export/commit.rs", include_str!("../src/export/commit.rs")),
+    (
+        "export/encoder.rs",
+        include_str!("../src/export/encoder.rs"),
+    ),
+    (
+        "export/inspect.rs",
+        include_str!("../src/export/inspect.rs"),
+    ),
+    ("export/mod.rs", include_str!("../src/export/mod.rs")),
+    ("export/schema.rs", include_str!("../src/export/schema.rs")),
     ("filter.rs", include_str!("../src/filter.rs")),
     ("io.rs", include_str!("../src/io.rs")),
     ("lib.rs", include_str!("../src/lib.rs")),
@@ -40,15 +52,22 @@ fn no_wall_clock_in_wasm_reachable_sources() {
 
 #[test]
 fn every_source_file_is_guarded() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for entry in std::fs::read_dir(src).unwrap() {
-        let name = entry.unwrap().file_name().into_string().unwrap();
-        if name == "native.rs" {
-            continue;
+    fn walk(dir: &Path, prefix: &str) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = format!("{prefix}{}", entry.file_name().into_string().unwrap());
+            if entry.file_type().unwrap().is_dir() {
+                walk(&entry.path(), &format!("{name}/"));
+                continue;
+            }
+            if name == "native.rs" {
+                continue;
+            }
+            assert!(
+                WASM_REACHABLE.iter().any(|(n, _)| *n == name),
+                "add src/{name} to WASM_REACHABLE"
+            );
         }
-        assert!(
-            WASM_REACHABLE.iter().any(|(n, _)| *n == name),
-            "add src/{name} to WASM_REACHABLE"
-        );
     }
+    walk(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), "");
 }

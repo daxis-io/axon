@@ -11,6 +11,7 @@ use arrow_array::{
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::SchemaRef;
 use arrow_select::filter::filter as filter_array;
+use axon_scan_task::v3::SinkSpecV3;
 use axon_scan_task::{
     partition_of, ColumnMappingModeV1, FileTaskV1, GroupStateV2, LeafErrorV1, LeafMetricsV1,
     LeafPayloadV1, LeafPayloadV2, LeafResult, LeafResultV1, LeafResultV2, PartitionV2, ScanTask,
@@ -29,8 +30,11 @@ use roaring::RoaringTreemap;
 
 use crate::agg::{Aggregator, Semantics};
 use crate::clock::{Clock, Deadline};
+use crate::dictionary;
 use crate::dv::{self, DvBounds, DvSource, VERSION_BYTE_COALESCE};
 use crate::error::{LeafError, Result, TaskRejected};
+use crate::export::encoder::{slice_cost, Encoder, EncoderLimits, ReadyPart};
+use crate::export::{moved_columns, schema_fingerprint, ExportMetrics, ExportOptions, PartWriter};
 use crate::filter::keep_mask;
 use crate::io::{coalesce, RangeReader};
 use crate::plan::{self, FilePlan, Output, Plan, Source};
@@ -46,6 +50,8 @@ pub const FETCH_CONCURRENCY: usize = 4;
 pub const FOOTER_PREFETCH: u64 = 64 * 1024;
 /// Rows per decoded batch.
 pub const BATCH_ROWS: usize = 8192;
+/// An export decodes, and reconstructs at once, at most `max_buffered_bytes / 16` of data.
+const EXPORT_BATCH_FRACTION: u64 = 16;
 
 /// Executes one version 1 scan task. Never panics on bad input: every failure becomes a typed
 /// `LeafErrorV1`, and metrics reflect the work done up to that point.
@@ -161,7 +167,7 @@ fn check_identity(
     Ok(())
 }
 
-fn empty_metrics() -> LeafMetricsV1 {
+pub(crate) fn empty_metrics() -> LeafMetricsV1 {
     LeafMetricsV1 {
         rows_read: 0,
         rows_after_dv: 0,
@@ -590,7 +596,7 @@ async fn scan_file(
     plan: &Plan,
     file: &FileTaskV1,
     fp: &FilePlan,
-    sink: &mut Sink,
+    sink: &mut Sink<'_>,
 ) -> Result<()> {
     // An inline DV's text is validated and decoded before the file is touched, so a malformed
     // payload fails without reading it. Its bytes stay charged as retained while the footer is
@@ -694,14 +700,148 @@ async fn scan_file(
     );
 
     let covers_file = file.row_groups.len() == metadata.num_row_groups();
+    let export = matches!(&*sink, Sink::Export(_));
+    // An export admits what rebuilding a row allocates beyond its decoded columns (literals,
+    // missing columns, the row index) and decodes dictionary-encoded byte arrays as
+    // dictionaries, expanding them itself once their exact size is admitted.
+    let row_bytes = if export {
+        let missing = layout
+            .iter()
+            .filter(|(_, r)| matches!(r, Root::Missing))
+            .map(|(pi, _)| {
+                let pf = plan.physical.field_at_index(*pi).expect("physical index");
+                arrow_type(pf.data_type())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let row_index = layout.iter().any(|(_, r)| matches!(r, Root::RowIndex));
+        dictionary::reconstruction_row_bytes(&fp.sources, &missing, row_index)
+    } else {
+        0
+    };
+    // Nested fields missing from this file (schema evolution), null-filled per range.
+    let evolution = |range: &RecordBatch| evolution_bytes(range, plan, fp, &layout);
+    let logical = |range: &RecordBatch| {
+        dictionary::logical_bytes(range, row_bytes).saturating_add(evolution(range))
+    };
+    let plain: Vec<arrow_schema::DataType> = roots_needed
+        .iter()
+        .map(|r| file_fields[*r].data_type().clone())
+        .collect();
     let mut deleted_in_file = 0u64;
     for rg in &file.row_groups {
         ctx.deadline.check(ctx.clock)?;
-        let mut decoder = ParquetPushDecoderBuilder::new_with_metadata(reader_md.clone())
-            .with_projection(mask.clone())
-            .with_row_groups(vec![rg.index as usize])
-            .with_batch_size(BATCH_ROWS)
-            .build()?;
+        let group = metadata.row_group(rg.index as usize);
+        let descr = metadata.file_metadata().schema_descr();
+        let (hint, hinted_leaves) = match if export {
+            dictionary::dictionary_hint(
+                reader_md.schema(),
+                &roots_needed,
+                descr.num_columns(),
+                &|leaf| {
+                    let chunk = group.column(leaf);
+                    chunk.dictionary_page_offset().is_some()
+                        || chunk.encodings().any(|e| {
+                            matches!(
+                                e,
+                                parquet::basic::Encoding::PLAIN_DICTIONARY
+                                    | parquet::basic::Encoding::RLE_DICTIONARY
+                            )
+                        })
+                },
+            )
+        } else {
+            None
+        } {
+            Some((hint, leaves)) => (Some(hint), leaves),
+            None => (None, Vec::new()),
+        };
+        let hinted = hint.as_ref().and_then(|hint| {
+            ArrowReaderMetadata::try_new(
+                metadata.clone(),
+                ArrowReaderOptions::new().with_schema(hint.clone()),
+            )
+            .ok()
+        });
+        let dictionaries = hinted.is_some();
+        // A dictionary chunk whose pages are not all dictionary-encoded may fall back to plain
+        // pages: the Parquet reader then expands the batch's dictionary rows itself (parquet 60's
+        // spill) before anything is admitted. Bound each batch by the longest dictionary value,
+        // read from the dictionary page, before the batch is requested.
+        //
+        // A non-repeated leaf holds one value a row: it can expand `longest` bytes a row
+        // (`spill_row`). A repeated leaf (inside a list or map) can hold any number of values in
+        // one row, so it is bounded by its whole chunk, `num_values x longest`, whatever the
+        // batch's rows (`spill_fixed`). One row's bound over what the budget leaves is
+        // `LimitExceeded` before anything is decoded.
+        let mut spill_row = 0u64;
+        let mut spill_fixed = 0u64;
+        if dictionaries {
+            for leaf in &hinted_leaves {
+                let chunk = group.column(*leaf);
+                let all_dictionary = chunk.page_encoding_stats_mask().is_some_and(|m| {
+                    m.is_only(parquet::basic::Encoding::RLE_DICTIONARY)
+                        || m.is_only(parquet::basic::Encoding::PLAIN_DICTIONARY)
+                });
+                if !all_dictionary {
+                    let rows = usize::try_from(group.num_rows()).unwrap_or(0);
+                    let longest = longest_dictionary_value(ctx, &fp.location, chunk, rows).await?;
+                    let per_value = longest.saturating_add(4);
+                    if descr.column(*leaf).max_rep_level() > 0 {
+                        let values = u64::try_from(chunk.num_values()).unwrap_or(u64::MAX);
+                        spill_fixed = spill_fixed.saturating_add(values.saturating_mul(per_value));
+                    } else {
+                        spill_row = spill_row.saturating_add(per_value);
+                    }
+                }
+            }
+            let one_row = spill_fixed.saturating_add(spill_row);
+            let remaining = ctx.limits.max_buffered_bytes.saturating_sub(ctx.held());
+            if one_row > remaining {
+                return Err(LeafError::limit(format!(
+                    "{}: dictionary columns that may fall back to plain pages can expand \
+                     {one_row} bytes for one row inside the Parquet reader, over the {remaining} \
+                     bytes max_buffered_bytes leaves",
+                    file.path
+                )));
+            }
+        }
+        let mut decoder = ParquetPushDecoderBuilder::new_with_metadata(
+            hinted.unwrap_or_else(|| reader_md.clone()),
+        )
+        .with_projection(mask.clone())
+        .with_row_groups(vec![rg.index as usize])
+        .with_batch_size(if export {
+            // The projected columns' decoded bytes (dictionary keys for dictionary
+            // columns), plus what rebuilding each row adds.
+            let projected: u64 = (0..descr.num_columns())
+                .filter(|c| roots_needed.contains(&descr.get_column_root_idx(*c)))
+                .map(|c| u64::try_from(group.column(c).uncompressed_size()).unwrap_or(0))
+                .sum();
+            let rows = u64::try_from(group.num_rows()).unwrap_or(0);
+            let rows_per_batch = ExportSink::batch_rows(
+                ctx.limits.max_buffered_bytes,
+                projected.saturating_add(rows.saturating_mul(row_bytes)),
+                rows,
+            );
+            // At most the per-batch allowance expanded by a fallback: the repeated leaves' fixed
+            // bound plus `spill_row` a row (one row a batch once the fixed bound alone passes
+            // the allowance; it fits what the budget leaves, checked above).
+            let allowance = ctx.limits.max_buffered_bytes / EXPORT_BATCH_FRACTION;
+            let cap = if spill_fixed >= allowance && spill_fixed > 0 {
+                1
+            } else {
+                // No per-row bound (`spill_row` 0): no cap.
+                (allowance - spill_fixed)
+                    .checked_div(spill_row)
+                    .map_or(usize::MAX, |rows| {
+                        usize::try_from(rows).unwrap_or(usize::MAX).max(1)
+                    })
+            };
+            rows_per_batch.min(cap)
+        } else {
+            BATCH_ROWS
+        })
+        .build()?;
         let mut offset = 0u64;
         let mut deleted = 0u64;
         loop {
@@ -725,8 +865,58 @@ async fn scan_file(
                     let n = batch.num_rows() as u64;
                     offset += n;
                     ctx.metrics.rows_read += n;
-                    deleted +=
-                        process_batch(ctx, plan, fp, &layout, batch, start, dv.as_ref(), sink)?;
+                    if !export {
+                        let (removed, _) = process_batch(
+                            ctx,
+                            plan,
+                            fp,
+                            &layout,
+                            batch,
+                            start,
+                            dv.as_ref(),
+                            sink,
+                            None,
+                        )?;
+                        deleted += removed;
+                        continue;
+                    }
+                    // Each row range is admitted (its dictionaries expanded and its literals
+                    // rebuilt, exactly) before it is reconstructed; a batch whose
+                    // reconstruction exceeds the per-batch allowance goes in smaller ranges.
+                    let batch_bytes = slice_cost(&batch);
+                    // Expanded dictionaries do not share the decoded batch's buffers: it stays
+                    // held next to them.
+                    let held = decoder.buffered_bytes().saturating_add(if dictionaries {
+                        batch_bytes
+                    } else {
+                        0
+                    });
+                    let allowance = (ctx.limits.max_buffered_bytes / EXPORT_BATCH_FRACTION).max(1);
+                    for (at, len) in dictionary::Ranges::new(&batch, allowance, &logical) {
+                        let range = batch.slice(at, len);
+                        admit_reconstruction(
+                            ctx,
+                            &range,
+                            row_bytes,
+                            evolution(&range),
+                            decoder.buffered_bytes().saturating_add(batch_bytes),
+                        )?;
+                        let (removed, rows) = process_batch(
+                            ctx,
+                            plan,
+                            fp,
+                            &layout,
+                            range,
+                            start + at as u64,
+                            dv.as_ref(),
+                            sink,
+                            dictionaries.then_some(plain.as_slice()),
+                        )?;
+                        deleted += removed;
+                        if let (Some(rows), Sink::Export(export)) = (rows, &mut *sink) {
+                            export.push(ctx, rows, held).await?;
+                        }
+                    }
                 }
                 DecodeResult::Finished => break,
             }
@@ -762,6 +952,181 @@ async fn scan_file(
     Ok(())
 }
 
+/// Admits reconstructing `range` (an export's decoded rows): its dictionaries expanded, its
+/// literals rebuilt ([`dictionary::reconstruction_bytes`], exact) and its missing nested fields
+/// null-filled (`evolution`), next to what the task holds and `held` (the decoder's buffers and
+/// the decoded batch). Refused with `LimitExceeded` before anything is allocated.
+fn admit_reconstruction(
+    ctx: &mut Ctx<'_>,
+    range: &RecordBatch,
+    row_bytes: u64,
+    evolution: u64,
+    held: u64,
+) -> Result<()> {
+    let extra = dictionary::reconstruction_bytes(range, row_bytes).saturating_add(evolution);
+    let besides = ctx.held().saturating_add(held);
+    let total = besides.saturating_add(extra);
+    if total > ctx.limits.max_buffered_bytes {
+        return Err(LeafError::limit(format!(
+            "reconstructing {} rows (dictionaries expanded, literals rebuilt) needs {extra} \
+             bytes; holding {besides} besides would exceed max_buffered_bytes {}",
+            range.num_rows(),
+            ctx.limits.max_buffered_bytes
+        )));
+    }
+    ctx.note_buffered(total);
+    Ok(())
+}
+
+/// What null-filling the nested fields missing from this file allocates for `range`: every
+/// decoded column, matched to its logical type through the file plan's sources, as `conform`
+/// will rebuild it ([`crate::schema::missing_nested_bytes`]).
+fn evolution_bytes(
+    range: &RecordBatch,
+    plan: &Plan,
+    fp: &FilePlan,
+    layout: &[(usize, Root)],
+) -> u64 {
+    fn walk(
+        source: &Source,
+        logical: &DataType,
+        range: &RecordBatch,
+        plan: &Plan,
+        layout: &[(usize, Root)],
+    ) -> u64 {
+        match source {
+            Source::Physical(pi) => match layout.iter().find(|(p, _)| p == pi) {
+                Some((_, Root::Column(c))) => {
+                    let pf = plan.physical.field_at_index(*pi).expect("physical index");
+                    crate::schema::missing_nested_bytes(
+                        range.column(*c).as_ref(),
+                        pf.data_type(),
+                        logical,
+                        &plan.mode,
+                    )
+                }
+                _ => 0,
+            },
+            Source::Struct(children) => match logical {
+                DataType::Struct(st) => children
+                    .iter()
+                    .zip(st.fields())
+                    .map(|(c, f)| walk(c, f.data_type(), range, plan, layout))
+                    .sum(),
+                _ => 0,
+            },
+            Source::Literal(_) => 0,
+        }
+    }
+    fp.sources
+        .iter()
+        .zip(&plan.work)
+        .map(|(source, li)| {
+            let lf = plan.logical.field_at_index(*li).expect("logical index");
+            walk(source, lf.data_type(), range, plan, layout)
+        })
+        .sum()
+}
+
+/// The longest value in a byte-array column chunk's dictionary page: that page alone is read,
+/// its declared uncompressed size admitted, then it is decompressed and scanned (PLAIN values:
+/// a 4-byte length and the bytes). When the page cannot be located or decoded, the chunk's
+/// uncompressed size (which bounds any value in it) is used.
+async fn longest_dictionary_value(
+    ctx: &mut Ctx<'_>,
+    location: &str,
+    chunk: &parquet::file::metadata::ColumnChunkMetaData,
+    rows: usize,
+) -> Result<u64> {
+    use parquet::column::page::{Page, PageReader};
+    let bound = u64::try_from(chunk.uncompressed_size()).unwrap_or(u64::MAX);
+    let (Some(start), Ok(end)) = (
+        chunk
+            .dictionary_page_offset()
+            .and_then(|o| u64::try_from(o).ok()),
+        u64::try_from(chunk.data_page_offset()),
+    ) else {
+        return Ok(bound);
+    };
+    if end <= start {
+        return Ok(bound);
+    }
+    let Some(bytes) = ctx
+        .fetch(location, std::slice::from_ref(&(start..end)), 0)
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(bound);
+    };
+    // Admit the page's declared uncompressed size (its Thrift header) before it is
+    // decompressed; a header that does not parse is bounded by the chunk's uncompressed size.
+    let declared = dictionary::page_uncompressed_size(&bytes).unwrap_or(bound);
+    let held = ctx.held().saturating_add(bytes.len() as u64);
+    let total = held.saturating_add(declared);
+    if total > ctx.limits.max_buffered_bytes {
+        return Err(LeafError::limit(format!(
+            "{location}: decompressing a {declared}-byte dictionary page (holding {held}) would \
+             exceed max_buffered_bytes {}",
+            ctx.limits.max_buffered_bytes
+        )));
+    }
+    ctx.note_buffered(total);
+    let reader = Arc::new(PageBytes {
+        offset: start,
+        bytes,
+    });
+    let Ok(mut pages) =
+        parquet::file::serialized_reader::SerializedPageReader::new(reader, chunk, rows, None)
+    else {
+        return Ok(bound);
+    };
+    Ok(match pages.get_next_page() {
+        Ok(Some(Page::DictionaryPage {
+            buf, num_values, ..
+        })) => dictionary::longest_plain_value(&buf, num_values).unwrap_or(bound),
+        _ => bound,
+    })
+}
+
+/// One byte range of a Parquet file (a dictionary page), served to Parquet's page reader at its
+/// file offsets.
+struct PageBytes {
+    offset: u64,
+    bytes: Bytes,
+}
+
+impl PageBytes {
+    fn at(&self, start: u64, length: usize) -> parquet::errors::Result<usize> {
+        start
+            .checked_sub(self.offset)
+            .and_then(|a| usize::try_from(a).ok())
+            .filter(|a| a.checked_add(length).is_some_and(|e| e <= self.bytes.len()))
+            .ok_or_else(|| parquet::errors::ParquetError::EOF("outside the page".into()))
+    }
+}
+
+impl parquet::file::reader::Length for PageBytes {
+    fn len(&self) -> u64 {
+        self.offset + self.bytes.len() as u64
+    }
+}
+
+impl parquet::file::reader::ChunkReader for PageBytes {
+    type T = bytes::buf::Reader<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        use bytes::Buf as _;
+        let at = self.at(start, 0)?;
+        Ok(self.bytes.slice(at..).reader())
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        let at = self.at(start, length)?;
+        Ok(self.bytes.slice(at..at + length))
+    }
+}
+
 /// Keep-mask for file rows `start..start+n`, or `None` when nothing in the range is deleted.
 fn dv_mask(bitmap: &RoaringTreemap, start: u64, n: u64) -> Option<(BooleanArray, u64)> {
     let deleted = bitmap.range_cardinality(start..start + n);
@@ -778,7 +1143,8 @@ fn dv_mask(bitmap: &RoaringTreemap, start: u64, n: u64) -> Option<(BooleanArray,
 }
 
 /// Applies the DV, builds the logical working batch, filters it and feeds the sink. Returns the
-/// number of rows the DV removed.
+/// number of rows the DV removed, and for an export sink the filtered rows, which the caller
+/// encodes and writes asynchronously.
 #[allow(clippy::too_many_arguments)]
 fn process_batch(
     ctx: &mut Ctx<'_>,
@@ -788,8 +1154,9 @@ fn process_batch(
     batch: RecordBatch,
     start: u64,
     dv: Option<&RoaringTreemap>,
-    sink: &mut Sink,
-) -> Result<u64> {
+    sink: &mut Sink<'_>,
+    plain: Option<&[arrow_schema::DataType]>,
+) -> Result<(u64, Option<RecordBatch>)> {
     let n = batch.num_rows();
     let keep = dv.and_then(|b| dv_mask(b, start, n as u64));
     let deleted = keep.as_ref().map_or(0, |(_, d)| *d);
@@ -809,6 +1176,12 @@ fn process_batch(
         let col = match &keep {
             Some((mask, _)) => filter_array(col.as_ref(), mask)?,
             None => col,
+        };
+        // Dictionaries (an export's hint) are expanded after the deletion vector, once the
+        // caller admitted their size.
+        let col = match (plain, root) {
+            (Some(plain), Root::Column(c)) => dictionary::expand(col, &plain[*c])?,
+            _ => col,
         };
         physical.insert(*pi, col);
     }
@@ -838,6 +1211,9 @@ fn process_batch(
         None => work,
     };
     ctx.metrics.rows_after_filter += work.num_rows() as u64;
+    if let Sink::Export(_) = sink {
+        return Ok((deleted, Some(work)));
+    }
     // New groups (version 2) and distinct values are checked against what the buffer budget
     // leaves after retained file bytes before each is inserted.
     sink.set_byte_budget(ctx.limits.max_buffered_bytes.saturating_sub(ctx.retained));
@@ -857,7 +1233,7 @@ fn process_batch(
         }
     }
     ctx.deadline.check(ctx.clock)?;
-    Ok(deleted)
+    Ok((deleted, None))
 }
 
 fn materialize(
@@ -908,13 +1284,15 @@ fn materialize(
     }
 }
 
-enum Sink {
+enum Sink<'w> {
     Agg {
         agg: Aggregator,
         /// `output_partitioning.num_partitions`, or `None` for one unpartitioned group list.
         partitions: Option<u32>,
     },
     Rows(Box<IpcSink>),
+    /// A version 3 export: rows are encoded into parts and written while the scan runs.
+    Export(Box<ExportSink<'w>>),
 }
 
 /// The IPC byte budget: the largest raw length whose standard padded base64 encoding fits in
@@ -991,7 +1369,7 @@ fn output_error(exceeded: &AtomicBool, max: u64, e: arrow_schema::ArrowError) ->
     }
 }
 
-impl Sink {
+impl Sink<'_> {
     fn set_byte_budget(&mut self, budget: u64) {
         if let Sink::Agg { agg, .. } = self {
             agg.set_byte_budget(budget);
@@ -1002,6 +1380,7 @@ impl Sink {
         match self {
             Sink::Agg { agg, .. } => agg.state_bytes(),
             Sink::Rows(_) => 0,
+            Sink::Export(e) => e.encoder.held(),
         }
     }
 
@@ -1021,6 +1400,7 @@ impl Sink {
                     .write(&out)
                     .map_err(|e| output_error(&s.exceeded, s.max, e))
             }
+            Sink::Export(_) => Err(LeafError::internal("export rows are pushed asynchronously")),
         }
     }
 
@@ -1048,8 +1428,336 @@ impl Sink {
                     base64: base64::engine::general_purpose::STANDARD.encode(bytes),
                 }
             }
+            Sink::Export(_) => {
+                return Err(LeafError::internal("an export sink has no inline payload"))
+            }
         })
     }
+}
+
+/// The version 3 export sink: the bounded encoder and the writer its parts go to.
+struct ExportSink<'w> {
+    encoder: Encoder,
+    /// Working-column indices of the output, in projection order.
+    columns: Vec<usize>,
+    schema: SchemaRef,
+    writer: &'w mut dyn PartWriter,
+    /// Extra copies of a part an upload makes (the executor's `ExportOptions::upload_copies`).
+    upload_copies: u64,
+    /// Bytes held by the decoded batch being encoded and the routed pieces not yet written.
+    transient: u64,
+    /// The decoder's buffers while a batch is encoded.
+    decoder: u64,
+    parts: u64,
+    rows: u64,
+    bytes: u64,
+    /// The manifest page the writer is building: the entries since the last page.
+    manifest: u64,
+    /// The length of every part key of this invocation (keys are fixed-width under one
+    /// attempt prefix).
+    part_key_bytes: u64,
+}
+
+/// Charged per manifest entry beyond its key and partition values: checksum, counts, the
+/// entry's own allocations and its JSON framing.
+pub(crate) const MANIFEST_ENTRY_BYTES: u64 = 512;
+/// A completion receipt's ceiling (`MAX_RECEIPT_BYTES_V3`), reserved with its upload copies
+/// before the writer's `finish`.
+pub(crate) const RECEIPT_BYTES: u64 = axon_scan_task::v3::MAX_RECEIPT_BYTES_V3;
+
+impl ExportSink<'_> {
+    /// What the task holds outside the encoder: the retained deletion vector, the decoder's
+    /// buffers, the batch and pieces in flight and the manifest page being built.
+    fn outside(&self, ctx: &Ctx<'_>) -> u64 {
+        ctx.retained
+            .saturating_add(self.decoder)
+            .saturating_add(self.transient)
+            .saturating_add(self.manifest)
+    }
+
+    /// Encodes filtered working rows in bounded slices, writing every part that closes before
+    /// encoding more. `decoder` is what the decoder side holds meanwhile. Every allocation is
+    /// reserved against `max_buffered_bytes` before it is made: slices are taken lazily, each
+    /// slice's partition groups are materialized one at a time, and each group's pieces are
+    /// fitted lazily, so what routing holds never scales with partitions × columns.
+    async fn push(&mut self, ctx: &mut Ctx<'_>, work: RecordBatch, decoder: u64) -> Result<()> {
+        if work.num_rows() == 0 {
+            return Ok(());
+        }
+        let rows = RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            self.columns
+                .iter()
+                .map(|c| work.column(*c).clone())
+                .collect(),
+            &RecordBatchOptions::new().with_row_count(Some(work.num_rows())),
+        )?;
+        drop(work);
+        self.decoder = decoder;
+        // The decoded batch is held until every slice of it is encoded.
+        let batch = slice_cost(&rows);
+        self.transient = batch;
+        self.charge(ctx)?;
+        let n = rows.num_rows();
+        let per_slice = self.encoder.slice_rows(&rows);
+        let mut start = 0;
+        while start < n {
+            let len = per_slice.min(n - start);
+            let slice = rows.slice(start, len);
+            start += len;
+            let mut routed = self.encoder.route(&slice, self.outside(ctx))?;
+            drop(slice);
+            self.transient = batch.saturating_add(routed.held());
+            self.charge(ctx)?;
+            loop {
+                let outside = self.outside(ctx);
+                let Some((partition, piece)) = routed.next(&mut self.encoder, outside)? else {
+                    break;
+                };
+                self.transient = batch
+                    .saturating_add(routed.held())
+                    .saturating_add(slice_cost(&piece));
+                self.charge(ctx)?;
+                // Split by the piece's own widths, so skewed rows never overfill a part.
+                for fitted in self.encoder.fit(piece) {
+                    while let Some(part) =
+                        self.encoder
+                            .make_room(partition, &fitted, self.outside(ctx))?
+                    {
+                        self.emit(ctx, part).await?;
+                    }
+                    if let Some(part) = self.encoder.write(partition, &fitted, self.outside(ctx))? {
+                        self.emit(ctx, part).await?;
+                    }
+                }
+                self.transient = batch.saturating_add(routed.held());
+                self.charge(ctx)?;
+            }
+            drop(routed);
+            self.transient = batch;
+        }
+        self.transient = 0;
+        self.decoder = 0;
+        self.charge(ctx)?;
+        ctx.deadline.check(ctx.clock)
+    }
+
+    /// Writes every still-open partition, lowest partition first, one part at a time.
+    async fn finish(&mut self, ctx: &mut Ctx<'_>) -> Result<()> {
+        while let Some(part) = self.encoder.close_next(self.outside(ctx))? {
+            self.emit(ctx, part).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes one closed part. Everything the write can hold is reserved against
+    /// `max_buffered_bytes` before it starts: the part's retained buffer, the copies the upload
+    /// makes, the new manifest entry (its key and partition values included) and, when this part
+    /// completes a manifest page, the page's JSON and that upload's copies.
+    async fn emit(&mut self, ctx: &mut Ctx<'_>, part: ReadyPart) -> Result<()> {
+        ctx.deadline.check(ctx.clock)?;
+        let size = part.bytes.len() as u64;
+        let entry = MANIFEST_ENTRY_BYTES
+            .saturating_add(self.part_key_bytes)
+            .saturating_add(part.partition_values.as_ref().map_or(0, |v| {
+                // Counted without building the JSON; routing refused anything over the cap.
+                axon_scan_task::v3::partition_values_json_len(
+                    v,
+                    axon_scan_task::v3::MAX_PARTITION_VALUES_BYTES_V3,
+                )
+                .map_or(u64::MAX, |n| n as u64)
+            }));
+        let page_entries = axon_scan_task::v3::MAX_PAGE_ENTRIES_V3 as u64;
+        let flushes = (self.parts + 1).is_multiple_of(page_entries);
+        let page = if flushes {
+            self.manifest
+                .saturating_add(entry)
+                .saturating_mul(1 + self.upload_copies)
+        } else {
+            0
+        };
+        let uploading = part
+            .retained
+            .max(size)
+            .saturating_add(size.saturating_mul(self.upload_copies));
+        let total = self
+            .outside(ctx)
+            .saturating_add(self.encoder.held())
+            .saturating_add(uploading)
+            .saturating_add(entry)
+            .saturating_add(page);
+        if total > ctx.limits.max_buffered_bytes {
+            return Err(LeafError::limit(format!(
+                "uploading a {size}-byte part ({} copies; manifest page {} bytes) would hold \
+                 {total} bytes, over max_buffered_bytes {}",
+                self.upload_copies,
+                self.manifest + entry,
+                ctx.limits.max_buffered_bytes
+            )));
+        }
+        ctx.note_buffered(total);
+        self.parts += 1;
+        self.rows += part.rows;
+        self.bytes += size;
+        self.writer.write_part(part).await?;
+        // The writer buffers one manifest page of 1,024 entries before writing it.
+        self.manifest = if flushes {
+            0
+        } else {
+            self.manifest.saturating_add(entry)
+        };
+        self.charge(ctx)
+    }
+
+    /// Reserves the writer's `finish`: the last manifest page's JSON and the receipt, each with
+    /// its upload copies, next to the entries already held.
+    fn reserve_commit(&self, ctx: &mut Ctx<'_>) -> Result<()> {
+        let copies = 1 + self.upload_copies;
+        let total = self
+            .outside(ctx)
+            .saturating_add(self.encoder.held())
+            .saturating_add(self.manifest.saturating_mul(copies))
+            .saturating_add(RECEIPT_BYTES.saturating_mul(copies));
+        if total > ctx.limits.max_buffered_bytes {
+            return Err(LeafError::limit(format!(
+                "writing the last manifest page and the receipt needs {total} bytes, \
+                 max_buffered_bytes {}",
+                ctx.limits.max_buffered_bytes
+            )));
+        }
+        ctx.note_buffered(total);
+        Ok(())
+    }
+
+    /// Rows per decoded batch for an export: about `max_buffered_bytes / 16` of data by the
+    /// row group's width (`bytes` over `rows`: the projected columns' decoded bytes plus what
+    /// rebuilding each row adds), at most [`BATCH_ROWS`]. Reconstruction is admitted per row
+    /// range after decoding, so a batch this underestimates is split, never over-allocated.
+    fn batch_rows(max_buffered: u64, bytes: u64, rows: u64) -> usize {
+        let width = (bytes / rows.max(1)).max(1);
+        usize::try_from((max_buffered / EXPORT_BATCH_FRACTION) / width)
+            .unwrap_or(BATCH_ROWS)
+            .clamp(1, BATCH_ROWS)
+    }
+
+    /// Charges what the sink holds like task state (every fetch check includes it) and records
+    /// the task's peak, including the encoder's own transients.
+    fn charge(&self, ctx: &mut Ctx<'_>) -> Result<()> {
+        ctx.state = self
+            .encoder
+            .held()
+            .saturating_add(self.transient)
+            .saturating_add(self.manifest);
+        let total = ctx.held().saturating_add(self.decoder);
+        if total > ctx.limits.max_buffered_bytes {
+            return Err(LeafError::limit(format!(
+                "the export sink holds {} bytes (holding {total} total), max_buffered_bytes {}",
+                ctx.state, ctx.limits.max_buffered_bytes
+            )));
+        }
+        // The task's peak includes the encoder's reservations (closing a part, routing).
+        ctx.note_buffered(total);
+        ctx.note_buffered(self.encoder.stats().peak_task_bytes);
+        Ok(())
+    }
+}
+
+/// Runs a validated version 3 export scan: the same file pipeline as [`run`], with the bounded
+/// export sink after the residual filter. Checks the output schema against the sink's
+/// fingerprint before any I/O.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_export(
+    task: &ScanTaskV2,
+    sink: &SinkSpecV3,
+    writer: &mut dyn PartWriter,
+    io: &dyn RangeReader,
+    clock: &dyn Clock,
+    deadline: Deadline,
+    options: ExportOptions,
+    part_key_bytes: u64,
+    metrics: &mut LeafMetricsV1,
+    export: &mut ExportMetrics,
+) -> Result<()> {
+    let plan = plan::compile(task, Semantics::V2)?;
+    let (columns, schema) = match &plan.output {
+        Output::Rows { columns, schema } => (columns.clone(), schema.clone()),
+        Output::Aggregate(_) => {
+            return Err(LeafError::invalid(
+                "a Parquet export writes rows, not partial aggregates",
+            ))
+        }
+    };
+    let fingerprint = schema_fingerprint(schema.fields(), &moved_columns(sink))?;
+    if fingerprint != sink.schema_fingerprint {
+        return Err(LeafError::invalid(format!(
+            "the scan's output schema has fingerprint {fingerprint}, the sink expects {}",
+            sink.schema_fingerprint
+        )));
+    }
+    let budget = (task.limits.max_buffered_bytes / 2)
+        .min(options.max_sink_bytes.unwrap_or(u64::MAX))
+        .max(2);
+    let limits = EncoderLimits {
+        task_limit: task.limits.max_buffered_bytes,
+        budget,
+        part_target: sink.part_target_bytes.min(budget),
+        max_part_bytes: EncoderLimits::part_ceiling(sink.part_target_bytes, sink.limits.max_bytes),
+        max_open_partitions: usize::try_from(sink.limits.max_open_partitions).unwrap_or(usize::MAX),
+        max_parts: sink.limits.max_parts,
+        max_bytes: sink.limits.max_bytes,
+    };
+    let encoder = Encoder::new(
+        &schema,
+        &sink.partitioning,
+        &sink.schema_fingerprint,
+        limits,
+    )?;
+    export.sink_budget = limits.budget;
+    export.part_target = encoder.part_target();
+    export.max_part_bytes = encoder.max_part_bytes();
+    let mut ctx = Ctx {
+        io,
+        clock,
+        deadline,
+        limits: &task.limits,
+        metrics,
+        retained: 0,
+        state: 0,
+    };
+    ctx.deadline.check(clock)?;
+    let mut out = Sink::Export(Box::new(ExportSink {
+        encoder,
+        columns,
+        schema,
+        writer,
+        upload_copies: options.upload_copies,
+        transient: 0,
+        decoder: 0,
+        parts: 0,
+        rows: 0,
+        bytes: 0,
+        manifest: 0,
+        part_key_bytes,
+    }));
+    let result = async {
+        for (file, fp) in task.files.iter().zip(&plan.files) {
+            scan_file(&mut ctx, &plan, file, fp, &mut out).await?;
+        }
+        ctx.deadline.check(clock)?;
+        if let Sink::Export(e) = &mut out {
+            e.finish(&mut ctx).await?;
+            e.reserve_commit(&mut ctx)?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Sink::Export(e) = &out {
+        export.parts = e.parts;
+        export.rows = e.rows;
+        export.bytes = e.bytes;
+        export.encoder = e.encoder.stats();
+    }
+    result
 }
 
 /// Routes each group to `partition_of(keys, n)`: non-empty partitions in ascending order, each
