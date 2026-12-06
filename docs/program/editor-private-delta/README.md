@@ -156,7 +156,7 @@ npm run test:browser:private-delta:hosted -- chromium
 ### Inputs for the staging owner
 
 1. Serve the immutable #175 **enabled dist**, clean source `f4b6516a33259a9b1806e24607df16cfaac8fbd6`, manifest SHA-256 `ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a`. The runner obtains its expected manifest from the checked-in receipt archive. Before reading the project session it fetches the runtime manifest, both HTML routes and every file under `assets/`. Each response must match the recorded bytes. Serve the candidate `/assets/delta-facade-26909a99f44e0a05.wasm.br` as `application/wasm` with `Content-Encoding: br`. Its 5,198,389-byte wire body hashes to `28ace3d8e80daa22d52897d9c0c4a94606ac1005039eff704ab3e58c3f4c19a1`. The decoded module hashes to `26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a`. The companion JS hashes to `5249bb0160596b07ac57103466f879167b3b96f62e0d3ef6befaf87ecf39a651`.
-2. Supply the bare HTTPS origin and the three-part name of a read-only private copy of the #148 checkpoint/sidecar fixture at `8d52f15dfd303e1dec500afc5fd4d3cc29d414e2`, with the genuine v6 removal and v7 restoration. Route discovery and grant-bound object requests to the same-origin service described above. A plan request without the project session must return 401 or 403. Staging must return a confirmed Unity Catalog or Delta Sharing authority.
+2. Supply the bare HTTPS origin and the three-part name of a read-only private copy of the #148 checkpoint/sidecar fixture at `8d52f15dfd303e1dec500afc5fd4d3cc29d414e2`, with the genuine v6 removal and v7 restoration. Route discovery and grant-bound object requests to the same-origin service described above. A plan request without the project session must return 401 or 403. The ordinary hosted browser check accepts a plan labeled Unity Catalog or Delta Sharing. Its receipt marks provider evidence incomplete.
 3. Supply a short-lived, dedicated, signed-in **project** session as a regular JSON file owned by the runner user, mode 0600. Deliver credentials privately. Use this shape with an exact origin match. The runner installs only the name/value pairs as host-scoped, secure, HttpOnly cookies in a fresh context.
 
    ```json
@@ -165,6 +165,8 @@ npm run test:browser:private-delta:hosted -- chromium
 
 4. If static assets also require deployment protection, supply a separate outer-access cookie file of the same format via `AXON_DEPLOYMENT_COOKIE_FILE`, or provide `VERCEL_AUTOMATION_BYPASS_SECRET` in the runner environment for Vercel protection. Outer access must permit build inspection and leave the private broker closed without the project session. Vercel's header is used for direct same-origin probes and exchanged for a browser cookie without following the redirect. Browser traffic uses an exact-host-and-port TLS tunnel allowlist so workers retain the native HTTP cache. [Vercel automation bypass](https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/protection-bypass-automation)
 5. For controlled renewal or service measurements, supply the **absolute executable path** of the staging owner's adapter in `AXON_PRIVATE_CONTROL`. The runner works without an adapter and marks these gates unavailable.
+
+For the independent Unity Catalog S3 read gate, follow the [UC staging trial runbook](./uc-read.md). Delta Sharing entitlement conformance remains open.
 
 ### Hosted staging test-broker mode
 

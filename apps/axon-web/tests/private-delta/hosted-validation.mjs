@@ -1,5 +1,6 @@
 // End-to-end runner validation on an explicitly loopback, protected test origin.
 import assert from 'node:assert/strict';
+import { hash, verifyUcRead } from './uc-read.mjs';
 import { phaseEvidence } from './staging-evidence.mjs';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
@@ -21,6 +22,7 @@ const bypass = randomUUID(),
 const fixture = await privateFixture();
 fixture.control.scope = 'table';
 let tamper = true;
+let simulateUc = false;
 let brokerRequests = 0;
 let sessionsBeforeIdentity = 0;
 const temp = mkdtempSync(join(tmpdir(), 'axon-origin-test-'));
@@ -64,6 +66,19 @@ const server = await preview({
               .filter((cookie) => cookie.startsWith('private_session='))
               .join('; ');
           }
+          if (simulateUc && req.url === '/v1/catalog/read-access-plan') {
+            const end = res.end;
+            res.end = function (bytes) {
+              if (res.statusCode !== 200) return end.call(this, bytes);
+              const plan = JSON.parse(bytes);
+              plan.policyAuthority.authority = 'unity_catalog';
+              const body = JSON.stringify(plan);
+
+              return end.call(this, body);
+            };
+          }
+          if (simulateUc && req.url.startsWith('/object-grants/') && req.url.includes('/range?'))
+            res.setHeader('x-amz-request-id', randomUUID());
           fixture.handle(req, res, next).catch(next);
         });
       },
@@ -229,6 +244,34 @@ try {
   );
   assert.match(basic.renewalApproveDeny, /^unavailable/);
   assert.match(basic.perLayerCosts, /^unavailable/);
+  // A working editor and a broker pretending to be UC can only create a pending capture.
+  simulateUc = true;
+  const ucOutput = join(temp, 'uc-capture');
+  await assert.rejects(
+    run(
+      process.execPath,
+      ['tests/private-delta/hosted.mjs', '--uc-read', process.argv[2] ?? 'chromium'],
+      {
+        env: {
+          ...env,
+          AXON_PRIVATE_CONTROL: '',
+          AXON_RECEIPTS: ucOutput,
+          AXON_UC_AUTHORITY_SHA256: hash('fixture'),
+          AXON_UC_READER_SHA256: hash('reader'),
+          AXON_UC_DENIED_SHA256: hash('denied'),
+        },
+        timeout: 120000,
+      },
+    ),
+    (err) => err.code === 2 && err.stdout.includes('UC read incomplete'),
+  );
+  const ucDir = join(ucOutput, readdirSync(ucOutput)[0]);
+  const pending = JSON.parse(readFileSync(join(ucDir, readdirSync(ucDir)[0])));
+  assert.equal(pending.mode, 'loopback-runner-validation');
+  assert.equal(pending.status, 'incomplete');
+  assert(pending.ranges.length > 0);
+  assert.throws(() => verifyUcRead(pending));
+  console.log('Mock UC self-label captured a data range and remained incomplete.');
   console.log(ordinary.stdout.trim());
   console.log(stdout.trim());
 } finally {

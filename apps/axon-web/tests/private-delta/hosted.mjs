@@ -6,6 +6,7 @@ import { resolve, join } from 'node:path';
 import assert from 'node:assert/strict';
 import { FACADE_MODULE } from '../../src/services/facade-assets.ts';
 import { phaseEvidence, stagingCommand } from './staging-evidence.mjs';
+import { browserRead, hash } from './uc-read.mjs';
 import { exerciseEditor } from './editor-flow.mjs';
 import {
   fixtureRevision,
@@ -118,7 +119,18 @@ async function main() {
   );
   const local = mode === 'loopback-runner-validation';
   assert(/^[a-z_]\w*\.[a-z_]\w*\.[a-z_]\w*$/i.test(fullName));
-  const names = process.argv.slice(stagingTestBroker ? 3 : 2);
+  const ucRead = process.argv[2] === '--uc-read';
+  const ucScope = {
+    authority: process.env.AXON_UC_AUTHORITY_SHA256,
+    reader: process.env.AXON_UC_READER_SHA256,
+    denied: process.env.AXON_UC_DENIED_SHA256,
+  };
+  if (ucRead) {
+    stage = 'UC trial scope';
+    assert(!process.env.AXON_PRIVATE_CONTROL && ucScope.reader !== ucScope.denied);
+    assert(Object.values(ucScope).every((s) => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s)));
+  }
+  const names = process.argv.slice(stagingTestBroker || ucRead ? 3 : 2);
   assert(names.length <= 1 && names.every((name) => Object.hasOwn(engines, name)));
   const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
   const outer = process.env.AXON_DEPLOYMENT_COOKIE_FILE
@@ -169,7 +181,8 @@ async function main() {
   assert(
     grant.fullName === fullName &&
       grant.plan_type === 'brokered_delta' &&
-      authorities.includes(grant.policyAuthority.authority),
+      authorities.includes(grant.policyAuthority.authority) &&
+      (!ucRead || grant.policyAuthority.authority === 'unity_catalog'),
   );
   stage = 'deployment protection cookie';
   const cookies = [...outer, ...(await deploymentCookies(base, bypass)), ...session];
@@ -186,7 +199,7 @@ async function main() {
   );
   const output = resolve(process.env.AXON_RECEIPTS ?? '../../.proof/editor-private/hosted');
   mkdirSync(output, { recursive: true });
-  const directory = mkdtempSync(join(output, mode + '-'));
+  const directory = mkdtempSync(join(output, (ucRead ? 'hosted-uc-read' : mode) + '-'));
   stage = 'staging control capabilities';
   const renewal = control
     ? runControl({ action: 'capabilities', origin: base, fullName }).renewal
@@ -198,7 +211,7 @@ async function main() {
       stage = name + ' launch';
       const browser = await engines[name].launch({
         ...browserProxyOptions(name, proxy),
-        ...(stagingTestBroker && { env: childEnv }),
+        ...((stagingTestBroker || ucRead) && { env: childEnv }),
       });
       const layers = {};
       const renewalTraffic = {};
@@ -223,6 +236,35 @@ async function main() {
         await ctx.addCookies(cookies);
         let phase = 'connect';
         let startedAtMs = Date.now();
+        const trialStart = startedAtMs;
+        const plans = [],
+          ranges = [];
+        let ucRun;
+        if (ucRead) {
+          ctx.on('response', (response) => {
+            if (phase !== 'v7') return;
+            const url = new URL(response.url());
+            if (url.origin !== base) return;
+            const req = response.request();
+            const requestId = req.headers()['x-daxis-request-id'];
+            if (
+              url.pathname === planPath &&
+              req.method() === 'POST' &&
+              response.status() === 200 &&
+              response.headers()['x-axon-snapshot-version'] === '7'
+            ) {
+              plans.push({ requestId, body: response.json().catch(() => null) });
+            }
+            const match = /^\/object-grants\/([\w-]+)\/range$/.exec(url.pathname);
+            if (match && req.method() === 'GET' && response.status() === 206)
+              ranges.push({
+                requestId,
+                grantId: match[1],
+                path: url.searchParams.get('path'),
+                s3RequestId: response.headers()['x-amz-request-id'],
+              });
+          });
+        }
         if (stagingTestBroker) {
           page.on('response', (response) => {
             if (!['approved', 'denied'].includes(phase)) return;
@@ -233,7 +275,7 @@ async function main() {
             traffic[status] = (traffic[status] ?? 0) + 1;
           });
         }
-        if (control) {
+        if (control || ucRead) {
           await page.addInitScript((table) => {
             window.privateGateRequests = [];
             const send = Worker.prototype.postMessage;
@@ -245,9 +287,25 @@ async function main() {
           }, fullName);
         }
         async function finishPhase() {
-          if (!control) return;
+          if (!control && !ucRead) return;
           stage = name + ' ' + phase + ' evidence';
           const requestIds = await page.evaluate(() => window.privateGateRequests.splice(0));
+          if (ucRead) {
+            if (phase === 'v7') {
+              const end = Date.now();
+              assert(
+                requestIds.length === 1 &&
+                  plans.length === 1 &&
+                  plans[0].requestId === requestIds[0],
+              );
+              ucRun = {
+                ...browserRead(fullName, requestIds[0], await plans[0].body, ranges),
+                start: startedAtMs,
+                end,
+              };
+            }
+            return;
+          }
           const input = {
             action: 'collect',
             origin: base,
@@ -284,9 +342,10 @@ async function main() {
           fullName,
           fixtureOracle,
           workerPath: identity.workerPath,
-          oracleEnv: stagingTestBroker
-            ? { ...childEnv, UV_OFFLINE: process.env.UV_OFFLINE }
-            : undefined,
+          oracleEnv:
+            stagingTestBroker || ucRead
+              ? { ...childEnv, UV_OFFLINE: process.env.UV_OFFLINE }
+              : undefined,
           phases: renewal ? ['approved', 'denied', 'recovery', 'before'] : ['v7', 'before'],
           setPhase: async (next) => {
             await finishPhase();
@@ -306,6 +365,31 @@ async function main() {
         });
         await finishPhase();
         await page.close();
+        if (ucRead) {
+          const pending = {
+            mode: local ? 'loopback-runner-validation' : 'hosted-uc-read',
+            status: 'incomplete',
+            browser: name,
+            version: 7,
+            origin: hash(base),
+            ...ucScope,
+            trialStart,
+            trialEnd: Date.now(),
+            ...ucRun,
+            manifestSha256: identity.manifestSha256,
+            ipcSha256: observations.v7.ipc.sha256,
+          };
+          writeFileSync(join(directory, name + '.json'), JSON.stringify(pending, null, 2) + '\n', {
+            mode: 0o600,
+            flag: 'wx',
+          });
+          console.log(
+            'UC read incomplete pending authority and storage verification',
+            join(directory, name + '.json'),
+          );
+          process.exitCode = 2;
+          continue;
+        }
         // Only independently verified schema, counts and hashes leave this process.
         const receipt = {
           mode,
@@ -317,6 +401,9 @@ async function main() {
           fixtureRevision,
           anonymousBrokerStatus: anonymous.status,
           authority: grant.policyAuthority.authority,
+          ...(mode === 'hosted-origin' && {
+            authorityEvidence: 'incomplete (plan label only)',
+          }),
           exactReads: [
             [7, observations.approved ?? observations.v7],
             [6, observations.before],
@@ -351,7 +438,13 @@ async function main() {
         });
         if (stagingTestBroker) console.log(mode, name, 'v7/v6 editor and IPC passed');
         else
-          console.log(mode, name, 'v7/v6 editor and IPC passed;', join(directory, name + '.json'));
+          console.log(
+            mode,
+            name,
+            'v7/v6 editor and IPC passed',
+            ...(mode === 'hosted-origin' ? ['(provider evidence incomplete)'] : []),
+            join(directory, name + '.json'),
+          );
       } catch (error) {
         if (stagingTestBroker) {
           const partial = {
@@ -387,6 +480,10 @@ async function main() {
 
 main().catch(() => {
   // Playwright errors can contain cookies, grant URLs, rows or DOM content.
-  console.error('Private editor gate failed at ' + stage);
+  console.error(
+    (process.argv[2] === '--uc-read'
+      ? 'UC read incomplete at '
+      : 'Private editor gate failed at ') + stage,
+  );
   process.exitCode = 1;
 });
