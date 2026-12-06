@@ -171,7 +171,9 @@ impl LeafClient {
         // Whether the previous request failed in transport (no complete response).
         let mut after_transport_failure = false;
         for resend in 0..=self.max_retries {
-            if remaining.is_zero() {
+            // Remaining time excludes waits for a pool slot, including on retries.
+            let mut remaining_ms = remaining.as_millis() as u64;
+            if remaining_ms == 0 {
                 return Err(ClientError::Deadline);
             }
             // Pool waits spend slack, not the scan budget, except that a resend after a
@@ -220,14 +222,16 @@ impl LeafClient {
             })
             .await
             .map_err(|_| ClientError::Deadline)?;
-            // A wait beyond the slack came out of the scan budget.
             let waited = queued_at.elapsed();
-            remaining = remaining.saturating_sub(waited.saturating_sub(queue_slack));
-            queue_slack = queue_slack.saturating_sub(waited);
-            let remaining_ms = remaining.as_millis() as u64;
-            if remaining_ms == 0 {
-                return Err(ClientError::Deadline);
+            if after_transport_failure && waited > queue_slack {
+                // This resend waited beyond the slack, on the scan budget.
+                remaining = remaining.saturating_sub(waited - queue_slack);
+                remaining_ms = remaining.as_millis() as u64;
+                if remaining_ms == 0 {
+                    return Err(ClientError::Deadline);
+                }
             }
+            queue_slack = queue_slack.saturating_sub(waited);
             previous = Some(index);
             let endpoint = &self.endpoints[index];
 

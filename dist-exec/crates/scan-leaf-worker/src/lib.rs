@@ -4,8 +4,8 @@ mod pure;
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
     use super::pure::{
-        body_chunk_ok, body_length_ok, clamp, retry_later, secret_eq, unreadable_header, Config,
-        Gate, Prefix, SECRET_HEADER,
+        body_chunk_ok, body_length_ok, clamp, lease_remaining, read_header, secret_eq, Config,
+        Gate, Prefix, Rejection, SECRET_HEADER,
     };
     use axon_scan_leaf::{Bytes, Clock, IoError, RangeFuture, RangeReader, TaskRejected};
     use axon_scan_task::{DecodeError, ScanTask};
@@ -60,20 +60,19 @@ mod worker_impl {
             js_sys::Date::now() as u64
         }
     }
-    fn error(status: u16, code: &str) -> Result<Response> {
+    /// The response for a refused request: exactly `Rejection`'s status, body and headers.
+    fn reject(rejection: Rejection) -> Result<Response> {
         let mut response =
-            Response::from_json(&serde_json::json!({"error": code}))?.with_status(status);
-        if retry_later(code) {
-            response.headers_mut().set("Retry-After", "1")?;
+            Response::from_bytes(rejection.body().into_bytes())?.with_status(rejection.status);
+        let headers = response.headers_mut();
+        headers.set("Content-Type", "application/json")?;
+        for (name, value) in rejection.headers() {
+            headers.set(name, value)?;
         }
         Ok(response)
     }
-    /// A request header, or the response for one that cannot be read.
-    fn header(req: &Request, name: &str) -> std::result::Result<Option<String>, Result<Response>> {
-        req.headers().get(name).map_err(|_| {
-            let (status, code) = unreadable_header(name);
-            error(status, code)
-        })
+    fn error(status: u16, code: &'static str) -> Result<Response> {
+        reject(Rejection::new(status, code))
     }
     fn method_not_allowed(allow: &str) -> Result<Response> {
         let mut response = error(405, "method_not_allowed")?;
@@ -100,9 +99,9 @@ mod worker_impl {
             Ok(s) if !s.to_string().is_empty() => s.to_string(),
             _ => return error(503, "secret_not_configured"),
         };
-        let supplied = match header(&req, SECRET_HEADER) {
+        let supplied = match read_header(SECRET_HEADER, req.headers().get(SECRET_HEADER)) {
             Ok(value) => value.unwrap_or_default(),
-            Err(response) => return response,
+            Err(rejection) => return reject(rejection),
         };
         if !secret_eq(secret.as_bytes(), supplied.as_bytes()) {
             return error(401, "unauthorized");
@@ -126,9 +125,9 @@ mod worker_impl {
             Some(p) => p,
             None => return error(503, "busy"),
         };
-        let length = match header(&req, "content-length") {
+        let length = match read_header("content-length", req.headers().get("content-length")) {
             Ok(v) => v,
-            Err(response) => return response,
+            Err(rejection) => return reject(rejection),
         };
         if !body_length_ok(length.as_deref(), MAX_BODY) {
             return error(413, "body_too_large");
@@ -160,10 +159,10 @@ mod worker_impl {
             }
             Err(_) => return error(400, "invalid_task_json"),
         };
-        let remaining = expires_at.saturating_sub(WallClock.now_ms());
-        if remaining == 0 {
-            return error(503, "lease_expired");
-        }
+        let remaining = match lease_remaining(expires_at, WallClock.now_ms()) {
+            Ok(remaining) => remaining,
+            Err(rejection) => return reject(rejection),
+        };
         task.set_deadline_ms(clamp(task.deadline_ms(), remaining));
         task.set_max_buffered_bytes(clamp(
             task.max_buffered_bytes(),

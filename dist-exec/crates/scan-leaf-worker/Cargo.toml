@@ -15,5 +15,4 @@ axon-scan-task = { path = "../scan-task" }
 axon-scan-leaf = { path = "../scan-leaf" }
 worker.workspace = true
 futures.workspace = true
-serde_json.workspace = true
 js-sys = "0.3"

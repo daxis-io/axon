@@ -95,20 +95,55 @@ impl Prefix {
     }
 }
 
-/// Status and error code for a request header that cannot be read: the credential header is an
-/// authentication failure like a missing one (401); any other header is a bad request (400).
-pub fn unreadable_header(name: &str) -> (u16, &'static str) {
-    if name.eq_ignore_ascii_case(SECRET_HEADER) {
-        (401, "unauthorized")
-    } else {
-        (400, "invalid_task_json")
+/// A refused request exactly as the Worker answers it: the HTTP status, the
+/// `{"error": code}` JSON body and any headers beyond `Content-Type: application/json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rejection {
+    pub status: u16,
+    pub code: &'static str,
+}
+impl Rejection {
+    pub const fn new(status: u16, code: &'static str) -> Self {
+        Self { status, code }
+    }
+
+    /// The JSON body. Codes are fixed snake_case identifiers, so nothing needs escaping.
+    pub fn body(&self) -> String {
+        format!("{{\"error\":\"{}\"}}", self.code)
+    }
+
+    /// `Retry-After: 1` when the client should retry later: the admission gate is full
+    /// (`busy`), or the request's lease ran out before execution began (`lease_expired`).
+    pub fn headers(&self) -> &'static [(&'static str, &'static str)] {
+        match self.code {
+            "busy" | "lease_expired" => &[("Retry-After", "1")],
+            _ => &[],
+        }
     }
 }
 
-/// Error codes that ask the client to retry later (`503` with `Retry-After: 1`): the admission
-/// gate is full, or the request's lease ran out before execution began.
-pub fn retry_later(code: &str) -> bool {
-    matches!(code, "busy" | "lease_expired")
+/// A request header's value, or the rejection when it cannot be read: the credential header is
+/// an authentication failure like a missing one (401); any other header is a bad request (400).
+pub fn read_header<E>(
+    name: &str,
+    read: Result<Option<String>, E>,
+) -> Result<Option<String>, Rejection> {
+    read.map_err(|_| {
+        if name.eq_ignore_ascii_case(SECRET_HEADER) {
+            Rejection::new(401, "unauthorized")
+        } else {
+            Rejection::new(400, "invalid_task_json")
+        }
+    })
+}
+
+/// The scan budget left at `now` in an admission lease that ends at `expires_at`, or
+/// `lease_expired` (503, retry later) once it has run out.
+pub fn lease_remaining(expires_at: u64, now: u64) -> Result<u64, Rejection> {
+    match expires_at.saturating_sub(now) {
+        0 => Err(Rejection::new(503, "lease_expired")),
+        remaining => Ok(remaining),
+    }
 }
 
 pub fn secret_eq(expected: &[u8], actual: &[u8]) -> bool {
@@ -318,20 +353,53 @@ mod review_tests {
         assert!(message.contains("invalid percent escape"), "{message}");
     }
     #[test]
-    fn retry_and_header_statuses() {
-        assert!(retry_later("busy"));
-        assert!(retry_later("lease_expired"));
-        for code in ["secret_not_configured", "invalid_config", "unauthorized"] {
-            assert!(!retry_later(code), "{code}");
+    fn lease_expiry_answers_503_lease_expired_with_retry_after() {
+        // Admitted at t = 1000 with a 1000 ms lease, as the handler admits a request.
+        let gate = Gate::default();
+        let (admitted, lease_ms) = (1_000, 1_000);
+        let _permit = gate.acquire(1, admitted, lease_ms).unwrap();
+        let expires_at = admitted + lease_ms;
+        assert_eq!(lease_remaining(expires_at, admitted), Ok(1_000));
+        assert_eq!(lease_remaining(expires_at, 1_999), Ok(1));
+        for now in [2_000, 2_001, u64::MAX] {
+            let rejection = lease_remaining(expires_at, now).unwrap_err();
+            assert_eq!(rejection.status, 503);
+            assert_eq!(rejection.body(), r#"{"error":"lease_expired"}"#);
+            assert_eq!(rejection.headers(), [("Retry-After", "1")]);
         }
-        assert_eq!(unreadable_header(SECRET_HEADER), (401, "unauthorized"));
+    }
+    #[test]
+    fn unreadable_headers_answer_401_for_the_secret_and_400_otherwise() {
+        for name in [SECRET_HEADER, "X-Leaf-Shared-Secret"] {
+            let rejection = read_header(name, Err("injected header-read failure")).unwrap_err();
+            assert_eq!(rejection.status, 401, "{name}");
+            assert_eq!(rejection.body(), r#"{"error":"unauthorized"}"#);
+            assert!(rejection.headers().is_empty());
+        }
+        let rejection =
+            read_header("content-length", Err("injected header-read failure")).unwrap_err();
+        assert_eq!(rejection.status, 400);
+        assert_eq!(rejection.body(), r#"{"error":"invalid_task_json"}"#);
+        assert!(rejection.headers().is_empty());
+        // Readable headers, present or absent, pass through.
         assert_eq!(
-            unreadable_header("X-Leaf-Shared-Secret"),
-            (401, "unauthorized")
+            read_header::<()>("content-length", Ok(Some("5".into()))),
+            Ok(Some("5".into()))
         );
-        assert_eq!(
-            unreadable_header("content-length"),
-            (400, "invalid_task_json")
-        );
+        assert_eq!(read_header::<()>(SECRET_HEADER, Ok(None)), Ok(None));
+    }
+    #[test]
+    fn only_busy_and_lease_expired_ask_for_a_retry() {
+        let busy = Rejection::new(503, "busy");
+        assert_eq!(busy.body(), r#"{"error":"busy"}"#);
+        assert_eq!(busy.headers(), [("Retry-After", "1")]);
+        for (status, code) in [
+            (503, "secret_not_configured"),
+            (503, "invalid_config"),
+            (401, "unauthorized"),
+            (413, "body_too_large"),
+        ] {
+            assert!(Rejection::new(status, code).headers().is_empty(), "{code}");
+        }
     }
 }

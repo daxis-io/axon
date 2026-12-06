@@ -568,7 +568,6 @@ dependencies = [
  "axon-scan-task",
  "futures",
  "js-sys",
- "serde_json",
  "subtle",
  "worker",
 ]
