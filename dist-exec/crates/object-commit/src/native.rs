@@ -207,3 +207,23 @@ impl CommitStore for ObjectStoreCommitStore {
         self.name.clone()
     }
 }
+
+/// A process-incarnation-unique coordinator instance id: 128 bits from the standard library's
+/// OS-seeded hasher keys, mixed with the process id and the wall clock, as 32 hex digits. Use it
+/// as `CoordinatorOptions::new(random_instance_id())`.
+pub fn random_instance_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut words = [0u64; 2];
+    for (i, word) in words.iter_mut().enumerate() {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_usize(i);
+        hasher.write_u128(nanos);
+        hasher.write_u32(std::process::id());
+        *word = hasher.finish();
+    }
+    format!("{:016x}{:016x}", words[0], words[1])
+}

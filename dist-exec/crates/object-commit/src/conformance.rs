@@ -155,9 +155,7 @@ impl<'a, S: CommitStore + ?Sized> Env<'a, S> {
             inspector,
             CoordinatorOptions {
                 lease_ms: LEASE_MS,
-                instance_id: "conformance".into(),
-                clock_skew_ms: 1_000,
-                ..CoordinatorOptions::default()
+                ..CoordinatorOptions::new("conformance")
             },
         )
     }
@@ -1052,7 +1050,8 @@ pub async fn terminal_races<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenar
     expect(
         "late accept",
         c.accept(&late_id, &late_receipt).await,
-        |e| matches!(e, CoordError::ExecutionTerminal(_)),
+        // After the terminal decision the task gets its decided outcome: closed.
+        |e| matches!(e, CoordError::TaskClosed(_)),
     )?;
     expect("late seal", c.seal_stage(exec, "late").await, |e| {
         matches!(

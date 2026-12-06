@@ -50,5 +50,5 @@ pub use store::{
     CommitStore, ETag, ListedObject, MaybeSendSync, PutIfAbsent, PutIfMatch, StoreError,
     StoreFuture, StoredObject,
 };
-pub use verify::{PartInspector, VerifyError};
+pub use verify::{PartInspector, VerifyError, DEFAULT_MAX_PART_BYTES};
 pub use writer::{task_result, AttemptWriter, WriteError, WriterOptions};

@@ -15,6 +15,11 @@ use crate::checksum::matches;
 use crate::doc::{self, Document, DocumentError};
 use crate::store::{get_retrying, CommitStore, MaybeSendSync, StoreError};
 
+/// The default per-part read budget for both acceptance ([`crate::CoordinatorOptions`]) and
+/// reading ([`crate::ConsumerOptions`]); raise both together for larger parts (the plan's
+/// `max_bytes` still caps what acceptance reads).
+pub const DEFAULT_MAX_PART_BYTES: u64 = 256 << 20;
+
 /// Reads the schema fingerprint a part's bytes declare (from a Parquet footer or an Arrow IPC
 /// schema message). Format readers arrive with the sinks that write them.
 pub trait PartInspector: MaybeSendSync {
@@ -283,6 +288,12 @@ impl ManifestWalk {
             next.parts = next.parts.checked_add(1).ok_or_else(overflow)?;
             next.rows = next.rows.checked_add(entry.rows).ok_or_else(overflow)?;
             next.bytes = next.bytes.checked_add(entry.bytes).ok_or_else(overflow)?;
+        }
+        // Stop as soon as the pages claim more than the receipt (whose totals are already within
+        // the plan's caps), before any of this page's parts are read.
+        let t = &receipt.totals;
+        if next.parts > t.parts || next.rows > t.rows || next.bytes > t.bytes {
+            return Err(inconsistent("pages exceed the receipt totals"));
         }
         Ok((next, page.entries))
     }

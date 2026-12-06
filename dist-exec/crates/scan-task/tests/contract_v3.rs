@@ -901,6 +901,20 @@ fn results_manifests_and_records_validate() {
     };
     e.validate().unwrap();
     assert_eq!(e.state.closure(), Some(ClosureV3::DeadlineExceeded));
+    // Closing is observable: fenced false is closing, fenced true is closed.
+    assert!(e.state.is_closing() && !e.state.is_closed());
+    e.state = ExecutionStateV3::Cancelled {
+        reason: "user".into(),
+        at_ms: 1,
+        fenced: true,
+    };
+    assert!(e.state.is_closed() && !e.state.is_closing());
+    assert_eq!(
+        published().state.closure(),
+        Some(ClosureV3::ExecutionPublished)
+    );
+    assert!(!published().state.is_closing() && !published().state.is_closed());
+    assert_eq!(ExecutionStateV3::Running.closure(), None);
     let mut e = published();
     e.stages.clear();
     assert!(matches!(

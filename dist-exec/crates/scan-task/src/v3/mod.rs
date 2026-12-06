@@ -1169,11 +1169,13 @@ impl StageWinnerV3 {
     }
 }
 
-/// Why an execution closed its open tasks and stages.
+/// Why an open task or an undecided stage was closed: the execution was cancelled, expired, or
+/// published (another stage's result was published, so this one is decided as closed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ClosureV3 {
     Cancelled,
     DeadlineExceeded,
+    ExecutionPublished,
 }
 
 /// One task's fence and winner, advanced only by compare-and-swap on its ETag.
@@ -1382,8 +1384,11 @@ pub struct ExecutionRecordV3 {
     pub state: ExecutionStateV3,
 }
 
-/// `fenced` is set once every registered stage's open tasks are closed and every unsealed stage
-/// holds a closure tombstone; `cancel` and `expire_deadline` return only then.
+/// Closing is two-phase. The terminal decision is the CAS from `Running`. A `Cancelled` or
+/// `DeadlineExceeded` record with `fenced: false` is **closing**: in-flight accepts and seals
+/// may still land, but nothing can be published. `fenced: true` (**closed**) is set once every
+/// registered stage's open tasks are closed and every undecided stage holds a closure tombstone;
+/// `cancel` and `expire_deadline` return only then, and nothing commits afterwards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ExecutionStateV3 {
@@ -1410,13 +1415,33 @@ impl ExecutionStateV3 {
         !matches!(self, ExecutionStateV3::Running)
     }
 
-    /// The closure this state imposes on open tasks and stages, if any.
+    /// The closure this state imposes on open tasks and undecided stages (`None` while running).
     pub fn closure(&self) -> Option<ClosureV3> {
         match self {
+            ExecutionStateV3::Running => None,
+            ExecutionStateV3::Published { .. } => Some(ClosureV3::ExecutionPublished),
             ExecutionStateV3::Cancelled { .. } => Some(ClosureV3::Cancelled),
             ExecutionStateV3::DeadlineExceeded { .. } => Some(ClosureV3::DeadlineExceeded),
-            _ => None,
         }
+    }
+
+    /// Cancelled or expired, with fencing not yet complete: in-flight accepts and seals may
+    /// still land, nothing can be published.
+    pub fn is_closing(&self) -> bool {
+        matches!(
+            self,
+            ExecutionStateV3::Cancelled { fenced: false, .. }
+                | ExecutionStateV3::DeadlineExceeded { fenced: false, .. }
+        )
+    }
+
+    /// Cancelled or expired with fencing complete: nothing commits any more.
+    pub fn is_closed(&self) -> bool {
+        matches!(
+            self,
+            ExecutionStateV3::Cancelled { fenced: true, .. }
+                | ExecutionStateV3::DeadlineExceeded { fenced: true, .. }
+        )
     }
 }
 
