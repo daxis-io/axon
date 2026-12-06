@@ -1522,3 +1522,256 @@ async fn local_symlinks_that_stay_inside_the_root_are_accepted() {
     assert_eq!(footer_reads.len(), 2);
     assert_contract_round_trip(&plan);
 }
+
+/// Copies the `multi-rg-dv` data and DV files into `table` and writes a one-commit log.
+#[cfg(unix)]
+fn write_table(table: &std::path::Path, name: &str, adds: Vec<Value>) {
+    std::fs::create_dir_all(table.join("_delta_log")).unwrap();
+    for file in [MULTI_RG_FILE, SMALL_FILE, MULTI_RG_DV_FILE] {
+        std::fs::copy(format!("{}/{file}", table_path(MULTI_RG)), table.join(file)).unwrap();
+    }
+    let mut actions = protocol_and_metadata(name);
+    actions.extend(adds);
+    let lines: Vec<String> = actions.iter().map(Value::to_string).collect();
+    std::fs::write(
+        table.join("_delta_log/00000000000000000000.json"),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_root_through_a_symlinked_ancestor_rebases_absolute_log_paths() {
+    use object_store::signer::Url;
+    let base = temp_dir("symlinked-ancestor");
+    let _ = std::fs::remove_dir_all(&base);
+    let real = base.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    // `alias` is the spelling the caller and the log use; `other` is a third spelling.
+    std::os::unix::fs::symlink(&real, base.join("alias")).unwrap();
+    std::os::unix::fs::symlink(&real, base.join("other")).unwrap();
+    let url = |dir: std::path::PathBuf, file: &str| {
+        Url::from_file_path(dir.join(file)).unwrap().to_string()
+    };
+    let multi_size = std::fs::metadata(format!("{}/{MULTI_RG_FILE}", table_path(MULTI_RG)))
+        .unwrap()
+        .len();
+    let p_dv = |path: String| {
+        json!({"storageType": "p", "pathOrInlineDv": path,
+            "offset": 1, "sizeInBytes": 42, "cardinality": 5})
+    };
+
+    // Absolute data files and a `p` DV spelled through the caller's (symlinked) spelling.
+    let spelled = base.join("alias/t1");
+    write_table(
+        &real.join("t1"),
+        "t1",
+        vec![
+            add_action(
+                &url(spelled.clone(), MULTI_RG_FILE),
+                multi_size,
+                None,
+                Some(p_dv(url(spelled.clone(), MULTI_RG_DV_FILE))),
+            ),
+            add_action(
+                &url(spelled.clone(), SMALL_FILE),
+                small_file_size(),
+                None,
+                None,
+            ),
+        ],
+    );
+    let canonical = real.join("t1");
+    let root = axon_scan_coordinator::table_root_uri(canonical.to_str().unwrap()).unwrap();
+    let (result, kernel_reads, footer_reads) =
+        plan_with_hook(spelled.to_str().unwrap(), &["id"], None).await;
+    let plan = result.unwrap();
+    assert_eq!(plan.table_root, root);
+    let files: Vec<_> = plan.tasks.iter().flat_map(|t| &t.task.files).collect();
+    let mut paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    assert_eq!(
+        paths,
+        [
+            format!("{root}{MULTI_RG_FILE}"),
+            format!("{root}{SMALL_FILE}")
+        ]
+    );
+    // The `p` DV is re-spelled onto the canonical root; the rest of its descriptor is exact.
+    let dv = files
+        .iter()
+        .find_map(|f| f.deletion_vector.as_ref())
+        .unwrap();
+    assert_eq!(dv.path_or_inline_dv, format!("{root}{MULTI_RG_DV_FILE}"));
+    assert_eq!(
+        (dv.offset, dv.size_in_bytes, dv.cardinality),
+        (Some(1), 42, 5)
+    );
+    let key = canonical.to_str().unwrap().trim_start_matches('/');
+    for read in kernel_reads.iter().chain(&footer_reads) {
+        assert!(read.starts_with(key), "{read} is not under {key}");
+    }
+    assert_eq!(footer_reads.len() as u64, plan.stats.footer_requests);
+    assert_eq!(plan.stats.files, 2);
+    assert_eq!(plan.stats.rows_deleted_by_dv, 5);
+    assert_contract_round_trip(&plan);
+    // The free function keeps the caller's spelling too.
+    assert_eq!(
+        plan_scan(spelled.to_str().unwrap(), request(&["id"]))
+            .await
+            .unwrap(),
+        plan
+    );
+
+    // A spelling that is neither the caller's nor the canonical root keeps today's error, for a
+    // data file and for a `p` DV, before any footer read.
+    let other_file = url(base.join("other/t2"), SMALL_FILE);
+    write_table(
+        &real.join("t2"),
+        "t2",
+        vec![add_action(&other_file, small_file_size(), None, None)],
+    );
+    let other_dv = url(base.join("other/t3"), MULTI_RG_DV_FILE);
+    write_table(
+        &real.join("t3"),
+        "t3",
+        vec![add_action(
+            MULTI_RG_FILE,
+            multi_size,
+            None,
+            Some(p_dv(other_dv.clone())),
+        )],
+    );
+    for (table, refused) in [("alias/t2", other_file), ("alias/t3", other_dv)] {
+        let (result, _, footer_reads) =
+            plan_with_hook(base.join(table).to_str().unwrap(), &["id"], None).await;
+        assert!(
+            matches!(&result, Err(PlanError::PathOutsideTableRoot { path, .. }) if *path == refused),
+            "{table}: {result:?}"
+        );
+        assert!(footer_reads.is_empty(), "{table}: {footer_reads:?}");
+    }
+}
+
+/// `real/<name>` (a table) reached as `alias/<name>`, with `alias -> real`; returns the base
+/// directory and the alias spelling of the table as a `file:` directory URL ending in `/`.
+#[cfg(unix)]
+fn alias_layout(test: &str) -> std::path::PathBuf {
+    let base = temp_dir(test);
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("real")).unwrap();
+    std::os::unix::fs::symlink(base.join("real"), base.join("alias")).unwrap();
+    base
+}
+
+#[cfg(unix)]
+fn dir_url(dir: std::path::PathBuf) -> String {
+    object_store::signer::Url::from_directory_path(dir)
+        .unwrap()
+        .to_string()
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn alias_rebasing_keeps_colons_in_first_segments() {
+    let base = alias_layout("alias-colons");
+    let canonical = base.join("real/t");
+    let spelled = dir_url(base.join("alias/t"));
+    let multi_size = std::fs::metadata(format!("{}/{MULTI_RG_FILE}", table_path(MULTI_RG)))
+        .unwrap()
+        .len();
+    // Absolute data files and a `p` DV whose first segment below the root contains a colon,
+    // spelled through the alias (`%3A` is ':').
+    let dv = json!({"storageType": "p", "pathOrInlineDv": format!("{spelled}a%3Ab.bin"),
+        "offset": 1, "sizeInBytes": 42, "cardinality": 5});
+    write_table(
+        &canonical,
+        "t",
+        vec![
+            add_action(
+                &format!("{spelled}a%3Ab.parquet"),
+                multi_size,
+                None,
+                Some(dv),
+            ),
+            add_action(
+                &format!("{spelled}x%3Ay/part.parquet"),
+                small_file_size(),
+                None,
+                None,
+            ),
+        ],
+    );
+    std::fs::create_dir_all(canonical.join("x:y")).unwrap();
+    std::fs::copy(canonical.join(MULTI_RG_FILE), canonical.join("a:b.parquet")).unwrap();
+    std::fs::copy(
+        canonical.join(SMALL_FILE),
+        canonical.join("x:y/part.parquet"),
+    )
+    .unwrap();
+    std::fs::copy(canonical.join(MULTI_RG_DV_FILE), canonical.join("a:b.bin")).unwrap();
+
+    let (result, _, footer_reads) =
+        plan_with_hook(base.join("alias/t").to_str().unwrap(), &["id"], None).await;
+    let plan = result.unwrap();
+    let root = axon_scan_coordinator::table_root_uri(canonical.to_str().unwrap()).unwrap();
+    assert_eq!(plan.table_root, root);
+    // The canonical URLs the shared contract gives the same objects below the canonical root.
+    let contract = axon_scan_task::location::TableRoot::parse(&root).unwrap();
+    let canonical_url = |rel: &str| contract.resolve_file(rel).unwrap().url;
+    let files: Vec<_> = plan.tasks.iter().flat_map(|t| &t.task.files).collect();
+    let mut paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let mut expected = [
+        canonical_url("a%3Ab.parquet"),
+        canonical_url("x%3Ay/part.parquet"),
+    ];
+    expected.sort_unstable();
+    assert_eq!(paths, expected);
+    let dv = files
+        .iter()
+        .find_map(|f| f.deletion_vector.as_ref())
+        .unwrap();
+    assert_eq!(dv.path_or_inline_dv, canonical_url("a%3Ab.bin"));
+    let key = canonical.to_str().unwrap().trim_start_matches('/');
+    assert!(
+        footer_reads.iter().all(|r| r.starts_with(key)),
+        "{footer_reads:?}"
+    );
+    assert_eq!(plan.stats.rows_deleted_by_dv, 5);
+    assert_contract_round_trip(&plan);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn alias_dot_segments_and_sibling_prefixes_are_rejected() {
+    let base = alias_layout("alias-dots-siblings");
+    // Real tables t1 (the root), t2 and t10 (a sibling sharing the root's prefix).
+    for name in ["t2", "t10"] {
+        write_table(&base.join("real").join(name), name, vec![]);
+    }
+    let t1 = dir_url(base.join("alias/t1"));
+    let alias = dir_url(base.join("alias"));
+    for (test, path) in [
+        ("dot", format!("{t1}../t2/{SMALL_FILE}")),
+        ("encoded-dot", format!("{t1}%2e%2e/t2/{SMALL_FILE}")),
+        ("current-dot", format!("{t1}./{SMALL_FILE}")),
+        ("sibling-prefix", format!("{alias}t10/{SMALL_FILE}")),
+    ] {
+        write_table(
+            &base.join("real/t1"),
+            "t1",
+            vec![add_action(&path, small_file_size(), None, None)],
+        );
+        let (result, _, footer_reads) =
+            plan_with_hook(base.join("alias/t1").to_str().unwrap(), &["id"], None).await;
+        assert!(
+            matches!(&result, Err(PlanError::PathOutsideTableRoot { path: p, .. }) if *p == path),
+            "{test}: {result:?}"
+        );
+        assert!(footer_reads.is_empty(), "{test}: {footer_reads:?}");
+    }
+}
