@@ -73,7 +73,13 @@ PYTASK
 status=$(curl -s -o "$tmp/error.json" -w '%{http_code}' -H 'x-leaf-shared-secret: smoke-secret' --data-binary "@$tmp/bad-identity.json" "$url/scan")
 [[ $status == 400 ]]
 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["error"] == "invalid_task_identity"' "$tmp/error.json"
-for name in table-with-dv-small table-without-dv-small split split-0 split-1 split-2 v2 v2-grouped; do
+# A task on another scheme for the same bucket: valid for the contract, refused by the prefix.
+python3 - "$tmp" <<'PYTASK'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+(p / 'cross-scheme.json').write_text((p / 'table-with-dv-small.json').read_text().replace('s3://tables/', 'r2://tables/'))
+PYTASK
+for name in table-with-dv-small table-without-dv-small split split-0 split-1 split-2 v2 v2-grouped cross-scheme; do
     curl -fsS -H 'x-leaf-shared-secret: smoke-secret' -H 'content-type: application/json' --data-binary "@$tmp/$name.json" "$url/scan" >"$tmp/$name.result"
 done
 python3 - "$tmp" <<'PY'
@@ -106,5 +112,9 @@ for name in ('v2', 'v2-grouped'):
     distinct = sorted(v['Int64'] for g in groups for v in g['states'][1]['CountDistinct']['values'])
     assert count == 8 and distinct == list(range(1, 9)), (name, count, distinct)
     print(f'{name}: v2 partitions={[part["partition"] for part in out["partitions"]]} groups={len(groups)} count={count} distinct={len(distinct)}')
+r = json.loads((p / 'cross-scheme.result').read_text())
+error = r['outcome']['Err']
+assert error['kind'] == 'Io' and 'different scheme or authority' in error['message'], error
+print(f"cross-scheme: {error['kind']}: {error['message']}")
 print('healthz: ok; missing/wrong secret: 401; empty body/unsupported version 3/identity: 400')
 PY

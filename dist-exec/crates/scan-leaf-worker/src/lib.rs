@@ -3,7 +3,10 @@ mod pure;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
-    use super::pure::{body_chunk_ok, body_length_ok, clamp, key, secret_eq, Config, Gate};
+    use super::pure::{
+        body_chunk_ok, body_length_ok, clamp, retry_later, secret_eq, unreadable_header, Config,
+        Gate, Prefix, SECRET_HEADER,
+    };
     use axon_scan_leaf::{Bytes, Clock, IoError, RangeFuture, RangeReader, TaskRejected};
     use axon_scan_task::{DecodeError, ScanTask};
     use futures::StreamExt;
@@ -14,13 +17,14 @@ mod worker_impl {
     thread_local! { static GATE: Rc<Gate> = Rc::new(Gate::default()); }
     struct R2Reader {
         bucket: Bucket,
-        prefix: String,
+        prefix: Prefix,
     }
     impl RangeReader for R2Reader {
         fn get_range<'a>(&'a self, location: &'a str, range: Range<u64>) -> RangeFuture<'a> {
             Box::pin(async move {
-                let key = key(&self.prefix, location)
-                    .ok_or_else(|| IoError::new("location outside TABLE_URI_PREFIX or invalid"))?;
+                let key = self.prefix.key(location).map_err(|e| {
+                    IoError::new(format!("location refused by TABLE_URI_PREFIX: {e}"))
+                })?;
                 let length = range
                     .end
                     .checked_sub(range.start)
@@ -57,7 +61,19 @@ mod worker_impl {
         }
     }
     fn error(status: u16, code: &str) -> Result<Response> {
-        Ok(Response::from_json(&serde_json::json!({"error": code}))?.with_status(status))
+        let mut response =
+            Response::from_json(&serde_json::json!({"error": code}))?.with_status(status);
+        if retry_later(code) {
+            response.headers_mut().set("Retry-After", "1")?;
+        }
+        Ok(response)
+    }
+    /// A request header, or the response for one that cannot be read.
+    fn header(req: &Request, name: &str) -> std::result::Result<Option<String>, Result<Response>> {
+        req.headers().get(name).map_err(|_| {
+            let (status, code) = unreadable_header(name);
+            error(status, code)
+        })
     }
     fn method_not_allowed(allow: &str) -> Result<Response> {
         let mut response = error(405, "method_not_allowed")?;
@@ -84,9 +100,9 @@ mod worker_impl {
             Ok(s) if !s.to_string().is_empty() => s.to_string(),
             _ => return error(503, "secret_not_configured"),
         };
-        let supplied = match req.headers().get("x-leaf-shared-secret") {
+        let supplied = match header(&req, SECRET_HEADER) {
             Ok(value) => value.unwrap_or_default(),
-            Err(_) => return error(400, "invalid_task_json"),
+            Err(response) => return response,
         };
         if !secret_eq(secret.as_bytes(), supplied.as_bytes()) {
             return error(401, "unauthorized");
@@ -108,15 +124,11 @@ mod worker_impl {
         let expires_at = WallClock.now_ms().saturating_add(config.lease_ms);
         let _permit = match gate.acquire(config.concurrency, WallClock.now_ms(), config.lease_ms) {
             Some(p) => p,
-            None => {
-                let mut response = error(503, "busy")?;
-                response.headers_mut().set("Retry-After", "1")?;
-                return Ok(response);
-            }
+            None => return error(503, "busy"),
         };
-        let length = match req.headers().get("content-length") {
+        let length = match header(&req, "content-length") {
             Ok(v) => v,
-            Err(_) => return error(400, "invalid_task_json"),
+            Err(response) => return response,
         };
         if !body_length_ok(length.as_deref(), MAX_BODY) {
             return error(413, "body_too_large");

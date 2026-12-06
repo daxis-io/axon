@@ -9,6 +9,7 @@ command = "worker-build --profile release-worker --no-opt -- --locked"
 TABLE_URI_PREFIX = "s3://tables/"
 MAX_CONCURRENT_SCANS = "1"
 MAX_BUFFERED_BYTES = "16777216"
+MAX_SCAN_LEASE_MS = "120000"
 
 [[r2_buckets]]
 binding = "TABLES"
