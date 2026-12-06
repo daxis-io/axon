@@ -110,6 +110,8 @@ pub struct JoinFaults {
     /// stored object is replaced, its manifest checksum is not): every join reading it must
     /// fail closed and nothing is published.
     pub corrupt_left_part: bool,
+    /// The broadcast route's: after the build is sealed, flip one byte of its first part.
+    pub corrupt_build_part: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -615,11 +617,7 @@ impl Run<'_> {
             } else {
                 1
             },
-            deliveries: if by(&f.duplicate_join_delivery) {
-                2
-            } else {
-                1
-            },
+            deliveries: if by(&f.duplicate_join_delivery) { 2 } else { 1 },
             lose_first: by(&f.lose_first_join_answer) || f.lose_first_task_answer.contains(task_id),
             kill_first: by(&f.kill_join) || f.kill_task.contains(task_id),
         }
@@ -732,30 +730,33 @@ impl Run<'_> {
         }
     }
 
-    /// Fault injection: replaces the left exchange's first part with a copy that differs in one
-    /// byte (the manifest's size and SHA-256 are unchanged, so every reader must refuse it).
-    async fn corrupt_left_part(
+    /// Fault injection: replaces the first part of a sealed stage (`partitions` partitions,
+    /// under `output_root`) with a copy that differs in one byte (the manifest's size and
+    /// SHA-256 are unchanged, so every reader must refuse it).
+    async fn corrupt_first_part(
         &self,
-        plan: &JoinPlan,
-        left_seal: &ObjectRefV3,
+        output_root: &str,
+        (stage_id, fingerprint): (&str, &str),
+        partitions: u32,
+        seal: &ObjectRefV3,
     ) -> Result<(), JoinRunError> {
-        let root = OutputRootV3::parse(&plan.output_root)
-            .map_err(|e| JoinRunError::Execution(e.to_string()))?;
+        let root =
+            OutputRootV3::parse(output_root).map_err(|e| JoinRunError::Execution(e.to_string()))?;
         let mut input = None;
-        for partition in 0..plan.num_partitions {
+        for partition in 0..partitions {
             let reference = axon_scan_task::v3::SealedInputRefV3 {
                 port: 0,
-                input_root: plan.output_root.clone(),
-                stage_id: plan.left.stage_id.clone(),
+                input_root: output_root.into(),
+                stage_id: stage_id.into(),
                 partition,
-                schema_fingerprint: plan.left.fingerprint.clone(),
-                seal: left_seal.clone(),
+                schema_fingerprint: fingerprint.into(),
+                seal: seal.clone(),
             };
             let sealed = axon_object_commit::SealedInput::open(
                 self.output,
                 &reference,
-                &plan.execution_id,
-                &plan.plan_digest,
+                self.execution_id,
+                self.plan_digest,
                 &root,
             )
             .await
@@ -771,7 +772,7 @@ impl Run<'_> {
             }
         }
         let key = input.ok_or_else(|| {
-            JoinRunError::Execution("the left exchange has no part to corrupt".into())
+            JoinRunError::Execution(format!("the {stage_id} stage has no part to corrupt"))
         })?;
         let stored = self
             .output
@@ -864,7 +865,9 @@ impl Run<'_> {
             }
         }
         drop(reports);
-        let left_seal = self.seal_into(&plan.left.stage_id, &mut summary.left).await?;
+        let left_seal = self
+            .seal_into(&plan.left.stage_id, &mut summary.left)
+            .await?;
         let right_seal = self
             .seal_into(&plan.right.stage_id, &mut summary.right)
             .await?;
@@ -872,7 +875,13 @@ impl Run<'_> {
         summary.left.wall = exchange_wall;
         summary.right.wall = exchange_wall;
         if options.faults.corrupt_left_part {
-            self.corrupt_left_part(plan, &left_seal).await?;
+            self.corrupt_first_part(
+                &plan.output_root,
+                (&plan.left.stage_id, &plan.left.fingerprint),
+                plan.num_partitions,
+                &left_seal,
+            )
+            .await?;
         }
         // Admission: a build stage over P x max_build_bytes has a partition over the budget.
         let build = match plan.spec.build_side {

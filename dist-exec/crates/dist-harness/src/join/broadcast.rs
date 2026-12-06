@@ -101,6 +101,15 @@ impl Run<'_> {
             .seal_into(&plan.build.stage_id, &mut summary.broadcast_stage)
             .await?;
         summary.broadcast_stage.wall = started.elapsed();
+        if options.faults.corrupt_build_part {
+            self.corrupt_first_part(
+                &plan.output_root,
+                (&plan.build.stage_id, &plan.build.fingerprint),
+                1,
+                &build_seal,
+            )
+            .await?;
+        }
         // Admission of the sealed build, before any probe task starts.
         let bytes = summary.broadcast_stage.bytes;
         let probes = plan.probes.len() as u64;

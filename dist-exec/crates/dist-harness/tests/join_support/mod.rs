@@ -215,7 +215,6 @@ pub fn fixture(table: &str) -> String {
     format!("file://{}/", dir.display())
 }
 
-
 /// The coerced key scalars of `row` in `columns` (integers as `Int64`, strings as `Utf8`).
 pub fn key(batch: &RecordBatch, columns: &[usize], row: usize) -> Vec<ScalarV1> {
     columns
@@ -386,7 +385,6 @@ pub fn many_spec(root: &str, partitions: u32) -> JoinSpec {
     spec
 }
 
-
 pub fn multi_key_tables() -> ((tempfile::TempDir, String), (tempfile::TempDir, String)) {
     let left = Arc::new(Schema::new(vec![
         Field::new("s", DataType::Utf8, true),
@@ -452,7 +450,6 @@ pub fn multi_key_tables() -> ((tempfile::TempDir, String), (tempfile::TempDir, S
     )
 }
 
-
 /// Keys concentrated on one value, so one partition holds most of the build side.
 pub fn skewed_tables() -> ((tempfile::TempDir, String), (tempfile::TempDir, String)) {
     let schema = Arc::new(Schema::new(vec![
@@ -481,4 +478,3 @@ pub fn skewed_tables() -> ((tempfile::TempDir, String), (tempfile::TempDir, Stri
         write_table(&[make(12_000, 9)], delta_schema(&cols), 3000, None),
     )
 }
-

@@ -273,7 +273,11 @@ async fn both_routes_match_datafusion_on_many_to_many_null_keys_and_split_dv_row
     assert_eq!(b.build_side, Some(JoinSideV3::Right));
     assert_eq!(b.broadcast_stage.rows, (RIGHT_FILES * RIGHT_ROWS) as u64);
     assert_eq!(b.broadcast_stage.tasks, h.right.tasks);
-    assert_eq!(b.joins.len() as u64, h.left.tasks, "one join per probe task");
+    assert_eq!(
+        b.joins.len() as u64,
+        h.left.tasks,
+        "one join per probe task"
+    );
     for j in &b.joins {
         assert_eq!(j.metrics.broadcast, 1);
         // Every join read the whole broadcast build and no exchanged probe part.
@@ -346,8 +350,7 @@ async fn both_routes_match_on_string_multi_column_keys_dv_and_column_mapping_fix
     let mut spec = spec_for("multi", 8, &["s", "g"], &["s", "g"], &names);
     // The left side (the larger one) is the broadcast build here: the build side is honoured.
     spec.build_side = Some(JoinSideV3::Left);
-    let [_, broadcast] =
-        both_routes("multi", (&left, &right), requests, &spec, &expected).await;
+    let [_, broadcast] = both_routes("multi", (&left, &right), requests, &spec, &expected).await;
     assert_eq!(broadcast.summary.build_side, Some(JoinSideV3::Left));
     // Split row groups with a deletion vector on both sides of a self join.
     let multi = fixture("multi-rg-dv");
@@ -357,7 +360,10 @@ async fn both_routes_match_on_string_multi_column_keys_dv_and_column_mapping_fix
         "SELECT l.id AS lid, l.value AS lv, r.id AS rid FROM l JOIN r ON l.id = r.id",
     )
     .await;
-    assert_eq!(expected.iter().map(RecordBatch::num_rows).sum::<usize>(), 105);
+    assert_eq!(
+        expected.iter().map(RecordBatch::num_rows).sum::<usize>(),
+        105
+    );
     let [hash, broadcast] = both_routes(
         "mrg",
         (&multi, &multi),
@@ -608,7 +614,13 @@ const HOT_SQL: &str = "SELECT l.fk AS fk, l.amount AS amount, r.id AS id, r.name
                        JOIN r ON l.fk = r.id";
 
 fn hot_spec(root: &str, partitions: u32) -> JoinSpec {
-    spec_for(root, partitions, &["fk"], &["id"], &["fk", "amount", "id", "name"])
+    spec_for(
+        root,
+        partitions,
+        &["fk"],
+        &["id"],
+        &["fk", "amount", "id", "name"],
+    )
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -682,7 +694,10 @@ async fn a_hot_probe_key_is_split_into_fenced_sub_tasks_and_matches_datafusion()
         assert_eq!(s.hot_probe, vec![hot]);
         let probe = s.probe_loads[hot as usize];
         // The hot partition is split; the sub-task count follows from its sealed bytes.
-        let count = *s.probe_splits.get(&hot).expect("the hot partition is split");
+        let count = *s
+            .probe_splits
+            .get(&hot)
+            .expect("the hot partition is split");
         assert_eq!(s.probe_splits.len(), 1);
         let wanted = probe.bytes.div_ceil(target).min(probe.parts).min(8);
         assert_eq!(u64::from(count), wanted);
@@ -789,9 +804,15 @@ async fn a_hot_build_partition_over_budget_fails_typed_before_any_join() {
     spec.route = JoinRoute::Hash;
     let out = output();
     let (l, r) = requests("hot-build-probe");
-    let got = run_route(input(&left, l), input(&right, r), spec, JoinOptions::default(), &out)
-        .await
-        .unwrap();
+    let got = run_route(
+        input(&left, l),
+        input(&right, r),
+        spec,
+        JoinOptions::default(),
+        &out,
+    )
+    .await
+    .unwrap();
     let s = &got.summary;
     assert_eq!(s.build_side, Some(JoinSideV3::Right));
     let hot = partition_of(&[ScalarV1::Int64(7)], 8);
@@ -810,10 +831,16 @@ async fn a_hot_build_partition_over_budget_fails_typed_before_any_join() {
     });
     let out = output();
     let (l, r) = requests("hot-build");
-    let err = run_route(input(&left, l), input(&right, r), spec, JoinOptions::default(), &out)
-        .await
-        .err()
-        .expect("over budget");
+    let err = run_route(
+        input(&left, l),
+        input(&right, r),
+        spec,
+        JoinOptions::default(),
+        &out,
+    )
+    .await
+    .err()
+    .expect("over budget");
     eprintln!("hot build partition: {err}");
     match &err {
         JoinRunError::Task {
@@ -1066,7 +1093,10 @@ async fn a_killed_or_lost_broadcast_join_task_reruns_alone() {
     }
     // Only the lost build answer reran in the build stage; the broadcast was sealed once.
     assert_eq!(s.broadcast_stage.attempts, s.broadcast_stage.tasks + 1);
-    assert_eq!(s.broadcast_stage.refused, 1, "the duplicate invocation lost");
+    assert_eq!(
+        s.broadcast_stage.refused, 1,
+        "the duplicate invocation lost"
+    );
     assert_eq!(s.broadcast_stage.redelivered, 1);
     assert_eq!(s.join_stage.attempts, s.join_stage.tasks + 2);
 }
@@ -1211,8 +1241,7 @@ async fn both_routes_run_over_http_executors_into_one_store() {
             },
             native_every: Some(3),
             faults: JoinFaults {
-                lose_first_task_answer: [probes[1].clone(), JoinPlan::split_task_id(2, 1)]
-                    .into(),
+                lose_first_task_answer: [probes[1].clone(), JoinPlan::split_task_id(2, 1)].into(),
                 ..JoinFaults::default()
             },
             ..JoinOptions::default()
@@ -1241,4 +1270,62 @@ async fn both_routes_run_over_http_executors_into_one_store() {
             assert!(!s.probe_splits.is_empty());
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupt_or_oversized_broadcast_part_fails_closed() {
+    let ((_l, left), (_r, right)) = many_to_many_tables();
+    // A broadcast part changed after sealing: every join refuses it (typed Corrupt), nothing
+    // is published.
+    let mut spec = spec_for("bcorrupt", 8, &["k"], &["k"], &MANY_NAMES);
+    spec.route = JoinRoute::Broadcast;
+    let options = JoinOptions {
+        faults: JoinFaults {
+            corrupt_build_part: true,
+            ..JoinFaults::default()
+        },
+        ..JoinOptions::default()
+    };
+    let out = output();
+    let err = run_route(
+        input(&left, request("bcorrupt", &["k", "a"])),
+        input(&right, request("bcorrupt", &["k", "b"])),
+        spec,
+        options,
+        &out,
+    )
+    .await
+    .err()
+    .expect("corrupt");
+    eprintln!("corrupt broadcast part: {err}");
+    assert_eq!(err.task_kind(), Some(&LeafErrorKindV1::Corrupt));
+    assert_not_published(&out, &format!("{AUTHORIZED}bcorrupt/"), "bcorrupt").await;
+    // A broadcast part over the join's read budget is a typed cap, refused before it is read.
+    let mut spec = spec_for("bpartcap", 8, &["k"], &["k"], &MANY_NAMES);
+    spec.route = JoinRoute::Broadcast;
+    let defaults = JoinSpec::default_join_limits();
+    spec.broadcast.limits = Some(BroadcastJoinLimitsV3 {
+        max_part_bytes: 1024,
+        max_build_bytes: spec.broadcast.max_build_bytes,
+        max_pool_bytes: defaults.max_pool_bytes,
+        batch_rows: defaults.batch_rows,
+        max_output_rows: defaults.max_output_rows,
+        max_output_bytes: defaults.max_output_bytes,
+        max_buffered_bytes: defaults.max_buffered_bytes,
+    });
+    let out = output();
+    let err = run_route(
+        input(&left, request("bpartcap", &["k", "a"])),
+        input(&right, request("bpartcap", &["k", "b"])),
+        spec,
+        JoinOptions::default(),
+        &out,
+    )
+    .await
+    .err()
+    .expect("over the part budget");
+    eprintln!("broadcast part cap: {err}");
+    assert_eq!(err.task_kind(), Some(&LeafErrorKindV1::LimitExceeded));
+    assert!(err.to_string().contains("max_part_bytes"), "{err}");
+    assert_not_published(&out, &format!("{AUTHORIZED}bpartcap/"), "bpartcap").await;
 }
