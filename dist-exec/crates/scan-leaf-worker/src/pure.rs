@@ -58,6 +58,7 @@ mod tests {
 use std::cell::{Cell, RefCell};
 
 use axon_scan_task::location::{LocationError, TableRoot};
+use axon_scan_task::v3::OutputRootV3;
 
 /// The request header carrying `LEAF_SHARED_SECRET`.
 pub const SECRET_HEADER: &str = "x-leaf-shared-secret";
@@ -93,6 +94,19 @@ impl Prefix {
             .resolve_file(location)
             .map(|location| location.object_key)
     }
+}
+
+/// `OUTPUT_URI_PREFIX`, the authorized output root of `POST /v3/tasks`: the same syntax as
+/// `TABLE_URI_PREFIX` (a lower-case `s3://` or `r2://` bucket prefix ending in `/`), and neither
+/// prefix may contain the other, so an export can never write into the tables it reads. Every
+/// task's sink root must lie inside it, and object keys (once-decoded paths below the bucket)
+/// address the `OUTPUT` R2 binding.
+pub fn output_root(output: &str, table: &Prefix) -> Option<OutputRootV3> {
+    let prefix = Prefix::parse(output)?;
+    if prefix.root.contains_root(&table.root) || table.root.contains_root(&prefix.root) {
+        return None;
+    }
+    OutputRootV3::parse(output).ok()
 }
 
 /// A refused request exactly as the Worker answers it: the HTTP status, the
@@ -351,6 +365,24 @@ mod review_tests {
         assert_eq!(s3.key("s3://tables/u/x"), Err(LocationError::OutsideRoot));
         let message = s3.key("s3://tables/t/%zz").unwrap_err().to_string();
         assert!(message.contains("invalid percent escape"), "{message}");
+    }
+    #[test]
+    fn output_roots_are_bucket_prefixes_outside_the_tables() {
+        let tables = Prefix::parse("s3://tables/qualify/").unwrap();
+        let out = output_root("s3://exports/e2e/", &tables).unwrap();
+        assert_eq!(out.url(), "s3://exports/e2e/");
+        assert!(output_root("s3://tables/out/", &tables).is_some());
+        for bad in [
+            "s3://tables/",
+            "s3://tables/qualify/",
+            "s3://tables/qualify/out/",
+            "s3://exports/e2e",
+            "S3://exports/",
+            "s3://user@exports/",
+            "gs://exports/",
+        ] {
+            assert!(output_root(bad, &tables).is_none(), "{bad}");
+        }
     }
     #[test]
     fn lease_expiry_answers_503_lease_expired_with_retry_after() {

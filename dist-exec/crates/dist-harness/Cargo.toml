@@ -10,6 +10,11 @@ axon-scan-coordinator = { path = "../scan-coordinator" }
 axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
 axon-scan-reducer = { path = "../scan-reducer" }
 axon-scan-task = { path = "../scan-task" }
+# Workload 4 (export): the commit protocol's coordinator over the output store.
+axon-object-commit = { path = "../object-commit", features = ["native"] }
+bytes.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
 arrow-array.workspace = true
 arrow-schema.workspace = true
 delta_kernel.workspace = true
@@ -27,5 +32,4 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 datafusion.workspace = true
 arrow-cast.workspace = true
 parquet.workspace = true
-serde_json.workspace = true
 tempfile = "3"

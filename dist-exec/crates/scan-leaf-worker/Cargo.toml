@@ -13,6 +13,8 @@ axon-scan-task = { path = "../scan-task" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 axon-scan-leaf = { path = "../scan-leaf" }
+axon-object-commit = { path = "../object-commit" }
+bytes.workspace = true
 worker.workspace = true
 futures.workspace = true
 js-sys = "0.3"

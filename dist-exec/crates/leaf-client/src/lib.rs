@@ -1,3 +1,4 @@
+use axon_scan_task::v3::{TaskEnvelopeV3, TaskKindV3, TaskResultV3};
 use axon_scan_task::{LeafResult, LeafResultV1, ScanTask, ScanTaskV1};
 use futures::StreamExt;
 use std::{
@@ -25,8 +26,32 @@ pub enum ClientError {
     InvalidResult(String),
 }
 struct Endpoint {
+    /// The `POST /scan` URL (versions 1 and 2).
     url: String,
+    /// The `POST /v3/tasks` URL (version 3).
+    v3_url: String,
     gate: Semaphore,
+}
+
+/// The `POST /v3/tasks` route (contract version 3), next to `/scan` under each endpoint.
+pub const V3_TASKS_PATH: &str = "/v3/tasks";
+/// The response header carrying an executor's out-of-band export metrics (JSON), if any.
+pub const EXPORT_METRICS_HEADER: &str = "x-axon-export-metrics";
+/// The largest version 3 response accepted: results carry a receipt reference, never rows.
+pub const MAX_V3_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// A validated version 3 answer and what came with it.
+#[derive(Debug, Clone)]
+pub struct V3Response {
+    /// The result, validated against the envelope that was sent (its identity: a resend after a
+    /// transport failure uses a new invocation id).
+    pub result: TaskResultV3,
+    /// The executor's `x-axon-export-metrics` header, if it sent one.
+    pub export_metrics: Option<String>,
+    /// The response body's size: what the coordinator holds per task.
+    pub response_bytes: usize,
+    /// The `/v3/tasks` URL that answered.
+    pub endpoint: String,
 }
 /// One HTTP dispatch, including a failed request that was retried within the pool.
 #[derive(Debug, Clone)]
@@ -80,9 +105,15 @@ impl LeafClient {
             {
                 return Err(ClientError::InvalidConfig);
             }
-            url.set_path("/scan");
+            // Routes live under the endpoint's path (an origin, or a gateway prefix such as
+            // `http://host/leaf-1`).
+            let base = url.path().trim_end_matches('/').to_string();
+            let mut v3 = url.clone();
+            url.set_path(&format!("{base}/scan"));
+            v3.set_path(&format!("{base}{V3_TASKS_PATH}"));
             pool.push(Endpoint {
                 url: url.into(),
+                v3_url: v3.into(),
                 gate: Semaphore::new(concurrency),
             });
         }
@@ -186,42 +217,10 @@ impl LeafClient {
                 queue_slack
             };
             let queued_at = Instant::now();
-            let (pool_permit, index, permit) = tokio::time::timeout(wait_limit, async {
-                let pool_permit = self
-                    .dispatch_slots
-                    .acquire()
+            let (pool_permit, index, permit) =
+                tokio::time::timeout(wait_limit, self.slot(previous))
                     .await
-                    .expect("dispatch semaphore is never closed");
-                let count = self.endpoints.len();
-                let first = previous.map_or_else(
-                    || self.next.fetch_add(1, Ordering::Relaxed) % count,
-                    |index| (index + 1) % count,
-                );
-                // A resend uses a different endpoint when the pool has one.
-                let choices = count - usize::from(previous.is_some() && count > 1);
-                let available = (0..choices).find_map(|offset| {
-                    let index = (first + offset) % count;
-                    self.endpoints[index]
-                        .gate
-                        .try_acquire()
-                        .ok()
-                        .map(|permit| (index, permit))
-                });
-                let (index, permit) = match available {
-                    Some(slot) => slot,
-                    None => (
-                        first,
-                        self.endpoints[first]
-                            .gate
-                            .acquire()
-                            .await
-                            .expect("endpoint semaphores are never closed"),
-                    ),
-                };
-                (pool_permit, index, permit)
-            })
-            .await
-            .map_err(|_| ClientError::Deadline)?;
+                    .map_err(|_| ClientError::Deadline)?;
             let waited = queued_at.elapsed();
             if after_transport_failure && waited > queue_slack {
                 // This resend waited beyond the slack, on the scan budget.
@@ -285,6 +284,205 @@ impl LeafClient {
             remaining = remaining.saturating_sub(backoff_at.elapsed());
         }
         unreachable!()
+    }
+
+    /// A dispatch permit and an endpoint slot: round robin, and a resend uses a different
+    /// endpoint than `previous` when the pool has one.
+    async fn slot(
+        &self,
+        previous: Option<usize>,
+    ) -> (SemaphorePermit<'_>, usize, SemaphorePermit<'_>) {
+        let pool_permit = self
+            .dispatch_slots
+            .acquire()
+            .await
+            .expect("dispatch semaphore is never closed");
+        let count = self.endpoints.len();
+        let first = previous.map_or_else(
+            || self.next.fetch_add(1, Ordering::Relaxed) % count,
+            |index| (index + 1) % count,
+        );
+        let choices = count - usize::from(previous.is_some() && count > 1);
+        let available = (0..choices).find_map(|offset| {
+            let index = (first + offset) % count;
+            self.endpoints[index]
+                .gate
+                .try_acquire()
+                .ok()
+                .map(|permit| (index, permit))
+        });
+        let (index, permit) = match available {
+            Some(slot) => slot,
+            None => (
+                first,
+                self.endpoints[first]
+                    .gate
+                    .acquire()
+                    .await
+                    .expect("endpoint semaphores are never closed"),
+            ),
+        };
+        (pool_permit, index, permit)
+    }
+
+    /// Executes a version 3 task on `POST /v3/tasks` and returns the validated result.
+    ///
+    /// A `503` `busy` answer means the task was refused at admission, so it is resent unchanged.
+    /// A transport failure or a `503` `lease_expired` may leave parts of the first copy behind
+    /// (or the copy still running), so that resend gets a **new invocation id**
+    /// (`<invocation>-r<n>`): copies never write the same keys, and the returned result names
+    /// the copy that answered. The call is bounded
+    /// by the scan's `deadline_ms` (or what remains until `deadline_at_ms`) plus the timeout
+    /// slack.
+    pub async fn execute_v3(
+        &self,
+        task: &TaskEnvelopeV3,
+    ) -> Result<(V3Response, Vec<EndpointAttempt>), ClientError> {
+        let budget_ms = match &task.task {
+            TaskKindV3::ScanToObjects { scan, .. } => scan.limits.deadline_ms,
+            TaskKindV3::RunPartition { .. } => task.deadline_at_ms.saturating_sub(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64),
+            ),
+        };
+        let budget = Duration::from_millis(budget_ms);
+        tokio::time::timeout(
+            budget.saturating_add(self.timeout_slack),
+            self.execute_v3_inner(task, budget),
+        )
+        .await
+        .map_err(|_| ClientError::Deadline)?
+    }
+
+    async fn execute_v3_inner(
+        &self,
+        task: &TaskEnvelopeV3,
+        mut remaining: Duration,
+    ) -> Result<(V3Response, Vec<EndpointAttempt>), ClientError> {
+        let mut dispatches = Vec::new();
+        let mut previous = None;
+        let mut dispatched = task.clone();
+        for resend in 0..=self.max_retries {
+            if remaining.is_zero() {
+                return Err(ClientError::Deadline);
+            }
+            let (pool_permit, index, permit) =
+                tokio::time::timeout(self.timeout_slack, self.slot(previous))
+                    .await
+                    .map_err(|_| ClientError::Deadline)?;
+            previous = Some(index);
+            let endpoint = &self.endpoints[index];
+            let sent_at = Instant::now();
+            let response = self.receive_v3(endpoint, &dispatched).await;
+            let wall = sent_at.elapsed();
+            drop(permit);
+            drop(pool_permit);
+            dispatches.push(EndpointAttempt {
+                endpoint: endpoint.v3_url.clone(),
+                wall,
+            });
+            remaining = remaining.saturating_sub(wall);
+            let retry_after = match response {
+                Ok((status, _, metrics, body)) if status.is_success() => {
+                    let result = TaskResultV3::from_json(
+                        std::str::from_utf8(&body)
+                            .map_err(|e| ClientError::InvalidResult(e.to_string()))?,
+                    )
+                    .map_err(|e| ClientError::InvalidResult(e.to_string()))?;
+                    result
+                        .validate_for(&dispatched)
+                        .map_err(|e| ClientError::InvalidResult(e.to_string()))?;
+                    return Ok((
+                        V3Response {
+                            result,
+                            export_metrics: metrics,
+                            response_bytes: body.len(),
+                            endpoint: endpoint.v3_url.clone(),
+                        },
+                        dispatches,
+                    ));
+                }
+                Ok((status, retry_after, _, body)) => {
+                    let code = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "invalid_error_response".into());
+                    if status != reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        || !matches!(code.as_str(), "busy" | "lease_expired")
+                        || resend == self.max_retries
+                    {
+                        return Err(ClientError::Http {
+                            status: status.as_u16(),
+                            code,
+                        });
+                    }
+                    if code == "lease_expired" {
+                        // The lease may have run out mid-execution, after parts were written:
+                        // the resend is a new invocation.
+                        dispatched.identity.invocation_id =
+                            format!("{}-r{}", task.identity.invocation_id, resend + 1);
+                    }
+                    // `busy` was refused at admission: the same invocation is resent.
+                    retry_after
+                }
+                Err(ClientError::Transport(e)) if !e.is_builder() && resend < self.max_retries => {
+                    // The copy may still be running: the resend is a new invocation.
+                    dispatched.identity.invocation_id =
+                        format!("{}-r{}", task.identity.invocation_id, resend + 1);
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if remaining.is_zero() {
+                return Err(ClientError::Deadline);
+            }
+            let backoff_at = Instant::now();
+            tokio::time::sleep(retry_delay(retry_after, resend, remaining)).await;
+            remaining = remaining.saturating_sub(backoff_at.elapsed());
+        }
+        Err(ClientError::Deadline)
+    }
+
+    async fn receive_v3(
+        &self,
+        endpoint: &Endpoint,
+        task: &TaskEnvelopeV3,
+    ) -> Result<(reqwest::StatusCode, Option<u64>, Option<String>, Vec<u8>), ClientError> {
+        let response = self
+            .http
+            .post(&endpoint.v3_url)
+            .header("x-leaf-shared-secret", self.secret.clone())
+            .json(task)
+            .send()
+            .await?;
+        let status = response.status();
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        };
+        let retry_after =
+            header(reqwest::header::RETRY_AFTER.as_str()).and_then(|v| v.parse().ok());
+        let metrics = header(EXPORT_METRICS_HEADER);
+        if response
+            .content_length()
+            .is_some_and(|n| n > MAX_V3_RESPONSE_BYTES as u64)
+        {
+            return Err(ClientError::ResponseTooLarge);
+        }
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if chunk.len() > MAX_V3_RESPONSE_BYTES.saturating_sub(body.len()) {
+                return Err(ClientError::ResponseTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((status, retry_after, metrics, body))
     }
 
     async fn receive(

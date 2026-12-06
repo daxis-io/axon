@@ -83,6 +83,35 @@ pub struct ExportMetrics {
     pub encoder: EncoderStats,
 }
 
+impl ExportMetrics {
+    /// The `x-axon-export-metrics` header value: a flat JSON object of counters, plus `extra`
+    /// executor-specific ones (for example a Worker's WASM memory).
+    pub fn header_json(&self, extra: &[(&str, u64)]) -> String {
+        let scan = self.scan.clone().unwrap_or_else(crate::exec::empty_metrics);
+        let mut fields = vec![
+            ("parts", self.parts),
+            ("rows", self.rows),
+            ("bytes", self.bytes),
+            ("sink_budget", self.sink_budget),
+            ("part_target", self.part_target),
+            ("peak_sink_bytes", self.encoder.peak_held_bytes),
+            ("max_part_bytes", self.encoder.max_part_bytes),
+            ("budget_flushes", self.encoder.budget_flushes),
+            (
+                "open_partition_flushes",
+                self.encoder.open_partition_flushes,
+            ),
+            ("rows_read", scan.rows_read),
+            ("rows_after_dv", scan.rows_after_dv),
+            ("bytes_fetched", scan.bytes_fetched),
+            ("peak_buffered_bytes", scan.peak_buffered_bytes),
+        ];
+        fields.extend_from_slice(extra);
+        let body: Vec<String> = fields.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+        format!("{{{}}}", body.join(","))
+    }
+}
+
 /// A version 3 export and its out-of-band metrics.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExportOutcome {

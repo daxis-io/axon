@@ -1,19 +1,36 @@
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod pure;
+#[cfg(target_arch = "wasm32")]
+mod r2_store;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
     use super::pure::{
-        body_chunk_ok, body_length_ok, clamp, lease_remaining, read_header, secret_eq, Config,
-        Gate, Prefix, Rejection, SECRET_HEADER,
+        body_chunk_ok, body_length_ok, clamp, lease_remaining, output_root, read_header, secret_eq,
+        Config, Gate, Prefix, Rejection, SECRET_HEADER,
     };
-    use axon_scan_leaf::{Bytes, Clock, IoError, RangeFuture, RangeReader, TaskRejected};
+    use super::r2_store::R2CommitStore;
+    use axon_scan_leaf::{
+        Bytes, Clock, ExportOptions, IoError, RangeFuture, RangeReader, TaskRejected,
+        TaskRejectedV3,
+    };
+    use axon_scan_task::v3::{TaskEnvelopeV3, TaskKindV3};
     use axon_scan_task::{DecodeError, ScanTask};
     use futures::StreamExt;
     use std::{ops::Range, rc::Rc};
     use worker::*;
 
     const MAX_BODY: usize = 1024 * 1024;
+    /// Contract version 3 tasks (never served on `/scan`).
+    const V3_TASKS: &str = "/v3/tasks";
+    /// Out-of-band export metrics (JSON), including WASM linear memory.
+    const EXPORT_METRICS_HEADER: &str = "x-axon-export-metrics";
+
+    /// The WASM linear memory size in bytes: it only grows, so it is the isolate's high-water
+    /// mark.
+    fn wasm_memory_bytes() -> u64 {
+        (core::arch::wasm32::memory_size(0) as u64) * 65_536
+    }
     thread_local! { static GATE: Rc<Gate> = Rc::new(Gate::default()); }
     struct R2Reader {
         bucket: Bucket,
@@ -82,7 +99,8 @@ mod worker_impl {
     #[event(fetch)]
     async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
-        if path != "/healthz" && path != "/scan" {
+        let v3 = path == V3_TASKS;
+        if path != "/healthz" && path != "/scan" && !v3 {
             return error(404, "not_found");
         }
         if path == "/healthz" {
@@ -151,6 +169,9 @@ mod worker_impl {
             Ok(json) => json,
             Err(_) => return error(400, "invalid_task_json"),
         };
+        if v3 {
+            return v3_task(json, &env, config, expires_at).await;
+        }
         // Contract versions 1 and 2; the result answers in the task's version.
         let mut task = match ScanTask::from_json(json) {
             Ok(task) => task,
@@ -183,5 +204,76 @@ mod worker_impl {
                 error(400, "invalid_task_identity")
             }
         }
+    }
+
+    /// `POST /v3/tasks`: one contract version 3 `ScanToObjects` task. It reads through `TABLES`
+    /// under `TABLE_URI_PREFIX` and writes parts, manifest pages and the receipt through the
+    /// `OUTPUT` binding under `OUTPUT_URI_PREFIX` (which must not overlap the tables). The answer
+    /// is a `TaskResultV3` holding only the receipt reference; `x-axon-export-metrics` reports
+    /// the sink and WASM memory out of band.
+    async fn v3_task(json: &str, env: &Env, config: Config, expires_at: u64) -> Result<Response> {
+        let mut task = match TaskEnvelopeV3::from_json(json) {
+            Ok(task) => task,
+            Err(DecodeError::UnsupportedVersion(_)) => {
+                return error(400, "unsupported_contract_version")
+            }
+            Err(_) => return error(400, "invalid_task_json"),
+        };
+        let output = env.var("OUTPUT_URI_PREFIX").ok().map(|v| v.to_string());
+        let Some(root) = output
+            .as_deref()
+            .and_then(|output| output_root(output, &config.prefix))
+        else {
+            return error(503, "output_not_configured");
+        };
+        let store = match env.bucket("OUTPUT") {
+            Ok(bucket) => R2CommitStore { bucket },
+            Err(_) => return error(503, "output_not_configured"),
+        };
+        let remaining = match lease_remaining(expires_at, WallClock.now_ms()) {
+            Ok(remaining) => remaining,
+            Err(rejection) => return reject(rejection),
+        };
+        if let TaskKindV3::ScanToObjects { scan, .. } = &mut task.task {
+            scan.limits.deadline_ms = clamp(scan.limits.deadline_ms, remaining);
+            scan.limits.max_buffered_bytes = clamp(
+                scan.limits.max_buffered_bytes,
+                config.ceiling / config.concurrency as u64,
+            );
+        }
+        let tables = match env.bucket("TABLES") {
+            Ok(b) => b,
+            Err(_) => return error(503, "invalid_config"),
+        };
+        let reader = R2Reader {
+            bucket: tables,
+            prefix: config.prefix,
+        };
+        let before = wasm_memory_bytes();
+        let outcome = match axon_scan_leaf::execute_scan_to_objects(
+            &task,
+            &reader,
+            &store,
+            &root,
+            &WallClock,
+            ExportOptions::default(),
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(TaskRejectedV3::UnsupportedVersion(_)) => {
+                return error(400, "unsupported_contract_version")
+            }
+            Err(TaskRejectedV3::InvalidIdentity(_)) => return error(400, "invalid_task_identity"),
+        };
+        let metrics = outcome.metrics.header_json(&[
+            ("wasm_memory_before_bytes", before),
+            ("wasm_memory_bytes", wasm_memory_bytes()),
+        ]);
+        let mut response = Response::from_json(&outcome.result)?;
+        response
+            .headers_mut()
+            .set(EXPORT_METRICS_HEADER, &metrics)?;
+        Ok(response)
     }
 }

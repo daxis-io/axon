@@ -1,7 +1,10 @@
+use axon_object_commit::CommitStore;
 use axon_scan_leaf::{
-    IoError, ObjectStoreRangeReader, RangeFuture, RangeReader, SystemClock, TaskRejected,
+    EpochClock, ExportOptions, IoError, ObjectStoreRangeReader, RangeFuture, RangeReader,
+    SystemClock, TaskRejected, TaskRejectedV3,
 };
 use axon_scan_task::location::TableRoot;
+use axon_scan_task::v3::{OutputRootV3, TaskEnvelopeV3, TaskKindV3};
 use axon_scan_task::{DecodeError, ScanTask};
 use axum::{
     extract::{Request, State},
@@ -19,11 +22,20 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::sync::Semaphore;
 
+/// The output side of `POST /v3/tasks`: the authorized output root and the store under it.
+/// Every task's sink root must lie inside `root`, and every key is derived below it.
+pub struct OutputConfig {
+    pub root: OutputRootV3,
+    pub store: Arc<dyn CommitStore>,
+}
+
 pub struct Config {
     pub secret: String,
     pub reader: ObjectStoreRangeReader,
     pub prefix: String,
     pub allow_root_prefix: bool,
+    /// Version 3 exports; `None` answers `/v3/tasks` with 503 `output_not_configured`.
+    pub output: Option<OutputConfig>,
     concurrency: usize,
     pub max_buffered_bytes: u64,
     pub max_body_bytes: usize,
@@ -38,6 +50,7 @@ impl Config {
             reader,
             prefix,
             allow_root_prefix: false,
+            output: None,
             concurrency,
             max_buffered_bytes: 1 << 30,
             max_body_bytes: 1 << 20,
@@ -99,9 +112,22 @@ pub fn validate_prefix(prefix: &str, allow_root: bool) -> Option<TableRoot> {
     }
     TableRoot::parse(prefix).ok()
 }
+/// Checks an output prefix against the table prefix: both are roots under the shared location
+/// rules and neither may contain the other, so an export can never write into a table.
+pub fn validate_output_prefix(output: &str, table: &str, allow_root: bool) -> Option<OutputRootV3> {
+    validate_prefix(output, allow_root)?;
+    let root = OutputRootV3::parse(output).ok()?;
+    let table = TableRoot::parse(table).ok()?;
+    if root.table_root().contains_root(&table) || table.contains_root(root.table_root()) {
+        return None;
+    }
+    Some(root)
+}
+
 pub fn app(config: Arc<Config>) -> Router {
     Router::new()
         .route("/scan", any(scan))
+        .route(axon_leaf_client_paths::V3_TASKS, any(v3_task))
         .route("/healthz", any(health))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found") })
         .with_state(config)
@@ -205,6 +231,136 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
                 error(StatusCode::BAD_REQUEST, "unsupported_contract_version")
             }
             Err(TaskRejected::EmptyQueryId | TaskRejected::EmptyTaskId) => {
+                error(StatusCode::BAD_REQUEST, "invalid_task_identity")
+            }
+        }
+    })
+    .await;
+    result.unwrap_or_else(|_| error(StatusCode::SERVICE_UNAVAILABLE, "lease_expired"))
+}
+
+/// Route names shared with `axon-leaf-client` (kept here so the executor does not depend on the
+/// client crate).
+mod axon_leaf_client_paths {
+    pub const V3_TASKS: &str = "/v3/tasks";
+}
+
+/// The response header carrying out-of-band export metrics (JSON).
+pub const EXPORT_METRICS_HEADER: &str = "x-axon-export-metrics";
+
+/// `POST /v3/tasks`: one contract version 3 `ScanToObjects` task with a Parquet export sink.
+/// Authentication, admission (`busy`), body limits and the request timeout are those of
+/// `/scan`; the answer is a `TaskResultV3` holding only the receipt reference.
+async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
+    if req.method() != Method::POST {
+        return method("POST");
+    }
+    if config.secret.is_empty() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "secret_not_configured");
+    }
+    let supplied = match req.headers().get("x-leaf-shared-secret") {
+        Some(value) => match value.to_str() {
+            Ok(value) => value.as_bytes(),
+            Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_task_json"),
+        },
+        None => &b""[..],
+    };
+    if !bool::from(config.secret.as_bytes().ct_eq(supplied)) {
+        return error(StatusCode::UNAUTHORIZED, "unauthorized");
+    }
+    if config.concurrency == 0
+        || config.max_buffered_bytes < config.concurrency as u64
+        || config.timeout.is_zero()
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "invalid_config");
+    }
+    let Some(output) = &config.output else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "output_not_configured");
+    };
+    let Ok(_permit) = config.gate.try_acquire() else {
+        let mut response = error(StatusCode::SERVICE_UNAVAILABLE, "busy");
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, "1".parse().unwrap());
+        return response;
+    };
+    let root = match validate_prefix(&config.prefix, config.allow_root_prefix) {
+        Some(root) => root,
+        None => return error(StatusCode::SERVICE_UNAVAILABLE, "invalid_config"),
+    };
+    let start = Instant::now();
+    let result = tokio::time::timeout(config.timeout, async {
+        let length = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .map(|h| h.to_str().ok().and_then(|s| s.parse::<usize>().ok()));
+        if length.is_some_and(|n| n.is_none_or(|n| n > config.max_body_bytes)) {
+            return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+        }
+        let mut body = Vec::new();
+        let mut stream = req.into_body().into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(_) => return error(StatusCode::BAD_REQUEST, "invalid_task_json"),
+            };
+            if chunk.len() > config.max_body_bytes.saturating_sub(body.len()) {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let mut task = match std::str::from_utf8(&body)
+            .ok()
+            .map(TaskEnvelopeV3::from_json)
+        {
+            Some(Ok(t)) => t,
+            Some(Err(DecodeError::UnsupportedVersion(_))) => {
+                return error(StatusCode::BAD_REQUEST, "unsupported_contract_version")
+            }
+            _ => return error(StatusCode::BAD_REQUEST, "invalid_task_json"),
+        };
+        let remaining = config
+            .timeout
+            .saturating_sub(start.elapsed())
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let grace = (remaining / 10).clamp(100, 2_000).min(remaining / 2);
+        let remaining = remaining.saturating_sub(grace);
+        if remaining == 0 {
+            return error(StatusCode::SERVICE_UNAVAILABLE, "lease_expired");
+        }
+        if let TaskKindV3::ScanToObjects { scan, .. } = &mut task.task {
+            scan.limits.deadline_ms = scan.limits.deadline_ms.min(remaining);
+            scan.limits.max_buffered_bytes = scan
+                .limits
+                .max_buffered_bytes
+                .min(config.max_buffered_bytes / config.concurrency as u64);
+        }
+        let reader = ScopedReader {
+            reader: &config.reader,
+            root,
+        };
+        match axon_scan_leaf::execute_scan_to_objects(
+            &task,
+            &reader,
+            output.store.as_ref(),
+            &output.root,
+            &EpochClock,
+            ExportOptions::default(),
+        )
+        .await
+        {
+            Ok(outcome) => {
+                let mut response = Json(&outcome.result).into_response();
+                if let Ok(value) = outcome.metrics.header_json(&[]).parse() {
+                    response.headers_mut().insert(EXPORT_METRICS_HEADER, value);
+                }
+                response
+            }
+            Err(TaskRejectedV3::UnsupportedVersion(_)) => {
+                error(StatusCode::BAD_REQUEST, "unsupported_contract_version")
+            }
+            Err(TaskRejectedV3::InvalidIdentity(_)) => {
                 error(StatusCode::BAD_REQUEST, "invalid_task_identity")
             }
         }

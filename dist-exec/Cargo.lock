@@ -413,11 +413,13 @@ dependencies = [
  "arrow-schema",
  "axon-leaf-client",
  "axon-native-executor",
+ "axon-object-commit",
  "axon-scan-coordinator",
  "axon-scan-leaf",
  "axon-scan-reducer",
  "axon-scan-task",
  "axum",
+ "bytes",
  "datafusion",
  "delta_kernel",
  "delta_kernel_default_engine",
@@ -425,6 +427,7 @@ dependencies = [
  "object_store",
  "parquet",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
@@ -482,6 +485,7 @@ name = "axon-native-executor"
 version = "0.1.0"
 dependencies = [
  "axon-leaf-client",
+ "axon-object-commit",
  "axon-scan-leaf",
  "axon-scan-task",
  "axum",
@@ -520,6 +524,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
+ "axon-scan-leaf",
  "axon-scan-task",
  "delta_kernel",
  "delta_kernel_default_engine",
@@ -528,6 +533,7 @@ dependencies = [
  "parquet",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
 ]
@@ -566,8 +572,10 @@ dependencies = [
 name = "axon-scan-leaf-worker"
 version = "0.1.0"
 dependencies = [
+ "axon-object-commit",
  "axon-scan-leaf",
  "axon-scan-task",
+ "bytes",
  "futures",
  "js-sys",
  "subtle",

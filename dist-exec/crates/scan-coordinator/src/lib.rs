@@ -52,6 +52,7 @@
 //! their ids, are byte-for-byte what a request without those features always produced (the
 //! version 2 limit `max_distinct_values` is not part of a version 1 task or its identity).
 
+mod export;
 mod footer;
 mod packing;
 mod protocol;
@@ -82,6 +83,7 @@ use crate::scan_files::{LogFile, PartitionKeys};
 use axon_scan_task::location::{LocationError, ResolvedLocation, TableRoot};
 
 pub use axon_scan_task;
+pub use export::{ExportPlan, ExportSpec, ExportTask, EXPORT_STAGE_ID};
 pub use protocol::SUPPORTED_READER_FEATURES;
 
 /// Default suffix length read to fetch a Parquet footer in one request.
