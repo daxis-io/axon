@@ -134,26 +134,25 @@ impl Reduction {
         let mismatch = || HarnessError::Execution("result version differs from the plan".into());
         match (self, result) {
             (Reduction::V1 { tasks, groups }, LeafResult::V1(result)) => {
-                let task_id = result.task_id.clone();
-                tasks.add(result)?;
-                if let Some(groups) = groups {
-                    // A released task's duplicate has no payload left to merge.
-                    let Some(payload) = tasks.take_payload(&task_id) else {
-                        return Ok(true);
-                    };
-                    let LeafPayloadV1::PartialAggregates { groups: partial } = payload else {
-                        return Err(HarnessError::Execution("expected aggregate payload".into()));
-                    };
-                    for group in partial {
-                        groups.add(group)?;
-                    }
+                let Some(groups) = groups else {
+                    // Rows stay with the ledger until `finish`.
+                    tasks.add(result)?;
+                    return Ok(true);
+                };
+                // An identical duplicate of a released task has no payload left to merge.
+                let Some(payload) = tasks.add_and_release(result)? else {
+                    return Ok(true);
+                };
+                let LeafPayloadV1::PartialAggregates { groups: partial } = payload else {
+                    return Err(HarnessError::Execution("expected aggregate payload".into()));
+                };
+                for group in partial {
+                    groups.add(group)?;
                 }
                 Ok(true)
             }
             (Reduction::V2 { tasks, groups }, LeafResult::V2(result)) => {
-                let task_id = result.task_id.clone();
-                tasks.add(result)?;
-                let Some(payload) = tasks.take_payload(&task_id) else {
+                let Some(payload) = tasks.add_and_release(result)? else {
                     return Ok(true);
                 };
                 let LeafPayloadV2::PartialAggregates { groups: partial } = payload else {

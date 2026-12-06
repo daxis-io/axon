@@ -8,7 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 
-use crate::key_hash::{canonical_f64_bits, encode_value, partition_of, KEY_HASH_V1};
+use crate::key_hash::{canonical_f64_bits, cmp_canonical_values, partition_of, KEY_HASH_V1};
 use crate::{
     decode_version, validate_base64, validate_decimal128, validate_files, validate_identity,
     AggFuncV1, AggSpecV1, AggStateV1, DecodeError, FileTaskV1, GroupStateV1, LeafErrorV1,
@@ -287,7 +287,7 @@ fn validate_partition_count(n: u32) -> Result<(), ValidationError> {
 
 /// A canonical signed base-10 integer of at most `digits` digits (no `+`, no leading zeros, no
 /// `-0`).
-fn canonical_integer_text(value: &str, digits: usize) -> bool {
+pub(crate) fn canonical_integer_text(value: &str, digits: usize) -> bool {
     let magnitude = value.strip_prefix('-').unwrap_or(value);
     !magnitude.is_empty()
         && magnitude.len() <= digits
@@ -546,10 +546,8 @@ pub fn same_scalar_type(a: &ScalarV1, b: &ScalarV1) -> bool {
     }
 }
 
-/// Validates a `CountDistinct` value set (see [`AggStateV2`]).
+/// Validates a `CountDistinct` value set (see [`AggStateV2`]), without allocating.
 pub fn validate_distinct_values(values: &[ScalarV1]) -> Result<(), ValidationError> {
-    let mut previous: Vec<u8> = Vec::new();
-    let mut current: Vec<u8> = Vec::new();
     for (i, value) in values.iter().enumerate() {
         match value {
             ScalarV1::Null => return Err(ValidationError::InvalidDistinctValues("null value")),
@@ -563,14 +561,11 @@ pub fn validate_distinct_values(values: &[ScalarV1]) -> Result<(), ValidationErr
         if !same_scalar_type(value, &values[0]) {
             return Err(ValidationError::InvalidDistinctValues("mixed value types"));
         }
-        current.clear();
-        encode_value(value, &mut current);
-        if i > 0 && current <= previous {
+        if i > 0 && cmp_canonical_values(&values[i - 1], value) != std::cmp::Ordering::Less {
             return Err(ValidationError::InvalidDistinctValues(
                 "not strictly ascending by canonical encoding",
             ));
         }
-        std::mem::swap(&mut previous, &mut current);
     }
     Ok(())
 }

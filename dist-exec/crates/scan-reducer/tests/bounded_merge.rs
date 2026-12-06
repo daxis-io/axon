@@ -375,3 +375,183 @@ fn partition_of_a_wide_key_allocates_nothing() {
     assert_eq!(hash, expected);
     assert_eq!(u64::from(partition), expected % 64);
 }
+
+/// A one-key group: `key` as a `width`-byte Utf8 key, a count, and a distinct set.
+fn wide_group(key: &str, width: usize, values: Vec<ScalarV1>) -> GroupStateV2 {
+    GroupStateV2 {
+        keys: vec![ScalarV1::Utf8(format!("{key}{}", "w".repeat(width)))],
+        states: vec![AggStateV2::Count(1), AggStateV2::CountDistinct { values }],
+    }
+}
+
+#[test]
+fn a_new_wide_key_at_the_group_cap_is_refused_before_its_key_is_materialized() {
+    // A group reducer at max_groups = 2.
+    let mut r = GroupReducerV2::new(2, 100);
+    r.add(wide_group("a", 16, vec![])).unwrap();
+    r.add(wide_group("b", 16, vec![])).unwrap();
+    // A new 1 MiB key whose distinct set also carries two 256 KiB strings: refused without
+    // encoding the key or validating the set into buffers.
+    let big = |c: &str| ScalarV1::Utf8(c.repeat(256 << 10));
+    let incoming = wide_group("c", 1 << 20, vec![big("x"), big("y")]);
+    let (outcome, peak) = peak_allocation(|| r.add(incoming));
+    eprintln!("new 1 MiB key at max_groups via GroupReducerV2::add: peak {peak} bytes");
+    assert!(
+        matches!(outcome, Err(ReduceError::GroupLimit)),
+        "{outcome:?}"
+    );
+    assert_eq!(peak, 0, "allocated {peak} bytes");
+    assert_eq!(r.len(), 2);
+    // An existing key at the cap still merges.
+    r.add(wide_group("a", 16, vec![])).unwrap();
+    assert_eq!(r.len(), 2);
+    let a = r
+        .into_groups()
+        .into_iter()
+        .find(|g| g.keys == wide_group("a", 16, vec![]).keys)
+        .unwrap();
+    assert_eq!(a.states[0], AggStateV2::Count(2));
+
+    // The same through a full partition's one-group add (it passes the whole-slice checks).
+    let n = 4;
+    let keys: Vec<String> = (0..)
+        .map(|i| format!("k{i}"))
+        .filter(|k| partition_of(&[ScalarV1::Utf8(format!("{k}{}", "w".repeat(16)))], n) == 0)
+        .take(2)
+        .collect();
+    let wide_key = (0..)
+        .map(|i| format!("z{i}"))
+        .find(|k| partition_of(&[ScalarV1::Utf8(format!("{k}{}", "w".repeat(1 << 20)))], n) == 0)
+        .unwrap();
+    let caps = ReducerLimits {
+        max_groups: 1,
+        max_distinct_values: 100,
+    };
+    let mut part = PartitionReducer::new(0, n, caps).unwrap();
+    part.add(wide_group(&keys[0], 16, vec![])).unwrap();
+    let incoming = wide_group(&wide_key, 1 << 20, vec![]);
+    let (outcome, peak) = peak_allocation(|| part.add(incoming));
+    eprintln!("new 1 MiB key at a full partition via PartitionReducer::add: peak {peak} bytes");
+    assert!(
+        matches!(outcome, Err(ReduceError::GroupLimit)),
+        "{outcome:?}"
+    );
+    assert_eq!(peak, 0, "allocated {peak} bytes");
+    let _ = &keys[1];
+}
+
+/// Full observable state of a group reducer.
+fn snapshot(r: GroupReducerV2) -> (usize, u64, u64, Vec<GroupStateV2>) {
+    (
+        r.len(),
+        r.distinct_values(),
+        r.state_bytes(),
+        r.into_groups(),
+    )
+}
+
+#[test]
+fn a_failed_merge_leaves_the_receiver_exactly_unchanged() {
+    let receiver = || {
+        let mut r = GroupReducerV2::new(2, 6);
+        r.add(keyed_group(1, 0..2)).unwrap();
+        r
+    };
+    // `other` merges into key 1, adds key 2 (fits) and key 3 (crosses max_groups = 2): whatever
+    // order its groups are visited in, the merge fails and changes nothing.
+    let mut other = GroupReducerV2::new(10, 100);
+    other.add(keyed_group(1, 0..4)).unwrap();
+    other.add(keyed_group(2, 0..1)).unwrap();
+    other.add(keyed_group(3, 0..1)).unwrap();
+    let mut r = receiver();
+    assert!(matches!(r.merge(other), Err(ReduceError::GroupLimit)));
+    assert_eq!(snapshot(r), snapshot(receiver()));
+    // Crossing the distinct cap (6) part way is the same.
+    let mut other = GroupReducerV2::new(10, 100);
+    other.add(keyed_group(1, 0..3)).unwrap();
+    other.add(keyed_group(2, 10..16)).unwrap();
+    let mut r = receiver();
+    assert!(matches!(r.merge(other), Err(ReduceError::DistinctLimit)));
+    assert_eq!(snapshot(r), snapshot(receiver()));
+    // A merge that fits applies entirely.
+    let mut other = GroupReducerV2::new(10, 100);
+    other.add(keyed_group(1, 0..3)).unwrap();
+    other.add(keyed_group(2, 10..12)).unwrap();
+    let mut r = receiver();
+    r.merge(other).unwrap();
+    let (len, distinct, _, groups) = snapshot(r);
+    assert_eq!((len, distinct), (2, 5));
+    assert_eq!(groups[0].keys, vec![ScalarV1::Int64(1)]);
+}
+
+#[test]
+fn v1_group_reducer_admits_and_merges_atomically_without_materializing_new_keys() {
+    use axon_scan_reducer::GroupReducer;
+    use axon_scan_task::{AggStateV1, GroupStateV1};
+    let v1 = |key: String, n: u64| GroupStateV1 {
+        keys: vec![ScalarV1::Utf8(key)],
+        states: vec![AggStateV1::Count(n)],
+    };
+    let mut r = GroupReducer::new(1);
+    r.add(v1("a".into(), 1)).unwrap();
+    let wide = v1("w".repeat(1 << 20), 1);
+    let (outcome, peak) = peak_allocation(|| r.add(wide));
+    eprintln!("new 1 MiB key at the limit via v1 GroupReducer::add: peak {peak} bytes");
+    assert!(matches!(outcome, Err(ReduceError::GroupLimit)));
+    assert_eq!(peak, 0, "allocated {peak} bytes");
+    // merge is all or nothing.
+    let mut other = GroupReducer::new(10);
+    other.add(v1("a".into(), 5)).unwrap();
+    other.add(v1("b".into(), 1)).unwrap();
+    assert!(matches!(r.merge(other), Err(ReduceError::GroupLimit)));
+    assert_eq!(r.into_groups(), vec![v1("a".into(), 1)]);
+}
+
+#[test]
+fn deliveries_are_admitted_without_copying_untrusted_ids() {
+    let n = 4;
+    let caps = ReducerLimits {
+        max_groups: 10,
+        max_distinct_values: 10,
+    };
+    // An unplanned 1 MiB task id and a foreign 1 MiB query id are rejected with the id
+    // truncated in the error, never copied in full.
+    let mut unplanned = partitioned("a", 0, n, vec![keyed_group(1, 0..2)]);
+    unplanned.task_id = "t".repeat(1 << 20);
+    let mut p = PartitionedReducer::new("q", ["a"], n, caps).unwrap();
+    let (outcome, peak) = peak_allocation(|| p.add(unplanned));
+    eprintln!("unplanned 1 MiB task id via PartitionedReducer::add: peak {peak} bytes");
+    assert!(
+        matches!(&outcome, Err(ReduceError::UnexpectedTask(id)) if id.len() == 128),
+        "{outcome:?}"
+    );
+    assert!(peak < 1 << 10, "allocated {peak} bytes");
+    let mut foreign = partitioned("a", 0, n, vec![keyed_group(1, 0..2)]);
+    foreign.query_id = "q".repeat(1 << 20);
+    let mut p = PartitionedReducer::new("q", ["a"], n, caps).unwrap();
+    let (outcome, peak) = peak_allocation(|| p.add(foreign));
+    assert!(matches!(outcome, Err(ReduceError::UnexpectedQuery(_))));
+    assert!(peak < 1 << 10, "allocated {peak} bytes");
+
+    // add_and_release: the first delivery is released, an identical one is deduplicated, a
+    // different one conflicts; a payload left pending by `add` is released by a matching
+    // delivery.
+    let first = partitioned("a", 0, n, vec![keyed_group(1, 0..2)]);
+    let mut r = Reducer::<LeafResultV2>::new("q", ["a", "b"]);
+    assert!(r.add_and_release(first.clone()).unwrap().is_some());
+    let mut retry = first.clone();
+    retry.attempt = 1;
+    assert!(r.add_and_release(retry).unwrap().is_none());
+    let pending = partitioned("b", 0, n, vec![keyed_group(2, 0..2)]);
+    r.add(pending.clone()).unwrap();
+    assert!(r.add_and_release(pending).unwrap().is_some());
+    assert!(r.finish().unwrap().is_empty(), "both released");
+    let mut r = Reducer::<LeafResultV2>::new("q", ["a"]);
+    r.add_and_release(first.clone()).unwrap();
+    let other = partitioned("a", 1, n, vec![keyed_group(1, 0..3)]);
+    assert!(matches!(
+        r.add_and_release(other),
+        Err(ReduceError::ConflictingAttempt(_))
+    ));
+    assert!(matches!(r.finish(), Err(ReduceError::PreviousFailure)));
+}

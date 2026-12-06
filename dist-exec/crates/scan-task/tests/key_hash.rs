@@ -199,3 +199,112 @@ fn sequential_keys_spread_evenly() {
         }
     }
 }
+
+/// A deterministic spread of values over every type, including canonicalization edge cases and
+/// texts that share prefixes.
+fn sample_values() -> Vec<ScalarV1> {
+    let mut v = vec![
+        ScalarV1::Null,
+        ScalarV1::Boolean(false),
+        ScalarV1::Boolean(true),
+        ScalarV1::Float64(-0.0),
+        ScalarV1::Float64(0.0),
+        ScalarV1::Float64(f64::NAN),
+        ScalarV1::Float64(-f64::NAN),
+        ScalarV1::Float64(f64::INFINITY),
+        ScalarV1::Float64(-1.5),
+        ScalarV1::Date32(-1),
+        ScalarV1::Date32(256),
+        ScalarV1::TimestampMicros { value: 7, tz: None },
+        ScalarV1::TimestampMicros {
+            value: 7,
+            tz: Some("UTC".into()),
+        },
+        ScalarV1::TimestampMicros {
+            value: 7,
+            tz: Some("UTC+1".into()),
+        },
+        ScalarV1::Binary("QUJD".into()),
+        ScalarV1::Binary("QUI=".into()),
+    ];
+    for i in [i64::MIN, -256, -1, 0, 1, 255, 256, i64::MAX] {
+        v.push(ScalarV1::Int64(i));
+    }
+    for s in ["", "a", "ab", "abc", "b", "\u{e9}", "a\u{0}"] {
+        v.push(ScalarV1::Utf8(s.into()));
+    }
+    for (value, p, s) in [
+        ("1", 10, 2),
+        ("1", 11, 2),
+        ("10", 10, 2),
+        ("-1", 10, 2),
+        ("1", 10, 3),
+    ] {
+        v.push(ScalarV1::Decimal128 {
+            value: value.into(),
+            precision: p,
+            scale: s,
+        });
+    }
+    v
+}
+
+#[test]
+fn canonical_comparison_and_hasher_feed_match_encode_key() {
+    use axon_scan_task::key_hash::{
+        cmp_canonical_keys, cmp_canonical_values, encode_key, encode_value, hash_key_into,
+    };
+    use std::hash::Hasher;
+    /// Records exactly the bytes fed to a hasher.
+    #[derive(Default)]
+    struct Recorder(Vec<u8>);
+    impl Hasher for Recorder {
+        fn finish(&self) -> u64 {
+            0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+    let values = sample_values();
+    let enc_v = |v: &ScalarV1| {
+        let mut out = Vec::new();
+        encode_value(v, &mut out);
+        out
+    };
+    let enc_k = |k: &[ScalarV1]| {
+        let mut out = Vec::new();
+        encode_key(k, &mut out);
+        out
+    };
+    for a in &values {
+        for b in &values {
+            assert_eq!(
+                cmp_canonical_values(a, b),
+                enc_v(a).cmp(&enc_v(b)),
+                "{a:?} {b:?}"
+            );
+        }
+    }
+    // Tuples of up to three values (and of different lengths) compare like their encodings.
+    let mut keys: Vec<Vec<ScalarV1>> = vec![vec![]];
+    for a in values.iter().step_by(3) {
+        keys.push(vec![a.clone()]);
+        for b in values.iter().step_by(5) {
+            keys.push(vec![a.clone(), b.clone()]);
+            keys.push(vec![b.clone(), a.clone(), ScalarV1::Null]);
+        }
+    }
+    for a in &keys {
+        let mut fed = Recorder::default();
+        hash_key_into(a, &mut fed);
+        assert_eq!(fed.0, enc_k(a), "{a:?}");
+        for b in &keys {
+            assert_eq!(
+                cmp_canonical_keys(a, b),
+                enc_k(a).cmp(&enc_k(b)),
+                "{a:?} {b:?}"
+            );
+        }
+    }
+}

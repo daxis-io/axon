@@ -1,26 +1,32 @@
 //! Contract version 2 group merging: version 1 states plus exact distinct sets and Decimal256
 //! average sums.
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use arrow_buffer::i256;
-use axon_scan_task::key_hash::{canonical_f64_bits, encode_key, encode_value};
+use axon_scan_task::key_hash::{canonical_f64_bits, cmp_canonical_keys, cmp_canonical_values};
 use axon_scan_task::{
     same_scalar_type, AggStateV2, GroupStateV2, PartialAggSpecV2, ScalarV1, SumValueV2,
 };
 
+use crate::index::KeyIndex;
 use crate::{extremum, finalize, ReduceError, Semantics};
 
 /// Incremental version 2 group-state merge with a group cap and a distinct-value cap (values held
 /// across every group and `CountDistinct` aggregate). Callers must still enforce task identity
-/// (see [`crate::Reducer`]) before merging. On any error the reducer is unchanged.
+/// (see [`crate::Reducer`]) before merging.
+///
+/// Every public merge is atomic for the whole call: on any error the reducer is unchanged. No
+/// incoming key or state is copied before its group is admitted: keys are looked up by
+/// reference, a new group's own key and states are moved in only once it fits, and distinct
+/// unions allocate within the remaining budget.
 pub struct GroupReducerV2 {
     max_groups: usize,
     max_distinct_values: u64,
     distinct_values: u64,
     /// [`group_state_bytes`] of every held group.
     state_bytes: u64,
-    groups: BTreeMap<Vec<u8>, GroupStateV2>,
+    groups: KeyIndex<GroupStateV2>,
 }
 
 /// Charged per group, and per key, state or distinct value inside it, by [`group_state_bytes`].
@@ -81,7 +87,7 @@ impl GroupReducerV2 {
             max_distinct_values,
             distinct_values: 0,
             state_bytes: 0,
-            groups: BTreeMap::new(),
+            groups: KeyIndex::new(),
         }
     }
 
@@ -96,7 +102,7 @@ impl GroupReducerV2 {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.groups.len() == 0
     }
 
     /// Distinct values held across every group and `CountDistinct` aggregate.
@@ -123,7 +129,8 @@ impl GroupReducerV2 {
         groups: impl IntoIterator<Item = GroupStateV2>,
     ) -> Result<StagedGroups, ReduceError> {
         let mut staged = StagedGroups {
-            updates: BTreeMap::new(),
+            updates: Vec::new(),
+            positions: HashMap::new(),
             groups: self.groups.len(),
             distinct_values: self.distinct_values,
             state_bytes: self.state_bytes,
@@ -139,27 +146,44 @@ impl GroupReducerV2 {
                     *v = f64::from_bits(canonical_f64_bits(*v));
                 }
             }
-            let mut key = Vec::new();
-            encode_key(&group.keys, &mut key);
+            // Look the key up by reference: first among groups staged by this call, then among
+            // the held groups. Nothing is allocated unless the group is admitted.
+            let hash = self.groups.hash(&group.keys);
+            let in_staged = staged.positions.get(&hash).and_then(|positions| {
+                positions.iter().copied().find(|i| {
+                    cmp_canonical_keys(&staged.updates[*i].group.keys, &group.keys).is_eq()
+                })
+            });
+            let existing = match in_staged {
+                Some(i) => Some((&staged.updates[i].group, Target::Staged(i))),
+                None => self
+                    .groups
+                    .find(hash, &group.keys)
+                    .map(|(pos, held)| (held, Target::Held(pos))),
+            };
             let remaining = self.max_distinct_values - staged.distinct_values;
-            let existing = staged.updates.get(&key).or_else(|| self.groups.get(&key));
-            let (merged, added, before_bytes) = match existing {
-                Some(existing) => {
+            match existing {
+                Some((existing, target)) => {
                     if existing.states.len() != group.states.len() {
                         return Err(ReduceError::IncompatibleState);
                     }
+                    let before = group_state_bytes(existing);
                     let mut left = remaining;
+                    let GroupStateV2 { keys, states } = group;
                     let states = existing
                         .states
                         .iter()
-                        .zip(group.states)
+                        .zip(states)
                         .map(|(a, b)| merge_state(a, b, &mut left))
                         .collect::<Result<Vec<_>, _>>()?;
-                    let merged = GroupStateV2 {
-                        keys: existing.keys.clone(),
-                        states,
-                    };
-                    (merged, remaining - left, group_state_bytes(existing))
+                    // The incoming key equals the held one canonically; it is moved, not copied.
+                    let merged = GroupStateV2 { keys, states };
+                    staged.distinct_values += remaining - left;
+                    staged.state_bytes = staged.state_bytes - before + group_state_bytes(&merged);
+                    match target {
+                        Target::Staged(i) => staged.updates[i].group = merged,
+                        Target::Held(pos) => staged.push(hash, Some(pos), merged),
+                    }
                 }
                 None => {
                     if staged.groups >= self.max_groups {
@@ -169,45 +193,82 @@ impl GroupReducerV2 {
                         return Err(ReduceError::DistinctLimit);
                     }
                     staged.groups += 1;
-                    (group, own, 0)
+                    staged.distinct_values += own;
+                    staged.state_bytes += group_state_bytes(&group);
+                    staged.push(hash, None, group);
                 }
-            };
-            staged.distinct_values += added;
-            staged.state_bytes = staged.state_bytes - before_bytes + group_state_bytes(&merged);
-            staged.updates.insert(key, merged);
+            }
         }
         Ok(staged)
     }
 
     /// Applies a staged merge computed against the current state.
     pub(crate) fn commit(&mut self, staged: StagedGroups) {
-        self.groups.extend(staged.updates);
+        for update in staged.updates {
+            match update.replaces {
+                Some(pos) => self.groups.replace(update.hash, pos, update.group),
+                None => self.groups.push(update.hash, update.group),
+            }
+        }
         self.distinct_values = staged.distinct_values;
         self.state_bytes = staged.state_bytes;
     }
 
+    /// Merges every group of `other`. Atomic: the whole merge is staged first, so on any error
+    /// the reducer is unchanged.
     pub fn merge(&mut self, other: Self) -> Result<(), ReduceError> {
-        for group in other.groups.into_values() {
-            self.add(group)?;
-        }
+        let staged = self.stage(other.groups.into_values())?;
+        self.commit(staged);
         Ok(())
     }
 
     /// Groups in canonical key-encoding order.
     pub fn into_groups(self) -> Vec<GroupStateV2> {
-        self.groups.into_values().collect()
+        let mut groups: Vec<GroupStateV2> = self.groups.into_values().collect();
+        groups.sort_unstable_by(|a, b| cmp_canonical_keys(&a.keys, &b.keys));
+        groups
     }
+}
+
+/// Where a staged merge lands.
+#[derive(Clone, Copy)]
+enum Target {
+    /// An update already staged by this call.
+    Staged(usize),
+    /// A held group, at this position of its bucket.
+    Held(usize),
+}
+
+/// One staged group: new (`replaces` is `None`) or replacing a held group.
+struct StagedUpdate {
+    hash: u64,
+    replaces: Option<usize>,
+    group: GroupStateV2,
 }
 
 /// A merge computed by [`GroupReducerV2::stage`], applied by [`GroupReducerV2::commit`].
 pub(crate) struct StagedGroups {
-    updates: BTreeMap<Vec<u8>, GroupStateV2>,
+    updates: Vec<StagedUpdate>,
+    /// Bucket hash -> indices into `updates`, for keys repeated within one staged call.
+    positions: HashMap<u64, Vec<usize>>,
     groups: usize,
     distinct_values: u64,
     state_bytes: u64,
 }
 
 impl StagedGroups {
+    fn push(&mut self, hash: u64, replaces: Option<usize>, group: GroupStateV2) {
+        self.positions
+            .entry(hash)
+            .or_default()
+            .push(self.updates.len());
+        self.updates.push(StagedUpdate {
+            hash,
+            replaces,
+            group,
+        });
+    }
+
     /// Groups after the merge.
     pub(crate) fn groups(&self) -> usize {
         self.groups
@@ -272,22 +333,6 @@ fn merge_state(
     })
 }
 
-/// Compares two values by their canonical encoding, reusing two buffers.
-struct EncodedOrder {
-    a: Vec<u8>,
-    b: Vec<u8>,
-}
-
-impl EncodedOrder {
-    fn cmp(&mut self, a: &ScalarV1, b: &ScalarV1) -> Ordering {
-        self.a.clear();
-        self.b.clear();
-        encode_value(a, &mut self.a);
-        encode_value(b, &mut self.b);
-        self.a.cmp(&self.b)
-    }
-}
-
 /// The exact union of two distinct sets, each sorted strictly ascending by canonical encoding
 /// (contract validation). At most `remaining` values of `b` may be new: each new value consumes
 /// one, the first past the budget is `DistinctLimit`, and the output never reserves more than
@@ -302,19 +347,15 @@ fn union_sorted(
             return Err(ReduceError::IncompatibleState);
         }
     }
-    let mut order = EncodedOrder {
-        a: Vec::new(),
-        b: Vec::new(),
-    };
     let budget = usize::try_from(*remaining).unwrap_or(usize::MAX);
     let mut out = Vec::with_capacity(a.len() + b.len().min(budget));
     let mut left = a.iter().peekable();
     for value in b {
-        while let Some(x) = left.next_if(|x| order.cmp(x, &value) == Ordering::Less) {
+        while let Some(x) = left.next_if(|x| cmp_canonical_values(x, &value) == Ordering::Less) {
             out.push(x.clone());
         }
         if left
-            .next_if(|x| order.cmp(x, &value) == Ordering::Equal)
+            .next_if(|x| cmp_canonical_values(x, &value) == Ordering::Equal)
             .is_some()
         {
             out.push(value);

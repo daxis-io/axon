@@ -38,6 +38,9 @@
 //! The hash is not keyed: a client that controls group-key values can skew partitions. Skew is
 //! bounded by the per-partition caps (a skewed partition fails closed with a limit error); it
 //! never makes a result wrong.
+use std::cmp::Ordering;
+use std::hash::Hasher;
+
 use crate::ScalarV1;
 
 /// The contract name of this hash, as carried by `OutputPartitioningV2.hash`.
@@ -95,55 +98,100 @@ fn fmix64(mut h: u64) -> u64 {
     h
 }
 
-fn put_text(out: &mut impl Sink, text: &str) {
-    out.put(&(text.len() as u64).to_le_bytes());
-    out.put(text.as_bytes());
+/// Feeds the encoding to a [`std::hash::Hasher`].
+struct HasherSink<'h, H: Hasher>(&'h mut H);
+
+impl<H: Hasher> Sink for HasherSink<'_, H> {
+    fn put(&mut self, bytes: &[u8]) {
+        self.0.write(bytes);
+    }
 }
 
-fn write_value(value: &ScalarV1, out: &mut impl Sink) {
-    match value {
-        ScalarV1::Null => out.put(&[0x00]),
-        ScalarV1::Boolean(b) => out.put(&[0x01, u8::from(*b)]),
-        ScalarV1::Int64(v) => {
-            out.put(&[0x02]);
-            out.put(&v.to_le_bytes());
-        }
-        ScalarV1::Float64(v) => {
-            out.put(&[0x03]);
-            out.put(&canonical_f64_bits(*v).to_le_bytes());
-        }
-        ScalarV1::Decimal128 {
-            value,
-            precision,
-            scale,
-        } => {
-            out.put(&[0x04, *precision, *scale as u8]);
-            put_text(out, value);
-        }
-        ScalarV1::Utf8(s) => {
-            out.put(&[0x05]);
-            put_text(out, s);
-        }
-        ScalarV1::Binary(b64) => {
-            out.put(&[0x06]);
-            put_text(out, b64);
-        }
-        ScalarV1::Date32(d) => {
-            out.put(&[0x07]);
-            out.put(&d.to_le_bytes());
-        }
-        ScalarV1::TimestampMicros { value, tz } => {
-            out.put(&[0x08]);
-            out.put(&value.to_le_bytes());
-            match tz {
-                None => out.put(&[0x00]),
-                Some(tz) => {
-                    out.put(&[0x01]);
-                    put_text(out, tz);
+/// One value's canonical encoding as a fixed head (at most 18 bytes: a timestamp with a zone)
+/// and a borrowed body (the value's text, which always comes last), so it can be hashed,
+/// copied or compared without allocating.
+struct Encoded<'a> {
+    head: [u8; 18],
+    len: usize,
+    body: &'a [u8],
+}
+
+impl<'a> Encoded<'a> {
+    fn of(value: &'a ScalarV1) -> Self {
+        let mut e = Encoded {
+            head: [0; 18],
+            len: 0,
+            body: &[],
+        };
+        match value {
+            ScalarV1::Null => e.push(&[0x00]),
+            ScalarV1::Boolean(b) => e.push(&[0x01, u8::from(*b)]),
+            ScalarV1::Int64(v) => {
+                e.push(&[0x02]);
+                e.push(&v.to_le_bytes());
+            }
+            ScalarV1::Float64(v) => {
+                e.push(&[0x03]);
+                e.push(&canonical_f64_bits(*v).to_le_bytes());
+            }
+            ScalarV1::Decimal128 {
+                value,
+                precision,
+                scale,
+            } => {
+                e.push(&[0x04, *precision, *scale as u8]);
+                e.text(value);
+            }
+            ScalarV1::Utf8(s) => {
+                e.push(&[0x05]);
+                e.text(s);
+            }
+            ScalarV1::Binary(b64) => {
+                e.push(&[0x06]);
+                e.text(b64);
+            }
+            ScalarV1::Date32(d) => {
+                e.push(&[0x07]);
+                e.push(&d.to_le_bytes());
+            }
+            ScalarV1::TimestampMicros { value, tz } => {
+                e.push(&[0x08]);
+                e.push(&value.to_le_bytes());
+                match tz {
+                    None => e.push(&[0x00]),
+                    Some(tz) => {
+                        e.push(&[0x01]);
+                        e.text(tz);
+                    }
                 }
             }
         }
+        e
     }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.head[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+
+    /// `u64le(len)` then the text, which is the body.
+    fn text(&mut self, text: &'a str) {
+        self.push(&(text.len() as u64).to_le_bytes());
+        self.body = text.as_bytes();
+    }
+
+    fn write(&self, out: &mut impl Sink) {
+        out.put(&self.head[..self.len]);
+        out.put(self.body);
+    }
+
+    fn bytes(&self) -> impl Iterator<Item = u8> + '_ {
+        self.head[..self.len].iter().chain(self.body).copied()
+    }
+}
+
+fn write_value(value: &ScalarV1, out: &mut impl Sink) {
+    Encoded::of(value).write(out);
 }
 
 fn write_key(keys: &[ScalarV1], out: &mut impl Sink) {
@@ -176,6 +224,35 @@ pub fn key_hash(keys: &[ScalarV1]) -> u64 {
     let mut h = Fnv1a(FNV_OFFSET);
     write_key(keys, &mut h);
     fmix64(h.0)
+}
+
+/// Feeds the canonical encoding of a key tuple to `hasher`, without allocating. Equal
+/// canonical keys (`-0.0` and `0.0`, every NaN) feed equal bytes; any keyed hasher (for
+/// example a randomly keyed `RandomState`) then gives a collision-resistant index key.
+pub fn hash_key_into<H: Hasher>(keys: &[ScalarV1], hasher: &mut H) {
+    write_key(keys, &mut HasherSink(hasher));
+}
+
+/// Compares two values by their canonical encodings (the order of distinct sets), without
+/// allocating. `Equal` exactly when the canonical values are equal.
+pub fn cmp_canonical_values(a: &ScalarV1, b: &ScalarV1) -> Ordering {
+    Encoded::of(a).bytes().cmp(Encoded::of(b).bytes())
+}
+
+/// Compares two key tuples by their canonical encodings (`encode_key` bytes), without
+/// allocating. The value encodings are prefix-free, so comparing value by value after the
+/// count is the same as comparing the whole encodings.
+pub fn cmp_canonical_keys(a: &[ScalarV1], b: &[ScalarV1]) -> Ordering {
+    (a.len() as u32)
+        .to_le_bytes()
+        .cmp(&(b.len() as u32).to_le_bytes())
+        .then_with(|| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| cmp_canonical_values(x, y))
+                .find(|o| o.is_ne())
+                .unwrap_or(Ordering::Equal)
+        })
 }
 
 /// The output partition of a group-key tuple: `key_hash(keys) % num_partitions`. A
