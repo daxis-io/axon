@@ -27,6 +27,18 @@ export function targetOrigin(input) {
   return url.origin;
 }
 
+// This deployment serves the pinned app over private S3 with a first-party test broker.
+export function qualificationTarget(origin, stagingTestBroker) {
+  if (stagingTestBroker) {
+    assert.equal(origin, 'https://axon-private-editor-staging-msitlguas-daxis-tech.vercel.app');
+    return { mode: 'hosted-staging-test-broker', authorities: ['mock_broker'] };
+  }
+  const authorities = ['unity_catalog', 'delta_sharing'];
+  if (new URL(origin).hostname === validationHost)
+    return { mode: 'loopback-runner-validation', authorities: [...authorities, 'mock_broker'] };
+  return { mode: 'hosted-origin', authorities };
+}
+
 // Explicit headers on a single TLS request. Never follow a redirect or share a cookie jar.
 export async function originRequest(origin, path, { bypass, cookie, body, setBypassCookie } = {}) {
   const url = new URL(path, origin);
@@ -63,11 +75,11 @@ export async function originRequest(origin, path, { bypass, cookie, body, setByp
 }
 
 export async function verifyBuild(origin, protection, onPath) {
-  const manifest = execFileSync('tar', [
-    '-xOzf',
-    '../../docs/program/editor-private-delta/receipts.tar.gz',
-    'bundle-manifest.json',
-  ]);
+  const manifest = execFileSync(
+    'tar',
+    ['-xOzf', '../../docs/program/editor-private-delta/receipts.tar.gz', 'bundle-manifest.json'],
+    { env: { PATH: process.env.PATH } },
+  );
   assert.equal(digest(manifest), manifestSha256);
   const hashes = JSON.parse(manifest);
   const assets = Object.keys(hashes).filter((key) => key.startsWith('assets/'));

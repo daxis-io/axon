@@ -9,12 +9,12 @@ import { phaseEvidence, stagingCommand } from './staging-evidence.mjs';
 import { exerciseEditor } from './editor-flow.mjs';
 import {
   targetOrigin,
+  qualificationTarget,
   verifyBuild,
   originRequest,
   readSession,
   originProxy,
   browserProxyOptions,
-  validationHost,
 } from './hosted-origin.mjs';
 
 const fixtureRevision = '8d52f15dfd303e1dec500afc5fd4d3cc29d414e2';
@@ -106,11 +106,12 @@ async function main() {
       !process.env.SSLKEYLOGFILE,
   );
   const base = targetOrigin(process.env.PLAYWRIGHT_BASE_URL);
-  const local = new URL(base).hostname === validationHost;
-  const mode = local ? 'loopback-runner-validation' : 'hosted-origin';
+  const stagingTestBroker = process.argv[2] === '--staging-test-broker';
+  const { mode, authorities } = qualificationTarget(base, stagingTestBroker);
+  const local = mode === 'loopback-runner-validation';
   const fullName = process.env.AXON_PRIVATE_TABLE;
   assert(/^[a-z_]\w*\.[a-z_]\w*\.[a-z_]\w*$/i.test(fullName));
-  const names = process.argv.slice(2);
+  const names = process.argv.slice(stagingTestBroker ? 3 : 2);
   assert(names.length <= 1 && names.every((name) => Object.hasOwn(engines, name)));
   const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
   const outer = process.env.AXON_DEPLOYMENT_COOKIE_FILE
@@ -119,6 +120,16 @@ async function main() {
   const cookieHeader = (cookies) => cookies.map(({ name, value }) => name + '=' + value).join('; ');
   const protection = { bypass, cookie: cookieHeader(outer) };
   const control = process.env.AXON_PRIVATE_CONTROL;
+  if (stagingTestBroker) assert(!bypass && outer.length && control);
+  const childEnv = { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR };
+  const runControl = (input) =>
+    stagingCommand(
+      control,
+      input,
+      stagingTestBroker
+        ? { ...childEnv, AXON_PRIVATE_SESSION_FILE: process.env.AXON_PRIVATE_SESSION_FILE }
+        : undefined,
+    );
   stage = 'served build identity (before project session)';
   const identity = await verifyBuild(base, protection, (path) => {
     stage = 'served build identity (before project session) ' + path;
@@ -141,31 +152,37 @@ async function main() {
   assert(
     grant.fullName === fullName &&
       grant.plan_type === 'brokered_delta' &&
-      (['unity_catalog', 'delta_sharing'].includes(grant.policyAuthority.authority) ||
-        (local && grant.policyAuthority.authority === 'mock_broker')),
+      authorities.includes(grant.policyAuthority.authority),
   );
   stage = 'deployment protection cookie';
   const cookies = [...outer, ...(await deploymentCookies(base, bypass)), ...session];
   const fixtureOracle = JSON.parse(
-    execFileSync('git', [
-      'show',
-      fixtureRevision +
-        ':apps/axon-web/tests/fixtures/canonical-checkpoint-v2-parquet-sidecar-tail/independent-oracle.json',
-    ]),
+    execFileSync(
+      'git',
+      [
+        'show',
+        fixtureRevision +
+          ':apps/axon-web/tests/fixtures/canonical-checkpoint-v2-parquet-sidecar-tail/independent-oracle.json',
+      ],
+      { env: { PATH: process.env.PATH } },
+    ),
   );
   const output = resolve(process.env.AXON_RECEIPTS ?? '../../.proof/editor-private/hosted');
   mkdirSync(output, { recursive: true });
   const directory = mkdtempSync(join(output, mode + '-'));
   stage = 'staging control capabilities';
   const renewal = control
-    ? stagingCommand(control, { action: 'capabilities', origin: base, fullName }).renewal
+    ? runControl({ action: 'capabilities', origin: base, fullName }).renewal
     : false;
-  assert(typeof renewal === 'boolean');
+  assert(typeof renewal === 'boolean' && (!stagingTestBroker || renewal));
   const proxy = await originProxy(base);
   try {
     for (const name of names.length ? names : Object.keys(engines)) {
       stage = name + ' launch';
-      const browser = await engines[name].launch(browserProxyOptions(name, proxy));
+      const browser = await engines[name].launch({
+        ...browserProxyOptions(name, proxy),
+        ...(stagingTestBroker && { env: childEnv }),
+      });
       try {
         const probe = await browser.newPage({ ignoreHTTPSErrors: local, serviceWorkers: 'block' });
         stage = name + ' origin confinement';
@@ -214,7 +231,7 @@ async function main() {
             endedAtMs: Date.now(),
           };
           layers[phase] = {
-            ...phaseEvidence(input, stagingCommand(control, input)),
+            ...phaseEvidence(input, runControl(input)),
             correlationSha256: createHash('sha256')
               .update(JSON.stringify(requestIds))
               .digest('hex'),
@@ -230,13 +247,16 @@ async function main() {
           fullName,
           fixtureOracle,
           workerPath: identity.workerPath,
+          oracleEnv: stagingTestBroker
+            ? { ...childEnv, UV_OFFLINE: process.env.UV_OFFLINE }
+            : undefined,
           phases: renewal ? ['approved', 'denied', 'recovery', 'before'] : ['v7', 'before'],
           setPhase: async (next) => {
             await finishPhase();
             phase = next;
             stage = name + ' ' + phase;
             if (renewal && (phase === 'approved' || phase === 'denied'))
-              stagingCommand(control, {
+              runControl({
                 action: 'arm',
                 origin: base,
                 fullName,
@@ -287,7 +307,9 @@ async function main() {
           mode: 0o600,
           flag: 'wx',
         });
-        console.log(mode, name, 'v7/v6 editor and IPC passed;', join(directory, name + '.json'));
+        if (stagingTestBroker) console.log(mode, name, 'v7/v6 editor and IPC passed');
+        else
+          console.log(mode, name, 'v7/v6 editor and IPC passed;', join(directory, name + '.json'));
       } finally {
         await browser.close();
       }

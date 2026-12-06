@@ -4,9 +4,10 @@ import { isAbsolute } from 'node:path';
 
 // Keep the broker-specific control plane outside the gate. The adapter's logs and raw
 // evidence can contain grant IDs or object keys, so neither stream is inherited.
-export function stagingCommand(path, input) {
+export function stagingCommand(path, input, env) {
   assert(isAbsolute(path));
   const output = execFileSync(path, {
+    env,
     input: JSON.stringify(input),
     stdio: ['pipe', 'pipe', 'pipe'],
     timeout: 30_000,

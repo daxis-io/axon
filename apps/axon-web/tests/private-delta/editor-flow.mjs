@@ -8,6 +8,7 @@ export async function exerciseEditor({
   fullName,
   fixtureOracle,
   workerPath,
+  oracleEnv,
   phases,
   setPhase,
 }) {
@@ -191,6 +192,7 @@ export async function exerciseEditor({
             phase,
             ipc: Buffer.from(captured[0]).toString('base64'),
           }),
+          env: oracleEnv,
           encoding: 'utf8',
           stdio: ['pipe', 'pipe', 'pipe'],
         }),
