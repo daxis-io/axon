@@ -7,9 +7,7 @@
 //! diff. The version 1, version 2 and earlier version 3 fixtures are untouched (their own tests
 //! still compare them byte for byte).
 use axon_scan_task::key_hash::cmp_canonical_keys;
-use axon_scan_task::v3::agg_state::{
-    encode_part, inspect_part, AggStatePartDecoder, MAX_AGG_INPUT_FIELDS_V3,
-};
+use axon_scan_task::v3::agg_state::{encode_part, inspect_part, AggStatePartDecoder};
 use axon_scan_task::v3::keys::*;
 use axon_scan_task::v3::*;
 use axon_scan_task::*;
@@ -193,7 +191,7 @@ fn groups(partition: u32, num_partitions: u32, n: usize) -> Vec<GroupStateV2> {
                                 scale: 2,
                             },
                         ];
-                        v.sort_by(|a, b| axon_scan_task::key_hash::cmp_canonical_values(a, b));
+                        v.sort_by(axon_scan_task::key_hash::cmp_canonical_values);
                         v
                     },
                 },
@@ -418,7 +416,6 @@ fn agg_state_specs_validate() {
         AggStateSpecV3::input_columns(&state_spec().aggregate),
         vec!["g".to_string(), "x".to_string()]
     );
-    assert!(MAX_AGG_INPUT_FIELDS_V3 >= 64);
     // Any change to the aggregate or an input type changes the fingerprint.
     let base = state_spec().fingerprint();
     let mut s = state_spec();

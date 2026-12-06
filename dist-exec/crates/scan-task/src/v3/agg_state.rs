@@ -343,8 +343,11 @@ pub fn write_group_line(group: &GroupStateV2, out: &mut Vec<u8>) -> Result<(), A
     encode_line(group, out)
 }
 
+/// A part's header line, group lines (each with its `\n`) and trailer line.
+type Lines<'a> = (&'a [u8], &'a [u8], &'a [u8]);
+
 /// Splits a part into its header line, group lines and trailer line (each without its `\n`).
-fn split(bytes: &[u8]) -> Result<(&[u8], &[u8], &[u8]), AggStateError> {
+fn split(bytes: &[u8]) -> Result<Lines<'_>, AggStateError> {
     let body = bytes
         .strip_suffix(b"\n")
         .ok_or(AggStateError::Malformed("a part ends with a newline"))?;

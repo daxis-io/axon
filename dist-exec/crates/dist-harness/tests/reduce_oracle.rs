@@ -416,7 +416,11 @@ async fn high_cardinality_group_by_reduces_remotely_per_partition() {
         .unwrap();
         print_reducers(&format!("P={p}"), &got.summary, groups);
         assert_eq!(types(&got.batch), types(&expected[0]));
-        assert_eq!(rows(&[got.batch.clone()]), expected_rows, "P={p}");
+        assert_eq!(
+            rows(std::slice::from_ref(&got.batch)),
+            expected_rows,
+            "P={p}"
+        );
         let s = &got.summary;
         assert!(s.partial.tasks >= 32, "one row group per task");
         // Stage 1: one extra fence for the lost answer; duplicates refused or acknowledged.
@@ -817,7 +821,7 @@ async fn hot_group_skew_is_exact_or_a_typed_cap_failure() {
     .await
     .unwrap();
     print_reducers("hot-group P=8", &got.summary, expected[0].num_rows());
-    assert_eq!(rows(&[got.batch.clone()]), rows(&expected));
+    assert_eq!(rows(std::slice::from_ref(&got.batch)), rows(&expected));
     let distinct: Vec<u64> = got
         .summary
         .reducers
