@@ -12,7 +12,7 @@ mod join_support;
 use std::future::IntoFuture;
 use std::sync::Arc;
 
-use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
+use arrow_array::{Array, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use axon_dist_harness::{
     read_join, run_join, ExchangeFaults, Executor, JoinFaults, JoinOptions, JoinRunError,
@@ -1335,4 +1335,221 @@ async fn a_corrupt_or_oversized_broadcast_part_fails_closed() {
     assert_eq!(err.task_kind(), Some(&LeafErrorKindV1::LimitExceeded));
     assert!(err.to_string().contains("max_part_bytes"), "{err}");
     assert_not_published(&out, &format!("{AUTHORIZED}bpartcap/"), "bpartcap").await;
+}
+
+/// NULL and "" are distinct values on both routes, as keys (a "" key matches "", a NULL key
+/// never matches) and as payloads; the typed (`arrow-row`) comparison tells them apart.
+#[tokio::test(flavor = "multi_thread")]
+async fn null_and_empty_strings_stay_distinct_on_both_routes() {
+    let text = |values: Vec<Option<String>>| Arc::new(StringArray::from(values));
+    let table = |name: &str,
+                 rows: usize,
+                 keys: fn(usize) -> Option<String>,
+                 payload: fn(usize) -> Option<String>| {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("s", DataType::Utf8, true),
+                Field::new(name, DataType::Utf8, true),
+            ])),
+            vec![
+                text((0..rows).map(keys).collect()),
+                text((0..rows).map(payload).collect()),
+            ],
+        )
+        .unwrap();
+        write_table(
+            &[batch],
+            delta_schema(&[("s", "string"), (name, "string")]),
+            16,
+            None,
+        )
+    };
+    let (_l, left) = table(
+        "p",
+        40,
+        |i| match i % 4 {
+            0 => Some(String::new()),
+            1 => None,
+            2 => Some("a".into()),
+            _ => Some("b".into()),
+        },
+        |i| match i % 3 {
+            0 => None,
+            1 => Some(String::new()),
+            _ => Some(format!("x{i}")),
+        },
+    );
+    let (_r, right) = table(
+        "q",
+        30,
+        |i| match i % 3 {
+            0 => Some(String::new()),
+            1 => Some("a".into()),
+            _ => None,
+        },
+        |i| (i % 2 == 1).then(String::new),
+    );
+    let expected = oracle(
+        &left,
+        &right,
+        "SELECT l.s AS ls, l.p AS lp, r.s AS rs, r.q AS rq FROM l JOIN r ON l.s = r.s",
+    )
+    .await;
+    let results = both_routes(
+        "nullempty",
+        (&left, &right),
+        |id| (request(id, &["s", "p"]), request(id, &["s", "q"])),
+        &spec_for("nullempty", 4, &["s"], &["s"], &["ls", "lp", "rs", "rq"]),
+        &expected,
+    )
+    .await;
+    for got in &results {
+        let column = |name: &str| {
+            got.batch
+                .column(got.batch.schema().index_of(name).unwrap())
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .clone()
+        };
+        let (ls, lp, rq) = (column("ls"), column("lp"), column("rq"));
+        assert!((0..ls.len()).any(|i| ls.is_valid(i) && ls.value(i).is_empty()));
+        assert_eq!(ls.null_count(), 0, "a NULL key never matches");
+        for payload in [&lp, &rq] {
+            assert!(payload.null_count() > 0);
+            assert!((0..payload.len()).any(|i| payload.is_valid(i) && payload.value(i).is_empty()));
+        }
+    }
+}
+
+/// Time travel on the broadcast route: each side is a two-version table (version 1 replaces
+/// version 0's rows); the dimension and the fused probe scans are pinned to historical
+/// versions and join exactly those snapshots, against the oracle at the same versions.
+#[tokio::test(flavor = "multi_thread")]
+async fn time_travel_pins_both_sides_of_a_broadcast_join() {
+    let table = |keys: &[i64], tag: &str| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Int64, true),
+                Field::new("p", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(keys.to_vec())),
+                Arc::new(StringArray::from(
+                    keys.iter()
+                        .map(|k| format!("{tag}-{k}"))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let schema = delta_schema(&[("k", "long"), ("p", "string")]);
+    let l0: Vec<i64> = (0..300).collect();
+    let l1: Vec<i64> = (150..450).collect();
+    let r0: Vec<i64> = (0..300).step_by(2).collect();
+    let r1: Vec<i64> = (0..600).step_by(3).collect();
+    let (left_dir, left) = write_table(&[table(&l0, "l0")], schema.clone(), 64, None);
+    append_version(
+        left_dir.path(),
+        1,
+        &table(&l1, "l1"),
+        &["part-00000.parquet"],
+    );
+    let (right_dir, right) = write_table(&[table(&r0, "r0")], schema, 64, None);
+    append_version(
+        right_dir.path(),
+        1,
+        &table(&r1, "r1"),
+        &["part-00000.parquet"],
+    );
+    let sql = "SELECT l.k AS lk, l.p AS lp, r.k AS rk, r.p AS rp FROM l JOIN r ON l.k = r.k";
+    let latest = oracle(&left, &right, sql).await;
+    for (lv, rv) in [(0u64, 0u64), (0, 1), (1, 0)] {
+        let expected = oracle_at((&left, Some(lv)), (&right, Some(rv)), sql).await;
+        assert!(
+            typed_rows(&expected[0].schema(), &expected)
+                != typed_rows(&expected[0].schema(), &latest),
+            "versions {lv}/{rv} differ from the latest"
+        );
+        let label = format!("btt-{lv}-{rv}");
+        let pinned = |version: u64, projection: &[&str]| ScanRequest {
+            snapshot_version: Some(version),
+            ..request(&label, projection)
+        };
+        let mut spec = spec_for(&label, 4, &["k"], &["k"], &["lk", "lp", "rk", "rp"]);
+        spec.route = JoinRoute::Broadcast;
+        spec.build_side = Some(JoinSideV3::Right);
+        let out = output();
+        let got = run_route(
+            input(&left, pinned(lv, &["k", "p"])),
+            input(&right, pinned(rv, &["k", "p"])),
+            spec,
+            JoinOptions::default(),
+            &out,
+        )
+        .await
+        .unwrap();
+        print_route(&label, &got.summary);
+        assert_eq!(got.sealed.route, JoinRoute::Broadcast);
+        assert_identical(&label, &got.batch, &expected);
+    }
+}
+
+/// The output batch size is derived from the widest joined row on every route: a joined row
+/// that cannot fit the output allowance alone is a typed `LimitExceeded` before DataFusion runs,
+/// for a broadcast join and for a probe sub-task alike; nothing is published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_row_too_wide_for_the_output_allowance_fails_typed_on_every_route() {
+    let ((_l, left), (_r, right)) = many_to_many_tables();
+    let defaults = JoinSpec::default_join_limits();
+    let mut spec = spec_for("bwide", 8, &["k"], &["k"], &MANY_NAMES);
+    spec.route = JoinRoute::Broadcast;
+    spec.broadcast.limits = Some(BroadcastJoinLimitsV3 {
+        max_part_bytes: defaults.max_part_bytes,
+        max_build_bytes: spec.broadcast.max_build_bytes,
+        max_pool_bytes: defaults.max_pool_bytes,
+        batch_rows: defaults.batch_rows,
+        max_output_rows: defaults.max_output_rows,
+        max_output_bytes: 16,
+        max_buffered_bytes: defaults.max_buffered_bytes,
+    });
+    let out = output();
+    let err = run_route(
+        input(&left, request("bwide", &["k", "a"])),
+        input(&right, request("bwide", &["k", "b"])),
+        spec,
+        JoinOptions::default(),
+        &out,
+    )
+    .await
+    .err()
+    .expect("too wide");
+    eprintln!("broadcast too wide: {err}");
+    assert_eq!(err.task_kind(), Some(&LeafErrorKindV1::LimitExceeded));
+    assert!(err.to_string().contains("output allowance"), "{err}");
+    assert_not_published(&out, &format!("{AUTHORIZED}bwide/"), "bwide").await;
+    let ((_f, fact), (_d, dim)) = hot_key_tables();
+    let mut spec = hot_spec("swide", 4);
+    spec.route = JoinRoute::Hash;
+    spec.skew.max_probe_bytes = 32 << 10;
+    spec.join = Some(HashJoinLimitsV3 {
+        max_output_bytes: 16,
+        ..defaults
+    });
+    let out = output();
+    let err = run_route(
+        input(&fact, request("swide", &["fk", "amount"])),
+        input(&dim, request("swide", &["id", "name"])),
+        spec,
+        JoinOptions::default(),
+        &out,
+    )
+    .await
+    .err()
+    .expect("too wide");
+    eprintln!("split too wide: {err}");
+    assert_eq!(err.task_kind(), Some(&LeafErrorKindV1::LimitExceeded));
+    assert!(err.to_string().contains("output allowance"), "{err}");
+    assert_not_published(&out, &format!("{AUTHORIZED}swide/"), "swide").await;
 }
