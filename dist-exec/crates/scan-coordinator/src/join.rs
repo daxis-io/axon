@@ -437,7 +437,7 @@ const PART_VERIFY_FACTOR: u64 = 3;
 /// path's). Exchange sinks are planned at most this, so the consumer never refuses a part its
 /// planner produced.
 pub(crate) fn consumer_part_target(max_buffered_bytes: u64, inputs: u64) -> u64 {
-    debug_assert!(EXCHANGE_PART_HOLD > PART_VERIFY_FACTOR);
+    const { assert!(EXCHANGE_PART_HOLD > PART_VERIFY_FACTOR) };
     (max_buffered_bytes / 2 / (inputs.max(1) * EXCHANGE_PART_HOLD) / 2).max(1)
 }
 

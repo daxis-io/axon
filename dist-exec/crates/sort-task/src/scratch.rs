@@ -218,10 +218,11 @@ pub(crate) fn create(root: &Path, identity: &TaskIdentityV3) -> std::io::Result<
         let Some(owner) = ScratchOwner::read_from(&dir) else {
             continue;
         };
-        if owner.same_task(identity) && owner.fence < identity.fence {
-            if std::fs::remove_dir_all(&dir).is_err() {
-                leftover_bytes = leftover_bytes.saturating_add(dir_bytes(&dir));
-            }
+        if owner.same_task(identity)
+            && owner.fence < identity.fence
+            && std::fs::remove_dir_all(&dir).is_err()
+        {
+            leftover_bytes = leftover_bytes.saturating_add(dir_bytes(&dir));
         }
     }
     let dir = tempfile::Builder::new()
