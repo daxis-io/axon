@@ -365,7 +365,8 @@ async fn dv_file_row_count_rule_is_the_same_at_planning_and_in_the_leaf() {
     for (name, num_records, valid) in [
         // numRecords counts physical rows, DV deletes included (Delta protocol).
         ("rows-physical", Some(300), true),
-        ("rows-absent", None, true),
+        // A file with a DV must carry numRecords (Delta protocol): absent is refused by both.
+        ("rows-absent", None, false),
         // numRecords counting only the rows the DV keeps: the coordinator used to accept this
         // and every leaf then failed it as corrupt.
         ("rows-logical", Some(270), false),
@@ -412,10 +413,14 @@ async fn dv_file_row_count_rule_is_the_same_at_planning_and_in_the_leaf() {
         } else {
             let message = rule.unwrap_err().to_string();
             match planned {
-                Err(PlanError::FileMismatch { message: m, .. }) => {
+                // A missing count is a log protocol violation; a wrong one contradicts the file.
+                Err(PlanError::InvalidLog(m)) if num_records.is_none() => {
+                    assert!(m.ends_with(&message), "{name}: {m}")
+                }
+                Err(PlanError::FileMismatch { message: m, .. }) if num_records.is_some() => {
                     assert_eq!(m, message, "{name}")
                 }
-                other => panic!("{name}: planning should fail with FileMismatch: {other:?}"),
+                other => panic!("{name}: planning should fail: {other:?}"),
             }
             assert_eq!(leaf_errors.len(), 3, "{name}: every split task fails");
             for e in leaf_errors {
@@ -451,4 +456,51 @@ async fn group_offsets_and_dv_positions_are_still_checked_against_the_file() {
     let e = run_leaf(&task).await.unwrap_err();
     assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{}", e.message);
     assert!(e.message.contains("deletes row 300"), "{}", e.message);
+}
+
+/// A footer that contradicts itself (it declares 11 rows, its row groups hold 10) is refused by
+/// the coordinator and by every leaf, by the same rule (`axon_scan_task::delta::footer_rows`).
+/// The leaf's tasks are the coordinator's tasks for the consistent file, run after the footer is
+/// rewritten (same length, same row groups).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_footer_contradicting_itself_is_refused_at_planning_and_in_the_leaf() {
+    let dir = scratch("footer-rows");
+    let file = id_file(&dir, 0, 10, 5);
+    commit(
+        &dir,
+        0,
+        &[
+            commit_info(),
+            protocol(&[]),
+            metadata("footer-rows", &id_schema(), &[], json!({})),
+            add(&dir, &file, json!({}), Some(10), None),
+        ],
+    );
+    let consistent = plan(&dir, request("footer", &["id"], None, 1))
+        .await
+        .unwrap();
+    let tasks: Vec<_> = v1_tasks(&consistent).into_iter().cloned().collect();
+    assert_eq!(tasks.len(), 2);
+    for task in &tasks {
+        run_leaf(task).await.expect("the consistent file reads");
+    }
+
+    let size = std::fs::metadata(dir.join(&file)).unwrap().len();
+    contradict_footer_rows(&dir.join(&file), 11);
+    assert_eq!(std::fs::metadata(dir.join(&file)).unwrap().len(), size);
+    let rule = axon_scan_task::delta::footer_rows(11, [5, 5])
+        .unwrap_err()
+        .to_string();
+    match plan(&dir, request("footer", &["id"], None, 1)).await {
+        Err(e) => assert!(e.to_string().contains(&rule), "{e}"),
+        Ok(plan) => panic!(
+            "planned {} tasks over a contradictory footer",
+            plan.tasks.len()
+        ),
+    }
+    for task in &tasks {
+        let e = run_leaf(task).await.unwrap_err();
+        assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{}", e.message);
+        assert!(e.message.ends_with(&rule), "{}", e.message);
+    }
 }

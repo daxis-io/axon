@@ -33,9 +33,16 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use serde_json::{json, Value};
 
-/// A fresh, canonical (symlink-free) scratch directory for one table.
+/// A fresh, canonical (symlink-free) scratch directory for one table. Every call gets its own
+/// directory (process id plus a per-process counter), so tests running in parallel that build
+/// the same table never remove each other's files.
 pub fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("axon-kernel-diff-{}-{name}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "axon-kernel-diff-{}-{n}-{name}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("_delta_log")).unwrap();
     dir.canonicalize().unwrap()
@@ -71,6 +78,49 @@ pub fn write_parquet(path: &Path, batch: &RecordBatch, rows_per_group: usize) {
     let mut writer = ArrowWriter::try_new(file, batch.schema(), Some(props)).unwrap();
     writer.write(batch).unwrap();
     writer.close().unwrap();
+}
+
+/// Rewrites the Parquet file at `path` in place so its footer declares `declared` rows while its
+/// row groups (and everything else) stay as written. The footer's Thrift `FileMetaData.num_rows`
+/// (field 3, an i64 right after the schema list: header byte `0x16`) is patched; both counts must
+/// encode as one-byte zigzag varints, so the footer keeps its length. Of the candidate offsets,
+/// only the one whose patch re-parses to the same metadata with `num_rows == declared` is kept.
+pub fn contradict_footer_rows(path: &Path, declared: i64) {
+    use parquet::file::metadata::ParquetMetaDataReader;
+    let zigzag = |v: i64| ((v << 1) ^ (v >> 63)) as u64;
+    let bytes = std::fs::read(path).unwrap();
+    let original = ParquetMetaDataReader::new()
+        .parse_and_finish(&Bytes::from(bytes.clone()))
+        .unwrap();
+    let (from, to) = (
+        zigzag(original.file_metadata().num_rows()),
+        zigzag(declared),
+    );
+    assert!(from < 0x80 && to < 0x80, "one-byte varints only");
+    let footer_len =
+        u32::from_le_bytes(bytes[bytes.len() - 8..bytes.len() - 4].try_into().unwrap());
+    let footer_start = bytes.len() - 8 - footer_len as usize;
+    let mut patched = None;
+    for at in footer_start..bytes.len() - 9 {
+        if bytes[at] != 0x16 || u64::from(bytes[at + 1]) != from {
+            continue;
+        }
+        let mut candidate = bytes.clone();
+        candidate[at + 1] = to as u8;
+        let Ok(parsed) =
+            ParquetMetaDataReader::new().parse_and_finish(&Bytes::from(candidate.clone()))
+        else {
+            continue;
+        };
+        if parsed.file_metadata().num_rows() == declared
+            && parsed.row_groups() == original.row_groups()
+            && parsed.file_metadata().schema() == original.file_metadata().schema()
+        {
+            assert!(patched.is_none(), "ambiguous footer patch");
+            patched = Some(candidate);
+        }
+    }
+    std::fs::write(path, patched.expect("no footer offset holds num_rows")).unwrap();
 }
 
 /// Writes commit `version` (one action per line).
@@ -531,6 +581,13 @@ pub fn display(batches: &[RecordBatch]) -> Vec<String> {
 /// Asserts `leaf` and `kernel` hold the same multiset of rows, compared as typed values
 /// (`arrow-row` encodings), with the same column names, types and nullability.
 pub fn assert_same_typed_rows(what: &str, leaf: &[RecordBatch], kernel: &[RecordBatch]) {
+    if let Err(difference) = same_typed_rows(leaf, kernel) {
+        panic!("{what}: {difference}");
+    }
+}
+
+/// [`assert_same_typed_rows`] as a result: `Err` describes the first difference found.
+pub fn same_typed_rows(leaf: &[RecordBatch], kernel: &[RecordBatch]) -> Result<(), String> {
     let leaf: Vec<RecordBatch> = leaf.iter().filter(|b| b.num_rows() > 0).cloned().collect();
     let kernel: Vec<RecordBatch> = kernel
         .iter()
@@ -539,18 +596,23 @@ pub fn assert_same_typed_rows(what: &str, leaf: &[RecordBatch], kernel: &[Record
         .collect();
     let leaf_rows: usize = leaf.iter().map(RecordBatch::num_rows).sum();
     let kernel_rows: usize = kernel.iter().map(RecordBatch::num_rows).sum();
-    assert_eq!(leaf_rows, kernel_rows, "{what}: row counts");
+    if leaf_rows != kernel_rows {
+        return Err(format!(
+            "row counts: leaf {leaf_rows}, kernel {kernel_rows}"
+        ));
+    }
     let (Some(first_leaf), Some(first_kernel)) = (leaf.first(), kernel.first()) else {
-        return;
+        return Ok(());
     };
     let leaf_shape = shape(first_leaf);
-    assert_eq!(
-        leaf_shape,
-        shape(first_kernel),
-        "{what}: column names, types, nullability"
-    );
-    for b in leaf.iter().chain(&kernel) {
-        assert_eq!(shape(b), leaf_shape, "{what}: every batch has one shape");
+    if leaf_shape != shape(first_kernel) {
+        return Err(format!(
+            "column names, types, nullability: leaf {leaf_shape:?}, kernel {:?}",
+            shape(first_kernel)
+        ));
+    }
+    if let Some(b) = leaf.iter().chain(&kernel).find(|b| shape(b) != leaf_shape) {
+        return Err(format!("batches of two shapes: {:?}", shape(b)));
     }
     let converter = RowConverter::new(
         leaf_shape
@@ -567,9 +629,10 @@ pub fn assert_same_typed_rows(what: &str, leaf: &[RecordBatch], kernel: &[Record
         let (dl, dk) = (display(&leaf), display(&kernel));
         let only_leaf: Vec<_> = dl.iter().filter(|r| !dk.contains(r)).take(10).collect();
         let only_kernel: Vec<_> = dk.iter().filter(|r| !dl.contains(r)).take(10).collect();
-        panic!(
-            "{what}: typed rows differ\n  only in leaf (display): {only_leaf:?}\n  only in kernel \
+        return Err(format!(
+            "typed rows differ\n  only in leaf (display): {only_leaf:?}\n  only in kernel \
              (display): {only_kernel:?}"
-        );
+        ));
     }
+    Ok(())
 }

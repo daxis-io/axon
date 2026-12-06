@@ -49,10 +49,12 @@ pub(crate) struct LogFile {
     pub transform: Option<Value>,
 }
 
-/// The `deletionVector.*` values of one selected scan row.
+/// The `stats` and `deletionVector.*` values of one selected scan row.
 #[derive(Debug)]
 struct RawDvRow {
     path: String,
+    /// `add.stats` exactly as logged (a JSON string), or `None` when the action has none.
+    stats: Option<String>,
     deletion_vector: Option<DeletionVectorDescriptorV1>,
 }
 
@@ -61,6 +63,7 @@ static DV_COLUMNS: LazyLock<(Vec<ColumnName>, Vec<DataType>)> = LazyLock::new(||
     (
         vec![
             ColumnName::new(["path"]),
+            ColumnName::new(["stats"]),
             dv("storageType"),
             dv("pathOrInlineDv"),
             dv("offset"),
@@ -68,6 +71,7 @@ static DV_COLUMNS: LazyLock<(Vec<ColumnName>, Vec<DataType>)> = LazyLock::new(||
             dv("cardinality"),
         ],
         vec![
+            DataType::STRING,
             DataType::STRING,
             DataType::STRING,
             DataType::STRING,
@@ -98,20 +102,22 @@ impl FilteredRowVisitor for DvVisitor {
             let Some(path) = getters[0].get_opt(row, "path")? else {
                 continue;
             };
+            let stats: Option<String> = getters[1].get_opt(row, "stats")?;
             let storage_type: Option<String> =
-                getters[1].get_opt(row, "deletionVector.storageType")?;
+                getters[2].get_opt(row, "deletionVector.storageType")?;
             let deletion_vector = match storage_type {
                 None => None,
                 Some(storage_type) => Some(DeletionVectorDescriptorV1 {
                     storage_type: parse_storage_type(&storage_type)?,
-                    path_or_inline_dv: getters[2].get(row, "deletionVector.pathOrInlineDv")?,
-                    offset: getters[3].get_opt(row, "deletionVector.offset")?,
-                    size_in_bytes: getters[4].get(row, "deletionVector.sizeInBytes")?,
-                    cardinality: getters[5].get(row, "deletionVector.cardinality")?,
+                    path_or_inline_dv: getters[3].get(row, "deletionVector.pathOrInlineDv")?,
+                    offset: getters[4].get_opt(row, "deletionVector.offset")?,
+                    size_in_bytes: getters[5].get(row, "deletionVector.sizeInBytes")?,
+                    cardinality: getters[6].get(row, "deletionVector.cardinality")?,
                 }),
             };
             self.rows.push(RawDvRow {
                 path,
+                stats,
                 deletion_vector,
             });
         }
@@ -188,6 +194,16 @@ fn to_log_file(
             file.path, file.dv_info
         )));
     }
+    // `numRecords` from the logged stats. Kernel 0.30.1 parses it as `u64` and turns any failure
+    // into "no stats", so a present but invalid count would otherwise read as absent.
+    let num_records = raw_num_records(&file.path, raw.stats.as_deref())?;
+    if num_records != file.stats.as_ref().map(|s| s.num_records) {
+        return Err(PlanError::InvalidLog(format!(
+            "stats.numRecords of {} reads as {num_records:?}, but kernel parsed {:?}",
+            file.path,
+            file.stats.as_ref().map(|s| s.num_records)
+        )));
+    }
     let size = u64::try_from(file.size)
         .map_err(|_| PlanError::InvalidLog(format!("negative size for {}", file.path)))?;
     // Decimal partition values wider than 64 bits travel as digit strings (`kernel_json`).
@@ -210,12 +226,33 @@ fn to_log_file(
         path: file.path,
         size,
         modification_time: file.modification_time,
-        num_records: file.stats.map(|s| s.num_records),
+        num_records,
         partition_values,
         deletion_vector: raw.deletion_vector,
         kernel_deletion_vector,
         transform,
     })
+}
+
+/// `stats.numRecords` of one `add`: `None` when the action has no stats or its stats carry no
+/// `numRecords` (or a JSON `null`), the count when it is a non-negative integer. A present count
+/// that is negative, fractional or not a number, or stats that are not a JSON object, are a
+/// corrupt log ([`PlanError::InvalidLog`]).
+pub(crate) fn raw_num_records(path: &str, stats: Option<&str>) -> Result<Option<u64>, PlanError> {
+    let Some(stats) = stats else {
+        return Ok(None);
+    };
+    let invalid = |what: String| PlanError::InvalidLog(format!("stats of {path}: {what}"));
+    let stats: serde_json::Map<String, Value> =
+        serde_json::from_str(stats).map_err(|e| invalid(format!("not a JSON object ({e})")))?;
+    match stats.get("numRecords") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| invalid(format!("numRecords {n} is not a non-negative integer"))),
+        Some(other) => Err(invalid(format!("numRecords {other} is not a number"))),
+    }
 }
 
 /// Axon's descriptor as kernel's [`DeletionVectorDescriptor`], validated by kernel's own
@@ -276,6 +313,7 @@ mod tests {
     ) -> Result<LogFile, PlanError> {
         let raw = RawDvRow {
             path: "f.parquet".into(),
+            stats: None,
             deletion_vector: ours,
         };
         to_log_file(scan_file(kernel), raw, &PartitionKeys(Vec::new()))

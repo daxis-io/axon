@@ -543,15 +543,18 @@ async fn load_dv(
 
 /// Row-group start offsets of the file, checked against the task.
 fn check_row_groups(file: &FileTaskV1, metadata: &ParquetMetaData) -> Result<u64> {
+    // The footer's own consistency (declared rows = row-group rows), as the coordinator checks it.
+    let total = axon_scan_task::delta::footer_rows(
+        metadata.file_metadata().num_rows(),
+        metadata.row_groups().iter().map(|rg| rg.num_rows()),
+    )
+    .map_err(|e| LeafError::corrupt(format!("{}: {e}", file.path)))?;
     let mut starts = Vec::with_capacity(metadata.num_row_groups());
-    let mut total = 0u64;
+    let mut next = 0u64;
     for rg in metadata.row_groups() {
-        starts.push(total);
-        let rows = u64::try_from(rg.num_rows())
-            .map_err(|_| LeafError::corrupt("negative row group row count"))?;
-        total = total
-            .checked_add(rows)
-            .ok_or_else(|| LeafError::corrupt("row count overflow"))?;
+        starts.push(next);
+        // Cannot fail: `footer_rows` summed the same non-negative counts without overflow.
+        next += rg.num_rows() as u64;
     }
     // The coordinator applies the same rule to the same footer when it plans.
     axon_scan_task::delta::check_file_rows(

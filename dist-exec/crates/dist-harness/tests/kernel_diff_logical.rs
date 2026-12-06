@@ -93,6 +93,52 @@ async fn written_fixtures_reconstruct_like_kernel() {
     }
 }
 
+/// Kernel's transform is authoritative: the leaf must take partition values from it, not from
+/// the raw partition map. Each task keeps kernel's transform but every raw partition value is
+/// replaced by null. Honouring the transform still yields kernel's rows; the no-transform
+/// fallback on the same tasks yields different rows, so a leaf that always took the fallback
+/// (ignoring the transform) fails this test.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_kernel_transform_wins_over_the_raw_partition_values() {
+    for (krate, table) in [
+        ("scan-coordinator", "basic_partitioned"),
+        ("scan-coordinator", "dv-with-columnmapping"),
+    ] {
+        let dir = fixture(krate, table);
+        let all = table_columns(&dir);
+        let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        let expected = kernel_rows(&dir, None, None);
+        let (plan, _) = plan_and_run(&dir, request(table, &all, None, 1)).await;
+        let (mut honoured, mut fallback) = (Vec::new(), Vec::new());
+        for task in v1_tasks(&plan) {
+            let mut task = task.clone();
+            for file in &mut task.files {
+                assert!(
+                    file.transform.is_some(),
+                    "{table}: kernel ships a transform"
+                );
+                assert!(
+                    !file.partition_values.is_empty(),
+                    "{table}: a partitioned file"
+                );
+                file.partition_values.values_mut().for_each(|v| *v = None);
+            }
+            honoured.extend(run_leaf(&task).await.unwrap());
+            task.files.iter_mut().for_each(|f| f.transform = None);
+            fallback.extend(run_leaf(&task).await.unwrap());
+        }
+        assert_same_typed_rows(
+            &format!("{table} honouring the transform"),
+            &honoured,
+            &expected,
+        );
+        assert!(
+            same_typed_rows(&fallback, &expected).is_err(),
+            "{table}: the fallback must differ here, or this case cannot tell the paths apart"
+        );
+    }
+}
+
 // ---- partition values of every primitive type -------------------------------------------------
 
 /// `(logical name, Delta type)` of every partition column.

@@ -289,13 +289,13 @@ pub(crate) fn summarize(
             .checked_add(num_rows)
             .ok_or_else(|| "row count overflow".to_string())?;
     }
-    let declared = u64::try_from(metadata.file_metadata().num_rows())
-        .map_err(|_| "negative file row count".to_string())?;
-    if declared != next_row {
-        return Err(FooterIssue::Invalid(format!(
-            "footer declares {declared} rows but its row groups hold {next_row}"
-        )));
-    }
+    // The footer's own consistency, by the rule leaves apply to the same footer.
+    let total = axon_scan_task::delta::footer_rows(
+        metadata.file_metadata().num_rows(),
+        metadata.row_groups().iter().map(|rg| rg.num_rows()),
+    )
+    .map_err(|e| FooterIssue::Invalid(e.to_string()))?;
+    debug_assert_eq!(total, next_row);
     Ok((next_row, row_groups))
 }
 

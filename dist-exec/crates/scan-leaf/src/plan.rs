@@ -265,8 +265,9 @@ fn logical_sources(
             .collect::<Result<Vec<_>>>()?,
         Some(json) => {
             let mut json = json.clone();
-            // Non-finite literals arrive as `{"Float": null}`; see `kernel_json`.
-            non_finite = axon_scan_task::kernel_json::null_non_finite_floats(&mut json);
+            // Non-finite literals arrive as `{"Float": null}`; each becomes a marker literal at its
+            // own position (see `kernel_json`), restored below from its own column's raw value.
+            non_finite = axon_scan_task::kernel_json::mark_non_finite_floats(&mut json);
             let expr: Expression = axon_scan_task::kernel_json::from_value(&json).map_err(|e| {
                 LeafError::invalid(format!("transform is not a kernel expression: {e}"))
             })?;
@@ -280,9 +281,8 @@ fn logical_sources(
             logical.num_fields()
         )));
     }
-    if non_finite > 0 {
-        resolve_non_finite_partition_literals(&mut sources, non_finite, file, logical, mode)?;
-    }
+    // Always: a marker the leaf did not create (one sent in the task) must fail too.
+    resolve_non_finite_partition_literals(&mut sources, non_finite, file, logical, mode)?;
     for (src, lf) in sources.iter().zip(logical.fields()) {
         if let Source::Literal(s) = src {
             let literal_type = s.data_type();
@@ -298,13 +298,30 @@ fn logical_sources(
     Ok(sources)
 }
 
-/// Restores the `count` non-finite literals that kernel's serde JSON wrote as `null`
-/// (`axon_scan_task::kernel_json::null_non_finite_floats` made them typed nulls). Kernel builds a
-/// partition column's literal by parsing the file's raw partition value (`parse_scalar`), the
-/// parse [`parse_partition_value`] also uses, so a float or double partition column whose
-/// literal decoded as null takes its value from that parse when the parse is NaN or ±infinity
-/// (and stays null when the raw value is null). Exactly `count` columns must resolve that way;
-/// any other non-finite literal fails closed.
+/// The float type of a non-finite marker literal (`axon_scan_task::kernel_json::NON_FINITE_MARKER`).
+fn non_finite_marker(scalar: &Scalar) -> Option<PrimitiveType> {
+    let Scalar::Null(DataType::Struct(marker)) = scalar else {
+        return None;
+    };
+    let mut fields = marker.fields();
+    let field = fields.next()?;
+    if fields.next().is_some() || field.name() != axon_scan_task::kernel_json::NON_FINITE_MARKER {
+        return None;
+    }
+    match field.data_type() {
+        DataType::Primitive(p @ (PrimitiveType::Float | PrimitiveType::Double)) => Some(p.clone()),
+        _ => None,
+    }
+}
+
+/// Restores the `count` non-finite literals that kernel's serde JSON wrote as `null`, each at the
+/// position `mark_non_finite_floats` marked. Kernel builds a partition column's literal by parsing
+/// that column's raw partition value (`parse_scalar`, which [`parse_partition_value`] also uses),
+/// so each marker must sit at the top level, in the position of a float or double partition
+/// column of the marker's type, and that column's **own** raw value must parse as NaN or
+/// ±infinity; the marker then becomes that value. Anything else (a marker elsewhere, another
+/// type, a finite or null raw value, a marker the leaf did not create) is `InvalidTask`. Genuine
+/// null literals are never touched.
 fn resolve_non_finite_partition_literals(
     sources: &mut [Source],
     count: usize,
@@ -312,29 +329,58 @@ fn resolve_non_finite_partition_literals(
     logical: &StructType,
     mode: &ColumnMappingModeV1,
 ) -> Result<()> {
+    fn nested_markers(source: &Source) -> usize {
+        match source {
+            Source::Struct(children) => children
+                .iter()
+                .map(|c| match c {
+                    Source::Literal(s) if non_finite_marker(s).is_some() => 1,
+                    other => nested_markers(other),
+                })
+                .sum(),
+            _ => 0,
+        }
+    }
     let mut resolved = 0;
     for (src, lf) in sources.iter_mut().zip(logical.fields()) {
-        let Source::Literal(Scalar::Null(DataType::Primitive(
-            PrimitiveType::Float | PrimitiveType::Double,
-        ))) = src
-        else {
+        if nested_markers(src) > 0 {
+            return Err(LeafError::invalid(format!(
+                "transform carries a non-finite literal inside column {}",
+                lf.name()
+            )));
+        }
+        let Source::Literal(scalar) = src else {
             continue;
         };
-        let Some(raw) = file.partition_values.get(&physical_name(lf, mode)) else {
+        let Some(marker_type) = non_finite_marker(scalar) else {
             continue;
+        };
+        let lost = |why: &str| {
+            LeafError::invalid(format!(
+                "transform carries a non-finite literal for column {}, but {why}",
+                lf.name()
+            ))
+        };
+        if *lf.data_type() != DataType::Primitive(marker_type) {
+            return Err(lost("the column's type differs"));
+        }
+        let Some(raw) = file.partition_values.get(&physical_name(lf, mode)) else {
+            return Err(lost("it is not a partition column"));
         };
         let parsed = parse_partition_value(raw.as_deref(), lf.data_type())?;
-        if matches!(parsed, Scalar::Float(v) if !v.is_finite())
-            || matches!(parsed, Scalar::Double(v) if !v.is_finite())
+        if !(matches!(parsed, Scalar::Float(v) if !v.is_finite())
+            || matches!(parsed, Scalar::Double(v) if !v.is_finite()))
         {
-            *src = Source::Literal(parsed);
-            resolved += 1;
+            return Err(lost(&format!(
+                "its raw partition value {raw:?} is not NaN or infinite"
+            )));
         }
+        *src = Source::Literal(parsed);
+        resolved += 1;
     }
     if resolved != count {
         return Err(LeafError::invalid(format!(
-            "transform carries {count} non-finite float literals, but {resolved} partition \
-             values parse as NaN or infinity"
+            "transform carries {resolved} non-finite markers, {count} non-finite literals"
         )));
     }
     Ok(())
@@ -387,6 +433,8 @@ fn transform_sources(expr: &Expression, physical: &StructType) -> Result<Vec<Sou
 
 fn field_source(e: &Expression, physical: &StructType) -> Result<Source> {
     match e {
+        // A lost non-finite literal; resolved by `resolve_non_finite_partition_literals`.
+        Expression::Literal(s) if non_finite_marker(s).is_some() => Ok(Source::Literal(s.clone())),
         Expression::Literal(s) => match s {
             Scalar::Struct(_) | Scalar::Array(_) | Scalar::Map(_) => {
                 Err(LeafError::unsupported("nested literal in transform"))
@@ -525,6 +573,71 @@ mod tests {
                 "{raw:?}"
             );
         }
+    }
+
+    /// Two double partition columns `pa` and `pb`, whose literals kernel's transform appends.
+    fn two_partitions(
+        literals: [serde_json::Value; 2],
+        raw: [Option<&str>; 2],
+    ) -> Result<Vec<Source>> {
+        let logical: StructType = serde_json::from_value(json!({"type": "struct", "fields": [
+            {"name": "a", "type": "long", "nullable": true, "metadata": {}},
+            {"name": "b", "type": "long", "nullable": true, "metadata": {}},
+            {"name": "pa", "type": "double", "nullable": true, "metadata": {}},
+            {"name": "pb", "type": "double", "nullable": true, "metadata": {}},
+        ]}))
+        .unwrap();
+        let (mut file, _) = partitioned_file(json!({"Double": 0.0}), None);
+        file.partition_values = [
+            ("pa".to_string(), raw[0].map(str::to_string)),
+            ("pb".to_string(), raw[1].map(str::to_string)),
+        ]
+        .into();
+        let [la, lb] = literals;
+        file.transform = Some(json!({"StructPatch": {
+            "input_path": null,
+            "field_patches": {},
+            "prepended_fields": [],
+            "appended_fields": [{"Literal": la}, {"Literal": lb}],
+        }}));
+        logical_sources(&file, &physical(), &logical, &ColumnMappingModeV1::None)
+    }
+
+    /// A lost non-finite literal is restored only from its own column's raw value: `pa` lost its
+    /// literal but its raw value is 1.5, while `pb` is a genuine null whose raw value is NaN.
+    /// Matching by count alone restored `pb` instead and accepted the task.
+    #[test]
+    fn a_non_finite_literal_is_restored_only_from_its_own_column() {
+        let e = two_partitions(
+            [json!({"Double": null}), json!({"Null": "double"})],
+            [Some("1.5"), Some("NaN")],
+        )
+        .unwrap_err();
+        assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::InvalidTask);
+        assert!(e.message.contains("column pa"), "{}", e.message);
+
+        // The consistent pair: pa's lost NaN from its raw NaN, pb's genuine null.
+        let sources = two_partitions(
+            [json!({"Double": null}), json!({"Null": "double"})],
+            [Some("NaN"), None],
+        )
+        .unwrap();
+        assert!(matches!(sources[2], Source::Literal(Scalar::Double(v)) if v.is_nan()));
+        assert_eq!(sources[3], Source::Literal(Scalar::Null(DataType::DOUBLE)));
+
+        // A marker sent in the task (not created by the leaf), or on a non-partition column.
+        let marker = json!({"Null": {"type": "struct", "fields": [{
+            "name": axon_scan_task::kernel_json::NON_FINITE_MARKER,
+            "type": "double", "nullable": true, "metadata": {}}]}});
+        let e =
+            two_partitions([marker, json!({"Null": "double"})], [Some("NaN"), None]).unwrap_err();
+        assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::InvalidTask);
+        let (file, logical) = partitioned_file(json!({"Double": null}), Some("NaN"));
+        let mut file = file;
+        file.partition_values.clear();
+        let e =
+            logical_sources(&file, &physical(), &logical, &ColumnMappingModeV1::None).unwrap_err();
+        assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::InvalidTask);
     }
 
     #[test]

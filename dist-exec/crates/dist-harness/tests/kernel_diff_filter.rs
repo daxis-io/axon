@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
+use axon_scan_coordinator::PlanError;
 use datafusion::datasource::MemTable;
 use datafusion::prelude::SessionContext;
 use delta_kernel::expressions::{ArrayData, BinaryPredicateOp, Expression, Scalar};
@@ -382,19 +383,22 @@ fn predicates() -> Vec<(&'static str, Predicate, &'static str)> {
 /// Comparisons whose operand types differ. Kernel refuses them in its own scan (file skipping
 /// compares Arrow arrays of the two types), so the coordinator, which builds the same kernel
 /// scan, must refuse them too; the leaf's wider coercions are never reached through planning.
-fn mixed_type_predicates() -> Vec<(&'static str, Predicate)> {
+fn mixed_type_predicates() -> Vec<(&'static str, Predicate, &'static str)> {
     vec![
         (
             "int-vs-double",
             Predicate::gt(col("i"), lit(Scalar::Double(1.5))),
+            "Int32 > Float64",
         ),
         (
             "long-vs-int",
             Predicate::lt(col("l"), lit(Scalar::Integer(-20_000))),
+            "Int64 < Int32",
         ),
         (
             "decimal-scales",
             Predicate::lt(col("dec"), decimal("-1.5", 5, 1)),
+            "Decimal128(10, 2) < Decimal128(5, 1)",
         ),
     ]
 }
@@ -456,16 +460,22 @@ async fn residual_filters_match_kernel_scan_and_exact_post_filter() {
 #[tokio::test(flavor = "multi_thread")]
 async fn mixed_type_comparisons_are_refused_like_kernel() {
     let dir = filter_table();
-    for (name, predicate) in mixed_type_predicates() {
-        let kernel = try_kernel_rows(&dir, None, Some(predicate.clone()));
-        let planned = plan(&dir, request(name, &COLUMNS, Some(predicate), 1)).await;
-        match (&kernel, &planned) {
-            (Err(_), Err(_)) => {}
-            _ => panic!(
-                "{name}: kernel {:?}, coordinator {:?}",
-                kernel.as_ref().map(|b| b.len()),
-                planned.as_ref().map(|p| p.tasks.len())
-            ),
+    for (name, predicate, operands) in mixed_type_predicates() {
+        // Both refuse for the operand types, with Arrow's comparison error, not for any reason.
+        let expected = format!("Invalid comparison operation: {operands}");
+        match try_kernel_rows(&dir, None, Some(predicate.clone())) {
+            Err(e) => assert!(e.to_string().contains(&expected), "{name}: kernel: {e}"),
+            Ok(rows) => panic!("{name}: kernel read {} batches", rows.len()),
+        }
+        match plan(&dir, request(name, &COLUMNS, Some(predicate), 1)).await {
+            Err(PlanError::Kernel(e)) => {
+                assert!(
+                    e.to_string().contains(&expected),
+                    "{name}: coordinator: {e}"
+                )
+            }
+            Err(other) => panic!("{name}: coordinator refused for another reason: {other}"),
+            Ok(plan) => panic!("{name}: coordinator planned {} tasks", plan.tasks.len()),
         }
     }
 }

@@ -61,6 +61,9 @@ fn hand_task(
     projection: &[&str],
 ) -> ScanTaskV1 {
     let file = dir.join(PARQUET);
+    let row_groups = row_groups(&file);
+    // The file's physical rows: required when a test adds a deletion vector (Delta protocol).
+    let num_records = row_groups.iter().map(|rg| rg.num_rows).sum();
     ScanTaskV1 {
         contract_version: CONTRACT_VERSION,
         query_id: "q".into(),
@@ -79,11 +82,11 @@ fn hand_task(
             path: PARQUET.into(),
             size: fs::metadata(&file).unwrap().len(),
             modification_time: 0,
-            num_records: None,
+            num_records: Some(num_records),
             partition_values: Default::default(),
             deletion_vector: None,
             transform: None,
-            row_groups: row_groups(&file),
+            row_groups,
         }],
         projection: projection.iter().map(|s| s.to_string()).collect(),
         residual_filter: None,

@@ -67,6 +67,7 @@ mod sort;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use axon_scan_task::delta::FileRowsError;
 use axon_scan_task::{
     ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1, KeyHashV2, OutputPartitioningV2,
     PartialAggSpecV1, PartialAggSpecV2, RowGroupRefV1, ScanTask, ScanTaskV1, ScanTaskV2,
@@ -1143,9 +1144,15 @@ fn check_footer(file: &LogFile, footer: &FooterInfo) -> Result<(), PlanError> {
         file.deletion_vector.as_ref().map(|dv| dv.cardinality),
         footer.total_rows,
     )
-    .map_err(|error| PlanError::FileMismatch {
-        path: file.path.clone(),
-        message: error.to_string(),
+    .map_err(|error| match error {
+        // A protocol violation in the log itself, whatever the file holds.
+        FileRowsError::MissingNumRecords => {
+            PlanError::InvalidLog(format!("{}: {error}", file.path))
+        }
+        _ => PlanError::FileMismatch {
+            path: file.path.clone(),
+            message: error.to_string(),
+        },
     })
 }
 

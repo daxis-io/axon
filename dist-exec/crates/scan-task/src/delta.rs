@@ -88,9 +88,21 @@ pub fn check_reader_features<S: AsRef<str>>(
     }
 }
 
-/// A data file whose `add` action contradicts its Parquet footer.
+/// A data file whose `add` action contradicts the Delta protocol or its Parquet footer, or whose
+/// footer contradicts itself.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FileRowsError {
+    #[error(
+        "a file with a deletion vector must carry stats.numRecords (Delta protocol, \
+         Per-file Statistics)"
+    )]
+    MissingNumRecords,
+    #[error("the footer declares {declared} rows but its row groups hold {row_groups}")]
+    FooterRows { declared: i64, row_groups: u64 },
+    #[error("footer row group {index} has a negative row count {num_rows}")]
+    NegativeRowGroupRows { index: usize, num_rows: i64 },
+    #[error("footer row counts overflow")]
+    RowCountOverflow,
     #[error(
         "stats.numRecords is {num_records} but the file holds {physical_rows} rows \
          (numRecords counts every physical row, deletion-vector deletes included)"
@@ -119,10 +131,17 @@ pub enum FileRowsError {
 ///   this rule was shared, the coordinator skipped this check for DV-bearing files while leaves
 ///   applied it, so a file whose `numRecords` counted only surviving rows planned cleanly and
 ///   then failed every leaf as corrupt.)
-/// * An absent `numRecords` is accepted. The protocol makes it mandatory for DV-bearing files, but
-///   that is a writer requirement: kernel reads such files, and Axon never relies on
-///   `numRecords` (task sizing and row positions come from the footer).
+/// * A file with a deletion vector must carry `numRecords` ("For any logical file where
+///   `deletionVector` is not `null`, the `numRecords` statistic *must* be present and
+///   accurate"): an absent count is [`FileRowsError::MissingNumRecords`].
+/// * Without a deletion vector an absent `numRecords` is accepted: the protocol does not require
+///   it, and Axon never relies on it (task sizing and row positions come from the footer). A
+///   *present but invalid* count (negative, fractional, not a number) is refused by the
+///   coordinator when it reads the log, because kernel 0.30.1 turns it into "no stats".
 /// * A DV's `cardinality` must lie in `0..=physical_rows`.
+///
+/// `physical_rows` comes from [`footer_rows`], which the coordinator and leaves both apply to the
+/// footer first.
 ///
 /// Callers keep their own checks of row-group offsets and of decoded DV positions against the
 /// footer; this rule only reconciles the `add` action with the file.
@@ -131,6 +150,9 @@ pub fn check_file_rows(
     dv_cardinality: Option<i64>,
     physical_rows: u64,
 ) -> Result<(), FileRowsError> {
+    if num_records.is_none() && dv_cardinality.is_some() {
+        return Err(FileRowsError::MissingNumRecords);
+    }
     if let Some(num_records) = num_records {
         if num_records != physical_rows {
             return Err(FileRowsError::NumRecords {
@@ -151,6 +173,31 @@ pub fn check_file_rows(
         }
     }
     Ok(())
+}
+
+/// The physical row count of a Parquet file from its footer: the sum of the row groups' row
+/// counts, which must equal the row count the footer itself declares (`FileMetaData.num_rows`).
+/// A footer that contradicts itself is refused by the coordinator when it plans and by every
+/// leaf that reads the file, with the same verdict.
+pub fn footer_rows(
+    declared: i64,
+    row_groups: impl IntoIterator<Item = i64>,
+) -> Result<u64, FileRowsError> {
+    let mut total = 0u64;
+    for (index, num_rows) in row_groups.into_iter().enumerate() {
+        let rows = u64::try_from(num_rows)
+            .map_err(|_| FileRowsError::NegativeRowGroupRows { index, num_rows })?;
+        total = total
+            .checked_add(rows)
+            .ok_or(FileRowsError::RowCountOverflow)?;
+    }
+    if u64::try_from(declared).ok() != Some(total) {
+        return Err(FileRowsError::FooterRows {
+            declared,
+            row_groups: total,
+        });
+    }
+    Ok(total)
 }
 
 #[cfg(test)]
@@ -225,12 +272,7 @@ mod tests {
     #[test]
     fn num_records_counts_physical_rows_with_or_without_a_deletion_vector() {
         // Exact, absent, with and without a DV.
-        for (num_records, dv) in [
-            (Some(10), None),
-            (None, None),
-            (Some(10), Some(3)),
-            (None, Some(3)),
-        ] {
+        for (num_records, dv) in [(Some(10), None), (None, None), (Some(10), Some(3))] {
             assert_eq!(
                 check_file_rows(num_records, dv, 10),
                 Ok(()),
@@ -260,11 +302,54 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_vector_requires_num_records() {
+        for cardinality in [0, 3, -1, 11] {
+            assert_eq!(
+                check_file_rows(None, Some(cardinality), 10),
+                Err(FileRowsError::MissingNumRecords),
+                "{cardinality}"
+            );
+        }
+        assert_eq!(check_file_rows(None, None, 10), Ok(()));
+    }
+
+    #[test]
+    fn footer_rows_must_match_the_declared_count() {
+        assert_eq!(footer_rows(10, [4, 6]), Ok(10));
+        assert_eq!(footer_rows(0, []), Ok(0));
+        assert_eq!(
+            footer_rows(11, [4, 6]),
+            Err(FileRowsError::FooterRows {
+                declared: 11,
+                row_groups: 10
+            })
+        );
+        assert_eq!(
+            footer_rows(-1, []),
+            Err(FileRowsError::FooterRows {
+                declared: -1,
+                row_groups: 0
+            })
+        );
+        assert_eq!(
+            footer_rows(10, [11, -1]),
+            Err(FileRowsError::NegativeRowGroupRows {
+                index: 1,
+                num_rows: -1
+            })
+        );
+        assert_eq!(
+            footer_rows(0, [i64::MAX, i64::MAX, i64::MAX]),
+            Err(FileRowsError::RowCountOverflow)
+        );
+    }
+
+    #[test]
     fn deletion_vector_cardinality_fits_the_file() {
-        assert_eq!(check_file_rows(None, Some(0), 0), Ok(()));
+        assert_eq!(check_file_rows(Some(0), Some(0), 0), Ok(()));
         assert_eq!(check_file_rows(Some(10), Some(10), 10), Ok(()));
         assert_eq!(
-            check_file_rows(None, Some(11), 10),
+            check_file_rows(Some(10), Some(11), 10),
             Err(FileRowsError::CardinalityExceedsRows {
                 cardinality: 11,
                 physical_rows: 10

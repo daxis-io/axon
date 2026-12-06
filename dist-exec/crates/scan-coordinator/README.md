@@ -86,9 +86,13 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    fails with `PlanError::MissingFieldId`, as leaves report `Corrupt`. A projected id absent
    from a file (a column added later) is not an error: leaves null-fill it and it is sized as
    0 bytes.
-   `stats.numRecords` is advisory: absent or malformed stats become `num_records: null` and
-   sizing comes from the footer. A present `numRecords` must equal the footer's rows **with or
-   without a DV** (the Delta protocol counts the records in the data file, deleted rows
+   `stats.numRecords` is read from the logged stats (kernel 0.30.1 turns a count it cannot
+   parse as `u64` into "no stats"). Absent stats, or stats without a count, become
+   `num_records: null` and sizing comes from the footer, but only for a file without a DV: a
+   file with a deletion vector must carry the count (Delta protocol; `PlanError::InvalidLog`).
+   Stats that are not a JSON object, or a count that is negative, fractional or not a number,
+   are a corrupt log (`PlanError::InvalidLog`). A present `numRecords` must equal the footer's
+   rows **with or without a DV** (the Delta protocol counts the records in the data file, deleted rows
    included), and a DV's cardinality may never exceed them (`PlanError::FileMismatch`). Leaves
    apply the same rule, `axon_scan_task::delta::check_file_rows`, to the same footer.
    Transforms and predicates are kernel serde JSON written through `axon_scan_task::kernel_json`:
