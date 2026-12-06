@@ -1221,6 +1221,92 @@ test('query preserves stricter browser-safe limits and rejects looser SDK limits
   await expect(looseResult).rejects.toThrow('result_page.limit');
 });
 
+test('query reports the default row limit it applied and whether the result is complete', async () => {
+  for (const [rowCount, complete] of [
+    [3, true],
+    [500, true],
+    [501, false],
+  ] as const) {
+    const worker = new FakeWorker();
+    const client = createAxonBrowserClient({ worker: worker as unknown as Worker });
+    const requestId = `req-query-default-limit-${rowCount}`;
+    const resultPromise = client.query(
+      'events',
+      {
+        table_uri: snapshot.table_uri,
+        snapshot_version: snapshot.snapshot_version,
+        sql: 'SELECT region, COUNT(*) AS orders FROM events GROUP BY region',
+        preferred_target: 'browser_wasm',
+      },
+      { requestId },
+    );
+
+    worker.emitMessage(previewedSuccessMessage(requestId, rowCount));
+
+    expect((await resultPromise).rowLimit, `${rowCount} rows`).toEqual({
+      limit: 501,
+      offset: 0,
+      defaulted: true,
+      complete,
+    });
+  }
+});
+
+test('query reports the caller result page as the row limit', async () => {
+  for (const [rowCount, complete] of [
+    [7, true],
+    [20, false],
+  ] as const) {
+    const worker = new FakeWorker();
+    const client = createAxonBrowserClient({ worker: worker as unknown as Worker });
+    const requestId = `req-query-page-limit-${rowCount}`;
+    const resultPromise = client.query(
+      'events',
+      {
+        table_uri: snapshot.table_uri,
+        snapshot_version: snapshot.snapshot_version,
+        sql: 'SELECT * FROM events ORDER BY id',
+        preferred_target: 'browser_wasm',
+        options: { result_page: { limit: 20, offset: 40 } },
+      },
+      { requestId },
+    );
+
+    worker.emitMessage(previewedSuccessMessage(requestId, rowCount));
+
+    expect((await resultPromise).rowLimit, `${rowCount} rows`).toEqual({
+      limit: 20,
+      offset: 40,
+      defaulted: false,
+      complete,
+    });
+  }
+});
+
+test('query does not call a result complete when the worker reports no row count', async () => {
+  const worker = new FakeWorker();
+  const client = createAxonBrowserClient({ worker: worker as unknown as Worker });
+  const resultPromise = client.query(
+    'events',
+    {
+      table_uri: snapshot.table_uri,
+      snapshot_version: snapshot.snapshot_version,
+      sql: 'SELECT * FROM events',
+      preferred_target: 'browser_wasm',
+    },
+    { requestId: 'req-query-no-row-count' },
+  );
+
+  worker.emitMessage(legacySuccessMessage('req-query-no-row-count', [1, 2, 3, 4]));
+
+  expect((await resultPromise).rowLimit).toEqual({
+    limit: 501,
+    offset: 0,
+    defaulted: true,
+    complete: false,
+  });
+});
+
 test('reassembles ordered Arrow IPC chunks before resolving success', async () => {
   const worker = new FakeWorker();
   const client = createAxonBrowserClient({ worker: worker as unknown as Worker });
@@ -4845,6 +4931,32 @@ function legacySuccessMessage(
         content_type: 'application/vnd.apache.arrow.stream',
         bytes,
       },
+    },
+  };
+}
+
+// A success envelope as the shipped worker sends it: the preview carries the result's row count.
+function previewedSuccessMessage(
+  requestId: string,
+  rowCount: number,
+): WireBrowserWorkerMessageEnvelope {
+  return {
+    success: {
+      request_id: requestId,
+      response: queryResponse(),
+      result: {
+        format: 'stream',
+        content_type: 'application/vnd.apache.arrow.stream',
+        bytes: [1, 2, 3, 4],
+      },
+      preview: {
+        columns: ['id'],
+        rows: [[1]],
+        row_count: rowCount,
+        preview_row_limit: 501,
+        truncated: false,
+      },
+      result_page: { ordered: false, order_key_columns: [] },
     },
   };
 }
