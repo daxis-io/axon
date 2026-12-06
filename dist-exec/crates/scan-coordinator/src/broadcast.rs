@@ -43,8 +43,7 @@ use sha2::{Digest, Sha256};
 
 use crate::export::{EmptyExportTask, EMPTY_TASK_ID};
 use crate::join::{
-    check_key_types, check_request, consumer_part_target, exchange_stage, hash_plan, output_names,
-    scan_side, ScannedSide,
+    check_key_types, check_request, exchange_stage, hash_plan, output_names, scan_side, ScannedSide,
 };
 use crate::{
     ExchangeStage, JoinPlan, JoinSpec, PlanError, PlanStats, ScanCoordinator, ScanRequest,
@@ -531,14 +530,16 @@ fn broadcast_plan(
     limits
         .validate()
         .map_err(|e| invalid(format!("broadcast join limits: {e}")))?;
-    // The broadcast join reads its one exchanged input (the build) within its buffer.
+    // The build's part target is not capped by its consumer's buffer: the broadcast join reads
+    // it under its own contract (each part charged before it is fetched, a typed
+    // `LimitExceeded` when the buffer cannot hold it; at the defaults one native part fits).
     let build = exchange_stage(
         build_scanned,
         &spec.broadcast.stage_id,
         1,
         OutputKindV3::BroadcastExchange,
         spec,
-        consumer_part_target(limits.max_buffered_bytes, 1),
+        u64::MAX,
     )?;
     let probe_spec = probe_scanned.exchange_spec(1)?;
     let (left_spec, right_spec) = match build_side {
