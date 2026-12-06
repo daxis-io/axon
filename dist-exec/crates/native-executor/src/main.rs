@@ -268,6 +268,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         Err(e) => eprintln!("scratch {}: sweep failed: {e}", scratch_root.display()),
     }
+    config.max_queued = setting("MAX_QUEUED_TASKS", config.max_queued)?;
+    config.queue_wait = Duration::from_millis(setting("QUEUE_WAIT_MS", 1_000)?);
+    config.retry_after_secs = setting("RETRY_AFTER_SECS", config.retry_after_secs)?;
+    config.stop_check = Duration::from_millis(setting("STOP_CHECK_MS", 1_000)?);
     if env::var_os("MAX_SCRATCH_BYTES").is_some() {
         config.max_scratch_bytes = Some(setting("MAX_SCRATCH_BYTES", 0u64)?);
     }

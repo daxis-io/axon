@@ -1,4 +1,4 @@
-use axon_object_commit::CommitStore;
+use axon_object_commit::{CommitStore, CountingStore, OpCounts, OpSnapshot, StopRecordV1};
 use axon_scan_leaf::{
     EpochClock, ExportOptions, IoError, ObjectStoreRangeReader, RangeFuture, RangeReader,
     SystemClock, TaskRejected, TaskRejectedV3,
@@ -15,12 +15,14 @@ use axum::{
 };
 use futures::StreamExt;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 /// The output side of `POST /v3/tasks`: the authorized output root and the store under it.
 /// Every task's sink root must lie inside `root`, and every key is derived below it.
@@ -48,7 +50,43 @@ pub struct Config {
     pub scratch_root: Option<std::path::PathBuf>,
     /// Each sort or window task's scratch quota is at most this (`MAX_SCRATCH_BYTES`).
     pub max_scratch_bytes: Option<u64>,
+    /// Requests that may wait for a slot when every one is taken (`MAX_QUEUED_TASKS`, default
+    /// 0: a saturated executor answers `503 busy` at once). Beyond it, `503 busy`.
+    pub max_queued: usize,
+    /// How long a queued request waits for a slot before `503 busy` (`QUEUE_WAIT_MS`).
+    pub queue_wait: Duration,
+    /// The `Retry-After` seconds of a `503 busy` or `503 stopped` (`RETRY_AFTER_SECS`).
+    pub retry_after_secs: u64,
+    /// How long a read of the STOP record is reused (`STOP_CHECK_MS`; 0 reads it on every
+    /// request). The record is `<OUTPUT_URI_PREFIX>_ops/stop.json`; without an output
+    /// configuration there is nothing to read and no STOP check.
+    pub stop_check: Duration,
     gate: Arc<Semaphore>,
+    queued: AtomicUsize,
+    stop_cache: Mutex<Option<(Instant, Result<Option<StopRecordV1>, String>)>>,
+    counters: Arc<ExecutorCounters>,
+}
+
+/// What the executor has done since it started (`GET /v1/metrics`).
+#[derive(Debug, Default)]
+pub struct ExecutorCounters {
+    /// Requests that passed admission (`/scan` and `/v3/tasks`).
+    pub admitted: AtomicU64,
+    /// Admitted after waiting in the queue.
+    pub queued: AtomicU64,
+    pub refused_busy: AtomicU64,
+    pub refused_stopped: AtomicU64,
+    pub refused_unauthorized: AtomicU64,
+    /// Table reads (ranged GETs through the scoped reader).
+    pub table: OpCounts,
+    /// Output store operations (`/v3/tasks`).
+    pub output: Arc<OpCounts>,
+}
+
+impl ExecutorCounters {
+    pub fn table_snapshot(&self) -> OpSnapshot {
+        self.table.snapshot()
+    }
 }
 impl Config {
     pub fn new(secret: String, reader: ObjectStoreRangeReader, prefix: String) -> Self {
@@ -66,8 +104,23 @@ impl Config {
             timeout: Duration::from_secs(120),
             scratch_root: None,
             max_scratch_bytes: None,
+            max_queued: 0,
+            queue_wait: Duration::from_secs(1),
+            retry_after_secs: 1,
+            stop_check: Duration::from_secs(1),
             gate: Arc::new(Semaphore::new(concurrency)),
+            queued: AtomicUsize::new(0),
+            stop_cache: Mutex::new(None),
+            counters: Arc::new(ExecutorCounters::default()),
         }
+    }
+    pub fn counters(&self) -> &Arc<ExecutorCounters> {
+        &self.counters
+    }
+    /// Requests running now.
+    pub fn in_flight(&self) -> usize {
+        self.concurrency
+            .saturating_sub(self.gate.available_permits())
     }
     pub fn concurrency(&self) -> usize {
         self.concurrency
@@ -90,6 +143,7 @@ fn method(allow: &'static str) -> Response {
 struct ScopedReader<'a> {
     reader: &'a ObjectStoreRangeReader,
     root: TableRoot,
+    counts: &'a OpCounts,
 }
 impl RangeReader for ScopedReader<'_> {
     fn get_range<'a>(&'a self, location: &'a str, range: Range<u64>) -> RangeFuture<'a> {
@@ -98,8 +152,105 @@ impl RangeReader for ScopedReader<'_> {
                 .root
                 .resolve_file(location)
                 .map_err(|_| IoError::new("location outside TABLE_URI_PREFIX or invalid"))?;
-            self.reader.get_range(&resolved.url, range).await
+            let got = self.reader.get_range(&resolved.url, range).await;
+            self.counts
+                .note_get(got.as_ref().map_or(0, |b| b.len() as u64));
+            got
         })
+    }
+}
+
+fn retry_after(mut response: Response, seconds: u64) -> Response {
+    if let Ok(value) = seconds.max(1).to_string().parse() {
+        response.headers_mut().insert(header::RETRY_AFTER, value);
+    }
+    response
+}
+
+/// The STOP gate (after credentials and configuration, before admission): `503 stopped` while
+/// `<OUTPUT_URI_PREFIX>_ops/stop.json` exists, `503 stop_unknown` when it cannot be read (fail
+/// closed). Reads are reused for `stop_check`. Without an output configuration there is no
+/// record to read.
+async fn stop_gate(config: &Config) -> Option<Response> {
+    let output = match (&config.output, &config.output_error) {
+        (Some(output), None) => output,
+        _ => return None,
+    };
+    let cached = {
+        let cache = config.stop_cache.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .as_ref()
+            .filter(|(at, _)| !config.stop_check.is_zero() && at.elapsed() < config.stop_check)
+            .map(|(_, state)| state.clone())
+    };
+    let state = match cached {
+        Some(state) => state,
+        None => {
+            let state = axon_object_commit::read_stop(output.store.as_ref(), &output.root)
+                .await
+                .map_err(|e| e.to_string());
+            *config.stop_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((Instant::now(), state.clone()));
+            state
+        }
+    };
+    match state {
+        Ok(None) => None,
+        Ok(Some(_)) => {
+            config
+                .counters
+                .refused_stopped
+                .fetch_add(1, Ordering::Relaxed);
+            Some(retry_after(
+                error(StatusCode::SERVICE_UNAVAILABLE, "stopped"),
+                config.retry_after_secs.max(5),
+            ))
+        }
+        Err(_) => {
+            config
+                .counters
+                .refused_stopped
+                .fetch_add(1, Ordering::Relaxed);
+            Some(retry_after(
+                error(StatusCode::SERVICE_UNAVAILABLE, "stop_unknown"),
+                config.retry_after_secs.max(5),
+            ))
+        }
+    }
+}
+
+/// Bounded admission: a free slot at once; otherwise, while fewer than `max_queued` requests
+/// wait, wait up to `queue_wait` for one; otherwise (or on timeout) `503 busy` with
+/// `Retry-After`.
+async fn admit(config: &Config) -> Result<SemaphorePermit<'_>, Response> {
+    let busy = || {
+        config.counters.refused_busy.fetch_add(1, Ordering::Relaxed);
+        retry_after(
+            error(StatusCode::SERVICE_UNAVAILABLE, "busy"),
+            config.retry_after_secs,
+        )
+    };
+    if let Ok(permit) = config.gate.try_acquire() {
+        config.counters.admitted.fetch_add(1, Ordering::Relaxed);
+        return Ok(permit);
+    }
+    let waiting = config.queued.fetch_add(1, Ordering::SeqCst);
+    let permit = if waiting < config.max_queued {
+        tokio::time::timeout(config.queue_wait, config.gate.acquire())
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        None
+    };
+    config.queued.fetch_sub(1, Ordering::SeqCst);
+    match permit {
+        Some(permit) => {
+            config.counters.admitted.fetch_add(1, Ordering::Relaxed);
+            config.counters.queued.fetch_add(1, Ordering::Relaxed);
+            Ok(permit)
+        }
+        None => Err(busy()),
     }
 }
 pub fn validate_prefix(prefix: &str, allow_root: bool) -> Option<TableRoot> {
@@ -163,10 +314,73 @@ pub fn app(config: Arc<Config>) -> Router {
     Router::new()
         .route("/scan", any(scan))
         .route(axon_leaf_client_paths::V3_TASKS, any(v3_task))
+        .route(METRICS_PATH, any(metrics))
         .route("/healthz", any(health))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found") })
         .with_state(config)
 }
+/// `GET /v1/metrics`: the executor's counters (authenticated like `/scan`; secrets are never
+/// echoed).
+pub const METRICS_PATH: &str = "/v1/metrics";
+
+async fn metrics(State(config): State<Arc<Config>>, req: Request) -> Response {
+    if req.method() != Method::GET {
+        return method("GET");
+    }
+    if config.secret.is_empty() {
+        return error(StatusCode::SERVICE_UNAVAILABLE, "secret_not_configured");
+    }
+    if let Some(refused) = authenticate(&config, &req) {
+        return refused;
+    }
+    let c = &config.counters;
+    let stopped = match &config.output {
+        Some(output) if config.output_error.is_none() => {
+            match axon_object_commit::read_stop(output.store.as_ref(), &output.root).await {
+                Ok(record) => serde_json::json!(record.is_some()),
+                Err(_) => serde_json::json!("unknown"),
+            }
+        }
+        _ => serde_json::Value::Null,
+    };
+    Json(serde_json::json!({
+        "in_flight": config.in_flight(),
+        "queued_now": config.queued.load(Ordering::SeqCst),
+        "max_concurrent": config.concurrency,
+        "max_queued": config.max_queued,
+        "admitted": c.admitted.load(Ordering::Relaxed),
+        "admitted_after_queueing": c.queued.load(Ordering::Relaxed),
+        "refused_busy": c.refused_busy.load(Ordering::Relaxed),
+        "refused_stopped": c.refused_stopped.load(Ordering::Relaxed),
+        "refused_unauthorized": c.refused_unauthorized.load(Ordering::Relaxed),
+        "stopped": stopped,
+        "table": c.table.snapshot(),
+        "output": c.output.snapshot(),
+    }))
+    .into_response()
+}
+
+/// `None` when the request carries the shared secret; otherwise the `401` to answer (an
+/// unreadable credential included).
+fn authenticate(config: &Config, req: &Request) -> Option<Response> {
+    let supplied = match req.headers().get("x-leaf-shared-secret") {
+        Some(value) => match value.to_str() {
+            Ok(value) => value.as_bytes(),
+            Err(_) => &b"\x00"[..],
+        },
+        None => &b""[..],
+    };
+    if bool::from(config.secret.as_bytes().ct_eq(supplied)) && !supplied.is_empty() {
+        None
+    } else {
+        config
+            .counters
+            .refused_unauthorized
+            .fetch_add(1, Ordering::Relaxed);
+        Some(error(StatusCode::UNAUTHORIZED, "unauthorized"))
+    }
+}
+
 async fn health(req: Request) -> Response {
     if req.method() == Method::GET {
         "ok".into_response()
@@ -189,6 +403,10 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
         None => &b""[..],
     };
     if !bool::from(config.secret.as_bytes().ct_eq(supplied)) {
+        config
+            .counters
+            .refused_unauthorized
+            .fetch_add(1, Ordering::Relaxed);
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     if config.concurrency == 0
@@ -197,12 +415,12 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
     {
         return error(StatusCode::SERVICE_UNAVAILABLE, "invalid_config");
     }
-    let Ok(_permit) = config.gate.try_acquire() else {
-        let mut response = error(StatusCode::SERVICE_UNAVAILABLE, "busy");
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, "1".parse().unwrap());
-        return response;
+    if let Some(stopped) = stop_gate(&config).await {
+        return stopped;
+    }
+    let _permit = match admit(&config).await {
+        Ok(permit) => permit,
+        Err(busy) => return busy,
     };
     let root = match validate_prefix(&config.prefix, config.allow_root_prefix) {
         Some(root) => root,
@@ -256,6 +474,7 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
             &ScopedReader {
                 reader: &config.reader,
                 root,
+                counts: &config.counters.table,
             },
             &SystemClock::default(),
         )
@@ -306,6 +525,10 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         None => &b""[..],
     };
     if !bool::from(config.secret.as_bytes().ct_eq(supplied)) {
+        config
+            .counters
+            .refused_unauthorized
+            .fetch_add(1, Ordering::Relaxed);
         return error(StatusCode::UNAUTHORIZED, "unauthorized");
     }
     let root = match validate_prefix(&config.prefix, config.allow_root_prefix) {
@@ -318,12 +541,12 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         }
         _ => return error(StatusCode::SERVICE_UNAVAILABLE, "invalid_config"),
     };
-    let Ok(_permit) = config.gate.try_acquire() else {
-        let mut response = error(StatusCode::SERVICE_UNAVAILABLE, "busy");
-        response
-            .headers_mut()
-            .insert(header::RETRY_AFTER, "1".parse().unwrap());
-        return response;
+    if let Some(stopped) = stop_gate(&config).await {
+        return stopped;
+    }
+    let _permit = match admit(&config).await {
+        Ok(permit) => permit,
+        Err(busy) => return busy,
     };
     let start = Instant::now();
     let result = tokio::time::timeout(config.timeout, async {
@@ -364,6 +587,7 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
             (Some(output), None) => output,
             (None, None) => return error(StatusCode::SERVICE_UNAVAILABLE, "output_not_configured"),
         };
+        let counted = CountingStore::new(output.store.as_ref(), config.counters.output.clone());
         let remaining = config
             .timeout
             .saturating_sub(start.elapsed())
@@ -408,7 +632,7 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
                 // rest for the DataFusion pool; spills go to a per-task scratch directory.
                 return match axon_sort_task::execute_run_partition(
                     &task,
-                    output.store.as_ref(),
+                    &counted,
                     &output.root,
                     &EpochClock,
                     axon_sort_task::SortOptions {
@@ -440,11 +664,12 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
                 let reader = ScopedReader {
                     reader: &config.reader,
                     root: root.clone(),
+                    counts: &config.counters.table,
                 };
                 return match axon_join_task::execute_join_task(
                     &task,
                     Some(&reader),
-                    output.store.as_ref(),
+                    &counted,
                     &output.root,
                     &EpochClock,
                     axon_join_task::JoinOptions {
@@ -472,7 +697,7 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
             }
             return match axon_reduce_task::execute_run_partition(
                 &task,
-                output.store.as_ref(),
+                &counted,
                 &output.root,
                 &EpochClock,
                 axon_reduce_task::ReduceOptions {
@@ -514,11 +739,12 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         let reader = ScopedReader {
             reader: &config.reader,
             root,
+            counts: &config.counters.table,
         };
         match axon_scan_leaf::execute_scan_to_objects(
             &task,
             &reader,
-            output.store.as_ref(),
+            &counted,
             &output.root,
             &EpochClock,
             ExportOptions {
