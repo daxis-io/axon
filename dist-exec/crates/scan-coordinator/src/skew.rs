@@ -154,16 +154,8 @@ impl JoinPlan {
             .collect();
         // The stage holds at most MAX_STAGE_TASKS_V3 tasks: when the extra sub-tasks would pass
         // it, every split partition's extra share is scaled down alike (deterministically).
-        let room = (MAX_STAGE_TASKS_V3 as u64).saturating_sub(self.joins.len() as u64);
-        let extra: u64 = wanted.iter().map(|w| w - 1).sum();
-        let scaled = |w: u64| {
-            if extra <= room {
-                w
-            } else {
-                1 + (w - 1) * room / extra
-            }
-        };
-        for (join, wanted) in self.joins.iter().zip(&wanted) {
+        let counts = fit_task_cap(&wanted, MAX_STAGE_TASKS_V3 as u64);
+        for (join, count) in self.joins.iter().zip(&counts) {
             let load = probe
                 .get(join.partition as usize)
                 .copied()
@@ -177,7 +169,7 @@ impl JoinPlan {
                 continue;
             }
             layout.hot_probe.push(join.partition);
-            let count = scaled(*wanted) as u32;
+            let count = *count as u32;
             if count < 2 {
                 layout.units.push(JoinUnit {
                     task_id: join.task_id.clone(),
@@ -281,5 +273,45 @@ impl JoinPlan {
             .validate()
             .map_err(|e| PlanError::InvalidRequest(format!("join split {}: {e}", unit.task_id)))?;
         Ok(envelope)
+    }
+}
+
+/// Per-partition task counts (each at least 1) scaled so their sum is at most `max`: when the
+/// extra sub-tasks (`count - 1` per partition) exceed the room left after one task per
+/// partition, every partition's extra share is scaled down alike (floor), deterministically.
+fn fit_task_cap(wanted: &[u64], max: u64) -> Vec<u64> {
+    let room = max.saturating_sub(wanted.len() as u64);
+    let extra: u64 = wanted.iter().map(|w| w.saturating_sub(1)).sum();
+    wanted
+        .iter()
+        .map(|w| {
+            let w = (*w).max(1);
+            if extra <= room {
+                w
+            } else {
+                1 + (w - 1) * room / extra
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fit_task_cap;
+
+    #[test]
+    fn split_counts_fit_the_stage_task_cap() {
+        // Under the cap: unchanged.
+        assert_eq!(fit_task_cap(&[1, 4, 1, 2], 16), vec![1, 4, 1, 2]);
+        // 2,048 partitions all wanting 16 sub-tasks: 32,768 tasks, scaled to fit 16,384.
+        let wanted = vec![16u64; 2048];
+        let fitted = fit_task_cap(&wanted, 16_384);
+        assert!(fitted.iter().sum::<u64>() <= 16_384);
+        assert!(fitted.iter().all(|c| *c == fitted[0] && *c >= 2));
+        // Uneven wants keep their proportions (floor), never below one task.
+        let fitted = fit_task_cap(&[64, 2, 1, 33], 20);
+        assert!(fitted.iter().sum::<u64>() <= 20, "{fitted:?}");
+        assert!(fitted.iter().all(|c| *c >= 1));
+        assert!(fitted[0] > fitted[3] && fitted[3] > fitted[1]);
     }
 }
