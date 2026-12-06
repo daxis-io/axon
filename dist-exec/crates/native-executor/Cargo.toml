@@ -1,0 +1,21 @@
+[package]
+name = "axon-native-executor"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+axon-scan-task = { path = "../scan-task" }
+axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
+axum = "0.8"
+tokio = { workspace = true, features = ["full"] }
+serde_json.workspace = true
+object_store = { workspace = true, features = ["aws"] }
+subtle = "2.6"
+futures.workspace = true
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service", "server-graceful"] }
+
+[dev-dependencies]
+axon-leaf-client = { path = "../leaf-client" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
