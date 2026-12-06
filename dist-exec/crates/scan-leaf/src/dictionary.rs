@@ -33,16 +33,16 @@ const ARRAY_PADDING_BYTES: u64 = 3 * 64;
 
 /// The file schema with every byte-array leaf under `roots` whose column chunk has a dictionary
 /// page (`dictionary(leaf)`, by Parquet leaf index) typed as an `Int32` dictionary of its plain
-/// type, or `None` when no leaf qualifies (or the schema's leaves do not line up with the
-/// file's `leaves`, which then decode plain as before).
+/// type, with the hinted leaves; `None` when no leaf qualifies (or the schema's leaves do not
+/// line up with the file's `leaves`, which then decode plain as before).
 pub(crate) fn dictionary_hint(
     schema: &Schema,
     roots: &[usize],
     leaves: usize,
     dictionary: &dyn Fn(usize) -> bool,
-) -> Option<SchemaRef> {
+) -> Option<(SchemaRef, Vec<usize>)> {
     let mut leaf = 0;
-    let mut hinted = false;
+    let mut hinted = Vec::new();
     let fields: Vec<Field> = schema
         .fields()
         .iter()
@@ -53,18 +53,22 @@ pub(crate) fn dictionary_hint(
             f.as_ref().clone().with_data_type(data_type)
         })
         .collect();
-    (hinted && leaf == leaves)
-        .then(|| Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())))
+    (!hinted.is_empty() && leaf == leaves).then(|| {
+        (
+            Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+            hinted,
+        )
+    })
 }
 
 fn hint(
     data_type: &DataType,
     wanted: bool,
     leaf: &mut usize,
-    hinted: &mut bool,
+    hinted: &mut Vec<usize>,
     dictionary: &dyn Fn(usize) -> bool,
 ) -> DataType {
-    let child = |f: &Arc<Field>, leaf: &mut usize, hinted: &mut bool| {
+    let child = |f: &Arc<Field>, leaf: &mut usize, hinted: &mut Vec<usize>| {
         Arc::new(f.as_ref().clone().with_data_type(hint(
             f.data_type(),
             wanted,
@@ -88,7 +92,7 @@ fn hint(
             let this = *leaf;
             *leaf += 1;
             if wanted && dictionary(this) {
-                *hinted = true;
+                hinted.push(this);
                 DataType::Dictionary(Box::new(DataType::Int32), Box::new(data_type.clone()))
             } else {
                 data_type.clone()
@@ -207,11 +211,39 @@ pub(crate) fn expand(array: ArrayRef, plain: &DataType) -> Result<ArrayRef> {
 
 /// The bytes rebuilding one row of a file allocates beyond its decoded columns: every literal
 /// (partition values and other constants, at their exact width), every column missing from the
-/// file (nulls) and the row index.
-pub(crate) fn reconstruction_row_bytes(sources: &[Source], missing: usize, row_index: bool) -> u64 {
+/// file (`missing`: its all-null array, nested children included) and the row index.
+pub(crate) fn reconstruction_row_bytes(
+    sources: &[Source],
+    missing: &[DataType],
+    row_index: bool,
+) -> u64 {
     sources.iter().map(source_row_bytes).sum::<u64>()
-        + missing as u64 * 8
+        + missing.iter().map(null_row_bytes).sum::<u64>()
         + if row_index { 8 } else { 0 }
+}
+
+/// The bytes one element of an all-null array of `data_type` takes (`new_null_array`: zeroed
+/// values or offsets, validity, and every struct child), padding aside.
+pub(crate) fn null_row_bytes(data_type: &DataType) -> u64 {
+    1 + match data_type {
+        DataType::Null => 0,
+        DataType::Struct(fields) => fields.iter().map(|f| null_row_bytes(f.data_type())).sum(),
+        DataType::Utf8 | DataType::Binary | DataType::List(_) | DataType::Map(_, _) => 4,
+        DataType::LargeUtf8 | DataType::LargeBinary | DataType::LargeList(_) => 8,
+        DataType::FixedSizeBinary(n) => u64::try_from(*n).unwrap_or(0),
+        DataType::FixedSizeList(f, n) => {
+            u64::try_from(*n).unwrap_or(0) * null_row_bytes(f.data_type())
+        }
+        DataType::Dictionary(key, _) => key.primitive_width().unwrap_or(8) as u64,
+        other => other.primitive_width().unwrap_or(16) as u64,
+    }
+}
+
+/// What `new_null_array(data_type, len)` allocates, padding included.
+pub(crate) fn null_bytes(data_type: &DataType, len: u64) -> u64 {
+    null_row_bytes(data_type)
+        .saturating_mul(len)
+        .saturating_add(ARRAY_PADDING_BYTES)
 }
 
 fn source_row_bytes(source: &Source) -> u64 {
@@ -261,21 +293,25 @@ pub(crate) fn logical_bytes(rows: &RecordBatch, row_bytes: u64) -> u64 {
         .saturating_add(row_bytes.saturating_mul(n))
 }
 
-/// Row ranges of a decoded batch whose reconstruction fits `allowance` bytes
-/// ([`logical_bytes`]), produced lazily by halving, in row order; a single row is a range
-/// whatever it costs (its admission then decides).
+/// Row ranges of a decoded batch whose reconstruction (`cost`, e.g. [`logical_bytes`] plus
+/// schema-evolution nulls) fits `allowance` bytes, produced lazily by halving, in row order; a
+/// single row is a range whatever it costs (its admission then decides).
 pub(crate) struct Ranges<'a> {
     batch: &'a RecordBatch,
-    row_bytes: u64,
+    cost: &'a (dyn Fn(&RecordBatch) -> u64 + Sync),
     allowance: u64,
     stack: Vec<(usize, usize)>,
 }
 
 impl<'a> Ranges<'a> {
-    pub(crate) fn new(batch: &'a RecordBatch, row_bytes: u64, allowance: u64) -> Self {
+    pub(crate) fn new(
+        batch: &'a RecordBatch,
+        allowance: u64,
+        cost: &'a (dyn Fn(&RecordBatch) -> u64 + Sync),
+    ) -> Self {
         Self {
             batch,
-            row_bytes,
+            cost,
             allowance,
             stack: vec![(0, batch.num_rows())],
         }
@@ -291,9 +327,7 @@ impl Iterator for Ranges<'_> {
             if len == 0 {
                 continue;
             }
-            if len > 1
-                && logical_bytes(&self.batch.slice(start, len), self.row_bytes) > self.allowance
-            {
+            if len > 1 && (self.cost)(&self.batch.slice(start, len)) > self.allowance {
                 let half = len / 2;
                 self.stack.push((start + half, len - half));
                 self.stack.push((start, half));
@@ -303,4 +337,21 @@ impl Iterator for Ranges<'_> {
         }
         None
     }
+}
+
+/// The longest value of a PLAIN-encoded byte-array dictionary page of `values` values, or
+/// `None` when the page is malformed.
+pub(crate) fn longest_plain_value(page: &[u8], values: u32) -> Option<u64> {
+    let mut at = 0usize;
+    let mut longest = 0u64;
+    for _ in 0..values {
+        let len = page.get(at..at.checked_add(4)?)?;
+        let len = u32::from_le_bytes(len.try_into().ok()?) as usize;
+        at = at.checked_add(4)?.checked_add(len)?;
+        if at > page.len() {
+            return None;
+        }
+        longest = longest.max(len as u64);
+    }
+    Some(longest)
 }

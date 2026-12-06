@@ -125,3 +125,43 @@ pub fn local_roots_overlap(
     let lower = |p: &std::path::Path| std::path::PathBuf::from(p.to_string_lossy().to_lowercase());
     nested(&a, &b) || nested(&lower(&a), &lower(&b))
 }
+
+/// Where a local root resolves relative to a local output root, by filesystem identity.
+pub(crate) enum LocalContainment {
+    /// Either root is not local (`file:///`): nothing to compare.
+    NotLocal,
+    /// Inside, with the resolved path segments below the output root.
+    Inside(Vec<String>),
+    /// Outside, at this resolved path.
+    Outside(std::path::PathBuf),
+}
+
+/// Resolves local `inner` against local `outer` by filesystem identity (symlinks resolved;
+/// compared exactly, else case-insensitively): the resolved segments below `outer`, or where it
+/// lands outside.
+pub(crate) fn local_containment(
+    outer: &axon_scan_task::location::TableRoot,
+    inner: &axon_scan_task::location::TableRoot,
+) -> LocalContainment {
+    let (Some(outer), Some(inner)) = (local_identity(outer), local_identity(inner)) else {
+        return LocalContainment::NotLocal;
+    };
+    let lower = |p: &std::path::Path| std::path::PathBuf::from(p.to_string_lossy().to_lowercase());
+    let relative = inner
+        .strip_prefix(&outer)
+        .map(std::path::Path::to_path_buf)
+        .or_else(|_| {
+            lower(&inner)
+                .strip_prefix(lower(&outer))
+                .map(std::path::Path::to_path_buf)
+        });
+    match relative {
+        Ok(relative) => LocalContainment::Inside(
+            relative
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                .collect(),
+        ),
+        Err(_) => LocalContainment::Outside(inner),
+    }
+}
