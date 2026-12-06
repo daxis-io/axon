@@ -347,6 +347,21 @@ async fn run(
     deadline: Deadline,
     metrics: &mut LeafMetricsV1,
 ) -> Result<LeafPayloadV2> {
+    run_held(task, semantics, io, clock, deadline, metrics)
+        .await
+        .map(|(payload, _)| payload)
+}
+
+/// [`run`], also returning the bytes still charged for state when the scan finished (the
+/// aggregation state that the payload now holds).
+async fn run_held(
+    task: &ScanTaskV2,
+    semantics: Semantics,
+    io: &dyn RangeReader,
+    clock: &dyn Clock,
+    deadline: Deadline,
+    metrics: &mut LeafMetricsV1,
+) -> Result<(LeafPayloadV2, u64)> {
     let plan = plan::compile(task, semantics)?;
     let mut ctx = Ctx {
         io,
@@ -382,11 +397,12 @@ async fn run(
     // Version 2 finalization (distinct-set sorting, routing) runs under the deadline; version 1
     // keeps its original check points.
     let deadline = ctx.deadline;
+    let held = ctx.held();
     let mut check = || match semantics {
         Semantics::V1 => Ok(()),
         Semantics::V2 => deadline.check(clock),
     };
-    sink.finish(&mut check)
+    sink.finish(&mut check).map(|payload| (payload, held))
 }
 
 async fn read_metadata(ctx: &mut Ctx<'_>, location: &str, size: u64) -> Result<ParquetMetaData> {
@@ -1317,6 +1333,91 @@ pub(crate) async fn run_export(
         export.encoder = e.encoder.stats();
     }
     result
+}
+
+/// Runs a validated version 3 aggregate-state exchange scan: the version 2 partial aggregation
+/// ([`run`]: the same pipeline, caps and `axon-key-hash-v1` routing as `execute_task_v2`), then
+/// the bounded state sink writes each partition's groups as `axon-agg-state-v1` parts, lowest
+/// partition first. Checks the aggregate-state fingerprint against the sink's before any I/O.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_agg_exchange(
+    task: &ScanTaskV2,
+    sink: &SinkSpecV3,
+    writer: &mut dyn PartWriter,
+    io: &dyn RangeReader,
+    clock: &dyn Clock,
+    deadline: Deadline,
+    options: ExportOptions,
+    metrics: &mut LeafMetricsV1,
+    export: &mut ExportMetrics,
+) -> Result<()> {
+    use axon_scan_task::v3::PartitionSchemeV3;
+    let spec = crate::export::agg_state::agg_state_spec(task)?;
+    let fingerprint = spec.fingerprint();
+    if fingerprint != sink.schema_fingerprint {
+        return Err(LeafError::invalid(format!(
+            "the scan's aggregate-state fingerprint is {fingerprint}, the sink expects {}",
+            sink.schema_fingerprint
+        )));
+    }
+    let num_partitions =
+        match (&sink.partitioning.scheme, task.output_partitioning) {
+            (PartitionSchemeV3::Single, None) => 1,
+            (PartitionSchemeV3::Hash { num_partitions, .. }, Some(p))
+                if p.num_partitions == *num_partitions =>
+            {
+                *num_partitions
+            }
+            _ => return Err(LeafError::invalid(
+                "an aggregate-state sink is single (unpartitioned) or the scan's hash partitioning",
+            )),
+        };
+    let mut state = crate::export::agg_state::StateSink::new(
+        writer,
+        clock,
+        deadline,
+        fingerprint,
+        num_partitions,
+        task.limits.max_buffered_bytes,
+        sink,
+        options,
+    )?;
+    export.sink_budget = (task.limits.max_buffered_bytes / 2)
+        .min(options.max_sink_bytes.unwrap_or(u64::MAX))
+        .max(2);
+    export.part_target = state.part_target();
+    export.max_part_bytes = state.max_part_bytes();
+    let (payload, held) = run_held(task, Semantics::V2, io, clock, deadline, metrics).await?;
+    let partitions = match payload {
+        LeafPayloadV2::PartitionedAggregates { partitions, .. } => partitions,
+        LeafPayloadV2::PartialAggregates { groups } if groups.is_empty() => Vec::new(),
+        LeafPayloadV2::PartialAggregates { groups } => vec![PartitionV2 {
+            partition: 0,
+            groups,
+        }],
+        LeafPayloadV2::ArrowIpc { .. } => {
+            return Err(LeafError::internal("an aggregate scan produced rows"))
+        }
+    };
+    // The payload holds the aggregation state until each partition is encoded and dropped.
+    state.set_outside(held);
+    let mut result = Ok(());
+    for p in partitions {
+        result = state.write_partition(p.partition, p.groups).await;
+        if result.is_err() {
+            break;
+        }
+    }
+    let stats = state.stats();
+    export.parts = stats.parts;
+    export.rows = stats.groups;
+    export.bytes = stats.bytes;
+    export.encoder.peak_held_bytes = stats.peak_held_bytes;
+    export.encoder.max_part_bytes = stats.max_part_bytes;
+    export.encoder.peak_task_bytes = stats.peak_task_bytes;
+    metrics.peak_buffered_bytes = metrics.peak_buffered_bytes.max(stats.peak_task_bytes);
+    result?;
+    deadline.check(clock)
 }
 
 /// Routes each group to `partition_of(keys, n)`: non-empty partitions in ascending order, each
