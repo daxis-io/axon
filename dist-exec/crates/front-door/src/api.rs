@@ -43,6 +43,11 @@ pub struct InputV1 {
     /// same version).
     #[serde(default)]
     pub snapshot_version: Option<u64>,
+    /// Pack fewer row groups per scan task (projected compressed bytes); only lowers the
+    /// deployment's `TARGET_TASK_BYTES`. A high-cardinality exact `COUNT(DISTINCT)` needs small
+    /// tasks: a task holds every distinct value it reads.
+    #[serde(default)]
+    pub target_task_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

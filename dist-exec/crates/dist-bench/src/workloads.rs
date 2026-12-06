@@ -57,7 +57,10 @@ pub fn matrix() -> Vec<Workload> {
             id: "W3",
             name: "high-cardinality exact distinct (remote reducers, P=8)",
             query: json!({"kind": "aggregate", "spec": {
-                "input": input("fact", &["key", "id"]),
+                // Small scan tasks: each holds the exact distinct set of the ids it reads, and
+                // must fit a Worker's 16 MiB share (1 MiB of projected bytes ≈ 65k ids).
+                "input": {"table": "fact", "projection": ["key", "id"],
+                    "target_task_bytes": 1_048_576},
                 "group_by": ["key"],
                 "aggregates": [{"func": "count_distinct", "column": "id", "alias": "d"},
                     {"func": "count_star", "alias": "n"}],

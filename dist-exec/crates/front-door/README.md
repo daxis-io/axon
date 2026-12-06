@@ -36,9 +36,8 @@ equivalent of "Worker + one Durable Object per execution"): the planner and driv
 Rust (Delta Kernel's default engine, `object_store`, DataFusion-free but tokio-based) and do not
 build for wasm32. The per-execution Durable Object owns what must be per execution and durable
 (the answer, the deadline alarm, the authenticated hop); the coordinator container owns what
-must be global (admission, the spend ledger, STOP polling). One coordinator instance
-(`max_instances = 1`) makes its admission and ledger global; more instances would need the
-ledger moved into a singleton Durable Object (see Limits).
+must be global (admission, STOP polling). One coordinator instance (`max_instances = 1`) makes
+its admission global; the spend ledger is a durable record in the control bucket either way.
 
 **Locally** (`crates/dist-bench/scripts/bench-local.sh`, `e2e-fanout.sh`) there is no container
 runtime: with `LOCAL_CONTAINER_STUBS = "1"` the two Containers classes forward to loopback
@@ -117,13 +116,17 @@ rates are **editable inputs, not truths** (the file says where they came from; a
 them before the hosted phase). The estimate is checked against the per-execution caps of the
 spend-guard file (`config/spend-guard.{local,hosted}.json`; a request's `budget` may only lower
 them) — **USD is checked at its worst case** (every retry used) — and then reserved against the
-global ledger (USD, scan bytes, executions per window). Only then does the query wait for
+global ledger (USD, scan bytes, executions per window). The ledger is **durable**: one record,
+`<authorized root>_ops/ledger.json` (in the control bucket), updated by compare-and-swap like
+the commit protocol's records, so a restarted (or second) coordinator continues the same window;
+an invalid or unreadable record refuses everything (`503 ledger_unavailable`). Only then does the query wait for
 admission; a query refused at admission is refunded. `POST /v1/estimates` answers the estimate
 and the check without admitting anything (the scorecard's client-side spend cap uses it).
 
 ## STOP (kill switch)
 
-One record: `<OUTPUT_URI_PREFIX>_ops/stop.json` (`axon_object_commit::ops`). Its presence means
+One record: `<OUTPUT_URI_PREFIX>_ops/stop.json` (`axon_object_commit::ops`), in the control
+bucket when control records are split from data (below). Its presence means
 stopped; every reader fails closed (unreadable or invalid counts as stopped). `_ops/` is a
 reserved segment no sink can write, so executors can read but never clear it.
 
@@ -139,13 +142,27 @@ reserved segment no sink can write, so executors can read but never clear it.
 - Rehearsed locally by `bench-local.sh` (see the dry-run report) and tested in
   `tests/front_door.rs`.
 
+## Control records apart from data
+
+With `CONTROL_BUCKET` set (`CONTROL_AWS_*`, each falling back to `OUTPUT_AWS_*`), every key with
+a `_control` or `_ops` segment — the commit protocol's execution, stage, seal and fence records,
+the STOP record and the ledger — lives in that bucket under the same key
+(`axon_object_commit::SplitStore`), and the executors' data (parts, manifest pages, receipts)
+in the exchange bucket. The native executor takes the same setting (it reads seals and STOP
+there; it never writes control records), and the Workers read STOP through a `CONTROL` binding.
+The hosted names are `axon-dist-bench-fixtures` (tables, read-only for executors),
+`axon-dist-bench-exchange` (exchange and results; a lifecycle rule expires abandoned attempts)
+and `axon-dist-bench-control`; the local dry run uses the same three names on local R2.
+
 ## Hosted mode guard
 
 Any configuration that reaches beyond loopback endpoints and local stores is **hosted**, and every
 command (`serve`, `stop`, `resume`, `status`) refuses it unless **all** of these are present:
-`--allow-hosted`, `--hosted-target cloudflare|aws-vm`, `--spend-cap-usd` (positive),
-`--stop-owner`, `--bucket-allowlist` covering every bucket in use, and the account id in the
-environment (`CLOUDFLARE_ACCOUNT_ID` / `AWS_ACCOUNT_ID`, well-formed). A refusal lists every
+`--allow-hosted`, `--hosted-target cloudflare|aws-vm`, `--spend-cap-usd` (default **$50**,
+overridable, must be positive; it also caps the coordinator's global ledger), `--stop-owner`
+(free text, recorded in `/v1/metrics` and the scorecard), `--bucket-allowlist` covering every
+bucket in use, and the account id in the environment (`CLOUDFLARE_ACCOUNT_ID` /
+`AWS_ACCOUNT_ID`, well-formed). A refusal lists every
 missing guard and prints no secret or account id (`tests/hosted_refusal.rs`). The hosted path is
 not exercised in this PR.
 
@@ -169,18 +186,26 @@ executors: results go to `<root>x/<execution>/`, the STOP record to `<root>_ops/
   no route or DNS (`workers_dev = false`). `tests/hosted_config.rs` lints them (no ids or keys,
   placeholder buckets and URIs, classes consistent with bindings, migrations and exports, images
   present, `max_instances` ≤ 4).
+- Containers: `scheduling_policy = "default"` (fixed for the comparison: the
+  application-managed policy that honours `max_instances`), `instance_type = "standard-1"` for the
+  coordinator (1/2 vCPU, 4 GiB RAM, 8 GB disk; `max_instances = 1`) and `"standard-2"` for the
+  native executors (1 vCPU, 6 GiB RAM, 12 GB disk; `max_instances = 2`, equal to
+  `NATIVE_INSTANCES`), and a 60 s inactivity timeout (`setInactivityTimeout`; an alarm destroys
+  an idle container as a backstop) so idle instances scale to zero.
 - Images: `Dockerfile` (coordinator) and `../native-executor/Dockerfile`, base images pinned by
-  digest, non-root users, no secret baked in (`tests/hosted_config.rs` checks all three). Build
-  (not run in this PR), from `dist-exec/`: `docker build -f crates/front-door/Dockerfile .` and
-  `docker build -f crates/native-executor/Dockerfile .`; `wrangler deploy` builds them itself from
-  the `[[containers]]` entries.
+  digest, non-root users, no secret baked in (`tests/hosted_config.rs`). They are **never built
+  on the deploying machine**: `.github/workflows/dist-exec-images.yml` builds both on a pushed
+  `dist-images/*` tag (ubuntu-24.04 x64, buildx `--platform linux/amd64`) and pushes
+  `ghcr.io/daxis-io/axon-{native-executor,front-door}:<sha>` with the built-in `GITHUB_TOKEN`
+  (no Cloudflare credential in GitHub); `scripts/publish-images-to-cloudflare.sh` (guarded)
+  copies each **by digest** to `registry.cloudflare.com/<account>/…:<tag>` with `crane`,
+  verifies the digest and writes a receipt; the hosted config's `image =` values are the
+  receipt's registry references (`tests/images.rs` lints the workflow and the script).
 
 ## Limits
 
-- One coordinator instance: its admission and ledger are global only while there is one
-  (`max_instances = 1`). The ledger is in memory: a restarted coordinator starts a new window
-  (each execution's own caps still hold). Moving the ledger into a singleton Durable Object (or a
-  CAS record beside the STOP record) is the follow-up for more instances.
+- One coordinator instance: its admission is global only while there is one
+  (`max_instances = 1`); the ledger is durable and shared regardless.
 - Planning runs before admission, bounded by `MAX_PLANNING`; it reads the Delta log and footers
   (billable GETs) even for a query the budget then refuses.
 - The estimate model is linear and its throughput inputs are assumptions; the scorecard measures

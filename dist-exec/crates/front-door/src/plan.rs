@@ -198,7 +198,11 @@ fn request(
             max_distinct_values: defaults.max_distinct_values,
         },
         output_partitions: None,
-        target_task_bytes: defaults.target_task_bytes,
+        target_task_bytes: input
+            .target_task_bytes
+            .map_or(defaults.target_task_bytes, |t| {
+                t.clamp(1, defaults.target_task_bytes)
+            }),
     })
 }
 
@@ -441,6 +445,27 @@ mod tests {
         ] {
             assert!(Catalog::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_input_may_only_lower_the_task_packing() {
+        let defaults = PlanDefaults::default();
+        let input = |target: Option<u64>| InputV1 {
+            table: "fact".into(),
+            projection: vec!["id".into()],
+            predicate: vec![],
+            snapshot_version: None,
+            target_task_bytes: target,
+        };
+        let packing = |target| {
+            request("q", &input(target), &defaults, 1_000)
+                .unwrap()
+                .target_task_bytes
+        };
+        assert_eq!(packing(None), defaults.target_task_bytes);
+        assert_eq!(packing(Some(1 << 20)), 1 << 20);
+        assert_eq!(packing(Some(1 << 40)), defaults.target_task_bytes);
+        assert_eq!(packing(Some(0)), 1);
     }
 
     #[test]
