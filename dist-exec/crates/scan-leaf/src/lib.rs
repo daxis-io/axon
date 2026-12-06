@@ -14,6 +14,7 @@ mod clock;
 mod dv;
 mod error;
 mod exec;
+pub mod export;
 mod filter;
 mod io;
 #[cfg(feature = "native")]
@@ -28,7 +29,10 @@ pub use exec::{
     execute, execute_task, execute_task_v2, BATCH_ROWS, COALESCE_MAX_GAP, COALESCE_MAX_LEN,
     FETCH_CONCURRENCY, FOOTER_PREFETCH,
 };
+pub use export::{
+    execute_scan_to_objects, ExportMetrics, ExportOptions, ExportOutcome, TaskRejectedV3,
+};
 pub use io::{Bytes, IoError, MaybeSendSync, MemoryRangeReader, RangeFuture, RangeReader};
 #[cfg(feature = "native")]
-pub use native::{ObjectStoreRangeReader, SystemClock};
+pub use native::{EpochClock, ObjectStoreRangeReader, SystemClock};
 pub use plan::SUPPORTED_READER_FEATURES;

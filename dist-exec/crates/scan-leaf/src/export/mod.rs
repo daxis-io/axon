@@ -1,0 +1,232 @@
+//! Contract version 3 `ScanToObjects` with a Parquet export sink.
+//!
+//! [`execute_scan_to_objects`] runs the embedded version 2 scan through the same pipeline as
+//! [`crate::execute_task_v2`] (footer, deletion vector, row-group decode, logical
+//! reconstruction, residual filter) and puts a bounded sink **after** all of it: the
+//! [`encoder::Encoder`] routes rows by the sink's partitioning (`Single`, `Columns` with typed
+//! partition values, or `Hash` with `axon-key-hash-v1`), encodes standalone Parquet parts of up to
+//! `part_target_bytes` under one byte budget shared by every open writer, and hands each part to
+//! a [`PartWriter`], which creates it under the invocation's prefix. After the last part the
+//! writer creates the manifest's last page and the completion receipt. The result carries only
+//! the receipt reference ([`TaskResultV3`]), never rows.
+//!
+//! Memory: the encoder holds at most `min(scan.limits.max_buffered_bytes / 2, sink cap)` bytes
+//! (open writers plus the partition index, plus one slice of overshoot), and those bytes count
+//! toward the scan's `max_buffered_bytes` like aggregation state, so the decoder's fetches see
+//! them. A finished part is written before more rows are encoded.
+//!
+//! Time: `deadline_at_ms` is absolute, so the [`Clock`] passed here must read milliseconds since
+//! the Unix epoch (the Worker's `Date.now()`, [`crate::EpochClock`] natively). The task's budget
+//! is the smaller of `scan.limits.deadline_ms` and what remains until `deadline_at_ms`; it is
+//! checked through the scan, before every part write and before the receipt.
+mod commit;
+pub mod encoder;
+pub mod inspect;
+pub mod schema;
+
+use arrow_schema::SchemaRef;
+use axon_object_commit::CommitStore;
+use axon_scan_task::v3::{
+    OutputKindV3, OutputRootV3, PartitionSchemeV3, SinkSpecV3, TaskEnvelopeV3, TaskKindV3,
+    TaskOutputV3, TaskResultV3, ValidationErrorV3, CONTRACT_VERSION_V3,
+};
+use axon_scan_task::{LeafErrorV1, LeafMetricsV1, ScanTaskV2};
+
+pub use commit::ParquetPartInspector;
+pub use encoder::{EncoderStats, ReadyPart};
+pub use inspect::{decode_part, inspect_part, scalar_column, PartSchema};
+pub use schema::{canonical_schema, schema_fingerprint};
+
+use crate::agg::Semantics;
+use crate::clock::{Clock, Deadline};
+use crate::error::{LeafError, Result};
+use crate::io::{MaybeSendSync, RangeReader};
+use crate::plan::{self, Output};
+
+/// The default part target of a Worker leaf (R2 Worker PUTs need a known length, so a part is
+/// one buffered PUT).
+pub const DEFAULT_PART_TARGET_BYTES_WORKER: u64 = 4 << 20;
+/// The default part target of a native executor.
+pub const DEFAULT_PART_TARGET_BYTES_NATIVE: u64 = 32 << 20;
+
+/// Future returned by [`PartWriter::write_part`]: `Send` on native targets, `?Send` on wasm32.
+#[cfg(not(target_arch = "wasm32"))]
+pub type WriteFuture<'a, T> = futures::future::BoxFuture<'a, Result<T, LeafError>>;
+/// Future returned by [`PartWriter::write_part`]: `Send` on native targets, `?Send` on wasm32.
+#[cfg(target_arch = "wasm32")]
+pub type WriteFuture<'a, T> = futures::future::LocalBoxFuture<'a, Result<T, LeafError>>;
+
+/// Where finished parts go. The scan loop and the encoder only see this trait; the commit
+/// protocol's writer is behind it (`commit.rs`).
+pub trait PartWriter: MaybeSendSync {
+    fn write_part(&mut self, part: ReadyPart) -> WriteFuture<'_, ()>;
+}
+
+/// Executor-side bounds on top of the task's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ExportOptions {
+    /// Caps the sink's byte budget below `max_buffered_bytes / 2`.
+    pub max_sink_bytes: Option<u64>,
+}
+
+/// What one export invocation did. Not part of the contract: executors report it out of band
+/// (HTTP headers) for qualification.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportMetrics {
+    pub scan: Option<LeafMetricsV1>,
+    pub parts: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    /// The encoder's byte budget and effective part target.
+    pub sink_budget: u64,
+    pub part_target: u64,
+    pub encoder: EncoderStats,
+}
+
+/// A version 3 export and its out-of-band metrics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportOutcome {
+    pub result: TaskResultV3,
+    pub metrics: ExportMetrics,
+}
+
+/// The task's identity cannot be echoed in a valid [`TaskResultV3`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskRejectedV3 {
+    UnsupportedVersion(u32),
+    InvalidIdentity(ValidationErrorV3),
+}
+
+impl std::fmt::Display for TaskRejectedV3 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TaskRejectedV3::UnsupportedVersion(v) => write!(f, "unsupported contract version {v}"),
+            TaskRejectedV3::InvalidIdentity(e) => write!(f, "invalid task identity: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for TaskRejectedV3 {}
+
+/// The output schema a version 2 row scan produces (projection order, logical types).
+pub fn output_schema(scan: &ScanTaskV2) -> Result<SchemaRef> {
+    match plan::compile(scan, Semantics::V2)?.output {
+        Output::Rows { schema, .. } => Ok(schema),
+        Output::Aggregate(_) => Err(LeafError::invalid(
+            "an export writes rows, not partial aggregates",
+        )),
+    }
+}
+
+/// The columns a sink's partitioning moves out of part files: column partitioning's columns.
+pub fn moved_columns(sink: &SinkSpecV3) -> Vec<String> {
+    match &sink.partitioning.scheme {
+        PartitionSchemeV3::Columns { columns } => columns.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// The schema fingerprint an export of `scan` through `sink`'s partitioning writes.
+pub fn export_fingerprint(scan: &ScanTaskV2, sink: &SinkSpecV3) -> Result<String> {
+    schema_fingerprint(output_schema(scan)?.fields(), &moved_columns(sink))
+}
+
+/// Executes one version 3 `ScanToObjects` task with a Parquet export sink.
+///
+/// Returns `Err` only when the identity cannot be echoed (wrong version or an invalid identity);
+/// every other failure is a typed `LeafErrorV1` in the result. Parts and the receipt are created
+/// in `store` under the sink's output root, which must lie inside `authorized`.
+pub async fn execute_scan_to_objects(
+    task: &TaskEnvelopeV3,
+    io: &dyn RangeReader,
+    store: &dyn CommitStore,
+    authorized: &OutputRootV3,
+    clock: &dyn Clock,
+    options: ExportOptions,
+) -> std::result::Result<ExportOutcome, TaskRejectedV3> {
+    if task.contract_version != CONTRACT_VERSION_V3 {
+        return Err(TaskRejectedV3::UnsupportedVersion(task.contract_version));
+    }
+    task.identity
+        .validate()
+        .map_err(TaskRejectedV3::InvalidIdentity)?;
+    let now = clock.now_ms();
+    let mut budget = task.deadline_at_ms.saturating_sub(now);
+    if let TaskKindV3::ScanToObjects { scan, .. } = &task.task {
+        budget = budget.min(scan.limits.deadline_ms);
+    }
+    let deadline = Deadline::start(clock, budget);
+    let mut metrics = ExportMetrics::default();
+    let outcome = run(
+        task,
+        io,
+        store,
+        authorized,
+        clock,
+        deadline,
+        options,
+        &mut metrics,
+    )
+    .await;
+    let mut result = TaskResultV3 {
+        contract_version: CONTRACT_VERSION_V3,
+        identity: task.identity.clone(),
+        outcome: outcome
+            .map(|receipt| TaskOutputV3::ObjectsWritten { receipt })
+            .map_err(LeafErrorV1::from),
+    };
+    if let Err(e) = result.validate_for(task) {
+        if result.outcome.is_ok() {
+            result.outcome =
+                Err(LeafError::internal(format!("produced an invalid result: {e}")).into());
+        }
+    }
+    Ok(ExportOutcome { result, metrics })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    task: &TaskEnvelopeV3,
+    io: &dyn RangeReader,
+    store: &dyn CommitStore,
+    authorized: &OutputRootV3,
+    clock: &dyn Clock,
+    deadline: Deadline,
+    options: ExportOptions,
+    metrics: &mut ExportMetrics,
+) -> Result<axon_scan_task::v3::CompletionReceiptRefV3> {
+    deadline.check(clock)?;
+    task.validate()
+        .map_err(|e| LeafError::invalid(e.to_string()))?;
+    let (scan, sink) = match &task.task {
+        TaskKindV3::ScanToObjects { scan, sink } => (scan.as_ref(), sink),
+        TaskKindV3::RunPartition { .. } => {
+            return Err(LeafError::unsupported(
+                "RunPartition operators are not supported by this executor yet",
+            ))
+        }
+    };
+    if sink.output != OutputKindV3::ParquetExport {
+        return Err(LeafError::unsupported(
+            "only Parquet export sinks are supported by this executor",
+        ));
+    }
+    let mut writer = commit::CommitWriter::open(store, task, authorized)?;
+    let mut leaf = crate::exec::empty_metrics();
+    let stats = crate::exec::run_export(
+        scan,
+        sink,
+        &mut writer,
+        io,
+        clock,
+        deadline,
+        options,
+        &mut leaf,
+        metrics,
+    )
+    .await;
+    metrics.scan = Some(leaf);
+    stats?;
+    deadline.check(clock)?;
+    writer.finish().await
+}

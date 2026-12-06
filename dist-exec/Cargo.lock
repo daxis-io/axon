@@ -544,6 +544,7 @@ dependencies = [
  "arrow-ord",
  "arrow-schema",
  "arrow-select",
+ "axon-object-commit",
  "axon-scan-leaf",
  "axon-scan-task",
  "base64",
@@ -556,6 +557,7 @@ dependencies = [
  "parquet",
  "roaring",
  "serde_json",
+ "sha2",
  "tokio",
  "uuid",
 ]

@@ -1,0 +1,553 @@
+//! The bounded Parquet encoder of the version 3 export sink.
+//!
+//! It receives the scan's filtered logical rows (after deletion vectors, logical reconstruction
+//! and the residual filter), routes them by the sink's partitioning and encodes each output
+//! partition with its own `ArrowWriter` into memory. All open writers share **one** byte budget:
+//! before a slice of rows is encoded, the encoder closes the largest open writer while the slice
+//! would take the held bytes past the writers' half of the budget, and it closes the least
+//! recently written writer when a new partition would exceed `max_open_partitions`. A writer
+//! that reaches the part target (at most the writers' half) is closed too. Closing copies a
+//! writer's buffered pages into one output buffer, so a close briefly needs up to the part's size
+//! again: that transient is what the other half of the budget is for. A closed writer becomes a
+//! [`ReadyPart`] that the caller writes to the store before more rows are encoded, so at most one
+//! finished part is held at a time.
+//!
+//! Held bytes per open writer are `memory_size()` (buffered pages and encoder state) plus the
+//! capacity of its output buffer; the encoder records the peak, including closes. A part is one
+//! standalone Parquet file (one row group, plain encoding, 64 KiB Snappy pages, the Arrow schema
+//! and the export schema metadata embedded), with no Delta transaction and no global order.
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array};
+use arrow_schema::{Field, Schema, SchemaRef};
+use axon_scan_task::key_hash::encode_key;
+use axon_scan_task::partition_of;
+use axon_scan_task::v3::{PartitionSchemeV3, PartitioningSpecV3};
+use axon_scan_task::ScalarV1;
+use bytes::Bytes;
+use parquet::arrow::{encode_arrow_schema, ArrowWriter};
+use parquet::basic::Compression;
+use parquet::file::metadata::KeyValue;
+use parquet::file::properties::WriterProperties;
+
+use crate::agg::KeyReader;
+use crate::error::{LeafError, Result};
+
+/// Part metadata key: the sink's schema fingerprint.
+pub const META_SCHEMA_FINGERPRINT: &str = "axon.schema_fingerprint";
+/// Part metadata key: the full output schema (Arrow IPC, base64, as `ARROW:schema`).
+pub const META_OUTPUT_SCHEMA: &str = "axon.output_schema";
+/// Part metadata key: the partition columns moved out of the part file (a JSON string array).
+pub const META_PARTITION_COLUMNS: &str = "axon.partition_columns";
+
+/// Charged per distinct column-partition value tuple the encoder indexes (plus its encoding).
+pub const PARTITION_INDEX_BYTES: u64 = 64;
+/// Slack reserved for the footer when a part's buffer is sized before closing.
+const FOOTER_SLACK: usize = 64 * 1024;
+/// A slice of rows is at most this fraction of the budget (by Arrow memory), so one write
+/// overshoots the budget by at most that much.
+const SLICE_FRACTION: u64 = 16;
+/// Uncompressed page buffers are flushed (compressed) at this size, so each column of an open
+/// writer holds at most one small uncompressed page.
+pub const DATA_PAGE_BYTES: usize = 64 * 1024;
+
+/// The limits one encoder runs under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderLimits {
+    /// The sink's byte budget: open writers and the partition index share half of it, and the
+    /// other half covers closing one part.
+    pub budget: u64,
+    /// Close a writer once it holds at least this many bytes (capped at half the budget).
+    pub part_target: u64,
+    pub max_open_partitions: usize,
+    pub max_parts: u64,
+    pub max_bytes: u64,
+}
+
+/// A finished part, ready to be written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadyPart {
+    pub partition: u32,
+    pub partition_values: Option<Vec<ScalarV1>>,
+    pub rows: u64,
+    pub bytes: Bytes,
+}
+
+/// What the encoder did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EncoderStats {
+    /// The most bytes held at once: open writers, the partition index and the part being closed.
+    pub peak_held_bytes: u64,
+    /// The largest part.
+    pub max_part_bytes: u64,
+    /// Parts closed early because the shared budget was full.
+    pub budget_flushes: u64,
+    /// Parts closed early because `max_open_partitions` writers were open.
+    pub open_partition_flushes: u64,
+    /// The most writers open at once.
+    pub peak_open_partitions: u64,
+}
+
+enum Router {
+    Single,
+    Hash {
+        columns: Vec<usize>,
+        partitions: u32,
+    },
+    Columns {
+        columns: Vec<usize>,
+        ordinals: HashMap<Vec<u8>, u32>,
+        values: Vec<Vec<ScalarV1>>,
+    },
+}
+
+struct Open {
+    partition: u32,
+    writer: ArrowWriter<Vec<u8>>,
+    rows: u64,
+    held: u64,
+    /// Write sequence of the last write, for picking a writer to close.
+    touched: u64,
+}
+
+impl Open {
+    fn measure(&mut self) -> u64 {
+        self.held = (self.writer.memory_size() + self.writer.inner().capacity()) as u64;
+        self.held
+    }
+}
+
+pub struct Encoder {
+    /// Output schema columns written to part files (indices into the output schema).
+    file_columns: Vec<usize>,
+    file_schema: SchemaRef,
+    router: Router,
+    props: WriterProperties,
+    limits: EncoderLimits,
+    open: Vec<Open>,
+    index_bytes: u64,
+    parts: u64,
+    bytes: u64,
+    writes: u64,
+    stats: EncoderStats,
+}
+
+impl Encoder {
+    /// An encoder for rows of `output` (the scan's projected schema) under `partitioning`.
+    /// Column partitioning moves its columns out of the part files (Delta style: their values
+    /// travel in the manifest), so `file_schema` is `output` without them.
+    pub fn new(
+        output: &SchemaRef,
+        partitioning: &PartitioningSpecV3,
+        schema_fingerprint: &str,
+        limits: EncoderLimits,
+    ) -> Result<Self> {
+        let index = |name: &String| {
+            output.index_of(name).map_err(|_| {
+                LeafError::invalid(format!("partition column {name} is not projected"))
+            })
+        };
+        let (router, moved) = match &partitioning.scheme {
+            PartitionSchemeV3::Single => (Router::Single, Vec::new()),
+            PartitionSchemeV3::Hash {
+                columns,
+                num_partitions,
+                ..
+            } => (
+                Router::Hash {
+                    columns: columns.iter().map(index).collect::<Result<_>>()?,
+                    partitions: *num_partitions,
+                },
+                Vec::new(),
+            ),
+            PartitionSchemeV3::Columns { columns } => {
+                let idx = columns.iter().map(index).collect::<Result<Vec<_>>>()?;
+                (
+                    Router::Columns {
+                        columns: idx.clone(),
+                        ordinals: HashMap::new(),
+                        values: Vec::new(),
+                    },
+                    idx,
+                )
+            }
+        };
+        // Key columns must have a key type; column partitions must also round-trip exactly.
+        if let Router::Hash { columns, .. } | Router::Columns { columns, .. } = &router {
+            let probe: Vec<ArrayRef> = columns
+                .iter()
+                .map(|c| arrow_array::new_empty_array(output.field(*c).data_type()))
+                .collect();
+            let keys = KeyReader::new(&probe)?;
+            if matches!(router, Router::Columns { .. }) && keys.has_float() {
+                return Err(LeafError::unsupported(
+                    "column partitioning by a float column (its values do not round-trip as \
+                     partition keys)",
+                ));
+            }
+        }
+        let file_columns: Vec<usize> = (0..output.fields().len())
+            .filter(|i| !moved.contains(i))
+            .collect();
+        let file_schema = Arc::new(Schema::new(
+            file_columns
+                .iter()
+                .map(|i| output.field(*i).clone())
+                .collect::<Vec<Field>>(),
+        ));
+        let partition_columns: Vec<String> = moved
+            .iter()
+            .map(|i| output.field(*i).name().clone())
+            .collect();
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            // Dictionary encoders hold far more than they emit (measured on parquet 60: 9.9 MB
+            // held for 3.2 MB of encoded pages at 100k rows, and a 148 KB floor for three
+            // columns); plain pages keep a writer's memory at about its part's size, so the
+            // part target and the shared budget bound memory.
+            .set_dictionary_enabled(false)
+            .set_data_page_size_limit(DATA_PAGE_BYTES)
+            // One row group per part: row groups are flushed only when a part closes, so the
+            // output buffer is sized once.
+            .set_max_row_group_row_count(None)
+            .set_max_row_group_bytes(None)
+            .set_created_by("axon-scan-leaf export".into())
+            .set_key_value_metadata(Some(vec![
+                KeyValue::new(
+                    META_SCHEMA_FINGERPRINT.into(),
+                    schema_fingerprint.to_string(),
+                ),
+                KeyValue::new(META_OUTPUT_SCHEMA.into(), encode_arrow_schema(output)),
+                KeyValue::new(
+                    META_PARTITION_COLUMNS.into(),
+                    serde_json::to_string(&partition_columns)
+                        .map_err(|e| LeafError::internal(format!("partition columns: {e}")))?,
+                ),
+            ]))
+            .build();
+        if limits.budget < 2 || limits.part_target == 0 || limits.max_open_partitions == 0 {
+            return Err(LeafError::invalid("export sink limits must be positive"));
+        }
+        let limits = EncoderLimits {
+            part_target: limits.part_target.min(limits.budget / 2),
+            ..limits
+        };
+        Ok(Self {
+            file_columns,
+            file_schema,
+            router,
+            props,
+            limits,
+            open: Vec::new(),
+            index_bytes: 0,
+            parts: 0,
+            bytes: 0,
+            writes: 0,
+            stats: EncoderStats::default(),
+        })
+    }
+
+    pub fn file_schema(&self) -> &SchemaRef {
+        &self.file_schema
+    }
+
+    pub fn stats(&self) -> EncoderStats {
+        self.stats
+    }
+
+    /// The effective part target (at most half the budget).
+    pub fn part_target(&self) -> u64 {
+        self.limits.part_target
+    }
+
+    /// The bytes open writers may hold together: half the budget.
+    fn writer_budget(&self) -> u64 {
+        self.limits.budget / 2
+    }
+
+    /// Bytes held now: open writers plus the column-partition index.
+    pub fn held(&self) -> u64 {
+        self.open
+            .iter()
+            .map(|o| o.held)
+            .sum::<u64>()
+            .saturating_add(self.index_bytes)
+    }
+
+    fn note(&mut self, extra: u64) {
+        let held = self.held().saturating_add(extra);
+        self.stats.peak_held_bytes = self.stats.peak_held_bytes.max(held);
+    }
+
+    /// Splits `rows` (in output-schema order) into `(partition, file rows)` pieces, in ascending
+    /// partition order for hash partitioning and first-seen order for column partitioning.
+    pub fn route(&mut self, rows: &RecordBatch) -> Result<Vec<(u32, RecordBatch)>> {
+        let n = rows.num_rows();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let assignment: Vec<u32> = match &mut self.router {
+            Router::Single => return Ok(vec![(0, self.file_rows(rows)?)]),
+            Router::Hash {
+                columns,
+                partitions,
+            } => {
+                let arrays: Vec<ArrayRef> =
+                    columns.iter().map(|c| rows.column(*c).clone()).collect();
+                let keys = KeyReader::new(&arrays)?;
+                (0..n)
+                    .map(|row| partition_of(&keys.key(row), *partitions))
+                    .collect()
+            }
+            Router::Columns {
+                columns,
+                ordinals,
+                values,
+            } => {
+                let arrays: Vec<ArrayRef> =
+                    columns.iter().map(|c| rows.column(*c).clone()).collect();
+                let keys = KeyReader::new(&arrays)?;
+                let mut out = Vec::with_capacity(n);
+                let mut encoded = Vec::new();
+                for row in 0..n {
+                    let key = keys.key(row);
+                    encoded.clear();
+                    encode_key(&key, &mut encoded);
+                    let ordinal = match ordinals.get(&encoded) {
+                        Some(o) => *o,
+                        None => {
+                            let o = u32::try_from(values.len()).map_err(|_| {
+                                LeafError::limit("more than 2^32 column partitions")
+                            })?;
+                            if u64::from(o) >= self.limits.max_parts {
+                                return Err(LeafError::limit(format!(
+                                    "{} distinct partition values need more than max_parts {} \
+                                     parts",
+                                    u64::from(o) + 1,
+                                    self.limits.max_parts
+                                )));
+                            }
+                            self.index_bytes = self.index_bytes.saturating_add(
+                                PARTITION_INDEX_BYTES.saturating_add(encoded.len() as u64 * 2),
+                            );
+                            ordinals.insert(encoded.clone(), o);
+                            values.push(key);
+                            o
+                        }
+                    };
+                    out.push(ordinal);
+                }
+                out
+            }
+        };
+        self.note(0);
+        let first = assignment[0];
+        if assignment.iter().all(|p| *p == first) {
+            return Ok(vec![(first, self.file_rows(rows)?)]);
+        }
+        let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
+        let mut slot: HashMap<u32, usize> = HashMap::new();
+        for (row, p) in assignment.iter().enumerate() {
+            let i = *slot.entry(*p).or_insert_with(|| {
+                groups.push((*p, Vec::new()));
+                groups.len() - 1
+            });
+            groups[i].1.push(row as u32);
+        }
+        if matches!(self.router, Router::Hash { .. }) {
+            groups.sort_by_key(|(p, _)| *p);
+        }
+        let file = self.file_rows(rows)?;
+        groups
+            .into_iter()
+            .map(|(p, idx)| {
+                let idx = UInt32Array::from(idx);
+                Ok((p, arrow_select::take::take_record_batch(&file, &idx)?))
+            })
+            .collect()
+    }
+
+    fn file_rows(&self, rows: &RecordBatch) -> Result<RecordBatch> {
+        Ok(RecordBatch::try_new_with_options(
+            self.file_schema.clone(),
+            self.file_columns
+                .iter()
+                .map(|c| rows.column(*c).clone())
+                .collect(),
+            &RecordBatchOptions::new().with_row_count(Some(rows.num_rows())),
+        )?)
+    }
+
+    /// The partition values of `partition` (column partitioning only).
+    fn values(&self, partition: u32) -> Option<Vec<ScalarV1>> {
+        match &self.router {
+            Router::Columns { values, .. } => values.get(partition as usize).cloned(),
+            _ => None,
+        }
+    }
+
+    /// Slices of `rows` small enough to encode one at a time: each at most `budget /
+    /// SLICE_FRACTION` bytes of Arrow memory, unless a single row is larger.
+    pub fn slices(&self, rows: &RecordBatch) -> Result<Vec<RecordBatch>> {
+        let n = rows.num_rows();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let memory = slice_cost(rows).max(1);
+        let cap = (self.limits.budget / SLICE_FRACTION).max(1);
+        if memory <= cap {
+            return Ok(vec![rows.clone()]);
+        }
+        let per_slice = ((n as u64).saturating_mul(cap) / memory).max(1) as usize;
+        Ok((0..n)
+            .step_by(per_slice)
+            .map(|start| rows.slice(start, per_slice.min(n - start)))
+            .collect())
+    }
+
+    /// Makes room to encode `slice` into `partition`: returns a writer closed to make room (the
+    /// caller writes it and asks again), or `None` when the slice may be written now.
+    pub fn make_room(&mut self, partition: u32, slice: &RecordBatch) -> Result<Option<ReadyPart>> {
+        let is_open = self.open.iter().any(|o| o.partition == partition);
+        if !is_open && self.open.len() >= self.limits.max_open_partitions {
+            // Close the least recently written writer to open this partition.
+            let victim = self
+                .open
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, o)| o.touched)
+                .map(|(i, _)| i)
+                .ok_or_else(|| LeafError::internal("no open writer to close"))?;
+            self.stats.open_partition_flushes += 1;
+            return self.close(victim).map(Some);
+        }
+        let incoming = slice_cost(slice);
+        if self.held().saturating_add(incoming) > self.writer_budget() {
+            let largest = self
+                .open
+                .iter()
+                .enumerate()
+                .filter(|(_, o)| o.rows > 0)
+                .max_by_key(|(_, o)| o.held)
+                .map(|(i, _)| i);
+            if let Some(i) = largest {
+                self.stats.budget_flushes += 1;
+                return self.close(i).map(Some);
+            }
+            if self.held().saturating_add(incoming) > self.writer_budget() {
+                return Err(LeafError::limit(format!(
+                    "encoding {} rows ({incoming} bytes) alone exceeds the export writers' \
+                     budget {} (holding {})",
+                    slice.num_rows(),
+                    self.writer_budget(),
+                    self.held()
+                )));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Encodes `slice` into `partition`; returns the part if the writer reached the part target.
+    pub fn write(&mut self, partition: u32, slice: &RecordBatch) -> Result<Option<ReadyPart>> {
+        if slice.num_rows() == 0 {
+            return Ok(None);
+        }
+        let i = match self.open.iter().position(|o| o.partition == partition) {
+            Some(i) => i,
+            None => {
+                let writer = ArrowWriter::try_new(
+                    Vec::new(),
+                    self.file_schema.clone(),
+                    Some(self.props.clone()),
+                )?;
+                self.open.push(Open {
+                    partition,
+                    writer,
+                    rows: 0,
+                    held: 0,
+                    touched: 0,
+                });
+                self.stats.peak_open_partitions =
+                    self.stats.peak_open_partitions.max(self.open.len() as u64);
+                self.open.len() - 1
+            }
+        };
+        self.writes += 1;
+        let o = &mut self.open[i];
+        o.writer.write(slice)?;
+        o.rows += slice.num_rows() as u64;
+        o.touched = self.writes;
+        let held = o.measure();
+        self.note(0);
+        if held >= self.limits.part_target {
+            return self.close(i).map(Some);
+        }
+        Ok(None)
+    }
+
+    /// Closes the open writer with the lowest partition, if any (call until `None`).
+    pub fn close_next(&mut self) -> Result<Option<ReadyPart>> {
+        let lowest = self
+            .open
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, o)| o.partition)
+            .map(|(i, _)| i);
+        lowest.map(|i| self.close(i)).transpose()
+    }
+
+    fn close(&mut self, i: usize) -> Result<ReadyPart> {
+        let mut open = self.open.remove(i);
+        // Size the output buffer once for the row group and footer: the buffered pages are
+        // copied into it, so this is the close transient.
+        let need = open.writer.in_progress_size().saturating_add(FOOTER_SLACK);
+        open.writer.inner_mut().reserve_exact(need);
+        let reserved = (open.writer.memory_size() + open.writer.inner().capacity()) as u64;
+        self.note(reserved);
+        open.writer.finish()?;
+        // The writer is finished: take its buffer (`into_inner` would finish it again).
+        let buffer = std::mem::take(open.writer.inner_mut());
+        drop(open.writer);
+        let size = buffer.len() as u64;
+        self.note(buffer.capacity() as u64);
+        let parts = self.parts + 1;
+        if parts > self.limits.max_parts {
+            return Err(LeafError::limit(format!(
+                "the export writes more than max_parts {} parts",
+                self.limits.max_parts
+            )));
+        }
+        let bytes = self.bytes.saturating_add(size);
+        if bytes > self.limits.max_bytes {
+            return Err(LeafError::limit(format!(
+                "the export writes more than max_bytes {} bytes",
+                self.limits.max_bytes
+            )));
+        }
+        self.parts = parts;
+        self.bytes = bytes;
+        self.stats.max_part_bytes = self.stats.max_part_bytes.max(size);
+        Ok(ReadyPart {
+            partition: open.partition,
+            partition_values: self.values(open.partition),
+            rows: open.rows,
+            bytes: Bytes::from(buffer),
+        })
+    }
+}
+
+/// The bytes a slice may add to a writer: the Arrow memory its rows occupy (an upper bound for
+/// their encoded pages in practice; dictionary state is measured after the write). Sliced
+/// arrays share their parent's buffers, so only the slice's own range counts.
+pub(crate) fn slice_cost(slice: &RecordBatch) -> u64 {
+    slice
+        .columns()
+        .iter()
+        .map(|c| {
+            let data = c.to_data();
+            data.get_slice_memory_size()
+                .unwrap_or_else(|_| c.get_array_memory_size()) as u64
+        })
+        .sum()
+}

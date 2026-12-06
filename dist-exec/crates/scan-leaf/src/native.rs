@@ -77,3 +77,16 @@ impl Clock for SystemClock {
         self.origin.elapsed().as_millis() as u64
     }
 }
+
+/// The system wall clock in milliseconds since the Unix epoch, for version 3 tasks whose
+/// `deadline_at_ms` is absolute. Native only.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EpochClock;
+
+impl Clock for EpochClock {
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+}

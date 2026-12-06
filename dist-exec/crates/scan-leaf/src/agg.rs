@@ -250,6 +250,45 @@ impl<'a> Col<'a> {
     }
 }
 
+/// Reads row keys from key columns exactly as group keys are read: integers widened to Int64,
+/// floats canonicalised (every NaN is one key, `-0.0` is `0.0`), decimals, strings, binaries,
+/// dates and timestamps as their `ScalarV1`. The version 3 export sink routes rows with it, so a
+/// hash-partitioned export and a hash-partitioned aggregate agree on every key's partition.
+pub(crate) struct KeyReader<'a> {
+    cols: Vec<(Col<'a>, Kind)>,
+}
+
+impl<'a> KeyReader<'a> {
+    pub(crate) fn new(arrays: &'a [ArrayRef]) -> Result<Self> {
+        let cols = arrays
+            .iter()
+            .map(|a| {
+                let k = kind(a.data_type()).ok_or_else(|| {
+                    LeafError::unsupported(format!("partitioning by a {} column", a.data_type()))
+                })?;
+                Ok((Col::new(a)?, k))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { cols })
+    }
+
+    /// True when any key column is a float (whose key canonicalisation is not value-preserving).
+    pub(crate) fn has_float(&self) -> bool {
+        self.cols.iter().any(|(_, k)| *k == Kind::Float)
+    }
+
+    /// Row `row`'s key tuple; nulls are `ScalarV1::Null`.
+    pub(crate) fn key(&self, row: usize) -> Vec<ScalarV1> {
+        self.cols
+            .iter()
+            .map(|(col, k)| match col.get(row) {
+                Some(v) => Val::key(v).to_scalar(k),
+                None => ScalarV1::Null,
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Sum {
     Int(Option<i64>),

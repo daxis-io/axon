@@ -11,6 +11,7 @@ use arrow_array::{
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::SchemaRef;
 use arrow_select::filter::filter as filter_array;
+use axon_scan_task::v3::SinkSpecV3;
 use axon_scan_task::{
     partition_of, ColumnMappingModeV1, FileTaskV1, GroupStateV2, LeafErrorV1, LeafMetricsV1,
     LeafPayloadV1, LeafPayloadV2, LeafResult, LeafResultV1, LeafResultV2, PartitionV2, ScanTask,
@@ -31,6 +32,8 @@ use crate::agg::{Aggregator, Semantics};
 use crate::clock::{Clock, Deadline};
 use crate::dv::{self, DvBounds, DvSource, VERSION_BYTE_COALESCE};
 use crate::error::{LeafError, Result, TaskRejected};
+use crate::export::encoder::{Encoder, EncoderLimits, ReadyPart};
+use crate::export::{moved_columns, schema_fingerprint, ExportMetrics, ExportOptions, PartWriter};
 use crate::filter::keep_mask;
 use crate::io::{coalesce, RangeReader};
 use crate::plan::{self, FilePlan, Output, Plan, Source};
@@ -161,7 +164,7 @@ fn check_identity(
     Ok(())
 }
 
-fn empty_metrics() -> LeafMetricsV1 {
+pub(crate) fn empty_metrics() -> LeafMetricsV1 {
     LeafMetricsV1 {
         rows_read: 0,
         rows_after_dv: 0,
@@ -590,7 +593,7 @@ async fn scan_file(
     plan: &Plan,
     file: &FileTaskV1,
     fp: &FilePlan,
-    sink: &mut Sink,
+    sink: &mut Sink<'_>,
 ) -> Result<()> {
     // An inline DV's text is validated and decoded before the file is touched, so a malformed
     // payload fails without reading it. Its bytes stay charged as retained while the footer is
@@ -725,8 +728,12 @@ async fn scan_file(
                     let n = batch.num_rows() as u64;
                     offset += n;
                     ctx.metrics.rows_read += n;
-                    deleted +=
+                    let (removed, rows) =
                         process_batch(ctx, plan, fp, &layout, batch, start, dv.as_ref(), sink)?;
+                    deleted += removed;
+                    if let (Some(rows), Sink::Export(export)) = (rows, &mut *sink) {
+                        export.push(ctx, rows).await?;
+                    }
                 }
                 DecodeResult::Finished => break,
             }
@@ -778,7 +785,8 @@ fn dv_mask(bitmap: &RoaringTreemap, start: u64, n: u64) -> Option<(BooleanArray,
 }
 
 /// Applies the DV, builds the logical working batch, filters it and feeds the sink. Returns the
-/// number of rows the DV removed.
+/// number of rows the DV removed, and for an export sink the filtered rows, which the caller
+/// encodes and writes asynchronously.
 #[allow(clippy::too_many_arguments)]
 fn process_batch(
     ctx: &mut Ctx<'_>,
@@ -788,8 +796,8 @@ fn process_batch(
     batch: RecordBatch,
     start: u64,
     dv: Option<&RoaringTreemap>,
-    sink: &mut Sink,
-) -> Result<u64> {
+    sink: &mut Sink<'_>,
+) -> Result<(u64, Option<RecordBatch>)> {
     let n = batch.num_rows();
     let keep = dv.and_then(|b| dv_mask(b, start, n as u64));
     let deleted = keep.as_ref().map_or(0, |(_, d)| *d);
@@ -838,6 +846,9 @@ fn process_batch(
         None => work,
     };
     ctx.metrics.rows_after_filter += work.num_rows() as u64;
+    if let Sink::Export(_) = sink {
+        return Ok((deleted, Some(work)));
+    }
     // New groups (version 2) and distinct values are checked against what the buffer budget
     // leaves after retained file bytes before each is inserted.
     sink.set_byte_budget(ctx.limits.max_buffered_bytes.saturating_sub(ctx.retained));
@@ -857,7 +868,7 @@ fn process_batch(
         }
     }
     ctx.deadline.check(ctx.clock)?;
-    Ok(deleted)
+    Ok((deleted, None))
 }
 
 fn materialize(
@@ -908,13 +919,15 @@ fn materialize(
     }
 }
 
-enum Sink {
+enum Sink<'w> {
     Agg {
         agg: Aggregator,
         /// `output_partitioning.num_partitions`, or `None` for one unpartitioned group list.
         partitions: Option<u32>,
     },
     Rows(Box<IpcSink>),
+    /// A version 3 export: rows are encoded into parts and written while the scan runs.
+    Export(Box<ExportSink<'w>>),
 }
 
 /// The IPC byte budget: the largest raw length whose standard padded base64 encoding fits in
@@ -991,7 +1004,7 @@ fn output_error(exceeded: &AtomicBool, max: u64, e: arrow_schema::ArrowError) ->
     }
 }
 
-impl Sink {
+impl Sink<'_> {
     fn set_byte_budget(&mut self, budget: u64) {
         if let Sink::Agg { agg, .. } = self {
             agg.set_byte_budget(budget);
@@ -1002,6 +1015,7 @@ impl Sink {
         match self {
             Sink::Agg { agg, .. } => agg.state_bytes(),
             Sink::Rows(_) => 0,
+            Sink::Export(e) => e.encoder.held(),
         }
     }
 
@@ -1021,6 +1035,7 @@ impl Sink {
                     .write(&out)
                     .map_err(|e| output_error(&s.exceeded, s.max, e))
             }
+            Sink::Export(_) => Err(LeafError::internal("export rows are pushed asynchronously")),
         }
     }
 
@@ -1048,8 +1063,184 @@ impl Sink {
                     base64: base64::engine::general_purpose::STANDARD.encode(bytes),
                 }
             }
+            Sink::Export(_) => {
+                return Err(LeafError::internal("an export sink has no inline payload"))
+            }
         })
     }
+}
+
+/// The version 3 export sink: the bounded encoder and the writer its parts go to.
+struct ExportSink<'w> {
+    encoder: Encoder,
+    /// Working-column indices of the output, in projection order.
+    columns: Vec<usize>,
+    schema: SchemaRef,
+    writer: &'w mut dyn PartWriter,
+    parts: u64,
+    rows: u64,
+    bytes: u64,
+}
+
+impl ExportSink<'_> {
+    /// Encodes filtered working rows, writing every part that closes before encoding more.
+    async fn push(&mut self, ctx: &mut Ctx<'_>, work: RecordBatch) -> Result<()> {
+        if work.num_rows() == 0 {
+            return Ok(());
+        }
+        let rows = RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            self.columns
+                .iter()
+                .map(|c| work.column(*c).clone())
+                .collect(),
+            &RecordBatchOptions::new().with_row_count(Some(work.num_rows())),
+        )?;
+        drop(work);
+        let pieces = self.encoder.route(&rows)?;
+        drop(rows);
+        self.charge(ctx)?;
+        for (partition, piece) in pieces {
+            for slice in self.encoder.slices(&piece)? {
+                while let Some(part) = self.encoder.make_room(partition, &slice)? {
+                    self.emit(ctx, part).await?;
+                }
+                if let Some(part) = self.encoder.write(partition, &slice)? {
+                    self.emit(ctx, part).await?;
+                }
+                self.charge(ctx)?;
+            }
+        }
+        ctx.deadline.check(ctx.clock)
+    }
+
+    /// Writes every still-open partition, lowest partition first, one part at a time.
+    async fn finish(&mut self, ctx: &mut Ctx<'_>) -> Result<()> {
+        while let Some(part) = self.encoder.close_next()? {
+            self.emit(ctx, part).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes one closed part; its bytes stay charged until the write returns.
+    async fn emit(&mut self, ctx: &mut Ctx<'_>, part: ReadyPart) -> Result<()> {
+        ctx.deadline.check(ctx.clock)?;
+        ctx.state = self.encoder.held().saturating_add(part.bytes.len() as u64);
+        ctx.note_buffered(ctx.held());
+        self.parts += 1;
+        self.rows += part.rows;
+        self.bytes += part.bytes.len() as u64;
+        self.writer.write_part(part).await?;
+        self.charge(ctx)
+    }
+
+    /// Charges the encoder's held bytes like task state (every fetch check includes them).
+    fn charge(&self, ctx: &mut Ctx<'_>) -> Result<()> {
+        ctx.state = self.encoder.held();
+        // The encoder's own peak (a part being closed) counts toward the task's peak too.
+        ctx.note_buffered(
+            ctx.retained
+                .saturating_add(self.encoder.stats().peak_held_bytes),
+        );
+        ctx.note_buffered(ctx.held());
+        if ctx.held() > ctx.limits.max_buffered_bytes {
+            return Err(LeafError::limit(format!(
+                "the export sink holds {} bytes (holding {} total), max_buffered_bytes {}",
+                ctx.state,
+                ctx.held(),
+                ctx.limits.max_buffered_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Runs a validated version 3 export scan: the same file pipeline as [`run`], with the bounded
+/// export sink after the residual filter. Checks the output schema against the sink's
+/// fingerprint before any I/O.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_export(
+    task: &ScanTaskV2,
+    sink: &SinkSpecV3,
+    writer: &mut dyn PartWriter,
+    io: &dyn RangeReader,
+    clock: &dyn Clock,
+    deadline: Deadline,
+    options: ExportOptions,
+    metrics: &mut LeafMetricsV1,
+    export: &mut ExportMetrics,
+) -> Result<()> {
+    let plan = plan::compile(task, Semantics::V2)?;
+    let (columns, schema) = match &plan.output {
+        Output::Rows { columns, schema } => (columns.clone(), schema.clone()),
+        Output::Aggregate(_) => {
+            return Err(LeafError::invalid(
+                "a Parquet export writes rows, not partial aggregates",
+            ))
+        }
+    };
+    let fingerprint = schema_fingerprint(schema.fields(), &moved_columns(sink))?;
+    if fingerprint != sink.schema_fingerprint {
+        return Err(LeafError::invalid(format!(
+            "the scan's output schema has fingerprint {fingerprint}, the sink expects {}",
+            sink.schema_fingerprint
+        )));
+    }
+    let budget = (task.limits.max_buffered_bytes / 2)
+        .min(options.max_sink_bytes.unwrap_or(u64::MAX))
+        .max(2);
+    let limits = EncoderLimits {
+        budget,
+        part_target: sink.part_target_bytes.min(budget),
+        max_open_partitions: usize::try_from(sink.limits.max_open_partitions).unwrap_or(usize::MAX),
+        max_parts: sink.limits.max_parts,
+        max_bytes: sink.limits.max_bytes,
+    };
+    let encoder = Encoder::new(
+        &schema,
+        &sink.partitioning,
+        &sink.schema_fingerprint,
+        limits,
+    )?;
+    export.sink_budget = limits.budget;
+    export.part_target = encoder.part_target();
+    let mut ctx = Ctx {
+        io,
+        clock,
+        deadline,
+        limits: &task.limits,
+        metrics,
+        retained: 0,
+        state: 0,
+    };
+    ctx.deadline.check(clock)?;
+    let mut out = Sink::Export(Box::new(ExportSink {
+        encoder,
+        columns,
+        schema,
+        writer,
+        parts: 0,
+        rows: 0,
+        bytes: 0,
+    }));
+    let result = async {
+        for (file, fp) in task.files.iter().zip(&plan.files) {
+            scan_file(&mut ctx, &plan, file, fp, &mut out).await?;
+        }
+        ctx.deadline.check(clock)?;
+        if let Sink::Export(e) = &mut out {
+            e.finish(&mut ctx).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Sink::Export(e) = &out {
+        export.parts = e.parts;
+        export.rows = e.rows;
+        export.bytes = e.bytes;
+        export.encoder = e.encoder.stats();
+    }
+    result
 }
 
 /// Routes each group to `partition_of(keys, n)`: non-empty partitions in ascending order, each

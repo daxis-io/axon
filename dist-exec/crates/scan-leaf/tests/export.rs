@@ -1,0 +1,521 @@
+//! Contract version 3 `ScanToObjects` with the Parquet export sink: parts read back exactly
+//! (checksums, schema fingerprint, partition values), routing, the shared byte budget, the
+//! open-partition cap, sink caps, deadlines and fail-closed rejections.
+mod common;
+
+use std::sync::Arc;
+
+use arrow_array::{Array, RecordBatch};
+use axon_object_commit::checksum::verifies;
+use axon_object_commit::{CommitStore, MemoryCommitStore};
+use axon_scan_leaf::export::{
+    decode_part, export_fingerprint, inspect_part, DEFAULT_PART_TARGET_BYTES_WORKER,
+};
+use axon_scan_leaf::{execute_scan_to_objects, ExportOptions, ExportOutcome, ManualClock};
+use axon_scan_task::v3::*;
+use axon_scan_task::*;
+use common::*;
+
+const NOW: u64 = 1_800_000_000_000;
+const OUT: &str = "s3://exports/out/";
+
+fn v2(task: &ScanTaskV1) -> ScanTaskV2 {
+    ScanTaskV2 {
+        contract_version: CONTRACT_VERSION_V2,
+        query_id: "exec-1".into(),
+        task_id: "task-1".into(),
+        attempt: 1,
+        table: task.table.clone(),
+        physical_schema: task.physical_schema.clone(),
+        logical_schema: task.logical_schema.clone(),
+        physical_predicate: task.physical_predicate.clone(),
+        files: task.files.clone(),
+        projection: task.projection.clone(),
+        residual_filter: task.residual_filter.clone(),
+        aggregate: None,
+        output_partitioning: None,
+        limits: TaskLimitsV2::from_v1(&task.limits, 1 << 20),
+    }
+}
+
+fn sink(partitioning: PartitioningSpecV3) -> SinkSpecV3 {
+    SinkSpecV3 {
+        output: OutputKindV3::ParquetExport,
+        output_root: OUT.into(),
+        partitioning,
+        schema_fingerprint: "0".repeat(64),
+        part_target_bytes: DEFAULT_PART_TARGET_BYTES_WORKER,
+        limits: SinkLimitsV3 {
+            max_parts: 1000,
+            max_open_partitions: 64,
+            max_bytes: 1 << 30,
+        },
+    }
+}
+
+fn envelope(scan: ScanTaskV2, mut sink: SinkSpecV3, invocation: &str) -> TaskEnvelopeV3 {
+    sink.schema_fingerprint = export_fingerprint(&scan, &sink).unwrap();
+    TaskEnvelopeV3 {
+        contract_version: CONTRACT_VERSION_V3,
+        identity: TaskIdentityV3 {
+            execution_id: "exec-1".into(),
+            plan_digest: "a".repeat(64),
+            stage_id: "export".into(),
+            task_id: "task-1".into(),
+            fence: 1,
+            invocation_id: invocation.into(),
+        },
+        deadline_at_ms: NOW + 60_000,
+        task: TaskKindV3::ScanToObjects {
+            scan: Box::new(scan),
+            sink,
+        },
+    }
+}
+
+fn new_store() -> MemoryCommitStore {
+    MemoryCommitStore::new(Arc::new(axon_object_commit::ManualClock::new(NOW)))
+}
+
+fn export(
+    task: &TaskEnvelopeV3,
+    io: &dyn axon_scan_leaf::RangeReader,
+    store: &dyn CommitStore,
+) -> ExportOutcome {
+    let authorized = OutputRootV3::parse("s3://exports/").unwrap();
+    let outcome = futures::executor::block_on(execute_scan_to_objects(
+        task,
+        io,
+        store,
+        &authorized,
+        &ManualClock::new(NOW),
+        ExportOptions::default(),
+    ))
+    .expect("identity accepted");
+    outcome.result.validate_for(task).expect("valid result");
+    let json = serde_json::to_string(&outcome.result).unwrap();
+    assert_eq!(TaskResultV3::from_json(&json).unwrap(), outcome.result);
+    outcome
+}
+
+fn receipt(outcome: &ExportOutcome) -> CompletionReceiptRefV3 {
+    match &outcome.result.outcome {
+        Ok(TaskOutputV3::ObjectsWritten { receipt }) => receipt.clone(),
+        Err(e) => panic!("export failed: {e:?}"),
+    }
+}
+
+fn error(outcome: &ExportOutcome) -> LeafErrorV1 {
+    match &outcome.result.outcome {
+        Ok(_) => panic!("expected an error"),
+        Err(e) => e.clone(),
+    }
+}
+
+fn get(store: &dyn CommitStore, object: &ObjectRefV3) -> bytes::Bytes {
+    let stored = futures::executor::block_on(store.get(&object.key))
+        .unwrap()
+        .expect("object exists");
+    assert!(verifies(&stored.bytes, object), "{} verifies", object.key);
+    stored.bytes
+}
+
+/// Walks a receipt's manifest (last page first), verifying every page and part checksum, and
+/// decodes every part into full output rows.
+fn read_back(
+    store: &dyn CommitStore,
+    reference: &CompletionReceiptRefV3,
+) -> (Vec<PartEntryV3>, Vec<RecordBatch>) {
+    let receipt = CompletionReceiptV3::from_json(
+        std::str::from_utf8(&get(store, &reference.receipt)).unwrap(),
+    )
+    .unwrap();
+    receipt.validate().unwrap();
+    assert_eq!(receipt.totals, reference.totals);
+    let mut entries = Vec::new();
+    let mut next = receipt.first_page.clone();
+    while let Some(page_ref) = next {
+        let page = ManifestPageV3::from_json(std::str::from_utf8(&get(store, &page_ref)).unwrap())
+            .unwrap();
+        page.validate().unwrap();
+        let mut page_entries = page.entries.clone();
+        page_entries.extend(entries);
+        entries = page_entries;
+        next = page.next;
+    }
+    assert_eq!(entries.len() as u64, receipt.totals.parts);
+    let mut batches = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        assert_eq!(entry.sequence, i as u64);
+        let bytes = get(
+            store,
+            &ObjectRefV3 {
+                key: entry.key.clone(),
+                bytes: entry.bytes,
+                checksum: entry.checksum.clone(),
+            },
+        );
+        let schema = inspect_part(&bytes).unwrap();
+        assert_eq!(schema.fingerprint, receipt.schema_fingerprint);
+        let (_, decoded) = decode_part(bytes, entry.partition_values.as_deref()).unwrap();
+        assert_eq!(
+            decoded.iter().map(|b| b.num_rows() as u64).sum::<u64>(),
+            entry.rows
+        );
+        batches.extend(decoded);
+    }
+    (entries, batches)
+}
+
+#[test]
+fn export_reads_back_exactly_with_deletion_vectors_and_column_mapping() {
+    for (table, projection) in [
+        ("table-with-dv-small", &["value"][..]),
+        ("table-without-dv-small", &["value"][..]),
+        (
+            "table-with-columnmapping-mode-name",
+            &["ByteType", "decimal", "StringType", "nested_struct"][..],
+        ),
+        (
+            "table-with-columnmapping-mode-id",
+            &["ByteType", "decimal", "TimestampType"][..],
+        ),
+    ] {
+        let dir = table_dir(table);
+        let (task, kernel) = table_task(&dir, projection);
+        let io = memory_reader(&dir);
+        let store = new_store();
+        let task = envelope(v2(&task), sink(PartitioningSpecV3::single()), "inv-1");
+        let outcome = export(&task, &io, &store);
+        let reference = receipt(&outcome);
+        let (entries, batches) = read_back(&store, &reference);
+        assert!(entries
+            .iter()
+            .all(|e| e.partition == 0 && e.partition_values.is_none()));
+        assert_same_rows(&batches, &kernel.rows);
+        assert_eq!(
+            outcome.metrics.rows,
+            total_rows(&kernel.rows) as u64,
+            "{table}"
+        );
+        let scan = outcome.metrics.scan.unwrap();
+        assert_eq!(scan.rows_after_filter, outcome.metrics.rows);
+        assert!(scan.peak_buffered_bytes <= TaskLimitsV2::from_v1(&limits(), 1).max_buffered_bytes);
+
+        // A duplicate of the same invocation writes identical bytes and converges.
+        let again = export(&task, &io, &store);
+        assert_eq!(receipt(&again), reference, "{table}");
+    }
+}
+
+#[test]
+fn column_partitions_move_out_of_the_files_and_come_back_typed() {
+    let dir = table_dir("basic_partitioned");
+    let (task, kernel) = table_task(&dir, &["letter", "number", "a_float"]);
+    let io = memory_reader(&dir);
+    let store = new_store();
+    let partitioning = PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Columns {
+            columns: vec!["letter".into()],
+        },
+    };
+    let task = envelope(v2(&task), sink(partitioning), "inv-1");
+    let outcome = export(&task, &io, &store);
+    let (entries, batches) = read_back(&store, &receipt(&outcome));
+    assert_same_rows(&batches, &kernel.rows);
+    let mut seen = std::collections::BTreeSet::new();
+    for entry in &entries {
+        let values = entry.partition_values.as_ref().unwrap();
+        assert_eq!(values.len(), 1);
+        // Ordinals are dense and every ordinal names one value tuple.
+        assert!(seen.insert((entry.partition, format!("{values:?}"))));
+        let bytes = store.peek(&entry.key).unwrap();
+        let schema = inspect_part(&bytes).unwrap();
+        assert_eq!(schema.partition_columns, ["letter"]);
+        let reader =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+        assert!(
+            reader.schema().field_with_name("letter").is_err(),
+            "partition column is not in the file"
+        );
+    }
+    let ordinals: std::collections::BTreeSet<u32> = entries.iter().map(|e| e.partition).collect();
+    assert_eq!(
+        ordinals.into_iter().collect::<Vec<_>>(),
+        (0..seen.len() as u32).collect::<Vec<_>>()
+    );
+    // A float partition column is refused before any I/O.
+    let (task, _) = table_task(&dir, &["letter", "a_float"]);
+    let partitioning = PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Columns {
+            columns: vec!["a_float".into()],
+        },
+    };
+    let task = envelope(v2(&task), sink(partitioning), "inv-2");
+    let reader = memory_reader(&dir);
+    let e = error(&export(&task, &reader, &store));
+    assert_eq!(e.kind, LeafErrorKindV1::UnsupportedFeature);
+    assert!(reader.requests().is_empty());
+}
+
+#[test]
+fn hash_partitions_route_like_group_keys() {
+    let dir = table_dir("basic_partitioned");
+    let (task, kernel) = table_task(&dir, &["letter", "number"]);
+    let io = memory_reader(&dir);
+    let store = new_store();
+    let partitioning = PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Hash {
+            hash: KeyHashV2::AxonKeyHashV1,
+            columns: vec!["number".into()],
+            num_partitions: 4,
+        },
+    };
+    let task = envelope(v2(&task), sink(partitioning), "inv-1");
+    let outcome = export(&task, &io, &store);
+    let (entries, _) = read_back(&store, &receipt(&outcome));
+    let mut all = Vec::new();
+    for entry in &entries {
+        assert!(entry.partition_values.is_none());
+        let (_, batches) = decode_part(store.peek(&entry.key).unwrap(), None).unwrap();
+        for batch in &batches {
+            let numbers = batch
+                .column_by_name("number")
+                .unwrap()
+                .as_any()
+                .downcast_ref::<arrow_array::Int64Array>()
+                .unwrap();
+            for i in 0..numbers.len() {
+                let key = if numbers.is_null(i) {
+                    ScalarV1::Null
+                } else {
+                    ScalarV1::Int64(numbers.value(i))
+                };
+                assert_eq!(partition_of(&[key], 4), entry.partition);
+            }
+        }
+        all.extend(batches);
+    }
+    assert_same_rows(&all, &kernel.rows);
+}
+
+/// A one-file table of `rows` rows (`id`, `bucket = id % 7`, a 40-byte `payload`) in row groups
+/// of 4,096, with an inline deletion vector that spans row groups.
+fn generated_table(name: &str, rows: i64) -> std::path::PathBuf {
+    use arrow_array::{Int64Array, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    let dir = scratch_dir(name);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("bucket", DataType::Int64, true),
+        Field::new("payload", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..rows)),
+            Arc::new(Int64Array::from_iter_values((0..rows).map(|i| i % 7))),
+            Arc::new(StringArray::from_iter_values(
+                (0..rows).map(|i| format!("{i:08}-{}", "p".repeat(31))),
+            )),
+        ],
+    )
+    .unwrap();
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_max_row_group_row_count(Some(4096))
+        .build();
+    let file = dir.join("part-0.parquet");
+    let mut writer = parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&file).unwrap(),
+        schema,
+        Some(props),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let deleted = [0u64, 4095, 4096, 4097, (rows - 1) as u64];
+    let (dv, size) = inline_dv(&deleted);
+    let add = serde_json::json!({
+        "path": "part-0.parquet", "partitionValues": {},
+        "size": std::fs::metadata(&file).unwrap().len(), "modificationTime": 0, "dataChange": true,
+        "stats": serde_json::json!({"numRecords": rows}).to_string(),
+        "deletionVector": {"storageType": "i", "pathOrInlineDv": dv, "sizeInBytes": size,
+                           "cardinality": deleted.len()}});
+    let delta_schema = serde_json::json!({"type": "struct", "fields": [
+        {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "bucket", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "payload", "type": "string", "nullable": true, "metadata": {}}]});
+    write_log(&dir, &delta_schema, &[add]);
+    dir
+}
+
+#[test]
+fn the_shared_budget_and_open_partition_cap_flush_small_parts() {
+    let dir = generated_table("export-budget", 40_000);
+    let (task, kernel) = table_task(&dir, &["id", "bucket", "payload"]);
+    let io = memory_reader(&dir);
+    let expected_rows = 40_000 - 5;
+    assert_eq!(total_rows(&kernel.rows), expected_rows);
+
+    // A 2 MiB buffer: the sink budget is 1 MiB; writers share half of it, which caps the 4 MiB
+    // part target at 512 KiB.
+    let store = new_store();
+    let mut scan = v2(&task);
+    scan.limits.max_buffered_bytes = 2 << 20;
+    let task1 = envelope(scan, sink(PartitioningSpecV3::single()), "inv-1");
+    let outcome = export(&task1, &io, &store);
+    let (entries, batches) = read_back(&store, &receipt(&outcome));
+    assert_same_rows(&batches, &kernel.rows);
+    let m = &outcome.metrics;
+    assert_eq!((m.sink_budget, m.part_target), (1 << 20, 512 << 10));
+    assert!(entries.len() > 1, "{} parts", entries.len());
+    assert!(m.encoder.max_part_bytes <= m.part_target + (m.part_target / 4));
+    assert!(
+        m.encoder.peak_held_bytes <= m.sink_budget + m.sink_budget / 16,
+        "{m:?}"
+    );
+    assert!(
+        m.scan.as_ref().unwrap().peak_buffered_bytes <= 2 << 20,
+        "{m:?}"
+    );
+
+    // Eight hash partitions under a 512 KiB sink budget (256 KiB for writers): the shared budget
+    // closes the largest open writer early, so parts stay small and the peak stays near the
+    // budget. The decoder keeps the other half of the 1 MiB buffer.
+    let store = new_store();
+    let mut scan = v2(&task);
+    scan.limits.max_buffered_bytes = 1 << 20;
+    let hash = PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Hash {
+            hash: KeyHashV2::AxonKeyHashV1,
+            columns: vec!["id".into()],
+            num_partitions: 8,
+        },
+    };
+    let task2 = envelope(scan, sink(hash), "inv-2");
+    let outcome = export(&task2, &io, &store);
+    let (_, batches) = read_back(&store, &receipt(&outcome));
+    assert_same_rows(&batches, &kernel.rows);
+    let m = &outcome.metrics;
+    assert_eq!(m.sink_budget, 512 << 10);
+    assert!(m.encoder.budget_flushes > 0, "{m:?}");
+    assert_eq!(m.encoder.peak_open_partitions, 8);
+    assert!(
+        m.encoder.peak_held_bytes <= m.sink_budget + m.sink_budget / 16,
+        "{m:?}"
+    );
+
+    // One open column partition at a time: every switch of `bucket` closes the open writer.
+    let store = new_store();
+    let mut s = sink(PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Columns {
+            columns: vec!["bucket".into()],
+        },
+    });
+    s.limits.max_open_partitions = 1;
+    s.limits.max_parts = 1_000_000;
+    let mut scan = v2(&task);
+    scan.files[0].row_groups.truncate(1);
+    let task3 = envelope(scan, s, "inv-3");
+    let outcome = export(&task3, &io, &store);
+    let (entries, batches) = read_back(&store, &receipt(&outcome));
+    assert_eq!(total_rows(&batches), 4096 - 2);
+    assert!(entries.iter().all(|e| e.partition_values.is_some()));
+    let m = &outcome.metrics;
+    assert_eq!(m.encoder.peak_open_partitions, 1);
+    assert!(m.encoder.open_partition_flushes > 0, "{m:?}");
+}
+
+#[test]
+fn caps_deadlines_and_authorization_fail_closed() {
+    let dir = table_dir("basic_partitioned");
+    let (task, _) = table_task(&dir, &["letter", "number"]);
+    let io = memory_reader(&dir);
+    let hash = PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Hash {
+            hash: KeyHashV2::AxonKeyHashV1,
+            columns: vec!["number".into()],
+            num_partitions: 8,
+        },
+    };
+    for (what, cap) in [("max_parts", 1u64), ("max_bytes", 400)] {
+        let store = new_store();
+        let mut s = sink(hash.clone());
+        match what {
+            "max_parts" => s.limits.max_parts = cap,
+            _ => {
+                s.limits.max_bytes = cap;
+                s.part_target_bytes = cap;
+            }
+        }
+        let task = envelope(v2(&task), s, "inv-1");
+        let e = error(&export(&task, &io, &store));
+        assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{what}: {e:?}");
+        assert!(
+            !store.keys().iter().any(|k| k.ends_with("_receipt.json")),
+            "{what}: no receipt"
+        );
+    }
+    // A sink fingerprint that is not the scan's output schema.
+    let store = new_store();
+    let mut task1 = envelope(v2(&task), sink(PartitioningSpecV3::single()), "inv-1");
+    if let TaskKindV3::ScanToObjects { sink, .. } = &mut task1.task {
+        sink.schema_fingerprint = "b".repeat(64);
+    }
+    let e = error(&export(&task1, &io, &store));
+    assert_eq!(e.kind, LeafErrorKindV1::InvalidTask);
+    assert!(e.message.contains("fingerprint"), "{e:?}");
+    // An output root outside the executor's authorized root.
+    let mut task2 = envelope(v2(&task), sink(PartitioningSpecV3::single()), "inv-1");
+    if let TaskKindV3::ScanToObjects { sink, .. } = &mut task2.task {
+        sink.output_root = "s3://elsewhere/out/".into();
+    }
+    let e = error(&export(&task2, &io, &store));
+    assert_eq!(e.kind, LeafErrorKindV1::InvalidTask);
+    // The absolute deadline has passed: nothing is read or written.
+    let mut task3 = envelope(v2(&task), sink(PartitioningSpecV3::single()), "inv-1");
+    task3.deadline_at_ms = NOW;
+    let reader = memory_reader(&dir);
+    let e = error(&export(&task3, &reader, &store));
+    assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded);
+    assert!(reader.requests().is_empty());
+    assert!(store.keys().is_empty());
+    // Identity that cannot be echoed is rejected outright.
+    let mut task4 = envelope(v2(&task), sink(PartitioningSpecV3::single()), "inv-1");
+    task4.identity.invocation_id = "_reserved".into();
+    let authorized = OutputRootV3::parse("s3://exports/").unwrap();
+    assert!(futures::executor::block_on(execute_scan_to_objects(
+        &task4,
+        &io,
+        &store,
+        &authorized,
+        &ManualClock::new(NOW),
+        ExportOptions::default(),
+    ))
+    .is_err());
+}
+
+#[test]
+fn an_empty_result_writes_a_receipt_without_parts() {
+    let dir = table_dir("table-with-dv-small");
+    let (mut task, _) = table_task(&dir, &["value"]);
+    task.residual_filter = Some(bin("LessThan", col("value"), lit_long(i64::MIN)));
+    let io = memory_reader(&dir);
+    let store = new_store();
+    let outcome = export(
+        &envelope(v2(&task), sink(PartitioningSpecV3::single()), "inv-1"),
+        &io,
+        &store,
+    );
+    let reference = receipt(&outcome);
+    assert_eq!(reference.totals.parts, 0);
+    assert_eq!(reference.totals.pages, 0);
+    let (entries, batches) = read_back(&store, &reference);
+    assert!(entries.is_empty() && batches.is_empty());
+}
