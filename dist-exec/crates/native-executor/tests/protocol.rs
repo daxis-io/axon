@@ -810,3 +810,167 @@ async fn client_queued_tasks_keep_their_scan_budget() {
     }
     server.abort();
 }
+
+/// An HTTP server whose `/scan` returns `result` (echoing the attempt); the first request waits
+/// for `release` after notifying `entered`. Returns its address and task.
+async fn held_scan_server(
+    result: axon_scan_task::LeafResultV1,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+) -> (
+    std::net::SocketAddr,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    use axum::{routing::post, Json, Router};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let held = Arc::new(AtomicBool::new(false));
+    let router = Router::new().route(
+        "/scan",
+        post(move |Json(request): Json<axon_scan_task::ScanTaskV1>| {
+            let (entered, release, held) = (entered.clone(), release.clone(), held.clone());
+            let result = result.clone();
+            async move {
+                if !held.swap(true, Ordering::SeqCst) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Json(axon_scan_task::LeafResultV1 {
+                    attempt: request.attempt,
+                    ..result
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    (
+        addr,
+        tokio::spawn(axum::serve(listener, router).into_future()),
+    )
+}
+
+#[tokio::test]
+async fn client_resend_after_a_dead_endpoint_waits_on_the_scan_budget() {
+    use std::time::Duration;
+    let task = fixture();
+    let result = axon_scan_leaf::execute_task(
+        &task,
+        &axon_scan_leaf::ObjectStoreRangeReader::local(),
+        &axon_scan_leaf::SystemClock::default(),
+    )
+    .await
+    .unwrap();
+    let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = unused.local_addr().unwrap();
+    drop(unused);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (slow, server) = held_scan_server(result, entered.clone(), release.clone()).await;
+    // Round robin: the first call occupies the slow endpoint; the second starts at the dead
+    // one, fails to connect, and must wait for the slow endpoint longer than the slack.
+    let mut client = axon_leaf_client::LeafClient::new(
+        vec![format!("http://{slow}"), format!("http://{dead}")],
+        "secret".into(),
+        1,
+    )
+    .unwrap();
+    client.timeout_slack = Duration::from_millis(50);
+    let client = Arc::new(client);
+    let occupied = {
+        let (client, task) = (client.clone(), task.clone());
+        tokio::spawn(async move { client.execute(&task).await })
+    };
+    entered.notified().await;
+    let mut waiting = task.clone();
+    waiting.limits.deadline_ms = 10_000;
+    let waiting = axon_scan_task::ScanTask::V1(waiting);
+    let (second, ()) = tokio::join!(client.execute_with_attempts(&waiting), async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        release.notify_one();
+    });
+    let (result, attempts) = second.unwrap();
+    assert!(result.error().is_none());
+    let endpoints: Vec<&str> = attempts.iter().map(|a| a.endpoint.as_str()).collect();
+    assert_eq!(
+        endpoints,
+        [
+            format!("http://{dead}/scan").as_str(),
+            format!("http://{slow}/scan").as_str()
+        ]
+    );
+    assert!(occupied.await.unwrap().unwrap().outcome.is_ok());
+    server.abort();
+}
+
+#[tokio::test]
+async fn client_resends_when_a_connection_closes_without_a_response() {
+    use tokio::io::AsyncReadExt;
+    let task = fixture();
+    let result = axon_scan_leaf::execute_task(
+        &task,
+        &axon_scan_leaf::ObjectStoreRangeReader::local(),
+        &axon_scan_leaf::SystemClock::default(),
+    )
+    .await
+    .unwrap();
+    // As when a server closes an idle keep-alive connection just as a request is written: the
+    // request is read, and the connection closes with no response.
+    let closing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closer = closing.local_addr().unwrap();
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = requests.clone();
+    let closer_task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = closing.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let release = Arc::new(tokio::sync::Notify::new());
+    release.notify_one();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (good, server) = held_scan_server(result, entered, release).await;
+    let client = axon_leaf_client::LeafClient::new(
+        vec![format!("http://{closer}"), format!("http://{good}")],
+        "secret".into(),
+        1,
+    )
+    .unwrap();
+    let (result, attempts) = client
+        .execute_with_attempts(&axon_scan_task::ScanTask::V1(task))
+        .await
+        .unwrap();
+    assert!(result.error().is_none());
+    // The same attempt was resent once, on the other endpoint.
+    assert_eq!(result.attempt(), 0);
+    let endpoints: Vec<&str> = attempts.iter().map(|a| a.endpoint.as_str()).collect();
+    assert_eq!(
+        endpoints,
+        [
+            format!("http://{closer}/scan").as_str(),
+            format!("http://{good}/scan").as_str()
+        ]
+    );
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    closer_task.abort();
+    server.abort();
+}
+
+#[test]
+fn context_root_dockerignore_mirrors_the_dockerfile_ignore() {
+    let rules = |path: &str| -> Vec<String> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(dir.join(path))
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_owned)
+            .collect()
+    };
+    let per_dockerfile = rules("Dockerfile.dockerignore");
+    assert!(!per_dockerfile.is_empty());
+    assert_eq!(rules("../../.dockerignore"), per_dockerfile);
+}

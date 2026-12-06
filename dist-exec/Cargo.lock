@@ -488,6 +488,7 @@ dependencies = [
  "futures",
  "hyper",
  "hyper-util",
+ "libc",
  "object_store",
  "reqwest",
  "serde_json",

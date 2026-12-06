@@ -1,0 +1,8 @@
+# Mirrors crates/native-executor/Dockerfile.dockerignore. Docker reads that file for builds of
+# that Dockerfile, but wrangler's Containers build reads only this context-root file; keep the
+# two in sync (crates/native-executor/tests/protocol.rs checks it).
+target/
+**/target/
+**/node_modules/
+**/.wrangler/
+**/.dev.vars
