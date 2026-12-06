@@ -12,7 +12,8 @@
 //! The plan is bounded by tasks, never by output: the coordinator later holds one receipt
 //! reference per task and a seal, whatever the export writes.
 use axon_scan_leaf::export::{
-    export_fingerprint, DEFAULT_PART_TARGET_BYTES_NATIVE, DEFAULT_PART_TARGET_BYTES_WORKER,
+    check_export_partitioning, export_fingerprint, DEFAULT_PART_TARGET_BYTES_NATIVE,
+    DEFAULT_PART_TARGET_BYTES_WORKER,
 };
 use axon_scan_task::v3::{
     validate_id, OutputKindV3, OutputRootV3, PartitioningSpecV3, PlannedTaskV3, SinkLimitsV3,
@@ -269,6 +270,11 @@ impl ScanCoordinator {
             limits: limits.clone(),
         };
         let mut empty_sink = sink_for(Placement::Leaf);
+        // The partitioning is checked against the output schema before the plan branches on
+        // its task count: an invalid spec fails the same way for populated, empty and fully
+        // pruned inputs.
+        check_export_partitioning(&probe, &empty_sink)
+            .map_err(|e| invalid(format!("export partitioning: {e}")))?;
         let fingerprint = export_fingerprint(&probe, &empty_sink)
             .map_err(|e| invalid(format!("export schema: {e}")))?;
         empty_sink.schema_fingerprint = fingerprint.clone();
