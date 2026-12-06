@@ -1,0 +1,201 @@
+//! `axon-front-door`: the coordinator service and its STOP control.
+//!
+//! - `serve`: the coordinator (`POST /v1/queries`), configured from the environment.
+//! - `stop --owner NAME --reason TEXT`: sets `<OUTPUT_URI_PREFIX>_ops/stop.json`.
+//! - `resume`: clears it. `status`: prints it.
+//!
+//! A configuration that reaches anything but loopback endpoints and local stores is **hosted**:
+//! every command refuses it unless `--allow-hosted`, `--spend-cap-usd`, `--stop-owner`,
+//! `--bucket-allowlist` and the account id in the environment are all present (see
+//! `axon_front_door::hosted`). Secrets come from the environment only and are never printed.
+use std::sync::Arc;
+
+use axon_front_door::deploy::{self, Reach};
+use axon_front_door::hosted::{check_hosted, HostedGuardInput, HostedTarget};
+use axon_front_door::{app, FrontDoor};
+use axon_object_commit::StopRecordV1;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Parser)]
+#[command(about = "dist-exec coordinator front door and STOP control")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Target {
+    Cloudflare,
+    AwsVm,
+}
+
+/// The hosted guard: required (all of it) whenever the configuration is not local.
+#[derive(Args, Clone)]
+struct Hosted {
+    #[arg(long)]
+    allow_hosted: bool,
+    #[arg(long, value_enum)]
+    hosted_target: Option<Target>,
+    #[arg(long)]
+    spend_cap_usd: Option<f64>,
+    #[arg(long)]
+    stop_owner: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    bucket_allowlist: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve the coordinator.
+    Serve {
+        #[command(flatten)]
+        hosted: Hosted,
+    },
+    /// Set the STOP record: new queries are refused and running ones cancelled.
+    Stop {
+        #[arg(long)]
+        owner: String,
+        #[arg(long, default_value = "operator stop")]
+        reason: String,
+        #[command(flatten)]
+        hosted: Hosted,
+    },
+    /// Clear the STOP record.
+    Resume {
+        #[command(flatten)]
+        hosted: Hosted,
+    },
+    /// Print the STOP record.
+    Status {
+        #[command(flatten)]
+        hosted: Hosted,
+    },
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// Refuses a hosted reach unless every guard is present.
+fn guard(reach: &Reach, hosted: &Hosted) -> Result<(), String> {
+    if !reach.is_hosted() {
+        return Ok(());
+    }
+    let target = match hosted.hosted_target {
+        Some(Target::Cloudflare) => HostedTarget::Cloudflare,
+        Some(Target::AwsVm) => HostedTarget::AwsVm,
+        None => {
+            return Err(format!(
+                "refusing: this configuration is hosted ({}); --hosted-target and every hosted \
+                 guard are required",
+                reach.hosted.join("; ")
+            ))
+        }
+    };
+    let input = HostedGuardInput {
+        allow_hosted: hosted.allow_hosted,
+        spend_cap_usd: hosted.spend_cap_usd,
+        stop_owner: hosted.stop_owner.clone(),
+        account_id: env(target.account_env()),
+        bucket_allowlist: hosted.bucket_allowlist.clone(),
+        buckets_in_use: reach.buckets.clone(),
+    };
+    match check_hosted(target, &input) {
+        Ok(g) => {
+            eprintln!(
+                "hosted guard passed: target={:?} account={} spend_cap_usd={} stop_owner={} \
+                 buckets={}",
+                g.target,
+                g.account,
+                g.spend_cap_usd,
+                g.stop_owner,
+                g.buckets.join(",")
+            );
+            Ok(())
+        }
+        Err(missing) => Err(format!(
+            "refusing: this configuration is hosted ({}); missing: {}",
+            reach.hosted.join("; "),
+            missing.join("; ")
+        )),
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Serve { hosted } => {
+            let (config, reach) = deploy::from_env(&env)?;
+            guard(&reach, &hosted)?;
+            let listen = env("LISTEN_ADDR").unwrap_or_else(|| "127.0.0.1:8090".into());
+            let listener = tokio::net::TcpListener::bind(&listen).await?;
+            eprintln!(
+                "axon-front-door listening on {} (max_running={} max_queued={} stop poll {} ms; \
+                 secrets from the environment, never logged)",
+                listener.local_addr()?,
+                config.max_running,
+                config.max_queued,
+                config.stop_poll.as_millis()
+            );
+            let door = FrontDoor::new(config);
+            tokio::spawn(door.clone().watch_stop());
+            let shutdown = async {
+                #[cfg(unix)]
+                {
+                    let mut term =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .expect("SIGTERM handler");
+                    tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+            };
+            axum::serve(listener, app(Arc::clone(&door)))
+                .with_graceful_shutdown(shutdown)
+                .await?;
+            // Shutting down: nothing this process started may publish afterwards.
+            let n = door.cancel_all("stopped: the coordinator is shutting down");
+            if n > 0 {
+                eprintln!("shutdown: cancelled {n} running executions");
+            }
+            Ok(())
+        }
+        Command::Stop {
+            owner,
+            reason,
+            hosted,
+        } => {
+            let (root, store, reach) = deploy::output_only(&env)?;
+            guard(&reach, &hosted)?;
+            let record = StopRecordV1::new(owner, reason, now_ms());
+            axon_object_commit::set_stop(store.as_ref(), &root, &record).await?;
+            println!("STOP set: {}", record.describe());
+            Ok(())
+        }
+        Command::Resume { hosted } => {
+            let (root, store, reach) = deploy::output_only(&env)?;
+            guard(&reach, &hosted)?;
+            axon_object_commit::clear_stop(store.as_ref(), &root).await?;
+            println!("STOP cleared");
+            Ok(())
+        }
+        Command::Status { hosted } => {
+            let (root, store, reach) = deploy::output_only(&env)?;
+            guard(&reach, &hosted)?;
+            match axon_object_commit::read_stop(store.as_ref(), &root).await? {
+                Some(record) => println!("stopped: {}", record.describe()),
+                None => println!("running"),
+            }
+            Ok(())
+        }
+    }
+}

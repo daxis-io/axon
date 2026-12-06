@@ -1,0 +1,779 @@
+//! The coordinator's HTTP service.
+//!
+//! `POST /v1/queries` checks, in order: the coordinator credential (`401`), the STOP record
+//! (`503 stopped` / `stop_unknown`), the body and request (`413`, `400`), the execution id
+//! (`409` while it runs; a finished one replays its recorded answer), planning capacity
+//! (`503 busy`), the plan (`404 unknown_table`, `400`, `422 plan_refused`), the per-execution
+//! budget (`422 budget_exceeded`), the global ledger (`429 global_budget_exhausted`), and only
+//! then admission (`503 busy` with `Retry-After`). An admitted query runs as its own task (the
+//! execution's actor, the local stand-in for its Durable Object): a client that disconnects
+//! does not stop it; STOP, its deadline or `POST /v1/queries/{id}/cancel` do, through the
+//! commit adapter, and nothing of it is published.
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use axon_dist_harness::RunControl;
+use axon_object_commit::{OpCounts, StopRecordV1};
+use axum::extract::{Path, Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use axum::{Json, Router};
+use futures::StreamExt;
+use subtle::ConstantTimeEq;
+use tokio::sync::Semaphore;
+
+use crate::admission::Admission;
+use crate::api::{
+    valid_execution_id, ErrorBodyV1, QueryRequestV1, QueryResponseV1, COORDINATOR_SECRET_HEADER,
+    MAX_REQUEST_BYTES,
+};
+use crate::budget::{check, estimate, Ledger, PricingV1, SpendGuardV1};
+use crate::ops::TableOps;
+use crate::plan::{plan, Catalog, PlanDefaults, PlanFailure};
+use crate::run::{run, RunContext, RunError};
+
+/// How many finished executions' answers are kept for replay.
+const FINISHED_KEEP: usize = 1024;
+
+pub struct FrontDoorConfig {
+    pub coordinator_secret: String,
+    pub catalog: Catalog,
+    pub defaults: PlanDefaults,
+    pub pricing: PricingV1,
+    pub guard: SpendGuardV1,
+    pub run: RunContext,
+    pub max_running: usize,
+    pub max_queued: usize,
+    pub queue_wait: Duration,
+    pub retry_after_secs: u64,
+    /// Queries planned at once (planning reads metadata before admission).
+    pub max_planning: usize,
+    /// How often the STOP record is polled for running executions.
+    pub stop_poll: Duration,
+    /// Counts the coordinator's own table-store operations (planning).
+    pub table_ops: Arc<TableOps>,
+    /// Counts the coordinator's own output-store operations (commit records, readbacks).
+    pub output_ops: Arc<OpCounts>,
+}
+
+enum Entry {
+    Planning,
+    Running(RunControl),
+    Finished(StatusCode, serde_json::Value),
+}
+
+#[derive(Default)]
+struct Counters {
+    refused_unauthorized: AtomicU64,
+    refused_stopped: AtomicU64,
+    refused_budget: AtomicU64,
+    refused_global_budget: AtomicU64,
+    started: AtomicU64,
+    published: AtomicU64,
+    failed: AtomicU64,
+    cancelled: AtomicU64,
+    deadline_exceeded: AtomicU64,
+}
+
+/// The front door's state.
+pub struct FrontDoor {
+    config: FrontDoorConfig,
+    admission: Admission,
+    planning: Semaphore,
+    ledger: Ledger,
+    executions: Mutex<BTreeMap<String, Entry>>,
+    finished: Mutex<VecDeque<String>>,
+    counters: Counters,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn body(
+    error: &str,
+    message: Option<String>,
+    detail: Option<serde_json::Value>,
+) -> serde_json::Value {
+    serde_json::to_value(ErrorBodyV1 {
+        error: error.into(),
+        message,
+        detail,
+    })
+    .unwrap_or_default()
+}
+
+fn reply(status: StatusCode, value: serde_json::Value, retry_after: Option<u64>) -> Response {
+    let mut response = (status, Json(value)).into_response();
+    if let Some(seconds) = retry_after {
+        if let Ok(v) = seconds.max(1).to_string().parse() {
+            response.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+    }
+    response
+}
+
+fn error(status: StatusCode, code: &str, message: Option<String>) -> Response {
+    reply(status, body(code, message, None), None)
+}
+
+impl FrontDoor {
+    pub fn new(config: FrontDoorConfig) -> Arc<Self> {
+        Arc::new(Self {
+            admission: Admission::new(config.max_running, config.max_queued, config.queue_wait),
+            planning: Semaphore::new(config.max_planning.max(1)),
+            ledger: Ledger::new(config.guard.global.clone()),
+            executions: Mutex::new(BTreeMap::new()),
+            finished: Mutex::new(VecDeque::new()),
+            counters: Counters::default(),
+            config,
+        })
+    }
+
+    fn authenticated(&self, headers: &HeaderMap) -> bool {
+        let supplied = headers
+            .get(COORDINATOR_SECRET_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let ok = !self.config.coordinator_secret.is_empty()
+            && !supplied.is_empty()
+            && bool::from(
+                self.config
+                    .coordinator_secret
+                    .as_bytes()
+                    .ct_eq(supplied.as_bytes()),
+            );
+        if !ok {
+            self.counters
+                .refused_unauthorized
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        ok
+    }
+
+    /// The STOP record, read now (fail closed).
+    async fn stop_state(&self) -> Result<Option<StopRecordV1>, String> {
+        axon_object_commit::read_stop(self.config.run.output.as_ref(), &self.config.run.authorized)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    fn stopped_response(&self, record: Result<Option<StopRecordV1>, String>) -> Option<Response> {
+        let retry = Some(self.config.retry_after_secs.max(5));
+        match record {
+            Ok(None) => None,
+            Ok(Some(record)) => {
+                self.counters
+                    .refused_stopped
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    body(
+                        "stopped",
+                        Some(record.describe()),
+                        Some(serde_json::json!({"stopped_by": record.stopped_by})),
+                    ),
+                    retry,
+                ))
+            }
+            Err(_) => {
+                self.counters
+                    .refused_stopped
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    body(
+                        "stop_unknown",
+                        Some("the STOP record cannot be read".into()),
+                        None,
+                    ),
+                    retry,
+                ))
+            }
+        }
+    }
+
+    /// Cancels every running execution (STOP).
+    pub fn cancel_all(&self, reason: &str) -> usize {
+        let executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
+        let mut n = 0;
+        for entry in executions.values() {
+            if let Entry::Running(control) = entry {
+                control.cancel(reason);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn finish(&self, id: &str, status: StatusCode, value: serde_json::Value) {
+        let mut executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
+        executions.insert(id.to_string(), Entry::Finished(status, value));
+        let mut finished = self.finished.lock().unwrap_or_else(|e| e.into_inner());
+        finished.push_back(id.to_string());
+        while finished.len() > FINISHED_KEEP {
+            if let Some(old) = finished.pop_front() {
+                if matches!(executions.get(&old), Some(Entry::Finished(..))) {
+                    executions.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn forget(&self, id: &str) {
+        let mut executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(executions.get(id), Some(Entry::Planning)) {
+            executions.remove(id);
+        }
+    }
+
+    /// Polls the STOP record and cancels running executions while it is set. Runs forever.
+    pub async fn watch_stop(self: Arc<Self>) {
+        loop {
+            match self.stop_state().await {
+                Ok(Some(record)) => {
+                    let n = self.cancel_all(&format!("stopped: {}", record.describe()));
+                    if n > 0 {
+                        eprintln!(
+                            "STOP: cancelled {n} running executions ({})",
+                            record.describe()
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    // Fail closed: an unreadable record stops running executions too.
+                    let n = self.cancel_all("stopped: the STOP record cannot be read");
+                    if n > 0 {
+                        eprintln!("STOP record unreadable ({e}): cancelled {n} executions");
+                    }
+                }
+            }
+            tokio::time::sleep(self.config.stop_poll).await;
+        }
+    }
+
+    async fn query(self: Arc<Self>, headers: HeaderMap, request: Request) -> Response {
+        if !self.authenticated(&headers) {
+            return error(StatusCode::UNAUTHORIZED, "unauthorized", None);
+        }
+        let received = Instant::now();
+        let received_ms = now_ms();
+        if let Some(stopped) = self.stopped_response(self.stop_state().await) {
+            return stopped;
+        }
+        // The body, bounded.
+        if headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|n| n > MAX_REQUEST_BYTES)
+        {
+            return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", None);
+        }
+        let mut bytes = Vec::new();
+        let mut stream = request.into_body().into_data_stream();
+        while let Some(chunk) = stream.next().await {
+            let Ok(chunk) = chunk else {
+                return error(StatusCode::BAD_REQUEST, "invalid_request", None);
+            };
+            if bytes.len() + chunk.len() > MAX_REQUEST_BYTES {
+                return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", None);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let query: QueryRequestV1 = match serde_json::from_slice(&bytes) {
+            Ok(q) => q,
+            Err(e) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    Some(e.to_string()),
+                )
+            }
+        };
+        if !valid_execution_id(&query.execution_id) {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "invalid_execution_id",
+                Some("1-64 bytes of [A-Za-z0-9_-], not starting with '_'".into()),
+            );
+        }
+        let limits = self
+            .config
+            .guard
+            .per_execution
+            .lowered_by(query.budget.as_ref());
+        let max_deadline_ms = (limits.max_wall_seconds * 1000.0) as u64;
+        if query.deadline_ms == 0 {
+            return error(StatusCode::BAD_REQUEST, "invalid_deadline", None);
+        }
+        // The wall cap needs no plan: refuse before planning.
+        if query.deadline_ms > max_deadline_ms {
+            self.counters.refused_budget.fetch_add(1, Ordering::Relaxed);
+            return reply(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                body(
+                    "budget_exceeded",
+                    Some(format!(
+                        "deadline {} ms is over the {max_deadline_ms} ms wall cap",
+                        query.deadline_ms
+                    )),
+                    Some(serde_json::json!({"refusal": {"dimension": "wall_seconds",
+                        "estimated": query.deadline_ms as f64 / 1000.0,
+                        "cap": limits.max_wall_seconds}})),
+                ),
+                None,
+            );
+        }
+        let deadline_at_ms = received_ms.saturating_add(query.deadline_ms);
+        let id = query.execution_id.clone();
+        {
+            let mut executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
+            match executions.get(&id) {
+                Some(Entry::Finished(status, value)) => {
+                    return reply(*status, value.clone(), None);
+                }
+                Some(_) => {
+                    return error(
+                        StatusCode::CONFLICT,
+                        "execution_in_progress",
+                        Some(format!("execution {id} is already running")),
+                    )
+                }
+                None => {
+                    executions.insert(id.clone(), Entry::Planning);
+                }
+            }
+        }
+        // Planning, the budget, admission and the run happen on the execution's actor: a
+        // blocking thread of this runtime driving the future (same IO driver and HTTP
+        // connection pools). The planner's and drivers' futures are not provably `Send` for
+        // every lifetime (a rustc limitation with their stream combinators), so they cannot be
+        // `tokio::spawn`ed or awaited in a handler; and an actor runs to its end even if this
+        // request goes away (STOP, its deadline or a cancel stop it, through the adapter).
+        let door = self.clone();
+        let handle = tokio::runtime::Handle::current();
+        let actor = tokio::task::spawn_blocking(move || {
+            handle.block_on(door.admit_and_run(query, limits, received, deadline_at_ms))
+        });
+        match actor.await {
+            Ok(Ok(response) | Err(response)) => response,
+            Err(e) => {
+                self.forget(&id);
+                error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "execution_failed",
+                    Some(format!("the execution's actor failed: {e}")),
+                )
+            }
+        }
+    }
+
+    async fn admit_and_run(
+        self: Arc<Self>,
+        query: QueryRequestV1,
+        limits: crate::budget::BudgetLimitsV1,
+        received: Instant,
+        deadline_at_ms: u64,
+    ) -> Result<Response, Response> {
+        let id = query.execution_id.clone();
+        let refuse = |response: Response| {
+            self.forget(&id);
+            response
+        };
+        let Ok(_planning) = self.planning.try_acquire() else {
+            self.admission.refused_busy.fetch_add(1, Ordering::Relaxed);
+            return Err(refuse(reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                body("busy", Some("planning capacity is full".into()), None),
+                Some(self.config.retry_after_secs),
+            )));
+        };
+        let root = format!("{}x/{id}/", self.config.run.authorized.url());
+        let planned = plan(
+            &query.query,
+            &id,
+            &self.config.catalog,
+            &self.config.run.table_store,
+            &root,
+            &self.config.defaults,
+            query.deadline_ms,
+        )
+        .await;
+        drop(_planning);
+        let (planned, shape) = match planned {
+            Ok(p) => p,
+            Err(e) => {
+                let (status, code) = match &e {
+                    PlanFailure::UnknownTable(_) => (StatusCode::NOT_FOUND, "unknown_table"),
+                    PlanFailure::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+                    PlanFailure::Plan(_) => (StatusCode::UNPROCESSABLE_ENTITY, "plan_refused"),
+                };
+                return Err(refuse(error(status, code, Some(e.to_string()))));
+            }
+        };
+        // The budget, before admission.
+        let estimate = estimate(
+            &shape,
+            &self.config.pricing,
+            limits.max_retries,
+            query.deadline_ms as f64 / 1000.0,
+        );
+        if let Err(refusal) = check(&estimate, &limits) {
+            self.counters.refused_budget.fetch_add(1, Ordering::Relaxed);
+            return Err(refuse(reply(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                body(
+                    "budget_exceeded",
+                    Some(format!(
+                        "{} estimated {} over the cap {}",
+                        refusal.dimension, refusal.estimated, refusal.cap
+                    )),
+                    Some(serde_json::json!({"refusal": refusal, "estimate": estimate})),
+                ),
+                None,
+            )));
+        }
+        let reservation = match self.ledger.reserve(&estimate, now_ms()) {
+            Ok(r) => r,
+            Err(refusal) => {
+                self.counters
+                    .refused_global_budget
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(refuse(reply(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    body(
+                        "global_budget_exhausted",
+                        Some(format!(
+                            "{} would reach {} over the cap {}",
+                            refusal.dimension, refusal.estimated, refusal.cap
+                        )),
+                        Some(serde_json::json!({"refusal": refusal})),
+                    ),
+                    None,
+                )));
+            }
+        };
+        // Admission, waiting at most until the deadline.
+        let remaining = deadline_at_ms.saturating_sub(now_ms());
+        let permit = match self.admission.admit(Duration::from_millis(remaining)).await {
+            Ok(permit) => permit,
+            Err(_) => {
+                self.ledger.refund(&reservation);
+                return Err(refuse(reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    body(
+                        "busy",
+                        Some(format!(
+                            "{} executions running, {} queued",
+                            self.admission.running(),
+                            self.admission.queued()
+                        )),
+                        None,
+                    ),
+                    Some(self.config.retry_after_secs),
+                )));
+            }
+        };
+        let queued_ms = received.elapsed().as_millis() as u64;
+        // A STOP set while it waited still refuses it.
+        if let Some(stopped) = self.stopped_response(self.stop_state().await) {
+            self.ledger.refund(&reservation);
+            return Err(refuse(stopped));
+        }
+        let remaining = deadline_at_ms.saturating_sub(now_ms());
+        // The commit protocol refuses commits within its clock-skew allowance of the deadline:
+        // an execution started that late could never publish.
+        if remaining <= axon_dist_harness::control::commit_skew_ms() + 250 {
+            self.ledger.refund(&reservation);
+            self.counters
+                .deadline_exceeded
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(refuse(reply(
+                StatusCode::GATEWAY_TIMEOUT,
+                body(
+                    "deadline_exceeded",
+                    Some(
+                        "the deadline leaves no time to commit (it passed, or is within the \
+                         protocol's clock-skew allowance)"
+                            .into(),
+                    ),
+                    Some(serde_json::json!({"deadline_at_ms": deadline_at_ms})),
+                ),
+                None,
+            )));
+        }
+        let control = RunControl::new();
+        self.executions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), Entry::Running(control.clone()));
+        self.counters.started.fetch_add(1, Ordering::Relaxed);
+        let door = self.clone();
+        let outcome = async move {
+            let _permit = permit;
+            let before = door.coordinator_ops();
+            let outcome = run(
+                &door.config.run,
+                planned,
+                control,
+                remaining,
+                limits.max_retries,
+            )
+            .await;
+            let ops = door.coordinator_ops().since(&before);
+            let (status, value) = match outcome {
+                Ok((manifest, metrics)) => {
+                    door.counters.published.fetch_add(1, Ordering::Relaxed);
+                    let response = QueryResponseV1 {
+                        execution_id: id.clone(),
+                        state: "published".into(),
+                        deadline_at_ms,
+                        estimate,
+                        manifest,
+                        metrics,
+                        coordinator_ops: ops,
+                        queued_ms,
+                    };
+                    (
+                        StatusCode::OK,
+                        serde_json::to_value(response).unwrap_or_default(),
+                    )
+                }
+                Err(e) => door.failure(e),
+            };
+            door.finish(&id, status, value.clone());
+            (status, value)
+        }
+        .await;
+        Ok(reply(outcome.0, outcome.1, None))
+    }
+
+    fn coordinator_ops(&self) -> axon_object_commit::OpSnapshot {
+        self.config
+            .table_ops
+            .snapshot()
+            .plus(&self.config.output_ops.snapshot())
+    }
+
+    fn failure(&self, e: RunError) -> (StatusCode, serde_json::Value) {
+        let message = Some(e.to_string());
+        match e {
+            RunError::Cancelled(reason) if reason.starts_with("stopped") => {
+                self.counters.cancelled.fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    body("stopped", Some(reason), None),
+                )
+            }
+            RunError::Cancelled(reason) => {
+                self.counters.cancelled.fetch_add(1, Ordering::Relaxed);
+                (StatusCode::CONFLICT, body("cancelled", Some(reason), None))
+            }
+            RunError::DeadlineExceeded { deadline_at_ms } => {
+                self.counters
+                    .deadline_exceeded
+                    .fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::GATEWAY_TIMEOUT,
+                    body(
+                        "deadline_exceeded",
+                        message,
+                        Some(serde_json::json!({"deadline_at_ms": deadline_at_ms})),
+                    ),
+                )
+            }
+            RunError::Conflict(_) => {
+                self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::CONFLICT,
+                    body("execution_conflict", message, None),
+                )
+            }
+            RunError::OutcomeUnknown(_) => {
+                self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    body("outcome_unknown", message, None),
+                )
+            }
+            RunError::Task { kind, .. } => {
+                self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    body(
+                        "task_failed",
+                        message,
+                        Some(serde_json::json!({"kind": kind})),
+                    ),
+                )
+            }
+            RunError::Plan(_) => {
+                self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    body("plan_refused", message, None),
+                )
+            }
+            RunError::Failed(_) => {
+                self.counters.failed.fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    body("execution_failed", message, None),
+                )
+            }
+        }
+    }
+
+    fn status(&self, id: &str) -> Response {
+        let executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
+        let state = match executions.get(id) {
+            None => return error(StatusCode::NOT_FOUND, "unknown_execution", None),
+            Some(Entry::Planning) => serde_json::json!({"state": "planning"}),
+            Some(Entry::Running(control)) => serde_json::json!({
+                "state": if control.is_cancelled() { "cancelling" } else { "running" }
+            }),
+            Some(Entry::Finished(status, value)) => {
+                serde_json::json!({"state": "finished", "status": status.as_u16(), "answer": value})
+            }
+        };
+        Json(state).into_response()
+    }
+
+    fn cancel(&self, id: &str) -> Response {
+        let executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
+        match executions.get(id) {
+            Some(Entry::Running(control)) => {
+                control.cancel("cancelled by the client");
+                (
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({"state": "cancelling"})),
+                )
+                    .into_response()
+            }
+            Some(_) => error(StatusCode::CONFLICT, "not_running", None),
+            None => error(StatusCode::NOT_FOUND, "unknown_execution", None),
+        }
+    }
+
+    async fn metrics(&self) -> Response {
+        let c = &self.counters;
+        let stopped = match self.stop_state().await {
+            Ok(r) => serde_json::json!(r.is_some()),
+            Err(_) => serde_json::json!("unknown"),
+        };
+        Json(serde_json::json!({
+            "running": self.admission.running(),
+            "queued": self.admission.queued(),
+            "max_running": self.admission.max_running(),
+            "max_queued": self.admission.max_queued(),
+            "admitted": self.admission.admitted.load(Ordering::Relaxed),
+            "admitted_after_queueing": self.admission.admitted_after_queueing.load(Ordering::Relaxed),
+            "refused_busy": self.admission.refused_busy.load(Ordering::Relaxed),
+            "refused_unauthorized": c.refused_unauthorized.load(Ordering::Relaxed),
+            "refused_stopped": c.refused_stopped.load(Ordering::Relaxed),
+            "refused_budget": c.refused_budget.load(Ordering::Relaxed),
+            "refused_global_budget": c.refused_global_budget.load(Ordering::Relaxed),
+            "started": c.started.load(Ordering::Relaxed),
+            "published": c.published.load(Ordering::Relaxed),
+            "failed": c.failed.load(Ordering::Relaxed),
+            "cancelled": c.cancelled.load(Ordering::Relaxed),
+            "deadline_exceeded": c.deadline_exceeded.load(Ordering::Relaxed),
+            "ledger": self.ledger.state(now_ms()),
+            "stopped": stopped,
+            "table_ops": self.config.table_ops.snapshot(),
+            "output_ops": self.config.output_ops.snapshot(),
+        }))
+        .into_response()
+    }
+}
+
+fn method_not_allowed(allow: &'static str) -> Response {
+    let mut response = error(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", None);
+    if let Ok(v) = allow.parse() {
+        response.headers_mut().insert(header::ALLOW, v);
+    }
+    response
+}
+
+/// The router. Every route but `/healthz` needs the coordinator credential.
+pub fn app(door: Arc<FrontDoor>) -> Router {
+    Router::new()
+        .route(
+            "/healthz",
+            any(|request: Request| async move {
+                if request.method() == Method::GET {
+                    "ok".into_response()
+                } else {
+                    method_not_allowed("GET")
+                }
+            }),
+        )
+        .route(
+            "/v1/queries",
+            any(
+                |State(door): State<Arc<FrontDoor>>, headers: HeaderMap, request: Request| async move {
+                    if request.method() != Method::POST {
+                        return method_not_allowed("POST");
+                    }
+                    door.query(headers, request).await
+                },
+            ),
+        )
+        .route(
+            "/v1/queries/{id}",
+            any(
+                |State(door): State<Arc<FrontDoor>>,
+                 Path(id): Path<String>,
+                 headers: HeaderMap,
+                 request: Request| async move {
+                    if !door.authenticated(&headers) {
+                        return error(StatusCode::UNAUTHORIZED, "unauthorized", None);
+                    }
+                    if request.method() != Method::GET {
+                        return method_not_allowed("GET");
+                    }
+                    door.status(&id)
+                },
+            ),
+        )
+        .route(
+            "/v1/queries/{id}/cancel",
+            any(
+                |State(door): State<Arc<FrontDoor>>,
+                 Path(id): Path<String>,
+                 headers: HeaderMap,
+                 request: Request| async move {
+                    if !door.authenticated(&headers) {
+                        return error(StatusCode::UNAUTHORIZED, "unauthorized", None);
+                    }
+                    if request.method() != Method::POST {
+                        return method_not_allowed("POST");
+                    }
+                    door.cancel(&id)
+                },
+            ),
+        )
+        .route(
+            "/v1/metrics",
+            any(
+                |State(door): State<Arc<FrontDoor>>, headers: HeaderMap, request: Request| async move {
+                    if !door.authenticated(&headers) {
+                        return error(StatusCode::UNAUTHORIZED, "unauthorized", None);
+                    }
+                    if request.method() != Method::GET {
+                        return method_not_allowed("GET");
+                    }
+                    door.metrics().await
+                },
+            ),
+        )
+        .fallback(|| async { error(StatusCode::NOT_FOUND, "not_found", None) })
+        .with_state(door)
+}

@@ -1,0 +1,62 @@
+# HOSTED SHAPE - PLACEHOLDERS ONLY. NOT DEPLOYED IN THIS PR.
+#
+# The coordinator front door: this Worker, one `Execution` Durable Object per execution, the
+# coordinator container (`CoordinatorContainer`) and the native executor service
+# (`NativeExecutor` containers). Every `<...>` is a placeholder a human fills in the hosted
+# phase (see dist-exec/docs/qualification/dry-run-2026-12-06.md). The account id is never in
+# this file: wrangler reads CLOUDFLARE_ACCOUNT_ID from the deploy identity's environment.
+# Secrets are never in this file: they are set with `wrangler secret put` by the deploy
+# identity in the hosted phase (COORDINATOR_SECRET, LEAF_SHARED_SECRET, the read-only table
+# credentials TABLES_READ_ACCESS_KEY_ID / TABLES_READ_SECRET_ACCESS_KEY and the output
+# credentials OUTPUT_ACCESS_KEY_ID / OUTPUT_SECRET_ACCESS_KEY). No route, zone or DNS record:
+# `workers_dev = false` until a human decides how the front door is reached.
+# crates/front-door/tests/hosted_config.rs lints this file.
+name = "axon-front-door"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+
+[vars]
+OUTPUT_URI_PREFIX = "r2://<OUTPUT_BUCKET>/<RUN_PREFIX>/"
+TABLE_URI_PREFIX = "r2://<TABLES_BUCKET>/"
+TABLES_CATALOG = "fact=r2://<TABLES_BUCKET>/<FACT_TABLE>/,dim=r2://<TABLES_BUCKET>/<DIM_TABLE>/"
+TABLES_S3_ENDPOINT = "https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+OUTPUT_S3_ENDPOINT = "https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+LEAF_ENDPOINTS = "https://<SCAN_WORKER_HOST>"
+NATIVE_ENDPOINTS = "https://<FRONT_DOOR_HOST>/native"
+NATIVE_INSTANCES = "2"
+NATIVE_MAX_CONCURRENT_SCANS = "2"
+NATIVE_MAX_QUEUED_TASKS = "4"
+
+# The STOP record is read through this binding (<OUTPUT_URI_PREFIX>_ops/stop.json).
+[[r2_buckets]]
+binding = "CONTROL"
+bucket_name = "<OUTPUT_BUCKET>"
+
+[[containers]]
+class_name = "CoordinatorContainer"
+image = "../Dockerfile"
+image_build_context = "../../.."
+max_instances = 1
+
+[[containers]]
+class_name = "NativeExecutor"
+image = "../../native-executor/Dockerfile"
+image_build_context = "../../.."
+max_instances = 2
+
+[[durable_objects.bindings]]
+name = "EXECUTION"
+class_name = "Execution"
+
+[[durable_objects.bindings]]
+name = "COORDINATOR"
+class_name = "CoordinatorContainer"
+
+[[durable_objects.bindings]]
+name = "NATIVE_EXECUTOR"
+class_name = "NativeExecutor"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Execution", "CoordinatorContainer", "NativeExecutor"]

@@ -1,0 +1,31 @@
+# HOSTED SHAPE - PLACEHOLDERS ONLY. NOT DEPLOYED IN THIS PR.
+#
+# The scan Worker (leaf executor) as the front door's coordinator reaches it. Every `<...>` is a
+# placeholder a human fills in the hosted phase. No account id (CLOUDFLARE_ACCOUNT_ID comes from
+# the deploy identity's environment), no secret (LEAF_SHARED_SECRET is set with
+# `wrangler secret put` in the hosted phase), no route, zone or DNS record.
+# The TABLES binding needs read access only; OUTPUT holds the run's output prefix; the Worker
+# reads the STOP record <OUTPUT_URI_PREFIX>_ops/stop.json through OUTPUT before admitting a
+# task. crates/front-door/tests/hosted_config.rs lints this file.
+name = "axon-scan-leaf-worker"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+
+[build]
+command = "worker-build --profile release-worker --no-opt -- --locked"
+
+[vars]
+TABLE_URI_PREFIX = "r2://<TABLES_BUCKET>/"
+OUTPUT_URI_PREFIX = "r2://<OUTPUT_BUCKET>/<RUN_PREFIX>/"
+MAX_CONCURRENT_SCANS = "1"
+MAX_BUFFERED_BYTES = "16777216"
+MAX_SCAN_LEASE_MS = "120000"
+
+[[r2_buckets]]
+binding = "TABLES"
+bucket_name = "<TABLES_BUCKET>"
+
+[[r2_buckets]]
+binding = "OUTPUT"
+bucket_name = "<OUTPUT_BUCKET>"

@@ -1,0 +1,375 @@
+//! A local stack for the front door's tests: a small Delta table, real native executors (the
+//! `axon-native-executor` router over HTTP) as both pools, an optional slow proxy in front of
+//! them, and the front door itself over HTTP. Everything is loopback and temporary.
+#![allow(dead_code)]
+use std::future::IntoFuture;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_schema::{DataType, Field, Schema};
+use axon_dist_harness::Executor;
+use axon_front_door::budget::{GlobalCapsV1, SpendGuardV1};
+use axon_front_door::ops::{CountingObjectStore, TableOps};
+use axon_front_door::{
+    app, Catalog, FrontDoor, FrontDoorConfig, PlanDefaults, PricingV1, RunContext,
+};
+use axon_leaf_client::LeafClient;
+use axon_object_commit::{CommitStore, CountingStore, MemoryCommitStore, OpCounts};
+use axon_scan_task::v3::OutputRootV3;
+use parquet::arrow::ArrowWriter;
+use parquet::file::properties::WriterProperties;
+use serde_json::json;
+
+pub const COORDINATOR_SECRET: &str = "coordinator-test-secret";
+pub const LEAF_SECRET: &str = "leaf-test-secret";
+pub const FILES: usize = 4;
+pub const ROWS_PER_FILE: usize = 400;
+pub const KEYS: i64 = 16;
+
+/// Writes a Delta table (`id`, `key`, `bucket`, `payload`) of `FILES × ROWS_PER_FILE` rows.
+pub fn write_table(dir: &Path) {
+    std::fs::create_dir_all(dir.join("_delta_log")).unwrap();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("key", DataType::Int64, false),
+        Field::new("bucket", DataType::Int64, false),
+        Field::new("payload", DataType::Utf8, false),
+    ]));
+    let field =
+        |name: &str, ty: &str| json!({"name": name, "type": ty, "nullable": false, "metadata": {}});
+    let schema_string = json!({"type": "struct", "fields": [
+        field("id", "long"), field("key", "long"), field("bucket", "long"), field("payload", "string")
+    ]})
+    .to_string();
+    let mut actions = vec![
+        json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
+        json!({"metaData": {"id": "front-door-fact", "format": {"provider": "parquet", "options": {}},
+            "schemaString": schema_string, "partitionColumns": [], "configuration": {}}}),
+    ];
+    for file in 0..FILES {
+        let ids: Vec<i64> = (0..ROWS_PER_FILE)
+            .map(|r| (file * ROWS_PER_FILE + r) as i64)
+            .collect();
+        let columns: Vec<arrow_array::ArrayRef> = vec![
+            Arc::new(Int64Array::from(ids.clone())),
+            Arc::new(Int64Array::from_iter_values(
+                ids.iter().map(|id| id * 7_919 % KEYS),
+            )),
+            Arc::new(Int64Array::from_iter_values(ids.iter().map(|id| id % 4))),
+            Arc::new(StringArray::from_iter_values(
+                ids.iter().map(|id| format!("p{id:06}")),
+            )),
+        ];
+        let batch = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        let path = format!("part-{file:05}.parquet");
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(ROWS_PER_FILE / 2))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(dir.join(&path)).unwrap(),
+            schema.clone(),
+            Some(props),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let size = std::fs::metadata(dir.join(&path)).unwrap().len();
+        actions.push(
+            json!({"add": {"path": path, "partitionValues": {}, "size": size,
+            "modificationTime": 0, "dataChange": true,
+            "stats": json!({"numRecords": ROWS_PER_FILE}).to_string()}}),
+        );
+    }
+    let log: String = actions.iter().map(|a| format!("{a}\n")).collect();
+    std::fs::write(dir.join("_delta_log/00000000000000000000.json"), log).unwrap();
+}
+
+pub fn file_url(path: &Path) -> String {
+    format!("file://{}/", path.canonicalize().unwrap().display())
+}
+
+/// A temporary local stack.
+pub struct Stack {
+    pub _dir: tempfile::TempDir,
+    pub tables: PathBuf,
+    pub table_uri: String,
+    pub out: PathBuf,
+    pub authorized: OutputRootV3,
+    /// The executors' and the coordinator's view of the output.
+    pub output: Arc<dyn CommitStore>,
+    pub executor_url: String,
+    pub executor_config: Arc<axon_native_executor::Config>,
+    servers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        for s in &self.servers {
+            s.abort();
+        }
+    }
+}
+
+async fn serve(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).into_future().await;
+    });
+    (url, handle)
+}
+
+impl Stack {
+    /// The table, the output directory and one native executor (`concurrency` slots).
+    pub async fn new(concurrency: usize) -> Stack {
+        let dir = tempfile::tempdir().unwrap();
+        let tables = dir.path().join("tables");
+        write_table(&tables.join("fact"));
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let table_uri = file_url(&tables.join("fact"));
+        // One conditional-write store shared by the executor and the coordinator (the local
+        // filesystem has no compare-and-swap).
+        let authorized = OutputRootV3::parse("s3://exports/out/").unwrap();
+        let output: Arc<dyn CommitStore> = Arc::new(MemoryCommitStore::new(Arc::new(
+            axon_object_commit::clock::SystemClock,
+        )));
+        let mut config = axon_native_executor::Config::new(
+            LEAF_SECRET.into(),
+            axon_scan_leaf::ObjectStoreRangeReader::local(),
+            file_url(&tables),
+        );
+        config.set_concurrency(concurrency);
+        config.max_queued = 64;
+        config.queue_wait = Duration::from_secs(30);
+        config.stop_check = Duration::ZERO;
+        config.scratch_root = Some(dir.path().join("scratch"));
+        config.output = Some(axon_native_executor::OutputConfig {
+            root: authorized.clone(),
+            store: output.clone(),
+        });
+        let config = Arc::new(config);
+        let (executor_url, server) = serve(axon_native_executor::app(config.clone())).await;
+        Stack {
+            _dir: dir,
+            tables,
+            table_uri,
+            out,
+            authorized,
+            output,
+            executor_url,
+            executor_config: config,
+            servers: vec![server],
+        }
+    }
+
+    /// A proxy that delays every `/v3/tasks` call by `delay` before forwarding it.
+    pub async fn slow_proxy(&mut self, delay: Duration) -> String {
+        let target = self.executor_url.clone();
+        let client = reqwest::Client::new();
+        let router = axum::Router::new().fallback(move |request: axum::extract::Request| {
+            let target = target.clone();
+            let client = client.clone();
+            async move {
+                let (parts, body) = request.into_parts();
+                let bytes = axum::body::to_bytes(body, 8 << 20)
+                    .await
+                    .unwrap_or_default();
+                if parts.uri.path().ends_with("/v3/tasks") {
+                    tokio::time::sleep(delay).await;
+                }
+                let mut forward = client.request(
+                    parts.method.clone(),
+                    format!("{target}{}", parts.uri.path()),
+                );
+                for (name, value) in &parts.headers {
+                    if name.as_str().starts_with("x-") || name == "content-type" {
+                        forward = forward.header(name.as_str(), value.as_bytes());
+                    }
+                }
+                match forward.body(bytes).send().await {
+                    Ok(response) => {
+                        let status = response.status().as_u16();
+                        let headers = response.headers().clone();
+                        let body = response.bytes().await.unwrap_or_default();
+                        let mut builder = axum::http::Response::builder().status(status);
+                        for (name, value) in &headers {
+                            if name.as_str().starts_with("x-")
+                                || name == "content-type"
+                                || name == "retry-after"
+                            {
+                                builder = builder.header(name.as_str(), value.as_bytes());
+                            }
+                        }
+                        builder.body(axum::body::Body::from(body)).unwrap()
+                    }
+                    Err(_) => axum::http::Response::builder()
+                        .status(502)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                }
+            }
+        });
+        let (url, server) = serve(router).await;
+        self.servers.push(server);
+        url
+    }
+
+    /// The front door over HTTP, dispatching to `pool` (leaf and native pools alike).
+    pub async fn front_door(
+        &mut self,
+        pool: &str,
+        leaf_secret: &str,
+        max_running: usize,
+        max_queued: usize,
+        guard: Option<SpendGuardV1>,
+    ) -> (String, Arc<FrontDoor>) {
+        let pricing = PricingV1::from_json(include_str!("../../config/pricing.json")).unwrap();
+        let guard = guard.unwrap_or_else(|| {
+            SpendGuardV1::from_json(include_str!("../../config/spend-guard.local.json")).unwrap()
+        });
+        let client =
+            |n| Arc::new(LeafClient::new(vec![pool.to_string()], leaf_secret.into(), n).unwrap());
+        let table_ops = Arc::new(TableOps::default());
+        let output_ops = Arc::new(OpCounts::default());
+        let config = FrontDoorConfig {
+            coordinator_secret: COORDINATOR_SECRET.into(),
+            catalog: Catalog::parse(&format!("fact={}", self.table_uri)).unwrap(),
+            defaults: PlanDefaults {
+                // Small tasks: several per query.
+                target_task_bytes: 1,
+                ..PlanDefaults::default()
+            },
+            pricing,
+            guard,
+            run: RunContext {
+                table_store: Arc::new(CountingObjectStore::new(
+                    Arc::new(object_store::local::LocalFileSystem::new()),
+                    table_ops.clone(),
+                )),
+                output: Arc::new(CountingStore::new(self.output.clone(), output_ops.clone())),
+                authorized: self.authorized.clone(),
+                executor: Executor::Http {
+                    leaf_pool: client(2),
+                    native_pool: Some(client(2)),
+                },
+                leaf_endpoints: vec![],
+                max_concurrency: 4,
+                task_concurrency: 2,
+                native_max_buffered_bytes: 64 << 20,
+                scratch_root: None,
+            },
+            max_running,
+            max_queued,
+            queue_wait: Duration::from_secs(30),
+            retry_after_secs: 3,
+            max_planning: 8,
+            stop_poll: Duration::from_millis(50),
+            table_ops,
+            output_ops,
+        };
+        let door = FrontDoor::new(config);
+        let watcher = tokio::spawn(door.clone().watch_stop());
+        let (url, server) = serve(app(door.clone())).await;
+        self.servers.push(server);
+        self.servers.push(watcher);
+        (url, door)
+    }
+
+    /// The execution record's state name (`Running`, `Published`, `Cancelled`, …) of a front
+    /// door execution (its run root is `<authorized>x/<id>/`).
+    pub async fn execution_state(&self, execution_id: &str) -> Option<String> {
+        let root =
+            OutputRootV3::parse(&format!("{}x/{execution_id}/", self.authorized.url())).ok()?;
+        let key = root.execution_record(execution_id).ok()?.object_key;
+        let stored = self.output.get(&key, 1 << 20).await.ok()??;
+        let value: serde_json::Value = serde_json::from_slice(&stored.bytes).ok()?;
+        match &value["state"] {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Object(map) => map.keys().next().cloned(),
+            _ => None,
+        }
+    }
+}
+
+/// Posts a query; returns the status, the Retry-After header and the JSON answer.
+pub async fn post_query(
+    url: &str,
+    secret: Option<&str>,
+    body: &serde_json::Value,
+) -> (u16, Option<String>, serde_json::Value) {
+    let mut request = reqwest::Client::new()
+        .post(format!("{url}/v1/queries"))
+        .json(body);
+    if let Some(secret) = secret {
+        request = request.header("x-axon-coordinator-secret", secret);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    let retry = response
+        .headers()
+        .get("retry-after")
+        .map(|v| v.to_str().unwrap().to_string());
+    (
+        status,
+        retry,
+        response.json().await.unwrap_or(serde_json::Value::Null),
+    )
+}
+
+pub async fn get_json(url: &str, path: &str, secret: Option<&str>) -> (u16, serde_json::Value) {
+    let mut request = reqwest::Client::new().get(format!("{url}{path}"));
+    if let Some(secret) = secret {
+        request = request.header("x-axon-coordinator-secret", secret);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status().as_u16();
+    (
+        status,
+        response.json().await.unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// `SELECT key, COUNT(*), SUM(id) GROUP BY key` through remote reducers.
+pub fn aggregate_query(execution_id: &str, deadline_ms: u64) -> serde_json::Value {
+    json!({
+        "execution_id": execution_id,
+        "deadline_ms": deadline_ms,
+        "query": {"kind": "aggregate", "spec": {
+            "input": {"table": "fact", "projection": ["key", "id"]},
+            "group_by": ["key"],
+            "aggregates": [
+                {"func": "count_star", "alias": "n"},
+                {"func": "sum", "column": "id", "alias": "s"}
+            ],
+            "partitions": 4
+        }}
+    })
+}
+
+pub fn export_query(execution_id: &str, deadline_ms: u64) -> serde_json::Value {
+    json!({
+        "execution_id": execution_id,
+        "deadline_ms": deadline_ms,
+        "query": {"kind": "export", "spec": {
+            "input": {"table": "fact", "projection": ["id", "key", "payload"],
+                "predicate": [{"column": "bucket", "op": "lt", "value": 2}]},
+            "partitioning": {"scheme": "hash", "columns": ["key"], "partitions": 4}
+        }}
+    })
+}
+
+/// A spend guard with tight global caps.
+pub fn guard_with_global(max_executions: u64) -> SpendGuardV1 {
+    let mut guard =
+        SpendGuardV1::from_json(include_str!("../../config/spend-guard.local.json")).unwrap();
+    guard.global = GlobalCapsV1 {
+        window_ms: 3_600_000,
+        max_usd: 1_000.0,
+        max_scan_bytes: u64::MAX,
+        max_executions,
+    };
+    guard
+}
