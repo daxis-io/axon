@@ -8,45 +8,17 @@
 //! Each case seals hand-written exchange parts through the commit protocol with an inspector
 //! that only reads part headers and vouches for the stage's fingerprint, so the join's own
 //! checks are what refuse them.
+mod common;
+
 use std::sync::Arc;
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
-use axon_join_task::{execute_run_partition, JoinOptions};
-use axon_object_commit::native::ObjectStoreCommitStore;
-use axon_object_commit::{
-    AttemptWriter, CommitStore, Coordinator, CoordinatorOptions, PartInspector, WriterOptions,
-};
-use axon_scan_leaf::export::join_output_schema;
+use axon_join_task::JoinOptions;
 use axon_scan_leaf::export::row_exchange::{encode_part, exchange_schema};
 use axon_scan_task::v3::*;
-use axon_scan_task::{partition_of, KeyHashV2, LeafErrorKindV1, ScalarV1};
+use axon_scan_task::{partition_of, LeafErrorKindV1, ScalarV1};
 use bytes::Bytes;
-
-const ROOT: &str = "s3://exchange/join/";
-const PLAN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-const P: u32 = 4;
-const PARTITION: u32 = 2;
-
-fn spec(fields: &[(&str, RowTypeV3)], key: &str) -> RowExchangeSpecV3 {
-    let key_type = JoinKeyTypeV3::coerce(&fields.iter().find(|f| f.0 == key).unwrap().1).unwrap();
-    RowExchangeSpecV3 {
-        fields: fields
-            .iter()
-            .map(|(name, t)| RowFieldV3 {
-                name: name.to_string(),
-                nullable: true,
-                data_type: t.clone(),
-            })
-            .collect(),
-        key_columns: vec![key.into()],
-        routing: RowRoutingV3 {
-            version: ROW_ROUTING_VERSION_V1,
-            hash: KeyHashV2::AxonKeyHashV1,
-            key_types: vec![key_type],
-            num_partitions: P,
-        },
-    }
-}
+use common::*;
 
 fn left() -> RowExchangeSpecV3 {
     spec(&[("k", RowTypeV3::Int64), ("a", RowTypeV3::Utf8)], "k")
@@ -64,15 +36,6 @@ fn join_spec() -> HashJoinSpecV3 {
         build_side: JoinSideV3::Right,
         output_names: vec!["lk".into(), "la".into(), "rk".into(), "rb".into()],
     }
-}
-
-/// `n` keys hashing to `partition` (each repeated `repeat` times).
-fn keys(partition: u32, n: usize, repeat: usize) -> Vec<i64> {
-    (0i64..)
-        .filter(|k| partition_of(&[ScalarV1::Int64(*k)], P) == partition)
-        .take(n)
-        .flat_map(|k| std::iter::repeat_n(k, repeat))
-        .collect()
 }
 
 fn left_rows(keys: &[i64]) -> RecordBatch {
@@ -103,37 +66,6 @@ fn right_rows(keys: &[i64]) -> RecordBatch {
     .unwrap()
 }
 
-/// Reads only the part header's fingerprint claim and vouches for the stage's fingerprint, so
-/// acceptance lets through whatever the join must refuse itself.
-struct Lenient(String);
-
-impl PartInspector for Lenient {
-    fn schema_fingerprint(&self, _codec: PartCodecV3, _bytes: &[u8]) -> Result<String, String> {
-        Ok(self.0.clone())
-    }
-}
-
-/// One part to seal: its partition, the rows its manifest entry records, and its bytes.
-struct Part {
-    partition: u32,
-    rows: u64,
-    bytes: Bytes,
-}
-
-fn part(spec: &RowExchangeSpecV3, batch: RecordBatch) -> Part {
-    Part {
-        partition: PARTITION,
-        rows: batch.num_rows() as u64,
-        bytes: encode_part(spec, PARTITION, &[batch]).unwrap(),
-    }
-}
-
-struct Case {
-    store: Arc<dyn CommitStore>,
-    root: OutputRootV3,
-    envelope: TaskEnvelopeV3,
-}
-
 fn limits() -> HashJoinLimitsV3 {
     HashJoinLimitsV3 {
         max_part_bytes: 16 << 20,
@@ -146,221 +78,17 @@ fn limits() -> HashJoinLimitsV3 {
     }
 }
 
-/// Starts execution `id`, seals a left and a right exchange stage of `left_parts` and
-/// `right_parts` (one task each), registers the join stage, and returns the join envelope of
-/// partition [`PARTITION`].
 async fn case(
     id: &str,
     left_parts: Vec<Part>,
     right_parts: Vec<Part>,
     limits: HashJoinLimitsV3,
 ) -> Case {
-    let store: Arc<dyn CommitStore> = Arc::new(ObjectStoreCommitStore::new(Arc::new(
-        object_store::memory::InMemory::new(),
-    )));
-    let root = OutputRootV3::parse(ROOT).unwrap();
-    let clock = axon_object_commit::clock::SystemClock;
-    let spec = join_spec();
-    let (_, output_fingerprint) = join_output_schema(&spec).unwrap();
-    let output_partitioning = PartitioningSpecV3 {
-        version: PARTITIONING_VERSION_V3,
-        scheme: PartitionSchemeV3::Hash {
-            hash: KeyHashV2::AxonKeyHashV1,
-            columns: spec.output_key_columns(),
-            num_partitions: P,
-        },
-    };
-    let exchange_limits = SinkLimitsV3 {
-        max_parts: 100,
-        max_open_partitions: 8,
-        max_bytes: 1 << 30,
-    };
-    let sink = |side: &RowExchangeSpecV3| SinkSpecV3 {
-        output: OutputKindV3::RowExchange,
-        output_root: ROOT.into(),
-        partitioning: side.partitioning(),
-        schema_fingerprint: side.fingerprint(),
-        part_target_bytes: 1 << 20,
-        limits: exchange_limits.clone(),
-    };
-    let plan = |stage: &str, side: Option<&RowExchangeSpecV3>| StagePlanV3 {
-        contract_version: CONTRACT_VERSION_V3,
-        execution_id: id.into(),
-        plan_digest: PLAN.into(),
-        stage_id: stage.into(),
-        output_root: ROOT.into(),
-        output: if side.is_some() {
-            OutputKindV3::RowExchange
-        } else {
-            OutputKindV3::ParquetExport
-        },
-        schema_fingerprint: side
-            .map(RowExchangeSpecV3::fingerprint)
-            .unwrap_or_else(|| output_fingerprint.clone()),
-        partitioning: side
-            .map(RowExchangeSpecV3::partitioning)
-            .unwrap_or_else(|| output_partitioning.clone()),
-        limits: exchange_limits.clone(),
-        tasks: match side {
-            Some(_) => vec![PlannedTaskV3 {
-                task_id: "t".into(),
-                output_partition: None,
-            }],
-            None => (0..P)
-                .map(|p| PlannedTaskV3 {
-                    task_id: format!("join-{p:05}"),
-                    output_partition: Some(p),
-                })
-                .collect(),
-        },
-    };
-    let mut seals = Vec::new();
-    for (stage, side, parts) in [
-        ("left", left(), left_parts),
-        ("right", right(), right_parts),
-    ] {
-        let inspector = Lenient(side.fingerprint());
-        let coordinator = Coordinator::new(
-            store.as_ref(),
-            root.clone(),
-            &clock,
-            &inspector,
-            CoordinatorOptions::new(format!("test-{stage}")),
-        );
-        if stage == "left" {
-            coordinator
-                .start_execution(id, PLAN, u64::MAX / 4)
-                .await
-                .unwrap();
-            for (s, side) in [
-                ("left", Some(left())),
-                ("right", Some(right())),
-                ("join", None),
-            ] {
-                coordinator
-                    .register_stage(&plan(s, side.as_ref()))
-                    .await
-                    .unwrap();
-            }
-        }
-        let fence = coordinator
-            .begin_attempt(id, stage, "t")
-            .await
-            .unwrap()
-            .fence;
-        let identity = TaskIdentityV3 {
-            execution_id: id.into(),
-            plan_digest: PLAN.into(),
-            stage_id: stage.into(),
-            task_id: "t".into(),
-            fence,
-            invocation_id: "i".into(),
-        };
-        let mut writer = AttemptWriter::for_sink(
-            store.as_ref(),
-            identity.clone(),
-            &sink(&side),
-            &root,
-            WriterOptions::default(),
-        )
-        .unwrap();
-        for p in parts {
-            writer
-                .write_part(p.partition, None, p.rows, p.bytes)
-                .await
-                .unwrap();
-        }
-        let receipt = writer.finish().await.unwrap();
-        coordinator.accept(&identity, &receipt).await.unwrap();
-        seals.push(coordinator.seal_stage(id, stage).await.unwrap());
-    }
-    let input =
-        |port: u32, stage: &str, side: &RowExchangeSpecV3, seal: &ObjectRefV3| SealedInputRefV3 {
-            port,
-            input_root: ROOT.into(),
-            stage_id: stage.into(),
-            partition: PARTITION,
-            schema_fingerprint: side.fingerprint(),
-            seal: seal.clone(),
-        };
-    let envelope = TaskEnvelopeV3 {
-        contract_version: CONTRACT_VERSION_V3,
-        identity: TaskIdentityV3 {
-            execution_id: id.into(),
-            plan_digest: PLAN.into(),
-            stage_id: "join".into(),
-            task_id: format!("join-{PARTITION:05}"),
-            fence: 1,
-            invocation_id: "i".into(),
-        },
-        deadline_at_ms: u64::MAX / 4,
-        task: TaskKindV3::RunPartition {
-            inputs: vec![
-                input(0, "left", &left(), &seals[0]),
-                input(1, "right", &right(), &seals[1]),
-            ],
-            output_partition: Some(PARTITION),
-            sink: SinkSpecV3 {
-                output: OutputKindV3::ParquetExport,
-                output_root: ROOT.into(),
-                partitioning: output_partitioning,
-                schema_fingerprint: output_fingerprint,
-                part_target_bytes: 1 << 20,
-                limits: SinkLimitsV3 {
-                    max_parts: 100,
-                    max_open_partitions: 1,
-                    max_bytes: 1 << 30,
-                },
-            },
-            operator: OperatorSpecV3::HashJoin {
-                spec: Box::new(spec),
-                partition: PARTITION,
-                limits,
-            },
-        },
-    };
-    envelope.validate().unwrap();
-    Case {
-        store,
-        root,
-        envelope,
-    }
+    seal(id, &join_spec(), left_parts, right_parts, limits, &no_tweak).await
 }
 
-/// Runs the join; returns its error kind and message, after checking that a failed invocation
-/// left no receipt (a successful one returns `Ok` with its rows).
 async fn run(case: &Case) -> Result<u64, (LeafErrorKindV1, String)> {
-    let outcome = execute_run_partition(
-        &case.envelope,
-        case.store.as_ref(),
-        &case.root,
-        &axon_scan_leaf::ManualClock::new(1),
-        JoinOptions::default(),
-    )
-    .await
-    .unwrap();
-    let receipt = case
-        .root
-        .receipt(&case.envelope.identity)
-        .unwrap()
-        .object_key;
-    let stored = case.store.get(&receipt, 1 << 20).await.unwrap();
-    match outcome.result.outcome {
-        Ok(TaskOutputV3::ObjectsWritten { receipt }) => {
-            assert!(stored.is_some());
-            Ok(receipt.totals.rows)
-        }
-        Err(e) => {
-            assert!(stored.is_none(), "a failed join wrote no receipt");
-            Err((e.kind, e.message))
-        }
-    }
-}
-
-fn corrupt(r: Result<u64, (LeafErrorKindV1, String)>, needle: &str) {
-    let (kind, message) = r.expect_err("refused");
-    assert_eq!(kind, LeafErrorKindV1::Corrupt, "{message}");
-    assert!(message.contains(needle), "{needle:?} in {message}");
+    run_with(case, JoinOptions::default()).await.0
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -567,4 +295,34 @@ async fn read_budgets_are_typed_caps() {
         message.contains("seal") || message.contains("receipt"),
         "{message}"
     );
+}
+
+/// A stored seal that disagrees with the join's exchange spec (here, its routing) is a corrupt
+/// stored input, not an invalid task: the task asked for the right thing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_seal_routed_otherwise_is_corrupt() {
+    let reroute = |stage: &str, plan: &mut StagePlanV3, sink: &mut SinkSpecV3| {
+        if stage == "left" {
+            let other = PartitioningSpecV3 {
+                version: PARTITIONING_VERSION_V3,
+                scheme: PartitionSchemeV3::Hash {
+                    hash: axon_scan_task::KeyHashV2::AxonKeyHashV1,
+                    columns: vec!["a".into()],
+                    num_partitions: P,
+                },
+            };
+            plan.partitioning = other.clone();
+            sink.partitioning = other;
+        }
+    };
+    let case = seal(
+        "rerouted",
+        &join_spec(),
+        vec![part(&left(), left_rows(&keys(PARTITION, 5, 1)))],
+        vec![part(&right(), right_rows(&keys(PARTITION, 5, 1)))],
+        limits(),
+        &reroute,
+    )
+    .await;
+    corrupt(run(&case).await, "partitioned");
 }
