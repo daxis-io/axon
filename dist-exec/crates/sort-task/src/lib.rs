@@ -676,6 +676,43 @@ fn sort_batch_rows(limits: &SortLimitsV3, widest: u64, batch_rows: u64) -> Resul
     Ok(rows.min(batch_rows))
 }
 
+/// Copies of a top-k's kept rows alive outside the pool when DataFusion's TopK emits them: its
+/// `emit` interleaves every retained row into **one** new batch while the retained input batches
+/// are still alive (their pool charge already released), and the output path holds that batch
+/// while it encodes its slices (each slice charged at the whole batch's memory).
+const TOPK_EMIT_COPIES_OUTSIDE_POOL: u64 = 2;
+
+/// Admits a top-k before DataFusion runs: its `fetch` rows (offset + k, at most its input's) of
+/// up to `widest` bytes
+/// are retained in the pool until they are emitted, then interleaved into one batch next to
+/// the retained inputs and held by the output path while it is encoded
+/// ([`TOPK_EMIT_COPIES_OUTSIDE_POOL`] copies outside the pool, within `max_buffered_bytes`).
+/// A top-k whose rows do not fit is a typed `LimitExceeded` here, never a materialization.
+fn admit_top_k(limits: &SortLimitsV3, fetch: u64, widest: u64) -> Result<(), LeafError> {
+    if widest == 0 {
+        return Ok(());
+    }
+    let rows = fetch.saturating_mul(widest);
+    if rows > limits.max_pool_bytes {
+        return Err(limit(format!(
+            "declined at admission: a top-k of {fetch} rows (offset + k) of up to {widest} \
+             bytes retains {rows} bytes, over max_pool_bytes {}",
+            limits.max_pool_bytes
+        )));
+    }
+    let outside = rows.saturating_mul(TOPK_EMIT_COPIES_OUTSIDE_POOL);
+    if outside > limits.max_buffered_bytes {
+        return Err(limit(format!(
+            "declined at admission: a top-k of {fetch} rows (offset + k) of up to {widest} \
+             bytes emits them as one {rows}-byte batch next to its retained inputs, and with \
+             the output path's copy holds {outside} bytes outside the pool, over \
+             max_buffered_bytes {} (lower offset + k or raise the buffer)",
+            limits.max_buffered_bytes
+        )));
+    }
+    Ok(())
+}
+
 /// Copies of a cursor's batch a merge holds in its pool: the batch and its sort keys in row
 /// format (at most the row), and the output batch built from it.
 const MERGE_CURSOR_COPIES: u64 = 2;
@@ -834,32 +871,67 @@ impl Sorter<'_> {
         sealed: &Sealed<'_>,
         tasks: Option<&HashSet<String>>,
         held: &Held,
-    ) -> Result<u64, LeafError> {
+    ) -> Result<(u64, Option<u64>), LeafError> {
         let schema = exchange_schema(spec);
         let fixed = fixed_row_width(&schema);
         let mut reader = ExchangeReader::new(spec, sealed, tasks, held);
         let mut widest = 0u64;
+        let mut rows = 0u64;
         while let Some(part) = reader.next(self).await? {
             match fixed {
                 Some(fixed) => {
                     // A fixed-width row: one part proves the input has rows.
                     widest = fixed;
                     drop(part);
-                    break;
+                    return Ok((widest, None));
                 }
                 None => {
+                    rows = rows.saturating_add(part.rows);
                     for batch in &part.batches {
                         widest = widest.max(widest_row(batch));
                     }
                 }
             }
         }
-        Ok(widest)
+        Ok((widest, Some(rows)))
+    }
+
+    /// The rows of an exchange input's parts (of `tasks`) from its verified manifests alone (no
+    /// part is read; every receipt and page reserved before it is read).
+    async fn exchange_rows(
+        &self,
+        sealed: &Sealed<'_>,
+        tasks: Option<&HashSet<String>>,
+        held: &Held,
+    ) -> Result<u64, LeafError> {
+        let max = self.limits.max_buffered_bytes;
+        let mut cursor = sealed.parts();
+        let mut receipt = 0u64;
+        let mut rows = 0u64;
+        let outcome = async {
+            loop {
+                self.check_deadline()?;
+                let next = cursor
+                    .next_budgeted(|what, object| {
+                        held.reserve_document(&mut receipt, what, object, max)
+                    })
+                    .await
+                    .map_err(consume_error)?;
+                let Some(part) = next else { break };
+                if tasks.is_none_or(|t| t.contains(part.task_id())) {
+                    rows = rows.saturating_add(part.entry().rows);
+                }
+            }
+            Ok(rows)
+        }
+        .await;
+        held.docs.store(0, Ordering::Relaxed);
+        outcome
     }
 
     /// Feeds every part of an exchange input (of `tasks`) to `sender`, each batch sliced to
-    /// `slice_rows` rows with its part's charge. Stops sending (but keeps verifying) if DataFusion stopped reading, and
-    /// stops altogether once the output failed.
+    /// `slice_rows` rows with its part's charge. Stops sending (but keeps verifying) if
+    /// DataFusion stopped reading, and stops altogether once the output failed.
     #[allow(clippy::too_many_arguments)]
     async fn feed_exchange(
         &self,
@@ -949,13 +1021,21 @@ impl Sorter<'_> {
             }
         }
         let schema = exchange_schema(&spec.input);
-        let widest = self
+        let (widest, rows_read) = self
             .widest_exchange(&spec.input, &sealed, Some(&tasks), held)
             .await?;
         let batch_rows = output_batch_rows(&self.limits, schema.fields().len() as u64, widest)?;
         let batch_rows = sort_batch_rows(&self.limits, widest, batch_rows)?;
         metrics.batch_rows = batch_rows;
         metrics.widest_row = widest;
+        if let Some(fetch) = spec.fetch {
+            // The TopK retains at most its input's rows.
+            let rows = match rows_read {
+                Some(rows) => rows,
+                None => self.exchange_rows(&sealed, Some(&tasks), held).await?,
+            };
+            admit_top_k(&self.limits, fetch.min(rows), widest)?;
+        }
         let (context, pool) = self.context(batch_rows)?;
         let (tx, rx) = mpsc::channel(CHANNEL_BATCHES);
         let source = streaming(&schema, vec![rx], None).map_err(|e| datafusion_error(&e))?;
@@ -1137,7 +1217,7 @@ impl Sorter<'_> {
             &spec.input.partitioning(),
         )?;
         let schema = exchange_schema(&spec.input);
-        let widest = self
+        let (widest, _) = self
             .widest_exchange(&spec.input, &sealed, None, held)
             .await?;
         // An output row is the input row plus its row number (8 bytes and a validity byte).

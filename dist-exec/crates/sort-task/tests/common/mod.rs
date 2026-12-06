@@ -401,6 +401,46 @@ impl Env {
         )
     }
 
+    /// An intermediate `MergeRuns` of `runs` of the sealed run stage into one run, keeping
+    /// `fetch` rows.
+    pub async fn intermediate_merge_envelope(
+        &self,
+        run: &SortedRunSpecV3,
+        seal: &ObjectRefV3,
+        runs: &[String],
+        fetch: Option<u64>,
+        limits: SortLimitsV3,
+    ) -> TaskEnvelopeV3 {
+        let sink = SinkSpecV3 {
+            output: OutputKindV3::SortedRunExchange,
+            output_root: ROOT.into(),
+            partitioning: PartitioningSpecV3::single(),
+            schema_fingerprint: run.fingerprint(),
+            part_target_bytes: 64 << 10,
+            limits: sink_limits(),
+        };
+        self.register_output("merge-1", "merge-1-00000", &sink, Some(0))
+            .await;
+        self.envelope(
+            "merge-1",
+            "merge-1-00000",
+            TaskKindV3::RunPartition {
+                operator: OperatorSpecV3::MergeRuns {
+                    spec: Box::new(MergeRunsSpecV3 {
+                        run: run.clone(),
+                        runs: runs.to_vec(),
+                        offset: 0,
+                        fetch,
+                    }),
+                    limits,
+                },
+                inputs: vec![self.input("sort", 0, run.fingerprint(), seal)],
+                output_partition: Some(0),
+                sink,
+            },
+        )
+    }
+
     /// A `RowNumber` of partition `partition` of the sealed exchange.
     pub async fn window_envelope(
         &self,

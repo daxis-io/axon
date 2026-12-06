@@ -931,7 +931,11 @@ async fn scratch_and_pool_exhaustion_fail_typed_and_publish_nothing() {
         Some(&LeafErrorKindV1::LimitExceeded),
         "{error}"
     );
-    assert!(error.to_string().contains("memory pool"), "{error}");
+    // Its retained rows cannot fit the pool: declined at admission, before DataFusion runs.
+    assert!(
+        error.to_string().contains("top-k") && error.to_string().contains("max_pool_bytes"),
+        "{error}"
+    );
     assert_not_published(&out, &root, "pool").await;
     scratch.assert_clean("pool");
 }
