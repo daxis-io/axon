@@ -6,10 +6,11 @@ mod r2_store;
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
     use super::pure::{
-        body_chunk_ok, body_length_ok, clamp, lease_remaining, output_setting, read_header,
-        secret_eq, Config, Gate, Prefix, Rejection, SECRET_HEADER,
+        body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, output_setting,
+        read_header, secret_eq, stop_root, Config, Gate, Prefix, Rejection, SECRET_HEADER,
     };
     use super::r2_store::R2CommitStore;
+    use axon_object_commit::{CountingStore, OpCounts};
     use axon_scan_leaf::{
         Bytes, Clock, ExportOptions, IoError, RangeFuture, RangeReader, TaskRejected,
         TaskRejectedV3,
@@ -17,6 +18,8 @@ mod worker_impl {
     use axon_scan_task::v3::{OutputKindV3, TaskEnvelopeV3, TaskKindV3};
     use axon_scan_task::{DecodeError, ScanTask};
     use futures::StreamExt;
+    use std::cell::Cell;
+    use std::sync::Arc;
     use std::{ops::Range, rc::Rc};
     use worker::*;
 
@@ -25,6 +28,25 @@ mod worker_impl {
     const V3_TASKS: &str = "/v3/tasks";
     /// Out-of-band export metrics (JSON), including WASM linear memory.
     const EXPORT_METRICS_HEADER: &str = "x-axon-export-metrics";
+    /// `GET /v1/metrics`: this isolate's counters (authenticated). Each isolate counts only
+    /// what it served; hosted totals come from R2's own analytics.
+    const METRICS: &str = "/v1/metrics";
+
+    /// This isolate's counters since it started.
+    #[derive(Default)]
+    struct Counters {
+        admitted: Cell<u64>,
+        refused_busy: Cell<u64>,
+        refused_stopped: Cell<u64>,
+        refused_unauthorized: Cell<u64>,
+        /// `TABLES` ranged GETs.
+        table: Arc<OpCounts>,
+        /// `OUTPUT` operations (parts, pages, receipts, STOP record reads).
+        output: Arc<OpCounts>,
+    }
+    fn bump(cell: &Cell<u64>) {
+        cell.set(cell.get().saturating_add(1));
+    }
 
     /// The WASM linear memory size in bytes: it only grows, so it is the isolate's high-water
     /// mark.
@@ -32,9 +54,11 @@ mod worker_impl {
         (core::arch::wasm32::memory_size(0) as u64) * 65_536
     }
     thread_local! { static GATE: Rc<Gate> = Rc::new(Gate::default()); }
+    thread_local! { static COUNTERS: Rc<Counters> = Rc::new(Counters::default()); }
     struct R2Reader {
         bucket: Bucket,
         prefix: Prefix,
+        counts: Arc<OpCounts>,
     }
     impl RangeReader for R2Reader {
         fn get_range<'a>(&'a self, location: &'a str, range: Range<u64>) -> RangeFuture<'a> {
@@ -64,6 +88,7 @@ mod worker_impl {
                     .bytes()
                     .await
                     .map_err(|e| IoError::new(e.to_string()))?;
+                self.counts.note_get(bytes.len() as u64);
                 if bytes.len() as u64 != length {
                     return Err(IoError::new("short R2 range"));
                 }
@@ -100,7 +125,7 @@ mod worker_impl {
     async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
         let v3 = path == V3_TASKS;
-        if path != "/healthz" && path != "/scan" && !v3 {
+        if path != "/healthz" && path != "/scan" && path != METRICS && !v3 {
             return error(404, "not_found");
         }
         if path == "/healthz" {
@@ -110,9 +135,14 @@ mod worker_impl {
                 method_not_allowed("GET")
             };
         }
-        if req.method() != Method::Post {
+        let metrics = path == METRICS;
+        if metrics && req.method() != Method::Get {
+            return method_not_allowed("GET");
+        }
+        if !metrics && req.method() != Method::Post {
             return method_not_allowed("POST");
         }
+        let counters = COUNTERS.with(Rc::clone);
         let secret = match env.secret("LEAF_SHARED_SECRET") {
             Ok(s) if !s.to_string().is_empty() => s.to_string(),
             _ => return error(503, "secret_not_configured"),
@@ -122,7 +152,33 @@ mod worker_impl {
             Err(rejection) => return reject(rejection),
         };
         if !secret_eq(secret.as_bytes(), supplied.as_bytes()) {
+            bump(&counters.refused_unauthorized);
             return error(401, "unauthorized");
+        }
+        if metrics {
+            let (table, output) = (counters.table.snapshot(), counters.output.snapshot());
+            let mut response = Response::from_bytes(
+                metrics_json(&[
+                    ("admitted", counters.admitted.get()),
+                    ("refused_busy", counters.refused_busy.get()),
+                    ("refused_stopped", counters.refused_stopped.get()),
+                    ("refused_unauthorized", counters.refused_unauthorized.get()),
+                    ("table_get", table.get),
+                    ("table_bytes_read", table.bytes_read),
+                    ("output_get", output.get),
+                    ("output_put", output.put),
+                    ("output_list", output.list),
+                    ("output_delete", output.delete),
+                    ("output_bytes_read", output.bytes_read),
+                    ("output_bytes_written", output.bytes_written),
+                    ("wasm_memory_bytes", wasm_memory_bytes()),
+                ])
+                .into_bytes(),
+            )?;
+            response
+                .headers_mut()
+                .set("Content-Type", "application/json")?;
+            return Ok(response);
         }
         let prefix = env.var("TABLE_URI_PREFIX").ok().map(|v| v.to_string());
         let concurrency = env.var("MAX_CONCURRENT_SCANS").ok().map(|v| v.to_string());
@@ -137,12 +193,39 @@ mod worker_impl {
             Some(c) => c,
             None => return error(503, "invalid_config"),
         };
+        // The STOP record (after credentials and configuration, before admission): while
+        // `<OUTPUT_URI_PREFIX>_ops/stop.json` exists no new task is admitted; an unreadable record
+        // fails closed. In-flight tasks drain.
+        let output_prefix = env.var("OUTPUT_URI_PREFIX").ok().map(|v| v.to_string());
+        // The record lives in the CONTROL bucket when one is bound (control records apart from
+        // data), else in OUTPUT, under the same key.
+        if let (Some(root), Ok(bucket)) = (
+            stop_root(output_prefix.as_deref(), &config.prefix),
+            env.bucket("CONTROL").or_else(|_| env.bucket("OUTPUT")),
+        ) {
+            let store = CountingStore::new(R2CommitStore { bucket }, counters.output.clone());
+            match axon_object_commit::read_stop(&store, &root).await {
+                Ok(None) => {}
+                Ok(Some(_)) => {
+                    bump(&counters.refused_stopped);
+                    return error(503, "stopped");
+                }
+                Err(_) => {
+                    bump(&counters.refused_stopped);
+                    return error(503, "stop_unknown");
+                }
+            }
+        }
         let gate = GATE.with(Rc::clone);
         let expires_at = WallClock.now_ms().saturating_add(config.lease_ms);
         let _permit = match gate.acquire(config.concurrency, WallClock.now_ms(), config.lease_ms) {
             Some(p) => p,
-            None => return error(503, "busy"),
+            None => {
+                bump(&counters.refused_busy);
+                return error(503, "busy");
+            }
         };
+        bump(&counters.admitted);
         let length = match read_header("content-length", req.headers().get("content-length")) {
             Ok(v) => v,
             Err(rejection) => return reject(rejection),
@@ -170,7 +253,7 @@ mod worker_impl {
             Err(_) => return error(400, "invalid_task_json"),
         };
         if v3 {
-            return v3_task(json, &env, config, expires_at).await;
+            return v3_task(json, &env, config, expires_at, &counters).await;
         }
         // Contract versions 1 and 2; the result answers in the task's version.
         let mut task = match ScanTask::from_json(json) {
@@ -196,6 +279,7 @@ mod worker_impl {
         let reader = R2Reader {
             bucket,
             prefix: config.prefix,
+            counts: counters.table.clone(),
         };
         match axon_scan_leaf::execute(&task, &reader, &WallClock).await {
             Ok(result) => Response::from_json(&result),
@@ -211,7 +295,13 @@ mod worker_impl {
     /// `OUTPUT` binding under `OUTPUT_URI_PREFIX` (which must not overlap the tables). The answer
     /// is a `TaskResultV3` holding only the receipt reference; `x-axon-export-metrics` reports
     /// the sink and WASM memory out of band.
-    async fn v3_task(json: &str, env: &Env, config: Config, expires_at: u64) -> Result<Response> {
+    async fn v3_task(
+        json: &str,
+        env: &Env,
+        config: Config,
+        expires_at: u64,
+        counters: &Counters,
+    ) -> Result<Response> {
         let mut task = match TaskEnvelopeV3::from_json(json) {
             Ok(task) => task,
             Err(DecodeError::UnsupportedVersion(_)) => {
@@ -229,7 +319,7 @@ mod worker_impl {
             Err(rejection) => return reject(rejection),
         };
         let store = match env.bucket("OUTPUT") {
-            Ok(bucket) => R2CommitStore { bucket },
+            Ok(bucket) => CountingStore::new(R2CommitStore { bucket }, counters.output.clone()),
             Err(_) => return error(503, "output_not_configured"),
         };
         let remaining = match lease_remaining(expires_at, WallClock.now_ms()) {
@@ -258,6 +348,7 @@ mod worker_impl {
         let reader = R2Reader {
             bucket: tables,
             prefix: config.prefix,
+            counts: counters.table.clone(),
         };
         let before = wasm_memory_bytes();
         let outcome = match axon_scan_leaf::execute_scan_to_objects(

@@ -673,6 +673,38 @@ cargo test -p axon-scan-leaf --lib dv_kernel_diff
 cargo test -p axon-dist-harness --test kernel_diff_dv --test kernel_diff_logical --test kernel_diff_filter
 ```
 
+## Hosting topology, operational guards and the scorecard (Milestone 3 PR 7)
+
+The production topology exists in code and runs locally end to end; the hosted shape is
+configuration (a flip, not new code) and nothing hosted runs in this PR.
+
+- **Front door** ([`axon-front-door`](crates/front-door/README.md)): a Worker with one Durable
+  Object per execution in front of the coordinator (`axon-front-door serve`, a Container hosted,
+  a process locally). It authenticates every hop (`COORDINATOR_SECRET` for client → Worker →
+  DO → coordinator, `LEAF_SHARED_SECRET` for coordinator → scan Workers and → the native
+  executor service route → NativeExecutor container → executor), plans with the existing
+  coordinator, prices the plan and checks it against per-execution caps and a **durable** global
+  ledger before admission, admits with a bounded queue (`503 busy` + `Retry-After`), runs the
+  existing drivers with an absolute deadline and a cancel handle (`RunControl`; a deadline or
+  cancellation closes the execution through the commit adapter), and answers only the published
+  manifest reference.
+- **STOP**: one record, `<output root>_ops/stop.json`, read by the front door Worker, the
+  coordinator (which cancels running executions) and every executor (which refuse new tasks and
+  drain); `axon-front-door stop|resume|status`.
+- **Control records apart from data**: `CONTROL_BUCKET` routes `_control/` and `_ops/` keys to
+  their own bucket (`axon_object_commit::SplitStore`); the hosted buckets are
+  `axon-dist-bench-fixtures`, `axon-dist-bench-exchange` and `axon-dist-bench-control`.
+- **Hosted guard**: anything non-local refuses without `--allow-hosted`, a spend cap (default
+  $50), a named stop owner, the account id from the environment and a bucket allowlist.
+- **Images**: built and pushed to GHCR by `.github/workflows/dist-exec-images.yml` on a
+  `dist-images/*` tag, copied by digest to Cloudflare's registry by
+  `crates/front-door/scripts/publish-images-to-cloudflare.sh` (guarded).
+- **Scorecard** ([`axon-dist-bench`](crates/dist-bench/README.md)): workloads W1–W4, J, B, S, O, K,
+  R through the front door at concurrency 1 and 8, every run checked against DataFusion, JSON +
+  markdown. The local dry run is reported in
+  [`docs/qualification/dry-run-2026-12-06.md`](docs/qualification/dry-run-2026-12-06.md), with the
+  hosted phase's exact commands.
+
 ## Known limits (M2)
 
 These are deliberate scope limits, each failing closed (an error, never a wrong result) unless noted:

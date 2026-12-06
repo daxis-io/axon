@@ -271,6 +271,45 @@ impl<'a> Commit<'a> {
         }
     }
 
+    /// Closes an execution this run created whose work was interrupted
+    /// ([`crate::control::RunControl`] or the deadline), so nothing of it can be published: a
+    /// cancellation is `Cancelled` with its reason; the deadline is the protocol's
+    /// `DeadlineExceeded` (`expire_deadline`), or a cancellation when the store's record says the
+    /// deadline is not reached yet (clock skew) or the expiry cannot be recorded. Returns the
+    /// closure's outcome for the error message; the closure is best effort exactly as a failed
+    /// run's cancellation is (a later `cancel` completes an interrupted one).
+    pub(crate) async fn close_interrupted(
+        &self,
+        execution_id: &str,
+        interrupt: &crate::control::Interrupt,
+    ) -> Result<(), String> {
+        use crate::control::Interrupt;
+        match interrupt {
+            Interrupt::Cancelled(reason) => {
+                self.cancel(execution_id, &format!("cancelled: {reason}"))
+                    .await
+            }
+            Interrupt::DeadlineExceeded { deadline_at_ms } => {
+                // `DeadlineExceeded` is recorded only once the deadline itself has passed.
+                crate::control::deadline_reached(*deadline_at_ms).await;
+                match self.inner.expire_deadline(execution_id).await {
+                    Ok(_)
+                    | Err(CoordError::ExecutionTerminal(ExecutionStateV3::DeadlineExceeded {
+                        ..
+                    })) => Ok(()),
+                    Err(e) => {
+                        let first = message(e);
+                        self.cancel(
+                            execution_id,
+                            &format!("deadline exceeded (expiry not recorded: {first})"),
+                        )
+                        .await
+                    }
+                }
+            }
+        }
+    }
+
     /// Completes a known-empty task as its executor would: an empty receipt (no parts, no
     /// pages) written create-only through the commit protocol's writer under `authorized`.
     pub(crate) async fn write_empty_receipt(

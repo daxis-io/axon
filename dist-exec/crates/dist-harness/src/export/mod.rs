@@ -62,6 +62,9 @@ pub struct ExportOptions {
     /// Test-only placement override: every `n`-th task in plan order (1-based) goes to the
     /// native pool whatever its planned placement.
     pub native_every: Option<usize>,
+    /// External cancellation ([`crate::control`]): cancelling it closes the execution through
+    /// the commit adapter, so nothing of it is published.
+    pub control: crate::RunControl,
 }
 
 impl Default for ExportOptions {
@@ -75,6 +78,7 @@ impl Default for ExportOptions {
             lease_ms: 120_000,
             faults: ExportFaults::default(),
             native_every: None,
+            control: crate::RunControl::default(),
         }
     }
 }
@@ -84,7 +88,7 @@ impl Default for ExportOptions {
 pub const MAX_EXPORT_DEADLINE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// What a consumer needs to read a published export ([`read_export`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SealedExport {
     pub execution_id: String,
     pub plan_digest: String,
@@ -171,6 +175,25 @@ pub enum ExportError {
     Http(#[from] axon_leaf_client::ClientError),
     #[error("{0}")]
     Execution(String),
+    /// The run was cancelled ([`crate::RunControl`]) before publication; the execution was
+    /// closed `Cancelled` and nothing of it is published.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
+    /// The execution's absolute deadline passed before publication; it was closed
+    /// (`DeadlineExceeded`) and nothing of it is published.
+    #[error("deadline exceeded at {deadline_at_ms} ms")]
+    DeadlineExceeded { deadline_at_ms: u64 },
+}
+
+impl From<crate::control::Interrupt> for ExportError {
+    fn from(interrupt: crate::control::Interrupt) -> Self {
+        match interrupt {
+            crate::control::Interrupt::Cancelled(reason) => ExportError::Cancelled(reason),
+            crate::control::Interrupt::DeadlineExceeded { deadline_at_ms } => {
+                ExportError::DeadlineExceeded { deadline_at_ms }
+            }
+        }
+    }
 }
 
 /// One invocation's answer, as the coordinator receives it.
@@ -570,7 +593,7 @@ pub async fn run_export(
     // The execution is this run's only once the start is confirmed: a conflict with another
     // caller's execution under the same id is returned without touching it.
     commit.start_owned(&stage, deadline_at_ms).await?;
-    let sealed = async {
+    let sealed = crate::control::guard(&options.control, deadline_at_ms, async {
         commit.register(&stage).await.map_err(ExportError::Commit)?;
         if let Some(empty) = &plan.empty {
             run.empty_task(empty).await?;
@@ -613,8 +636,24 @@ pub async fn run_export(
             .await
             .map_err(ExportError::Commit)?;
         Ok::<_, ExportError>((seal, totals, winners))
-    }
+    })
     .await;
+    let sealed = match sealed {
+        Ok(sealed) => sealed,
+        Err(interrupt) => {
+            // Interrupted (a cancellation or the deadline): close the execution through the
+            // adapter so nothing of it can be published.
+            let _ = commit
+                .close_interrupted(&plan.execution_id, &interrupt)
+                .await;
+            return Err(interrupt.into());
+        }
+    };
+    // A cancellation that arrived after sealing still wins over publication.
+    let sealed = match (sealed, options.control.reason()) {
+        (Ok(_), Some(reason)) => Err(ExportError::Cancelled(reason)),
+        (sealed, _) => sealed,
+    };
     let (seal, totals, winners) = match sealed {
         Ok(sealed) => sealed,
         Err(e) => {

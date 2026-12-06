@@ -7,6 +7,7 @@
 //! backpressure) to its partition's reducer, which merges it at once. Partition reducers run on
 //! at most `reducer_concurrency` threads, each holding only its own groups under its own caps;
 //! they finalize independently and are concatenated.
+pub mod control;
 mod exchange;
 pub mod export;
 pub mod join;
@@ -27,6 +28,7 @@ use axon_scan_task::{
     LeafErrorKindV1, LeafMetricsV1, LeafPayloadV1, LeafPayloadV2, LeafResult, PartialAggSpecV1,
     ScanTask,
 };
+pub use control::RunControl;
 use delta_kernel::{engine::arrow_conversion::TryIntoArrow, Snapshot};
 use delta_kernel_default_engine::{storage::store_from_url, DefaultEngineBuilder};
 pub use exchange::ExchangeMetrics;

@@ -1,0 +1,33 @@
+[package]
+name = "axon-dist-bench"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Scorecard harness: a workload matrix through the coordinator front door, every run checked against DataFusion, reported as JSON and markdown. Local by default; hosted targets are guarded."
+
+[dependencies]
+axon-front-door = { path = "../front-door" }
+axon-dist-harness = { path = "../dist-harness" }
+axon-dist-datagen = { path = "../datagen" }
+axon-object-commit = { path = "../object-commit", features = ["native"] }
+axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
+axon-scan-task = { path = "../scan-task" }
+arrow-array.workspace = true
+arrow-cast.workspace = true
+arrow-schema.workspace = true
+clap = { version = "4.6", features = ["derive"] }
+datafusion.workspace = true
+delta_kernel = { workspace = true, features = ["arrow"] }
+delta_kernel_default_engine.workspace = true
+futures.workspace = true
+object_store = { workspace = true, features = ["aws"] }
+parquet.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+tokio = { workspace = true, features = ["full"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
