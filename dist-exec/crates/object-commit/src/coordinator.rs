@@ -1,35 +1,45 @@
 //! The coordinator side: execution, stage and task records, all kept in the store.
 //!
-//! The coordinator holds no state of its own beyond its configuration, so a restarted
-//! coordinator (or a new instance) continues from the store alone. Every record is either
-//! create-only and immutable (stage plan, stage seal) or advanced only by compare-and-swap on its
-//! ETag (task fence records, the execution record):
+//! See the crate README's "State machine and invariants" for the normative description. In
+//! short, every visibility-changing transition commits in one store operation on an object that
+//! closing (cancellation or deadline expiry) fences before it returns:
 //!
-//! - [`Coordinator::begin_attempt`] bumps a task's fence and starts its lease. Attempts at older
-//!   fences can no longer be accepted.
-//! - [`Coordinator::accept`] verifies an invocation's receipt and freezes it as the task's
-//!   winner, only at the current fence. Once frozen, a winner never changes and no new fence is
-//!   granted, so a task has at most one accepted invocation.
-//! - [`Coordinator::seal_stage`] writes the immutable seal once every planned task (including
-//!   tasks that wrote nothing) has a winner.
-//! - [`Coordinator::publish`], [`Coordinator::cancel`] and [`Coordinator::expire_deadline`] race
-//!   on the one execution record; only a CAS from `Running` moves it, so exactly one terminal
-//!   state wins, and nothing is accepted, sealed or published afterwards.
-use axon_scan_task::v3::{
-    CompletionReceiptRefV3, CompletionReceiptV3, ExecutionRecordV3, ExecutionStateV3, ObjectRefV3,
-    OutputRootV3, SealTotalsV3, StagePlanV3, StageSealV3, StageWinnerV3, TaskFenceRecordV3,
-    TaskIdentityV3, ValidationErrorV3, CONTRACT_VERSION_V3, MAX_REASON_BYTES_V3,
-};
+//! - **accept** commits by a CAS on the task's fence record, after verifying the receipt, the
+//!   whole page chain and every part. The CAS succeeds only at the current fence, with no winner,
+//!   while the task is not closed and before the deadline (checked at the commit, with a
+//!   clock-skew allowance).
+//! - **seal** commits by creating the stage outcome object, which is create-only: closing creates
+//!   a closure tombstone there, so a stage is sealed or closed, never both.
+//! - **publish**, **cancel** and **deadline expiry** decide by a CAS on the execution record from
+//!   `Running`, so exactly one terminal state wins. Closing then CASes every unwon task record to
+//!   `closed` and tombstones every unsealed stage before marking the record `fenced` and
+//!   returning, so once `cancel`/`expire_deadline` returns, nothing more can commit.
+//!
+//! The coordinator holds no state beyond its configuration, so a restarted coordinator (or a new
+//! instance) continues from the store alone. A per-task record (rather than one record for the
+//! whole execution) keeps acceptance off a single hot key: R2 and S3 rate-limit writes to one
+//! object, and one record holding every winner would grow with the task count.
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::checksum::{object_ref, verifies};
+use axon_scan_task::v3::{
+    ClosureV3, CompletionReceiptRefV3, CompletionReceiptV3, ExecutionRecordV3, ExecutionStateV3,
+    ObjectRefV3, OutputRootV3, SealTotalsV3, StageClosedV3, StagePlanV3, StageSealV3,
+    StageWinnerV3, TaskFenceRecordV3, TaskIdentityV3, ValidationErrorV3, CONTRACT_VERSION_V3,
+    MAX_REASON_BYTES_V3, MAX_STAGES_V3,
+};
+use bytes::Bytes;
+
+use crate::checksum::object_ref;
 use crate::clock::Clock;
 use crate::doc::{self, Document, DocumentError};
 use crate::store::{
-    create_immutable, get_retrying, CommitStore, CreateError, PutIfMatch, StoreError,
+    create_immutable, get_retrying, CommitStore, CreateError, ETag, PutIfAbsent, PutIfMatch,
+    StoreError,
 };
+use crate::verify::{self, Expected, ManifestWalk, PartInspector, VerifyError};
 
 /// Coordinator tuning.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoordinatorOptions {
     /// How long a granted attempt may run.
     pub lease_ms: u64,
@@ -37,6 +47,13 @@ pub struct CoordinatorOptions {
     pub cas_rounds: u32,
     /// Retries of an ambiguous read or create.
     pub retries: u32,
+    /// Unique among live coordinators (for example host, process and start time): every fence
+    /// grant is identified as `<instance_id>:<ms>:<sequence>`.
+    pub instance_id: String,
+    /// The clock-skew allowance: a commit fails closed when `now + clock_skew_ms >= deadline`.
+    pub clock_skew_ms: u64,
+    /// The largest part acceptance reads (the per-part read budget).
+    pub max_part_bytes: u64,
 }
 
 impl Default for CoordinatorOptions {
@@ -45,12 +62,18 @@ impl Default for CoordinatorOptions {
             lease_ms: 120_000,
             cas_rounds: 32,
             retries: 3,
+            instance_id: "coordinator".into(),
+            clock_skew_ms: 1_000,
+            max_part_bytes: 1 << 30,
         }
     }
 }
 
 /// How many missing tasks a [`CoordError::StageIncomplete`] names.
 pub const MISSING_TASKS_REPORTED: usize = 16;
+
+/// Grant ids are unique within the process even for coordinators sharing an instance id.
+static GRANT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CoordError {
@@ -60,6 +83,9 @@ pub enum CoordError {
     Document(#[from] DocumentError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// Acceptance or publication verification rejected stored data.
+    #[error("rejected: {0}")]
+    Rejected(#[from] VerifyError),
     #[error("{what} {key} does not exist")]
     Missing { what: &'static str, key: String },
     #[error("{what} {key} already exists with different content")]
@@ -70,20 +96,28 @@ pub enum CoordError {
     ExecutionTerminal(ExecutionStateV3),
     #[error("the deadline has not passed yet")]
     DeadlineNotReached,
+    #[error("the deadline {deadline_at_ms} has passed (now {now_ms}, skew allowance included)")]
+    DeadlinePassed { deadline_at_ms: u64, now_ms: u64 },
+    #[error("stage {0} is not registered in the execution record")]
+    UnregisteredStage(String),
+    #[error("an execution registers at most 256 stages")]
+    TooManyStages,
     #[error("task {task_id} is not planned in stage {stage_id}")]
     UnplannedTask { stage_id: String, task_id: String },
     #[error("fence {presented} is stale; the task is at fence {current}")]
     StaleFence { presented: u64, current: u64 },
     #[error("fence {presented} was never granted; the task is at fence {current}")]
     FutureFence { presented: u64, current: u64 },
+    #[error("the task's fence cannot advance past u64::MAX")]
+    FenceExhausted,
     #[error("the task already has a winner; no new attempt is granted")]
     TaskAlreadyAccepted { winner: Box<StageWinnerV3> },
     #[error("another invocation already won the task")]
     NotWinner { winner: Box<StageWinnerV3> },
-    #[error("receipt {key} does not exist")]
-    ReceiptMissing { key: String },
-    #[error("receipt {key} is rejected: {reason}")]
-    ReceiptMismatch { key: String, reason: &'static str },
+    #[error("the task was closed ({0:?})")]
+    TaskClosed(ClosureV3),
+    #[error("the stage was closed ({0:?})")]
+    StageClosed(ClosureV3),
     #[error("{missing} planned task(s) have no winner, e.g. {examples:?}")]
     StageIncomplete {
         missing: usize,
@@ -91,6 +125,8 @@ pub enum CoordError {
     },
     #[error("seal {key} is rejected: {reason}")]
     SealMismatch { key: String, reason: &'static str },
+    #[error("the outcome of the write to {key} is unknown: another grant holds the record")]
+    Unresolved { key: String },
     #[error("{key} is still contended after the maximum compare-and-swap rounds")]
     Contention { key: String },
 }
@@ -104,6 +140,7 @@ pub struct AttemptGrant {
     pub stage_id: String,
     pub task_id: String,
     pub fence: u64,
+    pub grant_id: String,
     pub lease_expires_at_ms: u64,
 }
 
@@ -134,25 +171,37 @@ enum Step<T, R> {
     Write(T, R),
 }
 
+/// What a CAS step knows about this call's earlier write whose outcome is unknown.
+struct Pending<'p, T> {
+    /// The record this call last tried to write (after an ambiguous `put_if_match`).
+    write: Option<&'p T>,
+    /// True when the record still has the ETag that write was conditioned on: it did not land.
+    unchanged: bool,
+}
+
 /// The coordinator for executions under one output root.
 pub struct Coordinator<'a, S: CommitStore + ?Sized> {
     store: &'a S,
     root: OutputRootV3,
     clock: &'a dyn Clock,
+    inspector: &'a dyn PartInspector,
     options: CoordinatorOptions,
 }
 
 impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
+    /// `inspector` reads parts' declared schema fingerprints during acceptance.
     pub fn new(
         store: &'a S,
         root: OutputRootV3,
         clock: &'a dyn Clock,
+        inspector: &'a dyn PartInspector,
         options: CoordinatorOptions,
     ) -> Self {
         Self {
             store,
             root,
             clock,
+            inspector,
             options,
         }
     }
@@ -161,34 +210,49 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         &self.root
     }
 
+    fn deadline_gate(&self, deadline_at_ms: u64) -> Result<(), CoordError> {
+        let now_ms = self.clock.now_ms();
+        if now_ms.saturating_add(self.options.clock_skew_ms) >= deadline_at_ms {
+            return Err(CoordError::DeadlinePassed {
+                deadline_at_ms,
+                now_ms,
+            });
+        }
+        Ok(())
+    }
+
+    async fn read_opt<T: Document>(&self, key: &str) -> Result<Option<(T, ETag)>, CoordError> {
+        match get_retrying(self.store, key, T::MAX_BYTES, self.options.retries).await? {
+            Some(object) => Ok(Some((doc::decode(key, &object.bytes)?, object.etag))),
+            None => Ok(None),
+        }
+    }
+
     async fn read<T: Document>(
         &self,
         what: &'static str,
         key: &str,
-    ) -> Result<(T, crate::ETag), CoordError> {
-        match get_retrying(self.store, key, self.options.retries).await? {
-            Some(object) => Ok((doc::decode(key, &object.bytes)?, object.etag)),
-            None => Err(CoordError::Missing {
+    ) -> Result<(T, ETag), CoordError> {
+        self.read_opt(key)
+            .await?
+            .ok_or_else(|| CoordError::Missing {
                 what,
                 key: key.into(),
-            }),
-        }
+            })
     }
 
-    /// Creates an immutable document, or accepts an identical existing one.
+    /// Creates an immutable document, or accepts an identical existing one; a different existing
+    /// document is returned for the caller to judge.
     async fn create<T: Document>(
         &self,
         what: &'static str,
         key: &str,
         value: &T,
-    ) -> Result<bytes::Bytes, CoordError> {
+    ) -> Result<Result<Bytes, Option<Bytes>>, CoordError> {
         let bytes = doc::encode(key, value)?;
-        match create_immutable(self.store, key, &bytes, self.options.retries).await {
-            Ok(()) => Ok(bytes),
-            Err(CreateError::Differs(_)) => Err(CoordError::Conflict {
-                what,
-                key: key.into(),
-            }),
+        match create_immutable(self.store, key, &bytes, T::MAX_BYTES, self.options.retries).await {
+            Ok(()) => Ok(Ok(bytes)),
+            Err(CreateError::Differs(existing)) => Ok(Err(existing.map(|e| e.bytes))),
             Err(CreateError::Vanished) => Err(CoordError::Missing {
                 what,
                 key: key.into(),
@@ -198,29 +262,30 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
     }
 
     /// Reads, decides and compare-and-swaps `key` until `step` is done or its write lands.
-    ///
-    /// `step` sees the current record and the write this call last attempted whose outcome is
-    /// unknown (an ambiguous `put_if_match`), so it can recognise its own landed write.
     async fn update<T, R>(
         &self,
         what: &'static str,
         key: &str,
-        mut step: impl FnMut(T, Option<&T>) -> Result<Step<T, R>, CoordError>,
+        mut step: impl FnMut(T, Pending<'_, T>) -> Result<Step<T, R>, CoordError>,
     ) -> Result<R, CoordError>
     where
         T: Document,
     {
-        let mut pending: Option<T> = None;
+        let mut pending: Option<(T, ETag)> = None;
         for _ in 0..self.options.cas_rounds {
             let (current, etag) = self.read::<T>(what, key).await?;
-            match step(current, pending.as_ref())? {
+            let context = Pending {
+                write: pending.as_ref().map(|(write, _)| write),
+                unchanged: pending.as_ref().is_some_and(|(_, e)| *e == etag),
+            };
+            match step(current, context)? {
                 Step::Done(result) => return Ok(result),
                 Step::Write(next, result) => {
                     let bytes = doc::encode(key, &next)?;
                     match self.store.put_if_match(key, bytes, &etag).await {
                         Ok(PutIfMatch::Updated(_)) => return Ok(result),
                         Ok(PutIfMatch::PreconditionFailed) => pending = None,
-                        Err(e) if e.is_ambiguous() => pending = Some(next),
+                        Err(e) if e.is_ambiguous() => pending = Some((next, etag)),
                         Err(e) => return Err(e.into()),
                     }
                 }
@@ -229,8 +294,8 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         Err(CoordError::Contention { key: key.into() })
     }
 
-    /// Creates the execution record (`Running`), or returns the existing record of the same
-    /// execution and plan.
+    /// Creates the execution record (`Running`, no stages), or returns the existing record of the
+    /// same execution, plan and deadline.
     pub async fn start_execution(
         &self,
         execution_id: &str,
@@ -242,109 +307,34 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
             execution_id: execution_id.into(),
             plan_digest: plan_digest.into(),
             deadline_at_ms,
+            stages: Vec::new(),
             state: ExecutionStateV3::Running,
         };
         record.validate()?;
         let key = self.root.execution_record(execution_id)?.object_key;
-        let bytes = doc::encode(&key, &record)?;
-        match create_immutable(self.store, &key, &bytes, self.options.retries).await {
-            Ok(()) => Ok(record),
-            Err(CreateError::Differs(existing)) => {
-                let existing: ExecutionRecordV3 = doc::decode(&key, &existing.bytes)?;
+        let conflict = || CoordError::Conflict {
+            what: "execution record",
+            key: key.clone(),
+        };
+        match self.create("execution record", &key, &record).await? {
+            Ok(_) => Ok(record),
+            Err(Some(existing)) => {
+                let existing: ExecutionRecordV3 = doc::decode(&key, &existing)?;
                 if existing.plan_digest == record.plan_digest
                     && existing.deadline_at_ms == record.deadline_at_ms
                 {
                     Ok(existing)
                 } else {
-                    Err(CoordError::Conflict {
-                        what: "execution record",
-                        key,
-                    })
+                    Err(conflict())
                 }
             }
-            Err(CreateError::Vanished) => Err(CoordError::Missing {
-                what: "execution record",
-                key,
-            }),
-            Err(CreateError::Store(e)) => Err(e.into()),
+            Err(None) => Err(conflict()),
         }
     }
 
     pub async fn execution(&self, execution_id: &str) -> Result<ExecutionRecordV3, CoordError> {
         let key = self.root.execution_record(execution_id)?.object_key;
         Ok(self.read("execution record", &key).await?.0)
-    }
-
-    async fn running(&self, execution_id: &str) -> Result<ExecutionRecordV3, CoordError> {
-        let record = self.execution(execution_id).await?;
-        if record.state.is_terminal() {
-            return Err(CoordError::ExecutionTerminal(record.state));
-        }
-        Ok(record)
-    }
-
-    /// Registers a stage: one fence record (fence 0) per planned task, then the immutable plan.
-    /// Idempotent; a stage plan exists only once all its task records do.
-    pub async fn register_stage(&self, plan: &StagePlanV3) -> Result<(), CoordError> {
-        plan.validate()?;
-        let plan_root =
-            OutputRootV3::parse(&plan.output_root).map_err(ValidationErrorV3::InvalidOutputRoot)?;
-        if plan_root != self.root {
-            return Err(CoordError::WrongRoot {
-                plan: plan_root.url(),
-                coordinator: self.root.url(),
-            });
-        }
-        let execution = self.running(&plan.execution_id).await?;
-        if execution.plan_digest != plan.plan_digest {
-            return Err(CoordError::Conflict {
-                what: "stage plan digest",
-                key: self.root.execution_record(&plan.execution_id)?.object_key,
-            });
-        }
-        for task_id in &plan.tasks {
-            let record = TaskFenceRecordV3 {
-                contract_version: CONTRACT_VERSION_V3,
-                execution_id: plan.execution_id.clone(),
-                plan_digest: plan.plan_digest.clone(),
-                stage_id: plan.stage_id.clone(),
-                task_id: task_id.clone(),
-                fence: 0,
-                lease_expires_at_ms: 0,
-                winner: None,
-            };
-            let key = self
-                .root
-                .task_fence(&plan.execution_id, &plan.stage_id, task_id)?
-                .object_key;
-            let bytes = doc::encode(&key, &record)?;
-            match create_immutable(self.store, &key, &bytes, self.options.retries).await {
-                Ok(()) => {}
-                // An existing record has moved on (or is identical); it must be the same task.
-                Err(CreateError::Differs(existing)) => {
-                    let existing: TaskFenceRecordV3 = doc::decode(&key, &existing.bytes)?;
-                    if existing.plan_digest != record.plan_digest {
-                        return Err(CoordError::Conflict {
-                            what: "task fence record",
-                            key,
-                        });
-                    }
-                }
-                Err(CreateError::Vanished) => {
-                    return Err(CoordError::Missing {
-                        what: "task fence record",
-                        key,
-                    })
-                }
-                Err(CreateError::Store(e)) => return Err(e.into()),
-            }
-        }
-        let key = self
-            .root
-            .stage_plan(&plan.execution_id, &plan.stage_id)?
-            .object_key;
-        self.create("stage plan", &key, plan).await?;
-        Ok(())
     }
 
     pub async fn stage_plan(
@@ -369,43 +359,197 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         Ok(self.read("task fence record", &key).await?.0)
     }
 
-    /// Grants the task's next fence and starts its lease.
+    /// The execution record, if `stage_id` is registered and the execution is running.
+    async fn running_with_stage(
+        &self,
+        execution_id: &str,
+        stage_id: &str,
+    ) -> Result<ExecutionRecordV3, CoordError> {
+        let record = self.execution(execution_id).await?;
+        if record.state.is_terminal() {
+            return Err(CoordError::ExecutionTerminal(record.state));
+        }
+        if !record.stages.iter().any(|s| s == stage_id) {
+            return Err(CoordError::UnregisteredStage(stage_id.into()));
+        }
+        Ok(record)
+    }
+
+    /// Registers a stage: the immutable plan, then the stage in the execution record (the
+    /// linearization point, which closing sees), then one fence record (fence 0) per planned
+    /// task. Idempotent.
+    pub async fn register_stage(&self, plan: &StagePlanV3) -> Result<(), CoordError> {
+        plan.validate()?;
+        let plan_root =
+            OutputRootV3::parse(&plan.output_root).map_err(ValidationErrorV3::InvalidOutputRoot)?;
+        if plan_root != self.root {
+            return Err(CoordError::WrongRoot {
+                plan: plan_root.url(),
+                coordinator: self.root.url(),
+            });
+        }
+        let execution_key = self.root.execution_record(&plan.execution_id)?.object_key;
+        let execution = self.execution(&plan.execution_id).await?;
+        if execution.state.is_terminal() {
+            return Err(CoordError::ExecutionTerminal(execution.state));
+        }
+        if execution.plan_digest != plan.plan_digest {
+            return Err(CoordError::Conflict {
+                what: "stage plan digest",
+                key: execution_key,
+            });
+        }
+        let plan_key = self
+            .root
+            .stage_plan(&plan.execution_id, &plan.stage_id)?
+            .object_key;
+        if self.create("stage plan", &plan_key, plan).await?.is_err() {
+            return Err(CoordError::Conflict {
+                what: "stage plan",
+                key: plan_key,
+            });
+        }
+        let stage = plan.stage_id.clone();
+        let execution = self
+            .update(
+                "execution record",
+                &execution_key,
+                |current: ExecutionRecordV3, pending| {
+                    if pending.write == Some(&current) || current.stages.contains(&stage) {
+                        return Ok(Step::Done(current));
+                    }
+                    if current.state.is_terminal() {
+                        return Err(CoordError::ExecutionTerminal(current.state));
+                    }
+                    if current.stages.len() >= MAX_STAGES_V3 {
+                        return Err(CoordError::TooManyStages);
+                    }
+                    let mut next = current;
+                    next.stages.push(stage.clone());
+                    let result = next.clone();
+                    Ok(Step::Write(next, result))
+                },
+            )
+            .await?;
+        for task in &plan.tasks {
+            let record = TaskFenceRecordV3 {
+                contract_version: CONTRACT_VERSION_V3,
+                execution_id: plan.execution_id.clone(),
+                plan_digest: plan.plan_digest.clone(),
+                stage_id: plan.stage_id.clone(),
+                task_id: task.task_id.clone(),
+                deadline_at_ms: execution.deadline_at_ms,
+                fence: 0,
+                grant_id: None,
+                lease_expires_at_ms: 0,
+                max_lease_expires_at_ms: 0,
+                winner: None,
+                closed: None,
+            };
+            let key = self
+                .root
+                .task_fence(&plan.execution_id, &plan.stage_id, &task.task_id)?
+                .object_key;
+            match self.create("task fence record", &key, &record).await? {
+                Ok(_) => {}
+                // The record has moved on, or closing created it closed: it must be this task's.
+                Err(Some(existing)) => {
+                    let existing: TaskFenceRecordV3 = doc::decode(&key, &existing)?;
+                    if !existing.is_for(
+                        &plan.execution_id,
+                        &plan.plan_digest,
+                        &plan.stage_id,
+                        &task.task_id,
+                    ) || existing.deadline_at_ms != record.deadline_at_ms
+                    {
+                        return Err(CoordError::Conflict {
+                            what: "task fence record",
+                            key,
+                        });
+                    }
+                }
+                Err(None) => {
+                    return Err(CoordError::Conflict {
+                        what: "task fence record",
+                        key,
+                    })
+                }
+            }
+        }
+        let execution = self.execution(&plan.execution_id).await?;
+        if execution.state.is_terminal() {
+            return Err(CoordError::ExecutionTerminal(execution.state));
+        }
+        Ok(())
+    }
+
+    /// Grants the task's next fence and starts its lease. The record stores this call's unique
+    /// grant id; after an ambiguous write the grant is claimed only if that exact id landed,
+    /// otherwise the result is [`CoordError::Unresolved`].
     pub async fn begin_attempt(
         &self,
         execution_id: &str,
         stage_id: &str,
         task_id: &str,
     ) -> Result<AttemptGrant, CoordError> {
-        self.running(execution_id).await?;
+        let execution = self.running_with_stage(execution_id, stage_id).await?;
         let key = self
             .root
             .task_fence(execution_id, stage_id, task_id)?
             .object_key;
-        let lease_expires_at_ms = self.clock.now_ms().saturating_add(self.options.lease_ms);
+        let grant_id = format!(
+            "{}:{}:{}",
+            self.options.instance_id,
+            self.clock.now_ms(),
+            GRANT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        );
         let grant = |r: &TaskFenceRecordV3| AttemptGrant {
             execution_id: r.execution_id.clone(),
             plan_digest: r.plan_digest.clone(),
             stage_id: r.stage_id.clone(),
             task_id: r.task_id.clone(),
             fence: r.fence,
+            grant_id: r.grant_id.clone().unwrap_or_default(),
             lease_expires_at_ms: r.lease_expires_at_ms,
         };
         self.update(
             "task fence record",
             &key,
             |current: TaskFenceRecordV3, pending| {
-                if pending == Some(&current) {
-                    // Our ambiguous write landed.
-                    return Ok(Step::Done(grant(&current)));
+                if pending.write.is_some() {
+                    if current.grant_id.as_deref() == Some(&grant_id) {
+                        // Our ambiguous write landed.
+                        return Ok(Step::Done(grant(&current)));
+                    }
+                    if !pending.unchanged {
+                        return Err(CoordError::Unresolved { key: key.clone() });
+                    }
+                }
+                if !current.is_for(execution_id, &execution.plan_digest, stage_id, task_id) {
+                    return Err(CoordError::Conflict {
+                        what: "task fence record",
+                        key: key.clone(),
+                    });
                 }
                 if let Some(winner) = current.winner {
                     return Err(CoordError::TaskAlreadyAccepted {
                         winner: Box::new(winner),
                     });
                 }
+                if let Some(closure) = current.closed {
+                    return Err(CoordError::TaskClosed(closure));
+                }
+                self.deadline_gate(current.deadline_at_ms)?;
+                let now = self.clock.now_ms();
                 let mut next = current;
-                next.fence += 1;
-                next.lease_expires_at_ms = lease_expires_at_ms;
+                next.fence = next
+                    .fence
+                    .checked_add(1)
+                    .ok_or(CoordError::FenceExhausted)?;
+                next.grant_id = Some(grant_id.clone());
+                next.lease_expires_at_ms = now.saturating_add(self.options.lease_ms);
+                next.max_lease_expires_at_ms =
+                    next.max_lease_expires_at_ms.max(next.lease_expires_at_ms);
                 let granted = grant(&next);
                 Ok(Step::Write(next, granted))
             },
@@ -413,12 +557,64 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         .await
     }
 
+    /// Admission at the task record: `Ok(Some)` when `candidate` is already the winner,
+    /// `Ok(None)` when it may still be accepted.
+    fn admission(
+        current: &TaskFenceRecordV3,
+        identity: &TaskIdentityV3,
+        candidate: &StageWinnerV3,
+        key: &str,
+    ) -> Result<Option<Acceptance>, CoordError> {
+        if !current.is_for(
+            &identity.execution_id,
+            &identity.plan_digest,
+            &identity.stage_id,
+            &identity.task_id,
+        ) {
+            return Err(CoordError::Conflict {
+                what: "task fence record",
+                key: key.into(),
+            });
+        }
+        if let Some(winner) = &current.winner {
+            return if winner == candidate {
+                Ok(Some(Acceptance {
+                    winner: winner.clone(),
+                    newly_accepted: false,
+                }))
+            } else {
+                Err(CoordError::NotWinner {
+                    winner: Box::new(winner.clone()),
+                })
+            };
+        }
+        if let Some(closure) = current.closed {
+            return Err(CoordError::TaskClosed(closure));
+        }
+        if identity.fence < current.fence {
+            return Err(CoordError::StaleFence {
+                presented: identity.fence,
+                current: current.fence,
+            });
+        }
+        if identity.fence > current.fence {
+            return Err(CoordError::FutureFence {
+                presented: identity.fence,
+                current: current.fence,
+            });
+        }
+        Ok(None)
+    }
+
     /// Accepts an invocation's receipt as the task's winner.
     ///
-    /// The receipt must be at its derived key, match the reported size and checksum, carry the
-    /// identity and the stage plan's output, schema and partitioning, and the execution must be
-    /// running. The CAS then succeeds only at the task's current fence and only while it has no
-    /// winner; accepting the existing winner again is idempotent.
+    /// Before the winner CAS, the whole attempt is verified with bounded reads: the receipt (at
+    /// its derived key, with the reported size, SHA-256 and totals, the stage plan's output,
+    /// schema, partitioning and caps, and the task's assigned output partition), every manifest
+    /// page, and every part (derived key under this exact attempt prefix, size, SHA-256 and the
+    /// schema fingerprint its bytes declare). The CAS then succeeds only at the current fence,
+    /// with no winner, while the task is open and before the deadline; a supersession or close
+    /// during verification makes it fail. Accepting the existing winner again is idempotent.
     pub async fn accept(
         &self,
         identity: &TaskIdentityV3,
@@ -426,51 +622,38 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
     ) -> Result<Acceptance, CoordError> {
         identity.validate()?;
         receipt_ref.validate()?;
-        let key = self.root.receipt(identity)?.object_key;
-        let mismatch = |reason| CoordError::ReceiptMismatch {
-            key: key.clone(),
-            reason,
-        };
-        if receipt_ref.receipt.key != key {
-            return Err(mismatch("not at the derived receipt key"));
+        let receipt_key = self.root.receipt(identity)?.object_key;
+        if receipt_ref.receipt.key != receipt_key {
+            return Err(VerifyError::IdentityMismatch {
+                what: "receipt",
+                key: receipt_ref.receipt.key.clone(),
+                reason: "not at the derived receipt key",
+            }
+            .into());
         }
+        let execution = self
+            .running_with_stage(&identity.execution_id, &identity.stage_id)
+            .await?;
         let plan = self
             .stage_plan(&identity.execution_id, &identity.stage_id)
             .await?;
-        if !plan.tasks.contains(&identity.task_id) {
-            return Err(CoordError::UnplannedTask {
+        if identity.plan_digest != execution.plan_digest
+            || plan.plan_digest != execution.plan_digest
+        {
+            return Err(VerifyError::IdentityMismatch {
+                what: "receipt",
+                key: receipt_key,
+                reason: "plan digest differs from the execution's",
+            }
+            .into());
+        }
+        let assignment = plan
+            .task(&identity.task_id)
+            .ok_or_else(|| CoordError::UnplannedTask {
                 stage_id: identity.stage_id.clone(),
                 task_id: identity.task_id.clone(),
-            });
-        }
-        let stored = get_retrying(self.store, &key, self.options.retries)
-            .await?
-            .ok_or_else(|| CoordError::ReceiptMissing { key: key.clone() })?;
-        if !verifies(&stored.bytes, &receipt_ref.receipt) {
-            return Err(mismatch(
-                "size or checksum differs from the reported receipt",
-            ));
-        }
-        let receipt: CompletionReceiptV3 = doc::decode(&key, &stored.bytes)?;
-        if receipt.identity != *identity {
-            return Err(mismatch("identity differs"));
-        }
-        if identity.plan_digest != plan.plan_digest {
-            return Err(mismatch("plan digest differs from the stage plan"));
-        }
-        if receipt.output != plan.output
-            || receipt.schema_fingerprint != plan.schema_fingerprint
-            || receipt.partitioning != plan.partitioning
-        {
-            return Err(mismatch(
-                "output, schema or partitioning differs from the stage plan",
-            ));
-        }
-        if receipt.totals != receipt_ref.totals {
-            return Err(mismatch("totals differ from the reported receipt"));
-        }
-        receipt.validate_keys(&self.root)?;
-        self.running(&identity.execution_id).await?;
+            })?
+            .output_partition;
         let candidate = StageWinnerV3 {
             task_id: identity.task_id.clone(),
             fence: identity.fence,
@@ -485,34 +668,23 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
                 &identity.task_id,
             )?
             .object_key;
+        let (record, _) = self
+            .read::<TaskFenceRecordV3>("task fence record", &fence_key)
+            .await?;
+        if let Some(done) = Self::admission(&record, identity, &candidate, &fence_key)? {
+            return Ok(done);
+        }
+        self.verify_attempt(identity, receipt_ref, &plan, assignment)
+            .await?;
         self.update(
             "task fence record",
             &fence_key,
             |current: TaskFenceRecordV3, _| {
-                if let Some(winner) = &current.winner {
-                    return if *winner == candidate {
-                        Ok(Step::Done(Acceptance {
-                            winner: winner.clone(),
-                            newly_accepted: false,
-                        }))
-                    } else {
-                        Err(CoordError::NotWinner {
-                            winner: Box::new(winner.clone()),
-                        })
-                    };
+                if let Some(done) = Self::admission(&current, identity, &candidate, &fence_key)? {
+                    return Ok(Step::Done(done));
                 }
-                if identity.fence < current.fence {
-                    return Err(CoordError::StaleFence {
-                        presented: identity.fence,
-                        current: current.fence,
-                    });
-                }
-                if identity.fence > current.fence {
-                    return Err(CoordError::FutureFence {
-                        presented: identity.fence,
-                        current: current.fence,
-                    });
-                }
+                // The commit point: the deadline is checked against the clock now.
+                self.deadline_gate(current.deadline_at_ms)?;
                 let mut next = current;
                 next.winner = Some(candidate.clone());
                 Ok(Step::Write(
@@ -527,52 +699,121 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         .await
     }
 
-    /// Seals the stage once every planned task has a winner, or returns the existing seal.
-    pub async fn seal_stage(
+    async fn verify_attempt(
         &self,
-        execution_id: &str,
-        stage_id: &str,
-    ) -> Result<ObjectRefV3, CoordError> {
-        let key = self.root.stage_seal(execution_id, stage_id)?.object_key;
-        if let Some(existing) = get_retrying(self.store, &key, self.options.retries).await? {
-            doc::decode::<StageSealV3>(&key, &existing.bytes)?;
-            return Ok(object_ref(key, &existing.bytes));
+        identity: &TaskIdentityV3,
+        receipt_ref: &CompletionReceiptRefV3,
+        plan: &StagePlanV3,
+        assignment: Option<u32>,
+    ) -> Result<(), CoordError> {
+        let retries = self.options.retries;
+        let receipt: CompletionReceiptV3 =
+            verify::fetch_doc(self.store, retries, "receipt", &receipt_ref.receipt).await?;
+        verify::check_receipt(
+            &receipt,
+            &receipt_ref.receipt.key,
+            &self.root,
+            &Expected {
+                identity,
+                output: plan.output,
+                schema_fingerprint: &plan.schema_fingerprint,
+                partitioning: &plan.partitioning,
+                output_partition: Some(assignment),
+                totals: &receipt_ref.totals,
+                limits: Some(&plan.limits),
+            },
+        )?;
+        let budget = self.options.max_part_bytes.min(plan.limits.max_bytes);
+        let mut walk = ManifestWalk::new(&receipt);
+        while walk.has_next_page() {
+            let (next, entries) = walk
+                .next_page(self.store, retries, &receipt, &self.root)
+                .await?;
+            for entry in &entries {
+                verify::read_part(
+                    self.store,
+                    retries,
+                    entry,
+                    budget,
+                    self.inspector,
+                    &plan.schema_fingerprint,
+                )
+                .await?;
+            }
+            walk = next;
         }
-        self.running(execution_id).await?;
-        let plan = self.stage_plan(execution_id, stage_id).await?;
+        walk.finish(&receipt, &receipt_ref.receipt.key)?;
+        Ok(())
+    }
+
+    /// The seal of exactly the planned tasks' frozen winners, rebuilt from the stage plan and the
+    /// task records.
+    async fn expected_seal(
+        &self,
+        execution: &ExecutionRecordV3,
+        stage_id: &str,
+    ) -> Result<StageSealV3, CoordError> {
+        let plan = self.stage_plan(&execution.execution_id, stage_id).await?;
+        let plan_key = self
+            .root
+            .stage_plan(&execution.execution_id, stage_id)?
+            .object_key;
+        let plan_root =
+            OutputRootV3::parse(&plan.output_root).map_err(ValidationErrorV3::InvalidOutputRoot)?;
+        if plan.plan_digest != execution.plan_digest || plan_root != self.root {
+            return Err(CoordError::Conflict {
+                what: "stage plan",
+                key: plan_key,
+            });
+        }
         let mut winners = Vec::with_capacity(plan.tasks.len());
-        let mut missing = Vec::new();
-        let mut missing_count = 0;
+        let mut examples = Vec::new();
+        let mut missing = 0;
         let mut totals = SealTotalsV3 {
             tasks: 0,
             parts: 0,
             rows: 0,
             bytes: 0,
         };
-        for task_id in &plan.tasks {
-            let record = self.task_record(execution_id, stage_id, task_id).await?;
+        let overflow = || ValidationErrorV3::InvalidSeal("totals overflow");
+        for task in &plan.tasks {
+            let key = self
+                .root
+                .task_fence(&execution.execution_id, stage_id, &task.task_id)?
+                .object_key;
+            let (record, _) = self
+                .read::<TaskFenceRecordV3>("task fence record", &key)
+                .await?;
+            if !record.is_for(
+                &execution.execution_id,
+                &execution.plan_digest,
+                stage_id,
+                &task.task_id,
+            ) {
+                return Err(CoordError::Conflict {
+                    what: "task fence record",
+                    key,
+                });
+            }
             match record.winner {
                 Some(winner) => {
                     let t = &winner.receipt.totals;
                     totals.tasks += 1;
-                    totals.parts = totals.parts.saturating_add(t.parts);
-                    totals.rows = totals.rows.saturating_add(t.rows);
-                    totals.bytes = totals.bytes.saturating_add(t.bytes);
+                    totals.parts = totals.parts.checked_add(t.parts).ok_or_else(overflow)?;
+                    totals.rows = totals.rows.checked_add(t.rows).ok_or_else(overflow)?;
+                    totals.bytes = totals.bytes.checked_add(t.bytes).ok_or_else(overflow)?;
                     winners.push(winner);
                 }
                 None => {
-                    missing_count += 1;
-                    if missing.len() < MISSING_TASKS_REPORTED {
-                        missing.push(task_id.clone());
+                    missing += 1;
+                    if examples.len() < MISSING_TASKS_REPORTED {
+                        examples.push(task.task_id.clone());
                     }
                 }
             }
         }
-        if missing_count > 0 {
-            return Err(CoordError::StageIncomplete {
-                missing: missing_count,
-                examples: missing,
-            });
+        if missing > 0 {
+            return Err(CoordError::StageIncomplete { missing, examples });
         }
         let seal = StageSealV3 {
             contract_version: CONTRACT_VERSION_V3,
@@ -587,13 +828,87 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
             totals,
         };
         seal.validate()?;
-        let bytes = self.create("stage seal", &key, &seal).await?;
-        Ok(object_ref(key, &bytes))
+        Ok(seal)
     }
 
-    /// Publishes a sealed stage as the execution's result, if the execution is still running
-    /// and its deadline has not passed. After the deadline this records `DeadlineExceeded`
-    /// instead and fails.
+    /// Judges an existing stage outcome: the expected seal is endorsed, a closure is
+    /// [`CoordError::StageClosed`], anything else is [`CoordError::SealMismatch`].
+    async fn judge_outcome(
+        &self,
+        execution: &ExecutionRecordV3,
+        stage_id: &str,
+        key: &str,
+        existing: Option<&[u8]>,
+    ) -> Result<ObjectRefV3, CoordError> {
+        let Some(existing) = existing else {
+            return Err(CoordError::SealMismatch {
+                key: key.into(),
+                reason: "an oversized object holds the seal key",
+            });
+        };
+        if let Ok(closed) = doc::decode::<StageClosedV3>(key, existing) {
+            return Err(CoordError::StageClosed(closed.closure));
+        }
+        let expected = self.expected_seal(execution, stage_id).await?;
+        if doc::encode(key, &expected)?.as_ref() == existing {
+            Ok(object_ref(key, existing))
+        } else {
+            Err(CoordError::SealMismatch {
+                key: key.into(),
+                reason: "differs from the seal of the stage plan's frozen winners",
+            })
+        }
+    }
+
+    /// Seals the stage once every planned task has a winner, or returns the existing seal if it
+    /// is exactly the seal of the frozen winners.
+    pub async fn seal_stage(
+        &self,
+        execution_id: &str,
+        stage_id: &str,
+    ) -> Result<ObjectRefV3, CoordError> {
+        let key = self.root.stage_seal(execution_id, stage_id)?.object_key;
+        let execution = self.execution(execution_id).await?;
+        if !execution.stages.iter().any(|s| s == stage_id) {
+            return Err(CoordError::UnregisteredStage(stage_id.into()));
+        }
+        match get_retrying(
+            self.store,
+            &key,
+            StageSealV3::MAX_BYTES,
+            self.options.retries,
+        )
+        .await
+        {
+            Ok(Some(existing)) => {
+                return self
+                    .judge_outcome(&execution, stage_id, &key, Some(&existing.bytes))
+                    .await
+            }
+            Ok(None) => {}
+            Err(StoreError::TooLarge { .. }) => {
+                return self.judge_outcome(&execution, stage_id, &key, None).await
+            }
+            Err(e) => return Err(e.into()),
+        }
+        if execution.state.is_terminal() {
+            return Err(CoordError::ExecutionTerminal(execution.state));
+        }
+        let seal = self.expected_seal(&execution, stage_id).await?;
+        // The commit point is the create below; the deadline is checked immediately before it.
+        self.deadline_gate(execution.deadline_at_ms)?;
+        match self.create("stage seal", &key, &seal).await? {
+            Ok(bytes) => Ok(object_ref(key, &bytes)),
+            Err(existing) => {
+                self.judge_outcome(&execution, stage_id, &key, existing.as_deref())
+                    .await
+            }
+        }
+    }
+
+    /// Publishes a sealed stage as the execution's result. The seal must verify (size, SHA-256)
+    /// and equal the seal rebuilt from the stage plan and the frozen winners, under this root and
+    /// the execution's plan digest; the commit is a CAS from `Running` before the deadline.
     pub async fn publish(
         &self,
         execution_id: &str,
@@ -602,46 +917,52 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
     ) -> Result<ExecutionRecordV3, CoordError> {
         seal.validate()?;
         let key = self.root.stage_seal(execution_id, stage_id)?.object_key;
-        let reject = |reason| CoordError::SealMismatch {
-            key: key.clone(),
-            reason,
-        };
         if seal.key != key {
-            return Err(reject("not at the derived seal key"));
+            return Err(CoordError::SealMismatch {
+                key,
+                reason: "not at the derived seal key",
+            });
         }
-        let stored = get_retrying(self.store, &key, self.options.retries)
-            .await?
-            .ok_or_else(|| reject("missing"))?;
-        if !verifies(&stored.bytes, seal) {
-            return Err(reject("size or checksum differs"));
+        let execution = self.execution(execution_id).await?;
+        if let ExecutionStateV3::Published {
+            stage_id: published_stage,
+            seal: published_seal,
+            ..
+        } = &execution.state
+        {
+            if published_stage == stage_id && published_seal == seal {
+                // Idempotent: this exact seal is already the result.
+                return Ok(execution);
+            }
         }
-        let sealed: StageSealV3 = doc::decode(&key, &stored.bytes)?;
-        if sealed.execution_id != execution_id || sealed.stage_id != stage_id {
-            return Err(reject("identity differs"));
+        let execution = self.running_with_stage(execution_id, stage_id).await?;
+        let stored: StageSealV3 =
+            verify::fetch_doc(self.store, self.options.retries, "stage seal", seal).await?;
+        let expected = self.expected_seal(&execution, stage_id).await?;
+        if stored != expected {
+            return Err(CoordError::SealMismatch {
+                key,
+                reason: "differs from the seal of the stage plan's frozen winners",
+            });
         }
-        let now = self.clock.now_ms();
         let record_key = self.root.execution_record(execution_id)?.object_key;
-        let published = ExecutionStateV3::Published {
-            stage_id: stage_id.into(),
-            seal: seal.clone(),
-            at_ms: now,
-        };
         let record = self
             .update(
                 "execution record",
                 &record_key,
                 |current: ExecutionRecordV3, pending| {
-                    if pending == Some(&current) {
-                        // Our ambiguous write (publication or deadline) landed.
+                    if pending.write == Some(&current) {
                         return Ok(Step::Done(current));
                     }
                     match &current.state {
                         ExecutionStateV3::Running => {
+                            // The commit point: the deadline is checked against the clock now.
+                            self.deadline_gate(current.deadline_at_ms)?;
                             let mut next = current;
-                            next.state = if now >= next.deadline_at_ms {
-                                ExecutionStateV3::DeadlineExceeded { at_ms: now }
-                            } else {
-                                published.clone()
+                            next.state = ExecutionStateV3::Published {
+                                stage_id: stage_id.into(),
+                                seal: seal.clone(),
+                                at_ms: self.clock.now_ms(),
                             };
                             let result = next.clone();
                             Ok(Step::Write(next, result))
@@ -661,7 +982,8 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         }
     }
 
-    /// Cancels a running execution; cancelling a cancelled execution is idempotent.
+    /// Cancels the execution. Returns once every open task is closed and every unsealed stage
+    /// tombstoned; repeating it completes an interrupted cancellation.
     pub async fn cancel(
         &self,
         execution_id: &str,
@@ -676,78 +998,178 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         } else {
             reason.into()
         };
-        let now = self.clock.now_ms();
-        self.terminal(
-            execution_id,
-            |state| match state {
-                ExecutionStateV3::Running => Some(ExecutionStateV3::Cancelled {
-                    reason: reason.clone(),
-                    at_ms: now,
-                }),
-                _ => None,
-            },
-            |state| matches!(state, ExecutionStateV3::Cancelled { .. }),
-        )
+        self.close(execution_id, ClosureV3::Cancelled, |_, now| {
+            Ok(ExecutionStateV3::Cancelled {
+                reason: reason.clone(),
+                at_ms: now,
+                fenced: false,
+            })
+        })
         .await
     }
 
-    /// Records `DeadlineExceeded` once the deadline has passed; idempotent.
+    /// Records `DeadlineExceeded` once the deadline has passed and fences like [`Self::cancel`].
     pub async fn expire_deadline(
         &self,
         execution_id: &str,
     ) -> Result<ExecutionRecordV3, CoordError> {
-        let now = self.clock.now_ms();
-        let record = self.execution(execution_id).await?;
-        if !record.state.is_terminal() && now < record.deadline_at_ms {
-            return Err(CoordError::DeadlineNotReached);
-        }
-        self.terminal(
-            execution_id,
-            |state| match state {
-                ExecutionStateV3::Running => {
-                    Some(ExecutionStateV3::DeadlineExceeded { at_ms: now })
-                }
-                _ => None,
-            },
-            |state| matches!(state, ExecutionStateV3::DeadlineExceeded { .. }),
-        )
+        self.close(execution_id, ClosureV3::DeadlineExceeded, |record, now| {
+            if now < record.deadline_at_ms {
+                return Err(CoordError::DeadlineNotReached);
+            }
+            Ok(ExecutionStateV3::DeadlineExceeded {
+                at_ms: now,
+                fenced: false,
+            })
+        })
         .await
     }
 
-    /// Moves the execution record from `Running` to `transition(Running)`. Succeeds when the
-    /// record ends in a state `is_ours` accepts; any other terminal state is
-    /// [`CoordError::ExecutionTerminal`].
-    async fn terminal(
+    async fn close(
         &self,
         execution_id: &str,
-        transition: impl Fn(&ExecutionStateV3) -> Option<ExecutionStateV3>,
-        is_ours: impl Fn(&ExecutionStateV3) -> bool,
+        closure: ClosureV3,
+        decide: impl Fn(&ExecutionRecordV3, u64) -> Result<ExecutionStateV3, CoordError>,
     ) -> Result<ExecutionRecordV3, CoordError> {
         let key = self.root.execution_record(execution_id)?.object_key;
+        // 1. The decision: Running -> closure (exactly one terminal state wins).
         let record = self
             .update(
                 "execution record",
                 &key,
                 |current: ExecutionRecordV3, pending| {
-                    if pending == Some(&current) {
+                    if pending.write == Some(&current) {
                         return Ok(Step::Done(current));
                     }
-                    match transition(&current.state) {
-                        Some(state) => {
-                            let mut next = current;
-                            next.state = state;
-                            let result = next.clone();
-                            Ok(Step::Write(next, result))
+                    match current.state.closure() {
+                        Some(c) if c == closure => return Ok(Step::Done(current)),
+                        _ if current.state.is_terminal() => {
+                            return Err(CoordError::ExecutionTerminal(current.state))
                         }
-                        None => Ok(Step::Done(current)),
+                        _ => {}
                     }
+                    let state = decide(&current, self.clock.now_ms())?;
+                    let mut next = current;
+                    next.state = state;
+                    let result = next.clone();
+                    Ok(Step::Write(next, result))
                 },
             )
             .await?;
-        if is_ours(&record.state) {
-            Ok(record)
-        } else {
-            Err(CoordError::ExecutionTerminal(record.state))
+        if is_fenced(&record.state) {
+            return Ok(record);
         }
+        // 2. Fence every registered stage: no accept or seal can commit after this.
+        for stage_id in &record.stages {
+            self.fence_stage(&record, stage_id, closure).await?;
+        }
+        // 3. Done: mark the record fenced.
+        self.update(
+            "execution record",
+            &key,
+            |current: ExecutionRecordV3, pending| {
+                if pending.write == Some(&current) || is_fenced(&current.state) {
+                    return Ok(Step::Done(current));
+                }
+                let mut next = current;
+                next.state = match next.state {
+                    ExecutionStateV3::Cancelled { reason, at_ms, .. } => {
+                        ExecutionStateV3::Cancelled {
+                            reason,
+                            at_ms,
+                            fenced: true,
+                        }
+                    }
+                    ExecutionStateV3::DeadlineExceeded { at_ms, .. } => {
+                        ExecutionStateV3::DeadlineExceeded {
+                            at_ms,
+                            fenced: true,
+                        }
+                    }
+                    other => return Err(CoordError::ExecutionTerminal(other)),
+                };
+                let result = next.clone();
+                Ok(Step::Write(next, result))
+            },
+        )
+        .await
     }
+
+    async fn fence_stage(
+        &self,
+        execution: &ExecutionRecordV3,
+        stage_id: &str,
+        closure: ClosureV3,
+    ) -> Result<(), CoordError> {
+        let execution_id = &execution.execution_id;
+        let plan = self.stage_plan(execution_id, stage_id).await?;
+        for task in &plan.tasks {
+            let key = self
+                .root
+                .task_fence(execution_id, stage_id, &task.task_id)?
+                .object_key;
+            loop {
+                if self.read_opt::<TaskFenceRecordV3>(&key).await?.is_none() {
+                    // Registration has not created it yet: create it closed.
+                    let record = TaskFenceRecordV3 {
+                        contract_version: CONTRACT_VERSION_V3,
+                        execution_id: execution_id.clone(),
+                        plan_digest: execution.plan_digest.clone(),
+                        stage_id: stage_id.into(),
+                        task_id: task.task_id.clone(),
+                        deadline_at_ms: execution.deadline_at_ms,
+                        fence: 0,
+                        grant_id: None,
+                        lease_expires_at_ms: 0,
+                        max_lease_expires_at_ms: 0,
+                        winner: None,
+                        closed: Some(closure),
+                    };
+                    let bytes = doc::encode(&key, &record)?;
+                    match self.store.put_if_absent(&key, bytes).await {
+                        Ok(PutIfAbsent::Created) => break,
+                        Ok(PutIfAbsent::AlreadyExists(_)) => continue,
+                        Err(e) if e.is_ambiguous() => continue,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                self.update(
+                    "task fence record",
+                    &key,
+                    |current: TaskFenceRecordV3, pending| {
+                        if pending.write == Some(&current)
+                            || current.winner.is_some()
+                            || current.closed.is_some()
+                        {
+                            return Ok(Step::Done(()));
+                        }
+                        let mut next = current;
+                        next.closed = Some(closure);
+                        Ok(Step::Write(next, ()))
+                    },
+                )
+                .await?;
+                break;
+            }
+        }
+        let tombstone = StageClosedV3 {
+            contract_version: CONTRACT_VERSION_V3,
+            execution_id: execution_id.clone(),
+            plan_digest: execution.plan_digest.clone(),
+            stage_id: stage_id.into(),
+            closure,
+        };
+        let key = self.root.stage_seal(execution_id, stage_id)?.object_key;
+        // Either the tombstone lands, or the stage was sealed (or closed) first.
+        self.create("stage closure", &key, &tombstone).await?.ok();
+        Ok(())
+    }
+}
+
+fn is_fenced(state: &ExecutionStateV3) -> bool {
+    matches!(
+        state,
+        ExecutionStateV3::Cancelled { fenced: true, .. }
+            | ExecutionStateV3::DeadlineExceeded { fenced: true, .. }
+    )
 }

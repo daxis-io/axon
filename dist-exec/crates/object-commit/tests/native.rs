@@ -10,7 +10,8 @@ use axon_object_commit::clock::{Clock, SystemClock};
 use axon_object_commit::conformance::{self, Env, Status};
 use axon_object_commit::native::ObjectStoreCommitStore;
 use axon_object_commit::probe::{probe, Outcome};
-use axon_object_commit::{CommitStore, ETag, ManualClock, PutIfMatch, StoreError};
+use axon_object_commit::StoreError;
+use axon_object_commit::{CommitStore, ETag, ManualClock, PutIfMatch};
 use axon_scan_task::v3::OutputRootV3;
 use bytes::Bytes;
 use object_store::local::LocalFileSystem;
@@ -22,7 +23,6 @@ async fn suite(store: &ObjectStoreCommitStore, cas: bool) -> Vec<conformance::Ou
         store,
         root: OutputRootV3::parse("s3://exchange/axon/").unwrap(),
         clock: &clock,
-        store_clock: &SystemClock,
         cas,
     };
     let outcomes = conformance::run_all(&env).await;
@@ -81,7 +81,7 @@ async fn local_filesystem_is_create_only_and_the_coordinator_fails_closed() {
         ),
         "{error}"
     );
-    assert!(store.get("k").await.unwrap().is_none());
+    assert!(store.get("k", 1 << 20).await.unwrap().is_none());
     let outcomes = suite(&store, false).await;
     let passed = outcomes
         .iter()
@@ -106,7 +106,7 @@ async fn in_memory_compare_and_swap_maps_to_put_mode_update() {
         .put_if_absent("a/b", Bytes::from_static(b"1"))
         .await
         .unwrap();
-    let current = store.get("a/b").await.unwrap().unwrap().etag;
+    let current = store.get("a/b", 1 << 20).await.unwrap().unwrap().etag;
     let PutIfMatch::Updated(next) = store
         .put_if_match("a/b", Bytes::from_static(b"2"), &current)
         .await
@@ -132,6 +132,10 @@ async fn in_memory_compare_and_swap_maps_to_put_mode_update() {
     let listed = store.list("a/").await.unwrap();
     assert_eq!(listed.len(), 1);
     assert!(listed[0].last_modified_ms > 1_600_000_000_000);
+    assert!(matches!(
+        store.get("a/b", 0).await,
+        Err(StoreError::TooLarge { size: 1, .. })
+    ));
     store.delete("a/b").await.unwrap();
     store.delete("a/b").await.unwrap();
 }

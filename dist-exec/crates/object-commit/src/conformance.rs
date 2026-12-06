@@ -6,8 +6,8 @@
 //! [`Env::cas`] is false; the writer scenarios need only create-only puts.
 use axon_scan_task::v3::{
     CompletionReceiptRefV3, ExecutionStateV3, ObjectRefV3, OutputKindV3, OutputRootV3, PartCodecV3,
-    PartitionSchemeV3, PartitioningSpecV3, SealedInputRefV3, SinkLimitsV3, SinkSpecV3, StagePlanV3,
-    TaskIdentityV3, CONTRACT_VERSION_V3, PARTITIONING_VERSION_V3,
+    PartitionSchemeV3, PartitioningSpecV3, PlannedTaskV3, SealedInputRefV3, SinkLimitsV3,
+    SinkSpecV3, StagePlanV3, TaskIdentityV3, CONTRACT_VERSION_V3, PARTITIONING_VERSION_V3,
 };
 use axon_scan_task::KeyHashV2;
 use bytes::Bytes;
@@ -20,6 +20,7 @@ use crate::coordinator::{CoordError, Coordinator, CoordinatorOptions};
 use crate::faults::{Fault, FaultRule, FaultyStore, Op};
 use crate::gc::{sweep_stage, GcOptions};
 use crate::store::{CommitStore, PutIfAbsent};
+use crate::verify::VerifyError;
 use crate::writer::{AttemptWriter, WriteError, WriterOptions};
 
 /// The plan digest every scenario uses.
@@ -28,16 +29,17 @@ pub const PLAN: &str = "5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e5ca1ab1e
 pub const LEASE_MS: u64 = 60_000;
 /// Hash partitions of the scenario stages.
 pub const PARTITIONS: u32 = 4;
+/// The read limit scenarios use to fetch objects they tamper with.
+const READ_ALL: u64 = 1 << 30;
 
 /// Where and how to run the suite.
 pub struct Env<'a, S: CommitStore + ?Sized> {
     pub store: &'a S,
     /// A root unique to this run (scenarios add execution ids below it).
     pub root: OutputRootV3,
-    /// The coordinator's clock (leases and deadlines).
+    /// The coordinator's clock (leases and deadlines); garbage collection runs on a clock in
+    /// the same time base.
     pub clock: &'a ManualClock,
-    /// The clock the store stamps modification times with (garbage collection).
-    pub store_clock: &'a dyn Clock,
     /// Whether the backend supports `put_if_match`.
     pub cas: bool,
 }
@@ -99,6 +101,15 @@ impl PartInspector for LineInspector {
     }
 }
 
+/// An inspector that declares every part has one fingerprint (verification bypassed).
+struct Lenient(String);
+
+impl PartInspector for Lenient {
+    fn schema_fingerprint(&self, _codec: PartCodecV3, _bytes: &[u8]) -> Result<String, String> {
+        Ok(self.0.clone())
+    }
+}
+
 /// A clock offset from another (to age objects for garbage collection).
 pub struct Shifted<'c> {
     pub base: &'c dyn Clock,
@@ -129,12 +140,23 @@ impl<'a, S: CommitStore + ?Sized> Env<'a, S> {
     }
 
     fn coordinator_on<'b, T: CommitStore + ?Sized>(&'b self, store: &'b T) -> Coordinator<'b, T> {
+        self.coordinator_with(store, &LineInspector)
+    }
+
+    fn coordinator_with<'b, T: CommitStore + ?Sized>(
+        &'b self,
+        store: &'b T,
+        inspector: &'b dyn PartInspector,
+    ) -> Coordinator<'b, T> {
         Coordinator::new(
             store,
             self.root.clone(),
             self.clock,
+            inspector,
             CoordinatorOptions {
                 lease_ms: LEASE_MS,
+                instance_id: "conformance".into(),
+                clock_skew_ms: 1_000,
                 ..CoordinatorOptions::default()
             },
         )
@@ -176,7 +198,14 @@ impl<'a, S: CommitStore + ?Sized> Env<'a, S> {
             output: OutputKindV3::ArrowIpcExchange,
             schema_fingerprint: schema("a"),
             partitioning: self.partitioning(),
-            tasks: tasks.iter().map(|t| t.to_string()).collect(),
+            limits: self.sink(&schema("a")).limits,
+            tasks: tasks
+                .iter()
+                .map(|t| PlannedTaskV3 {
+                    task_id: t.to_string(),
+                    output_partition: None,
+                })
+                .collect(),
         }
     }
 
@@ -461,7 +490,10 @@ pub async fn writer_create_only<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Sc
     )?;
     let stored = env
         .store
-        .get(&env.root.receipt(&id).map_err(fail("key"))?.object_key)
+        .get(
+            &env.root.receipt(&id).map_err(fail("key"))?.object_key,
+            READ_ALL,
+        )
         .await
         .map_err(fail("get receipt"))?
         .ok_or("receipt missing")?;
@@ -539,7 +571,7 @@ pub async fn writer_limits<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenari
         "page_entries",
         AttemptWriter::for_sink(
             env.store,
-            id,
+            id.clone(),
             &sink,
             &env.root,
             WriterOptions {
@@ -549,6 +581,33 @@ pub async fn writer_limits<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenari
         )
         .map(|_| ()),
         |e| matches!(e, WriteError::InvalidOptions(0)),
+    )?;
+    // A writer assigned one output partition writes nothing else.
+    let mut id4 = id.clone();
+    id4.invocation_id = "inv-d".into();
+    let mut w = AttemptWriter::for_sink(env.store, id4, &sink, &env.root, opts)
+        .and_then(|w| w.assigned(1))
+        .map_err(fail("assigned writer"))?;
+    expect(
+        "outside assignment",
+        w.write_part(2, None, 1, part_bytes(&fingerprint, "x"))
+            .await,
+        |e| {
+            matches!(
+                e,
+                WriteError::OutsideAssignment {
+                    partition: 2,
+                    assigned: 1
+                }
+            )
+        },
+    )?;
+    expect(
+        "assignment out of range",
+        AttemptWriter::for_sink(env.store, id, &sink, &env.root, opts)
+            .and_then(|w| w.assigned(PARTITIONS))
+            .map(|_| ()),
+        |e| matches!(e, WriteError::Invalid(_)),
     )?;
     Ok(())
 }
@@ -853,7 +912,7 @@ pub async fn coordinator_restart<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> S
         .with_rule(FaultRule::new(Op::PutIfMatch, "/t1/_fence.json", Fault::FailAfter).skip(1))
         .with_rule(
             FaultRule::new(Op::Get, "/t1/_fence.json", Fault::FailBefore)
-                .skip(2)
+                .skip(3)
                 .times(100),
         );
     let a = env.coordinator_on(&crashing);
@@ -998,7 +1057,7 @@ pub async fn terminal_races<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenar
     expect("late seal", c.seal_stage(exec, "late").await, |e| {
         matches!(
             e,
-            CoordError::ExecutionTerminal(_) | CoordError::StageIncomplete { .. }
+            CoordError::ExecutionTerminal(_) | CoordError::StageClosed(_)
         )
     })?;
     expect(
@@ -1155,7 +1214,7 @@ pub async fn corrupt_inputs<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenar
             "receipt tampered",
             receipt_key.clone(),
             env.store
-                .get(&receipt_key)
+                .get(&receipt_key, READ_ALL)
                 .await
                 .map_err(fail("get"))?
                 .ok_or("receipt")?
@@ -1175,7 +1234,7 @@ pub async fn corrupt_inputs<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenar
             "page tampered",
             page_key.clone(),
             env.store
-                .get(&page_key)
+                .get(&page_key, READ_ALL)
                 .await
                 .map_err(fail("get"))?
                 .ok_or("page")?
@@ -1183,7 +1242,7 @@ pub async fn corrupt_inputs<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenar
             {
                 let mut b = env
                     .store
-                    .get(&page_key)
+                    .get(&page_key, READ_ALL)
                     .await
                     .map_err(fail("get"))?
                     .ok_or("page")?
@@ -1215,6 +1274,13 @@ pub async fn corrupt_inputs<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenar
             part_key.clone(),
             original_part.clone(),
             part_bytes(&fingerprint, "r"),
+            |e| matches!(e, ConsumeError::SizeMismatch { what: "part", .. }),
+        ),
+        (
+            "part grown",
+            part_key.clone(),
+            original_part.clone(),
+            Bytes::from(vec![b'x'; 1 << 16]),
             |e| matches!(e, ConsumeError::SizeMismatch { what: "part", .. }),
         ),
     ];
@@ -1258,7 +1324,32 @@ pub async fn corrupt_inputs<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenar
         .await
         .map_err(fail("part"))?;
     let oreceipt = writer.finish().await.map_err(fail("finish"))?;
-    c.accept(&oid, &oreceipt).await.map_err(fail("accept o"))?;
+    // Acceptance reads every part and refuses the winner before freezing it.
+    expect(
+        "accept wrong schema",
+        c.accept(&oid, &oreceipt).await,
+        |e| {
+            matches!(
+                e,
+                CoordError::Rejected(VerifyError::SchemaMismatch { what: "part", .. })
+            )
+        },
+    )?;
+    ensure!(
+        c.task_record(exec, "other", "o")
+            .await
+            .map_err(fail("record"))?
+            .winner
+            .is_none(),
+        "a winner was frozen"
+    );
+    // A consumer still checks schemas itself: accept through a coordinator whose inspector is
+    // wrong (verification bypassed), and the consumer's own inspector refuses the part.
+    let lenient = Lenient(fingerprint.clone());
+    env.coordinator_with(env.store, &lenient)
+        .accept(&oid, &oreceipt)
+        .await
+        .map_err(fail("lenient accept"))?;
     let oseal = c.seal_stage(exec, "other").await.map_err(fail("seal o"))?;
     expect(
         "part schema",
@@ -1281,19 +1372,19 @@ pub async fn corrupt_inputs<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenar
     let mut wrong = r.clone();
     wrong.receipt.checksum = crate::checksum::checksum(b"nope");
     expect("receipt checksum", c.accept(&id, &wrong).await, |e| {
-        matches!(e, CoordError::ReceiptMismatch { .. })
+        matches!(e, CoordError::Rejected(_))
     })?;
     let mut wrong = r.clone();
     wrong.totals.rows += 1;
     expect("receipt totals", c.accept(&id, &wrong).await, |e| {
-        matches!(e, CoordError::ReceiptMismatch { .. })
+        matches!(e, CoordError::Rejected(_))
     })?;
     let id_b = g.identity("inv-b");
     let rb = write_on(env.store, env, &id_b, &[(0, "x")], 4, "b")
         .await
         .map_err(fail("write b"))?;
     expect("receipt schema", c.accept(&id_b, &rb).await, |e| {
-        matches!(e, CoordError::ReceiptMismatch { .. })
+        matches!(e, CoordError::Rejected(_))
     })?;
     let id_c = g.identity("inv-c");
     expect(
@@ -1304,7 +1395,15 @@ pub async fn corrupt_inputs<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenar
             m
         })
         .await,
-        |e| matches!(e, CoordError::ReceiptMissing { .. }),
+        |e| {
+            matches!(
+                e,
+                CoordError::Rejected(VerifyError::Missing {
+                    what: "receipt",
+                    ..
+                })
+            )
+        },
     )?;
     c.accept(&id, &r).await.map_err(fail("accept good"))?;
     Ok(())
@@ -1382,8 +1481,9 @@ pub async fn empty_stages<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenario
     Ok(())
 }
 
-/// GC deletes losers, superseded fences and orphans once old; it keeps winners, records, seals
-/// and attempts that may still win, and a dry run deletes nothing.
+/// GC deletes losers and superseded fences once the task's latest lease (plus the skew
+/// allowance) has expired; it keeps winners, records, seals, attempts that may still win,
+/// unplanned tasks' objects and anything non-canonical, and a dry run deletes nothing.
 pub async fn gc_protects_winners<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> Scenario {
     let exec = "gc";
     env.setup(exec, &[("scan", &["w", "s", "p"])]).await?;
@@ -1437,15 +1537,22 @@ pub async fn gc_protects_winners<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> S
     pw.write_part(3, None, 1, part_bytes(&fingerprint, "p0"))
         .await
         .map_err(fail("part p"))?;
-    // An orphan: a task the plan does not contain.
+    // Not ours: an unplanned task's attempt and a stray object under a planned task.
     let ghost = identity(exec, "scan", "ghost", 1, "inv-g");
     write(env, &ghost, &[(0, "ghost")], 4)
         .await
         .map_err(fail("write ghost"))?;
+    let stray = format!(
+        "{}stray.bin",
+        env.root.attempt_prefix(&wb).map_err(fail("prefix"))?
+    );
+    env.store
+        .put_if_absent(&stray, Bytes::from_static(b"stray"))
+        .await
+        .map_err(fail("stray"))?;
 
     let prefix = |id: &TaskIdentityV3| env.root.attempt_prefix(id).map_err(fail("prefix"));
-    let collectable = [prefix(&wb)?, prefix(&s1)?, prefix(&ghost)?];
-    let protected = [prefix(&wa)?, prefix(&s2)?];
+    let collectable = [prefix(&wb)?, prefix(&s1)?];
     let stage_prefix = env
         .root
         .stage_prefix(exec, "scan")
@@ -1455,48 +1562,46 @@ pub async fn gc_protects_winners<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> S
         let mut keys: Vec<String> = before
             .iter()
             .map(|o| o.key.clone())
-            .filter(|k| collectable.iter().any(|p| k.starts_with(p.as_str())))
+            .filter(|k| collectable.iter().any(|p| k.starts_with(p.as_str())) && *k != stray)
             .collect();
         keys.sort();
         keys
     };
-    // w/inv-b: 2 parts, 2 pages, receipt; s fence 1 and the orphan: 1 part, 1 page, receipt.
+    // w/inv-b: 2 parts, 2 pages, receipt; s fence 1: 1 part, 1 page, receipt.
     ensure!(
-        expected.len() == 5 + 3 + 3,
+        expected.len() == 5 + 3,
         "{} collectable objects",
         expected.len()
     );
-
-    let young = sweep_stage(
+    let options = GcOptions {
+        max_clock_skew_ms: 1_000,
+        dry_run: false,
+    };
+    // Within the lease nothing is deleted.
+    let leased = sweep_stage(env.store, &env.root, env.clock, exec, "scan", options)
+        .await
+        .map_err(fail("leased sweep"))?;
+    ensure!(
+        leased.deleted.is_empty() && leased.leased == expected.len(),
+        "{leased:?}"
+    );
+    let later = Shifted {
+        base: env.clock,
+        by_ms: LEASE_MS + 2_000,
+    };
+    let dry = sweep_stage(
         env.store,
         &env.root,
-        env.store_clock,
+        &later,
         exec,
         "scan",
         GcOptions {
-            lease_ms: 1_800_000,
-            grace_ms: 1_800_000,
-            dry_run: false,
+            dry_run: true,
+            ..options
         },
     )
     .await
-    .map_err(fail("young sweep"))?;
-    ensure!(
-        young.deleted.is_empty() && young.young == expected.len(),
-        "{young:?}"
-    );
-    let old_clock = Shifted {
-        base: env.store_clock,
-        by_ms: 7_200_000,
-    };
-    let options = GcOptions {
-        lease_ms: 1_800_000,
-        grace_ms: 1_800_000,
-        dry_run: true,
-    };
-    let dry = sweep_stage(env.store, &env.root, &old_clock, exec, "scan", options)
-        .await
-        .map_err(fail("dry sweep"))?;
+    .map_err(fail("dry sweep"))?;
     ensure!(dry.dry_run && dry.deleted == expected, "dry run {dry:?}");
     ensure!(
         env.store
@@ -1507,23 +1612,13 @@ pub async fn gc_protects_winners<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> S
             == before.len(),
         "a dry run deleted objects"
     );
-    let swept = sweep_stage(
-        env.store,
-        &env.root,
-        &old_clock,
-        exec,
-        "scan",
-        GcOptions {
-            dry_run: false,
-            ..options
-        },
-    )
-    .await
-    .map_err(fail("sweep"))?;
+    let swept = sweep_stage(env.store, &env.root, &later, exec, "scan", options)
+        .await
+        .map_err(fail("sweep"))?;
     ensure!(swept.deleted == expected, "swept {swept:?}");
     ensure!(
-        swept.pending == 1,
-        "the running attempt's part is pending: {swept:?}"
+        swept.pending == 1 && swept.foreign == 4,
+        "pending p0; foreign ghost x3 and the stray: {swept:?}"
     );
     let after = env.store.list(&stage_prefix).await.map_err(fail("list"))?;
     ensure!(
@@ -1531,36 +1626,30 @@ pub async fn gc_protects_winners<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> S
         "{} left",
         after.len()
     );
-    for p in &protected {
+    for kept in [prefix(&wa)?, prefix(&s2)?, prefix(&ghost)?] {
         ensure!(
             before
                 .iter()
-                .filter(|o| o.key.starts_with(p.as_str()))
+                .filter(|o| o.key.starts_with(kept.as_str()))
                 .count()
                 == after
                     .iter()
-                    .filter(|o| o.key.starts_with(p.as_str()))
+                    .filter(|o| o.key.starts_with(kept.as_str()))
                     .count(),
-            "a winner lost objects under {p}"
+            "objects under {kept} were deleted"
         );
     }
+    ensure!(
+        after.iter().any(|o| o.key == stray),
+        "a non-canonical object was deleted"
+    );
     // The running attempt finishes, wins, and the stage seals and reads in full.
     let rp = pw.finish().await.map_err(fail("finish p"))?;
     c.accept(&pid, &rp).await.map_err(fail("accept p"))?;
     let seal = c.seal_stage(exec, "scan").await.map_err(fail("seal"))?;
-    let again = sweep_stage(
-        env.store,
-        &env.root,
-        &old_clock,
-        exec,
-        "scan",
-        GcOptions {
-            dry_run: false,
-            ..options
-        },
-    )
-    .await
-    .map_err(fail("sweep sealed"))?;
+    let again = sweep_stage(env.store, &env.root, &later, exec, "scan", options)
+        .await
+        .map_err(fail("sweep sealed"))?;
     ensure!(again.deleted.is_empty() && again.pending == 0, "{again:?}");
     let mut rows = Vec::new();
     for partition in 0..PARTITIONS {
@@ -1573,24 +1662,15 @@ pub async fn gc_protects_winners<S: CommitStore + ?Sized>(env: &Env<'_, S>) -> S
     rows.sort();
     let payloads: Vec<&str> = rows.iter().map(|r| r.2.as_str()).collect();
     ensure!(payloads == ["p0", "s2", "wa0", "wa1"], "{payloads:?}");
-    // A stage without a plan: nothing is collectable.
+    // A stage the execution never registered is not swept at all.
     let unplanned = identity(exec, "unplanned", "t", 1, "inv-1");
     write(env, &unplanned, &[(0, "x")], 4)
         .await
         .map_err(fail("write unplanned"))?;
-    let none = sweep_stage(
-        env.store,
-        &env.root,
-        &old_clock,
-        exec,
-        "unplanned",
-        GcOptions {
-            dry_run: false,
-            ..options
-        },
-    )
-    .await
-    .map_err(fail("sweep unplanned"))?;
-    ensure!(none.deleted.is_empty() && none.unknown == 3, "{none:?}");
+    expect(
+        "unregistered stage",
+        sweep_stage(env.store, &env.root, &later, exec, "unplanned", options).await,
+        |e| matches!(e, crate::gc::GcError::NotOwned(_)),
+    )?;
     Ok(())
 }

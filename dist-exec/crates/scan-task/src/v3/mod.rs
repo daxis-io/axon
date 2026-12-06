@@ -35,7 +35,27 @@ pub const MAX_ID_BYTES_V3: usize = 128;
 /// The most part entries in one manifest page.
 pub const MAX_PAGE_ENTRIES_V3: usize = 1024;
 /// The most planned tasks in one stage.
-pub const MAX_STAGE_TASKS_V3: usize = 65_536;
+pub const MAX_STAGE_TASKS_V3: usize = 16_384;
+/// The most stages one execution registers.
+pub const MAX_STAGES_V3: usize = 256;
+/// The most partitioning columns.
+pub const MAX_PARTITION_COLUMNS_V3: usize = 32;
+/// The longest partitioning column name, in UTF-8 bytes.
+pub const MAX_COLUMN_NAME_BYTES_V3: usize = 256;
+/// The most JSON bytes one part entry's `partition_values` may encode to.
+pub const MAX_PARTITION_VALUES_BYTES_V3: usize = 1024;
+/// The longest fence grant id, in UTF-8 bytes.
+pub const MAX_GRANT_ID_BYTES_V3: usize = 256;
+/// Byte ceilings for stored documents. Writers refuse to create a larger document and readers
+/// refuse to read one (the store read itself is bounded), so every read is bounded before it is
+/// buffered or decoded.
+pub const MAX_EXECUTION_RECORD_BYTES_V3: u64 = 128 << 10;
+pub const MAX_TASK_FENCE_BYTES_V3: u64 = 16 << 10;
+pub const MAX_STAGE_PLAN_BYTES_V3: u64 = 8 << 20;
+/// A stage outcome: a seal (up to [`MAX_STAGE_TASKS_V3`] winners) or a closure tombstone.
+pub const MAX_STAGE_OUTCOME_BYTES_V3: u64 = 64 << 20;
+pub const MAX_RECEIPT_BYTES_V3: u64 = 64 << 10;
+pub const MAX_PAGE_BYTES_V3: u64 = 8 << 20;
 /// The most sealed inputs of one `RunPartition` task.
 pub const MAX_INPUTS_V3: usize = 64;
 /// The longest object key, in UTF-8 bytes (R2 and S3 allow 1,024).
@@ -126,7 +146,7 @@ pub enum ValidationErrorV3 {
     InvalidPage(&'static str),
     #[error("invalid part entry {key}: {reason}")]
     InvalidPart { key: String, reason: &'static str },
-    #[error("a stage needs 1..=65536 planned tasks, got {0}")]
+    #[error("a stage needs 1..=16384 planned tasks, got {0}")]
     InvalidTaskCount(usize),
     #[error("duplicate task id {0}")]
     DuplicateTask(String),
@@ -138,6 +158,8 @@ pub enum ValidationErrorV3 {
     InvalidExecution(&'static str),
     #[error("invalid scalar: {0}")]
     InvalidScalar(ValidationError),
+    #[error("invalid stage plan: {0}")]
+    InvalidPlan(&'static str),
 }
 
 /// Identifiers are non-empty, at most [`MAX_ID_BYTES_V3`] bytes, never start with `_`
@@ -411,10 +433,17 @@ fn validate_columns(columns: &[String]) -> Result<(), ValidationErrorV3> {
             "partitioning needs at least one column",
         ));
     }
+    if columns.len() > MAX_PARTITION_COLUMNS_V3 {
+        return Err(ValidationErrorV3::InvalidPartitioning(
+            "more than 32 partition columns",
+        ));
+    }
     let mut seen = HashSet::new();
     for column in columns {
-        if column.is_empty() {
-            return Err(ValidationErrorV3::InvalidPartitioning("empty column name"));
+        if column.is_empty() || column.len() > MAX_COLUMN_NAME_BYTES_V3 {
+            return Err(ValidationErrorV3::InvalidPartitioning(
+                "a column name must be 1..=256 bytes",
+            ));
         }
         if !seen.insert(column) {
             return Err(ValidationErrorV3::InvalidPartitioning(
@@ -843,6 +872,13 @@ impl PartEntryV3 {
             for value in values {
                 value.validate().map_err(ValidationErrorV3::InvalidScalar)?;
             }
+            let encoded = serde_json::to_vec(values).map_or(usize::MAX, |v| v.len());
+            if encoded > MAX_PARTITION_VALUES_BYTES_V3 {
+                return Err(ValidationErrorV3::InvalidPart {
+                    key: self.key.clone(),
+                    reason: "partition values encode to more than 1024 bytes",
+                });
+            }
         }
         Ok(())
     }
@@ -862,6 +898,10 @@ pub struct CompletionReceiptV3 {
     pub output: OutputKindV3,
     pub schema_fingerprint: String,
     pub partitioning: PartitioningSpecV3,
+    /// The task's fixed output partition (a `RunPartition` task assigned one); every part is in
+    /// it. `null` when the sink's partitioning routes rows.
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub output_partition: Option<u32>,
     pub totals: ManifestTotalsV3,
     /// The first page to read (the last written); `null` exactly when there are no parts.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -878,6 +918,7 @@ impl CompletionReceiptV3 {
         self.identity.validate()?;
         validate_digest("schema_fingerprint", &self.schema_fingerprint)?;
         self.partitioning.validate()?;
+        check_output_partition(&self.partitioning, self.output_partition)?;
         self.totals.validate()?;
         match &self.first_page {
             Some(page) if self.totals.pages > 0 => page.validate(),
@@ -891,7 +932,14 @@ impl CompletionReceiptV3 {
     /// Validates the receipt's derived keys under `root`.
     pub fn validate_keys(&self, root: &OutputRootV3) -> Result<(), ValidationErrorV3> {
         if let Some(page) = &self.first_page {
-            let expected = root.manifest_page(&self.identity, self.totals.pages - 1)?;
+            let last = self
+                .totals
+                .pages
+                .checked_sub(1)
+                .ok_or(ValidationErrorV3::InvalidTotals(
+                    "first_page is present exactly when there are pages",
+                ))?;
+            let expected = root.manifest_page(&self.identity, last)?;
             if expected.object_key != page.key {
                 return Err(ValidationErrorV3::KeyMismatch {
                     what: "manifest page",
@@ -980,6 +1028,15 @@ impl ManifestPageV3 {
             receipt
                 .partitioning
                 .check_partition(entry.partition, entry.partition_values.as_deref())?;
+            if receipt
+                .output_partition
+                .is_some_and(|p| p != entry.partition)
+            {
+                return Err(ValidationErrorV3::InvalidPartition {
+                    partition: entry.partition,
+                    reason: "outside the task's assigned output partition",
+                });
+            }
             let expected = root.part(&self.identity, entry.partition, entry.sequence, codec)?;
             if expected.object_key != entry.key {
                 return Err(ValidationErrorV3::KeyMismatch {
@@ -990,7 +1047,13 @@ impl ManifestPageV3 {
             }
         }
         if let Some(next) = &self.next {
-            let expected = root.manifest_page(&self.identity, self.page - 1)?;
+            let previous = self
+                .page
+                .checked_sub(1)
+                .ok_or(ValidationErrorV3::InvalidPage(
+                    "next is present exactly when page > 0",
+                ))?;
+            let expected = root.manifest_page(&self.identity, previous)?;
             if expected.object_key != next.key {
                 return Err(ValidationErrorV3::KeyMismatch {
                     what: "manifest page",
@@ -1003,8 +1066,19 @@ impl ManifestPageV3 {
     }
 }
 
-/// An immutable stage plan, created once before any attempt: the planned tasks (including
-/// tasks that may produce nothing) and what every task of the stage writes.
+/// One planned task and its assignment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedTaskV3 {
+    pub task_id: String,
+    /// The fixed output partition of a per-partition task (single or hash partitioning only).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub output_partition: Option<u32>,
+}
+
+/// An immutable stage plan, created once before the stage is registered: the planned tasks
+/// (including tasks that may produce nothing), their assignments, and what and how much every
+/// task of the stage may write.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StagePlanV3 {
@@ -1017,7 +1091,24 @@ pub struct StagePlanV3 {
     pub output: OutputKindV3,
     pub schema_fingerprint: String,
     pub partitioning: PartitioningSpecV3,
-    pub tasks: Vec<String>,
+    /// The caps every task's sink carries; acceptance enforces them on the receipt.
+    pub limits: SinkLimitsV3,
+    pub tasks: Vec<PlannedTaskV3>,
+}
+
+fn check_output_partition(
+    partitioning: &PartitioningSpecV3,
+    output_partition: Option<u32>,
+) -> Result<(), ValidationErrorV3> {
+    match output_partition {
+        None => Ok(()),
+        Some(_) if matches!(partitioning.scheme, PartitionSchemeV3::Columns { .. }) => {
+            Err(ValidationErrorV3::InvalidSink(
+                "a fixed output partition needs single or hash partitioning",
+            ))
+        }
+        Some(partition) => partitioning.check_partition(partition, None),
+    }
 }
 
 impl StagePlanV3 {
@@ -1033,17 +1124,27 @@ impl StagePlanV3 {
         OutputRootV3::parse(&self.output_root).map_err(ValidationErrorV3::InvalidOutputRoot)?;
         validate_digest("schema_fingerprint", &self.schema_fingerprint)?;
         self.partitioning.validate()?;
+        let l = &self.limits;
+        if l.max_parts == 0 || l.max_open_partitions == 0 || l.max_bytes == 0 {
+            return Err(ValidationErrorV3::InvalidSinkLimits);
+        }
         if self.tasks.is_empty() || self.tasks.len() > MAX_STAGE_TASKS_V3 {
             return Err(ValidationErrorV3::InvalidTaskCount(self.tasks.len()));
         }
         let mut seen = HashSet::new();
         for task in &self.tasks {
-            validate_id("task_id", task)?;
-            if !seen.insert(task) {
-                return Err(ValidationErrorV3::DuplicateTask(task.clone()));
+            validate_id("task_id", &task.task_id)?;
+            if !seen.insert(&task.task_id) {
+                return Err(ValidationErrorV3::DuplicateTask(task.task_id.clone()));
             }
+            check_output_partition(&self.partitioning, task.output_partition)?;
         }
         Ok(())
+    }
+
+    /// The planned task `task_id`.
+    pub fn task(&self, task_id: &str) -> Option<&PlannedTaskV3> {
+        self.tasks.iter().find(|t| t.task_id == task_id)
     }
 }
 
@@ -1068,10 +1169,20 @@ impl StageWinnerV3 {
     }
 }
 
+/// Why an execution closed its open tasks and stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ClosureV3 {
+    Cancelled,
+    DeadlineExceeded,
+}
+
 /// One task's fence and winner, advanced only by compare-and-swap on its ETag.
 ///
-/// `fence` is the newest granted attempt fence (0 before the first). Once `winner` is set it is
-/// frozen: it is the invocation accepted at the current fence, and no later fence is granted.
+/// `fence` is the newest granted attempt fence (0 before the first) and `grant_id` the unique id
+/// of the operation that granted it. Once `winner` is set it is frozen: it is the invocation
+/// accepted at the current fence, and no later fence is granted. Once `closed` is set (by
+/// cancellation or deadline expiry) the task can never be granted or accepted. A record never
+/// has both.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TaskFenceRecordV3 {
@@ -1081,11 +1192,19 @@ pub struct TaskFenceRecordV3 {
     pub plan_digest: String,
     pub stage_id: String,
     pub task_id: String,
+    /// The execution's deadline, copied at registration: grants and acceptance fail closed past it.
+    pub deadline_at_ms: u64,
     pub fence: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub grant_id: Option<String>,
     /// When the current fence's lease ends (milliseconds since the Unix epoch); 0 at fence 0.
     pub lease_expires_at_ms: u64,
+    /// The latest lease expiry of any fence granted so far (garbage collection waits for it).
+    pub max_lease_expires_at_ms: u64,
     #[serde(deserialize_with = "Option::deserialize")]
     pub winner: Option<StageWinnerV3>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub closed: Option<ClosureV3>,
 }
 
 impl TaskFenceRecordV3 {
@@ -1099,20 +1218,51 @@ impl TaskFenceRecordV3 {
         validate_digest("plan_digest", &self.plan_digest)?;
         validate_id("stage_id", &self.stage_id)?;
         validate_id("task_id", &self.task_id)?;
-        if self.fence == 0 && (self.lease_expires_at_ms != 0 || self.winner.is_some()) {
-            return Err(ValidationErrorV3::InvalidFenceRecord(
-                "fence 0 has no lease and no winner",
-            ));
+        let bad = |reason| Err(ValidationErrorV3::InvalidFenceRecord(reason));
+        if self.deadline_at_ms == 0 {
+            return bad("the deadline must be positive");
+        }
+        if self.fence == 0 {
+            if self.grant_id.is_some()
+                || self.lease_expires_at_ms != 0
+                || self.max_lease_expires_at_ms != 0
+                || self.winner.is_some()
+            {
+                return bad("fence 0 has no grant, lease or winner");
+            }
+        } else {
+            match &self.grant_id {
+                Some(id) if !id.is_empty() && id.len() <= MAX_GRANT_ID_BYTES_V3 => {}
+                _ => return bad("a granted fence has a 1..=256 byte grant id"),
+            }
+        }
+        if self.max_lease_expires_at_ms < self.lease_expires_at_ms {
+            return bad("the latest lease expiry is below the current one");
+        }
+        if self.winner.is_some() && self.closed.is_some() {
+            return bad("a task is either won or closed");
         }
         if let Some(winner) = &self.winner {
             winner.validate()?;
             if winner.task_id != self.task_id || winner.fence != self.fence {
-                return Err(ValidationErrorV3::InvalidFenceRecord(
-                    "the winner is this task's invocation at the current fence",
-                ));
+                return bad("the winner is this task's invocation at the current fence");
             }
         }
         Ok(())
+    }
+
+    /// True when `self` is the record of exactly this execution, plan, stage and task.
+    pub fn is_for(
+        &self,
+        execution_id: &str,
+        plan_digest: &str,
+        stage_id: &str,
+        task_id: &str,
+    ) -> bool {
+        self.execution_id == execution_id
+            && self.plan_digest == plan_digest
+            && self.stage_id == stage_id
+            && self.task_id == task_id
     }
 }
 
@@ -1188,8 +1338,36 @@ impl StageSealV3 {
     }
 }
 
-/// The single record where final publication, cancellation and the deadline race. Only a
-/// compare-and-swap from `Running` moves it, so exactly one terminal state wins.
+/// The closure tombstone created at a stage's outcome key (where its seal would go) when the
+/// execution is cancelled or expires before the stage seals. The outcome key is create-only, so a
+/// stage is sealed or closed, never both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageClosedV3 {
+    #[serde(deserialize_with = "version_v3")]
+    pub contract_version: u32,
+    pub execution_id: String,
+    pub plan_digest: String,
+    pub stage_id: String,
+    pub closure: ClosureV3,
+}
+
+impl StageClosedV3 {
+    pub fn from_json(json: &str) -> Result<Self, DecodeError> {
+        decode_version(json, CONTRACT_VERSION_V3)
+    }
+
+    pub fn validate(&self) -> Result<(), ValidationErrorV3> {
+        check_version(self.contract_version)?;
+        validate_id("execution_id", &self.execution_id)?;
+        validate_digest("plan_digest", &self.plan_digest)?;
+        validate_id("stage_id", &self.stage_id)
+    }
+}
+
+/// The record where final publication, cancellation and the deadline race. Only a
+/// compare-and-swap from `Running` moves it to a terminal state, so exactly one wins; it also
+/// lists the registered stages, so closing can reach every task and stage without listing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExecutionRecordV3 {
@@ -1199,9 +1377,13 @@ pub struct ExecutionRecordV3 {
     pub plan_digest: String,
     /// The absolute deadline in milliseconds since the Unix epoch.
     pub deadline_at_ms: u64,
+    /// Registered stages, in registration order (at most [`MAX_STAGES_V3`]).
+    pub stages: Vec<String>,
     pub state: ExecutionStateV3,
 }
 
+/// `fenced` is set once every registered stage's open tasks are closed and every unsealed stage
+/// holds a closure tombstone; `cancel` and `expire_deadline` return only then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum ExecutionStateV3 {
@@ -1215,15 +1397,26 @@ pub enum ExecutionStateV3 {
     Cancelled {
         reason: String,
         at_ms: u64,
+        fenced: bool,
     },
     DeadlineExceeded {
         at_ms: u64,
+        fenced: bool,
     },
 }
 
 impl ExecutionStateV3 {
     pub fn is_terminal(&self) -> bool {
         !matches!(self, ExecutionStateV3::Running)
+    }
+
+    /// The closure this state imposes on open tasks and stages, if any.
+    pub fn closure(&self) -> Option<ClosureV3> {
+        match self {
+            ExecutionStateV3::Cancelled { .. } => Some(ClosureV3::Cancelled),
+            ExecutionStateV3::DeadlineExceeded { .. } => Some(ClosureV3::DeadlineExceeded),
+            _ => None,
+        }
     }
 }
 
@@ -1239,10 +1432,27 @@ impl ExecutionRecordV3 {
         if self.deadline_at_ms == 0 {
             return Err(ValidationErrorV3::InvalidDeadline);
         }
+        if self.stages.len() > MAX_STAGES_V3 {
+            return Err(ValidationErrorV3::InvalidExecution("more than 256 stages"));
+        }
+        let mut seen = HashSet::new();
+        for stage in &self.stages {
+            validate_id("stage_id", stage)?;
+            if !seen.insert(stage) {
+                return Err(ValidationErrorV3::InvalidExecution(
+                    "a stage is registered twice",
+                ));
+            }
+        }
         match &self.state {
             ExecutionStateV3::Running | ExecutionStateV3::DeadlineExceeded { .. } => Ok(()),
             ExecutionStateV3::Published { stage_id, seal, .. } => {
                 validate_id("stage_id", stage_id)?;
+                if !self.stages.contains(stage_id) {
+                    return Err(ValidationErrorV3::InvalidExecution(
+                        "the published stage is not registered",
+                    ));
+                }
                 seal.validate()
             }
             ExecutionStateV3::Cancelled { reason, .. } => {

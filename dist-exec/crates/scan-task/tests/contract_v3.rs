@@ -182,6 +182,7 @@ fn receipt() -> CompletionReceiptV3 {
         output: OutputKindV3::ArrowIpcExchange,
         schema_fingerprint: SCHEMA.into(),
         partitioning: hash8(),
+        output_partition: None,
         totals: receipt_ref().totals,
         first_page: Some(ObjectRefV3 {
             key: root().manifest_page(&identity(), 0).unwrap().object_key,
@@ -201,7 +202,19 @@ fn stage_plan() -> StagePlanV3 {
         output: OutputKindV3::ArrowIpcExchange,
         schema_fingerprint: SCHEMA.into(),
         partitioning: hash8(),
-        tasks: vec!["t".into(), "empty".into()],
+        limits: SinkLimitsV3 {
+            max_parts: 1000,
+            max_open_partitions: 16,
+            max_bytes: 1 << 30,
+        },
+        tasks: vec![planned("t", None), planned("empty", Some(5))],
+    }
+}
+
+fn planned(task_id: &str, output_partition: Option<u32>) -> PlannedTaskV3 {
+    PlannedTaskV3 {
+        task_id: task_id.into(),
+        output_partition,
     }
 }
 
@@ -221,9 +234,13 @@ fn fence_record() -> TaskFenceRecordV3 {
         plan_digest: PLAN.into(),
         stage_id: "scan".into(),
         task_id: "t".into(),
+        deadline_at_ms: 1_800_000_000_000,
         fence: 1,
+        grant_id: Some("coordinator-a:1700000000000:7".into()),
         lease_expires_at_ms: 1_700_000_060_000,
+        max_lease_expires_at_ms: 1_700_000_060_000,
         winner: Some(winner()),
+        closed: None,
     }
 }
 
@@ -276,7 +293,18 @@ fn execution(state: ExecutionStateV3) -> ExecutionRecordV3 {
         execution_id: "exec-1".into(),
         plan_digest: PLAN.into(),
         deadline_at_ms: 1_800_000_000_000,
+        stages: vec!["scan".into()],
         state,
+    }
+}
+
+fn stage_closed() -> StageClosedV3 {
+    StageClosedV3 {
+        contract_version: CONTRACT_VERSION_V3,
+        execution_id: "exec-1".into(),
+        plan_digest: PLAN.into(),
+        stage_id: "reduce".into(),
+        closure: ClosureV3::Cancelled,
     }
 }
 
@@ -372,6 +400,12 @@ fn goldens_round_trip_byte_for_byte_and_validate() {
         StageSealV3::validate,
     );
     golden(
+        "stage-closed",
+        &stage_closed(),
+        StageClosedV3::from_json,
+        StageClosedV3::validate,
+    );
+    golden(
         "execution-running",
         &execution(ExecutionStateV3::Running),
         ExecutionRecordV3::from_json,
@@ -388,6 +422,7 @@ fn goldens_round_trip_byte_for_byte_and_validate() {
         &execution(ExecutionStateV3::Cancelled {
             reason: "user".into(),
             at_ms: 1_700_000_100_000,
+            fenced: true,
         }),
         ExecutionRecordV3::from_json,
         ExecutionRecordV3::validate,
@@ -819,7 +854,7 @@ fn results_manifests_and_records_validate() {
     ));
     // Plans: unique valid tasks.
     let mut plan = stage_plan();
-    plan.tasks.push("t".into());
+    plan.tasks.push(planned("t", None));
     assert_eq!(
         plan.validate(),
         Err(ValidationErrorV3::DuplicateTask("t".into()))
@@ -857,10 +892,33 @@ fn results_manifests_and_records_validate() {
     let mut e = execution(ExecutionStateV3::Cancelled {
         reason: "x".repeat(MAX_REASON_BYTES_V3 + 1),
         at_ms: 1,
+        fenced: false,
     });
     assert!(e.validate().is_err());
-    e.state = ExecutionStateV3::DeadlineExceeded { at_ms: 1 };
+    e.state = ExecutionStateV3::DeadlineExceeded {
+        at_ms: 1,
+        fenced: false,
+    };
     e.validate().unwrap();
+    assert_eq!(e.state.closure(), Some(ClosureV3::DeadlineExceeded));
+    let mut e = published();
+    e.stages.clear();
+    assert!(matches!(
+        e.validate(),
+        Err(ValidationErrorV3::InvalidExecution(_))
+    ));
+    let mut e = published();
+    e.stages.push("scan".into());
+    assert!(matches!(
+        e.validate(),
+        Err(ValidationErrorV3::InvalidExecution(_))
+    ));
+    let mut e = published();
+    e.stages = (0..=MAX_STAGES_V3).map(|i| format!("s{i}")).collect();
+    assert!(matches!(
+        e.validate(),
+        Err(ValidationErrorV3::InvalidExecution(_))
+    ));
     assert!(e.state.is_terminal());
     assert!(!ExecutionStateV3::Running.is_terminal());
 }
@@ -923,19 +981,19 @@ fn keys_are_derived_stable_and_contained() {
     let cases = [
         (
             root.execution_record("exec-1").unwrap(),
-            "axon/exec-1/_execution.json",
+            "axon/_control/exec-1/_execution.json",
         ),
         (
             root.stage_plan("exec-1", "scan").unwrap(),
-            "axon/exec-1/scan/_stage.json",
+            "axon/_control/exec-1/scan/_stage.json",
         ),
         (
             root.stage_seal("exec-1", "scan").unwrap(),
-            "axon/exec-1/scan/_seal.json",
+            "axon/_control/exec-1/scan/_seal.json",
         ),
         (
             root.task_fence("exec-1", "scan", "t").unwrap(),
-            "axon/exec-1/scan/t/_fence.json",
+            "axon/_control/exec-1/scan/t/_fence.json",
         ),
         (
             root.receipt(&id).unwrap(),
@@ -1013,8 +1071,9 @@ fn keys_are_derived_stable_and_contained() {
     let bucket = OutputRootV3::parse("r2://exchange/").unwrap();
     assert_eq!(
         bucket.stage_seal("e", "s").unwrap().object_key,
-        "e/s/_seal.json"
+        "_control/e/s/_seal.json"
     );
+    assert_eq!(bucket.control_prefix().unwrap(), "_control/");
 }
 
 #[test]
@@ -1022,20 +1081,6 @@ fn stage_objects_classify_back_to_their_identity() {
     let id = identity();
     let root = root();
     let classify = |key: &str| root.classify("exec-1", "scan", key);
-    assert_eq!(
-        classify(&root.stage_plan("exec-1", "scan").unwrap().object_key),
-        Some(StageObjectV3::StagePlan)
-    );
-    assert_eq!(
-        classify(&root.stage_seal("exec-1", "scan").unwrap().object_key),
-        Some(StageObjectV3::StageSeal)
-    );
-    assert_eq!(
-        classify(&root.task_fence("exec-1", "scan", "t").unwrap().object_key),
-        Some(StageObjectV3::TaskFence {
-            task_id: "t".into()
-        })
-    );
     let attempt = |object| StageObjectV3::Attempt {
         task_id: "t".into(),
         fence: 1,
@@ -1059,21 +1104,151 @@ fn stage_objects_classify_back_to_their_identity() {
         ),
         Some(attempt(AttemptObjectV3::Part {
             partition: 2,
-            sequence: 9
+            sequence: 9,
+            codec: PartCodecV3::Parquet
         }))
     );
+    // Only exact canonical keys are attempt objects; everything else is unknown.
+    for key in [
+        "axon/exec-1/scan/t/00000000000000000001/inv-a/stray",
+        "axon/exec-1/scan/t/1/inv-a/_receipt.json",
+        "axon/exec-1/scan/t/00000000000000000001/inv-a/0000000002/00000000000000000009.csv",
+        "axon/exec-1/scan/t/00000000000000000001/inv-a/2/00000000000000000009.parquet",
+        "axon/exec-1/scan/t/00000000000000000001/inv-a/_manifest/4.json",
+        "axon/exec-1/scan/stray",
+        "axon/exec-1/scan/_t/00000000000000000001/inv-a/_receipt.json",
+        // A nested root's records and data under a planned or unplanned task prefix.
+        "axon/exec-1/scan/ghost/_control/00000000000000000001/s/_seal.json",
+        "axon/exec-1/scan/ghost/00000000000000000001/s/t/00000000000000000001/i/_receipt.json",
+        "axon/exec-1/scan/t/00000000000000000001/s/t/_fence.json",
+    ] {
+        assert_eq!(classify(key), Some(StageObjectV3::Unknown), "{key}");
+    }
+    // Records live under _control/, outside every stage's data prefix.
+    for key in [
+        root.stage_plan("exec-1", "scan").unwrap().object_key,
+        root.stage_seal("exec-1", "scan").unwrap().object_key,
+        root.task_fence("exec-1", "scan", "t").unwrap().object_key,
+        root.execution_record("exec-1").unwrap().object_key,
+    ] {
+        assert_eq!(classify(&key), None, "{key}");
+    }
     assert_eq!(
-        classify("axon/exec-1/scan/t/00000000000000000001/inv-a/stray"),
-        Some(attempt(AttemptObjectV3::Other))
+        classify("axon/exec-10/scan/t/00000000000000000001/inv-a/_receipt.json"),
+        None
+    );
+}
+
+#[test]
+fn identifiers_that_look_like_url_schemes_derive_keys() {
+    // `job:1` validates, so it must derive keys; V1/V2 location rules are unchanged.
+    let root = OutputRootV3::parse("r2://exchange/").unwrap();
+    let mut id = identity();
+    id.execution_id = "job:1".into();
+    id.stage_id = "s3:x".into();
+    id.task_id = "file:t".into();
+    id.validate().unwrap();
+    assert_eq!(
+        root.receipt(&id).unwrap().object_key,
+        "job:1/s3:x/file:t/00000000000000000001/inv-a/_receipt.json"
     );
     assert_eq!(
-        classify("axon/exec-1/scan/t/1/inv-a/_receipt.json"),
-        Some(StageObjectV3::Unknown)
+        root.execution_record("job:1").unwrap().url,
+        "r2://exchange/_control/job:1/_execution.json"
     );
     assert_eq!(
-        classify("axon/exec-1/scan/stray"),
-        Some(StageObjectV3::Unknown)
+        root.classify("job:1", "s3:x", &root.receipt(&id).unwrap().object_key),
+        Some(StageObjectV3::Attempt {
+            task_id: "file:t".into(),
+            fence: 1,
+            invocation_id: "inv-a".into(),
+            object: AttemptObjectV3::Receipt
+        })
     );
-    assert_eq!(classify("axon/exec-1/other/_seal.json"), None);
-    assert_eq!(classify("axon/exec-10/scan/_seal.json"), None);
+    let table = axon_scan_task::location::TableRoot::parse("s3://bucket/table").unwrap();
+    assert!(
+        table.resolve_file("job:1/x.parquet").is_err(),
+        "V1/V2 rules are unchanged"
+    );
+}
+
+#[test]
+fn public_validators_never_underflow() {
+    // Unvalidated documents reach validate_keys / validate_against without panicking.
+    let mut r = receipt();
+    r.totals.pages = 0;
+    assert!(r.validate_keys(&root()).is_err());
+    let mut p = page();
+    p.next = Some(ObjectRefV3 {
+        key: "k".into(),
+        bytes: 1,
+        checksum: sum('a'),
+    });
+    assert!(p.validate_against(&receipt(), &root()).is_err());
+}
+
+#[test]
+fn assignments_bounds_and_records_are_validated() {
+    // A fixed output partition binds every entry of the receipt.
+    let mut r = receipt();
+    r.output_partition = Some(3);
+    r.validate().unwrap();
+    assert!(matches!(
+        page().validate_against(&r, &root()),
+        Err(ValidationErrorV3::InvalidPartition { partition: 5, .. })
+    ));
+    r.output_partition = Some(8);
+    assert!(r.validate().is_err());
+    // Plans: assignments fit the partitioning; caps are positive.
+    let mut plan = stage_plan();
+    plan.tasks[1].output_partition = Some(8);
+    assert!(plan.validate().is_err());
+    let mut plan = stage_plan();
+    plan.limits.max_parts = 0;
+    assert_eq!(plan.validate(), Err(ValidationErrorV3::InvalidSinkLimits));
+    assert_eq!(
+        stage_plan().task("empty").unwrap().output_partition,
+        Some(5)
+    );
+    // Partition values and columns are bounded.
+    let mut e = entry(0, 0);
+    e.partition_values = Some(vec![ScalarV1::Utf8(
+        "v".repeat(MAX_PARTITION_VALUES_BYTES_V3),
+    )]);
+    assert!(matches!(
+        e.validate(),
+        Err(ValidationErrorV3::InvalidPart { .. })
+    ));
+    let wide = PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Columns {
+            columns: (0..=MAX_PARTITION_COLUMNS_V3)
+                .map(|i| format!("c{i}"))
+                .collect(),
+        },
+    };
+    assert!(wide.validate().is_err());
+    let long = PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Columns {
+            columns: vec!["c".repeat(MAX_COLUMN_NAME_BYTES_V3 + 1)],
+        },
+    };
+    assert!(long.validate().is_err());
+    // Fence records: grants carry an id, and a task is won or closed, never both.
+    let mut f = fence_record();
+    f.grant_id = None;
+    assert!(f.validate().is_err());
+    let mut f = fence_record();
+    f.closed = Some(ClosureV3::Cancelled);
+    assert!(f.validate().is_err());
+    let mut f = fence_record();
+    f.max_lease_expires_at_ms = 0;
+    assert!(f.validate().is_err());
+    let mut f = fence_record();
+    f.winner = None;
+    f.closed = Some(ClosureV3::DeadlineExceeded);
+    f.validate().unwrap();
+    assert!(f.is_for("exec-1", PLAN, "scan", "t"));
+    assert!(!f.is_for("exec-1", PLAN, "scan", "u"));
 }

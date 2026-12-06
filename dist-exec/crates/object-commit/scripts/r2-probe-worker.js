@@ -45,8 +45,15 @@ export default {
           return json(put === null ? { status: "precondition_failed" } : { status: "updated", etag: put.etag });
         }
         case "/get": {
-          const object = await env.BUCKET.get(key);
-          if (object === null) return json({ status: "missing" }, 404);
+          // Bounded read: check the size from metadata before streaming any body.
+          const max = Number(url.searchParams.get("max") ?? "0");
+          const head = await env.BUCKET.head(key);
+          if (head === null) return json({ status: "missing" }, 404);
+          if (head.size > max) return json({ status: "too_large", size: head.size }, 413);
+          const object = await env.BUCKET.get(key, { onlyIf: { etagMatches: head.etag } });
+          if (object === null || !("body" in object)) {
+            return json({ error: "changed between head and get" }, 503);
+          }
           return new Response(object.body, { headers: { "x-etag": object.etag } });
         }
         case "/delete":

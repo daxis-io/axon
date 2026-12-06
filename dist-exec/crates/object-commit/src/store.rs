@@ -88,6 +88,14 @@ pub enum StoreError {
         backend: String,
         message: String,
     },
+    /// The object is larger than the read's byte limit. Nothing beyond the limit was buffered.
+    #[error("{op} on {key}: the object has {size} bytes, over the {limit}-byte limit")]
+    TooLarge {
+        op: &'static str,
+        key: String,
+        limit: u64,
+        size: u64,
+    },
     /// Any other failure (permissions, an invalid key); not retried.
     #[error("{op} on {key} failed: {message}")]
     Failed {
@@ -114,8 +122,10 @@ pub trait CommitStore: MaybeSendSync {
     /// Creates `key` holding `bytes` only if no object exists there.
     fn put_if_absent<'a>(&'a self, key: &'a str, bytes: Bytes) -> StoreFuture<'a, PutIfAbsent>;
 
-    /// The object's bytes and version, or `None` if it does not exist.
-    fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<StoredObject>>;
+    /// The object's bytes and version, or `None` if it does not exist. An object larger than
+    /// `max_bytes` is [`StoreError::TooLarge`], decided before its body is buffered (from the
+    /// object's metadata, or by reading at most `max_bytes + 1` bytes).
+    fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>>;
 
     /// Replaces `key` with `bytes` only if its current version is `etag`. A missing object is
     /// [`PutIfMatch::PreconditionFailed`]; this never creates an object.
@@ -141,8 +151,8 @@ impl<T: CommitStore + ?Sized> CommitStore for &T {
     fn put_if_absent<'a>(&'a self, key: &'a str, bytes: Bytes) -> StoreFuture<'a, PutIfAbsent> {
         (**self).put_if_absent(key, bytes)
     }
-    fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<StoredObject>> {
-        (**self).get(key)
+    fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>> {
+        (**self).get(key, max_bytes)
     }
     fn put_if_match<'a>(
         &'a self,
@@ -167,8 +177,8 @@ impl<T: CommitStore + ?Sized> CommitStore for Arc<T> {
     fn put_if_absent<'a>(&'a self, key: &'a str, bytes: Bytes) -> StoreFuture<'a, PutIfAbsent> {
         (**self).put_if_absent(key, bytes)
     }
-    fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<StoredObject>> {
-        (**self).get(key)
+    fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>> {
+        (**self).get(key, max_bytes)
     }
     fn put_if_match<'a>(
         &'a self,
@@ -189,15 +199,17 @@ impl<T: CommitStore + ?Sized> CommitStore for Arc<T> {
     }
 }
 
-/// Reads `key`, retrying ambiguous failures up to `retries` times (reads are idempotent).
+/// Reads `key` (at most `max_bytes`), retrying ambiguous failures up to `retries` times (reads
+/// are idempotent).
 pub(crate) async fn get_retrying<S: CommitStore + ?Sized>(
     store: &S,
     key: &str,
+    max_bytes: u64,
     retries: u32,
 ) -> Result<Option<StoredObject>, StoreError> {
     let mut attempt = 0;
     loop {
-        match store.get(key).await {
+        match store.get(key, max_bytes).await {
             Err(e) if e.is_ambiguous() && attempt < retries => attempt += 1,
             other => return other,
         }
@@ -207,8 +219,9 @@ pub(crate) async fn get_retrying<S: CommitStore + ?Sized>(
 /// Why an immutable object could not be created.
 #[derive(Debug)]
 pub(crate) enum CreateError {
-    /// Another object with different bytes already holds the key.
-    Differs(StoredObject),
+    /// Another object with different bytes already holds the key (`None`: larger than the
+    /// read-back limit).
+    Differs(Option<StoredObject>),
     /// The store reported the key taken, but the object was gone when read back.
     Vanished,
     Store(StoreError),
@@ -219,21 +232,26 @@ pub(crate) enum CreateError {
 /// This is how both a lost acknowledgement and a duplicate writer resolve: an ambiguous create is
 /// retried as a create, and `AlreadyExists` is read back and compared byte for byte. An existing
 /// object is never overwritten.
+/// `read_limit` bounds the read-back (at least `bytes.len()`; a document type's ceiling lets the
+/// caller decode a different existing document).
 pub(crate) async fn create_immutable<S: CommitStore + ?Sized>(
     store: &S,
     key: &str,
     bytes: &Bytes,
+    read_limit: u64,
     retries: u32,
 ) -> Result<(), CreateError> {
+    let read_limit = read_limit.max(bytes.len() as u64);
     let mut attempt = 0;
     loop {
         match store.put_if_absent(key, bytes.clone()).await {
             Ok(PutIfAbsent::Created) => return Ok(()),
             Ok(PutIfAbsent::AlreadyExists(_)) => {
-                return match get_retrying(store, key, retries).await {
+                return match get_retrying(store, key, read_limit, retries).await {
                     Ok(Some(existing)) if existing.bytes == *bytes => Ok(()),
-                    Ok(Some(existing)) => Err(CreateError::Differs(existing)),
+                    Ok(Some(existing)) => Err(CreateError::Differs(Some(existing))),
                     Ok(None) => Err(CreateError::Vanished),
+                    Err(StoreError::TooLarge { .. }) => Err(CreateError::Differs(None)),
                     Err(e) => Err(CreateError::Store(e)),
                 }
             }

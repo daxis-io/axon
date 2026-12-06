@@ -2,16 +2,20 @@
 //!
 //! Every key is derived from validated identifiers under one output root, which is parsed with
 //! the shared [`crate::location`] rules. Each identifier is one path segment, checked with
-//! [`location::validate_segment`] and percent-encoded with [`location::encode_segment`]; the
-//! encoded path is then resolved with [`TableRoot::resolve_file`], so every key is strictly
-//! below the root. The returned [`ResolvedLocation`] carries the canonical URL and the
+//! [`location::validate_segment`] and percent-encoded with [`location::encode_segment`]. The key
+//! is built as a canonical **absolute** URL under the root (so an identifier such as `job:1` is
+//! never mistaken for a URL scheme) and resolved with [`TableRoot::resolve_file`], so every key
+//! is strictly below the root. The returned [`ResolvedLocation`] carries the canonical URL and the
 //! once-decoded object key that stores use.
 //!
+//! Coordinator records live under `_control/`, apart from the data executors write, so a
+//! deployment can deny executors that prefix:
+//!
 //! ```text
-//! <root>/<execution>/_execution.json                                   execution record (CAS)
-//! <root>/<execution>/<stage>/_stage.json                               stage plan (create-only)
-//! <root>/<execution>/<stage>/_seal.json                                stage seal (create-only)
-//! <root>/<execution>/<stage>/<task>/_fence.json                        task fence record (CAS)
+//! <root>/_control/<execution>/_execution.json                           execution record (CAS)
+//! <root>/_control/<execution>/<stage>/_stage.json                       stage plan (create-only)
+//! <root>/_control/<execution>/<stage>/_seal.json                        stage outcome: seal or closure (create-only)
+//! <root>/_control/<execution>/<stage>/<task>/_fence.json                task fence record (CAS)
 //! <root>/<execution>/<stage>/<task>/<fence>/<invocation>/_receipt.json          receipt
 //! <root>/<execution>/<stage>/<task>/<fence>/<invocation>/_manifest/<page>.json  manifest page
 //! <root>/<execution>/<stage>/<task>/<fence>/<invocation>/<partition>/<sequence>.<ext>  part
@@ -24,6 +28,7 @@ use crate::location::{self, LocationError, ResolvedLocation, TableRoot};
 
 use super::{validate_id, PartCodecV3, TaskIdentityV3, ValidationErrorV3, MAX_KEY_BYTES_V3};
 
+pub const CONTROL_DIR: &str = "_control";
 pub const EXECUTION_RECORD_NAME: &str = "_execution.json";
 pub const STAGE_PLAN_NAME: &str = "_stage.json";
 pub const STAGE_SEAL_NAME: &str = "_seal.json";
@@ -37,25 +42,21 @@ pub struct OutputRootV3 {
     root: TableRoot,
 }
 
-/// What an object key under a stage prefix is ([`OutputRootV3::classify`]).
+/// A canonical data object under a stage's data prefix ([`OutputRootV3::classify`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageObjectV3 {
-    StagePlan,
-    StageSeal,
-    TaskFence {
-        task_id: String,
-    },
+    /// An object of one attempt invocation, at exactly its derived key.
     Attempt {
         task_id: String,
         fence: u64,
         invocation_id: String,
         object: AttemptObjectV3,
     },
-    /// Anything else under the stage prefix.
+    /// Anything else under the stage's data prefix: not ours to interpret or delete.
     Unknown,
 }
 
-/// An object under an attempt prefix.
+/// A canonical object under an attempt prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttemptObjectV3 {
     Receipt,
@@ -63,9 +64,8 @@ pub enum AttemptObjectV3 {
     Part {
         partition: u32,
         sequence: u64,
+        codec: PartCodecV3,
     },
-    /// Any other object under the attempt prefix.
-    Other,
 }
 
 fn fence_segment(fence: u64) -> String {
@@ -101,24 +101,26 @@ impl OutputRootV3 {
     }
 
     fn resolve(&self, segments: &[&str]) -> Result<ResolvedLocation, ValidationErrorV3> {
-        let mut path = String::new();
+        // Build the canonical absolute URL under the root, then resolve it: a relative path's
+        // first segment could otherwise parse as a URL scheme (`job:1/...`).
+        let mut url = self.root.url();
         for (i, segment) in segments.iter().enumerate() {
             location::validate_segment(segment).map_err(|e| ValidationErrorV3::InvalidKey {
                 key: (*segment).into(),
                 reason: e.to_string(),
             })?;
             if i > 0 {
-                path.push('/');
+                url.push('/');
             }
-            path.push_str(&location::encode_segment(segment));
+            url.push_str(&location::encode_segment(segment));
         }
-        let resolved =
-            self.root
-                .resolve_file(&path)
-                .map_err(|e| ValidationErrorV3::InvalidKey {
-                    key: path.clone(),
-                    reason: e.to_string(),
-                })?;
+        let resolved = self
+            .root
+            .resolve_file(&url)
+            .map_err(|e| ValidationErrorV3::InvalidKey {
+                key: url.clone(),
+                reason: e.to_string(),
+            })?;
         if resolved.object_key.len() > MAX_KEY_BYTES_V3 {
             return Err(ValidationErrorV3::InvalidKey {
                 key: resolved.object_key.chars().take(MAX_KEY_BYTES_V3).collect(),
@@ -137,13 +139,18 @@ impl OutputRootV3 {
         Ok(key[..key.len() - 1].to_string())
     }
 
-    /// `<root>/<execution>/` as an object-key prefix.
+    /// `<root>/_control/` as an object-key prefix: coordinator-only records.
+    pub fn control_prefix(&self) -> Result<String, ValidationErrorV3> {
+        self.prefix(&[CONTROL_DIR])
+    }
+
+    /// `<root>/<execution>/` as an object-key prefix (executor data).
     pub fn execution_prefix(&self, execution_id: &str) -> Result<String, ValidationErrorV3> {
         validate_id("execution_id", execution_id)?;
         self.prefix(&[execution_id])
     }
 
-    /// `<root>/<execution>/<stage>/` as an object-key prefix.
+    /// `<root>/<execution>/<stage>/` as an object-key prefix (executor data).
     pub fn stage_prefix(
         &self,
         execution_id: &str,
@@ -159,7 +166,7 @@ impl OutputRootV3 {
         execution_id: &str,
     ) -> Result<ResolvedLocation, ValidationErrorV3> {
         validate_id("execution_id", execution_id)?;
-        self.resolve(&[execution_id, EXECUTION_RECORD_NAME])
+        self.resolve(&[CONTROL_DIR, execution_id, EXECUTION_RECORD_NAME])
     }
 
     pub fn stage_plan(
@@ -169,9 +176,10 @@ impl OutputRootV3 {
     ) -> Result<ResolvedLocation, ValidationErrorV3> {
         validate_id("execution_id", execution_id)?;
         validate_id("stage_id", stage_id)?;
-        self.resolve(&[execution_id, stage_id, STAGE_PLAN_NAME])
+        self.resolve(&[CONTROL_DIR, execution_id, stage_id, STAGE_PLAN_NAME])
     }
 
+    /// The stage outcome key: its seal, or its closure tombstone.
     pub fn stage_seal(
         &self,
         execution_id: &str,
@@ -179,7 +187,7 @@ impl OutputRootV3 {
     ) -> Result<ResolvedLocation, ValidationErrorV3> {
         validate_id("execution_id", execution_id)?;
         validate_id("stage_id", stage_id)?;
-        self.resolve(&[execution_id, stage_id, STAGE_SEAL_NAME])
+        self.resolve(&[CONTROL_DIR, execution_id, stage_id, STAGE_SEAL_NAME])
     }
 
     pub fn task_fence(
@@ -191,7 +199,13 @@ impl OutputRootV3 {
         validate_id("execution_id", execution_id)?;
         validate_id("stage_id", stage_id)?;
         validate_id("task_id", task_id)?;
-        self.resolve(&[execution_id, stage_id, task_id, TASK_FENCE_NAME])
+        self.resolve(&[
+            CONTROL_DIR,
+            execution_id,
+            stage_id,
+            task_id,
+            TASK_FENCE_NAME,
+        ])
     }
 
     /// `<root>/<execution>/<stage>/<task>/<fence>/<invocation>/` as an object-key prefix.
@@ -261,8 +275,11 @@ impl OutputRootV3 {
         ])
     }
 
-    /// Classifies an object key under `stage_prefix(execution_id, stage_id)`; `None` for a key
-    /// outside it. Used by garbage collection, never for visibility.
+    /// Classifies an object key under `stage_prefix(execution_id, stage_id)` (the data
+    /// namespace); `None` for a key outside it. An object is an [`StageObjectV3::Attempt`] only
+    /// when its key is **exactly** the key this root derives for that identity and object, so a
+    /// nested root's objects or unknown tails are never mistaken for attempt data. Used by
+    /// garbage collection, never for visibility.
     pub fn classify(
         &self,
         execution_id: &str,
@@ -272,29 +289,38 @@ impl OutputRootV3 {
         let prefix = self.stage_prefix(execution_id, stage_id).ok()?;
         let rest = object_key.strip_prefix(&prefix)?;
         let parts: Vec<&str> = rest.split('/').collect();
-        Some(match parts.as_slice() {
-            [STAGE_PLAN_NAME] => StageObjectV3::StagePlan,
-            [STAGE_SEAL_NAME] => StageObjectV3::StageSeal,
-            [task, TASK_FENCE_NAME] if validate_id("task_id", task).is_ok() => {
-                StageObjectV3::TaskFence {
-                    task_id: (*task).into(),
-                }
-            }
-            [task, fence, invocation, tail @ ..]
-                if !tail.is_empty()
-                    && validate_id("task_id", task).is_ok()
-                    && validate_id("invocation_id", invocation).is_ok() =>
-            {
-                let Some(fence) = parse_fixed(fence, 20) else {
-                    return Some(StageObjectV3::Unknown);
-                };
-                StageObjectV3::Attempt {
-                    task_id: (*task).into(),
-                    fence,
-                    invocation_id: (*invocation).into(),
-                    object: classify_attempt_tail(tail),
-                }
-            }
+        let [task, fence, invocation, tail @ ..] = parts.as_slice() else {
+            return Some(StageObjectV3::Unknown);
+        };
+        let (Some(fence), Some(object)) = (parse_fixed(fence, 20), classify_attempt_tail(tail))
+        else {
+            return Some(StageObjectV3::Unknown);
+        };
+        let identity = TaskIdentityV3 {
+            execution_id: execution_id.into(),
+            // The digest is not part of any key; any valid value derives the same key.
+            plan_digest: "0".repeat(64),
+            stage_id: stage_id.into(),
+            task_id: (*task).into(),
+            fence,
+            invocation_id: (*invocation).into(),
+        };
+        let derived = match &object {
+            AttemptObjectV3::Receipt => self.receipt(&identity),
+            AttemptObjectV3::ManifestPage(page) => self.manifest_page(&identity, *page),
+            AttemptObjectV3::Part {
+                partition,
+                sequence,
+                codec,
+            } => self.part(&identity, *partition, *sequence, *codec),
+        };
+        Some(match derived {
+            Ok(derived) if derived.object_key == object_key => StageObjectV3::Attempt {
+                task_id: identity.task_id,
+                fence,
+                invocation_id: identity.invocation_id,
+                object,
+            },
             _ => StageObjectV3::Unknown,
         })
     }
@@ -308,27 +334,27 @@ fn parse_fixed(text: &str, digits: usize) -> Option<u64> {
     }
 }
 
-fn classify_attempt_tail(tail: &[&str]) -> AttemptObjectV3 {
+fn classify_attempt_tail(tail: &[&str]) -> Option<AttemptObjectV3> {
     match tail {
-        [RECEIPT_NAME] => AttemptObjectV3::Receipt,
+        [RECEIPT_NAME] => Some(AttemptObjectV3::Receipt),
         [MANIFEST_DIR, page] => page
             .strip_suffix(".json")
             .and_then(|p| parse_fixed(p, 10))
             .and_then(|p| u32::try_from(p).ok())
-            .map_or(AttemptObjectV3::Other, AttemptObjectV3::ManifestPage),
+            .map(AttemptObjectV3::ManifestPage),
         [partition, name] => {
-            let partition = parse_fixed(partition, 10).and_then(|p| u32::try_from(p).ok());
-            let sequence = name
-                .split_once('.')
-                .and_then(|(sequence, _)| parse_fixed(sequence, 20));
-            match (partition, sequence) {
-                (Some(partition), Some(sequence)) => AttemptObjectV3::Part {
-                    partition,
-                    sequence,
-                },
-                _ => AttemptObjectV3::Other,
-            }
+            let partition = parse_fixed(partition, 10).and_then(|p| u32::try_from(p).ok())?;
+            let (sequence, extension) = name.split_once('.')?;
+            let sequence = parse_fixed(sequence, 20)?;
+            let codec = [PartCodecV3::Parquet, PartCodecV3::ArrowIpcStream]
+                .into_iter()
+                .find(|c| c.extension() == extension)?;
+            Some(AttemptObjectV3::Part {
+                partition,
+                sequence,
+                codec,
+            })
         }
-        _ => AttemptObjectV3::Other,
+        _ => None,
     }
 }

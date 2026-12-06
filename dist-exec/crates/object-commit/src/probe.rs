@@ -9,6 +9,9 @@ use futures::future::join_all;
 
 use crate::store::{CommitStore, ETag, PutIfAbsent, PutIfMatch, StoreError};
 
+/// The read limit the probe uses for its small scratch objects.
+const PROBE_READ_LIMIT: u64 = 1 << 10;
+
 /// The result of one check.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -53,6 +56,7 @@ impl ProbeReport {
 
     /// True when every check is honoured.
     pub fn supports_protocol(&self) -> bool {
+        // Every check, including bounded reads.
         self.checks.iter().all(|c| c.outcome == Outcome::Honoured)
     }
 
@@ -116,7 +120,7 @@ pub async fn probe<S: CommitStore + ?Sized>(store: &S, prefix: &str, racers: usi
     let second = store
         .put_if_absent(&key, Bytes::from_static(b"second"))
         .await;
-    let after = store.get(&key).await;
+    let after = store.get(&key, PROBE_READ_LIMIT).await;
     check(
         "create_only",
         match (&second, &after) {
@@ -163,7 +167,7 @@ pub async fn probe<S: CommitStore + ?Sized>(store: &S, prefix: &str, racers: usi
             let updated = store
                 .put_if_match(&key, Bytes::from_static(b"third"), current)
                 .await;
-            let reread = store.get(&key).await;
+            let reread = store.get(&key, PROBE_READ_LIMIT).await;
             check(
                 "if_match_current_etag",
                 match (&updated, &reread) {
@@ -209,7 +213,7 @@ pub async fn probe<S: CommitStore + ?Sized>(store: &S, prefix: &str, racers: usi
             fresh.as_ref().unwrap_or(&bogus),
         )
         .await;
-    let created_missing = store.get(&missing).await;
+    let created_missing = store.get(&missing, PROBE_READ_LIMIT).await;
     check(
         "if_match_missing_object",
         match (on_missing, created_missing) {
@@ -246,7 +250,7 @@ pub async fn probe<S: CommitStore + ?Sized>(store: &S, prefix: &str, racers: usi
     let base = store
         .put_if_absent(&race_cas, Bytes::from_static(b"base"))
         .await;
-    let base = match (base, store.get(&race_cas).await) {
+    let base = match (base, store.get(&race_cas, PROBE_READ_LIMIT).await) {
         (Ok(_), Ok(Some(o))) => Some(o.etag),
         _ => None,
     };
@@ -281,6 +285,25 @@ pub async fn probe<S: CommitStore + ?Sized>(store: &S, prefix: &str, racers: usi
         ),
     }
 
+    // Bounded reads: an object over the limit is refused before its body is buffered.
+    let big = format!("{prefix}probe-big");
+    let bounded = match store
+        .put_if_absent(&big, Bytes::from(vec![b'x'; 4 * PROBE_READ_LIMIT as usize]))
+        .await
+    {
+        Ok(_) => match store.get(&big, PROBE_READ_LIMIT).await {
+            Err(StoreError::TooLarge { .. }) => Outcome::Honoured,
+            Ok(other) => Outcome::Violated(format!(
+                "an over-limit read returned {:?} bytes",
+                other.map(|o| o.bytes.len())
+            )),
+            Err(e) => err(&e),
+        },
+        Err(e) => err(&e),
+    };
+    let _ = store.delete(&big).await;
+    check("bounded_read", bounded);
+
     // Listing (GC only) and deletion.
     let listed = store.list(prefix).await;
     check(
@@ -303,7 +326,7 @@ pub async fn probe<S: CommitStore + ?Sized>(store: &S, prefix: &str, racers: usi
             deleted = Err(e);
         }
     }
-    let gone = store.get(&key).await;
+    let gone = store.get(&key, PROBE_READ_LIMIT).await;
     check(
         "delete",
         match (deleted, gone) {
