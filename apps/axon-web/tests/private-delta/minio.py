@@ -60,8 +60,12 @@ def serve(endpoint, user, password):
     removal = git("show", REV + ":" + root + "_delta_log/00000000000000000006.json")
     removed_key = urllib.parse.unquote(json.loads(removal)["remove"]["path"])
 
-    def visible(key, version):
+    def visible(key, version, scope):
         if key not in keys:
+            return False
+        if scope == "table":
+            return True
+        if scope != "snapshot":
             return False
         if key.startswith("_delta_log/"):
             return int(key.rsplit("/", 1)[-1][:20]) <= version
@@ -94,7 +98,7 @@ def serve(endpoint, user, password):
             op, path = req["op"], req["path"]
             version = req["version"]
             assert version in (6, 7)
-            if op != "list" and not visible(path, version):
+            if op != "list" and not visible(path, version, req["scope"]):
                 print(json.dumps({"denied": True}), flush=True)
                 continue
             if op == "list":
@@ -107,7 +111,7 @@ def serve(endpoint, user, password):
                     for o in page.get("Contents", []):
                         objects.append({"path": o["Key"].removeprefix(PREFIX), "sizeBytes": o["Size"], "etag": o["ETag"]})
                 assert sorted(o["path"] for o in objects) == sorted(k for k in keys if k.startswith(path))
-                result = {"objects": [o for o in objects if visible(o["path"], version)]}
+                result = {"objects": [o for o in objects if visible(o["path"], version, req["scope"])]}
             elif op == "head":
                 o = store.head_object(Bucket=BUCKET, Key=PREFIX + path)
                 result = {"path": path, "sizeBytes": o["ContentLength"], "etag": o["ETag"]}

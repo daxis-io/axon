@@ -715,7 +715,10 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
     } finally {
       clearOwnedRunTimer(runTimer, ownedTimer);
       unsubscribe();
-      releaseActiveEditorExecution(executionId);
+      releaseActiveEditorExecution(
+        executionId,
+        selectedSource.kind === 'brokered_delta' ? ctrl : undefined,
+      );
     }
   }, [
     active,
@@ -890,7 +893,10 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
       }
     } finally {
       unsubscribe();
-      releaseActiveEditorExecution(executionId);
+      releaseActiveEditorExecution(
+        executionId,
+        runForPage.selection.source.kind === 'brokered_delta' ? ctrl : undefined,
+      );
     }
   }, [activeResultPageRun, queryClient, runActions, showToast]);
 
@@ -1254,6 +1260,7 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
               tableSnapshot={tableMeta?.snapshot}
               tableFileCount={tableMeta?.file_count}
               tableUri={tableMeta?.uri}
+              selectedSource={querySource}
               activeResultPageRun={activeResultPageRun}
               onLoadMoreRows={loadMoreRows}
               protocolVersion={

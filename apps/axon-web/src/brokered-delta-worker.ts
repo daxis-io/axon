@@ -75,11 +75,15 @@ async function execute(
     return obj;
   }
   const listing = await authorized((p) => client.list(p, '_delta_log/'));
-  const manifest = listing.objects.map((obj) => {
+  const manifest = listing.objects.flatMap((obj) => {
     if (!obj.path.startsWith('_delta_log/') || objects.has(obj.path))
       throw new Error('Invalid Delta log listing.');
     remember(obj);
-    return { path: obj.path, size: obj.sizeBytes };
+    // #174 eagerly GETs each manifest entry. Keep the complete prefix through the pin,
+    // including sidecars whose names do not encode a checkpoint version.
+    const version = /^_delta_log\/(\d{20})\./.exec(obj.path)?.[1];
+    if (version && BigInt(version) > BigInt(input.version)) return [];
+    return [{ path: obj.path, size: obj.sizeBytes }];
   });
   let readFailed = false;
   globalThis.fetch = async (url, options) => {

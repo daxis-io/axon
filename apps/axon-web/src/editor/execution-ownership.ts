@@ -48,7 +48,12 @@ function cancelActiveEditorExecutionOwner(displaced: boolean): boolean {
   return true;
 }
 
-export function releaseActiveEditorExecution(executionId: string): void {
+export function releaseActiveEditorExecution(
+  executionId: string,
+  privateReadLifetime?: AbortController,
+): void {
+  // Resolution may own a worker even when admission rejects or replays the request.
+  privateReadLifetime?.abort();
   if (activeEditorExecution?.executionId === executionId) {
     activeEditorExecution = undefined;
   }

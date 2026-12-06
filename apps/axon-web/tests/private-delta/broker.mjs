@@ -27,6 +27,7 @@ export async function privateFixture() {
   const records = [];
   const control = {
     phase: 'connect',
+    scope: 'snapshot',
     session,
     records,
     assertRedacted(receipt) {
@@ -46,7 +47,7 @@ export async function privateFixture() {
     const path = body.path ?? url.searchParams.get('path');
     const { phase } = control;
     const id = req.headers['x-daxis-request-id'];
-    let generation, storageRequests;
+    let generation, storageRequests, scope, listedCommits;
     function reply(status, data, headers = {}) {
       const bytes = Buffer.isBuffer(data) ? data : Buffer.from(JSON.stringify(data));
       records.push({
@@ -54,9 +55,11 @@ export async function privateFixture() {
         action,
         status,
         generation,
+        scope,
+        listedCommits,
         path,
         storageRequests,
-        snapshotVersion: seen.get(id),
+        snapshotVersion: seen.get(id)?.version,
         requestBytes: request.length,
         bodyBytes: bytes.length,
         ...(action === 'range'
@@ -78,17 +81,18 @@ export async function privateFixture() {
 
     if (isPlan) {
       if (body.fullName !== fullName || !id) return reply(403, { code: 'blocked' });
-      const renewal = seen.has(id);
+      const renewal = seen.get(id);
       const version = body.snapshotVersion;
-      if ((version !== 6 && version !== 7) || (renewal && seen.get(id) !== version))
+      if ((version !== 6 && version !== 7) || (renewal && renewal.version !== version))
         return reply(403, { code: 'blocked' });
-      seen.set(id, version);
+      scope = renewal?.scope ?? control.scope;
+      seen.set(id, { version, scope });
       generation = renewal ? 2 : 1;
       if (renewal && phase === 'denied') return reply(403, { code: 'blocked' });
       const grantId = randomUUID();
       const expiresAtEpochMs =
         Date.now() + (!renewal && ['approved', 'denied'].includes(phase) ? 4500 : 60000);
-      grants.set(grantId, { id, version, generation, expiresAtEpochMs, started: false });
+      grants.set(grantId, { id, version, scope, generation, expiresAtEpochMs, started: false });
       return reply(
         200,
         {
@@ -115,6 +119,7 @@ export async function privateFixture() {
     const grant = grants.get(url.pathname.split('/')[2]);
     if (!grant || grant.id !== id) return reply(403, { code: 'blocked' });
     generation = grant.generation;
+    scope = grant.scope;
     const dataRange = action === 'range' && path && !path.startsWith('_delta_log/');
     if (dataRange && grant.started && generation === 1 && ['approved', 'denied'].includes(phase)) {
       await new Promise((resolve) =>
@@ -124,17 +129,23 @@ export async function privateFixture() {
     if (Date.now() >= grant.expiresAtEpochMs) return reply(403, { code: 'grant_expired' });
     if ((action === 'list' && body.prefix === '_delta_log/') || action === 'head') {
       const result = await store(action, action === 'list' ? body.prefix : path, {
+        scope,
         version: grant.version,
       });
       if (result.denied) return reply(403, { code: 'blocked' });
       storageRequests = result.storageRequests;
       delete result.storageRequests;
+      if (action === 'list')
+        listedCommits = result.objects.flatMap(({ path }) => {
+          const commit = /^_delta_log\/(\d{20})\.json$/.exec(path);
+          return commit ? [Number(commit[1])] : [];
+        });
       return reply(200, result);
     }
     if (action !== 'range') return reply(400, { code: 'invalid_request' });
     const start = Number(url.searchParams.get('start')),
       end = Number(url.searchParams.get('end'));
-    const result = await store('range', path, { start, end, version: grant.version });
+    const result = await store('range', path, { start, end, scope, version: grant.version });
     if (result.denied) return reply(403, { code: 'blocked' });
     storageRequests = result.storageRequests;
     if (dataRange) grant.started = true;

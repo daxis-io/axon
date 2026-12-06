@@ -26,6 +26,7 @@ export async function authorizeFacade(input: FacadeOpen, signal: AbortSignal, de
   });
   let closed = false;
   const close = () => {
+    if (closed) return;
     closed = true;
     lifetime.removeEventListener('abort', close);
     worker.terminate();
