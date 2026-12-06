@@ -8,7 +8,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use arrow_array::{Float64Array, Int64Array, RecordBatch};
@@ -112,6 +112,17 @@ fn spilling(dir: &Path) -> bool {
     })
 }
 
+/// Spawning a child copies this process's descriptors into it until it executes its image, so
+/// for that moment the child also holds every scratch lock a test here has open: a lock a test
+/// has just released can still read as held (by "another reclaimer"). A spawn takes this
+/// exclusively; a test that releases a lock and then needs it to read free takes it shared.
+static SPAWNS: RwLock<()> = RwLock::new(());
+
+fn spawn(command: &mut std::process::Command) -> std::process::Child {
+    let _spawning = SPAWNS.write().unwrap_or_else(PoisonError::into_inner);
+    command.spawn().unwrap()
+}
+
 /// Spawns the child on `envelope`, waits until its scratch directory (with its owner marker)
 /// holds spill files, SIGKILLs it and reaps it. Returns its directory and process id.
 fn spill_and_kill(
@@ -132,13 +143,13 @@ fn spill_and_kill(
         .to_string(),
     )
     .unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["child_spills_then_hangs", "--exact", "--nocapture"])
-        .env(CHILD, &config)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()
-        .unwrap();
+    let mut child = spawn(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["child_spills_then_hangs", "--exact", "--nocapture"])
+            .env(CHILD, &config)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit()),
+    );
     let pid = child.id();
     let started = Instant::now();
     let dir = loop {
@@ -407,12 +418,12 @@ fn live_attempts_keep_their_directories_whatever_their_markers_say() {
         .to_string(),
     )
     .unwrap();
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["child_holds_scratch", "--exact", "--nocapture"])
-        .env(HOLDER, &config)
-        .stdout(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = spawn(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["child_holds_scratch", "--exact", "--nocapture"])
+            .env(HOLDER, &config)
+            .stdout(std::process::Stdio::null()),
+    );
     let theirs = PathBuf::from(wait_for(&work.path().join("ready"), &mut child));
     // The parent's marker now carries the child's process id under another instance.
     ScratchOwner {
@@ -621,6 +632,9 @@ fn a_replacement_at_the_claimed_name_survives() {
 #[test]
 fn an_unidentified_leftover_blocks_the_scratch_root() {
     use std::os::unix::fs::PermissionsExt;
+    // Each attempt's reclaimer locks and releases the leftover's lock, which the next attempt
+    // must find free (else it skips the leftover as another reclaimer's): no spawn meanwhile.
+    let _no_spawns = SPAWNS.read().unwrap_or_else(PoisonError::into_inner);
     let work = tempfile::tempdir().unwrap();
     let root = work.path().join("scratch");
     let nameless = root.join(format!("{SCRATCH_PREFIX}nameless"));
