@@ -157,16 +157,22 @@ The first version 3 workload writes a scan's rows as standalone Parquet parts an
       - **reconstruction**:
         - dictionary-encoded strings and binaries are decoded as Arrow dictionaries and expanded by the leaf, not inside the Parquet reader;
         - literal columns (partition values, missing columns, the row index) are rebuilt once per row;
-        - each row range is admitted at its exact size (expansion from the keys, literals at their width) before it is built;
+        - nested fields added after a file was written (schema evolution) are null-filled; their cost is derived recursively from the decoded arrays against the requested types (structs, list elements and map entries), exactly as `conform` will build them;
+        - each row range is admitted at its exact size (expansion from the keys, literals at their width, evolution nulls) before it is built;
         - a decoded batch whose reconstruction exceeds the per-batch allowance is processed in smaller ranges;
+        - **dictionary→plain fallback** (Parquet 60's reader expands a batch's dictionary rows itself when it meets a plain page):
+          - before a batch is requested, each hinted chunk that its page-encoding statistics do not prove all-dictionary has its dictionary page read (that page only) and scanned for the longest value;
+          - batch rows are capped so rows × that length fits the per-batch allowance;
+          - a single row over the remaining budget is `LimitExceeded` before decoding;
+          - an unreadable dictionary page falls back to the chunk's uncompressed size as the bound;
       - **routing**:
         - lazy slices;
         - the assignment and grouped indices are reserved first;
         - partition groups are materialized **one at a time**, each `take` reserved (the slice's bytes plus 512 bytes per array it builds);
         - fitted pieces are produced lazily;
       - column-partition values: refused at the manifest's 1,024-byte limit **before** they are cloned (their own bytes already exceed it), and otherwise counted exactly without building the JSON;
-      - open writers: their reported memory plus 4.5 KiB per leaf column of column-writer state that `memory_size` does not report (measured on parquet 60), reserved before a writer opens;
-      - closing a part (its output buffer), and re-encoding a footer-dominated multi-row part (its decoded rows and halves);
+      - open writers: their reported memory plus 4.5 KiB per leaf column of column-writer state that `memory_size` does not report (measured on parquet 60), reserved before a writer opens; a schema whose single writer exceeds the writers' share is `LimitExceeded` before any row is read;
+      - closing a part (its output buffer), and re-encoding a footer-dominated multi-row part: its decoded rows, then **one child at a time**, each child's writer and output reserved and the child handed out (written) before the next is encoded;
       - a written part's retained buffer capacity plus its upload copies (`upload_copies`: 2 on the Worker, 0 natively);
       - the manifest (each entry at its real key length and partition values; a page's JSON and copies when it is written);
       - the last page and the receipt (with copies) before the writer's `finish`.
@@ -178,12 +184,15 @@ The first version 3 workload writes a scan's rows as standalone Parquet parts an
     - **Evidence.** It is measured with a counting global allocator (`scan-leaf/tests/export_memory.rs`) and in the Worker e2e (WASM linear memory). The allocator scenarios include the input shapes the proxy used to miss:
       - a 4 KiB partition literal and a dictionary-encoded 4 KiB string, each on thousands of rows (8,192 rows of either would be 32 MiB at once);
       - the `LimitExceeded` path of each at 1.5 MiB under a 1 MiB budget;
-      - 256 hash partitions of a 128-boolean projection.
+      - 256 hash partitions of a 128-boolean projection;
+      - 512 nullable fields added to a struct of an 8,192-row file;
+      - a dictionary→plain fallback after 6,000 references to one 4 KiB string;
+      - a footer-dominated part split into 512 one-row children.
   - **Sink budget.** Within that, open writers share half of the sink budget `min(max_buffered_bytes / 2, executor cap)`; the other half covers closing one part. When the writers' half is full, the largest writer closes early. When `max_open_partitions` writers are open, the least recently written one closes.
   - **Part size contract.** `part_target_bytes` is **advisory**: a writer closes once it holds at least the target, capped at the writers' half. The **hard per-part ceiling** is `min(2 × part_target_bytes, max_bytes, 256 MiB)`, where 256 MiB is the protocol's default part read budget. It is checked on the encoded part before upload. A writer closes before a piece would take it past the ceiling. Every piece is split by its **own** rows' widths (not the batch average) until it is at most half the ceiling, so adjacent wide rows land in separate parts. A multi-row part that the footer pushes over the ceiling (each row fits, all of them together do not) is decoded back and re-encoded as parts of half its rows. Only a single row plus the footer over the ceiling is `LimitExceeded`.
   - `max_parts` and `max_bytes` fail typed (`LimitExceeded`). Each part is written create-only before more rows are encoded. The absolute deadline is checked through the scan, before every part and before the receipt.
 - **Executors**: `POST /v3/tasks` on the Worker (R2 binding `OUTPUT`) and the native executor (`object_store`).
-  - **Output root.** Each executor has a separately configured `OUTPUT_URI_PREFIX`; unset or empty means not configured, on both runtimes. It may not share objects with `TABLE_URI_PREFIX`: roots are compared by physical store and segments, and local `file:///` roots by filesystem identity as well (canonicalized existing ancestor, case-insensitive). The identity check covers the configured prefixes and every actual sink root (`check_sink_root`, natively, before registration and before a write), so a sink directory that is a symlink into the table is refused. Every sink root must lie inside it with no reserved (`_`-prefixed) segment below it, so a task can never write the coordinator's `_control/` records.
+  - **Output root.** Each executor has a separately configured `OUTPUT_URI_PREFIX`; unset or empty means not configured, on both runtimes. It may not share objects with `TABLE_URI_PREFIX`: roots are compared by physical store and segments, and local `file:///` roots by filesystem identity as well (canonicalized existing ancestor, case-insensitive). The identity check covers the configured prefixes and every actual sink root (`check_sink_root`, natively, before registration and before a write). The resolved sink must lie inside the resolved authorized root, with no reserved segment below it, and must not nest with the resolved table root, so a sink directory that is a symlink into the table, into another directory, or into `_control/` is refused. Every sink root must lie inside it with no reserved (`_`-prefixed) segment below it, so a task can never write the coordinator's `_control/` records.
   - **Error order.** Both runtimes check, in order: credentials (401, an unreadable one included), executor configuration, admission (`busy`), body size, JSON and contract version, identity (`invalid_task_identity`), and then the output (503 `output_not_configured` when absent, `invalid_output_config` when unusable).
   - **Native startup.** An unusable output configuration does not stop the native executor: `/scan` keeps serving.
   - **`/scan` is byte-identical.** It still answers a version 3 body with `unsupported_contract_version`.
@@ -195,8 +204,8 @@ The first version 3 workload writes a scan's rows as standalone Parquet parts an
     - **Conflicts.** Any other record under the id, an identical concurrent run included, is `ExportError::Conflict`, returned without touching it. Only the creator ever cancels.
     - **Deadlines.** Deadlines are real instants: `deadline_ms` must be in `1..=MAX_EXPORT_DEADLINE_MS` (7 days), never saturated to a value two runs could share.
   - **Publication.** The stage is sealed, and its totals are read back and verified *before* publication. The creator settles a failed or unacknowledged publish:
-    - it reconciles against the record;
-    - unless that shows a terminal state, it cancels;
+    - it reconciles against the record, whose first successful read classifies every terminal state: this seal published is success; any other terminal state (cancelled, deadline exceeded) is a definitive failure, with no cancellation attempt;
+    - only when the record reads `Running` (or cannot be read) does it cancel;
     - a cancellation refused because this seal is published (a publish that landed late) is success;
     - if storage prevents establishing either terminal state, the result is `ExportError::OutcomeUnknown`, and a later read of the execution record settles it.
 
@@ -212,7 +221,7 @@ The first version 3 workload writes a scan's rows as standalone Parquet parts an
 
   It works for all three partitionings. The protocol's `SealedInput::open_published` serves numbered partitions only (not column partitions), and a test checks the two agree on hash exports.
 
-**Measured** (fresh-clone gates at e81d5b3; debug builds, Apple silicon, heavily loaded host). Two figures per run, plus a heap figure:
+**Measured** (review round 4 head, re-checked by its fresh-clone gates; debug builds, Apple silicon, heavily loaded host). Two figures per run, plus a heap figure:
 - **Sink peak**: the encoder's accounted peak, about 2× the part size (a closing part's pages and its output buffer coexist).
 - **Task peak** (`peak_buffered_bytes`): everything the task held at a passed reservation, upload copies included; never above `max_buffered_bytes`.
 - **Heap high-water**: the guarantee's measure, against the bound `2 × max_buffered_bytes + 8 MiB`.
@@ -232,8 +241,13 @@ Parts exceed the advisory target (33.99 MB for 32 MiB) but stay under the hard c
 | native, counting allocator: dictionary-encoded 4 KiB string, 10,000 rows | 256 KiB / 512 KiB / 2 MiB / 4 MiB | 0.21 MB | n/a | 0.94 MB | 1.4 MB (16 MiB) |
 | native, counting allocator: dictionary-encoded 1.5 MiB string | 256 KiB / 512 KiB / 512 KiB / 1 MiB | `LimitExceeded` before expansion | n/a | 148 KB | 3.2 MB (10 MiB) |
 | native, counting allocator: 256 hash partitions, 128 booleans | 64 KiB / 128 KiB / 2 MiB / 4 MiB | 33 KB | n/a | 1.23 MB | 2.2 MB (16 MiB) |
+| native, counting allocator: 512 nullable fields added to a struct, 8,192 rows | 256 KiB / 512 KiB / 2 MiB / 4 MiB | `LimitExceeded` before any row is read (one writer of 514 leaf columns: 2.3 MiB of column state) | n/a | 0 | 0.55 MB (16 MiB) |
+| native, counting allocator: the same at a 16 MiB budget | 1 MiB / 2 MiB / 8 MiB / 16 MiB | 0.21 MB | n/a | 4.34 MB | 4.7 MB (40 MiB); 35.1 MB with the evolution cost removed |
+| native, counting allocator: dictionary→plain fallback after 6,000 refs to a 4 KiB string | 256 KiB / 512 KiB / 2 MiB / 4 MiB | 0.24 MB | n/a | 1.01 MB | 1.6 MB (16 MiB); 59.2 MB with the batch cap removed |
+| native, counting allocator: fallback with a 1.5 MiB dictionary string | 256 KiB / 512 KiB / 512 KiB / 1 MiB | `LimitExceeded` before decoding | n/a | 0.60 MB | 2.1 MB (10 MiB) |
+| encoder, counting allocator: footer-dominated split into 512 one-row children (40 columns, 1,000-byte names) | ceiling = a one-row file (197.5 KB) + 256 B; task limit 4 MiB | 197.8 KB | n/a | 0.83 MB | 1.4 MB (16 MiB) |
 
-Routing a column-partition value of 4 MiB is refused after 328 bytes of heap (the value is never cloned).
+Routing a column-partition value of 4 MiB, or 600 quotes that JSON escapes to 1,200 bytes, is refused after 328 bytes of heap (the value is never cloned).
 
 Dictionary encoding is off. On parquet 60 a dictionary writer held 9.9 MB for 3.2 MB of encoded pages at 100k rows, with a 148 KB floor for three columns. Plain pages keep a writer's memory near its part's size, so the target bounds memory.
 
