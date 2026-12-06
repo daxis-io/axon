@@ -24,7 +24,8 @@ Keep the native executor behind a trusted Containers Worker or on a private netw
    - Permanent client errors (authentication, an invalid answer) are not retried.
    - A known-empty export's single task is completed by the coordinator with an empty receipt.
 4. **Seal and publish.** It seals, reads the seal's totals back and verifies them, then publishes. A failed or unacknowledged publish is settled by the creator:
-   - it reconciles against the record, then cancels unless the record is terminal;
+   - it reconciles against the record; the first successful read classifies every terminal state (this seal published: success; any other: definitive failure, no cancellation);
+   - only a `Running` or unreadable record is cancelled;
    - a cancellation refused because this seal is published (a late-landing publish) is success;
    - when storage prevents establishing either terminal state, the result is `ExportError::OutcomeUnknown`.
 
@@ -66,6 +67,7 @@ Any failure of an execution this caller owns, before it is published, cancels it
   - a publish that lands late (after the protocol gave up and the record read `Running`) is success;
   - a clean failure is cancelled;
   - an unreachable record is `OutcomeUnknown`;
+  - a racing cancellation read once, after which storage fails, is a definitive failure (not `OutcomeUnknown`), with no cancellation attempt;
 - deadlines of 0, `u64::MAX` and over 7 days are refused before anything starts;
 - the seal's totals are read before publication (from the store's operation log); the fault targets exactly the adapter's totals read (the first seal read after its creation, not the protocol's own verification during publish), which cancels instead of publishing;
 - a partition value that cannot rebuild its column (`Int64(300)` for an `Int8` column) is refused through acceptance, and through readback with a visitor that never decodes;

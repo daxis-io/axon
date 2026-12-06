@@ -134,6 +134,19 @@ enum Table {
     Dictionary { rows: usize, value: usize },
     /// `id` and `columns` boolean columns.
     Booleans { rows: usize, columns: usize },
+    /// `id` and a struct `s` written with one field and read with `added` more (nullable longs
+    /// added after the file was written).
+    Evolved { rows: usize, added: usize },
+    /// `id`, and `v`: `refs` rows of one `value`-byte string, then `tail` distinct `tail_len`-byte
+    /// strings that overflow a `dictionary`-byte dictionary page, so the column chunk falls back
+    /// from dictionary to plain pages.
+    Fallback {
+        refs: usize,
+        value: usize,
+        tail: usize,
+        tail_len: usize,
+        dictionary: usize,
+    },
 }
 
 /// Writes `table` as a one-file Delta table; returns its directory and projection.
@@ -142,11 +155,19 @@ fn write(name: &str, table: &Table) -> (std::path::PathBuf, Vec<String>) {
     use arrow_schema::{DataType, Field, Schema};
     let dir = scratch_dir(name);
     let mut state = 0x2545_F491_4F6C_DD1Du64;
+    if let Table::Evolved { rows, added } = table {
+        return (
+            evolved_table(name, *rows, *added),
+            vec!["id".into(), "s".into()],
+        );
+    }
     let rows = match table {
         Table::Payload { rows, .. }
         | Table::Literal { rows, .. }
         | Table::Dictionary { rows, .. }
-        | Table::Booleans { rows, .. } => *rows,
+        | Table::Booleans { rows, .. }
+        | Table::Evolved { rows, .. } => *rows,
+        Table::Fallback { refs, tail, .. } => refs + tail,
     };
     let mut fields = vec![Field::new("id", DataType::Int64, true)];
     let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(0..rows as i64))];
@@ -203,6 +224,27 @@ fn write(name: &str, table: &Table) -> (std::path::PathBuf, Vec<String>) {
             }
             props = props.set_max_row_group_row_count(Some(rows.max(1)));
         }
+        Table::Fallback {
+            refs,
+            value,
+            tail,
+            tail_len,
+            dictionary,
+        } => {
+            let v = "ab".repeat(value / 2);
+            let values: Vec<String> = std::iter::repeat_n(v, *refs)
+                .chain((0..*tail).map(|_| noise(*tail_len, &mut state)))
+                .collect();
+            fields.push(Field::new("v", DataType::Utf8, true));
+            columns.push(Arc::new(StringArray::from(values)));
+            delta.push(serde_json::json!(
+                {"name": "v", "type": "string", "nullable": true, "metadata": {}}));
+            projection.push("v".into());
+            props = props
+                .set_max_row_group_row_count(Some(rows.max(1)))
+                .set_dictionary_page_size_limit(*dictionary);
+        }
+        Table::Evolved { .. } => unreachable!("written above"),
     }
     let schema = Arc::new(Schema::new(fields));
     let batch = arrow_array::RecordBatch::try_new(schema.clone(), columns).unwrap();
@@ -221,7 +263,38 @@ fn write(name: &str, table: &Table) -> (std::path::PathBuf, Vec<String>) {
         "stats": serde_json::json!({"numRecords": rows}).to_string()});
     let delta_schema = serde_json::json!({"type": "struct", "fields": delta});
     write_partitioned_log(&dir, &delta_schema, &partition_columns, &[add]);
+    if let Table::Fallback { .. } = table {
+        // The column chunk really holds dictionary-encoded and plain data pages.
+        let encodings = data_page_encodings(&file, 1);
+        assert!(
+            encodings.contains(&parquet::basic::Encoding::RLE_DICTIONARY)
+                && encodings.contains(&parquet::basic::Encoding::PLAIN),
+            "{encodings:?}"
+        );
+    }
     (dir, projection)
+}
+
+/// The encodings of column `column`'s data pages in row group 0.
+fn data_page_encodings(
+    file: &std::path::Path,
+    column: usize,
+) -> std::collections::BTreeSet<parquet::basic::Encoding> {
+    use parquet::column::page::Page;
+    use parquet::file::reader::FileReader;
+    let reader = parquet::file::serialized_reader::SerializedFileReader::new(
+        std::fs::File::open(file).unwrap(),
+    )
+    .unwrap();
+    let group = reader.get_row_group(0).unwrap();
+    group
+        .get_column_page_reader(column)
+        .unwrap()
+        .filter_map(|page| match page.unwrap() {
+            Page::DataPage { encoding, .. } | Page::DataPageV2 { encoding, .. } => Some(encoding),
+            Page::DictionaryPage { .. } => None,
+        })
+        .collect()
 }
 
 /// What a scenario must end with.
@@ -439,6 +512,67 @@ fn measured_heap_stays_within_twice_the_budget_plus_8_mib() {
             long_keys: false,
             expect: Expect::Limit("reconstructing"),
         },
+        // 512 nullable longs added to a struct after 8,192 rows were written (32 MiB of nulls at
+        // once). At 4 MiB one open writer of its 514 leaf columns (2.3 MiB of column-writer
+        // state) exceeds the writers' share: refused before any row is read.
+        Case {
+            name: "mem-evolved-4mib",
+            table: Table::Evolved {
+                rows: 8_192,
+                added: 512,
+            },
+            budget: 4 << 20,
+            target: 256 << 10,
+            partitioning: PartitioningSpecV3::single(),
+            long_keys: false,
+            expect: Expect::Limit("column-writer state"),
+        },
+        // At 16 MiB it is rebuilt in admitted ranges.
+        Case {
+            name: "mem-evolved",
+            table: Table::Evolved {
+                rows: 8_192,
+                added: 512,
+            },
+            budget: 16 << 20,
+            target: 1 << 20,
+            partitioning: PartitioningSpecV3::single(),
+            long_keys: false,
+            expect: Expect::Ok,
+        },
+        // 6,000 references to one 4 KiB dictionary string, then a plain page: one batch over
+        // the boundary would expand 24 MiB inside the Parquet reader.
+        Case {
+            name: "mem-fallback",
+            table: Table::Fallback {
+                refs: 6_000,
+                value: 4 << 10,
+                tail: 200,
+                tail_len: 1 << 10,
+                dictionary: 64 << 10,
+            },
+            budget: 4 << 20,
+            target: 256 << 10,
+            partitioning: PartitioningSpecV3::single(),
+            long_keys: false,
+            expect: Expect::Ok,
+        },
+        // A 1.5 MiB dictionary string that may fall back, under 1 MiB: refused before decoding.
+        Case {
+            name: "mem-fallback-limit",
+            table: Table::Fallback {
+                refs: 8,
+                value: 3 << 19,
+                tail: 600,
+                tail_len: 4 << 10,
+                dictionary: 2 << 20,
+            },
+            budget: 1 << 20,
+            target: 256 << 10,
+            partitioning: PartitioningSpecV3::single(),
+            long_keys: false,
+            expect: Expect::Limit("fall back"),
+        },
         // 256 hash partitions of a wide projection (128 booleans): per-array allocations of
         // every group at once would scale with partitions x columns.
         Case {
@@ -518,4 +652,116 @@ fn measured_heap_stays_within_twice_the_budget_plus_8_mib() {
     eprintln!("route-partition-values: heap high-water {peak} bytes for a 4 MiB value");
     assert!(error.to_string().contains("1024 bytes"), "{error}");
     assert!(peak < 64 << 10, "routing allocated {peak} bytes");
+    // 600 quotes: 600 bytes that JSON escapes to 1,200. Counted escaped from the borrowed
+    // value, so refused before the 600-byte value is cloned (or encoded as a key).
+    let quotes = "\"".repeat(600);
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(StringArray::from(vec![quotes.as_str()])),
+        ],
+    )
+    .unwrap();
+    let (routed, peak) = high_water(|| encoder.route(&batch, 0).map(|_| ()));
+    let error = routed.unwrap_err();
+    eprintln!("route-escaped-partition-values: heap high-water {peak} bytes for 600 quotes");
+    assert!(error.to_string().contains("1024 bytes"), "{error}");
+    assert!(peak < 600, "routing allocated {peak} bytes");
+
+    split_children_are_handed_out_one_at_a_time();
+}
+
+/// A footer-dominated part (narrow rows, a large embedded schema, a ceiling just above a
+/// one-row file) splits into many children: each is encoded only once the previous one was
+/// handed out, so they are never all held at once.
+fn split_children_are_handed_out_one_at_a_time() {
+    use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use axon_scan_leaf::export::encoder::{Encoder, EncoderLimits};
+    let columns = 40;
+    let rows = 800;
+    // Long names make the footer (two embedded schemas, the Parquet schema, column paths) large.
+    let schema = Arc::new(Schema::new(
+        (0..columns)
+            .map(|c| {
+                Field::new(
+                    format!("c{c:02}{}", "n".repeat(1_000)),
+                    DataType::Utf8,
+                    true,
+                )
+            })
+            .collect::<Vec<_>>(),
+    ));
+    let mut state = 7u64;
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        (0..columns)
+            .map(|_| {
+                Arc::new(StringArray::from(
+                    (0..rows).map(|_| noise(1, &mut state)).collect::<Vec<_>>(),
+                )) as ArrayRef
+            })
+            .collect(),
+    )
+    .unwrap();
+    let _ = Int64Array::from(vec![0]);
+    let single = PartitioningSpecV3::single();
+    let fingerprint = axon_scan_leaf::export::schema_fingerprint(schema.fields(), &[]).unwrap();
+    let limits = |task_limit: u64, ceiling: u64| EncoderLimits {
+        task_limit,
+        budget: task_limit / 2,
+        part_target: ceiling / 2,
+        max_part_bytes: ceiling,
+        max_open_partitions: 4,
+        max_parts: 1_000_000,
+        max_bytes: 1 << 40,
+    };
+    // Every part, written (dropped) as soon as it is handed out; returns (parts, rows, largest).
+    let drain = |encoder: &mut Encoder, batch: &RecordBatch| -> (u64, u64, u64) {
+        let (mut parts, mut rows, mut largest) = (0, 0, 0);
+        let mut take = |part: axon_scan_leaf::export::encoder::ReadyPart| {
+            parts += 1;
+            rows += part.rows;
+            largest = largest.max(part.bytes.len() as u64);
+        };
+        let mut routed = encoder.route(batch, 0).unwrap();
+        while let Some((p, piece)) = routed.next(encoder, routed.held()).unwrap() {
+            for fitted in encoder.fit(piece) {
+                while let Some(part) = encoder.make_room(p, &fitted, 0).unwrap() {
+                    take(part);
+                }
+                if let Some(part) = encoder.write(p, &fitted, 0).unwrap() {
+                    take(part);
+                }
+            }
+        }
+        while let Some(part) = encoder.close_next(0).unwrap() {
+            take(part);
+        }
+        (parts, rows, largest)
+    };
+    let one_row = {
+        let mut e =
+            Encoder::new(&schema, &single, &fingerprint, limits(256 << 20, 64 << 20)).unwrap();
+        drain(&mut e, &batch.slice(0, 1)).2
+    };
+    let ceiling = one_row + 256;
+    let task_limit = 4 << 20;
+    let mut encoder =
+        Encoder::new(&schema, &single, &fingerprint, limits(task_limit, ceiling)).unwrap();
+    let ((parts, written, largest), peak) = high_water(|| drain(&mut encoder, &batch));
+    let bound = 2 * task_limit + (8 << 20);
+    let stats = encoder.stats();
+    eprintln!(
+        "split-children: heap high-water {peak} bytes (bound {bound}), {parts} parts of a \
+         {one_row}-byte one-row file, {} splits, accounted peak {}",
+        stats.split_parts, stats.peak_task_bytes
+    );
+    assert!(stats.split_parts >= 1);
+    assert!(parts >= 100, "{parts}");
+    assert_eq!(written, rows as u64);
+    assert!(largest <= ceiling);
+    assert!(stats.peak_task_bytes <= task_limit);
+    assert!(peak <= bound, "split: heap {peak} > {bound}");
 }

@@ -739,11 +739,20 @@ async fn scan_file(
         let missing = layout
             .iter()
             .filter(|(_, r)| matches!(r, Root::Missing))
-            .count();
+            .map(|(pi, _)| {
+                let pf = plan.physical.field_at_index(*pi).expect("physical index");
+                arrow_type(pf.data_type())
+            })
+            .collect::<Result<Vec<_>>>()?;
         let row_index = layout.iter().any(|(_, r)| matches!(r, Root::RowIndex));
-        dictionary::reconstruction_row_bytes(&fp.sources, missing, row_index)
+        dictionary::reconstruction_row_bytes(&fp.sources, &missing, row_index)
     } else {
         0
+    };
+    // Nested fields missing from this file (schema evolution), null-filled per range.
+    let evolution = |range: &RecordBatch| evolution_bytes(range, plan, fp, &layout);
+    let logical = |range: &RecordBatch| {
+        dictionary::logical_bytes(range, row_bytes).saturating_add(evolution(range))
     };
     let plain: Vec<arrow_schema::DataType> = roots_needed
         .iter()
@@ -754,7 +763,7 @@ async fn scan_file(
         ctx.deadline.check(ctx.clock)?;
         let group = metadata.row_group(rg.index as usize);
         let descr = metadata.file_metadata().schema_descr();
-        let hint = if export {
+        let (hint, hinted_leaves) = match if export {
             dictionary::dictionary_hint(
                 reader_md.schema(),
                 &roots_needed,
@@ -773,6 +782,9 @@ async fn scan_file(
             )
         } else {
             None
+        } {
+            Some((hint, leaves)) => (Some(hint), leaves),
+            None => (None, Vec::new()),
         };
         let hinted = hint.as_ref().and_then(|hint| {
             ArrowReaderMetadata::try_new(
@@ -782,6 +794,34 @@ async fn scan_file(
             .ok()
         });
         let dictionaries = hinted.is_some();
+        // A dictionary chunk whose pages are not all dictionary-encoded may fall back to plain
+        // pages: the Parquet reader then expands the batch's dictionary rows itself (parquet 60's
+        // spill) before anything is admitted. Bound each batch by the longest dictionary value,
+        // read from the dictionary page, before the batch is requested.
+        let mut spill = 0u64;
+        if dictionaries {
+            for leaf in &hinted_leaves {
+                let chunk = group.column(*leaf);
+                let all_dictionary = chunk.page_encoding_stats_mask().is_some_and(|m| {
+                    m.is_only(parquet::basic::Encoding::RLE_DICTIONARY)
+                        || m.is_only(parquet::basic::Encoding::PLAIN_DICTIONARY)
+                });
+                if !all_dictionary {
+                    let rows = usize::try_from(group.num_rows()).unwrap_or(0);
+                    let longest = longest_dictionary_value(ctx, &fp.location, chunk, rows).await?;
+                    spill = spill.saturating_add(longest.saturating_add(4));
+                }
+            }
+            let remaining = ctx.limits.max_buffered_bytes.saturating_sub(ctx.held());
+            if spill > remaining {
+                return Err(LeafError::limit(format!(
+                    "{}: a dictionary column that may fall back to plain pages can expand {spill} \
+                     bytes a row inside the Parquet reader, over the {remaining} bytes \
+                     max_buffered_bytes leaves",
+                    file.path
+                )));
+            }
+        }
         let mut decoder = ParquetPushDecoderBuilder::new_with_metadata(
             hinted.unwrap_or_else(|| reader_md.clone()),
         )
@@ -795,11 +835,22 @@ async fn scan_file(
                 .map(|c| u64::try_from(group.column(c).uncompressed_size()).unwrap_or(0))
                 .sum();
             let rows = u64::try_from(group.num_rows()).unwrap_or(0);
-            ExportSink::batch_rows(
+            let rows_per_batch = ExportSink::batch_rows(
                 ctx.limits.max_buffered_bytes,
                 projected.saturating_add(rows.saturating_mul(row_bytes)),
                 rows,
-            )
+            );
+            match spill {
+                0 => rows_per_batch,
+                // At most the per-batch allowance expanded by a fallback.
+                spill => rows_per_batch.min(
+                    usize::try_from(
+                        (ctx.limits.max_buffered_bytes / EXPORT_BATCH_FRACTION) / spill,
+                    )
+                    .unwrap_or(usize::MAX)
+                    .max(1),
+                ),
+            }
         } else {
             BATCH_ROWS
         })
@@ -854,12 +905,13 @@ async fn scan_file(
                         0
                     });
                     let allowance = (ctx.limits.max_buffered_bytes / EXPORT_BATCH_FRACTION).max(1);
-                    for (at, len) in dictionary::Ranges::new(&batch, row_bytes, allowance) {
+                    for (at, len) in dictionary::Ranges::new(&batch, allowance, &logical) {
                         let range = batch.slice(at, len);
                         admit_reconstruction(
                             ctx,
                             &range,
                             row_bytes,
+                            evolution(&range),
                             decoder.buffered_bytes().saturating_add(batch_bytes),
                         )?;
                         let (removed, rows) = process_batch(
@@ -913,17 +965,18 @@ async fn scan_file(
     Ok(())
 }
 
-/// Admits reconstructing `range` (an export's decoded rows): its dictionaries expanded and its
-/// literals rebuilt ([`dictionary::reconstruction_bytes`], exact), next to what the task holds
-/// and `held` (the decoder's buffers and the decoded batch). Refused with `LimitExceeded`
-/// before anything is allocated.
+/// Admits reconstructing `range` (an export's decoded rows): its dictionaries expanded, its
+/// literals rebuilt ([`dictionary::reconstruction_bytes`], exact) and its missing nested fields
+/// null-filled (`evolution`), next to what the task holds and `held` (the decoder's buffers and
+/// the decoded batch). Refused with `LimitExceeded` before anything is allocated.
 fn admit_reconstruction(
     ctx: &mut Ctx<'_>,
     range: &RecordBatch,
     row_bytes: u64,
+    evolution: u64,
     held: u64,
 ) -> Result<()> {
-    let extra = dictionary::reconstruction_bytes(range, row_bytes);
+    let extra = dictionary::reconstruction_bytes(range, row_bytes).saturating_add(evolution);
     let besides = ctx.held().saturating_add(held);
     let total = besides.saturating_add(extra);
     if total > ctx.limits.max_buffered_bytes {
@@ -936,6 +989,141 @@ fn admit_reconstruction(
     }
     ctx.note_buffered(total);
     Ok(())
+}
+
+/// What null-filling the nested fields missing from this file allocates for `range`: every
+/// decoded column, matched to its logical type through the file plan's sources, as `conform`
+/// will rebuild it ([`crate::schema::missing_nested_bytes`]).
+fn evolution_bytes(
+    range: &RecordBatch,
+    plan: &Plan,
+    fp: &FilePlan,
+    layout: &[(usize, Root)],
+) -> u64 {
+    fn walk(
+        source: &Source,
+        logical: &DataType,
+        range: &RecordBatch,
+        plan: &Plan,
+        layout: &[(usize, Root)],
+    ) -> u64 {
+        match source {
+            Source::Physical(pi) => match layout.iter().find(|(p, _)| p == pi) {
+                Some((_, Root::Column(c))) => {
+                    let pf = plan.physical.field_at_index(*pi).expect("physical index");
+                    crate::schema::missing_nested_bytes(
+                        range.column(*c).as_ref(),
+                        pf.data_type(),
+                        logical,
+                        &plan.mode,
+                    )
+                }
+                _ => 0,
+            },
+            Source::Struct(children) => match logical {
+                DataType::Struct(st) => children
+                    .iter()
+                    .zip(st.fields())
+                    .map(|(c, f)| walk(c, f.data_type(), range, plan, layout))
+                    .sum(),
+                _ => 0,
+            },
+            Source::Literal(_) => 0,
+        }
+    }
+    fp.sources
+        .iter()
+        .zip(&plan.work)
+        .map(|(source, li)| {
+            let lf = plan.logical.field_at_index(*li).expect("logical index");
+            walk(source, lf.data_type(), range, plan, layout)
+        })
+        .sum()
+}
+
+/// The longest value in a byte-array column chunk's dictionary page: that page alone is read,
+/// decompressed and scanned (PLAIN values: a 4-byte length and the bytes). When the page cannot
+/// be located or decoded, the chunk's uncompressed size (which bounds any value in it) is used.
+async fn longest_dictionary_value(
+    ctx: &mut Ctx<'_>,
+    location: &str,
+    chunk: &parquet::file::metadata::ColumnChunkMetaData,
+    rows: usize,
+) -> Result<u64> {
+    use parquet::column::page::{Page, PageReader};
+    let bound = u64::try_from(chunk.uncompressed_size()).unwrap_or(u64::MAX);
+    let (Some(start), Ok(end)) = (
+        chunk
+            .dictionary_page_offset()
+            .and_then(|o| u64::try_from(o).ok()),
+        u64::try_from(chunk.data_page_offset()),
+    ) else {
+        return Ok(bound);
+    };
+    if end <= start {
+        return Ok(bound);
+    }
+    let Some(bytes) = ctx
+        .fetch(location, std::slice::from_ref(&(start..end)), 0)
+        .await?
+        .into_iter()
+        .next()
+    else {
+        return Ok(bound);
+    };
+    let reader = Arc::new(PageBytes {
+        offset: start,
+        bytes,
+    });
+    let Ok(mut pages) =
+        parquet::file::serialized_reader::SerializedPageReader::new(reader, chunk, rows, None)
+    else {
+        return Ok(bound);
+    };
+    Ok(match pages.get_next_page() {
+        Ok(Some(Page::DictionaryPage {
+            buf, num_values, ..
+        })) => dictionary::longest_plain_value(&buf, num_values).unwrap_or(bound),
+        _ => bound,
+    })
+}
+
+/// One byte range of a Parquet file (a dictionary page), served to Parquet's page reader at its
+/// file offsets.
+struct PageBytes {
+    offset: u64,
+    bytes: Bytes,
+}
+
+impl PageBytes {
+    fn at(&self, start: u64, length: usize) -> parquet::errors::Result<usize> {
+        start
+            .checked_sub(self.offset)
+            .and_then(|a| usize::try_from(a).ok())
+            .filter(|a| a.checked_add(length).is_some_and(|e| e <= self.bytes.len()))
+            .ok_or_else(|| parquet::errors::ParquetError::EOF("outside the page".into()))
+    }
+}
+
+impl parquet::file::reader::Length for PageBytes {
+    fn len(&self) -> u64 {
+        self.offset + self.bytes.len() as u64
+    }
+}
+
+impl parquet::file::reader::ChunkReader for PageBytes {
+    type T = bytes::buf::Reader<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        use bytes::Buf as _;
+        let at = self.at(start, 0)?;
+        Ok(self.bytes.slice(at..).reader())
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        let at = self.at(start, length)?;
+        Ok(self.bytes.slice(at..at + length))
+    }
 }
 
 /// Keep-mask for file rows `start..start+n`, or `None` when nothing in the range is deleted.

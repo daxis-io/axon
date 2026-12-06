@@ -177,8 +177,10 @@ impl<'a> Commit<'a> {
 
     /// Publishes the sealed stage and settles the outcome; only the execution's creator calls
     /// it. `Ok` exactly when this seal is the published result. A publish that fails (or whose
-    /// acknowledgement is lost) is reconciled against the record; unless that shows a terminal
-    /// state, the creator cancels. A cancellation refused because this seal was published (a
+    /// acknowledgement is lost) is reconciled against the record: its first successful read
+    /// classifies every terminal state (this seal published: success; anything else terminal:
+    /// definitive failure, no cancellation). Only when it reads `Running` (or cannot be read)
+    /// does the creator cancel. A cancellation refused because this seal was published (a
     /// publish that landed late) is success too. If storage prevents establishing either
     /// terminal state, the outcome is [`ExportError::OutcomeUnknown`]: the export may or may
     /// not be visible, and a later read of the execution record settles it.
@@ -204,11 +206,14 @@ impl<'a> Commit<'a> {
                 "publishing failed ({error}); the execution is {state:?}"
             ))
         };
-        // 1. Reconcile against the record (a read error falls through to cancellation).
-        if let Ok(record) = self.inner.execution(execution_id).await {
-            if ours(&record.state) {
-                return Ok(());
-            }
+        // 1. Reconcile against the record. The first successful read settles every terminal
+        //    state: this seal published is success; any other terminal state (cancelled,
+        //    deadline exceeded, or another result) is a definitive failure, with no cancellation
+        //    attempt. Only `Running` or an unreadable record falls through to cancellation.
+        match self.inner.execution(execution_id).await {
+            Ok(record) if ours(&record.state) => return Ok(()),
+            Ok(record) if record.state.is_terminal() => return Err(not_published(&record.state)),
+            _ => {}
         }
         // 2. Settle it: cancel (completing any interrupted cancellation). The publish may still
         //    land before the cancellation's decision; then the cancellation is refused with
