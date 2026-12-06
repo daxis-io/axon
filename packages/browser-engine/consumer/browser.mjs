@@ -4,7 +4,10 @@ import { once } from 'node:events';
 import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, resolve, sep } from 'node:path';
-import { chromium } from 'playwright';
+import { chromium, firefox, webkit } from 'playwright';
+
+const name = process.argv[2] ?? 'chromium';
+const browserType = { chromium, firefox, webkit }[name];
 
 const json = (file) => JSON.parse(readFileSync(file));
 const { assets, source } = json('dist/runtime/asset-manifest.json');
@@ -58,7 +61,7 @@ const origin = `http://127.0.0.1:${server.address().port}`;
 const url = `${origin}/preview/`;
 let browser;
 try {
-  browser = await chromium.launch();
+  browser = await browserType.launch();
   const context = await browser.newContext();
   const page = await context.newPage();
   const pageErrors = [];
@@ -224,9 +227,10 @@ try {
     progress: events.flatMap(({ progress }) => (progress ? [progress] : [])),
     fallbackEvents: 0,
   };
-  writeFileSync('browser-receipt.json', JSON.stringify(proof, null, 2) + '\n');
+  const file = name === 'chromium' ? 'browser-receipt.json' : `browser-receipt-${name}.json`;
+  writeFileSync(file, JSON.stringify(proof, null, 2) + '\n');
   console.log(
-    `PASS Chromium ${browser.version()} at ${url}: v10 ${first.digest}, ${partialRanges.length} partial 206s`,
+    `PASS ${name} ${browser.version()} at ${url}: v10 ${first.digest}, ${partialRanges.length} partial 206s`,
   );
 } finally {
   await browser?.close();

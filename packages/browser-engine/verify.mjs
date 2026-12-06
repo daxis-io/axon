@@ -17,6 +17,13 @@ import { fileURLToPath } from 'node:url';
 const tarball = process.argv[2] && resolve(process.argv[2]);
 assert(tarball && existsSync(tarball) && statSync(tarball).isFile(), 'SDK tarball is required');
 
+const browsers = process.argv.slice(3);
+if (browsers.length === 0) browsers.push('chromium');
+for (const name of browsers) {
+  assert(['chromium', 'firefox', 'webkit'].includes(name), `unknown browser: ${name}`);
+}
+assert.equal(new Set(browsers).size, browsers.length, 'duplicate browser');
+
 const here = fileURLToPath(new URL('.', import.meta.url));
 const work = mkdtempSync(join(realpathSync('/tmp'), 'axon-sdk-consumer-'));
 console.log(`Clean consumer: ${work}`);
@@ -112,4 +119,11 @@ writeFileSync(
     2,
   ) + '\n',
 );
-run(process.execPath, ['browser.mjs']);
+for (const name of browsers) {
+  try {
+    run(process.execPath, ['browser.mjs', name]);
+  } catch (error) {
+    console.error(`FAIL ${name}: ${error.message}`);
+    process.exitCode = 1;
+  }
+}

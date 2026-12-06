@@ -5,6 +5,7 @@ import { copyFileSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliDecompressSync } from 'node:zlib';
+import { checkWorkerAssets } from './worker-assets.mjs';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
 const repo = fileURLToPath(new URL('../../', import.meta.url));
@@ -70,6 +71,7 @@ mkdirSync(out);
 const stage = join(out, 'package');
 mkdirSync(join(stage, 'assets'), { recursive: true });
 const assets = {};
+const emitted = new Set(entries);
 for (const [role, originalPath] of Object.entries(paths)) {
   const original = role === 'wasm' ? wasm : unpack(prebuilt, originalPath);
   const path = originalPath.slice('static/'.length);
@@ -81,7 +83,7 @@ for (const [role, originalPath] of Object.entries(paths)) {
     const js = original.toString();
     assert.equal(js.split(from).length, 2, `expected one asset URL in ${originalPath}`);
     const relocated = js.replace(from, to);
-    assert(!relocated.includes('/assets/'), `unexpected root asset reference in ${originalPath}`);
+    checkWorkerAssets(relocated, originalPath, Object.values(paths), emitted);
     bytes = Buffer.from(relocated);
   }
   writeFileSync(join(stage, path), bytes);
