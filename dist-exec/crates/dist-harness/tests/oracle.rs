@@ -445,12 +445,17 @@ async fn row_mode_matches_kernel_datafusion_for_nested_column_mapping() {
 }
 
 #[tokio::test]
-async fn min_max_grouped_non_numeric_types_match_datafusion() {
+async fn min_max_non_numeric_types_match_datafusion() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../scan-coordinator/tests/data/table-with-columnmapping-mode-name")
         .canonicalize()
         .unwrap();
     let uri = format!("file://{}/", root.display());
+    // The aggregated column is never a group key, so each group holds several distinct values:
+    // a global aggregate (whose one group spans both data files, so leaves' partial states are
+    // merged) and, except for the Boolean column itself, `GROUP BY BooleanType` (even and odd
+    // rows, plus a null row).
+    const GROUP: &str = "BooleanType";
     for column in [
         "StringType",
         "BinaryType",
@@ -458,13 +463,18 @@ async fn min_max_grouped_non_numeric_types_match_datafusion() {
         "DateType",
         "TimestampType",
     ] {
+        let projection: Vec<&str> = if column == GROUP {
+            vec![column]
+        } else {
+            vec![column, GROUP]
+        };
         let url = delta_kernel::try_parse_uri(&uri).unwrap();
         let engine = Arc::new(DefaultEngineBuilder::new(store_from_url(&url).unwrap()).build());
         let snapshot = Snapshot::builder_for(&uri).build(engine.as_ref()).unwrap();
         let scan = snapshot
             .clone()
             .scan_builder()
-            .with_schema(snapshot.schema().project(&[column]).unwrap())
+            .with_schema(snapshot.schema().project(&projection).unwrap())
             .build()
             .unwrap();
         let batches: Vec<RecordBatch> = scan
@@ -478,42 +488,74 @@ async fn min_max_grouped_non_numeric_types_match_datafusion() {
             Arc::new(MemTable::try_new(batches[0].schema(), vec![batches]).unwrap()),
         )
         .unwrap();
-        let expected = ctx.sql(&format!("SELECT \"{column}\", MIN(\"{column}\") AS lo, MAX(\"{column}\") AS hi FROM t GROUP BY \"{column}\"")).await.unwrap().collect().await.unwrap();
-        for size in [1, u64::MAX] {
-            let request = ScanRequest {
-                query_id: format!("types-{column}-{size}"),
-                snapshot_version: None,
-                projection: vec![column.into()],
-                predicate: None,
-                aggregate: Some(
-                    PartialAggSpecV1 {
-                        group_by: vec![column.into()],
-                        aggs: [AggFuncV1::Min, AggFuncV1::Max]
-                            .into_iter()
-                            .zip(["lo", "hi"])
-                            .map(|(func, alias)| AggSpecV1 {
-                                func,
-                                column: Some(column.into()),
-                                alias: alias.into(),
-                            })
-                            .collect(),
-                    }
-                    .into(),
-                ),
-                limits: TaskLimitsV2 {
-                    max_buffered_bytes: 64 << 20,
-                    max_groups: 1000,
-                    max_output_bytes: 64 << 20,
-                    deadline_ms: 60_000,
-                    max_distinct_values: 1 << 20,
-                },
-                output_partitions: None,
-                target_task_bytes: size,
+        let groupings: &[&[&str]] = if column == GROUP {
+            &[&[]]
+        } else {
+            &[&[], &[GROUP]]
+        };
+        for &group_by in groupings {
+            let (select, suffix) = match group_by {
+                [] => (String::new(), String::new()),
+                _ => (format!("\"{GROUP}\", "), format!(" GROUP BY \"{GROUP}\"")),
             };
-            let (actual, _) = run_query(&uri, request, HarnessOptions::default())
+            let expected = ctx
+                .sql(&format!(
+                    "SELECT {select}MIN(\"{column}\") AS lo, MAX(\"{column}\") AS hi FROM t{suffix}"
+                ))
                 .await
-                .unwrap_or_else(|e| panic!("{column}: {e}"));
-            assert_eq!(rows(&[actual]), rows(&expected), "{column}");
+                .unwrap()
+                .collect()
+                .await
+                .unwrap();
+            // Non-trivial: some group's MIN and MAX differ (every row has the same date).
+            let expected_rows = rows(&expected);
+            assert!(
+                column == "DateType"
+                    || expected_rows
+                        .iter()
+                        .any(|r| r[r.len() - 2] != r[r.len() - 1]),
+                "{column} {group_by:?}: {expected_rows:?}"
+            );
+            for size in [1, u64::MAX] {
+                let request = ScanRequest {
+                    query_id: format!("types-{column}-{}-{size}", group_by.len()),
+                    snapshot_version: None,
+                    projection: projection.iter().map(|c| (*c).to_string()).collect(),
+                    predicate: None,
+                    aggregate: Some(
+                        PartialAggSpecV1 {
+                            group_by: group_by.iter().map(|c| (*c).to_string()).collect(),
+                            aggs: [AggFuncV1::Min, AggFuncV1::Max]
+                                .into_iter()
+                                .zip(["lo", "hi"])
+                                .map(|(func, alias)| AggSpecV1 {
+                                    func,
+                                    column: Some(column.into()),
+                                    alias: alias.into(),
+                                })
+                                .collect(),
+                        }
+                        .into(),
+                    ),
+                    limits: TaskLimitsV2 {
+                        max_buffered_bytes: 64 << 20,
+                        max_groups: 1000,
+                        max_output_bytes: 64 << 20,
+                        deadline_ms: 60_000,
+                        max_distinct_values: 1 << 20,
+                    },
+                    output_partitions: None,
+                    target_task_bytes: size,
+                };
+                let (actual, _) = run_query(&uri, request, HarnessOptions::default())
+                    .await
+                    .unwrap_or_else(|e| panic!("{column}: {e}"));
+                assert_eq!(
+                    rows(&[actual]),
+                    expected_rows,
+                    "{column} {group_by:?} {size}"
+                );
+            }
         }
     }
 }

@@ -473,35 +473,41 @@ fn snapshot(r: GroupReducerV2) -> (usize, u64, u64, Vec<GroupStateV2>) {
 
 #[test]
 fn a_failed_merge_leaves_the_receiver_exactly_unchanged() {
+    // Caps of 2 groups and 6 distinct values; the receiver holds keys 1 {0, 1} and 3 {0}. Every
+    // source below fits those caps on its own, so it passes the up-front source checks and only
+    // the union crosses a cap, part way through staging (keys are visited in canonical order,
+    // key 1 first): the late failure must roll back what was already staged.
     let receiver = || {
         let mut r = GroupReducerV2::new(2, 6);
         r.add(keyed_group(1, 0..2)).unwrap();
+        r.add(keyed_group(3, 0..1)).unwrap();
         r
     };
-    // `other` merges into key 1, adds key 2 (fits) and key 3 (crosses max_groups = 2): whatever
-    // order its groups are visited in, the merge fails and changes nothing.
+    let fits_alone = |other: &GroupReducerV2| other.len() <= 2 && other.distinct_values() <= 6;
+    // Key 1 merges ({0..4}), then key 2 is a third group.
     let mut other = GroupReducerV2::new(10, 100);
     other.add(keyed_group(1, 0..4)).unwrap();
     other.add(keyed_group(2, 0..1)).unwrap();
-    other.add(keyed_group(3, 0..1)).unwrap();
+    assert!(fits_alone(&other));
     let mut r = receiver();
     assert!(matches!(r.merge(other), Err(ReduceError::GroupLimit)));
     assert_eq!(snapshot(r), snapshot(receiver()));
-    // Crossing the distinct cap (6) part way is the same.
+    // Key 1 merges to {0..5} (5 values), then key 3 grows to {0, 10, 11, 12}: 9 > 6.
     let mut other = GroupReducerV2::new(10, 100);
-    other.add(keyed_group(1, 0..3)).unwrap();
-    other.add(keyed_group(2, 10..16)).unwrap();
+    other.add(keyed_group(1, 2..5)).unwrap();
+    other.add(keyed_group(3, 10..13)).unwrap();
+    assert!(fits_alone(&other));
     let mut r = receiver();
     assert!(matches!(r.merge(other), Err(ReduceError::DistinctLimit)));
     assert_eq!(snapshot(r), snapshot(receiver()));
     // A merge that fits applies entirely.
     let mut other = GroupReducerV2::new(10, 100);
     other.add(keyed_group(1, 0..3)).unwrap();
-    other.add(keyed_group(2, 10..12)).unwrap();
+    other.add(keyed_group(3, 10..12)).unwrap();
     let mut r = receiver();
     r.merge(other).unwrap();
     let (len, distinct, _, groups) = snapshot(r);
-    assert_eq!((len, distinct), (2, 5));
+    assert_eq!((len, distinct), (2, 6));
     assert_eq!(groups[0].keys, vec![ScalarV1::Int64(1)]);
 }
 
@@ -520,12 +526,18 @@ fn v1_group_reducer_admits_and_merges_atomically_without_materializing_new_keys(
     eprintln!("new 1 MiB key at the limit via v1 GroupReducer::add: peak {peak} bytes");
     assert!(matches!(outcome, Err(ReduceError::GroupLimit)));
     assert_eq!(peak, 0, "allocated {peak} bytes");
-    // merge is all or nothing.
+    // merge is all or nothing. The source fits the cap of 2 on its own, so only the union
+    // crosses it: "a" merges first (canonical order), then the new key "b" is a third group, and
+    // the staged "a" must be rolled back.
+    let mut r = GroupReducer::new(2);
+    r.add(v1("a".into(), 1)).unwrap();
+    r.add(v1("c".into(), 1)).unwrap();
     let mut other = GroupReducer::new(10);
     other.add(v1("a".into(), 5)).unwrap();
     other.add(v1("b".into(), 1)).unwrap();
+    assert_eq!(other.len(), 2);
     assert!(matches!(r.merge(other), Err(ReduceError::GroupLimit)));
-    assert_eq!(r.into_groups(), vec![v1("a".into(), 1)]);
+    assert_eq!(r.into_groups(), vec![v1("a".into(), 1), v1("c".into(), 1)]);
 }
 
 #[test]
