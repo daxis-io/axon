@@ -1158,10 +1158,7 @@ async fn a_second_caller_never_cancels_another_execution() {
     .await
     .err()
     .unwrap();
-    assert!(
-        matches!(&error, ExportError::Commit(m) if m.contains("not this caller's")),
-        "{error}"
-    );
+    assert!(matches!(&error, ExportError::Conflict(_)), "{error}");
     assert_eq!(
         execution_state(&out, "owner", "owned").await,
         ExecutionStateV3::Running,
@@ -1189,10 +1186,7 @@ async fn a_second_caller_never_cancels_another_execution() {
     .await
     .err()
     .unwrap();
-    assert!(
-        matches!(&error, ExportError::Commit(m) if m.contains("not this caller's")),
-        "{error}"
-    );
+    assert!(matches!(&error, ExportError::Conflict(_)), "{error}");
     match execution_state(&out, "twice", "twice").await {
         ExecutionStateV3::Published { seal, .. } => assert_eq!(seal, first.sealed.seal),
         other => panic!("{other:?}"),
@@ -1234,16 +1228,28 @@ async fn totals_are_read_before_publication_and_nothing_follows_it() {
         .iter()
         .rposition(|op| op.op == Op::PutIfMatch && op.key.ends_with("_execution.json"))
         .expect("the publication CAS");
-    let seal_gets: Vec<usize> = log
+    let seal_get = |op: &axon_object_commit::faults::OpRecord| {
+        op.op == Op::Get && op.key.ends_with("_seal.json")
+    };
+    // The adapter's totals read is the first read of the seal after it was created; the
+    // protocol's own publish reads it again later (its verification), which is not the target.
+    let created = log
         .iter()
-        .enumerate()
-        .filter(|(_, op)| op.op == Op::Get && op.key.ends_with("_seal.json"))
-        .map(|(i, _)| i)
-        .collect();
-    let totals_read = *seal_gets.last().unwrap();
+        .position(|op| op.op == Op::PutIfAbsent && op.key.ends_with("_seal.json"))
+        .expect("the seal is created");
+    let totals_read = created
+        + 1
+        + log[created + 1..]
+            .iter()
+            .position(seal_get)
+            .expect("the totals read");
     assert!(
         totals_read < publish,
         "the seal is read for totals before publication"
+    );
+    assert!(
+        log[totals_read + 1..publish].iter().any(seal_get),
+        "the protocol's publish reads the seal itself, after the totals read"
     );
     assert!(
         log[publish + 1..]
@@ -1252,13 +1258,14 @@ async fn totals_are_read_before_publication_and_nothing_follows_it() {
         "nothing reads the seal after publication"
     );
 
-    // A failed totals read happens before publication: the execution is cancelled and nothing
-    // is published.
+    // A failed totals read (exactly the adapter's: every seal read before it passes) happens
+    // before publication: the execution is cancelled and nothing is published.
+    let before = log[..totals_read].iter().filter(|op| seal_get(op)).count();
     let store = new_store();
     store.add_rule(
         FaultRule::new(Op::Get, "_seal.json", Fault::FailBefore)
-            .skip(seal_gets.len() as u32 - 1)
-            .times(u32::MAX),
+            .skip(before as u32)
+            .times(1),
     );
     let out: (Arc<dyn CommitStore>, OutputRootV3) = (store.clone(), authorized.clone());
     let error = run_export(
@@ -1273,7 +1280,10 @@ async fn totals_are_read_before_publication_and_nothing_follows_it() {
     .await
     .err()
     .unwrap();
-    assert!(matches!(error, ExportError::Commit(_)), "{error}");
+    assert!(
+        matches!(&error, ExportError::Commit(m) if m.contains("reading the sealed totals")),
+        "{error}"
+    );
     assert!(matches!(
         execution_state(&out, "order", "order").await,
         ExecutionStateV3::Cancelled { .. }
@@ -1316,7 +1326,8 @@ async fn accept_and_readback_refuse_partition_values_that_cannot_rebuild_their_c
         ],
     )
     .unwrap();
-    for (p, piece) in encoder.route(&batch, 0).unwrap() {
+    let mut routed = encoder.route(&batch, 0).unwrap();
+    while let Some((p, piece)) = routed.next(&mut encoder, 0).unwrap() {
         assert!(encoder.make_room(p, &piece, 0).unwrap().is_none());
         assert!(encoder.write(p, &piece, 0).unwrap().is_none());
     }
@@ -1558,4 +1569,311 @@ async fn structured_503s_are_not_retried_at_a_new_fence() {
     )
     .unwrap();
     assert_eq!(fence.fence, 1, "a configuration 503 is not retried");
+}
+
+/// Holds the seal's creation until released, so another caller can act while the first run's
+/// execution is live.
+struct GatedStore {
+    inner: Arc<dyn CommitStore>,
+    open: tokio::sync::watch::Sender<bool>,
+}
+
+impl CommitStore for GatedStore {
+    fn put_if_absent<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfAbsent> {
+        Box::pin(async move {
+            if key.ends_with("_seal.json") {
+                let mut open = self.open.subscribe();
+                let _ = open.wait_for(|open| *open).await;
+            }
+            self.inner.put_if_absent(key, bytes).await
+        })
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        max: u64,
+    ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+        self.inner.get(key, max)
+    }
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+        etag: &'a axon_object_commit::ETag,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfMatch> {
+        self.inner.put_if_match(key, bytes, etag)
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+        self.inner.delete(key)
+    }
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+        self.inner.list(prefix)
+    }
+    fn backend(&self) -> String {
+        "gated".into()
+    }
+}
+
+#[tokio::test]
+async fn an_identical_concurrent_run_never_touches_the_live_execution() {
+    let (_dir, uri) = generated(200);
+    let (base, authorized) = output();
+    let gate = Arc::new(GatedStore {
+        inner: base,
+        open: tokio::sync::watch::channel(false).0,
+    });
+    let out: (Arc<dyn CommitStore>, OutputRootV3) = (gate.clone(), authorized.clone());
+    // The creator, and an observer with the same request, spec and options: both live at once
+    // (the creator's seal is held at the gate until the observer is done).
+    let creator = run_export(
+        &uri,
+        request("twin", &["id"], None),
+        spec("twin", PartitioningSpecV3::single()),
+        ExportOptions::default(),
+        table_store(&uri),
+        out.0.clone(),
+        authorized.clone(),
+    );
+    let observe = async {
+        let record = OutputRootV3::parse(&format!("{AUTHORIZED}twin/"))
+            .unwrap()
+            .execution_record("twin")
+            .unwrap()
+            .object_key;
+        while out.0.get(&record, 1 << 20).await.unwrap().is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let observer = export(
+            &uri,
+            request("twin", &["id"], None),
+            spec("twin", PartitioningSpecV3::single()),
+            ExportOptions::default(),
+            &out,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(&observer, ExportError::Conflict(_)), "{observer}");
+        assert_eq!(
+            execution_state(&out, "twin", "twin").await,
+            ExecutionStateV3::Running,
+            "the observer's failure leaves the live execution untouched"
+        );
+        gate.open.send_replace(true);
+    };
+    let (creator, ()) = tokio::join!(creator, observe);
+    let (sealed, _) = creator.unwrap();
+    match execution_state(&out, "twin", "twin").await {
+        ExecutionStateV3::Published { seal, .. } => assert_eq!(seal, sealed.seal),
+        other => panic!("{other:?}"),
+    }
+    read_export(out.0.as_ref(), &sealed, &authorized, |_| Ok(()))
+        .await
+        .unwrap();
+}
+
+/// How the publication CAS of the execution record fails.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PublishFault {
+    /// Its first attempt is ambiguous and lands only after the protocol gave up and the caller
+    /// read the record back (still `Running`).
+    LandsLate,
+    /// It fails cleanly; the record stays reachable.
+    Fails,
+    /// It fails cleanly, and from then on the record can be neither read nor written.
+    Unreachable,
+}
+
+/// The outstanding publication (key, body, etag) and whether the protocol saw it fail.
+type PublishState = (
+    Option<(String, bytes::Bytes, axon_object_commit::ETag)>,
+    bool,
+);
+
+struct PublishFaultStore {
+    inner: Arc<dyn CommitStore>,
+    fault: PublishFault,
+    state: std::sync::Mutex<PublishState>,
+}
+
+fn store_failure(op: &'static str, key: &str) -> axon_object_commit::StoreError {
+    axon_object_commit::StoreError::Failed {
+        op,
+        key: key.into(),
+        message: "injected".into(),
+    }
+}
+
+impl CommitStore for PublishFaultStore {
+    fn put_if_absent<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfAbsent> {
+        self.inner.put_if_absent(key, bytes)
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        max: u64,
+    ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+        Box::pin(async move {
+            let record = key.ends_with("_execution.json");
+            let (late, failed) = {
+                let mut state = self.state.lock().unwrap();
+                let late = if record && state.1 && self.fault == PublishFault::LandsLate {
+                    state.0.take()
+                } else {
+                    None
+                };
+                (late, state.1)
+            };
+            if record && failed && self.fault == PublishFault::Unreachable {
+                return Err(store_failure("get", key));
+            }
+            let current = self.inner.get(key, max).await;
+            if let Some((key, bytes, etag)) = late {
+                // The outstanding publication lands right after this read.
+                let landed = self.inner.put_if_match(&key, bytes, &etag).await.unwrap();
+                assert!(matches!(landed, axon_object_commit::PutIfMatch::Updated(_)));
+            }
+            current
+        })
+    }
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+        etag: &'a axon_object_commit::ETag,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfMatch> {
+        Box::pin(async move {
+            if key.ends_with("_execution.json") {
+                let publishing = std::str::from_utf8(&bytes)
+                    .unwrap()
+                    .contains("\"Published\"");
+                let mut state = self.state.lock().unwrap();
+                if state.1 && self.fault == PublishFault::Unreachable {
+                    return Err(store_failure("put_if_match", key));
+                }
+                if publishing && !state.1 {
+                    if self.fault == PublishFault::LandsLate && state.0.is_none() {
+                        state.0 = Some((key.to_string(), bytes, etag.clone()));
+                        return Err(axon_object_commit::StoreError::Ambiguous {
+                            op: "put_if_match",
+                            key: key.into(),
+                            message: "injected timeout".into(),
+                        });
+                    }
+                    state.1 = true;
+                    return Err(store_failure("put_if_match", key));
+                }
+            }
+            self.inner.put_if_match(key, bytes, etag).await
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+        self.inner.delete(key)
+    }
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+        self.inner.list(prefix)
+    }
+    fn backend(&self) -> String {
+        "publish-faults".into()
+    }
+}
+
+#[tokio::test]
+async fn publication_settles_late_landings_failures_and_unknown_outcomes() {
+    let (_dir, uri) = generated(200);
+    for fault in [
+        PublishFault::LandsLate,
+        PublishFault::Fails,
+        PublishFault::Unreachable,
+    ] {
+        let (base, authorized) = output();
+        let store = Arc::new(PublishFaultStore {
+            inner: base.clone(),
+            fault,
+            state: std::sync::Mutex::new((None, false)),
+        });
+        let result = run_export(
+            &uri,
+            request("settle", &["id"], None),
+            spec("settle", PartitioningSpecV3::single()),
+            ExportOptions::default(),
+            table_store(&uri),
+            store.clone(),
+            authorized.clone(),
+        )
+        .await;
+        let out = (base, authorized.clone());
+        let state = execution_state(&out, "settle", "settle").await;
+        match fault {
+            // The creator's cancellation found this very seal published: the export succeeds
+            // and reads back.
+            PublishFault::LandsLate => {
+                let (sealed, summary) = result.unwrap_or_else(|e| panic!("{fault:?}: {e}"));
+                assert!(
+                    matches!(&state, ExecutionStateV3::Published { seal, .. } if *seal == sealed.seal),
+                    "{state:?}"
+                );
+                assert_eq!(summary.accepted, summary.tasks);
+                read_export(out.0.as_ref(), &sealed, &authorized, |_| Ok(()))
+                    .await
+                    .unwrap();
+            }
+            // The creator cancelled: definitively not published.
+            PublishFault::Fails => {
+                let error = result.err().unwrap();
+                assert!(matches!(&error, ExportError::Commit(_)), "{error}");
+                assert!(
+                    matches!(state, ExecutionStateV3::Cancelled { .. }),
+                    "{state:?}"
+                );
+            }
+            // Neither terminal state could be established.
+            PublishFault::Unreachable => {
+                let error = result.err().unwrap();
+                assert!(matches!(&error, ExportError::OutcomeUnknown(_)), "{error}");
+                assert_eq!(state, ExecutionStateV3::Running);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn deadlines_are_bounded_instants() {
+    let (_dir, uri) = generated(200);
+    for deadline_ms in [
+        0,
+        u64::MAX,
+        axon_dist_harness::export::MAX_EXPORT_DEADLINE_MS + 1,
+    ] {
+        let out = output();
+        let error = export(
+            &uri,
+            request("deadline", &["id"], None),
+            spec("deadline", PartitioningSpecV3::single()),
+            ExportOptions {
+                deadline_ms,
+                ..ExportOptions::default()
+            },
+            &out,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(&error, ExportError::Execution(_)), "{error}");
+        assert!(out.0.list("").await.unwrap().is_empty(), "nothing started");
+    }
 }
