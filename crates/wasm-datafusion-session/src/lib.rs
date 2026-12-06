@@ -630,7 +630,7 @@ impl BrowserDataFusionSession {
         let capabilities = {
             let table = self.touch_table(name)?;
             validate_datafusion_request_match(table, request)?;
-            validate_datafusion_sql_scope(name, &request.sql)?;
+            validate_datafusion_sql_scope(name, &request.sql, request.parameters.len())?;
             table.materialized.required_capabilities().clone()
         };
         let started_at = BrowserRuntimeInstant::now();
@@ -656,8 +656,9 @@ impl BrowserDataFusionSession {
 
         let cursor_result = self
             .datafusion
-            .start_arrow_ipc_cursor(
+            .start_arrow_ipc_cursor_with_parameters(
                 paged_sql.sql.as_ref(),
+                &request.parameters,
                 limits,
                 request.options.include_explain,
             )
@@ -1528,7 +1529,11 @@ fn validate_datafusion_request_match(
     Ok(())
 }
 
-fn validate_datafusion_sql_scope(table_name: &str, sql: &str) -> Result<(), QueryError> {
+fn validate_datafusion_sql_scope(
+    table_name: &str,
+    sql: &str,
+    parameter_count: usize,
+) -> Result<(), QueryError> {
     let statements = Parser::parse_sql(&GenericDialect {}, sql)
         .map_err(|error| invalid_datafusion_sql(format!("invalid SQL: {error}")))?;
     if statements.len() != 1 {
@@ -1547,7 +1552,29 @@ fn validate_datafusion_sql_scope(table_name: &str, sql: &str) -> Result<(), Quer
         ));
     };
 
-    validate_datafusion_query_scope(table_name, query.as_ref())
+    validate_datafusion_query_scope(table_name, query.as_ref())?;
+    let mut positions = BTreeSet::new();
+    let result = sqlparser::ast::visit_expressions(query.as_ref(), |expr| {
+        if let SqlExpr::Value(value) = expr {
+            if let SqlValue::Placeholder(id) = &value.value {
+                let Some(position) = id.strip_prefix('$').and_then(|n| n.parse::<usize>().ok())
+                else {
+                    return ControlFlow::Break(());
+                };
+                if position == 0 || position > parameter_count || id != &format!("${position}") {
+                    return ControlFlow::Break(());
+                }
+                positions.insert(position);
+            }
+        }
+        ControlFlow::Continue(())
+    });
+    if result.is_break() || positions.len() != parameter_count {
+        return Err(invalid_datafusion_sql(
+            "SQL parameters must match positions $1 through $N",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_datafusion_query_scope(table_name: &str, query: &SqlQuery) -> Result<(), QueryError> {
@@ -3171,9 +3198,12 @@ mod tests {
             schema_error.message
         );
 
-        let sql_error =
-            validate_datafusion_sql_scope("events", "CREATE TABLE copied AS SELECT * FROM events")
-                .expect_err("non-SELECT SQL should remain outside browser DataFusion scope");
+        let sql_error = validate_datafusion_sql_scope(
+            "events",
+            "CREATE TABLE copied AS SELECT * FROM events",
+            0,
+        )
+        .expect_err("non-SELECT SQL should remain outside browser DataFusion scope");
 
         assert_eq!(sql_error.code, QueryErrorCode::InvalidRequest);
         assert!(

@@ -394,14 +394,15 @@ pub fn orders_table() -> RecordBatch {
 /// reading one batch that already holds every row.
 ///
 /// wasm32 uses one, and this is a real engine limitation rather than a test
-/// convenience: DataFusion merges multiple partitions via `JoinSet::spawn`
+/// convenience: DataFusion merges unordered partitions via `JoinSet::spawn`
 /// (datafusion-common-runtime-53.1.0/src/join_set.rs:66), which is
 /// `tokio::spawn` and aborts on `wasm32-unknown-unknown` with
-/// `RuntimeError: unreachable`. Multi-partition descriptor-backed scans are
-/// therefore not currently executable in the browser engine. Every one of the
-/// 18 corpus cases passes on wasm at a single partition, so this constant is
-/// the *only* axis on which the two targets differ. Raise it to 2 to reproduce
-/// the abort.
+/// `RuntimeError: unreachable`. The engine refuses a plan that needs such a
+/// merge before running it, so multi-partition descriptor-backed scans are
+/// not currently executable in the browser engine. Every one of the 18 corpus
+/// cases passes on wasm at a single partition, so this constant is the *only*
+/// axis on which the two targets differ. Raise it to 3, the other layout this
+/// fixture defines, to see the refusal.
 #[cfg(not(target_arch = "wasm32"))]
 pub const ORDERS_SCAN_PARTITIONS: usize = 3;
 #[cfg(target_arch = "wasm32")]
