@@ -3,6 +3,7 @@
 //! [`Reducer`] accounts for each planned task exactly once (contract version 1 or 2 results).
 //! [`GroupReducer`] / [`finalize_aggregates`] reduce version 1 aggregates; [`GroupReducerV2`],
 //! [`finalize_aggregates_v2`] and the hash-partitioned [`PartitionedReducer`] reduce version 2.
+mod index;
 mod partitioned;
 mod v2;
 
@@ -199,20 +200,7 @@ impl<R: ReducibleResult> Reducer<R> {
     }
 
     fn add_inner(&mut self, result: R) -> Result<(), ReduceError> {
-        if let (Some(expected), Some(actual)) = (self.shape, result.payload_shape()) {
-            if expected != actual {
-                return Err(ReduceError::IncompatibleState);
-            }
-        }
-        result.validate()?;
-        if result.query_id() != self.query {
-            return Err(ReduceError::UnexpectedQuery(result.query_id().to_string()));
-        }
-        if !self.planned.contains(result.task_id()) {
-            return Err(ReduceError::UnexpectedTask(result.task_id().to_string()));
-        }
-        let (task_id, outcome) = result.into_outcome();
-        let payload = outcome.map_err(ReduceError::Leaf)?;
+        let (task_id, payload) = self.admit(result)?;
         if let Some(previous) = self.released.get(&task_id) {
             return if *previous == R::digest(&payload)? {
                 Ok(())
@@ -228,6 +216,60 @@ impl<R: ReducibleResult> Reducer<R> {
             self.results.insert(task_id, payload);
         }
         Ok(())
+    }
+
+    /// The checks every delivery passes before anything about it is kept: shape (with
+    /// [`Self::expect_shape`]), validation, query and planned task. Rejected ids are reported
+    /// truncated, so an untrusted id is never copied in full.
+    fn admit(&self, result: R) -> Result<(String, R::Payload), ReduceError> {
+        if let (Some(expected), Some(actual)) = (self.shape, result.payload_shape()) {
+            if expected != actual {
+                return Err(ReduceError::IncompatibleState);
+            }
+        }
+        result.validate()?;
+        if result.query_id() != self.query {
+            return Err(ReduceError::UnexpectedQuery(truncated(result.query_id())));
+        }
+        if !self.planned.contains(result.task_id()) {
+            return Err(ReduceError::UnexpectedTask(truncated(result.task_id())));
+        }
+        let (task_id, outcome) = result.into_outcome();
+        let payload = outcome.map_err(ReduceError::Leaf)?;
+        Ok((task_id, payload))
+    }
+
+    /// Like [`Self::add`], then releases the payload of a task's first verified delivery at
+    /// once, as [`Self::take_payload`] would: returns it, or `None` for an identical duplicate.
+    /// The task id is taken from the result itself, never copied. Any error poisons
+    /// [`Self::finish`].
+    pub fn add_and_release(&mut self, result: R) -> Result<Option<R::Payload>, ReduceError> {
+        let outcome = self.add_and_release_inner(result);
+        self.failed |= outcome.is_err();
+        outcome
+    }
+
+    fn add_and_release_inner(&mut self, result: R) -> Result<Option<R::Payload>, ReduceError> {
+        let (task_id, payload) = self.admit(result)?;
+        if let Some(previous) = self.released.get(&task_id) {
+            return if *previous == R::digest(&payload)? {
+                Ok(None)
+            } else {
+                Err(ReduceError::ConflictingAttempt(task_id))
+            };
+        }
+        let digest = R::digest(&payload)?;
+        if let Some(pending) = self.results.remove(&task_id) {
+            // Pending from `add`: the new delivery must match it; release the pending one.
+            if R::digest(&pending)? != digest {
+                self.results.insert(task_id.clone(), pending);
+                return Err(ReduceError::ConflictingAttempt(task_id));
+            }
+            self.released.insert(task_id, digest);
+            return Ok(Some(pending));
+        }
+        self.released.insert(task_id, digest);
+        Ok(Some(payload))
     }
 
     /// Release a verified payload after it is merged, retaining its digest for later deliveries.
@@ -297,6 +339,15 @@ impl<R: ReducibleResult> Reducer<R> {
     }
 }
 
+/// At most 128 bytes of an untrusted id, for an error message.
+fn truncated(id: &str) -> String {
+    let mut end = id.len().min(128);
+    while !id.is_char_boundary(end) {
+        end -= 1;
+    }
+    id[..end].to_string()
+}
+
 fn payload_digest(payload: &LeafPayloadV1) -> Result<blake3::Hash, ReduceError> {
     let mut hash = blake3::Hasher::new();
     match payload {
@@ -324,24 +375,31 @@ fn payloads_equal(a: &LeafPayloadV1, b: &LeafPayloadV1) -> Result<bool, ReduceEr
     }
 }
 
+use axon_scan_task::key_hash::cmp_canonical_keys;
 use axon_scan_task::{AggStateV1, AggStateV2, GroupStateV1, GroupStateV2, ScalarV1};
 use std::cmp::Ordering;
 
-/// Incremental group-state merge. Callers must still enforce task identity before merging.
+/// Incremental version 1 group-state merge. Callers must still enforce task identity before
+/// merging.
+///
+/// `add` and `merge` are atomic for the whole call: on any error the reducer is unchanged. No
+/// incoming key is copied before its group is admitted: keys are looked up by reference (see
+/// `index`), and a new group is moved in only once it fits under the limit.
 pub struct GroupReducer {
     limit: usize,
-    groups: BTreeMap<Vec<u8>, GroupStateV1>,
+    groups: index::KeyIndex<GroupStateV1>,
 }
 
 impl GroupReducer {
     pub fn new(limit: usize) -> Self {
         Self {
             limit,
-            groups: BTreeMap::new(),
+            groups: index::KeyIndex::new(),
         }
     }
 
-    pub fn add(&mut self, mut group: GroupStateV1) -> Result<(), ReduceError> {
+    /// Validates and canonicalizes one group (allocation-free).
+    fn check(group: &mut GroupStateV1) -> Result<(), ReduceError> {
         for state in &group.states {
             let value = match state {
                 AggStateV1::Count(_) => continue,
@@ -370,40 +428,101 @@ impl GroupReducer {
                 }
             }
         }
-        let key = serde_json::to_vec(&group.keys).map_err(|_| ReduceError::IncompatibleState)?;
-        if let Some(existing) = self.groups.get(&key) {
-            if existing.states.len() != group.states.len() {
-                return Err(ReduceError::IncompatibleState);
+        Ok(())
+    }
+
+    /// The merge of `group` into the held group with the same key, if there is one: its bucket
+    /// hash, its position and the merged group (built from a copy of the held states).
+    fn merged(
+        &self,
+        hash: u64,
+        group: GroupStateV1,
+    ) -> Result<Result<(usize, GroupStateV1), GroupStateV1>, ReduceError> {
+        let Some((pos, existing)) = self.groups.find(hash, &group.keys) else {
+            return Ok(Err(group));
+        };
+        if existing.states.len() != group.states.len() {
+            return Err(ReduceError::IncompatibleState);
+        }
+        let mut states = existing.states.clone();
+        for (left, right) in states.iter_mut().zip(group.states) {
+            merge_state(left, right)?;
+        }
+        Ok(Ok((
+            pos,
+            GroupStateV1 {
+                keys: group.keys,
+                states,
+            },
+        )))
+    }
+
+    /// Merges one group. Atomic: on any error the reducer is unchanged.
+    pub fn add(&mut self, mut group: GroupStateV1) -> Result<(), ReduceError> {
+        Self::check(&mut group)?;
+        let hash = self.groups.hash(&group.keys);
+        match self.merged(hash, group)? {
+            Ok((pos, merged)) => self.groups.replace(hash, pos, merged),
+            Err(group) => {
+                if self.groups.len() >= self.limit {
+                    return Err(ReduceError::GroupLimit);
+                }
+                self.groups.push(hash, group);
             }
-            let mut merged = existing.clone();
-            for (left, right) in merged.states.iter_mut().zip(group.states) {
-                merge_state(left, right)?;
-            }
-            self.groups.insert(key, merged);
-        } else {
-            if self.groups.len() >= self.limit {
-                return Err(ReduceError::GroupLimit);
-            }
-            self.groups.insert(key, group);
         }
         Ok(())
     }
 
+    /// Merges every group of `other`. Atomic: every merge is computed first (`other`'s keys are
+    /// distinct, so each lands on a different held group or is new), then all are applied.
+    ///
+    /// Error precedence is fixed. First, without allocating: the merged reducer holds at least
+    /// `other`'s groups, so `other.len() > limit` is `GroupLimit` before `other` is collected or
+    /// sorted. Then `other`'s groups are visited in canonical key order and the first error in
+    /// that order is returned, so it never depends on hash order.
     pub fn merge(&mut self, other: Self) -> Result<(), ReduceError> {
-        for group in other.groups.into_values() {
-            self.add(group)?;
+        if other.len() > self.limit {
+            return Err(ReduceError::GroupLimit);
+        }
+        let mut groups: Vec<GroupStateV1> = other.groups.into_values().collect();
+        groups.sort_unstable_by(|a, b| cmp_canonical_keys(&a.keys, &b.keys));
+        let mut updates = Vec::new();
+        let mut new = 0usize;
+        for group in groups {
+            let hash = self.groups.hash(&group.keys);
+            match self.merged(hash, group)? {
+                Ok((pos, merged)) => updates.push((hash, Some(pos), merged)),
+                Err(group) => {
+                    new += 1;
+                    if self.groups.len().saturating_add(new) > self.limit {
+                        return Err(ReduceError::GroupLimit);
+                    }
+                    updates.push((hash, None, group));
+                }
+            }
+        }
+        for (hash, pos, group) in updates {
+            match pos {
+                Some(pos) => self.groups.replace(hash, pos, group),
+                None => self.groups.push(hash, group),
+            }
         }
         Ok(())
     }
+
     /// Groups held.
     pub fn len(&self) -> usize {
         self.groups.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.groups.is_empty()
+        self.groups.len() == 0
     }
+
+    /// Groups in the order of their keys' JSON encoding (the version 1 order).
     pub fn into_groups(self) -> Vec<GroupStateV1> {
-        self.groups.into_values().collect()
+        let mut groups: Vec<GroupStateV1> = self.groups.into_values().collect();
+        groups.sort_by_cached_key(|g| serde_json::to_vec(&g.keys).unwrap_or_default());
+        groups
     }
 }
 
@@ -500,18 +619,7 @@ fn extremum(a: &mut Option<ScalarV1>, b: Option<ScalarV1>, max: bool) -> Result<
             .map_err(|_| ReduceError::IncompatibleState)?
             .cmp(&b.parse().map_err(|_| ReduceError::IncompatibleState)?),
         (ScalarV1::Utf8(a), ScalarV1::Utf8(b)) => a.cmp(b),
-        (ScalarV1::Binary(a), ScalarV1::Binary(b)) => {
-            use base64::Engine as _;
-            let engine = base64::engine::general_purpose::STANDARD;
-            engine
-                .decode(a)
-                .map_err(|_| ReduceError::IncompatibleState)?
-                .cmp(
-                    &engine
-                        .decode(b)
-                        .map_err(|_| ReduceError::IncompatibleState)?,
-                )
-        }
+        (ScalarV1::Binary(a), ScalarV1::Binary(b)) => cmp_base64_decoded(a, b),
         (ScalarV1::Date32(a), ScalarV1::Date32(b)) => a.cmp(b),
         (
             ScalarV1::TimestampMicros { value: a, tz: at },
@@ -523,6 +631,22 @@ fn extremum(a: &mut Option<ScalarV1>, b: Option<ScalarV1>, max: bool) -> Result<
         *a = Some(b);
     }
     Ok(())
+}
+
+/// Compares two canonical standard padded base64 strings (validated before any merge) by their
+/// decoded bytes, without decoding them: the 6-bit groups compare like the bits they encode,
+/// canonical padding bits are zero, and a strict prefix sorts first, as with byte slices.
+fn cmp_base64_decoded(a: &str, b: &str) -> Ordering {
+    fn sextets(s: &str) -> impl Iterator<Item = u8> + '_ {
+        s.bytes().filter(|c| *c != b'=').map(|c| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        })
+    }
+    sextets(a).cmp(sextets(b))
 }
 
 fn strip_metadata(field: &arrow_schema::Field) -> arrow_schema::Field {
@@ -952,4 +1076,42 @@ fn average_value(
     S::Decimal256(Some(avg), *p, *s)
         .cast_to(target)
         .map_err(|e| ReduceError::Arrow(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmp_base64_decoded;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    #[test]
+    fn base64_order_is_decoded_byte_order() {
+        // Every pair over a set of byte strings with shared prefixes, all lengths mod 3, and
+        // every high/low bit pattern at the boundaries.
+        let mut values: Vec<Vec<u8>> = vec![vec![]];
+        for len in 1..=7usize {
+            for fill in [0x00u8, 0x01, 0x7f, 0x80, 0xfe, 0xff] {
+                values.push(vec![fill; len]);
+                let mut v = vec![0u8; len];
+                v[len - 1] = fill;
+                values.push(v);
+            }
+        }
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..400 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let len = (state % 9) as usize;
+            values.push((0..len).map(|i| (state >> (i * 7)) as u8).collect());
+        }
+        for a in &values {
+            for b in &values {
+                assert_eq!(
+                    cmp_base64_decoded(&STANDARD.encode(a), &STANDARD.encode(b)),
+                    a.cmp(b),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
 }

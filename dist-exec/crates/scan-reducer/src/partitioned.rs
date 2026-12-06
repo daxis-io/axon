@@ -99,7 +99,21 @@ impl PartitionReducer {
     /// Merges one task's slice of this partition now, entirely or not at all. Any error
     /// poisons the reducer.
     pub fn add_slice(&mut self, groups: Vec<GroupStateV2>) -> Result<(), ReduceError> {
-        match self.stage_slice(groups) {
+        let staged = self.stage_slice(groups);
+        self.apply(staged)
+    }
+
+    /// Merges one group now (a one-group slice, checked the same way); it must hash to this
+    /// partition. Any error poisons the reducer.
+    pub fn add(&mut self, group: GroupStateV2) -> Result<(), ReduceError> {
+        let staged = self
+            .check_slice(std::slice::from_ref(&group))
+            .and_then(|()| self.stage_checked(std::iter::once(group), 1));
+        self.apply(staged)
+    }
+
+    fn apply(&mut self, staged: Result<StagedSlice, ReduceError>) -> Result<(), ReduceError> {
+        match staged {
             Ok(staged) => {
                 self.commit_slice(staged);
                 Ok(())
@@ -111,19 +125,20 @@ impl PartitionReducer {
         }
     }
 
-    /// Merges one group now (a one-group slice); it must hash to this partition.
-    pub fn add(&mut self, group: GroupStateV2) -> Result<(), ReduceError> {
-        self.add_slice(vec![group])
-    }
-
-    /// Computes a slice's merge without applying it. Allocation-free checks run first, before
-    /// any key is hashed or any state is built: a slice with more groups than `max_groups`, or
-    /// whose distinct values (per group or in total) exceed `max_distinct_values`, is refused;
-    /// then a group of another partition is refused.
+    /// Computes a slice's merge without applying it (see [`Self::check_slice`]).
     pub(crate) fn stage_slice(
         &self,
         groups: Vec<GroupStateV2>,
     ) -> Result<StagedSlice, ReduceError> {
+        self.check_slice(&groups)?;
+        let count = groups.len() as u64;
+        self.stage_checked(groups, count)
+    }
+
+    /// Allocation-free checks that run before any key is hashed or any state is built: a slice
+    /// with more groups than `max_groups`, or whose distinct values (per group or in total)
+    /// exceed `max_distinct_values`, is refused; then a group of another partition is refused.
+    fn check_slice(&self, groups: &[GroupStateV2]) -> Result<(), ReduceError> {
         if self.poisoned {
             return Err(ReduceError::PreviousFailure);
         }
@@ -131,14 +146,14 @@ impl PartitionReducer {
             return Err(ReduceError::GroupLimit);
         }
         let mut distinct = 0u64;
-        for group in &groups {
+        for group in groups {
             let own = distinct_total(group);
             distinct = distinct.saturating_add(own);
             if own > self.limits.max_distinct_values || distinct > self.limits.max_distinct_values {
                 return Err(ReduceError::DistinctLimit);
             }
         }
-        for group in &groups {
+        for group in groups {
             let expected = partition_of(&group.keys, self.num_partitions);
             if expected != self.partition {
                 return Err(ReduceError::WrongPartition {
@@ -147,7 +162,14 @@ impl PartitionReducer {
                 });
             }
         }
-        let input_groups = groups.len() as u64;
+        Ok(())
+    }
+
+    fn stage_checked(
+        &self,
+        groups: impl IntoIterator<Item = GroupStateV2>,
+        input_groups: u64,
+    ) -> Result<StagedSlice, ReduceError> {
         Ok(StagedSlice {
             groups: self.groups.stage(groups)?,
             input_groups,
@@ -292,9 +314,7 @@ impl PartitionLedger {
             return Err(ReduceError::PreviousFailure);
         }
         self.precheck(&result)?;
-        let task_id = result.task_id.clone();
-        self.tasks.add(result)?;
-        let Some(payload) = self.tasks.take_payload(&task_id) else {
+        let Some(payload) = self.tasks.add_and_release(result)? else {
             return Ok(Vec::new()); // An identical delivery of an already released task.
         };
         let LeafPayloadV2::PartitionedAggregates {

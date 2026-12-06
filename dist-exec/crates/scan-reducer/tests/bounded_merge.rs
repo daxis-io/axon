@@ -19,6 +19,14 @@ thread_local! {
     static TRACKING: Cell<bool> = const { Cell::new(false) };
     static LIVE: Cell<isize> = const { Cell::new(0) };
     static PEAK: Cell<isize> = const { Cell::new(0) };
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
+}
+
+/// The largest single allocation (or reallocation target) while tracking.
+fn record_size(size: usize) {
+    if TRACKING.with(Cell::get) {
+        LARGEST.with(|l| l.set(l.get().max(size)));
+    }
 }
 
 fn record(delta: isize) {
@@ -33,6 +41,7 @@ fn record(delta: isize) {
 
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record_size(layout.size());
         record(layout.size() as isize);
         unsafe { System.alloc(layout) }
     }
@@ -41,6 +50,7 @@ unsafe impl GlobalAlloc for Counting {
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        record_size(new_size);
         record(new_size as isize - layout.size() as isize);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -51,12 +61,23 @@ static ALLOCATOR: Counting = Counting;
 
 /// Peak bytes allocated (net of frees) by `f` on this thread.
 fn peak_allocation<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let (out, peak, _) = allocations(f);
+    (out, peak)
+}
+
+/// Peak net bytes and the largest single allocation made by `f` on this thread.
+fn allocations<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
     LIVE.with(|l| l.set(0));
     PEAK.with(|p| p.set(0));
+    LARGEST.with(|l| l.set(0));
     TRACKING.with(|t| t.set(true));
     let out = f();
     TRACKING.with(|t| t.set(false));
-    (out, PEAK.with(Cell::get).max(0) as usize)
+    (
+        out,
+        PEAK.with(Cell::get).max(0) as usize,
+        LARGEST.with(Cell::get),
+    )
 }
 
 fn group(values: impl Iterator<Item = i64>) -> GroupStateV2 {
@@ -374,4 +395,357 @@ fn partition_of_a_wide_key_allocates_nothing() {
     // Streaming hashes exactly the canonical encoding.
     assert_eq!(hash, expected);
     assert_eq!(u64::from(partition), expected % 64);
+}
+
+/// A one-key group: `key` as a `width`-byte Utf8 key, a count, and a distinct set.
+fn wide_group(key: &str, width: usize, values: Vec<ScalarV1>) -> GroupStateV2 {
+    GroupStateV2 {
+        keys: vec![ScalarV1::Utf8(format!("{key}{}", "w".repeat(width)))],
+        states: vec![AggStateV2::Count(1), AggStateV2::CountDistinct { values }],
+    }
+}
+
+#[test]
+fn a_new_wide_key_at_the_group_cap_is_refused_before_its_key_is_materialized() {
+    // A group reducer at max_groups = 2.
+    let mut r = GroupReducerV2::new(2, 100);
+    r.add(wide_group("a", 16, vec![])).unwrap();
+    r.add(wide_group("b", 16, vec![])).unwrap();
+    // A new 1 MiB key whose distinct set also carries two 256 KiB strings: refused without
+    // encoding the key or validating the set into buffers.
+    let big = |c: &str| ScalarV1::Utf8(c.repeat(256 << 10));
+    let incoming = wide_group("c", 1 << 20, vec![big("x"), big("y")]);
+    let (outcome, peak) = peak_allocation(|| r.add(incoming));
+    eprintln!("new 1 MiB key at max_groups via GroupReducerV2::add: peak {peak} bytes");
+    assert!(
+        matches!(outcome, Err(ReduceError::GroupLimit)),
+        "{outcome:?}"
+    );
+    assert_eq!(peak, 0, "allocated {peak} bytes");
+    assert_eq!(r.len(), 2);
+    // An existing key at the cap still merges.
+    r.add(wide_group("a", 16, vec![])).unwrap();
+    assert_eq!(r.len(), 2);
+    let a = r
+        .into_groups()
+        .into_iter()
+        .find(|g| g.keys == wide_group("a", 16, vec![]).keys)
+        .unwrap();
+    assert_eq!(a.states[0], AggStateV2::Count(2));
+
+    // The same through a full partition's one-group add (it passes the whole-slice checks).
+    let n = 4;
+    let keys: Vec<String> = (0..)
+        .map(|i| format!("k{i}"))
+        .filter(|k| partition_of(&[ScalarV1::Utf8(format!("{k}{}", "w".repeat(16)))], n) == 0)
+        .take(2)
+        .collect();
+    let wide_key = (0..)
+        .map(|i| format!("z{i}"))
+        .find(|k| partition_of(&[ScalarV1::Utf8(format!("{k}{}", "w".repeat(1 << 20)))], n) == 0)
+        .unwrap();
+    let caps = ReducerLimits {
+        max_groups: 1,
+        max_distinct_values: 100,
+    };
+    let mut part = PartitionReducer::new(0, n, caps).unwrap();
+    part.add(wide_group(&keys[0], 16, vec![])).unwrap();
+    let incoming = wide_group(&wide_key, 1 << 20, vec![]);
+    let (outcome, peak) = peak_allocation(|| part.add(incoming));
+    eprintln!("new 1 MiB key at a full partition via PartitionReducer::add: peak {peak} bytes");
+    assert!(
+        matches!(outcome, Err(ReduceError::GroupLimit)),
+        "{outcome:?}"
+    );
+    assert_eq!(peak, 0, "allocated {peak} bytes");
+    let _ = &keys[1];
+}
+
+/// Full observable state of a group reducer.
+fn snapshot(r: GroupReducerV2) -> (usize, u64, u64, Vec<GroupStateV2>) {
+    (
+        r.len(),
+        r.distinct_values(),
+        r.state_bytes(),
+        r.into_groups(),
+    )
+}
+
+#[test]
+fn a_failed_merge_leaves_the_receiver_exactly_unchanged() {
+    let receiver = || {
+        let mut r = GroupReducerV2::new(2, 6);
+        r.add(keyed_group(1, 0..2)).unwrap();
+        r
+    };
+    // `other` merges into key 1, adds key 2 (fits) and key 3 (crosses max_groups = 2): whatever
+    // order its groups are visited in, the merge fails and changes nothing.
+    let mut other = GroupReducerV2::new(10, 100);
+    other.add(keyed_group(1, 0..4)).unwrap();
+    other.add(keyed_group(2, 0..1)).unwrap();
+    other.add(keyed_group(3, 0..1)).unwrap();
+    let mut r = receiver();
+    assert!(matches!(r.merge(other), Err(ReduceError::GroupLimit)));
+    assert_eq!(snapshot(r), snapshot(receiver()));
+    // Crossing the distinct cap (6) part way is the same.
+    let mut other = GroupReducerV2::new(10, 100);
+    other.add(keyed_group(1, 0..3)).unwrap();
+    other.add(keyed_group(2, 10..16)).unwrap();
+    let mut r = receiver();
+    assert!(matches!(r.merge(other), Err(ReduceError::DistinctLimit)));
+    assert_eq!(snapshot(r), snapshot(receiver()));
+    // A merge that fits applies entirely.
+    let mut other = GroupReducerV2::new(10, 100);
+    other.add(keyed_group(1, 0..3)).unwrap();
+    other.add(keyed_group(2, 10..12)).unwrap();
+    let mut r = receiver();
+    r.merge(other).unwrap();
+    let (len, distinct, _, groups) = snapshot(r);
+    assert_eq!((len, distinct), (2, 5));
+    assert_eq!(groups[0].keys, vec![ScalarV1::Int64(1)]);
+}
+
+#[test]
+fn v1_group_reducer_admits_and_merges_atomically_without_materializing_new_keys() {
+    use axon_scan_reducer::GroupReducer;
+    use axon_scan_task::{AggStateV1, GroupStateV1};
+    let v1 = |key: String, n: u64| GroupStateV1 {
+        keys: vec![ScalarV1::Utf8(key)],
+        states: vec![AggStateV1::Count(n)],
+    };
+    let mut r = GroupReducer::new(1);
+    r.add(v1("a".into(), 1)).unwrap();
+    let wide = v1("w".repeat(1 << 20), 1);
+    let (outcome, peak) = peak_allocation(|| r.add(wide));
+    eprintln!("new 1 MiB key at the limit via v1 GroupReducer::add: peak {peak} bytes");
+    assert!(matches!(outcome, Err(ReduceError::GroupLimit)));
+    assert_eq!(peak, 0, "allocated {peak} bytes");
+    // merge is all or nothing.
+    let mut other = GroupReducer::new(10);
+    other.add(v1("a".into(), 5)).unwrap();
+    other.add(v1("b".into(), 1)).unwrap();
+    assert!(matches!(r.merge(other), Err(ReduceError::GroupLimit)));
+    assert_eq!(r.into_groups(), vec![v1("a".into(), 1)]);
+}
+
+#[test]
+fn deliveries_are_admitted_without_copying_untrusted_ids() {
+    let n = 4;
+    let caps = ReducerLimits {
+        max_groups: 10,
+        max_distinct_values: 10,
+    };
+    // An unplanned 1 MiB task id and a foreign 1 MiB query id are rejected with the id
+    // truncated in the error, never copied in full.
+    let mut unplanned = partitioned("a", 0, n, vec![keyed_group(1, 0..2)]);
+    unplanned.task_id = "t".repeat(1 << 20);
+    let mut p = PartitionedReducer::new("q", ["a"], n, caps).unwrap();
+    let (outcome, peak) = peak_allocation(|| p.add(unplanned));
+    eprintln!("unplanned 1 MiB task id via PartitionedReducer::add: peak {peak} bytes");
+    assert!(
+        matches!(&outcome, Err(ReduceError::UnexpectedTask(id)) if id.len() == 128),
+        "{outcome:?}"
+    );
+    assert!(peak < 1 << 10, "allocated {peak} bytes");
+    let mut foreign = partitioned("a", 0, n, vec![keyed_group(1, 0..2)]);
+    foreign.query_id = "q".repeat(1 << 20);
+    let mut p = PartitionedReducer::new("q", ["a"], n, caps).unwrap();
+    let (outcome, peak) = peak_allocation(|| p.add(foreign));
+    assert!(matches!(outcome, Err(ReduceError::UnexpectedQuery(_))));
+    assert!(peak < 1 << 10, "allocated {peak} bytes");
+
+    // add_and_release: the first delivery is released, an identical one is deduplicated, a
+    // different one conflicts; a payload left pending by `add` is released by a matching
+    // delivery.
+    let first = partitioned("a", 0, n, vec![keyed_group(1, 0..2)]);
+    let mut r = Reducer::<LeafResultV2>::new("q", ["a", "b"]);
+    assert!(r.add_and_release(first.clone()).unwrap().is_some());
+    let mut retry = first.clone();
+    retry.attempt = 1;
+    assert!(r.add_and_release(retry).unwrap().is_none());
+    let pending = partitioned("b", 0, n, vec![keyed_group(2, 0..2)]);
+    r.add(pending.clone()).unwrap();
+    assert!(r.add_and_release(pending).unwrap().is_some());
+    assert!(r.finish().unwrap().is_empty(), "both released");
+    let mut r = Reducer::<LeafResultV2>::new("q", ["a"]);
+    r.add_and_release(first.clone()).unwrap();
+    let other = partitioned("a", 1, n, vec![keyed_group(1, 0..3)]);
+    assert!(matches!(
+        r.add_and_release(other),
+        Err(ReduceError::ConflictingAttempt(_))
+    ));
+    assert!(matches!(r.finish(), Err(ReduceError::PreviousFailure)));
+}
+
+#[test]
+fn merge_errors_do_not_depend_on_hash_order() {
+    use axon_scan_reducer::GroupReducer;
+    use axon_scan_task::{AggStateV1, GroupStateV1};
+    // The receiver is full (keys 1 and 3, max_groups = 2) and key 1's count is at u64::MAX.
+    // The source (keys 1 and 2) fits the cap on its own, but merging key 1 overflows and key 2
+    // is a new group at a full cap. Visiting in canonical key order, every run reports the
+    // overflow first, whatever the random hash keys.
+    let mut v2_errors = std::collections::BTreeSet::new();
+    let mut v1_errors = std::collections::BTreeSet::new();
+    for _ in 0..256 {
+        let count = |key: i64, n: u64| GroupStateV2 {
+            keys: vec![ScalarV1::Int64(key)],
+            states: vec![AggStateV2::Count(n)],
+        };
+        let mut receiver = GroupReducerV2::new(2, 10);
+        receiver.add(count(1, u64::MAX)).unwrap();
+        receiver.add(count(3, 1)).unwrap();
+        let mut other = GroupReducerV2::new(10, 10);
+        other.add(count(1, 1)).unwrap();
+        other.add(count(2, 1)).unwrap();
+        let error = receiver.merge(other).unwrap_err();
+        v2_errors.insert(format!("{error:?}"));
+        assert_eq!(
+            receiver.into_groups(),
+            vec![count(1, u64::MAX), count(3, 1)]
+        );
+
+        let count = |key: i64, n: u64| GroupStateV1 {
+            keys: vec![ScalarV1::Int64(key)],
+            states: vec![AggStateV1::Count(n)],
+        };
+        let mut receiver = GroupReducer::new(2);
+        receiver.add(count(1, u64::MAX)).unwrap();
+        receiver.add(count(3, 1)).unwrap();
+        let mut other = GroupReducer::new(10);
+        other.add(count(1, 1)).unwrap();
+        other.add(count(2, 1)).unwrap();
+        let error = receiver.merge(other).unwrap_err();
+        v1_errors.insert(format!("{error:?}"));
+        assert_eq!(
+            receiver.into_groups(),
+            vec![count(1, u64::MAX), count(3, 1)]
+        );
+    }
+    assert_eq!(
+        v2_errors.into_iter().collect::<Vec<_>>(),
+        ["ArithmeticOverflow"]
+    );
+    assert_eq!(
+        v1_errors.into_iter().collect::<Vec<_>>(),
+        ["ArithmeticOverflow"]
+    );
+}
+
+/// `values` as a canonical distinct set (sorted by canonical encoding).
+fn distinct_ints(values: impl Iterator<Item = i64>) -> Vec<ScalarV1> {
+    let AggStateV2::CountDistinct { values } = group(values).states.remove(0) else {
+        unreachable!()
+    };
+    values
+}
+
+#[test]
+fn every_admission_check_runs_before_any_state_is_merged() {
+    // An existing group holds 8 of 10 distinct values. The incoming group carries a 1 MiB
+    // binary MAX and 5 new distinct values (only 2 fit): DistinctLimit before the MAX is
+    // compared or any state is built, in either aggregate order.
+    let huge = ScalarV1::Binary("QUFB".repeat(1 << 18));
+    let small = ScalarV1::Binary("QUFB".into());
+    for distinct_first in [false, true] {
+        let make = |max: &ScalarV1, values: Vec<ScalarV1>| {
+            let mut states = vec![
+                AggStateV2::Max(Some(max.clone())),
+                AggStateV2::CountDistinct { values },
+            ];
+            if distinct_first {
+                states.reverse();
+            }
+            GroupStateV2 {
+                keys: vec![ScalarV1::Int64(7)],
+                states,
+            }
+        };
+        let receiver = || {
+            let mut r = GroupReducerV2::new(10, 10);
+            r.add(make(&small, distinct_ints(0..8))).unwrap();
+            r
+        };
+        let mut r = receiver();
+        let incoming = make(&huge, distinct_ints(100..105));
+        let (outcome, peak) = peak_allocation(|| r.add(incoming));
+        eprintln!(
+            "MAX(1 MiB binary) + over-budget COUNT(DISTINCT), distinct_first={distinct_first}: \
+             peak {peak} bytes"
+        );
+        assert!(
+            matches!(outcome, Err(ReduceError::DistinctLimit)),
+            "{outcome:?}"
+        );
+        assert_eq!(peak, 0, "allocated {peak} bytes");
+        assert_eq!(snapshot(r), snapshot(receiver()));
+    }
+}
+
+#[test]
+fn merges_bound_the_source_before_collecting_it() {
+    use axon_scan_reducer::GroupReducer;
+    use axon_scan_task::{AggStateV1, GroupStateV1};
+    // A 100,000-group source into a receiver capped at 1 group (and full): the union cannot be
+    // smaller than the source, so both merges refuse it before collecting or sorting anything.
+    let v2 = |key: i64, values: std::ops::Range<i64>| GroupStateV2 {
+        keys: vec![ScalarV1::Int64(key)],
+        states: vec![
+            AggStateV2::Count(1),
+            AggStateV2::CountDistinct {
+                values: distinct_ints(values),
+            },
+        ],
+    };
+    let receiver = || {
+        let mut r = GroupReducerV2::new(1, 1_000);
+        r.add(v2(-1, 0..1)).unwrap();
+        r
+    };
+    let mut other = GroupReducerV2::new(200_000, 1_000);
+    for key in 0..100_000 {
+        other.add(v2(key, 0..0)).unwrap();
+    }
+    let mut r = receiver();
+    let (outcome, peak, largest) = allocations(|| r.merge(other));
+    eprintln!("GroupReducerV2::merge of 100,000 groups into a 1-group cap: peak {peak} B, largest single allocation {largest} B");
+    assert!(
+        matches!(outcome, Err(ReduceError::GroupLimit)),
+        "{outcome:?}"
+    );
+    assert_eq!((peak, largest), (0, 0), "peak, largest single allocation");
+    assert_eq!(snapshot(r), snapshot(receiver()));
+    // The same for distinct values: a source holding more than the receiver's whole budget.
+    let mut other = GroupReducerV2::new(10, 10_000);
+    other.add(v2(-1, 0..5_000)).unwrap();
+    let mut r = receiver();
+    let (outcome, peak, largest) = allocations(|| r.merge(other));
+    eprintln!(
+        "GroupReducerV2::merge of 5,000 distinct values into a 1,000 budget: peak {peak} B, largest single allocation {largest} B"
+    );
+    assert!(
+        matches!(outcome, Err(ReduceError::DistinctLimit)),
+        "{outcome:?}"
+    );
+    assert_eq!((peak, largest), (0, 0), "peak, largest single allocation");
+    assert_eq!(snapshot(r), snapshot(receiver()));
+
+    let v1 = |key: i64| GroupStateV1 {
+        keys: vec![ScalarV1::Int64(key)],
+        states: vec![AggStateV1::Count(1)],
+    };
+    let mut other = GroupReducer::new(200_000);
+    for key in 0..100_000 {
+        other.add(v1(key)).unwrap();
+    }
+    let mut r = GroupReducer::new(1);
+    r.add(v1(-1)).unwrap();
+    let (outcome, peak, largest) = allocations(|| r.merge(other));
+    eprintln!("v1 GroupReducer::merge of 100,000 groups into a 1-group cap: peak {peak} B, largest single allocation {largest} B");
+    assert!(
+        matches!(outcome, Err(ReduceError::GroupLimit)),
+        "{outcome:?}"
+    );
+    assert_eq!((peak, largest), (0, 0), "peak, largest single allocation");
+    assert_eq!(r.into_groups(), vec![v1(-1)]);
 }

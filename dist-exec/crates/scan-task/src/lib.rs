@@ -532,14 +532,13 @@ pub(crate) fn validate_decimal128(
     precision: u8,
     scale: i8,
 ) -> Result<(), ValidationError> {
-    let parsed = value
-        .parse::<i128>()
-        .map_err(|_| ValidationError::InvalidDecimal)?;
-    if parsed.to_string() != value
+    // Canonical text that parses as an i128 is exactly what `i128::to_string` reproduces,
+    // checked without allocating.
+    if value.parse::<i128>().is_err()
         || !(1..=38).contains(&precision)
         || scale < 0
         || scale as u8 > precision
-        || value.trim_start_matches(['-', '+']).len() > usize::from(precision)
+        || !v2::canonical_integer_text(value, usize::from(precision))
     {
         return Err(ValidationError::InvalidDecimal);
     }
