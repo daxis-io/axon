@@ -202,6 +202,14 @@ def check(result, case, schema, traffic, out, mode):
             require(rejected_at_open, f"open succeeded before rejection: {error}")
         if case["expected_terminal"] == "execution_failed":
             require(re.search(r"sidecar|inline|checkpoint.*action", error, re.IGNORECASE), error)
+            if mode == "registered":
+                require(error.startswith("Error: open:"), f"expected facade open error: {error}")
+                require("inline" in error.lower() and "sidecar" in error.lower(), error)
+                require(table is None, "malformed checkpoint returned IPC")
+                require(
+                    all("/_delta_log/" in r["path"] for r in traffic),
+                    "malformed checkpoint reached a data object",
+                )
         require(any(r["method"] == "GET" for r in traffic), "no fixture requests")
         return
     require("error" not in result, result.get("error", ""))
@@ -234,7 +242,7 @@ def check(result, case, schema, traffic, out, mode):
     require(result["rows"] == case["expected_rows"], str(result["rows"]))
     data = [r for r in traffic if "/_delta_log/" not in r["path"] and r["method"] == "GET"]
     require(data and all(r["status"] == 206 and r["range"] for r in data), f"data GETs {data}")
-    require(any(0 < r["sent"] < r["size"] for r in data), "no strict data subrange")
+    require(all(0 < r["sent"] < r["size"] for r in data), f"expected strict data subranges: {data}")
     require(
         any(".checkpoint." in r["path"] and r["sent"] for r in traffic), "no checkpoint transfer"
     )

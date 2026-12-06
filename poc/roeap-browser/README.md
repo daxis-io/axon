@@ -1,10 +1,12 @@
 # Roeap delta-rs browser proof
 
+**Registered ordinary facade: 162/162 with the Daxis Kernel placement check.** Chromium, Firefox, and WebKit each passed 31 valid selections and 23 rejection controls. The sections below retain the original Roeap and null-mask-only baselines. [Semantic build, evidence and rerun](#v2-file-action-placement)
+
 This standalone Cargo workspace exercises two entry points in dedicated browser workers. The stock path calls Roeap's exported `WasmDeltaTable.open` and streams Arrow IPC through `WasmDeltaTable.query`. The registered path calls `deltalake::open_table` or `deltalake::open_table_with_version`, obtains `DeltaTable::table_provider().await`, downcasts that provider to core's `DeltaScanNext`, registers the same instance with DataFusion and executes the oracle SQL.
 
 The ordinary facade discovers stores by URL scheme. Its built-in factories cover `file` and `memory`; its default WASM `LogStore::engine` is a stub. The bare control exercises discovery with the actual HTTP URL. The registered path uses the existing public factory hooks for a logical `delta+http` URL. Its host adapter delegates storage methods to the default delta-rs log store and supplies Roeap's DataFusion kernel engine. The underlying `FetchObjectStore` uses the original HTTP origin. Each worker owns its registry and a single table. Core constructs its registry key by parsing the scheme followed by `://`. The URL parser requires a host for `http://`, while `delta+http://` is a valid key. [Core registry lookup](https://github.com/roeap/delta-rs/blob/a686c3be5720c036efb80dded5fdaa995ebaab0c/crates/core/src/logstore/mod.rs#L209-L215)
 
-Both paths prime the manifest's log objects into Roeap's `PrimedStore`. Requests for the checkpoint, sidecars, and JSON tail transfer whole objects. The HTTP range gate counts only GETs for ordinary data Parquet. Each successful case must use HTTP 206 for every data GET and transfer at least one proper subrange. The server records the request range, response range, status, object length, and bytes sent.
+Both paths prime the manifest's log objects into Roeap's `PrimedStore`. Requests for the checkpoint, sidecars, and JSON tail transfer whole objects. The HTTP range gate counts only GETs for ordinary data Parquet. Every data GET in a successful #148 selection must return HTTP 206 and a proper subrange of the Parquet object. The server records the request range, response range, status, object length, and bytes sent.
 
 ## Inputs and dependency identity
 
@@ -110,3 +112,54 @@ cargo +1.91.1 shared clippy --locked --features facade --lib --target wasm32-unk
 ```
 
 The browser tests used a same-origin loopback HTTP object server. Production deployment, authenticated cloud stores, performance and writes were outside this run.
+
+## V2 file-action placement
+
+The Delta V2 specification allows a checkpoint to embed its file actions or to reference sidecars containing them. A checkpoint that mixes the two layouts is invalid. In the #148 malformed Parquet fixture (SHA-256 `6974ea919ff58841bfdfc3f5b7232ce6255be20211f60d406373372fd06ec880`), PyArrow finds both the `add` and `sidecar` structs present at row index 1. Every `add.path` is null. The pristine fixture has the same null paths and sidecar, but every `add` parent is null. [Protocol](https://github.com/delta-io/delta/blob/4245faf6a2643a3212aa9ef5515319676ee2ff5d/PROTOCOL.md#v2-spec) · [Fixture mutation](https://github.com/daxis-io/axon/blob/8d52f15dfd303e1dec500afc5fd4d3cc29d414e2/apps/axon-web/tests/fixtures/canonical-checkpoint-v2-malformed-inline/malformation.json)
+
+The original Daxis browser branch tracked JSON add/remove object presence across lines. Its Parquet probe inspected the Arrow struct’s parent validity, rejected a present action with a null required path, and rejected any combination of inline file actions and sidecar references across batches. Its facade regression expected an error during open. [JSON probe](https://github.com/daxis-io/axon/blob/8d52f15dfd303e1dec500afc5fd4d3cc29d414e2/crates/wasm-datafusion-poc/src/canonical_checkpoint.rs#L543-L580) · [Parquet probe](https://github.com/daxis-io/axon/blob/8d52f15dfd303e1dec500afc5fd4d3cc29d414e2/crates/wasm-datafusion-poc/src/canonical_checkpoint.rs#L671-L735) · [Earlier facade test](https://github.com/daxis-io/axon/blob/8d52f15dfd303e1dec500afc5fd4d3cc29d414e2/crates/wasm-datafusion-poc/src/canonical_checkpoint.rs#L1700-L1737)
+
+The #148 Kernel pin dispatched sidecar probing to Axon’s storage adapter. Its separate ordinary replay reader projected only the sidecar column. This distinction is why switching to the ordinary Roeap reader lost the earlier adapter check. [Daxis task delegation](https://github.com/daxis-io/delta-kernel-rs/blob/f08a97442b4a67c9d9252d776cacc6bce1e50227/datafusion-executor/src/json_host.rs#L305-L319) · [Original Daxis Kernel reader](https://github.com/daxis-io/delta-kernel-rs/blob/f08a97442b4a67c9d9252d776cacc6bce1e50227/kernel/src/log_segment/mod.rs#L1176-L1208)
+
+The new rule lives in Kernel’s existing JSON/Parquet checkpoint sidecar discovery. Its single projection reads the sidecar and one leaf under each of `add` and `remove` to preserve both parent validity masks. Kernel evaluates the parents and remembers the presence of an inline action across batches. Detecting both layouts returns `InvalidCheckpoint` before opening a sidecar footer or evaluating a query. The browser transport still primes the manifest’s log objects, including the sidecar, before calling the ordinary facade; those HTTP transfers appear in the receipt.
+
+The semantic build pins Daxis Kernel `ce6b798ab6de5e508a219f44e4a9a26b59a61f94` on Roeap Kernel `2cf015496d437859e836aaffa39cc128507b5f52`, alongside the same null-mask-only delta-rs commit. Compared with that baseline lock, only the source locations of Kernel and its in-tree derive crate change. The browser consumer lock SHA-256 is `66cbc63e0aa77cced2aa4b64c0b369ed402ec6c31bc632d48d648086669973f3`. [Kernel review diff](https://github.com/daxis-io/delta-kernel-rs/pull/5/files)
+
+From the Axon worktree root, run the following with the matching wasm-bindgen CLI selected as above. Use a fresh browser output directory.
+
+```sh
+poc/roeap-browser/build.sh --semantic
+uv run --python 3.11 poc/roeap-browser/qualify.py --mode registered \
+  --pkg .proof/pkg-semantic --out .proof/run-registered-semantic
+(
+  cd .proof/daxis-kernel
+  cargo +1.91.1 shared test --locked -p delta_kernel --features arrow-58 --lib log_segment::tests -j 5
+  cargo +1.91.1 shared test --locked -p delta_kernel --features arrow-58 --test integration log::v2_checkpoints -j 5
+  cargo +1.91.1 shared clippy --locked -p delta_kernel --features arrow-58,default-engine-base,internal-api --lib -j 4 -- -D warnings
+)
+```
+
+The native log-segment run passed 158 cases, including four new mixed-placement cases spanning JSON reader batches. All four new cases failed when applied to the Roeap parent with the same native lock. That filter includes 21 pre-existing ignored cases. The native V2 integration run passed all 22 cases. Native Clippy passed with the internal API feature used by delta-rs, as did Clippy for the WASM consumer. A standalone strict Clippy probe without `internal-api` produced the same 49 diagnostics on the parent and the change. The native lock disambiguates the existing `syn 2.0.117` dependency of `async-stream-impl` for Cargo 1.91.1; all native package versions and checksums are preserved.
+
+| Registered ordinary facade | Chromium 143.0.7499.4 | Firefox 144.0.2 | WebKit 26.0 |
+| --- | ---: | ---: | ---: |
+| Valid selections, independently decoded | 31/31 | 31/31 | 31/31 |
+| Missing/corrupt object controls | 22/22 | 22/22 | 22/22 |
+| Malformed V2 rejection during open | 1/1 | 1/1 | 1/1 |
+
+All three malformed receipts returned `Error: open: Kernel error: Invalid Checkpoint: V2 checkpoint contains both inline file actions and sidecar references`. Each server saw exactly three requests: a 404 for the absent hint and two HTTP 200 log transfers (40,563-byte checkpoint and 12,588-byte sidecar). There were zero table-data requests and zero IPC bytes. The earlier null-mask-only build had returned five rows from those same objects.
+
+All 93 valid selections returned core’s `deltalake_core::delta_datafusion::table_provider::next::DeltaScan`. For each selection and browser, both the IPC SHA-256 and the multiset of data GETs matched the null-mask-only baseline, including path, request/response ranges, status, object length and bytes sent. All 1,596 data GETs were strict HTTP 206 subranges. The exact-version-6 result retained IPC SHA-256 `30c48459e4ff0ba521b3648edc14b533d91299ed6c3fbb0d1f30279069e470fd`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| Browser-loaded registered module, `.proof/pkg-semantic/proof_bg.wasm`, 123,235,921 bytes | `a945559c7176b4e6d97c54bad7e3eee442d699c9e7844229a2f5a843727013bf` |
+| Raw release cdylib, `.proof/target/wasm32-unknown-unknown/release/roeap_browser_semantic.wasm` | `a6143d2f00e8c6c99e67df1b22bba0bc010c2ff81c0d01cb6b9f79c3a37ab869` |
+| [Semantic receipts, native results and 93 Arrow streams](evidence/kernel-semantic-browser.tar.gz) | `d874033d7b80a0cccdd44f9d3ec96ad4af932bedc6797842dcbb35b5626a053d` |
+
+```sh
+tar -xOzf poc/roeap-browser/evidence/kernel-semantic-browser.tar.gz registered-semantic/cases.jsonl |
+  jq 'select(.case == "malformed-inline") | {browser, result, network}'
+```
+
+The semantic rerun covers the registered ordinary facade. The stock binding's recorded gate at the null-mask-only pin remains 50/54 per browser. The build linked the optional stock binding at the semantic pin, and its behavior at that pin is untested.

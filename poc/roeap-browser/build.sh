@@ -14,36 +14,55 @@ git -C "$root" archive "$fixture_rev" apps/axon-web/tests/fixtures | tar -x -C "
 cli=${WASM_BINDGEN:-wasm-bindgen}
 test "$("$cli" --version)" = "wasm-bindgen 0.2.126"
 
-suffix=
-lib=roeap_browser_proof
-if [[ $# == 1 && $1 == --fixed ]]; then
-    suffix=-fixed
-    lib=roeap_browser_fixed
-    fork="$proof/daxis-delta-rs"
-    rev=fb524abf2c71227186560ea022fff78cc297c618
-    if [[ ! -e "$fork" ]]; then
-        git init --quiet "$fork"
-        git -C "$fork" fetch --no-tags --depth 1 https://github.com/daxis-io/delta-rs.git "$rev"
-        git -C "$fork" checkout --quiet --detach FETCH_HEAD
+checkout_fork() {
+    local repo=$1 dest=$2 rev=$3
+    if [[ ! -e "$dest" ]]; then
+        git init --quiet "$dest"
+        git -C "$dest" fetch --no-tags --depth 1 "https://github.com/daxis-io/$repo.git" "$rev"
+        git -C "$dest" checkout --quiet --detach FETCH_HEAD
     fi
-    if [[ $(git -C "$fork" rev-parse HEAD) != "$rev" || -n $(git -C "$fork" status --porcelain) ]]; then
-        echo "Expected a clean Daxis delta-rs checkout at $rev in $fork" >&2
+    if [[ $(git -C "$dest" rev-parse HEAD) != "$rev" || -n $(git -C "$dest" status --porcelain) ]]; then
+        echo "Expected a clean $repo checkout at $rev in $dest" >&2
         exit 1
     fi
-    mkdir -p "$proof/trial"
-    cp -pR Cargo.lock .cargo src "$proof/trial/"
-    # Cargo gives a root cdylib an unhashed name. Keep both variants in the shared release target.
-    awk -v lib="$lib" '{print} $0 == "[lib]" {printf "name = \"%s\"\n", lib}' Cargo.toml > "$proof/trial/Cargo.toml"
-    cd "$proof/trial"
+}
+
+suffix=
+lib=roeap_browser_proof
+if [[ $# == 1 && ( $1 == --fixed || $1 == --semantic ) ]]; then
+    checkout_fork delta-rs "$proof/daxis-delta-rs" fb524abf2c71227186560ea022fff78cc297c618
+    suffix=-fixed
+    lib=roeap_browser_fixed
+    consumer="$proof/trial"
+    lock=135e19c13c6204a06aa165f739a2945bf5056625d18b546d9b8cb0492ad14a7e
+    if [[ $1 == --semantic ]]; then
+        checkout_fork delta-kernel-rs "$proof/daxis-kernel" ce6b798ab6de5e508a219f44e4a9a26b59a61f94
+        suffix=-semantic
+        lib=roeap_browser_semantic
+        consumer="$proof/semantic-trial"
+        lock=66cbc63e0aa77cced2aa4b64c0b369ed402ec6c31bc632d48d648086669973f3
+    fi
+    mkdir -p "$consumer"
+    cp -pR Cargo.lock .cargo src "$consumer/"
+    # Cargo gives a root cdylib an unhashed name. Keep the variants in the same release target.
+    awk -v lib="$lib" '{print} $0 == "[lib]" {printf "name = \"%s\"\n", lib}' Cargo.toml > "$consumer/Cargo.toml"
+    cd "$consumer"
     cat >> Cargo.toml <<'PATCH'
 
 [patch."https://github.com/roeap/delta-rs"]
 deltalake-core = { path = "../daxis-delta-rs/crates/core" }
 PATCH
+    if [[ $1 == --semantic ]]; then
+        cat >> Cargo.toml <<'PATCH'
+
+[patch."https://github.com/roeap/delta-kernel-rs"]
+delta_kernel = { path = "../daxis-kernel/kernel" }
+PATCH
+    fi
     cargo "+$toolchain" tree --features facade --target "$target" > /dev/null
-    echo '135e19c13c6204a06aa165f739a2945bf5056625d18b546d9b8cb0492ad14a7e  Cargo.lock' | shasum -a 256 -c -
+    echo "$lock  Cargo.lock" | shasum -a 256 -c -
 elif [[ $# != 0 ]]; then
-    echo "Usage: $0 [--fixed]" >&2
+    echo "Usage: $0 [--fixed | --semantic]" >&2
     exit 2
 fi
 
