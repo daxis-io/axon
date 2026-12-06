@@ -1898,3 +1898,46 @@ async fn a_corrupt_manifest_in_the_skew_histogram_fails_typed() {
     assert_not_published(&out, &root, "hist-corrupt").await;
     assert_join_stage_absent(&out, &root, "hist-corrupt").await;
 }
+
+/// C2: a stage's seal is read back right after it is persisted (its totals, before anything
+/// reads the stage); a seal that fails its checksum there is the typed `Corrupt` a consumer's
+/// read of it would be, on the broadcast route's build and on the hash route's exchanges and
+/// join stage alike, and nothing is published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupt_seal_on_its_first_read_is_typed_corrupt() {
+    let ((_l, left), (_r, right)) = many_to_many_tables();
+    for (label, route, stage) in [
+        ("seal-broadcast", JoinRoute::Broadcast, "broadcast"),
+        ("seal-left", JoinRoute::Hash, "left"),
+        ("seal-join", JoinRoute::Hash, "join"),
+    ] {
+        let mut spec = spec_for(label, 8, &["k"], &["k"], &MANY_NAMES);
+        spec.route = route;
+        let options = JoinOptions {
+            faults: JoinFaults {
+                corrupt_seal: Some(stage.into()),
+                ..JoinFaults::default()
+            },
+            ..JoinOptions::default()
+        };
+        let out = output();
+        let err = run_route(
+            input(&left, request(label, &["k", "a"])),
+            input(&right, request(label, &["k", "b"])),
+            spec,
+            options,
+            &out,
+        )
+        .await
+        .err()
+        .expect("the corrupt seal fails closed");
+        eprintln!("{label}: {err}");
+        assert_eq!(err.task_kind(), Some(&LeafErrorKindV1::Corrupt), "{err}");
+        match &err {
+            JoinRunError::Task { stage: s, .. } => assert_eq!(s, stage),
+            other => panic!("{other}"),
+        }
+        assert!(err.to_string().contains("SHA-256"), "{err}");
+        assert_not_published(&out, &format!("{AUTHORIZED}{label}/"), label).await;
+    }
+}

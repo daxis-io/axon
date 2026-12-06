@@ -125,6 +125,9 @@ pub struct JoinFaults {
     /// After both exchanges are sealed, flip one byte of the left exchange's first winner's
     /// receipt: the skew histogram, which walks every receipt, must fail closed (`Corrupt`).
     pub corrupt_left_receipt: bool,
+    /// Flip one byte of this stage's seal right after it is sealed, before its first read
+    /// (any route's stage: `broadcast`, `left`, `right`, `join`).
+    pub corrupt_seal: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -862,11 +865,21 @@ impl Run<'_> {
             .seal(self.execution_id, stage_id)
             .await
             .map_err(JoinRunError::Commit)?;
+        if self.options.faults.corrupt_seal.as_deref() == Some(stage_id) {
+            self.flip_byte(&seal.key).await?;
+        }
+        // The seal's first read after it is persisted keeps the failure's kind: a seal that
+        // fails its checksum is a typed `Corrupt`, as a consumer's read of it would be.
         let (totals, winners) = self
             .stages
-            .sealed_totals(self.output, &seal)
+            .sealed_totals_typed(self.output, &seal)
             .await
-            .map_err(JoinRunError::Commit)?;
+            .map_err(|e| JoinRunError::Task {
+                stage: stage_id.into(),
+                task_id: "*".into(),
+                kind: e.kind,
+                message: e.message,
+            })?;
         summary.accepted = winners;
         summary.parts = totals.parts;
         summary.rows = totals.rows;
