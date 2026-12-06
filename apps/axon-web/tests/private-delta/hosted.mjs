@@ -1,13 +1,14 @@
 import { chromium, firefox, webkit } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import assert from 'node:assert/strict';
 import { FACADE_MODULE } from '../../src/services/facade-assets.ts';
 import { phaseEvidence, stagingCommand } from './staging-evidence.mjs';
 import { exerciseEditor } from './editor-flow.mjs';
 import {
+  fixtureRevision,
   targetOrigin,
   qualificationTarget,
   verifyBuild,
@@ -17,7 +18,6 @@ import {
   browserProxyOptions,
 } from './hosted-origin.mjs';
 
-const fixtureRevision = '8d52f15dfd303e1dec500afc5fd4d3cc29d414e2';
 const engines = { chromium, firefox, webkit };
 let stage = 'configuration';
 
@@ -107,9 +107,16 @@ async function main() {
   );
   const base = targetOrigin(process.env.PLAYWRIGHT_BASE_URL);
   const stagingTestBroker = process.argv[2] === '--staging-test-broker';
-  const { mode, authorities } = qualificationTarget(base, stagingTestBroker);
-  const local = mode === 'loopback-runner-validation';
   const fullName = process.env.AXON_PRIVATE_TABLE;
+  const { mode, authorities, stagingVerification } = qualificationTarget(
+    base,
+    stagingTestBroker && {
+      bytes: readFileSync(process.env.AXON_STAGING_VERIFICATION_FILE),
+      sha256: process.env.AXON_STAGING_VERIFICATION_SHA256,
+      fullName,
+    },
+  );
+  const local = mode === 'loopback-runner-validation';
   assert(/^[a-z_]\w*\.[a-z_]\w*\.[a-z_]\w*$/i.test(fullName));
   const names = process.argv.slice(stagingTestBroker ? 3 : 2);
   assert(names.length <= 1 && names.every((name) => Object.hasOwn(engines, name)));
@@ -127,7 +134,13 @@ async function main() {
       control,
       input,
       stagingTestBroker
-        ? { ...childEnv, AXON_PRIVATE_SESSION_FILE: process.env.AXON_PRIVATE_SESSION_FILE }
+        ? {
+            ...childEnv,
+            AXON_PRIVATE_SESSION_FILE: process.env.AXON_PRIVATE_SESSION_FILE,
+            ...(process.env.AXON_STAGING_OPERATOR_DIR && {
+              AXON_STAGING_OPERATOR_DIR: process.env.AXON_STAGING_OPERATOR_DIR,
+            }),
+          }
         : undefined,
     );
   stage = 'served build identity (before project session)';
@@ -276,6 +289,7 @@ async function main() {
           browser: name,
           browserVersion: browser.version(),
           identity,
+          stagingVerification,
           fixtureRevision,
           anonymousBrokerStatus: anonymous.status,
           authority: grant.policyAuthority.authority,

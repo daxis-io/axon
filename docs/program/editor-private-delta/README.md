@@ -166,6 +166,25 @@ npm run test:browser:private-delta:hosted -- chromium
 4. If static assets also require deployment protection, supply a separate outer-access cookie file of the same format via `AXON_DEPLOYMENT_COOKIE_FILE`, or provide `VERCEL_AUTOMATION_BYPASS_SECRET` in the runner environment for Vercel protection. Outer access must permit build inspection and leave the private broker closed without the project session. Vercel's header is used for direct same-origin probes and exchanged for a browser cookie without following the redirect. Browser traffic uses an exact-host-and-port TLS tunnel allowlist so workers retain the native HTTP cache. [Vercel automation bypass](https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/protection-bypass-automation)
 5. For controlled renewal or service measurements, supply the **absolute executable path** of the staging owner's adapter in `AXON_PRIVATE_CONTROL`. The runner works without an adapter and marks these gates unavailable.
 
+### Hosted staging test-broker mode
+
+The ordinary hosted gate requires a Unity Catalog or Delta Sharing plan. The explicit `--staging-test-broker` trial requires `mock_broker` and classifies its receipts as `hosted-staging-test-broker`. Those receipts qualify the protected preview and private storage with the first-party staging broker. Unity Catalog, Delta Sharing and production identity conformance require separate runs.
+
+The operator supplies the exact immutable preview origin, a successfully completed staging verifier receipt and its independently confirmed SHA-256. The runner checks the receipt digest, exact origin, staging project/team hostname, broker revision, authority, fixture, table and pinned app manifest before reading either cookie file. The verifier attests the broker revision at that immutable origin. The browser runner independently checks the served bytes, anonymous broker denial and the actual signed-in plan. This mode requires deployment cookies, a scoped project session and the one-shot renewal adapter. The approved and denied Runs must both return correlated broker evidence.
+
+From `apps/axon-web`, use Node 25.4.0 and the operator-supplied inputs below. Omit a browser argument for a serial run in all three engines. Set the receipt digest from the verified operator handoff. If the corrected adapter uses a separate operator directory, pass its `AXON_STAGING_OPERATOR_DIR` explicitly to `env`. Only the control subprocess receives that setting.
+
+```sh
+env -i HOME="$HOME" PATH="$NODE_BIN:$HOME/.local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  TMPDIR="$TMPDIR" UV_OFFLINE=1 PLAYWRIGHT_BASE_URL="$VERIFIED_PREVIEW_ORIGIN" \
+  AXON_PRIVATE_TABLE=axon_staging.analytics.orders \
+  AXON_STAGING_VERIFICATION_FILE="$VERIFICATION_FILE" \
+  AXON_STAGING_VERIFICATION_SHA256="$VERIFIED_RECEIPT_SHA256" \
+  AXON_DEPLOYMENT_COOKIE_FILE="$DEPLOYMENT_COOKIE_FILE" \
+  AXON_PRIVATE_SESSION_FILE="$PROJECT_SESSION_FILE" AXON_PRIVATE_CONTROL="$CONTROL_ADAPTER" \
+  AXON_RECEIPTS="$PRIVATE_OUTPUT_DIR" "$NODE_BIN/node" tests/private-delta/hosted.mjs --staging-test-broker
+```
+
 ### Control and evidence contract
 
 The executable reads one JSON object on stdin per invocation. All calls include `origin` and `fullName`. It has 30 seconds to act or return evidence. A nonzero exit fails the run. The runner captures both output streams and writes only allowlisted fields to receipts. The adapter obtains its own staging control and log access.

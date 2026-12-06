@@ -8,6 +8,7 @@ import { connect } from 'node:net';
 import { once } from 'node:events';
 import { FACADE_MODULE } from '../../src/services/facade-assets.ts';
 
+export const fixtureRevision = '8d52f15dfd303e1dec500afc5fd4d3cc29d414e2';
 export const validationHost = 'private-editor.test';
 const manifestSha256 = 'ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a';
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -27,11 +28,30 @@ export function targetOrigin(input) {
   return url.origin;
 }
 
-// This deployment serves the pinned app over private S3 with a first-party test broker.
-export function qualificationTarget(origin, stagingTestBroker) {
-  if (stagingTestBroker) {
-    assert.equal(origin, 'https://axon-private-editor-staging-msitlguas-daxis-tech.vercel.app');
-    return { mode: 'hosted-staging-test-broker', authorities: ['mock_broker'] };
+// The operator pins a verifier receipt independently of the host being tested.
+export function qualificationTarget(origin, staging) {
+  if (staging) {
+    const { bytes, sha256, fullName } = staging;
+    assert.match(
+      origin,
+      /^https:\/\/axon-private-editor-staging-[a-z0-9]{9}-daxis-tech\.vercel\.app$/,
+    );
+    assert.equal(digest(bytes), sha256);
+    const receipt = JSON.parse(bytes);
+    assert.equal(receipt.schema, 'axon.private-editor-staging-verification.v1');
+    assert.equal(receipt.origin, origin);
+    assert.equal(receipt.deployment.authority, 'mock_broker');
+    assert.match(receipt.deployment.stagingCommit, /^[0-9a-f]{40}$/);
+    // The first staging deployment was withdrawn pending a broker correction.
+    assert.notEqual(receipt.deployment.stagingCommit, '622e1b57b99ceee0789996fe9d52322af79db92e');
+    assert.equal(receipt.build.manifestSha256, manifestSha256);
+    assert.equal(receipt.fixtureRevision, fixtureRevision);
+    assert.equal(receipt.fullName, fullName);
+    return {
+      mode: 'hosted-staging-test-broker',
+      authorities: ['mock_broker'],
+      stagingVerification: { sha256, stagingCommit: receipt.deployment.stagingCommit },
+    };
   }
   const authorities = ['unity_catalog', 'delta_sharing'];
   if (new URL(origin).hostname === validationHost)
