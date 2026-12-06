@@ -330,7 +330,8 @@ pub(crate) fn missing_nested_bytes(
                 }
                 _ => return 0,
             };
-            missing_nested_bytes(values.as_ref(), pa.element_type(), la.element_type(), mode)
+            rebased_offsets_bytes(array)
+                + missing_nested_bytes(values.as_ref(), pa.element_type(), la.element_type(), mode)
         }
         (DataType::Map(pm), DataType::Map(lm)) => {
             let Some(map) = array.as_any().downcast_ref::<MapArray>() else {
@@ -340,11 +341,52 @@ pub(crate) fn missing_nested_bytes(
             let (start, end) = (o[0] as usize, o[map.len()] as usize);
             let keys = map.keys().slice(start, end - start);
             let values = map.values().slice(start, end - start);
-            missing_nested_bytes(keys.as_ref(), pm.key_type(), lm.key_type(), mode)
+            rebased_offsets_bytes(array)
+                + missing_nested_bytes(keys.as_ref(), pm.key_type(), lm.key_type(), mode)
                 + missing_nested_bytes(values.as_ref(), pm.value_type(), lm.value_type(), mode)
         }
         _ => 0,
     }
+}
+
+/// The offsets a sliced list or map gets rebased into when [`conform`] rebuilds only its
+/// visible elements (`LargeList` is first cast to `List`, which builds new offsets too).
+fn rebased_offsets_bytes(array: &dyn Array) -> u64 {
+    let rebased = match array.data_type() {
+        ArrowType::List(_) => {
+            arrow_array::cast::AsArray::as_list::<i32>(array).value_offsets()[0] != 0
+        }
+        ArrowType::Map(_, _) => arrow_array::cast::AsArray::as_map(array).value_offsets()[0] != 0,
+        ArrowType::LargeList(_) => true,
+        _ => false,
+    };
+    if rebased {
+        (array.len() as u64 + 1) * 4 + 64
+    } else {
+        0
+    }
+}
+
+/// The offsets and the visible elements of a list or map whose child (`values`) may extend
+/// beyond what its offsets reference (a slice keeps its parent's whole child): the child is
+/// sliced to the referenced range (no copy) and, when that range does not start at 0, the
+/// offsets are rebased onto it (`(len + 1) * 4` bytes, charged by
+/// [`missing_nested_bytes`]).
+fn visible_elements(
+    offsets: &arrow_buffer::OffsetBuffer<i32>,
+    values: &ArrayRef,
+) -> (arrow_buffer::OffsetBuffer<i32>, ArrayRef) {
+    // An offset buffer always holds at least one offset.
+    let (start, end) = (offsets[0], offsets[offsets.len() - 1]);
+    let visible = values.slice(start as usize, (end - start) as usize);
+    if start == 0 {
+        return (offsets.clone(), visible);
+    }
+    let rebased: Vec<i32> = offsets.iter().map(|o| o - start).collect();
+    (
+        arrow_buffer::OffsetBuffer::new(arrow_buffer::ScalarBuffer::from(rebased)),
+        visible,
+    )
 }
 
 /// Converts a decoded physical array into the logical type: renames nested fields to logical
@@ -412,20 +454,17 @@ pub(crate) fn conform(
                     &arrow_type(logical).unwrap_or(ArrowType::Null),
                 )
             })?;
-            let values = conform(
-                list.values().clone(),
-                pa.element_type(),
-                la.element_type(),
-                mode,
-            )?;
+            // Only the visible elements are rebuilt: a sliced list keeps its parent's whole
+            // child array.
+            let (offsets, visible) = visible_elements(list.offsets(), list.values());
+            let values = conform(visible, pa.element_type(), la.element_type(), mode)?;
             let field = Arc::new(Field::new(
                 LIST_ITEM,
                 values.data_type().clone(),
                 la.contains_null(),
             ));
-            let out =
-                ListArray::try_new(field, list.offsets().clone(), values, list.nulls().cloned())
-                    .map_err(|e| LeafError::corrupt(format!("list column: {e}")))?;
+            let out = ListArray::try_new(field, offsets, values, list.nulls().cloned())
+                .map_err(|e| LeafError::corrupt(format!("list column: {e}")))?;
             Ok(Arc::new(out))
         }
         (DataType::Map(pm), DataType::Map(lm)) => {
@@ -435,8 +474,11 @@ pub(crate) fn conform(
                     &arrow_type(logical).unwrap_or(ArrowType::Null),
                 )
             })?;
-            let keys = conform(map.keys().clone(), pm.key_type(), lm.key_type(), mode)?;
-            let values = conform(map.values().clone(), pm.value_type(), lm.value_type(), mode)?;
+            // Only the visible entries are rebuilt (see the list case).
+            let (offsets, keys) = visible_elements(map.offsets(), map.keys());
+            let (_, values) = visible_elements(map.offsets(), map.values());
+            let keys = conform(keys, pm.key_type(), lm.key_type(), mode)?;
+            let values = conform(values, pm.value_type(), lm.value_type(), mode)?;
             let entry_fields = Fields::from(vec![
                 Field::new("key", keys.data_type().clone(), false),
                 Field::new(
@@ -452,14 +494,8 @@ pub(crate) fn conform(
                 ArrowType::Struct(entry_fields),
                 false,
             ));
-            let out = MapArray::try_new(
-                field,
-                map.offsets().clone(),
-                entries,
-                map.nulls().cloned(),
-                false,
-            )
-            .map_err(|e| LeafError::corrupt(format!("map column: {e}")))?;
+            let out = MapArray::try_new(field, offsets, entries, map.nulls().cloned(), false)
+                .map_err(|e| LeafError::corrupt(format!("map column: {e}")))?;
             Ok(Arc::new(out))
         }
         (DataType::Primitive(_), DataType::Primitive(_)) => {

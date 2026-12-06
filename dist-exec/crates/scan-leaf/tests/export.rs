@@ -1047,3 +1047,24 @@ fn nested_fields_added_after_a_file_was_written_export_in_ranges() {
     let scan = outcome.metrics.scan.unwrap();
     assert!(scan.peak_buffered_bytes <= 16 << 20);
 }
+
+#[test]
+fn nested_fields_added_to_list_elements_rebuild_only_visible_elements() {
+    // 1,024 lists of 32 structs that gained 128 nullable longs: decoded batches are split into
+    // ranges (slices whose child array extends beyond what they reference), and each range
+    // rebuilds only its own elements.
+    let dir = list_evolved_table("export-list-evolved", 1_024, 32, 128);
+    let io = memory_reader(&dir);
+    let (task, kernel) = table_task(&dir, &["id", "l"]);
+    let store = new_store();
+    let mut scan = v2(&task);
+    scan.limits.max_buffered_bytes = 4 << 20;
+    let outcome = export(
+        &envelope(scan, sink(PartitioningSpecV3::single()), "inv-1"),
+        &io,
+        &store,
+    );
+    let (_, batches) = read_back(&store, &receipt(&outcome));
+    assert_same_rows(&batches, &kernel.rows);
+    assert!(outcome.metrics.scan.unwrap().peak_buffered_bytes <= 4 << 20);
+}
