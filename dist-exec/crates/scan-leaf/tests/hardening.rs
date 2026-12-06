@@ -1995,12 +1995,7 @@ fn footer_larger_than_the_speculative_suffix_falls_back_to_one_exact_read() {
     let reader = memory_reader(&dir);
     let e = err(&run(&t, &reader)).clone();
     assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{}", e.message);
-    assert_eq!(
-        reader
-            .requests()
-            .into_iter()
-            .map(|(_, r)| r)
-            .collect::<Vec<_>>(),
-        [size - prefetch..size]
-    );
+    let reads: Vec<_> = reader.requests().into_iter().map(|(_, r)| r).collect();
+    assert_eq!(reads.len(), 1, "only the speculative suffix: {reads:?}");
+    assert_eq!(reads[0], size - prefetch..size);
 }
