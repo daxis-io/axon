@@ -1098,8 +1098,8 @@ test('both query overloads preserve positional values and reject malformed param
   await expect(client.query('events', request, { parameters })).rejects.toMatchObject({
     queryError: { code: 'invalid_request' },
   });
-  // @ts-expect-error exercise an unsupported JSON tag
   await expect(
+    // @ts-expect-error exercise an unsupported JSON tag
     client.query('events', { ...request, parameters: [{ type: 'int64', value: '42' }] }),
   ).rejects.toMatchObject({ queryError: { code: 'invalid_request' } });
   expect(worker.commands).toHaveLength(2);
