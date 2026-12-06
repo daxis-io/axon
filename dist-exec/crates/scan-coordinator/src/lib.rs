@@ -56,6 +56,7 @@ mod export;
 mod footer;
 mod packing;
 mod protocol;
+mod reduce;
 mod scan_files;
 
 use std::collections::HashSet;
@@ -87,6 +88,10 @@ pub use export::{
     EmptyExportTask, ExportPlan, ExportSpec, ExportTask, EMPTY_TASK_ID, EXPORT_STAGE_ID,
 };
 pub use protocol::SUPPORTED_READER_FEATURES;
+pub use reduce::{
+    PartialTask, ReducePlan, ReduceSpec, ReducerTask, DEFAULT_REDUCER_BUFFERED_BYTES,
+    DEFAULT_REDUCER_PART_BYTES, FINAL_STAGE_ID, PARTIAL_STAGE_ID,
+};
 
 /// Default suffix length read to fetch a Parquet footer in one request.
 pub const DEFAULT_FOOTER_PREFETCH_BYTES: u64 = 64 * 1024;

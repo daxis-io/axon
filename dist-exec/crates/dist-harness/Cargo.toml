@@ -12,6 +12,8 @@ axon-scan-reducer = { path = "../scan-reducer" }
 axon-scan-task = { path = "../scan-task" }
 # Workload 4 (export): the commit protocol's coordinator over the output store.
 axon-object-commit = { path = "../object-commit", features = ["native"] }
+# Remote partitioned reducers: the FinalAggregate task, in process.
+axon-reduce-task = { path = "../reduce-task" }
 bytes.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"

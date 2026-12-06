@@ -9,6 +9,7 @@
 //! they finalize independently and are concatenated.
 mod exchange;
 pub mod export;
+pub mod reduce;
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema};
@@ -32,6 +33,10 @@ pub use export::{
 };
 use futures::{stream, StreamExt};
 use object_store::ObjectStore;
+pub use reduce::{
+    read_reduce, run_reduce, ReduceFaults, ReduceOptions, ReduceRunError, ReduceSummary,
+    ReducedPart, ReducerSummary, SealedReduce, StageSummary,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,

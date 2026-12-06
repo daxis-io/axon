@@ -9,6 +9,8 @@ description = "Native coordinator: resolves one Delta snapshot with delta_kernel
 axon-scan-task = { path = "../scan-task" }
 # Export planning: the leaf's output schema fingerprint (no I/O, no `native` feature).
 axon-scan-leaf = { path = "../scan-leaf" }
+# Two-stage aggregation planning: the finalized schema a FinalAggregate reducer writes.
+axon-reduce-task = { path = "../reduce-task" }
 sha2 = "0.11"
 # `internal-api` is already enabled by delta_kernel_default_engine; it is declared here because
 # the protocol check reads `Snapshot::table_configuration()` and `Protocol` accessors, which are
