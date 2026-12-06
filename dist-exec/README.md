@@ -27,6 +27,7 @@ Version 2 adds hash-partitioned partial aggregation, exact `COUNT(DISTINCT)` and
 3. The coordinator emits the lowest version that expresses a request: version 2 exactly when it sets `output_partitions` or uses `COUNT(DISTINCT)`. Every task of a plan has the plan's version.
 4. A leaf answers in its task's version; a reducer accepts only results of its plan's version.
 5. An incompatible change to a version needs a new version and explicit reader support; a different partitioning hash needs a new hash name.
+6. Version 3 is internal (see [Contract version 3](#contract-version-3)). `POST /scan` and the version-dispatching readers never accept it, so a version 3 document sent there is `UnsupportedVersion(3)`, exactly as before it existed.
 
 ## Design note: partitioned final aggregation
 
@@ -39,6 +40,74 @@ Before version 2, every leaf's partial groups converged on one reducer, so the c
 **Bounded exchange.** Merged state alone is not enough: slices waiting to be merged are state too. Partition reducers merge each slice as it arrives (no inbox), and the harness's in-memory exchange queues at most `max_queued_slices` slices and `max_queued_bytes` bytes between acceptance and merge, with backpressure on acceptance. So memory is bounded by the leaf results in flight (`max_concurrency`), the queue bounds, and each reducer's caps, independent of the number of tasks: 500 tasks repeating the same groups hold exactly the merged state that 50 do, with the queue at its 4-slice bound.
 
 **Exchange through object storage (later).** The harness models the exchange in memory. Between Workers and Containers, leaves would write each task attempt's slices to attempt-scoped objects, for example `exchange/{query_id}/p={partition}/{task_id}/{attempt}`, and report the payload digest in their result. The coordinator keeps the existing exactly-once ledger (one accepted attempt and digest per task) and hands each reducer the accepted `(task_id, attempt, digest)` list for its partition. Reducer `p`, a Worker for small partitions or a Container for large ones, reads only those objects, verifies digests, merges under its caps, finalizes, and writes `out/{query_id}/p={partition}`, which the coordinator concatenates or streams. Stale or duplicate attempts are never read, a failed reducer reruns alone from the same objects, and no Worker ever connects to another or holds more than its partition.
+
+## Contract version 3
+
+Version 3 is the internal envelope for object-backed execution (Milestone 3). It lives in `axon_scan_task::v3`, is never served on `POST /scan`, and leaves versions 1 and 2 byte-identical (`v1_golden` and the version 2 fixtures are unchanged). Its JSON is pinned by golden fixtures in `crates/scan-task/tests/fixtures/v3/`. `crates/scan-task/tests/contract_v3.rs` round-trips each fixture byte for byte and validates it. Version 3 may still gain fields while Milestone 3 is open; every such change is a deliberate golden update (`BLESS_V3_GOLDENS=1`), and it freezes like version 2 once a release depends on it. Every document has a typed reader (`::from_json`, which rejects other versions, unknown fields and missing nullable fields) and a typed `validate()` returning `ValidationErrorV3`.
+
+**Identity.** `TaskIdentityV3` has six fields:
+
+- `execution_id`;
+- `plan_digest` (SHA-256 of the physical plan);
+- `stage_id`;
+- `task_id`;
+- `fence`, the attempt fence (u64, at least 1);
+- `invocation_id`, unique per dispatched copy, so concurrent resends never share keys.
+
+Identifiers are 1–128 bytes. They obey the location segment rules (no `/`, `\`, `?`, `#`, control characters or dot segments) and may not start with `_`, which is reserved for protocol records. Consumers name what they read with `SealedInputRefV3`: input port, input root, producing stage, input partition, schema fingerprint and the seal's `ObjectRefV3` (key, size, SHA-256). Every part entry carries its output partition.
+
+**Tasks.** A `TaskEnvelopeV3` carries `identity`, an absolute `deadline_at_ms` and one `TaskKindV3`:
+
+- `ScanToObjects { scan: ScanTaskV2, sink }`. The scan's `query_id`, `task_id` and `attempt` must equal the identity's execution, task and fence. The output root may not overlap the table root. A Parquet export takes rows, not aggregate states. A partitioned aggregate needs the same hash partitioning in its sink.
+- `RunPartition { operator, inputs, output_partition, sink }`. It takes 1–64 sealed inputs, each with its seal at the derived key, none from its own stage, and no duplicate port, stage and partition. `OperatorSpecV3` has only `Noop` in this pull request; operators arrive with the reducers and joins.
+
+`SinkSpecV3` fixes the sink:
+
+- the output (`ParquetExport` or `ArrowIpcExchange`);
+- an output root, parsed with the shared `location` rules. Executors accept it only inside their configured authorized root (`SinkSpecV3::authorize`), so a task can never name another bucket or prefix;
+- a versioned partitioning: `{ version: 1, scheme: Single | Columns { columns } | Hash { "axon-key-hash-v1", columns, num_partitions } }`;
+- the schema fingerprint;
+- the part target bytes;
+- caps: `max_parts`, `max_open_partitions` and `max_bytes`.
+
+**Results.** A `TaskResultV3` is `ObjectsWritten { receipt: CompletionReceiptRefV3 }` or a `LeafErrorV1`, and never carries rows. The receipt reference is the receipt's key, size and SHA-256 plus totals (parts, rows, bytes, pages). The receipt names a paged manifest. Each `ManifestPageV3` holds 1–1,024 `PartEntryV3 { key, partition, partition_values, sequence, codec, rows, bytes, checksum: { algorithm: "sha256", value } }` and links the previous page by key, size and checksum. The receipt references the last page, so readers walk pages last to first and verify each one before use.
+
+**Keys.** `v3::keys::OutputRootV3` derives every key from validated identifiers. Each one is percent-encoded with the shared `location::encode_segment` and resolved with `TableRoot::resolve_file`, so every key is strictly below the root. Fences and sequences are 20-digit zero-padded decimals, and partitions and pages 10-digit, so listing order is numeric order:
+
+```text
+<root>/<execution>/_execution.json                                     execution record (CAS)
+<root>/<execution>/<stage>/_stage.json                                 stage plan (create-only)
+<root>/<execution>/<stage>/_seal.json                                  stage seal (create-only)
+<root>/<execution>/<stage>/<task>/_fence.json                          task fence record (CAS)
+<root>/<execution>/<stage>/<task>/<fence>/<invocation>/_receipt.json            completion receipt
+<root>/<execution>/<stage>/<task>/<fence>/<invocation>/_manifest/<page>.json    manifest page
+<root>/<execution>/<stage>/<task>/<fence>/<invocation>/<partition>/<sequence>.<parquet|arrows>
+```
+
+**Commit protocol.** [`axon-object-commit`](crates/object-commit/README.md) implements exactly-once acceptance over two conditional writes: create-only and ETag compare-and-swap.
+
+```text
+ executor (per invocation)              store                         coordinator
+ parts, pages ──create-only──▶ <task>/<fence>/<inv>/...
+ receipt ─────create-only──▶ .../_receipt.json   (commit point)
+ result { receipt ref } ───────────────────────────────────────────▶ accept: verify receipt,
+                                         _fence.json ◀──CAS── winner (current fence, no winner yet)
+                                         _seal.json  ◀──create── every planned task has a winner
+                                         _execution.json ◀──CAS── Published | Cancelled | DeadlineExceeded
+ consumer ──▶ seal ──▶ receipts ──▶ pages ──▶ parts   (size + SHA-256 + identity verified at each step)
+```
+
+Its guarantees are these. A lost acknowledgement is resolved by reading back, never by overwriting. Stale fences, losers, unplanned tasks and mismatched receipts are rejected. A stage seals only when every planned task, including empty ones, has a winner. Publication, cancellation and the deadline race on one record and exactly one wins. Nothing is visible except through a seal. GC deletes only attempts that can never be accepted, after their lease and a grace period. Local R2 (`wrangler dev --local`) honours create-only and `If-Match` in both `onlyIf` spellings (`crates/object-commit/scripts/r2-conditional-parity.sh`). Hosted R2 parity is a later gate.
+
+**Later pull requests** add:
+
+- the Parquet export sink (Worker and native) and its `PartInspector`;
+- the Arrow IPC exchange and a versioned aggregate-state codec for remote partitioned reducers;
+- `RunPartition` operators (hash exchange and joins, broadcast, sort, top-k and windows on DataFusion 56);
+- dispatch of version 3 tasks to Workers and the native executor;
+- a per-partition index for manifest fan-in;
+- execution-level scratch expiry;
+- hosted R2 qualification.
 
 ## Known limits (M2)
 
@@ -61,6 +130,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo check -p axon-scan-task --target wasm32-unknown-unknown --locked
 cargo check -p axon-kernel-wasm-check --target wasm32-unknown-unknown --locked
+cargo check -p axon-object-commit --target wasm32-unknown-unknown --locked
 ```
 
 The check crate activates the wasm randomness shims when compiling the vendored kernel. Later Parquet wasm builds with zstd require clang with the wasm target (on macOS use Homebrew LLVM and `CC_wasm32_unknown_unknown`; Apple clang may lack that target).
