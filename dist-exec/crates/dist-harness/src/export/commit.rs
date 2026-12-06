@@ -6,8 +6,8 @@ use axon_object_commit::{
     AttemptWriter, CommitStore, CoordError, Coordinator, CoordinatorOptions, WriterOptions,
 };
 use axon_scan_task::v3::{
-    CompletionReceiptRefV3, ExecutionStateV3, ObjectRefV3, OutputRootV3, SealTotalsV3, SinkSpecV3,
-    StagePlanV3, StageSealV3, TaskIdentityV3, MAX_STAGE_OUTCOME_BYTES_V3,
+    CompletionReceiptRefV3, ExecutionRecordV3, ExecutionStateV3, ObjectRefV3, OutputRootV3,
+    SealTotalsV3, SinkSpecV3, StagePlanV3, StageSealV3, TaskIdentityV3, MAX_STAGE_OUTCOME_BYTES_V3,
 };
 
 /// Wall-clock milliseconds since the Unix epoch, for leases and the execution deadline.
@@ -54,15 +54,52 @@ impl<'a> Commit<'a> {
         }
     }
 
-    pub(crate) async fn start(
+    /// Starts the execution and confirms that **this caller owns it**: the stored record is
+    /// `Running` with this plan digest and deadline. An ambiguous start is reconciled against
+    /// the stored record. Any other outcome (another caller's execution under the same id, a
+    /// terminal one, an unresolvable start) is an error the caller must not answer by cancelling:
+    /// the execution is not this caller's.
+    pub(crate) async fn start_owned(
         &self,
         plan: &StagePlanV3,
         deadline_at_ms: u64,
     ) -> Result<(), String> {
-        self.inner
+        let ours = |record: &ExecutionRecordV3| {
+            record.plan_digest == plan.plan_digest
+                && record.deadline_at_ms == deadline_at_ms
+                && record.state == ExecutionStateV3::Running
+        };
+        let record = match self
+            .inner
             .start_execution(&plan.execution_id, &plan.plan_digest, deadline_at_ms)
             .await
-            .map_err(message)?;
+        {
+            Ok(record) => record,
+            Err(CoordError::Store(e)) if e.is_ambiguous() => self
+                .inner
+                .execution(&plan.execution_id)
+                .await
+                .map_err(|read| format!("unresolved start ({e}); reading it back: {read}"))?,
+            Err(e) => {
+                return Err(format!(
+                    "execution {} is not this caller's: {}",
+                    plan.execution_id,
+                    message(e)
+                ))
+            }
+        };
+        if ours(&record) {
+            Ok(())
+        } else {
+            Err(format!(
+                "execution {} is not this caller's (digest {}, deadline {}, {:?})",
+                plan.execution_id, record.plan_digest, record.deadline_at_ms, record.state
+            ))
+        }
+    }
+
+    /// Registers the stage of an execution this caller owns.
+    pub(crate) async fn register(&self, plan: &StagePlanV3) -> Result<(), String> {
         self.inner.register_stage(plan).await.map_err(message)
     }
 
@@ -104,22 +141,43 @@ impl<'a> Commit<'a> {
         }
     }
 
-    /// Seals the stage (every planned task has a winner) and publishes it as the result.
-    pub(crate) async fn seal_and_publish(
+    /// Seals the stage once every planned task has a winner.
+    pub(crate) async fn seal(
         &self,
         execution_id: &str,
         stage_id: &str,
     ) -> Result<ObjectRefV3, String> {
-        let seal = self
-            .inner
+        self.inner
             .seal_stage(execution_id, stage_id)
             .await
-            .map_err(message)?;
-        self.inner
-            .publish(execution_id, stage_id, &seal)
-            .await
-            .map_err(message)?;
-        Ok(seal)
+            .map_err(message)
+    }
+
+    /// Publishes the sealed stage. A failed or ambiguous publish is reconciled against the
+    /// execution record: if it reads `Published` with this seal, the result is visible and this
+    /// succeeds.
+    pub(crate) async fn publish(
+        &self,
+        execution_id: &str,
+        stage_id: &str,
+        seal: &ObjectRefV3,
+    ) -> Result<(), String> {
+        let error = match self.inner.publish(execution_id, stage_id, seal).await {
+            Ok(_) => return Ok(()),
+            Err(e) => message(e),
+        };
+        match self.inner.execution(execution_id).await {
+            Ok(ExecutionRecordV3 {
+                state:
+                    ExecutionStateV3::Published {
+                        stage_id: published,
+                        seal: published_seal,
+                        ..
+                    },
+                ..
+            }) if published == stage_id && published_seal == *seal => Ok(()),
+            _ => Err(error),
+        }
     }
 
     /// Cancels the execution so nothing of it can be published.
