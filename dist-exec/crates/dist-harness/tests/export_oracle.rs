@@ -2010,3 +2010,137 @@ async fn a_terminal_record_settles_a_failed_publication_without_cancelling() {
         ExecutionStateV3::Cancelled { .. }
     ));
 }
+
+/// Another coordinator cancels the execution while the creator reads its sealed totals (after
+/// the seal is created, before publication); right after the creator's publish reads the record
+/// (`Cancelled`), storage becomes unavailable.
+struct CancelAfterTotalsStore {
+    inner: Arc<dyn CommitStore>,
+    root: OutputRootV3,
+    sealed: std::sync::atomic::AtomicBool,
+    /// 0: before the totals read; 1: cancelled; 2: the record was read once since, and storage
+    /// is unavailable.
+    phase: std::sync::atomic::AtomicU8,
+}
+
+impl CancelAfterTotalsStore {
+    fn unavailable(&self, op: &'static str, key: &str) -> Option<axon_object_commit::StoreError> {
+        (self.phase.load(std::sync::atomic::Ordering::SeqCst) == 2).then(|| store_failure(op, key))
+    }
+}
+
+impl CommitStore for CancelAfterTotalsStore {
+    fn put_if_absent<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfAbsent> {
+        Box::pin(async move {
+            if let Some(e) = self.unavailable("put_if_absent", key) {
+                return Err(e);
+            }
+            let created = self.inner.put_if_absent(key, bytes).await;
+            if key.ends_with("_seal.json") {
+                self.sealed.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            created
+        })
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        max: u64,
+    ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+        Box::pin(async move {
+            use std::sync::atomic::Ordering::SeqCst;
+            if let Some(e) = self.unavailable("get", key) {
+                return Err(e);
+            }
+            if key.ends_with("_seal.json")
+                && self.sealed.load(SeqCst)
+                && self.phase.load(SeqCst) == 0
+            {
+                // The creator's totals read: a racing cancellation wins meanwhile.
+                let clock = axon_object_commit::clock::SystemClock;
+                let inspector = axon_scan_leaf::export::ParquetPartInspector;
+                axon_object_commit::Coordinator::new(
+                    self.inner.as_ref(),
+                    self.root.clone(),
+                    &clock,
+                    &inspector,
+                    axon_object_commit::CoordinatorOptions::new("racer"),
+                )
+                .cancel("late", "a racing cancellation")
+                .await
+                .unwrap();
+                self.phase.store(1, SeqCst);
+            }
+            let read = self.inner.get(key, max).await;
+            if key.ends_with("_execution.json") {
+                let _ = self.phase.compare_exchange(1, 2, SeqCst, SeqCst);
+            }
+            read
+        })
+    }
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+        etag: &'a axon_object_commit::ETag,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfMatch> {
+        Box::pin(async move {
+            if let Some(e) = self.unavailable("put_if_match", key) {
+                return Err(e);
+            }
+            self.inner.put_if_match(key, bytes, etag).await
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+        self.inner.delete(key)
+    }
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+        self.inner.list(prefix)
+    }
+    fn backend(&self) -> String {
+        "cancel-after-totals".into()
+    }
+}
+
+#[tokio::test]
+async fn a_terminal_answer_from_publish_settles_it_without_rereading() {
+    let (_dir, uri) = generated(200);
+    let (base, authorized) = output();
+    let store = Arc::new(CancelAfterTotalsStore {
+        inner: base.clone(),
+        root: OutputRootV3::parse(&format!("{AUTHORIZED}late/")).unwrap(),
+        sealed: std::sync::atomic::AtomicBool::new(false),
+        phase: std::sync::atomic::AtomicU8::new(0),
+    });
+    let error = run_export(
+        &uri,
+        request("late", &["id"], None),
+        spec("late", PartitioningSpecV3::single()),
+        ExportOptions::default(),
+        table_store(&uri),
+        store.clone(),
+        authorized.clone(),
+    )
+    .await
+    .err()
+    .unwrap();
+    // The protocol's publish answered `ExecutionTerminal(Cancelled)`: a definitive failure,
+    // settled from that answer, though storage failed right after it (a re-read or a
+    // cancellation would have hit that failure and reported an unknown outcome).
+    assert!(
+        matches!(&error, ExportError::Commit(m) if m.contains("publishing refused")),
+        "{error}"
+    );
+    assert_eq!(store.phase.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(matches!(
+        execution_state(&(base, authorized), "late", "late").await,
+        ExecutionStateV3::Cancelled { .. }
+    ));
+}

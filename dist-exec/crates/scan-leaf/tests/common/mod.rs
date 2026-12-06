@@ -632,3 +632,60 @@ pub fn evolved_table(name: &str, rows: usize, added: usize) -> std::path::PathBu
     write_log(&dir, &delta_schema, &[add]);
     dir
 }
+
+/// An older file whose list column `l` holds `per_list` structs of one field (`a`) per row, read
+/// under a schema that added `added` nullable `long` fields to the element struct.
+pub fn list_evolved_table(name: &str, rows: usize, per_list: usize, added: usize) -> PathBuf {
+    use arrow_array::{Int64Array, ListArray, StructArray};
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::{Fields, Schema};
+    let dir = scratch_dir(name);
+    let inner = Fields::from(vec![Field::new("a", DataType::Int64, true)]);
+    let element = Arc::new(Field::new("element", DataType::Struct(inner.clone()), true));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("l", DataType::List(element.clone()), true),
+    ]));
+    let values = StructArray::new(
+        inner,
+        vec![Arc::new(Int64Array::from_iter_values(
+            (0..(rows * per_list) as i64).map(|i| i * 7),
+        ))],
+        None,
+    );
+    let list = ListArray::new(
+        element,
+        OffsetBuffer::from_lengths(std::iter::repeat_n(per_list, rows)),
+        Arc::new(values),
+        None,
+    );
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..rows as i64)),
+            Arc::new(list),
+        ],
+    )
+    .unwrap();
+    let file = dir.join("part-0.parquet");
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(fs::File::create(&file).unwrap(), schema, None)
+            .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let mut children = vec![json!({"name": "a", "type": "long", "nullable": true, "metadata": {}})];
+    children.extend((0..added).map(
+        |c| json!({"name": format!("c{c}"), "type": "long", "nullable": true, "metadata": {}}),
+    ));
+    let add = json!({
+        "path": "part-0.parquet", "partitionValues": {},
+        "size": fs::metadata(&file).unwrap().len(), "modificationTime": 0, "dataChange": true,
+        "stats": json!({"numRecords": rows}).to_string()});
+    let delta_schema = json!({"type": "struct", "fields": [
+        {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "l", "type": {"type": "array",
+            "elementType": {"type": "struct", "fields": children}, "containsNull": true},
+            "nullable": true, "metadata": {}}]});
+    write_log(&dir, &delta_schema, &[add]);
+    dir
+}

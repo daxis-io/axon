@@ -176,8 +176,10 @@ impl<'a> Commit<'a> {
     }
 
     /// Publishes the sealed stage and settles the outcome; only the execution's creator calls
-    /// it. `Ok` exactly when this seal is the published result. A publish that fails (or whose
-    /// acknowledgement is lost) is reconciled against the record: its first successful read
+    /// it. `Ok` exactly when this seal is the published result. A terminal state the protocol's
+    /// publish itself reports settles it at once (this seal published: success; anything else:
+    /// definitive failure). Any other failed (or unacknowledged) publish is reconciled against
+    /// the record: its first successful read
     /// classifies every terminal state (this seal published: success; anything else terminal:
     /// definitive failure, no cancellation). Only when it reads `Running` (or cannot be read)
     /// does the creator cancel. A cancellation refused because this seal was published (a
@@ -190,16 +192,25 @@ impl<'a> Commit<'a> {
         stage_id: &str,
         seal: &ObjectRefV3,
     ) -> Result<(), ExportError> {
-        let error = match self.inner.publish(execution_id, stage_id, seal).await {
-            Ok(_) => return Ok(()),
-            Err(e) => message(e),
-        };
         let ours = |state: &ExecutionStateV3| {
             matches!(
                 state,
                 ExecutionStateV3::Published { stage_id: s, seal: x, .. }
                     if s == stage_id && x == seal
             )
+        };
+        // 0. The protocol's own answer settles a terminal state it observed: this seal
+        //    published is success; any other terminal state is a definitive failure, with no
+        //    re-read and no cancellation attempt.
+        let error = match self.inner.publish(execution_id, stage_id, seal).await {
+            Ok(_) => return Ok(()),
+            Err(CoordError::ExecutionTerminal(state)) if ours(&state) => return Ok(()),
+            Err(CoordError::ExecutionTerminal(state)) => {
+                return Err(ExportError::Commit(format!(
+                    "publishing refused: the execution is {state:?}"
+                )))
+            }
+            Err(e) => message(e),
         };
         let not_published = |state: &ExecutionStateV3| {
             ExportError::Commit(format!(
