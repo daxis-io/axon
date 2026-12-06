@@ -5,9 +5,12 @@
 //! stage 2 FinalAggregate reducers on the native executor, contract v3), workload 3J (a
 //! distributed hash join: both inputs hash-exchanged as Arrow IPC parts by both leaf Workers and
 //! the native executor, one DataFusion hash join per partition on the native executor, contract
-//! v3) and workload 4 (partitioned Parquet export, contract v3), all through ONE shared output
+//! v3), workloads 6S/6K/6W (ORDER BY with forced spill and a multi-pass merge, top-k and
+//! ROW_NUMBER: sorts, merges and windows on the native executor, contract v3) and workload 4
+//! (partitioned Parquet export, contract v3), all through ONE shared output
 //! bucket, read back and compared with Delta Kernel `Scan::execute` + DataFusion SQL.
 mod qualify_support;
+mod sort_support;
 
 use axon_dist_harness::{
     read_join, read_reduce, run_export, run_join, run_query_with_store, run_reduce, ExchangeFaults,
@@ -752,6 +755,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         println!("  endpoint={label} stage=exchange receipts={receipts}");
     }
+
+    // Workloads 6S, 6K and 6W: ORDER BY (forced spill, multi-pass merge), top-k and
+    // ROW_NUMBER through the same shared bucket.
+    sort_support::run_workloads(
+        URI,
+        OUTPUT_ROOT,
+        store.clone(),
+        output.clone(),
+        authorized.clone(),
+        http.clone(),
+        native,
+    )
+    .await?;
 
     // Part memory on the Workers: 4 MiB parts of a high-entropy table, one task per file.
     let mut request = export_request("e2e-export-memory", &["id", "payload"], 8 << 20);
