@@ -1554,8 +1554,10 @@ async fn structured_503s_are_not_retried_at_a_new_fence() {
     .await
     .err()
     .unwrap();
+    // An unusable output fails the executor closed (its STOP record cannot be read): a
+    // structured `503 stop_unknown`, which no new fence changes either.
     assert!(
-        matches!(&error, ExportError::Http(axon_leaf_client::ClientError::Http { status: 503, code }) if code == "invalid_output_config"),
+        matches!(&error, ExportError::Http(axon_leaf_client::ClientError::Http { status: 503, code }) if code == "stop_unknown"),
         "{error}"
     );
     let root = OutputRootV3::parse(&format!("{AUTHORIZED}misconfigured/")).unwrap();
