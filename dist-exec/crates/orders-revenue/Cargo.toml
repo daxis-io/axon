@@ -23,3 +23,6 @@ uuid = { workspace = true, features = ["v4"] }
 chrono = "0.4"
 axum = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"

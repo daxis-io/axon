@@ -45,6 +45,7 @@ struct OrdersRevenueV1 {
     delta_directory: PathBuf,
     delta_version: u64,
     active_snapshot_sha256: String,
+    manifest_sha256: String,
     start_date: String,
     end_date: String,
     status: String,
@@ -122,6 +123,7 @@ async fn frozen_source(req: &OrdersRevenueV1) -> Result<(Arc<InMemory>, Value)> 
     let source = object_store::local::LocalFileSystem::new_with_prefix(&req.delta_directory)?;
     let frozen = Arc::new(InMemory::new());
     let mut remaining = 8 * 1024 * 1024;
+    let mut owner_entries = Vec::new();
     for number in 0..=req.delta_version {
         let key = format!("_delta_log/{number:020}.json").into();
         let log = source.get(&key).await?;
@@ -134,6 +136,8 @@ async fn frozen_source(req: &OrdersRevenueV1) -> Result<(Arc<InMemory>, Value)> 
             return Err(MISMATCH.into());
         }
         remaining -= bytes.len() as u64;
+        owner_entries
+            .push(json!({"byte_size":size,"path":key.as_ref(),"sha256":sha256_hex(&bytes)}));
         frozen.put(&key, bytes.into()).await?;
     }
     let logs = frozen.clone();
@@ -170,7 +174,10 @@ async fn frozen_source(req: &OrdersRevenueV1) -> Result<(Arc<InMemory>, Value)> 
         }
         let key = name.as_str().into();
         let file = source.get(&key).await?;
-        if Some(file.meta.size) != u64::try_from(size).ok() || file.meta.size > remaining {
+        if file.meta.size > remaining {
+            return Err(Refusal("LIMIT_EXCEEDED").into());
+        }
+        if Some(file.meta.size) != u64::try_from(size).ok() {
             return Err(MISMATCH.into());
         }
         let bytes = file.bytes().await?;
@@ -186,12 +193,19 @@ async fn frozen_source(req: &OrdersRevenueV1) -> Result<(Arc<InMemory>, Value)> 
         .map(|(name, (size, hash))| (name, size, hash))
         .collect();
     let sha = sha256_hex(&serde_json::to_vec(&(version, &entries))?);
-    if version != pin || sha != req.active_snapshot_sha256 {
+    // Arco's canonical manifest lists numbered logs first, then active files in path order.
+    owner_entries.extend(
+        entries
+            .iter()
+            .map(|(name, size, hash)| json!({"byte_size":size,"path":name,"sha256":hash})),
+    );
+    let manifest_sha = sha256_hex(&serde_json::to_vec(&owner_entries)?);
+    if version != pin || sha != req.active_snapshot_sha256 || manifest_sha != req.manifest_sha256 {
         return Err(MISMATCH.into());
     }
     Ok((
         frozen,
-        json!({"delta_version":version,"file_count":entries.len(),"sha256":sha}),
+        json!({"delta_version":version,"file_count":entries.len(),"sha256":sha,"manifest_sha256":manifest_sha}),
     ))
 }
 
@@ -210,8 +224,10 @@ async fn execute(req: OrdersRevenueV1) -> Result<Value> {
     let started = std::time::Instant::now();
     let start = date32(&req.start_date)?;
     let end = date32(&req.end_date)?;
+    if req.delta_version > 15 {
+        return Err(Refusal("LIMIT_EXCEEDED").into());
+    }
     if req.contract != "orders_revenue_v1"
-        || req.delta_version > 15
         || req.status.len() > 4096
         || !req.delta_directory.is_absolute()
     {
@@ -381,6 +397,93 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use arrow_array::ArrayRef;
+
+    const LOG0: &str = "_delta_log/00000000000000000000.json";
+    const LOG1: &str = "_delta_log/00000000000000000001.json";
+    const FILE: &str = "part-00000-517f5d32-9c95-48e8-82b4-0229cc194867-c000.snappy.parquet";
+    // Independent compact-JSON SHA-256 vectors for the two logs followed by the data file.
+    const OWNER_MANIFEST: &str = "9bbd8122efab041c3a190806fb562ec74f9728824adf18312fac50de34bf6fdf";
+
+    fn fixture() -> (tempfile::TempDir, OrdersRevenueV1) {
+        let root = tempfile::tempdir().unwrap();
+        let original = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../scan-leaf/tests/data/table-without-dv-small");
+        std::fs::create_dir(root.path().join("_delta_log")).unwrap();
+        for name in [LOG0, FILE] {
+            std::fs::copy(original.join(name), root.path().join(name)).unwrap();
+        }
+        std::fs::write(
+            root.path().join(LOG1),
+            b"{\"commitInfo\": {\"timestamp\":1}}\n",
+        )
+        .unwrap();
+        let req = OrdersRevenueV1 {
+            contract: "orders_revenue_v1".into(),
+            delta_directory: root.path().into(),
+            delta_version: 1,
+            manifest_sha256: OWNER_MANIFEST.into(),
+            active_snapshot_sha256:
+                "6c10f3ba5fad2d0a18ab6b0629ff06701da822894ba1f22777d38f35f50e24f7".into(),
+            start_date: "2026-01-01".into(),
+            end_date: "2026-02-01".into(),
+            status: "paid".into(),
+            deadline_ms: 10000,
+        };
+        (root, req)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn frozen_manifest_covers_each_commit_even_with_the_same_active_file() {
+        let (root, req) = fixture();
+        let (store, identity) = frozen_source(&req).await.unwrap();
+        assert_eq!(identity["manifest_sha256"], OWNER_MANIFEST);
+        for name in [LOG0, LOG1] {
+            let path = root.path().join(name);
+            let original = std::fs::read(&path).unwrap();
+            // Equivalent JSON whitespace, with the same length, version and active file.
+            let mut equivalent = original.clone();
+            *equivalent.last_mut().unwrap() = b' ';
+            std::fs::write(&path, equivalent).unwrap();
+            let err = frozen_source(&req).await.unwrap_err();
+            assert_eq!(err.to_string(), "SOURCE_IDENTITY_MISMATCH");
+            let pinned = store
+                .get(&name.into())
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            assert_eq!(pinned.as_ref(), original);
+            std::fs::write(&path, original).unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bundle_byte_and_version_caps_are_limit_refusals() {
+        let (root, mut req) = fixture();
+        let data = root.path().join(FILE);
+        let size = 8 * 1024 * 1024;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(data)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+        let log = root.path().join(LOG0);
+        let json = std::fs::read_to_string(&log)
+            .unwrap()
+            .replace("\"size\":548", &format!("\"size\":{size}"));
+        std::fs::write(log, json).unwrap();
+        assert_eq!(
+            frozen_source(&req).await.unwrap_err().to_string(),
+            "LIMIT_EXCEEDED"
+        );
+        req.delta_version = 16;
+        assert_eq!(
+            execute(req).await.unwrap_err().to_string(),
+            "LIMIT_EXCEEDED"
+        );
+    }
 
     #[test]
     fn translates_only_recognized_front_door_refusals() {
