@@ -98,6 +98,8 @@ use tokio::sync::mpsc;
 
 mod broadcast;
 
+pub use broadcast::{verify_broadcast_build, BuildVerification};
+
 /// Decoded batches buffered between an input reader and the join, per side.
 pub const CHANNEL_BATCHES: usize = 2;
 /// Reserved for the manifest pages the output writer buffers.

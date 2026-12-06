@@ -308,8 +308,53 @@ fn measure(
         .collect()
 }
 
+/// The tests of this binary share the process-wide counters: they run one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// The output store with every read copied into a fresh buffer, so a part a reader fetches is
+/// memory it allocates (an in-memory store would hand out its own buffer).
+struct CopyingStore(Arc<dyn CommitStore>);
+
+impl CommitStore for CopyingStore {
+    fn put_if_absent<'a>(&'a self, key: &'a str, bytes: Bytes) -> StoreFuture<'a, PutIfAbsent> {
+        self.0.put_if_absent(key, bytes)
+    }
+    fn get<'a>(&'a self, key: &'a str, max: u64) -> StoreFuture<'a, Option<StoredObject>> {
+        Box::pin(async move {
+            Ok(self.0.get(key, max).await?.map(|o| StoredObject {
+                bytes: Bytes::copy_from_slice(&o.bytes),
+                etag: o.etag,
+            }))
+        })
+    }
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Bytes,
+        etag: &'a axon_object_commit::ETag,
+    ) -> StoreFuture<'a, PutIfMatch> {
+        self.0.put_if_match(key, bytes, etag)
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+        self.0.delete(key)
+    }
+    fn list<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Vec<ListedObject>> {
+        self.0.list(prefix)
+    }
+    fn backend(&self) -> String {
+        "copying".into()
+    }
+}
+
 #[test]
 fn measured_broadcast_join_heap_stays_within_its_budgets() {
+    let _serial = serial();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     // The broadcast build read: 40,000 dimension rows of 100-byte pads (about 4.5 MB in many
     // 64 KiB parts) against one small probe task.
@@ -424,4 +469,172 @@ fn measured_broadcast_join_heap_stays_within_its_budgets() {
         "heap {}",
         run.peak
     );
+}
+
+/// The build verification of a fully pruned probe side (no probe task reads the build, so the
+/// coordinator verifies it through the join's own build reader) holds the join's memory
+/// contract: with a valid ~32 MiB broadcast part, 64 MiB build and part caps and an 8 MiB pool,
+/// a 4 MiB join buffer cannot hold the part's charge (`PART_VERIFY_FACTOR` x its size) and is a
+/// typed `LimitExceeded` before the part is fetched, end to end (nothing published) and
+/// measured; a 128 MiB buffer verifies it, the heap within `pool + 2 x buffer + 8 MiB`.
+#[test]
+fn a_pruned_probe_verifies_the_build_within_the_join_buffer() {
+    use axon_join_task::verify_broadcast_build;
+    use axon_scan_task::v3::{
+        BroadcastJoinLimitsV3, ExecutionRecordV3, ExecutionStateV3, HashJoinSpecV3, JoinSideV3,
+        SealedInputRefV3, TaskIdentityV3,
+    };
+    let _serial = serial();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    // A build of 32,768 rows of 1 KiB incompressible pads in one row group: one ~32 MiB part
+    // (and a small remainder) at a 32 MiB part target.
+    let (_d, dim) = table(1, 32_768, 32_768, 1_024, |i| i as i64);
+    let probe = {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../scan-coordinator/tests/data/table-with-dv-small")
+            .canonicalize()
+            .unwrap();
+        format!("file://{}/", dir.display())
+    };
+    let store = |uri: &str| store_from_url(&delta_kernel::try_parse_uri(uri).unwrap()).unwrap();
+    let output: Arc<dyn CommitStore> = Arc::new(ObjectStoreCommitStore::new(Arc::new(
+        object_store::memory::InMemory::new(),
+    )));
+    let authorized = OutputRootV3::parse("s3://exchange/").unwrap();
+    let limits = |buffer: u64| BroadcastJoinLimitsV3 {
+        max_part_bytes: 64 << 20,
+        max_build_bytes: 64 << 20,
+        max_pool_bytes: 8 << 20,
+        batch_rows: 8192,
+        max_output_rows: 1 << 32,
+        max_output_bytes: 64 << 30,
+        max_buffered_bytes: buffer,
+    };
+    let pruned = |label: &str| {
+        use delta_kernel::expressions::{Expression, Scalar};
+        let mut r = request(label, 4 << 20, 1);
+        r.projection = vec!["value".into()];
+        r.predicate = Some(delta_kernel::Predicate::gt(
+            Expression::column(["value"]),
+            Expression::Literal(Scalar::Integer(1_000_000)),
+        ));
+        r
+    };
+    let spec = |label: &str, buffer: u64| {
+        let mut spec = JoinSpec::new(format!("s3://exchange/{label}/"), 1, &["value"], &["k"]);
+        spec.output_names = Some(vec!["lv".into(), "rk".into(), "rpad".into()]);
+        spec.route = JoinRoute::Broadcast;
+        spec.build_side = Some(JoinSideV3::Right);
+        spec.part_target_bytes = Some(32 << 20);
+        spec.broadcast.limits = Some(limits(buffer));
+        spec
+    };
+    let run = |label: &str, buffer: u64| {
+        runtime.block_on(run_join(
+            JoinInput {
+                table_uri: probe.clone(),
+                request: pruned(label),
+                store: store(&probe),
+            },
+            JoinInput {
+                table_uri: dim.clone(),
+                request: request(label, 4 << 20, 1),
+                store: store(&dim),
+            },
+            spec(label, buffer),
+            JoinOptions::default(),
+            output.clone(),
+            authorized.clone(),
+        ))
+    };
+    // End to end: a 4 MiB buffer is refused, typed, and nothing is published.
+    let err = run("verify-small", 4 << 20).expect_err("the part cannot be charged");
+    eprintln!("pruned probe, 4 MiB buffer: {err}");
+    assert_eq!(
+        err.task_kind(),
+        Some(&LeafErrorKindV1::LimitExceeded),
+        "{err}"
+    );
+    assert!(err
+        .to_string()
+        .contains("verifying the sealed broadcast build"));
+    assert!(
+        err.to_string().contains("reading a broadcast build part"),
+        "{err}"
+    );
+    let key = OutputRootV3::parse("s3://exchange/verify-small/")
+        .unwrap()
+        .execution_record("verify-small")
+        .unwrap()
+        .object_key;
+    let record = runtime
+        .block_on(output.get(&key, 1 << 20))
+        .unwrap()
+        .unwrap();
+    let record = ExecutionRecordV3::from_json(std::str::from_utf8(&record.bytes).unwrap()).unwrap();
+    assert!(matches!(record.state, ExecutionStateV3::Cancelled { .. }));
+    // A 128 MiB buffer verifies it and publishes the empty result.
+    let (sealed, summary) = run("verify-ok", 128 << 20).unwrap();
+    eprintln!(
+        "pruned probe, 128 MiB buffer: build parts {}, rows {}, bytes {}",
+        summary.broadcast_stage.parts, summary.broadcast_stage.rows, summary.broadcast_stage.bytes
+    );
+    assert_eq!(summary.joins.len(), 0);
+    assert!(summary.broadcast_stage.bytes > 32 << 20);
+    // Measured: the verification alone, from the sealed build, through a copying store.
+    let reference = SealedInputRefV3 {
+        port: HashJoinSpecV3::port(JoinSideV3::Right),
+        input_root: sealed.output_root.clone(),
+        stage_id: sealed.inputs[0].0.clone(),
+        partition: 0,
+        schema_fingerprint: sealed.spec.right.fingerprint(),
+        seal: sealed.inputs[0].1.clone(),
+    };
+    let identity = TaskIdentityV3 {
+        execution_id: sealed.execution_id.clone(),
+        plan_digest: sealed.plan_digest.clone(),
+        stage_id: "join".into(),
+        task_id: "empty".into(),
+        fence: 1,
+        invocation_id: "measured".into(),
+    };
+    let copying = CopyingStore(output.clone());
+    for buffer in [4u64 << 20, 128 << 20] {
+        let (outcome, peak) = high_water(|| {
+            runtime.block_on(verify_broadcast_build(
+                &identity,
+                u64::MAX / 2,
+                &reference,
+                &sealed.spec.right,
+                &limits(buffer),
+                &copying,
+                &authorized,
+                &axon_scan_leaf::EpochClock,
+                TaskOptions::default(),
+            ))
+        });
+        let bound = (8 << 20) + 2 * buffer + (8 << 20);
+        eprintln!(
+            "build verification, buffer {buffer}: heap high-water {peak} bytes (bound {bound}), \
+             outcome {:?}",
+            outcome.as_ref().map_err(|e| e.message.clone())
+        );
+        assert!(peak <= bound, "heap {peak} > {bound}");
+        if buffer == 4 << 20 {
+            let e = outcome.unwrap_err();
+            assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded);
+            assert!(
+                e.message.contains("reading a broadcast build part"),
+                "{}",
+                e.message
+            );
+            // Refused before the ~32 MiB part was fetched.
+            assert!(peak < 4 << 20, "heap {peak}");
+        } else {
+            let verified = outcome.unwrap();
+            assert_eq!(verified.rows, 32_768);
+            assert_eq!(verified.bytes, summary.broadcast_stage.bytes);
+            assert!(verified.peak_buffered_bytes <= buffer);
+        }
+    }
 }

@@ -29,12 +29,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
+use axon_object_commit::CommitStore;
 use axon_scan_leaf::export::encoder::slice_cost;
 use axon_scan_leaf::export::{exchange_schema, row_exchange_spec, RowConsumer, WriteFuture};
-use axon_scan_leaf::{LeafError, RangeReader};
+use axon_scan_leaf::{Clock, LeafError, RangeReader};
 use axon_scan_task::v3::{
-    BroadcastJoinLimitsV3, CompletionReceiptRefV3, HashJoinSpecV3, JoinSideV3, OutputKindV3,
-    SealedInputRefV3, SinkSpecV3,
+    BroadcastJoinLimitsV3, CompletionReceiptRefV3, HashJoinSpecV3, JoinSideV3, OperatorSpecV3,
+    OutputKindV3, OutputRootV3, PartitioningSpecV3, RowExchangeSpecV3, SealedInputRefV3,
+    SinkLimitsV3, SinkSpecV3, TaskEnvelopeV3, TaskIdentityV3, TaskKindV3, CONTRACT_VERSION_V3,
 };
 use axon_scan_task::{LeafErrorKindV1, ScanTaskV2};
 use datafusion::error::DataFusionError;
@@ -42,8 +44,117 @@ use tokio::sync::mpsc;
 
 use crate::{
     error, fixed_row_width, invalid, output_batch_rows, output_schema, widest_row, Held, Input,
-    Item, JoinMetrics, Joiner, ProbeSource, Role, SideMetrics, CHANNEL_BATCHES,
+    Item, JoinMetrics, JoinOptions, Joiner, PartReader, ProbeSource, Role, SideMetrics,
+    CHANNEL_BATCHES,
 };
+
+/// What [`verify_broadcast_build`] read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuildVerification {
+    pub tasks: u64,
+    pub parts: u64,
+    pub rows: u64,
+    pub bytes: u64,
+    /// The decoded batches' Arrow bytes (checked against `limits.max_build_bytes`).
+    pub decoded_bytes: u64,
+    /// The accounted peak against `limits.max_buffered_bytes`.
+    pub peak_buffered_bytes: u64,
+}
+
+/// Reads and verifies a whole sealed broadcast build exactly as a `BroadcastJoin`'s build
+/// reader does, without joining it: for a coordinator whose probe side has no task (a fully
+/// pruned probe), so the empty result is published only over a verified build.
+///
+/// It runs the join's own reader under the join's own accounting (`limits.max_buffered_bytes`,
+/// capped by `options.max_buffered_bytes`): the seal reserved from its declared size before it
+/// is read, the input checked to be a `BroadcastExchange` stage routed as `spec`, the build's
+/// decoded size admitted from its manifests before any part is read (`limits.max_build_bytes`),
+/// then every part, one at a time, with each receipt and manifest page reserved before it is
+/// read and the ledgers and [`crate::PART_VERIFY_FACTOR`] times the part's size reserved
+/// **before the part is fetched**: verified (size, SHA-256, header fingerprint and partition),
+/// decoded in full (canonical form, every row's partition, the manifest's row count) and its
+/// decoded bytes checked against the cap. A part that does not fit is a typed `LimitExceeded`
+/// before it is read; bad bytes are `Corrupt`; a retryable read is `Io`.
+#[allow(clippy::too_many_arguments)]
+pub async fn verify_broadcast_build(
+    identity: &TaskIdentityV3,
+    deadline_at_ms: u64,
+    reference: &SealedInputRefV3,
+    spec: &RowExchangeSpecV3,
+    limits: &BroadcastJoinLimitsV3,
+    store: &dyn CommitStore,
+    authorized: &OutputRootV3,
+    clock: &dyn Clock,
+    options: JoinOptions,
+) -> Result<BuildVerification, LeafError> {
+    // The reader needs only the identity and the deadline of a task; the rest never runs.
+    let envelope = TaskEnvelopeV3 {
+        contract_version: CONTRACT_VERSION_V3,
+        identity: identity.clone(),
+        deadline_at_ms,
+        task: TaskKindV3::RunPartition {
+            operator: OperatorSpecV3::Noop,
+            inputs: vec![reference.clone()],
+            output_partition: None,
+            sink: SinkSpecV3 {
+                output: OutputKindV3::ParquetExport,
+                output_root: authorized.url(),
+                partitioning: PartitioningSpecV3::single(),
+                schema_fingerprint: reference.schema_fingerprint.clone(),
+                part_target_bytes: 1,
+                limits: SinkLimitsV3 {
+                    max_parts: 1,
+                    max_open_partitions: 1,
+                    max_bytes: 1,
+                },
+            },
+        },
+    };
+    let joiner = Joiner {
+        task: &envelope,
+        store,
+        authorized,
+        clock,
+        options,
+        table: None,
+    };
+    joiner.check_deadline()?;
+    let mut limits = limits.as_hash_join();
+    if let Some(cap) = options.max_buffered_bytes {
+        limits.max_buffered_bytes = limits.max_buffered_bytes.min(cap);
+    }
+    let input = Input {
+        name: "broadcast build",
+        spec,
+        reference,
+    };
+    let held = Held::default();
+    let result = async {
+        let sealed = joiner
+            .open(&input, &limits, &held, OutputKindV3::BroadcastExchange)
+            .await?;
+        joiner.admit(&sealed, &limits, &held).await?;
+        let mut reader = PartReader::new(&input, &sealed, &held, Role::Build)
+            .with(None, Some(limits.max_build_bytes));
+        let mut verified = BuildVerification::default();
+        while let Some((decoded, _charge, bytes)) =
+            joiner.next_part(&mut reader, &held, &limits).await?
+        {
+            verified.parts += 1;
+            verified.rows += decoded.rows;
+            verified.bytes += bytes;
+        }
+        verified.tasks = reader.tasks.len() as u64;
+        verified.decoded_bytes = reader.decoded;
+        Ok::<_, LeafError>(verified)
+    }
+    .await;
+    let peak = held.peak.load(Ordering::Relaxed);
+    result.map(|verified| BuildVerification {
+        peak_buffered_bytes: peak,
+        ..verified
+    })
+}
 
 /// The probe batches a broadcast join may hold at once beyond the one being handed over: the
 /// channel's, the one DataFusion probes, and one more for the join's own transients.
