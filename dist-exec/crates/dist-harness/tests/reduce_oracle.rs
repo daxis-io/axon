@@ -898,6 +898,7 @@ async fn a_killed_reducer_reruns_alone_from_the_sealed_inputs() {
     let mut spec = ReduceSpec::new(format!("{AUTHORIZED}rerun/"), 8);
     // Small output parts, so the killed attempt leaves a part behind.
     spec.part_target_bytes = Some(64 << 10);
+    spec.reducer_part_target_bytes = Some(64 << 10);
     let options = ReduceOptions {
         faults: ReduceFaults {
             kill_reducer: [3].into(),
@@ -971,6 +972,169 @@ async fn a_killed_reducer_reruns_alone_from_the_sealed_inputs() {
     assert!(fence1.iter().all(|o| !o.key.ends_with("_receipt.json")));
     let winners: Vec<_> = got.parts.iter().filter(|p| p.partition == 3).collect();
     assert!(!winners.is_empty());
+    // The abandoned attempt's part keys and the winning manifest's are disjoint: the published
+    // result never names an object of the killed attempt.
+    let abandoned: std::collections::BTreeSet<&str> =
+        fence1.iter().map(|o| o.key.as_str()).collect();
+    assert!(winners.iter().all(|p| !abandoned.contains(p.key.as_str())));
+    assert!(winners
+        .iter()
+        .all(|p| p.key.contains("/00000000000000000002/")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_over_the_reducer_read_budget_is_a_typed_cap() {
+    let (_dir, uri) = high_cardinality_table();
+    let out = output();
+    let mut spec = ReduceSpec::new(format!("{AUTHORIZED}part-cap/"), 1);
+    spec.reducer = Some(FinalAggregateLimitsV3 {
+        max_groups: 1 << 20,
+        max_distinct_values: 1 << 22,
+        max_part_bytes: 1024,
+        max_buffered_bytes: 256 << 20,
+    });
+    let err = reduce(
+        &uri,
+        request(
+            "part-cap",
+            &["k", "v"],
+            high_cardinality_aggregate(),
+            1 << 20,
+            1 << 22,
+            1,
+        ),
+        spec,
+        ReduceOptions::default(),
+        &out,
+    )
+    .await
+    .err()
+    .expect("every input part is over 1 KiB");
+    assert_eq!(
+        err.task_kind(),
+        Some(&LeafErrorKindV1::LimitExceeded),
+        "{err}"
+    );
+    assert!(err.to_string().contains("max_part_bytes"), "{err}");
+    assert_not_published(&out, &format!("{AUTHORIZED}part-cap/"), "part-cap").await;
+}
+
+/// `k` long, `l` array<long>: rows `(1, NULL)`, `(1, [])`, `(2, [1])`.
+fn list_table() -> (tempfile::TempDir, String) {
+    use arrow_array::builder::{Int64Builder, ListBuilder};
+    let element = Arc::new(Field::new("element", DataType::Int64, true));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("l", DataType::List(element.clone()), true),
+    ]));
+    let mut builder = ListBuilder::new(Int64Builder::new()).with_field(element);
+    builder.append_null();
+    builder.append(true);
+    builder.values().append_value(1);
+    builder.append(true);
+    let l = builder.finish();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int64Array::from(vec![1i64, 1, 2])), Arc::new(l)],
+    )
+    .unwrap();
+    let delta_schema = json!({"type":"struct","fields":[
+        {"name":"k","type":"long","nullable":true,"metadata":{}},
+        {"name":"l","type":{"type":"array","elementType":"long","containsNull":true},"nullable":true,"metadata":{}}]});
+    write_table(&[batch], delta_schema, 1024, None)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn count_of_a_list_column_crosses_the_exchange() {
+    let (_dir, uri) = list_table();
+    for (grouped, sql) in [
+        (false, "SELECT COUNT(l) AS c, COUNT(*) AS n FROM t"),
+        (
+            true,
+            "SELECT k, COUNT(l) AS c, COUNT(*) AS n FROM t GROUP BY k",
+        ),
+    ] {
+        let expected = oracle(&uri, sql).await;
+        if !grouped {
+            // COUNT(l) over [NULL, [], [1]] counts the two non-null lists.
+            assert_eq!(
+                rows(&expected),
+                vec![vec!["2".to_string(), "3".to_string()]]
+            );
+        }
+        let aggregate = spec(
+            if grouped { &["k"] } else { &[] },
+            &[
+                (AggFuncV2::Count, Some("l"), "c"),
+                (AggFuncV2::CountStar, None, "n"),
+            ],
+        );
+        let out = output();
+        let got = reduce(
+            &uri,
+            request(
+                &format!("list-{grouped}"),
+                &["k", "l"],
+                aggregate,
+                1000,
+                1000,
+                1,
+            ),
+            ReduceSpec::new(format!("{AUTHORIZED}list/"), 2),
+            ReduceOptions::default(),
+            &out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(types(&got.batch), types(&expected[0]), "{sql}");
+        assert_eq!(rows(&[got.batch]), rows(&expected), "{sql}");
+    }
+}
+
+/// AVG over integers keeps the contract's exact semantics: a checked Int64 sum divided by the
+/// count. DataFusion 56 accumulates integer AVG in Float64, so when values exceed 2^53 the two
+/// differ, and Axon's mean is the exact one. This is a documented, deliberate difference.
+#[tokio::test(flavor = "multi_thread")]
+async fn integer_avg_is_the_exact_sum_divided_by_the_count() {
+    let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int64, true)]));
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![Arc::new(Int64Array::from(vec![
+            9_007_199_254_740_993i64,
+            -9_007_199_254_740_992,
+        ]))],
+    )
+    .unwrap();
+    let (_dir, uri) = write_table(&[batch], long_table(&["v"]), 1024, None);
+    let expected = oracle(&uri, "SELECT AVG(v) AS a FROM t").await;
+    assert_eq!(
+        rows(&expected),
+        vec![vec!["0.0".to_string()]],
+        "DataFusion's f64 sum"
+    );
+    let out = output();
+    let got = reduce(
+        &uri,
+        request(
+            "avg-int",
+            &["v"],
+            spec(&[], &[(AggFuncV2::Avg, Some("v"), "a")]),
+            1000,
+            1000,
+            1,
+        ),
+        ReduceSpec::new(format!("{AUTHORIZED}avg-int/"), 1),
+        ReduceOptions::default(),
+        &out,
+    )
+    .await
+    .unwrap();
+    assert_eq!(types(&got.batch), types(&expected[0]));
+    assert_eq!(
+        rows(&[got.batch]),
+        vec![vec!["0.5".to_string()]],
+        "Axon's exact mean"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1210,4 +1374,447 @@ async fn both_stages_run_over_http_executors_into_one_store() {
     .err()
     .unwrap();
     assert!(matches!(err, ReduceRunError::HttpKill), "{err}");
+}
+
+/// A loopback HTTP/1.1 proxy to `upstream` (`host:port`) that forwards every request (with
+/// `connection: close`) and returns its response, except the first request whose body contains
+/// `marker`: that one runs upstream to completion and its answer is then dropped, as a
+/// connection lost after the executor finished.
+async fn answer_losing_proxy(upstream: String, marker: &'static str) -> String {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn read_request(stream: &mut tokio::net::TcpStream) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let head_end = loop {
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+        let length: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        while buf.len() < head_end + length {
+            let n = stream.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        // Ask upstream to close after its answer, so the response ends at EOF.
+        let line_end = buf.windows(2).position(|w| w == b"\r\n")? + 2;
+        buf.splice(line_end..line_end, b"connection: close\r\n".iter().copied());
+        Some(buf)
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let dropped = Arc::new(AtomicBool::new(false));
+    tokio::spawn(async move {
+        while let Ok((mut client, _)) = listener.accept().await {
+            let (upstream, dropped) = (upstream.clone(), dropped.clone());
+            tokio::spawn(async move {
+                let Some(request) = read_request(&mut client).await else {
+                    return;
+                };
+                let Ok(mut up) = tokio::net::TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                if up.write_all(&request).await.is_err() {
+                    return;
+                }
+                let mut response = Vec::new();
+                let _ = up.read_to_end(&mut response).await;
+                let marked = request
+                    .windows(marker.len())
+                    .any(|w| w == marker.as_bytes());
+                if marked && !dropped.swap(true, Ordering::SeqCst) {
+                    return; // The executor finished; its answer never reaches the client.
+                }
+                let _ = client.write_all(&response).await;
+                let _ = client.shutdown().await;
+            });
+        }
+    });
+    url
+}
+
+/// A transport-level resend is the same attempt: the client resends at the **same fence** with a
+/// fresh invocation id, so both copies write under their own prefixes, exactly one receipt
+/// (the answered copy's) is accepted, and the output is the oracle's. A higher fence is only for
+/// a reducer deemed lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_same_fence_transport_resend_accepts_exactly_one_receipt() {
+    use axon_native_executor::{app, Config, OutputConfig};
+    let (_dir, uri) = high_cardinality_table();
+    let (store, authorized) = output();
+    let prefix = {
+        let path = uri.trim_end_matches('/');
+        format!("{}/", &path[..path.rfind('/').unwrap()])
+    };
+    let mut servers = Vec::new();
+    for _ in 0..2 {
+        let mut config = Config::new(
+            SECRET.into(),
+            axon_scan_leaf::ObjectStoreRangeReader::local(),
+            prefix.clone(),
+        );
+        config.set_concurrency(2);
+        config.output = Some(OutputConfig {
+            root: authorized.clone(),
+            store: store.clone(),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(axum::serve(listener, app(Arc::new(config))).into_future());
+        servers.push(addr);
+    }
+    let native = answer_losing_proxy(servers[1].clone(), "\"task_id\":\"reduce-00001\"").await;
+    let options = ReduceOptions {
+        executor: Executor::Http {
+            leaf_pool: Arc::new(
+                LeafClient::new(vec![format!("http://{}", servers[0])], SECRET.into(), 2).unwrap(),
+            ),
+            native_pool: Some(Arc::new(
+                LeafClient::new(vec![native.clone()], SECRET.into(), 2).unwrap(),
+            )),
+        },
+        ..ReduceOptions::default()
+    };
+    let out = (store, authorized);
+    let got = reduce(
+        &uri,
+        request(
+            "resend",
+            &["k", "v"],
+            high_cardinality_aggregate(),
+            1 << 20,
+            1 << 22,
+            1,
+        ),
+        ReduceSpec::new(format!("{AUTHORIZED}resend/"), 4),
+        options,
+        &out,
+    )
+    .await
+    .unwrap();
+    let expected = oracle(
+        &uri,
+        "SELECT k, COUNT(*) AS n, COUNT(DISTINCT v) AS d, SUM(v) AS s FROM t GROUP BY k",
+    )
+    .await;
+    assert_eq!(rows(&[got.batch]), rows(&expected));
+    let s = &got.summary;
+    let reducer = &s.reducers[1];
+    assert_eq!((reducer.attempts, reducer.fence), (1, 1), "the same fence");
+    assert_eq!(s.final_stage.attempts, 4);
+    assert!(s.final_stage.http_resends >= 1, "{:?}", s.final_stage);
+    // The published seal names the answered copy; the dropped copy's receipt exists, unnamed.
+    let stored = out
+        .0
+        .get(&got.sealed.seal.key, got.sealed.seal.bytes)
+        .await
+        .unwrap()
+        .unwrap();
+    let seal =
+        axon_scan_task::v3::StageSealV3::from_json(std::str::from_utf8(&stored.bytes).unwrap())
+            .unwrap();
+    let winner = seal
+        .winners
+        .iter()
+        .find(|w| w.task_id == "reduce-00001")
+        .unwrap();
+    // The resend is the same attempt (fence 1) under a fresh invocation id.
+    assert_eq!(winner.fence, 1);
+    assert_ne!(winner.invocation_id, "f1-i1");
+    assert_eq!(
+        seal.winners.len(),
+        4,
+        "exactly one accepted receipt per reducer"
+    );
+    let root = OutputRootV3::parse(&got.sealed.output_root).unwrap();
+    let mut first = winner.clone();
+    first.invocation_id = "f1-i1".into();
+    let identity = axon_scan_task::v3::TaskIdentityV3 {
+        execution_id: got.sealed.execution_id.clone(),
+        plan_digest: got.sealed.plan_digest.clone(),
+        stage_id: got.sealed.final_stage_id.clone(),
+        task_id: first.task_id.clone(),
+        fence: 1,
+        invocation_id: first.invocation_id,
+    };
+    let dropped_receipt = root.receipt(&identity).unwrap().object_key;
+    assert!(
+        out.0
+            .get(&dropped_receipt, 1 << 16)
+            .await
+            .unwrap()
+            .is_some(),
+        "the dropped copy completed its own receipt"
+    );
+}
+
+/// Wraps the output store: the publication CAS (`Published` written to the execution record)
+/// loses its acknowledgement (after landing, or without landing), and every later read of the
+/// execution record fails, so the publication cannot be reconciled. Records any cancel attempt.
+struct LostPublish {
+    inner: Arc<dyn CommitStore>,
+    lands: bool,
+    reads_fail: std::sync::atomic::AtomicBool,
+    cancel_attempted: std::sync::atomic::AtomicBool,
+}
+
+impl CommitStore for LostPublish {
+    fn put_if_absent<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfAbsent> {
+        self.inner.put_if_absent(key, bytes)
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        max: u64,
+    ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+        use std::sync::atomic::Ordering;
+        if key.ends_with("_execution.json") && self.reads_fail.load(Ordering::SeqCst) {
+            return Box::pin(async move {
+                Err(axon_object_commit::StoreError::Ambiguous {
+                    op: "get",
+                    key: key.to_string(),
+                    message: "injected: the record cannot be read".into(),
+                })
+            });
+        }
+        self.inner.get(key, max)
+    }
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+        etag: &'a axon_object_commit::ETag,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfMatch> {
+        use std::sync::atomic::Ordering;
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        if key.ends_with("_execution.json") && text.contains("\"Cancelled\"") {
+            self.cancel_attempted.store(true, Ordering::SeqCst);
+        }
+        if key.ends_with("_execution.json") && text.contains("\"Published\"") {
+            return Box::pin(async move {
+                if self.lands {
+                    let _ = self.inner.put_if_match(key, bytes, etag).await;
+                }
+                self.reads_fail.store(true, Ordering::SeqCst);
+                Err(axon_object_commit::StoreError::Ambiguous {
+                    op: "put_if_match",
+                    key: key.to_string(),
+                    message: "injected: acknowledgement lost".into(),
+                })
+            });
+        }
+        self.inner.put_if_match(key, bytes, etag)
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+        self.inner.delete(key)
+    }
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+        self.inner.list(prefix)
+    }
+    fn backend(&self) -> String {
+        "lost-publish".into()
+    }
+}
+
+async fn execution_record(
+    store: &dyn CommitStore,
+    root: &str,
+    execution: &str,
+) -> ExecutionRecordV3 {
+    let key = OutputRootV3::parse(root)
+        .unwrap()
+        .execution_record(execution)
+        .unwrap()
+        .object_key;
+    let stored = store.get(&key, 1 << 20).await.unwrap().expect("the record");
+    ExecutionRecordV3::from_json(std::str::from_utf8(&stored.bytes).unwrap()).unwrap()
+}
+
+/// A publication whose acknowledgement is lost and whose reconciliation reads fail is reported
+/// as `OutcomeUnknown` (with the sealed reference to settle it later), never as a confirmed
+/// failure, and the execution is never cancelled, whether the write landed or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsettled_publication_is_unknown_and_never_cancelled() {
+    let (_dir, uri) = high_cardinality_table();
+    let expected = oracle(
+        &uri,
+        "SELECT k, COUNT(*) AS n, COUNT(DISTINCT v) AS d, SUM(v) AS s FROM t GROUP BY k",
+    )
+    .await;
+    for lands in [true, false] {
+        let (inner, authorized) = output();
+        let lossy = Arc::new(LostPublish {
+            inner: inner.clone(),
+            lands,
+            reads_fail: false.into(),
+            cancel_attempted: false.into(),
+        });
+        let query = format!("lost-publish-{lands}");
+        let root = format!("{AUTHORIZED}{query}/");
+        let err = run_reduce(
+            &uri,
+            request(
+                &query,
+                &["k", "v"],
+                high_cardinality_aggregate(),
+                1 << 20,
+                1 << 22,
+                1,
+            ),
+            ReduceSpec::new(root.clone(), 4),
+            ReduceOptions::default(),
+            table_store(&uri),
+            lossy.clone(),
+            authorized.clone(),
+        )
+        .await
+        .err()
+        .expect("the publication cannot be settled");
+        let ReduceRunError::OutcomeUnknown { sealed, reason } = err else {
+            panic!("expected OutcomeUnknown, got {err}");
+        };
+        eprintln!("lands={lands}: {reason}");
+        assert!(
+            !lossy
+                .cancel_attempted
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "an unknown publication is never cancelled"
+        );
+        let record = execution_record(inner.as_ref(), &root, &query).await;
+        if lands {
+            assert!(matches!(record.state, ExecutionStateV3::Published { .. }));
+            // The caller settles it later through the execution record.
+            let (batch, _, _) = read_reduce(inner.as_ref(), &sealed, &authorized)
+                .await
+                .unwrap();
+            assert_eq!(rows(&[batch]), rows(&expected));
+        } else {
+            assert_eq!(record.state, ExecutionStateV3::Running);
+        }
+    }
+}
+
+/// Only the caller that created the `Running` record owns the execution. Two callers with the
+/// same query, plan and deadline (a saturated `deadline_ms` makes the deadlines equal) do not
+/// both own it: a caller that finds an existing record returns `NotOwner` without registering,
+/// granting a fence or cancelling.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_creator_of_the_execution_fences_or_cancels() {
+    let (_dir, uri) = high_cardinality_table();
+    let saturated = ReduceOptions {
+        deadline_ms: u64::MAX,
+        ..ReduceOptions::default()
+    };
+    // Another caller's identical Running record already exists.
+    let (store, authorized) = output();
+    let root = format!("{AUTHORIZED}owner/");
+    let req = request(
+        "owner",
+        &["k", "v"],
+        high_cardinality_aggregate(),
+        1 << 20,
+        1 << 22,
+        1,
+    );
+    let engine = Arc::new(DefaultEngineBuilder::new(table_store(&uri)).build());
+    let plan = axon_scan_coordinator::ScanCoordinator::new(&uri, engine, table_store(&uri))
+        .plan_reduce(req.clone(), ReduceSpec::new(root.clone(), 4))
+        .await
+        .unwrap();
+    let clock = axon_object_commit::clock::SystemClock;
+    let inspector = axon_scan_leaf::export::ExchangePartInspector;
+    let other = axon_object_commit::Coordinator::new(
+        store.as_ref(),
+        OutputRootV3::parse(&root).unwrap(),
+        &clock,
+        &inspector,
+        axon_object_commit::CoordinatorOptions::new("the-other-caller"),
+    );
+    other
+        .start_execution(&plan.execution_id, &plan.plan_digest, u64::MAX)
+        .await
+        .unwrap();
+    let err = run_reduce(
+        &uri,
+        req.clone(),
+        ReduceSpec::new(root.clone(), 4),
+        saturated.clone(),
+        table_store(&uri),
+        store.clone(),
+        authorized.clone(),
+    )
+    .await
+    .err()
+    .expect("a joined caller does not own the execution");
+    assert!(matches!(err, ReduceRunError::NotOwner(_)), "{err}");
+    let record = execution_record(store.as_ref(), &root, "owner").await;
+    assert_eq!(record.state, ExecutionStateV3::Running, "never cancelled");
+    assert!(
+        record.stages.is_empty(),
+        "nothing registered by the joined caller"
+    );
+
+    // Two identical callers at once: exactly one owns and publishes; the other touches nothing.
+    let (store, authorized) = output();
+    let root = format!("{AUTHORIZED}race/");
+    let req = request(
+        "race",
+        &["k", "v"],
+        high_cardinality_aggregate(),
+        1 << 20,
+        1 << 22,
+        1,
+    );
+    let run = || {
+        run_reduce(
+            &uri,
+            req.clone(),
+            ReduceSpec::new(root.clone(), 4),
+            saturated.clone(),
+            table_store(&uri),
+            store.clone(),
+            authorized.clone(),
+        )
+    };
+    let (a, b) = tokio::join!(run(), run());
+    let (ok, other) = match (a, b) {
+        (Ok(ok), Err(e)) | (Err(e), Ok(ok)) => (ok, e),
+        (a, b) => panic!(
+            "expected one owner, got {:?} and {:?}",
+            a.map(|r| r.1.wall),
+            b.map(|r| r.1.wall)
+        ),
+    };
+    assert!(matches!(other, ReduceRunError::NotOwner(_)), "{other}");
+    let record = execution_record(store.as_ref(), &root, "race").await;
+    assert!(matches!(record.state, ExecutionStateV3::Published { .. }));
+    let (batch, _, _) = read_reduce(store.as_ref(), &ok.0, &authorized)
+        .await
+        .unwrap();
+    let expected = oracle(
+        &uri,
+        "SELECT k, COUNT(*) AS n, COUNT(DISTINCT v) AS d, SUM(v) AS s FROM t GROUP BY k",
+    )
+    .await;
+    assert_eq!(rows(&[batch]), rows(&expected));
 }

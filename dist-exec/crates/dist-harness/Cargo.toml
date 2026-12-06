@@ -30,7 +30,7 @@ thiserror.workspace = true
 [dev-dependencies]
 axon-native-executor = { path = "../native-executor" }
 axum = "0.8"
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
 datafusion.workspace = true
 arrow-cast.workspace = true
 parquet.workspace = true

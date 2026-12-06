@@ -41,7 +41,7 @@ use object_store::ObjectStore;
 use crate::export::readback::ReadbackTotals;
 use crate::export::SealedExport;
 use crate::{Executor, PlacementCounts};
-use commit::{Offer, Stages};
+use commit::{Offer, PublishOutcome, Stages, StartError};
 
 /// Injected faults. Stage 1 by scan task id; stage 2 by partition.
 #[derive(Debug, Clone, Default)]
@@ -210,6 +210,24 @@ pub enum ReduceRunError {
     },
     #[error("commit protocol: {0}")]
     Commit(String),
+    /// The execution record already existed (another caller, or an earlier run, created it,
+    /// even with an identical plan digest and deadline): only its creator grants fences or
+    /// cancels, so nothing was touched.
+    #[error("not this caller's execution: {0}")]
+    NotOwner(String),
+    /// Whether this caller created the execution record is unknown (a lost acknowledgement):
+    /// nothing was touched.
+    #[error("unresolved start: {0}")]
+    StartUnresolved(String),
+    /// The final stage was sealed and its publication was attempted, but whether it landed is
+    /// unknown (a lost acknowledgement, and the record could not be read back to settle it).
+    /// The execution was **not** cancelled: read it later through the execution record
+    /// (`read_reduce` with `sealed`) to learn the outcome.
+    #[error("publication outcome unknown: {reason}")]
+    OutcomeUnknown {
+        sealed: Box<SealedReduce>,
+        reason: String,
+    },
     #[error(transparent)]
     Http(#[from] axon_leaf_client::ClientError),
     #[error("{0}")]
@@ -714,12 +732,31 @@ pub async fn run_reduce(
     }
     summary.final_stage.tasks = plan.reducers.len() as u64;
     summary.final_stage.placement.native = plan.reducers.len() as u64;
-    // The execution is this caller's only once the start is confirmed: a conflict with another
-    // caller's execution under the same id is returned without touching it.
+    // The execution is this caller's only if this caller created its record: an existing record
+    // (another caller's, even an identical one) or an unresolved create is returned without
+    // touching it, so a joined caller never grants a fence or cancels.
     stages
-        .start_owned(&plan.execution_id, &plan.plan_digest, deadline_at_ms)
+        .start_created(&plan.execution_id, &plan.plan_digest, deadline_at_ms)
         .await
-        .map_err(ReduceRunError::Commit)?;
+        .map_err(|e| match e {
+            StartError::Joined(m) => ReduceRunError::NotOwner(m),
+            StartError::Unresolved(m) => ReduceRunError::StartUnresolved(m),
+            StartError::Failed(m) => ReduceRunError::Commit(m),
+        })?;
+    let sealed_reference = |partial_seal: ObjectRefV3, seal: ObjectRefV3| SealedReduce {
+        execution_id: plan.execution_id.clone(),
+        plan_digest: plan.plan_digest.clone(),
+        output_root: plan.output_root.clone(),
+        partial_stage_id: plan.partial_stage_id.clone(),
+        final_stage_id: plan.final_stage_id.clone(),
+        spec: plan.spec.clone(),
+        state_fingerprint: plan.state_fingerprint.clone(),
+        output_fingerprint: plan.output_fingerprint.clone(),
+        num_partitions: plan.num_partitions,
+        partitioning: plan.partitioning.clone(),
+        partial_seal,
+        seal,
+    };
     let outcome = async {
         for stage in [plan.partial_stage_plan(), plan.final_stage_plan()] {
             stages
@@ -791,10 +828,19 @@ pub async fn run_reduce(
             stage.rows = totals.rows;
             stage.bytes = totals.bytes;
         }
-        stages
+        match stages
             .publish(&plan.execution_id, &plan.final_stage_id, &seal)
             .await
-            .map_err(ReduceRunError::Commit)?;
+        {
+            PublishOutcome::Published => {}
+            PublishOutcome::Failed(e) => return Err(ReduceRunError::Commit(e)),
+            PublishOutcome::Unknown(reason) => {
+                return Err(ReduceRunError::OutcomeUnknown {
+                    sealed: Box::new(sealed_reference(partial_seal, seal)),
+                    reason,
+                })
+            }
+        }
         summary.final_stage.wall = stage_started.elapsed();
         summary.reducers = reducers;
         Ok::<_, ReduceRunError>((partial_seal, seal))
@@ -802,9 +848,13 @@ pub async fn run_reduce(
     .await;
     let (partial_seal, seal) = match outcome {
         Ok(seals) => seals,
+        // A publication whose outcome is unknown may have landed or may still land: never
+        // cancel it, report it.
+        Err(e @ ReduceRunError::OutcomeUnknown { .. }) => return Err(e),
         Err(e) => {
-            // This caller owns the execution and it is not published (a publish that landed
-            // is reconciled as success above): cancel it so nothing of it can become visible.
+            // This caller created the execution and it is definitively not published (a publish
+            // that landed is reconciled as success above): cancel it so nothing of it can
+            // become visible.
             let _ = stages
                 .cancel(&plan.execution_id, &format!("reduce failed: {e}"))
                 .await;
@@ -812,29 +862,15 @@ pub async fn run_reduce(
         }
     };
     summary.wall = started.elapsed();
-    Ok((
-        SealedReduce {
-            execution_id: plan.execution_id.clone(),
-            plan_digest: plan.plan_digest.clone(),
-            output_root: plan.output_root.clone(),
-            partial_stage_id: plan.partial_stage_id.clone(),
-            final_stage_id: plan.final_stage_id.clone(),
-            spec: plan.spec.clone(),
-            state_fingerprint: plan.state_fingerprint.clone(),
-            output_fingerprint: plan.output_fingerprint.clone(),
-            num_partitions: plan.num_partitions,
-            partitioning: plan.partitioning.clone(),
-            partial_seal,
-            seal,
-        },
-        summary,
-    ))
+    Ok((sealed_reference(partial_seal, seal), summary))
 }
 
 /// One verified result part: the reducer task that wrote it, its output partition and rows.
 #[derive(Debug, Clone)]
 pub struct ReducedPart {
     pub task_id: String,
+    /// The part's object key (under its winning attempt's prefix).
+    pub key: String,
     pub partition: u32,
     pub batches: Vec<RecordBatch>,
 }
@@ -864,6 +900,7 @@ pub async fn read_reduce(
             axon_scan_leaf::export::decode_part(part.bytes, None).map_err(|e| e.to_string())?;
         parts.push(ReducedPart {
             task_id: part.task_id,
+            key: part.entry.key.clone(),
             partition: part.entry.partition,
             batches,
         });

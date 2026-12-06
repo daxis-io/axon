@@ -1,16 +1,21 @@
 //! The two-stage driver's **only** use of `axon-object-commit`'s coordinator: one small adapter
 //! over the commit protocol (execution record, registration of both stages, fence grants,
 //! acceptance, per-stage seals, publication of the final stage, cancellation). It mirrors the
-//! export's adapter (`export/commit.rs`: ownership-confirmed start, totals verified before
-//! publication, publication reconciled against the record) but registers and seals two stages,
-//! so the export's adapter stays untouched.
+//! export's adapter (`export/commit.rs`: totals verified before publication, publication
+//! reconciled against the record) but registers and seals two stages, so the export's adapter
+//! stays untouched. Ownership is creator-only ([`Stages::start_created`]: a caller that finds
+//! an existing record never fences or cancels), and a publication whose outcome cannot be
+//! settled is [`PublishOutcome::Unknown`], never cancelled. These mirror #162's round-3
+//! mechanism (creator-only cancel authority; late-landing publish reported as unknown) and are
+//! reconciled with it once it lands.
 use axon_object_commit::{
-    AttemptWriter, CommitStore, CoordError, Coordinator, CoordinatorOptions, WriterOptions,
+    AttemptWriter, CommitStore, CoordError, Coordinator, CoordinatorOptions, PutIfAbsent,
+    WriterOptions,
 };
 use axon_scan_task::v3::{
     CompletionReceiptRefV3, ExecutionRecordV3, ExecutionStateV3, ManifestTotalsV3, ObjectRefV3,
     OutputRootV3, SealTotalsV3, SinkSpecV3, StagePlanV3, StageSealV3, TaskIdentityV3,
-    MAX_STAGE_OUTCOME_BYTES_V3,
+    CONTRACT_VERSION_V3, MAX_STAGE_OUTCOME_BYTES_V3,
 };
 
 /// Wall-clock milliseconds since the Unix epoch, for leases and the execution deadline.
@@ -33,6 +38,35 @@ pub(crate) enum Offer {
 
 pub(crate) struct Stages<'a> {
     inner: Coordinator<'a, dyn CommitStore + 'a>,
+    store: &'a (dyn CommitStore + 'a),
+    root: OutputRootV3,
+}
+
+/// Why this caller does not own the execution. A caller that did not create the `Running`
+/// record never grants a fence, accepts, seals, publishes or cancels: only the creator does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StartError {
+    /// The record already existed: another caller (or an earlier run) created it, even with an
+    /// identical plan digest and deadline.
+    Joined(String),
+    /// The create's acknowledgement was lost, so whether this caller created the record is
+    /// unknown: fail closed without touching it.
+    Unresolved(String),
+    Failed(String),
+}
+
+/// How a publication resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PublishOutcome {
+    /// The execution record reads `Published` with this stage and seal.
+    Published,
+    /// Definitively not published (the record is terminal otherwise, or the request was refused
+    /// while the record is unchanged and no write of this call may be in flight): the caller
+    /// may cancel.
+    Failed(String),
+    /// A write may have landed or may still land (a lost acknowledgement) and reading the record
+    /// back did not settle it: never cancel, report the outcome as unknown.
+    Unknown(String),
 }
 
 fn message(e: CoordError) -> String {
@@ -52,48 +86,53 @@ impl<'a> Stages<'a> {
         let mut options = CoordinatorOptions::new(axon_object_commit::native::random_instance_id());
         options.lease_ms = lease_ms;
         Self {
-            inner: Coordinator::new(store, root, clock, inspector, options),
+            inner: Coordinator::new(store, root.clone(), clock, inspector, options),
+            store,
+            root,
         }
     }
 
-    /// Starts the execution and confirms that **this caller owns it**: the stored record is
-    /// `Running` with this plan digest and deadline (an ambiguous start is reconciled against the
-    /// stored record). Any other outcome is an error the caller must not answer by cancelling:
-    /// the execution is not this caller's.
-    pub(crate) async fn start_owned(
+    /// Creates the execution's `Running` record and succeeds only if **this caller created it**
+    /// (a create-only write of the record that the coordinator's `start_execution` would write).
+    /// An existing record, even an identical one (the same plan digest and deadline, as two
+    /// callers with a saturated deadline produce), is [`StartError::Joined`]; a lost
+    /// acknowledgement is [`StartError::Unresolved`]. Neither may grant fences or cancel.
+    pub(crate) async fn start_created(
         &self,
         execution_id: &str,
         plan_digest: &str,
         deadline_at_ms: u64,
-    ) -> Result<(), String> {
-        let record = match self
-            .inner
-            .start_execution(execution_id, plan_digest, deadline_at_ms)
-            .await
-        {
-            Ok(record) => record,
-            Err(CoordError::Store(e)) if e.is_ambiguous() => self
-                .inner
-                .execution(execution_id)
-                .await
-                .map_err(|read| format!("unresolved start ({e}); reading it back: {read}"))?,
-            Err(e) => {
-                return Err(format!(
-                    "execution {execution_id} is not this caller's: {}",
-                    message(e)
-                ))
-            }
+    ) -> Result<(), StartError> {
+        let record = ExecutionRecordV3 {
+            contract_version: CONTRACT_VERSION_V3,
+            execution_id: execution_id.into(),
+            plan_digest: plan_digest.into(),
+            deadline_at_ms,
+            stages: Vec::new(),
+            state: ExecutionStateV3::Running,
         };
-        if record.plan_digest == plan_digest
-            && record.deadline_at_ms == deadline_at_ms
-            && record.state == ExecutionStateV3::Running
-        {
-            Ok(())
-        } else {
-            Err(format!(
-                "execution {execution_id} is not this caller's (digest {}, deadline {}, {:?})",
-                record.plan_digest, record.deadline_at_ms, record.state
-            ))
+        record
+            .validate()
+            .map_err(|e| StartError::Failed(e.to_string()))?;
+        let key = self
+            .root
+            .execution_record(execution_id)
+            .map_err(|e| StartError::Failed(e.to_string()))?
+            .object_key;
+        let bytes = axon_object_commit::doc::encode(&key, &record)
+            .map_err(|e| StartError::Failed(e.to_string()))?;
+        match self.store.put_if_absent(&key, bytes).await {
+            Ok(PutIfAbsent::Created) => Ok(()),
+            Ok(PutIfAbsent::AlreadyExists(_)) => Err(StartError::Joined(format!(
+                "execution {execution_id} already exists: only the caller that created it may \
+                 grant fences or cancel"
+            ))),
+            Err(e) if e.is_ambiguous() => Err(StartError::Unresolved(format!(
+                "creating execution {execution_id}: {e}"
+            ))),
+            Err(e) => Err(StartError::Failed(format!(
+                "creating execution {execution_id}: {e}"
+            ))),
         }
     }
 
@@ -152,19 +191,28 @@ impl<'a> Stages<'a> {
             .map_err(message)
     }
 
-    /// Publishes a sealed stage as the execution's result. A failed or ambiguous publish is
-    /// reconciled against the execution record: if it reads `Published` with this stage and
-    /// seal, the result is visible and this succeeds.
+    /// Publishes a sealed stage as the execution's result and classifies the outcome. A failed
+    /// publish is reconciled against the execution record: `Published` with this stage and seal
+    /// is success; another terminal state, or a refusal while the record is unchanged and no
+    /// write of this call may be in flight, is a definitive failure; anything else (a lost
+    /// acknowledgement or a store failure whose write may still land, or a record that cannot be
+    /// read back) is [`PublishOutcome::Unknown`].
     pub(crate) async fn publish(
         &self,
         execution_id: &str,
         stage_id: &str,
         seal: &ObjectRefV3,
-    ) -> Result<(), String> {
+    ) -> PublishOutcome {
         let error = match self.inner.publish(execution_id, stage_id, seal).await {
-            Ok(_) => return Ok(()),
-            Err(e) => message(e),
+            Ok(_) => return PublishOutcome::Published,
+            Err(e) => e,
         };
+        // A store-level failure may follow a write whose acknowledgement was lost.
+        let in_flight = matches!(
+            error,
+            CoordError::Store(_) | CoordError::Unresolved { .. } | CoordError::Contention { .. }
+        );
+        let error = message(error);
         match self.inner.execution(execution_id).await {
             Ok(ExecutionRecordV3 {
                 state:
@@ -174,8 +222,17 @@ impl<'a> Stages<'a> {
                         ..
                     },
                 ..
-            }) if published == stage_id && published_seal == *seal => Ok(()),
-            _ => Err(error),
+            }) if published == stage_id && published_seal == *seal => PublishOutcome::Published,
+            Ok(ExecutionRecordV3 {
+                state: ExecutionStateV3::Running,
+                ..
+            }) if in_flight => PublishOutcome::Unknown(format!(
+                "{error}; the record still reads Running and the write may land later"
+            )),
+            Ok(_) => PublishOutcome::Failed(error),
+            Err(read) => {
+                PublishOutcome::Unknown(format!("{error}; reading the record back: {read}"))
+            }
         }
     }
 
