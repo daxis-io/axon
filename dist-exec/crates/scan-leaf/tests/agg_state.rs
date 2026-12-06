@@ -315,3 +315,127 @@ fn state_sink_caps_ceiling_deadline_and_fingerprint_fail_typed() {
         LeafErrorKindV1::InvalidTask
     );
 }
+
+/// One file: `f` (double) holds `-0.0`, `0.0`, NaN and `1.5`, `v` a long.
+fn float_key_table() -> std::path::PathBuf {
+    use arrow_array::{Float64Array, Int64Array, RecordBatch};
+    use arrow_schema::{DataType, Field, Schema};
+    let dir = scratch_dir("state-float-keys");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("f", DataType::Float64, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Float64Array::from(vec![
+                -0.0,
+                0.0,
+                f64::NAN,
+                f64::from_bits(0xFFF8_0000_0000_0001),
+                1.5,
+                -0.0,
+            ])),
+            Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6])),
+        ],
+    )
+    .unwrap();
+    let file = dir.join("part-0.parquet");
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&file).unwrap(), schema, None)
+            .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let add = serde_json::json!({
+        "path": "part-0.parquet", "partitionValues": {},
+        "size": std::fs::metadata(&file).unwrap().len(), "modificationTime": 0, "dataChange": true,
+        "stats": serde_json::json!({"numRecords": 6}).to_string()});
+    let delta_schema = serde_json::json!({"type": "struct", "fields": [
+        {"name": "f", "type": "double", "nullable": true, "metadata": {}},
+        {"name": "v", "type": "long", "nullable": true, "metadata": {}}]});
+    write_log(&dir, &delta_schema, &[add]);
+    dir
+}
+
+#[test]
+fn float_keys_are_written_only_in_canonical_form() {
+    let dir = float_key_table();
+    let io = memory_reader(&dir);
+    let (task, _) = table_task(&dir, &["f", "v"]);
+    let mut scan = scan(&table_dir("basic_partitioned"), None);
+    scan.table = task.table.clone();
+    scan.physical_schema = task.physical_schema.clone();
+    scan.logical_schema = task.logical_schema.clone();
+    scan.files = task.files.clone();
+    scan.projection = task.projection.clone();
+    scan.aggregate = Some(PartialAggSpecV2 {
+        group_by: vec!["f".into()],
+        aggs: vec![AggSpecV2 {
+            func: AggFuncV2::Sum,
+            column: Some("v".into()),
+            alias: "s".into(),
+        }],
+    });
+    let sink = SinkSpecV3 {
+        output: OutputKindV3::AggregateStateExchange,
+        output_root: OUT.into(),
+        partitioning: PartitioningSpecV3::single(),
+        schema_fingerprint: agg_state_spec(&scan).unwrap().fingerprint(),
+        part_target_bytes: 4 << 20,
+        limits: limits(),
+    };
+    let task = TaskEnvelopeV3 {
+        task: TaskKindV3::ScanToObjects {
+            scan: Box::new(scan.clone()),
+            sink,
+        },
+        ..envelope(scan.clone(), 4 << 20, limits(), "inv-f")
+    };
+    let store = store();
+    let outcome = run(&task, &store, &io);
+    let parts = parts(&store, &outcome);
+    let text = String::from_utf8(parts[0].1.to_vec()).unwrap();
+    // `-0.0` and `0.0` are one group (sum 1 + 2 + 6), both NaNs one group (3 + 4).
+    assert!(!text.contains("-0.0"), "{text}");
+    assert!(
+        text.contains(r#"{"keys":[{"Float64":0.0}],"states":[{"Sum":{"Int64":9}}]}"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"{"keys":[{"Float64":"NaN"}],"states":[{"Sum":{"Int64":7}}]}"#),
+        "{text}"
+    );
+    assert_eq!(outcome.metrics.rows, 3);
+}
+
+#[test]
+fn part_boundaries_depend_on_the_sink_spec_only() {
+    let dir = table_dir("basic_partitioned");
+    let io = memory_reader(&dir);
+    // The same task under two executor buffers that both afford its ceiling writes the same
+    // parts (same boundaries, same bytes).
+    let checksums = |budget: u64| {
+        let mut scan = scan(&dir, Some(4));
+        scan.limits.max_buffered_bytes = budget;
+        let store = store();
+        let outcome = run(&envelope(scan, 200, limits(), "inv"), &store, &io);
+        parts(&store, &outcome)
+            .into_iter()
+            .map(|(e, _)| e.checksum)
+            .collect::<Vec<_>>()
+    };
+    let small = checksums(256 << 10);
+    assert!(small.len() > 1);
+    assert_eq!(small, checksums(64 << 20));
+    // An executor whose sink budget (half its buffer) cannot hold the task's part ceiling
+    // refuses the task, typed, instead of cutting smaller parts.
+    let mut scan = scan(&dir, Some(4));
+    scan.limits.max_buffered_bytes = 8 << 20;
+    let e = error(&run(
+        &envelope(scan, 4 << 20, limits(), "inv"),
+        &store(),
+        &io,
+    ));
+    assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded);
+    assert!(e.message.contains("does not fit"), "{}", e.message);
+}

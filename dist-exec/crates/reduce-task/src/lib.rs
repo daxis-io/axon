@@ -222,6 +222,10 @@ fn reduce_error(e: ReduceError) -> LeafError {
 }
 
 fn consume_error(e: ConsumeError) -> LeafError {
+    if let ConsumeError::TooLarge { .. } = e {
+        // A verified object over the reducer's read budget is a cap, not corruption.
+        return error(LeafErrorKindV1::LimitExceeded, format!("sealed input: {e}"));
+    }
     if e.is_structural() {
         error(LeafErrorKindV1::Corrupt, format!("sealed input: {e}"))
     } else {
@@ -294,12 +298,21 @@ fn check_sink_root(sink: &SinkSpecV3, authorized: &OutputRootV3) -> Result<(), L
     Ok(())
 }
 
-/// Every input part merged so far, by key: a part is merged exactly once.
+/// Every input part merged so far, by key (a part is merged exactly once), and the parts of
+/// each input task by `(stage, task)`. It grows with the input, so its bytes are charged.
 #[derive(Default)]
 struct InputLedger {
     parts: HashSet<String>,
-    tasks: BTreeMap<String, u64>,
+    tasks: BTreeMap<(String, String), u64>,
+    /// The bytes charged for the keys held: each key plus [`LEDGER_ENTRY_BYTES`].
+    bytes: u64,
 }
+
+/// Charged per ledger entry beyond its key text (hash-set slot, string header, tree node).
+const LEDGER_ENTRY_BYTES: u64 = 64;
+/// Decoding a state line allocates at most this many times its length (decoded scalars and
+/// their vectors, with capacity growth); reserved before the line is decoded.
+pub const LINE_DECODE_FACTOR: u64 = 3;
 
 struct Reducer<'a> {
     task: &'a TaskEnvelopeV3,
@@ -400,8 +413,10 @@ impl Reducer<'_> {
         metrics.peak_distinct_values = peak_distinct_values;
         metrics.peak_state_bytes = peak_state_bytes;
         self.check_deadline()?;
-        // Finalizing builds the batch next to the groups (at most their state).
-        self.charge(&limits, peak_state_bytes, 0, 0, "finalizing", metrics)?;
+        // Finalizing builds the batch next to the groups (at most their state); the ledger is
+        // released once every input is merged.
+        drop(ledger);
+        self.charge(&limits, peak_state_bytes, 0, 0, 0, "finalizing", metrics)?;
         let (batch, _) = reducer
             .finalize(input_schema(spec), &spec.aggregate)
             .map_err(reduce_error)?;
@@ -473,17 +488,52 @@ impl Reducer<'_> {
                 break;
             };
             let entry = part.entry();
+            let mut state = reducer.metrics().peak_state_bytes;
+            // The ledger's new keys are charged before they are held.
+            let task_key = (input.stage_id.clone(), part.task_id().to_string());
+            let new_task = !ledger.tasks.contains_key(&task_key);
+            let grow = (entry.key.len() as u64 + LEDGER_ENTRY_BYTES).saturating_add(if new_task {
+                (task_key.0.len() + task_key.1.len()) as u64 + LEDGER_ENTRY_BYTES
+            } else {
+                0
+            });
+            ledger.bytes = ledger.bytes.saturating_add(grow);
+            self.charge(
+                limits,
+                state,
+                ledger.bytes,
+                0,
+                0,
+                "recording an input part",
+                metrics,
+            )?;
             if !ledger.parts.insert(entry.key.clone()) {
                 return Err(error(
                     LeafErrorKindV1::Corrupt,
                     format!("input part {} would be merged twice", entry.key),
                 ));
             }
-            *ledger.tasks.entry(part.task_id().to_string()).or_default() += 1;
-            // The part's bytes are read next to the merged state (charged twice: see
-            // `Reducer::charge`); reserved before the read.
-            let mut state = reducer.metrics().peak_state_bytes;
-            self.charge(limits, state, entry.bytes, 0, "reading input part", metrics)?;
+            *ledger.tasks.entry(task_key).or_default() += 1;
+            // A verified part over the read budget is a cap, refused before it is read.
+            if entry.bytes > limits.max_part_bytes {
+                return Err(error(
+                    LeafErrorKindV1::LimitExceeded,
+                    format!(
+                        "input part {} has {} bytes, over max_part_bytes {}",
+                        entry.key, entry.bytes, limits.max_part_bytes
+                    ),
+                ));
+            }
+            // The part's bytes are read next to the merged state; reserved before the read.
+            self.charge(
+                limits,
+                state,
+                ledger.bytes,
+                entry.bytes,
+                0,
+                "reading an input part",
+                metrics,
+            )?;
             let bytes = sealed
                 .read_part(&part, &inspector)
                 .await
@@ -492,28 +542,33 @@ impl Reducer<'_> {
             metrics.input_bytes += bytes.len() as u64;
             metrics.max_input_part_bytes = metrics.max_input_part_bytes.max(bytes.len() as u64);
             let held = bytes.len() as u64;
+            let corrupt = |e: axon_scan_task::v3::AggStateError| {
+                error(
+                    LeafErrorKindV1::Corrupt,
+                    format!("input part {}: {e}", entry.key),
+                )
+            };
             let mut decoder =
                 AggStatePartDecoder::new(&bytes, spec, reducer.partition(), num_partitions)
-                    .map_err(|e| {
-                        error(
-                            LeafErrorKindV1::Corrupt,
-                            format!("input part {}: {e}", entry.key),
-                        )
-                    })?;
+                    .map_err(corrupt)?;
             let mut chunk: Vec<GroupStateV2> = Vec::new();
             let mut chunk_bytes = 0u64;
             loop {
-                let group = decoder.next_group().map_err(|e| {
-                    error(
-                        LeafErrorKindV1::Corrupt,
-                        format!("input part {}: {e}", entry.key),
-                    )
-                })?;
-                let Some(group) = group else { break };
-                metrics.input_groups += 1;
-                let size = group_state_bytes(&group);
-                let fits = Self::accounted(state, held, chunk_bytes.saturating_add(size))
-                    <= limits.max_buffered_bytes;
+                let Some(line) = decoder.next_line_len() else {
+                    // Past the last line: the decoder checks the trailer's count.
+                    if decoder.next_group().map_err(corrupt)?.is_some() {
+                        return Err(error(LeafErrorKindV1::Internal, "a line was not counted"));
+                    }
+                    break;
+                };
+                // What decoding the line allocates is reserved before it is decoded.
+                let reserve = line.saturating_mul(LINE_DECODE_FACTOR);
+                let fits = Self::accounted(
+                    state,
+                    ledger.bytes,
+                    held,
+                    chunk_bytes.saturating_add(reserve),
+                ) <= limits.max_buffered_bytes;
                 if !chunk.is_empty() && (chunk.len() >= CHUNK_GROUPS || !fits) {
                     self.check_deadline()?;
                     reducer
@@ -525,12 +580,27 @@ impl Reducer<'_> {
                 self.charge(
                     limits,
                     state,
+                    ledger.bytes,
                     held,
-                    chunk_bytes.saturating_add(size),
+                    chunk_bytes.saturating_add(reserve),
+                    &format!("decoding a {line}-byte state line"),
+                    metrics,
+                )?;
+                let group = decoder
+                    .next_group()
+                    .map_err(corrupt)?
+                    .ok_or_else(|| error(LeafErrorKindV1::Internal, "a counted line is missing"))?;
+                metrics.input_groups += 1;
+                chunk_bytes = chunk_bytes.saturating_add(group_state_bytes(&group));
+                self.charge(
+                    limits,
+                    state,
+                    ledger.bytes,
+                    held,
+                    chunk_bytes,
                     "merging a group",
                     metrics,
                 )?;
-                chunk_bytes += size;
                 chunk.push(group);
             }
             if !chunk.is_empty() {
@@ -541,35 +611,39 @@ impl Reducer<'_> {
     }
 
     /// What the reducer accounts as held: its merged state twice (a merge stages copies of the
-    /// groups it touches, and finalization builds the batch next to the groups), the input part
-    /// being read, and its decoded chunk twice (the chunk and the state it adds when merged).
-    /// All in `group_state_bytes` units for states and bytes for the part.
-    fn accounted(state: u64, part: u64, chunk: u64) -> u64 {
+    /// groups it touches, and finalization builds the batch next to the groups), the input
+    /// ledger's keys, the input part being read, and its decoded chunk twice (the chunk and the
+    /// state it adds when merged; a line not yet decoded counts [`LINE_DECODE_FACTOR`] times its
+    /// length). States are in `group_state_bytes` units, the rest in bytes.
+    fn accounted(state: u64, ledger: u64, part: u64, chunk: u64) -> u64 {
         state
             .saturating_mul(2)
+            .saturating_add(ledger)
             .saturating_add(part)
             .saturating_add(chunk.saturating_mul(2))
     }
 
     /// Refuses, with a typed `LimitExceeded`, a step that would take [`Self::accounted`] past
     /// `limits.max_buffered_bytes`, and records the peak when it fits.
+    #[allow(clippy::too_many_arguments)]
     fn charge(
         &self,
         limits: &FinalAggregateLimitsV3,
         state: u64,
+        ledger: u64,
         part: u64,
         chunk: u64,
         what: &str,
         metrics: &mut ReduceMetrics,
     ) -> Result<(), LeafError> {
-        let total = Self::accounted(state, part, chunk);
+        let total = Self::accounted(state, ledger, part, chunk);
         if total > limits.max_buffered_bytes {
             return Err(error(
                 LeafErrorKindV1::LimitExceeded,
                 format!(
                     "{what} needs {total} accounted bytes (merged state {state} counted twice, \
-                     input part {part}, decoded chunk {chunk} counted twice), over \
-                     max_buffered_bytes {}",
+                     input ledger {ledger}, input part {part}, decoded chunk {chunk} counted \
+                     twice), over max_buffered_bytes {}",
                     limits.max_buffered_bytes
                 ),
             ));
@@ -629,15 +703,21 @@ impl Reducer<'_> {
             ));
         }
         let mut emitted = 0u64;
-        let slices: Vec<RecordBatch> = encoder.slices(&batch).collect();
-        for slice in slices {
-            for (partition, piece) in encoder.route(&slice, outside)? {
+        // Slices are produced lazily (zero-copy views of the batch), never collected.
+        for slice in encoder.slices(&batch) {
+            // Routing is drained one partition group at a time; what it holds (the row index
+            // groups) counts as held outside the encoder.
+            let mut routed = encoder.route(&slice, outside)?;
+            while let Some((partition, piece)) =
+                routed.next(&mut encoder, outside.saturating_add(routed.held()))?
+            {
+                let held = outside.saturating_add(routed.held());
                 // Split by the piece's own row widths, so skewed rows never overfill a part.
                 for fitted in encoder.fit(piece) {
-                    while let Some(part) = encoder.make_room(partition, &fitted, outside)? {
+                    while let Some(part) = encoder.make_room(partition, &fitted, held)? {
                         self.emit(&mut writer, part, &mut emitted, metrics).await?;
                     }
-                    if let Some(part) = encoder.write(partition, &fitted, outside)? {
+                    if let Some(part) = encoder.write(partition, &fitted, held)? {
                         self.emit(&mut writer, part, &mut emitted, metrics).await?;
                     }
                 }

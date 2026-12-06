@@ -16,10 +16,15 @@
 //!
 //! The coordinator holds receipt references and bounded counters, never rows or states.
 //! [`run_reduce`] returns only the sealed reference ([`SealedReduce`]) and a [`ReduceSummary`];
-//! [`read_reduce`] reads the published result back, verifying every document and part. Any
-//! failure after the execution may have started cancels it, so a failed run publishes nothing.
-// Shared with the join driver (`crate::join`), which registers and seals three stages.
-pub(crate) mod commit;
+//! [`read_reduce`] reads the published result back, verifying every document and part.
+//!
+//! Commits go through the export's adapter (`export/commit.rs`), with its semantics: the run
+//! commits under its own digest (the plan's bound to a random owner token), so only the run that
+//! created the execution record grants fences, cancels or publishes (another run's record is
+//! [`ReduceRunError::Conflict`]); publication is settled (reconciled, else cancelled unless
+//! terminal) and is [`ReduceRunError::OutcomeUnknown`] only when storage prevents establishing
+//! either outcome. Any other failure after this run created the execution cancels it, so a
+//! failed run publishes nothing.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -42,7 +47,9 @@ use object_store::ObjectStore;
 use crate::export::readback::ReadbackTotals;
 use crate::export::SealedExport;
 use crate::{Executor, PlacementCounts};
-use commit::{Offer, Stages};
+// The export's commit adapter (#162): run-owned digest, creator-only start, settled publication.
+use crate::export::commit::{now_ms, Commit as Stages, Offer};
+use crate::export::{ExportError, MAX_EXPORT_DEADLINE_MS};
 
 /// Injected faults. Stage 1 by scan task id; stage 2 by partition.
 #[derive(Debug, Clone, Default)]
@@ -75,7 +82,8 @@ pub struct ReduceOptions {
     pub max_retries: u32,
     /// Native stage 1 tasks run with at least this `max_buffered_bytes`.
     pub native_max_buffered_bytes: u64,
-    /// The execution deadline, from the start of the run.
+    /// The execution deadline, from the start of the run: 1 ms through
+    /// [`MAX_EXPORT_DEADLINE_MS`] (seven days), as for an export.
     pub deadline_ms: u64,
     pub lease_ms: u64,
     pub faults: ReduceFaults,
@@ -211,6 +219,19 @@ pub enum ReduceRunError {
     },
     #[error("commit protocol: {0}")]
     Commit(String),
+    /// The execution id is taken by another run (live, published or closed; even one of the
+    /// identical plan and deadline, whose run digest differs): this run never touched it.
+    #[error("execution conflict: {0}")]
+    Conflict(String),
+    /// The final stage was sealed and its publication attempted, but storage prevented
+    /// establishing whether it took effect (neither the publication nor a settling cancellation
+    /// could be confirmed). Nothing more is cancelled: read the execution record later
+    /// (`read_reduce` with `sealed`) to learn the outcome.
+    #[error("publication outcome unknown: {reason}")]
+    OutcomeUnknown {
+        sealed: Box<SealedReduce>,
+        reason: String,
+    },
     #[error(transparent)]
     Http(#[from] axon_leaf_client::ClientError),
     #[error("{0}")]
@@ -218,6 +239,15 @@ pub enum ReduceRunError {
 }
 
 impl ReduceRunError {
+    /// The run-level error of the shared commit adapter's failures.
+    fn from_commit(e: ExportError) -> Self {
+        match e {
+            ExportError::Conflict(m) => ReduceRunError::Conflict(m),
+            ExportError::Commit(m) => ReduceRunError::Commit(m),
+            other => ReduceRunError::Commit(other.to_string()),
+        }
+    }
+
     /// The typed leaf failure kind, when a task failed.
     pub fn task_kind(&self) -> Option<&LeafErrorKindV1> {
         match self {
@@ -485,7 +515,7 @@ impl Run<'_> {
                                     }
                                     won = true;
                                 }
-                                Offer::Lost => report.refused += 1,
+                                Offer::Lost(_) => report.refused += 1,
                             }
                         }
                     }
@@ -630,7 +660,7 @@ impl Run<'_> {
             .map_err(ReduceRunError::Commit)?
         {
             Offer::Accepted { .. } => Ok(()),
-            Offer::Lost => Err(ReduceRunError::Commit(
+            Offer::Lost(_) => Err(ReduceRunError::Commit(
                 "the empty task's receipt was not accepted".into(),
             )),
         }
@@ -661,10 +691,15 @@ pub async fn run_reduce(
     }
     let engine = Arc::new(DefaultEngineBuilder::new(table_store.clone()).build());
     let coordinator = ScanCoordinator::new(table_uri, engine, table_store.clone());
-    let plan = coordinator
+    let mut plan = coordinator
         .plan_reduce(request, spec)
         .await
         .map_err(|e| ReduceRunError::Plan(e.to_string()))?;
+    if options.deadline_ms == 0 || options.deadline_ms > MAX_EXPORT_DEADLINE_MS {
+        return Err(ReduceRunError::Execution(format!(
+            "deadline_ms must be in 1..={MAX_EXPORT_DEADLINE_MS}"
+        )));
+    }
     let root = OutputRootV3::parse(&plan.output_root)
         .map_err(|e| ReduceRunError::Plan(format!("output root: {e}")))?;
     // Before anything is registered: every sink root is authorized, has no reserved segment
@@ -695,7 +730,13 @@ pub async fn run_reduce(
     let clock = axon_object_commit::clock::SystemClock;
     let inspector = axon_scan_leaf::export::ExchangePartInspector;
     let stages = Stages::new(output.as_ref(), root, &clock, &inspector, options.lease_ms);
-    let deadline_at_ms = commit::now_ms().saturating_add(options.deadline_ms);
+    // The run commits under its own digest (the plan's, bound to this run's owner token), as an
+    // export does: the execution record it creates is provably this run's, so only this run
+    // grants fences, cancels or publishes; every stage plan, envelope and seal carries it.
+    plan.plan_digest = stages.run_digest(&plan.plan_digest);
+    let deadline_at_ms = now_ms()
+        .checked_add(options.deadline_ms)
+        .ok_or_else(|| ReduceRunError::Execution("the deadline overflows".into()))?;
     let run = Run {
         plan: &plan,
         options: &options,
@@ -715,12 +756,27 @@ pub async fn run_reduce(
     }
     summary.final_stage.tasks = plan.reducers.len() as u64;
     summary.final_stage.placement.native = plan.reducers.len() as u64;
-    // The execution is this caller's only once the start is confirmed: a conflict with another
-    // caller's execution under the same id is returned without touching it.
+    // The execution is this run's only if its record carries this run's digest: any other record
+    // under the id (another caller's, even of the identical plan and deadline) is a conflict,
+    // returned without touching it, so only the creating run grants fences or cancels.
     stages
-        .start_owned(&plan.execution_id, &plan.plan_digest, deadline_at_ms)
+        .start_owned(&plan.partial_stage_plan(), deadline_at_ms)
         .await
-        .map_err(ReduceRunError::Commit)?;
+        .map_err(ReduceRunError::from_commit)?;
+    let sealed_reference = |partial_seal: ObjectRefV3, seal: ObjectRefV3| SealedReduce {
+        execution_id: plan.execution_id.clone(),
+        plan_digest: plan.plan_digest.clone(),
+        output_root: plan.output_root.clone(),
+        partial_stage_id: plan.partial_stage_id.clone(),
+        final_stage_id: plan.final_stage_id.clone(),
+        spec: plan.spec.clone(),
+        state_fingerprint: plan.state_fingerprint.clone(),
+        output_fingerprint: plan.output_fingerprint.clone(),
+        num_partitions: plan.num_partitions,
+        partitioning: plan.partitioning.clone(),
+        partial_seal,
+        seal,
+    };
     let outcome = async {
         for stage in [plan.partial_stage_plan(), plan.final_stage_plan()] {
             stages
@@ -792,10 +848,23 @@ pub async fn run_reduce(
             stage.rows = totals.rows;
             stage.bytes = totals.bytes;
         }
-        stages
+        // Settled publication: a failed or unacknowledged publish is reconciled against the
+        // record, then settled by cancelling unless terminal (a cancellation refused because
+        // this seal is published is success); only if neither outcome can be established is
+        // it `OutcomeUnknown`, which is never cancelled.
+        match stages
             .publish(&plan.execution_id, &plan.final_stage_id, &seal)
             .await
-            .map_err(ReduceRunError::Commit)?;
+        {
+            Ok(()) => {}
+            Err(ExportError::OutcomeUnknown(reason)) => {
+                return Err(ReduceRunError::OutcomeUnknown {
+                    sealed: Box::new(sealed_reference(partial_seal, seal)),
+                    reason,
+                })
+            }
+            Err(e) => return Err(ReduceRunError::from_commit(e)),
+        }
         summary.final_stage.wall = stage_started.elapsed();
         summary.reducers = reducers;
         Ok::<_, ReduceRunError>((partial_seal, seal))
@@ -803,9 +872,12 @@ pub async fn run_reduce(
     .await;
     let (partial_seal, seal) = match outcome {
         Ok(seals) => seals,
+        // A publication whose outcome could not be established is reported, never cancelled
+        // again.
+        Err(e @ ReduceRunError::OutcomeUnknown { .. }) => return Err(e),
         Err(e) => {
-            // This caller owns the execution and it is not published (a publish that landed
-            // is reconciled as success above): cancel it so nothing of it can become visible.
+            // This run created the execution and it is not published (a publish that landed
+            // is settled as success above): cancel it so nothing of it can become visible.
             let _ = stages
                 .cancel(&plan.execution_id, &format!("reduce failed: {e}"))
                 .await;
@@ -813,29 +885,15 @@ pub async fn run_reduce(
         }
     };
     summary.wall = started.elapsed();
-    Ok((
-        SealedReduce {
-            execution_id: plan.execution_id.clone(),
-            plan_digest: plan.plan_digest.clone(),
-            output_root: plan.output_root.clone(),
-            partial_stage_id: plan.partial_stage_id.clone(),
-            final_stage_id: plan.final_stage_id.clone(),
-            spec: plan.spec.clone(),
-            state_fingerprint: plan.state_fingerprint.clone(),
-            output_fingerprint: plan.output_fingerprint.clone(),
-            num_partitions: plan.num_partitions,
-            partitioning: plan.partitioning.clone(),
-            partial_seal,
-            seal,
-        },
-        summary,
-    ))
+    Ok((sealed_reference(partial_seal, seal), summary))
 }
 
 /// One verified result part: the reducer task that wrote it, its output partition and rows.
 #[derive(Debug, Clone)]
 pub struct ReducedPart {
     pub task_id: String,
+    /// The part's object key (under its winning attempt's prefix).
+    pub key: String,
     pub partition: u32,
     pub batches: Vec<RecordBatch>,
 }
@@ -865,6 +923,7 @@ pub async fn read_reduce(
             axon_scan_leaf::export::decode_part(part.bytes, None).map_err(|e| e.to_string())?;
         parts.push(ReducedPart {
             task_id: part.task_id,
+            key: part.entry.key.clone(),
             partition: part.entry.partition,
             batches,
         });

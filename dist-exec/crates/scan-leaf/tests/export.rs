@@ -803,3 +803,159 @@ fn skewed_widths_split_parts_instead_of_failing() {
     assert!(entries.len() >= 2, "{} parts", entries.len());
     assert!(entries.iter().all(|e| e.bytes <= 128 << 10), "{entries:?}");
 }
+
+#[test]
+fn partition_values_over_the_manifest_limit_fail_before_they_are_kept() {
+    let columns_by_payload = PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Columns {
+            columns: vec!["payload".into()],
+        },
+    };
+    for (case, value, fits) in [
+        // `[{"Utf8":"..."}]` is 12 bytes of framing: 1,000 plain bytes fit 1,024.
+        ("fits", "q".repeat(1_000), true),
+        // Over the limit by its own bytes: refused before the value is cloned.
+        ("long", "q".repeat(1_100), false),
+        // 600 bytes that JSON escapes to 1,200: refused by the exact (non-allocating) count.
+        ("escaped", "\"".repeat(600), false),
+    ] {
+        let rows: Vec<(i64, String)> = (0..20).map(|i| (i, value.clone())).collect();
+        let dir = rows_table(&format!("export-pv-{case}"), &rows);
+        let io = memory_reader(&dir);
+        let (task, _) = table_task(&dir, &["id", "payload"]);
+        let store = new_store();
+        let outcome = export(
+            &envelope(v2(&task), sink(columns_by_payload.clone()), "inv-1"),
+            &io,
+            &store,
+        );
+        if fits {
+            let (entries, _) = read_back(&store, &receipt(&outcome));
+            assert_eq!(
+                entries[0].partition_values,
+                Some(vec![ScalarV1::Utf8(value.clone())]),
+                "{case}"
+            );
+        } else {
+            let e = error(&outcome);
+            assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{case}: {e:?}");
+            assert!(e.message.contains("1024 bytes"), "{case}: {e:?}");
+            assert!(store.keys().is_empty(), "{case}: nothing written");
+        }
+    }
+}
+
+#[test]
+fn a_footer_dominated_multi_row_part_is_split_and_encoded_again() {
+    use arrow_array::{ArrayRef, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use axon_scan_leaf::export::encoder::{Encoder, EncoderLimits, ReadyPart};
+    // Many columns make the footer (column chunk metadata, statistics, page indexes and the
+    // embedded schemas) a large share of every part.
+    let columns = 150;
+    let schema = Arc::new(Schema::new(
+        (0..columns)
+            .map(|c| Field::new(format!("c{c}"), DataType::Utf8, true))
+            .collect::<Vec<_>>(),
+    ));
+    let ceiling: u64 = 128 << 10;
+    let limits = |target: u64, max_part: u64| EncoderLimits {
+        task_limit: 256 << 20,
+        budget: 128 << 20,
+        part_target: target,
+        max_part_bytes: max_part,
+        max_open_partitions: 4,
+        max_parts: 64,
+        max_bytes: 1 << 30,
+    };
+    let rows = |width: usize| {
+        let mut seed = 0u64;
+        RecordBatch::try_new(
+            schema.clone(),
+            (0..columns)
+                .map(|_| {
+                    seed += 1;
+                    Arc::new(StringArray::from(vec![
+                        noise(width, seed * 4 + 1),
+                        noise(width, seed * 4 + 3),
+                    ])) as ArrayRef
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    // Every part `encoder` produces for `batch` (routed, fitted and written as the sink does).
+    let encode = |encoder: &mut Encoder, batch: &RecordBatch| -> Vec<ReadyPart> {
+        let mut parts = Vec::new();
+        let mut routed = encoder.route(batch, 0).unwrap();
+        while let Some((p, piece)) = routed.next(encoder, 0).unwrap() {
+            for fitted in encoder.fit(piece) {
+                while let Some(part) = encoder.make_room(p, &fitted, 0).unwrap() {
+                    parts.push(part);
+                }
+                parts.extend(encoder.write(p, &fitted, 0).unwrap());
+            }
+        }
+        while let Some(part) = encoder.close_next(0).unwrap() {
+            parts.push(part);
+        }
+        parts
+    };
+    let single = PartitioningSpecV3::single();
+    let fingerprint = axon_scan_leaf::export::schema_fingerprint(schema.fields(), &[]).unwrap();
+    // A cell width at which one row and the footer fit the ceiling, and two rows do not.
+    let width = (100..2_000)
+        .step_by(10)
+        .find(|width| {
+            let batch = rows(*width);
+            let size = |batch: &RecordBatch| {
+                let mut e =
+                    Encoder::new(&schema, &single, &fingerprint, limits(64 << 20, 64 << 20))
+                        .unwrap();
+                encode(&mut e, batch)[0].bytes.len() as u64
+            };
+            size(&batch.slice(0, 1)) <= ceiling
+                && size(&batch.slice(1, 1)) <= ceiling
+                && size(&batch) > ceiling
+        })
+        .expect("a footer-dominated width");
+    let batch = rows(width);
+    let mut encoder =
+        Encoder::new(&schema, &single, &fingerprint, limits(ceiling / 2, ceiling)).unwrap();
+    let parts = encode(&mut encoder, &batch);
+    assert_eq!(encoder.stats().split_parts, 1, "the two-row part was split");
+    assert_eq!(parts.len(), 2);
+    let mut decoded = Vec::new();
+    for part in &parts {
+        assert!(part.bytes.len() as u64 <= ceiling, "{}", part.bytes.len());
+        assert_eq!(part.rows, 1);
+        decoded.extend(decode_part(part.bytes.clone(), None).unwrap().1);
+    }
+    // Row order and content survive the re-encoding.
+    let concat = arrow_select::concat::concat_batches(&schema, &decoded).unwrap();
+    assert_eq!(concat, batch);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_local_sink_aliasing_the_table_directory_is_refused() {
+    use axon_scan_leaf::export::check_sink_root;
+    let base = scratch_dir("export-local-identity").canonicalize().unwrap();
+    let table = base.join("table");
+    let out = base.join("out");
+    std::fs::create_dir_all(&table).unwrap();
+    std::fs::create_dir_all(out.join("real")).unwrap();
+    std::os::unix::fs::symlink(&table, out.join("alias")).unwrap();
+    let url = |p: &std::path::Path| format!("file://{}/", p.display());
+    let authorized = OutputRootV3::parse(&url(&out)).unwrap();
+    let mut s = sink(PartitioningSpecV3::single());
+    // The task-selected sink directory resolves (through the symlink) into the table: refused,
+    // though no configured prefix overlaps.
+    s.output_root = format!("{}alias/run/", url(&out));
+    let e = check_sink_root(&s, &authorized, &url(&table)).unwrap_err();
+    assert!(e.to_string().contains("same local directory"), "{e}");
+    // A real directory beside the table is fine.
+    s.output_root = format!("{}real/run/", url(&out));
+    check_sink_root(&s, &authorized, &url(&table)).unwrap();
+}

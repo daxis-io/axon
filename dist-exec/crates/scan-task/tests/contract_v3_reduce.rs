@@ -584,3 +584,331 @@ fn final_aggregate_operator_rules() {
         );
     assert!(TaskEnvelopeV3::from_json(&json).is_err());
 }
+
+/// A one-column spec: `GROUP BY k` with `COUNT(DISTINCT v)`, `MIN(v)` and `SUM(v)` over a
+/// column `v` of type `t` (MIN and SUM only when `t` is numeric).
+fn typed_spec(key: AggInputTypeV3, t: AggInputTypeV3, numeric: bool) -> AggStateSpecV3 {
+    let mut aggs = vec![AggSpecV2 {
+        func: AggFuncV2::CountDistinct,
+        column: Some("v".into()),
+        alias: "d".into(),
+    }];
+    if numeric {
+        aggs.push(AggSpecV2 {
+            func: AggFuncV2::Min,
+            column: Some("v".into()),
+            alias: "m".into(),
+        });
+        aggs.push(AggSpecV2 {
+            func: AggFuncV2::Sum,
+            column: Some("v".into()),
+            alias: "s".into(),
+        });
+    }
+    AggStateSpecV3 {
+        aggregate: PartialAggSpecV2 {
+            group_by: vec!["k".into()],
+            aggs,
+        },
+        input_fields: vec![
+            AggInputFieldV3 {
+                name: "k".into(),
+                nullable: true,
+                data_type: key,
+            },
+            AggInputFieldV3 {
+                name: "v".into(),
+                nullable: true,
+                data_type: t,
+            },
+        ],
+    }
+}
+
+/// Decodes one group of `spec` in partition `partition_of(keys, 1)` = 0 of 1.
+fn decode_one(spec: &AggStateSpecV3, group: GroupStateV2) -> Result<GroupStateV2, AggStateError> {
+    let bytes = encode_part(
+        &AggStatePartHeaderV1::new(&spec.fingerprint(), 0, 1),
+        std::slice::from_ref(&group),
+    )
+    .unwrap();
+    let mut decoder = AggStatePartDecoder::new(&bytes, spec, 0, 1)?;
+    let decoded = decoder.next_group()?.expect("one group");
+    assert!(decoder.next_group()?.is_none());
+    Ok(decoded)
+}
+
+fn sorted(mut values: Vec<ScalarV1>) -> Vec<ScalarV1> {
+    values.sort_by(axon_scan_task::key_hash::cmp_canonical_values);
+    values
+}
+
+#[test]
+fn every_distinct_member_fits_the_fingerprinted_input_type() {
+    let int = AggInputTypeV3::Int64;
+    let distinct = |values: Vec<ScalarV1>| AggStateV2::CountDistinct {
+        values: sorted(values),
+    };
+    // Int8: the 256 values of the type decode; a 257th member out of range is corrupt, wherever
+    // it sorts.
+    let spec = typed_spec(int.clone(), AggInputTypeV3::Int8, false);
+    let in_range: Vec<ScalarV1> = (-128..=127).map(ScalarV1::Int64).collect();
+    let group = |values| GroupStateV2 {
+        keys: vec![ScalarV1::Int64(1)],
+        states: vec![distinct(values)],
+    };
+    decode_one(&spec, group(in_range.clone())).unwrap();
+    for bad in [128i64, -129, 256, 257] {
+        let mut values = in_range.clone();
+        values.push(ScalarV1::Int64(bad));
+        assert!(
+            matches!(
+                decode_one(&spec, group(values)),
+                Err(AggStateError::Shape { .. })
+            ),
+            "Int8 member {bad}"
+        );
+    }
+    // Every other type: one in-range member decodes, one out-of-type member is corrupt.
+    let dec = |value: &str, precision: u8, scale: i8| ScalarV1::Decimal128 {
+        value: value.into(),
+        precision,
+        scale,
+    };
+    let ts = |tz: Option<&str>| ScalarV1::TimestampMicros {
+        value: 1,
+        tz: tz.map(str::to_string),
+    };
+    let cases: Vec<(AggInputTypeV3, ScalarV1, ScalarV1)> = vec![
+        (
+            AggInputTypeV3::Int16,
+            ScalarV1::Int64(-32_768),
+            ScalarV1::Int64(32_768),
+        ),
+        (
+            AggInputTypeV3::Int32,
+            ScalarV1::Int64(i32::MAX.into()),
+            ScalarV1::Int64(1 << 31),
+        ),
+        (
+            AggInputTypeV3::Int64,
+            ScalarV1::Int64(i64::MIN),
+            ScalarV1::Float64(1.0),
+        ),
+        (
+            AggInputTypeV3::Float32,
+            ScalarV1::Float64(0.5),
+            ScalarV1::Float64(0.1),
+        ),
+        (
+            AggInputTypeV3::Float64,
+            ScalarV1::Float64(0.1),
+            ScalarV1::Int64(1),
+        ),
+        (
+            AggInputTypeV3::Boolean,
+            ScalarV1::Boolean(true),
+            ScalarV1::Int64(1),
+        ),
+        (
+            AggInputTypeV3::Date32,
+            ScalarV1::Date32(3),
+            ScalarV1::Int64(3),
+        ),
+        (
+            AggInputTypeV3::Utf8,
+            ScalarV1::Utf8("a".into()),
+            ScalarV1::Binary("YQ==".into()),
+        ),
+        (
+            AggInputTypeV3::Binary,
+            ScalarV1::Binary("YQ==".into()),
+            ScalarV1::Utf8("a".into()),
+        ),
+        (
+            AggInputTypeV3::Decimal128 {
+                precision: 10,
+                scale: 2,
+            },
+            dec("123", 10, 2),
+            dec("123", 10, 3),
+        ),
+        (
+            AggInputTypeV3::Decimal128 {
+                precision: 10,
+                scale: 2,
+            },
+            dec("123", 10, 2),
+            dec("123", 11, 2),
+        ),
+        (
+            AggInputTypeV3::TimestampMicros {
+                tz: Some("UTC".into()),
+            },
+            ts(Some("UTC")),
+            ts(None),
+        ),
+    ];
+    for (t, good, bad) in cases {
+        let spec = typed_spec(int.clone(), t.clone(), false);
+        decode_one(&spec, group(vec![good.clone()])).unwrap_or_else(|e| panic!("{t:?}: {e}"));
+        assert!(
+            matches!(
+                decode_one(&spec, group(vec![good, bad.clone()])),
+                Err(AggStateError::Shape { .. })
+            ),
+            "{t:?} member {bad:?}"
+        );
+    }
+    // Keys, MIN/MAX values and sums fit too.
+    let spec = typed_spec(AggInputTypeV3::Int8, AggInputTypeV3::Int16, true);
+    let numeric = |key: i64, min: i64, sum: SumValueV2| GroupStateV2 {
+        keys: vec![ScalarV1::Int64(key)],
+        states: vec![
+            distinct(vec![ScalarV1::Int64(min)]),
+            AggStateV2::Min(Some(ScalarV1::Int64(min))),
+            AggStateV2::Sum(Some(sum)),
+        ],
+    };
+    decode_one(&spec, numeric(127, 5, SumValueV2::Int64(1 << 40))).unwrap();
+    for bad in [
+        numeric(128, 5, SumValueV2::Int64(5)),
+        numeric(1, 40_000, SumValueV2::Int64(5)),
+        numeric(1, 5, SumValueV2::Float64(5.0)),
+    ] {
+        assert!(matches!(
+            decode_one(&spec, bad),
+            Err(AggStateError::Shape { .. })
+        ));
+    }
+    let spec = typed_spec(
+        int.clone(),
+        AggInputTypeV3::Decimal128 {
+            precision: 30,
+            scale: 2,
+        },
+        true,
+    );
+    let decimal_sum = |precision| GroupStateV2 {
+        keys: vec![ScalarV1::Int64(1)],
+        states: vec![
+            distinct(vec![dec("1", 30, 2)]),
+            AggStateV2::Min(Some(dec("1", 30, 2))),
+            AggStateV2::Sum(Some(SumValueV2::Decimal128 {
+                value: "1".into(),
+                precision,
+                scale: 2,
+            })),
+        ],
+    };
+    decode_one(&spec, decimal_sum(38)).unwrap();
+    assert!(decode_one(&spec, decimal_sum(30)).is_err());
+}
+
+#[test]
+fn float_keys_have_exactly_one_accepted_encoding() {
+    let spec = typed_spec(AggInputTypeV3::Float64, AggInputTypeV3::Int64, false);
+    let group = |key: f64| GroupStateV2 {
+        keys: vec![ScalarV1::Float64(key)],
+        states: vec![AggStateV2::CountDistinct {
+            values: vec![ScalarV1::Int64(1)],
+        }],
+    };
+    decode_one(&spec, group(0.0)).unwrap();
+    decode_one(&spec, group(f64::NAN)).unwrap();
+    // `-0.0` is the same group as `0.0`: only the canonical spelling is accepted.
+    let err = decode_one(&spec, group(-0.0)).unwrap_err();
+    assert!(matches!(err, AggStateError::Shape { .. }), "{err}");
+    // A NaN has one spelling ("NaN"), whatever its payload.
+    let negative_nan = f64::from_bits(0xFFF8_0000_0000_0001);
+    let decoded = decode_one(&spec, group(negative_nan)).unwrap();
+    assert!(matches!(decoded.keys[0], ScalarV1::Float64(v) if v.is_nan()));
+    // Float32 keys too.
+    let spec = typed_spec(AggInputTypeV3::Float32, AggInputTypeV3::Int64, false);
+    decode_one(&spec, group(0.5)).unwrap();
+    assert!(decode_one(&spec, group(-0.0)).is_err());
+    assert!(
+        decode_one(&spec, group(0.1)).is_err(),
+        "not a Float32 value"
+    );
+}
+
+#[test]
+fn aggregate_state_sinks_are_refused_outside_an_aggregate_scan() {
+    // A RunPartition (Noop, or any operator) never writes aggregate states.
+    let mut noop = final_aggregate_task();
+    if let TaskKindV3::RunPartition { operator, sink, .. } = &mut noop.task {
+        *operator = OperatorSpecV3::Noop;
+        sink.output = OutputKindV3::AggregateStateExchange;
+    }
+    assert!(matches!(
+        noop.validate(),
+        Err(ValidationErrorV3::InvalidSink(_))
+    ));
+    let mut reducer = final_aggregate_task();
+    if let TaskKindV3::RunPartition { sink, .. } = &mut reducer.task {
+        sink.output = OutputKindV3::AggregateStateExchange;
+    }
+    assert!(reducer.validate().is_err());
+    // A row scan (no aggregate) with a state sink.
+    let mut rows = state_scan_task();
+    if let TaskKindV3::ScanToObjects { scan, .. } = &mut rows.task {
+        scan.aggregate = None;
+        scan.output_partitioning = None;
+    }
+    assert!(matches!(
+        rows.validate(),
+        Err(ValidationErrorV3::InvalidSink(_))
+    ));
+}
+
+#[test]
+fn count_only_columns_are_fingerprinted_and_read_only_by_count() {
+    let list = AggInputTypeV3::CountOnly {
+        canonical_type: r#"{"list":{"name":"element","nullable":true,"type":"int64"}}"#.into(),
+    };
+    let spec = |func: AggFuncV2, group_by: Vec<String>| AggStateSpecV3 {
+        aggregate: PartialAggSpecV2 {
+            group_by,
+            aggs: vec![AggSpecV2 {
+                func,
+                column: Some("l".into()),
+                alias: "c".into(),
+            }],
+        },
+        input_fields: vec![AggInputFieldV3 {
+            name: "l".into(),
+            nullable: true,
+            data_type: list.clone(),
+        }],
+    };
+    spec(AggFuncV2::Count, vec![]).validate().unwrap();
+    for func in [AggFuncV2::Min, AggFuncV2::CountDistinct, AggFuncV2::Sum] {
+        assert!(spec(func, vec![]).validate().is_err(), "{func:?}");
+    }
+    assert!(spec(AggFuncV2::Count, vec!["l".into()]).validate().is_err());
+    let mut empty = spec(AggFuncV2::Count, vec![]);
+    empty.input_fields[0].data_type = AggInputTypeV3::CountOnly {
+        canonical_type: String::new(),
+    };
+    assert!(empty.validate().is_err());
+    // The type text is fingerprinted.
+    let mut other = spec(AggFuncV2::Count, vec![]);
+    other.input_fields[0].data_type = AggInputTypeV3::CountOnly {
+        canonical_type: r#"{"list":{"name":"element","nullable":true,"type":"utf8"}}"#.into(),
+    };
+    assert_ne!(
+        other.fingerprint(),
+        spec(AggFuncV2::Count, vec![]).fingerprint()
+    );
+    // A COUNT state decodes; nothing else references the column's values.
+    let s = spec(AggFuncV2::Count, vec![]);
+    decode_one(
+        &s,
+        GroupStateV2 {
+            keys: vec![],
+            states: vec![AggStateV2::Count(2)],
+        },
+    )
+    .unwrap();
+}

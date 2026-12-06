@@ -12,7 +12,7 @@
 //! Faults ([`ExportFaults`]) inject concurrent duplicate invocations, duplicate deliveries and
 //! lost answers; exactly one receipt per task is accepted whatever happens. A failure that is not
 //! retryable cancels the execution, so nothing of it can ever be published.
-mod commit;
+pub(crate) mod commit;
 pub mod readback;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,7 +54,7 @@ pub struct ExportOptions {
     pub max_retries: u32,
     /// Native tasks run with at least this `max_buffered_bytes`.
     pub native_max_buffered_bytes: u64,
-    /// The execution deadline, from the start of the run.
+    /// The execution deadline, from the start of the run: at most [`MAX_EXPORT_DEADLINE_MS`].
     pub deadline_ms: u64,
     /// Each attempt's lease.
     pub lease_ms: u64,
@@ -78,6 +78,10 @@ impl Default for ExportOptions {
         }
     }
 }
+
+/// The longest execution deadline a run accepts (7 days): deadlines are real instants, never a
+/// saturated sentinel two runs could share.
+pub const MAX_EXPORT_DEADLINE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 
 /// What a consumer needs to read a published export ([`read_export`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +159,14 @@ pub enum ExportError {
     },
     #[error("commit protocol: {0}")]
     Commit(String),
+    /// The execution id is taken by another run (live, published or closed): this run never
+    /// touched it.
+    #[error("execution conflict: {0}")]
+    Conflict(String),
+    /// Publication was attempted but storage prevented establishing whether it took effect: the
+    /// execution record (read later) settles whether the export is visible.
+    #[error("publication outcome unknown: {0}")]
+    OutcomeUnknown(String),
     #[error(transparent)]
     Http(#[from] axon_leaf_client::ClientError),
     #[error("{0}")]
@@ -482,10 +494,15 @@ pub async fn run_export(
     }
     let engine = Arc::new(DefaultEngineBuilder::new(table_store.clone()).build());
     let coordinator = ScanCoordinator::new(table_uri, engine, table_store.clone());
-    let plan = coordinator
+    let mut plan = coordinator
         .plan_export(request, spec)
         .await
         .map_err(|e| ExportError::Plan(e.to_string()))?;
+    if options.deadline_ms == 0 || options.deadline_ms > MAX_EXPORT_DEADLINE_MS {
+        return Err(ExportError::Execution(format!(
+            "deadline_ms must be in 1..={MAX_EXPORT_DEADLINE_MS}"
+        )));
+    }
     let root = OutputRootV3::parse(&plan.output_root)
         .map_err(|e| ExportError::Plan(format!("output root: {e}")))?;
     if !authorized.contains(&root) {
@@ -515,7 +532,12 @@ pub async fn run_export(
     let clock = axon_object_commit::clock::SystemClock;
     let inspector = axon_scan_leaf::export::ParquetPartInspector;
     let commit = Commit::new(output.as_ref(), root, &clock, &inspector, options.lease_ms);
-    let deadline_at_ms = commit::now_ms().saturating_add(options.deadline_ms);
+    // The run commits under its own digest (the plan's, bound to this run's owner token): the
+    // execution record it creates is provably this run's, so only this run ever cancels it.
+    plan.plan_digest = commit.run_digest(&plan.plan_digest);
+    let deadline_at_ms = commit::now_ms()
+        .checked_add(options.deadline_ms)
+        .ok_or_else(|| ExportError::Execution("the deadline overflows".into()))?;
     let run = Run {
         plan: &plan,
         options: &options,
@@ -545,13 +567,10 @@ pub async fn run_export(
         }
     }
     let stage = plan.stage_plan();
-    // The execution is this caller's only once the start is confirmed: a conflict with another
+    // The execution is this run's only once the start is confirmed: a conflict with another
     // caller's execution under the same id is returned without touching it.
-    commit
-        .start_owned(&stage, deadline_at_ms)
-        .await
-        .map_err(ExportError::Commit)?;
-    let outcome = async {
+    commit.start_owned(&stage, deadline_at_ms).await?;
+    let sealed = async {
         commit.register(&stage).await.map_err(ExportError::Commit)?;
         if let Some(empty) = &plan.empty {
             run.empty_task(empty).await?;
@@ -588,33 +607,34 @@ pub async fn run_export(
             .await
             .map_err(ExportError::Commit)?;
         // The export's totals are the frozen winners', read back from the verified seal
-        // **before** publication, so nothing after a successful publish can fail.
+        // **before** publication.
         let (totals, winners) = commit
             .sealed_totals(output.as_ref(), &seal)
             .await
             .map_err(ExportError::Commit)?;
-        commit
-            .publish(&plan.execution_id, &plan.stage_id, &seal)
-            .await
-            .map_err(ExportError::Commit)?;
-        summary.accepted = winners;
-        summary.parts = totals.parts;
-        summary.rows = totals.rows;
-        summary.bytes = totals.bytes;
-        Ok::<_, ExportError>(seal)
+        Ok::<_, ExportError>((seal, totals, winners))
     }
     .await;
-    let seal = match outcome {
-        Ok(seal) => seal,
+    let (seal, totals, winners) = match sealed {
+        Ok(sealed) => sealed,
         Err(e) => {
-            // This caller owns the execution and it is not published (a publish that landed is
-            // reconciled as success above): cancel it so nothing of it can become visible.
+            // This run created the execution and nothing of it was published: cancel it so
+            // nothing of it can become visible.
             let _ = commit
                 .cancel(&plan.execution_id, &format!("export failed: {e}"))
                 .await;
             return Err(e);
         }
     };
+    // Publication settles its own outcome (reconciling, and cancelling only while the result is
+    // not visible); nothing after it can fail.
+    commit
+        .publish(&plan.execution_id, &plan.stage_id, &seal)
+        .await?;
+    summary.accepted = winners;
+    summary.parts = totals.parts;
+    summary.rows = totals.rows;
+    summary.bytes = totals.bytes;
     summary.wall = started.elapsed();
     Ok((
         SealedExport {

@@ -49,6 +49,15 @@ pub fn schema_fingerprint(fields: &Fields, partition_columns: &[String]) -> Resu
     ))
 }
 
+/// The canonical text of one Arrow type (the `type` of [`canonical_schema`]'s fields), for
+/// columns whose type is fingerprinted but whose values are never exchanged (`COUNT` of a list,
+/// map or struct column).
+pub fn canonical_type(t: &DataType) -> Result<String> {
+    let mut out = String::new();
+    data_type(&mut out, t)?;
+    Ok(out)
+}
+
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(bytes);

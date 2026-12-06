@@ -61,8 +61,10 @@ pub struct ReduceSpec {
     /// Per-reducer caps; `None` takes `max_groups` and `max_distinct_values` from the request
     /// (the same per-reducer caps version 2 applies) and the default part and buffer bounds.
     pub reducer: Option<FinalAggregateLimitsV3>,
-    /// `None`: 4 MiB for Worker tasks, 32 MiB for native tasks and reducers.
+    /// Stage 1's part target; `None`: 4 MiB for Worker tasks, 32 MiB for native tasks.
     pub part_target_bytes: Option<u64>,
+    /// The reducers' output part target; `None`: 32 MiB.
+    pub reducer_part_target_bytes: Option<u64>,
 }
 
 impl ReduceSpec {
@@ -84,6 +86,7 @@ impl ReduceSpec {
             },
             reducer: None,
             part_target_bytes: None,
+            reducer_part_target_bytes: None,
         }
     }
 }
@@ -450,7 +453,10 @@ impl ScanCoordinator {
                     output_root: spec.output_root.clone(),
                     partitioning: partitioning.clone(),
                     schema_fingerprint: output_fingerprint.clone(),
-                    part_target_bytes: target(Placement::Native).min(spec.final_limits.max_bytes),
+                    part_target_bytes: spec
+                        .reducer_part_target_bytes
+                        .unwrap_or(DEFAULT_PART_TARGET_BYTES_NATIVE)
+                        .min(spec.final_limits.max_bytes),
                     limits: spec.final_limits.clone(),
                 },
             })

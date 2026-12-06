@@ -11,6 +11,7 @@
 //! Feature `native` adds [`ObjectStoreRangeReader`] and [`SystemClock`].
 mod agg;
 mod clock;
+mod dictionary;
 mod dv;
 mod error;
 mod exec;
@@ -34,5 +35,5 @@ pub use export::{
 };
 pub use io::{Bytes, IoError, MaybeSendSync, MemoryRangeReader, RangeFuture, RangeReader};
 #[cfg(feature = "native")]
-pub use native::{EpochClock, ObjectStoreRangeReader, SystemClock};
+pub use native::{local_roots_overlap, EpochClock, ObjectStoreRangeReader, SystemClock};
 pub use plan::SUPPORTED_READER_FEATURES;

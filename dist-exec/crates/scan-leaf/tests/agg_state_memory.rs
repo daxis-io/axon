@@ -325,6 +325,7 @@ fn measured_heap_stays_within_twice_the_budget_plus_8_mib() {
         assert!(scan.peak_buffered_bytes <= case.budget, "{}", case.name);
         assert!(peak <= bound, "{}: heap {peak} > {bound}", case.name);
     }
+    max_of_wide_strings_is_charged_as_it_grows();
     // The same groups under a budget that cannot hold the table and its conversion fail typed.
     let (result, _, peak) = run(&Case {
         budget: 4 << 20,
@@ -338,4 +339,206 @@ fn measured_heap_stays_within_twice_the_budget_plus_8_mib() {
         error.message
     );
     assert!(peak <= 2 * (4 << 20) + (8 << 20), "heap {peak}");
+}
+
+/// One file of 40 row groups (250 rows each): `k` distinct per row (10,000 groups) and an
+/// incompressible 4 KiB string `s`, so `MAX(s)` retains 4 KiB per group across row groups.
+fn wide_max_table() -> std::path::PathBuf {
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    const ROWS: usize = 10_000;
+    let dir = scratch_dir("state-mem-max");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("s", DataType::Utf8, true),
+    ]));
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let s: Vec<String> = (0..ROWS)
+        .map(|_| {
+            (0..4096)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    char::from(b'!' + (state % 90) as u8)
+                })
+                .collect()
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..ROWS as i64)),
+            Arc::new(StringArray::from(s)),
+        ],
+    )
+    .unwrap();
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_max_row_group_row_count(Some(250))
+        .build();
+    let file = dir.join("part-0.parquet");
+    let mut writer = parquet::arrow::ArrowWriter::try_new(
+        std::fs::File::create(&file).unwrap(),
+        schema,
+        Some(props),
+    )
+    .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let add = serde_json::json!({
+        "path": "part-0.parquet", "partitionValues": {},
+        "size": std::fs::metadata(&file).unwrap().len(), "modificationTime": 0, "dataChange": true,
+        "stats": serde_json::json!({"numRecords": ROWS}).to_string()});
+    let delta_schema = serde_json::json!({"type": "struct", "fields": [
+        {"name": "k", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "s", "type": "string", "nullable": true, "metadata": {}}]});
+    write_log(&dir, &delta_schema, &[add]);
+    dir
+}
+
+/// `GROUP BY k` with `MAX(s)` alone (no distinct set over the same column): every retained
+/// extremum's bytes are charged as it grows, so a small budget fails typed before the heap
+/// passes `2 × max_buffered_bytes + 8 MiB`, and a large one completes within it.
+fn max_of_wide_strings_is_charged_as_it_grows() {
+    let dir = wide_max_table();
+    let (task, _) = table_task(&dir, &["k", "s"]);
+    let io = memory_reader(&dir);
+    let scan = |budget: u64| ScanTaskV2 {
+        contract_version: CONTRACT_VERSION_V2,
+        query_id: "e".into(),
+        task_id: "t".into(),
+        attempt: 1,
+        table: task.table.clone(),
+        physical_schema: task.physical_schema.clone(),
+        logical_schema: task.logical_schema.clone(),
+        physical_predicate: None,
+        files: task.files.clone(),
+        projection: task.projection.clone(),
+        residual_filter: None,
+        aggregate: Some(PartialAggSpecV2 {
+            group_by: vec!["k".into()],
+            aggs: vec![AggSpecV2 {
+                func: AggFuncV2::Max,
+                column: Some("s".into()),
+                alias: "m".into(),
+            }],
+        }),
+        output_partitioning: Some(OutputPartitioningV2 {
+            num_partitions: 4,
+            hash: KeyHashV2::AxonKeyHashV1,
+        }),
+        limits: TaskLimitsV2 {
+            max_buffered_bytes: budget,
+            max_groups: 1 << 24,
+            max_output_bytes: 1 << 30,
+            deadline_ms: 600_000,
+            max_distinct_values: 1 << 24,
+        },
+    };
+    let envelope = |budget: u64| {
+        let scan = scan(budget);
+        let sink = SinkSpecV3 {
+            output: OutputKindV3::AggregateStateExchange,
+            output_root: "s3://exports/state/".into(),
+            partitioning: PartitioningSpecV3 {
+                version: PARTITIONING_VERSION_V3,
+                scheme: PartitionSchemeV3::Hash {
+                    hash: KeyHashV2::AxonKeyHashV1,
+                    columns: vec!["k".into()],
+                    num_partitions: 4,
+                },
+            },
+            schema_fingerprint: agg_state_spec(&scan).unwrap().fingerprint(),
+            part_target_bytes: 512 << 10,
+            limits: SinkLimitsV3 {
+                max_parts: 1_000_000,
+                max_open_partitions: 1,
+                max_bytes: 1 << 40,
+            },
+        };
+        TaskEnvelopeV3 {
+            contract_version: CONTRACT_VERSION_V3,
+            identity: TaskIdentityV3 {
+                execution_id: "e".into(),
+                plan_digest: "a".repeat(64),
+                stage_id: "s".into(),
+                task_id: "t".into(),
+                fence: 1,
+                invocation_id: format!("i{budget}"),
+            },
+            deadline_at_ms: u64::MAX / 2,
+            task: TaskKindV3::ScanToObjects {
+                scan: Box::new(scan),
+                sink,
+            },
+        }
+    };
+    let store = DropParts(MemoryCommitStore::new(Arc::new(
+        axon_object_commit::ManualClock::new(1),
+    )));
+    let authorized = OutputRootV3::parse("s3://exports/").unwrap();
+    for budget in [8u64 << 20, 128 << 20] {
+        let task = envelope(budget);
+        let (outcome, peak) = high_water(|| {
+            futures::executor::block_on(execute_scan_to_objects(
+                &task,
+                &io,
+                &store,
+                &authorized,
+                &ManualClock::new(1),
+                ExportOptions::default(),
+            ))
+            .unwrap()
+        });
+        let bound = 2 * budget + (8 << 20);
+        let accounted = outcome.metrics.scan.as_ref().unwrap().peak_buffered_bytes;
+        eprintln!(
+            "state-mem-max budget {budget}: heap high-water {peak} (bound {bound}), accounted \
+             {accounted}, outcome {:?}",
+            outcome
+                .result
+                .outcome
+                .as_ref()
+                .map(|_| outcome.metrics.rows)
+        );
+        assert!(peak <= bound, "budget {budget}: heap {peak} > {bound}");
+        assert!(accounted <= budget);
+        if budget == 8 << 20 {
+            // The retained extrema are charged as they grow (without that the task would hold
+            // all 40 MB of them uncharged): the task fails typed, at the extremum's charge or at
+            // the next fetch that sees it, with the charged state past half the budget.
+            let error = outcome.result.outcome.unwrap_err();
+            assert_eq!(
+                error.kind,
+                LeafErrorKindV1::LimitExceeded,
+                "{}",
+                error.message
+            );
+            assert!(accounted > budget / 2, "accounted {accounted}");
+            // The inline version 2 path charges the same extrema.
+            let (inline, peak) = high_water(|| {
+                futures::executor::block_on(axon_scan_leaf::execute_task_v2(
+                    &scan(budget),
+                    &io,
+                    &ManualClock::new(1),
+                ))
+                .unwrap()
+            });
+            let error = inline.outcome.unwrap_err();
+            assert_eq!(
+                error.kind,
+                LeafErrorKindV1::LimitExceeded,
+                "{}",
+                error.message
+            );
+            assert!(peak <= bound, "inline: heap {peak} > {bound}");
+        } else {
+            assert!(
+                outcome.result.outcome.is_ok(),
+                "{:?}",
+                outcome.result.outcome
+            );
+            assert_eq!(outcome.metrics.rows, 10_000);
+        }
+    }
 }

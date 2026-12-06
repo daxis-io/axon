@@ -110,6 +110,50 @@ impl CommitStore for DropParts {
     }
 }
 
+/// A table of `files` files (one row group each) whose rows are `(k, v)` for `rows(file)`.
+fn generated(files: usize, rows: impl Fn(usize) -> Vec<(i64, i64)>) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("_delta_log")).unwrap();
+    let uri = format!("file://{}/", dir.path().canonicalize().unwrap().display());
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("v", DataType::Int64, true),
+    ]));
+    let mut actions = vec![
+        json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2}}),
+        json!({"metaData":{"id":"reduce-memory","format":{"provider":"parquet","options":{}},"schemaString":json!({"type":"struct","fields":[
+            {"name":"k","type":"long","nullable":true,"metadata":{}},
+            {"name":"v","type":"long","nullable":true,"metadata":{}}]}).to_string(),"partitionColumns":[],"configuration":{}}}),
+    ];
+    for f in 0..files {
+        let data = rows(f);
+        let k: Int64Array = data.iter().map(|(k, _)| Some(*k)).collect();
+        let v: Int64Array = data.iter().map(|(_, v)| Some(*v)).collect();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(k), Arc::new(v)]).unwrap();
+        let path = format!("part-{f:05}.parquet");
+        let props = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(data.len().max(1)))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(dir.path().join(&path)).unwrap(),
+            schema.clone(),
+            Some(props),
+        )
+        .unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let size = std::fs::metadata(dir.path().join(&path)).unwrap().len();
+        actions.push(json!({"add":{"path":path,"partitionValues":{},"size":size,"modificationTime":0,"dataChange":true,"stats":json!({"numRecords":data.len()}).to_string()}}));
+    }
+    let log: Vec<String> = actions.iter().map(|a| a.to_string()).collect();
+    std::fs::write(
+        dir.path().join("_delta_log/00000000000000000000.json"),
+        log.join("\n") + "\n",
+    )
+    .unwrap();
+    (dir, uri)
+}
+
 /// 4 files x 32,768 rows: `k = id % 110000` (about 110k groups), `v = id % 13`.
 fn table() -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
@@ -219,13 +263,15 @@ fn measured_reducer_heap_stays_within_twice_the_budget_plus_8_mib() {
         // The same plan again (deterministic digest), and one extra, never-accepted invocation
         // of reducer 0 from the sealed inputs.
         let engine = Arc::new(DefaultEngineBuilder::new(table_store.clone()).build());
-        let plan = runtime
+        let mut plan = runtime
             .block_on(
                 ScanCoordinator::new(&uri, engine, table_store.clone())
                     .plan_reduce(request(&query), spec),
             )
             .unwrap();
-        assert_eq!(plan.plan_digest, sealed.plan_digest);
+        // The run committed under its own digest (the plan's bound to its owner token).
+        assert_ne!(plan.plan_digest, sealed.plan_digest);
+        plan.plan_digest = sealed.plan_digest.clone();
         let envelope = plan
             .final_envelope(0, 9, "measured", u64::MAX / 2, &sealed.partial_seal)
             .unwrap();
@@ -277,6 +323,97 @@ fn measured_reducer_heap_stays_within_twice_the_budget_plus_8_mib() {
             eprintln!("P=1 budget {small_budget}: {} (heap {peak})", error.message);
             assert_eq!(error.kind, LeafErrorKindV1::LimitExceeded);
             assert!(peak <= 2 * small_budget + (8 << 20), "heap {peak}");
+        }
+    }
+
+    // A single large distinct line (one group, 200,000 distinct values, about 3.4 MB in one
+    // line) is charged before it is decoded: under an 8 MiB budget the reducer fails typed
+    // before decoding it.
+    let (_hot_dir, hot_uri) = generated(1, |_| (0..200_000).map(|v| (0, v)).collect());
+    // Many tiny parts (64 tasks, about two groups per part) contributing to 32 groups: the
+    // ledger of part keys is charged and the reducer stays within the bound.
+    let (_tiny_dir, tiny_uri) = generated(64, |_| (0..32).map(|k| (k, k % 5)).collect());
+    for (name, uri, stage1_target, budget, ok) in [
+        ("line", &hot_uri, 8u64 << 20, 8u64 << 20, false),
+        ("tiny", &tiny_uri, 256, 4 << 20, true),
+    ] {
+        let table_store = store_from_url(&delta_kernel::try_parse_uri(uri).unwrap()).unwrap();
+        let query = format!("mem-{name}");
+        let mut spec = ReduceSpec::new(format!("s3://exchange/{query}/"), 1);
+        spec.part_target_bytes = Some(stage1_target);
+        spec.reducer_part_target_bytes = Some(1 << 20);
+        let (sealed, summary) = runtime
+            .block_on(run_reduce(
+                uri,
+                request(&query),
+                spec.clone(),
+                ReduceOptions::default(),
+                table_store.clone(),
+                output.clone(),
+                authorized.clone(),
+            ))
+            .unwrap();
+        let engine = Arc::new(DefaultEngineBuilder::new(table_store.clone()).build());
+        let mut plan = runtime
+            .block_on(
+                ScanCoordinator::new(uri, engine, table_store.clone())
+                    .plan_reduce(request(&query), spec),
+            )
+            .unwrap();
+        plan.plan_digest = sealed.plan_digest.clone();
+        let mut envelope = plan
+            .final_envelope(0, 9, "measured", u64::MAX / 2, &sealed.partial_seal)
+            .unwrap();
+        if let TaskKindV3::RunPartition {
+            operator: OperatorSpecV3::FinalAggregate { limits, .. },
+            ..
+        } = &mut envelope.task
+        {
+            limits.max_buffered_bytes = budget;
+        }
+        let store = DropParts(output.clone());
+        let (outcome, peak) = high_water(|| {
+            runtime
+                .block_on(execute_run_partition(
+                    &envelope,
+                    &store,
+                    &authorized,
+                    &axon_scan_leaf::EpochClock,
+                    TaskOptions::default(),
+                ))
+                .unwrap()
+        });
+        let bound = 2 * budget + (8 << 20);
+        let m = &outcome.metrics;
+        eprintln!(
+            "{name}: stage 1 parts {} groups {}; reducer heap high-water {peak} (bound {bound}), \
+             accounted {}, input parts {}, outcome {:?}",
+            summary.partial.parts,
+            summary.partial.rows,
+            m.peak_buffered_bytes,
+            m.input_parts,
+            outcome.result.outcome.as_ref().map(|_| m.output_rows)
+        );
+        assert!(peak <= bound, "{name}: heap {peak} > {bound}");
+        if ok {
+            assert!(
+                outcome.result.outcome.is_ok(),
+                "{:?}",
+                outcome.result.outcome
+            );
+            assert!(m.input_parts >= 512, "many tiny parts: {}", m.input_parts);
+            assert_eq!(m.output_rows, 32);
+        } else {
+            let error = outcome.result.outcome.unwrap_err();
+            assert_eq!(
+                error.kind,
+                LeafErrorKindV1::LimitExceeded,
+                "{}",
+                error.message
+            );
+            assert!(error.message.contains("state line"), "{}", error.message);
+            // Typed before the line was decoded: nothing near the decoded set was allocated.
+            assert!(peak < 3 * summary.partial.bytes, "heap {peak}");
         }
     }
 }

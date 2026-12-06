@@ -927,14 +927,20 @@ impl Joiner<'_> {
                     .saturating_add(fixed)
                     .saturating_add(memory)
             };
-            let slices: Vec<RecordBatch> = encoder.slices(&batch).collect();
-            for slice in slices {
-                for (p, piece) in encoder.route(&slice, outside())? {
+            // Slices are produced lazily (zero-copy views of the batch), never collected; routing
+            // is drained one partition group at a time and what it holds counts as outside.
+            for slice in encoder.slices(&batch) {
+                let mut routed = encoder.route(&slice, outside())?;
+                while let Some((p, piece)) =
+                    routed.next(&mut encoder, outside().saturating_add(routed.held()))?
+                {
+                    let held = outside().saturating_add(routed.held());
+                    // Split by the piece's own row widths, so skewed rows never overfill a part.
                     for fitted in encoder.fit(piece) {
-                        while let Some(part) = encoder.make_room(p, &fitted, outside())? {
+                        while let Some(part) = encoder.make_room(p, &fitted, held)? {
                             self.emit(writer, part, &mut emitted, metrics).await?;
                         }
-                        if let Some(part) = encoder.write(p, &fitted, outside())? {
+                        if let Some(part) = encoder.write(p, &fitted, held)? {
                             self.emit(writer, part, &mut emitted, metrics).await?;
                         }
                     }

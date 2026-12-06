@@ -552,13 +552,23 @@ pub fn inline_dv(deleted: &[u64]) -> (String, i32) {
 
 /// Writes `_delta_log/00000000000000000000.json` for a DV-enabled, unpartitioned table.
 pub fn write_log(dir: &Path, schema: &Value, adds: &[Value]) {
+    write_partitioned_log(dir, schema, &[], adds)
+}
+
+/// [`write_log`] for a table partitioned by `partition_columns`.
+pub fn write_partitioned_log(
+    dir: &Path,
+    schema: &Value,
+    partition_columns: &[&str],
+    adds: &[Value],
+) {
     fs::create_dir_all(dir.join("_delta_log")).unwrap();
     let mut lines = vec![
         json!({"protocol": {"minReaderVersion": 3, "minWriterVersion": 7,
             "readerFeatures": ["deletionVectors"], "writerFeatures": ["deletionVectors"]}}),
         json!({"metaData": {"id": "00000000-0000-0000-0000-000000000001",
             "format": {"provider": "parquet", "options": {}},
-            "schemaString": schema.to_string(), "partitionColumns": [],
+            "schemaString": schema.to_string(), "partitionColumns": partition_columns,
             "configuration": {"delta.enableDeletionVectors": "true"}, "createdTime": 0}}),
     ];
     lines.extend(adds.iter().map(|a| json!({ "add": a })));

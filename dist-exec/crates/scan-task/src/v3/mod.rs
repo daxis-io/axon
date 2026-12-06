@@ -841,6 +841,11 @@ impl TaskEnvelopeV3 {
                 });
             }
         }
+        if sink.output == OutputKindV3::AggregateStateExchange {
+            return Err(ValidationErrorV3::InvalidSink(
+                "aggregate states are written only by an aggregate ScanToObjects",
+            ));
+        }
         if let Some(partition) = output_partition {
             if matches!(sink.partitioning.scheme, PartitionSchemeV3::Columns { .. }) {
                 return Err(ValidationErrorV3::InvalidSink(
@@ -1091,6 +1096,30 @@ pub struct PartEntryV3 {
     pub checksum: ChecksumV3,
 }
 
+/// The length of the JSON that `values` encode to (as a part entry's `partition_values`),
+/// counted without building it, or `None` once it passes `cap` bytes (counting stops there).
+pub fn partition_values_json_len(values: &[crate::ScalarV1], cap: usize) -> Option<usize> {
+    struct Count {
+        n: usize,
+        cap: usize,
+    }
+    impl std::io::Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.n = self.n.saturating_add(bytes.len());
+            if self.n > self.cap {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count { n: 0, cap };
+    serde_json::to_writer(&mut count, values).ok()?;
+    Some(count.n)
+}
+
 impl PartEntryV3 {
     pub fn validate(&self) -> Result<(), ValidationErrorV3> {
         validate_object_key(&self.key)?;
@@ -1105,8 +1134,7 @@ impl PartEntryV3 {
             for value in values {
                 value.validate().map_err(ValidationErrorV3::InvalidScalar)?;
             }
-            let encoded = serde_json::to_vec(values).map_or(usize::MAX, |v| v.len());
-            if encoded > MAX_PARTITION_VALUES_BYTES_V3 {
+            if partition_values_json_len(values, MAX_PARTITION_VALUES_BYTES_V3).is_none() {
                 return Err(ValidationErrorV3::InvalidPart {
                     key: self.key.clone(),
                     reason: "partition values encode to more than 1024 bytes",
