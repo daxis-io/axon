@@ -14,6 +14,32 @@ Version 1 plans reduce in one `GroupReducer`; version 2 plans without partitioni
 
 Keep the native executor behind a trusted Containers Worker or on a private network. Use HTTPS for remote endpoints and keep the scan shared secret out of config files and logs. Scope both runtimes to the intended table prefix and give their stores read-only access. Local filesystem and local R2 modes are for trusted fixtures, not an isolation boundary for production tenants. The coordinator plans against a store containing the same snapshot and objects served by both placements.
 
+### Workload 4: manifest-only Parquet export
+
+`run_export(table_uri, request, ExportSpec, ExportOptions, table_store, output, authorized)` plans the export and runs it. It registers the execution and stage in the output `CommitStore`. For each task it grants a fence and dispatches one invocation, in process (`execute_scan_to_objects`) or with `LeafClient::execute_v3` to the pool the task's placement selects. It accepts the receipt and retries `Io`/`Internal` failures at a new fence (`max_retries`). Then it seals and publishes. Any other failure cancels the execution, so a failed export publishes nothing. It returns only a `SealedExport` (execution, plan digest, stage, root, schema fingerprint, seal reference) and an `ExportSummary`:
+- parts, rows and bytes;
+- placement;
+- attempts, invocations, accepted, refused, dropped and redelivered counts;
+- `coordinator_payload_bytes` and `max_result_bytes`;
+- the largest sink peak, part and leaf buffer;
+- per-endpoint receipts, sink peaks and WASM memory.
+
+`ExportFaults` injects concurrent duplicate invocations, duplicate deliveries and lost first answers. `native_every` is a test-only placement override. The commit protocol's coordinator is used only through `src/export/commit.rs`. `read_export` verifies, from contract documents and `get` alone:
+- the execution is `Published` with that seal;
+- seal, receipts and pages (size, SHA-256, identity, derived keys, dense sequences, totals);
+- every part (size, SHA-256, schema fingerprint).
+
+`tests/export_oracle.rs` reads every manifest part back and compares the union as a duplicate-preserving multiset with Kernel `Scan::execute` + DataFusion SQL. Cases:
+- plain, split DVs (`multi-rg-dv` with `split_files > 0`), column mapping name and id, the v2-checkpoint table;
+- column partitions (including a partition column under column mapping with DVs) and hash partitions (every row's `partition_of` equals its part's partition);
+- empty output: a stage with zero parts is sealed and published;
+- `max_parts`, `max_bytes` and too many column partitions: typed `LimitExceeded`, the execution `Cancelled`, no seal;
+- duplicate invocations, duplicate deliveries and lost answers: exactly one accepted receipt per task, every losing receipt present but invisible, no duplicate rows;
+- flat coordinator payload: 32× the rows leave the largest result within 16 bytes;
+- three native executors over HTTP writing to one shared store.
+
+`examples/qualify.rs` workload 4 prints parts, rows, bytes, peak sink buffer, coordinator payload bytes and wall time for column (`bucket`) and hash (`key`) partitioning. `--export-memory-rows N` adds the part-memory measurement at the 4 MiB and 32 MiB targets.
+
 ### Local HTTP fan-out
 
 With the [Worker toolchain](../scan-leaf-worker/README.md) on `PATH`, run from `dist-exec/`:
@@ -23,7 +49,27 @@ With the [Worker toolchain](../scan-leaf-worker/README.md) on `PATH`, run from `
 crates/dist-harness/scripts/e2e-fanout.sh
 ```
 
-This generates the synthetic qualification table with split deletion vectors, seeds two isolated local R2 stores, and starts two local Wrangler Workers and one loopback native executor. The grouped and eight-partition high-cardinality workloads go to the Workers. The wide projection exceeds the leaf placement threshold and goes to the native pool. All three compare exact results to the in-process executor at the same pinned snapshot and print placement, endpoint, bytes, buffer, retry, and wall metrics. The script shuts down its servers and removes its temporary fixture. It needs no Cloudflare login or deployment.
+The script generates the synthetic qualification table (split deletion vectors) and a high-entropy export table, and seeds them into local R2.
+
+**Topology.** One `wrangler dev --local` session (Wrangler 4.169.1, Miniflare) runs three Workers:
+- a test-only router (`scripts/e2e-router.js`) as the primary Worker;
+- two leaf Workers, `leaf-0` and `leaf-1`: the same wasm build in separate isolates, reached as `http://127.0.0.1:<port>/leaf-N`.
+
+Two `wrangler dev` sessions never share local storage, so this one session is what lets both leaves bind the same `tables` and `exports` buckets. `exports` has experimental local S3 credentials (`local_dev.experimental_s3_credentials`), so Miniflare also serves it at `/cdn-cgi/local/r2/s3`. Through that endpoint the loopback native executor (`OUTPUT_AWS_ENDPOINT`) and the harness's coordinator reach the same objects the Workers write through their R2 binding.
+
+**Probe.** The coordinator probes the endpoint first:
+- create-only and every compare-and-swap with an issued ETag (current, stale, missing, races) are honoured;
+- a syntactically invalid `If-Match` is refused with a 500 (`Invalid ETag`), which fails closed and never occurs in the protocol.
+
+**Workloads 1–3.** The grouped and eight-partition high-cardinality workloads go to the Workers. The wide projection exceeds the leaf placement threshold and goes to the native pool. Each compares exact results to the in-process executor at the same pinned snapshot.
+
+**Workload 4.**
+- `partitioned-export` exports the qualification table partitioned by `bucket`. Every third task goes to the native executor and the rest to the Workers, with two duplicate invocations, one lost answer and one duplicate delivery. All three executors must write receipts to the shared bucket.
+- `export-part-memory` exports the high-entropy table in 4 MiB parts on the Workers and reports WASM memory.
+
+Both read every part back from the shared bucket and compare with Kernel + DataFusion (`oracle=identical`).
+
+The script prints placement, endpoint, bytes, buffer, sink, retry and wall metrics. It shuts down its servers and removes its temporary fixture. It needs no Cloudflare login or deployment.
 
 
 The oracle tests load the kernel's native `Scan::execute` rows into DataFusion 56. `tests/partitioned_oracle.rs` covers version 2: a generated 131,072-row DV table with 109,911 groups (`GROUP BY k` with `COUNT(*)`, `COUNT(DISTINCT v)`, `SUM(v)`) at `P` = 1, 8 and 64, asserting every partition's peak groups are within 10% of `total / P` and that a 16,384-group per-reducer cap fails unpartitioned but succeeds at `P` = 8 and 64; 50 and 500 tasks that all repeat the same 32 groups through a 4-slice, 8 KiB exchange, asserting the queue never exceeds its bounds and every partition's merged state is identical for both task counts; global and grouped `COUNT(DISTINCT)` over the Delta fixtures (deletion vectors, split files, NULLs, every column type) with retries and duplicate deliveries; 40-digit decimal `AVG` sums (version 1 overflows, version 2 matches DataFusion); and DataFusion 56's decimal `SUM`/`AVG` state types for every precision. `tests/v1_golden.rs` pins version 1 tasks and results to the pre-v2 output. Floating sums and averages depend on reduction order; integer and decimal results are exact. The residual `IN` implementation uses SQL null semantics, while the kernel's own `IN` is null-tolerant; the oracle applies SQL filters to the kernel's unfiltered scan.

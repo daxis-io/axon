@@ -10,6 +10,14 @@ Cancelled requests and memory: when a client disconnects, the request's Rust fut
 
 The gate relies on worker-build's default panic recovery to replace a trapped WASM instance and reset its state. Disabling that recovery with `--no-panic-recovery` or a custom shim breaks that assumption; do not use either without another reset mechanism.
 
+`POST /v3/tasks` (contract version 3, internal) runs one `ScanToObjects` task with a Parquet export sink. Secret, admission, body limit, lease and buffer clamping are those of `/scan`. Version 1 and 2 bodies are `unsupported_contract_version` there, and version 3 bodies stay `unsupported_contract_version` on `/scan`.
+
+Configure the output separately:
+- `OUTPUT_URI_PREFIX`: an `s3://` or `r2://` bucket prefix with the same syntax rules as `TABLE_URI_PREFIX`. Neither prefix may contain the other.
+- an R2 binding `OUTPUT` for that bucket. Object keys are the once-decoded paths below the bucket.
+
+Without both, the route answers 503 `output_not_configured`. Every sink root must lie inside `OUTPUT_URI_PREFIX`; otherwise the result is `InvalidTask` and nothing is written. `R2CommitStore` maps create-only writes to `put(…, { onlyIf: { etagDoesNotMatch: "*" } })` and compare-and-swap to `onlyIf: { etagMatches }`. A part is one known-length `put` of at most the part target (4 MiB by default). The answer is the `TaskResultV3`: the receipt reference, never rows. `x-axon-export-metrics` reports the sink's peak, part sizes and `wasm_memory_bytes`, the WASM linear memory after the task (it only grows, so it is the isolate's high-water mark). In `e2e-fanout.sh`, 4 MiB parts leave it at 15.0–15.6 MiB.
+
 For local testing, install Rust 1.95, wasm32-unknown-unknown, clang for wasm, worker-build 0.9.0, wasm-bindgen-cli 0.2.130, and Node, then run `npm ci` and `scripts/smoke.sh`. On macOS export `CC_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/clang` and `AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar`. The smoke test uses wrangler local R2 and needs no Cloudflare account; it runs the existing split-DV fixture generator test and deletes its own temporary data. It also runs global and grouped version 2 `COUNT(DISTINCT)` tasks with 4 output partitions and checks the partitioned results. `release-worker` is a workspace profile because Cargo profiles are workspace-wide.
 
 The build uses `--no-opt` to avoid an additional wasm-opt download and optimization pass in the local smoke; the resulting artifact is checked against the uncompressed size limit. The saved Cloudflare limits list no compressed limit for either plan.

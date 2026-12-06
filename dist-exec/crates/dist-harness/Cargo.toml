@@ -33,3 +33,5 @@ datafusion.workspace = true
 arrow-cast.workspace = true
 parquet.workspace = true
 tempfile = "3"
+# The e2e example reaches the shared local output bucket through its S3 endpoint.
+object_store = { workspace = true, features = ["aws"] }

@@ -6,4 +6,12 @@ The pool uses round robin and bounds concurrency per endpoint. It resends on tra
 
 A connection cut mid-request can leave the first scan running while a resend runs elsewhere. Each client call sends at most `max_retries + 1` read-only copies, and server busy limits still apply.
 
+Endpoints may carry a base path (for example a gateway's `http://host/leaf-1`): routes are appended to it.
+
+`execute_v3(&TaskEnvelopeV3)` posts a contract version 3 task to `/v3/tasks`. It validates the `TaskResultV3` against the envelope it sent (identity and the derived receipt key), caps responses at 64 KiB, and returns the response size and the `x-axon-export-metrics` header. Resends:
+- a `503 busy` was refused at admission, so it is resent unchanged;
+- a transport failure or `503 lease_expired` may leave the first copy's parts behind, so that resend uses a new invocation id (`<invocation>-r<n>`).
+
+Copies never write the same keys, and the result names the copy that answered.
+
 Pool waits use at most `timeout_slack` in total per call. Acquiring a slot does not eat into the task's scan budget, except after a transport failure: that resend may also wait on the scan budget the failed request did not use (what it waits beyond the slack is deducted from the budget it sends), so one unreachable endpoint does not fail calls while the other endpoints are busy with slow tasks. Each dispatch sends the budget remaining after previous HTTP requests and backoff, excluding pool waits. The entire call has an async timeout of `deadline_ms + timeout_slack`, including queueing, requests, and backoff. `timeout_slack` and `max_retries` can be adjusted before sharing the client. Defaults are five seconds of slack and three resends.

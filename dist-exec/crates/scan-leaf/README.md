@@ -277,6 +277,43 @@ These are the leaf's semantics. A DataFusion 56 oracle has to be configured or a
 - **Decimal `AVG`.** The version 2 sum state is DataFusion 56's `avg` state: `Decimal128(38, s)` for `p <= 25`, else `Decimal256(76, s)`, accumulated with checked `i256` arithmetic. `SUM` keeps `Decimal128(min(38, p + 10), s)`.
 - `wasm32` still builds; `scripts/check-wasm.sh` links the version-dispatching `execute`.
 
+## Contract version 3: Parquet export (`export`)
+
+```rust
+pub async fn execute_scan_to_objects(task: &TaskEnvelopeV3, io: &dyn RangeReader,
+    store: &dyn CommitStore, authorized: &OutputRootV3, clock: &dyn Clock, options: ExportOptions)
+    -> Result<ExportOutcome, TaskRejectedV3>;            // ExportOutcome { result: TaskResultV3, metrics }
+pub fn export::export_fingerprint(scan: &ScanTaskV2, sink: &SinkSpecV3) -> Result<String, LeafError>;
+pub fn export::inspect_part(bytes: &Bytes) -> Result<PartSchema, String>;      // verified schema
+pub fn export::decode_part(bytes: Bytes, partition_values: Option<&[ScalarV1]>)
+    -> Result<(PartSchema, Vec<RecordBatch>), LeafError>;                     // full output rows
+```
+
+A `ScanToObjects` task with a `ParquetExport` sink runs the embedded version 2 scan through the pipeline above. Rows reach the sink after deletion vectors, logical reconstruction and the residual filter (step 3.4). `RunPartition` and Arrow IPC sinks are `UnsupportedFeature`. `Err(TaskRejectedV3)` (version or identity) is the only non-result. Every other failure is a typed `LeafErrorV1` in the `TaskResultV3`.
+
+- **Before any I/O.** The envelope is validated. The writer is opened, and a sink root outside `authorized` is `InvalidTask`. The output schema's fingerprint must equal the sink's, else `InvalidTask`.
+- **Schema fingerprint.** SHA-256 of a hand-built canonical text: output fields in projection order (name, nullability and type, recursively; metadata ignored), then the column-partitioning columns. It does not depend on `serde_json` features, so wasm32 and native agree.
+- **Routing** (`export::encoder`). `Single` uses partition 0. `Hash` is `partition_of(keys, n)` with the group-key reader (integers as Int64, canonical floats), so exports and partitioned aggregates agree. `Columns` assigns task-local ordinals in first-seen order and puts typed `partition_values` in the manifest. The columns leave the part files (Delta style), and a float column is `UnsupportedFeature`. More distinct partitions than `max_parts` is `LimitExceeded`.
+- **Encoding.** One `ArrowWriter` per open partition: plain encoding (dictionaries hold about 3× their output), 64 KiB Snappy pages, one row group per part. Key-value metadata carries `axon.schema_fingerprint`, `axon.output_schema` (Arrow IPC, like `ARROW:schema`) and `axon.partition_columns`.
+- **Memory.** The sink budget is `min(max_buffered_bytes / 2, ExportOptions::max_sink_bytes)`. Open writers (`memory_size()` plus buffer capacity) and the partition index share half of it. The part target is capped at that half, and the other half covers a close, which copies pages into the part buffer. Rows are encoded in slices of at most 1/16 of the budget. Before a slice:
+  - the least recently written writer closes when `max_open_partitions` are open and a new partition arrives;
+  - the largest writer closes while the slice would overflow the writers' half;
+  - a single row larger than that half is `LimitExceeded`.
+
+  A writer reaching the target closes. Every closed part is written (create-only, through `axon-object-commit`'s writer behind `export/commit.rs`) before more rows are encoded. The sink's held bytes are charged like task state, so every fetch check and `peak_buffered_bytes` include them.
+- **Caps and time.** `max_parts` and `max_bytes` are enforced before a part is written. A failure leaves no receipt. The budget is `min(scan.deadline_ms, deadline_at_ms - now)`. The clock must read epoch milliseconds (`EpochClock` natively, `Date.now()` in the Worker). It is checked through the scan, before every part write and before the receipt.
+- **Readback.** `inspect_part` recomputes the fingerprint from the embedded schema and checks the file schema is the output schema minus the partition columns. `ParquetPartInspector` implements the commit consumer's `PartInspector`. `decode_part` rebuilds partition columns from the typed values.
+- **Metrics** (`ExportMetrics`, out of band): parts, rows, bytes, sink budget, effective part target, peak sink bytes, largest part, budget and open-partition flushes, peak open partitions, and the scan's `LeafMetricsV1`. `header_json` renders them for `x-axon-export-metrics`.
+
+`tests/export.rs` covers:
+- kernel-exact readback, with deletion vectors, column mapping (name and id) and nested types;
+- column partitions moved out and rebuilt;
+- hash routing equal to `partition_of`;
+- budget, open-partition and part-target flushes on a 40k-row generated table with an inline DV;
+- `max_parts` and `max_bytes`, fingerprint mismatch, an unauthorized root, a passed deadline (no I/O) and an unechoable identity;
+- empty output (a receipt with no parts);
+- duplicate invocations converging on identical bytes.
+
 ## Metrics
 
 | Metric | Meaning |

@@ -1,19 +1,29 @@
 //! Synthetic local scan qualification. Flags: --files N --rows N --row-group N --width N
-//! --keys N --partitions N.
+//! --keys N --partitions N --export-memory-rows N.
 //!
 //! Workloads: 1 `grouped` (16 buckets, contract v1), 2 `wide` (rows, v1), 3 `high-cardinality`
 //! (GROUP BY `key` with `--keys` distinct values, COUNT(*), COUNT(DISTINCT item), SUM(id); contract
 //! v2 hash-partitioned into `--partitions` reducers, plus the same query with one partition),
-//! printing every partition's peak groups and distinct values.
+//! printing every partition's peak groups and distinct values; 4 `partitioned-export` (contract v3:
+//! the rows exported as Parquet parts partitioned by `bucket` and, separately, hash-partitioned by
+//! `key` into `--partitions`, committed to an in-memory object store, read back and checked
+//! against the oracle), printing parts, rows, bytes, peak sink buffer, coordinator payload bytes
+//! and wall time. With `--export-memory-rows N` (rows per file of a 3-file high-entropy table) it
+//! also measures the sink's peak bytes per part at the 4 MiB Worker and 32 MiB native targets.
 mod qualify_support;
 
 use arrow_array::RecordBatch;
-use axon_dist_harness::{run_query, HarnessOptions};
+use axon_dist_harness::{run_export, run_query, ExportOptions, HarnessOptions};
+use axon_object_commit::native::ObjectStoreCommitStore;
+use axon_scan_coordinator::ExportSpec;
+use axon_scan_task::v3::{OutputRootV3, PartitioningSpecV3};
 use datafusion::{datasource::MemTable, prelude::SessionContext};
 use delta_kernel::{engine::arrow_data::ArrowEngineData, Snapshot};
 use delta_kernel_default_engine::{storage::store_from_url, DefaultEngineBuilder};
 use qualify_support::{
-    grouped_or_wide, high_cardinality, rows, write_table, FILES, ROWS_PER_FILE, ROW_GROUP, WIDTH,
+    export_line, export_partitioning, export_request, export_rows, grouped_or_wide,
+    high_cardinality, rows, write_export_table, write_table, FILES, ROWS_PER_FILE, ROW_GROUP,
+    WIDTH,
 };
 use std::{sync::Arc, time::Instant};
 
@@ -128,6 +138,84 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         println!("  partition_peak_groups={peak_groups:?}");
         println!("  partition_peak_distinct_values={peak_distinct:?}");
+    }
+
+    // Workload 4: partitioned Parquet export (contract v3), manifest-only results.
+    let store = store_from_url(&url)?;
+    let authorized = OutputRootV3::parse("s3://exports/")?;
+    let expected = context
+        .sql("SELECT id, bucket, payload, key FROM t")
+        .await?
+        .collect()
+        .await?;
+    let expected = rows(&expected);
+    for (name, partitioning) in [
+        ("columns(bucket)", export_partitioning("bucket", None)),
+        (
+            "hash(key)",
+            export_partitioning("key", Some(partitions as u32)),
+        ),
+    ] {
+        let output: Arc<dyn axon_object_commit::CommitStore> = Arc::new(
+            ObjectStoreCommitStore::new(Arc::new(object_store::memory::InMemory::new())),
+        );
+        let (sealed, summary) = run_export(
+            &uri,
+            export_request("qualify-export", &["id", "bucket", "payload", "key"], 1),
+            ExportSpec::new("s3://exports/qualify/", partitioning),
+            ExportOptions::default(),
+            store.clone(),
+            output.clone(),
+            authorized.clone(),
+        )
+        .await?;
+        let (actual, totals) = export_rows(output.as_ref(), &sealed, &authorized).await?;
+        assert_eq!(actual, expected, "{name}");
+        assert_eq!((totals.parts, totals.rows), (summary.parts, summary.rows));
+        println!(
+            "workload=partitioned-export partitioning={name} oracle=identical {}",
+            export_line(&summary)
+        );
+    }
+    let memory_rows = option("--export-memory-rows", 0);
+    if memory_rows > 0 {
+        // Part memory: one high-entropy table, single partition, one task per file, at the Worker
+        // (4 MiB) and native (32 MiB) part targets with the executors' buffer budgets.
+        let dir = tempfile::tempdir()?;
+        let uri = format!("file://{}/", dir.path().canonicalize()?.display());
+        write_export_table(dir.path(), 3, memory_rows, 8192)?;
+        let store = store_from_url(&delta_kernel::try_parse_uri(&uri)?)?;
+        for (target, buffered) in [(4u64 << 20, 16u64 << 20), (32 << 20, 256 << 20)] {
+            let output: Arc<dyn axon_object_commit::CommitStore> = Arc::new(
+                ObjectStoreCommitStore::new(Arc::new(object_store::memory::InMemory::new())),
+            );
+            let mut request = export_request("qualify-export-memory", &["id", "payload"], u64::MAX);
+            request.limits.max_buffered_bytes = buffered;
+            let mut spec = ExportSpec::new("s3://exports/memory/", PartitioningSpecV3::single());
+            spec.part_target_bytes = Some(target);
+            let options = ExportOptions {
+                native_max_buffered_bytes: buffered,
+                ..ExportOptions::default()
+            };
+            let (sealed, summary) = run_export(
+                &uri,
+                request,
+                spec,
+                options,
+                store.clone(),
+                output.clone(),
+                authorized.clone(),
+            )
+            .await?;
+            let (_, totals) = export_rows(output.as_ref(), &sealed, &authorized).await?;
+            assert_eq!(totals.rows, (3 * memory_rows) as u64);
+            println!(
+                "workload=export-part-memory part_target={target} max_buffered_bytes={buffered} \
+                 sink_budget={} {}",
+                buffered / 2,
+                export_line(&summary)
+            );
+        }
     }
     Ok(())
 }

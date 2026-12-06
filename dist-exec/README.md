@@ -101,13 +101,45 @@ Its guarantees are these. A lost acknowledgement is resolved by reading back, ne
 
 **Later pull requests** add:
 
-- the Parquet export sink (Worker and native) and its `PartInspector`;
 - the Arrow IPC exchange and a versioned aggregate-state codec for remote partitioned reducers;
 - `RunPartition` operators (hash exchange and joins, broadcast, sort, top-k and windows on DataFusion 56);
 - dispatch of version 3 tasks to Workers and the native executor;
 - a per-partition index for manifest fan-in;
 - execution-level scratch expiry;
 - hosted R2 qualification.
+
+## Workload 4: manifest-only Parquet export
+
+The first version 3 workload writes a scan's rows as standalone Parquet parts and returns only manifests. It is Milestone 3 PR 2, built on the commit protocol above.
+
+```text
+ harness (coordinator)                                executors (Worker / native)              output root (R2 / S3)
+ plan_export ─▶ stage plan, one ScanToObjects per task
+ start + register_stage ──────────────────────────────────────────────────────────────────▶ _execution.json, _stage.json, _fence.json
+ begin_attempt (fence f) ─▶ POST /v3/tasks {identity f/inv, scan, sink} ─▶ scan ▶ DV ▶ logical ▶ filter
+                                                                          ▶ route ▶ encode ▶ parts ──▶ <task>/<f>/<inv>/<partition>/<seq>.parquet
+                                                                          ▶ pages, receipt ──────────▶ _manifest/…, _receipt.json
+ accept(receipt ref) ◀───────────── TaskResultV3 { receipt ref } (≈580 bytes, never rows)
+ seal + publish ───────────────────────────────────────────────────────────────────────────▶ _seal.json, _execution.json = Published
+ read_export: execution ▶ seal ▶ receipts ▶ pages ▶ parts (size, SHA-256, schema fingerprint)
+```
+
+- **Planning** (`ScanCoordinator::plan_export`): a row `ScanRequest` plus an `ExportSpec` (output root, partitioning, part target, caps) becomes one `ScanToObjects` envelope per planned task, with the same snapshot, task ids and placement as a row scan. The part target defaults to 4 MiB for Worker tasks and 32 MiB for native tasks. The schema fingerprint is the leaf's own output schema (`axon_scan_leaf::export::export_fingerprint`), so a leaf refuses a sink that does not describe what it writes. A snapshot that selects no files is refused (`nothing to export`), because a stage needs at least one planned task.
+- **Sink** (`axon_scan_leaf::export`): the bounded sink sits after deletion vectors, logical reconstruction and the residual filter. It routes rows by the partitioning. `Single` writes partition 0. `Columns` uses Delta-style partitions: the columns leave the part files, and each part's typed `partition_values` in the manifest are authoritative, with a task-local ordinal. Float columns are refused because their values do not round-trip as keys. `Hash` uses `axon-key-hash-v1` with the group-key coercion, so an export and a partitioned aggregate place every key in the same partition. Each open partition has its own `ArrowWriter` (plain encoding, 64 KiB Snappy pages, one row group per part). Writers share one byte budget, `min(max_buffered_bytes / 2, executor cap)`, which also counts toward `max_buffered_bytes`. Writers may hold half of it; the other half covers closing one part, which copies its pages into one buffer. When the writers' half is full, the largest writer closes early. When `max_open_partitions` writers are open, the least recently written one closes. `max_parts` and `max_bytes` fail typed (`LimitExceeded`). Each part is written create-only before more rows are encoded. The absolute deadline is checked through the scan, before every part and before the receipt.
+- **Executors**: `POST /v3/tasks` on the Worker (R2 binding `OUTPUT`) and the native executor (`object_store`). Each has a separately configured `OUTPUT_URI_PREFIX` that may not overlap `TABLE_URI_PREFIX`, and every sink root must lie inside it. Authentication, admission and limits are those of `/scan`, and `/scan` is byte-identical: it still answers a version 3 body with `unsupported_contract_version`. The answer is the `TaskResultV3`. Sink and memory metrics travel out of band in `x-axon-export-metrics`.
+- **Coordinator** (`axon_dist_harness::run_export`): grants fences, dispatches in process or over HTTP by placement, and accepts receipts. It retries `Io`/`Internal` failures at a new fence. A failure that is not retryable cancels the execution, so nothing is published. It then seals and publishes, and returns only a `SealedExport` reference and bounded counters. Fault injection covers concurrent duplicate invocations, duplicate deliveries and lost answers. The commit protocol is reached through one adapter file (`dist-harness/src/export/commit.rs`; `scan-leaf/src/export/commit.rs` on the writer side), and readback (`read_export`) verifies everything from contract documents alone.
+
+**Measured** (this branch; debug builds, Apple silicon). The sink's accounted peak is about 2× the part size, because a closing part's pages and its output buffer coexist. Peaks stay within the budget:
+
+| Executor | Part target / sink budget | Largest part | Sink peak | Process memory |
+|---|---|---|---|---|
+| native (`qualify --export-memory-rows 250000`) | 32 MiB / 128 MiB | 33.96 MB | 67.9 MB | n/a |
+| native (same, Worker-sized budget) | 4 MiB / 8 MiB | 4.09 MB | 8.27 MB | n/a |
+| Worker, wasm32 (`e2e-fanout.sh`, local Miniflare) | 4 MiB / 8 MiB | 3.87 MB | 7.79 MB | WASM linear memory 15.0–15.6 MiB after the task (the isolate's high-water mark; the R2 `put` copy lives on the JS heap) |
+
+Dictionary encoding is off. On parquet 60 a dictionary writer held 9.9 MB for 3.2 MB of encoded pages at 100k rows, with a 148 KB floor for three columns. Plain pages keep a writer's memory near its part's size, so the target bounds memory.
+
+The coordinator holds one receipt reference per task. In `coordinator_payload_stays_flat_as_output_grows`, 32× the rows and over 8× the bytes leave the largest result within 16 bytes (the digits of its totals). The qualify run's largest result is 579 bytes.
 
 ## Known limits (M2)
 
@@ -131,6 +163,7 @@ cargo test --workspace --locked
 cargo check -p axon-scan-task --target wasm32-unknown-unknown --locked
 cargo check -p axon-kernel-wasm-check --target wasm32-unknown-unknown --locked
 cargo check -p axon-object-commit --target wasm32-unknown-unknown --locked
+cargo check -p axon-scan-leaf --target wasm32-unknown-unknown --locked   # needs clang for wasm (below)
 ```
 
 The check crate activates the wasm randomness shims when compiling the vendored kernel. Later Parquet wasm builds with zstd require clang with the wasm target (on macOS use Homebrew LLVM and `CC_wasm32_unknown_unknown`; Apple clang may lack that target).

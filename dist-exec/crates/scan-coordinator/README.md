@@ -108,3 +108,18 @@ rejected. Anything else (for example `typeWidening`, `variantType`, `geospatial`
 `catalogManaged`, unknown names) fails with `PlanError::UnsupportedFeature`. Features the kernel
 itself cannot read are rejected while the snapshot is built and are reported the same way with
 `feature: "kernel"`.
+
+## Export planning (contract version 3)
+
+`ScanCoordinator::plan_export(request, ExportSpec)` plans a manifest-only Parquet export (workload 4). The request has no aggregate and no output partitions. The plan has the same snapshot, task ids and placement as `plan_scan`. Each task becomes the version 2 scan of a `ScanToObjects` envelope plus a `SinkSpecV3`:
+- the spec's output root, partitioning and caps;
+- a part target of 4 MiB for leaf tasks and 32 MiB for native tasks, unless the spec fixes one;
+- the leaf's schema fingerprint (`axon_scan_leaf::export::export_fingerprint`).
+
+`ExportPlan` also has:
+- `plan_digest`: SHA-256 over the table root, stage, snapshot and every task's scan and sink at attempt 0;
+- the immutable `stage_plan()`;
+- `envelope(index, fence, invocation, deadline_at_ms)` for each dispatched copy (its scan's `attempt` is the fence).
+
+Every envelope and the stage plan are validated at planning: ids, an output root not overlapping the table, partition columns projected. A snapshot that selects no files is refused (`nothing to export`).
+

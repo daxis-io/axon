@@ -1,7 +1,21 @@
 #!/usr/bin/env bash
+# Local HTTP fan-out end to end: two leaf Workers (wrangler dev --local, Miniflare) and one native
+# executor, no Cloudflare account and no deployment.
+#
+# Workloads 1–3 compare HTTP results with the in-process executor. Workload 4 exports Parquet
+# parts from both Workers AND the native executor into ONE shared output bucket and reads every
+# manifest part back against Delta Kernel + DataFusion. Sharing works like this: one wrangler
+# session runs a test-only router (scripts/e2e-router.js, primary) and both leaf Workers
+# (`leaf-0`, `leaf-1`: the same wasm build, separate isolates), all binding the same local
+# buckets `tables` and `exports`; the Workers write through their R2 binding. `exports` has
+# experimental local S3 credentials, so Miniflare also serves it at
+# http://127.0.0.1:<port>/cdn-cgi/local/r2/s3, where the native executor (object_store S3) and the
+# harness's coordinator reach the same objects. The coordinator probes that endpoint's
+# conditional writes before relying on them.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 worker="$PWD/crates/scan-leaf-worker"
+scripts="$PWD/crates/dist-harness/scripts"
 for tool in worker-build wasm-bindgen python3 curl; do
     command -v "$tool" >/dev/null || { echo "error: $tool must be on PATH (see scan-leaf-worker/README.md)" >&2; exit 1; }
 done
@@ -12,6 +26,8 @@ export CARGO_TARGET_DIR
 CARGO_TARGET_DIR=$("${cargo_cmd[@]}" metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
 export WRANGLER_SEND_METRICS=false
 export LEAF_SHARED_SECRET=smoke-secret
+# Test-only credentials of Miniflare's local S3 endpoint (loopback only, per run).
+export E2E_S3_ACCESS_KEY_ID="e2e-$$-$RANDOM" E2E_S3_SECRET_ACCESS_KEY="e2e-secret-$$-$RANDOM-$RANDOM"
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/axon-e2e-fanout.XXXXXX")
 pids=()
 cleanup() {
@@ -27,35 +43,55 @@ trap 'exit 143' TERM
 "${cargo_cmd[@]}" build -p axon-native-executor --locked
 example="$CARGO_TARGET_DIR/debug/examples/e2e_fanout"
 "$example" generate "$tmp/store"
-for file in "$tmp/store/qualify"/*.parquet "$tmp/store/qualify"/*.bin; do
-    (cd "$tmp" && "$wrangler" r2 object put "tables/qualify/$(basename "$file")" --file "$file" --local --persist-to "$tmp/state" >/dev/null)
+for file in "$tmp/store/qualify"/*.parquet "$tmp/store/qualify"/*.bin "$tmp/store/export-mem"/*.parquet; do
+    (cd "$tmp" && "$wrangler" r2 object put "tables/${file#"$tmp/store/"}" --file "$file" --local --persist-to "$tmp/state" >/dev/null)
 done
-cp -R "$tmp/state" "$tmp/state-0"
-cp -R "$tmp/state" "$tmp/state-1"
 (cd "$worker" && worker-build --profile release-worker --no-opt -- --locked)
-ports=($(python3 -c 'import socket; ss=[socket.socket() for _ in range(5)]; [s.bind(("127.0.0.1",0)) for s in ss]; print(*(s.getsockname()[1] for s in ss))'))
+ports=($(python3 -c 'import socket; ss=[socket.socket() for _ in range(3)]; [s.bind(("127.0.0.1",0)) for s in ss]; print(*(s.getsockname()[1] for s in ss))'))
+cat >"$tmp/router.toml" <<CONFIG
+name = "axon-e2e-router"
+main = "$scripts/e2e-router.js"
+compatibility_date = "2026-11-01"
+[[services]]
+binding = "LEAF_0"
+service = "axon-e2e-leaf-0"
+[[services]]
+binding = "LEAF_1"
+service = "axon-e2e-leaf-1"
+CONFIG
 for i in 0 1; do
-    cat >"$tmp/wrangler-$i.toml" <<CONFIG
+    cat >"$tmp/leaf-$i.toml" <<CONFIG
 name = "axon-e2e-leaf-$i"
 main = "$worker/build/index.js"
 compatibility_date = "2026-11-01"
 [vars]
-TABLE_URI_PREFIX = "s3://tables/qualify/"
+TABLE_URI_PREFIX = "s3://tables/"
+OUTPUT_URI_PREFIX = "s3://exports/e2e/"
+LEAF_SHARED_SECRET = "$LEAF_SHARED_SECRET"
 [[r2_buckets]]
 binding = "TABLES"
 bucket_name = "tables"
+[[r2_buckets]]
+binding = "OUTPUT"
+bucket_name = "exports"
+local_dev = { experimental_s3_credentials = { accessKeyId = "$E2E_S3_ACCESS_KEY_ID", secretAccessKey = "$E2E_S3_SECRET_ACCESS_KEY" } }
 CONFIG
-    (cd "$tmp" && exec "$wrangler" dev --config "$tmp/wrangler-$i.toml" --local --ip 127.0.0.1 --port "${ports[$i]}" --inspector-port "${ports[$((i+3))]}" --persist-to "$tmp/state-$i" --var "LEAF_SHARED_SECRET:$LEAF_SHARED_SECRET") >"$tmp/worker-$i.log" 2>&1 &
-    pids+=("$!")
 done
-TABLE_URI_PREFIX=s3://tables/qualify/ ENABLE_TEST_LOCAL_STORE=1 LOCAL_STORE_ROOT="$tmp/store" MAX_CONCURRENT_SCANS=2 LISTEN_ADDR="127.0.0.1:${ports[2]}" "$CARGO_TARGET_DIR/debug/axon-native-executor" >"$tmp/native.log" 2>&1 &
+(cd "$tmp" && exec "$wrangler" dev --config "$tmp/router.toml" --config "$tmp/leaf-0.toml" --config "$tmp/leaf-1.toml" --local --ip 127.0.0.1 --port "${ports[0]}" --inspector-port "${ports[1]}" --persist-to "$tmp/state") >"$tmp/wrangler.log" 2>&1 &
 pids+=("$!")
-for i in 0 1 2; do
+base="http://127.0.0.1:${ports[0]}"
+TABLE_URI_PREFIX=s3://tables/ ALLOW_ROOT_PREFIX=1 ENABLE_TEST_LOCAL_STORE=1 LOCAL_STORE_ROOT="$tmp/store" \
+    OUTPUT_URI_PREFIX=s3://exports/e2e/ OUTPUT_AWS_ENDPOINT="$base/cdn-cgi/local/r2/s3" OUTPUT_AWS_REGION=auto \
+    OUTPUT_AWS_ACCESS_KEY_ID="$E2E_S3_ACCESS_KEY_ID" OUTPUT_AWS_SECRET_ACCESS_KEY="$E2E_S3_SECRET_ACCESS_KEY" OUTPUT_AWS_ALLOW_HTTP=true \
+    MAX_CONCURRENT_SCANS=2 LISTEN_ADDR="127.0.0.1:${ports[2]}" "$CARGO_TARGET_DIR/debug/axon-native-executor" >"$tmp/native.log" 2>&1 &
+pids+=("$!")
+for url in "$base/leaf-0/healthz" "$base/leaf-1/healthz" "http://127.0.0.1:${ports[2]}/healthz"; do
     for _ in {1..120}; do
-        if curl -fsS --max-time 2 "http://127.0.0.1:${ports[$i]}/healthz" >/dev/null 2>&1; then break; fi
-        if ! kill -0 "${pids[$i]}" 2>/dev/null; then cat "$tmp"/*.log >&2; exit 1; fi
+        if curl -fsS --max-time 2 "$url" >/dev/null 2>&1; then break; fi
+        for pid in "${pids[@]}"; do kill -0 "$pid" 2>/dev/null || { cat "$tmp"/*.log >&2; exit 1; }; done
         sleep 1
     done
-    curl -fsS --max-time 2 "http://127.0.0.1:${ports[$i]}/healthz" >/dev/null || { cat "$tmp"/*.log >&2; exit 1; }
+    curl -fsS --max-time 2 "$url" >/dev/null || { cat "$tmp"/*.log >&2; exit 1; }
 done
-"$example" run "$tmp/store" "http://127.0.0.1:${ports[0]}" "http://127.0.0.1:${ports[1]}" "http://127.0.0.1:${ports[2]}" || { cat "$tmp"/*.log >&2; exit 1; }
+echo "wrangler $("$wrangler" --version 2>/dev/null | tail -1) (local mode only): router + leaf-0 + leaf-1 in one session; shared output via $base/cdn-cgi/local/r2/s3"
+"$example" run "$tmp/store" "$base/leaf-0" "$base/leaf-1" "http://127.0.0.1:${ports[2]}" "$base/cdn-cgi/local/r2/s3" || { cat "$tmp"/*.log >&2; exit 1; }
