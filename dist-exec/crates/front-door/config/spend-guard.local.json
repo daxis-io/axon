@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "per_execution": {
+    "max_scan_bytes": 8589934592,
+    "max_tasks": 4096,
+    "max_parts": 100000,
+    "max_object_ops": 2000000,
+    "max_retries": 2,
+    "max_cpu_seconds": 3600.0,
+    "max_wall_seconds": 1800.0,
+    "max_usd": 5.0
+  },
+  "global": {
+    "window_ms": 86400000,
+    "max_usd": 50.0,
+    "max_scan_bytes": 1099511627776,
+    "max_executions": 100000
+  }
+}

@@ -17,6 +17,7 @@ axon-reduce-task = { path = "../reduce-task" }
 axon-join-task = { path = "../join-task" }
 axon-sort-task = { path = "../sort-task" }
 bytes.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 arrow-array.workspace = true
@@ -26,7 +27,7 @@ delta_kernel_default_engine.workspace = true
 object_store = { workspace = true, features = ["cloud-base"] }
 futures.workspace = true
 # Async backpressure for the bounded partition exchange.
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "time", "macros"] }
 thiserror.workspace = true
 
 [dev-dependencies]

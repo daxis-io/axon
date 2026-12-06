@@ -116,7 +116,7 @@ fn output_config(table_prefix: &str) -> Result<Option<OutputConfig>, Box<dyn Err
                     .map_err(|_| "invalid OUTPUT_LOCAL_STORE_ROOT")?;
                 return Ok(Some(OutputConfig {
                     root,
-                    store: Arc::new(ObjectStoreCommitStore::new(Arc::new(store))),
+                    store: with_control(Arc::new(ObjectStoreCommitStore::new(Arc::new(store))))?,
                 }));
             }
         }
@@ -153,8 +153,67 @@ fn output_config(table_prefix: &str) -> Result<Option<OutputConfig>, Box<dyn Err
     };
     Ok(Some(OutputConfig {
         root,
-        store: Arc::new(ObjectStoreCommitStore::new(store)),
+        store: with_control(Arc::new(ObjectStoreCommitStore::new(store)))?,
     }))
+}
+
+/// With `CONTROL_BUCKET` set, control records (`_control/` and `_ops/` segments: seals, fences,
+/// execution records, the STOP record) live in that bucket under the same keys, apart from the
+/// data this executor writes. `CONTROL_AWS_ENDPOINT`, `CONTROL_AWS_REGION`,
+/// `CONTROL_AWS_ACCESS_KEY_ID`, `CONTROL_AWS_SECRET_ACCESS_KEY` and `CONTROL_AWS_ALLOW_HTTP`
+/// (each falling back to its `OUTPUT_AWS_*` setting) reach it; executors need only read
+/// access there. With `ENABLE_TEST_LOCAL_STORE=1`, `CONTROL_LOCAL_STORE_ROOT` maps it to a
+/// local directory.
+fn with_control(
+    data: Arc<dyn axon_object_commit::CommitStore>,
+) -> Result<Arc<dyn axon_object_commit::CommitStore>, Box<dyn Error>> {
+    let var = |name: &str| env::var(name).ok().filter(|v| !v.is_empty());
+    let Some(bucket) = var("CONTROL_BUCKET") else {
+        return Ok(data);
+    };
+    let control: Arc<dyn object_store::ObjectStore> = match (
+        env::var("ENABLE_TEST_LOCAL_STORE").is_ok_and(|s| s == "1"),
+        var("CONTROL_LOCAL_STORE_ROOT"),
+    ) {
+        (true, Some(local)) => {
+            let dir = std::path::Path::new(&local).join(&bucket);
+            std::fs::create_dir_all(&dir).map_err(|_| "invalid CONTROL_LOCAL_STORE_ROOT")?;
+            Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir)
+                    .map_err(|_| "invalid CONTROL_LOCAL_STORE_ROOT")?,
+            )
+        }
+        _ => {
+            let setting = |name: &str| {
+                var(&format!("CONTROL_AWS_{name}")).or_else(|| var(&format!("OUTPUT_AWS_{name}")))
+            };
+            let mut builder = AmazonS3Builder::from_env().with_bucket_name(&bucket);
+            if let Some(v) = setting("ENDPOINT") {
+                builder = builder.with_endpoint(v);
+            }
+            if let Some(v) = setting("REGION") {
+                builder = builder.with_region(v);
+            }
+            if let Some(v) = setting("ACCESS_KEY_ID") {
+                builder = builder.with_access_key_id(v);
+            }
+            if let Some(v) = setting("SECRET_ACCESS_KEY") {
+                builder = builder.with_secret_access_key(v);
+            }
+            if setting("ALLOW_HTTP").is_some_and(|v| v == "true") {
+                builder = builder.with_allow_http(true);
+            }
+            Arc::new(
+                builder
+                    .build()
+                    .map_err(|_| "invalid control S3 configuration")?,
+            )
+        }
+    };
+    Ok(Arc::new(axon_object_commit::SplitStore::new(
+        data,
+        Arc::new(ObjectStoreCommitStore::new(control)) as Arc<dyn axon_object_commit::CommitStore>,
+    )))
 }
 
 #[tokio::main]
@@ -272,6 +331,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         Err(e) => eprintln!("scratch {}: sweep failed: {e}", scratch_root.display()),
     }
+    config.max_queued = setting("MAX_QUEUED_TASKS", config.max_queued)?;
+    config.queue_wait = Duration::from_millis(setting("QUEUE_WAIT_MS", 1_000)?);
+    config.retry_after_secs = setting("RETRY_AFTER_SECS", config.retry_after_secs)?;
+    config.stop_check = Duration::from_millis(setting("STOP_CHECK_MS", 1_000)?);
     if env::var_os("MAX_SCRATCH_BYTES").is_some() {
         config.max_scratch_bytes = Some(setting("MAX_SCRATCH_BYTES", 0u64)?);
     }

@@ -100,6 +100,9 @@ pub struct SortRunOptions {
     /// Test-only placement override for the exchange: every `n`-th task (1-based) goes to the
     /// native pool whatever its planned placement.
     pub native_every: Option<usize>,
+    /// External cancellation ([`crate::control`]): cancelling it closes the execution through
+    /// the commit adapter, so nothing of it is published.
+    pub control: crate::RunControl,
 }
 
 impl Default for SortRunOptions {
@@ -114,12 +117,13 @@ impl Default for SortRunOptions {
             scratch_root: None,
             faults: SortFaults::default(),
             native_every: None,
+            control: crate::RunControl::default(),
         }
     }
 }
 
 /// What a consumer needs to read a published `ORDER BY` result ([`read_sorted`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SealedSort {
     pub execution_id: String,
     pub plan_digest: String,
@@ -138,7 +142,7 @@ pub struct SealedSort {
 }
 
 /// What a consumer needs to read a published window ([`read_row_number`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SealedWindow {
     pub execution_id: String,
     pub plan_digest: String,
@@ -252,6 +256,25 @@ pub enum SortRunError {
     Http(#[from] axon_leaf_client::ClientError),
     #[error("{0}")]
     Execution(String),
+    /// The run was cancelled ([`crate::RunControl`]) before publication; the execution was
+    /// closed `Cancelled` and nothing of it is published.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
+    /// The execution's absolute deadline passed before publication; it was closed
+    /// (`DeadlineExceeded`) and nothing of it is published.
+    #[error("deadline exceeded at {deadline_at_ms} ms")]
+    DeadlineExceeded { deadline_at_ms: u64 },
+}
+
+impl From<crate::control::Interrupt> for SortRunError {
+    fn from(interrupt: crate::control::Interrupt) -> Self {
+        match interrupt {
+            crate::control::Interrupt::Cancelled(reason) => SortRunError::Cancelled(reason),
+            crate::control::Interrupt::DeadlineExceeded { deadline_at_ms } => {
+                SortRunError::DeadlineExceeded { deadline_at_ms }
+            }
+        }
+    }
 }
 
 impl SortRunError {
@@ -259,6 +282,10 @@ impl SortRunError {
         match e {
             ExportError::Conflict(m) => SortRunError::Conflict(m),
             ExportError::Commit(m) => SortRunError::Commit(m),
+            ExportError::Cancelled(m) => SortRunError::Cancelled(m),
+            ExportError::DeadlineExceeded { deadline_at_ms } => {
+                SortRunError::DeadlineExceeded { deadline_at_ms }
+            }
             other => SortRunError::Commit(other.to_string()),
         }
     }
@@ -952,7 +979,7 @@ pub async fn run_order_by(
         .start_owned(&plan.exchange_stage_plan(), deadline_at_ms)
         .await
         .map_err(SortRunError::from_commit)?;
-    let outcome = async {
+    let outcome = crate::control::guard(&options.control, deadline_at_ms, async {
         for stage in plan.stage_plans() {
             stages
                 .register(&stage)
@@ -1009,8 +1036,24 @@ pub async fn run_order_by(
             seals.push((stage.stage_id.clone(), seal.clone()));
         }
         Ok::<_, SortRunError>(seals)
-    }
+    })
     .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(interrupt) => {
+            // Interrupted (a cancellation or the deadline): close the execution through the
+            // adapter so nothing of it can be published.
+            let _ = stages
+                .close_interrupted(&plan.execution_id, &interrupt)
+                .await;
+            return Err(interrupt.into());
+        }
+    };
+    // A cancellation that arrived after sealing still wins over publication.
+    let outcome = match (outcome, options.control.reason()) {
+        (Ok(_), Some(reason)) => Err(SortRunError::Cancelled(reason)),
+        (outcome, _) => outcome,
+    };
     let seals = match outcome {
         Ok(seals) => seals,
         Err(e) => {
@@ -1102,7 +1145,7 @@ pub async fn run_row_number(
         .start_owned(&plan.exchange_stage_plan(), deadline_at_ms)
         .await
         .map_err(SortRunError::from_commit)?;
-    let outcome = async {
+    let outcome = crate::control::guard(&options.control, deadline_at_ms, async {
         for stage in [plan.exchange_stage_plan(), plan.window_stage_plan()] {
             stages
                 .register(&stage)
@@ -1129,8 +1172,24 @@ pub async fn run_row_number(
             )
             .await?;
         Ok::<_, SortRunError>((exchange_seal, seal))
-    }
+    })
     .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(interrupt) => {
+            // Interrupted (a cancellation or the deadline): close the execution through the
+            // adapter so nothing of it can be published.
+            let _ = stages
+                .close_interrupted(&plan.execution_id, &interrupt)
+                .await;
+            return Err(interrupt.into());
+        }
+    };
+    // A cancellation that arrived after sealing still wins over publication.
+    let outcome = match (outcome, options.control.reason()) {
+        (Ok(_), Some(reason)) => Err(SortRunError::Cancelled(reason)),
+        (outcome, _) => outcome,
+    };
     let (exchange_seal, seal) = match outcome {
         Ok(seals) => seals,
         Err(e) => {

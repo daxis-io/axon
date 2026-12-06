@@ -57,7 +57,9 @@ pub const DEFAULT_BROADCAST_BUILD_BYTES: u64 = 64 << 20;
 pub const DEFAULT_BROADCAST_REPLICATED_BYTES: u64 = 4 << 30;
 
 /// Which route runs a join.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
 pub enum JoinRoute {
     /// The planner chooses (broadcast when the dimension fits its caps, else hash).
     #[default]

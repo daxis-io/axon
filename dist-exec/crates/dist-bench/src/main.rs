@@ -1,0 +1,753 @@
+//! `axon-dist-bench`: the scorecard harness.
+//!
+//! - `fixtures --dir D --rows N --files F`: writes `fact` (datagen, #161) and `dim` under `D`
+//!   and `D/bench-dataset.json`.
+//! - `run --target local|cloudflare|aws-vm …`: runs the workload matrix (W1 W2 W3 W4 J B S O K
+//!   R) through the coordinator front door at concurrency 1 (N repetitions: cold, then warm)
+//!   and 8 (one batch), checks **every** run against DataFusion (a mismatch is a failure),
+//!   samples every component's object operations, and writes a JSON scorecard and a markdown
+//!   table. `local` reaches loopback only. `cloudflare` and `aws-vm` are the same code against a
+//!   hosted target and refuse unless every hosted guard is present (they are not run in this
+//!   PR).
+mod fixtures;
+mod metrics;
+mod oracle;
+mod scorecard;
+mod workloads;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use axon_front_door::hosted::{
+    bucket_of, check_hosted, is_loopback_url, HostedGuardInput, HostedTarget,
+};
+use axon_front_door::{ManifestRefV1, PricingV1, UsageV1};
+use axon_object_commit::native::ObjectStoreCommitStore;
+use axon_object_commit::CommitStore;
+use axon_scan_task::v3::OutputRootV3;
+use clap::{Parser, Subcommand, ValueEnum};
+use object_store::ObjectStore;
+
+use fixtures::Error;
+use metrics::Source;
+use scorecard::{RunRecord, WorkloadSummary};
+
+#[derive(Parser)]
+#[command(about = "dist-exec scorecard harness (local by default; hosted targets are guarded)")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Target {
+    Local,
+    Cloudflare,
+    AwsVm,
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    #[arg(long, value_enum, default_value = "local")]
+    target: Target,
+    /// The front door's base URL (the Worker, or the coordinator directly).
+    #[arg(long)]
+    front_door: String,
+    /// `label=kind=url` per component (kind: front-door, worker, native).
+    #[arg(long = "metrics")]
+    metrics: Vec<String>,
+    /// The table catalog, as the front door's (`fact=…,dim=…`).
+    #[arg(long, default_value = "fact=s3://tables/fact/,dim=s3://tables/dim/")]
+    catalog: String,
+    /// A directory standing in for the tables bucket (local), for the oracle.
+    #[arg(long)]
+    tables_dir: Option<PathBuf>,
+    /// The S3 endpoint of the tables bucket (hosted), credentials from AWS_*.
+    #[arg(long)]
+    tables_s3_endpoint: Option<String>,
+    /// The front door's authorized output root (results are under `<root>x/<execution>/`).
+    #[arg(long, default_value = "s3://exports/bench/")]
+    output_root: String,
+    /// The output bucket's S3 endpoint (credentials from BENCH_OUTPUT_ACCESS_KEY_ID and
+    /// BENCH_OUTPUT_SECRET_ACCESS_KEY).
+    #[arg(long)]
+    output_s3_endpoint: String,
+    /// A separate control bucket (execution, fence and seal records, the STOP record), on the
+    /// same endpoint and credentials; without it control records share the output bucket.
+    #[arg(long)]
+    control_bucket: Option<String>,
+    #[arg(long, value_delimiter = ',', default_value = "W1,W2,W3,W4,J,B,S,O,K,R")]
+    workloads: Vec<String>,
+    /// Repetitions at concurrency 1 (the first is the cold run).
+    #[arg(long, default_value_t = 3)]
+    reps: u32,
+    #[arg(long, value_delimiter = ',', default_value = "1,8")]
+    concurrency: Vec<u32>,
+    #[arg(long, default_value_t = 600_000)]
+    deadline_ms: u64,
+    #[arg(long)]
+    pricing: PathBuf,
+    /// `bench-dataset.json` from `fixtures`, copied into the scorecard.
+    #[arg(long)]
+    dataset: Option<PathBuf>,
+    #[arg(long, default_value = "LOCAL/DRY-RUN")]
+    label: String,
+    #[arg(long)]
+    json: PathBuf,
+    #[arg(long)]
+    markdown: PathBuf,
+    /// Keep published results instead of deleting each after its check.
+    #[arg(long)]
+    keep_results: bool,
+    // The hosted guard (required for cloudflare and aws-vm).
+    #[arg(long)]
+    allow_hosted: bool,
+    /// The spend cap in USD: hosted targets default to $50; locally only when given.
+    #[arg(long)]
+    spend_cap_usd: Option<f64>,
+    #[arg(long)]
+    stop_owner: Option<String>,
+    #[arg(long, value_delimiter = ',')]
+    bucket_allowlist: Vec<String>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Generate the benchmark fixtures locally.
+    Fixtures {
+        #[arg(long)]
+        dir: PathBuf,
+        #[arg(long, default_value_t = 200_000)]
+        rows: u64,
+        #[arg(long, default_value_t = 8)]
+        files: u64,
+    },
+    /// Run the scorecard.
+    Run(Box<RunArgs>),
+}
+
+fn env(name: &str) -> Result<String, Error> {
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("{name} must be set (it is never printed)").into())
+}
+
+/// Refuses what the target may not reach. `local`: loopback only. Hosted: every guard.
+fn check_target(args: &RunArgs, catalog: &axon_front_door::Catalog) -> Result<(), String> {
+    let mut urls = vec![args.front_door.clone(), args.output_s3_endpoint.clone()];
+    urls.extend(
+        args.metrics
+            .iter()
+            .filter_map(|m| Source::parse(m).ok().map(|s| s.url)),
+    );
+    urls.extend(args.tables_s3_endpoint.clone());
+    let target = match args.target {
+        Target::Local => {
+            let remote: Vec<&String> = urls.iter().filter(|u| !is_loopback_url(u)).collect();
+            if !remote.is_empty() || args.tables_dir.is_none() {
+                return Err(format!(
+                    "refusing: --target local reaches loopback endpoints and a local table \
+                     directory only (non-loopback: {})",
+                    remote
+                        .iter()
+                        .map(|u| axon_front_door::hosted::redact(u))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+            return Ok(());
+        }
+        Target::Cloudflare => HostedTarget::Cloudflare,
+        Target::AwsVm => HostedTarget::AwsVm,
+    };
+    if urls.iter().any(|u| u.contains('<')) || args.output_root.contains('<') {
+        return Err("refusing: the hosted target configuration still holds placeholders".into());
+    }
+    let mut buckets: Vec<String> = catalog.uris().filter_map(bucket_of).collect();
+    buckets.extend(bucket_of(&args.output_root));
+    buckets.extend(args.control_bucket.clone());
+    buckets.dedup();
+    let input = HostedGuardInput {
+        allow_hosted: args.allow_hosted,
+        spend_cap_usd: Some(
+            args.spend_cap_usd
+                .unwrap_or(axon_front_door::hosted::DEFAULT_SPEND_CAP_USD),
+        ),
+        stop_owner: args.stop_owner.clone(),
+        account_id: std::env::var(target.account_env()).ok(),
+        bucket_allowlist: args.bucket_allowlist.clone(),
+        buckets_in_use: buckets,
+    };
+    match check_hosted(target, &input) {
+        Ok(guard) => {
+            eprintln!(
+                "HOSTED RUN: target={:?} account={} spend_cap_usd={} stop_owner={} buckets={}",
+                guard.target,
+                guard.account,
+                guard.spend_cap_usd,
+                guard.stop_owner,
+                guard.buckets.join(",")
+            );
+            Ok(())
+        }
+        Err(missing) => Err(format!(
+            "refusing --target {}: missing {}",
+            match args.target {
+                Target::Cloudflare => "cloudflare",
+                _ => "aws-vm",
+            },
+            missing.join("; ")
+        )),
+    }
+}
+
+fn output_store(args: &RunArgs) -> Result<Arc<dyn CommitStore>, Error> {
+    let bucket = bucket_of(&args.output_root).ok_or("--output-root must be s3:// or r2://")?;
+    let s3 = object_store::aws::AmazonS3Builder::new()
+        .with_endpoint(&args.output_s3_endpoint)
+        .with_bucket_name(bucket)
+        .with_region("auto")
+        .with_access_key_id(env("BENCH_OUTPUT_ACCESS_KEY_ID")?)
+        .with_secret_access_key(env("BENCH_OUTPUT_SECRET_ACCESS_KEY")?)
+        .with_allow_http(is_loopback_url(&args.output_s3_endpoint))
+        .build()?;
+    let data: Arc<dyn CommitStore> = Arc::new(ObjectStoreCommitStore::new(Arc::new(s3)));
+    let Some(control) = &args.control_bucket else {
+        return Ok(data);
+    };
+    let s3 = object_store::aws::AmazonS3Builder::new()
+        .with_endpoint(&args.output_s3_endpoint)
+        .with_bucket_name(control)
+        .with_region("auto")
+        .with_access_key_id(env("BENCH_OUTPUT_ACCESS_KEY_ID")?)
+        .with_secret_access_key(env("BENCH_OUTPUT_SECRET_ACCESS_KEY")?)
+        .with_allow_http(is_loopback_url(&args.output_s3_endpoint))
+        .build()?;
+    Ok(Arc::new(axon_object_commit::SplitStore::new(
+        data,
+        Arc::new(ObjectStoreCommitStore::new(Arc::new(s3))) as Arc<dyn CommitStore>,
+    )))
+}
+
+fn table_store(
+    args: &RunArgs,
+    catalog: &axon_front_door::Catalog,
+) -> Result<Arc<dyn ObjectStore>, Error> {
+    if let Some(dir) = &args.tables_dir {
+        return Ok(Arc::new(
+            object_store::local::LocalFileSystem::new_with_prefix(dir)?,
+        ));
+    }
+    let bucket = catalog
+        .uris()
+        .find_map(bucket_of)
+        .ok_or("the catalog names no s3:// or r2:// table")?;
+    let mut builder = object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket);
+    if let Some(endpoint) = &args.tables_s3_endpoint {
+        builder = builder.with_endpoint(endpoint);
+    }
+    Ok(Arc::new(builder.build()?))
+}
+
+/// The latest snapshot version of `uri` (the front door pins the same one at planning).
+async fn latest_version(store: Arc<dyn ObjectStore>, uri: &str) -> Result<u64, Error> {
+    let engine = delta_kernel_default_engine::DefaultEngineBuilder::new(store).build();
+    Ok(delta_kernel::Snapshot::builder_for(uri)
+        .build(&engine)?
+        .version())
+}
+
+/// Deletes everything under a finished execution's run root.
+async fn cleanup(store: &dyn CommitStore, authorized: &OutputRootV3, id: &str) {
+    let prefix = format!("{}x/{id}/", authorized.object_prefix());
+    if let Ok(objects) = store.list(&prefix).await {
+        for object in objects {
+            let _ = store.delete(&object.key).await;
+        }
+    }
+}
+
+struct Ctx {
+    args: RunArgs,
+    client: reqwest::Client,
+    sources: Vec<Source>,
+    coordinator_secret: String,
+    leaf_secret: String,
+    output: Arc<dyn CommitStore>,
+    authorized: OutputRootV3,
+    pricing: PricingV1,
+    spent_usd: std::sync::Mutex<f64>,
+}
+
+impl Ctx {
+    async fn post(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<(u16, serde_json::Value), Error> {
+        let response = self
+            .client
+            .post(format!(
+                "{}{path}",
+                self.args.front_door.trim_end_matches('/')
+            ))
+            .header("x-axon-coordinator-secret", &self.coordinator_secret)
+            .json(body)
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        Ok((
+            status,
+            response.json().await.unwrap_or(serde_json::Value::Null),
+        ))
+    }
+
+    /// The client-side spend cap: refuses a batch whose worst case could pass the cap.
+    async fn within_cap(&self, request: &serde_json::Value, n: u32) -> Result<(), Error> {
+        // $50 by default on hosted targets; locally only when --spend-cap-usd is given.
+        let cap = match (self.args.target, self.args.spend_cap_usd) {
+            (_, Some(cap)) => cap,
+            (Target::Local, None) => return Ok(()),
+            (_, None) => axon_front_door::hosted::DEFAULT_SPEND_CAP_USD,
+        };
+        let (status, estimate) = self.post("/v1/estimates", request).await?;
+        if status != 200 {
+            return Err(format!("estimate refused ({status}): {estimate}").into());
+        }
+        let worst = estimate["estimate"]["worst_case_usd"]
+            .as_f64()
+            .unwrap_or(f64::INFINITY);
+        let spent = *self.spent_usd.lock().unwrap();
+        if spent + worst * f64::from(n) > cap {
+            return Err(format!(
+                "spend cap: {spent:.4} USD spent + {n} × {worst:.4} worst case > {cap} USD"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn usage(
+        &self,
+        answer: &serde_json::Value,
+        wall_ms: u64,
+        share: &metrics::Snapshot,
+    ) -> UsageV1 {
+        let total = share.total();
+        let wall_s = wall_ms as f64 / 1000.0;
+        UsageV1 {
+            worker_requests: answer["metrics"]["leaf_invocations"].as_u64().unwrap_or(0) as f64,
+            // Measured Worker bytes, modelled CPU (Workers do not report CPU time locally).
+            worker_cpu_ms: share.workers.table_bytes_read as f64
+                / self.pricing.model.leaf_bytes_per_cpu_ms,
+            do_requests: 1.0,
+            do_seconds: wall_s,
+            r2_class_a: (total.put + total.list) as f64,
+            r2_class_b: total.get as f64,
+            r2_bytes_stored: total.bytes_written as f64,
+            // Native executor busy time (measured) plus the coordinator awake for the run.
+            container_seconds: share.native.busy_ms as f64 / 1000.0 + wall_s,
+        }
+    }
+}
+
+async fn run_batch(
+    ctx: &Ctx,
+    workload: &workloads::Workload,
+    expected: &oracle::Digest,
+    concurrency: u32,
+    rep: u32,
+    cold: bool,
+    nonce: &str,
+) -> Result<Vec<RunRecord>, Error> {
+    let ids: Vec<String> = (0..concurrency)
+        .map(|i| format!("bench-{}-c{concurrency}-r{rep}-{i}-{nonce}", workload.id))
+        .collect();
+    let requests: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| {
+            serde_json::json!({"execution_id": id, "deadline_ms": ctx.args.deadline_ms,
+                "query": workload.query})
+        })
+        .collect();
+    ctx.within_cap(&requests[0], concurrency).await?;
+    let before = metrics::snapshot(
+        &ctx.client,
+        &ctx.sources,
+        &ctx.coordinator_secret,
+        &ctx.leaf_secret,
+    )
+    .await?;
+    let answers = futures::future::join_all(requests.iter().map(|request| async move {
+        let started = Instant::now();
+        let answer = ctx.post("/v1/queries", request).await;
+        (answer, started.elapsed().as_millis() as u64)
+    }))
+    .await;
+    let after = metrics::snapshot(
+        &ctx.client,
+        &ctx.sources,
+        &ctx.coordinator_secret,
+        &ctx.leaf_secret,
+    )
+    .await?;
+    let share = after.since(&before).per(u64::from(concurrency));
+    let mut records = Vec::new();
+    for ((answer, wall_ms), id) in answers.into_iter().zip(&ids) {
+        let (status, body, error) = match answer {
+            Ok((status, body)) => (status, body, None),
+            Err(e) => (0, serde_json::Value::Null, Some(e.to_string())),
+        };
+        let m = &body["metrics"];
+        let n = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
+        let stages = m["stages"].as_array().cloned().unwrap_or_default();
+        let mut record = RunRecord {
+            workload: workload.id.into(),
+            concurrency,
+            rep,
+            cold,
+            execution_id: id.clone(),
+            status,
+            oracle: "failed".into(),
+            wall_ms,
+            queued_ms: n(&body["queued_ms"]),
+            result_rows: n(&m["result_rows"]),
+            retries: stages.iter().map(|s| n(&s["retries"])).sum(),
+            http_resends: stages.iter().map(|s| n(&s["http_resends"])).sum(),
+            peak_accounted_bytes: n(&m["peak_accounted_bytes"]),
+            peak_pool_bytes: n(&m["peak_pool_bytes"]),
+            spill_count: n(&m["spill_count"]),
+            spilled_bytes: n(&m["spilled_bytes"]),
+            leaf_invocations: n(&m["leaf_invocations"]),
+            native_invocations: n(&m["native_invocations"]),
+            usage: share,
+            estimate_usd: body["estimate"]["usd"].as_f64().unwrap_or(0.0),
+            estimate_worst_case_usd: body["estimate"]["worst_case_usd"].as_f64().unwrap_or(0.0),
+            measured_usd: 0.0,
+            error,
+        };
+        if status == 200 {
+            record.measured_usd = ctx.pricing.cost(&ctx.usage(&body, wall_ms, &share)).total;
+            *ctx.spent_usd.lock().unwrap() += record.measured_usd;
+            match serde_json::from_value::<ManifestRefV1>(body["manifest"].clone()) {
+                Ok(manifest) => {
+                    match oracle::actual(
+                        ctx.output.as_ref(),
+                        &manifest,
+                        &ctx.authorized,
+                        workload.compare,
+                    )
+                    .await
+                    {
+                        Ok(actual) if &actual == expected => record.oracle = "identical".into(),
+                        Ok(actual) => {
+                            record.oracle = "mismatch".into();
+                            record.error = Some(format!(
+                                "rows {} vs oracle {}; digest {} vs {}",
+                                actual.rows, expected.rows, actual.value, expected.value
+                            ));
+                        }
+                        Err(e) => record.error = Some(format!("readback: {e}")),
+                    }
+                }
+                Err(e) => record.error = Some(format!("manifest: {e}")),
+            }
+        } else if record.error.is_none() {
+            record.error = Some(format!("{status}: {body}"));
+        }
+        if !ctx.args.keep_results {
+            cleanup(ctx.output.as_ref(), &ctx.authorized, id).await;
+        }
+        println!(
+            "bench workload={} c={} rep={} status={} oracle={} rows={} wall_ms={} retries={} measured_usd={:.6}{}",
+            record.workload,
+            concurrency,
+            rep,
+            record.status,
+            record.oracle,
+            record.result_rows,
+            record.wall_ms,
+            record.retries,
+            record.measured_usd,
+            record.error.as_deref().map(|e| format!(" error={e}")).unwrap_or_default()
+        );
+        records.push(record);
+    }
+    Ok(records)
+}
+
+async fn run(args: RunArgs) -> Result<bool, Error> {
+    let catalog = axon_front_door::Catalog::parse(&args.catalog)?;
+    check_target(&args, &catalog)?;
+    let pricing = PricingV1::from_json(&std::fs::read_to_string(&args.pricing)?)?;
+    let sources = args
+        .metrics
+        .iter()
+        .map(|m| Source::parse(m))
+        .collect::<Result<Vec<_>, _>>()?;
+    let tables = table_store(&args, &catalog)?;
+    let mut pinned = Vec::new();
+    for name in ["fact", "dim"] {
+        let uri = catalog
+            .uri(name)
+            .ok_or(format!("the catalog has no {name} table"))?;
+        pinned.push((
+            name,
+            uri.to_string(),
+            latest_version(tables.clone(), uri).await?,
+        ));
+    }
+    eprintln!(
+        "oracle: loading {} with Delta Kernel at {:?}",
+        args.catalog,
+        pinned.iter().map(|p| p.2).collect::<Vec<_>>()
+    );
+    let oracle = oracle::Oracle::new(
+        tables,
+        &pinned
+            .iter()
+            .map(|(n, u, v)| (*n, u.as_str(), *v))
+            .collect::<Vec<_>>(),
+    )
+    .await?;
+    let ctx = Ctx {
+        client: reqwest::Client::new(),
+        sources,
+        coordinator_secret: env("COORDINATOR_SECRET")?,
+        leaf_secret: env("LEAF_SHARED_SECRET")?,
+        output: output_store(&args)?,
+        authorized: OutputRootV3::parse(&args.output_root)?,
+        pricing,
+        spent_usd: std::sync::Mutex::new(0.0),
+        args,
+    };
+    let nonce = format!(
+        "{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+            % 0xffff_ffff
+    );
+    let started = Instant::now();
+    let mut summaries: Vec<WorkloadSummary> = Vec::new();
+    let mut all_runs: Vec<serde_json::Value> = Vec::new();
+    let mut stopped = None;
+    'workloads: for workload in workloads::matrix() {
+        if !ctx.args.workloads.iter().any(|w| w == workload.id) {
+            continue;
+        }
+        let expected = oracle.expected(workload.sql, workload.compare).await?;
+        eprintln!(
+            "workload {}: oracle rows={} {}",
+            workload.id, expected.rows, expected.value
+        );
+        let mut runs = Vec::new();
+        let mut batch_wall = None;
+        for &c in &ctx.args.concurrency {
+            let reps = if c == 1 { ctx.args.reps } else { 1 };
+            for rep in 0..reps {
+                let batch_started = Instant::now();
+                match run_batch(
+                    &ctx,
+                    &workload,
+                    &expected,
+                    c,
+                    rep,
+                    c == 1 && rep == 0,
+                    &nonce,
+                )
+                .await
+                {
+                    Ok(records) => runs.extend(records),
+                    Err(e) => {
+                        eprintln!("stopping the matrix: {e}");
+                        stopped = Some(e.to_string());
+                        summaries.push(scorecard::summarize(
+                            workload.id,
+                            workload.name,
+                            workload.sql,
+                            expected.rows,
+                            &runs,
+                        ));
+                        break 'workloads;
+                    }
+                }
+                if c > 1 {
+                    batch_wall = Some(batch_started.elapsed().as_millis() as u64);
+                }
+            }
+        }
+        let mut summary = scorecard::summarize(
+            workload.id,
+            workload.name,
+            workload.sql,
+            expected.rows,
+            &runs,
+        );
+        summary.concurrent_batch_wall_ms = batch_wall;
+        all_runs.extend(
+            runs.iter()
+                .map(|r| serde_json::to_value(r).unwrap_or_default()),
+        );
+        summaries.push(summary);
+    }
+    let all_identical = stopped.is_none() && summaries.iter().all(|s| s.all_identical);
+    let dataset = match &ctx.args.dataset {
+        Some(path) => serde_json::from_str(&std::fs::read_to_string(path)?)?,
+        None => serde_json::Value::Null,
+    };
+    let document = serde_json::json!({
+        "schema": "axon-dist-scorecard-v1",
+        "label": ctx.args.label,
+        "target": match ctx.args.target { Target::Local => "local", Target::Cloudflare => "cloudflare", Target::AwsVm => "aws-vm" },
+        "generated_at_ms": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as u64,
+        "settings": {
+            "workloads": ctx.args.workloads, "reps": ctx.args.reps,
+            "concurrency": ctx.args.concurrency, "deadline_ms": ctx.args.deadline_ms,
+            "catalog": ctx.args.catalog, "control_bucket": ctx.args.control_bucket, "spend_cap_usd": ctx.args.spend_cap_usd, "stop_owner": ctx.args.stop_owner, "pinned_versions": pinned.iter().map(|(n, _, v)| serde_json::json!({"table": n, "version": v})).collect::<Vec<_>>(),
+        },
+        "dataset": dataset,
+        "pricing": {"source": ctx.pricing.source, "as_of": ctx.pricing.as_of, "path": ctx.args.pricing},
+        "usage_notes": [
+            "Object operations and bytes are sampled from every component's /v1/metrics before and after each batch; a query's share is the batch total divided by the concurrency.",
+            "Worker CPU is modelled from measured Worker table bytes (pricing.model.leaf_bytes_per_cpu_ms); Container seconds are the native executors' measured busy time plus the coordinator awake for the run.",
+            "Measured USD prices those counters with the pricing file; it is an estimate of a hosted bill, not a bill.",
+        ],
+        "summaries": summaries,
+        "runs": all_runs,
+        "stopped": stopped,
+        "verdict": {"all_identical": all_identical, "failures": summaries.iter().map(|s| s.failures).sum::<usize>(), "wall_s": started.elapsed().as_secs()},
+    });
+    std::fs::write(&ctx.args.json, serde_json::to_string_pretty(&document)?)?;
+    std::fs::write(
+        &ctx.args.markdown,
+        scorecard::markdown(&ctx.args.label, &summaries),
+    )?;
+    println!(
+        "scorecard {} workloads={} all_identical={all_identical} json={} markdown={}",
+        ctx.args.label,
+        summaries.len(),
+        ctx.args.json.display(),
+        ctx.args.markdown.display()
+    );
+    Ok(all_identical)
+}
+
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let outcome: Result<bool, Error> = match cli.command {
+        Command::Fixtures { dir, rows, files } => {
+            async {
+                let fact = fixtures::write_fact(&dir.join("fact"), rows, files).await?;
+                let dim = fixtures::write_dim(&dir.join("dim"))?;
+                let dataset = serde_json::json!({"fact": fact, "dim": dim,
+                "generator": "axon-dist-datagen (seed 42, Zipf key, 1% DVs) + 256-row dim"});
+                std::fs::write(
+                    dir.join("bench-dataset.json"),
+                    serde_json::to_string_pretty(&dataset)?,
+                )?;
+                println!("{dataset}");
+                Ok(true)
+            }
+            .await
+        }
+        Command::Run(args) => run(*args).await,
+    };
+    match outcome {
+        Ok(true) => {}
+        Ok(false) => std::process::exit(1),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(target: Target, front_door: &str) -> RunArgs {
+        RunArgs {
+            target,
+            front_door: front_door.into(),
+            metrics: vec![],
+            catalog: "fact=s3://bench-tables/fact/,dim=s3://bench-tables/dim/".into(),
+            tables_dir: Some(PathBuf::from("/tmp")),
+            tables_s3_endpoint: None,
+            output_root: "s3://bench-out/run/".into(),
+            output_s3_endpoint: "http://127.0.0.1:9/cdn-cgi/local/r2/s3".into(),
+            control_bucket: None,
+            workloads: vec![],
+            reps: 1,
+            concurrency: vec![1],
+            deadline_ms: 1,
+            pricing: PathBuf::new(),
+            dataset: None,
+            label: String::new(),
+            json: PathBuf::new(),
+            markdown: PathBuf::new(),
+            keep_results: false,
+            allow_hosted: false,
+            spend_cap_usd: None,
+            stop_owner: None,
+            bucket_allowlist: vec![],
+        }
+    }
+
+    #[test]
+    fn local_reaches_loopback_only_and_hosted_targets_need_every_guard() {
+        let catalog = axon_front_door::Catalog::parse(
+            "fact=s3://bench-tables/fact/,dim=s3://bench-tables/dim/",
+        )
+        .unwrap();
+        assert!(check_target(
+            &args(Target::Local, "http://127.0.0.1:8787/front-door"),
+            &catalog
+        )
+        .is_ok());
+        let error = check_target(
+            &args(Target::Local, "https://door.example.invalid"),
+            &catalog,
+        )
+        .unwrap_err();
+        assert!(error.contains("refusing"), "{error}");
+        for target in [Target::Cloudflare, Target::AwsVm] {
+            // Not one guard: refused, listing all of them (the account id is read from the
+            // environment, which this test does not set).
+            let error =
+                check_target(&args(target, "https://door.example.invalid"), &catalog).unwrap_err();
+            assert!(
+                error.contains("--allow-hosted") && error.contains("stop owner"),
+                "{error}"
+            );
+            // The spend cap defaults to $50; an invalid one is refused.
+            let mut bad_cap = args(target, "https://door.example.invalid");
+            bad_cap.spend_cap_usd = Some(0.0);
+            assert!(check_target(&bad_cap, &catalog)
+                .unwrap_err()
+                .contains("spend cap"));
+            // Every flag but the account id: still refused.
+            let mut a = args(target, "https://door.example.invalid");
+            a.allow_hosted = true;
+            a.spend_cap_usd = Some(5.0);
+            a.stop_owner = Some("ops".into());
+            a.bucket_allowlist = vec!["bench-tables".into(), "bench-out".into()];
+            if std::env::var(HostedTarget::Cloudflare.account_env()).is_err()
+                && std::env::var(HostedTarget::AwsVm.account_env()).is_err()
+            {
+                let error = check_target(&a, &catalog).unwrap_err();
+                assert!(error.contains("ACCOUNT_ID"), "{error}");
+            }
+            // Placeholders are refused before any guard.
+            let mut p = args(target, "https://<FRONT_DOOR_HOST>");
+            p.allow_hosted = true;
+            assert!(check_target(&p, &catalog)
+                .unwrap_err()
+                .contains("placeholders"));
+        }
+    }
+}

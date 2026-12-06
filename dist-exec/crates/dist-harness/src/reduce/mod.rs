@@ -90,6 +90,9 @@ pub struct ReduceOptions {
     /// Test-only placement override for stage 1: every `n`-th task in plan order (1-based)
     /// goes to the native pool whatever its planned placement.
     pub native_every: Option<usize>,
+    /// External cancellation ([`crate::control`]): cancelling it closes the execution through
+    /// the commit adapter, so nothing of it is published.
+    pub control: crate::RunControl,
 }
 
 impl Default for ReduceOptions {
@@ -104,12 +107,13 @@ impl Default for ReduceOptions {
             lease_ms: 120_000,
             faults: ReduceFaults::default(),
             native_every: None,
+            control: crate::RunControl::default(),
         }
     }
 }
 
 /// What a consumer needs to read the published result ([`read_reduce`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SealedReduce {
     pub execution_id: String,
     pub plan_digest: String,
@@ -236,6 +240,25 @@ pub enum ReduceRunError {
     Http(#[from] axon_leaf_client::ClientError),
     #[error("{0}")]
     Execution(String),
+    /// The run was cancelled ([`crate::RunControl`]) before publication; the execution was
+    /// closed `Cancelled` and nothing of it is published.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
+    /// The execution's absolute deadline passed before publication; it was closed
+    /// (`DeadlineExceeded`) and nothing of it is published.
+    #[error("deadline exceeded at {deadline_at_ms} ms")]
+    DeadlineExceeded { deadline_at_ms: u64 },
+}
+
+impl From<crate::control::Interrupt> for ReduceRunError {
+    fn from(interrupt: crate::control::Interrupt) -> Self {
+        match interrupt {
+            crate::control::Interrupt::Cancelled(reason) => ReduceRunError::Cancelled(reason),
+            crate::control::Interrupt::DeadlineExceeded { deadline_at_ms } => {
+                ReduceRunError::DeadlineExceeded { deadline_at_ms }
+            }
+        }
+    }
 }
 
 impl ReduceRunError {
@@ -244,6 +267,10 @@ impl ReduceRunError {
         match e {
             ExportError::Conflict(m) => ReduceRunError::Conflict(m),
             ExportError::Commit(m) => ReduceRunError::Commit(m),
+            ExportError::Cancelled(m) => ReduceRunError::Cancelled(m),
+            ExportError::DeadlineExceeded { deadline_at_ms } => {
+                ReduceRunError::DeadlineExceeded { deadline_at_ms }
+            }
             other => ReduceRunError::Commit(other.to_string()),
         }
     }
@@ -777,7 +804,7 @@ pub async fn run_reduce(
         partial_seal,
         seal,
     };
-    let outcome = async {
+    let outcome = crate::control::guard(&options.control, deadline_at_ms, async {
         for stage in [plan.partial_stage_plan(), plan.final_stage_plan()] {
             stages
                 .register(&stage)
@@ -851,8 +878,24 @@ pub async fn run_reduce(
         summary.final_stage.wall = stage_started.elapsed();
         summary.reducers = reducers;
         Ok::<_, ReduceRunError>((partial_seal, seal))
-    }
+    })
     .await;
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(interrupt) => {
+            // Interrupted (a cancellation or the deadline): close the execution through the
+            // adapter so nothing of it can be published.
+            let _ = stages
+                .close_interrupted(&plan.execution_id, &interrupt)
+                .await;
+            return Err(interrupt.into());
+        }
+    };
+    // A cancellation that arrived after sealing still wins over publication.
+    let outcome = match (outcome, options.control.reason()) {
+        (Ok(_), Some(reason)) => Err(ReduceRunError::Cancelled(reason)),
+        (outcome, _) => outcome,
+    };
     let (partial_seal, seal) = match outcome {
         Ok(seals) => seals,
         Err(e) => {

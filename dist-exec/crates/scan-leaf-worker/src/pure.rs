@@ -144,9 +144,27 @@ impl Rejection {
     pub fn headers(&self) -> &'static [(&'static str, &'static str)] {
         match self.code {
             "busy" | "lease_expired" => &[("Retry-After", "1")],
+            // The STOP record is set (or cannot be read): an operator decision, so retry later.
+            "stopped" | "stop_unknown" => &[("Retry-After", "5")],
             _ => &[],
         }
     }
+}
+
+/// The root whose `_ops/stop.json` this Worker checks before admitting a task: its configured
+/// output root, when `OUTPUT_URI_PREFIX` is set and valid. Without one there is no STOP record to
+/// read (a scan-only leaf); the coordinator's own STOP check and cancellation still apply.
+pub fn stop_root(output: Option<&str>, table: &Prefix) -> Option<OutputRootV3> {
+    match output {
+        None | Some("") => None,
+        Some(output) => output_root(output, table),
+    }
+}
+
+/// `GET /v1/metrics`'s body: a flat JSON object of counters (names are fixed identifiers).
+pub fn metrics_json(fields: &[(&str, u64)]) -> String {
+    let body: Vec<String> = fields.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+    format!("{{{}}}", body.join(","))
 }
 
 /// A request header's value, or the rejection when it cannot be read: the credential header is
@@ -258,6 +276,23 @@ impl Drop for Permit<'_> {
 #[cfg(test)]
 mod review_tests {
     use super::*;
+    #[test]
+    fn stop_refusals_ask_to_retry_later_and_need_an_output_root() {
+        for code in ["stopped", "stop_unknown"] {
+            assert_eq!(Rejection::new(503, code).headers(), &[("Retry-After", "5")]);
+        }
+        let tables = Prefix::parse("s3://tables/").unwrap();
+        assert!(stop_root(None, &tables).is_none());
+        assert!(stop_root(Some(""), &tables).is_none());
+        // Overlapping the tables is no usable output, so there is no record to read either.
+        assert!(stop_root(Some("r2://tables/x/"), &tables).is_none());
+        let root = stop_root(Some("s3://exports/e2e/"), &tables).unwrap();
+        assert_eq!(root.object_prefix(), "e2e/");
+        assert_eq!(
+            metrics_json(&[("admitted", 2), ("refused_stopped", 0)]),
+            "{\"admitted\":2,\"refused_stopped\":0}"
+        );
+    }
     #[test]
     fn lease_expiry_and_late_drop_do_not_release_new_permits() {
         let gate = Gate::default();
