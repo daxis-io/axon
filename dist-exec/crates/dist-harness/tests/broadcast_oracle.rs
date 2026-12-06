@@ -280,6 +280,8 @@ async fn both_routes_match_datafusion_on_many_to_many_null_keys_and_split_dv_row
     );
     for j in &b.joins {
         assert_eq!(j.metrics.broadcast, 1);
+        // The output batch size is derived from the widest joined row before DataFusion runs.
+        assert!(j.metrics.output_batch_rows > 0);
         // Every join read the whole broadcast build and no exchanged probe part.
         assert_eq!(j.metrics.build_rows, b.broadcast_stage.rows);
         assert_eq!(j.metrics.probe_parts, 0);
@@ -713,8 +715,10 @@ async fn a_hot_probe_key_is_split_into_fenced_sub_tasks_and_matches_datafusion()
                 (sub.metrics.split_index, sub.metrics.split_count),
                 (i as u64, u64::from(count))
             );
-            // Every sub-task read the whole build partition and only its probe share.
+            // Every sub-task read the whole build partition and only its probe share, and sized
+            // its output batches from its own widest rows.
             assert_eq!(sub.metrics.build_rows, s.build_loads[hot as usize].rows);
+            assert!(sub.metrics.output_batch_rows > 0);
             assert!(sub.metrics.probe_rows < probe.rows);
         }
         // Together they read every probe part of the partition exactly once.
@@ -1062,6 +1066,9 @@ async fn a_killed_or_lost_broadcast_join_task_reruns_alone() {
                 lose_first_answer: [builds[0].clone()].into(),
                 duplicate_invocation: [builds[1].clone()].into(),
                 duplicate_delivery: [builds[2].clone()].into(),
+                // A second invocation of the attempt on the other placement: both write the
+                // same parts under their own prefixes, one is accepted.
+                cross_placement_invocation: [builds[3].clone()].into(),
             },
             kill_task: [killed.clone()].into(),
             lose_first_task_answer: [lost.clone()].into(),
@@ -1094,8 +1101,8 @@ async fn a_killed_or_lost_broadcast_join_task_reruns_alone() {
     // Only the lost build answer reran in the build stage; the broadcast was sealed once.
     assert_eq!(s.broadcast_stage.attempts, s.broadcast_stage.tasks + 1);
     assert_eq!(
-        s.broadcast_stage.refused, 1,
-        "the duplicate invocation lost"
+        s.broadcast_stage.refused, 2,
+        "the duplicate and the cross-placement invocations lost"
     );
     assert_eq!(s.broadcast_stage.redelivered, 1);
     assert_eq!(s.join_stage.attempts, s.join_stage.tasks + 2);

@@ -35,7 +35,7 @@ pub use export::{
 use futures::{stream, StreamExt};
 pub use join::{
     read_join, run_join, ExchangeFaults, JoinFaults, JoinInput, JoinOptions, JoinRunError,
-    JoinSummary, JoinTaskSummary, JoinedPart, SealedJoin,
+    JoinSummary, JoinTaskSummary, JoinedPart, ReadJoinError, SealedJoin,
 };
 use object_store::ObjectStore;
 pub use reduce::{

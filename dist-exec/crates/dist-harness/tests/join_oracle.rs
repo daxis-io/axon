@@ -4,7 +4,10 @@
 //! either side, integer keys of different widths, string and multi-column keys, deletion
 //! vectors on split row groups, column mapping, an empty side and an empty result, P = 1, 8 and
 //! 64, faults in both stages, typed admission and limit failures that publish nothing, corrupt
-//! exchange bytes, deterministic exchange retries, and both stages over HTTP executors.
+//! exchange bytes, deterministic exchange retries, time travel (each side pinned to a
+//! historical version), NULL and empty strings kept apart, and both stages over HTTP executors.
+//! Rows are compared as typed values (the `arrow-row` encoding: values and null-ness), never as
+//! display strings.
 use std::future::IntoFuture;
 use std::sync::Arc;
 
@@ -12,7 +15,7 @@ use arrow_array::{Array, Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use axon_dist_harness::{
     read_join, run_join, ExchangeFaults, Executor, JoinFaults, JoinInput, JoinOptions,
-    JoinRunError, JoinSummary, JoinedPart, SealedJoin,
+    JoinRunError, JoinSummary, JoinedPart, ReadJoinError, SealedJoin,
 };
 use axon_leaf_client::LeafClient;
 use axon_object_commit::native::ObjectStoreCommitStore;
@@ -36,20 +39,23 @@ use serde_json::{json, Value};
 const AUTHORIZED: &str = "s3://exchange/";
 const SECRET: &str = "join-secret";
 
-fn rows(batches: &[RecordBatch]) -> Vec<Vec<String>> {
+/// Every row as its typed `arrow-row` encoding (each value and its null-ness under `schema`'s
+/// types; no display rendering, so NULL and "" differ), sorted: equal row multisets compare
+/// equal.
+fn typed_rows(schema: &Schema, batches: &[RecordBatch]) -> Vec<Vec<u8>> {
+    use datafusion::arrow::row::{RowConverter, SortField};
+    let converter = RowConverter::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| SortField::new(f.data_type().clone()))
+            .collect(),
+    )
+    .unwrap();
     let mut rows = Vec::new();
     for batch in batches {
-        for row in 0..batch.num_rows() {
-            rows.push(
-                batch
-                    .columns()
-                    .iter()
-                    .map(|column| {
-                        arrow_cast::display::array_value_to_string(column.as_ref(), row).unwrap()
-                    })
-                    .collect(),
-            );
-        }
+        let converted = converter.convert_columns(batch.columns()).unwrap();
+        rows.extend(converted.iter().map(|row| row.as_ref().to_vec()));
     }
     rows.sort();
     rows
@@ -63,11 +69,16 @@ fn types(schema: &Schema) -> Vec<(String, DataType, bool)> {
         .collect()
 }
 
-/// The kernel's own scan of `uri` (deletion vectors applied, column mapping resolved).
-fn kernel_scan(uri: &str) -> Vec<RecordBatch> {
+/// The kernel's own scan of `uri` at `version` (the latest when `None`; deletion vectors
+/// applied, column mapping resolved).
+fn kernel_scan(uri: &str, version: Option<u64>) -> Vec<RecordBatch> {
     let url = delta_kernel::try_parse_uri(uri).unwrap();
     let engine = Arc::new(DefaultEngineBuilder::new(store_from_url(&url).unwrap()).build());
-    let snapshot = Snapshot::builder_for(uri).build(engine.as_ref()).unwrap();
+    let mut builder = Snapshot::builder_for(uri);
+    if let Some(version) = version {
+        builder = builder.at_version(version);
+    }
+    let snapshot = builder.build(engine.as_ref()).unwrap();
     snapshot
         .scan_builder()
         .build()
@@ -80,9 +91,18 @@ fn kernel_scan(uri: &str) -> Vec<RecordBatch> {
 
 /// DataFusion 56 SQL over the kernel scans of `left` (table `l`) and `right` (table `r`).
 async fn oracle(left: &str, right: &str, sql: &str) -> Vec<RecordBatch> {
+    oracle_at((left, None), (right, None), sql).await
+}
+
+/// [`oracle`] over the snapshots at the given versions (the latest when `None`).
+async fn oracle_at(
+    left: (&str, Option<u64>),
+    right: (&str, Option<u64>),
+    sql: &str,
+) -> Vec<RecordBatch> {
     let context = SessionContext::new();
-    for (name, uri) in [("l", left), ("r", right)] {
-        let batches = kernel_scan(uri);
+    for (name, (uri, version)) in [("l", left), ("r", right)] {
+        let batches = kernel_scan(uri, version);
         let schema = batches
             .first()
             .map(|b| b.schema())
@@ -116,10 +136,11 @@ fn assert_identical(label: &str, got: &RecordBatch, expected: &[RecordBatch]) {
         types(&schema),
         "{label}: typed schema"
     );
-    assert_eq!(
-        rows(std::slice::from_ref(got)),
-        rows(expected),
-        "{label}: rows"
+    assert!(
+        typed_rows(&schema, std::slice::from_ref(got)) == typed_rows(&schema, expected),
+        "{label}: typed rows differ ({} rows, the oracle {})",
+        got.num_rows(),
+        expected.iter().map(RecordBatch::num_rows).sum::<usize>()
     );
 }
 
@@ -570,6 +591,7 @@ async fn faults_in_both_stages_rerun_only_what_failed() {
                 duplicate_invocation: [left_ids[0].clone()].into(),
                 lose_first_answer: [left_ids[1].clone()].into(),
                 duplicate_delivery: [left_ids[2].clone()].into(),
+                ..ExchangeFaults::default()
             },
             right: ExchangeFaults {
                 duplicate_invocation: [right_ids[1].clone()].into(),
@@ -1566,5 +1588,225 @@ async fn both_stages_run_over_http_executors_into_one_store() {
                 > 0,
             "{url} answered an exchange task"
         );
+    }
+}
+
+/// TEST GAP 1: NULL and "" are distinct values, as keys (a "" key matches "", a NULL key never
+/// matches) and as payloads; the typed comparison tells them apart where display strings do
+/// not. NB1: a reference whose spec derives another output fingerprint is refused typed.
+#[tokio::test(flavor = "multi_thread")]
+async fn null_and_empty_strings_stay_distinct() {
+    // The comparison itself: a NULL and a "" encode differently.
+    let schema = Schema::new(vec![Field::new("s", DataType::Utf8, true)]);
+    let one = |v: Option<&str>| {
+        RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(StringArray::from(vec![v]))],
+        )
+        .unwrap()
+    };
+    assert_ne!(
+        typed_rows(&schema, &[one(None)]),
+        typed_rows(&schema, &[one(Some(""))])
+    );
+    let text = |values: Vec<Option<String>>| Arc::new(StringArray::from(values));
+    let left = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, true),
+            Field::new("p", DataType::Utf8, true),
+        ])),
+        vec![
+            text(
+                (0..40)
+                    .map(|i| match i % 4 {
+                        0 => Some(String::new()),
+                        1 => None,
+                        2 => Some("a".into()),
+                        _ => Some("b".into()),
+                    })
+                    .collect(),
+            ),
+            text(
+                (0..40)
+                    .map(|i| match i % 3 {
+                        0 => None,
+                        1 => Some(String::new()),
+                        _ => Some(format!("x{i}")),
+                    })
+                    .collect(),
+            ),
+        ],
+    )
+    .unwrap();
+    let right = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8, true),
+            Field::new("q", DataType::Utf8, true),
+        ])),
+        vec![
+            text(
+                (0..30)
+                    .map(|i| match i % 3 {
+                        0 => Some(String::new()),
+                        1 => Some("a".into()),
+                        _ => None,
+                    })
+                    .collect(),
+            ),
+            text((0..30).map(|i| (i % 2 == 1).then(String::new)).collect()),
+        ],
+    )
+    .unwrap();
+    let (_l, left_uri) = write_table(
+        &[left],
+        delta_schema(&[("s", "string"), ("p", "string")]),
+        16,
+        None,
+    );
+    let (_r, right_uri) = write_table(
+        &[right],
+        delta_schema(&[("s", "string"), ("q", "string")]),
+        16,
+        None,
+    );
+    let expected = oracle(
+        &left_uri,
+        &right_uri,
+        "SELECT l.s AS ls, l.p AS lp, r.s AS rs, r.q AS rq FROM l JOIN r ON l.s = r.s",
+    )
+    .await;
+    let out = output();
+    let mut spec = JoinSpec::new(format!("{AUTHORIZED}null-empty/"), 4, &["s"], &["s"]);
+    spec.output_names = Some(["ls", "lp", "rs", "rq"].map(String::from).to_vec());
+    let got = join(
+        input(&left_uri, request("null-empty", &["s", "p"])),
+        input(&right_uri, request("null-empty", &["s", "q"])),
+        spec,
+        JoinOptions::default(),
+        &out,
+    )
+    .await
+    .unwrap();
+    assert_identical("NULL and empty strings", &got.batch, &expected);
+    // "" keys matched; NULL and "" payloads both reached the output.
+    let column = |name: &str| {
+        got.batch
+            .column(got.batch.schema().index_of(name).unwrap())
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .clone()
+    };
+    let (ls, lp, rq) = (column("ls"), column("lp"), column("rq"));
+    assert!((0..ls.len()).any(|i| ls.is_valid(i) && ls.value(i).is_empty()));
+    assert_eq!(ls.null_count(), 0, "a NULL key never matches");
+    for payload in [&lp, &rq] {
+        assert!(payload.null_count() > 0);
+        assert!((0..payload.len()).any(|i| payload.is_valid(i) && payload.value(i).is_empty()));
+    }
+    // NB1: the caller's spec must derive the reference's output fingerprint.
+    let mut renamed = got.sealed.clone();
+    renamed.spec.output_names[1] = "other".into();
+    let refused = read_join(out.0.as_ref(), &renamed, &out.1).await;
+    assert!(
+        matches!(refused, Err(ReadJoinError::FingerprintMismatch { .. })),
+        "{:?}",
+        refused.err()
+    );
+}
+
+/// Writes version `version` of the table at `dir`: removes `remove` and adds one file of
+/// `batch`.
+fn append_version(dir: &std::path::Path, version: u64, batch: &RecordBatch, remove: &[&str]) {
+    let path = format!("v{version}.parquet");
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(dir.join(&path)).unwrap(),
+        batch.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+    let size = std::fs::metadata(dir.join(&path)).unwrap().len();
+    let mut actions: Vec<Value> = remove
+        .iter()
+        .map(|p| json!({"remove":{"path":p,"deletionTimestamp":version,"dataChange":true}}))
+        .collect();
+    actions.push(json!({"add":{"path":path,"partitionValues":{},"size":size,"modificationTime":version,"dataChange":true,"stats":json!({"numRecords":batch.num_rows()}).to_string()}}));
+    let log: Vec<String> = actions.iter().map(Value::to_string).collect();
+    std::fs::write(
+        dir.join(format!("_delta_log/{version:020}.json")),
+        log.join("\n") + "\n",
+    )
+    .unwrap();
+}
+
+/// TEST GAP 3: time travel. Each side is a two-version table (version 1 replaces version 0's
+/// rows); requests pinned to a historical version on each side join exactly those snapshots,
+/// against the oracle at the same versions.
+#[tokio::test(flavor = "multi_thread")]
+async fn time_travel_pins_each_side_to_its_version() {
+    let table = |keys: &[i64], tag: &str| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Int64, true),
+                Field::new("p", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(keys.to_vec())),
+                Arc::new(StringArray::from(
+                    keys.iter()
+                        .map(|k| format!("{tag}-{k}"))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let schema = delta_schema(&[("k", "long"), ("p", "string")]);
+    let l0: Vec<i64> = (0..300).collect();
+    let l1: Vec<i64> = (150..450).collect();
+    let r0: Vec<i64> = (0..300).step_by(2).collect();
+    let r1: Vec<i64> = (0..600).step_by(3).collect();
+    let (left_dir, left_uri) = write_table(&[table(&l0, "l0")], schema.clone(), 64, None);
+    append_version(
+        left_dir.path(),
+        1,
+        &table(&l1, "l1"),
+        &["part-00000.parquet"],
+    );
+    let (right_dir, right_uri) = write_table(&[table(&r0, "r0")], schema, 64, None);
+    append_version(
+        right_dir.path(),
+        1,
+        &table(&r1, "r1"),
+        &["part-00000.parquet"],
+    );
+    let sql = "SELECT l.k AS lk, l.p AS lp, r.k AS rk, r.p AS rp FROM l JOIN r ON l.k = r.k";
+    let latest = oracle(&left_uri, &right_uri, sql).await;
+    for (lv, rv) in [(0u64, 0u64), (0, 1), (1, 0)] {
+        let expected = oracle_at((&left_uri, Some(lv)), (&right_uri, Some(rv)), sql).await;
+        assert!(
+            typed_rows(&expected[0].schema(), &expected)
+                != typed_rows(&expected[0].schema(), &latest),
+            "versions {lv}/{rv} differ from the latest"
+        );
+        let pinned = |version: u64, projection: &[&str]| ScanRequest {
+            snapshot_version: Some(version),
+            ..request(&format!("tt-{lv}-{rv}"), projection)
+        };
+        let out = output();
+        let mut spec = JoinSpec::new(format!("{AUTHORIZED}tt-{lv}-{rv}/"), 4, &["k"], &["k"]);
+        spec.output_names = Some(["lk", "lp", "rk", "rp"].map(String::from).to_vec());
+        let got = join(
+            input(&left_uri, pinned(lv, &["k", "p"])),
+            input(&right_uri, pinned(rv, &["k", "p"])),
+            spec,
+            JoinOptions::default(),
+            &out,
+        )
+        .await
+        .unwrap();
+        assert_identical(&format!("left v{lv}, right v{rv}"), &got.batch, &expected);
     }
 }

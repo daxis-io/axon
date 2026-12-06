@@ -255,6 +255,56 @@ pub fn cmp_canonical_keys(a: &[ScalarV1], b: &[ScalarV1]) -> Ordering {
         })
 }
 
+/// Streams one key tuple's canonical encoding into `axon-key-hash-v1` value by value, from
+/// borrowed values: a string or binary key is hashed in place, never copied, so routing a row
+/// allocates nothing whatever its key's size. Feeding the same values as [`partition_of`]'s
+/// tuple gives the same partition.
+pub struct KeyHasher(Fnv1a);
+
+impl KeyHasher {
+    /// A hasher for a tuple of `count` values.
+    pub fn new(count: usize) -> Self {
+        let mut h = Fnv1a(FNV_OFFSET);
+        h.put(&(count as u32).to_le_bytes());
+        Self(h)
+    }
+
+    /// Feeds one value (its encoding is bounded for everything but text and binary, which
+    /// [`Self::utf8`] and [`Self::binary`] feed without a copy).
+    pub fn value(&mut self, value: &ScalarV1) {
+        write_value(value, &mut self.0);
+    }
+
+    /// Feeds a `ScalarV1::Utf8` value from a borrowed string.
+    pub fn utf8(&mut self, text: &str) {
+        self.0.put(&[0x05]);
+        self.0.put(&(text.len() as u64).to_le_bytes());
+        self.0.put(text.as_bytes());
+    }
+
+    /// Feeds a `ScalarV1::Binary` value (standard padded base64) from borrowed bytes, encoding
+    /// it in bounded chunks.
+    pub fn binary(&mut self, bytes: &[u8]) {
+        use base64::Engine as _;
+        self.0.put(&[0x06]);
+        self.0
+            .put(&((bytes.len().div_ceil(3) * 4) as u64).to_le_bytes());
+        // Whole 3-byte groups encode without padding, so chunking keeps the encoding.
+        let mut out = [0u8; 1024];
+        for chunk in bytes.chunks(768) {
+            let n = base64::engine::general_purpose::STANDARD
+                .encode_slice(chunk, &mut out)
+                .unwrap_or(0);
+            self.0.put(&out[..n]);
+        }
+    }
+
+    /// The tuple's partition of `num_partitions` (0 is treated as 1).
+    pub fn partition(self, num_partitions: u32) -> u32 {
+        (fmix64(self.0 .0) % u64::from(num_partitions.max(1))) as u32
+    }
+}
+
 /// The output partition of a group-key tuple: `key_hash(keys) % num_partitions`. A
 /// `num_partitions` of 0 is treated as 1 so the function is total; contract validation only
 /// admits 1 through [`crate::MAX_OUTPUT_PARTITIONS`]. Allocation-free.

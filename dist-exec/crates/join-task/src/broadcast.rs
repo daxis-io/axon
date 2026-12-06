@@ -12,12 +12,18 @@
 //! 2. **Build.** Every broadcast part is reserved (twice its size) before it is read, verified
 //!    and decoded exactly as a `HashJoin` build part; the decoded Arrow bytes are **verified
 //!    against `max_build_bytes` while reading**. DataFusion's pool then holds the batches.
-//! 3. **Probe.** The probe scan runs in this task ([`axon_scan_leaf::export::scan_rows`]: the
+//! 3. **Batch size.** As a `HashJoin`'s: before DataFusion runs, the output batch size is
+//!    derived from the widest build row (a first pass over the build, every part verified and
+//!    the decoded cap checked) and the widest probe row (the probe schema's fixed width, or a
+//!    first, measuring pass of the probe scan that keeps no batch), and a joined row that
+//!    cannot fit the output allowance alone is a typed `LimitExceeded`.
+//! 4. **Probe.** The probe scan runs in this task ([`axon_scan_leaf::export::scan_rows`]: the
 //!    leaf's pipeline and memory contract under the probe scan's own `max_buffered_bytes`), and
 //!    its batches stream through a bounded channel into the same `HashJoinExec` (`CollectLeft`
 //!    over the broadcast build, inner, NULL keys never equal). The batches in flight (the
-//!    channel's, the one DataFusion probes, the one being handed over) are charged to the scan.
-//! 4. **Output.** As a `HashJoin`'s, with `Single` partitioning.
+//!    channel's, the one DataFusion probes, the one being handed over) are charged to the scan,
+//!    and the scan stops at its next decoded range once the join's output has failed.
+//! 5. **Output.** As a `HashJoin`'s, with `Single` partitioning.
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -35,8 +41,8 @@ use datafusion::error::DataFusionError;
 use tokio::sync::mpsc;
 
 use crate::{
-    error, invalid, output_schema, BatchResult, Held, Input, JoinMetrics, Joiner, ProbeSource,
-    SideMetrics, CHANNEL_BATCHES,
+    error, fixed_row_width, invalid, output_batch_rows, output_schema, widest_row, Held, Input,
+    Item, JoinMetrics, Joiner, ProbeSource, Role, SideMetrics, CHANNEL_BATCHES,
 };
 
 /// The probe batches a broadcast join may hold at once beyond the one being handed over: the
@@ -46,7 +52,7 @@ const PROBE_BATCHES_IN_FLIGHT: usize = CHANNEL_BATCHES + 2;
 /// The fused probe scan's consumer: sends each batch (in the probe side's exchange schema) to
 /// the join's probe channel, and reports the last [`PROBE_BATCHES_IN_FLIGHT`] batches as held.
 struct ChannelConsumer<'f> {
-    sender: Option<mpsc::Sender<BatchResult>>,
+    sender: Option<mpsc::Sender<Item>>,
     schema: SchemaRef,
     in_flight: VecDeque<u64>,
     failed: &'f AtomicBool,
@@ -75,7 +81,8 @@ impl RowConsumer for ChannelConsumer<'_> {
                 // runs to the end, so a bad probe file never hides behind an empty result.
                 return Ok(());
             };
-            if sender.send(Ok(batch)).await.is_err() {
+            // The scan charges its batches in flight itself (`held`): no part charge travels.
+            if sender.send((Ok(batch), None)).await.is_err() {
                 self.sender = None;
                 self.in_flight.clear();
                 return Ok(());
@@ -90,6 +97,40 @@ impl RowConsumer for ChannelConsumer<'_> {
 
     fn held(&self) -> u64 {
         self.in_flight.iter().sum()
+    }
+
+    fn stopped(&self) -> bool {
+        self.failed.load(Ordering::Relaxed)
+    }
+}
+
+/// The measuring pass's consumer: records the widest row and keeps nothing.
+#[derive(Default)]
+struct WidestConsumer {
+    widest: u64,
+}
+
+impl RowConsumer for WidestConsumer {
+    fn push(&mut self, rows: RecordBatch) -> WriteFuture<'_, ()> {
+        Box::pin(async move {
+            self.widest = self.widest.max(widest_row(&rows));
+            Ok(())
+        })
+    }
+
+    fn held(&self) -> u64 {
+        0
+    }
+}
+
+fn empty_leaf_metrics() -> axon_scan_task::LeafMetricsV1 {
+    axon_scan_task::LeafMetricsV1 {
+        rows_read: 0,
+        rows_after_dv: 0,
+        rows_after_filter: 0,
+        row_groups_read: 0,
+        bytes_fetched: 0,
+        peak_buffered_bytes: 0,
     }
 }
 
@@ -160,6 +201,27 @@ impl Joiner<'_> {
         // Admission: the build's decoded size, estimated from its sealed manifest alone.
         self.admit(&build_sealed, &limits, &held).await?;
         self.check_deadline()?;
+        // The output batch size, before DataFusion runs: the widest build row (a first pass,
+        // the decoded cap checked) and the widest probe row (its fixed width, or a measuring
+        // pass of the probe scan).
+        let cap = Some(limits.max_build_bytes);
+        let build_widest = self.widest_row(
+            &build,
+            &build_sealed,
+            Role::Build,
+            &held,
+            &limits,
+            None,
+            cap,
+        );
+        let build_widest = build_widest.await?;
+        let probe_schema = exchange_schema(probe_spec);
+        let probe_widest = match fixed_row_width(&probe_schema) {
+            Some(fixed) => fixed,
+            None => self.probe_widest(probe_scan, io, metrics).await?,
+        };
+        let batch_rows = output_batch_rows(&limits, build_widest, probe_widest)?;
+        metrics.output_batch_rows = batch_rows;
         let receipt = self
             .join(
                 spec,
@@ -167,11 +229,12 @@ impl Joiner<'_> {
                 &out_schema,
                 &fingerprint,
                 &limits,
-                (&build, &build_sealed, Some(limits.max_build_bytes)),
+                batch_rows,
+                (&build, &build_sealed, cap),
                 ProbeSource::Scan {
                     scan: probe_scan,
                     io,
-                    schema: exchange_schema(probe_spec),
+                    schema: probe_schema,
                 },
                 &held,
                 metrics,
@@ -183,6 +246,34 @@ impl Joiner<'_> {
         receipt
     }
 
+    /// The measuring pass: the probe scan's widest row, its batches dropped as they come (the
+    /// leaf memory contract holds; nothing is held between batches). 0 when it has no rows.
+    async fn probe_widest(
+        &self,
+        scan: &ScanTaskV2,
+        io: &dyn RangeReader,
+        metrics: &mut JoinMetrics,
+    ) -> Result<u64, LeafError> {
+        let mut consumer = WidestConsumer::default();
+        let mut leaf = empty_leaf_metrics();
+        let outcome = axon_scan_leaf::export::scan_rows(
+            scan,
+            io,
+            self.clock,
+            self.task.deadline_at_ms,
+            &mut consumer,
+            &mut leaf,
+        )
+        .await;
+        metrics.probe_rows_read += leaf.rows_read;
+        metrics.probe_bytes_fetched += leaf.bytes_fetched;
+        metrics.probe_peak_buffered_bytes = metrics
+            .probe_peak_buffered_bytes
+            .max(leaf.peak_buffered_bytes);
+        outcome?;
+        Ok(consumer.widest)
+    }
+
     /// Runs the fused probe scan, streaming its batches to the join. Stops (reporting nothing)
     /// once the join's output has failed.
     pub(crate) async fn scan_probe(
@@ -190,7 +281,7 @@ impl Joiner<'_> {
         scan: &ScanTaskV2,
         io: &dyn RangeReader,
         schema: SchemaRef,
-        sender: mpsc::Sender<BatchResult>,
+        sender: mpsc::Sender<Item>,
         failed: &AtomicBool,
     ) -> Result<SideMetrics, LeafError> {
         let mut consumer = ChannelConsumer {
@@ -199,14 +290,7 @@ impl Joiner<'_> {
             in_flight: VecDeque::new(),
             failed,
         };
-        let mut leaf = axon_scan_task::LeafMetricsV1 {
-            rows_read: 0,
-            rows_after_dv: 0,
-            rows_after_filter: 0,
-            row_groups_read: 0,
-            bytes_fetched: 0,
-            peak_buffered_bytes: 0,
-        };
+        let mut leaf = empty_leaf_metrics();
         let outcome = axon_scan_leaf::export::scan_rows(
             scan,
             io,
@@ -231,9 +315,12 @@ impl Joiner<'_> {
             Err(e) => {
                 if let Some(tx) = &consumer.sender {
                     let _ = tx
-                        .send(Err(DataFusionError::Execution(format!(
-                            "probe scan failed: {e}"
-                        ))))
+                        .send((
+                            Err(DataFusionError::Execution(format!(
+                                "probe scan failed: {e}"
+                            ))),
+                            None,
+                        ))
                         .await;
                 }
                 Err(e)

@@ -21,6 +21,7 @@ arrow-arith.workspace = true
 arrow-array.workspace = true
 arrow-buffer.workspace = true
 arrow-cast.workspace = true
+arrow-data.workspace = true
 arrow-ipc.workspace = true
 arrow-ord.workspace = true
 arrow-schema.workspace = true
@@ -43,6 +44,8 @@ getrandom.workspace = true
 axon-scan-leaf = { path = ".", features = ["native"] }
 delta_kernel_default_engine.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# Tests write compressed IPC parts to show the codec refuses them before decompressing.
+arrow-ipc = { workspace = true, features = ["lz4"] }
 
 [[example]]
 name = "wasm_probe"

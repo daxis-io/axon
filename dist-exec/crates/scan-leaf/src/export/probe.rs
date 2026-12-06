@@ -26,6 +26,12 @@ pub trait RowConsumer: MaybeSendSync {
     /// The bytes of earlier batches this consumer may still hold (in flight to, or inside, its
     /// downstream), charged against the scan's `max_buffered_bytes`. A conservative bound.
     fn held(&self) -> u64;
+
+    /// Whether the consumer needs no more rows (its downstream failed): the scan then stops at
+    /// its next decoded range, even one whose rows the filter removes entirely.
+    fn stopped(&self) -> bool {
+        false
+    }
 }
 
 /// Runs `task` (a version 2 row scan: no aggregate, no output partitioning) as a fused probe

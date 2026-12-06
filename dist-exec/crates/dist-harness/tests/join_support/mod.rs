@@ -1,5 +1,7 @@
 //! Fixtures and oracle helpers shared by the join tests that are not the hash route's own
-//! (`broadcast_oracle.rs`): copied from `join_oracle.rs`, which keeps its own.
+//! (`broadcast_oracle.rs`): copied from `join_oracle.rs`, which keeps its own. Rows are
+//! compared as typed values (the `arrow-row` encoding: values and null-ness), never as display
+//! strings.
 #![allow(dead_code)]
 use std::sync::Arc;
 
@@ -25,20 +27,23 @@ use serde_json::{json, Value};
 pub const AUTHORIZED: &str = "s3://exchange/";
 pub const SECRET: &str = "join-secret";
 
-pub fn rows(batches: &[RecordBatch]) -> Vec<Vec<String>> {
+/// Every row as its typed `arrow-row` encoding (each value and its null-ness under `schema`'s
+/// types; no display rendering, so NULL and "" differ), sorted: equal row multisets compare
+/// equal.
+pub fn typed_rows(schema: &Schema, batches: &[RecordBatch]) -> Vec<Vec<u8>> {
+    use datafusion::arrow::row::{RowConverter, SortField};
+    let converter = RowConverter::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| SortField::new(f.data_type().clone()))
+            .collect(),
+    )
+    .unwrap();
     let mut rows = Vec::new();
     for batch in batches {
-        for row in 0..batch.num_rows() {
-            rows.push(
-                batch
-                    .columns()
-                    .iter()
-                    .map(|column| {
-                        arrow_cast::display::array_value_to_string(column.as_ref(), row).unwrap()
-                    })
-                    .collect(),
-            );
-        }
+        let converted = converter.convert_columns(batch.columns()).unwrap();
+        rows.extend(converted.iter().map(|row| row.as_ref().to_vec()));
     }
     rows.sort();
     rows
@@ -52,11 +57,16 @@ pub fn types(schema: &Schema) -> Vec<(String, DataType, bool)> {
         .collect()
 }
 
-/// The kernel's own scan of `uri` (deletion vectors applied, column mapping resolved).
-pub fn kernel_scan(uri: &str) -> Vec<RecordBatch> {
+/// The kernel's own scan of `uri` at `version` (the latest when `None`; deletion vectors
+/// applied, column mapping resolved).
+pub fn kernel_scan(uri: &str, version: Option<u64>) -> Vec<RecordBatch> {
     let url = delta_kernel::try_parse_uri(uri).unwrap();
     let engine = Arc::new(DefaultEngineBuilder::new(store_from_url(&url).unwrap()).build());
-    let snapshot = Snapshot::builder_for(uri).build(engine.as_ref()).unwrap();
+    let mut builder = Snapshot::builder_for(uri);
+    if let Some(version) = version {
+        builder = builder.at_version(version);
+    }
+    let snapshot = builder.build(engine.as_ref()).unwrap();
     snapshot
         .scan_builder()
         .build()
@@ -69,9 +79,18 @@ pub fn kernel_scan(uri: &str) -> Vec<RecordBatch> {
 
 /// DataFusion 56 SQL over the kernel scans of `left` (table `l`) and `right` (table `r`).
 pub async fn oracle(left: &str, right: &str, sql: &str) -> Vec<RecordBatch> {
+    oracle_at((left, None), (right, None), sql).await
+}
+
+/// [`oracle`] over the snapshots at the given versions (the latest when `None`).
+pub async fn oracle_at(
+    left: (&str, Option<u64>),
+    right: (&str, Option<u64>),
+    sql: &str,
+) -> Vec<RecordBatch> {
     let context = SessionContext::new();
-    for (name, uri) in [("l", left), ("r", right)] {
-        let batches = kernel_scan(uri);
+    for (name, (uri, version)) in [("l", left), ("r", right)] {
+        let batches = kernel_scan(uri, version);
         let schema = batches
             .first()
             .map(|b| b.schema())
@@ -105,10 +124,11 @@ pub fn assert_identical(label: &str, got: &RecordBatch, expected: &[RecordBatch]
         types(&schema),
         "{label}: typed schema"
     );
-    assert_eq!(
-        rows(std::slice::from_ref(got)),
-        rows(expected),
-        "{label}: rows"
+    assert!(
+        typed_rows(&schema, std::slice::from_ref(got)) == typed_rows(&schema, expected),
+        "{label}: typed rows differ ({} rows, the oracle {})",
+        got.num_rows(),
+        expected.iter().map(RecordBatch::num_rows).sum::<usize>()
     );
 }
 
@@ -474,4 +494,30 @@ pub fn skewed_tables() -> ((tempfile::TempDir, String), (tempfile::TempDir, Stri
         write_table(&[make(20_000, 0)], delta_schema(&cols), 5000, None),
         write_table(&[make(12_000, 9)], delta_schema(&cols), 3000, None),
     )
+}
+
+/// Writes version `version` of the table at `dir`: removes `remove` and adds one file of
+/// `batch`.
+pub fn append_version(dir: &std::path::Path, version: u64, batch: &RecordBatch, remove: &[&str]) {
+    let path = format!("v{version}.parquet");
+    let mut writer = ArrowWriter::try_new(
+        std::fs::File::create(dir.join(&path)).unwrap(),
+        batch.schema(),
+        None,
+    )
+    .unwrap();
+    writer.write(batch).unwrap();
+    writer.close().unwrap();
+    let size = std::fs::metadata(dir.join(&path)).unwrap().len();
+    let mut actions: Vec<Value> = remove
+        .iter()
+        .map(|p| json!({"remove":{"path":p,"deletionTimestamp":version,"dataChange":true}}))
+        .collect();
+    actions.push(json!({"add":{"path":path,"partitionValues":{},"size":size,"modificationTime":version,"dataChange":true,"stats":json!({"numRecords":batch.num_rows()}).to_string()}}));
+    let log: Vec<String> = actions.iter().map(Value::to_string).collect();
+    std::fs::write(
+        dir.join(format!("_delta_log/{version:020}.json")),
+        log.join("\n") + "\n",
+    )
+    .unwrap();
 }

@@ -146,12 +146,14 @@ pub fn write_tables(root: &Path) -> Result<(), Error> {
     )
 }
 
-/// The oracle: Delta Kernel `Scan::execute` of both tables at version 0, then DataFusion SQL.
+/// The oracle: Delta Kernel `Scan::execute` of both tables at version 0, then DataFusion SQL,
+/// as typed rows (`super::typed_rows`: the `arrow-row` encoding, never display strings) and the
+/// typed schema.
 async fn oracle(
     store: Arc<dyn ObjectStore>,
     (left, right): (&str, &str),
     sql: &str,
-) -> Result<(Vec<Vec<String>>, Vec<(DataType, bool)>), Error> {
+) -> Result<(Vec<Vec<u8>>, Vec<(DataType, bool)>), Error> {
     let context = SessionContext::new();
     for (name, uri) in [("l", left), ("r", right)] {
         let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
@@ -174,13 +176,13 @@ async fn oracle(
         )?;
     }
     let frame = context.sql(sql).await?;
-    let types = frame
-        .schema()
+    let schema = frame.schema().as_arrow().clone();
+    let types = schema
         .fields()
         .iter()
         .map(|f| (f.data_type().clone(), f.is_nullable()))
         .collect();
-    Ok((super::rows(&frame.collect().await?), types))
+    Ok((super::typed_rows(&schema, &frame.collect().await?)?, types))
 }
 
 /// What both workloads share.
@@ -307,8 +309,8 @@ async fn check(
         return Err(format!("{label}: typed schema {got_types:?} != {expected_types:?}").into());
     }
     let rows = batch.num_rows();
-    if super::rows(&[batch]) != expected {
-        return Err(format!("{label}: rows differ from the oracle").into());
+    if super::typed_rows(&batch.schema(), &[batch])? != expected {
+        return Err(format!("{label}: typed rows differ from the oracle").into());
     }
     if totals.rows != rows as u64 {
         return Err(format!("{label}: readback totals").into());

@@ -1731,7 +1731,8 @@ impl StreamSink<'_> {
         let total = ctx.held().saturating_add(decoder);
         if total > ctx.limits.max_buffered_bytes {
             return Err(LeafError::limit(format!(
-                "the probe scan holds {} bytes of rows in flight (holding {total} total),                  max_buffered_bytes {}",
+                "the probe scan holds {} bytes of rows in flight ({total} in total), over \
+                 max_buffered_bytes {}",
                 ctx.state, ctx.limits.max_buffered_bytes
             )));
         }
@@ -1740,6 +1741,13 @@ impl StreamSink<'_> {
     }
 
     async fn push(&mut self, ctx: &mut Ctx<'_>, work: RecordBatch, decoder: u64) -> Result<()> {
+        // Checked for every decoded range, rows or not, so a selective filter cannot keep a
+        // stopped scan reading.
+        if self.consumer.stopped() {
+            return Err(LeafError::internal(
+                "the probe scan's consumer stopped (its join failed)",
+            ));
+        }
         if work.num_rows() == 0 {
             return Ok(());
         }

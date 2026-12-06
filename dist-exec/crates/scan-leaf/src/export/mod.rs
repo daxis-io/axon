@@ -370,12 +370,19 @@ async fn run(
         }
     }
     let root = check_sink_root(sink, authorized, &scan.table.root_uri)?;
-    // Part keys are fixed-width under the invocation's prefix: the manifest is charged by it.
-    let part_key_bytes = root
-        .part(&task.identity, 0, 0, sink.output.codec())
+    // Part keys are fixed-width under the invocation's prefix, and the manifest is charged by
+    // their planned bound: the key with the longest invocation id (an object key holds the id's
+    // raw bytes), so a retry's invocation id never changes a charge, a flush or a part boundary.
+    let planned = axon_scan_task::v3::TaskIdentityV3 {
+        invocation_id: "i".into(),
+        ..task.identity.clone()
+    };
+    let part_key_bytes = (root
+        .part(&planned, 0, 0, sink.output.codec())
         .map_err(|e| LeafError::invalid(e.to_string()))?
         .object_key
-        .len() as u64;
+        .len()
+        + (axon_scan_task::v3::MAX_ID_BYTES_V3 - 1)) as u64;
     let mut writer = commit::CommitWriter::open(store, task, authorized)?;
     let mut leaf = crate::exec::empty_metrics();
     let stats = if sink.output == OutputKindV3::AggregateStateExchange {
