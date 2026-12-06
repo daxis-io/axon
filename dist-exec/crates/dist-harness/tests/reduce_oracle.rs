@@ -1567,6 +1567,8 @@ async fn a_same_fence_transport_resend_accepts_exactly_one_receipt() {
 struct LostPublish {
     inner: Arc<dyn CommitStore>,
     lands: bool,
+    /// Whether reads of the execution record fail once the publication was attempted.
+    fail_reads: bool,
     reads_fail: std::sync::atomic::AtomicBool,
     cancel_attempted: std::sync::atomic::AtomicBool,
 }
@@ -1612,7 +1614,7 @@ impl CommitStore for LostPublish {
                 if self.lands {
                     let _ = self.inner.put_if_match(key, bytes, etag).await;
                 }
-                self.reads_fail.store(true, Ordering::SeqCst);
+                self.reads_fail.store(self.fail_reads, Ordering::SeqCst);
                 Err(axon_object_commit::StoreError::Ambiguous {
                     op: "put_if_match",
                     key: key.to_string(),
@@ -1650,28 +1652,32 @@ async fn execution_record(
     ExecutionRecordV3::from_json(std::str::from_utf8(&stored.bytes).unwrap()).unwrap()
 }
 
-/// A publication whose acknowledgement is lost and whose reconciliation reads fail is reported
-/// as `OutcomeUnknown` (with the sealed reference to settle it later), never as a confirmed
-/// failure, and the execution is never cancelled, whether the write landed or not.
+/// Settled publication (the export's mechanism, #162): a publication whose acknowledgement is
+/// lost is reconciled against the execution record, and settled by cancelling unless terminal (a
+/// cancellation refused because this seal is published is success). Only when storage prevents
+/// establishing either outcome is the run `OutcomeUnknown`, with the sealed reference to settle
+/// it later; no cancellation decision ever lands then, and none is reported as a confirmed
+/// failure.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unsettled_publication_is_unknown_and_never_cancelled() {
+async fn a_publication_with_a_lost_acknowledgement_is_settled_or_unknown() {
     let (_dir, uri) = high_cardinality_table();
     let expected = oracle(
         &uri,
         "SELECT k, COUNT(*) AS n, COUNT(DISTINCT v) AS d, SUM(v) AS s FROM t GROUP BY k",
     )
     .await;
-    for lands in [true, false] {
+    for (lands, fail_reads) in [(true, true), (false, true), (true, false), (false, false)] {
         let (inner, authorized) = output();
         let lossy = Arc::new(LostPublish {
             inner: inner.clone(),
             lands,
+            fail_reads,
             reads_fail: false.into(),
             cancel_attempted: false.into(),
         });
-        let query = format!("lost-publish-{lands}");
+        let query = format!("lost-publish-{lands}-{fail_reads}");
         let root = format!("{AUTHORIZED}{query}/");
-        let err = run_reduce(
+        let result = run_reduce(
             &uri,
             request(
                 &query,
@@ -1687,45 +1693,55 @@ async fn an_unsettled_publication_is_unknown_and_never_cancelled() {
             lossy.clone(),
             authorized.clone(),
         )
-        .await
-        .err()
-        .expect("the publication cannot be settled");
-        let ReduceRunError::OutcomeUnknown { sealed, reason } = err else {
-            panic!("expected OutcomeUnknown, got {err}");
-        };
-        eprintln!("lands={lands}: {reason}");
-        assert!(
-            !lossy
-                .cancel_attempted
-                .load(std::sync::atomic::Ordering::SeqCst),
-            "an unknown publication is never cancelled"
-        );
+        .await;
         let record = execution_record(inner.as_ref(), &root, &query).await;
-        if lands {
-            assert!(matches!(record.state, ExecutionStateV3::Published { .. }));
-            // The caller settles it later through the execution record.
-            let (batch, _, _) = read_reduce(inner.as_ref(), &sealed, &authorized)
-                .await
-                .unwrap();
-            assert_eq!(rows(&[batch]), rows(&expected));
-        } else {
-            assert_eq!(record.state, ExecutionStateV3::Running);
+        let cancel_attempted = lossy
+            .cancel_attempted
+            .load(std::sync::atomic::Ordering::SeqCst);
+        match (lands, fail_reads, result) {
+            // Unreadable record: neither outcome can be established.
+            (_, true, Err(ReduceRunError::OutcomeUnknown { sealed, reason })) => {
+                eprintln!("lands={lands}: {reason}");
+                assert!(!cancel_attempted, "no cancellation decision was written");
+                if lands {
+                    assert!(matches!(record.state, ExecutionStateV3::Published { .. }));
+                    // The caller settles it later through the execution record.
+                    let (batch, _, _) = read_reduce(inner.as_ref(), &sealed, &authorized)
+                        .await
+                        .unwrap();
+                    assert_eq!(rows(&[batch]), rows(&expected));
+                } else {
+                    assert_eq!(record.state, ExecutionStateV3::Running);
+                }
+            }
+            // The publication landed: reconciled as success.
+            (true, false, Ok((sealed, _))) => {
+                assert!(!cancel_attempted);
+                let (batch, _, _) = read_reduce(inner.as_ref(), &sealed, &authorized)
+                    .await
+                    .unwrap();
+                assert_eq!(rows(&[batch]), rows(&expected));
+            }
+            // It did not land: the settling cancellation wins, a confirmed failure.
+            (false, false, Err(ReduceRunError::Commit(m))) => {
+                assert!(cancel_attempted, "{m}");
+                assert!(matches!(record.state, ExecutionStateV3::Cancelled { .. }));
+            }
+            (lands, fail_reads, other) => panic!(
+                "lands={lands} fail_reads={fail_reads}: unexpected {:?}",
+                other.map(|r| r.1.wall)
+            ),
         }
     }
 }
 
-/// Only the caller that created the `Running` record owns the execution. Two callers with the
-/// same query, plan and deadline (a saturated `deadline_ms` makes the deadlines equal) do not
-/// both own it: a caller that finds an existing record returns `NotOwner` without registering,
-/// granting a fence or cancelling.
+/// Only the run that created the `Running` record owns the execution: its record carries the
+/// run's own digest (the plan's bound to a random owner token, #162), so another run, even of the
+/// identical plan and deadline, finds a conflict and never registers, fences or cancels.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_the_creator_of_the_execution_fences_or_cancels() {
     let (_dir, uri) = high_cardinality_table();
-    let saturated = ReduceOptions {
-        deadline_ms: u64::MAX,
-        ..ReduceOptions::default()
-    };
-    // Another caller's identical Running record already exists.
+    // Another run's Running record of the same plan already exists.
     let (store, authorized) = output();
     let root = format!("{AUTHORIZED}owner/");
     let req = request(
@@ -1748,31 +1764,47 @@ async fn only_the_creator_of_the_execution_fences_or_cancels() {
         OutputRootV3::parse(&root).unwrap(),
         &clock,
         &inspector,
-        axon_object_commit::CoordinatorOptions::new("the-other-caller"),
+        axon_object_commit::CoordinatorOptions::new("the-other-run"),
     );
     other
-        .start_execution(&plan.execution_id, &plan.plan_digest, u64::MAX)
+        .start_execution(&plan.execution_id, &plan.plan_digest, u64::MAX / 2)
         .await
         .unwrap();
     let err = run_reduce(
         &uri,
         req.clone(),
         ReduceSpec::new(root.clone(), 4),
-        saturated.clone(),
+        ReduceOptions::default(),
+        table_store(&uri),
+        store.clone(),
+        authorized.clone(),
+    )
+    .await
+    .expect_err("another run's execution");
+    assert!(matches!(err, ReduceRunError::Conflict(_)), "{err}");
+    let record = execution_record(store.as_ref(), &root, "owner").await;
+    assert_eq!(record.state, ExecutionStateV3::Running, "never cancelled");
+    assert!(
+        record.stages.is_empty(),
+        "nothing registered by the other run"
+    );
+    // A saturating deadline is refused up front (1 ms through seven days, checked).
+    let err = run_reduce(
+        &uri,
+        req.clone(),
+        ReduceSpec::new(root.clone(), 4),
+        ReduceOptions {
+            deadline_ms: u64::MAX,
+            ..ReduceOptions::default()
+        },
         table_store(&uri),
         store.clone(),
         authorized.clone(),
     )
     .await
     .err()
-    .expect("a joined caller does not own the execution");
-    assert!(matches!(err, ReduceRunError::NotOwner(_)), "{err}");
-    let record = execution_record(store.as_ref(), &root, "owner").await;
-    assert_eq!(record.state, ExecutionStateV3::Running, "never cancelled");
-    assert!(
-        record.stages.is_empty(),
-        "nothing registered by the joined caller"
-    );
+    .unwrap();
+    assert!(err.to_string().contains("deadline_ms"), "{err}");
 
     // Two identical callers at once: exactly one owns and publishes; the other touches nothing.
     let (store, authorized) = output();
@@ -1790,7 +1822,7 @@ async fn only_the_creator_of_the_execution_fences_or_cancels() {
             &uri,
             req.clone(),
             ReduceSpec::new(root.clone(), 4),
-            saturated.clone(),
+            ReduceOptions::default(),
             table_store(&uri),
             store.clone(),
             authorized.clone(),
@@ -1805,7 +1837,7 @@ async fn only_the_creator_of_the_execution_fences_or_cancels() {
             b.map(|r| r.1.wall)
         ),
     };
-    assert!(matches!(other, ReduceRunError::NotOwner(_)), "{other}");
+    assert!(matches!(other, ReduceRunError::Conflict(_)), "{other}");
     let record = execution_record(store.as_ref(), &root, "race").await;
     assert!(matches!(record.state, ExecutionStateV3::Published { .. }));
     let (batch, _, _) = read_reduce(store.as_ref(), &ok.0, &authorized)

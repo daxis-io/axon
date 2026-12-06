@@ -263,13 +263,15 @@ fn measured_reducer_heap_stays_within_twice_the_budget_plus_8_mib() {
         // The same plan again (deterministic digest), and one extra, never-accepted invocation
         // of reducer 0 from the sealed inputs.
         let engine = Arc::new(DefaultEngineBuilder::new(table_store.clone()).build());
-        let plan = runtime
+        let mut plan = runtime
             .block_on(
                 ScanCoordinator::new(&uri, engine, table_store.clone())
                     .plan_reduce(request(&query), spec),
             )
             .unwrap();
-        assert_eq!(plan.plan_digest, sealed.plan_digest);
+        // The run committed under its own digest (the plan's bound to its owner token).
+        assert_ne!(plan.plan_digest, sealed.plan_digest);
+        plan.plan_digest = sealed.plan_digest.clone();
         let envelope = plan
             .final_envelope(0, 9, "measured", u64::MAX / 2, &sealed.partial_seal)
             .unwrap();
@@ -352,12 +354,13 @@ fn measured_reducer_heap_stays_within_twice_the_budget_plus_8_mib() {
             ))
             .unwrap();
         let engine = Arc::new(DefaultEngineBuilder::new(table_store.clone()).build());
-        let plan = runtime
+        let mut plan = runtime
             .block_on(
                 ScanCoordinator::new(uri, engine, table_store.clone())
                     .plan_reduce(request(&query), spec),
             )
             .unwrap();
+        plan.plan_digest = sealed.plan_digest.clone();
         let mut envelope = plan
             .final_envelope(0, 9, "measured", u64::MAX / 2, &sealed.partial_seal)
             .unwrap();
