@@ -1070,6 +1070,43 @@ test('normalizes Arrow IPC bytes and exposes success fallback reasons', async ()
   });
 });
 
+test('both query overloads preserve positional values and reject malformed parameter requests', async () => {
+  const worker = new FakeWorker();
+  const client = createAxonBrowserClient({ worker: worker as unknown as Worker });
+  const sql = 'SELECT id FROM events WHERE day = $1 AND name = $2';
+  const parameters = [
+    { type: 'date32', value: '2024-02-29' },
+    { type: 'utf8', value: "O'Brien" },
+  ] as const;
+  const request = {
+    table_uri: snapshot.table_uri,
+    preferred_target: 'browser_wasm',
+    sql,
+    parameters,
+  } as const;
+  const pending = Promise.allSettled([
+    client.query('events', request, { requestId: 'object' }),
+    client.query('events', sql, { tableUri: snapshot.table_uri, parameters, requestId: 'string' }),
+  ]);
+  expect(worker.commands).toHaveLength(2);
+  for (const command of worker.commands) {
+    expect(command).toMatchObject({
+      sql: { query: { sql, parameters, options: { result_page: { limit: 501, offset: 0 } } } },
+    });
+  }
+  // @ts-expect-error exercise a JavaScript caller supplying the values in the wrong argument
+  await expect(client.query('events', request, { parameters })).rejects.toMatchObject({
+    queryError: { code: 'invalid_request' },
+  });
+  // @ts-expect-error exercise an unsupported JSON tag
+  await expect(
+    client.query('events', { ...request, parameters: [{ type: 'int64', value: '42' }] }),
+  ).rejects.toMatchObject({ queryError: { code: 'invalid_request' } });
+  expect(worker.commands).toHaveLength(2);
+  client.terminate();
+  await pending;
+});
+
 test('query sends chunked delivery with browser-safe defaults', async () => {
   const worker = new FakeWorker();
   const client = createAxonBrowserClient({ worker: worker as unknown as Worker });

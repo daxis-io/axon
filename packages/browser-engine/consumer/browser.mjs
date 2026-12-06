@@ -135,6 +135,35 @@ try {
   }
   const reused = await page.evaluate(() => window.proof.query('after-refusals'));
   assertResult(reused, 'after-refusals');
+  const firstBinding = await page.evaluate(() =>
+    window.proof.filtered('2026-01-01', 'us-east', 'first-binding', true),
+  );
+  assert.deepEqual(firstBinding, {
+    count: 131072,
+    day: '2026-01-01',
+    region: 'us-east',
+    target: 'browser_wasm',
+  });
+  const invalidBinding = await page.evaluate(() => window.proof.invalidParameter());
+  assert.deepEqual(
+    [
+      invalidBinding.kind,
+      invalidBinding.requestId,
+      invalidBinding.code,
+      invalidBinding.target,
+      invalidBinding.fallback_reason,
+    ],
+    ['AxonWorkerError', 'invalid-binding', 'invalid_request', 'browser_wasm', undefined],
+  );
+  const nextBinding = await page.evaluate(() =>
+    window.proof.filtered('2026-01-02', 'eu-west', 'next-binding', false),
+  );
+  assert.deepEqual(nextBinding, {
+    count: 131072,
+    day: '2026-01-02',
+    region: 'eu-west',
+    target: 'browser_wasm',
+  });
   const disposed = await page.evaluate(() => window.proof.dispose());
   assert.deepEqual(disposed, { name: 'table', request_id: 'dispose-v10' });
   const afterDispose = await page.evaluate(() => window.proof.afterDispose());
@@ -162,7 +191,13 @@ try {
     ['open-v10'],
     'the post-refusal query must use the original worker session without reopening',
   );
-  const refusedIds = new Set(['wrong-snapshot', 'invalid-sql', 'unsupported', 'after-dispose']);
+  const refusedIds = new Set([
+    'wrong-snapshot',
+    'invalid-sql',
+    'unsupported',
+    'after-dispose',
+    'invalid-binding',
+  ]);
   assert(
     !events.some(
       ({ progress }) =>
@@ -219,6 +254,9 @@ try {
     capability,
     wrongSnapshot,
     invalidSql,
+    firstBinding,
+    invalidBinding,
+    nextBinding,
     reused,
     disposed,
     afterDispose,

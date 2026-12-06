@@ -5,6 +5,7 @@ import {
   type BrowserHttpSnapshotDescriptor,
   type BrowserWorkerEventEnvelope,
   type QueryRequest,
+  type QueryParameter,
 } from '@axon/browser-engine';
 import { tableFromIPC } from 'apache-arrow';
 import descriptor from './snapshot.json';
@@ -71,10 +72,34 @@ async function query(requestId: string) {
   };
 }
 
+const filteredSql =
+  'SELECT COUNT(*) AS n, MIN(event_date) AS day, MIN(region) AS region FROM "table" WHERE region = $2 AND CAST(event_date AS DATE) = $1 AND region = $2';
+
+async function filtered(day: string, region: string, requestId: string, shorthand: boolean) {
+  const parameters: QueryParameter[] = [
+    { type: 'date32', value: day },
+    { type: 'utf8', value: region },
+  ];
+  const result = shorthand
+    ? await client.query('table', filteredSql, { requestId, parameters })
+    : await client.query('table', { ...request, sql: filteredSql, parameters }, { requestId });
+  const row = tableFromIPC(result.result.bytes).get(0);
+  if (!row) throw new Error('missing aggregate row');
+  return {
+    count: Number(row.n),
+    day: row.day,
+    region: row.region,
+    target: result.response.executed_on,
+  };
+}
+
 Object.assign(window, {
   proof: {
     open: () => client.openDeltaTable('table', snapshot, { requestId: 'open-v10' }),
     query,
+    filtered,
+    invalidParameter: () =>
+      refusal(() => filtered('2026-02-30', 'us-east', 'invalid-binding', true)),
     capability: async () => {
       await client.openDeltaTable('unsupported', {
         ...snapshot,
