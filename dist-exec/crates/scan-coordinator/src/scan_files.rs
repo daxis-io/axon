@@ -1,17 +1,30 @@
 //! Turns kernel `ScanMetadata` into per-file planning inputs.
 //!
-//! `ScanFile::dv_info` keeps its descriptor `pub(crate)` in kernel 0.30.1, so the exact deletion
-//! vector descriptor is read from the `deletionVector.*` columns of `ScanMetadata::scan_files`
-//! (the scan-row projection of `add.deletionVector`). Every visited row is cross-checked against
-//! the `ScanFile` the kernel produced for the same row.
+//! `ScanFile::dv_info` keeps its descriptor `pub(crate)` in kernel 0.30.1 and has no accessor, so
+//! the exact deletion vector descriptor is read a second time, from the `deletionVector.*`
+//! columns of `ScanMetadata::scan_files` (the scan-row projection of `add.deletionVector`, not a
+//! second read of the log). Every visited row is then checked against the `ScanFile` the kernel
+//! produced for the same row:
+//!
+//! * the descriptor must pass kernel's own `DeletionVectorDescriptor::try_new` validation, and
+//! * `DvInfo::from(descriptor)` must **equal** the kernel's `DvInfo` (`DvInfo` is public,
+//!   `PartialEq` and `From<DeletionVectorDescriptor>`), which compares all five fields — storage
+//!   type, path or inline payload, offset, size and cardinality — not only the presence and
+//!   cardinality its accessors expose. Equal `DvInfo`s read the same rows through kernel's
+//!   `DvInfo::get_row_indexes`, so no plan-time DV read is needed for this check.
+//!
+//! The planner also compares kernel's `DeletionVectorDescriptor::absolute_path` with the location
+//! Axon resolves (see `resolve_file`). When kernel gains a borrowed descriptor accessor this
+//! module can drop its visitor and keep only those checks.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use axon_scan_task::{DeletionVectorDescriptorV1, DvStorageTypeV1};
+use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use delta_kernel::engine_data::{FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData};
 use delta_kernel::expressions::ColumnName;
-use delta_kernel::scan::state::ScanFile;
+use delta_kernel::scan::state::{DvInfo, ScanFile};
 use delta_kernel::scan::ScanMetadata;
 use delta_kernel::schema::DataType;
 use delta_kernel::KernelResult;
@@ -30,6 +43,9 @@ pub(crate) struct LogFile {
     pub num_records: Option<u64>,
     pub partition_values: BTreeMap<String, Option<String>>,
     pub deletion_vector: Option<DeletionVectorDescriptorV1>,
+    /// `deletion_vector` as kernel's validated descriptor, equal to the kernel's own `DvInfo`
+    /// for this file (always the descriptor as logged, before any root rebasing).
+    pub kernel_deletion_vector: Option<DeletionVectorDescriptor>,
     pub transform: Option<Value>,
 }
 
@@ -154,20 +170,22 @@ fn to_log_file(
             file.path, raw.path
         )));
     }
-    // Cross-check our column read against the kernel's own DV decode for this row.
-    let kernel_cardinality = file.dv_info.cardinality()?;
-    let our_cardinality = raw
+    // Cross-check our column read against the kernel's own descriptor for this row: validated
+    // by kernel, then compared field by field through `DvInfo` equality.
+    let kernel_deletion_vector = raw
         .deletion_vector
         .as_ref()
-        .map(|dv| u64::try_from(dv.cardinality))
-        .transpose()
-        .map_err(|_| PlanError::InvalidLog(format!("negative DV cardinality for {}", file.path)))?;
-    if file.dv_info.has_vector() != raw.deletion_vector.is_some()
-        || kernel_cardinality != our_cardinality
-    {
+        .map(|dv| kernel_descriptor(&file.path, dv))
+        .transpose()?;
+    let ours = kernel_deletion_vector
+        .clone()
+        .map(DvInfo::from)
+        .unwrap_or_default();
+    if ours != file.dv_info {
         return Err(PlanError::InvalidLog(format!(
-            "deletion vector of {} disagrees with the kernel's DvInfo",
-            file.path
+            "deletion vector of {} disagrees with the kernel's DvInfo: Axon read {ours:?}, \
+             kernel holds {:?}",
+            file.path, file.dv_info
         )));
     }
     let size = u64::try_from(file.size)
@@ -194,6 +212,29 @@ fn to_log_file(
         num_records: file.stats.map(|s| s.num_records),
         partition_values,
         deletion_vector: raw.deletion_vector,
+        kernel_deletion_vector,
         transform,
     })
+}
+
+/// Axon's descriptor as kernel's [`DeletionVectorDescriptor`], validated by kernel's own
+/// constructor (non-negative size, cardinality and offset; no offset on an inline vector; a
+/// `u` path ending in a Z85 UUID; a `p` path that parses as a URL).
+pub(crate) fn kernel_descriptor(
+    path: &str,
+    dv: &DeletionVectorDescriptorV1,
+) -> Result<DeletionVectorDescriptor, PlanError> {
+    let storage_type = match dv.storage_type {
+        DvStorageTypeV1::Uuid => DeletionVectorStorageType::PersistedRelative,
+        DvStorageTypeV1::Inline => DeletionVectorStorageType::Inline,
+        DvStorageTypeV1::AbsolutePath => DeletionVectorStorageType::PersistedAbsolute,
+    };
+    DeletionVectorDescriptor::try_new(
+        storage_type,
+        dv.path_or_inline_dv.clone(),
+        dv.offset,
+        dv.size_in_bytes,
+        dv.cardinality,
+    )
+    .map_err(|e| PlanError::InvalidLog(format!("deletion vector of {path}: {e}")))
 }

@@ -736,6 +736,22 @@ fn malformed_tasks_are_typed_errors() {
             LeafErrorKindV1::InvalidTask,
         ),
         (
+            // Kernel's own transform, plus an optional no-op patch on a present column and a
+            // required patch on an absent one: counting every matched patch masked the absent
+            // required patch and the task read 2 columns successfully.
+            "optional patch masks a missing required patch",
+            Box::new(|t| {
+                let transform = t.files[0].transform.as_mut().expect("kernel transform");
+                let patches = transform["StructPatch"]["field_patches"]
+                    .as_object_mut()
+                    .expect("a StructPatch transform");
+                let no_op = |optional: bool| json!({"keep_input": true, "insertions": [], "optional": optional});
+                assert!(patches.insert("number".into(), no_op(true)).is_none());
+                patches.insert("ghost".into(), no_op(false));
+            }),
+            LeafErrorKindV1::InvalidTask,
+        ),
+        (
             "invalid decimal literal",
             Box::new(move |t| {
                 t.residual_filter = Some(bin("Equal", col("number"), bad_decimal.clone()))

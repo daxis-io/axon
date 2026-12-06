@@ -553,14 +553,13 @@ fn check_row_groups(file: &FileTaskV1, metadata: &ParquetMetaData) -> Result<u64
             .checked_add(rows)
             .ok_or_else(|| LeafError::corrupt("row count overflow"))?;
     }
-    if let Some(n) = file.num_records {
-        if n != total {
-            return Err(LeafError::corrupt(format!(
-                "{}: numRecords {n} but the file holds {total} rows",
-                file.path
-            )));
-        }
-    }
+    // The coordinator applies the same rule to the same footer when it plans.
+    axon_scan_task::delta::check_file_rows(
+        file.num_records,
+        file.deletion_vector.as_ref().map(|dv| dv.cardinality),
+        total,
+    )
+    .map_err(|e| LeafError::corrupt(format!("{}: {e}", file.path)))?;
     for r in &file.row_groups {
         let i = r.index as usize;
         let Some(rg) = metadata.row_groups().get(i) else {

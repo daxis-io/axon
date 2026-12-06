@@ -25,16 +25,15 @@ use crate::filter::{self, Pred};
 use crate::schema::{arrow_field, parse_partition_value, physical_name};
 use axon_scan_task::location::TableRoot;
 
-/// Reader features this leaf honours. Any other reader feature fails closed, including
-/// `typeWidening` (Milestone 1 reads no widened files). Log-only features (handled by the
-/// coordinator) are accepted because they do not change data files.
-pub const SUPPORTED_READER_FEATURES: &[&str] = &[
-    "deletionVectors",
-    "columnMapping",
-    "timestampNtz",
-    "v2Checkpoint",
-    "vacuumProtocolCheck",
-];
+/// Reader features this leaf honours: the list the coordinator plans with, shared through
+/// [`axon_scan_task::delta`]. Any other reader feature fails closed, including `typeWidening`.
+/// Log-only features (handled by the coordinator) are accepted because they do not change data
+/// files.
+///
+/// Kernel's own read-support check (`TableConfiguration::ensure_operation_supported`) needs the
+/// snapshot's protocol and metadata, which a leaf never sees, and kernel 0.30.1 exposes it only
+/// under `internal-api` (not built for wasm32 leaves); the coordinator runs it before planning.
+pub use axon_scan_task::delta::SUPPORTED_READER_FEATURES;
 
 /// Where a logical column's values come from.
 #[derive(Debug, Clone, PartialEq)]
@@ -95,11 +94,8 @@ fn parse_schema(json: &serde_json::Value, what: &str) -> Result<StructType> {
 /// Compiles a task the caller has already validated against its own contract version (a
 /// version 1 task arrives upcast to the version 2 shape; `semantics` keeps its state types).
 pub(crate) fn compile(task: &ScanTaskV2, semantics: Semantics) -> Result<Plan> {
-    for feature in &task.table.reader_features {
-        if !SUPPORTED_READER_FEATURES.contains(&feature.as_str()) {
-            return Err(LeafError::unsupported(format!("reader feature {feature}")));
-        }
-    }
+    axon_scan_task::delta::check_reader_features(&task.table.reader_features)
+        .map_err(|e| LeafError::unsupported(format!("reader feature {}", e.feature)))?;
     let mode = task.table.column_mapping_mode.clone();
     let physical = parse_schema(&task.physical_schema, "physical_schema")?;
     let logical = parse_schema(&task.logical_schema, "logical_schema")?;
@@ -305,7 +301,18 @@ fn transform_sources(expr: &Expression, physical: &StructType) -> Result<Vec<Sou
             for e in &patch.prepended_fields {
                 out.push(field_source(e, physical)?);
             }
-            let mut used = 0;
+            // Every non-optional patch must name a physical column. Only required patches are
+            // counted: counting every matched patch would let a present optional patch stand in
+            // for an absent required one. (Kernel's documented contract: an optional patch "is
+            // silently ignored when the input field does not exist. Otherwise, a missing input
+            // field produces an error.")
+            if let Some(missing) = patch.field_patches.iter().find_map(|(name, fp)| {
+                (!fp.optional && !physical.fields().any(|pf| pf.name() == name)).then_some(name)
+            }) {
+                return Err(LeafError::invalid(format!(
+                    "transform patches column {missing}, which is missing from physical_schema"
+                )));
+            }
             for (i, pf) in physical.fields().enumerate() {
                 let fp = patch.field_patches.get(pf.name().as_str());
                 if fp.is_none_or(|fp| fp.keep_input) {
@@ -315,14 +322,7 @@ fn transform_sources(expr: &Expression, physical: &StructType) -> Result<Vec<Sou
                     for e in &fp.insertions {
                         out.push(field_source(e, physical)?);
                     }
-                    used += 1;
                 }
-            }
-            let required = patch.field_patches.values().filter(|p| !p.optional).count();
-            if used < required {
-                return Err(LeafError::invalid(
-                    "transform patches a column missing from physical_schema",
-                ));
             }
             for e in &patch.appended_fields {
                 out.push(field_source(e, physical)?);
@@ -364,5 +364,65 @@ fn field_source(e: &Expression, physical: &StructType) -> Result<Source> {
         other => Err(LeafError::unsupported(format!(
             "transform expression {other}"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn physical() -> StructType {
+        serde_json::from_value(json!({"type": "struct", "fields": [
+            {"name": "a", "type": "long", "nullable": true, "metadata": {}},
+            {"name": "b", "type": "long", "nullable": true, "metadata": {}},
+        ]}))
+        .unwrap()
+    }
+
+    fn patch(field_patches: serde_json::Value) -> Expression {
+        serde_json::from_value(json!({"StructPatch": {
+            "input_path": null,
+            "field_patches": field_patches,
+            "prepended_fields": [],
+            "appended_fields": [],
+        }}))
+        .unwrap()
+    }
+
+    fn field_patch(optional: bool) -> serde_json::Value {
+        json!({"keep_input": true, "insertions": [], "optional": optional})
+    }
+
+    /// A present optional patch must not stand in for an absent required one.
+    #[test]
+    fn optional_patch_cannot_mask_a_missing_required_patch() {
+        let masked = patch(json!({"a": field_patch(true), "ghost": field_patch(false)}));
+        let e = transform_sources(&masked, &physical()).unwrap_err();
+        assert!(e.message.contains("ghost"), "{}", e.message);
+        // The required patch alone, and with a present required companion, fail the same way.
+        for patches in [
+            json!({"ghost": field_patch(false)}),
+            json!({"a": field_patch(false), "ghost": field_patch(false)}),
+        ] {
+            assert!(transform_sources(&patch(patches), &physical()).is_err());
+        }
+    }
+
+    #[test]
+    fn optional_patches_on_absent_columns_are_ignored() {
+        let sources = transform_sources(
+            &patch(json!({"a": field_patch(false), "ghost": field_patch(true)})),
+            &physical(),
+        )
+        .unwrap();
+        assert_eq!(sources, vec![Source::Physical(0), Source::Physical(1)]);
+        // Dropping a column with a required patch (keep nothing, insert nothing).
+        let sources = transform_sources(
+            &patch(json!({"b": {"keep_input": false, "insertions": [], "optional": false}})),
+            &physical(),
+        )
+        .unwrap();
+        assert_eq!(sources, vec![Source::Physical(0)]);
     }
 }

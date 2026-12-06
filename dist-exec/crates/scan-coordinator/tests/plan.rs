@@ -1219,7 +1219,8 @@ async fn table_roots_are_validated_on_their_original_spelling_before_any_io() {
 #[tokio::test(flavor = "multi_thread")]
 async fn relative_p_dvs_and_decoded_query_or_fragment_paths_are_rejected_before_any_read() {
     let size = small_file_size();
-    // (b) A `p` deletion vector must be an absolute URL.
+    // (b) A `p` deletion vector must be an absolute URL. Kernel's own descriptor validation
+    // (`DeletionVectorDescriptor::try_new`) refuses it first, before Axon's location contract.
     let name = "relative-p-dv";
     let dv = json!({"storageType": "p", "pathOrInlineDv": "dv.bin",
         "offset": 1, "sizeInBytes": 34, "cardinality": 1});
@@ -1228,7 +1229,7 @@ async fn relative_p_dvs_and_decoded_query_or_fragment_paths_are_rejected_before_
     let dir = temp_table(name, &[SMALL_FILE], &actions);
     let (result, reads) = plan_dir_recorded(&dir, request(&["id"])).await;
     assert!(
-        matches!(&result, Err(PlanError::PathOutsideTableRoot { path, .. }) if path == "dv.bin"),
+        matches!(&result, Err(PlanError::InvalidLog(m)) if m.contains("must parse as a URL")),
         "{result:?}"
     );
     assert!(reads.iter().all(|r| !r.ends_with(SMALL_FILE)), "{reads:?}");

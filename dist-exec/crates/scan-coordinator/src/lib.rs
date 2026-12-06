@@ -3,7 +3,8 @@
 //! partitioning or `COUNT(DISTINCT)`).
 //!
 //! The coordinator replays the log **once**, at a pinned version (or the latest version, which is
-//! then recorded), checks the reader protocol against [`SUPPORTED_READER_FEATURES`], builds a
+//! then recorded), checks the reader protocol with kernel's own read-support check and then
+//! against [`SUPPORTED_READER_FEATURES`] (shared with leaves in `axon_scan_task::delta`), builds a
 //! kernel scan with the requested projection and predicate, and turns every selected file into
 //! row-group-granular work using the file's Parquet footer. Every task of a plan, and every retry
 //! of a task, carries the same snapshot version, schemas, predicate and per-file deletion vector,
@@ -88,6 +89,7 @@ use crate::scan_files::{LogFile, PartitionKeys};
 use axon_scan_task::location::{LocationError, ResolvedLocation, TableRoot};
 
 pub use axon_scan_task;
+pub use axon_scan_task::delta::SUPPORTED_READER_FEATURES;
 pub use broadcast::{
     plan_equijoin, BroadcastJoinPlan, BroadcastSpec, EquiJoinPlan, JoinRoute, RouteChoice,
     RoutedPlan, BROADCAST_STAGE_ID, DEFAULT_BROADCAST_BUILD_BYTES,
@@ -103,7 +105,6 @@ pub use join::{
     DEFAULT_JOIN_OUTPUT_BYTES, DEFAULT_JOIN_OUTPUT_ROWS, DEFAULT_JOIN_PART_BYTES,
     DEFAULT_JOIN_POOL_BYTES, JOIN_STAGE_ID, LEFT_STAGE_ID, RIGHT_STAGE_ID,
 };
-pub use protocol::SUPPORTED_READER_FEATURES;
 pub use reduce::{
     PartialTask, ReducePlan, ReduceSpec, ReducerTask, DEFAULT_REDUCER_BUFFERED_BYTES,
     DEFAULT_REDUCER_PART_BYTES, FINAL_STAGE_ID, PARTIAL_STAGE_ID,
@@ -528,7 +529,7 @@ fn to_json<T: Serialize + ?Sized>(what: &str, value: &T) -> Result<Value, PlanEr
 }
 
 /// Unsupported-table errors raised by the kernel itself are also feature rejections.
-fn snapshot_error(error: KernelError) -> PlanError {
+pub(crate) fn snapshot_error(error: KernelError) -> PlanError {
     match error {
         KernelError::Unsupported(reason) => PlanError::UnsupportedFeature {
             feature: "kernel".to_string(),
@@ -560,12 +561,8 @@ fn resolve(
     }
 
     let config = snapshot.table_configuration();
-    let protocol = config.protocol();
-    let listed: Option<Vec<String>> = protocol
-        .reader_features()
-        .map(|features| features.iter().map(|f| f.to_string()).collect());
-    let reader_features =
-        protocol::effective_reader_features(protocol.min_reader_version(), listed.as_deref())?;
+    // Kernel's read-support check first, then Axon's allowlist as a further restriction.
+    let reader_features = protocol::check_reader_protocol(config)?;
     let mode = config.column_mapping_mode();
     let column_mapping_mode = match mode {
         ColumnMappingMode::None => ColumnMappingModeV1::None,
@@ -639,7 +636,15 @@ fn resolve(
         })?;
     let mut files = files
         .into_iter()
-        .map(|file| resolve_file(table_uri, &root, alias.as_ref(), file))
+        .map(|file| {
+            resolve_file(
+                table_uri,
+                &root,
+                alias.as_ref(),
+                snapshot.table_root(),
+                file,
+            )
+        })
         .collect::<Result<Vec<_>, PlanError>>()?;
     files.sort_by(|a, b| a.0 .0.path.cmp(&b.0 .0.path));
     if let Some(pair) = files.windows(2).find(|w| w[0].0 .0.path == w[1].0 .0.path) {
@@ -845,11 +850,18 @@ fn parse_root(root_uri: &str) -> Result<TableRoot, PlanError> {
 /// Resolves `add.path` and its deletion vector with the shared contract rules
 /// (`axon_scan_task::location`), before any footer read, and returns the file's canonical URL
 /// (emitted as `FileTaskV1.path`) and its object-store location.
+///
+/// A deletion vector's location must also agree with kernel: the URL kernel's
+/// `DeletionVectorDescriptor::absolute_path` derives from the snapshot's table root
+/// (`kernel_root`) must resolve, under the same containment policy, to exactly the location Axon
+/// derived (its own UUID/Z85 decoding for `u`, the logged URL for `p`). Axon's policy stays on
+/// top: a location kernel accepts but Axon's contract refuses is still refused.
 #[allow(clippy::type_complexity)]
 fn resolve_file(
     root_uri: &str,
     root: &TableRoot,
     alias: Option<&RootAlias>,
+    kernel_root: &Url,
     mut file: LogFile,
 ) -> Result<((LogFile, Path), Vec<(String, String)>), PlanError> {
     let refused = |path: &str, error: LocationError| match error {
@@ -889,6 +901,34 @@ fn resolve_file(
             }
             Err(error) => return Err(refused(&dv.path_or_inline_dv, error)),
         };
+        // Kernel's path for the logged descriptor (before any rebasing), resolved the same way.
+        let kernel = file
+            .kernel_deletion_vector
+            .as_ref()
+            .ok_or_else(|| PlanError::Internal(format!("no kernel descriptor for {}", file.path)))?
+            .absolute_path(kernel_root)
+            .map_err(|e| PlanError::InvalidLog(format!("deletion vector of {}: {e}", file.path)))?;
+        let kernel_location = kernel.as_ref().map(|url| {
+            root.resolve_file(url.as_str())
+                .or_else(|error| rebased(url.as_str(), error))
+                .ok()
+                .map(|location| location.url)
+        });
+        let axon_location = location.as_ref().map(|location| location.url.clone());
+        let agrees = match (&kernel_location, &axon_location) {
+            (None, None) => true,
+            (Some(Some(kernel)), Some(axon)) => kernel == axon,
+            _ => false,
+        };
+        if !agrees {
+            return Err(PlanError::InvalidLog(format!(
+                "deletion vector {:?} of {}: kernel derives {:?}, Axon resolves {:?}",
+                dv.path_or_inline_dv,
+                file.path,
+                kernel.map(|url| url.to_string()),
+                axon_location
+            )));
+        }
         if let Some(location) = location {
             keys.push((dv.path_or_inline_dv.clone(), location.object_key));
         }
@@ -1079,32 +1119,18 @@ fn build_plan(
     })
 }
 
-/// Rejects files whose footer contradicts the add action.
+/// Rejects files whose footer contradicts the add action, by the row-count rule leaves apply
+/// to the same file ([`axon_scan_task::delta::check_file_rows`]).
 fn check_footer(file: &LogFile, footer: &FooterInfo) -> Result<(), PlanError> {
-    let mismatch = |message: String| {
-        Err(PlanError::FileMismatch {
-            path: file.path.clone(),
-            message,
-        })
-    };
-    match (&file.deletion_vector, file.num_records) {
-        // Without a DV, numRecords must be exact.
-        (None, Some(n)) if n != footer.total_rows => {
-            return mismatch(format!(
-                "stats.numRecords is {n} but the footer holds {} rows",
-                footer.total_rows
-            ));
-        }
-        // A DV cannot delete more rows than the file has.
-        (Some(dv), _) if dv.cardinality < 0 || dv.cardinality as u64 > footer.total_rows => {
-            return mismatch(format!(
-                "deletion vector cardinality {} exceeds the footer's {} rows",
-                dv.cardinality, footer.total_rows
-            ));
-        }
-        _ => {}
-    }
-    Ok(())
+    axon_scan_task::delta::check_file_rows(
+        file.num_records,
+        file.deletion_vector.as_ref().map(|dv| dv.cardinality),
+        footer.total_rows,
+    )
+    .map_err(|error| PlanError::FileMismatch {
+        path: file.path.clone(),
+        message: error.to_string(),
+    })
 }
 
 /// The contract version a request needs: 2 for output partitioning or `COUNT(DISTINCT)`.

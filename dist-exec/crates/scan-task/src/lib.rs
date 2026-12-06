@@ -2,6 +2,7 @@
 //!
 //! Schemas carry Delta schema JSON; transforms carry kernel `Expression` JSON;
 //! predicates carry kernel `Predicate` JSON. These values are opaque to this crate.
+pub mod delta;
 pub mod key_hash;
 pub mod location;
 mod v2;
