@@ -805,7 +805,9 @@ async fn top_k_with_offset_matches_the_oracle() {
         spec.fan_in = 2;
         spec.offset = offset;
         spec.limit = limit;
-        spec.sort = Some(small_limits(256 << 10));
+        // Merges keeping offset + k (up to the 3,600 rows) are admitted as top-k: TopK heap
+        // slots, owned keys and rows within the pool.
+        spec.sort = Some(small_limits(1 << 20));
         let (got, _, summary) = order_by(&uri, ALL, spec, scratch.options(), &out)
             .await
             .unwrap();

@@ -296,14 +296,69 @@ async fn measured_heap_stays_within_the_documented_bound() {
     assert_eq!(rows_out, 200_000);
     assert!(metrics.spill_count > 0, "the hot partition spilled");
     top_k_and_merge_fetch(&scratch).await;
+    top_k_heap_capacity(&scratch).await;
+}
+
+/// P1: a top-k's admission counts DataFusion's TopK heap (40-byte entries, capacity growing by
+/// doubling to the next power of two of its rows) and the owned row-format key of every
+/// retained row, not only the rows' payload. M7: 600,000 one-byte (`Int8`) rows, `LIMIT
+/// 600000`, a 24 MiB pool and a 3 MiB buffer: the payload is 1.2 MB, but the heap alone needs
+/// 40 x 2^20 bytes: declined at admission. M8: `LIMIT 100000` of the same rows fits, within the
+/// bound.
+async fn top_k_heap_capacity(scratch: &tempfile::TempDir) {
+    let tiny = vec![field("b", RowTypeV3::Int8)];
+    let run = SortedRunSpecV3 {
+        fields: tiny.clone(),
+        order: vec![asc("b")],
+    };
+    let input = exchange(tiny.clone(), "b", 1);
+    let env = Env::new("m7").await;
+    let parts: Vec<Part> = (0..12i64)
+        .map(|p| {
+            let values: Vec<i8> = (0..50_000i64)
+                .map(|i| (((p * 50_000 + i) * 7919) % 251 - 125) as i8)
+                .collect();
+            let batch = RecordBatch::try_new(
+                run_schema(&run),
+                vec![Arc::new(arrow_array::Int8Array::from(values))],
+            )
+            .unwrap();
+            exchange_part(&input, 0, batch)
+        })
+        .collect();
+    let seal = env.seal_exchange(&input, vec![("t0".into(), parts)]).await;
+    let l = limits(24 << 20, 3 << 20);
+    let envelope = env
+        .sort_envelope(&input, &seal, &["t0"], &run, Some(600_000), l.clone())
+        .await;
+    let (result, metrics, heap) =
+        measure_result("M7 top-k 600,000 x Int8", &env, &envelope, &l, scratch).await;
+    let (kind, message) = result.expect_err("refused at admission");
+    assert_eq!(
+        kind,
+        axon_scan_task::LeafErrorKindV1::LimitExceeded,
+        "{message}"
+    );
+    assert!(
+        message.contains("top-k") && message.contains("heap"),
+        "{message}"
+    );
+    assert_eq!(metrics.peak_pool_bytes, 0, "refused before DataFusion ran");
+    assert!(heap < 8 << 20, "nothing materialized: heap {heap}");
+    let envelope = env
+        .sort_envelope(&input, &seal, &["t0"], &run, Some(100_000), l.clone())
+        .await;
+    let (rows_out, _, _) = measure("M8 top-k 100,000 x Int8", &env, &envelope, &l, scratch).await;
+    assert_eq!(rows_out, 100_000);
 }
 
 /// M4 (O1): a top-k of 24,576 rows with 4 KiB binary payloads under a 128 MiB pool and an 8 MiB
 /// buffer. DataFusion's TopK emits every retained row as one interleaved batch while its inputs
 /// are live (96 MiB of rows twice, outside the pool's charge): refused at admission, typed,
 /// before DataFusion runs, so nothing is materialized. M5: a wide-payload top-k that fits (900
-/// rows) completes within the bound. M6: an intermediate merge keeping 2,000 of eight wide runs
-/// (6,000 rows of 4 KiB) streams its fetch in batches, within the bound.
+/// rows) completes within the bound. M6: an intermediate merge keeping 800 of eight wide runs
+/// (6,000 rows of 4 KiB) streams its fetch in batches, within the bound; keeping 2,000 is
+/// declined at admission (a merge's whole fetch is held to the top-k admission).
 async fn top_k_and_merge_fetch(scratch: &tempfile::TempDir) {
     let wide_fields = vec![
         field("id", RowTypeV3::Int64),
@@ -385,10 +440,12 @@ async fn top_k_and_merge_fetch(scratch: &tempfile::TempDir) {
     let names: Vec<String> = tasks.iter().map(|(n, _)| n.clone()).collect();
     let seal = env.seal_runs(&wide_run, tasks).await;
     let l = limits(16 << 20, 8 << 20);
+    // The whole fetch is held to the top-k admission (fail closed): 2,000 rows of 4 KiB emitted
+    // next to the output path's copy exceed the 8 MiB buffer.
     let envelope = env
         .intermediate_merge_envelope(&wide_run, &seal, &names, Some(2000), l.clone())
         .await;
-    let (rows_out, _, _) = measure(
+    let (result, _, _) = measure_result(
         "M6 merge with fetch 2,000 x 4 KiB",
         &env,
         &envelope,
@@ -396,5 +453,23 @@ async fn top_k_and_merge_fetch(scratch: &tempfile::TempDir) {
         scratch,
     )
     .await;
-    assert_eq!(rows_out, 2000);
+    let (kind, message) = result.expect_err("refused at admission");
+    assert_eq!(
+        kind,
+        axon_scan_task::LeafErrorKindV1::LimitExceeded,
+        "{message}"
+    );
+    assert!(message.contains("a merge keeping"), "{message}");
+    let envelope = env
+        .intermediate_merge_envelope(&wide_run, &seal, &names, Some(800), l.clone())
+        .await;
+    let (rows_out, _, _) = measure(
+        "M6 merge with fetch 800 x 4 KiB",
+        &env,
+        &envelope,
+        &l,
+        scratch,
+    )
+    .await;
+    assert_eq!(rows_out, 800);
 }

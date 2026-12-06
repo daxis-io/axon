@@ -177,6 +177,18 @@ pub enum SortKind {
     Window,
 }
 
+/// The column indices of `order`'s keys in `schema`.
+fn key_indices(schema: &Schema, order: &[SortKeyV3]) -> Result<Vec<usize>, LeafError> {
+    order
+        .iter()
+        .map(|k| {
+            schema
+                .index_of(&k.column)
+                .map_err(|_| invalid(format!("sort key {} is not a column", k.column)))
+        })
+        .collect()
+}
+
 /// What one invocation did. Not part of the contract: executors report it out of band.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SortMetrics {
@@ -681,38 +693,125 @@ fn sort_batch_rows(limits: &SortLimitsV3, widest: u64, batch_rows: u64) -> Resul
     Ok(rows.min(batch_rows))
 }
 
+/// What DataFusion 56's TopK holds per heap slot: a `TopKRow` (its owned key `Vec<u8>`, a
+/// `u32` batch id and a `usize` index; 40 bytes on 64-bit targets). Its `BinaryHeap` grows by
+/// doubling, so a heap of `n` rows has a capacity of up to `n.next_power_of_two()` slots.
+const TOPK_ROW_BYTES: u64 = 40;
+/// What one owned row-format key costs beyond its bytes: it is its own allocation.
+const KEY_ALLOCATION_BYTES: u64 = 16;
+
+/// An upper bound of one key value's arrow-row encoding: a null byte and the value for a
+/// fixed-width type; for a `len`-byte string or binary, arrow-row 60's variable encoding
+/// (8-byte mini blocks then 32-byte blocks, each with a continuation byte) is at most
+/// `len + len / 8 + 40` bytes.
+fn key_value_bound(data_type: &DataType, len: u64) -> u64 {
+    match data_type {
+        DataType::Utf8 | DataType::Binary => len + len / 8 + 40,
+        other => 1 + fixed_value_width(other).unwrap_or(16),
+    }
+}
+
+/// The row-format key width of `keys` (column indices) when they are all fixed-width.
+fn fixed_key_width(schema: &Schema, keys: &[usize]) -> Option<u64> {
+    keys.iter().try_fold(0u64, |width, &k| {
+        let data_type = schema.field(k).data_type();
+        fixed_value_width(data_type)?;
+        Some(width + key_value_bound(data_type, 0))
+    })
+}
+
+/// The widest row-format key of `batch` over `keys` (column indices), bounded per value by
+/// [`key_value_bound`].
+fn widest_key(batch: &RecordBatch, keys: &[usize]) -> u64 {
+    use arrow_array::cast::AsArray as _;
+    let mut fixed = 0u64;
+    let mut offsets: Vec<&[i32]> = Vec::new();
+    for &k in keys {
+        let column = batch.column(k);
+        match column.data_type() {
+            DataType::Utf8 => offsets.push(column.as_string::<i32>().value_offsets()),
+            DataType::Binary => offsets.push(column.as_binary::<i32>().value_offsets()),
+            other => fixed += key_value_bound(other, 0),
+        }
+    }
+    if offsets.is_empty() {
+        return if batch.num_rows() == 0 { 0 } else { fixed };
+    }
+    (0..batch.num_rows())
+        .map(|row| {
+            offsets.iter().fold(fixed, |width, o| {
+                let len = o[row + 1].saturating_sub(o[row]).max(0) as u64;
+                width + key_value_bound(&DataType::Utf8, len)
+            })
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The widest row and row-format key an input was observed with.
+#[derive(Debug, Clone, Copy, Default)]
+struct Widths {
+    row: u64,
+    key: u64,
+}
+
 /// Copies of a top-k's kept rows alive outside the pool when DataFusion's TopK emits them: its
 /// `emit` interleaves every retained row into **one** new batch while the retained input batches
 /// are still alive (their pool charge already released), and the output path holds that batch
 /// while it encodes its slices (each slice charged at the whole batch's memory).
 const TOPK_EMIT_COPIES_OUTSIDE_POOL: u64 = 2;
 
-/// Admits a top-k before DataFusion runs: its `fetch` rows (offset + k, at most its input's) of
-/// up to `widest` bytes
-/// are retained in the pool until they are emitted, then interleaved into one batch next to
-/// the retained inputs and held by the output path while it is encoded
-/// ([`TOPK_EMIT_COPIES_OUTSIDE_POOL`] copies outside the pool, within `max_buffered_bytes`).
-/// A top-k whose rows do not fit is a typed `LimitExceeded` here, never a materialization.
-fn admit_top_k(limits: &SortLimitsV3, fetch: u64, widest: u64) -> Result<(), LeafError> {
-    if widest == 0 {
+/// Admits a top-k (`what`: a sort's TopK, or a merge keeping its fetch) of `rows` rows (offset
+/// + k, at most its input's) before DataFusion runs, so no allocation can exceed the task's
+/// bound before DataFusion's own reservation sees it:
+///
+/// - in the pool: the TopK heap's backing (`TOPK_ROW_BYTES` × the next power of two of `rows`,
+///   allocated by doubling before the heap reserves it), every retained row's owned row-format
+///   key (the widest observed key plus its allocation), the retained rows' payload (the widest
+///   observed row each) and the key converter's scratch rows (one batch of keys);
+/// - outside the pool ([`TOPK_EMIT_COPIES_OUTSIDE_POOL`]): the emitted rows interleaved into
+///   one batch and the output path's copy.
+///
+/// A merge holds far less (it streams its fetch), but is held to the same check: a fetch that
+/// fails it fails closed. A top-k that does not fit is a typed `LimitExceeded`, never a
+/// materialization.
+fn admit_top_k(
+    limits: &SortLimitsV3,
+    what: &str,
+    rows: u64,
+    widths: Widths,
+    batch_rows: u64,
+) -> Result<(), LeafError> {
+    if rows == 0 || widths.row == 0 {
         return Ok(());
     }
-    let rows = fetch.saturating_mul(widest);
-    if rows > limits.max_pool_bytes {
+    let slots = rows.checked_next_power_of_two().unwrap_or(u64::MAX);
+    let heap = slots.saturating_mul(TOPK_ROW_BYTES);
+    let keys = rows.saturating_mul(widths.key.saturating_add(KEY_ALLOCATION_BYTES));
+    let payload = rows.saturating_mul(widths.row);
+    let scratch = batch_rows.saturating_mul(widths.key);
+    let pool = heap
+        .saturating_add(keys)
+        .saturating_add(payload)
+        .saturating_add(scratch);
+    if pool > limits.max_pool_bytes {
         return Err(limit(format!(
-            "declined at admission: a top-k of {fetch} rows (offset + k) of up to {widest} \
-             bytes retains {rows} bytes, over max_pool_bytes {}",
-            limits.max_pool_bytes
+            "declined at admission: {what} keeping {rows} rows (offset + k) needs {pool} bytes \
+             of the pool: the TopK heap {heap} ({slots} slots of {TOPK_ROW_BYTES} bytes), \
+             owned row-format keys {keys} (up to {} bytes each), retained rows {payload} (up \
+             to {} bytes each) and key scratch {scratch}, over max_pool_bytes {} (lower \
+             offset + k or raise the pool)",
+            widths.key, widths.row, limits.max_pool_bytes
         )));
     }
-    let outside = rows.saturating_mul(TOPK_EMIT_COPIES_OUTSIDE_POOL);
+    let outside = payload.saturating_mul(TOPK_EMIT_COPIES_OUTSIDE_POOL);
     if outside > limits.max_buffered_bytes {
         return Err(limit(format!(
-            "declined at admission: a top-k of {fetch} rows (offset + k) of up to {widest} \
-             bytes emits them as one {rows}-byte batch next to its retained inputs, and with \
-             the output path's copy holds {outside} bytes outside the pool, over \
+            "declined at admission: {what} keeping {rows} rows (offset + k) of up to {} bytes \
+             emits them as one {payload}-byte batch next to its retained inputs, and with the \
+             output path's copy holds {outside} bytes outside the pool, over \
              max_buffered_bytes {} (lower offset + k or raise the buffer)",
-            limits.max_buffered_bytes
+            widths.row, limits.max_buffered_bytes
         )));
     }
     Ok(())
@@ -869,38 +968,41 @@ impl Sorter<'_> {
         Ok(())
     }
 
-    /// The widest row of an exchange input's parts (of `tasks`): its schema's fixed width when
-    /// every column is fixed-width (no part read; 0 when the walk finds no part), otherwise a
-    /// first pass reading and verifying every part.
+    /// The widest row and row-format key (over `keys`, column indices) of an exchange input's
+    /// parts (of `tasks`): the schema's fixed widths when every column is fixed-width (no part
+    /// read; 0 when the walk finds no part), otherwise a first pass reading and verifying every
+    /// part, which also counts the rows.
     async fn widest_exchange(
         &self,
         spec: &RowExchangeSpecV3,
         sealed: &Sealed<'_>,
         tasks: Option<&HashSet<String>>,
+        keys: &[usize],
         held: &Held,
-    ) -> Result<(u64, Option<u64>), LeafError> {
+    ) -> Result<(Widths, Option<u64>), LeafError> {
         let schema = exchange_schema(spec);
         let fixed = fixed_row_width(&schema);
         let mut reader = ExchangeReader::new(spec, sealed, tasks, held);
-        let mut widest = 0u64;
+        let mut widths = Widths::default();
         let mut rows = 0u64;
         while let Some(part) = reader.next(self).await? {
             match fixed {
                 Some(fixed) => {
                     // A fixed-width row: one part proves the input has rows.
-                    widest = fixed;
                     drop(part);
-                    return Ok((widest, None));
+                    let key = fixed_key_width(&schema, keys).unwrap_or(fixed);
+                    return Ok((Widths { row: fixed, key }, None));
                 }
                 None => {
                     rows = rows.saturating_add(part.rows);
                     for batch in &part.batches {
-                        widest = widest.max(widest_row(batch));
+                        widths.row = widths.row.max(widest_row(batch));
+                        widths.key = widths.key.max(widest_key(batch, keys));
                     }
                 }
             }
         }
-        Ok((widest, Some(rows)))
+        Ok((widths, Some(rows)))
     }
 
     /// The rows of an exchange input's parts (of `tasks`) from its verified manifests alone (no
@@ -1028,9 +1130,11 @@ impl Sorter<'_> {
             }
         }
         let schema = exchange_schema(&spec.input);
-        let (widest, rows_read) = self
-            .widest_exchange(&spec.input, &sealed, Some(&tasks), held)
+        let keys = key_indices(&schema, &spec.run.order)?;
+        let (widths, rows_read) = self
+            .widest_exchange(&spec.input, &sealed, Some(&tasks), &keys, held)
             .await?;
+        let widest = widths.row;
         let batch_rows = output_batch_rows(&self.limits, schema.fields().len() as u64, widest)?;
         let batch_rows = sort_batch_rows(&self.limits, widest, batch_rows)?;
         metrics.batch_rows = batch_rows;
@@ -1041,7 +1145,7 @@ impl Sorter<'_> {
                 Some(rows) => rows,
                 None => self.exchange_rows(&sealed, Some(&tasks), held).await?,
             };
-            admit_top_k(&self.limits, fetch.min(rows), widest)?;
+            admit_top_k(&self.limits, "a top-k", fetch.min(rows), widths, batch_rows)?;
         }
         let (context, pool) = self.context(batch_rows)?;
         let (tx, rx) = mpsc::channel(CHANNEL_BATCHES);
@@ -1124,29 +1228,47 @@ impl Sorter<'_> {
         let result = async {
             // The batch size from the widest row of every run (a first pass when a column is
             // variable-width).
-            let mut widest = 0u64;
+            let keys = key_indices(&schema, &run_spec.order)?;
+            let mut widths = Widths::default();
             let fixed = fixed_row_width(&schema);
             for (name, parts) in spec.runs.iter().zip(&collected.runs) {
                 if parts.is_empty() {
                     continue;
                 }
                 if let Some(fixed) = fixed {
-                    widest = fixed;
+                    widths = Widths {
+                        row: fixed,
+                        key: fixed_key_width(&schema, &keys).unwrap_or(fixed),
+                    };
                     continue;
                 }
                 let mut reader = RunReader::new(name.clone(), run_spec, &sealed, parts, held)?;
                 while let Some(part) = reader.next(self).await? {
                     for batch in &part.batches {
-                        widest = widest.max(widest_row(batch));
+                        widths.row = widths.row.max(widest_row(batch));
+                        widths.key = widths.key.max(widest_key(batch, &keys));
                     }
                 }
             }
+            let widest = widths.row;
             let batch_rows = output_batch_rows(&self.limits, schema.fields().len() as u64, widest)?;
             // Each cursor's batch (and its sort keys in row format) shares the pool with the
             // other cursors and the output batch: the merge holds fan-in x one cursor batch.
             let batch_rows = merge_batch_rows(&self.limits, fan_in, widest, batch_rows)?;
             metrics.batch_rows = batch_rows;
             metrics.widest_row = widest;
+            if let Some(fetch) = spec.fetch {
+                // The whole fetch (offset + k, at most the runs' rows) is held to the top-k
+                // admission: fail closed.
+                let rows: u64 = collected
+                    .runs
+                    .iter()
+                    .flatten()
+                    .map(|p| p.entry().rows)
+                    .sum();
+                let keep = fetch.saturating_add(spec.offset).min(rows);
+                admit_top_k(&self.limits, "a merge", keep, widths, batch_rows)?;
+            }
             let (context, pool) = self.context(batch_rows)?;
             let ordering =
                 lex_ordering(&schema, &[], &run_spec.order).map_err(|e| datafusion_error(&e))?;
@@ -1224,8 +1346,8 @@ impl Sorter<'_> {
             &spec.input.partitioning(),
         )?;
         let schema = exchange_schema(&spec.input);
-        let (widest, _) = self
-            .widest_exchange(&spec.input, &sealed, None, held)
+        let (Widths { row: widest, .. }, _) = self
+            .widest_exchange(&spec.input, &sealed, None, &[], held)
             .await?;
         // An output row is the input row plus its row number (8 bytes and a validity byte).
         let out_widest = if widest == 0 { 0 } else { widest + 9 };
