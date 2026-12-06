@@ -1943,11 +1943,23 @@ async fn top_k_cuts_tie_groups_that_span_runs() {
         assert_eq!(counts(&ours), counts(&theirs), "boundary-key counts");
         let first = ours.first().unwrap().0;
         let last = ours.last().unwrap().0;
+        // Every returned row consumes one occurrence of its own in the original group (a
+        // multiset): a duplicated payload cannot stand in for a missing one.
+        let mut remaining: BTreeMap<(Option<i32>, &String), usize> = BTreeMap::new();
+        for (g, payloads) in &original {
+            for payload in payloads {
+                *remaining.entry((*g, payload)).or_insert(0) += 1;
+            }
+        }
         for (g, payload) in &ours {
+            let left = remaining
+                .get_mut(&(*g, payload))
+                .unwrap_or_else(|| panic!("{payload} is not in its original group {g:?}"));
             assert!(
-                original[g].contains(payload),
-                "{payload} is not in its original group {g:?}"
+                *left > 0,
+                "{payload} returned more often than group {g:?} holds it"
             );
+            *left -= 1;
         }
         // Whole groups (not cut) are identical multisets.
         for g in counts(&ours).keys().filter(|g| **g != first && **g != last) {
