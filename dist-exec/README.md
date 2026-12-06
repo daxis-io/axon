@@ -114,7 +114,7 @@ Each transition commits in one store operation on an object that closing fences 
 
 - At most one winner per task. A winner is frozen only after its receipt, page chain and every part are verified.
 - A seal is exactly the planned tasks' frozen winners. An existing seal is endorsed only if it equals the rebuilt one.
-- Closing is two-phase. The terminal decision (publish vs cancel vs deadline) is one atomic CAS. While closing, an in-flight accept or seal may land but can never be published, and later calls return each task's and stage's decided outcome. Once `cancel` or `expire_deadline` returns, nothing commits. Only a `Published` execution's seal is externally visible output.
+- Closing is two-phase. The terminal decision (publish vs cancel vs deadline) is one atomic CAS. While closing, an in-flight accept or seal may land but can never be published, and later calls return each task's and stage's decided outcome. Once `cancel` or `expire_deadline` returns, nothing commits. Only a `Published` execution's seal is externally visible output, read through the execution record's exact `Published { stage_id, seal }` (`SealedInput::open_published`). An accept or seal that only becomes eligible after the decision never commits.
 - Only a verified seal is published.
 - Deadlines are checked at each commit with a clock-skew allowance.
 - A lost acknowledgement is resolved by reading back, never by overwriting. A fence grant is claimed only if its own unique grant id landed.

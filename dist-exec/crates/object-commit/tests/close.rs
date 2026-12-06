@@ -435,3 +435,318 @@ fn publish_compares_canonical_seal_bytes() {
         );
     });
 }
+
+// Round 3: a call whose checks complete only after the terminal decision takes the settled
+// outcome path; a request delivered during closing is classified by the settled record.
+
+#[test]
+fn a_superseded_receipt_delivered_during_closing_gets_the_settled_outcome() {
+    let (clock, store) = mem();
+    let root = root();
+    block_on(async {
+        setup(&store, &root, &clock, "e", &[("t", None)]).await;
+        let c0 = coord(&store, &root, &clock, "setup2");
+        let id1 = c0
+            .begin_attempt("e", "s", "t")
+            .await
+            .unwrap()
+            .identity("inv-a");
+        let r1 = write(&store, &root, &id1, &[(0, "a", "f1")]).await;
+        let id2 = c0
+            .begin_attempt("e", "s", "t")
+            .await
+            .unwrap()
+            .identity("inv-b");
+        let r2 = write(&store, &root, &id2, &[(0, "a", "f2")]).await;
+        // The fence-2 accept passed its checks and waits at its winner CAS; the cancel has
+        // decided and waits before fencing t.
+        let pa = Pause::new(&store, "put_if_match", "/t/_fence.json", 0);
+        let pc = Pause::new(&store, "get", "/t/_fence.json", 0);
+        let (a, (c, (first, again))) =
+            join(coord(&pa, &root, &clock, "a").accept(&id2, &r2), async {
+                pa.gate.reached().await;
+                join(coord(&pc, &root, &clock, "c").cancel("e", "user"), async {
+                    pc.gate.reached().await;
+                    let fresh = coord(&store, &root, &clock, "b");
+                    let first = fresh.accept(&id1, &r1).await;
+                    pa.gate.release();
+                    settle().await;
+                    let again = fresh.accept(&id1, &r1).await;
+                    pc.gate.release();
+                    (first, again)
+                })
+                .await
+            })
+            .await;
+        assert!(
+            matches!(first, Err(CoordError::TaskClosed(ClosureV3::Cancelled))),
+            "a request during closing gets the settled outcome, not a fence verdict: {first:?}"
+        );
+        assert!(
+            matches!(a, Err(CoordError::TaskClosed(ClosureV3::Cancelled))),
+            "the in-flight accept lost to the settled outcome: {a:?}"
+        );
+        assert_eq!(
+            first, again,
+            "the identical request must get the same outcome"
+        );
+        assert!(matches!(
+            c.unwrap().state,
+            ExecutionStateV3::Cancelled { fenced: true, .. }
+        ));
+        let record = coord(&store, &root, &clock, "check")
+            .task_record("e", "s", "t")
+            .await
+            .unwrap();
+        assert!(
+            record.winner.is_none() && record.closed.is_some(),
+            "{record:?}"
+        );
+    });
+}
+
+#[test]
+fn a_superseded_receipt_after_another_stage_publishes_gets_the_settled_outcome() {
+    let (clock, store) = mem();
+    let root = root();
+    block_on(async {
+        let c = coord(&store, &root, &clock, "a");
+        c.start_execution("e", axon_object_commit::conformance::PLAN, DEADLINE)
+            .await
+            .unwrap();
+        c.register_stage(&plan(&root, "e", "s", &[("t", None)]))
+            .await
+            .unwrap();
+        c.register_stage(&plan(&root, "e", "s2", &[("u", None)]))
+            .await
+            .unwrap();
+        let mut u1 = c
+            .begin_attempt("e", "s2", "u")
+            .await
+            .unwrap()
+            .identity("inv-a");
+        u1.stage_id = "s2".into();
+        let ru1 = write(&store, &root, &u1, &[(0, "a", "u1")]).await;
+        c.begin_attempt("e", "s2", "u").await.unwrap();
+        let t = c
+            .begin_attempt("e", "s", "t")
+            .await
+            .unwrap()
+            .identity("inv");
+        let rt = write(&store, &root, &t, &[(0, "a", "t")]).await;
+        c.accept(&t, &rt).await.unwrap();
+        let seal = c.seal_stage("e", "s").await.unwrap();
+        c.publish("e", "s", &seal).await.unwrap();
+        let first = c.accept(&u1, &ru1).await;
+        let again = c.accept(&u1, &ru1).await;
+        assert!(
+            matches!(
+                first,
+                Err(CoordError::TaskClosed(ClosureV3::ExecutionPublished))
+            ),
+            "{first:?}"
+        );
+        assert_eq!(first, again);
+        assert!(c
+            .task_record("e", "s2", "u")
+            .await
+            .unwrap()
+            .closed
+            .is_some());
+    });
+}
+
+#[test]
+fn a_seal_that_becomes_complete_only_after_the_decision_is_not_created() {
+    // The last task's accept waits at its winner CAS; the seal has read Running and waits before
+    // gathering winners; the cancel decides and waits before fencing. The accept lands (it passed
+    // its checks first), but the seal only became eligible after the decision: no seal.
+    let (clock, store) = mem();
+    let root = root();
+    block_on(async {
+        setup(&store, &root, &clock, "e", &[("t", None), ("u", None)]).await;
+        let c0 = coord(&store, &root, &clock, "setup2");
+        let t = c0
+            .begin_attempt("e", "s", "t")
+            .await
+            .unwrap()
+            .identity("inv");
+        let rt = write(&store, &root, &t, &[(0, "a", "t")]).await;
+        c0.accept(&t, &rt).await.unwrap();
+        let u = c0
+            .begin_attempt("e", "s", "u")
+            .await
+            .unwrap()
+            .identity("inv");
+        let ru = write(&store, &root, &u, &[(1, "a", "u")]).await;
+        let pa = Pause::new(&store, "put_if_match", "/u/_fence.json", 0);
+        let ps = Pause::new(&store, "get", "_stage.json", 0);
+        let pc = Pause::new(&store, "get", "_stage.json", 0);
+        let (a, (s, c)) = join(coord(&pa, &root, &clock, "a").accept(&u, &ru), async {
+            pa.gate.reached().await;
+            join(coord(&ps, &root, &clock, "s").seal_stage("e", "s"), async {
+                ps.gate.reached().await;
+                let (c, ()) = join(coord(&pc, &root, &clock, "c").cancel("e", "user"), async {
+                    pc.gate.reached().await;
+                    pa.gate.release();
+                    settle().await;
+                    ps.gate.release();
+                    settle().await;
+                    pc.gate.release();
+                })
+                .await;
+                c
+            })
+            .await
+        })
+        .await;
+        assert!(
+            a.is_ok(),
+            "the accept passed its checks before the decision: {a:?}"
+        );
+        assert!(
+            matches!(s, Err(CoordError::StageClosed(ClosureV3::Cancelled))),
+            "a seal eligible only after the decision must not be created: {s:?}"
+        );
+        assert!(matches!(
+            c.unwrap().state,
+            ExecutionStateV3::Cancelled { fenced: true, .. }
+        ));
+        let key = root.stage_seal("e", "s").unwrap().object_key;
+        let outcome = store.peek(&key).unwrap();
+        assert!(
+            StageClosedV3::from_json(std::str::from_utf8(&outcome).unwrap()).is_ok(),
+            "the outcome must be the closure tombstone"
+        );
+    });
+}
+
+#[test]
+fn an_accept_whose_checks_end_after_the_decision_does_not_land() {
+    // The accept read Running and is verifying the attempt when the cancel decides.
+    let (clock, store) = mem();
+    let root = root();
+    block_on(async {
+        setup(&store, &root, &clock, "e", &[("t", None)]).await;
+        let c0 = coord(&store, &root, &clock, "setup2");
+        let t = c0
+            .begin_attempt("e", "s", "t")
+            .await
+            .unwrap()
+            .identity("inv");
+        let rt = write(&store, &root, &t, &[(0, "a", "t")]).await;
+        let pa = Pause::new(&store, "get", "_receipt.json", 0);
+        let pc = Pause::new(&store, "get", "_stage.json", 0);
+        let (a, c) = join(coord(&pa, &root, &clock, "a").accept(&t, &rt), async {
+            pa.gate.reached().await;
+            let (c, ()) = join(coord(&pc, &root, &clock, "c").cancel("e", "user"), async {
+                pc.gate.reached().await;
+                pa.gate.release();
+                settle().await;
+                pc.gate.release();
+            })
+            .await;
+            c
+        })
+        .await;
+        assert!(
+            matches!(a, Err(CoordError::TaskClosed(ClosureV3::Cancelled))),
+            "an accept still verifying at the decision must take the settled outcome: {a:?}"
+        );
+        assert!(c.is_ok());
+        let record = coord(&store, &root, &clock, "check")
+            .task_record("e", "s", "t")
+            .await
+            .unwrap();
+        assert!(
+            record.winner.is_none() && record.closed.is_some(),
+            "{record:?}"
+        );
+    });
+}
+
+#[test]
+fn concurrent_identical_publishes_both_succeed() {
+    // One publish is paused at its second read of the execution record while an identical one
+    // completes; the first must still report success for the exact same seal.
+    let (clock, store) = mem();
+    let root = root();
+    block_on(async {
+        setup(&store, &root, &clock, "e", &[("t", None)]).await;
+        let c = coord(&store, &root, &clock, "a");
+        let t = c
+            .begin_attempt("e", "s", "t")
+            .await
+            .unwrap()
+            .identity("inv");
+        let rt = write(&store, &root, &t, &[(0, "a", "t")]).await;
+        c.accept(&t, &rt).await.unwrap();
+        let seal = c.seal_stage("e", "s").await.unwrap();
+        let paused = Pause::new(&store, "get", "_execution.json", 1);
+        let (first, second) = join(
+            coord(&paused, &root, &clock, "p1").publish("e", "s", &seal),
+            async {
+                paused.gate.reached().await;
+                let second = c.publish("e", "s", &seal).await;
+                paused.gate.release();
+                second
+            },
+        )
+        .await;
+        assert!(second.is_ok(), "{second:?}");
+        assert!(
+            first.is_ok(),
+            "an identical concurrent publish failed: {first:?}"
+        );
+    });
+}
+
+#[test]
+fn published_results_are_read_only_through_the_execution_record() {
+    let (clock, store) = mem();
+    let root = root();
+    let plan_digest = axon_object_commit::conformance::PLAN;
+    let fingerprint = axon_object_commit::conformance::schema("a");
+    block_on(async {
+        setup(&store, &root, &clock, "e", &[("t", None)]).await;
+        let c = coord(&store, &root, &clock, "a");
+        let t = c
+            .begin_attempt("e", "s", "t")
+            .await
+            .unwrap()
+            .identity("inv");
+        let rt = write(&store, &root, &t, &[(0, "a", "row")]).await;
+        c.accept(&t, &rt).await.unwrap();
+        let seal = c.seal_stage("e", "s").await.unwrap();
+        let open =
+            || SealedInput::open_published(&store, &root, "e", plan_digest, &fingerprint, 0, &root);
+        // Sealed but not published: not a result.
+        assert!(matches!(open().await, Err(VerifyError::NotPublished(_))));
+        c.publish("e", "s", &seal).await.unwrap();
+        let reader = open().await.unwrap();
+        assert_eq!(reader.seal().stage_id, "s");
+        let part = reader.parts().next().await.unwrap().unwrap();
+        let bytes = reader
+            .read_part(&part, &axon_object_commit::conformance::LineInspector)
+            .await
+            .unwrap();
+        assert_eq!(axon_object_commit::conformance::payload(&bytes), "row");
+        assert!(matches!(
+            SealedInput::open_published(&store, &root, "e", plan_digest, &"0".repeat(64), 0, &root)
+                .await,
+            Err(VerifyError::SchemaMismatch { .. })
+        ));
+        // A cancelled execution has no result, even with a stage sealed while closing.
+        let (clock2, store2) = mem();
+        setup(&store2, &root, &clock2, "e", &[("t", None)]).await;
+        coord(&store2, &root, &clock2, "x")
+            .cancel("e", "user")
+            .await
+            .unwrap();
+        assert!(matches!(
+            SealedInput::open_published(&store2, &root, "e", plan_digest, &fingerprint, 0, &root)
+                .await,
+            Err(VerifyError::NotPublished(_))
+        ));
+    });
+}

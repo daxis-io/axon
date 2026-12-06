@@ -504,6 +504,7 @@ dependencies = [
  "axon-scan-task",
  "bytes",
  "futures",
+ "getrandom 0.3.4",
  "object_store",
  "reqwest",
  "serde",

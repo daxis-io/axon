@@ -663,11 +663,24 @@ impl Checker<'_> {
         // Monotone task records: fences never decrease, a grant id is never reused for another
         // fence, and a winner or a closure, once written, never changes or disappears.
         let mut last: BTreeMap<&str, TaskFenceRecordV3> = BTreeMap::new();
+        // Every grant id ever seen per task, with the one fence it granted (catches A, B, A).
+        let mut grants: BTreeMap<&str, BTreeMap<String, u64>> = BTreeMap::new();
         for (k, b) in self.writes {
             if !k.ends_with("/_fence.json") {
                 continue;
             }
             let record = TaskFenceRecordV3::from_json(std::str::from_utf8(b).unwrap()).unwrap();
+            if let Some(grant) = &record.grant_id {
+                let fence = *grants
+                    .entry(k.as_str())
+                    .or_default()
+                    .entry(grant.clone())
+                    .or_insert(record.fence);
+                assert_eq!(
+                    fence, record.fence,
+                    "seed {seed}: grant {grant} reused at another fence on {k}"
+                );
+            }
             if let Some(previous) = last.get(k.as_str()) {
                 assert!(
                     record.fence >= previous.fence,

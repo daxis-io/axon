@@ -208,22 +208,26 @@ impl CommitStore for ObjectStoreCommitStore {
     }
 }
 
-/// A process-incarnation-unique coordinator instance id: 128 bits from the standard library's
-/// OS-seeded hasher keys, mixed with the process id and the wall clock, as 32 hex digits. Use it
-/// as `CoordinatorOptions::new(random_instance_id())`.
+/// A process-incarnation-unique coordinator instance id: 16 bytes from the operating system's
+/// random number generator (`getrandom`), as 32 hex digits. Use it as
+/// `CoordinatorOptions::new(random_instance_id())`. If the OS generator is unavailable it falls
+/// back to the standard library's OS-seeded hasher keys mixed with the process id and the wall
+/// clock (still per-process random, but not a direct OS draw).
 pub fn random_instance_id() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let mut words = [0u64; 2];
-    for (i, word) in words.iter_mut().enumerate() {
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_usize(i);
-        hasher.write_u128(nanos);
-        hasher.write_u32(std::process::id());
-        *word = hasher.finish();
+    let mut bytes = [0u8; 16];
+    if getrandom::fill(&mut bytes).is_err() {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        for (i, chunk) in bytes.chunks_mut(8).enumerate() {
+            let mut hasher = RandomState::new().build_hasher();
+            hasher.write_usize(i);
+            hasher.write_u128(nanos);
+            hasher.write_u32(std::process::id());
+            chunk.copy_from_slice(&hasher.finish().to_le_bytes());
+        }
     }
-    format!("{:016x}{:016x}", words[0], words[1])
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
