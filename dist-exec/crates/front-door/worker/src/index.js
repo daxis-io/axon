@@ -35,32 +35,108 @@ import {
   validExecutionId,
 } from "./lib.js";
 
-// Forwards `request` to the process behind a Containers class: the container's port when the
-// runtime provides one (hosted), else a loopback stub target (local dry run only).
-async function forwardToContainer(ctx, env, request, { port, stubUrl, path, startEnv }) {
-  const init = {
-    method: request.method,
-    headers: request.headers,
-    body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
-  };
-  if (ctx && ctx.container) {
-    // Hosted Cloudflare Containers. Not exercised in this PR.
-    if (!ctx.container.running) {
-      ctx.container.start({ env: startEnv(env), enableInternet: true });
+// A Containers class's process: hosted, the container's port (started on first use with the
+// deployment's settings; it sleeps after CONTAINER_IDLE_TIMEOUT_MS of inactivity
+// (setInactivityTimeout), and an alarm destroys it if it is still running with nothing in flight,
+// so idle instances scale to zero); locally, a loopback stub target. The hosted path is not
+// exercised in this PR.
+class ContainerProcess {
+  constructor(ctx, env, { port, stubUrl, entrypoint, startEnv }) {
+    this.ctx = ctx;
+    this.env = env;
+    this.port = port;
+    this.stubUrl = stubUrl;
+    this.entrypoint = entrypoint;
+    this.startEnv = startEnv;
+    this.inflight = 0;
+  }
+
+  idleTimeoutMs() {
+    const ms = Number.parseInt(this.env.CONTAINER_IDLE_TIMEOUT_MS ?? "60000", 10);
+    return Number.isSafeInteger(ms) && ms > 0 && ms <= 6 * 3600 * 1000 ? ms : 60000;
+  }
+
+  async forward(request, path) {
+    const init = {
+      method: request.method,
+      headers: request.headers,
+      body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
+    };
+    const container = this.ctx && this.ctx.container;
+    if (container) {
+      if (!container.running) {
+        container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
+        // Sleep after this long without activity (the documented inactivity timeout).
+        if (typeof container.setInactivityTimeout === "function") {
+          await container.setInactivityTimeout(this.idleTimeoutMs());
+        }
+      }
+      this.inflight++;
+      try {
+        return await container.getTcpPort(this.port).fetch(`http://container${path}`, init);
+      } finally {
+        this.inflight--;
+        await this.ctx.storage.setAlarm(Date.now() + this.idleTimeoutMs());
+      }
     }
-    return ctx.container.getTcpPort(port).fetch(`http://container${path}`, init);
+    if (this.env.LOCAL_CONTAINER_STUBS !== "1" || !this.stubUrl || !isLoopback(this.stubUrl)) {
+      return refuse(503, "container_unavailable");
+    }
+    return fetch(`${this.stubUrl.replace(/\/$/, "")}${path}`, init);
   }
-  if (env.LOCAL_CONTAINER_STUBS !== "1" || !stubUrl || !isLoopback(stubUrl)) {
-    return refuse(503, "container_unavailable");
+
+  // The idle alarm: stop the container when nothing is in flight, else look again later.
+  async alarm() {
+    const container = this.ctx && this.ctx.container;
+    if (!container || !container.running) return;
+    if (this.inflight > 0) {
+      await this.ctx.storage.setAlarm(Date.now() + this.idleTimeoutMs());
+      return;
+    }
+    await container.destroy();
   }
-  return fetch(`${stubUrl.replace(/\/$/, "")}${path}`, init);
+}
+
+// Store settings shared by both containers: read-only fixtures keys, exchange keys, control keys.
+function storeEnv(env) {
+  return {
+    OUTPUT_URI_PREFIX: env.OUTPUT_URI_PREFIX,
+    CONTROL_BUCKET: env.CONTROL_BUCKET,
+    AWS_ENDPOINT: env.TABLES_S3_ENDPOINT,
+    AWS_REGION: "auto",
+    AWS_ACCESS_KEY_ID: env.TABLES_READ_ACCESS_KEY_ID,
+    AWS_SECRET_ACCESS_KEY: env.TABLES_READ_SECRET_ACCESS_KEY,
+    OUTPUT_AWS_ENDPOINT: env.OUTPUT_S3_ENDPOINT,
+    OUTPUT_AWS_REGION: "auto",
+    OUTPUT_AWS_ACCESS_KEY_ID: env.OUTPUT_ACCESS_KEY_ID,
+    OUTPUT_AWS_SECRET_ACCESS_KEY: env.OUTPUT_SECRET_ACCESS_KEY,
+    CONTROL_AWS_ACCESS_KEY_ID: env.CONTROL_ACCESS_KEY_ID,
+    CONTROL_AWS_SECRET_ACCESS_KEY: env.CONTROL_SECRET_ACCESS_KEY,
+  };
 }
 
 // The coordinator process: `axon-front-door serve` (hosted: a container started with the
-// deployment's secrets; local: COORDINATOR_URL).
+// deployment's secrets and every hosted guard; local: COORDINATOR_URL).
 export class CoordinatorContainer {
   constructor(ctx, env) {
-    this.ctx = ctx;
+    this.process = new ContainerProcess(ctx, env, {
+      port: 8090,
+      stubUrl: env.COORDINATOR_URL,
+      entrypoint: (env) => [
+        "axon-front-door", "serve", "--allow-hosted", "--hosted-target", "cloudflare",
+        "--spend-cap-usd", env.SPEND_CAP_USD ?? "50", "--stop-owner", env.STOP_OWNER ?? "",
+        "--bucket-allowlist", "axon-dist-bench-fixtures,axon-dist-bench-exchange,axon-dist-bench-control",
+      ],
+      startEnv: (env) => ({
+        ...storeEnv(env),
+        COORDINATOR_SECRET: env.COORDINATOR_SECRET,
+        LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
+        CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID,
+        TABLES: env.TABLES_CATALOG,
+        LEAF_ENDPOINTS: env.LEAF_ENDPOINTS,
+        NATIVE_ENDPOINTS: env.NATIVE_ENDPOINTS,
+      }),
+    });
     this.env = env;
   }
 
@@ -68,28 +144,11 @@ export class CoordinatorContainer {
     if (!authorized(request, this.env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
       return refuse(401, "unauthorized");
     }
-    const url = new URL(request.url);
-    return forwardToContainer(this.ctx, this.env, request, {
-      port: 8090,
-      stubUrl: this.env.COORDINATOR_URL,
-      path: url.pathname,
-      startEnv: (env) => ({
-        COORDINATOR_SECRET: env.COORDINATOR_SECRET,
-        LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
-        TABLES: env.TABLES_CATALOG,
-        OUTPUT_URI_PREFIX: env.OUTPUT_URI_PREFIX,
-        LEAF_ENDPOINTS: env.LEAF_ENDPOINTS,
-        NATIVE_ENDPOINTS: env.NATIVE_ENDPOINTS,
-        AWS_ENDPOINT: env.TABLES_S3_ENDPOINT,
-        AWS_REGION: "auto",
-        AWS_ACCESS_KEY_ID: env.TABLES_READ_ACCESS_KEY_ID,
-        AWS_SECRET_ACCESS_KEY: env.TABLES_READ_SECRET_ACCESS_KEY,
-        OUTPUT_AWS_ENDPOINT: env.OUTPUT_S3_ENDPOINT,
-        OUTPUT_AWS_REGION: "auto",
-        OUTPUT_AWS_ACCESS_KEY_ID: env.OUTPUT_ACCESS_KEY_ID,
-        OUTPUT_AWS_SECRET_ACCESS_KEY: env.OUTPUT_SECRET_ACCESS_KEY,
-      }),
-    });
+    return this.process.forward(request, new URL(request.url).pathname);
+  }
+
+  async alarm() {
+    return this.process.alarm();
   }
 }
 
@@ -97,7 +156,18 @@ export class CoordinatorContainer {
 // NATIVE_EXECUTOR_URL). The Worker strips the `/native` prefix.
 export class NativeExecutor {
   constructor(ctx, env) {
-    this.ctx = ctx;
+    this.process = new ContainerProcess(ctx, env, {
+      port: 8080,
+      stubUrl: env.NATIVE_EXECUTOR_URL,
+      entrypoint: () => ["axon-native-executor"],
+      startEnv: (env) => ({
+        ...storeEnv(env),
+        LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
+        TABLE_URI_PREFIX: env.TABLE_URI_PREFIX,
+        MAX_CONCURRENT_SCANS: env.NATIVE_MAX_CONCURRENT_SCANS ?? "2",
+        MAX_QUEUED_TASKS: env.NATIVE_MAX_QUEUED_TASKS ?? "4",
+      }),
+    });
     this.env = env;
   }
 
@@ -106,26 +176,11 @@ export class NativeExecutor {
     if (url.pathname !== "/healthz" && !authorized(request, this.env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
       return refuse(401, "unauthorized");
     }
-    return forwardToContainer(this.ctx, this.env, request, {
-      port: 8080,
-      stubUrl: this.env.NATIVE_EXECUTOR_URL,
-      path: url.pathname,
-      startEnv: (env) => ({
-        LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
-        TABLE_URI_PREFIX: env.TABLE_URI_PREFIX,
-        OUTPUT_URI_PREFIX: env.OUTPUT_URI_PREFIX,
-        AWS_ENDPOINT: env.TABLES_S3_ENDPOINT,
-        AWS_REGION: "auto",
-        AWS_ACCESS_KEY_ID: env.TABLES_READ_ACCESS_KEY_ID,
-        AWS_SECRET_ACCESS_KEY: env.TABLES_READ_SECRET_ACCESS_KEY,
-        OUTPUT_AWS_ENDPOINT: env.OUTPUT_S3_ENDPOINT,
-        OUTPUT_AWS_REGION: "auto",
-        OUTPUT_AWS_ACCESS_KEY_ID: env.OUTPUT_ACCESS_KEY_ID,
-        OUTPUT_AWS_SECRET_ACCESS_KEY: env.OUTPUT_SECRET_ACCESS_KEY,
-        MAX_CONCURRENT_SCANS: env.NATIVE_MAX_CONCURRENT_SCANS ?? "2",
-        MAX_QUEUED_TASKS: env.NATIVE_MAX_QUEUED_TASKS ?? "4",
-      }),
-    });
+    return this.process.forward(request, url.pathname);
+  }
+
+  async alarm() {
+    return this.process.alarm();
   }
 }
 

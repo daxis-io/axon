@@ -78,6 +78,20 @@ pub fn output_reach(env: Lookup<'_>, reach: &mut Reach) -> Result<OutputRootV3, 
             endpoint.as_deref().unwrap_or("AWS S3")
         )));
     }
+    if let Some(control) = var(env, "CONTROL_BUCKET") {
+        let local = var(env, "ENABLE_TEST_LOCAL_STORE").as_deref() == Some("1")
+            && var(env, "CONTROL_LOCAL_STORE_ROOT").is_some();
+        let endpoint = var(env, "CONTROL_AWS_ENDPOINT").or(endpoint);
+        if !local && !endpoint.as_deref().is_some_and(is_loopback_url) {
+            reach.hosted.push(redact(&format!(
+                "control store {control} at {}",
+                endpoint.as_deref().unwrap_or("AWS S3")
+            )));
+        }
+        if !reach.buckets.contains(&control) {
+            reach.buckets.push(control);
+        }
+    }
     Ok(root)
 }
 
@@ -93,7 +107,7 @@ fn output_store(env: Lookup<'_>, root: &OutputRootV3) -> Result<Arc<dyn CommitSt
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let local = object_store::local::LocalFileSystem::new_with_prefix(dir)
                     .map_err(|e| e.to_string())?;
-                return Ok(Arc::new(ObjectStoreCommitStore::new(Arc::new(local))));
+                return with_control(env, Arc::new(ObjectStoreCommitStore::new(Arc::new(local))));
             }
         }
         let mut builder = AmazonS3Builder::from_env().with_bucket_name(&bucket);
@@ -118,7 +132,63 @@ fn output_store(env: Lookup<'_>, root: &OutputRootV3) -> Result<Arc<dyn CommitSt
                 .map_err(|_| "invalid output S3 configuration")?,
         )
     };
-    Ok(Arc::new(ObjectStoreCommitStore::new(store)))
+    with_control(env, Arc::new(ObjectStoreCommitStore::new(store)))
+}
+
+/// `CONTROL_BUCKET`: control records (`_control/`, `_ops/`) in their own bucket, under the same
+/// keys (`CONTROL_AWS_*`, each falling back to `OUTPUT_AWS_*`; `CONTROL_LOCAL_STORE_ROOT` in
+/// test mode). Without it, control records share the output store.
+fn with_control(
+    env: Lookup<'_>,
+    data: Arc<dyn CommitStore>,
+) -> Result<Arc<dyn CommitStore>, String> {
+    let Some(bucket) = var(env, "CONTROL_BUCKET") else {
+        return Ok(data);
+    };
+    let control: Arc<dyn ObjectStore> = match (
+        var(env, "ENABLE_TEST_LOCAL_STORE").as_deref(),
+        var(env, "CONTROL_LOCAL_STORE_ROOT"),
+    ) {
+        (Some("1"), Some(dir)) => {
+            let dir = std::path::Path::new(&dir).join(&bucket);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir)
+                    .map_err(|e| e.to_string())?,
+            )
+        }
+        _ => {
+            let setting = |name: &str| {
+                var(env, &format!("CONTROL_AWS_{name}"))
+                    .or_else(|| var(env, &format!("OUTPUT_AWS_{name}")))
+            };
+            let mut builder = AmazonS3Builder::from_env().with_bucket_name(&bucket);
+            if let Some(v) = setting("ENDPOINT") {
+                builder = builder.with_endpoint(v);
+            }
+            if let Some(v) = setting("REGION") {
+                builder = builder.with_region(v);
+            }
+            if let Some(v) = setting("ACCESS_KEY_ID") {
+                builder = builder.with_access_key_id(v);
+            }
+            if let Some(v) = setting("SECRET_ACCESS_KEY") {
+                builder = builder.with_secret_access_key(v);
+            }
+            if setting("ALLOW_HTTP").as_deref() == Some("true") {
+                builder = builder.with_allow_http(true);
+            }
+            Arc::new(
+                builder
+                    .build()
+                    .map_err(|_| "invalid control S3 configuration")?,
+            )
+        }
+    };
+    Ok(Arc::new(axon_object_commit::SplitStore::new(
+        data,
+        Arc::new(ObjectStoreCommitStore::new(control)) as Arc<dyn CommitStore>,
+    )))
 }
 
 /// The output store alone (for `stop`, `resume`, `status`), counted.
@@ -256,6 +326,7 @@ pub fn from_env(env: Lookup<'_>) -> Result<(FrontDoorConfig, Reach), String> {
         stop_poll: Duration::from_millis(parse(env, "STOP_POLL_MS", 500u64)?),
         table_ops,
         output_ops,
+        stop_owner: None,
     };
     if config.max_running == 0
         || config.run.max_concurrency == 0
@@ -323,6 +394,17 @@ mod tests {
             reach.buckets,
             vec!["exports".to_string(), "tables".to_string()]
         );
+        // A separate control bucket is in reach too, and local when its endpoint is loopback.
+        let mut pairs = local();
+        pairs.push(("CONTROL_BUCKET", "control"));
+        let (_, reach) = from_env(&env(&pairs)).unwrap();
+        assert!(!reach.is_hosted(), "{reach:?}");
+        assert!(reach.buckets.contains(&"control".to_string()));
+        pairs.push((
+            "CONTROL_AWS_ENDPOINT",
+            "https://0123.r2.cloudflarestorage.com",
+        ));
+        assert!(from_env(&env(&pairs)).unwrap().1.is_hosted());
         assert_eq!(config.max_running, 4);
         for (name, value) in [
             ("LEAF_ENDPOINTS", "https://axon-leaf.example.workers.dev"),

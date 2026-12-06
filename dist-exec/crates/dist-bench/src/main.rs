@@ -73,6 +73,10 @@ struct RunArgs {
     /// BENCH_OUTPUT_SECRET_ACCESS_KEY).
     #[arg(long)]
     output_s3_endpoint: String,
+    /// A separate control bucket (execution, fence and seal records, the STOP record), on the
+    /// same endpoint and credentials; without it control records share the output bucket.
+    #[arg(long)]
+    control_bucket: Option<String>,
     #[arg(long, value_delimiter = ',', default_value = "W1,W2,W3,W4,J,B,S,O,K,R")]
     workloads: Vec<String>,
     /// Repetitions at concurrency 1 (the first is the cold run).
@@ -99,6 +103,7 @@ struct RunArgs {
     // The hosted guard (required for cloudflare and aws-vm).
     #[arg(long)]
     allow_hosted: bool,
+    /// The spend cap in USD: hosted targets default to $50; locally only when given.
     #[arg(long)]
     spend_cap_usd: Option<f64>,
     #[arg(long)]
@@ -162,10 +167,14 @@ fn check_target(args: &RunArgs, catalog: &axon_front_door::Catalog) -> Result<()
     }
     let mut buckets: Vec<String> = catalog.uris().filter_map(bucket_of).collect();
     buckets.extend(bucket_of(&args.output_root));
+    buckets.extend(args.control_bucket.clone());
     buckets.dedup();
     let input = HostedGuardInput {
         allow_hosted: args.allow_hosted,
-        spend_cap_usd: args.spend_cap_usd,
+        spend_cap_usd: Some(
+            args.spend_cap_usd
+                .unwrap_or(axon_front_door::hosted::DEFAULT_SPEND_CAP_USD),
+        ),
         stop_owner: args.stop_owner.clone(),
         account_id: std::env::var(target.account_env()).ok(),
         bucket_allowlist: args.bucket_allowlist.clone(),
@@ -204,7 +213,22 @@ fn output_store(args: &RunArgs) -> Result<Arc<dyn CommitStore>, Error> {
         .with_secret_access_key(env("BENCH_OUTPUT_SECRET_ACCESS_KEY")?)
         .with_allow_http(is_loopback_url(&args.output_s3_endpoint))
         .build()?;
-    Ok(Arc::new(ObjectStoreCommitStore::new(Arc::new(s3))))
+    let data: Arc<dyn CommitStore> = Arc::new(ObjectStoreCommitStore::new(Arc::new(s3)));
+    let Some(control) = &args.control_bucket else {
+        return Ok(data);
+    };
+    let s3 = object_store::aws::AmazonS3Builder::new()
+        .with_endpoint(&args.output_s3_endpoint)
+        .with_bucket_name(control)
+        .with_region("auto")
+        .with_access_key_id(env("BENCH_OUTPUT_ACCESS_KEY_ID")?)
+        .with_secret_access_key(env("BENCH_OUTPUT_SECRET_ACCESS_KEY")?)
+        .with_allow_http(is_loopback_url(&args.output_s3_endpoint))
+        .build()?;
+    Ok(Arc::new(axon_object_commit::SplitStore::new(
+        data,
+        Arc::new(ObjectStoreCommitStore::new(Arc::new(s3))) as Arc<dyn CommitStore>,
+    )))
 }
 
 fn table_store(
@@ -282,8 +306,11 @@ impl Ctx {
 
     /// The client-side spend cap: refuses a batch whose worst case could pass the cap.
     async fn within_cap(&self, request: &serde_json::Value, n: u32) -> Result<(), Error> {
-        let Some(cap) = self.args.spend_cap_usd else {
-            return Ok(());
+        // $50 by default on hosted targets; locally only when --spend-cap-usd is given.
+        let cap = match (self.args.target, self.args.spend_cap_usd) {
+            (_, Some(cap)) => cap,
+            (Target::Local, None) => return Ok(()),
+            (_, None) => axon_front_door::hosted::DEFAULT_SPEND_CAP_USD,
         };
         let (status, estimate) = self.post("/v1/estimates", request).await?;
         if status != 200 {
@@ -579,7 +606,7 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         "settings": {
             "workloads": ctx.args.workloads, "reps": ctx.args.reps,
             "concurrency": ctx.args.concurrency, "deadline_ms": ctx.args.deadline_ms,
-            "catalog": ctx.args.catalog, "pinned_versions": pinned.iter().map(|(n, _, v)| serde_json::json!({"table": n, "version": v})).collect::<Vec<_>>(),
+            "catalog": ctx.args.catalog, "control_bucket": ctx.args.control_bucket, "spend_cap_usd": ctx.args.spend_cap_usd, "stop_owner": ctx.args.stop_owner, "pinned_versions": pinned.iter().map(|(n, _, v)| serde_json::json!({"table": n, "version": v})).collect::<Vec<_>>(),
         },
         "dataset": dataset,
         "pricing": {"source": ctx.pricing.source, "as_of": ctx.pricing.as_of, "path": ctx.args.pricing},
@@ -653,6 +680,7 @@ mod tests {
             tables_s3_endpoint: None,
             output_root: "s3://bench-out/run/".into(),
             output_s3_endpoint: "http://127.0.0.1:9/cdn-cgi/local/r2/s3".into(),
+            control_bucket: None,
             workloads: vec![],
             reps: 1,
             concurrency: vec![1],
@@ -693,9 +721,15 @@ mod tests {
             let error =
                 check_target(&args(target, "https://door.example.invalid"), &catalog).unwrap_err();
             assert!(
-                error.contains("--allow-hosted") && error.contains("spend cap"),
+                error.contains("--allow-hosted") && error.contains("stop owner"),
                 "{error}"
             );
+            // The spend cap defaults to $50; an invalid one is refused.
+            let mut bad_cap = args(target, "https://door.example.invalid");
+            bad_cap.spend_cap_usd = Some(0.0);
+            assert!(check_target(&bad_cap, &catalog)
+                .unwrap_err()
+                .contains("spend cap"));
             // Every flag but the account id: still refused.
             let mut a = args(target, "https://door.example.invalid");
             a.allow_hosted = true;

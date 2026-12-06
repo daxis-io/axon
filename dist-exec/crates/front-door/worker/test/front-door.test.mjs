@@ -192,3 +192,33 @@ test("container classes check their secret and forward only to loopback stubs lo
   }
   assert.equal(seen.length, 3);
 });
+
+test("a hosted container starts with every guard and stops when idle", async () => {
+  const calls = [];
+  const alarms = [];
+  let running = false;
+  const container = {
+    get running() { return running; },
+    start: (options) => { calls.push(["start", options]); running = true; },
+    destroy: async () => { calls.push(["destroy"]); running = false; },
+    setInactivityTimeout: async (ms) => calls.push(["inactivity", ms]),
+    getTcpPort: (port) => ({ fetch: async (url) => { calls.push(["fetch", port, url]); return new Response("ok"); } }),
+  };
+  const ctx = { container, storage: { setAlarm: async (at) => alarms.push(at) } };
+  const e = env({ CONTAINER_IDLE_TIMEOUT_MS: "1000", STOP_OWNER: "ops on-call", CLOUDFLARE_ACCOUNT_ID: "x" });
+  const coordinatorDo = new CoordinatorContainer(ctx, e);
+  const request = new Request("https://coordinator/v1/queries", { method: "POST", headers: { [COORDINATOR_HEADER]: COORDINATOR_SECRET }, body: "{}" });
+  assert.equal((await coordinatorDo.fetch(request)).status, 200);
+  const [, options] = calls[0];
+  assert.deepEqual(options.entrypoint.slice(0, 5), ["axon-front-door", "serve", "--allow-hosted", "--hosted-target", "cloudflare"]);
+  assert.ok(options.entrypoint.includes("--spend-cap-usd") && options.entrypoint.includes("50"));
+  assert.ok(options.entrypoint.includes("ops on-call"));
+  assert.equal(options.env.COORDINATOR_SECRET, COORDINATOR_SECRET);
+  assert.deepEqual(calls[1], ["inactivity", 1000]);
+  assert.deepEqual(calls[2], ["fetch", 8090, "http://container/v1/queries"]);
+  assert.equal(alarms.length, 1);
+  // The idle alarm stops it (nothing in flight); a second request starts it again.
+  await coordinatorDo.alarm();
+  assert.deepEqual(calls.at(-1), ["destroy"]);
+  assert.equal(running, false);
+});

@@ -90,7 +90,8 @@ fn every_command_refuses_a_hosted_configuration_without_every_guard() {
             "{command}: {text}"
         );
         // Each guard missing in turn (flags), and the account id missing from the environment.
-        for index in [2, 3, 5, 7] {
+        // The spend cap defaults to $50 when omitted; an invalid one is refused.
+        for index in [2, 5, 7] {
             let mut args = base.clone();
             args.extend(without(index));
             let (ok, text) = run(&args, Some(ACCOUNT));
@@ -99,6 +100,17 @@ fn every_command_refuses_a_hosted_configuration_without_every_guard() {
                 text.contains("missing:"),
                 "{command} without {}: {text}",
                 ALL[index]
+            );
+        }
+        for bad in ["0", "NaN", "inf"] {
+            let mut args = base.clone();
+            let mut capped = ALL.to_vec();
+            capped[4] = bad;
+            args.extend(capped);
+            let (ok, text) = run(&args, Some(ACCOUNT));
+            assert!(
+                !ok && text.contains("spend cap"),
+                "{command} cap {bad}: {text}"
             );
         }
         let mut args = base.clone();

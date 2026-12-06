@@ -11,7 +11,11 @@
 //! **Rates are inputs, not truths.** [`PricingV1`] is read from an editable JSON file
 //! (`crates/front-door/config/pricing.json`); the estimate model's throughput constants live in
 //! the same file. The scorecard prices measured usage with the same file.
-use std::sync::Mutex;
+use std::sync::Arc;
+
+use axon_object_commit::{CommitStore, ETag, PutIfAbsent, PutIfMatch};
+use axon_scan_task::v3::OutputRootV3;
+use bytes::Bytes;
 
 use serde::{Deserialize, Serialize};
 
@@ -470,9 +474,11 @@ pub fn check(estimate: &EstimateV1, limits: &BudgetLimitsV1) -> Result<(), Budge
     Ok(())
 }
 
-/// The global ledger's window state.
+/// The global ledger's record: the current window and what it holds.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LedgerStateV1 {
+    pub version: u32,
     pub window_start_ms: u64,
     pub usd: f64,
     pub scan_bytes: u64,
@@ -487,20 +493,37 @@ pub struct Reservation {
     pub scan_bytes: u64,
 }
 
-/// The global caps' ledger. Reservations are the worst-case estimate; an execution that never
-/// started is refunded, one that ran keeps its reservation (spent, conservatively). It is held
-/// by the coordinator process; the hosted shape keeps exactly one coordinator per deployment
-/// (see the front door README), so it is global.
+/// The ledger record's path below the authorized root (a reserved `_ops` segment: in the
+/// control bucket when control records are split from data).
+pub const LEDGER_RECORD: &str = "_ops/ledger.json";
+const MAX_LEDGER_BYTES: u64 = 4096;
+
+/// Why the ledger refused.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LedgerError {
+    /// A global cap would be passed.
+    Refused(BudgetRefusalV1),
+    /// The record cannot be read or written (fail closed: nothing is admitted).
+    Unavailable(String),
+}
+
+/// The global caps' ledger, **durable**: one record (`<authorized root>_ops/ledger.json`)
+/// updated by compare-and-swap like the commit protocol's records, so a restarted coordinator
+/// (or a second one) continues the same window instead of resetting the budget. Reservations
+/// are the worst-case estimate; an execution that never started is refunded, one that ran keeps
+/// its reservation (spent, conservatively). An unreadable or invalid record fails closed.
 pub struct Ledger {
     caps: GlobalCapsV1,
-    state: Mutex<LedgerStateV1>,
+    store: Arc<dyn CommitStore>,
+    key: String,
 }
 
 impl Ledger {
-    pub fn new(caps: GlobalCapsV1) -> Self {
+    pub fn new(caps: GlobalCapsV1, store: Arc<dyn CommitStore>, root: &OutputRootV3) -> Self {
         Self {
             caps,
-            state: Mutex::new(LedgerStateV1::default()),
+            store,
+            key: format!("{}{LEDGER_RECORD}", root.object_prefix()),
         }
     }
 
@@ -508,75 +531,133 @@ impl Ledger {
         &self.caps
     }
 
-    pub fn state(&self, now_ms: u64) -> LedgerStateV1 {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.roll(&mut state, now_ms);
-        state.clone()
+    pub fn key(&self) -> &str {
+        &self.key
     }
 
-    fn roll(&self, state: &mut LedgerStateV1, now_ms: u64) {
-        if now_ms >= state.window_start_ms.saturating_add(self.caps.window_ms)
-            || state.window_start_ms == 0
+    fn rolled(&self, mut state: LedgerStateV1, now_ms: u64) -> LedgerStateV1 {
+        if state.window_start_ms == 0
+            || now_ms >= state.window_start_ms.saturating_add(self.caps.window_ms)
         {
-            *state = LedgerStateV1 {
+            state = LedgerStateV1 {
+                version: 1,
                 window_start_ms: now_ms,
                 ..LedgerStateV1::default()
             };
         }
+        state
+    }
+
+    async fn read(&self) -> Result<(Option<ETag>, LedgerStateV1), String> {
+        match self.store.get(&self.key, MAX_LEDGER_BYTES).await {
+            Ok(None) => Ok((None, LedgerStateV1::default())),
+            Ok(Some(stored)) => {
+                let state: LedgerStateV1 = serde_json::from_slice(&stored.bytes)
+                    .map_err(|e| format!("the ledger record is invalid: {e}"))?;
+                if state.version != 1 || !state.usd.is_finite() || state.usd < 0.0 {
+                    return Err("the ledger record is invalid".into());
+                }
+                Ok((Some(stored.etag), state))
+            }
+            Err(e) => Err(format!("reading the ledger: {e}")),
+        }
+    }
+
+    /// Applies `change` to the current window by compare-and-swap, retrying on contention.
+    async fn update<R>(
+        &self,
+        now_ms: u64,
+        change: impl Fn(&mut LedgerStateV1) -> Result<R, BudgetRefusalV1>,
+    ) -> Result<R, LedgerError> {
+        for _ in 0..32 {
+            let (etag, state) = self.read().await.map_err(LedgerError::Unavailable)?;
+            let mut next = self.rolled(state, now_ms);
+            let out = change(&mut next).map_err(LedgerError::Refused)?;
+            let body = Bytes::from(
+                serde_json::to_vec(&next).map_err(|e| LedgerError::Unavailable(e.to_string()))?,
+            );
+            let written = match &etag {
+                None => matches!(
+                    self.store.put_if_absent(&self.key, body).await,
+                    Ok(PutIfAbsent::Created)
+                ),
+                Some(etag) => matches!(
+                    self.store.put_if_match(&self.key, body, etag).await,
+                    Ok(PutIfMatch::Updated(_))
+                ),
+            };
+            if written {
+                return Ok(out);
+            }
+        }
+        Err(LedgerError::Unavailable(
+            "the ledger record kept changing concurrently".into(),
+        ))
+    }
+
+    /// The current window (read only).
+    pub async fn state(&self, now_ms: u64) -> Result<LedgerStateV1, String> {
+        Ok(self.rolled(self.read().await?.1, now_ms))
     }
 
     /// Reserves `estimate` (worst case) or refuses with the exhausted dimension.
-    pub fn reserve(
+    pub async fn reserve(
         &self,
         estimate: &EstimateV1,
         now_ms: u64,
-    ) -> Result<Reservation, BudgetRefusalV1> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.roll(&mut state, now_ms);
-        let checks = [
-            (
-                "global_usd",
-                state.usd + estimate.worst_case_usd,
-                self.caps.max_usd,
-            ),
-            (
-                "global_scan_bytes",
-                (state.scan_bytes + estimate.scan_bytes) as f64,
-                self.caps.max_scan_bytes as f64,
-            ),
-            (
-                "global_executions",
-                (state.executions + 1) as f64,
-                self.caps.max_executions as f64,
-            ),
-        ];
-        for (dimension, estimated, cap) in checks {
-            if estimated > cap {
-                return Err(BudgetRefusalV1 {
-                    dimension: dimension.into(),
-                    estimated,
-                    cap,
-                });
+    ) -> Result<Reservation, LedgerError> {
+        let caps = &self.caps;
+        self.update(now_ms, |state| {
+            let checks = [
+                (
+                    "global_usd",
+                    state.usd + estimate.worst_case_usd,
+                    caps.max_usd,
+                ),
+                (
+                    "global_scan_bytes",
+                    (state.scan_bytes + estimate.scan_bytes) as f64,
+                    caps.max_scan_bytes as f64,
+                ),
+                (
+                    "global_executions",
+                    (state.executions + 1) as f64,
+                    caps.max_executions as f64,
+                ),
+            ];
+            for (dimension, estimated, cap) in checks {
+                if estimated > cap {
+                    return Err(BudgetRefusalV1 {
+                        dimension: dimension.into(),
+                        estimated,
+                        cap,
+                    });
+                }
             }
-        }
-        state.usd += estimate.worst_case_usd;
-        state.scan_bytes += estimate.scan_bytes;
-        state.executions += 1;
-        Ok(Reservation {
-            window_start_ms: state.window_start_ms,
-            usd: estimate.worst_case_usd,
-            scan_bytes: estimate.scan_bytes,
+            state.usd += estimate.worst_case_usd;
+            state.scan_bytes += estimate.scan_bytes;
+            state.executions += 1;
+            Ok(Reservation {
+                window_start_ms: state.window_start_ms,
+                usd: estimate.worst_case_usd,
+                scan_bytes: estimate.scan_bytes,
+            })
         })
+        .await
     }
 
-    /// Refunds a reservation whose execution never started (refused at admission).
-    pub fn refund(&self, reservation: &Reservation) {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.window_start_ms == reservation.window_start_ms {
-            state.usd = (state.usd - reservation.usd).max(0.0);
-            state.scan_bytes = state.scan_bytes.saturating_sub(reservation.scan_bytes);
-            state.executions = state.executions.saturating_sub(1);
-        }
+    /// Refunds a reservation whose execution never started (refused at admission). A refund
+    /// into a newer window does nothing.
+    pub async fn refund(&self, reservation: &Reservation, now_ms: u64) -> Result<(), LedgerError> {
+        self.update(now_ms, |state| {
+            if state.window_start_ms == reservation.window_start_ms {
+                state.usd = (state.usd - reservation.usd).max(0.0);
+                state.scan_bytes = state.scan_bytes.saturating_sub(reservation.scan_bytes);
+                state.executions = state.executions.saturating_sub(1);
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -661,24 +742,86 @@ mod tests {
         assert_eq!(check(&e, &tight).unwrap_err().dimension, "wall_seconds");
     }
 
-    #[test]
-    fn the_ledger_reserves_refunds_and_rolls_its_window() {
+    fn ledger(caps: GlobalCapsV1, store: Arc<dyn CommitStore>) -> Ledger {
+        Ledger::new(
+            caps,
+            store,
+            &OutputRootV3::parse("s3://control/bench/").unwrap(),
+        )
+    }
+
+    fn memory() -> Arc<dyn CommitStore> {
+        Arc::new(axon_object_commit::MemoryCommitStore::new(Arc::new(
+            axon_object_commit::ManualClock::new(1),
+        )))
+    }
+
+    #[tokio::test]
+    async fn the_ledger_reserves_refunds_and_rolls_its_window() {
         let e = estimate(&shape(), &pricing(), 0, 60.0);
-        let ledger = Ledger::new(GlobalCapsV1 {
+        let caps = GlobalCapsV1 {
             window_ms: 1_000,
             max_usd: e.worst_case_usd * 2.5,
             max_scan_bytes: u64::MAX,
             max_executions: 10,
-        });
-        let first = ledger.reserve(&e, 10).unwrap();
-        ledger.reserve(&e, 20).unwrap();
-        let refusal = ledger.reserve(&e, 30).unwrap_err();
-        assert_eq!(refusal.dimension, "global_usd");
-        ledger.refund(&first);
-        ledger.reserve(&e, 40).unwrap();
-        assert_eq!(ledger.state(50).executions, 2);
+        };
+        let ledger = ledger(caps, memory());
+        assert_eq!(ledger.key(), "bench/_ops/ledger.json");
+        let first = ledger.reserve(&e, 10).await.unwrap();
+        ledger.reserve(&e, 20).await.unwrap();
+        let refusal = ledger.reserve(&e, 30).await.unwrap_err();
+        assert!(matches!(&refusal, LedgerError::Refused(r) if r.dimension == "global_usd"));
+        ledger.refund(&first, 35).await.unwrap();
+        ledger.reserve(&e, 40).await.unwrap();
+        assert_eq!(ledger.state(50).await.unwrap().executions, 2);
         // A new window starts empty.
-        assert_eq!(ledger.state(2_000).executions, 0);
-        ledger.reserve(&e, 2_001).unwrap();
+        assert_eq!(ledger.state(2_000).await.unwrap().executions, 0);
+        ledger.reserve(&e, 2_001).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_continues_the_durable_window_and_a_bad_record_fails_closed() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let caps = GlobalCapsV1 {
+            window_ms: 86_400_000,
+            max_usd: e.worst_case_usd * 1.5,
+            max_scan_bytes: u64::MAX,
+            max_executions: 100,
+        };
+        let store = memory();
+        ledger(caps.clone(), store.clone())
+            .reserve(&e, 10)
+            .await
+            .unwrap();
+        // A restarted coordinator (a new ledger over the same record) cannot spend it again.
+        let restarted = ledger(caps.clone(), store.clone());
+        assert_eq!(restarted.state(20).await.unwrap().executions, 1);
+        assert!(matches!(
+            restarted.reserve(&e, 20).await,
+            Err(LedgerError::Refused(_))
+        ));
+        // Concurrent coordinators: compare-and-swap keeps every reservation.
+        let wide = GlobalCapsV1 {
+            max_usd: 1e9,
+            ..caps.clone()
+        };
+        let (a, b) = (
+            ledger(wide.clone(), store.clone()),
+            ledger(wide.clone(), store.clone()),
+        );
+        let (x, y) = futures::join!(a.reserve(&e, 30), b.reserve(&e, 30));
+        x.unwrap();
+        y.unwrap();
+        assert_eq!(a.state(40).await.unwrap().executions, 3);
+        // An invalid record refuses everything (fail closed).
+        store.delete("bench/_ops/ledger.json").await.unwrap();
+        store
+            .put_if_absent("bench/_ops/ledger.json", Bytes::from_static(b"{}"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            a.reserve(&e, 50).await,
+            Err(LedgerError::Unavailable(_))
+        ));
     }
 }

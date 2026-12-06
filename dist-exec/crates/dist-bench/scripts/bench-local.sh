@@ -4,8 +4,10 @@
 #
 #   wrangler dev --local (one session, Miniflare): test router + scan Workers leaf-0, leaf-1 +
 #     the front door Worker (Execution DO per execution, CoordinatorContainer and
-#     NativeExecutor classes stubbed to loopback HTTP targets), local R2 buckets `tables` and
-#     `exports` (Miniflare's S3 endpoint serves `exports` to the processes below)
+#     NativeExecutor classes stubbed to loopback HTTP targets), and the hosted phase's three
+#     buckets as local R2: axon-dist-bench-fixtures (tables), axon-dist-bench-exchange (exchange
+#     and results) and axon-dist-bench-control (execution/stage/seal/fence records and STOP);
+#     Miniflare's S3 endpoint serves exchange and control to the processes below
 #   axon-native-executor (the Containers image's binary, as a process; SCRATCH_DIR dedicated)
 #   axon-front-door serve (the CoordinatorContainer image's binary, as a process)
 #
@@ -67,7 +69,7 @@ du -sh "$work/store"
 # coordinator read the same files from $work/store (LOCAL_STORE_ROOT maps the bucket to it).
 (cd "$work/store" && find fact dim -type f ! -name 'datagen-manifest.json' | sort) >"$work/logs/objects.txt"
 while IFS= read -r key; do
-    (cd "$work" && "$wrangler" r2 object put "tables/$key" --file "$work/store/$key" --local --persist-to "$work/state" >/dev/null)
+    (cd "$work" && "$wrangler" r2 object put "axon-dist-bench-fixtures/$key" --file "$work/store/$key" --local --persist-to "$work/state" >/dev/null)
 done <"$work/logs/objects.txt"
 echo "uploaded $(wc -l <"$work/logs/objects.txt" | tr -d ' ') table objects to local R2"
 
@@ -96,8 +98,8 @@ name = "axon-bench-leaf-$i"
 main = "$worker/build/index.js"
 compatibility_date = "2026-11-01"
 [vars]
-TABLE_URI_PREFIX = "s3://tables/"
-OUTPUT_URI_PREFIX = "s3://exports/bench/"
+TABLE_URI_PREFIX = "s3://axon-dist-bench-fixtures/"
+OUTPUT_URI_PREFIX = "s3://axon-dist-bench-exchange/bench/"
 LEAF_SHARED_SECRET = "$LEAF_SHARED_SECRET"
 # As the hosted shape: one task per isolate with the whole 16 MiB buffer (the planner's leaf
 # floor), so no planned leaf task is over the Worker's per-task share.
@@ -105,10 +107,14 @@ MAX_CONCURRENT_SCANS = "1"
 MAX_BUFFERED_BYTES = "16777216"
 [[r2_buckets]]
 binding = "TABLES"
-bucket_name = "tables"
+bucket_name = "axon-dist-bench-fixtures"
 [[r2_buckets]]
 binding = "OUTPUT"
-bucket_name = "exports"
+bucket_name = "axon-dist-bench-exchange"
+local_dev = { experimental_s3_credentials = { accessKeyId = "$E2E_S3_ACCESS_KEY_ID", secretAccessKey = "$E2E_S3_SECRET_ACCESS_KEY" } }
+[[r2_buckets]]
+binding = "CONTROL"
+bucket_name = "axon-dist-bench-control"
 local_dev = { experimental_s3_credentials = { accessKeyId = "$E2E_S3_ACCESS_KEY_ID", secretAccessKey = "$E2E_S3_SECRET_ACCESS_KEY" } }
 CONFIG
 done
@@ -120,14 +126,15 @@ compatibility_date = "2026-11-01"
 [vars]
 COORDINATOR_SECRET = "$COORDINATOR_SECRET"
 LEAF_SHARED_SECRET = "$LEAF_SHARED_SECRET"
-OUTPUT_URI_PREFIX = "s3://exports/bench/"
+OUTPUT_URI_PREFIX = "s3://axon-dist-bench-exchange/bench/"
 LOCAL_CONTAINER_STUBS = "1"
 COORDINATOR_URL = "$coordinator"
 NATIVE_EXECUTOR_URL = "$native"
 NATIVE_INSTANCES = "1"
 [[r2_buckets]]
 binding = "CONTROL"
-bucket_name = "exports"
+bucket_name = "axon-dist-bench-control"
+local_dev = { experimental_s3_credentials = { accessKeyId = "$E2E_S3_ACCESS_KEY_ID", secretAccessKey = "$E2E_S3_SECRET_ACCESS_KEY" } }
 [[durable_objects.bindings]]
 name = "EXECUTION"
 class_name = "Execution"
@@ -144,14 +151,14 @@ CONFIG
 (cd "$work" && exec "$wrangler" dev --config "$work/router.toml" --config "$work/leaf-0.toml" --config "$work/leaf-1.toml" --config "$work/front-door.toml" --local --ip 127.0.0.1 --port "${ports[0]}" --inspector-port "${ports[1]}" --persist-to "$work/state") >"$work/logs/wrangler.log" 2>&1 &
 echo "$!" >>"$work/pids"
 s3="$base/cdn-cgi/local/r2/s3"
-output_env=(OUTPUT_URI_PREFIX=s3://exports/bench/ OUTPUT_AWS_ENDPOINT="$s3" OUTPUT_AWS_REGION=auto
+output_env=(OUTPUT_URI_PREFIX=s3://axon-dist-bench-exchange/bench/ CONTROL_BUCKET=axon-dist-bench-control OUTPUT_AWS_ENDPOINT="$s3" OUTPUT_AWS_REGION=auto
     OUTPUT_AWS_ACCESS_KEY_ID="$E2E_S3_ACCESS_KEY_ID" OUTPUT_AWS_SECRET_ACCESS_KEY="$E2E_S3_SECRET_ACCESS_KEY" OUTPUT_AWS_ALLOW_HTTP=true)
-env TABLE_URI_PREFIX=s3://tables/ ALLOW_ROOT_PREFIX=1 ENABLE_TEST_LOCAL_STORE=1 LOCAL_STORE_ROOT="$work/store" \
+env TABLE_URI_PREFIX=s3://axon-dist-bench-fixtures/ ALLOW_ROOT_PREFIX=1 ENABLE_TEST_LOCAL_STORE=1 LOCAL_STORE_ROOT="$work/store" \
     "${output_env[@]}" MAX_CONCURRENT_SCANS=4 MAX_QUEUED_TASKS=16 QUEUE_WAIT_MS=60000 STOP_CHECK_MS=250 \
     SCRATCH_DIR="$work/scratch-native" LISTEN_ADDR="127.0.0.1:${ports[2]}" \
     "$bin/axon-native-executor" >"$work/logs/native.log" 2>&1 &
 echo "$!" >>"$work/pids"
-env TABLES="fact=s3://tables/fact/,dim=s3://tables/dim/" ENABLE_TEST_LOCAL_STORE=1 TABLE_LOCAL_STORE_ROOT="$work/store" \
+env TABLES="fact=s3://axon-dist-bench-fixtures/fact/,dim=s3://axon-dist-bench-fixtures/dim/" ENABLE_TEST_LOCAL_STORE=1 TABLE_LOCAL_STORE_ROOT="$work/store" \
     "${output_env[@]}" LEAF_ENDPOINTS="$base/leaf-0,$base/leaf-1" NATIVE_ENDPOINTS="$base/front-door/native" \
     LEAF_CONCURRENCY=1 NATIVE_CONCURRENCY=4 MAX_CONCURRENT_EXECUTIONS=8 MAX_QUEUED_EXECUTIONS=8 MAX_PLANNING=8 \
     PRICING_CONFIG="$door/config/pricing.json" SPEND_GUARD_CONFIG="$door/config/spend-guard.local.json" \
@@ -185,7 +192,9 @@ set +e
 "$bin/axon-dist-bench" run --target local --front-door "$base/front-door" \
     --metrics "front-door=front-door=$base/front-door" --metrics "leaf-0=worker=$base/leaf-0" \
     --metrics "leaf-1=worker=$base/leaf-1" --metrics "native=native=$native" \
-    --tables-dir "$work/store" --output-root s3://exports/bench/ --output-s3-endpoint "$s3" \
+    --catalog "fact=s3://axon-dist-bench-fixtures/fact/,dim=s3://axon-dist-bench-fixtures/dim/" \
+    --tables-dir "$work/store" --output-root s3://axon-dist-bench-exchange/bench/ \
+    --control-bucket axon-dist-bench-control --output-s3-endpoint "$s3" \
     --workloads "${BENCH_WORKLOADS:-W1,W2,W3,W4,J,B,S,O,K,R}" --reps "${BENCH_REPS:-3}" \
     --concurrency "${BENCH_CONCURRENCY:-1,8}" --pricing "$door/config/pricing.json" \
     --dataset "$work/store/bench-dataset.json" --json "$out/scorecard.json" --markdown "$out/scorecard.md" \

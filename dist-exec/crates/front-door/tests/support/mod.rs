@@ -269,6 +269,7 @@ impl Stack {
             stop_poll: Duration::from_millis(50),
             table_ops,
             output_ops,
+            stop_owner: Some("test-owner".into()),
         };
         let door = FrontDoor::new(config);
         let watcher = tokio::spawn(door.clone().watch_stop());

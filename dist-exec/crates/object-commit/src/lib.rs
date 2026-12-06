@@ -50,8 +50,8 @@ pub use faults::{Fault, FaultRule, FaultyStore, Op};
 pub use gc::{sweep_stage, GcError, GcOptions, GcReport};
 pub use memory::MemoryCommitStore;
 pub use ops::{
-    clear_stop, read_stop, set_stop, stop_record_key, CountingStore, OpCounts, OpSnapshot,
-    StopRecordV1, STOP_RECORD,
+    clear_stop, is_control_key, read_stop, set_stop, stop_record_key, CountingStore, OpCounts,
+    OpSnapshot, SplitStore, StopRecordV1, STOP_RECORD,
 };
 pub use store::{
     CommitStore, ETag, ListedObject, MaybeSendSync, PutIfAbsent, PutIfMatch, StoreError,

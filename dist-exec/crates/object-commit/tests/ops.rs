@@ -2,8 +2,8 @@
 use std::sync::Arc;
 
 use axon_object_commit::{
-    clear_stop, read_stop, set_stop, stop_record_key, CommitStore, CountingStore, ManualClock,
-    MemoryCommitStore, OpCounts, StopRecordV1,
+    clear_stop, is_control_key, read_stop, set_stop, stop_record_key, CommitStore, CountingStore,
+    ManualClock, MemoryCommitStore, OpCounts, SplitStore, StopRecordV1,
 };
 use axon_scan_task::v3::OutputRootV3;
 use bytes::Bytes;
@@ -87,4 +87,41 @@ async fn the_counting_store_counts_every_operation_and_byte() {
     let later = counts.snapshot();
     assert_eq!(later.since(&snapshot), Default::default());
     assert_eq!(snapshot.plus(&snapshot).put, 4);
+}
+
+#[tokio::test]
+async fn a_split_store_keeps_control_records_apart_from_data() {
+    let data = Arc::new(store());
+    let control = Arc::new(store());
+    let split = SplitStore::new(data.clone(), control.clone());
+    let root = OutputRootV3::parse("s3://bench/run/").unwrap();
+    for (key, is_control) in [
+        ("run/x/q1/_control/q1/_execution.json", true),
+        ("run/_ops/stop.json", true),
+        ("run/x/q1/q1/export/t0/00000000000000000001/f1-i1/_receipt.json", false),
+        ("run/x/q1/q1/export/t0/00000000000000000001/f1-i1/_manifest/0000000000.json", false),
+        ("run/x/q1/q1/export/t0/00000000000000000001/f1-i1/0000000000/00000000000000000000.parquet", false),
+        ("run/_controlled/x", false),
+    ] {
+        assert_eq!(is_control_key(key), is_control, "{key}");
+        split.put_if_absent(key, Bytes::from_static(b"x")).await.unwrap();
+        assert_eq!(control.get(key, 8).await.unwrap().is_some(), is_control, "{key}");
+        assert_eq!(data.get(key, 8).await.unwrap().is_some(), !is_control, "{key}");
+        assert!(split.get(key, 8).await.unwrap().is_some());
+    }
+    // The STOP record lands in the control store.
+    split.delete("run/_ops/stop.json").await.unwrap();
+    set_stop(&split, &root, &StopRecordV1::new("ops", "split", 1))
+        .await
+        .unwrap();
+    assert!(control
+        .get("run/_ops/stop.json", 4096)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(read_stop(&split, &root).await.unwrap().is_some());
+    // Listings: control prefixes list control only; others list both.
+    assert_eq!(split.list("run/x/q1/_control/").await.unwrap().len(), 1);
+    assert_eq!(split.list("run/").await.unwrap().len(), 6);
+    assert!(split.backend().starts_with("split("));
 }

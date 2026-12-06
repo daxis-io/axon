@@ -36,8 +36,10 @@ struct Hosted {
     allow_hosted: bool,
     #[arg(long, value_enum)]
     hosted_target: Option<Target>,
-    #[arg(long)]
-    spend_cap_usd: Option<f64>,
+    /// The hosted spend cap in USD (default $50); it also caps the coordinator's global ledger.
+    #[arg(long, default_value_t = axon_front_door::hosted::DEFAULT_SPEND_CAP_USD)]
+    spend_cap_usd: f64,
+    /// Who may set and clear STOP (free text, recorded).
     #[arg(long)]
     stop_owner: Option<String>,
     #[arg(long, value_delimiter = ',')]
@@ -76,10 +78,10 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name).ok()
 }
 
-/// Refuses a hosted reach unless every guard is present.
-fn guard(reach: &Reach, hosted: &Hosted) -> Result<(), String> {
+/// Refuses a hosted reach unless every guard is present; `Some(guard)` for a hosted run.
+fn guard(reach: &Reach, hosted: &Hosted) -> Result<Option<axon_front_door::HostedGuard>, String> {
     if !reach.is_hosted() {
-        return Ok(());
+        return Ok(None);
     }
     let target = match hosted.hosted_target {
         Some(Target::Cloudflare) => HostedTarget::Cloudflare,
@@ -94,7 +96,7 @@ fn guard(reach: &Reach, hosted: &Hosted) -> Result<(), String> {
     };
     let input = HostedGuardInput {
         allow_hosted: hosted.allow_hosted,
-        spend_cap_usd: hosted.spend_cap_usd,
+        spend_cap_usd: Some(hosted.spend_cap_usd),
         stop_owner: hosted.stop_owner.clone(),
         account_id: env(target.account_env()),
         bucket_allowlist: hosted.bucket_allowlist.clone(),
@@ -111,7 +113,7 @@ fn guard(reach: &Reach, hosted: &Hosted) -> Result<(), String> {
                 g.stop_owner,
                 g.buckets.join(",")
             );
-            Ok(())
+            Ok(Some(g))
         }
         Err(missing) => Err(format!(
             "refusing: this configuration is hosted ({}); missing: {}",
@@ -132,8 +134,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Command::Serve { hosted } => {
-            let (config, reach) = deploy::from_env(&env)?;
-            guard(&reach, &hosted)?;
+            let (mut config, reach) = deploy::from_env(&env)?;
+            if let Some(g) = guard(&reach, &hosted)? {
+                // The hosted spend cap bounds the global ledger; the stop owner is recorded.
+                config.guard.global.max_usd = config.guard.global.max_usd.min(g.spend_cap_usd);
+                config.stop_owner = Some(g.stop_owner);
+            } else {
+                config.stop_owner = hosted.stop_owner.clone();
+            }
             let listen = env("LISTEN_ADDR").unwrap_or_else(|| "127.0.0.1:8090".into());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             eprintln!(

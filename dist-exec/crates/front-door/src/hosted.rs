@@ -3,8 +3,10 @@
 //! these is present:
 //!
 //! 1. the explicit `--allow-hosted` flag;
-//! 2. a spend cap in USD (`--spend-cap-usd`, positive and finite);
-//! 3. a named stop owner (`--stop-owner`: who may set and clear the STOP record);
+//! 2. a spend cap in USD (`--spend-cap-usd`, positive and finite; the commands default it to
+//!    [`DEFAULT_SPEND_CAP_USD`], $50);
+//! 3. a named stop owner (`--stop-owner`, free text: who may set and clear the STOP record; it
+//!    is recorded in the coordinator's metrics and the scorecard);
 //! 4. the account id, read from the environment (`CLOUDFLARE_ACCOUNT_ID` or `AWS_ACCOUNT_ID`),
 //!    never from a flag or a file;
 //! 5. a bucket allowlist (`--bucket-allowlist a,b`) that covers every bucket the run would use.
@@ -12,6 +14,10 @@
 //! A refusal lists every missing guard at once. Account ids and secrets are only ever shown
 //! masked ([`mask`]).
 use serde::Serialize;
+
+/// The spend cap a hosted run gets when `--spend-cap-usd` is not given (override it with the
+/// flag; it must be positive and finite).
+pub const DEFAULT_SPEND_CAP_USD: f64 = 50.0;
 
 /// Which hosted account a run would use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

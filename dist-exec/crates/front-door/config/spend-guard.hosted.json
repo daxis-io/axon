@@ -12,7 +12,7 @@
   },
   "global": {
     "window_ms": 86400000,
-    "max_usd": 25.0,
+    "max_usd": 50.0,
     "max_scan_bytes": 1099511627776,
     "max_executions": 2000
   }

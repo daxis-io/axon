@@ -57,6 +57,8 @@ pub struct FrontDoorConfig {
     pub table_ops: Arc<TableOps>,
     /// Counts the coordinator's own output-store operations (commit records, readbacks).
     pub output_ops: Arc<OpCounts>,
+    /// Who may set and clear STOP (free text from `--stop-owner`), reported in `/v1/metrics`.
+    pub stop_owner: Option<String>,
 }
 
 enum Entry {
@@ -127,7 +129,11 @@ impl FrontDoor {
         Arc::new(Self {
             admission: Admission::new(config.max_running, config.max_queued, config.queue_wait),
             planning: Semaphore::new(config.max_planning.max(1)),
-            ledger: Ledger::new(config.guard.global.clone()),
+            ledger: Ledger::new(
+                config.guard.global.clone(),
+                config.run.output.clone(),
+                &config.run.authorized,
+            ),
             executions: Mutex::new(BTreeMap::new()),
             finished: Mutex::new(VecDeque::new()),
             counters: Counters::default(),
@@ -445,9 +451,16 @@ impl FrontDoor {
                 None,
             )));
         }
-        let reservation = match self.ledger.reserve(&estimate, now_ms()) {
+        let reservation = match self.ledger.reserve(&estimate, now_ms()).await {
             Ok(r) => r,
-            Err(refusal) => {
+            Err(crate::budget::LedgerError::Unavailable(message)) => {
+                return Err(refuse(reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    body("ledger_unavailable", Some(message), None),
+                    Some(self.config.retry_after_secs),
+                )));
+            }
+            Err(crate::budget::LedgerError::Refused(refusal)) => {
                 self.counters
                     .refused_global_budget
                     .fetch_add(1, Ordering::Relaxed);
@@ -470,7 +483,7 @@ impl FrontDoor {
         let permit = match self.admission.admit(Duration::from_millis(remaining)).await {
             Ok(permit) => permit,
             Err(_) => {
-                self.ledger.refund(&reservation);
+                let _ = self.ledger.refund(&reservation, now_ms()).await;
                 return Err(refuse(reply(
                     StatusCode::SERVICE_UNAVAILABLE,
                     body(
@@ -489,14 +502,14 @@ impl FrontDoor {
         let queued_ms = received.elapsed().as_millis() as u64;
         // A STOP set while it waited still refuses it.
         if let Some(stopped) = self.stopped_response(self.stop_state().await) {
-            self.ledger.refund(&reservation);
+            let _ = self.ledger.refund(&reservation, now_ms()).await;
             return Err(refuse(stopped));
         }
         let remaining = deadline_at_ms.saturating_sub(now_ms());
         // The commit protocol refuses commits within its clock-skew allowance of the deadline:
         // an execution started that late could never publish.
         if remaining <= axon_dist_harness::control::commit_skew_ms() + 250 {
-            self.ledger.refund(&reservation);
+            let _ = self.ledger.refund(&reservation, now_ms()).await;
             self.counters
                 .deadline_exceeded
                 .fetch_add(1, Ordering::Relaxed);
@@ -551,7 +564,18 @@ impl FrontDoor {
                         serde_json::to_value(response).unwrap_or_default(),
                     )
                 }
-                Err(e) => door.failure(e),
+                // A failure while STOP is set (an executor refusing with 503 stopped before the
+                // watcher cancelled the run) is the STOP's: the run was closed, nothing published.
+                Err(e) => match (&e, door.stop_state().await) {
+                    (RunError::Cancelled(_), _) | (_, Ok(None)) => door.failure(e),
+                    (_, Ok(Some(record))) => door.failure(RunError::Cancelled(format!(
+                        "stopped: {} (the run failed with: {e})",
+                        record.describe()
+                    ))),
+                    (_, Err(_)) => door.failure(RunError::Cancelled(format!(
+                        "stopped: the STOP record cannot be read (the run failed with: {e})"
+                    ))),
+                },
             };
             door.finish(&id, status, value.clone());
             (status, value)
@@ -782,7 +806,12 @@ impl FrontDoor {
             "failed": c.failed.load(Ordering::Relaxed),
             "cancelled": c.cancelled.load(Ordering::Relaxed),
             "deadline_exceeded": c.deadline_exceeded.load(Ordering::Relaxed),
-            "ledger": self.ledger.state(now_ms()),
+            "ledger": match self.ledger.state(now_ms()).await {
+                Ok(state) => serde_json::json!(state),
+                Err(e) => serde_json::json!({"unavailable": e}),
+            },
+            "global_caps": self.ledger.caps(),
+            "stop_owner": self.config.stop_owner,
             "stopped": stopped,
             "table_ops": self.config.table_ops.snapshot(),
             "output_ops": self.config.output_ops.snapshot(),

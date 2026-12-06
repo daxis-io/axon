@@ -197,9 +197,11 @@ mod worker_impl {
         // `<OUTPUT_URI_PREFIX>_ops/stop.json` exists no new task is admitted; an unreadable record
         // fails closed. In-flight tasks drain.
         let output_prefix = env.var("OUTPUT_URI_PREFIX").ok().map(|v| v.to_string());
+        // The record lives in the CONTROL bucket when one is bound (control records apart from
+        // data), else in OUTPUT, under the same key.
         if let (Some(root), Ok(bucket)) = (
             stop_root(output_prefix.as_deref(), &config.prefix),
-            env.bucket("OUTPUT"),
+            env.bucket("CONTROL").or_else(|_| env.bucket("OUTPUT")),
         ) {
             let store = CountingStore::new(R2CommitStore { bucket }, counters.output.clone());
             match axon_object_commit::read_stop(&store, &root).await {

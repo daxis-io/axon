@@ -108,7 +108,8 @@ fn hosted_wrangler_configs_hold_placeholders_only() {
                 looks_real(value)
             );
         }
-        // Every bucket is a placeholder, so nothing here names a real bucket.
+        // Every bucket is one of the bench buckets; the control bucket is bound as CONTROL.
+        let mut bindings = std::collections::BTreeMap::new();
         for bucket in config
             .get("r2_buckets")
             .and_then(toml::Value::as_array)
@@ -116,19 +117,45 @@ fn hosted_wrangler_configs_hold_placeholders_only() {
             .flatten()
         {
             let b = bucket["bucket_name"].as_str().unwrap();
-            assert!(b.starts_with('<') && b.ends_with('>'), "{name}: bucket {b}");
+            assert!(BUCKETS.contains(&b), "{name}: bucket {b}");
+            bindings.insert(
+                bucket["binding"].as_str().unwrap().to_string(),
+                b.to_string(),
+            );
         }
-        // Every URI-like var is a placeholder too.
+        assert_eq!(
+            bindings.get("CONTROL").map(String::as_str),
+            Some("axon-dist-bench-control"),
+            "{name}: control records apart from data"
+        );
+        if let Some(tables) = bindings.get("TABLES") {
+            assert_eq!(tables, "axon-dist-bench-fixtures", "{name}");
+        }
+        if let Some(output) = bindings.get("OUTPUT") {
+            assert_eq!(output, "axon-dist-bench-exchange", "{name}");
+        }
+        // Every URI-like var names a bench bucket or is a placeholder; hosts are placeholders.
         for (at, value) in &values {
             if value.contains("://") && at.starts_with(".vars") {
-                assert!(
-                    value.contains('<'),
-                    "{name}{at} = {value:?} is not a placeholder"
-                );
+                let known = value.split(',').all(|v| {
+                    v.contains('<') || BUCKETS.iter().any(|b| v.contains(&format!("://{b}/")))
+                });
+                assert!(known, "{name}{at} = {value:?}");
+                if value.starts_with("https://") {
+                    assert!(value.contains('<'), "{name}{at}: hosts are placeholders");
+                }
             }
         }
     }
 }
+
+/// The hosted phase's buckets (agreed names, not account-specific): fixtures (read-only for
+/// executors), exchange (data and results), control (records and STOP, apart from data).
+const BUCKETS: [&str; 3] = [
+    "axon-dist-bench-fixtures",
+    "axon-dist-bench-exchange",
+    "axon-dist-bench-control",
+];
 
 #[test]
 fn durable_objects_containers_and_migrations_are_consistent() {
@@ -171,19 +198,76 @@ fn durable_objects_containers_and_migrations_are_consistent() {
     for container in config["containers"].as_array().unwrap() {
         let class = container["class_name"].as_str().unwrap();
         assert!(classes.contains(&class), "container {class} has a binding");
-        let image = worker_dir.join(container["image"].as_str().unwrap());
-        assert!(image.is_file(), "{class}: {} exists", image.display());
-        let context = worker_dir.join(container["image_build_context"].as_str().unwrap());
-        assert!(
-            context.join("Cargo.toml").is_file() && context.join(".dockerignore").is_file(),
-            "{class}: the build context is dist-exec"
+        // Hosted images are managed-registry references from the publish receipt, never a
+        // Dockerfile (which would build on the deploying machine).
+        let image = container["image"].as_str().unwrap();
+        let name = if class == "CoordinatorContainer" {
+            "axon-front-door"
+        } else {
+            "axon-native-executor"
+        };
+        assert_eq!(
+            image,
+            format!("registry.cloudflare.com/<ACCOUNT_ID>/{name}:<IMAGE_TAG>"),
+            "{class}"
+        );
+        assert!(container.get("image_build_context").is_none(), "{class}");
+        let _ = &worker_dir;
+        // Explicit sizes and a fixed scheduling policy.
+        let instance = container["instance_type"].as_str().unwrap();
+        let expected = if class == "CoordinatorContainer" {
+            "standard-1"
+        } else {
+            "standard-2"
+        };
+        assert_eq!(instance, expected, "{class}: instance_type");
+        assert_eq!(
+            container["scheduling_policy"].as_str(),
+            Some("default"),
+            "{class}"
         );
         let max = container["max_instances"].as_integer().unwrap();
-        assert!((1..=4).contains(&max), "{class}: max_instances {max}");
+        // Small: the coordinator is one instance (a global ledger), executors at most two.
+        let expected = if class == "CoordinatorContainer" {
+            1
+        } else {
+            2
+        };
+        assert_eq!(max, expected, "{class}: max_instances");
     }
+    // Idle containers stop soon (scale to zero); the hosted spend cap defaults to $50.
+    let vars = config["vars"].as_table().unwrap();
+    let idle: u64 = vars["CONTAINER_IDLE_TIMEOUT_MS"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((1..=600_000).contains(&idle), "idle timeout {idle} ms");
+    assert!(
+        module.contains("setInactivityTimeout"),
+        "the documented inactivity timeout"
+    );
+    assert_eq!(
+        vars["NATIVE_INSTANCES"].as_str(),
+        Some("2"),
+        "NATIVE_INSTANCES equals the native max_instances"
+    );
+    assert_eq!(vars["SPEND_CAP_USD"].as_str(), Some("50"));
+    assert_eq!(
+        vars["CONTROL_BUCKET"].as_str(),
+        Some("axon-dist-bench-control")
+    );
+    assert!(
+        module.contains("container.destroy()"),
+        "the idle alarm stops the container"
+    );
+    assert!(
+        module.contains("\"--allow-hosted\""),
+        "the coordinator starts with every hosted guard"
+    );
     // The local stubs exist only behind an explicit flag and loopback targets.
     assert!(module.contains("LOCAL_CONTAINER_STUBS !== \"1\""));
-    assert!(module.contains("isLoopback(stubUrl)"));
+    assert!(module.contains("isLoopback(this.stubUrl)"));
 }
 
 /// The Dockerfiles of both images.

@@ -300,3 +300,88 @@ impl<S: CommitStore> CommitStore for CountingStore<S> {
         self.inner.backend()
     }
 }
+
+/// True when `key` is a coordinator or operational record: one of its segments is exactly
+/// `_control` (the commit protocol's execution, stage, seal and fence records) or `_ops` (the
+/// STOP record). Executor data never has such a segment: identifiers may not start with `_`,
+/// and a sink's root may not contain a reserved segment (`_receipt.json` and `_manifest/` are
+/// data, inside an attempt).
+pub fn is_control_key(key: &str) -> bool {
+    key.split('/')
+        .any(|segment| segment == "_control" || segment == "_ops")
+}
+
+/// A [`CommitStore`] that keeps control records apart from data: every key that
+/// [`is_control_key`] goes to `control` (for example the `axon-dist-bench-control` bucket), every
+/// other key to `data` (the exchange/output bucket), under the same key. Executors can then hold
+/// write access to data and read-only access to control (seals, the STOP record).
+pub struct SplitStore<D, C> {
+    data: D,
+    control: C,
+}
+
+impl<D, C> SplitStore<D, C> {
+    pub fn new(data: D, control: C) -> Self {
+        Self { data, control }
+    }
+}
+
+impl<D: CommitStore, C: CommitStore> CommitStore for SplitStore<D, C> {
+    fn put_if_absent<'a>(&'a self, key: &'a str, bytes: Bytes) -> StoreFuture<'a, PutIfAbsent> {
+        if is_control_key(key) {
+            self.control.put_if_absent(key, bytes)
+        } else {
+            self.data.put_if_absent(key, bytes)
+        }
+    }
+
+    fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>> {
+        if is_control_key(key) {
+            self.control.get(key, max_bytes)
+        } else {
+            self.data.get(key, max_bytes)
+        }
+    }
+
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Bytes,
+        etag: &'a ETag,
+    ) -> StoreFuture<'a, PutIfMatch> {
+        if is_control_key(key) {
+            self.control.put_if_match(key, bytes, etag)
+        } else {
+            self.data.put_if_match(key, bytes, etag)
+        }
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+        if is_control_key(key) {
+            self.control.delete(key)
+        } else {
+            self.data.delete(key)
+        }
+    }
+
+    /// A prefix with a control segment lists the control store; any other lists both (data
+    /// first), so a listing never misses an object of either.
+    fn list<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Vec<ListedObject>> {
+        Box::pin(async move {
+            if is_control_key(prefix) {
+                return self.control.list(prefix).await;
+            }
+            let mut objects = self.data.list(prefix).await?;
+            objects.extend(self.control.list(prefix).await?);
+            Ok(objects)
+        })
+    }
+
+    fn backend(&self) -> String {
+        format!(
+            "split(data: {}, control: {})",
+            self.data.backend(),
+            self.control.backend()
+        )
+    }
+}
