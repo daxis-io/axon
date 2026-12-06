@@ -15,7 +15,7 @@
 //
 //   node infra/staging/private-editor/teardown.mjs --stack <name> [--execute] [--delete-oidc-provider]
 import { execFileSync } from 'node:child_process';
-import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, unlinkSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import {
@@ -30,6 +30,7 @@ import {
 import { DEFAULT_OPERATOR_DIR, readPrivate } from './operator-files.mjs';
 import { aws, bucketObjects, checkStack, rolesTrusting } from './aws-operator.mjs';
 import { loadFixture } from './fixture.mjs';
+import { isAbsent } from './lookup.mjs';
 
 export const CREDENTIAL_FILES = Object.freeze([
   'operator.json',
@@ -198,7 +199,11 @@ export function teardownPlan(observed, record) {
   return { identity, steps, retained, refusals };
 }
 
-// Executes pending steps in order, journaling identity first and each step's progress.
+// Executes pending steps in order, journaling identity first and each step's progress. A step is
+// marked done only after `deps.confirm` positively observes its effect in this same operation
+// (absence confirmed by the service, not inferred from a failed lookup). An inconclusive
+// confirmation throws and leaves the step started. Credentials are removed only after every
+// earlier step is confirmed done.
 export async function runTeardown(plan, record, deps) {
   if (plan.refusals.length) throw new Error('teardown refused: ' + plan.refusals.join('; '));
   const state = record ?? {
@@ -213,6 +218,11 @@ export async function runTeardown(plan, record, deps) {
   for (const step of plan.steps) {
     const entry = state.steps.find((s) => s.kind === step.kind);
     if (entry.status === 'done') continue;
+    if (step.kind === 'remove-operator-credentials') {
+      const unconfirmed = state.steps.filter((s) => s !== entry && s.status !== 'done');
+      if (unconfirmed.length)
+        throw new Error('credentials kept: earlier steps are not confirmed done');
+    }
     entry.status = 'started';
     deps.save(state);
     if (step.kind === 'remove-vercel-project' && step.present) await deps.removeProject(step.id);
@@ -222,47 +232,73 @@ export async function runTeardown(plan, record, deps) {
     if (step.kind === 'delete-oidc-provider') await deps.deleteOidcProvider(step.arn);
     if (step.kind === 'remove-operator-credentials')
       for (const f of step.files) await deps.removeFile(join(step.dir, f));
+    if ((await deps.confirm(step)) !== true) throw new Error(step.kind + ': effect not confirmed');
     entry.status = 'done';
     deps.save(state);
   }
   return state;
 }
 
-function observe({ dir, stackName, record, deleteOidcProvider }) {
-  const api = providerApi(dir);
-  const project =
-    (api('/v9/projects?limit=100').projects ?? []).find((p) => p.id === PINNED.projectId) ?? null;
-  const { deployments, aliases } = project ? providerState(api) : { deployments: [], aliases: [] };
-  const domains = project ? (api(`/v9/projects/${PINNED.projectId}/domains`).domains ?? []) : [];
-  let binding = null;
-  try {
-    binding = verifyBindingRecord(dir, api);
-  } catch {
-    binding = null;
-  }
-  let stack = null;
-  try {
-    stack = aws(
-      'cloudformation',
-      'describe-stacks',
-      '--stack-name',
-      record?.identity?.stackId ?? stackName,
-    ).Stacks[0];
-  } catch {
-    stack = null;
-  }
+// Confirmations of each step's effect, built on classified observations.
+export function confirmations(o) {
+  const gone = async (read) => {
+    try {
+      await read();
+      return false;
+    } catch (error) {
+      if (isAbsent(error)) return true;
+      throw error;
+    }
+  };
+  return async (step) => {
+    switch (step.kind) {
+      case 'remove-vercel-project':
+        return gone(() => o.getProject());
+      case 'delete-fixture-objects': {
+        const left = await o.listBucket(step.bucket);
+        return left === null || !left.some((x) => step.keys.includes(x.key));
+      }
+      case 'delete-stack': {
+        let stack;
+        try {
+          stack = await o.describeStack(step.id);
+        } catch (error) {
+          if (isAbsent(error)) return true;
+          throw error;
+        }
+        return stack.StackStatus === 'DELETE_COMPLETE';
+      }
+      case 'delete-oidc-provider':
+        return gone(() => o.getOidcProvider(step.arn));
+      case 'remove-operator-credentials':
+        return step.files.every((f) => o.fileAbsent(join(step.dir, f)));
+      default:
+        return false;
+    }
+  };
+}
+
+// Observes current state through classified reads: confirmed absence becomes null; anything
+// inconclusive throws, so no plan (and no step) is built on unknown state.
+export function observeWith({ stackName, record, deleteOidcProvider }, o) {
+  const absentAsNull = (read) => {
+    try {
+      return read();
+    } catch (error) {
+      if (isAbsent(error)) return null;
+      throw error;
+    }
+  };
+  const project = absentAsNull(() => o.getProject());
+  const { deployments, aliases } = project ? o.projectState() : { deployments: [], aliases: [] };
+  const domains = project ? o.getDomains() : [];
+  const binding = o.hasBinding() ? absentAsNull(() => o.verifyBinding()) : null;
+  const stack = absentAsNull(() => o.describeStack(record?.identity?.stackId ?? stackName));
   const live = stack && stack.StackStatus !== 'DELETE_COMPLETE';
-  const template = live
-    ? aws('cloudformation', 'get-template', '--stack-name', stack.StackId).TemplateBody
-    : '';
-  const output = (k) => (stack?.Outputs ?? []).find((o) => o.OutputKey === k)?.OutputValue;
+  const template = live ? o.getTemplate(stack.StackId) : '';
+  const output = (k) => (stack?.Outputs ?? []).find((x) => x.OutputKey === k)?.OutputValue;
   const bucket = record?.identity?.bucket ?? output('Bucket');
-  let objects = null;
-  try {
-    objects = bucket ? bucketObjects(bucket) : null;
-  } catch {
-    objects = null; // the bucket no longer exists
-  }
+  const objects = bucket ? o.listBucket(bucket) : null;
   const arn = record?.identity?.oidcProviderArn ?? output('OidcProviderArn');
   return {
     binding,
@@ -273,10 +309,47 @@ function observe({ dir, stackName, record, deleteOidcProvider }) {
     stack,
     template: typeof template === 'string' ? template : JSON.stringify(template),
     objects,
-    pinned: loadFixture().objects,
-    consumers: arn ? rolesTrusting(arn) : [],
-    operatorDir: operatorDirPlan(dir),
+    pinned: o.pinned(),
+    consumers: arn ? o.rolesTrusting(arn) : [],
+    operatorDir: o.operatorDir(),
     deleteOidcProvider,
+  };
+}
+
+// Live observations: provider and AWS reads with classified failures. A missing bucket is the
+// only lookup that returns null; every other confirmed absence is a LookupError('absent').
+export function liveObservations(dir) {
+  const api = providerApi(dir);
+  return {
+    getProject: () => api('/v9/projects/' + PINNED.projectId),
+    projectState: () => providerState(api),
+    getDomains: () => api(`/v9/projects/${PINNED.projectId}/domains`).domains ?? [],
+    hasBinding: () => existsSync(join(dir, 'binding.json')),
+    verifyBinding: () => verifyBindingRecord(dir, api),
+    describeStack: (id) => aws('cloudformation', 'describe-stacks', '--stack-name', id).Stacks[0],
+    getTemplate: (id) => aws('cloudformation', 'get-template', '--stack-name', id).TemplateBody,
+    listBucket: (bucket) => {
+      try {
+        return bucketObjects(bucket);
+      } catch (error) {
+        if (isAbsent(error)) return null;
+        throw error;
+      }
+    },
+    getOidcProvider: (arn) =>
+      aws('iam', 'get-open-id-connect-provider', '--open-id-connect-provider-arn', arn),
+    rolesTrusting,
+    pinned: () => loadFixture().objects,
+    operatorDir: () => operatorDirPlan(dir),
+    fileAbsent: (path) => {
+      try {
+        lstatSync(path);
+        return false;
+      } catch (error) {
+        if (error.code === 'ENOENT') return true;
+        throw error;
+      }
+    },
   };
 }
 
@@ -293,13 +366,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const record = readJournal(dir).teardown;
   if (record && record.identity.stackName !== values.stack)
     throw new Error('a teardown of another stack is in progress');
+  const o = liveObservations(dir);
   const plan = teardownPlan(
-    observe({
-      dir,
-      stackName: values.stack,
-      record,
-      deleteOidcProvider: values['delete-oidc-provider'],
-    }),
+    observeWith(
+      { stackName: values.stack, record, deleteOidcProvider: values['delete-oidc-provider'] },
+      o,
+    ),
     record,
   );
   console.log(
@@ -327,6 +399,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       deleteOidcProvider: (arn) =>
         aws('iam', 'delete-open-id-connect-provider', '--open-id-connect-provider-arn', arn),
       removeFile: (path) => unlinkSync(path),
+      confirm: confirmations(o),
     });
   }
 }

@@ -1,6 +1,7 @@
 // Operator-side AWS reads (the operator's own CLI identity, read-only). Shared by deploy, verify and
 // teardown so all three judge the same stack, bucket and inventory.
 import { execFileSync } from 'node:child_process';
+import { classifyAwsFailure, parseOutput } from './lookup.mjs';
 
 export const REGION = 'us-east-2';
 export const STACK_NAME = /^axon-private-editor-stg-\d{8}t\d{4}z$/;
@@ -11,14 +12,22 @@ export const STACK_TAGS = Object.freeze({
   PullRequest: 'daxis-io/axon/pull/175',
 });
 
-export const aws = (...args) =>
-  JSON.parse(
-    execFileSync('aws', ['--region', REGION, '--output', 'json', ...args], {
+// Read-only by default; failures are classified (confirmed absence versus inconclusive) and the
+// CLI's stderr is never printed.
+export function aws(...args) {
+  let out;
+  try {
+    out = execFileSync('aws', ['--region', REGION, '--output', 'json', ...args], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 120_000,
       maxBuffer: 32 * 1024 * 1024,
-    }) || 'null',
-  );
+    });
+  } catch (error) {
+    throw classifyAwsFailure(error.stderr);
+  }
+  return out.trim() ? parseOutput(out, 'aws') : null;
+}
 
 // Pure ownership check of a described stack. Returns its identity or throws.
 export function checkStack(stack, name) {

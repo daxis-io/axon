@@ -2,7 +2,7 @@
 // doubles only: no provider, AWS or live deployment is called, and nothing live is destroyed.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -16,6 +16,14 @@ import {
 } from '../binding.mjs';
 import { writePrivate } from '../operator-files.mjs';
 import { LookupError, classifyAwsFailure, classifyVercelFailure, parseOutput } from '../lookup.mjs';
+import {
+  confirmations,
+  observeWith,
+  operatorDirPlan,
+  runTeardown,
+  teardownPlan,
+} from '../teardown.mjs';
+import { fixture } from './harness.mjs';
 
 const absent = (what) => new LookupError('absent', what + ': not found');
 const inconclusive = (what) => new LookupError('inconclusive', what + ': timed out');
@@ -183,4 +191,187 @@ test('a confirmed-absent binding unblocks reconciliation but its deployment is s
   assert.equal(result.boundId, null);
   assert.deepEqual(removed, [p.deployments.get('dpl_Prod').url]);
   assert(result.unbound.some((u) => u.id === 'dpl_New' && u.protected));
+});
+
+// ---- Resumed teardown -----------------------------------------------------------------------
+
+const ownedStack = (status = 'UPDATE_COMPLETE') => ({
+  StackName: STACK,
+  StackId: 'arn:aws:cloudformation:us-east-2:1:stack/' + STACK + '/one',
+  StackStatus: status,
+  Tags: [
+    { Key: 'Project', Value: 'Axon' },
+    { Key: 'Environment', Value: 'staging' },
+    { Key: 'Purpose', Value: 'private-editor-qualification' },
+    { Key: 'PullRequest', Value: 'daxis-io/axon/pull/175' },
+  ],
+  Outputs: [
+    { OutputKey: 'Bucket', OutputValue: 'bucket-one' },
+    { OutputKey: 'Table', OutputValue: 'table' },
+    { OutputKey: 'RoleArn', OutputValue: 'arn:role/broker' },
+    { OutputKey: 'OidcProviderArn', OutputValue: 'arn:oidc' },
+  ],
+});
+
+// A synthetic world with per-operation fault budgets: faults.name = number of inconclusive
+// answers to give before answering normally.
+function world() {
+  const dir = mkdtempSync(join(tmpdir(), 'axon-teardown-test-'));
+  writePrivate(join(dir, 'operator.json'), {
+    schema: 'axon.private-editor-staging-operator.v1',
+    project: 'daxis-tech/axon-private-editor-staging',
+  });
+  writePrivate(join(dir, 'session.json'), {});
+  writePrivate(join(dir, 'binding.json'), {});
+  const w = {
+    dir,
+    project: { id: PINNED.projectId, accountId: PINNED.teamId, name: PINNED.projectName },
+    stack: ownedStack(),
+    objects: fixture.objects.map((o) => ({
+      key: 'orders/' + o.path,
+      sizeBytes: o.sizeBytes,
+      etag: o.etag,
+    })),
+    faults: {},
+    calls: { removeProject: 0, deleteObject: 0, deleteStack: 0 },
+    journal: undefined,
+  };
+  const fault = (name) => {
+    if (w.faults[name] > 0) {
+      w.faults[name]--;
+      throw inconclusive(name);
+    }
+  };
+  w.o = {
+    getProject: () => {
+      fault('getProject');
+      if (!w.project) throw absent('project');
+      return w.project;
+    },
+    projectState: () => ({
+      deployments: w.project ? [{ id: 'dpl_Bound', meta: { purpose: PINNED.purpose } }] : [],
+      aliases: [],
+    }),
+    getDomains: () => [],
+    hasBinding: () => existsSync(join(dir, 'binding.json')),
+    verifyBinding: () => {
+      fault('verifyBinding');
+      if (!w.project) throw absent('deployment');
+      return { deployment: { id: 'dpl_Bound' }, meta: { stack: STACK } };
+    },
+    describeStack: () => {
+      fault('describeStack');
+      if (w.stack === 'absent') throw absent('stack');
+      return w.stack;
+    },
+    getTemplate: () =>
+      'VercelOidcProvider:\n    Type: AWS::IAM::OIDCProvider\n    DeletionPolicy: Retain\n',
+    listBucket: () => {
+      fault('listBucket');
+      return w.objects;
+    },
+    getOidcProvider: () => ({}),
+    rolesTrusting: () => ['arn:role/broker'],
+    pinned: () => fixture.objects,
+    operatorDir: () => operatorDirPlan(dir),
+    fileAbsent: (p) => !existsSync(p),
+  };
+  w.deps = {
+    save: (state) => (w.journal = structuredClone(state)),
+    removeProject: () => {
+      fault('removeProject');
+      w.calls.removeProject++;
+      w.project = null;
+    },
+    deleteObject: (bucket, key) => {
+      fault('deleteObject');
+      w.calls.deleteObject++;
+      w.objects = w.objects.filter((o) => o.key !== key);
+    },
+    deleteStack: () => {
+      fault('deleteStack');
+      w.calls.deleteStack++;
+      w.stack = ownedStack('DELETE_COMPLETE');
+    },
+    removeFile: (p) => {
+      const { unlinkSync } = fsSync;
+      unlinkSync(p);
+    },
+    confirm: confirmations(w.o),
+  };
+  w.attempt = async () => {
+    const record = w.journal && structuredClone(w.journal);
+    const plan = teardownPlan(
+      observeWith({ stackName: STACK, record, deleteOidcProvider: false }, w.o),
+      record,
+    );
+    return runTeardown(plan, record, w.deps);
+  };
+  w.statuses = () => w.journal.steps.map((s) => s.status);
+  w.credentialsPresent = () =>
+    existsSync(join(dir, 'session.json')) && existsSync(join(dir, 'operator.json'));
+  return w;
+}
+const fsSync = await import('node:fs');
+
+test('an inconclusive describe-stacks on resume halts without marking steps or cleaning credentials', async () => {
+  const w = world();
+  w.faults.deleteStack = 1; // the delete call times out
+  await assert.rejects(w.attempt(), /timed out/);
+  assert.deepEqual(w.statuses(), ['done', 'done', 'started', 'pending']);
+  const journal = structuredClone(w.journal);
+  w.faults.describeStack = 1; // resume: the stack lookup is inconclusive
+  await assert.rejects(w.attempt(), /describeStack: timed out/);
+  assert.deepEqual(w.journal, journal, 'journal untouched');
+  assert(w.credentialsPresent());
+  // A later attempt sees the stack still live, deletes it and confirms.
+  const done = await w.attempt();
+  assert.deepEqual(
+    done.steps.map((s) => s.status),
+    ['done', 'done', 'done', 'done'],
+  );
+  assert.equal(w.calls.deleteStack, 1);
+  assert.equal(w.calls.removeProject, 1);
+  assert.equal(w.calls.deleteObject, fixture.objects.length);
+  assert(!w.credentialsPresent());
+});
+
+test('an effect that cannot be confirmed leaves its step started and keeps credentials', async () => {
+  const w = world();
+  // The delete succeeds, but the confirming describe-stacks right after it is inconclusive.
+  const describe = w.o.describeStack;
+  let confirmFailures = 1;
+  w.o.describeStack = (id) => {
+    if (w.calls.deleteStack === 1 && confirmFailures-- > 0) throw inconclusive('describeStack');
+    return describe(id);
+  };
+  w.deps.confirm = confirmations(w.o);
+  await assert.rejects(w.attempt(), /describeStack: timed out/);
+  assert.deepEqual(w.statuses(), ['done', 'done', 'started', 'pending']);
+  assert(w.credentialsPresent());
+  // Retry: the stack is DELETE_COMPLETE, positively observed; nothing is deleted twice.
+  await w.attempt();
+  assert.deepEqual(w.statuses(), ['done', 'done', 'done', 'done']);
+  assert.equal(w.calls.deleteStack, 1);
+  assert(!w.credentialsPresent());
+});
+
+test('denied or timed-out bucket and project reads are never treated as absence', async () => {
+  for (const name of ['listBucket', 'getProject', 'verifyBinding']) {
+    const w = world();
+    w.faults[name] = 1;
+    await assert.rejects(w.attempt(), new RegExp(name + ': timed out'));
+    assert.equal(w.journal, undefined, name + ': nothing journaled');
+    assert.deepEqual(w.calls, { removeProject: 0, deleteObject: 0, deleteStack: 0 });
+    assert(w.credentialsPresent());
+  }
+  // A project that is still visible after removal is not confirmed; the step stays started.
+  const w = world();
+  w.deps.removeProject = () => w.calls.removeProject++; // eventual consistency: still listed
+  await assert.rejects(w.attempt(), /remove-vercel-project: effect not confirmed/);
+  assert.deepEqual(w.statuses(), ['started', 'pending', 'pending', 'pending']);
+  w.project = null; // later the provider confirms it is gone
+  await w.attempt();
+  assert.deepEqual(w.statuses(), ['done', 'done', 'done', 'done']);
+  assert.equal(w.calls.removeProject, 1, 'a confirmed-absent project is not removed again');
 });

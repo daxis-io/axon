@@ -216,6 +216,7 @@ test('teardown lists only recognized credential files and never removes the dire
   await runTeardown({ identity: {}, steps: [step], refusals: [] }, undefined, {
     save: () => {},
     removeFile: (p) => unlinkSync(p),
+    confirm: async (st) => st.files.every((f) => !existsSync(join(st.dir, f))),
   });
   assert.deepEqual(readdirSync(dir).sort(), [
     'evidence',
@@ -310,6 +311,10 @@ test('an interrupted teardown resumes from the journaled identity without repeat
       calls.files.push(p);
       unlinkSync(p);
     },
+    // Effects are confirmed by the synthetic world: every call above takes effect immediately.
+    confirm: async (step) =>
+      step.kind !== 'remove-operator-credentials' ||
+      step.files.every((f) => !existsSync(join(step.dir, f))),
   });
   await assert.rejects(runTeardown(first, undefined, deps(4)), /interrupted/);
   assert.deepEqual(
