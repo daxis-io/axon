@@ -95,9 +95,15 @@ export function fakeS3(objects) {
 export function harness({ faults, hooks, deploymentId = 'dpl_test', store: given } = {}) {
   let clock = T0;
   const now = () => clock;
-  const sleep = async (ms) => {
-    clock += ms;
-  };
+  // A wait completes after work already in flight (all in-memory, microtask-only) has settled,
+  // as a multi-second real wait would; only then does virtual time advance.
+  const sleep = (ms) =>
+    new Promise((resolve) =>
+      setImmediate(() => {
+        clock += ms;
+        resolve();
+      }),
+    );
   const store = given ?? memoryStore({ faults, hooks });
   const state = createState({ store, config, deploymentId, now, sleep });
   const s3 = fakeS3(fixture.objects);

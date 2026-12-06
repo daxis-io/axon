@@ -9,6 +9,8 @@
 // - An arm is consumed by at most one new execution, atomically with that execution's creation.
 // - On an armed first grant, exactly one data range (by path and bounds) is reserved before any
 //   storage I/O. Every other data range on that grant waits for expiry without touching storage.
+// - Object requests are admitted only on the execution's current generation; a denied renewal
+//   marks the execution terminal, so no earlier grant keeps reading.
 // - Every attributable broker operation writes a start marker before work and a record after.
 //   A marker without a record is reported as an operation of unknown outcome. Records are ordered
 //   by an atomic per-execution completion counter.
@@ -42,7 +44,14 @@ export function createState({
     return retry(() => store.transact(ops, token));
   };
   const read = (key) => retry(() => store.get(key));
-  const canceled = (e) => e.code === 'TransactionCanceled';
+  // A conditional answer only when DynamoDB confirms a failed condition (on `index`, if given).
+  // Cancellations for conflict or throttling are service errors: retried, then thrown.
+  const conditionFailed = (e, index) =>
+    e.code === 'TransactionCanceled' &&
+    Array.isArray(e.reasons) &&
+    (index === undefined
+      ? e.reasons.includes('ConditionalCheckFailed')
+      : e.reasons[index] === 'ConditionalCheckFailed');
   const ttl = (session) => Math.ceil((session.expiresAt + DAY_MS) / 1000);
   const live = () => [
     exists('pk'),
@@ -99,7 +108,7 @@ export function createState({
         ]);
         return arm;
       } catch (e) {
-        if (canceled(e)) return null;
+        if (conditionFailed(e)) return null;
         throw e;
       }
     },
@@ -116,7 +125,7 @@ export function createState({
         ]);
         return true;
       } catch (e) {
-        if (canceled(e)) return false;
+        if (conditionFailed(e)) return false;
         throw e;
       }
     },
@@ -170,13 +179,14 @@ export function createState({
                 condition: [missing('pk')],
               },
             ]);
-            return { outcome: 'granted', ...binding, grantId, expiresAt };
+            return { outcome: 'granted', ...binding, grantId, issuedAt: t, expiresAt };
           } catch (e) {
-            if (canceled(e)) continue; // created concurrently, arm taken, or session closed
+            if (conditionFailed(e)) continue; // created concurrently, arm taken, or session closed
             throw e;
           }
         }
         if (exec.version !== version) return { outcome: 'blocked', reason: 'pin' };
+        // A denied renewal is terminal; later renewals stay denied and record their generation.
         const generation = exec.generation + 1;
         if (generation > config.maxGenerations) return { outcome: 'blocked', reason: 'generation' };
         const binding = { version, scope: exec.scope, mode: exec.mode, generation };
@@ -185,7 +195,10 @@ export function createState({
         try {
           await tx([
             {
-              update: { key: execKey(s.id, requestId), update: { set: { generation } } },
+              update: {
+                key: execKey(s.id, requestId),
+                update: { set: denied ? { generation, denied: true } : { generation } },
+              },
               condition: [
                 eq('generation', exec.generation),
                 eq('version', version),
@@ -215,9 +228,9 @@ export function createState({
           ]);
           return denied
             ? { outcome: 'denied', ...binding }
-            : { outcome: 'granted', ...binding, grantId, expiresAt };
+            : { outcome: 'granted', ...binding, grantId, issuedAt: t, expiresAt };
         } catch (e) {
-          if (canceled(e)) continue; // another renewal advanced the generation, or session closed
+          if (conditionFailed(e)) continue; // another renewal advanced the generation, or session closed
           throw e;
         }
       }
@@ -225,6 +238,7 @@ export function createState({
     },
 
     grant: (grantId) => read(grantKey(grantId)),
+    execution: (session, requestId) => read(execKey(session.id, requestId)),
 
     // Reserves the single permitted data range of an armed first grant. Idempotent for the holder.
     async reserveFirstRange(grantId, rangeKey) {
@@ -237,7 +251,9 @@ export function createState({
         ]);
         return true;
       } catch (e) {
-        if (canceled(e)) return false;
+        // Only a confirmed competing reservation answers false. Store failures and exhausted
+        // conflicts propagate as service errors.
+        if (conditionFailed(e, 0)) return false;
         throw e;
       }
     },

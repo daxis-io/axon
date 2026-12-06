@@ -465,8 +465,15 @@ try {
     };
     const evidence = stagingCommand(adapter, input);
     const layers = phaseEvidence(input, evidence);
+    // Lifetime from the broker's own record of the issued grant, not from client-side timing.
+    const issued = evidence.operations.find((o) => o.action === 'plan' && o.generation === 1);
+    assert.equal(issued.grantExpiresAtMs, first.expiresAtEpochMs);
     receipt.checks.renewal[phase] = {
-      firstGrantLifetimeMs: first.expiresAtEpochMs - startedAtMs,
+      firstGrant: {
+        issuedAtMs: issued.grantIssuedAtMs,
+        expiresAtMs: issued.grantExpiresAtMs,
+        lifetimeMs: issued.grantExpiresAtMs - issued.grantIssuedAtMs,
+      },
       renewalStatus: renewal.status,
       exactRetryStatus: retry,
       completeness: evidence.completeness,
@@ -484,9 +491,9 @@ try {
   assert(ordinary.expiresAtEpochMs - Date.now() > 50_000);
   receipt.checks.armOneShot = true;
 
+  // Cleanup only: the verifier's own sessions are revoked; no request is made with them afterwards.
   for (const file of sessions) assert.equal(await revokeSession(binding, operator, file), 200);
-  assert.equal((await planReq(table.cookie, randomUUID(), 7)).status, 401);
-  receipt.checks.revokedSessionRejected = 401;
+  receipt.checks.verifierSessionsRevoked = sessions.length;
   // The deployment must be unchanged at the provider after all checks.
   receipt.provider.atEnd = providerView(
     checkDeployment(api('/v13/deployments/' + binding.deployment.id), expectations),

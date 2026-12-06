@@ -384,3 +384,134 @@ test('state never holds a bearer token, only its digest', async () => {
   );
   assert.equal(sessionItem(h, cookie).expiresAt, T0 + 8 * 3_600_000);
 });
+
+// Object admission follows the execution, not only the grant.
+const reservation = (ops) => ops?.some((o) => o.update?.update?.set?.firstRange !== undefined);
+const logPath = '_delta_log/00000000000000000006.json';
+
+test('a denied renewal ends the execution even while an earlier grant is unexpired', async () => {
+  const h = harness();
+  const cookie = await h.login('table');
+  await h.control(cookie, { action: 'arm', phase: 'denied' });
+  const id = randomUUID();
+  const g1 = (await h.plan(cookie, id, 7)).json;
+  assert(g1.expiresAtEpochMs > h.now(), 'generation 1 is still unexpired');
+  assert.equal((await h.plan(cookie, id, 7)).status, 403, 'early renewal is denied');
+  const calls = h.s3.calls.length;
+  for (const res of [
+    await h.head(cookie, id, g1.grantId, logPath),
+    await h.range(cookie, id, g1.grantId, logPath, 0, 10),
+    await h.list(cookie, id, g1.grantId),
+  ]) {
+    assert.equal(res.status, 403);
+    assert.equal(res.json.code, 'blocked');
+  }
+  assert.equal(h.s3.calls.length, calls, 'no storage I/O after denial');
+  assert.equal(execItems(h, cookie)[0].denied, true);
+  assert.equal((await h.plan(cookie, id, 7)).status, 403, 'denial stays terminal');
+  assert.equal(execItems(h, cookie)[0].denied, true);
+});
+
+test('an approved renewal supersedes the earlier grant before it expires', async () => {
+  const h = harness();
+  const cookie = await h.login('table');
+  const id = randomUUID();
+  const g1 = (await h.plan(cookie, id, 7)).json;
+  const g2 = (await h.plan(cookie, id, 7)).json;
+  assert(g1.expiresAtEpochMs > h.now());
+  const calls = h.s3.calls.length;
+  const stale = await h.head(cookie, id, g1.grantId, logPath);
+  assert.deepEqual([stale.status, stale.json.code], [403, 'grant_expired']);
+  assert.equal(h.s3.calls.length, calls);
+  assert.equal((await h.head(cookie, id, g2.grantId, logPath)).status, 200);
+});
+
+test('invalid object requests never take the first-range reservation', async () => {
+  const h = harness();
+  const cookie = await h.login('table');
+  await h.control(cookie, { action: 'arm', phase: 'approved' });
+  const id = randomUUID();
+  const g = (await h.plan(cookie, id, 7)).json;
+  const [a] = dataKeys;
+  const post = await h.b(
+    'POST',
+    `/object-grants/${g.grantId}/range?` + new URLSearchParams({ path: a.path, start: 0, end: 10 }),
+    { cookie, requestId: id, body: {} },
+  );
+  assert.equal(post.status, 400);
+  assert.equal((await h.range(cookie, id, g.grantId, a.path, 10, 5)).status, 400);
+  assert.equal((await h.range(cookie, id, g.grantId, a.path, 0, 5 * 1024 * 1024)).status, 400);
+  assert.equal((await h.range(cookie, id, g.grantId, 'not-in-fixture.parquet', 0, 10)).status, 403);
+  assert.equal(grants(h)[0].firstRange, undefined, 'nothing reserved');
+  assert.equal(h.s3.calls.length, 0);
+  assert.equal((await h.range(cookie, id, g.grantId, a.path, 0, a.sizeBytes)).status, 206);
+  assert.equal(grants(h)[0].firstRange, JSON.stringify([a.path, 0, a.sizeBytes]));
+});
+
+for (const [name, fault] of [
+  ['a store failure', 'retryable'],
+  ['exhausted transaction conflicts', 'conflict'],
+])
+  test(`${name} while reserving is a service error, not a controlled expiry`, async () => {
+    let failing = true;
+    const h = harness({
+      faults: ({ kind, ops }) =>
+        failing && kind === 'transact' && reservation(ops) ? fault : undefined,
+    });
+    const cookie = await h.login('table');
+    await h.control(cookie, { action: 'arm', phase: 'approved' });
+    const id = randomUUID();
+    const g = (await h.plan(cookie, id, 7)).json;
+    const [a] = dataKeys;
+    const before = h.now();
+    const res = await h.range(cookie, id, g.grantId, a.path, 0, a.sizeBytes);
+    assert.deepEqual([res.status, res.json.code], [503, 'broker_unavailable']);
+    assert(h.now() - before < 1000, 'no wait for expiry');
+    assert.equal(h.s3.calls.length, 0);
+    const reservationCalls = h.store.calls.filter(
+      (c) => c.kind === 'transact' && reservation(c.ops),
+    );
+    assert.equal(reservationCalls.length, 3, 'bounded retries');
+    failing = false;
+    assert.equal((await h.range(cookie, id, g.grantId, a.path, 0, a.sizeBytes)).status, 206);
+    const out = (await h.control(cookie, { action: 'collect', requestIds: [id] })).json;
+    assert.equal(out.completeness.failed, 1);
+  });
+
+for (const [name, interleave, code] of [
+  ['the grant expires', (h) => h.advance(10_000), 'grant_expired'],
+  ['a renewal lands', (h, cookie, id) => h.plan(cookie, id, 7), 'grant_expired'],
+])
+  test(`when ${name} during the awaited reservation, storage is not read`, async () => {
+    let hook;
+    const h = harness({
+      hooks: {
+        async before(kind, detail) {
+          if (hook && kind === 'transact' && reservation(detail.ops)) {
+            const run = hook;
+            hook = undefined;
+            await run();
+          }
+        },
+      },
+    });
+    const cookie = await h.login('table');
+    await h.control(cookie, { action: 'arm', phase: 'approved' });
+    const id = randomUUID();
+    const g = (await h.plan(cookie, id, 7)).json;
+    const [a] = dataKeys;
+    hook = () => interleave(h, cookie, id);
+    const res = await h.range(cookie, id, g.grantId, a.path, 0, a.sizeBytes);
+    assert.deepEqual([res.status, res.json.code], [403, code]);
+    assert.equal(h.s3.calls.length, 0);
+  });
+
+test('plan records carry the issued grant timestamps, so lifetime is derived', async () => {
+  const h = harness();
+  const cookie = await h.login('table');
+  await h.control(cookie, { action: 'arm', phase: 'approved' });
+  const id = randomUUID();
+  await h.plan(cookie, id, 7);
+  const [plan] = (await h.control(cookie, { action: 'collect', requestIds: [id] })).json.operations;
+  assert.equal(plan.grantExpiresAtMs - plan.grantIssuedAtMs, 4_500);
+});

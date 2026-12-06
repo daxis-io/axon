@@ -135,6 +135,13 @@ export function bindDeployment(dir, deploymentId, api = vercelApi) {
 // The only way credential-bearing commands learn the origin. Throws before anything is sent.
 export function readBinding(dir, api = providerApi(dir)) {
   assertJournalSettled(dir);
+  return verifyBindingRecord(dir, api);
+}
+
+// The binding checked against the pins and the provider, without the journal gate. Recovery uses
+// this: a provider-verified binding.json is authoritative even when the run that wrote it was
+// interrupted before journaling it as bound.
+export function verifyBindingRecord(dir, api = providerApi(dir)) {
   const record = readPrivate(join(resolve(dir), 'binding.json'));
   const problems = [];
   if (record.schema !== BINDING_SCHEMA) problems.push('schema');
@@ -232,7 +239,7 @@ export function reconcilePlan({ journal, deployments, aliases, boundId, retire =
         id: a.deploymentId,
         reason: 'alias ' + a.alias + ' outside a removed deployment',
       });
-  return { remove, unbound, refusals, settle: pending.map((r) => r.runId) };
+  return { boundId, remove, unbound, refusals, settle: pending.map((r) => r.runId) };
 }
 
 export function providerState(api = vercelApi) {
@@ -261,10 +268,31 @@ export function providerState(api = vercelApi) {
   return { deployments, aliases };
 }
 
-// Removes the planned deployments after re-checking each one's ownership by ID.
-export function executeReconcile(dir, plan, api = vercelApi) {
+// The deployment the binding names, if binding.json exists and verifies with the provider.
+export function boundDeployment(dir, api = providerApi(dir)) {
+  if (!existsSync(join(resolve(dir), 'binding.json'))) return undefined;
+  try {
+    return verifyBindingRecord(dir, api).deployment.id;
+  } catch {
+    return undefined; // an unverifiable binding protects nothing
+  }
+}
+
+const removeDeployment = (url) =>
+  execFileSync('vercel', ['remove', url, '--yes', '--scope', PINNED.teamSlug], {
+    stdio: ['ignore', 'ignore', 'ignore'],
+  });
+
+// Removes the planned deployments after re-checking each one's ownership by ID, then settles the
+// interrupted runs: a run whose deployment is the verified binding is settled as bound.
+export function executeReconcile(
+  dir,
+  plan,
+  { api = providerApi(dir), remove = removeDeployment } = {},
+) {
   if (plan.refusals.length) throw new Error('reconcile refused: ' + JSON.stringify(plan.refusals));
   for (const { id, url } of plan.remove) {
+    if (id === plan.boundId) throw new Error('refusing to remove the bound deployment');
     const d = api('/v13/deployments/' + id);
     if (
       d.projectId !== PINNED.projectId ||
@@ -272,9 +300,7 @@ export function executeReconcile(dir, plan, api = vercelApi) {
       d.meta?.purpose !== PINNED.purpose
     )
       throw new Error('ownership changed for ' + id);
-    execFileSync('vercel', ['remove', url, '--yes', '--scope', PINNED.teamSlug], {
-      stdio: ['ignore', 'ignore', 'ignore'],
-    });
+    remove(url);
     updateJournal(dir, (j) => {
       for (const r of j.runs)
         for (const x of r.deployments) if (x.id === id) x.disposition = 'removed';
@@ -282,6 +308,11 @@ export function executeReconcile(dir, plan, api = vercelApi) {
     });
   }
   updateJournal(dir, (j) => {
-    for (const r of j.runs) if (plan.settle.includes(r.runId)) r.status = 'recovered';
+    for (const r of j.runs) {
+      if (!plan.settle.includes(r.runId)) continue;
+      const bound = r.deployments.find((x) => x.id === plan.boundId);
+      if (bound) bound.disposition = 'bound';
+      r.status = bound ? 'bound' : 'recovered';
+    }
   });
 }

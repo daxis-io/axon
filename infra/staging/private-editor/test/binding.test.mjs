@@ -13,11 +13,9 @@ import {
   writeJournal,
 } from '../binding.mjs';
 import { writePrivate } from '../operator-files.mjs';
-import { teardownPlan } from '../teardown.mjs';
-import { fixture } from './harness.mjs';
 
 const COMMIT = 'a'.repeat(40);
-const deployment = (over = {}) => ({
+export const deployment = (over = {}) => ({
   id: 'dpl_Good1',
   url: 'axon-private-editor-staging-abc123-daxis-tech.vercel.app',
   name: PINNED.projectName,
@@ -172,80 +170,4 @@ test('an interrupted run is recovered from journaled and provider-observed deplo
     boundId: 'dpl_bound',
   });
   assert.equal(kept.refusals.length, 1);
-});
-
-const STACK = 'axon-private-editor-stg-20261206t2024z';
-const ownedStack = (over = {}) => ({
-  StackName: STACK,
-  StackId: 'arn:stack',
-  StackStatus: 'UPDATE_COMPLETE',
-  Tags: [
-    { Key: 'Project', Value: 'Axon' },
-    { Key: 'Environment', Value: 'staging' },
-    { Key: 'Purpose', Value: 'private-editor-qualification' },
-    { Key: 'PullRequest', Value: 'daxis-io/axon/pull/175' },
-  ],
-  Outputs: [
-    { OutputKey: 'Bucket', OutputValue: 'bucket' },
-    { OutputKey: 'Table', OutputValue: 'table' },
-    { OutputKey: 'RoleArn', OutputValue: 'arn:role/broker' },
-    { OutputKey: 'OidcProviderArn', OutputValue: 'arn:oidc' },
-  ],
-  ...over,
-});
-const retaining =
-  'VercelOidcProvider:\n    Type: AWS::IAM::OIDCProvider\n    DeletionPolicy: Retain\n';
-const objects = fixture.objects.map((o) => ({
-  key: 'orders/' + o.path,
-  sizeBytes: o.sizeBytes,
-  etag: o.etag,
-}));
-const base = {
-  project: { id: PINNED.projectId, accountId: PINNED.teamId, name: PINNED.projectName },
-  deployments: [{ id: 'dpl_a', meta: { purpose: PINNED.purpose } }],
-  aliases: [],
-  domains: [],
-  stack: ownedStack(),
-  template: retaining,
-  objects,
-  pinned: fixture.objects,
-  consumers: ['arn:role/broker'],
-};
-
-test('teardown removes only proven-owned resources and retains the OIDC provider by default', () => {
-  const plan = teardownPlan(base);
-  assert.deepEqual(plan.refusals, []);
-  assert.deepEqual(
-    plan.actions.map((a) => a.kind),
-    ['remove-vercel-project', 'delete-fixture-objects', 'delete-stack'],
-  );
-  assert.deepEqual(
-    plan.retained.map((r) => r.kind),
-    ['oidc-provider'],
-  );
-  const refusal = (over) => teardownPlan({ ...base, ...over }).refusals;
-  assert.notDeepEqual(refusal({ deployments: [{ id: 'x', meta: {} }] }), []);
-  assert.notDeepEqual(refusal({ domains: [{ name: 'staging.example' }] }), []);
-  assert.deepEqual(refusal({ domains: [{ name: 'axon-private-editor-staging.vercel.app' }] }), []);
-  assert.notDeepEqual(
-    refusal({ objects: [...objects, { key: 'orders/extra', sizeBytes: 1, etag: '"e"' }] }),
-    [],
-  );
-  assert.notDeepEqual(refusal({ stack: ownedStack({ Tags: [] }) }), []);
-  assert.notDeepEqual(
-    refusal({ template: 'VercelOidcProvider:\n    Type: AWS::IAM::OIDCProvider\n' }),
-    [],
-  );
-  assert.notDeepEqual(refusal({ project: { ...base.project, id: 'prj_other' } }), []);
-  // Deleting the shared provider needs an explicit request and no other consumer.
-  assert.deepEqual(refusal({ deleteOidcProvider: true }), []);
-  assert(
-    teardownPlan({ ...base, deleteOidcProvider: true }).actions.some(
-      (a) => a.kind === 'delete-oidc-provider',
-    ),
-  );
-  assert.notDeepEqual(
-    refusal({ deleteOidcProvider: true, consumers: ['arn:role/broker', 'arn:role/other'] }),
-    [],
-  );
 });

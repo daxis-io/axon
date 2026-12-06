@@ -213,7 +213,8 @@ export function dynamoStore({ call, table }) {
 
 // Deterministic in-memory store with DynamoDB's transaction semantics and fault injection.
 // `faults` is consulted before (and optionally after) every call:
-//   faults(call) -> undefined | 'retryable' (fails unsent) | 'ambiguous' (applies, then fails)
+//   faults(call) -> undefined | 'retryable' (fails unsent) | 'conflict' (transaction conflict,
+//   unsent) | 'ambiguous' (applies, then fails)
 export function memoryStore({ faults = () => undefined, hooks = {} } = {}) {
   const items = new Map();
   const tokens = new Map();
@@ -225,6 +226,11 @@ export function memoryStore({ faults = () => undefined, hooks = {} } = {}) {
     if (hooks.before) await hooks.before(kind, detail);
     const fault = faults({ kind, ...detail, n: calls.length });
     if (fault === 'retryable') throw new StoreError('ThrottlingException', { retryable: true });
+    if (fault === 'conflict')
+      throw new StoreError('TransactionCanceled', {
+        reasons: (detail.ops ?? [null]).map(() => 'TransactionConflict'),
+        retryable: true,
+      });
     return fault;
   }
   return {

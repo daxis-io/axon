@@ -1,102 +1,283 @@
 #!/usr/bin/env node
-// Ownership-verified teardown. Dry run by default; --execute performs the printed plan.
+// Ownership-verified, resumable teardown. Dry run by default; --execute performs the plan.
 //
-// Only what this tool provably created is removed: the pinned Vercel project (every deployment
-// must carry this tool's purpose, with no aliases or domains), the fixture objects (the bucket must
-// hold exactly the pinned fixture inventory), and the tagged stack. The team-scoped Vercel OIDC
-// provider is retained by default (the stack marks it DeletionPolicy: Retain). It is deleted only
-// with --delete-oidc-provider and only when no other IAM role trusts it.
+// Identity: the plan is tied to the pinned project, the exact bound deployment (provider-verified
+// binding), the stack's immutable ID and its bucket. Before anything destructive, that identity and
+// the step list are saved in the retained journal (journal.json). Each step is marked started and
+// done, so an interrupted teardown resumes from the journal. On resume, everything still present
+// must match the recorded identity, or the plan refuses.
+//
+// Scope: the Vercel project (only this tool's deployments, no aliases or custom domains), the
+// fixture objects (only pinned fixture keys), the stack (by ID; it retains the team OIDC provider),
+// optionally the provider (--delete-oidc-provider, only with no other consumer), and finally the
+// recognized credential files in the operator directory. The directory is never removed
+// recursively: evidence, the journal and unknown entries are kept.
 //
 //   node infra/staging/private-editor/teardown.mjs --stack <name> [--execute] [--delete-oidc-provider]
 import { execFileSync } from 'node:child_process';
-import { rmSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { lstatSync, readdirSync, unlinkSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { PINNED, checkProject, providerState, vercelApi } from './binding.mjs';
-import { DEFAULT_OPERATOR_DIR } from './operator-files.mjs';
+import {
+  PINNED,
+  checkProject,
+  providerApi,
+  providerState,
+  readJournal,
+  updateJournal,
+  verifyBindingRecord,
+} from './binding.mjs';
+import { DEFAULT_OPERATOR_DIR, readPrivate } from './operator-files.mjs';
 import { aws, bucketObjects, checkStack, rolesTrusting } from './aws-operator.mjs';
 import { loadFixture } from './fixture.mjs';
-import { inventorySha256 } from './broker/lib/inventory.mjs';
 
-// Pure planner over observed state. Refusals block execution entirely.
-export function teardownPlan({
-  project,
-  deployments,
-  aliases,
-  domains,
-  stack,
-  template,
-  objects,
-  pinned,
-  consumers,
-  deleteOidcProvider = false,
-}) {
-  const actions = [];
+export const CREDENTIAL_FILES = Object.freeze([
+  'operator.json',
+  'session.json',
+  'deployment-cookies.json',
+  'binding.json',
+  'tools.json',
+]);
+const RETAINED = new Set(['journal.json', 'verification.json', 'evidence']);
+const PREFIX = 'orders/';
+const OWN_DOMAINS = new Set([
+  `${PINNED.projectName}.vercel.app`,
+  `${PINNED.projectName}-${PINNED.teamSlug}.vercel.app`,
+]);
+
+// Which entries of the operator directory teardown may remove. Only an owner-only real directory
+// holding this tool's operator.json qualifies; only recognized regular files are listed.
+export function operatorDirPlan(dir, uid = process.getuid()) {
+  const path = resolve(dir);
+  const empty = { path, remove: [], retained: [], preserved: [] };
+  let stat;
+  try {
+    stat = lstatSync(path);
+  } catch {
+    return { ...empty, refusal: 'operator directory is missing' };
+  }
+  if (!stat.isDirectory() || stat.uid !== uid || (stat.mode & 0o077) !== 0)
+    return { ...empty, refusal: 'operator directory is not an owner-only directory' };
+  const remove = [];
+  const retained = [];
+  const preserved = [];
+  for (const entry of readdirSync(path).sort()) {
+    const s = lstatSync(join(path, entry));
+    if (CREDENTIAL_FILES.includes(entry) && s.isFile() && s.uid === uid) remove.push(entry);
+    else if (RETAINED.has(entry)) retained.push(entry);
+    else preserved.push(entry);
+  }
+  let refusal;
+  if (remove.includes('operator.json')) {
+    try {
+      const op = readPrivate(join(path, 'operator.json'));
+      if (
+        op.schema !== 'axon.private-editor-staging-operator.v1' ||
+        op.project !== PINNED.teamSlug + '/' + PINNED.projectName
+      )
+        refusal = 'operator.json belongs to another tool or project';
+    } catch {
+      refusal = 'operator.json is unreadable';
+    }
+  } else if (remove.length) refusal = "credential files without this tool's operator.json";
+  return { path, refusal, remove, retained, preserved };
+}
+
+// Pure plan. `record` is the saved teardown identity and step state from a previous run, if any.
+export function teardownPlan(observed, record) {
   const refusals = [];
   const retained = [];
-  try {
-    checkProject(project);
-    const foreign = deployments.filter((d) => d.meta?.purpose !== PINNED.purpose);
-    // The project's own default vercel.app domains go with the project; anything else is foreign.
-    const own = new Set([
-      `${PINNED.projectName}.vercel.app`,
-      `${PINNED.projectName}-${PINNED.teamSlug}.vercel.app`,
-    ]);
-    if (foreign.length) refusals.push('project has deployments not created by this tool');
-    else if (aliases.length || domains.some((d) => !own.has(d.name)))
-      refusals.push('project has aliases or custom domains');
-    else
-      actions.push({
-        kind: 'remove-vercel-project',
-        id: PINNED.projectId,
-        deployments: deployments.length,
-      });
-  } catch (e) {
-    refusals.push(e.message);
-  }
-  let owned;
-  try {
-    owned = checkStack(stack, stack?.StackName);
-  } catch (e) {
-    refusals.push(e.message);
-  }
-  if (owned) {
-    const prefix = 'orders/';
-    const rows = objects.map((o) => ({
-      path: o.key.slice(prefix.length),
-      sizeBytes: o.sizeBytes,
-      etag: o.etag,
-    }));
-    if (
-      !objects.every((o) => o.key.startsWith(prefix)) ||
-      inventorySha256(rows) !== inventorySha256(pinned)
-    )
-      refusals.push('bucket holds objects other than the pinned fixture');
-    else
-      actions.push({
-        kind: 'delete-fixture-objects',
+  const { binding, project, deployments, aliases, domains, stack, template, objects } = observed;
+  const { pinned, consumers, operatorDir } = observed;
+  const pinnedKeys = new Map(pinned.map((o) => [PREFIX + o.path, o]));
+  let identity = record?.identity;
+  if (!identity) {
+    try {
+      if (!binding) throw new Error('no verified binding');
+      const owned = checkStack(stack, stack?.StackName);
+      if (binding.meta.stack !== owned.name) throw new Error('binding names another stack');
+      identity = {
+        projectId: PINNED.projectId,
+        deploymentId: binding.deployment.id,
+        stackName: owned.name,
+        stackId: owned.id,
         bucket: owned.Bucket,
-        keys: objects.map((o) => o.key),
-      });
-    const retainsProvider =
-      /VercelOidcProvider:\s*\n\s*Type: AWS::IAM::OIDCProvider\s*\n\s*DeletionPolicy: Retain/.test(
-        template,
-      );
-    if (!retainsProvider)
-      refusals.push('stack would delete the OIDC provider; update the stack to retain it first');
-    actions.push({ kind: 'delete-stack', name: owned.name, id: owned.id });
-    const others = consumers.filter((arn) => arn !== owned.RoleArn);
-    if (!deleteOidcProvider)
-      retained.push({
-        kind: 'oidc-provider',
-        arn: owned.OidcProviderArn,
-        reason: 'shared team issuer; retained by default',
-      });
-    else if (others.length)
-      refusals.push('OIDC provider is trusted by other roles: ' + others.length);
-    else actions.push({ kind: 'delete-oidc-provider', arn: owned.OidcProviderArn });
+        roleArn: owned.RoleArn,
+        oidcProviderArn: owned.OidcProviderArn,
+      };
+    } catch (e) {
+      return { identity: null, steps: [], retained, refusals: ['identity: ' + e.message] };
+    }
   }
-  return { actions, retained, refusals };
+  const done = (kind) => record?.steps?.find((s) => s.kind === kind)?.status === 'done';
+
+  // Project and the exact bound deployment, while the project still exists.
+  if (project) {
+    try {
+      checkProject(project);
+      if (project.id !== identity.projectId) throw new Error('project changed');
+      if (!deployments.some((d) => d.id === identity.deploymentId))
+        throw new Error('bound deployment is not in the project');
+      if (binding && binding.deployment.id !== identity.deploymentId)
+        throw new Error('binding names another deployment');
+      if (deployments.some((d) => d.meta?.purpose !== PINNED.purpose))
+        throw new Error('project has deployments not created by this tool');
+      if (aliases.length || domains.some((d) => !OWN_DOMAINS.has(d.name)))
+        throw new Error('project has aliases or custom domains');
+    } catch (e) {
+      refusals.push('project: ' + e.message);
+    }
+  } else if (!record) refusals.push('project: not found');
+
+  // Stack by immutable ID, and its bucket.
+  const stackGone = !stack || stack.StackStatus === 'DELETE_COMPLETE';
+  if (!stackGone) {
+    try {
+      const owned = checkStack(stack, stack.StackName);
+      if (owned.id !== identity.stackId || owned.name !== identity.stackName)
+        throw new Error('stack identity changed');
+      if (owned.Bucket !== identity.bucket) throw new Error('stack bucket changed');
+      if (
+        !/VercelOidcProvider:\s*\n\s*Type: AWS::IAM::OIDCProvider\s*\n\s*DeletionPolicy: Retain/.test(
+          template,
+        )
+      )
+        throw new Error('stack would delete the OIDC provider; update it to retain the provider');
+    } catch (e) {
+      refusals.push('stack: ' + e.message);
+    }
+  } else if (!record) refusals.push('stack: not found');
+  const remaining = objects ?? [];
+  if (objects?.length && stackGone) refusals.push('bucket: objects remain after its stack is gone');
+  if (
+    remaining.some((o) => {
+      const p = pinnedKeys.get(o.key);
+      return !p || p.sizeBytes !== o.sizeBytes || p.etag !== o.etag;
+    })
+  )
+    refusals.push('bucket: holds objects other than the pinned fixture');
+  if (!record && remaining.length !== pinned.length)
+    refusals.push('bucket: does not hold the full pinned fixture');
+
+  const others = consumers.filter((arn) => arn !== identity.roleArn);
+  if (observed.deleteOidcProvider && others.length)
+    refusals.push('oidc provider: trusted by other roles: ' + others.length);
+  if (!observed.deleteOidcProvider)
+    retained.push({
+      kind: 'oidc-provider',
+      arn: identity.oidcProviderArn,
+      reason: 'shared team issuer',
+    });
+  if (operatorDir.refusal) refusals.push('operator directory: ' + operatorDir.refusal);
+
+  const steps = [
+    {
+      kind: 'remove-vercel-project',
+      id: identity.projectId,
+      deploymentId: identity.deploymentId,
+      present: Boolean(project),
+    },
+    { kind: 'delete-fixture-objects', bucket: identity.bucket, keys: remaining.map((o) => o.key) },
+    { kind: 'delete-stack', id: identity.stackId, name: identity.stackName, present: !stackGone },
+    ...(observed.deleteOidcProvider
+      ? [{ kind: 'delete-oidc-provider', arn: identity.oidcProviderArn }]
+      : []),
+    {
+      kind: 'remove-operator-credentials',
+      dir: operatorDir.path,
+      files: operatorDir.remove,
+      retained: operatorDir.retained,
+      preserved: operatorDir.preserved,
+    },
+  ].map((step) => ({ ...step, status: done(step.kind) ? 'done' : 'pending' }));
+  retained.push({
+    kind: 'operator-directory',
+    path: operatorDir.path,
+    entries: [...operatorDir.retained, ...operatorDir.preserved],
+  });
+  return { identity, steps, retained, refusals };
+}
+
+// Executes pending steps in order, journaling identity first and each step's progress.
+export async function runTeardown(plan, record, deps) {
+  if (plan.refusals.length) throw new Error('teardown refused: ' + plan.refusals.join('; '));
+  const state = record ?? {
+    schema: 'axon.private-editor-staging-teardown.v1',
+    identity: plan.identity,
+    startedAt: new Date().toISOString(),
+    steps: [],
+  };
+  for (const { kind } of plan.steps)
+    if (!state.steps.some((s) => s.kind === kind)) state.steps.push({ kind, status: 'pending' });
+  deps.save(state);
+  for (const step of plan.steps) {
+    const entry = state.steps.find((s) => s.kind === step.kind);
+    if (entry.status === 'done') continue;
+    entry.status = 'started';
+    deps.save(state);
+    if (step.kind === 'remove-vercel-project' && step.present) await deps.removeProject(step.id);
+    if (step.kind === 'delete-fixture-objects')
+      for (const key of step.keys) await deps.deleteObject(step.bucket, key);
+    if (step.kind === 'delete-stack' && step.present) await deps.deleteStack(step.id);
+    if (step.kind === 'delete-oidc-provider') await deps.deleteOidcProvider(step.arn);
+    if (step.kind === 'remove-operator-credentials')
+      for (const f of step.files) await deps.removeFile(join(step.dir, f));
+    entry.status = 'done';
+    deps.save(state);
+  }
+  return state;
+}
+
+function observe({ dir, stackName, record, deleteOidcProvider }) {
+  const api = providerApi(dir);
+  const project =
+    (api('/v9/projects?limit=100').projects ?? []).find((p) => p.id === PINNED.projectId) ?? null;
+  const { deployments, aliases } = project ? providerState(api) : { deployments: [], aliases: [] };
+  const domains = project ? (api(`/v9/projects/${PINNED.projectId}/domains`).domains ?? []) : [];
+  let binding = null;
+  try {
+    binding = verifyBindingRecord(dir, api);
+  } catch {
+    binding = null;
+  }
+  let stack = null;
+  try {
+    stack = aws(
+      'cloudformation',
+      'describe-stacks',
+      '--stack-name',
+      record?.identity?.stackId ?? stackName,
+    ).Stacks[0];
+  } catch {
+    stack = null;
+  }
+  const live = stack && stack.StackStatus !== 'DELETE_COMPLETE';
+  const template = live
+    ? aws('cloudformation', 'get-template', '--stack-name', stack.StackId).TemplateBody
+    : '';
+  const output = (k) => (stack?.Outputs ?? []).find((o) => o.OutputKey === k)?.OutputValue;
+  const bucket = record?.identity?.bucket ?? output('Bucket');
+  let objects = null;
+  try {
+    objects = bucket ? bucketObjects(bucket) : null;
+  } catch {
+    objects = null; // the bucket no longer exists
+  }
+  const arn = record?.identity?.oidcProviderArn ?? output('OidcProviderArn');
+  return {
+    binding,
+    project,
+    deployments,
+    aliases,
+    domains,
+    stack,
+    template: typeof template === 'string' ? template : JSON.stringify(template),
+    objects,
+    pinned: loadFixture().objects,
+    consumers: arn ? rolesTrusting(arn) : [],
+    operatorDir: operatorDirPlan(dir),
+    deleteOidcProvider,
+  };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -108,36 +289,31 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       'operator-dir': { type: 'string', default: DEFAULT_OPERATOR_DIR },
     },
   });
-  const project = vercelApi('/v9/projects/' + PINNED.projectId);
-  const { deployments, aliases } = providerState();
-  const domains = vercelApi(`/v9/projects/${PINNED.projectId}/domains`).domains ?? [];
-  const stack = aws('cloudformation', 'describe-stacks', '--stack-name', values.stack).Stacks[0];
-  const template = aws('cloudformation', 'get-template', '--stack-name', values.stack).TemplateBody;
-  const outputs = Object.fromEntries(
-    (stack.Outputs ?? []).map((o) => [o.OutputKey, o.OutputValue]),
+  const dir = resolve(values['operator-dir']);
+  const record = readJournal(dir).teardown;
+  if (record && record.identity.stackName !== values.stack)
+    throw new Error('a teardown of another stack is in progress');
+  const plan = teardownPlan(
+    observe({
+      dir,
+      stackName: values.stack,
+      record,
+      deleteOidcProvider: values['delete-oidc-provider'],
+    }),
+    record,
   );
-  const plan = teardownPlan({
-    project,
-    deployments,
-    aliases,
-    domains,
-    stack,
-    template: typeof template === 'string' ? template : JSON.stringify(template),
-    objects: outputs.Bucket ? bucketObjects(outputs.Bucket) : [],
-    pinned: loadFixture().objects,
-    consumers: outputs.OidcProviderArn ? rolesTrusting(outputs.OidcProviderArn) : [],
-    deleteOidcProvider: values['delete-oidc-provider'],
-  });
-  console.log(JSON.stringify({ execute: values.execute, ...plan }, null, 2));
+  console.log(
+    JSON.stringify({ execute: values.execute, resuming: Boolean(record), ...plan }, null, 2),
+  );
   if (values.execute) {
-    if (plan.refusals.length) throw new Error('teardown refused');
-    for (const a of plan.actions) {
-      if (a.kind === 'remove-vercel-project')
-        vercelApi('/v9/projects/' + a.id, { method: 'DELETE', confirm: true });
-      if (a.kind === 'delete-fixture-objects')
-        for (const key of a.keys) aws('s3api', 'delete-object', '--bucket', a.bucket, '--key', key);
-      if (a.kind === 'delete-stack') {
-        aws('cloudformation', 'delete-stack', '--stack-name', a.name);
+    const api = providerApi(dir);
+    await runTeardown(plan, record, {
+      save: (state) => updateJournal(dir, (j) => (j.teardown = state)),
+      removeProject: (id) => api('/v9/projects/' + id, { method: 'DELETE', confirm: true }),
+      deleteObject: (bucket, key) =>
+        aws('s3api', 'delete-object', '--bucket', bucket, '--key', key),
+      deleteStack: (id) => {
+        aws('cloudformation', 'delete-stack', '--stack-name', id);
         execFileSync('aws', [
           '--region',
           'us-east-2',
@@ -145,12 +321,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
           'wait',
           'stack-delete-complete',
           '--stack-name',
-          a.name,
+          id,
         ]);
-      }
-      if (a.kind === 'delete-oidc-provider')
-        aws('iam', 'delete-open-id-connect-provider', '--open-id-connect-provider-arn', a.arn);
-    }
-    rmSync(resolve(values['operator-dir']), { recursive: true, force: true });
+      },
+      deleteOidcProvider: (arn) =>
+        aws('iam', 'delete-open-id-connect-provider', '--open-id-connect-provider-arn', arn),
+      removeFile: (path) => unlinkSync(path),
+    });
   }
 }

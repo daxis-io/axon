@@ -48,8 +48,13 @@ All transitions are conditional and run as `TransactWriteItems` with a `ClientRe
 - **Terminal revocation.** Nothing clears `revoked`. Arming, creating an execution, renewing and issuing a grant all require `revoked = false` in the same transaction, so a reader holding a pre-revocation copy also fails.
 - **Stable execution binding.** The first plan creates the execution (version, scope, mode, generation 1) and its grant atomically. A renewal advances `generation` by exactly one from the value read, with version, mode and scope unchanged. Concurrent first plans or renewals yield contiguous generations with none lost.
 - **Single arm consumption.** An arm is removed in the same transaction that creates the one execution it applies to, conditioned on its `armId` and window. A racing execution sees the cancellation and proceeds ordinary. `collect` clears only the arm it observed.
-- **First-range reservation before storage I/O.** On an armed first grant exactly one data range (path, start, end) is reserved before any S3 request. The holder may retry it. Every other data range waits for expiry without touching storage, then returns `grant_expired`.
+- **Admission on the current execution.** Each object request re-reads the execution. A denied renewal marks the execution `denied`, which is terminal: every grant of that execution, including an earlier one that has not expired, is refused with `blocked`. A grant whose generation is no longer current gets `grant_expired`, so the client renews.
+- **First-range reservation before storage I/O.** The whole request is validated before any reservation: object, method, bounds and scope. On an armed first grant exactly one valid data range (path, start, end) is then reserved, and the holder may retry it.
+  - Only a confirmed conditional failure, meaning a competing reservation, makes a range wait for expiry and return `grant_expired`.
+  - Store errors and exhausted transaction conflicts stay service errors (503).
+  - After the awaited reservation, expiry and the execution are checked again before S3 is read.
 - **Fail closed on reads.** A failed session read returns 503 and touches neither storage nor records. Any other state or storage failure returns 503 and is recorded as failed traffic.
+- **Issued timestamps.** Plan records carry `grantIssuedAtMs` and `grantExpiresAtMs`. The verifier derives the first grant's lifetime from them.
 
 ## Evidence and counters
 
@@ -168,9 +173,10 @@ node infra/staging/private-editor/seed.mjs axon-private-editor-stg-<account>-$ST
 node infra/staging/private-editor/deploy.mjs --stack axon-private-editor-stg-$STAMP \
   --dist <checkout>/apps/axon-web/dist --out <empty scratch dir> --operator-dir $D
 
-# Verify (HTTP-only), then retire superseded previews and mint the runner's files
+# Verify (HTTP-only), preserve the previous preview's evidence, retire it, mint the runner's files
 node infra/staging/private-editor/verify.mjs --origin "$(node infra/staging/private-editor/operator.mjs origin)" \
   --expect-commit <deployed commit> --receipt $D/verification.json
+node infra/staging/private-editor/operator.mjs export-evidence --deployment <previous dpl_...>
 node infra/staging/private-editor/operator.mjs retire            # dry run; review, then --execute
 node infra/staging/private-editor/operator.mjs login --scope table
 ```
@@ -190,12 +196,14 @@ node infra/staging/private-editor/operator.mjs reconcile           # dry run: sh
 node infra/staging/private-editor/operator.mjs reconcile --execute
 ```
 
+The bound preview is decided by `binding.json` verified against the provider, not by the journal. A run interrupted between writing `binding.json` and journaling it as bound is therefore settled as bound, and its preview is kept. A run interrupted before `binding.json` was written loses its new preview, and the previous binding stays. `retire` only removes previews whose evidence was exported with `export-evidence`. The export is an owner-only JSON of that deployment's sessions (by token digest), executions and ordered operation records. Grant IDs are not exported.
+
 Reconcile only ever removes deployments of the pinned project that carry this tool's purpose metadata. That covers production promotions and deployments created by an interrupted run, which are found through the journal or the provider listing. Each one's ownership is re-checked by ID before removal. Reconcile never removes the bound deployment. Any foreign deployment or surviving alias makes it refuse.
 
 ## Gates
 
 ```sh
-node --test infra/staging/private-editor/test/*.test.mjs   # 30 offline tests (state, broker, binding, teardown)
+node --test infra/staging/private-editor/test/*.test.mjs   # 43 offline tests (state, broker, binding, recovery, teardown)
 aws cloudformation validate-template --region us-east-2 \
   --template-body file://infra/staging/private-editor/stack.yaml
 node infra/staging/private-editor/verify.mjs --origin <origin> --expect-commit <sha> --receipt <path>
@@ -207,13 +215,20 @@ Everything is serverless and idle-priced: about 45 KB in S3, DynamoDB on demand 
 
 ## Teardown
 
-`teardown.mjs` plans from verified ownership and is a dry run unless `--execute`:
+`teardown.mjs` is a dry run unless `--execute`. It is tied to one identity:
 
-- **Vercel project:** removed only when it is the pinned project ID, every deployment carries this tool's purpose, and there are no aliases or custom domains. The project's own default `axon-private-editor-staging.vercel.app` domain goes with it. That domain exists from the first-deploy production promotion and serves nothing.
-- **Fixture objects:** deleted only when the bucket holds exactly the pinned fixture inventory.
-- **Stack:** deleted only when its name pattern, tags and status match. The stack template must also retain the OIDC provider.
-- **OIDC provider:** the team-scoped `oidc.vercel.com/daxis-tech` provider is **retained** by default (`DeletionPolicy: Retain`). It is deleted only with `--delete-oidc-provider`, and only when no IAM role other than this stack's broker role trusts it.
-- **Local files:** the owner-only operator directory is removed last.
+- the pinned project
+- the exact bound deployment, from the provider-verified binding
+- the stack's immutable ID (ARN)
+- the stack's bucket
+
+Before any destructive step, that identity and the step list are saved in the retained `journal.json`. Each step is then marked started and done. An interrupted teardown resumes from the journal. On resume, whatever still exists must match the recorded identity: same project and bound deployment, same stack ID, name and bucket, and only pinned fixture objects left. Any mismatch refuses.
+
+- **Vercel project:** only this tool's deployments, including the bound one; no aliases or custom domains. The project's own default `axon-private-editor-staging.vercel.app` domain goes with it.
+- **Fixture objects:** only keys of the pinned fixture with matching size and ETag. The first run requires the complete fixture.
+- **Stack:** deleted by stack ID. The template must retain the OIDC provider.
+- **OIDC provider:** the team-scoped `oidc.vercel.com/daxis-tech` provider is **retained** by default. It is deleted only with `--delete-oidc-provider` and only when no other IAM role trusts it.
+- **Operator directory:** never removed or traversed recursively. It must be an owner-only directory holding this tool's `operator.json`. The plan lists the recognized credential files it will unlink: `operator.json`, `session.json`, `deployment-cookies.json`, `binding.json` and `tools.json`, and only regular files, never symlinks. `journal.json`, `verification.json` and `evidence/` are retained. Unknown files and directories are preserved and listed.
 
 ```sh
 node infra/staging/private-editor/teardown.mjs --stack axon-private-editor-stg-<stamp>            # plan

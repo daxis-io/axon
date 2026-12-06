@@ -146,6 +146,11 @@ export function createBroker({ config, s3, state, now = Date.now, sleep }) {
           snapshotVersion: version,
         });
         if (result.outcome === 'denied') return reply(403, { code: 'blocked' });
+        // The issued grant's own timestamps, so its lifetime is derived, never inferred.
+        Object.assign(record, {
+          grantIssuedAtMs: result.issuedAt,
+          grantExpiresAtMs: result.expiresAt,
+        });
         return reply(
           200,
           {
@@ -180,29 +185,56 @@ export function createBroker({ config, s3, state, now = Date.now, sleep }) {
         snapshotVersion: grant.version,
       });
       const path = record.path;
-      const dataRange = action === 'range' && path !== undefined && !path.startsWith('_delta_log/');
       const start = Number(url.searchParams.get('start'));
       const end = Number(url.searchParams.get('end'));
       if (action === 'range' && Number.isSafeInteger(start) && Number.isSafeInteger(end))
         Object.assign(record, { start, end });
-      if (now() >= grant.expiresAt) return reply(403, { code: 'grant_expired' });
-      // An armed first grant permits exactly one data range. It is reserved before storage I/O;
-      // every other data range waits for expiry without reading storage, so the browser must
-      // renew mid-scan and retry the exact failed range.
+      // Admission follows the execution's current state, not just the grant: a denied renewal is
+      // terminal, and a grant from an earlier generation stops reading even before it expires.
+      const admission = async () => {
+        const execution = await state.execution(session, requestId);
+        if (!execution || execution.denied) return { code: 'blocked' };
+        if (execution.generation !== grant.generation || now() >= grant.expiresAt)
+          return { code: 'grant_expired' };
+        return null;
+      };
+      let refusal = await admission();
+      if (refusal) return reply(403, refusal);
+      // The whole request is validated before any reservation or storage I/O.
+      if (action === 'list') {
+        if (method !== 'POST' || body.prefix !== '_delta_log/')
+          return reply(400, { code: 'invalid_request' });
+      } else if (action === 'head' || action === 'range') {
+        if (method !== (action === 'head' ? 'POST' : 'GET'))
+          return reply(400, { code: 'invalid_request' });
+        if (
+          action === 'range' &&
+          (record.start === undefined || start < 0 || end <= start || end - start > MAX_RANGE_BYTES)
+        )
+          return reply(400, { code: 'invalid_request' });
+        if (path === undefined || !visible(path, grant.version, grant.scope, fixture))
+          return reply(403, { code: 'blocked' });
+      } else return reply(400, { code: 'invalid_request' });
+      // An armed first grant permits exactly one valid data range, reserved before storage I/O.
+      // Only a confirmed competing reservation waits for expiry; store errors stay service errors.
       if (
-        dataRange &&
-        record.start !== undefined &&
+        action === 'range' &&
+        !path.startsWith('_delta_log/') &&
         grant.generation === 1 &&
-        ARMED.has(grant.mode) &&
-        !(await state.reserveFirstRange(r.grantId, JSON.stringify([path, start, end])))
+        ARMED.has(grant.mode)
       ) {
-        await sleep(Math.max(0, grant.expiresAt - now() + 5));
-        return reply(403, { code: 'grant_expired' });
+        if (!(await state.reserveFirstRange(r.grantId, JSON.stringify([path, start, end])))) {
+          await sleep(Math.max(0, grant.expiresAt - now() + 5));
+          return reply(403, { code: 'grant_expired' });
+        }
+        // The reservation was awaited: re-check expiry and the execution before reading storage.
+        refusal = await admission();
+        if (refusal) return reply(403, refusal);
       }
       const trace = [];
       record.storageRequests = trace;
 
-      if (action === 'list' && method === 'POST' && body.prefix === '_delta_log/') {
+      if (action === 'list') {
         const objects = (await s3.list(trace, config.prefix + '_delta_log/', config.listPageSize))
           .map((o) => ({
             path: o.key.slice(config.prefix.length),
@@ -216,17 +248,10 @@ export function createBroker({ config, s3, state, now = Date.now, sleep }) {
         });
         return reply(200, { objects });
       }
-      if (action === 'head' && method === 'POST') {
-        if (path === undefined || !visible(path, grant.version, grant.scope, fixture))
-          return reply(403, { code: 'blocked' });
+      if (action === 'head') {
         const head = await s3.head(trace, config.prefix + path);
         return reply(200, { path, ...head });
       }
-      if (action !== 'range' || method !== 'GET') return reply(400, { code: 'invalid_request' });
-      if (record.start === undefined || start < 0 || end <= start || end - start > MAX_RANGE_BYTES)
-        return reply(400, { code: 'invalid_request' });
-      if (path === undefined || !visible(path, grant.version, grant.scope, fixture))
-        return reply(403, { code: 'blocked' });
       const result = await s3.range(trace, config.prefix + path, start, end);
       if (result.status === 416) return reply(416, { code: 'invalid_range' });
       if (result.status !== 206) return reply(502, { code: 'storage' });

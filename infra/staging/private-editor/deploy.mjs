@@ -27,7 +27,7 @@ import {
   checkProject,
   executeReconcile,
   providerState,
-  readBinding,
+  boundDeployment,
   readJournal,
   reconcilePlan,
   updateJournal,
@@ -131,12 +131,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
   // Recover any interrupted run before creating anything new. Never touches the bound preview or
   // deployments this tool did not create; refuses on any alias.
-  let boundId;
-  try {
-    boundId = readBinding(dir).deployment.id;
-  } catch {
-    boundId = undefined;
-  }
+  const boundId = boundDeployment(dir);
   {
     const { deployments, aliases } = providerState();
     const plan = reconcilePlan({ journal: readJournal(dir), deployments, aliases, boundId });
@@ -281,6 +276,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const promotions = plan.remove.filter((x) => x.reason === 'production promotion');
     executeReconcile(dir, { ...plan, remove: promotions, settle: [] });
   }
+  // Journal the intent first. If the run stops after binding.json is written, reconcile keeps the
+  // provider-verified preview and settles this run as bound.
+  run((r) => (r.bindingIntent = deployed.id));
   const binding = bindDeployment(dir, deployed.id);
   run((r) => {
     r.status = 'bound';
