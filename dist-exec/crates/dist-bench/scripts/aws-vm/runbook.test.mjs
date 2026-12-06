@@ -1,10 +1,10 @@
 // The AWS baseline runbook against a stub `aws` CLI that records every call (no AWS account,
 // no network): the hosted guard's refusals, the order of the safeties, and the stop-on-exit
 // path on success, on a failed safety, on a failed benchmark and on Ctrl-C. `node --test`.
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,8 +41,14 @@ case "$args" in
 esac
 `;
 
+const sandboxes = [];
+after(() => {
+  for (const dir of sandboxes) rmSync(dir, { recursive: true, force: true });
+});
+
 function sandbox(config = {}) {
   const dir = mkdtempSync(join(tmpdir(), "axon-runbook-"));
+  sandboxes.push(dir);
   const bin = join(dir, "bin");
   spawnSync("mkdir", ["-p", bin]);
   writeFileSync(join(bin, "aws"), STUB);
