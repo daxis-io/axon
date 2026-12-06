@@ -9,6 +9,64 @@ Exactly-once is a property of **acceptance**, not execution. Any number of attem
 
 It never uses a listing to decide visibility and never renames. The core is wasm32-clean: no Tokio, no `std::time` (an injected `Clock` supplies time), and `?Send` futures on wasm32.
 
+## State machine and invariants
+
+This section is normative: the code and tests implement it, and later pull requests build on it.
+
+### Objects and write authority
+
+| Object | Key | Kind | Written by |
+|---|---|---|---|
+| execution record `E` | `<root>/_control/<exec>/_execution.json` | CAS | coordinator |
+| stage plan `P(s)` | `<root>/_control/<exec>/<stage>/_stage.json` | create-only, immutable | coordinator |
+| task fence record `F(s,t)` | `<root>/_control/<exec>/<stage>/<task>/_fence.json` | CAS | coordinator |
+| stage outcome `O(s)` | `<root>/_control/<exec>/<stage>/_seal.json` | create-only, immutable: a seal **or** a closure tombstone | coordinator |
+| parts, manifest pages, receipt | `<root>/<exec>/<stage>/<task>/<fence>/<inv>/…` | create-only, immutable | executors (one invocation each) |
+
+Executors write only under their own invocation prefix in the data namespace. Everything under `_control/` is coordinator-only. On S3, deny executor principals `<root>/_control/*`. R2 tokens and bindings are bucket-scoped, so to keep that separation on R2, serve `_control/` from a bucket the executors cannot write; a routing store is later work. Identifiers never start with `_`, so `_control` cannot collide with an execution id.
+
+### Transitions and their linearization points
+
+Each transition commits in exactly one store operation. The **linearization point** is that operation.
+
+| Transition | Precondition (re-checked at the commit) | Linearization point |
+|---|---|---|
+| `start_execution` | none | create `E` = `Running`, `stages = []` |
+| `register_stage` | `E` is `Running`; plan matches `E`'s plan digest and the coordinator root | CAS `E` adding the stage. `P(s)` is created before; `F(s,t)` (fence 0, `E`'s deadline copied in) after |
+| `begin_attempt` | `F` has no winner and is not closed; `now + skew < deadline`; `fence + 1` does not overflow | CAS `F`: `fence + 1`, new unique `grant_id`, lease |
+| `accept` | the receipt and **every page and part** verify; `F` is at the receipt's fence, has no winner and is not closed; `now + skew < deadline` | CAS `F`: `winner` set (then frozen) |
+| `seal_stage` | `E` is `Running`; every planned task's `F` has a winner; `now + skew < deadline` | create `O(s)` = seal of exactly those winners |
+| `publish` | the seal verifies and equals the seal rebuilt from `P(s)` and the frozen winners; `now + skew < deadline` | CAS `E`: `Running` → `Published` |
+| `cancel` | `E` is `Running` (or already `Cancelled`) | CAS `E` → `Cancelled { fenced: false }` decides the race. It then CASes every unwon `F` to `closed` and creates every missing `O(s)` as a closure tombstone, then CASes `E` to `fenced: true` and returns |
+| `expire_deadline` | `now ≥ deadline`; `E` is `Running` (or already `DeadlineExceeded`) | same as `cancel`, with `DeadlineExceeded` |
+
+`E` moves only `Running → {Published | Cancelled | DeadlineExceeded}`, exactly once. `F` moves `fence 0 → 1 → … → n`. It can freeze at `n + winner` or become `closed`, never both, and never moves after either. `O(s)` is written once, as a seal or as a tombstone.
+
+A CAS whose outcome is unknown (a lost acknowledgement) is resolved by re-reading. A fence grant is ours only if the record holds our unique `grant_id`. If it holds another grant, the result is `CoordError::Unresolved` and never an assumed success. Other transitions write content that identifies the caller's intent exactly: the winner is the invocation, and the terminal state is the same state.
+
+### Invariants
+
+1. **At most one winner per task.** A winner is set only by a CAS on `F` from "no winner, not closed, at that fence", and is never changed.
+2. **A winner's data is fully verified before it is frozen.** Before the accept CAS, the coordinator verifies five things with bounded reads:
+   - the receipt;
+   - the whole page chain;
+   - every part: derived key under that exact attempt prefix, identity, size, SHA-256, and schema fingerprint via the `PartInspector`;
+   - the exact totals and the plan's caps;
+   - the task's fixed output partition.
+
+   A supersession or close during verification makes the CAS fail.
+3. **A seal is exactly the planned tasks' frozen winners.** It is built from `P(s)` and the `F` records. An existing seal is endorsed only if it equals that rebuilt seal byte for byte.
+4. **Nothing becomes consumer-visible after `cancel` or `expire_deadline` returns.** By then, every unwon `F` is closed, so no accept can commit, and every `O(s)` is a seal or a tombstone, so no seal can commit. `E` is terminal, so no publish can commit. A commit whose clock check passed before the deadline but which stalled can still land, but only before the expiry that fences it returns.
+5. **Only a verified seal is published.** Publish re-reads the seal by size and checksum, checks its plan digest and root against `E` and the coordinator, rebuilds it from the plan and the frozen winners, and commits only from `Running` before the deadline.
+6. **GC never deletes anything that is, or can become, a winner, a seal or a record.**
+   - It never lists `_control/`.
+   - Within the data namespace it deletes only canonical attempt objects (receipt, manifest page, part at their exact derived keys) of planned tasks.
+   - The task's `F` must have a validated identity, and the attempt must be a loser of a frozen winner, superseded (fence below `F`'s), or closed.
+   - Deletion waits until `F`'s latest lease expiry plus an explicit clock-skew allowance.
+   - Unknown, foreign (unplanned or nested-root) and still-winnable objects are preserved.
+7. **Consumers see only sealed, verified data.** A part handle is bound to its sealed input (seal, root, partition). The cursor advances only after a read verifies, and structural errors are sticky. Output is provisional until the cursor returns `Ok(None)`, which is returned only after every receipt's totals have been verified.
+8. **Bounded memory.** Every read is bounded in the store call before buffering. Each document type has a byte ceiling, and parts are bounded by their declared size and a read budget. At most one manifest page and one part are held at a time.
+
 ## Store
 
 ```rust
