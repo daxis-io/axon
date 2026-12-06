@@ -16,7 +16,7 @@ const unpack = (archive, path) => run('unzip', ['-p', resolve(archive), path]);
 const args = process.argv.slice(2);
 const ciBuild = args[0] === '--ci-dist';
 const source = (path) => run('git', ['show', `${commit}:${path}`]);
-let commit, output, entries, readAsset, qualification;
+let commit, output, entries, readAsset, qualification, qualifiedWasm;
 if (ciBuild) {
   const [, directory, head, destination] = args;
   assert.match(head, /^[a-f0-9]{40}$/);
@@ -60,11 +60,11 @@ if (ciBuild) {
   };
   const wasmPath = asset(/^static\/assets\/axon_web_wasm_bg-[\w-]+\.wasm$/);
   assert.equal(wasmPath, release.wasm_path);
-  const wasm = readAsset(wasmPath);
+  qualifiedWasm = readAsset(wasmPath);
   const compressed = unpack(evidence, `${basename(wasmPath)}.br`);
-  assert.equal(sha256(wasm), attestation.wasm_sha256);
+  assert.equal(sha256(qualifiedWasm), attestation.wasm_sha256);
   assert.equal(sha256(compressed), attestation.compressed_asset_sha256);
-  assert.deepEqual(brotliDecompressSync(compressed), wasm);
+  assert.deepEqual(brotliDecompressSync(compressed), qualifiedWasm);
 }
 const runtime = JSON.parse(readAsset('static/axon-runtime-build.json'));
 assert.equal(runtime.schema_version, 1);
@@ -91,7 +91,7 @@ mkdirSync(join(stage, 'assets'), { recursive: true });
 const assets = {};
 const emitted = new Set(entries);
 for (const [role, originalPath] of Object.entries(paths)) {
-  const original = readAsset(originalPath);
+  const original = role === 'wasm' && qualifiedWasm ? qualifiedWasm : readAsset(originalPath);
   const path = originalPath.slice('static/'.length);
   let bytes = original;
   if (role !== 'wasm') {
@@ -105,7 +105,11 @@ for (const [role, originalPath] of Object.entries(paths)) {
     bytes = Buffer.from(relocated);
   }
   writeFileSync(join(stage, path), bytes);
-  assets[role] = { path, sha256: sha256(bytes), qualifiedSha256: sha256(original) };
+  assets[role] = {
+    path,
+    sha256: sha256(bytes),
+    ...(ciBuild ? { buildSha256: sha256(original) } : { qualifiedSha256: sha256(original) }),
+  };
 }
 
 const sdkPath = 'apps/axon-web/src/axon-browser-sdk.ts';

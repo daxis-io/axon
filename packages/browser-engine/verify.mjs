@@ -99,7 +99,7 @@ if (process.env.AXON_CI_BUILD_COMMIT) {
   assert.equal(manifest.source.ciBuild.source_commit, process.env.AXON_CI_BUILD_COMMIT);
   assert.equal(manifest.source.commit, process.env.AXON_CI_BUILD_COMMIT);
   assert.equal(manifest.source.ciBuild.source_dirty, false);
-  assert.equal(manifest.assets.wasm.sha256, manifest.assets.wasm.qualifiedSha256);
+  assert.equal(manifest.assets.wasm.sha256, manifest.assets.wasm.buildSha256);
 } else {
   assert.equal(manifest.assets.wasm.sha256, manifest.source.qualification.attestation.wasm_sha256);
 }
