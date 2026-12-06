@@ -169,13 +169,17 @@ The first version 3 workload writes a scan's rows as standalone Parquet parts an
 
   It works for all three partitionings. The protocol's `SealedInput::open_published` serves numbered partitions only (not column partitions), and a test checks the two agree on hash exports.
 
-**Measured** (this branch; debug builds, Apple silicon). The sink's accounted peak is about 2× the part size, because a closing part's pages and its output buffer coexist. Peaks stay within the budget:
+**Measured** (at 947f659; debug builds, Apple silicon, heavily loaded host). Two figures are reported per run:
+- **Sink peak**, the encoder's accounted peak. It is about 2× the part size, because a closing part's pages and its output buffer coexist.
+- **Task peak** (`peak_buffered_bytes`), everything the task held at a passed reservation, upload copies included. It never exceeds `max_buffered_bytes`.
 
-| Executor | Part target / sink budget | Largest part | Sink peak | Process memory |
-|---|---|---|---|---|
-| native (`qualify --export-memory-rows 250000`) | 32 MiB / 128 MiB | 33.96 MB | 67.9 MB | n/a |
-| native (same, Worker-sized budget) | 4 MiB / 8 MiB | 4.09 MB | 8.27 MB | n/a |
-| Worker, wasm32 (`e2e-fanout.sh`, local Miniflare) | 4 MiB / 8 MiB | 3.87 MB | 7.79 MB | WASM linear memory 15.0–15.6 MiB after the task (the isolate's high-water mark; the R2 `put` copy lives on the JS heap) |
+Parts exceed the advisory target (33.96 MB for 32 MiB) but stay under the hard ceiling (64 MiB).
+
+| Executor | Target / ceiling / sink budget / task limit | Largest part | Sink peak | Task peak | Memory |
+|---|---|---|---|---|---|
+| native (`qualify --export-memory-rows 250000`) | 32 MiB / 64 MiB / 128 MiB / 256 MiB | 33.96 MB | 67.8 MB | 68.8 MB | n/a |
+| native, Worker-sized budget | 4 MiB / 8 MiB / 8 MiB / 16 MiB | 4.09 MB | 8.22 MB | 9.18 MB | n/a |
+| Worker, wasm32 (`e2e-fanout.sh`, local Miniflare; 2 upload copies reserved) | 4 MiB / 8 MiB / 8 MiB / 16 MiB | 3.87 MB | 7.75 MB | 12.59 MB | WASM linear memory 15.0 MiB after the task (the isolate's high-water mark; the binding's JavaScript copy is on the JS heap) |
 
 Dictionary encoding is off. On parquet 60 a dictionary writer held 9.9 MB for 3.2 MB of encoded pages at 100k rows, with a 148 KB floor for three columns. Plain pages keep a writer's memory near its part's size, so the target bounds memory.
 
