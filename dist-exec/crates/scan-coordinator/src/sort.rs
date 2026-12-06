@@ -23,6 +23,7 @@
 //! An envelope that reads a stage names its seal, so it is built only once that stage is sealed.
 //! The plan digest covers every stage; it never depends on a seal.
 use axon_scan_leaf::export::{ordered_output, row_number_output, DEFAULT_PART_TARGET_BYTES_NATIVE};
+use axon_scan_task::v3::sort::MAX_SORT_INPUT_TASKS_V3;
 use axon_scan_task::v3::{
     validate_id, ChecksumV3, JoinKeyTypeV3, MergeRunsSpecV3, ObjectRefV3, OperatorSpecV3,
     OutputKindV3, OutputRootV3, PartitioningSpecV3, PlannedTaskV3, RowExchangeSpecV3,
@@ -49,14 +50,17 @@ pub const RESULT_STAGE_ID: &str = "result";
 pub const WINDOW_STAGE_ID: &str = "window";
 /// The default largest input part a sort, merge or window reads.
 pub const DEFAULT_SORT_PART_BYTES: u64 = 64 << 20;
-/// The default DataFusion memory pool of one sort, merge or window.
-pub const DEFAULT_SORT_POOL_BYTES: u64 = 256 << 20;
+/// The default DataFusion memory pool of one sort, merge or window: what a native executor with
+/// a 128 MiB per-task share gives its pool (three quarters of the share).
+pub const DEFAULT_SORT_POOL_BYTES: u64 = 96 << 20;
 /// The default scratch quota of one sort or window.
 pub const DEFAULT_SORT_SCRATCH_BYTES: u64 = 16 << 30;
 /// The default DataFusion batch size.
 pub const DEFAULT_SORT_BATCH_ROWS: u64 = 8192;
-/// The default accounting bound outside the pool.
-pub const DEFAULT_SORT_BUFFERED_BYTES: u64 = 256 << 20;
+/// The default accounting bound outside the pool: what a native executor with a 128 MiB per-task
+/// share leaves outside its pool (a quarter). Executors only lower it, and runs are sized from
+/// it (a merge refuses a run part over its per-cursor share), so plan with the executors'.
+pub const DEFAULT_SORT_BUFFERED_BYTES: u64 = 32 << 20;
 /// The default merge fan-in.
 pub const DEFAULT_MERGE_FAN_IN: u32 = 16;
 /// The default cap of `offset + k` (top-k memory is proportional to it).
@@ -92,7 +96,8 @@ pub struct OrderBySpec {
     /// The order: `ORDER BY` keys, then any tie keys (a total order makes the result sequence
     /// deterministic; ties otherwise keep an arbitrary order among equal keys).
     pub order: Vec<SortKeyV3>,
-    /// Sort tasks (runs), at most the number of stage 1 tasks.
+    /// Sort tasks (runs): at most the number of stage 1 tasks, at least enough that none lists
+    /// more than 4,096 of them.
     pub sort_tasks: u32,
     /// Runs one merge reads (2..=64).
     pub fan_in: u32,
@@ -899,7 +904,11 @@ pub async fn plan_order_by(
         ordered_output(&run).map_err(|e| invalid(format!("ordered output: {e}")))?;
     // Sort tasks: disjoint contiguous groups of the exchange's tasks.
     let inputs = exchange_task_ids(&exchange);
-    let p = (spec.sort_tasks as usize).min(inputs.len()).max(1);
+    // At most the exchange's task count, and enough that no sort lists more than 4,096 tasks.
+    let p = (spec.sort_tasks as usize)
+        .min(inputs.len())
+        .max(inputs.len().div_ceil(MAX_SORT_INPUT_TASKS_V3))
+        .max(1);
     // Each run part must fit a merge cursor's share of the buffer (verified while the cursor's
     // previous part may still be held): the part ceiling (twice the target) within it.
     let per_part = limits.max_buffered_bytes / 2 / u64::from(spec.fan_in) / MERGE_PART_FACTOR;
