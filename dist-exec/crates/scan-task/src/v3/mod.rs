@@ -26,11 +26,17 @@ use crate::{
 
 pub mod agg_state;
 pub mod keys;
+pub mod row_exchange;
 pub use agg_state::{
     AggInputFieldV3, AggInputTypeV3, AggStateError, AggStatePartHeaderV1, AggStateSpecV3,
     AggStateTrailerV1, AGG_STATE_CODEC_V1,
 };
 pub use keys::{AttemptObjectV3, OutputRootV3, StageObjectV3};
+pub use row_exchange::{
+    HashJoinLimitsV3, HashJoinSpecV3, JoinKeyTypeV3, JoinSideV3, JoinTypeV3, RowExchangeHeaderV1,
+    RowExchangeSpecV3, RowFieldV3, RowRoutingV3, RowTypeV3, ROW_EXCHANGE_CODEC_V1,
+    ROW_EXCHANGE_HEADER_KEY, ROW_ROUTING_VERSION_V1,
+};
 
 pub const CONTRACT_VERSION_V3: u32 = 3;
 /// The only partitioning spec version.
@@ -169,6 +175,10 @@ pub enum ValidationErrorV3 {
     InvalidAggStateSpec(&'static str),
     #[error("invalid FinalAggregate operator: {0}")]
     InvalidOperator(&'static str),
+    #[error("invalid row-exchange spec: {0}")]
+    InvalidRowExchangeSpec(&'static str),
+    #[error("invalid HashJoin operator: {0}")]
+    InvalidJoinOperator(&'static str),
 }
 
 /// Identifiers are non-empty, at most [`MAX_ID_BYTES_V3`] bytes, never start with `_`
@@ -310,6 +320,10 @@ pub enum OutputKindV3 {
     /// one partition, in the versioned [`agg_state`] codec (`axon-agg-state-v1`): exact
     /// distinct sets and Decimal256 average sums, canonical bytes.
     AggregateStateExchange,
+    /// A scan's rows hash-partitioned on join keys for a later `HashJoin` stage: bounded Arrow
+    /// IPC stream parts in the versioned [`row_exchange`] codec (`axon-row-exchange-v1`), one
+    /// header per part naming the codec, schema fingerprint, partition and routing.
+    RowExchange,
 }
 
 impl OutputKindV3 {
@@ -318,6 +332,7 @@ impl OutputKindV3 {
             OutputKindV3::ParquetExport => PartCodecV3::Parquet,
             OutputKindV3::ArrowIpcExchange => PartCodecV3::ArrowIpcStream,
             OutputKindV3::AggregateStateExchange => PartCodecV3::AggStateV1,
+            OutputKindV3::RowExchange => PartCodecV3::RowExchangeV1,
         }
     }
 }
@@ -329,14 +344,17 @@ pub enum PartCodecV3 {
     ArrowIpcStream,
     /// [`agg_state`]: `axon-agg-state-v1` canonical JSON lines.
     AggStateV1,
+    /// [`row_exchange`]: `axon-row-exchange-v1` Arrow IPC streams.
+    RowExchangeV1,
 }
 
 impl PartCodecV3 {
     /// Every codec, for parsing part keys.
-    pub const ALL: [PartCodecV3; 3] = [
+    pub const ALL: [PartCodecV3; 4] = [
         PartCodecV3::Parquet,
         PartCodecV3::ArrowIpcStream,
         PartCodecV3::AggStateV1,
+        PartCodecV3::RowExchangeV1,
     ];
 
     /// The part key's file extension.
@@ -345,6 +363,7 @@ impl PartCodecV3 {
             PartCodecV3::Parquet => "parquet",
             PartCodecV3::ArrowIpcStream => "arrows",
             PartCodecV3::AggStateV1 => "aggstate",
+            PartCodecV3::RowExchangeV1 => "rows",
         }
     }
 }
@@ -547,7 +566,7 @@ impl SinkSpecV3 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SealedInputRefV3 {
-    /// The operator input port (for a join: 0 probe, 1 build).
+    /// The operator input port (for a `HashJoin`: 0 left, 1 right).
     pub port: u32,
     /// The producing stage's output root (where its seal lives).
     pub input_root: String,
@@ -585,7 +604,8 @@ impl SealedInputRefV3 {
 }
 
 /// The operator a `RunPartition` task runs. `Noop` exercises the envelope (its goldens are
-/// unchanged); `FinalAggregate` is the remote partitioned reducer.
+/// unchanged); `FinalAggregate` is the remote partitioned reducer; `HashJoin` is the
+/// partitioned inner equijoin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum OperatorSpecV3 {
@@ -600,6 +620,16 @@ pub enum OperatorSpecV3 {
         spec: AggStateSpecV3,
         partition: u32,
         limits: FinalAggregateLimitsV3,
+    },
+    /// Inner equijoin of one hash partition: read only `partition` of the left (port 0) and
+    /// right (port 1) sealed `axon-row-exchange-v1` stages, join them with DataFusion 56's hash
+    /// join under `limits`, and write the joined rows as Parquet parts of output partition
+    /// `partition`. Native placement only: a Worker refuses it with a typed `UnsupportedFeature`
+    /// error.
+    HashJoin {
+        spec: HashJoinSpecV3,
+        partition: u32,
+        limits: HashJoinLimitsV3,
     },
 }
 
@@ -756,6 +786,18 @@ impl TaskEnvelopeV3 {
                 ));
             }
         }
+        if sink.output == OutputKindV3::RowExchange {
+            if scan.aggregate.is_some() || scan.output_partitioning.is_some() {
+                return Err(ValidationErrorV3::InvalidSink(
+                    "a row exchange writes rows, not partial aggregates",
+                ));
+            }
+            if !matches!(sink.partitioning.scheme, PartitionSchemeV3::Hash { .. }) {
+                return Err(ValidationErrorV3::InvalidSink(
+                    "a row exchange is hash-partitioned by its key columns",
+                ));
+            }
+        }
         if let Some(p) = &scan.output_partitioning {
             let group_by = scan.aggregate.as_ref().map(|a| &a.group_by);
             match &sink.partitioning.scheme {
@@ -818,13 +860,18 @@ fn validate_operator(
     output_partition: Option<u32>,
     sink: &SinkSpecV3,
 ) -> Result<(), ValidationErrorV3> {
-    let OperatorSpecV3::FinalAggregate {
-        spec,
-        partition,
-        limits,
-    } = operator
-    else {
-        return Ok(());
+    let (spec, partition, limits) = match operator {
+        OperatorSpecV3::Noop => return Ok(()),
+        OperatorSpecV3::HashJoin {
+            spec,
+            partition,
+            limits,
+        } => return validate_hash_join(spec, *partition, limits, inputs, output_partition, sink),
+        OperatorSpecV3::FinalAggregate {
+            spec,
+            partition,
+            limits,
+        } => (spec, partition, limits),
     };
     let bad = |reason| Err(ValidationErrorV3::InvalidOperator(reason));
     spec.validate()?;
@@ -852,6 +899,63 @@ fn validate_operator(
         _ => {
             bad("the output is hash-partitioned by the group keys (single for a global aggregate)")
         }
+    }
+}
+
+/// `HashJoin` rules: exactly a left (port 0) and a right (port 1) input, both of the join's
+/// partition and each with its side's exchange fingerprint; the output partition is the join's;
+/// the output is Parquet, hash-partitioned like the inputs over the left key columns' output
+/// names.
+fn validate_hash_join(
+    spec: &HashJoinSpecV3,
+    partition: u32,
+    limits: &HashJoinLimitsV3,
+    inputs: &[SealedInputRefV3],
+    output_partition: Option<u32>,
+    sink: &SinkSpecV3,
+) -> Result<(), ValidationErrorV3> {
+    let bad = |reason| Err(ValidationErrorV3::InvalidJoinOperator(reason));
+    spec.validate()?;
+    limits.validate()?;
+    if partition >= spec.left.routing.num_partitions {
+        return bad("the partition is outside the routing's partition count");
+    }
+    if inputs.len() != 2 {
+        return bad("a hash join reads exactly two inputs: left (port 0) and right (port 1)");
+    }
+    for side in [JoinSideV3::Left, JoinSideV3::Right] {
+        let port = HashJoinSpecV3::port(side);
+        let mut on_port = inputs.iter().filter(|i| i.port == port);
+        let (Some(input), None) = (on_port.next(), on_port.next()) else {
+            return bad("a hash join reads exactly one input per port (0 left, 1 right)");
+        };
+        if input.partition != partition {
+            return bad("every input is the join's own partition");
+        }
+        if input.schema_fingerprint != spec.side(side).fingerprint() {
+            return bad("an input's schema fingerprint is not its side's row-exchange fingerprint");
+        }
+    }
+    if output_partition != Some(partition) {
+        return bad("the output partition is the join's partition");
+    }
+    if sink.output != OutputKindV3::ParquetExport {
+        return bad("a HashJoin writes joined rows as Parquet parts");
+    }
+    match &sink.partitioning.scheme {
+        PartitionSchemeV3::Hash {
+            hash,
+            columns,
+            num_partitions,
+        } if *hash == spec.left.routing.hash
+            && *num_partitions == spec.left.routing.num_partitions
+            && *columns == spec.output_key_columns() =>
+        {
+            Ok(())
+        }
+        _ => bad(
+            "the output is hash-partitioned like the inputs, by the left key columns' output names",
+        ),
     }
 }
 

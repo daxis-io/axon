@@ -85,7 +85,7 @@ pub enum AggInputTypeV3 {
 }
 
 impl AggInputTypeV3 {
-    fn validate(&self) -> Result<(), ValidationErrorV3> {
+    pub fn validate(&self) -> Result<(), ValidationErrorV3> {
         match self {
             AggInputTypeV3::Decimal128 { precision, scale } => {
                 if !(1..=38).contains(precision) || *scale < 0 || *scale as u8 > *precision {
