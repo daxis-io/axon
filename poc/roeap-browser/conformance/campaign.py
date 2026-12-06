@@ -18,7 +18,7 @@ from urllib.request import urlopen
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-from playwright.sync_api import sync_playwright
+from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
@@ -33,9 +33,22 @@ TRINO_BASE = f"https://raw.githubusercontent.com/trinodb/trino/{TRINO}/plugin/tr
 JAVA = "java/io/trino/plugin/deltalake/TestDeltaLakeBasic.java"
 JAVA_SHA = "d3f8e5c3060edcca9f02c5f4cd6e04cc8586becc9a2ab40f8cc47c37c9f95a68"
 MISSING = "log_replay_log_err_missing_protocol"
+METADATA = "log_replay_log_err_missing_metadata"
+GENESIS = "corruption_err_missing_version_0"
+V0 = "_delta_log/00000000000000000000.json"
+V2 = "_delta_log/00000000000000000002.json"
 TRINO_TABLE = "multipart_v2_checkpoint"
 SELECTIONS = {
     MISSING: ["read_all"],
+    METADATA: ["read_all"],
+    GENESIS: ["read_all"],
+    "corruption_crc_no_metadata": ["read_all"],
+    "corruption_stale_last_checkpoint": ["read_all"],
+    "corruption_missing_last_checkpoint": ["read_all"],
+    "checkpoints_missing_checkpoint_file": ["read_all"],
+    "checkpoints_incomplete_multipart": ["read_all"],
+    "checkpoints_corrupt_last_checkpoint": ["read_all"],
+    "corruption_incomplete_multipart_checkpoint": ["read_all"],
     "checkpoints_checkpoint_only_table": ["read_all"],
     "checkpoints_prior_commits_removed": ["read_all"],
     "checkpoints_v2_basic": ["read_all"],
@@ -117,17 +130,15 @@ def dat_oracle(files, table, read):
     if "error" in spec:
         require(snap["error"] == spec["error"], key)
         reason = {
-            "DELTA_STATE_RECOVER_ERROR": "protocol",
+            "DELTA_STATE_RECOVER_ERROR": {MISSING: "protocol", METADATA: "metadata"}.get(table),
+            "DELTA_TRUNCATED_TRANSACTION_LOG": "truncated_history",
             "DELTA_VERSIONS_NOT_CONTIGUOUS.GENERIC": "gap",
             "IllegalStateException": "missing_commits",
         }[spec["error"]["errorCode"]]
+        require(reason is not None, f"unmapped DAT error in {key}")
         expected.update(spark_error=spec["error"], reject=reason)
         return expected
     expected["version"] = spec.get("version", snap["version"])
-    expected["logical"] = [
-        [f["name"], f["type"], f["nullable"]]
-        for f in json.loads(snap["expected"]["metadata"]["schemaString"])["fields"]
-    ]
     if "columns" in spec:
         expected["sql"] = "SELECT " + ", ".join(spec["columns"]) + " FROM fixture"
     if "predicate" in spec:
@@ -141,6 +152,16 @@ def dat_oracle(files, table, read):
     expected["rows"] = [list(row.values()) for row in data.to_pylist()]
     require(len(expected["rows"]) == spec["expected"]["rowCount"], key)
     expected["columns"] = [[f.name, str(f.type), f.nullable] for f in data.schema]
+    if snap["version"] == expected["version"]:
+        expected["logical_source"] = snap_path
+        expected["logical"] = [
+            [f["name"], f["type"], f["nullable"]]
+            for f in json.loads(snap["expected"]["metadata"]["schemaString"])["fields"]
+        ]
+    else:
+        require("columns" not in spec, f"no exact snapshot schema for projected {key}")
+        expected["logical_source"] = f"expected/{key}/expected_data (full-column read at selected version)"
+        expected["logical"] = expected["columns"]
     if table == "deletion_vectors_basic_delete" and read == "read_all":
         expected["reject"] = "dv"
     return expected
@@ -152,15 +173,20 @@ def cases(files, trino):
             oracle = dat_oracle(files[table], table, read)
             variants = {
                 MISSING: ["listed", "store-only", "absent"],
+                METADATA: ["listed", "store-only", "absent"],
+                GENESIS: ["original", "restored-genesis"],
                 "corruption_wrong_last_checkpoint": ["original", "no-hint"],
+                "checkpoints_missing_checkpoint_file": ["original", "no-hint"],
+                "checkpoints_incomplete_multipart": ["original", "no-hint"],
                 "checkpoints_v2_basic": [
                     "original",
                     "checkpoint-and-sidecar",
                     "missing-sidecar",
+                    "sidecar-store-only",
                 ],
             }
             for variant in variants.get(table, ["original"]):
-                if variant == "missing-sidecar":
+                if variant in ("missing-sidecar", "sidecar-store-only"):
                     oracle = dict(oracle, reject="missing_sidecar")
                 yield f"{table}-{read}-{variant}", table, variant, oracle
     yield TRINO_TABLE, TRINO_TABLE, "original", trino
@@ -184,12 +210,53 @@ def visible(path, variant):
         return not path.endswith(".crc")
     if variant == "no-hint":
         return path != "_delta_log/_last_checkpoint"
-    if variant in ("checkpoint-and-sidecar", "missing-sidecar") and path.startswith("_delta_log/"):
-        return ".checkpoint." in path and (variant != "missing-sidecar" or "/_sidecars/" not in path)
+    if variant in ("checkpoint-and-sidecar", "missing-sidecar", "sidecar-store-only") and path.startswith(
+        "_delta_log/"
+    ):
+        if "/_sidecars/" in path:
+            return variant != "missing-sidecar"
+        return path == V2 or ".checkpoint." in path
     return True
 
 
+def restore_genesis(objects):
+    # CRC 0 describes an empty table. Reconstruct just its protocol and metadata actions.
+    crc = json.loads(objects[V0.replace(".json", ".crc")])
+    require(V0 not in objects and crc["numFiles"] == 0 and crc["allFiles"] == [], "expected empty v0")
+    v0 = b"".join(
+        json.dumps({action: crc[field]}, separators=(",", ":")).encode() + b"\n"
+        for action, field in [("protocol", "protocol"), ("metaData", "metadata")]
+    )
+    # The original read spec expects rejection and has no expected_data. Independently
+    # decode the files introduced by the two remaining append-only commits for this control.
+    paths = []
+    for version in (1, 2):
+        lines = objects[f"_delta_log/{version:020d}.json"].splitlines()
+        for action in map(json.loads, lines):
+            require(set(action) in ({"commitInfo"}, {"add"}), "expected append-only control")
+            if "add" in action:
+                paths.append(action["add"]["path"])
+    require(len(paths) == len(set(paths)) == 20, "expected 20 distinct files")
+    data = pa.concat_tables([pq.ParquetFile(pa.BufferReader(objects[p])).read() for p in paths])
+    rows = sorted([list(row.values()) for row in data.to_pylist()])
+    require(rows == [[i] for i in range(20)], "unexpected full-history control rows")
+    fields = [[f.name, str(f.type), f.nullable] for f in data.schema]
+    return v0, dict(
+        version=2,
+        sql="SELECT * FROM fixture",
+        logical=fields,
+        columns=fields,
+        rows=rows,
+        logical_source="Parquet files referenced by v1 and v2 add actions",
+        sources={
+            p: sha(objects[p])
+            for p in [V0.replace(".json", ".crc"), "_delta_log/00000000000000000001.json", V2, *paths]
+        },
+    )
+
+
 def check(result, expected, traffic, manifest, prefix):
+    require(result.get("call") == "facade_query", f"facade was not invoked: {result.get('error', result)}")
     error = result.get("error", "")
     fetched = {
         r["path"].removeprefix(prefix) for r in traffic if r["method"] == "GET" and r["status"] == 200
@@ -211,12 +278,21 @@ def check(result, expected, traffic, manifest, prefix):
             )
             pattern = {
                 "protocol": r"No protocol found",
+                "metadata": r"No metadata found|No table metadata found|No metadata in",
+                "truncated_history": (
+                    r"\bDELTA_TRUNCATED_TRANSACTION_LOG\b|log appears truncated without a checkpoint"
+                    r"|(?:missing|expected) (?:the )?(?:initial commit|commit (?:version )?0)\b"
+                    r"|(?:first commit|log segment).*?version [1-9]\d*.*?expected 0"
+                ),
                 "gap": r"expected contiguous commit files",
-                "missing_commits": r"no (delta|commit) files|missing.*commit",
-                "missing_sidecar": r"sidecar|not primed",
+                "missing_commits": r"(?:could not find any|no) (?:delta|commit) files for version",
+                "missing_sidecar": r"future would block on the inline executor|sidecar (?:file )?(?:is )?(?:missing|not found)",
             }[reject]
             require(re.search(pattern, error, re.I), error)
-        require(not result["chunks"] and not data, "rejection transferred data or IPC")
+        require(
+            not result["chunks"] and all("/_delta_log/" in r["path"] for r in traffic),
+            "rejection reached a data object or IPC callback",
+        )
         return
     require(not error, error)
     require(
@@ -261,20 +337,60 @@ def main():
     for key, table, variant, oracle in cases(files, trino):
         objects = {p.removeprefix("delta/"): b for p, b in files[table].items() if p.startswith("delta/")}
         store = {p: b for p, b in objects.items() if visible(p, variant)}
+        if variant == "restored-genesis":
+            store[V0], oracle = restore_genesis(objects)
+            (args.out / "control-v0.json").write_bytes(store[V0])
         for name in args.browser:
             routes.update({f"/tables/{name}/{key}/{p}": b for p, b in store.items()})
         manifest = [
             {"path": p, "size": len(b)}
             for p, b in sorted(store.items())
-            if p.startswith("_delta_log/") and not (variant == "store-only" and p.endswith(".crc"))
+            if p.startswith("_delta_log/")
+            and not (variant == "store-only" and p.endswith(".crc"))
+            and not (variant == "sidecar-store-only" and "/_sidecars/" in p)
         ]
+        gate = "spark-parity"
+        if table == TRINO_TABLE:
+            gate = "trino-parity"
+        elif variant not in ("original", "listed"):
+            gate = "paired-control"
+        elif oracle.get("reject") == "dv":
+            gate = "wasm-capability"
         inventory[key] = dict(
             table=table,
+            gate=gate,
+            removed_from_store=sorted(objects.keys() - store.keys()),
+            added_to_store=sorted(store.keys() - objects.keys()),
+            unlisted_log_objects=sorted(
+                p for p in store if p.startswith("_delta_log/") and p not in {m["path"] for m in manifest}
+            ),
             variant=variant,
             store={p: sha(b) for p, b in sorted(store.items())},
             manifest=manifest,
             oracle=oracle,
         )
+    # Only the referenced sidecar may differ between the three derived V2 views.
+    base = "checkpoints_v2_basic-read_all-"
+    listed = inventory[base + "checkpoint-and-sidecar"]
+    absent = inventory[base + "missing-sidecar"]
+    unlisted = inventory[base + "sidecar-store-only"]
+    logs = {m["path"] for m in listed["manifest"]}
+    (top,) = [p for p in logs if ".checkpoint." in p and "/_sidecars/" not in p]
+    actions = map(json.loads, files["checkpoints_v2_basic"]["delta/" + top].splitlines())
+    references = [a["sidecar"]["path"] for a in actions if "sidecar" in a]
+    (sidecar,) = ["_delta_log/_sidecars/" + path for path in references]
+    require(logs == {V2, top, sidecar}, "derived V2 control requires the checkpoint-version commit")
+    require(
+        listed["store"] == unlisted["store"]
+        and absent["store"] == {k: v for k, v in listed["store"].items() if k != sidecar},
+        "sidecar store delta",
+    )
+    require(
+        absent["manifest"]
+        == unlisted["manifest"]
+        == [m for m in listed["manifest"] if m["path"] != sidecar],
+        "sidecar manifest delta",
+    )
     (args.out / "inputs.json").write_text(json.dumps(inventory, indent=2) + "\n")
     traffic = []
     qualify.HERE = HERE  # Same HTTP/range harness, with the callback-counting worker.
@@ -297,33 +413,53 @@ def main():
     records = []
     with sync_playwright() as pw:
         for name in args.browser:
-            browser = getattr(pw, name).launch()
-            page = browser.new_page()
-            page.goto(origin)
-            digest = page.evaluate("""async () => {
-              const bytes = await (await fetch('/pkg/proof_bg.wasm')).arrayBuffer();
-              window.proofModule = await WebAssembly.compile(bytes);
-              return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
-                                b => b.toString(16).padStart(2,'0')).join('');
-            }""")
-            require(digest == WASM, "browser WASM identity")
+            print(f"Starting {name}", flush=True)
+            browser = None
+            try:
+                browser = getattr(pw, name).launch()
+                page = browser.new_page()
+                page.goto(origin)
+                page.evaluate("""() => {
+                  window.prepareProof = (async () => {
+                    const bytes = await (await fetch('/pkg/proof_bg.wasm')).arrayBuffer();
+                    window.proofModule = await WebAssembly.compile(bytes);
+                    return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)),
+                                      b => b.toString(16).padStart(2,'0')).join('');
+                  })().then(digest => ({digest}), error => ({error: String(error)}));
+                  window.prepareProof.then(result => { window.proofReady = result });
+                }""")
+                ready = page.wait_for_function("() => window.proofReady", timeout=30_000).json_value()
+                require("digest" in ready, f"WASM initialization: {ready}")
+                digest = ready["digest"]
+                require(digest == WASM, "browser WASM identity")
+            except (PlaywrightError, ValueError) as exc:
+                message = f"{name} browser startup or WASM compile failed: {exc}"
+                (args.out / f"{name}-startup-error.txt").write_text(message + "\n")
+                print(message, file=sys.stderr, flush=True)
+                if browser is not None:
+                    browser.close()
+                continue
             for key, case in inventory.items():
                 prefix = f"/tables/{name}/{key}/"
                 manifest, oracle = case["manifest"], case["oracle"]
-                result = page.evaluate(
-                    qualify.RUN,
-                    dict(
-                        url=origin + prefix,
-                        manifest=manifest,
-                        version=oracle.get("selection"),
-                        sql=oracle["sql"],
-                    ),
-                )
+                try:
+                    result = page.evaluate(
+                        qualify.RUN,
+                        dict(
+                            url=origin + prefix,
+                            manifest=manifest,
+                            version=oracle.get("selection"),
+                            sql=oracle["sql"],
+                        ),
+                    )
+                except PlaywrightError as exc:
+                    result = {"error": f"{name} {key}: {exc}"}
                 records.append(
                     dict(
                         browser=name,
                         browser_version=browser.version,
                         case=key,
+                        gate=case["gate"],
                         prefix=prefix,
                         wasm_sha256=digest,
                         result=result,
@@ -333,7 +469,8 @@ def main():
     http.shutdown()
     http.server_close()
 
-    failures = 0
+    failures = int(len(records) != len(args.browser) * len(inventory))
+    passed = set()
     with (args.out / "cases.jsonl").open("x") as out:
         for record in records:
             result, key, prefix = record["result"], record["case"], record["prefix"]
@@ -347,7 +484,8 @@ def main():
                         oracle.get("reject") == "missing_sidecar"
                         and "/_sidecars/" in event["path"]
                         and any(
-                            r["path"] == event["path"] and r["status"] == 404 for r in record["network"]
+                            r["path"] == event["path"] and r["status"] in (206, 404)
+                            for r in record["network"]
                         ),
                         f"unexpected client disconnect: {event}",
                     )
@@ -360,6 +498,10 @@ def main():
                     result.update(open="undetermined", scan="undetermined")
                 else:
                     result.update(open="succeeded", scan="succeeded")
+                require(
+                    "ipc" in result and "chunks" in result,
+                    f"worker did not report callback state: {error or result}",
+                )
                 ipc = bytes(result.pop("ipc"))
                 require(len(ipc) == sum(result["chunks"]), "IPC callback byte count")
                 if ipc:
@@ -377,6 +519,12 @@ def main():
                     ]
                     result["rows"] = [list(row.values()) for row in data.to_pylist()]
                 check(result, oracle, record["network"], manifest, prefix)
+                if oracle.get("reject") == "missing_sidecar":
+                    require(
+                        (record["browser"], base + "checkpoint-and-sidecar") in passed,
+                        "listed sidecar control must return its expected schema and five rows",
+                    )
+                passed.add((record["browser"], key))
                 record["verdict"] = "pass"
             except (ValueError, KeyError, TypeError) as exc:
                 failures += 1

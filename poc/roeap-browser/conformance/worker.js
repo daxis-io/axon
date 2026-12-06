@@ -4,8 +4,10 @@ import init, { facade_query } from "./pkg/proof.js";
 self.onmessage = async ({ data }) => {
   const ipc = [];
   const chunks = [];
+  let call = "init";
   try {
     await init({ module_or_path: data.module });
+    call = "facade_query";
     const result = await facade_query(
       data.url, data.version == null ? undefined : BigInt(data.version),
       data.manifest, data.sql, bytes => {
@@ -13,8 +15,8 @@ self.onmessage = async ({ data }) => {
         for (const byte of bytes) ipc.push(byte);
       },
     );
-    self.postMessage({ ...result, ipc, chunks });
+    self.postMessage({ ...result, call, ipc, chunks });
   } catch (error) {
-    self.postMessage({ error: String(error), ipc, chunks });
+    self.postMessage({ error: String(error), call, ipc, chunks });
   }
 };
