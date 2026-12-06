@@ -974,3 +974,125 @@ fn context_root_dockerignore_mirrors_the_dockerfile_ignore() {
     assert!(!per_dockerfile.is_empty());
     assert_eq!(rules("../../.dockerignore"), per_dockerfile);
 }
+
+/// A `/scan` server that records every request's `deadline_ms` and answers with `result`.
+async fn deadline_recording_server(
+    result: axon_scan_task::LeafResultV1,
+) -> (
+    std::net::SocketAddr,
+    Arc<std::sync::Mutex<Vec<u64>>>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    use axum::{routing::post, Json, Router};
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let router = Router::new().route(
+        "/scan",
+        post(move |Json(task): Json<axon_scan_task::ScanTaskV1>| {
+            record.lock().unwrap().push(task.limits.deadline_ms);
+            let result = result.clone();
+            async move {
+                Json(axon_scan_task::LeafResultV1 {
+                    attempt: task.attempt,
+                    ..result
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    (
+        addr,
+        seen,
+        tokio::spawn(axum::serve(listener, router).into_future()),
+    )
+}
+
+#[tokio::test]
+async fn client_first_dispatch_sends_the_task_deadline_unchanged() {
+    use std::time::Duration;
+    let task = fixture();
+    let result = axon_scan_leaf::execute_task(
+        &task,
+        &axon_scan_leaf::ObjectStoreRangeReader::local(),
+        &axon_scan_leaf::SystemClock::default(),
+    )
+    .await
+    .unwrap();
+    let (addr, seen, server) = deadline_recording_server(result).await;
+    // An idle pool and no slack: taking a free slot costs none of the scan budget.
+    let mut client =
+        axon_leaf_client::LeafClient::new(vec![format!("http://{addr}")], "secret".into(), 1)
+            .unwrap();
+    client.timeout_slack = Duration::ZERO;
+    let mut t = task.clone();
+    t.limits.deadline_ms = 2_000;
+    assert!(client.execute(&t).await.unwrap().outcome.is_ok());
+    assert_eq!(*seen.lock().unwrap(), [2_000]);
+
+    // A 1 ms deadline is sent whole, never refused before sending. (The call itself has 1 ms
+    // in all, so it may time out before the answer arrives; it is repeated until the server
+    // has seen a request.)
+    t.limits.deadline_ms = 1;
+    seen.lock().unwrap().clear();
+    for _ in 0..50 {
+        let _ = client.execute(&t).await;
+        for _ in 0..20 {
+            if !seen.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if !seen.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "a 1 ms task was never sent");
+    assert!(seen.iter().all(|ms| *ms == 1), "{seen:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn client_reduces_the_deadline_only_on_a_transport_resend() {
+    use std::time::Duration;
+    let task = fixture();
+    let result = axon_scan_leaf::execute_task(
+        &task,
+        &axon_scan_leaf::ObjectStoreRangeReader::local(),
+        &axon_scan_leaf::SystemClock::default(),
+    )
+    .await
+    .unwrap();
+    let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = unused.local_addr().unwrap();
+    drop(unused);
+    let (live, seen, server) = deadline_recording_server(result).await;
+    let mut client = axon_leaf_client::LeafClient::new(
+        vec![format!("http://{dead}"), format!("http://{live}")],
+        "secret".into(),
+        1,
+    )
+    .unwrap();
+    client.timeout_slack = Duration::ZERO;
+    let mut t = task.clone();
+    t.limits.deadline_ms = 2_000;
+    // Round robin: the first call starts at the dead endpoint and is resent to the live one
+    // after a transport failure and its backoff; the second starts at the live one.
+    let (_, first) = client
+        .execute_with_attempts(&axon_scan_task::ScanTask::V1(t.clone()))
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    let (_, second) = client
+        .execute_with_attempts(&axon_scan_task::ScanTask::V1(t))
+        .await
+        .unwrap();
+    assert_eq!(second.len(), 1);
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    // The resend carries what the failed request and the 100 ms backoff left.
+    assert!(seen[0] > 0 && seen[0] <= 1_900, "{seen:?}");
+    assert_eq!(seen[1], 2_000, "{seen:?}");
+    server.abort();
+}
