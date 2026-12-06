@@ -7,6 +7,7 @@
 //! the native executor, one DataFusion hash join per partition on the native executor, contract
 //! v3) and workload 4 (partitioned Parquet export, contract v3), all through ONE shared output
 //! bucket, read back and compared with Delta Kernel `Scan::execute` + DataFusion SQL.
+mod join_routes_support;
 mod qualify_support;
 
 use axon_dist_harness::{
@@ -115,6 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     EXPORT_MEMORY_ROWS,
                     8192,
                 )?;
+                join_routes_support::write_tables(Path::new(root))?;
                 return write_table(
                     &Path::new(root).join("qualify"),
                     URI,
@@ -673,6 +675,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         println!("  endpoint={label} stage=exchange receipts={receipts}");
     }
+
+    // Workloads 3B (broadcast join) and 3S (skewed hash join with probe splitting).
+    let routes = join_routes_support::Ctx {
+        store: store.clone(),
+        output: output.clone(),
+        authorized: authorized.clone(),
+        executor: http.clone(),
+        output_root: OUTPUT_ROOT,
+        qualify_uri: URI,
+        endpoints: [("leaf-1", leaf_a), ("leaf-2", leaf_b), ("native", native)],
+    };
+    join_routes_support::broadcast_workload(&routes).await?;
+    join_routes_support::skew_workload(&routes).await?;
 
     // Part memory on the Workers: 4 MiB parts of a high-entropy table, one task per file.
     let mut request = export_request("e2e-export-memory", &["id", "payload"], 8 << 20);
