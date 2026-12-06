@@ -1,9 +1,5 @@
 import init, * as api from "./pkg/proof.js";
 
-self.addEventListener("unhandledrejection", (event) => {
-  self.postMessage({ error: String(event.reason) });
-});
-
 // Check the headers before FetchObjectStore hands the body to the Parquet reader.
 function validateRead(request, response, tags) {
   if (!response.ok) return;
@@ -38,30 +34,67 @@ function validateRead(request, response, tags) {
 }
 
 let active;
+let unusable = false;
+const acceptedIds = new Set();
+
+function retire(event) {
+  event.preventDefault();
+  unusable = true;
+  active?.finish({
+    error: String(event.reason ?? event.message),
+    unusable: true,
+  });
+}
+
+self.addEventListener("error", retire);
+self.addEventListener("unhandledrejection", retire);
+
 self.onmessage = async ({ data }) => {
   const { id } = data;
   if (data.mode === "cancel") {
     if (id != null && active?.id === id) active.controller.abort();
     return;
   }
-  if (active) {
-    self.postMessage({ id, error: "Worker already has an active query" });
+  // Rejected commands have no terminal id, including duplicates of the active id.
+  let rejected;
+  if (unusable) rejected = "unusable";
+  else if (id != null && (typeof id !== "string" || !id.length))
+    rejected = "invalid-id";
+  else if (acceptedIds.has(id)) rejected = "id-reused";
+  else if (active) rejected = "busy";
+  if (rejected) {
+    self.postMessage({
+      rejected,
+      requestedId: id,
+      error: "Command rejected: " + rejected,
+      unusable,
+    });
     return;
   }
+  if (id != null) acceptedIds.add(id);
   const controller = new AbortController();
-  active = { id, controller };
   const fetch = self.fetch;
   let rustCall, readError;
+  function finish(reply, transfers = []) {
+    if (active?.finish !== finish) return;
+    active = undefined;
+    self.fetch = fetch;
+    controller.abort();
+    try {
+      self.postMessage({ id, ...reply }, transfers);
+    } catch (error) {
+      self.postMessage({ id, error: String(error), rust_call: rustCall });
+    }
+  }
+  active = { id, controller, finish };
   try {
-    await init({ module_or_path: data.module });
     const { mode, url, version, manifest, sql } = data;
-    // The retained FetchObjectStore creates its own Request and abort signal.
-    if (id != null) {
-      const tags = new Map();
-      self.fetch = async (input, init) => {
-        const request = new Request(input, init);
-        const signal = AbortSignal.any([request.signal, controller.signal]);
-        const response = await fetch.call(self, request, { signal });
+    const tags = new Map();
+    self.fetch = async (input, init) => {
+      const request = new Request(input, init);
+      const signal = AbortSignal.any([request.signal, controller.signal]);
+      const response = await fetch.call(self, request, { signal });
+      if (id != null) {
         try {
           validateRead(request, response, tags);
         } catch (error) {
@@ -69,19 +102,36 @@ self.onmessage = async ({ data }) => {
           readError ??= error;
           throw error;
         }
-        return response;
-      };
-    }
+      }
+      return response;
+    };
+    const wasm = await init({ module_or_path: data.module });
     controller.signal.throwIfAborted();
     rustCall = mode === "stock" ? "WasmDeltaTable.open" : "facade_query";
     if (mode === "bare") {
       rustCall = "facade_version";
       const actual = await api.facade_version(url, BigInt(version));
-      self.postMessage({ id, version: Number(actual) });
+      controller.signal.throwIfAborted();
+      finish({ version: Number(actual) });
       return;
     }
     const chunks = [];
-    const batch = (chunk) => chunks.push(chunk);
+    const buffers = new Set();
+    const batch = (chunk) => {
+      controller.signal.throwIfAborted();
+      if (id != null) {
+        if (
+          !(chunk.buffer instanceof ArrayBuffer) ||
+          chunk.byteLength !== chunk.buffer.byteLength ||
+          chunk.buffer === wasm.memory?.buffer ||
+          buffers.has(chunk.buffer)
+        ) {
+          chunk = new Uint8Array(chunk);
+        }
+        buffers.add(chunk.buffer);
+      }
+      chunks.push(chunk);
+    };
     let actual, provider, schema;
     if (mode === "registered") {
       const result = await api.facade_query(
@@ -98,6 +148,7 @@ self.onmessage = async ({ data }) => {
         ...(version == null ? {} : { version }),
       });
       try {
+        controller.signal.throwIfAborted();
         actual = Number(table.version());
         schema = JSON.parse(table.schemaJson());
         rustCall = "WasmDeltaTable.query";
@@ -108,12 +159,9 @@ self.onmessage = async ({ data }) => {
     }
     controller.signal.throwIfAborted();
     if (readError) throw readError;
-    const receipt = { id, version: Number(actual), provider, schema };
+    const receipt = { version: Number(actual), provider, schema };
     if (id != null) {
-      self.postMessage(
-        { ...receipt, chunks },
-        chunks.map((chunk) => chunk.buffer),
-      );
+      finish({ ...receipt, chunks }, [...buffers]);
       return;
     }
     const bytes = new Uint8Array(
@@ -124,17 +172,14 @@ self.onmessage = async ({ data }) => {
       bytes.set(chunk, offset);
       offset += chunk.length;
     }
-    self.postMessage({ ...receipt, ipc: Array.from(bytes) });
+    finish({ ...receipt, ipc: Array.from(bytes) });
   } catch (error) {
-    self.postMessage({
-      id,
+    if (error instanceof WebAssembly.RuntimeError) unusable = true;
+    finish({
       error: String(readError ?? error),
       rust_call: rustCall,
       cancelled: controller.signal.aborted,
+      unusable,
     });
-  } finally {
-    controller.abort();
-    self.fetch = fetch;
-    active = undefined;
   }
 };

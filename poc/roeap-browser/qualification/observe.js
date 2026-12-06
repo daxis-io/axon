@@ -4,7 +4,9 @@ import "/worker.js";
 
 const read = self.fetch.bind(self);
 let remote = [];
-self.fetch = async (input, init) => {
+let lastSignal;
+const observedRead = async (input, init) => {
+  lastSignal = init?.signal;
   const response = await read(input, init);
   if (new URL(response.url).origin !== location.origin) {
     const headers = response.headers;
@@ -35,13 +37,29 @@ self.fetch = async (input, init) => {
   return response;
 };
 
+self.fetch = observedRead;
 const run = self.onmessage;
 const send = self.postMessage.bind(self);
 let wasm, before, started;
 self.onmessage = async (event) => {
+  if (event.data.inject) {
+    const type = event.data.inject;
+    const signal =
+      type === "error"
+        ? new ErrorEvent(type, {
+            message: "synthetic worker error",
+            cancelable: true,
+          })
+        : Object.assign(new Event(type, { cancelable: true }), {
+            reason: "synthetic rejection",
+          });
+    self.dispatchEvent(signal);
+    return;
+  }
   if (event.data.mode !== "cancel") {
     wasm = await init({ module_or_path: event.data.module });
     remote = [];
+    lastSignal = undefined;
     before = wasm.memory.buffer.byteLength;
     started = performance.now();
   }
@@ -56,6 +74,8 @@ self.postMessage = (reply, transfers = []) => {
   send({
     observation: {
       remote,
+      fetch_restored: self.fetch === observedRead,
+      fetch_aborted: lastSignal?.aborted,
       wasm_before: before,
       wasm_after: end,
       worker_ms: t - started,

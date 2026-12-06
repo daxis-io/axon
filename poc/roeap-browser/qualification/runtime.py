@@ -45,7 +45,7 @@ def handler(http, routes, worker, control):
 
     class Handler(original):
         def end_headers(self):
-            if self.path in routes:
+            if unquote(urlsplit(self.path).path) in routes:
                 self.send_header("ETag", getattr(self, "tag", '"v1"'))
             super().end_headers()
 
@@ -59,22 +59,35 @@ def handler(http, routes, worker, control):
                 side = "/_sidecars/" in path
                 requested = self.headers.get("Range")
                 data = "/_delta_log/" not in path and requested
+                footer = (
+                    data
+                    and requested
+                    == f"bytes={len(routes[path]) - 8}-{len(routes[path]) - 1}"
+                )
                 if (mode == "cancel-sidecar" and side) or (
-                    mode == "cancel-data" and data
+                    mode in ("cancel-data", "error", "unhandledrejection") and footer
                 ):
-                    events, closed = control["events"], control["closed"]
-                    events.append({"held": path, "range": requested})
-                    control["held"].set()
+                    events, condition = control["events"], control["condition"]
+                    connection = self.client_address[1]
+                    with condition:
+                        events.append(
+                            {"held": path, "range": requested, "connection": connection}
+                        )
+                        condition.notify_all()
                     self.connection.settimeout(12)
                     try:
-                        if self.connection.recv(1) == b"":
-                            events.append({"disconnected": path})
-                            closed.set()
+                        closure = (
+                            "eof"
+                            if self.connection.recv(1) == b""
+                            else "unexpected-data"
+                        )
                     except ConnectionResetError:
-                        events.append({"reset": path})
-                        closed.set()
+                        closure = "reset"
                     except TimeoutError:
-                        events.append({"timed_out": path})
+                        closure = "timed-out"
+                    with condition:
+                        events.append({"closure": closure, "connection": connection})
+                        condition.notify_all()
                     return
                 if data:
                     body = routes[path]
@@ -116,6 +129,7 @@ def handler(http, routes, worker, control):
                                 "range": requested,
                                 "status": status,
                                 "bytes": len(payload),
+                                "object_size": len(body),
                                 **headers,
                             }
                         )
@@ -133,6 +147,35 @@ def handler(http, routes, worker, control):
             self.wfile.write(body)
 
     return Handler
+
+
+def check_http_fault(fault, events):
+    require(events, "no fault injected")
+    if fault == "changed-etag":
+        require(
+            any(
+                {e["etag"] for e in events if e["path"] == path} == {'"v1"', '"v2"'}
+                for path in {e["path"] for e in events}
+            ),
+            "no same-URL validator change",
+        )
+    else:
+        e = events[0]
+        lo, hi = map(int, re.fullmatch(r"bytes=(\d+)-(\d+)", e["range"]).groups())
+        if fault == "short-range":
+            require(
+                e["status"] == 206
+                and e["bytes"] == hi - lo
+                and e["Content-Range"] == f"bytes {lo}-{hi}/{e['object_size']}",
+                "short 206 missing",
+            )
+        elif fault == "ignored-range":
+            require(
+                e["status"] == 200 and e["bytes"] == e["object_size"] > hi - lo + 1,
+                "full-object 200 missing",
+            )
+        else:
+            require(e["status"] == 403, "grant denial missing")
 
 
 def decode(result):
@@ -210,8 +253,7 @@ def main():
                     prefix=prefix,
                     events=[],
                     counts=Counter(),
-                    held=threading.Event(),
-                    closed=threading.Event(),
+                    condition=threading.Condition(),
                 )
                 traffic.clear()
                 page.evaluate(
@@ -225,15 +267,26 @@ def main():
                         "id": label,
                     },
                 )
-                if fault and fault.startswith("cancel-"):
-                    require(control["held"].wait(10), f"no outstanding {fault}")
-                    page.evaluate(
-                        "id => worker.postMessage({mode:'cancel', id})", label
+                fatal = fault in ("error", "unhandledrejection")
+                parked = fatal or fault in ("cancel-sidecar", "cancel-data")
+                if parked:
+                    expected = 2 if fault == "cancel-sidecar" else 1
+                    events, condition = control["events"], control["condition"]
+                    with condition:
+                        require(
+                            condition.wait_for(lambda: len(events) >= expected, 10)
+                            and all("held" in e for e in events),
+                            f"missing parked {fault}",
+                        )
+                    message = (
+                        {"inject": fault} if fatal else {"mode": "cancel", "id": label}
                     )
+                    page.evaluate("msg => worker.postMessage(msg)", message)
                 result = page.evaluate("() => result")
                 table = decode(result)
-                if fault and fault.startswith("cancel-"):
-                    control["closed"].wait(3)
+                if parked:
+                    with condition:
+                        condition.wait_for(lambda: len(events) >= 2 * expected, 4)
                 # Keep the observed failure even if an assertion below fails.
                 record = dict(
                     **identity,
@@ -247,32 +300,47 @@ def main():
                 out.write(json.dumps(record, separators=(",", ":")) + "\n")
                 out.flush()
                 print(name, label, result.get("error", result["ipc_bytes"]), flush=True)
-                if args.baseline and fault == "short-range":
-                    require(
-                        control["events"] and "error" in result and table is None,
-                        "expected short-read failure",
-                    )
-                    return
                 require("worker_ms" in result, "missing worker reply")
                 if not args.baseline:
                     require(result.get("id") == label, "uncorrelated terminal")
-                if fault in ("cancel-data", "cancel-sidecar"):
+                if fault and not parked:
+                    check_http_fault(fault, control["events"])
+                if fault and not args.baseline:
                     require(
-                        control["closed"].is_set()
-                        and result.get("cancelled")
-                        and table is None,
-                        "cancel did not abort outstanding read and reject",
+                        control["events"]
+                        and "error" in result
+                        and table is None
+                        and not result["transferred_bytes"]
+                        and result["boxed_elements"] == 0,
+                        "fault missing or partial IPC returned",
                     )
-                elif not args.baseline and fault in (
-                    "expired-grant",
-                    "short-range",
-                    "changed-etag",
-                    "ignored-range",
-                ):
+                if parked:
+                    held = [e["connection"] for e in events if "held" in e]
+                    closed = [
+                        e["connection"]
+                        for e in events
+                        if e.get("closure") in ("eof", "reset")
+                    ]
                     require(
-                        control["events"] and table is None and "error" in result,
-                        "fault accepted",
+                        len(set(held)) == expected == len(held)
+                        and Counter(held) == Counter(closed),
+                        "each parked connection must close exactly once",
                     )
+                    require(
+                        result["fetch_restored"] and result["fetch_aborted"],
+                        "fetch cleanup missing",
+                    )
+                    if fatal:
+                        require(
+                            result.get("unusable") and "synthetic" in result["error"],
+                            "missing fatal terminal",
+                        )
+                    else:
+                        require(
+                            result["cancelled"] and not result["unusable"],
+                            "wrong cancellation terminal",
+                        )
+                elif not args.baseline and fault:
                     reason = {
                         "changed-etag": "Object ETag changed",
                         "short-range": "Incomplete byte range",
@@ -283,11 +351,6 @@ def main():
                         reason in result["error"] and not result["cancelled"],
                         "wrong terminal reason",
                     )
-                    if fault == "changed-etag":
-                        require(
-                            any(n > 1 for n in control["counts"].values()),
-                            "no validator change",
-                        )
                 else:
                     require(table is not None, str(result))
                     require(
@@ -338,7 +401,7 @@ def main():
                 trial(f"wide-{i + 1}", SIDE, WIDE)
             trial("aggregate-after", SIDE, SMALL)
             if args.baseline:
-                for fault in ("changed-etag", "ignored-range", "short-range"):
+                for fault in ("changed-etag", "ignored-range"):
                     trial(fault, SIDE, fault=fault)
             else:
                 for fault in (
@@ -349,8 +412,20 @@ def main():
                     "ignored-range",
                     "expired-grant",
                 ):
-                    trial(fault, SIDE, fault=fault)
-                    trial(f"reopen-after-{fault}", OTHER)
+                    rejected = trial(fault, SIDE, fault=fault)
+                    reopened = trial(f"reopen-after-{fault}", OTHER)
+                    require(
+                        reopened["worker_generation"] == rejected["worker_generation"],
+                        "worker replaced on recoverable fault",
+                    )
+                for signal in ("error", "unhandledrejection"):
+                    rejected = trial(signal, SIDE, fault=signal)
+                    reopened = trial(f"replace-after-{signal}", OTHER)
+                    require(
+                        reopened["worker_generation"]
+                        == rejected["worker_generation"] + 1,
+                        "unusable worker was not replaced",
+                    )
                 if args.hosted:
                     from shipping import FIXTURE, LOOKUP, s3_discovery
 
