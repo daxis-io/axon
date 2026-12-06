@@ -59,11 +59,11 @@ Identifiers are 1–128 bytes. They obey the location segment rules (no `/`, `\`
 **Tasks.** A `TaskEnvelopeV3` carries `identity`, an absolute `deadline_at_ms` and one `TaskKindV3`:
 
 - `ScanToObjects { scan: Box<ScanTaskV2>, sink }`. The scan's `query_id`, `task_id` and `attempt` must equal the identity's execution, task and fence. The output root may not overlap the table root. A Parquet export takes rows, not aggregate states. A partitioned aggregate needs the same hash partitioning in its sink.
-- `RunPartition { operator, inputs, output_partition, sink }`. It takes 1–64 sealed inputs, each with its seal at the derived key, none from its own stage, and no duplicate port, stage and partition. `OperatorSpecV3` is `Noop` (the envelope placeholder; its golden is unchanged) or `FinalAggregate { spec, partition, limits }` (see [remote partitioned reducers](#workload-3-over-object-storage-remote-partitioned-reducers)). Joins, sorts and windows arrive later.
+- `RunPartition { operator, inputs, output_partition, sink }`. It takes 1–64 sealed inputs, each with its seal at the derived key, none from its own stage, and no duplicate port, stage and partition. `OperatorSpecV3` is `Noop` (the envelope placeholder; its golden is unchanged), `FinalAggregate { spec, partition, limits }` (see [remote partitioned reducers](#workload-3-over-object-storage-remote-partitioned-reducers)) or `HashJoin { spec, partition, limits }` (see [the distributed hash join](#workload-5-over-object-storage-distributed-inner-hash-join)). Broadcast joins, sorts and windows arrive later.
 
 `SinkSpecV3` fixes the sink:
 
-- the output (`ParquetExport`, `ArrowIpcExchange` or `AggregateStateExchange`, whose parts use the `axon-agg-state-v1` codec);
+- the output (`ParquetExport`, `ArrowIpcExchange` (a placeholder no executor writes), `AggregateStateExchange`, whose parts use the `axon-agg-state-v1` codec, or `RowExchange`, whose parts use the `axon-row-exchange-v1` Arrow IPC codec);
 - an output root, parsed with the shared `location` rules. Executors accept it only inside their configured authorized root (`SinkSpecV3::authorize`), so a task can never name another bucket or prefix;
 - a versioned partitioning: `{ version: 1, scheme: Single | Columns { columns } | Hash { "axon-key-hash-v1", columns, num_partitions } }`;
 - the schema fingerprint;
@@ -90,7 +90,7 @@ Every stored document type has a byte ceiling (`MAX_*_BYTES_V3`). Writers refuse
 <root>/_control/<execution>/<stage>/<task>/_fence.json                 task fence record (CAS)
 <root>/<execution>/<stage>/<task>/<fence>/<invocation>/_receipt.json            completion receipt
 <root>/<execution>/<stage>/<task>/<fence>/<invocation>/_manifest/<page>.json    manifest page
-<root>/<execution>/<stage>/<task>/<fence>/<invocation>/<partition>/<sequence>.<parquet|arrows|aggstate>
+<root>/<execution>/<stage>/<task>/<fence>/<invocation>/<partition>/<sequence>.<parquet|arrows|aggstate|rows>
 ```
 
 **Commit protocol.** [`axon-object-commit`](crates/object-commit/README.md) implements exactly-once acceptance over two conditional writes: create-only and ETag compare-and-swap.
@@ -124,8 +124,7 @@ The crate README's "State machine and invariants" section is the normative descr
 
 **Later pull requests** add:
 
-- the Arrow IPC row exchange;
-- more `RunPartition` operators (hash exchange and joins, broadcast, sort, top-k and windows on DataFusion 56);
+- more `RunPartition` operators (broadcast joins, skew controls, sort, top-k and windows on DataFusion 56; the row exchange and partitioned inner hash joins landed in Milestone 3 PR 4);
 - a per-partition index for manifest fan-in (today every reducer walks every receipt and page of its input stage, reading only its own partition's parts);
 - execution-level scratch expiry;
 - hosted R2 qualification.
@@ -243,7 +242,7 @@ Milestone 3 PR 3 moves the version 2 partitioned final aggregation out of the ha
 
 **Leaf sink** (`axon_scan_leaf::export::agg_state`). The version 2 partial aggregation runs unchanged (same caps, same routing). Converting its table to contract groups is reserved first (the table and the groups coexist while it runs, so twice the charged state must fit), then each partition's groups are sorted and encoded line by line. Each line is measured before it is encoded; every buffer growth, the upload's copies, each manifest entry (with its part key), a completed manifest page and finally the last page and the receipt are reserved against `max_buffered_bytes` together with the state still held, before they are allocated. Parts close at the target (4 MiB Worker, 32 MiB native) and never exceed the export's hard ceiling (`min(2 × target, max_bytes, 256 MiB)`, at most the sink budget). A group is never split across parts, so one group whose state line exceeds the ceiling (a very large distinct set) is `LimitExceeded`. The deadline is checked every 1,024 groups and before every part. Measured (`scan-leaf/tests/agg_state_memory.rs`, 32 MiB budget, bound 72 MiB): 40,000 groups in one task, 8 partitions, 48 parts: heap 24.4 MB (accounted 20.5 MB); four hot groups with 12,500 distinct 48-byte values each: heap 9.5 MB; the 40,000 groups under a 4 MiB budget fail typed.
 
-**Reducer** ([`axon-reduce-task`](crates/reduce-task/README.md)). It opens its input with the object-commit consumer bound to its partition, so it reads every receipt and page of the sealed stage (one page at a time) but only its own partition's parts, each verified (size, SHA-256, identity) before use. It merges chunks of decoded groups into one `axon_scan_reducer::PartitionReducer`, the same merge, caps and atomic failure as version 2. Exactly once per input task: the seal names one winner per task (losing attempts and duplicates are never read), the cursor yields each of its parts once, and a ledger refuses a part key merged twice. Its accounting (`limits.max_buffered_bytes`) holds twice the merged state in `group_state_bytes` units (a merge stages copies of the groups it touches; finalization builds the batch next to them), the input part (reserved before it is read) and twice its decoded chunk, then the finalized batch, receipt and encoder; the caps bound the state independently. Measured (`dist-harness/tests/reduce_memory.rs`): 110,000 groups in one reducer under 96 MiB: heap 84.6 MB (accounted 52.7 MB, bound 200 MiB); 27,832 groups under 32 MiB: heap 21.6 MB (bound 72 MiB); the 110,000 groups under 8 MiB fail typed at 13.8 MB. Output is finalized rows as standalone **Parquet** parts, chosen so the published result reads back through the workload 4 readback and any Parquet reader; result rows are one per group, so transcoding is cheap. Arrow IPC stays for future row exchange.
+**Reducer** ([`axon-reduce-task`](crates/reduce-task/README.md)). It opens its input with the object-commit consumer bound to its partition, so it reads every receipt and page of the sealed stage (one page at a time) but only its own partition's parts, each verified (size, SHA-256, identity) before use. It merges chunks of decoded groups into one `axon_scan_reducer::PartitionReducer`, the same merge, caps and atomic failure as version 2. Exactly once per input task: the seal names one winner per task (losing attempts and duplicates are never read), the cursor yields each of its parts once, and a ledger refuses a part key merged twice. Its accounting (`limits.max_buffered_bytes`) holds twice the merged state in `group_state_bytes` units (a merge stages copies of the groups it touches; finalization builds the batch next to them), the input part (reserved before it is read) and twice its decoded chunk, then the finalized batch, receipt and encoder; the caps bound the state independently. Measured (`dist-harness/tests/reduce_memory.rs`): 110,000 groups in one reducer under 96 MiB: heap 84.6 MB (accounted 52.7 MB, bound 200 MiB); 27,832 groups under 32 MiB: heap 21.6 MB (bound 72 MiB); the 110,000 groups under 8 MiB fail typed at 13.8 MB. Output is finalized rows as standalone **Parquet** parts, chosen so the published result reads back through the workload 4 readback and any Parquet reader; result rows are one per group, so transcoding is cheap. Arrow IPC is the row exchange codec of workload 5.
 
 **Coordinator** (`axon_dist_harness::run_reduce`). It starts the execution only once it confirms it owns it (the stored record is `Running` with its digest and deadline; another caller's execution is never cancelled), registers both stages before any attempt, drives stage 1 to one accepted winner per task (retries at new fences), **seals** stage 1, runs one reducer per partition from that seal, then seals stage 2, reads both seals' totals back and only then **publishes** (an ambiguous publish is reconciled against the execution record; nothing after a successful publish can fail or cancel). Only `busy` and `lease_expired` 503s (and transport failures or the call deadline) are retried at a new fence. A failed or lost reducer reruns alone at a new fence from the same sealed inputs; stage 1 never reruns. Any non-retryable failure (a cap, an overflow, a corrupt input) cancels the execution, so nothing is published. It returns only `SealedReduce` (references) and `ReduceSummary` (per-stage counters and per-reducer metrics: input tasks, parts, bytes and groups, peak groups, distinct values and state bytes, output rows). `read_reduce` reads the published result through `read_export`. Fault injection: stage 1 duplicate invocations, duplicate deliveries and lost answers; stage 2 a reducer killed mid-run (in process: an output part written, no receipt), a lost reducer answer, duplicate reducer invocations and deliveries.
 
@@ -264,6 +263,89 @@ Milestone 3 PR 3 moves the version 2 partitioned final aggregation out of the ha
 
 **Limits.** A global aggregate is one group, so one reducer holds a global `COUNT(DISTINCT)` (as in version 2). A hot key's distinct set is not split; it is exact within the reducer's caps or a typed failure. Every reducer reads all of its input stage's receipts and manifest pages (manifest fan-in grows with tasks × pages); a per-partition index is later work.
 
+## Workload 5 over object storage: distributed inner hash join
+
+Milestone 3 PR 4 adds a hash exchange and a partitioned inner equijoin. Both inputs are scanned by `ScanToObjects` tasks (Workers or native, as each scan is placed) that apply deletion vectors, column mapping, projection and the residual filter, then hash-partition their rows on the join keys into bounded Arrow IPC parts in object storage. One native `RunPartition` `HashJoin` task per partition reads only its partition of both sealed exchanges and runs **one DataFusion 56 `HashJoinExec`** over them (no hand-rolled join kernel), writing Parquet parts. The coordinator never holds a row.
+
+```text
+ harness (coordinator)          stage 1a `left` / 1b `right` (Workers or native)          stage 2 `join` (native only)              output root
+ plan_join ─▶ three stage plans, one plan digest; key types checked (typed errors)
+ start (owned) + register all three stages ─────────────────────────────────────────────────────────────────────────────────▶ _control/<exec>/…
+ per scan task of each input: fence ─▶ ScanToObjects{scan, RowExchange sink}
+                     scan ▶ DV ▶ logical ▶ filter ▶ route by axon-key-hash-v1 (coerced keys)
+                     ▶ per partition: Arrow IPC stream parts (axon-row-exchange-v1) ──────────────────────────────────────▶ left|right/<task>/<f>/<inv>/<p>/<seq>.rows
+ accept (decode every part, every row's partition) ◀── receipt ref
+ seal `left`, seal `right` (not published); decline if build bytes > P × max_build_bytes
+ per partition p: fence ─▶ RunPartition{HashJoin{spec, p, limits}, inputs = left/p (port 0), right/p (port 1)}
+                                          consumer: seal ▶ receipts ▶ pages ▶ parts of p only (both sides)
+                                          admission: build manifests vs max_build_bytes
+                                          verify + decode ▶ channels ▶ HashJoinExec (CollectLeft, Inner,
+                                          NullEqualsNothing, bounded pool) ▶ projection ▶ caps
+                                          ▶ Parquet parts in output partition p ───────────────────────────────────────▶ join/join-p/<f>/<inv>/<p>/<seq>.parquet
+ accept ◀── receipt ref
+ seal `join`, read every seal's totals back, publish ───────────────────────────────────────────────────────────────────────▶ _control/<exec>/join/_seal.json, Published
+ read_join: execution ▶ seal ▶ receipts ▶ pages ▶ parts (verified) ▶ rows
+```
+
+**Contract.** Additive to version 3; no version 1, version 2 or earlier version 3 bytes change (every existing golden round-trips byte for byte), and new goldens pin the additions (`crates/scan-task/tests/contract_v3_join.rs`: `task-scan-to-objects-row-exchange`, `task-run-partition-hash-join`, `row-exchange-header` and both exchange fingerprints; `crates/scan-leaf/tests/row_exchange.rs`: the part `row-exchange-part.rows`).
+
+- `OutputKindV3::RowExchange` writes `PartCodecV3::RowExchangeV1` parts (`.rows`). A `RowExchange` sink takes rows (no aggregate) and hash partitioning; per-part SHA-256 is in the manifest as for every codec.
+- `RowExchangeSpecV3 { fields, key_columns, routing }`: the scan's output columns (name, the leaf's Arrow type, nullability; scalar types only), the key columns and `RowRoutingV3 { version: 1, hash: axon-key-hash-v1, key_types, num_partitions }`. Its **fingerprint** is SHA-256 of `{"codec":"axon-row-exchange-v1","spec":…}`, the exchange stage's `schema_fingerprint`; it covers every field, key and the routing. The coordinator and the leaf derive the same spec from the same scan (`axon_scan_leaf::export::row_exchange_spec`), so a leaf refuses a sink that does not describe what it writes.
+- **Codec `axon-row-exchange-v1`** (`axon_scan_task::v3::row_exchange`, encoded and decoded in `axon_scan_leaf::export`). A part is one Arrow IPC stream: no compression, no dictionaries, no field metadata, 64-byte alignment; its schema is exactly the spec's fields and carries one metadata entry, `axon.row_exchange`, the canonical JSON `RowExchangeHeaderV1 { codec, schema_fingerprint, partition, spec }`; one or more record batches; the end-of-stream marker and nothing after it; at least one row. Every row's coerced key hashes to the header's partition. The manifest entry's `rows` is the stream's row count. Decoding (`decode_part`) checks all of it, every row included, as typed `Corrupt` errors. Encoding is deterministic, and the header holds no identity, so **a retried stage 1 task writes byte-identical parts** (`a_retried_exchange_task_writes_byte_identical_parts`).
+- `OperatorSpecV3::HashJoin { spec: HashJoinSpecV3, partition, limits: HashJoinLimitsV3 }`. `HashJoinSpecV3 { join_type: Inner, left, right, build_side, output_names }`: two exchange specs with identical routing, the build side, and one unique output name per left then right field. Validation binds exactly one left input (port 0) and one right input (port 1) to the join's partition and their sides' fingerprints, the output partition to the join's, and the sink to Parquet hash-partitioned (same hash and `P`) by the left key columns' output names, so every output row's key hashes to its part's partition. `HashJoinLimitsV3 { max_part_bytes, max_build_bytes, max_pool_bytes, batch_rows (1..=65,536), max_output_rows, max_output_bytes, max_buffered_bytes }`, all positive. `JoinTypeV3` has only `Inner`: outer, semi and anti joins need a new variant.
+
+**Routing and keys.** Both sides carry the **same versioned routing**. Key coercion is explicit (`JoinKeyTypeV3`): integer keys of any width (`tinyint` through `bigint`) are `Int64`, `string` keys `Utf8`; multi-column keys are tuples of these. `ScanCoordinator`'s `plan_join` refuses, before anything starts, keys whose coerced types differ (`PlanError::JoinKeyMismatch`, for example `bigint` against `string`) and unsupported or unprojected keys (`PlanError::UnsupportedJoinKey`: floats, decimals, booleans, dates, timestamps, binary). Routing uses the group-key coercion of `axon-key-hash-v1`, so an `int` key and a `bigint` key with the same value meet in one partition. **SQL semantics come from DataFusion, never from the hash**: NULL keys route like any key (to `partition_of([Null])`), and DataFusion's `NullEqualsNothing` never matches them; keys are cast to the coerced type for comparison.
+
+**Placement.** Exchange writes run where each scan is planned (Workers for qualified scans, native for oversized row groups); the wasm32 Worker links the encoder (`arrow-ipc`) but never DataFusion (`cargo tree` of the Worker on wasm32 has no DataFusion crate). Joins run only on native executors: the Worker answers a `RunPartition` with a typed `UnsupportedFeature`, the harness sends joins only to the native pool and refuses an HTTP run without one (`MissingNativePool`). The native executor splits its per-task share: a quarter to the join's output path (`max_buffered_bytes`), the rest to its DataFusion pool.
+
+**Limits.** Out-of-envelope work is declined at admission and every unexpected overage fails typed (`LimitExceeded`), with nothing published:
+
+- *Coordinator admission:* a sealed build stage over `P × max_build_bytes` has at least one partition over the join's budget, so the run is declined before any join starts.
+- *Join admission:* each join walks its build partition's manifests (no part read) and declines more than `max_build_bytes`.
+- *Join runtime:* one partition, `batch_rows` per batch, and a `GreedyMemoryPool` of `max_pool_bytes` charging the build side, its concatenation and the hash table. DataFusion 56's hash join **does not spill**, and none is assumed: an overage is `ResourcesExhausted`, mapped to `LimitExceeded`.
+- *Output:* `max_output_rows` and `max_output_bytes` (Arrow memory of joined rows) cap a many-to-many blow-up; the sink's `max_parts` and `max_bytes` cap the parts.
+
+**Memory contract.** The exchange sink meets the export's: `max_buffered_bytes` is a conservative proxy reserved before every input-proportional allocation (each piece's IPC encoding is reserved as an upper bound and written into fixed 16 KiB chunks that never reallocate; closing copies the chunks into one exact-size buffer, reserved first), and the measured heap stays within `2 × max_buffered_bytes + 8 MiB` (counting allocator, `scan-leaf/tests/row_exchange_memory.rs`). The join's pool bounds its build side; its output path accounts two probe parts in flight, the joined batch, the encoder, the manifest and the receipt; one build part is in flight outside the pool.
+
+| Measurement | Budget (bound) | Result |
+|---|---|---|
+| exchange sink, 64 hash partitions, rows up to 4 KiB, 574 parts | 8 MiB (24 MiB) | heap 4.8 MB, accounted 3.4 MB |
+| exchange sink, one partition, rows up to 8 KiB, 372 parts | 4 MiB (16 MiB) | heap 3.2 MB, accounted 2.4 MB |
+| exchange sink, `(string, bigint)` key, 16 partitions | 16 MiB (40 MiB) | heap 6.2 MB, accounted 5.3 MB |
+| exchange sink, 8 KiB rows under 256 KiB | 256 KiB | typed `LimitExceeded` |
+| join pool: hot partition (10,800 rows of one key on the build side) under half its 1.76 MB peak | pool 0.88 MB | typed `LimitExceeded` ("memory pool"), nothing published |
+| join pool: 8,000-row build under 32 KiB (`join-task/tests/integrity.rs`) | pool 32 KiB | typed `LimitExceeded`, no receipt |
+
+**Integrity.** A join reads only its own partition through the #160 consumer, one manifest page at a time. It verifies every part's size and SHA-256 (consumer), the header's fingerprint and partition, the stream schema, the row count against the manifest and every row's partition, and reads every part of both inputs before a receipt can exist. Acceptance at the coordinator also decodes every exchange part and checks every row. Corrupt bytes, a foreign fingerprint and a wrong-partition row fail closed with typed `Corrupt` errors (`join-task/tests/integrity.rs` seals such parts through a lenient acceptance to show the join itself refuses them; `join_oracle.rs` corrupts a sealed exchange part and shows nothing is published).
+
+**Exactly once.** The driver (`axon_dist_harness::run_join`) follows #160's two-phase close and #166's semantics: it starts an attempt only after confirming it owns the execution, registers all three stages first, retries only `Io`/`Internal` answers, transport failures, the call deadline and 503 `busy`/`lease_expired`, never cancels after publishing, and cancels on any other failure. A failed or lost join reruns alone at a higher fence from the same seals (the exchanges never rerun); a killed attempt's parts stay in the store but no accepted receipt names them.
+
+**Oracle** (`crates/dist-harness/tests/join_oracle.rs`): DataFusion 56 SQL inner join over Delta Kernel `Scan::execute` of both pinned snapshots, compared as typed schemas (names, types, nullability) and duplicate-preserving row multisets.
+
+| Case | Result |
+|---|---|
+| many-to-many `bigint` ⋈ `int` keys, NULL keys on both sides, DV on split row groups (18 + 14 tasks), P = 1, 8, 64 | identical, 46,618 rows; every output row's key in its part's partition; each join read only its partition (build and probe rows sum to the stages') |
+| faults in both stages (exchange duplicate invocation, lost answer, duplicate delivery on each side; join killed mid-run, lost answer, duplicate invocation, duplicate delivery) at P = 8 | identical; only the lost exchange task and join partitions 3 and 5 rerun (fence 2); the killed attempt's part is never named by a receipt |
+| `string` key (P = 8) and `(string, bigint ⋈ int)` keys with NULLs in either key column, left build side, P = 1 and 8 | identical (94,865 and 22,460 rows) |
+| `multi-rg-dv` self-join on `id` and on 1000-byte `value` strings (split row groups, DV); `dv-with-columnmapping` (DV, column mapping, partition column) on a string key; column mapping name ⋈ id on `int` and on `smallint ⋈ bigint` | identical |
+| an empty side (pruned by statistics: one known-empty task; or filtered at the leaves) and an empty result | identical, zero rows, verified |
+| mismatched (`bigint` vs `string`), unsupported (float, double, decimal, boolean, date, timestamp, binary) or unprojected keys; nested columns; duplicate output names | typed planning errors, nothing started |
+| corrupt sealed exchange part; pool below the hot build side; build stage over `P × max_build_bytes`; hot partition over `max_build_bytes`; output rows or bytes over their caps | typed `Corrupt` / `LimitExceeded`, execution cancelled, nothing published |
+| retried exchange task | byte-identical parts |
+| a Worker leaf refusing a `HashJoin`; a join refusing a scan; a reducer refusing a join | typed `UnsupportedFeature` |
+| both stages over HTTP executors into one store (P = 8, a lost exchange answer, a lost join answer, a duplicate join delivery) | identical; every join answered by the native pool |
+
+`e2e-fanout.sh` workload **3J** joins the e2e table with itself on its scattered key (8 partitions) through both local Workers and the native executor (exchanges) and the native executor (joins) over the shared local R2 bucket, with exchange and join faults, and prints `oracle=identical` and per-stage, per-partition and per-endpoint lines.
+
+**Known risks.**
+
+- **No spill, no skew control.** A hot key is one partition's build side; if it exceeds the pool the join fails typed. Raising `P` does not split a hot key; skew controls and salting are PR 5, broadcast joins too.
+- **The build side is a planning heuristic** (planned rows after deletion vectors, before the residual filter); a larger post-filter build side still fails typed through admission or the pool, never wrongly.
+- **Exchange parts are uncompressed Arrow IPC** (about their Arrow memory), larger than Parquet; a compressed codec needs a new codec name. NULL-key rows are exchanged although an inner join never matches them.
+- **Manifest fan-in.** Every join walks every receipt and manifest page of both input stages (the build side twice: admission, then reading); P = 64 with about 2,000 exchange parts took about 12–16 s in a debug build. A per-partition index is later work. Acceptance decodes every exchange part (CPU proportional to exchange bytes at the coordinator).
+- **Small parts at high `P`.** Each open exchange writer holds at least one 16 KiB chunk and shares half the sink budget, so a Worker writing 64 partitions closes many small parts.
+- `max_output_bytes` measures Arrow memory of the joined rows, not encoded bytes.
+
 ## Known limits (M2)
 
 These are deliberate scope limits, each failing closed (an error, never a wrong result) unless noted:
@@ -275,7 +357,7 @@ These are deliberate scope limits, each failing closed (an error, never a wrong 
 - **Global `COUNT(DISTINCT)` uses one partition.** Without `GROUP BY` there is one group, so the whole distinct set lives in one reducer and is bounded by its `max_distinct_values`; a two-phase plan that partitions by the distinct value is future work.
 - **Version 1 differs from DataFusion by design.** All NaN group keys are one key, and integer `SUM` overflow is an `ArithmeticOverflow` error instead of wrapping (see the [harness README](crates/dist-harness/README.md) for the full list, including version 1 decimal `AVG`).
 - **No query-level deadline.** Each task has its own deadline and retry bounds; planning, queueing, reduction and the query as a whole are not time-bounded.
-- **Scans and aggregates only.** There are no joins, sorts, `LIMIT`/top-k or window functions yet; queries are a filtered projection or a (partitioned) aggregate.
+- **Scans, aggregates and inner equijoins only.** Partitioned inner hash joins on integer and string keys exist over object storage (workload 5); there are no outer, semi or anti joins, broadcast joins, skew controls, sorts, `LIMIT`/top-k or window functions yet.
 
 From this directory, run:
 
