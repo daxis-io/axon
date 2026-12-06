@@ -468,14 +468,14 @@ The codec is uncompressed Arrow IPC, so a part's bytes bound the decoded buffers
 Once both exchanges are sealed, the coordinator reads their **per-partition histogram** (bytes, rows and parts of each side) from the sealed manifests alone (seal, receipts, pages; no part), through the commit consumer's new `SealedInput::entries()` walk (verified exactly as a join's reads; every document reserved, at three times its declared size, against a 192 MiB budget before it is read; `P` counters held, never a row). **Before any join starts**, `JoinPlan::skew_layout`:
 
 1. refuses every partition whose **build** side exceeds the join's `max_build_bytes`: a typed `LimitExceeded` naming the partition's join task, the execution cancelled and the join stage never registered (so no join of it ever starts or publishes);
-2. splits every partition whose build side fits but whose **probe** side exceeds `SkewSpec::max_probe_bytes` (512 MiB by default) into `k = min(ceil(probe bytes / max_probe_bytes), probe parts, max_splits)` `HashJoinProbeSplit` sub-tasks (`join-<p>-s<i>`; `max_splits` 16 by default, at most 64; 1 disables splitting). Each sub-task reads the whole build partition and every `k`-th probe part, is a separate fenced task with its own receipt, and writes output partition `p`; a failed or lost sub-task reruns alone. Inner joins only: every output row pairs one probe row with one build row, so the sub-tasks' outputs are disjoint and their union is the partition's join;
+2. splits every partition whose build side fits but whose **probe** side exceeds `SkewSpec::max_probe_bytes` (512 MiB by default) into `k = min(ceil(probe bytes / max_probe_bytes), probe parts, max_splits)` `HashJoinProbeSplit` sub-tasks (`join-<p>-s<i>`; `max_splits` 16 by default, at most 64; 1 disables splitting; when the sub-tasks would take the stage past its 16,384 tasks, every split partition's extra share is scaled down alike). Each sub-task reads the whole build partition and every `k`-th probe part, is a separate fenced task with its own receipt and its own output caps (per task, as on every route), and writes output partition `p`; a failed or lost sub-task reruns alone. Inner joins only: every output row pairs one probe row with one build row, so the sub-tasks' outputs are disjoint and their union is the partition's join;
 3. registers the join stage with that layout (`join_stage_plan_for`). The skew controls are in the plan digest; the layout depends only on the sealed exchanges, which a retry rewrites byte for byte.
 
 `max_probe_bytes` is a work-balancing target, not a memory cap: the probe side is streamed. **More partitions fix collisions, not a single hot key**: several warm keys sharing a partition spread out at a larger `P`, but every row of one key hashes to one partition at any `P` (the oracle shows the hot key's partition keeping its 60% of the probe side at `P` = 4 and 16). Probe splitting spreads a hot key's probe rows; a hot key whose *build* rows alone exceed the budget fails typed. **Salting** (spreading one key's build rows by a random suffix and replicating the probe side) is out of scope.
 
 ### Memory
 
-The fused probe scan honours the leaf memory contract under the probe scan's own `limits.max_buffered_bytes` (`axon_scan_leaf::export::scan_rows`: the export pipeline's admissions, every input-proportional allocation reserved before it is made); the probe batches in flight to the join (the channel's two, the one DataFusion probes, one more) are charged to it as task state, and each batch is charged before it is handed over. The broadcast build read is reserved before it is read and decoded (twice the part's size, plus documents at three times their size), against the join's `max_buffered_bytes`; DataFusion's pool then holds the build. The native executor splits its per-task share: a quarter for the join's output path, a quarter for the probe scan, half for the pool. Counting allocator (`scan-leaf/tests/probe_memory.rs`, `dist-harness/tests/broadcast_memory.rs`):
+The fused probe scan honours the leaf memory contract under the probe scan's own `limits.max_buffered_bytes` (`axon_scan_leaf::export::scan_rows`: the export pipeline's admissions, every input-proportional allocation reserved before it is made); the probe batches in flight to the join (the channel's two, the one DataFusion probes, one more) are charged to it as task state, each batch is charged before it is handed over, and once the join's output fails the scan stops at its next decoded range (`RowConsumer::stopped`). The broadcast build read is charged as a `HashJoin` build's (each part at `PART_VERIFY_FACTOR` times its size before it is read and decoded, then at its size while its batches live outside the pool, documents at three times their size), against the join's `max_buffered_bytes`; DataFusion's pool then holds the build. The output batch size is derived as for a `HashJoin` (the widest build row from a first pass over the build, the widest probe row from the probe schema's fixed width or a first, measuring pass of the probe scan that keeps no batch), so a joined row too wide for the output allowance is a typed `LimitExceeded` before DataFusion runs; a probe split sizes its batches from its own share. A probe scan with variable-width columns is therefore read twice, as a hash join reads a variable-width side twice. The native executor splits its per-task share: a quarter for the join's output path, a quarter for the probe scan, half for the pool. Counting allocator (`scan-leaf/tests/probe_memory.rs`, `dist-harness/tests/broadcast_memory.rs`):
 
 | Measurement | Budget (bound) | Result |
 |---|---|---|
@@ -485,8 +485,8 @@ The fused probe scan honours the leaf memory contract under the probe scan's own
 | fused probe scan, 8 KiB rows | 256 KiB | typed `LimitExceeded` (heap 34 KB) |
 | broadcast join: 70-part build of 40,000 rows (4.55 MB), one probe task | join 8 MiB, pool 32 MiB, probe 4 MiB (96 MiB) | heap 5.6 MB; join accounted 1.7 MB; pool peak 9.4 MB |
 | the same, pool 2 MiB | 2 MiB pool | typed `LimitExceeded` ("memory pool"), heap 0.4 MB |
-| the same, join buffer 96 KiB (below one part's reservation) | 96 KiB | typed `LimitExceeded` before the part is read or decoded, heap 0.2 MB |
-| broadcast join: fused probe scan of 12,000 × 4 KiB rows (48 MB) against a 64-row build | join 8 MiB, pool 16 MiB, probe 4 MiB (64 MiB) | heap 2.9 MB; probe scan accounted 2.5 MB |
+| the same, join buffer 96 KiB (below one part's charge) | 96 KiB | typed `LimitExceeded` before the part is read or decoded, heap 22 KB |
+| broadcast join: fused probe scan of 12,000 × 4 KiB rows (48 MB; measuring pass and join pass, 99 MB fetched) against a 64-row build | join 8 MiB, pool 16 MiB, probe 4 MiB (64 MiB) | heap 2.7 MB; probe scan accounted 2.5 MB |
 
 ### Exactly once and integrity
 
@@ -494,7 +494,7 @@ As workload 5, for every route: the shared commit adapter, one accepted receipt 
 
 ### Oracle
 
-`crates/dist-harness/tests/broadcast_oracle.rs`: DataFusion 56 SQL over Kernel `Scan::execute` of both pinned snapshots; typed schema and duplicate-preserving multiset, for the hash route and the broadcast route of the same request.
+`crates/dist-harness/tests/broadcast_oracle.rs`: DataFusion 56 SQL over Kernel `Scan::execute` of both pinned snapshots; typed schema and duplicate-preserving multiset of typed rows (the `arrow-row` encoding, never display strings), for the hash route and the broadcast route of the same request.
 
 | Case | Result |
 |---|---|
@@ -508,7 +508,10 @@ As workload 5, for every route: the shared commit adapter, one accepted receipt 
 | the same, forced broadcast | typed `LimitExceeded` before any probe task (every join fence at 0), nothing published |
 | a join task's own decoded cap below the build; a broadcast part over `max_part_bytes`; a corrupt broadcast part | typed `LimitExceeded` / `LimitExceeded` / `Corrupt`, nothing published |
 | output rows or bytes over the cap on the broadcast route; on a split sub-task | typed `LimitExceeded`, nothing published |
-| a lost and a killed broadcast join, a lost / duplicated / redelivered build answer | only those rerun (fence 2); the build sealed once; identical |
+| a lost and a killed broadcast join, a lost / duplicated / redelivered / cross-placement build answer | only those rerun (fence 2); the build sealed once; identical |
+| NULL and "" keys and payloads (a "" key matches "", a NULL key never matches) | both routes identical; NULL and "" kept apart |
+| time travel: both sides two-version tables, the dimension and the probe scans pinned to versions 0/0, 0/1, 1/0 | identical to the oracle at the same versions (each differs from the latest) |
+| a joined row too wide for the output allowance, on the broadcast route and on a probe split | typed `LimitExceeded` before DataFusion runs, nothing published |
 | a Worker given a `BroadcastJoin`; a join executor without a table reader; a reducer | typed `UnsupportedFeature` |
 | both routes over HTTP executors (broadcast builds on both pools, joins and split sub-tasks on the native pool, lost join answers) | identical |
 
