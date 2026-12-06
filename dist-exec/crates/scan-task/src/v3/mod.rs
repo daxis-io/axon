@@ -28,6 +28,7 @@ pub mod agg_state;
 pub mod broadcast;
 pub mod keys;
 pub mod row_exchange;
+pub mod sort;
 pub use agg_state::{
     AggInputFieldV3, AggInputTypeV3, AggStateError, AggStatePartHeaderV1, AggStateSpecV3,
     AggStateTrailerV1, AGG_STATE_CODEC_V1,
@@ -38,6 +39,11 @@ pub use row_exchange::{
     HashJoinLimitsV3, HashJoinSpecV3, JoinKeyTypeV3, JoinSideV3, JoinTypeV3, RowExchangeHeaderV1,
     RowExchangeSpecV3, RowFieldV3, RowRoutingV3, RowTypeV3, ROW_EXCHANGE_CODEC_V1,
     ROW_EXCHANGE_HEADER_KEY, ROW_ROUTING_VERSION_V1,
+};
+pub use sort::{
+    ordered_parquet_fingerprint, MergeRunsSpecV3, RowNumberSpecV3, SortKeyV3, SortLimitsV3,
+    SortRunSpecV3, SortedRunHeaderV1, SortedRunSpecV3, MAX_MERGE_FAN_IN_V3, MAX_SORT_FETCH_ROWS_V3,
+    ORDERED_PARQUET_CODEC_V1, SORTED_RUN_CODEC_V1, SORTED_RUN_HEADER_KEY,
 };
 
 pub const CONTRACT_VERSION_V3: u32 = 3;
@@ -181,6 +187,8 @@ pub enum ValidationErrorV3 {
     InvalidRowExchangeSpec(&'static str),
     #[error("invalid HashJoin operator: {0}")]
     InvalidJoinOperator(&'static str),
+    #[error("invalid sort operator: {0}")]
+    InvalidSortOperator(&'static str),
 }
 
 /// Identifiers are non-empty, at most [`MAX_ID_BYTES_V3`] bytes, never start with `_`
@@ -330,6 +338,10 @@ pub enum OutputKindV3 {
     /// single routing (hash-partitioned by the key columns into exactly one partition), sealed
     /// once as one immutable build that every probe task reads whole (see [`broadcast`]).
     BroadcastExchange,
+    /// Sorted runs for a later `MergeRuns` stage: one run per task, written by a `SortRun` or an
+    /// intermediate `MergeRuns`, as Arrow IPC parts in the versioned [`sort`] codec
+    /// (`axon-sorted-run-v1`) whose header declares the run's order. Single-partitioned.
+    SortedRunExchange,
 }
 
 impl OutputKindV3 {
@@ -341,6 +353,7 @@ impl OutputKindV3 {
             OutputKindV3::RowExchange | OutputKindV3::BroadcastExchange => {
                 PartCodecV3::RowExchangeV1
             }
+            OutputKindV3::SortedRunExchange => PartCodecV3::SortedRunV1,
         }
     }
 }
@@ -354,15 +367,18 @@ pub enum PartCodecV3 {
     AggStateV1,
     /// [`row_exchange`]: `axon-row-exchange-v1` Arrow IPC streams.
     RowExchangeV1,
+    /// [`sort`]: `axon-sorted-run-v1` Arrow IPC streams.
+    SortedRunV1,
 }
 
 impl PartCodecV3 {
     /// Every codec, for parsing part keys.
-    pub const ALL: [PartCodecV3; 4] = [
+    pub const ALL: [PartCodecV3; 5] = [
         PartCodecV3::Parquet,
         PartCodecV3::ArrowIpcStream,
         PartCodecV3::AggStateV1,
         PartCodecV3::RowExchangeV1,
+        PartCodecV3::SortedRunV1,
     ];
 
     /// The part key's file extension.
@@ -372,6 +388,7 @@ impl PartCodecV3 {
             PartCodecV3::ArrowIpcStream => "arrows",
             PartCodecV3::AggStateV1 => "aggstate",
             PartCodecV3::RowExchangeV1 => "rows",
+            PartCodecV3::SortedRunV1 => "run",
         }
     }
 }
@@ -615,7 +632,8 @@ impl SealedInputRefV3 {
 /// unchanged); `FinalAggregate` is the remote partitioned reducer; `HashJoin` is the
 /// partitioned inner equijoin; `HashJoinProbeSplit` is one sub-task of a hot partition whose
 /// probe side is split; `BroadcastJoin` joins a broadcast build with one fused probe scan (see
-/// [`broadcast`]).
+/// [`broadcast`]); `SortRun`, `MergeRuns` and `RowNumber` are the distributed `ORDER BY`, top-k
+/// and `ROW_NUMBER()` operators ([`sort`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum OperatorSpecV3 {
@@ -658,6 +676,26 @@ pub enum OperatorSpecV3 {
         spec: Box<HashJoinSpecV3>,
         probe: Box<ScanTaskV2>,
         limits: BroadcastJoinLimitsV3,
+    },
+    /// Sort the parts of a disjoint set of a row exchange's tasks into one sorted run (top-k
+    /// with `fetch`), with DataFusion 56's spilling `SortExec`. Native placement only.
+    SortRun {
+        spec: Box<SortRunSpecV3>,
+        limits: SortLimitsV3,
+    },
+    /// Merge up to 64 sorted runs into one run or the ordered Parquet result, with DataFusion
+    /// 56's `SortPreservingMergeExec` (and an offset and fetch). Native placement only.
+    MergeRuns {
+        spec: Box<MergeRunsSpecV3>,
+        limits: SortLimitsV3,
+    },
+    /// `ROW_NUMBER()` over one hash partition of a row exchange routed by the `PARTITION BY`
+    /// keys, with DataFusion 56's spilling `SortExec` and `BoundedWindowAggExec`. Native
+    /// placement only.
+    RowNumber {
+        spec: Box<RowNumberSpecV3>,
+        partition: u32,
+        limits: SortLimitsV3,
     },
 }
 
@@ -817,6 +855,11 @@ impl TaskEnvelopeV3 {
         if sink.output == OutputKindV3::BroadcastExchange {
             broadcast::validate_broadcast_sink(scan, sink)?;
         }
+        if sink.output == OutputKindV3::SortedRunExchange {
+            return Err(ValidationErrorV3::InvalidSink(
+                "sorted runs are written only by a RunPartition sort or merge",
+            ));
+        }
         if sink.output == OutputKindV3::RowExchange {
             if scan.aggregate.is_some() || scan.output_partitioning.is_some() {
                 return Err(ValidationErrorV3::InvalidSink(
@@ -928,6 +971,26 @@ fn validate_operator(
                 probe,
                 limits,
                 identity,
+                inputs,
+                output_partition,
+                sink,
+            )
+        }
+        OperatorSpecV3::SortRun { spec, limits } => {
+            return sort::validate_sort_run(spec, limits, inputs, output_partition, sink)
+        }
+        OperatorSpecV3::MergeRuns { spec, limits } => {
+            return sort::validate_merge_runs(spec, limits, inputs, output_partition, sink)
+        }
+        OperatorSpecV3::RowNumber {
+            spec,
+            partition,
+            limits,
+        } => {
+            return sort::validate_row_number(
+                spec,
+                *partition,
+                limits,
                 inputs,
                 output_partition,
                 sink,

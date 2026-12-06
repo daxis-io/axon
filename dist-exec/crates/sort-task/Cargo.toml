@@ -1,0 +1,30 @@
+[package]
+name = "axon-sort-task"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Native SortRun, MergeRuns and RowNumber operators: distributed ORDER BY, top-k and ROW_NUMBER over sealed row exchanges in DataFusion 56, spilling to a bounded scratch directory"
+
+[dependencies]
+axon-scan-task = { path = "../scan-task" }
+axon-scan-leaf = { path = "../scan-leaf" }
+axon-object-commit = { path = "../object-commit" }
+arrow-array.workspace = true
+arrow-schema.workspace = true
+bytes.workspace = true
+datafusion.workspace = true
+futures.workspace = true
+serde_json.workspace = true
+tempfile = "3"
+tokio = { workspace = true, features = ["sync"] }
+
+[target.'cfg(unix)'.dependencies]
+# Scratch directories: flock liveness locks, and openat/O_NOFOLLOW walks and renames.
+rustix = { version = "1.1", features = ["fs", "process"] }
+
+[dev-dependencies]
+axon-object-commit = { path = "../object-commit", features = ["native"] }
+axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
+object_store.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+arrow-array.workspace = true

@@ -53,7 +53,8 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use axon_scan_task::key_hash::encode_key;
 use axon_scan_task::v3::{
     partition_values_json_len, PartitionSchemeV3, PartitioningSpecV3, RowExchangeHeaderV1,
-    RowExchangeSpecV3, MAX_PARTITION_VALUES_BYTES_V3, ROW_EXCHANGE_HEADER_KEY,
+    RowExchangeSpecV3, SortedRunHeaderV1, SortedRunSpecV3, MAX_PARTITION_VALUES_BYTES_V3,
+    ROW_EXCHANGE_HEADER_KEY, SORTED_RUN_HEADER_KEY,
 };
 use axon_scan_task::ScalarV1;
 use bytes::Bytes;
@@ -97,6 +98,10 @@ pub enum PartFormat {
     Parquet,
     /// `axon-row-exchange-v1` Arrow IPC streams of this exchange (its partitioning is the sink's).
     RowExchange(RowExchangeSpecV3),
+    /// `axon-sorted-run-v1` Arrow IPC streams of this run (single partitioning): the row
+    /// exchange's framing with the run's order declared in the header. Rows are encoded in the
+    /// order they are written, so part sequence follows the run's order.
+    SortedRun(SortedRunSpecV3),
 }
 
 /// An upper bound of the Arrow IPC encoding of `piece` as one record batch message: its Arrow
@@ -353,8 +358,13 @@ impl Open {
 
 enum Format {
     Parquet(Box<WriterProperties>),
-    /// The exchange spec (for each part's header).
-    Ipc(Box<RowExchangeSpecV3>),
+    /// Each part's header: the exchange's or the run's.
+    Ipc(Box<IpcHeader>),
+}
+
+enum IpcHeader {
+    Rows(RowExchangeSpecV3),
+    Run(SortedRunSpecV3),
 }
 
 pub struct Encoder {
@@ -424,6 +434,18 @@ impl Encoder {
                 ));
             }
         }
+        if let PartFormat::SortedRun(spec) = &format {
+            if partitioning.scheme != PartitionSchemeV3::Single {
+                return Err(LeafError::invalid(
+                    "a sorted run encoder writes a single partition",
+                ));
+            }
+            if spec.fingerprint() != schema_fingerprint {
+                return Err(LeafError::invalid(
+                    "a sorted run encoder writes its spec's schema fingerprint",
+                ));
+            }
+        }
         let index = |name: &String| {
             output.index_of(name).map_err(|_| {
                 LeafError::invalid(format!("partition column {name} is not projected"))
@@ -458,7 +480,10 @@ impl Encoder {
         let file_columns: Vec<usize> = (0..output.fields().len())
             .filter(|i| !moved.contains(i))
             .collect();
-        let ipc = matches!(format, PartFormat::RowExchange(_));
+        let ipc = matches!(
+            format,
+            PartFormat::RowExchange(_) | PartFormat::SortedRun(_)
+        );
         let file_schema = Arc::new(Schema::new(if file_columns.is_empty() {
             vec![Field::new(ROW_PLACEHOLDER, DataType::Null, true)]
         } else {
@@ -540,7 +565,11 @@ impl Encoder {
                 // A row exchange writer's first chunk and schema message (header included):
                 // `footer_bytes` bounds the schema and its metadata.
                 writer_bytes = (CHUNK_BYTES as u64).saturating_add(footer_bytes);
-                Format::Ipc(Box::new(spec))
+                Format::Ipc(Box::new(IpcHeader::Rows(spec)))
+            }
+            PartFormat::SortedRun(spec) => {
+                writer_bytes = (CHUNK_BYTES as u64).saturating_add(footer_bytes);
+                Format::Ipc(Box::new(IpcHeader::Run(spec)))
             }
         };
         if limits.budget < 2
@@ -937,11 +966,20 @@ impl Encoder {
                 )?)),
                 self.writer_bytes,
             ),
-            Format::Ipc(spec) => {
-                let header = RowExchangeHeaderV1::new(spec, partition).to_json();
+            Format::Ipc(header) => {
+                let (key, header) = match header.as_ref() {
+                    IpcHeader::Rows(spec) => (
+                        ROW_EXCHANGE_HEADER_KEY,
+                        RowExchangeHeaderV1::new(spec, partition).to_json(),
+                    ),
+                    IpcHeader::Run(spec) => (
+                        SORTED_RUN_HEADER_KEY,
+                        SortedRunHeaderV1::new(spec, partition).to_json(),
+                    ),
+                };
                 let schema = Schema::new_with_metadata(
                     self.file_schema.fields().clone(),
-                    HashMap::from([(ROW_EXCHANGE_HEADER_KEY.to_string(), header)]),
+                    HashMap::from([(key.to_string(), header)]),
                 );
                 (
                     PartEncoder::Ipc(Box::new(StreamWriter::try_new(Chunks::default(), &schema)?)),

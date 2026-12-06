@@ -1883,6 +1883,9 @@ pub(crate) async fn run_export(
     };
     let fingerprint = match &format {
         PartFormat::RowExchange(spec) => spec.fingerprint(),
+        // A scan never writes a sorted run (the contract refuses the sink; built above only
+        // for row exchanges and exports).
+        PartFormat::SortedRun(spec) => spec.fingerprint(),
         PartFormat::Parquet => schema_fingerprint(schema.fields(), &moved_columns(sink))?,
     };
     if fingerprint != sink.schema_fingerprint {

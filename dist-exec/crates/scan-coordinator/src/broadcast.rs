@@ -509,31 +509,6 @@ fn broadcast_plan(
         JoinSideV3::Left => (left_side, right_side),
         JoinSideV3::Right => (right_side, left_side),
     };
-    let build = exchange_stage(
-        build_scanned,
-        &spec.broadcast.stage_id,
-        1,
-        OutputKindV3::BroadcastExchange,
-        spec,
-    )?;
-    let probe_spec = probe_scanned.exchange_spec(1)?;
-    let (left_spec, right_spec) = match build_side {
-        JoinSideV3::Left => (build.spec.clone(), probe_spec),
-        JoinSideV3::Right => (probe_spec, build.spec.clone()),
-    };
-    check_key_types(&left_spec, &right_spec, spec)?;
-    let join_spec = HashJoinSpecV3 {
-        join_type: JoinTypeV3::Inner,
-        output_names: output_names(&left_spec, &right_spec, spec),
-        left: left_spec,
-        right: right_spec,
-        build_side,
-    };
-    join_spec
-        .validate()
-        .map_err(|e| invalid(format!("join spec: {e}")))?;
-    let (_, output_fingerprint) =
-        join_output_schema(&join_spec).map_err(|e| invalid(format!("join output: {e}")))?;
     let limits = match &spec.broadcast.limits {
         Some(limits) => limits.clone(),
         None => {
@@ -555,6 +530,36 @@ fn broadcast_plan(
     limits
         .validate()
         .map_err(|e| invalid(format!("broadcast join limits: {e}")))?;
+    // The build's part target is not capped by its consumer's buffer: the broadcast join reads
+    // it under its own contract (each part charged before it is fetched, a typed
+    // `LimitExceeded` when the buffer cannot hold it; at the defaults one native part fits).
+    let build = exchange_stage(
+        build_scanned,
+        &spec.broadcast.stage_id,
+        1,
+        OutputKindV3::BroadcastExchange,
+        spec,
+        u64::MAX,
+    )?;
+    let probe_spec = probe_scanned.exchange_spec(1)?;
+    let (left_spec, right_spec) = match build_side {
+        JoinSideV3::Left => (build.spec.clone(), probe_spec),
+        JoinSideV3::Right => (probe_spec, build.spec.clone()),
+    };
+    check_key_types(&left_spec, &right_spec, spec)?;
+    let join_spec = HashJoinSpecV3 {
+        join_type: JoinTypeV3::Inner,
+        output_names: output_names(&left_spec, &right_spec, spec),
+        left: left_spec,
+        right: right_spec,
+        build_side,
+    };
+    join_spec
+        .validate()
+        .map_err(|e| invalid(format!("join spec: {e}")))?;
+    let (_, output_fingerprint) =
+        join_output_schema(&join_spec).map_err(|e| invalid(format!("join output: {e}")))?;
+
     let output_partitioning = PartitioningSpecV3::single();
     let join_sink = SinkSpecV3 {
         output: OutputKindV3::ParquetExport,

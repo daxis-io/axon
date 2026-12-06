@@ -496,7 +496,8 @@ impl PartInspector for AggStatePartInspector {
 
 /// One inspector for every exchange codec a coordinator accepts: Parquet parts through
 /// [`super::ParquetPartInspector`], aggregate states through [`AggStatePartInspector`], row
-/// exchange parts through [`super::row_exchange::RowExchangePartInspector`].
+/// exchange parts through [`super::row_exchange::RowExchangePartInspector`], sorted-run parts
+/// through [`super::sorted_run::SortedRunPartInspector`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ExchangePartInspector;
 
@@ -507,6 +508,9 @@ impl PartInspector for ExchangePartInspector {
             PartCodecV3::RowExchangeV1 => {
                 super::row_exchange::RowExchangePartInspector.schema_fingerprint(codec, bytes)
             }
+            PartCodecV3::SortedRunV1 => {
+                super::sorted_run::SortedRunPartInspector.schema_fingerprint(codec, bytes)
+            }
             _ => super::ParquetPartInspector.schema_fingerprint(codec, bytes),
         }
     }
@@ -516,6 +520,9 @@ impl PartInspector for ExchangePartInspector {
             PartCodecV3::AggStateV1 => AggStatePartInspector.inspect_entry(entry, bytes),
             PartCodecV3::RowExchangeV1 => {
                 super::row_exchange::RowExchangePartInspector.inspect_entry(entry, bytes)
+            }
+            PartCodecV3::SortedRunV1 => {
+                super::sorted_run::SortedRunPartInspector.inspect_entry(entry, bytes)
             }
             _ => super::ParquetPartInspector.inspect_entry(entry, bytes),
         }

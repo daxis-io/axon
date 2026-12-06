@@ -437,6 +437,25 @@ fn json(what: &str, value: &impl serde::Serialize) -> Result<Vec<u8>, PlanError>
     })
 }
 
+/// What a consumer of an exchange (a join side, a sort, a window) holds of one input at most, in
+/// part ceilings: the part being verified ([`PART_VERIFY_FACTOR`] times its size) and three more
+/// alive (the batches queued for DataFusion and the one being sent).
+pub(crate) const EXCHANGE_PART_HOLD: u64 = 3 + 3;
+/// A consumer reads an exchange part at this many times its size while it verifies it (its
+/// bytes, a canonical batch copy and the re-encoding): `axon_join_task::PART_VERIFY_FACTOR` and
+/// `axon_sort_task::PART_VERIFY_FACTOR`.
+const PART_VERIFY_FACTOR: u64 = 3;
+
+/// The largest exchange part target a consumer with `max_buffered_bytes` (outside its pool)
+/// reading `inputs` exchanges at once can hold: each input's [`EXCHANGE_PART_HOLD`] part
+/// ceilings (twice the target) within half the buffer (the other half is the consumer's output
+/// path's). Exchange sinks are planned at most this, so the consumer never refuses a part its
+/// planner produced.
+pub(crate) fn consumer_part_target(max_buffered_bytes: u64, inputs: u64) -> u64 {
+    const { assert!(EXCHANGE_PART_HOLD > PART_VERIFY_FACTOR) };
+    (max_buffered_bytes / 2 / (inputs.max(1) * EXCHANGE_PART_HOLD) / 2).max(1)
+}
+
 /// One input planned as a scan (each side is planned once, whichever route runs it).
 #[derive(Debug, Clone)]
 pub(crate) struct ScannedSide {
@@ -505,7 +524,9 @@ impl ScannedSide {
 }
 
 /// Plans one input as a scan of rows: no aggregate, no output partitions, its join keys
-/// projected, its table sharing no objects with the output root.
+/// projected, its table sharing no objects with the output root. No key named (an `ORDER BY`'s
+/// one-partition exchange) routes on the first projected column the exchange can route (an
+/// integer or string column), found from the schema alone.
 pub(crate) async fn scan_side(
     coordinator: &ScanCoordinator,
     request: ScanRequest,
@@ -548,6 +569,25 @@ pub(crate) async fn scan_side(
         output_partitioning: None,
         limits: limits.clone(),
     };
+    let first_routable: Vec<String>;
+    let keys = if keys.is_empty() {
+        first_routable = projection
+            .iter()
+            .find(|c| row_exchange_spec(&template, std::slice::from_ref(c), 1).is_ok())
+            .cloned()
+            .into_iter()
+            .collect();
+        if first_routable.is_empty() {
+            return Err(PlanError::UnsupportedJoinKey {
+                side: side.into(),
+                column: "*".into(),
+                reason: "no projected integer or string column to route the exchange on".into(),
+            });
+        }
+        first_routable.as_slice()
+    } else {
+        keys
+    };
     for key in keys {
         if !projection.contains(key) {
             return Err(PlanError::UnsupportedJoinKey {
@@ -571,21 +611,27 @@ pub(crate) async fn scan_side(
 
 /// One scanned input as an exchange stage routed into `partitions` partitions: a row exchange
 /// (`OutputKindV3::RowExchange`, the hash route) or a broadcast build
-/// (`OutputKindV3::BroadcastExchange`, single routing).
+/// (`OutputKindV3::BroadcastExchange`, single routing). Its sinks' part target is at most
+/// `max_part_target` (see [`consumer_part_target`]), so its consumer can hold its parts.
 pub(crate) fn exchange_stage(
     scanned: &ScannedSide,
     stage_id: &str,
     partitions: u32,
     output_kind: OutputKindV3,
     spec: &JoinSpec,
+    max_part_target: u64,
 ) -> Result<ExchangeStage, PlanError> {
     let exchange = scanned.exchange_spec(partitions)?;
     let fingerprint = exchange.fingerprint();
+    // The consumer must be able to hold the parts: verify one while others of its input are
+    // alive, within its planned buffer.
     let target = |placement: Placement| {
-        spec.part_target_bytes.unwrap_or(match placement {
-            Placement::Leaf => DEFAULT_PART_TARGET_BYTES_WORKER,
-            Placement::Native => DEFAULT_PART_TARGET_BYTES_NATIVE,
-        })
+        spec.part_target_bytes
+            .unwrap_or(match placement {
+                Placement::Leaf => DEFAULT_PART_TARGET_BYTES_WORKER,
+                Placement::Native => DEFAULT_PART_TARGET_BYTES_NATIVE,
+            })
+            .min(max_part_target)
     };
     let sink = |placement: Placement| SinkSpecV3 {
         output: output_kind,
@@ -747,12 +793,23 @@ pub(crate) fn hash_plan(
 ) -> Result<JoinPlan, PlanError> {
     let invalid = |m: String| PlanError::InvalidRequest(m);
     let execution_id = left_side.template.query_id.clone();
+    let join_limits = spec
+        .join
+        .clone()
+        .unwrap_or_else(JoinSpec::default_join_limits);
+    join_limits
+        .validate()
+        .map_err(|e| invalid(format!("join limits: {e}")))?;
+    // Every join (a probe split's too) reads both sides at once: their parts fit the join's
+    // buffer together.
+    let max_part_target = consumer_part_target(join_limits.max_buffered_bytes, 2);
     let left_stage = exchange_stage(
         left_side,
         &spec.left_stage_id,
         spec.partitions,
         OutputKindV3::RowExchange,
         &spec,
+        max_part_target,
     )?;
     let right_stage = exchange_stage(
         right_side,
@@ -760,6 +817,7 @@ pub(crate) fn hash_plan(
         spec.partitions,
         OutputKindV3::RowExchange,
         &spec,
+        max_part_target,
     )?;
     check_key_types(&left_stage.spec, &right_stage.spec, &spec)?;
     let output_names = output_names(&left_stage.spec, &right_stage.spec, &spec);
@@ -792,13 +850,6 @@ pub(crate) fn hash_plan(
     };
     axon_scan_leaf::export::check_partitioning(&output_schema, &output_partitioning)
         .map_err(|e| invalid(format!("join output partitioning: {e}")))?;
-    let join_limits = spec
-        .join
-        .clone()
-        .unwrap_or_else(JoinSpec::default_join_limits);
-    join_limits
-        .validate()
-        .map_err(|e| invalid(format!("join limits: {e}")))?;
     let target = spec
         .part_target_bytes
         .unwrap_or(DEFAULT_PART_TARGET_BYTES_NATIVE)

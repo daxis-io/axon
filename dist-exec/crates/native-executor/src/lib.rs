@@ -43,6 +43,12 @@ pub struct Config {
     pub max_buffered_bytes: u64,
     pub max_body_bytes: usize,
     pub timeout: Duration,
+    /// Where sort, merge and window tasks create their per-task scratch (spill) directories: a
+    /// directory dedicated to Axon (`SCRATCH_DIR`; `None`:
+    /// `axon_sort_task::scratch::default_root()`, `<OS temporary directory>/axon-scratch-<uid>`).
+    pub scratch_root: Option<std::path::PathBuf>,
+    /// Each sort or window task's scratch quota is at most this (`MAX_SCRATCH_BYTES`).
+    pub max_scratch_bytes: Option<u64>,
     gate: Arc<Semaphore>,
 }
 impl Config {
@@ -59,6 +65,8 @@ impl Config {
             max_buffered_bytes: 1 << 30,
             max_body_bytes: 1 << 20,
             timeout: Duration::from_secs(120),
+            scratch_root: None,
+            max_scratch_bytes: None,
             gate: Arc::new(Semaphore::new(concurrency)),
         }
     }
@@ -379,6 +387,12 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
                     | OperatorSpecV3::HashJoinProbeSplit { .. }
                     | OperatorSpecV3::BroadcastJoin { .. }
             );
+            let sort = matches!(
+                operator,
+                OperatorSpecV3::SortRun { .. }
+                    | OperatorSpecV3::MergeRuns { .. }
+                    | OperatorSpecV3::RowNumber { .. }
+            );
             // The share is split: a quarter for the output path's accounting, the rest for the
             // DataFusion memory pool (the build side and its hash table); a broadcast join's
             // fused probe scan takes a quarter of the pool's part (the leaf memory contract).
@@ -390,6 +404,39 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
                 pool -= share / 4;
             }
             task.deadline_at_ms = task.deadline_at_ms.min(lease_end);
+            if sort {
+                // As a join's: a quarter of the share for the accounting outside the pool, the
+                // rest for the DataFusion pool; spills go to a per-task scratch directory.
+                return match axon_sort_task::execute_run_partition(
+                    &task,
+                    output.store.as_ref(),
+                    &output.root,
+                    &EpochClock,
+                    axon_sort_task::SortOptions {
+                        max_buffered_bytes: Some(share / 4),
+                        max_pool_bytes: Some(share - share / 4),
+                        max_scratch_bytes: config.max_scratch_bytes,
+                        scratch_root: config.scratch_root.clone(),
+                        ..axon_sort_task::SortOptions::default()
+                    },
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        let mut response = Json(&outcome.result).into_response();
+                        if let Ok(value) = outcome.metrics.header_json().parse() {
+                            response.headers_mut().insert(EXPORT_METRICS_HEADER, value);
+                        }
+                        response
+                    }
+                    Err(TaskRejectedV3::UnsupportedVersion(_)) => {
+                        error(StatusCode::BAD_REQUEST, "unsupported_contract_version")
+                    }
+                    Err(TaskRejectedV3::InvalidIdentity(_)) => {
+                        error(StatusCode::BAD_REQUEST, "invalid_task_identity")
+                    }
+                };
+            }
             if join {
                 let reader = ScopedReader {
                     reader: &config.reader,

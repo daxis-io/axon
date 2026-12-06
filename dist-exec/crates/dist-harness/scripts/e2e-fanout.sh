@@ -20,6 +20,9 @@
 # Workload 3B is a broadcast join the planner chooses (the dimension exchanged once by both
 # Workers and the native executor, one fused probe scan + join per fact task on the native
 # executor) and 3S a skewed hash join whose hot partition is split into probe sub-tasks.
+# Workloads 6S (ORDER BY: forced spill, multi-pass merge), 6K (top-k) and 6W (ROW_NUMBER) run
+# their exchanges on both Workers and the native executor and every sort, merge and window on
+# the native executor (spilling under SCRATCH_DIR, which must be empty afterwards).
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 worker="$PWD/crates/scan-leaf-worker"
@@ -92,7 +95,7 @@ base="http://127.0.0.1:${ports[0]}"
 TABLE_URI_PREFIX=s3://tables/ ALLOW_ROOT_PREFIX=1 ENABLE_TEST_LOCAL_STORE=1 LOCAL_STORE_ROOT="$tmp/store" \
     OUTPUT_URI_PREFIX=s3://exports/e2e/ OUTPUT_AWS_ENDPOINT="$base/cdn-cgi/local/r2/s3" OUTPUT_AWS_REGION=auto \
     OUTPUT_AWS_ACCESS_KEY_ID="$E2E_S3_ACCESS_KEY_ID" OUTPUT_AWS_SECRET_ACCESS_KEY="$E2E_S3_SECRET_ACCESS_KEY" OUTPUT_AWS_ALLOW_HTTP=true \
-    MAX_CONCURRENT_SCANS=2 LISTEN_ADDR="127.0.0.1:${ports[2]}" "$CARGO_TARGET_DIR/debug/axon-native-executor" >"$tmp/native.log" 2>&1 &
+    MAX_CONCURRENT_SCANS=2 SCRATCH_DIR="$tmp/scratch" LISTEN_ADDR="127.0.0.1:${ports[2]}" "$CARGO_TARGET_DIR/debug/axon-native-executor" >"$tmp/native.log" 2>&1 &
 pids+=("$!")
 for url in "$base/leaf-0/healthz" "$base/leaf-1/healthz" "http://127.0.0.1:${ports[2]}/healthz"; do
     for _ in {1..120}; do
@@ -103,4 +106,4 @@ for url in "$base/leaf-0/healthz" "$base/leaf-1/healthz" "http://127.0.0.1:${por
     curl -fsS --max-time 2 "$url" >/dev/null || { cat "$tmp"/*.log >&2; exit 1; }
 done
 echo "wrangler $("$wrangler" --version 2>/dev/null | tail -1) (local mode only): router + leaf-0 + leaf-1 in one session; shared output via $base/cdn-cgi/local/r2/s3"
-"$example" run "$tmp/store" "$base/leaf-0" "$base/leaf-1" "http://127.0.0.1:${ports[2]}" "$base/cdn-cgi/local/r2/s3" || { cat "$tmp"/*.log >&2; exit 1; }
+E2E_SCRATCH_DIR="$tmp/scratch" "$example" run "$tmp/store" "$base/leaf-0" "$base/leaf-1" "http://127.0.0.1:${ports[2]}" "$base/cdn-cgi/local/r2/s3" || { cat "$tmp"/*.log >&2; exit 1; }
