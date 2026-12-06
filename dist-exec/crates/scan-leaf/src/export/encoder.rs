@@ -51,7 +51,6 @@ use arrow_array::{ArrayRef, NullArray, RecordBatch, RecordBatchOptions, UInt32Ar
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use axon_scan_task::key_hash::encode_key;
-use axon_scan_task::partition_of;
 use axon_scan_task::v3::{
     partition_values_json_len, PartitionSchemeV3, PartitioningSpecV3, RowExchangeHeaderV1,
     RowExchangeSpecV3, MAX_PARTITION_VALUES_BYTES_V3, ROW_EXCHANGE_HEADER_KEY,
@@ -108,6 +107,52 @@ pub fn ipc_batch_bound(piece: &RecordBatch) -> u64 {
     slice_cost(piece)
         .saturating_add(columns.saturating_mul(3 * 64 + 4 * 16))
         .saturating_add(1024)
+}
+
+/// The canonical physical form of `batch` for a row exchange part: every array rebuilt with
+/// fresh buffers, so a value under a NULL is zeroed (fixed width) or empty (variable width),
+/// bitmaps carry no bits beyond the length, and a validity bitmap exists exactly when a value
+/// is NULL. Equal visible rows then encode to equal bytes, and a decoder can refuse any other
+/// physical form. Allocates a copy of the batch (callers reserve it).
+pub fn canonical_batch(batch: &RecordBatch) -> Result<RecordBatch> {
+    let columns: Vec<ArrayRef> = batch
+        .columns()
+        .iter()
+        .map(canonical_array)
+        .collect::<Result<_>>()?;
+    Ok(RecordBatch::try_new_with_options(
+        batch.schema(),
+        columns,
+        &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
+fn canonical_array(array: &ArrayRef) -> Result<ArrayRef> {
+    let data = array.to_data();
+    let len = data.len();
+    let nulls = data.null_count() > 0;
+    let mut out = arrow_data::transform::MutableArrayData::new(vec![&data], nulls, len);
+    let overflow = |e: arrow_schema::ArrowError| LeafError::limit(format!("canonical copy: {e}"));
+    if nulls {
+        // Valid runs are copied; NULL runs are appended as canonical nulls.
+        let mut start = 0;
+        while start < len {
+            let valid = data.is_valid(start);
+            let mut end = start + 1;
+            while end < len && data.is_valid(end) == valid {
+                end += 1;
+            }
+            if valid {
+                out.try_extend(0, start, end).map_err(overflow)?;
+            } else {
+                out.try_extend_nulls(end - start).map_err(overflow)?;
+            }
+            start = end;
+        }
+    } else {
+        out.try_extend(0, 0, len).map_err(overflow)?;
+    }
+    Ok(arrow_array::make_array(out.freeze()))
 }
 
 /// An `io::Write` sink of fixed-capacity chunks: a write fills the current chunk, then starts a
@@ -656,9 +701,7 @@ impl Encoder {
                 let arrays: Vec<ArrayRef> =
                     columns.iter().map(|c| rows.column(*c).clone()).collect();
                 let keys = KeyReader::new(&arrays)?;
-                (0..n)
-                    .map(|row| partition_of(&keys.key(row), *partitions))
-                    .collect()
+                (0..n).map(|row| keys.partition(row, *partitions)).collect()
             }
             Router::Columns {
                 columns,
@@ -826,8 +869,13 @@ impl Encoder {
         }
         let incoming = incoming.saturating_add(opening);
         let over_writers = self.held().saturating_add(incoming) > self.writer_budget();
-        let over_task =
-            outside.saturating_add(self.held()).saturating_add(incoming) > self.limits.task_limit;
+        // A row exchange piece's canonical copy is a transient next to its growth.
+        let transient = self.transient(piece);
+        let over_task = outside
+            .saturating_add(self.held())
+            .saturating_add(incoming)
+            .saturating_add(transient)
+            > self.limits.task_limit;
         if over_writers || over_task {
             let largest = self
                 .open
@@ -851,7 +899,11 @@ impl Encoder {
             }
         }
         // The pages the piece adds, reserved before it is encoded.
-        self.reserve("encoding a slice", outside, incoming)?;
+        self.reserve(
+            "encoding a slice",
+            outside,
+            incoming.saturating_add(transient),
+        )?;
         Ok(None)
     }
 
@@ -862,6 +914,15 @@ impl Encoder {
         match &self.format {
             Format::Parquet(_) => slice_cost(piece),
             Format::Ipc(_) => ipc_batch_bound(piece).saturating_add(CHUNK_BYTES as u64),
+        }
+    }
+
+    /// What encoding `piece` holds only while it is encoded: a row exchange piece's canonical
+    /// copy ([`canonical_batch`]).
+    fn transient(&self, piece: &RecordBatch) -> u64 {
+        match &self.format {
+            Format::Parquet(_) => 0,
+            Format::Ipc(_) => slice_cost(piece),
         }
     }
 
@@ -929,7 +990,7 @@ impl Encoder {
         let o = &mut self.open[i];
         match &mut o.writer {
             PartEncoder::Parquet(w) => w.write(piece)?,
-            PartEncoder::Ipc(w) => w.write(piece)?,
+            PartEncoder::Ipc(w) => w.write(&canonical_batch(piece)?)?,
         }
         o.rows += piece.num_rows() as u64;
         o.input = o.input.saturating_add(slice_cost(piece));

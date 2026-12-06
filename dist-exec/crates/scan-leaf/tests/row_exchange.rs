@@ -385,3 +385,175 @@ fn one_byte_form_and_values_checked_against_the_schema() {
     ));
     assert!(message.contains("non-nullable"), "{message}");
 }
+
+/// J2: a value under a NULL has one physical form (zeroed or empty): a part with the same
+/// visible rows but other bytes under a NULL is refused, while the encoder writes the canonical
+/// form whatever the input buffers hold.
+#[test]
+fn values_under_null_have_one_byte_form() {
+    use arrow_array::Array;
+    use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
+    let spec = spec();
+    let clean = rows(1, 40);
+    let n = clean.num_rows();
+    // Same visible values, other bytes under NULLs: the decimal `d` gets NULLs (with values
+    // under them) on odd rows; the string key `s` keeps its NULLs (a key's nullity decides its
+    // partition) with text under them.
+    let d = clean
+        .column(2)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    let dirty_d = Decimal128Array::new(
+        ScalarBuffer::from((0..n).map(|i| d.value(i) + 777).collect::<Vec<i128>>()),
+        Some(NullBuffer::from(
+            (0..n).map(|i| i % 2 == 0).collect::<Vec<_>>(),
+        )),
+    )
+    .with_precision_and_scale(10, 2)
+    .unwrap();
+    let s = clean
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert!(s.null_count() > 0, "the key has NULLs to put bytes under");
+    let texts: Vec<String> = (0..n)
+        .map(|i| {
+            if s.is_null(i) {
+                "garbage".into()
+            } else {
+                s.value(i).into()
+            }
+        })
+        .collect();
+    let dirty_s = StringArray::new(
+        OffsetBuffer::from_lengths(texts.iter().map(String::len)),
+        texts.concat().into_bytes().into(),
+        s.nulls().cloned(),
+    );
+    let mut columns = clean.columns().to_vec();
+    columns[1] = Arc::new(dirty_s);
+    columns[2] = Arc::new(dirty_d);
+    let dirty = RecordBatch::try_new(clean.schema(), columns).unwrap();
+    // The encoder writes the canonical form: zeroed and empty under every NULL.
+    let canonical = encode_part(&spec, 1, std::slice::from_ref(&dirty)).unwrap();
+    let decoded = decode_part(
+        &canonical,
+        Some(ExpectedPart {
+            spec: &spec,
+            partition: 1,
+        }),
+    )
+    .unwrap();
+    let back = &decoded.batches[0];
+    let d = back
+        .column(2)
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .unwrap();
+    let s = back
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    for i in 0..n {
+        if d.is_null(i) {
+            assert_eq!(d.values()[i], 0, "row {i}");
+        }
+        if s.is_null(i) {
+            assert_eq!(s.value_length(i), 0, "row {i}");
+        }
+    }
+    // The raw writer keeps the bytes under the NULLs: the same visible rows, refused.
+    let header = RowExchangeHeaderV1::new(&spec, 1).to_json();
+    let schema = arrow_schema::Schema::new_with_metadata(
+        exchange_schema(&spec).fields().clone(),
+        std::collections::HashMap::from([(ROW_EXCHANGE_HEADER_KEY.to_string(), header)]),
+    );
+    let mut w = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &schema).unwrap();
+    w.write(&dirty).unwrap();
+    w.finish().unwrap();
+    let raw = Bytes::from(w.into_inner().unwrap());
+    assert_ne!(raw, canonical);
+    let message = corrupt(decode_part(
+        &raw,
+        Some(ExpectedPart {
+            spec: &spec,
+            partition: 1,
+        }),
+    ));
+    assert!(message.contains("canonical"), "{message}");
+}
+
+/// J3: every decimal value must fit its field's precision.
+#[test]
+fn decimals_must_fit_their_precision() {
+    let mut spec = spec();
+    spec.fields[2].data_type = RowTypeV3::Decimal128 {
+        precision: 2,
+        scale: 0,
+    };
+    let batch = rows(1, 3);
+    let mut columns = batch.columns().to_vec();
+    columns[2] = Arc::new(
+        Decimal128Array::from(vec![Some(1i128), Some(100), Some(-99)])
+            .with_precision_and_scale(2, 0)
+            .unwrap(),
+    );
+    let schema = exchange_schema(&spec);
+    let batch = RecordBatch::try_new(schema, columns).unwrap();
+    let part = encode_part(&spec, 1, &[batch]).unwrap();
+    let message = corrupt(decode_part(
+        &part,
+        Some(ExpectedPart {
+            spec: &spec,
+            partition: 1,
+        }),
+    ));
+    assert!(message.contains("precision"), "{message}");
+    assert!(RowExchangePartInspector
+        .inspect_entry(&entry(1, 3, &part), &part)
+        .is_err());
+}
+
+/// J4: message headers are checked before any body: a compressed record batch and a dictionary
+/// batch are refused.
+#[test]
+fn compressed_and_dictionary_messages_are_refused_before_their_bodies() {
+    let spec = spec();
+    let header = RowExchangeHeaderV1::new(&spec, 1).to_json();
+    let schema = arrow_schema::Schema::new_with_metadata(
+        exchange_schema(&spec).fields().clone(),
+        std::collections::HashMap::from([(ROW_EXCHANGE_HEADER_KEY.to_string(), header.clone())]),
+    );
+    let options = arrow_ipc::writer::IpcWriteOptions::default()
+        .try_with_compression(Some(arrow_ipc::CompressionType::LZ4_FRAME))
+        .unwrap();
+    let mut w = arrow_ipc::writer::StreamWriter::try_new_with_options(Vec::new(), &schema, options)
+        .unwrap();
+    w.write(&rows(1, 5)).unwrap();
+    w.finish().unwrap();
+    let compressed = Bytes::from(w.into_inner().unwrap());
+    let message = corrupt(decode_part(&compressed, None));
+    assert!(message.contains("compressed"), "{message}");
+    // A dictionary-encoded column puts a dictionary batch before the record batch.
+    let dict_schema = arrow_schema::Schema::new_with_metadata(
+        vec![arrow_schema::Field::new_dictionary(
+            "s",
+            arrow_schema::DataType::Int32,
+            arrow_schema::DataType::Utf8,
+            true,
+        )],
+        std::collections::HashMap::from([(ROW_EXCHANGE_HEADER_KEY.to_string(), header)]),
+    );
+    let dict: arrow_array::DictionaryArray<arrow_array::types::Int32Type> =
+        vec!["a", "b", "a"].into_iter().collect();
+    let batch = RecordBatch::try_new(Arc::new(dict_schema.clone()), vec![Arc::new(dict)]).unwrap();
+    let mut w = arrow_ipc::writer::StreamWriter::try_new(Vec::new(), &dict_schema).unwrap();
+    w.write(&batch).unwrap();
+    w.finish().unwrap();
+    let with_dictionary = Bytes::from(w.into_inner().unwrap());
+    let message = corrupt(decode_part(&with_dictionary, None));
+    assert!(message.contains("DictionaryBatch"), "{message}");
+}

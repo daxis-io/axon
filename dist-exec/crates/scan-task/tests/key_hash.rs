@@ -308,3 +308,47 @@ fn canonical_comparison_and_hasher_feed_match_encode_key() {
         }
     }
 }
+
+/// `KeyHasher` streams borrowed values into the same hash: every golden tuple, and strings and
+/// binaries of every length class (base64 chunking included), route exactly as `partition_of`.
+#[test]
+fn streaming_hasher_matches_partition_of() {
+    use axon_scan_task::key_hash::KeyHasher;
+    use base64::Engine as _;
+    let feed = |keys: &[ScalarV1], n: u32| {
+        let mut h = KeyHasher::new(keys.len());
+        for key in keys {
+            match key {
+                ScalarV1::Utf8(s) => h.utf8(s),
+                ScalarV1::Binary(b64) => h.binary(
+                    &base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .unwrap(),
+                ),
+                other => h.value(other),
+            }
+        }
+        h.partition(n)
+    };
+    let mut tuples: Vec<Vec<ScalarV1>> = golden().into_iter().map(|g| g.0).collect();
+    for len in [0usize, 1, 2, 3, 767, 768, 769, 1536, 5000, 1 << 20] {
+        let text: String = (0..len)
+            .map(|i| char::from(b'a' + (i % 26) as u8))
+            .collect();
+        let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+        tuples.push(vec![
+            ScalarV1::Utf8(text.clone()),
+            ScalarV1::Int64(len as i64),
+        ]);
+        tuples.push(vec![
+            ScalarV1::Binary(base64::engine::general_purpose::STANDARD.encode(&bytes)),
+            ScalarV1::Null,
+            ScalarV1::Utf8(text),
+        ]);
+    }
+    for keys in &tuples {
+        for n in [1u32, 8, 64, 4096] {
+            assert_eq!(feed(keys, n), partition_of(keys, n), "{n}");
+        }
+    }
+}
