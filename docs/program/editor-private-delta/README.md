@@ -221,9 +221,74 @@ UV_OFFLINE=1 node tests/private-delta/hosted-validation.mjs chromium
 
 This deterministic command uses the existing loopback MinIO fixture, a simulated outer protection cookie and the production dist. It checks mismatched-artifact rejection before project access, origin confinement, v7/v6 IPC, expiry and denied recovery. Omit `chromium` for all three engines. Its receipts are labelled `loopback-runner-validation` and the command prints their temporary directory. For the original six-phase local qualification use `npm run test:browser:private-delta -- chromium`.
 
+### Final hosted staging trial, broker `48e09d9`
+
+On December 6, 2026, Chromium 143.0.7499.4, Firefox 144.0.2 and WebKit 26.0 completed the signed-in production Connect → Run flow for `axon_staging.analytics.orders` on the protected immutable preview and private S3. The three-engine gate passed for **hosted staging test-broker** with authority `mock_broker`. The [sanitized final receipt](./hosted-staging-48e09d9.json) has SHA-256 `e6b1c0a12d64c7ef9cea0908bb783af5f74831e10a65ef2a794da3782c007c14`. It includes each original receipt digest.
+
+| Identity | Verified value |
+| --- | --- |
+| Runner and redactor commit | `0a87ff4169e32bce6755bd7ad991941dd531fc15` |
+| Served application | `f4b6516a33259a9b1806e24607df16cfaac8fbd6` |
+| Broker commit | `48e09d9bd5f820b47ffe900643503d5dfa83239c` |
+| Fixture revision | `8d52f15dfd303e1dec500afc5fd4d3cc29d414e2` |
+| Operator verification SHA-256 | `5b01c84ec8cb49dcb2df73c52e6e032c320c830eabf6facc99206d48b7795e49` |
+
+The private and repository verifier copies matched the operator pin, all 14 comparisons passed, and the adapter's live provider lookup matched the supplied immutable origin, deployment ID and broker commit. The runner verified 24 served build paths before project sign-in. Its anonymous broker preflight returned 401.
+
+**Correlated broker evidence.** For each engine, a successful first-generation data range preceded a typed `403 grant_expired`. On approval, the runner checked that the second generation returned 206 for the same object and byte interval. In a separate Run, renewal after expiry returned 403. Both phases passed the checks for recorded service failures.
+
+**Browser and independent IPC evidence.** Each editor showed the requested v7 and v6 DeltaScan plans. The denied Run produced one failed history entry, zero published rows and zero IPC messages. A different authorized query recovered. Reconnecting to v6 cleared the prior result. Each browser's same-origin `/v1/` listener counted two 200s during approval, then one 200 and one 403 during denial. The table shows the independent PyArrow results on the IPC captured from each clicked Run.
+
+| Run | Rows | IPC bytes | SHA-256 in all three engines |
+| --- | ---: | ---: | --- |
+| v7 approved | 2 | 712 | `2073e059014c218f174984fb593d103bd8010c12338927192a932fa054a6291e` |
+| v7 recovery | 1 | 456 | `2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12` |
+| v6 pinned | 1 | 712 | `2a5ee489b5ea297931c49f439c95e385c01819126d6f1e497b7b4ffbe71c3de9` |
+
+**Service and module measurements.** Per engine, the six phases produced 60 broker requests, 1,131 broker request-body bytes and 238,437 broker response-body bytes. The broker's S3 client recorded 62 upstream requests and 251,830 response-body bytes. The adapter supplies zero request-body bytes for these bodyless S3 reads. The receipt includes the counts per phase.
+
+| Engine | First Connect worker | Five subsequent worker loads |
+| --- | --- | --- |
+| Chromium | 5,198,689 transfer / 5,198,389 encoded / 38,730,156 decoded bytes | Zero transfer, positive body sizes and delivery type `cache` |
+| Firefox | Same three sizes as Chromium | Zero transfer and positive body sizes |
+| WebKit | All three sizes zero | All three sizes zero throughout, client-cache reuse indeterminate |
+
+All three browsers exposed HTTP 200, Brotli and `x-vercel-cache: HIT` for six module responses. Cached responses can repeat that header. CDN service counters and isolated WebAssembly compilation time remain unavailable. Worker resource durations are retained per observation.
+
+**Independent coverage.** Both loopback browser gates passed in all three engines at the runner commit. The local hosted validation rejected a mismatched served module before any broker request. Separately, `node --test infra/staging/private-editor/test/state.test.mjs` passed all 27 deterministic cases against the broker source above. Current-generation enforcement, terminal denial with a live prior grant and concurrent admission are covered by those in-memory tests. The hosted run exercised sequential expiry. Real Unity Catalog and Delta Sharing entitlement conformance remains open. [Broker state tests](https://github.com/daxis-io/axon/blob/48e09d9bd5f820b47ffe900643503d5dfa83239c/infra/staging/private-editor/test/state.test.mjs)
+
+**Reproduce on the same active deployment.** Use the retained dependencies, browsers, fixture and Node 25.4.0. From `apps/axon-web` at the runner commit, set `OPERATOR_DIR` to the private staging handoff directory, `STAGING_WORKTREE` to the corrected broker checkout and `PRIVATE_OUTPUT_DIR` to a new private output directory. The adapter uses the standard operator directory under the user's home. For a nonstandard location add `AXON_STAGING_OPERATOR_DIR="$OPERATOR_DIR"` to the environment below.
+
+```sh
+umask 077
+test "$(git rev-parse HEAD)" = 0a87ff4169e32bce6755bd7ad991941dd531fc15 || exit 1
+git -C "$STAGING_WORKTREE" diff --quiet 48e09d9bd5f820b47ffe900643503d5dfa83239c -- \
+  infra/staging/private-editor/control.mjs infra/staging/private-editor/binding.mjs \
+  infra/staging/private-editor/operator-files.mjs || exit 1
+NODE_BIN=/opt/homebrew/Cellar/node/25.4.0/bin
+env -i HOME="$HOME" PATH="$NODE_BIN:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  TMPDIR="$TMPDIR" UV_OFFLINE=1 \
+  PLAYWRIGHT_BASE_URL=https://axon-private-editor-staging-alsd9zrin-daxis-tech.vercel.app \
+  AXON_PRIVATE_TABLE=axon_staging.analytics.orders \
+  AXON_STAGING_VERIFICATION_FILE="$OPERATOR_DIR/verification.json" \
+  AXON_STAGING_VERIFICATION_SHA256=5b01c84ec8cb49dcb2df73c52e6e032c320c830eabf6facc99206d48b7795e49 \
+  AXON_PRIVATE_SESSION_FILE="$OPERATOR_DIR/session.json" \
+  AXON_DEPLOYMENT_COOKIE_FILE="$OPERATOR_DIR/deployment-cookies.json" \
+  AXON_PRIVATE_CONTROL="$STAGING_WORKTREE/infra/staging/private-editor/control.mjs" \
+  AXON_RECEIPTS="$PRIVATE_OUTPUT_DIR" "$NODE_BIN/node" tests/private-delta/hosted.mjs --staging-test-broker
+```
+
+To independently regenerate the public summary from the completed private run, set `COMPLETED_RECEIPT_DIR` to its three-engine output directory:
+
+```sh
+python3 tests/private-delta/summarize_hosted.py "$COMPLETED_RECEIPT_DIR" \
+  0a87ff4169e32bce6755bd7ad991941dd531fc15 \
+  5b01c84ec8cb49dcb2df73c52e6e032c320c830eabf6facc99206d48b7795e49 | shasum -a 256
+```
+
 ### Recorded three-browser staging trial, broker `75ff1795`
 
-On December 6, 2026 the signed-in production Connect → Run flow completed on the protected Vercel preview and private S3 fixture in Chromium 143.0.7499.4, Firefox 144.0.2 and WebKit 26.0. The authenticated authority was `mock_broker`. Coverage is **hosted staging test-broker, sequential renewal after expiry**. Final broker sign-off is pending. Terminal denial while an old grant is live, concurrent range reservation, and real Unity Catalog or Delta Sharing entitlements remain unexercised.
+On December 6, 2026 the signed-in production Connect → Run flow completed on the protected Vercel preview and private S3 fixture in Chromium 143.0.7499.4, Firefox 144.0.2 and WebKit 26.0. The authenticated authority was `mock_broker`. Coverage is **hosted staging test-broker, sequential renewal after expiry**. At the time of this trial, final broker sign-off was pending. Terminal denial while an old grant is live, concurrent range reservation, and real Unity Catalog or Delta Sharing entitlements remain unexercised.
 
 The committed runner was `a5ac72de2097ae950e694d57810caf40898e482d`. All three receipts bind the same clean application `f4b6516a33259a9b1806e24607df16cfaac8fbd6`, fixture `8d52f15dfd303e1dec500afc5fd4d3cc29d414e2` and broker `75ff17955763c40dce5ce3d92fa4ae0c933c2c03`. Each trial verified the 24 served build paths before project sign-in. Without the project session the broker returned 401.
 
