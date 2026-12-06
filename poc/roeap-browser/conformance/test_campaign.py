@@ -47,7 +47,16 @@ class OracleTests(unittest.TestCase):
             "chunks": [],
         }
         check(result, spec, traffic, manifest, "/t/")
+        diagnostic = "Error: open: Expected snapshot history from version 0 without a checkpoint, "
+        check(
+            result | {"error": diagnostic + "found first commit at version 2"},
+            spec,
+            traffic,
+            manifest,
+            "/t/",
+        )
         for change, wire in [
+            ({"error": diagnostic + "found first commit at version 0"}, traffic),
             ({"error": "Error: open: No protocol found in delta log."}, traffic),
             ({"error": "Error: prime: [DELTA_TRUNCATED_TRANSACTION_LOG]"}, traffic),
             ({"call": "init"}, traffic),

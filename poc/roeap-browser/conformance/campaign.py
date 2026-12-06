@@ -167,7 +167,7 @@ def dat_oracle(files, table, read):
     return expected
 
 
-def cases(files, trino):
+def cases(files, trino, reduced_genesis=False):
     for table, reads in SELECTIONS.items():
         for read in reads:
             oracle = dat_oracle(files[table], table, read)
@@ -185,6 +185,8 @@ def cases(files, trino):
                     "sidecar-store-only",
                 ],
             }
+            if reduced_genesis and table == GENESIS:
+                variants[GENESIS].append("reduced-genesis")
             for variant in variants.get(table, ["original"]):
                 if variant in ("missing-sidecar", "sidecar-store-only"):
                     oracle = dict(oracle, reject="missing_sidecar")
@@ -206,6 +208,8 @@ def check_schema(actual, expected):
 
 
 def visible(path, variant):
+    if variant == "reduced-genesis" and path.startswith("_delta_log/"):
+        return path in ("_delta_log/00000000000000000001.crc", V2)
     if variant == "absent":
         return not path.endswith(".crc")
     if variant == "no-hint":
@@ -282,6 +286,8 @@ def check(result, expected, traffic, manifest, prefix):
                 "truncated_history": (
                     r"\bDELTA_TRUNCATED_TRANSACTION_LOG\b|log appears truncated without a checkpoint"
                     r"|(?:missing|expected) (?:the )?(?:initial commit|commit (?:version )?0)\b"
+                    r"|Expected snapshot history from version 0 without a checkpoint, "
+                    r"found first commit at version [1-9]\d*\b"
                     r"|(?:first commit|log segment).*?version [1-9]\d*.*?expected 0"
                 ),
                 "gap": r"expected contiguous commit files",
@@ -313,7 +319,7 @@ def check(result, expected, traffic, manifest, prefix):
         )
 
 
-def main():
+def main(wasm=WASM, glue=GLUE, reduced_genesis=False):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dat", type=Path, required=True)
     parser.add_argument("--pkg", type=Path, required=True)
@@ -328,13 +334,13 @@ def main():
     args = parser.parse_args()
     pkg = args.pkg
     require(
-        sha((pkg / "proof.js").read_bytes()) == GLUE and sha((pkg / "proof_bg.wasm").read_bytes()) == WASM,
+        sha((pkg / "proof.js").read_bytes()) == glue and sha((pkg / "proof_bg.wasm").read_bytes()) == wasm,
         "release package checksum",
     )
     files, trino = inputs(args.dat, args.cache)
     args.out.mkdir(parents=True, exist_ok=False)
     routes, inventory = {}, {}
-    for key, table, variant, oracle in cases(files, trino):
+    for key, table, variant, oracle in cases(files, trino, reduced_genesis):
         objects = {p.removeprefix("delta/"): b for p, b in files[table].items() if p.startswith("delta/")}
         store = {p: b for p, b in objects.items() if visible(p, variant)}
         if variant == "restored-genesis":
@@ -431,7 +437,7 @@ def main():
                 ready = page.wait_for_function("() => window.proofReady", timeout=30_000).json_value()
                 require("digest" in ready, f"WASM initialization: {ready}")
                 digest = ready["digest"]
-                require(digest == WASM, "browser WASM identity")
+                require(digest == wasm, "browser WASM identity")
             except (PlaywrightError, ValueError) as exc:
                 message = f"{name} browser startup or WASM compile failed: {exc}"
                 (args.out / f"{name}-startup-error.txt").write_text(message + "\n")
