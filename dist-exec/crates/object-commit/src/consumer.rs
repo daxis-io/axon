@@ -274,6 +274,24 @@ impl<'s, S: CommitStore + ?Sized> SealedInput<'s, S> {
             current: None,
             entries: VecDeque::new(),
             failed: None,
+            every_partition: false,
+        }
+    }
+
+    /// A walk over the manifest entries of **every** partition of the sealed stage, in the same
+    /// order and with the same verification as [`Self::parts`] (seal, receipts, pages, dense
+    /// sequences, totals), for a per-partition histogram. It yields entries, never a part
+    /// handle, so nothing outside this input's partition can be read through it.
+    pub fn entries(&self) -> EntryCursor<'_, 's, S> {
+        EntryCursor {
+            inner: PartCursor {
+                input: self,
+                winner: 0,
+                current: None,
+                entries: VecDeque::new(),
+                failed: None,
+                every_partition: true,
+            },
         }
     }
 
@@ -348,6 +366,32 @@ pub struct PartCursor<'i, 's, S: CommitStore + ?Sized> {
     current: Option<Current>,
     entries: VecDeque<PartEntryV3>,
     failed: Option<ConsumeError>,
+    /// Yield every partition's entries (an [`EntryCursor`]), not only the input's.
+    every_partition: bool,
+}
+
+/// Every manifest entry of a sealed stage with the task that wrote it (see
+/// [`SealedInput::entries`]).
+pub struct EntryCursor<'i, 's, S: CommitStore + ?Sized> {
+    inner: PartCursor<'i, 's, S>,
+}
+
+impl<S: CommitStore + ?Sized> EntryCursor<'_, '_, S> {
+    /// The next entry and its task, or `None` once every winner has been read and verified.
+    /// `reserve` is called as in [`PartCursor::next_budgeted`], before every document read.
+    pub async fn next_budgeted<F>(
+        &mut self,
+        reserve: F,
+    ) -> Result<Option<(String, PartEntryV3)>, ConsumeError>
+    where
+        F: FnMut(&'static str, &ObjectRefV3) -> Result<(), ConsumeError>,
+    {
+        Ok(self
+            .inner
+            .next_budgeted(reserve)
+            .await?
+            .map(|part| (part.task_id, part.entry)))
+    }
 }
 
 enum Advance {
@@ -380,7 +424,7 @@ impl<S: CommitStore + ?Sized> PartCursor<'_, '_, S> {
                 return Err(error.clone());
             }
             while let Some(entry) = self.entries.pop_front() {
-                if entry.partition == self.input.binding.partition {
+                if self.every_partition || entry.partition == self.input.binding.partition {
                     let task_id = self
                         .current
                         .as_ref()
