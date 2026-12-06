@@ -1900,24 +1900,42 @@ async fn a_corrupt_manifest_in_the_skew_histogram_fails_typed() {
 }
 
 /// C2: a stage's seal is read back right after it is persisted (its totals, before anything
-/// reads the stage); a seal that fails its checksum there is the typed `Corrupt` a consumer's
-/// read of it would be, on the broadcast route's build and on the hash route's exchanges and
-/// join stage alike, and nothing is published.
+/// reads the stage); a seal that fails its checksum there, or one a byte longer than its
+/// reference (which the store refuses before delivering its body), is the typed `Corrupt` a
+/// consumer's read of it would be, on the broadcast route's build and on the hash route's
+/// exchanges and join stage alike, and nothing is published.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_corrupt_seal_on_its_first_read_is_typed_corrupt() {
     let ((_l, left), (_r, right)) = many_to_many_tables();
-    for (label, route, stage) in [
-        ("seal-broadcast", JoinRoute::Broadcast, "broadcast"),
-        ("seal-left", JoinRoute::Hash, "left"),
-        ("seal-join", JoinRoute::Hash, "join"),
+    for (label, route, stage, append) in [
+        ("seal-broadcast", JoinRoute::Broadcast, "broadcast", false),
+        ("seal-left", JoinRoute::Hash, "left", false),
+        ("seal-join", JoinRoute::Hash, "join", false),
+        (
+            "seal-broadcast-longer",
+            JoinRoute::Broadcast,
+            "broadcast",
+            true,
+        ),
+        ("seal-left-longer", JoinRoute::Hash, "left", true),
+        ("seal-right-longer", JoinRoute::Hash, "right", true),
+        ("seal-join-longer", JoinRoute::Hash, "join", true),
     ] {
         let mut spec = spec_for(label, 8, &["k"], &["k"], &MANY_NAMES);
         spec.route = route;
-        let options = JoinOptions {
-            faults: JoinFaults {
+        let faults = if append {
+            JoinFaults {
+                append_to_seal: Some(stage.into()),
+                ..JoinFaults::default()
+            }
+        } else {
+            JoinFaults {
                 corrupt_seal: Some(stage.into()),
                 ..JoinFaults::default()
-            },
+            }
+        };
+        let options = JoinOptions {
+            faults,
             ..JoinOptions::default()
         };
         let out = output();
@@ -1937,7 +1955,8 @@ async fn a_corrupt_seal_on_its_first_read_is_typed_corrupt() {
             JoinRunError::Task { stage: s, .. } => assert_eq!(s, stage),
             other => panic!("{other}"),
         }
-        assert!(err.to_string().contains("SHA-256"), "{err}");
+        let expected = if append { "its reference" } else { "SHA-256" };
+        assert!(err.to_string().contains(expected), "{err}");
         assert_not_published(&out, &format!("{AUTHORIZED}{label}/"), label).await;
     }
 }

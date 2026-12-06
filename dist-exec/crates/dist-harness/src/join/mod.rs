@@ -128,6 +128,9 @@ pub struct JoinFaults {
     /// Flip one byte of this stage's seal right after it is sealed, before its first read
     /// (any route's stage: `broadcast`, `left`, `right`, `join`).
     pub corrupt_seal: Option<String>,
+    /// Append one byte to this stage's seal right after it is sealed, before its first read
+    /// (the store then refuses the read as over the referenced size).
+    pub append_to_seal: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -825,6 +828,19 @@ impl Run<'_> {
 
     /// Replaces object `key` with a copy that differs in its middle byte.
     async fn flip_byte(&self, key: &str) -> Result<(), JoinRunError> {
+        self.rewrite(key, |bytes| {
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 0x5a;
+        })
+        .await
+    }
+
+    /// Replaces object `key` with its bytes changed by `change`.
+    async fn rewrite(
+        &self,
+        key: &str,
+        change: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), JoinRunError> {
         let key = key.to_string();
         let stored = self
             .output
@@ -833,8 +849,7 @@ impl Run<'_> {
             .map_err(|e| JoinRunError::Execution(e.to_string()))?
             .ok_or_else(|| JoinRunError::Execution(format!("{key} is missing")))?;
         let mut bytes = stored.bytes.to_vec();
-        let middle = bytes.len() / 2;
-        bytes[middle] ^= 0x5a;
+        change(&mut bytes);
         self.output
             .delete(&key)
             .await
@@ -867,6 +882,9 @@ impl Run<'_> {
             .map_err(JoinRunError::Commit)?;
         if self.options.faults.corrupt_seal.as_deref() == Some(stage_id) {
             self.flip_byte(&seal.key).await?;
+        }
+        if self.options.faults.append_to_seal.as_deref() == Some(stage_id) {
+            self.rewrite(&seal.key, |bytes| bytes.push(b'\n')).await?;
         }
         // The seal's first read after it is persisted keeps the failure's kind: a seal that
         // fails its checksum is a typed `Corrupt`, as a consumer's read of it would be.

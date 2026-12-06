@@ -301,8 +301,10 @@ impl<'a> Commit<'a> {
     }
 
     /// [`Self::sealed_totals`] with the failure's kind kept: a seal over its ceiling is a cap
-    /// (`LimitExceeded`); a missing seal, a size or SHA-256 mismatch or an invalid document is
-    /// `Corrupt`; a failed store read is `Io`.
+    /// (`LimitExceeded`); a missing seal, a size or SHA-256 mismatch (a stored seal longer than
+    /// its reference included, which the store refuses before delivering its body, as the
+    /// shared consumer classifies it) or an invalid document is `Corrupt`; a failed store read
+    /// is `Io`.
     pub(crate) async fn sealed_totals_typed(
         &self,
         store: &(dyn CommitStore + '_),
@@ -322,7 +324,16 @@ impl<'a> Commit<'a> {
         let stored = store
             .get(&seal.key, seal.bytes)
             .await
-            .map_err(|e| fail(Kind::Io, e.to_string()))?
+            .map_err(|e| match e {
+                axon_object_commit::StoreError::TooLarge { size, .. } => fail(
+                    Kind::Corrupt,
+                    format!(
+                        "seal {} holds {size} bytes, its reference {}",
+                        seal.key, seal.bytes
+                    ),
+                ),
+                other => fail(Kind::Io, other.to_string()),
+            })?
             .ok_or_else(|| fail(Kind::Corrupt, format!("seal {} is missing", seal.key)))?;
         if !axon_object_commit::checksum::verifies(&stored.bytes, seal) {
             return Err(fail(
