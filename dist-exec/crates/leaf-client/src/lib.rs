@@ -4,7 +4,10 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
-use tokio::{sync::Semaphore, time::Instant};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    time::Instant,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -35,7 +38,9 @@ pub struct EndpointAttempt {
 pub struct LeafClient {
     http: reqwest::Client,
     endpoints: Vec<Endpoint>,
-    capacity: Semaphore,
+    capacity: usize,
+    dispatch_slots: Semaphore,
+    call_slots: Semaphore,
     secret: reqwest::header::HeaderValue,
     next: AtomicUsize,
     pub timeout_slack: Duration,
@@ -91,13 +96,30 @@ impl LeafClient {
                 .retry(reqwest::retry::never())
                 .build()?,
             endpoints: pool,
-            capacity: Semaphore::new(capacity),
+            capacity,
+            dispatch_slots: Semaphore::new(capacity),
+            call_slots: Semaphore::new(capacity),
             secret,
             next: AtomicUsize::new(0),
             timeout_slack: Duration::from_secs(5),
             max_retries: 3,
         })
     }
+    /// Total configured capacity across all endpoints, not the number of free slots.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Reserves admission for one client call before its timeout starts. Callers doing
+    /// fan-out can opt in to this gate across queries sharing this pool. It is separate
+    /// from the dispatch permits acquired inside the client.
+    pub async fn acquire_call_slot(&self) -> SemaphorePermit<'_> {
+        self.call_slots
+            .acquire()
+            .await
+            .expect("call admission semaphore is never closed")
+    }
+
     pub async fn execute(&self, task: &ScanTaskV1) -> Result<LeafResultV1, ClientError> {
         match self.execute_task(&ScanTask::V1(task.clone())).await? {
             LeafResult::V1(result) => Ok(result),
@@ -155,7 +177,7 @@ impl LeafClient {
             let queued_at = Instant::now();
             let (pool_permit, index, permit) = tokio::time::timeout(queue_slack, async {
                 let pool_permit = self
-                    .capacity
+                    .dispatch_slots
                     .acquire()
                     .await
                     .map_err(|_| ClientError::InvalidConfig)?;

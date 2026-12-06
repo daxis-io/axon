@@ -457,3 +457,88 @@ async fn http_rejects_fail_first_fault_injection_before_dispatch() {
     assert_eq!(leaf.scans.load(Ordering::Relaxed), 0);
     leaf.stop().await;
 }
+
+#[tokio::test]
+async fn slow_tasks_queue_outside_the_client_timeout() {
+    let uri = uri();
+    let leaf = Server::start(router(&uri).layer(axum::middleware::from_fn(
+        |req: axum::extract::Request, next: axum::middleware::Next| async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            next.run(req).await
+        },
+    )))
+    .await;
+    let mut client = LeafClient::new(vec![leaf.url.clone()], SECRET.into(), 1).unwrap();
+    client.timeout_slack = Duration::from_millis(500);
+    assert_eq!(client.capacity(), 1);
+    let options = HarnessOptions {
+        executor: Executor::Http {
+            leaf_pool: Arc::new(client),
+            native_pool: None,
+        },
+        max_concurrency: 8,
+        ..Default::default()
+    };
+    let mut request = request();
+    request.limits.deadline_ms = 60_000;
+    request.aggregate = Some(aggregate(AggFuncV2::Sum, false));
+    let (_, metrics) = compare(&uri, request, options).await;
+    assert_eq!(metrics.retries, 0);
+    assert_eq!(metrics.endpoints[&leaf.scan_url()].tasks_served, 5);
+    leaf.stop().await;
+}
+
+#[tokio::test]
+async fn native_pool_progresses_while_leaf_pool_is_full() {
+    use std::sync::atomic::AtomicBool;
+
+    let uri = uri();
+    let leaf_started = Arc::new(Notify::new());
+    let release_leaf = Arc::new(Notify::new());
+    let leaf = Server::start(
+        capped_router(&uri, 20_000).layer(axum::middleware::from_fn({
+            let (leaf_started, release_leaf) = (leaf_started.clone(), release_leaf.clone());
+            let first = Arc::new(AtomicBool::new(true));
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let (leaf_started, release_leaf, first) =
+                    (leaf_started.clone(), release_leaf.clone(), first.clone());
+                async move {
+                    if first.swap(false, Ordering::Relaxed) {
+                        leaf_started.notify_one();
+                        release_leaf.notified().await;
+                    }
+                    next.run(req).await
+                }
+            }
+        })),
+    )
+    .await;
+    let native = Server::start(router(&uri).layer(axum::middleware::from_fn(
+        move |req: axum::extract::Request, next: axum::middleware::Next| {
+            let (leaf_started, release_leaf) = (leaf_started.clone(), release_leaf.clone());
+            async move {
+                leaf_started.notified().await;
+                let response = next.run(req).await;
+                release_leaf.notify_one();
+                response
+            }
+        },
+    )))
+    .await;
+
+    // The first leaf holds its sole slot until the native scan finishes.
+    let mut request = request();
+    request.limits.max_buffered_bytes = 20_000;
+    request.aggregate = Some(aggregate(AggFuncV2::CountDistinct, true));
+    request.output_partitions = Some(8);
+    let (_, metrics) = tokio::time::timeout(
+        Duration::from_secs(5),
+        compare(&uri, request, options(&[&leaf], Some(&native))),
+    )
+    .await
+    .expect("native scan should finish without waiting for the leaf slot");
+    assert_eq!(metrics.endpoints[&leaf.scan_url()].tasks_served, 4);
+    assert_eq!(metrics.endpoints[&native.scan_url()].tasks_served, 1);
+    leaf.stop().await;
+    native.stop().await;
+}

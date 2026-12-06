@@ -391,6 +391,7 @@ pub async fn run_query_with_store(
             let mut retries = 0u32;
             let result = loop {
                 let (result, http) = if let Some(pool) = pool {
+                    let _slot = pool.acquire_call_slot().await;
                     pool.execute_with_attempts(&task).await?
                 } else {
                     let result = leaf(&task, &io).await?;
