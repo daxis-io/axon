@@ -5,9 +5,13 @@ use axon_front_door::{
     app, Catalog, FrontDoor, FrontDoorConfig, ManifestRefV1, PlanDefaults, PricingV1,
     QueryResponseV1, RunContext, SpendGuardV1, COORDINATOR_SECRET_HEADER,
 };
+use axon_object_commit::checksum::sha256_hex;
 use axon_object_commit::{CommitStore, CountingStore, MemoryCommitStore, OpCounts};
 use axon_scan_task::v3::OutputRootV3;
 use chrono::{Datelike, NaiveDate};
+use delta_kernel::Snapshot;
+use delta_kernel_default_engine::DefaultEngineBuilder;
+use object_store::{memory::InMemory, ObjectStoreExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
@@ -24,13 +28,15 @@ const MEMORY: u64 = 64 << 20;
 const MAX_ROWS: usize = 10_000;
 
 #[derive(Debug)]
-struct ResultTooLarge;
-impl std::fmt::Display for ResultTooLarge {
+struct Refusal(&'static str);
+const TOO_LARGE: Refusal = Refusal("RESULT_TOO_LARGE");
+const MISMATCH: Refusal = Refusal("SOURCE_IDENTITY_MISMATCH");
+impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("result outside the orders contract")
+        f.write_str(self.0)
     }
 }
-impl std::error::Error for ResultTooLarge {}
+impl std::error::Error for Refusal {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,6 +44,7 @@ struct OrdersRevenueV1 {
     contract: String,
     delta_directory: PathBuf,
     delta_version: u64,
+    active_snapshot_sha256: String,
     start_date: String,
     end_date: String,
     status: String,
@@ -95,7 +102,7 @@ fn daily(batch: &RecordBatch) -> Result<Vec<Value>> {
             .ok_or("sum overflow")?;
         group.1 = group.1.checked_add(count).ok_or("count overflow")?;
         if groups.len() > MAX_ROWS {
-            return Err(ResultTooLarge.into());
+            return Err(TOO_LARGE.into());
         }
     }
     groups
@@ -103,13 +110,104 @@ fn daily(batch: &RecordBatch) -> Result<Vec<Value>> {
         .map(|(day, (cents, count))| {
             Ok(json!({
                 "day": NaiveDate::from_epoch_days(day).ok_or("day out of range")?.to_string(),
-                "total_cents": i64::try_from(cents).map_err(|_| ResultTooLarge)?.to_string(), "order_count": count
+                "total_cents": i64::try_from(cents).map_err(|_| TOO_LARGE)?.to_string(), "order_count": count
             }))
         })
         .collect()
 }
 
+// Freeze the bounded log and exactly the active files it resolves. Both HTTP stages read
+// this same store; pruning predicates therefore cannot hide an unauthorized active file.
+async fn frozen_source(req: &OrdersRevenueV1) -> Result<(Arc<InMemory>, Value)> {
+    let source = object_store::local::LocalFileSystem::new_with_prefix(&req.delta_directory)?;
+    let frozen = Arc::new(InMemory::new());
+    let mut remaining = 8 * 1024 * 1024;
+    for number in 0..=req.delta_version {
+        let key = format!("_delta_log/{number:020}.json").into();
+        let log = source.get(&key).await?;
+        if log.meta.size > (256 * 1024).min(remaining) {
+            return Err(Refusal("LIMIT_EXCEEDED").into());
+        }
+        let size = log.meta.size;
+        let bytes = log.bytes().await?;
+        if bytes.len() as u64 != size {
+            return Err(MISMATCH.into());
+        }
+        remaining -= bytes.len() as u64;
+        frozen.put(&key, bytes.into()).await?;
+    }
+    let logs = frozen.clone();
+    let pin = req.delta_version;
+    let (version, active) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let engine = DefaultEngineBuilder::new(logs).build();
+        let snapshot = Snapshot::builder_for(TABLE)
+            .at_version(pin)
+            .build(&engine)?;
+        let scan = snapshot.clone().scan_builder().build()?;
+        let mut files = Vec::new();
+        for metadata in scan.scan_metadata(&engine)? {
+            files = metadata?
+                .visit_scan_files(files, |files, file| files.push((file.path, file.size)))?;
+            if files.len() > 32 {
+                return Err(Refusal("LIMIT_EXCEEDED").into());
+            }
+        }
+        Ok((snapshot.version(), files))
+    })
+    .await??;
+    let mut manifest = BTreeMap::new();
+    for (name, size) in active {
+        // The authorized bundle format accepts flat ASCII parquet basenames only.
+        if !name.ends_with(".parquet")
+            || !name.as_bytes()[0].is_ascii_alphanumeric()
+            || name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || manifest.contains_key(&name)
+        {
+            return Err(MISMATCH.into());
+        }
+        let key = name.as_str().into();
+        let file = source.get(&key).await?;
+        if Some(file.meta.size) != u64::try_from(size).ok() || file.meta.size > remaining {
+            return Err(MISMATCH.into());
+        }
+        let bytes = file.bytes().await?;
+        if Some(bytes.len()) != usize::try_from(size).ok() {
+            return Err(MISMATCH.into());
+        }
+        remaining -= bytes.len() as u64;
+        manifest.insert(name, (size, sha256_hex(&bytes)));
+        frozen.put(&key, bytes.into()).await?;
+    }
+    let entries: Vec<_> = manifest
+        .iter()
+        .map(|(name, (size, hash))| (name, size, hash))
+        .collect();
+    let sha = sha256_hex(&serde_json::to_vec(&(version, &entries))?);
+    if version != pin || sha != req.active_snapshot_sha256 {
+        return Err(MISMATCH.into());
+    }
+    Ok((
+        frozen,
+        json!({"delta_version":version,"file_count":entries.len(),"sha256":sha}),
+    ))
+}
+
+fn front_door_refusal(code: &str, detail: Option<&Value>) -> Option<Refusal> {
+    match (code, detail.and_then(|v| v["kind"].as_str())) {
+        ("deadline_exceeded", _) => Some(Refusal("DEADLINE_EXCEEDED")),
+        ("budget_exceeded" | "global_budget_exhausted", _) => Some(Refusal("LIMIT_EXCEEDED")),
+        ("task_failed", Some("UnsupportedFeature")) => Some(Refusal("UNSUPPORTED_ENFORCEMENT")),
+        ("task_failed", Some("ArithmeticOverflow")) => Some(TOO_LARGE),
+        ("task_failed", Some("LimitExceeded")) => Some(Refusal("LIMIT_EXCEEDED")),
+        _ => None,
+    }
+}
+
 async fn execute(req: OrdersRevenueV1) -> Result<Value> {
+    let started = std::time::Instant::now();
     let start = date32(&req.start_date)?;
     let end = date32(&req.end_date)?;
     if req.contract != "orders_revenue_v1"
@@ -119,9 +217,7 @@ async fn execute(req: OrdersRevenueV1) -> Result<Value> {
     {
         return Err("invalid parameters".into());
     }
-    let store = Arc::new(object_store::local::LocalFileSystem::new_with_prefix(
-        &req.delta_directory,
-    )?);
+    let (store, resolved_source) = frozen_source(&req).await?;
     let root = OutputRootV3::parse("s3://private-results/attempt/")?;
     let output: Arc<dyn CommitStore> = Arc::new(MemoryCommitStore::new(Arc::new(
         axon_object_commit::clock::SystemClock,
@@ -184,7 +280,13 @@ async fn execute(req: OrdersRevenueV1) -> Result<Value> {
         stop_owner: None,
     };
     let door = serve(app(FrontDoor::new(config))).await?;
-    let query = json!({"execution_id":"revenue","deadline_ms":req.deadline_ms,
+    let remaining = req
+        .deadline_ms
+        .saturating_sub(started.elapsed().as_millis() as u64);
+    if remaining == 0 {
+        return Err(Refusal("DEADLINE_EXCEEDED").into());
+    }
+    let query = json!({"execution_id":"revenue","deadline_ms":remaining,
         "budget":{"max_scan_bytes":8388608,"max_tasks":128,"max_retries":0},
         "query":{"kind":"aggregate","spec":{"input":{"table":"orders","projection":["day","status","amount_cents"],
             "snapshot_version":req.delta_version,"predicate":[{"column":"day","op":"ge","value":{"date32":start}},
@@ -200,21 +302,26 @@ async fn execute(req: OrdersRevenueV1) -> Result<Value> {
         .send()
         .await?;
     if !response.status().is_success() {
-        return Err(format!("front door returned {}", response.status()).into());
+        let status = response.status();
+        let error: axon_front_door::api::ErrorBodyV1 = response.json().await?;
+        if let Some(refusal) = front_door_refusal(&error.error, error.detail.as_ref()) {
+            return Err(refusal.into());
+        }
+        return Err(format!("front door returned {status} ({})", error.error).into());
     }
     let answer: QueryResponseV1 = response.json().await?;
-    if answer.estimate.snapshot_versions != [req.delta_version]
-        || answer.metrics.result_rows > 1_000_000
-        || answer.metrics.result_bytes > MEMORY
-    {
-        return Err("unexpected pin or result size".into());
+    if answer.estimate.snapshot_versions != [req.delta_version] {
+        return Err(MISMATCH.into());
+    }
+    if answer.metrics.result_rows > 1_000_000 || answer.metrics.result_bytes > MEMORY {
+        return Err(TOO_LARGE.into());
     }
     let ManifestRefV1::Reduce(seal) = answer.manifest else {
         return Err("unexpected stage".into());
     };
     let (batch, _, _) = axon_dist_harness::read_reduce(output.as_ref(), &seal, &root).await?;
     Ok(
-        json!({"contract":req.contract,"rows":daily(&batch)?,"delta_version":req.delta_version,
+        json!({"contract":req.contract,"rows":daily(&batch)?,"delta_version":answer.estimate.snapshot_versions[0],"resolved_source":resolved_source,
         "execution_config":{"engine":"axon/dist-exec","front_door":"POST /v1/queries","executor":"POST /v3/tasks",
         "plan_digest":seal.plan_digest,"seal_sha256":seal.seal.checksum.value,"stages":answer.metrics.stages}}),
     )
@@ -242,7 +349,10 @@ async fn main() -> Result<()> {
     ] {
         if let Some(proxy) = std::env::var_os(key) {
             let proxy = reqwest::Url::parse(proxy.to_str().ok_or("invalid proxy")?)?;
-            if proxy.scheme() != "http" || proxy.host_str() != Some("127.0.0.1") {
+            if std::env::var("AXON_QUALIFICATION_PROXY").as_deref() != Ok("1")
+                || proxy.scheme() != "http"
+                || proxy.host_str() != Some("127.0.0.1")
+            {
                 return Err("a local executor requires a loopback proxy".into());
             }
         }
@@ -250,8 +360,17 @@ async fn main() -> Result<()> {
     let output =
         match tokio::time::timeout(Duration::from_millis(req.deadline_ms), execute(req)).await {
             Ok(Ok(result)) => result,
-            Ok(Err(e)) if e.is::<ResultTooLarge>() => json!({"error":"RESULT_TOO_LARGE"}),
-            Ok(Err(e)) => return Err(e),
+            Ok(Err(e)) => match e.downcast_ref::<Refusal>() {
+                Some(refusal) => json!({"error":refusal.0}),
+                None if matches!(
+                    e.downcast_ref::<delta_kernel::KernelError>(),
+                    Some(delta_kernel::KernelError::Unsupported(_))
+                ) =>
+                {
+                    json!({"error":"UNSUPPORTED_ENFORCEMENT"})
+                }
+                None => return Err(e),
+            },
             Err(_) => json!({"error":"DEADLINE_EXCEEDED"}),
         };
     serde_json::to_writer(io::stdout().lock(), &output)?;
@@ -262,6 +381,32 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use arrow_array::ArrayRef;
+
+    #[test]
+    fn translates_only_recognized_front_door_refusals() {
+        for (code, kind, expected) in [
+            ("deadline_exceeded", "", Some("DEADLINE_EXCEEDED")),
+            ("budget_exceeded", "", Some("LIMIT_EXCEEDED")),
+            (
+                "task_failed",
+                "UnsupportedFeature",
+                Some("UNSUPPORTED_ENFORCEMENT"),
+            ),
+            ("task_failed", "LimitExceeded", Some("LIMIT_EXCEEDED")),
+            (
+                "task_failed",
+                "ArithmeticOverflow",
+                Some("RESULT_TOO_LARGE"),
+            ),
+            ("task_failed", "Io", None),
+            ("execution_failed", "", None),
+        ] {
+            assert_eq!(
+                front_door_refusal(code, Some(&json!({"kind":kind}))).map(|e| e.0),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn finalizes_counts_in_date_order_with_wide_intermediates_and_signed_bounds() {
@@ -294,6 +439,6 @@ mod tests {
         );
         assert!(daily(&batch(vec![0], vec![i64::MAX], vec![2]))
             .unwrap_err()
-            .is::<ResultTooLarge>());
+            .is::<Refusal>());
     }
 }

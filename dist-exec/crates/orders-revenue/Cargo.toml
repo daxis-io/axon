@@ -14,6 +14,8 @@ axon-dist-harness = { path = "../dist-harness" }
 axon-leaf-client = { path = "../leaf-client" }
 arrow-array.workspace = true
 object_store.workspace = true
+delta_kernel.workspace = true
+delta_kernel_default_engine.workspace = true
 tokio = { workspace = true, features = ["full"] }
 serde.workspace = true
 serde_json.workspace = true

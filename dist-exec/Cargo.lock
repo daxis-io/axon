@@ -701,6 +701,8 @@ dependencies = [
  "axon-scan-task",
  "axum",
  "chrono",
+ "delta_kernel",
+ "delta_kernel_default_engine",
  "object_store",
  "reqwest",
  "serde",
