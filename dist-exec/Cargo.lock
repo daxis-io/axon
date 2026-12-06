@@ -411,6 +411,7 @@ dependencies = [
  "arrow-array",
  "arrow-cast",
  "arrow-schema",
+ "axon-join-task",
  "axon-leaf-client",
  "axon-native-executor",
  "axon-object-commit",
@@ -431,6 +432,23 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "axon-join-task"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "axon-object-commit",
+ "axon-scan-leaf",
+ "axon-scan-task",
+ "bytes",
+ "datafusion",
+ "futures",
+ "object_store",
+ "serde_json",
  "tokio",
 ]
 
@@ -486,6 +504,7 @@ dependencies = [
 name = "axon-native-executor"
 version = "0.1.0"
 dependencies = [
+ "axon-join-task",
  "axon-leaf-client",
  "axon-object-commit",
  "axon-reduce-task",

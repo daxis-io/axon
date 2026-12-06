@@ -4,7 +4,7 @@ use axon_scan_leaf::{
     SystemClock, TaskRejected, TaskRejectedV3,
 };
 use axon_scan_task::location::TableRoot;
-use axon_scan_task::v3::{OutputRootV3, TaskEnvelopeV3, TaskKindV3};
+use axon_scan_task::v3::{OperatorSpecV3, OutputRootV3, TaskEnvelopeV3, TaskKindV3};
 use axon_scan_task::{DecodeError, ScanTask};
 use axum::{
     extract::{Request, State},
@@ -304,9 +304,9 @@ mod axon_leaf_client_paths {
 /// The response header carrying out-of-band export metrics (JSON).
 pub const EXPORT_METRICS_HEADER: &str = "x-axon-export-metrics";
 
-/// `POST /v3/tasks`: one contract version 3 task: a `ScanToObjects` scan (Parquet export or
-/// aggregate-state exchange sink) or a `RunPartition` `FinalAggregate` reducer over sealed
-/// inputs in the output store. Authentication, admission (`busy`), body limits and the request
+/// `POST /v3/tasks`: one contract version 3 task: a `ScanToObjects` scan (Parquet export,
+/// aggregate-state exchange or row exchange sink), or a `RunPartition` `FinalAggregate` reducer
+/// or `HashJoin` over sealed inputs in the output store. Authentication, admission (`busy`), body limits and the request
 /// timeout are those of `/scan`; the answer is a `TaskResultV3` holding only the receipt
 /// reference, with out-of-band metrics in `x-axon-export-metrics`.
 async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
@@ -396,11 +396,43 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
             return error(StatusCode::SERVICE_UNAVAILABLE, "lease_expired");
         }
         let share = config.max_buffered_bytes / config.concurrency as u64;
-        if let TaskKindV3::RunPartition { .. } = &task.task {
-            // A reducer reads sealed inputs from and writes to the output store only; its
-            // absolute deadline is cut to this request's lease.
+        if let TaskKindV3::RunPartition { operator, .. } = &task.task {
+            // A reducer or a join reads sealed inputs from and writes to the output store only;
+            // its absolute deadline is cut to this request's lease.
             let lease_end = axon_scan_leaf::Clock::now_ms(&EpochClock).saturating_add(remaining);
+            let join = matches!(operator, OperatorSpecV3::HashJoin { .. });
             task.deadline_at_ms = task.deadline_at_ms.min(lease_end);
+            if join {
+                // The share is split: a quarter for the output path's accounting, the rest for
+                // the DataFusion memory pool (the build side and its hash table).
+                return match axon_join_task::execute_run_partition(
+                    &task,
+                    output.store.as_ref(),
+                    &output.root,
+                    &EpochClock,
+                    axon_join_task::JoinOptions {
+                        max_buffered_bytes: Some(share / 4),
+                        max_pool_bytes: Some(share - share / 4),
+                        ..axon_join_task::JoinOptions::default()
+                    },
+                )
+                .await
+                {
+                    Ok(outcome) => {
+                        let mut response = Json(&outcome.result).into_response();
+                        if let Ok(value) = outcome.metrics.header_json().parse() {
+                            response.headers_mut().insert(EXPORT_METRICS_HEADER, value);
+                        }
+                        response
+                    }
+                    Err(TaskRejectedV3::UnsupportedVersion(_)) => {
+                        error(StatusCode::BAD_REQUEST, "unsupported_contract_version")
+                    }
+                    Err(TaskRejectedV3::InvalidIdentity(_)) => {
+                        error(StatusCode::BAD_REQUEST, "invalid_task_identity")
+                    }
+                };
+            }
             return match axon_reduce_task::execute_run_partition(
                 &task,
                 output.store.as_ref(),

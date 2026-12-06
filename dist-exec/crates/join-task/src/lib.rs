@@ -1,0 +1,1071 @@
+//! The native `HashJoin` operator: one contract version 3 `RunPartition` task per hash
+//! partition, an inner equijoin of that partition of two sealed `axon-row-exchange-v1` stages.
+//!
+//! [`execute_run_partition`] runs one invocation:
+//!
+//! 1. **Admission.** The task validates (`HashJoin` operator rules included: one left input on
+//!    port 0 and one right input on port 1, both of this partition and each with its side's
+//!    exchange fingerprint, both sides routed identically), its sink root lies inside the
+//!    authorized output root with no reserved segment below it, and the sink's fingerprint is
+//!    that of the joined rows. Both inputs are opened with the commit protocol's consumer
+//!    (`SealedInput::open_with`, bound to this partition, per-part read budget
+//!    `limits.max_part_bytes`); each must be a `RowExchange` stage partitioned exactly as its
+//!    side's spec. The build side's manifests are then walked (no part is read): a build
+//!    partition over `limits.max_build_bytes` is **declined** with a typed `LimitExceeded`
+//!    before any part is read.
+//! 2. **Inputs.** Each side's parts are read one at a time, seal → receipts → manifest pages
+//!    (one page at a time) → parts of this partition only, each verified by the consumer (size,
+//!    SHA-256, identity, the header's fingerprint and partition) and then decoded in full
+//!    ([`axon_scan_leaf::export::decode_row_exchange_part`]: the header spec must be the side's,
+//!    the stream schema its fields, the row count the manifest's, and **every row's coerced key
+//!    must hash to this partition**). Every part is read exactly once (the seal names one winner
+//!    per input task, the cursor yields each part once, a ledger refuses a key seen twice), and
+//!    every part of the partition is read and verified before a receipt can exist. Any failure
+//!    is a typed error (`Corrupt` for bad bytes, a foreign fingerprint or a wrong-partition row)
+//!    and nothing of the invocation becomes a receipt.
+//! 3. **Join.** The decoded batches stream through bounded channels into **one DataFusion 56
+//!    `HashJoinExec`** (`PartitionMode::CollectLeft` over the spec's build side,
+//!    `JoinType::Inner`, `NullEquality::NullEqualsNothing`, keys cast to their coerced type),
+//!    then a projection restores left-then-right column order under the output names. SQL
+//!    equality and NULL semantics are DataFusion's: NULL keys never match. It runs with one
+//!    partition, `limits.batch_rows` rows per batch and a `GreedyMemoryPool` of
+//!    `limits.max_pool_bytes`: DataFusion's hash join does not spill, so a build side (its
+//!    batches, their concatenation and the hash table) over the pool fails with a typed
+//!    `LimitExceeded`, never an abort.
+//! 4. **Output.** Joined rows are counted against `limits.max_output_rows` and
+//!    `limits.max_output_bytes` (a many-to-many blow-up fails typed) and written as
+//!    **standalone Parquet parts** through the export encoder, hash-partitioned by the left key
+//!    columns' output names, every row in this task's output partition, then the receipt.
+//!
+//! Memory: the pool bounds the build side. `limits.max_buffered_bytes` is the output path's
+//! conservative accounting proxy, reserved before every allocation that grows with the input:
+//! the probe parts in flight (two at most, reserved at their manifest size before each read),
+//! the joined batch being encoded, the encoder's own reservations, a manifest page and the
+//! receipt. One build part is in flight outside the pool while its batches are handed over.
+//! Time: `deadline_at_ms` is absolute and checked between parts and before every write.
+//!
+//! This crate is never linked into the Worker: joins have native placement only, and a Worker
+//! answers a `RunPartition` task with a typed `UnsupportedFeature` error.
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Schema, SchemaRef};
+use axon_object_commit::{
+    AttemptWriter, CommitStore, ConsumeError, ConsumerOptions, SealedInput, WriterOptions,
+};
+use axon_scan_leaf::export::encoder::{Encoder, EncoderLimits, ReadyPart};
+use axon_scan_leaf::export::row_exchange::ExpectedPart;
+use axon_scan_leaf::export::{
+    decode_row_exchange_part, exchange_schema, join_output_schema, RowExchangeHeaderInspector,
+};
+use axon_scan_leaf::{Clock, LeafError, TaskRejectedV3};
+use axon_scan_task::v3::{
+    CompletionReceiptRefV3, HashJoinLimitsV3, HashJoinSpecV3, JoinKeyTypeV3, JoinSideV3,
+    OperatorSpecV3, OutputKindV3, OutputRootV3, RowExchangeSpecV3, SealedInputRefV3, SinkSpecV3,
+    TaskEnvelopeV3, TaskKindV3, TaskOutputV3, TaskResultV3, CONTRACT_VERSION_V3,
+};
+use axon_scan_task::{LeafErrorKindV1, LeafErrorV1};
+use datafusion::common::{JoinType, NullEquality};
+use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::{
+    GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
+};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::execution::TaskContext;
+use datafusion::physical_expr::expressions::{cast, col, Column};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::joins::{HashJoinExec, PartitionMode};
+use datafusion::physical_plan::projection::ProjectionExec;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
+use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
+use datafusion::prelude::SessionConfig;
+use futures::StreamExt;
+use tokio::sync::mpsc;
+
+/// Decoded batches buffered between an input reader and the join, per side.
+pub const CHANNEL_BATCHES: usize = 2;
+/// Reserved for the manifest pages the output writer buffers.
+const MANIFEST_PAGE_RESERVE: u64 = 1 << 20;
+
+/// Test-only fault injection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinFault {
+    /// Stop as if the process were killed after writing this many output parts (or just before
+    /// the receipt, if the partition writes fewer): parts are left behind, no receipt exists,
+    /// and the invocation answers `Internal`, so the coordinator reruns the partition at a new
+    /// fence from the same sealed inputs.
+    KillAfterOutputParts(u64),
+}
+
+/// Executor-side options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JoinOptions {
+    /// Retries of an ambiguous store read or write.
+    pub retries: u32,
+    /// Caps the task's `max_buffered_bytes` (an executor's share of its memory).
+    pub max_buffered_bytes: Option<u64>,
+    /// Caps the task's DataFusion memory pool (an executor's share of its memory).
+    pub max_pool_bytes: Option<u64>,
+    pub fault: Option<JoinFault>,
+}
+
+impl Default for JoinOptions {
+    fn default() -> Self {
+        Self {
+            retries: 3,
+            max_buffered_bytes: None,
+            max_pool_bytes: None,
+            fault: None,
+        }
+    }
+}
+
+/// What one join invocation did. Not part of the contract: executors report it out of band.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JoinMetrics {
+    pub partition: u32,
+    /// 0 when the left input is the build side, 1 when the right is.
+    pub build_port: u32,
+    /// Input tasks (sealed winners) that contributed parts to this partition, per side.
+    pub build_tasks: u64,
+    pub build_parts: u64,
+    pub build_bytes: u64,
+    pub build_rows: u64,
+    pub probe_tasks: u64,
+    pub probe_parts: u64,
+    pub probe_bytes: u64,
+    pub probe_rows: u64,
+    pub output_parts: u64,
+    pub output_rows: u64,
+    /// Encoded output bytes (Parquet).
+    pub output_bytes: u64,
+    /// Arrow memory of the joined rows (what `max_output_bytes` caps).
+    pub output_arrow_bytes: u64,
+    /// The DataFusion memory pool's peak (the build side and its hash table).
+    pub peak_pool_bytes: u64,
+    /// The output path's accounted peak (`max_buffered_bytes`).
+    pub peak_buffered_bytes: u64,
+    pub max_output_part_bytes: u64,
+}
+
+impl JoinMetrics {
+    fn fields(&self) -> [(&'static str, u64); 18] {
+        [
+            ("partition", u64::from(self.partition)),
+            ("build_port", u64::from(self.build_port)),
+            ("build_tasks", self.build_tasks),
+            ("build_parts", self.build_parts),
+            ("build_bytes", self.build_bytes),
+            ("build_rows", self.build_rows),
+            ("probe_tasks", self.probe_tasks),
+            ("probe_parts", self.probe_parts),
+            ("probe_bytes", self.probe_bytes),
+            ("probe_rows", self.probe_rows),
+            ("parts", self.output_parts),
+            ("rows", self.output_rows),
+            ("bytes", self.output_bytes),
+            ("output_arrow_bytes", self.output_arrow_bytes),
+            ("peak_pool_bytes", self.peak_pool_bytes),
+            ("peak_buffered_bytes", self.peak_buffered_bytes),
+            ("max_part_bytes", self.max_output_part_bytes),
+            ("join", 1),
+        ]
+    }
+
+    /// A flat JSON object of counters (the executors' out-of-band metrics header).
+    pub fn header_json(&self) -> String {
+        let body: Vec<String> = self
+            .fields()
+            .iter()
+            .map(|(k, v)| format!("\"{k}\":{v}"))
+            .collect();
+        format!("{{{}}}", body.join(","))
+    }
+
+    /// Parses [`Self::header_json`] (missing counters are zero).
+    pub fn from_header_json(json: &str) -> Option<Self> {
+        let value: serde_json::Value = serde_json::from_str(json).ok()?;
+        let get = |k: &str| {
+            value
+                .get(k)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0)
+        };
+        Some(Self {
+            partition: u32::try_from(get("partition")).ok()?,
+            build_port: u32::try_from(get("build_port")).ok()?,
+            build_tasks: get("build_tasks"),
+            build_parts: get("build_parts"),
+            build_bytes: get("build_bytes"),
+            build_rows: get("build_rows"),
+            probe_tasks: get("probe_tasks"),
+            probe_parts: get("probe_parts"),
+            probe_bytes: get("probe_bytes"),
+            probe_rows: get("probe_rows"),
+            output_parts: get("parts"),
+            output_rows: get("rows"),
+            output_bytes: get("bytes"),
+            output_arrow_bytes: get("output_arrow_bytes"),
+            peak_pool_bytes: get("peak_pool_bytes"),
+            peak_buffered_bytes: get("peak_buffered_bytes"),
+            max_output_part_bytes: get("max_part_bytes"),
+        })
+    }
+}
+
+/// A join invocation's result and its out-of-band metrics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JoinOutcome {
+    pub result: TaskResultV3,
+    pub metrics: JoinMetrics,
+}
+
+/// The schema of a join's output (every left field, then every right field, under the output
+/// names; types and nullability of the inputs) and its export fingerprint (the join stage's sink
+/// fingerprint).
+pub fn output_schema(spec: &HashJoinSpecV3) -> Result<(SchemaRef, String), LeafError> {
+    join_output_schema(spec)
+}
+
+fn error(kind: LeafErrorKindV1, message: impl Into<String>) -> LeafError {
+    LeafError::new(kind, message)
+}
+
+fn invalid(message: impl Into<String>) -> LeafError {
+    error(LeafErrorKindV1::InvalidTask, message)
+}
+
+fn limit(message: impl Into<String>) -> LeafError {
+    error(LeafErrorKindV1::LimitExceeded, message)
+}
+
+fn consume_error(e: ConsumeError) -> LeafError {
+    if e.is_structural() {
+        error(LeafErrorKindV1::Corrupt, format!("sealed input: {e}"))
+    } else {
+        error(LeafErrorKindV1::Io, format!("sealed input: {e}"))
+    }
+}
+
+/// A DataFusion failure: the memory pool's `ResourcesExhausted` is a typed `LimitExceeded` (the
+/// hash join does not spill); anything else is `Internal` (input failures are reported by the
+/// readers themselves, with their own types, and take precedence).
+fn datafusion_error(e: &DataFusionError) -> LeafError {
+    match e.find_root() {
+        DataFusionError::ResourcesExhausted(message) => limit(format!(
+            "the join's memory pool is exhausted (DataFusion's hash join does not spill; raise \
+             max_pool_bytes or the partition count): {message}"
+        )),
+        root => error(
+            LeafErrorKindV1::Internal,
+            format!("DataFusion join: {root}"),
+        ),
+    }
+}
+
+/// Executes one `RunPartition` `HashJoin` task.
+///
+/// Returns `Err` only when the identity cannot be echoed (wrong version or an invalid
+/// identity); every other failure is a typed `LeafErrorV1` in the result. Inputs are read from
+/// and output written to `store`, all under `authorized`.
+pub async fn execute_run_partition(
+    task: &TaskEnvelopeV3,
+    store: &dyn CommitStore,
+    authorized: &OutputRootV3,
+    clock: &dyn Clock,
+    options: JoinOptions,
+) -> Result<JoinOutcome, TaskRejectedV3> {
+    if task.contract_version != CONTRACT_VERSION_V3 {
+        return Err(TaskRejectedV3::UnsupportedVersion(task.contract_version));
+    }
+    task.identity
+        .validate()
+        .map_err(TaskRejectedV3::InvalidIdentity)?;
+    let mut metrics = JoinMetrics::default();
+    let outcome = Joiner {
+        task,
+        store,
+        authorized,
+        clock,
+        options,
+    }
+    .run(&mut metrics)
+    .await;
+    let mut result = TaskResultV3 {
+        contract_version: CONTRACT_VERSION_V3,
+        identity: task.identity.clone(),
+        outcome: outcome
+            .map(|receipt| TaskOutputV3::ObjectsWritten { receipt })
+            .map_err(LeafErrorV1::from),
+    };
+    if let Err(e) = result.validate_for(task) {
+        if result.outcome.is_ok() {
+            result.outcome = Err(LeafError::new(
+                LeafErrorKindV1::Internal,
+                format!("produced an invalid result: {e}"),
+            )
+            .into());
+        }
+    }
+    Ok(JoinOutcome { result, metrics })
+}
+
+/// Checks the sink root (inside `authorized`, no reserved `_` segment below it).
+fn check_sink_root(sink: &SinkSpecV3, authorized: &OutputRootV3) -> Result<(), LeafError> {
+    let root = sink
+        .authorize(authorized)
+        .map_err(|e| invalid(e.to_string()))?;
+    let relative = authorized
+        .table_root()
+        .relative_segments(root.table_root())
+        .ok_or_else(|| invalid("the output root is not inside the authorized root"))?;
+    if let Some(segment) = relative.iter().find(|s| s.starts_with('_')) {
+        return Err(invalid(format!(
+            "output root {} has the reserved segment {segment:?} below the authorized root",
+            root.url()
+        )));
+    }
+    Ok(())
+}
+
+/// A memory pool that records its peak reservation.
+#[derive(Debug)]
+struct PeakPool {
+    inner: GreedyMemoryPool,
+    peak: AtomicUsize,
+}
+
+impl PeakPool {
+    fn note(&self) {
+        self.peak
+            .fetch_max(self.inner.reserved(), Ordering::Relaxed);
+    }
+}
+
+impl std::fmt::Display for PeakPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "axon join pool ({})", self.inner)
+    }
+}
+
+impl MemoryPool for PeakPool {
+    fn name(&self) -> &str {
+        "axon-join-pool"
+    }
+
+    fn register(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
+        self.inner.register(consumer)
+    }
+
+    fn unregister(&self, consumer: &datafusion::execution::memory_pool::MemoryConsumer) {
+        self.inner.unregister(consumer)
+    }
+
+    fn grow(&self, reservation: &MemoryReservation, additional: usize) {
+        self.inner.grow(reservation, additional);
+        self.note();
+    }
+
+    fn shrink(&self, reservation: &MemoryReservation, shrink: usize) {
+        self.inner.shrink(reservation, shrink)
+    }
+
+    fn try_grow(
+        &self,
+        reservation: &MemoryReservation,
+        additional: usize,
+    ) -> datafusion::error::Result<()> {
+        self.inner.try_grow(reservation, additional)?;
+        self.note();
+        Ok(())
+    }
+
+    fn reserved(&self) -> usize {
+        self.inner.reserved()
+    }
+
+    fn memory_limit(&self) -> MemoryLimit {
+        self.inner.memory_limit()
+    }
+}
+
+type BatchResult = datafusion::error::Result<RecordBatch>;
+
+/// One input of the join as a DataFusion partition stream: the batches an input reader sends
+/// through a bounded channel. It can be executed once.
+#[derive(Debug)]
+struct ChannelPartition {
+    schema: SchemaRef,
+    receiver: Mutex<Option<mpsc::Receiver<BatchResult>>>,
+}
+
+impl PartitionStream for ChannelPartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let receiver = self.receiver.lock().ok().and_then(|mut r| r.take());
+        let stream = futures::stream::unfold((receiver, true), |(receiver, first)| async move {
+            match receiver {
+                Some(mut rx) => rx.recv().await.map(|item| (item, (Some(rx), false))),
+                None if first => Some((
+                    Err(DataFusionError::Internal(
+                        "a join input was executed twice".into(),
+                    )),
+                    (None, false),
+                )),
+                None => None,
+            }
+        });
+        Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), stream))
+    }
+}
+
+/// What one input reader did.
+#[derive(Debug, Default)]
+struct SideMetrics {
+    tasks: u64,
+    parts: u64,
+    bytes: u64,
+    rows: u64,
+}
+
+/// How one input is read.
+struct Input<'a> {
+    name: &'static str,
+    spec: &'a RowExchangeSpecV3,
+    reference: &'a SealedInputRefV3,
+}
+
+/// The output path's held bytes, shared by the probe reader and the output writer (one task,
+/// polled together).
+#[derive(Default)]
+struct Held {
+    /// The probe parts in flight (two at most).
+    probe: AtomicU64,
+    /// The joined batch being encoded, the encoder, the manifest reserve and the receipt.
+    output: AtomicU64,
+    peak: AtomicU64,
+}
+
+impl Held {
+    fn check(&self, what: &str, max: u64) -> Result<(), LeafError> {
+        let probe = self.probe.load(Ordering::Relaxed);
+        let output = self.output.load(Ordering::Relaxed);
+        let total = probe.saturating_add(output);
+        if total > max {
+            return Err(limit(format!(
+                "{what} would hold {total} bytes (probe parts {probe}, output {output}), over \
+                 max_buffered_bytes {max}"
+            )));
+        }
+        self.peak.fetch_max(total, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+struct Joiner<'a> {
+    task: &'a TaskEnvelopeV3,
+    store: &'a dyn CommitStore,
+    authorized: &'a OutputRootV3,
+    clock: &'a dyn Clock,
+    options: JoinOptions,
+}
+
+type Sealed<'s> = SealedInput<'s, dyn CommitStore + 's>;
+
+impl Joiner<'_> {
+    fn check_deadline(&self) -> Result<(), LeafError> {
+        let now = self.clock.now_ms();
+        if now >= self.task.deadline_at_ms {
+            return Err(limit(format!(
+                "deadline exceeded: now {now} ms, deadline_at_ms {}",
+                self.task.deadline_at_ms
+            )));
+        }
+        Ok(())
+    }
+
+    async fn run(&self, metrics: &mut JoinMetrics) -> Result<CompletionReceiptRefV3, LeafError> {
+        self.check_deadline()?;
+        self.task.validate().map_err(|e| invalid(e.to_string()))?;
+        let TaskKindV3::RunPartition {
+            operator,
+            inputs,
+            sink,
+            ..
+        } = &self.task.task
+        else {
+            return Err(error(
+                LeafErrorKindV1::UnsupportedFeature,
+                "a join runs RunPartition tasks only",
+            ));
+        };
+        let OperatorSpecV3::HashJoin {
+            spec,
+            partition,
+            limits,
+        } = operator
+        else {
+            return Err(error(
+                LeafErrorKindV1::UnsupportedFeature,
+                "this executor runs the HashJoin operator only",
+            ));
+        };
+        let partition = *partition;
+        metrics.partition = partition;
+        check_sink_root(sink, self.authorized)?;
+        let (out_schema, fingerprint) = output_schema(spec)?;
+        if fingerprint != sink.schema_fingerprint {
+            return Err(invalid(format!(
+                "the joined schema has fingerprint {fingerprint}, the sink expects {}",
+                sink.schema_fingerprint
+            )));
+        }
+        let mut limits = limits.clone();
+        if let Some(cap) = self.options.max_buffered_bytes {
+            limits.max_buffered_bytes = limits.max_buffered_bytes.min(cap);
+        }
+        if let Some(cap) = self.options.max_pool_bytes {
+            limits.max_pool_bytes = limits.max_pool_bytes.min(cap);
+        }
+        let input = |side: JoinSideV3| {
+            inputs
+                .iter()
+                .find(|i| i.port == HashJoinSpecV3::port(side))
+                .ok_or_else(|| invalid("a hash join needs a left and a right input"))
+        };
+        let (build_side, probe_side) = match spec.build_side {
+            JoinSideV3::Left => (JoinSideV3::Left, JoinSideV3::Right),
+            JoinSideV3::Right => (JoinSideV3::Right, JoinSideV3::Left),
+        };
+        metrics.build_port = HashJoinSpecV3::port(build_side);
+        let build = Input {
+            name: "build",
+            spec: spec.side(build_side),
+            reference: input(build_side)?,
+        };
+        let probe = Input {
+            name: "probe",
+            spec: spec.side(probe_side),
+            reference: input(probe_side)?,
+        };
+        let build_sealed = self.open(&build, &limits).await?;
+        let probe_sealed = self.open(&probe, &limits).await?;
+        // Admission: the build partition's size from its manifests alone.
+        self.admit(&build_sealed, &limits).await?;
+        self.check_deadline()?;
+        self.join(
+            spec,
+            partition,
+            sink,
+            &out_schema,
+            &fingerprint,
+            &limits,
+            (&build, &build_sealed),
+            (&probe, &probe_sealed),
+            metrics,
+        )
+        .await
+    }
+
+    /// Opens one input bound to its partition and checks that it is a row exchange of its
+    /// side's spec.
+    async fn open<'s>(
+        &'s self,
+        input: &Input<'_>,
+        limits: &HashJoinLimitsV3,
+    ) -> Result<Sealed<'s>, LeafError> {
+        let id = &self.task.identity;
+        let sealed = SealedInput::open_with(
+            self.store,
+            input.reference,
+            &id.execution_id,
+            &id.plan_digest,
+            self.authorized,
+            ConsumerOptions {
+                max_part_bytes: limits.max_part_bytes,
+                retries: self.options.retries,
+            },
+        )
+        .await
+        .map_err(consume_error)?;
+        let seal = sealed.seal();
+        if seal.output != OutputKindV3::RowExchange {
+            return Err(invalid(format!(
+                "the {} input is not a row exchange stage",
+                input.name
+            )));
+        }
+        if seal.partitioning != input.spec.partitioning() {
+            return Err(invalid(format!(
+                "the {} input stage is not partitioned as its exchange spec routes",
+                input.name
+            )));
+        }
+        Ok(sealed)
+    }
+
+    /// Declines, before any part is read, a build partition whose manifest entries add up to
+    /// more than `max_build_bytes`.
+    async fn admit(&self, build: &Sealed<'_>, limits: &HashJoinLimitsV3) -> Result<(), LeafError> {
+        let mut cursor = build.parts();
+        let mut bytes = 0u64;
+        let mut parts = 0u64;
+        while let Some(part) = cursor.next().await.map_err(consume_error)? {
+            bytes = bytes.saturating_add(part.entry().bytes);
+            parts += 1;
+            if bytes > limits.max_build_bytes {
+                return Err(limit(format!(
+                    "declined at admission: the build side of partition {} holds more than \
+                     {bytes} bytes in {parts}+ parts, over max_build_bytes {}",
+                    build.partition(),
+                    limits.max_build_bytes
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads every part of one input's partition, verifies and decodes it, and sends its
+    /// batches to the join. Stops sending (but keeps verifying) if the join stopped reading,
+    /// and stops altogether once the output has failed.
+    #[allow(clippy::too_many_arguments)]
+    async fn feed(
+        &self,
+        input: &Input<'_>,
+        sealed: &Sealed<'_>,
+        sender: mpsc::Sender<BatchResult>,
+        held: Option<(&Held, u64)>,
+        failed: &AtomicBool,
+    ) -> Result<SideMetrics, LeafError> {
+        let mut metrics = SideMetrics::default();
+        let mut sender = Some(sender);
+        let outcome = async {
+            let inspector = RowExchangeHeaderInspector;
+            let mut ledger: HashSet<String> = HashSet::new();
+            let mut tasks: HashSet<String> = HashSet::new();
+            let mut previous = 0u64;
+            let mut cursor = sealed.parts();
+            loop {
+                if failed.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                self.check_deadline()?;
+                let Some(part) = cursor.next().await.map_err(consume_error)? else {
+                    break;
+                };
+                let entry = part.entry().clone();
+                if !ledger.insert(entry.key.clone()) {
+                    return Err(error(
+                        LeafErrorKindV1::Corrupt,
+                        format!("{} part {} would be read twice", input.name, entry.key),
+                    ));
+                }
+                tasks.insert(part.task_id().to_string());
+                if let Some((held, max)) = held {
+                    // The previous part's batches may still be in flight next to this one.
+                    held.probe
+                        .store(previous.saturating_add(entry.bytes), Ordering::Relaxed);
+                    held.check("reading a probe part", max)?;
+                }
+                let bytes = sealed
+                    .read_part(&part, &inspector)
+                    .await
+                    .map_err(consume_error)?;
+                let decoded = decode_row_exchange_part(
+                    &bytes,
+                    Some(ExpectedPart {
+                        spec: input.spec,
+                        partition: sealed.partition(),
+                    }),
+                )
+                .map_err(|e| {
+                    error(
+                        e.kind.clone(),
+                        format!("{} part {}: {}", input.name, entry.key, e.message),
+                    )
+                })?;
+                if decoded.rows != entry.rows {
+                    return Err(error(
+                        LeafErrorKindV1::Corrupt,
+                        format!(
+                            "{} part {} holds {} rows, its manifest entry {}",
+                            input.name, entry.key, decoded.rows, entry.rows
+                        ),
+                    ));
+                }
+                metrics.parts += 1;
+                metrics.bytes += bytes.len() as u64;
+                metrics.rows += decoded.rows;
+                previous = entry.bytes;
+                for batch in decoded.batches {
+                    if let Some(tx) = &sender {
+                        if tx.send(Ok(batch)).await.is_err() {
+                            // The join stopped reading (it needs no more of this input); keep
+                            // verifying the rest so every part of the partition is checked.
+                            sender = None;
+                        }
+                    }
+                }
+            }
+            metrics.tasks = tasks.len() as u64;
+            Ok(())
+        }
+        .await;
+        match outcome {
+            Ok(()) => Ok(metrics),
+            Err(e) => {
+                if let Some(tx) = &sender {
+                    let _ = tx
+                        .send(Err(DataFusionError::Execution(format!(
+                            "{} input failed: {e}",
+                            input.name
+                        ))))
+                        .await;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn join(
+        &self,
+        spec: &HashJoinSpecV3,
+        partition: u32,
+        sink: &SinkSpecV3,
+        out_schema: &SchemaRef,
+        fingerprint: &str,
+        limits: &HashJoinLimitsV3,
+        (build, build_sealed): (&Input<'_>, &Sealed<'_>),
+        (probe, probe_sealed): (&Input<'_>, &Sealed<'_>),
+        metrics: &mut JoinMetrics,
+    ) -> Result<CompletionReceiptRefV3, LeafError> {
+        let pool = Arc::new(PeakPool {
+            inner: GreedyMemoryPool::new(
+                usize::try_from(limits.max_pool_bytes).unwrap_or(usize::MAX),
+            ),
+            peak: AtomicUsize::new(0),
+        });
+        let (build_tx, build_rx) = mpsc::channel(CHANNEL_BATCHES);
+        let (probe_tx, probe_rx) = mpsc::channel(CHANNEL_BATCHES);
+        let plan = plan(spec, build_rx, probe_rx)
+            .map_err(|e| error(LeafErrorKindV1::Internal, format!("planning the join: {e}")))?;
+        let planned = plan.schema();
+        let same = planned.fields().len() == out_schema.fields().len()
+            && planned
+                .fields()
+                .iter()
+                .zip(out_schema.fields())
+                .all(|(a, b)| {
+                    a.name() == b.name()
+                        && a.data_type() == b.data_type()
+                        && a.is_nullable() == b.is_nullable()
+                });
+        if !same {
+            return Err(error(
+                LeafErrorKindV1::Internal,
+                "the DataFusion join does not produce the planned output schema",
+            ));
+        }
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool.clone())
+            .build_arc()
+            .map_err(|e| error(LeafErrorKindV1::Internal, e.to_string()))?;
+        let context = Arc::new(
+            TaskContext::default()
+                .with_session_config(
+                    SessionConfig::new()
+                        .with_batch_size(usize::try_from(limits.batch_rows).unwrap_or(8192))
+                        .with_target_partitions(1),
+                )
+                .with_runtime(runtime),
+        );
+        let held = Held::default();
+        let failed = AtomicBool::new(false);
+        let mut writer = AttemptWriter::new(
+            self.store,
+            self.task,
+            self.authorized,
+            WriterOptions {
+                retries: self.options.retries,
+                ..WriterOptions::default()
+            },
+        )
+        .map_err(|e| error(e.kind(), e.to_string()))?;
+        let build_fut = self.feed(build, build_sealed, build_tx, None, &failed);
+        let probe_fut = self.feed(
+            probe,
+            probe_sealed,
+            probe_tx,
+            Some((&held, limits.max_buffered_bytes)),
+            &failed,
+        );
+        let output = async {
+            let result = self
+                .write_output(
+                    plan,
+                    context,
+                    out_schema,
+                    sink,
+                    fingerprint,
+                    limits,
+                    &held,
+                    &mut writer,
+                    metrics,
+                )
+                .await;
+            if result.is_err() {
+                failed.store(true, Ordering::Relaxed);
+            }
+            result
+        };
+        let (build_result, probe_result, output_result) =
+            futures::join!(build_fut, probe_fut, output);
+        metrics.peak_pool_bytes = pool.peak.load(Ordering::Relaxed) as u64;
+        metrics.peak_buffered_bytes = metrics
+            .peak_buffered_bytes
+            .max(held.peak.load(Ordering::Relaxed));
+        // An input failure is the cause of any join failure it provoked.
+        let build_metrics = build_result?;
+        let probe_metrics = probe_result?;
+        output_result?;
+        metrics.build_tasks = build_metrics.tasks;
+        metrics.build_parts = build_metrics.parts;
+        metrics.build_bytes = build_metrics.bytes;
+        metrics.build_rows = build_metrics.rows;
+        metrics.probe_tasks = probe_metrics.tasks;
+        metrics.probe_parts = probe_metrics.parts;
+        metrics.probe_bytes = probe_metrics.bytes;
+        metrics.probe_rows = probe_metrics.rows;
+        let _ = partition;
+        if let Some(JoinFault::KillAfterOutputParts(_)) = self.options.fault {
+            return Err(error(
+                LeafErrorKindV1::Internal,
+                "join killed before its receipt (fault injection)",
+            ));
+        }
+        // Every part of both inputs was read and verified, and every output part written: only
+        // now can the receipt (the commit point) exist.
+        self.check_deadline()?;
+        writer
+            .finish()
+            .await
+            .map_err(|e| error(e.kind(), e.to_string()))
+    }
+
+    /// Pulls the joined rows, enforces the output caps, and writes them as Parquet parts of this
+    /// task's output partition (no receipt: the caller writes it once both inputs are verified).
+    #[allow(clippy::too_many_arguments)]
+    async fn write_output(
+        &self,
+        plan: Arc<dyn ExecutionPlan>,
+        context: Arc<TaskContext>,
+        out_schema: &SchemaRef,
+        sink: &SinkSpecV3,
+        fingerprint: &str,
+        limits: &HashJoinLimitsV3,
+        held: &Held,
+        writer: &mut AttemptWriter<'_, dyn CommitStore + '_>,
+        metrics: &mut JoinMetrics,
+    ) -> Result<(), LeafError> {
+        let mut stream = plan.execute(0, context).map_err(|e| datafusion_error(&e))?;
+        let budget = limits.max_buffered_bytes.max(2);
+        let encoder_limits = EncoderLimits {
+            task_limit: limits.max_buffered_bytes,
+            budget,
+            part_target: sink.part_target_bytes.min(budget),
+            max_part_bytes: EncoderLimits::part_ceiling(
+                sink.part_target_bytes,
+                sink.limits.max_bytes,
+            ),
+            max_open_partitions: 1,
+            max_parts: sink.limits.max_parts,
+            max_bytes: sink.limits.max_bytes,
+        };
+        let mut encoder =
+            Encoder::new(out_schema, &sink.partitioning, fingerprint, encoder_limits)?;
+        let fixed = axon_scan_task::v3::MAX_RECEIPT_BYTES_V3.saturating_add(MANIFEST_PAGE_RESERVE);
+        let mut emitted = 0u64;
+        loop {
+            let next = stream.next().await;
+            let Some(batch) = next else { break };
+            let batch = batch.map_err(|e| datafusion_error(&e))?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            self.check_deadline()?;
+            metrics.output_rows = metrics.output_rows.saturating_add(batch.num_rows() as u64);
+            if metrics.output_rows > limits.max_output_rows {
+                return Err(limit(format!(
+                    "the join of partition {} produces more than max_output_rows {} rows",
+                    metrics.partition, limits.max_output_rows
+                )));
+            }
+            let memory = batch.get_array_memory_size() as u64;
+            metrics.output_arrow_bytes = metrics.output_arrow_bytes.saturating_add(memory);
+            if metrics.output_arrow_bytes > limits.max_output_bytes {
+                return Err(limit(format!(
+                    "the join of partition {} produces more than max_output_bytes {} bytes of \
+                     rows",
+                    metrics.partition, limits.max_output_bytes
+                )));
+            }
+            let batch = RecordBatch::try_new(out_schema.clone(), batch.columns().to_vec())
+                .map_err(|e| error(LeafErrorKindV1::Internal, e.to_string()))?;
+            held.output
+                .store(fixed.saturating_add(memory), Ordering::Relaxed);
+            held.check("encoding a joined batch", limits.max_buffered_bytes)?;
+            let outside = || {
+                held.probe
+                    .load(Ordering::Relaxed)
+                    .saturating_add(fixed)
+                    .saturating_add(memory)
+            };
+            let slices: Vec<RecordBatch> = encoder.slices(&batch).collect();
+            for slice in slices {
+                for (p, piece) in encoder.route(&slice, outside())? {
+                    for fitted in encoder.fit(piece) {
+                        while let Some(part) = encoder.make_room(p, &fitted, outside())? {
+                            self.emit(writer, part, &mut emitted, metrics).await?;
+                        }
+                        if let Some(part) = encoder.write(p, &fitted, outside())? {
+                            self.emit(writer, part, &mut emitted, metrics).await?;
+                        }
+                    }
+                }
+            }
+            held.output
+                .store(fixed.saturating_add(encoder.held()), Ordering::Relaxed);
+        }
+        drop(stream);
+        while let Some(part) = encoder.close_next(held.probe.load(Ordering::Relaxed) + fixed)? {
+            self.emit(writer, part, &mut emitted, metrics).await?;
+        }
+        let stats = encoder.stats();
+        metrics.peak_buffered_bytes = metrics.peak_buffered_bytes.max(stats.peak_task_bytes);
+        Ok(())
+    }
+
+    async fn emit(
+        &self,
+        writer: &mut AttemptWriter<'_, dyn CommitStore + '_>,
+        part: ReadyPart,
+        emitted: &mut u64,
+        metrics: &mut JoinMetrics,
+    ) -> Result<(), LeafError> {
+        self.check_deadline()?;
+        let size = part.bytes.len() as u64;
+        metrics.output_parts += 1;
+        metrics.output_bytes += size;
+        metrics.max_output_part_bytes = metrics.max_output_part_bytes.max(size);
+        writer
+            .write_part(part.partition, part.partition_values, part.rows, part.bytes)
+            .await
+            .map_err(|e| error(e.kind(), e.to_string()))?;
+        *emitted += 1;
+        if let Some(JoinFault::KillAfterOutputParts(n)) = self.options.fault {
+            if *emitted >= n {
+                return Err(error(
+                    LeafErrorKindV1::Internal,
+                    format!("join killed after {emitted} output parts (fault injection)"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The key column `name` of `schema`, cast to its coerced key type.
+fn key_expr(
+    name: &str,
+    schema: &Schema,
+    key: JoinKeyTypeV3,
+) -> datafusion::error::Result<Arc<dyn PhysicalExpr>> {
+    let data_type = match key {
+        JoinKeyTypeV3::Int64 => DataType::Int64,
+        JoinKeyTypeV3::Utf8 => DataType::Utf8,
+    };
+    cast(col(name, schema)?, schema, data_type)
+}
+
+/// The physical plan: a `HashJoinExec` (`CollectLeft` over the build side, inner, NULL keys
+/// never equal) of the two channel inputs, then the projection to left-then-right columns under
+/// the output names.
+fn plan(
+    spec: &HashJoinSpecV3,
+    build_rx: mpsc::Receiver<BatchResult>,
+    probe_rx: mpsc::Receiver<BatchResult>,
+) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+    let (build_spec, probe_spec) = match spec.build_side {
+        JoinSideV3::Left => (&spec.left, &spec.right),
+        JoinSideV3::Right => (&spec.right, &spec.left),
+    };
+    let source = |spec: &RowExchangeSpecV3, rx| -> datafusion::error::Result<_> {
+        let schema = exchange_schema(spec);
+        let partition = Arc::new(ChannelPartition {
+            schema: schema.clone(),
+            receiver: Mutex::new(Some(rx)),
+        });
+        let exec: Arc<dyn ExecutionPlan> = Arc::new(StreamingTableExec::try_new(
+            schema.clone(),
+            vec![partition as Arc<dyn PartitionStream>],
+            None,
+            Vec::new(),
+            false,
+            None,
+        )?);
+        Ok((exec, schema))
+    };
+    let (build_exec, build_schema) = source(build_spec, build_rx)?;
+    let (probe_exec, probe_schema) = source(probe_spec, probe_rx)?;
+    let on = build_spec
+        .key_columns
+        .iter()
+        .zip(&probe_spec.key_columns)
+        .zip(&build_spec.routing.key_types)
+        .map(|((b, p), key)| {
+            Ok((
+                key_expr(b, &build_schema, *key)?,
+                key_expr(p, &probe_schema, *key)?,
+            ))
+        })
+        .collect::<datafusion::error::Result<Vec<_>>>()?;
+    let join: Arc<dyn ExecutionPlan> = Arc::new(HashJoinExec::try_new(
+        build_exec,
+        probe_exec,
+        on,
+        None,
+        &JoinType::Inner,
+        None,
+        PartitionMode::CollectLeft,
+        NullEquality::NullEqualsNothing,
+        false,
+    )?);
+    let joined = join.schema();
+    let (l, r) = (spec.left.fields.len(), spec.right.fields.len());
+    let index = |side: JoinSideV3, i: usize| match (spec.build_side, side) {
+        (JoinSideV3::Left, JoinSideV3::Left) => i,
+        (JoinSideV3::Left, JoinSideV3::Right) => l + i,
+        (JoinSideV3::Right, JoinSideV3::Right) => i,
+        (JoinSideV3::Right, JoinSideV3::Left) => r + i,
+    };
+    let columns = (0..l)
+        .map(|i| index(JoinSideV3::Left, i))
+        .chain((0..r).map(|i| index(JoinSideV3::Right, i)));
+    let exprs: Vec<(Arc<dyn PhysicalExpr>, String)> = columns
+        .zip(&spec.output_names)
+        .map(|(i, name)| {
+            (
+                Arc::new(Column::new(joined.field(i).name(), i)) as Arc<dyn PhysicalExpr>,
+                name.clone(),
+            )
+        })
+        .collect();
+    Ok(Arc::new(ProjectionExec::try_new(exprs, join)?))
+}
