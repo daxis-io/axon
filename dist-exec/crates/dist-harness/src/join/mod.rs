@@ -122,6 +122,9 @@ pub struct JoinFaults {
     pub corrupt_left_part: bool,
     /// The broadcast route's: after the build is sealed, flip one byte of its first part.
     pub corrupt_build_part: bool,
+    /// After both exchanges are sealed, flip one byte of the left exchange's first winner's
+    /// receipt: the skew histogram, which walks every receipt, must fail closed (`Corrupt`).
+    pub corrupt_left_receipt: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -794,6 +797,32 @@ impl Run<'_> {
         let key = input.ok_or_else(|| {
             JoinRunError::Execution(format!("the {stage_id} stage has no part to corrupt"))
         })?;
+        self.flip_byte(&key).await
+    }
+
+    /// Fault injection: replaces the sealed stage's first winner's receipt with a copy that
+    /// differs in one byte (the seal's size and SHA-256 for it are unchanged).
+    async fn corrupt_first_receipt(&self, seal: &ObjectRefV3) -> Result<(), JoinRunError> {
+        let stored = self
+            .output
+            .get(&seal.key, seal.bytes)
+            .await
+            .map_err(|e| JoinRunError::Execution(e.to_string()))?
+            .ok_or_else(|| JoinRunError::Execution(format!("{} is missing", seal.key)))?;
+        let text = std::str::from_utf8(&stored.bytes)
+            .map_err(|e| JoinRunError::Execution(e.to_string()))?;
+        let sealed = axon_scan_task::v3::StageSealV3::from_json(text)
+            .map_err(|e| JoinRunError::Execution(e.to_string()))?;
+        let winner = sealed
+            .winners
+            .first()
+            .ok_or_else(|| JoinRunError::Execution("the stage has no winner".into()))?;
+        self.flip_byte(&winner.receipt.receipt.key).await
+    }
+
+    /// Replaces object `key` with a copy that differs in its middle byte.
+    async fn flip_byte(&self, key: &str) -> Result<(), JoinRunError> {
+        let key = key.to_string();
         let stored = self
             .output
             .get(&key, 1 << 30)
@@ -894,6 +923,9 @@ impl Run<'_> {
         let exchange_wall = stage_started.elapsed();
         summary.left.wall = exchange_wall;
         summary.right.wall = exchange_wall;
+        if options.faults.corrupt_left_receipt {
+            self.corrupt_first_receipt(&left_seal).await?;
+        }
         if options.faults.corrupt_left_part {
             self.corrupt_first_part(
                 &plan.output_root,

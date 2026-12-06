@@ -944,8 +944,9 @@ async fn an_oversized_dimension_falls_back_to_hash_or_is_denied_before_any_probe
             assert!(fence.winner.is_none());
         }
     }
-    // A join task's own decoded cap below the build: every join declines it from the sealed
-    // manifest before reading a part (typed), nothing is published.
+    // A join task's own decoded cap below the build: the run admits the sealed build against
+    // the lower of the route's cap and the tasks' own, so it is declined before any probe task
+    // (no join is fenced only to decline), typed; nothing is published.
     let mut spec = spec_for("task-cap", 8, &["k"], &["k"], &MANY_NAMES);
     spec.route = JoinRoute::Broadcast;
     let defaults = JoinSpec::default_join_limits();
@@ -968,16 +969,38 @@ async fn an_oversized_dimension_falls_back_to_hash_or_is_denied_before_any_probe
     )
     .await
     .err()
-    .expect("declined by the join");
+    .expect("declined before any join");
     eprintln!("task cap: {err}");
     match &err {
-        JoinRunError::Task { kind, message, .. } => {
+        JoinRunError::Task {
+            kind,
+            message,
+            task_id,
+            ..
+        } => {
             assert_eq!(kind, &LeafErrorKindV1::LimitExceeded);
-            assert!(message.contains("declined at admission"), "{message}");
+            assert_eq!(task_id, "*");
+            assert!(
+                message.contains("before any probe task started"),
+                "{message}"
+            );
+            assert!(message.contains("max_build_bytes 4096"), "{message}");
         }
         other => panic!("{other}"),
     }
-    assert_not_published(&out, &format!("{AUTHORIZED}task-cap/"), "task-cap").await;
+    let root = format!("{AUTHORIZED}task-cap/");
+    assert_not_published(&out, &root, "task-cap").await;
+    let probes = broadcast_plan(
+        &left,
+        &right,
+        many_requests("task-cap"),
+        spec_for("task-cap", 8, &["k"], &["k"], &MANY_NAMES),
+    )
+    .await
+    .join_task_ids();
+    for task in &probes {
+        assert_eq!(join_fence(&out, &root, "task-cap", task).await.fence, 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1627,4 +1650,251 @@ async fn an_empty_side_skips_the_output_admission_on_the_broadcast_route() {
         .joins
         .iter()
         .all(|j| j.metrics.probe_rows == 0 && j.metrics.build_rows > 0));
+}
+
+/// B1: a fully pruned probe side (no probe task) skips the join, never the verification of the
+/// sealed build: the coordinator reads every broadcast part itself before the empty result, so
+/// a build corrupted after sealing fails closed (typed `Corrupt`) and nothing is published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fully_pruned_probe_still_verifies_the_sealed_build() {
+    use delta_kernel::expressions::{Expression, Scalar};
+    let ((_l, _left), (_r, right)) = many_to_many_tables();
+    let small = fixture("table-with-dv-small");
+    let pruned = |id: &str| {
+        let mut r = request(id, &["value"]);
+        r.predicate = Some(delta_kernel::Predicate::gt(
+            Expression::column(["value"]),
+            Expression::Literal(Scalar::Integer(1_000_000)),
+        ));
+        r
+    };
+    for (label, corrupt) in [("pruned-ok", false), ("pruned-corrupt", true)] {
+        let mut spec = spec_for(label, 4, &["value"], &["k"], &["lv", "rk", "rb"]);
+        spec.route = JoinRoute::Broadcast;
+        spec.build_side = Some(JoinSideV3::Right);
+        let options = JoinOptions {
+            faults: JoinFaults {
+                corrupt_build_part: corrupt,
+                ..JoinFaults::default()
+            },
+            ..JoinOptions::default()
+        };
+        let out = output();
+        let result = run_route(
+            input(&small, pruned(label)),
+            input(&right, request(label, &["k", "b"])),
+            spec,
+            options,
+            &out,
+        )
+        .await;
+        if !corrupt {
+            let got = result.unwrap();
+            print_route(label, &got.summary);
+            assert_eq!(got.summary.joins.len(), 0, "no probe task");
+            assert!(got.summary.broadcast_stage.parts > 1);
+            assert_eq!(got.batch.num_rows(), 0);
+            continue;
+        }
+        let err = result.err().expect("the corrupt build fails closed");
+        eprintln!("{label}: {err}");
+        assert_eq!(err.task_kind(), Some(&LeafErrorKindV1::Corrupt), "{err}");
+        assert!(err
+            .to_string()
+            .contains("verifying the sealed broadcast build"));
+        assert_not_published(&out, &format!("{AUTHORIZED}{label}/"), label).await;
+    }
+}
+
+/// B4: no probe task replicates nothing. A forced broadcast of an 8 KiB build against a fully
+/// pruned probe side passes a 4 KiB replication cap (the build cap still applies, and the build
+/// is still verified) and publishes the empty result.
+#[tokio::test(flavor = "multi_thread")]
+async fn zero_probe_tasks_replicate_zero_bytes() {
+    use delta_kernel::expressions::{Expression, Scalar};
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("b", DataType::Utf8, true),
+    ]));
+    let ids: Vec<i64> = (0..400).collect();
+    let (_d, dim) = write_table(
+        &[RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids.clone())),
+                Arc::new(StringArray::from(
+                    ids.iter()
+                        .map(|i| format!("dim-{i:08}"))
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()],
+        delta_schema(&[("k", "long"), ("b", "string")]),
+        400,
+        None,
+    );
+    let small = fixture("table-with-dv-small");
+    let mut pruned = request("zero-rep", &["value"]);
+    pruned.predicate = Some(delta_kernel::Predicate::gt(
+        Expression::column(["value"]),
+        Expression::Literal(Scalar::Integer(1_000_000)),
+    ));
+    let mut spec = spec_for("zero-rep", 4, &["value"], &["k"], &["lv", "rk", "rb"]);
+    spec.route = JoinRoute::Broadcast;
+    spec.build_side = Some(JoinSideV3::Right);
+    spec.broadcast.max_replicated_bytes = 4096;
+    let out = output();
+    let got = run_route(
+        input(&small, pruned),
+        input(&dim, request("zero-rep", &["k", "b"])),
+        spec.clone(),
+        JoinOptions::default(),
+        &out,
+    )
+    .await
+    .unwrap();
+    print_route("zero probe tasks", &got.summary);
+    let s = &got.summary;
+    assert!(
+        s.broadcast_build_bytes > 4096 && s.broadcast_build_bytes < 16 << 10,
+        "an 8 KiB build: {}",
+        s.broadcast_build_bytes
+    );
+    assert_eq!(s.broadcast_replicated_bytes, 0);
+    assert_eq!((s.joins.len(), s.join_stage.tasks), (0, 1));
+    assert_eq!(got.batch.num_rows(), 0);
+    // The build cap still applies.
+    let mut capped = spec;
+    capped.output_root = format!("{AUTHORIZED}zero-rep-capped/");
+    capped.broadcast.max_build_bytes = 4096;
+    let mut pruned = request("zero-rep-capped", &["value"]);
+    pruned.predicate = Some(delta_kernel::Predicate::gt(
+        Expression::column(["value"]),
+        Expression::Literal(Scalar::Integer(1_000_000)),
+    ));
+    let out = output();
+    let err = run_route(
+        input(&small, pruned),
+        input(&dim, request("zero-rep-capped", &["k", "b"])),
+        capped,
+        JoinOptions::default(),
+        &out,
+    )
+    .await
+    .err()
+    .expect("over the build cap");
+    assert_eq!(err.task_kind(), Some(&LeafErrorKindV1::LimitExceeded));
+    assert!(err.to_string().contains("max_build_bytes 4096"), "{err}");
+}
+
+/// B5: the planner's own choice broadcasts the smaller side that fits both caps, whatever
+/// `build_side` says (it steers the hash route and a forced route): a 32 MiB left and a 1 MiB
+/// right with `build_side = Left` broadcast the right side, and the choice says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_broadcasts_the_smaller_eligible_side_whatever_build_side_says() {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("p", DataType::Utf8, true),
+    ]));
+    let table = |rows: usize| {
+        let ids: Vec<i64> = (0..rows as i64).collect();
+        write_table(
+            &[RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int64Array::from(ids.clone())),
+                    Arc::new(StringArray::from(
+                        ids.iter()
+                            .map(|i| format!("{i:0>1024}"))
+                            .collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .unwrap()],
+            delta_schema(&[("k", "long"), ("p", "string")]),
+            4096,
+            None,
+        )
+    };
+    let (_l, left) = table(32 << 10);
+    let (_r, right) = table(1 << 10);
+    let (lc, rc) = (coordinator(&left), coordinator(&right));
+    let names = ["lk", "lp", "rk", "rp"];
+    let plan = |route: JoinRoute| {
+        let mut spec = spec_for("smaller", 4, &["k"], &["k"], &names);
+        spec.route = route;
+        spec.build_side = Some(JoinSideV3::Left);
+        plan_equijoin(
+            (&lc, request("smaller", &["k", "p"])),
+            (&rc, request("smaller", &["k", "p"])),
+            spec,
+        )
+    };
+    let auto = plan(JoinRoute::Auto).await.unwrap();
+    eprintln!("auto: {:?}", auto.choice);
+    assert_eq!(
+        (auto.choice.route, auto.choice.forced, auto.choice.dimension),
+        (JoinRoute::Broadcast, false, JoinSideV3::Right)
+    );
+    assert!(
+        auto.choice.estimated_build_bytes < 4 << 20,
+        "{:?}",
+        auto.choice
+    );
+    assert!(
+        auto.choice.reason.contains("smaller eligible"),
+        "{}",
+        auto.choice.reason
+    );
+    let RoutedPlan::Broadcast(broadcast) = &auto.plan else {
+        panic!("auto broadcasts")
+    };
+    assert_eq!(broadcast.spec.build_side, JoinSideV3::Right);
+    // `build_side` still steers a forced broadcast and the hash route.
+    let forced = plan(JoinRoute::Broadcast).await.unwrap();
+    assert_eq!(forced.choice.dimension, JoinSideV3::Left);
+    let RoutedPlan::Broadcast(forced) = &forced.plan else {
+        panic!("forced broadcast")
+    };
+    assert_eq!(forced.spec.build_side, JoinSideV3::Left);
+    let hash = plan(JoinRoute::Hash).await.unwrap();
+    let RoutedPlan::Hash(hash) = &hash.plan else {
+        panic!("forced hash")
+    };
+    assert_eq!(hash.spec.build_side, JoinSideV3::Left);
+}
+
+/// B6: a corrupt sealed exchange document met by the skew histogram (a receipt changed after
+/// sealing) is the same typed `Corrupt` a join's read of it would be, before any join starts;
+/// nothing is published.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupt_manifest_in_the_skew_histogram_fails_typed() {
+    let ((_l, left), (_r, right)) = many_to_many_tables();
+    let mut spec = spec_for("hist-corrupt", 8, &["k"], &["k"], &MANY_NAMES);
+    spec.route = JoinRoute::Hash;
+    let options = JoinOptions {
+        faults: JoinFaults {
+            corrupt_left_receipt: true,
+            ..JoinFaults::default()
+        },
+        ..JoinOptions::default()
+    };
+    let out = output();
+    let err = run_route(
+        input(&left, request("hist-corrupt", &["k", "a"])),
+        input(&right, request("hist-corrupt", &["k", "b"])),
+        spec,
+        options,
+        &out,
+    )
+    .await
+    .err()
+    .expect("corrupt");
+    eprintln!("histogram: {err}");
+    assert_eq!(err.task_kind(), Some(&LeafErrorKindV1::Corrupt), "{err}");
+    assert!(err.to_string().contains("skew histogram"), "{err}");
+    let root = format!("{AUTHORIZED}hist-corrupt/");
+    assert_not_published(&out, &root, "hist-corrupt").await;
+    assert_join_stage_absent(&out, &root, "hist-corrupt").await;
 }

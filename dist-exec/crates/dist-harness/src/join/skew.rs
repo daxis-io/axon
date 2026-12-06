@@ -41,11 +41,27 @@ pub(super) async fn histogram(
     if sealed_bytes > HISTOGRAM_BUFFER_BYTES {
         return Err(over("the seal", sealed_bytes));
     }
-    let commit = |e: ConsumeError| {
-        JoinRunError::Commit(format!(
-            "reading the {} exchange's manifests: {e}",
+    // Typed as a join's own read of the same documents would be: a verified object over a
+    // budget is a cap, a structural failure (size, SHA-256, identity, sequences, totals) is
+    // corruption, anything else a retryable read.
+    let typed = |kind: LeafErrorKindV1, message: String| JoinRunError::Task {
+        stage: stage.stage_id.clone(),
+        task_id: "*".into(),
+        kind,
+        message: format!(
+            "reading the {} exchange's manifests for the skew histogram: {message}",
             stage.stage_id
-        ))
+        ),
+    };
+    let commit = |e: ConsumeError| {
+        let kind = if let ConsumeError::TooLarge { .. } = e {
+            LeafErrorKindV1::LimitExceeded
+        } else if e.is_structural() {
+            LeafErrorKindV1::Corrupt
+        } else {
+            LeafErrorKindV1::Io
+        };
+        typed(kind, e.to_string())
     };
     let reference = SealedInputRefV3 {
         port: 0,
@@ -107,10 +123,13 @@ pub(super) async fn histogram(
         };
         let Some((_, entry)) = next else { break };
         let load = loads.get_mut(entry.partition as usize).ok_or_else(|| {
-            JoinRunError::Commit(format!(
-                "{} part {} names partition {} of {}",
-                stage.stage_id, entry.key, entry.partition, plan.num_partitions
-            ))
+            typed(
+                LeafErrorKindV1::Corrupt,
+                format!(
+                    "part {} names partition {} of {}",
+                    entry.key, entry.partition, plan.num_partitions
+                ),
+            )
         })?;
         load.bytes = load.bytes.saturating_add(entry.bytes);
         load.rows = load.rows.saturating_add(entry.rows);
