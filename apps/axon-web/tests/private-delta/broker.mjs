@@ -25,7 +25,14 @@ export async function privateFixture() {
   const grants = new Map();
   const seen = new Map();
   const records = [];
-  const control = { phase: 'connect', session, records };
+  const control = {
+    phase: 'connect',
+    session,
+    records,
+    assertRedacted(receipt) {
+      for (const token of [session, ...grants.keys()]) assert(!receipt.includes(token));
+    },
+  };
   async function handle(req, res, next) {
     const url = new URL(req.url, 'https://127.0.0.1');
     const isPlan = url.pathname === '/v1/catalog/read-access-plan';
@@ -81,7 +88,7 @@ export async function privateFixture() {
       const grantId = randomUUID();
       const expiresAtEpochMs =
         Date.now() + (!renewal && ['approved', 'denied'].includes(phase) ? 4500 : 60000);
-      grants.set(grantId, { id, generation, expiresAtEpochMs, started: false });
+      grants.set(grantId, { id, version, generation, expiresAtEpochMs, started: false });
       return reply(
         200,
         {
@@ -116,7 +123,10 @@ export async function privateFixture() {
     }
     if (Date.now() >= grant.expiresAtEpochMs) return reply(403, { code: 'grant_expired' });
     if ((action === 'list' && body.prefix === '_delta_log/') || action === 'head') {
-      const result = await store(action, action === 'list' ? body.prefix : path);
+      const result = await store(action, action === 'list' ? body.prefix : path, {
+        version: grant.version,
+      });
+      if (result.denied) return reply(403, { code: 'blocked' });
       storageRequests = result.storageRequests;
       delete result.storageRequests;
       return reply(200, result);
@@ -124,7 +134,8 @@ export async function privateFixture() {
     if (action !== 'range') return reply(400, { code: 'invalid_request' });
     const start = Number(url.searchParams.get('start')),
       end = Number(url.searchParams.get('end'));
-    const result = await store('range', path, { start, end });
+    const result = await store('range', path, { start, end, version: grant.version });
+    if (result.denied) return reply(403, { code: 'blocked' });
     storageRequests = result.storageRequests;
     if (dataRange) grant.started = true;
     return reply(206, Buffer.from(result.bytes, 'base64'), {

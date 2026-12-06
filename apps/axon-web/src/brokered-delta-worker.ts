@@ -87,9 +87,10 @@ async function execute(
       const request = new Request(url, options);
       if (!request.url.startsWith(root) || !['GET', 'HEAD'].includes(request.method))
         throw new Error('Invalid table request.');
-      const path = decodeURIComponent(
-        request.url.slice(root.length).replace(/%(?![\da-f]{2})/gi, '%25'),
-      );
+      // FetchObjectStore uses Url::set_path on the object key. A percent triplet can
+      // denote a literal key or an encoded character. Never guess which object to read.
+      const path = request.url.slice(root.length);
+      if (/%[\da-f]{2}/i.test(path)) throw new Error('Ambiguous private object key.');
       // reqwest reads Response.url even on a 404; a constructed Response has no URL.
       const reply = (body: BodyInit | null, init: ResponseInit) =>
         Object.defineProperty(new Response(body, init), 'url', { value: request.url });

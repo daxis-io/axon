@@ -185,7 +185,7 @@ jobs:
         working-directory: apps/axon-web
         run: |
           npm ci
-          npx playwright install --with-deps chromium
+          npx playwright install --with-deps chromium firefox webkit
 
       - name: Link the production Vercel environment without rebuilding
         run: vercel pull --yes --environment=production --token="$VERCEL_TOKEN"

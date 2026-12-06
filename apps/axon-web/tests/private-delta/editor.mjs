@@ -101,6 +101,42 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
         sameSite: 'Strict',
       },
     ]);
+    // Negative controls use a separate execution before the measured Connect.
+    const requestId = 'scope-control';
+    const headers = { 'x-daxis-request-id': requestId };
+    const planUrl = base + '/v1/catalog/read-access-plan';
+    const grant = await ctx.request.post(planUrl, {
+      headers,
+      data: { fullName, snapshotVersion: 6 },
+    });
+    assert.equal(grant.status(), 200);
+    const { grantId } = await grant.json();
+    const headUrl = base + '/object-grants/' + grantId + '/head';
+    for (const path of [
+      '_delta_log/00000000000000000007.json',
+      'test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet',
+      '../another-project/private.parquet',
+    ]) {
+      const outside = await ctx.request.post(headUrl, { headers, data: { path } });
+      assert.equal(outside.status(), 403);
+    }
+    const changedPin = await ctx.request.post(planUrl, {
+      headers,
+      data: { fullName, snapshotVersion: 7 },
+    });
+    assert.equal(changedPin.status(), 403);
+    const changedName = await ctx.request.post(planUrl, {
+      headers,
+      data: { fullName: 'other.project.orders', snapshotVersion: 6 },
+    });
+    assert.equal(changedName.status(), 403);
+    const differentRead = await ctx.request.post(headUrl, {
+      headers: { 'x-daxis-request-id': 'another-execution' },
+      data: { path: '_delta_log/00000000000000000006.json' },
+    });
+    assert.equal(differentRead.status(), 403);
+    const scopeControlStatuses = control.records.map(({ status }) => status);
+    control.records.length = 0;
     const page = await ctx.newPage();
     const errors = [];
     page.on('pageerror', (e) => errors.push(e.name));
@@ -233,6 +269,15 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
       assert(ops.some((r) => r.path?.includes('/_sidecars/') && r.status === 206));
       const version = phase.startsWith('before') ? 6 : 7;
       assert(ops.every((r) => r.snapshotVersion === version));
+      const dataPaths = new Set(
+        ops
+          .filter(
+            (r) => r.action === 'range' && r.status === 206 && !r.path.startsWith('_delta_log/'),
+          )
+          .map((r) => r.path),
+      );
+      assert.equal(dataPaths.size, phase.includes('connect') ? 0 : phase === 'approved' ? 2 : 1);
+      assert(!ops.some((r) => r.path?.endsWith(String(version + 1).padStart(20, '0') + '.json')));
       assert(
         ops.some(
           (r) => r.path?.endsWith(String(version).padStart(20, '0') + '.json') && r.status === 206,
@@ -300,8 +345,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
         ];
       }),
     );
-    writeFileSync(
-      output + '/' + name + '.json',
+    const receipt =
       JSON.stringify(
         {
           browser: name,
@@ -309,6 +353,8 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
           fixtureRevision: storage.fixtureRevision,
           minio: storage.minio,
           anonymousStorageStatus: storage.anonymousStatus,
+          anonymousBrokerStatus: denied.status(),
+          scopeControlStatuses,
           runtimeBuild: JSON.parse(readFileSync(dist + '/axon-runtime-build.json', 'utf8')),
           bundleSha256: digest(JSON.stringify(hashes) + '\n'),
           wasmSha256: digest(brotliDecompressSync(compressed)),
@@ -325,8 +371,9 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
         },
         null,
         2,
-      ) + '\n',
-    );
+      ) + '\n';
+    control.assertRedacted(receipt);
+    writeFileSync(output + '/' + name + '.json', receipt);
     console.log(name, browser.version(), JSON.stringify(totals));
   } catch (error) {
     console.error('Failed at', control.phase, control.records.slice(-8), resources.slice(-3));

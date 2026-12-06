@@ -57,6 +57,16 @@ def serve(endpoint, user, password):
     store.copy_object(Bucket=BUCKET, Key=PREFIX + tail,
                       CopySource={"Bucket": BUCKET, "Key": PREFIX + "_delta_log/00000000000000000006.json"})
     keys.append(tail)
+    removal = git("show", REV + ":" + root + "_delta_log/00000000000000000006.json")
+    removed_key = urllib.parse.unquote(json.loads(removal)["remove"]["path"])
+
+    def visible(key, version):
+        if key not in keys:
+            return False
+        if key.startswith("_delta_log/"):
+            return int(key.rsplit("/", 1)[-1][:20]) <= version
+        return version == 7 or key != removed_key
+
     denied = []
     for suffix in ["?list-type=2", "/" + urllib.parse.quote(PREFIX + next(k for k in keys if "%" in k))]:
         try:
@@ -82,6 +92,11 @@ def serve(endpoint, user, password):
         try:
             req = json.loads(line)
             op, path = req["op"], req["path"]
+            version = req["version"]
+            assert version in (6, 7)
+            if op != "list" and not visible(path, version):
+                print(json.dumps({"denied": True}), flush=True)
+                continue
             if op == "list":
                 assert path == "_delta_log/"
                 objects = []
@@ -92,7 +107,7 @@ def serve(endpoint, user, password):
                     for o in page.get("Contents", []):
                         objects.append({"path": o["Key"].removeprefix(PREFIX), "sizeBytes": o["Size"], "etag": o["ETag"]})
                 assert sorted(o["path"] for o in objects) == sorted(k for k in keys if k.startswith(path))
-                result = {"objects": objects}
+                result = {"objects": [o for o in objects if visible(o["path"], version)]}
             elif op == "head":
                 o = store.head_object(Bucket=BUCKET, Key=PREFIX + path)
                 result = {"path": path, "sizeBytes": o["ContentLength"], "etag": o["ETag"]}
