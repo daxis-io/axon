@@ -190,7 +190,9 @@ async fn measured_heap_stays_within_the_documented_bound() {
     let probe: Vec<Part> = (0..16)
         .map(|i| rows_part(ks[100 + i], 1, 4 << 20))
         .collect();
-    let l = limits(32 << 20, 1 << 30);
+    // 40 MiB: a batch of one 4 MiB joined row, in both copies DataFusion holds, fits the
+    // 10 MiB output allowance.
+    let l = limits(40 << 20, 1 << 30);
     let case = seal("queued", &spec, probe, build, l.clone(), &no_tweak).await;
     let m = measure("J5 queued parts", case, &l).await;
     match &m.result {

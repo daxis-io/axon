@@ -1810,3 +1810,85 @@ async fn time_travel_pins_each_side_to_its_version() {
         assert_identical(&format!("left v{lv}, right v{rv}"), &got.batch, &expected);
     }
 }
+
+/// K3: a partition with an empty side joins nothing, so it skips the output admission and
+/// publishes the empty result whatever the output caps. The build side's (`bigint`) keys all
+/// hash to partition 0 and the probe side's (`bigint`) to the others, so every partition has an
+/// empty side; under `max_output_bytes = 1` the join publishes the oracle's empty result with
+/// the joined schema.
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_sides_publish_the_empty_result_under_any_output_cap() {
+    const P: u32 = 4;
+    let keyed = |keys: Vec<i64>, payload: &str| {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Int64, true),
+                Field::new(payload, DataType::Int64, true),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(keys.clone())),
+                Arc::new(Int64Array::from(
+                    keys.iter().map(|k| k * 10).collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap()
+    };
+    let in_partition = |want: fn(u32) -> bool, n: usize| -> Vec<i64> {
+        (0i64..)
+            .filter(|k| want(partition_of(&[ScalarV1::Int64(*k)], P)))
+            .take(n)
+            .collect()
+    };
+    let probe_keys = in_partition(|p| p != 0, 300);
+    let build_keys = in_partition(|p| p == 0, 100);
+    let (_l, left) = write_table(
+        &[keyed(probe_keys, "a")],
+        delta_schema(&[("k", "long"), ("a", "long")]),
+        64,
+        None,
+    );
+    let (_r, right) = write_table(
+        &[keyed(build_keys, "b")],
+        delta_schema(&[("k", "long"), ("b", "long")]),
+        64,
+        None,
+    );
+    let expected = oracle(
+        &left,
+        &right,
+        "SELECT l.k AS lk, l.a AS la, r.k AS rk, r.b AS rb FROM l JOIN r ON l.k = r.k",
+    )
+    .await;
+    assert_eq!(expected.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+    let out = output();
+    let mut spec = JoinSpec::new(format!("{AUTHORIZED}empty-sides/"), P, &["k"], &["k"]);
+    spec.output_names = Some(["lk", "la", "rk", "rb"].map(String::from).to_vec());
+    spec.build_side = Some(JoinSideV3::Right);
+    spec.join = Some(HashJoinLimitsV3 {
+        max_output_bytes: 1,
+        ..JoinSpec::default_join_limits()
+    });
+    let got = join(
+        input(&left, request("empty-sides", &["k", "a"])),
+        input(&right, request("empty-sides", &["k", "b"])),
+        spec,
+        JoinOptions::default(),
+        &out,
+    )
+    .await
+    .unwrap();
+    assert_identical(
+        "empty sides under a 1-byte output cap",
+        &got.batch,
+        &expected,
+    );
+    // Every partition joined (and verified) its non-empty side.
+    let (build, probe): (u64, u64) = got
+        .summary
+        .joins
+        .iter()
+        .map(|t| (t.metrics.build_rows, t.metrics.probe_rows))
+        .fold((0, 0), |(b, p), (x, y)| (b + x, p + y));
+    assert_eq!((build, probe), (100, 300));
+}

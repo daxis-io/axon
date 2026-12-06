@@ -199,28 +199,38 @@ impl Joiner<'_> {
             .open(&build, &limits, &held, OutputKindV3::BroadcastExchange)
             .await?;
         // Admission: the build's decoded size, estimated from its sealed manifest alone.
-        self.admit(&build_sealed, &limits, &held).await?;
+        let build_parts = self.admit(&build_sealed, &limits, &held).await?;
         self.check_deadline()?;
-        // The output batch size, before DataFusion runs: the widest build row (a first pass,
-        // the decoded cap checked) and the widest probe row (its fixed width, or a measuring
-        // pass of the probe scan).
+        // The output batch size, admitted before DataFusion runs as a `HashJoin`'s: the widest
+        // build row (a first pass, the decoded cap checked) and the widest probe row (its fixed
+        // width, or a measuring pass of the probe scan). An empty build or an empty probe means
+        // an empty result: the admission is skipped (both are still read in full below).
         let cap = Some(limits.max_build_bytes);
-        let build_widest = self.widest_row(
-            &build,
-            &build_sealed,
-            Role::Build,
-            &held,
-            &limits,
-            None,
-            cap,
-        );
-        let build_widest = build_widest.await?;
+        let columns = out_schema.fields().len() as u64;
         let probe_schema = exchange_schema(probe_spec);
-        let probe_widest = match fixed_row_width(&probe_schema) {
-            Some(fixed) => fixed,
-            None => self.probe_widest(probe_scan, io, metrics).await?,
-        };
-        let batch_rows = output_batch_rows(&limits, build_widest, probe_widest)?;
+        let mut build_widest = 0;
+        let mut probe_widest = 0;
+        if build_parts > 0 {
+            let widest = self.widest_row(
+                &build,
+                &build_sealed,
+                Role::Build,
+                &held,
+                &limits,
+                None,
+                cap,
+            );
+            build_widest = widest.await?;
+            probe_widest = match fixed_row_width(&probe_schema) {
+                // The probe's emptiness is unknown without scanning it: a fixed width the
+                // admission refuses is checked against a measuring pass first (0 when empty).
+                Some(fixed) if output_batch_rows(&limits, columns, build_widest, fixed).is_ok() => {
+                    fixed
+                }
+                _ => self.probe_widest(probe_scan, io, metrics).await?,
+            };
+        }
+        let batch_rows = output_batch_rows(&limits, columns, build_widest, probe_widest)?;
         metrics.output_batch_rows = batch_rows;
         let receipt = self
             .join(

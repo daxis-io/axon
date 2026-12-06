@@ -26,8 +26,9 @@
 //! 3. **Batch size.** Before DataFusion runs, each side with variable-width columns is read
 //!    once for its widest row (every part verified, one at a time); the output batch size is
 //!    `limits.batch_rows`, lowered so a batch of the widest joined rows fits the output
-//!    allowance (`max_buffered_bytes / OUTPUT_ALLOWANCE_SHARE`, at most `max_output_bytes`),
-//!    and a joined row that cannot fit alone is a typed `LimitExceeded`.
+//!    allowance (`max_buffered_bytes / OUTPUT_ALLOWANCE_SHARE`, at most `max_output_bytes`) in
+//!    the accounting the output cap uses; when not even one row fits, a typed `LimitExceeded`.
+//!    A side with no row in the partition skips this: the result is empty.
 //! 4. **Join.** The decoded batches stream through bounded channels into **one DataFusion 56
 //!    `HashJoinExec`** (`PartitionMode::CollectLeft` over the spec's build side,
 //!    `JoinType::Inner`, `NullEquality::NullEqualsNothing`, keys cast to their coerced type),
@@ -116,6 +117,12 @@ const LEDGER_ENTRY_BYTES: u64 = 64;
 pub const OUTPUT_ALLOWANCE_SHARE: u64 = 4;
 /// Copies of a joined batch DataFusion holds at once: the join's output and its coalesced copy.
 const OUTPUT_COPIES: u64 = 2;
+/// What the output accounting charges per output array beyond its rows' bytes: the array object
+/// (what `get_array_memory_size` adds for it) and the 64-byte padding of its up to three buffers
+/// (values, offsets, validity) and the extra offset.
+pub const OUTPUT_ARRAY_BYTES: u64 = 512;
+/// What DataFusion holds per joined row beyond the row: its build and probe row indices.
+const OUTPUT_INDEX_BYTES: u64 = 16;
 
 /// Test-only fault injection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,7 +176,8 @@ pub struct JoinMetrics {
     pub output_rows: u64,
     /// Encoded output bytes (Parquet).
     pub output_bytes: u64,
-    /// Arrow memory of the joined rows (what `max_output_bytes` caps).
+    /// The joined rows in the output accounting (what `max_output_bytes` caps and the output
+    /// admission bounds): per output array [`OUTPUT_ARRAY_BYTES`], plus every row's bytes.
     pub output_arrow_bytes: u64,
     /// The DataFusion memory pool's peak (the build side and its hash table).
     pub peak_pool_bytes: u64,
@@ -667,9 +675,10 @@ struct PartReader<'i, 's> {
     input: &'i Input<'i>,
     sealed: &'i Sealed<'s>,
     cursor: PartCursor<'i, 's, dyn CommitStore + 's>,
-    /// The side's document slot and part counter in [`Held`].
+    /// The side's document slot and part counter, and the ledgers' charge, in [`Held`].
     docs: &'i AtomicU64,
     counter: &'i Arc<AtomicU64>,
+    ledgers: &'i AtomicU64,
     receipt: u64,
     /// Part keys read (a key read twice is corrupt) and contributing tasks, and what they are
     /// charged.
@@ -698,6 +707,7 @@ impl<'i, 's> PartReader<'i, 's> {
             cursor: sealed.parts(),
             docs,
             counter,
+            ledgers: &held.ledgers,
             receipt: 0,
             ledger: HashSet::new(),
             tasks: HashSet::new(),
@@ -714,6 +724,14 @@ impl<'i, 's> PartReader<'i, 's> {
         self.split = split;
         self.decoded_cap = decoded_cap;
         self
+    }
+}
+
+impl Drop for PartReader<'_, '_> {
+    /// The ledgers go with the reader (at the end of its pass, or on an error): so does their
+    /// charge.
+    fn drop(&mut self) {
+        self.ledgers.fetch_sub(self.ledger_bytes, Ordering::Relaxed);
     }
 }
 
@@ -765,14 +783,46 @@ fn widest_row(batch: &RecordBatch) -> u64 {
         .unwrap_or(0)
 }
 
+/// The output accounting of a batch of joined rows, what `max_output_bytes` caps and what the
+/// output allowance admits: [`OUTPUT_ARRAY_BYTES`] per column plus every row's bytes (each
+/// fixed-width value's width, each string's or binary's bytes plus its 4-byte offset, a byte of
+/// validity per column, as [`widest_row`] counts a row). It depends on the rows alone, never on
+/// how DataFusion's buffers are shared or over-allocated, so the admission's bound for a batch of
+/// `n` rows of the widest joined rows bounds what the cap measures for any batch of `n` rows.
+fn joined_batch_bytes(batch: &RecordBatch) -> u64 {
+    use arrow_array::cast::AsArray as _;
+    let rows = batch.num_rows() as u64;
+    let mut bytes = 0u64;
+    for column in batch.columns() {
+        bytes = bytes
+            .saturating_add(OUTPUT_ARRAY_BYTES)
+            .saturating_add(rows);
+        let values = |offsets: &[i32]| {
+            let first = offsets.first().copied().unwrap_or(0);
+            let last = offsets.last().copied().unwrap_or(0);
+            u64::try_from(last.saturating_sub(first)).unwrap_or(0)
+        };
+        let column_bytes = match column.data_type() {
+            DataType::Utf8 => 4 * rows + values(column.as_string::<i32>().value_offsets()),
+            DataType::Binary => 4 * rows + values(column.as_binary::<i32>().value_offsets()),
+            other => rows.saturating_mul(fixed_value_width(other).unwrap_or(16)),
+        };
+        bytes = bytes.saturating_add(column_bytes);
+    }
+    bytes
+}
+
 /// The rows per joined batch: `limits.batch_rows`, lowered so that a batch of the widest joined
 /// rows (the widest build row next to the widest probe row), in each copy DataFusion holds
-/// while it produces the batch, fits the output allowance (`max_buffered_bytes /`
-/// [`OUTPUT_ALLOWANCE_SHARE`], at most `max_output_bytes`). At least one row; a joined row that
-/// cannot fit the allowance alone is a typed `LimitExceeded`, before DataFusion runs. An empty
-/// side joins nothing: `limits.batch_rows`.
+/// while it produces the batch, with its row indices, fits the output allowance
+/// (`max_buffered_bytes /` [`OUTPUT_ALLOWANCE_SHARE`], at most `max_output_bytes`), counted as
+/// the output cap counts ([`joined_batch_bytes`]: each of the `columns` output arrays'
+/// overhead included). When not even one row fits, the join is a typed `LimitExceeded` before
+/// DataFusion runs. A partition with an empty side (a width of 0) joins nothing and skips this
+/// admission: `limits.batch_rows`.
 fn output_batch_rows(
     limits: &HashJoinLimitsV3,
+    columns: u64,
     build_widest: u64,
     probe_widest: u64,
 ) -> Result<u64, LeafError> {
@@ -783,16 +833,25 @@ fn output_batch_rows(
     let allowance =
         (limits.max_buffered_bytes / OUTPUT_ALLOWANCE_SHARE).min(limits.max_output_bytes);
     let row = build_widest.saturating_add(probe_widest);
-    if row > allowance {
+    let arrays = columns.saturating_mul(OUTPUT_ARRAY_BYTES);
+    // A batch of `n` rows: every copy of its arrays and rows, and each row's indices.
+    let per_batch = arrays.saturating_mul(OUTPUT_COPIES);
+    let per_row = row
+        .saturating_mul(OUTPUT_COPIES)
+        .saturating_add(OUTPUT_INDEX_BYTES);
+    let rows = allowance
+        .checked_sub(per_batch)
+        .map_or(0, |room| room / per_row);
+    if rows == 0 {
         return Err(limit(format!(
-            "a joined row of up to {row} bytes (build {build_widest} + probe {probe_widest}) \
-             cannot fit the output allowance of {allowance} bytes (max_buffered_bytes / \
-             {OUTPUT_ALLOWANCE_SHARE}, at most max_output_bytes)"
+            "a batch of one joined row cannot fit the output allowance of {allowance} bytes \
+             (max_buffered_bytes / {OUTPUT_ALLOWANCE_SHARE}, at most max_output_bytes): the row \
+             is up to {row} bytes (build {build_widest} + probe {probe_widest}), {columns} \
+             output arrays add {arrays} bytes, and DataFusion holds {OUTPUT_COPIES} copies and \
+             {OUTPUT_INDEX_BYTES} bytes of indices per row"
         )));
     }
-    // Per row: every copy of the joined row and DataFusion's build and probe row indices.
-    let per_row = row.saturating_mul(OUTPUT_COPIES).saturating_add(16);
-    Ok((allowance / per_row).clamp(1, ceiling))
+    Ok(rows.min(ceiling))
 }
 
 /// Where the probe side's batches come from.
@@ -929,31 +988,38 @@ impl Joiner<'_> {
             .open(&probe, &limits, &held, OutputKindV3::RowExchange)
             .await?;
         // Admission: the build partition's size from its manifests alone.
-        self.admit(&build_sealed, &limits, &held).await?;
+        let build_parts = self.admit(&build_sealed, &limits, &held).await?;
         self.check_deadline()?;
         // The output batch size, from both sides' widest rows (a first pass over the sides with
         // variable-width columns; a probe split's over its own share), before DataFusion runs.
-        let build_widest = self.widest_row(
-            &build,
-            &build_sealed,
-            Role::Build,
-            &held,
-            &limits,
-            None,
-            None,
-        );
-        let build_widest = build_widest.await?;
-        let probe_widest = self.widest_row(
-            &probe,
-            &probe_sealed,
-            Role::Probe,
-            &held,
-            &limits,
-            split,
-            None,
-        );
-        let probe_widest = probe_widest.await?;
-        let batch_rows = output_batch_rows(&limits, build_widest, probe_widest)?;
+        // A side with no row in the partition means an empty result: no width is needed (0),
+        // and the output admission is skipped.
+        let mut build_widest = 0;
+        let mut probe_widest = 0;
+        if build_parts > 0 {
+            let widest = self.widest_row(
+                &build,
+                &build_sealed,
+                Role::Build,
+                &held,
+                &limits,
+                None,
+                None,
+            );
+            build_widest = widest.await?;
+            let widest = self.widest_row(
+                &probe,
+                &probe_sealed,
+                Role::Probe,
+                &held,
+                &limits,
+                split,
+                None,
+            );
+            probe_widest = widest.await?;
+        }
+        let columns = out_schema.fields().len() as u64;
+        let batch_rows = output_batch_rows(&limits, columns, build_widest, probe_widest)?;
         metrics.output_batch_rows = batch_rows;
         let receipt = self
             .join(
@@ -1035,13 +1101,13 @@ impl Joiner<'_> {
     }
 
     /// Declines, before any part is read, a build partition whose manifest entries add up to
-    /// more than `max_build_bytes`.
+    /// more than `max_build_bytes`; returns its part count.
     async fn admit(
         &self,
         build: &Sealed<'_>,
         limits: &HashJoinLimitsV3,
         held: &Held,
-    ) -> Result<(), LeafError> {
+    ) -> Result<u64, LeafError> {
         let mut cursor = build.parts();
         let mut bytes = 0u64;
         let mut parts = 0u64;
@@ -1069,7 +1135,7 @@ impl Joiner<'_> {
             }
         }
         held.build_docs.store(0, Ordering::Relaxed);
-        Ok(())
+        Ok(parts)
     }
 
     /// Reads the next part of `reader`'s input: reserves its ledger entries and
@@ -1189,9 +1255,13 @@ impl Joiner<'_> {
     }
 
     /// The widest row of one input, in Arrow bytes ([`widest_row`]): its schema's fixed width
-    /// when every column is fixed-width; otherwise from a first pass that reads and verifies
-    /// every part of the partition (one at a time, charged like the join's own reads). 0 when
-    /// the input has no rows.
+    /// when every column is fixed-width (the manifests are walked only to the first entry, to
+    /// learn whether the partition has a row; no part is read); otherwise from a first pass
+    /// that reads and verifies every part of the partition (one at a time, charged like the
+    /// join's own reads). 0 when the input has no rows in the partition (every part holds at
+    /// least one row, as the feed verifies).
+    /// A probe split counts only its own share; a broadcast build's decoded cap is verified on
+    /// every part this pass reads.
     #[allow(clippy::too_many_arguments)]
     async fn widest_row(
         &self,
@@ -1204,18 +1274,40 @@ impl Joiner<'_> {
         decoded_cap: Option<u64>,
     ) -> Result<u64, LeafError> {
         let schema = exchange_schema(input.spec);
-        if let Some(fixed) = fixed_row_width(&schema) {
-            return Ok(fixed);
-        }
         let mut reader = PartReader::new(input, sealed, held, role).with(split, decoded_cap);
+        if let Some(fixed) = fixed_row_width(&schema) {
+            // Whether the input (a probe split: its share) has a row in the partition, from the
+            // manifests alone.
+            let max = limits.max_buffered_bytes;
+            let mut found = false;
+            loop {
+                let (docs, receipt) = (reader.docs, &mut reader.receipt);
+                let next = reader
+                    .cursor
+                    .next_budgeted(|what, object| {
+                        held.reserve_document(docs, receipt, what, object, max)
+                    })
+                    .await
+                    .map_err(consume_error)?;
+                if next.is_none() {
+                    break;
+                }
+                let number = reader.ordinal;
+                reader.ordinal += 1;
+                if reader.split.is_none_or(|s| s.owns(number)) {
+                    found = true;
+                    break;
+                }
+            }
+            reader.docs.store(0, Ordering::Relaxed);
+            return Ok(if found { fixed } else { 0 });
+        }
         let mut widest = 0u64;
         while let Some((decoded, _charge, _)) = self.next_part(&mut reader, held, limits).await? {
             for batch in &decoded.batches {
                 widest = widest.max(widest_row(batch));
             }
         }
-        held.ledgers
-            .fetch_sub(reader.ledger_bytes, Ordering::Relaxed);
         Ok(widest)
     }
 
@@ -1487,8 +1579,12 @@ impl Joiner<'_> {
                     metrics.partition, limits.max_output_rows
                 )));
             }
+            // The cap counts the rows as the admission did (`joined_batch_bytes`); the buffer
+            // charge is the batch's actual Arrow memory.
             let memory = batch.get_array_memory_size() as u64;
-            metrics.output_arrow_bytes = metrics.output_arrow_bytes.saturating_add(memory);
+            metrics.output_arrow_bytes = metrics
+                .output_arrow_bytes
+                .saturating_add(joined_batch_bytes(&batch));
             if metrics.output_arrow_bytes > limits.max_output_bytes {
                 return Err(limit(format!(
                     "the join of partition {} produces more than max_output_bytes {} bytes of \
@@ -1654,4 +1750,116 @@ fn plan(
         })
         .collect();
     Ok(Arc::new(ProjectionExec::try_new(exprs, join)?))
+}
+
+#[cfg(test)]
+extern crate self as axon_join_task;
+
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_common;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_common::*;
+    use arrow_array::Int64Array;
+
+    /// Both sides `k bigint`, the right side builds.
+    fn key_spec() -> HashJoinSpecV3 {
+        let side = || spec(&[("k", axon_scan_task::v3::RowTypeV3::Int64)], "k");
+        HashJoinSpecV3 {
+            join_type: axon_scan_task::v3::JoinTypeV3::Inner,
+            left: side(),
+            right: side(),
+            build_side: JoinSideV3::Right,
+            output_names: vec!["lk".into(), "rk".into()],
+        }
+    }
+
+    /// F1: a pass over an input (the width pass or the feed) releases everything it charged
+    /// once it ends: its ledgers of part keys and tasks, its documents and its parts.
+    #[tokio::test]
+    async fn every_pass_releases_its_charges() {
+        let spec = key_spec();
+        let parts: Vec<Part> = keys(PARTITION, 40, 1)
+            .chunks(2)
+            .map(|k| {
+                let batch = RecordBatch::try_new(
+                    exchange_schema(&spec.left),
+                    vec![Arc::new(Int64Array::from(k.to_vec()))],
+                )
+                .unwrap();
+                part(&spec.left, batch)
+            })
+            .collect();
+        let limits = HashJoinLimitsV3 {
+            max_part_bytes: 1 << 20,
+            max_build_bytes: 1 << 20,
+            max_pool_bytes: 1 << 20,
+            batch_rows: 1024,
+            max_output_rows: 1 << 20,
+            max_output_bytes: 1 << 20,
+            max_buffered_bytes: 16 << 20,
+        };
+        let case = seal("passes", &spec, parts, vec![], limits.clone(), &no_tweak).await;
+        let TaskKindV3::RunPartition { inputs, .. } = &case.envelope.task else {
+            unreachable!()
+        };
+        let clock = axon_scan_leaf::ManualClock::new(1);
+        let joiner = Joiner {
+            task: &case.envelope,
+            store: case.store.as_ref(),
+            authorized: &case.root,
+            clock: &clock,
+            options: JoinOptions::default(),
+            table: None,
+        };
+        let input = Input {
+            name: "probe",
+            spec: &spec.left,
+            reference: &inputs[0],
+        };
+        let held = Held::default();
+        let sealed = joiner
+            .open(&input, &limits, &held, OutputKindV3::RowExchange)
+            .await
+            .unwrap();
+        let released = |pass: &str| {
+            for (what, value) in [
+                ("ledgers", held.ledgers.load(Ordering::Relaxed)),
+                ("documents", held.probe_docs.load(Ordering::Relaxed)),
+                ("parts", held.probe.load(Ordering::Relaxed)),
+            ] {
+                assert_eq!(value, 0, "{pass}: its {what} are still charged");
+            }
+        };
+        // The width pass (a fixed-width side: the manifests up to the first entry).
+        let widest = joiner
+            .widest_row(&input, &sealed, Role::Probe, &held, &limits, None, None)
+            .await
+            .unwrap();
+        assert!(widest > 0);
+        released("the width pass");
+        // The feed, its batches taken (and dropped) as they come.
+        let (sender, mut receiver) = mpsc::channel(CHANNEL_BATCHES);
+        let failed = AtomicBool::new(false);
+        let drain = async { while receiver.recv().await.is_some() {} };
+        let (fed, ()) = futures::join!(
+            joiner.feed(
+                &input,
+                &sealed,
+                sender,
+                Role::Probe,
+                &held,
+                &limits,
+                &failed,
+                (None, None),
+            ),
+            drain
+        );
+        let fed = fed.unwrap();
+        assert_eq!((fed.parts, fed.rows), (20, 40));
+        released("the feed");
+    }
 }
