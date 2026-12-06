@@ -21,7 +21,7 @@ use axon_scan_task::v3::{
 use bytes::Bytes;
 
 use crate::store::CommitStore;
-use crate::verify::{self, Expected, ManifestWalk};
+use crate::verify::{self, Expected, ManifestWalk, DEFAULT_MAX_PART_BYTES};
 
 pub use crate::verify::{PartInspector, VerifyError};
 
@@ -40,7 +40,7 @@ pub struct ConsumerOptions {
 impl Default for ConsumerOptions {
     fn default() -> Self {
         Self {
-            max_part_bytes: 256 << 20,
+            max_part_bytes: DEFAULT_MAX_PART_BYTES,
             retries: 3,
         }
     }

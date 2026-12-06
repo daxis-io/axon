@@ -25,24 +25,44 @@ This section is normative: the code and tests implement it, and later pull reque
 
 Executors write only under their own invocation prefix in the data namespace. Everything under `_control/` is coordinator-only. On S3, deny executor principals `<root>/_control/*`. R2 tokens and bindings are bucket-scoped, so to keep that separation on R2, serve `_control/` from a bucket the executors cannot write; a routing store is later work. Identifiers never start with `_`, so `_control` cannot collide with an execution id.
 
-### Transitions and their linearization points
+### Transitions
 
-Each transition commits in exactly one store operation. The **linearization point** is that operation.
+`start_execution`, `register_stage`, `begin_attempt`, `accept`, `seal_stage`, `publish` and the **terminal decision** each commit in exactly one store operation: their linearization point. Closing (`cancel`, `expire_deadline`) is not a single linearization point. It is **two-phase**, an atomic decision followed by fencing; see [Closing](#closing-two-phase).
 
-| Transition | Precondition (re-checked at the commit) | Linearization point |
+| Transition | Precondition (re-checked at the commit) | Commit |
 |---|---|---|
 | `start_execution` | none | create `E` = `Running`, `stages = []` |
 | `register_stage` | `E` is `Running`; plan matches `E`'s plan digest and the coordinator root | CAS `E` adding the stage. `P(s)` is created before; `F(s,t)` (fence 0, `E`'s deadline copied in) after |
-| `begin_attempt` | `F` has no winner and is not closed; `now + skew < deadline`; `fence + 1` does not overflow | CAS `F`: `fence + 1`, new unique `grant_id`, lease |
-| `accept` | the receipt and **every page and part** verify; `F` is at the receipt's fence, has no winner and is not closed; `now + skew < deadline` | CAS `F`: `winner` set (then frozen) |
+| `begin_attempt` | `E` is `Running` (checked before); `F` has no winner and is not closed; `now + skew < deadline`; `fence + 1` does not overflow | CAS `F`: `fence + 1`, new unique `grant_id`, lease |
+| `accept` | `E` is `Running` (checked before); the receipt and **every page and part** verify; `F` is at the receipt's fence, has no winner and is not closed; `now + skew < deadline` | CAS `F`: `winner` set (then frozen) |
 | `seal_stage` | every planned task's `F` has a winner; `now + skew < deadline`; `E` is `Running` (checked before the create; a closure tombstone at `O(s)` is what excludes a late seal) | create `O(s)` = seal of exactly those winners |
 | `publish` | the seal verifies and equals the seal rebuilt from `P(s)` and the frozen winners; `now + skew < deadline` | CAS `E`: `Running` → `Published` |
-| `cancel` | `E` is `Running` (or already `Cancelled`) | CAS `E` → `Cancelled { fenced: false }` decides the race. It then CASes every unwon `F` to `closed` and creates every missing `O(s)` as a closure tombstone, then CASes `E` to `fenced: true` and returns |
-| `expire_deadline` | `now ≥ deadline`; `E` is `Running` (or already `DeadlineExceeded`) | same as `cancel`, with `DeadlineExceeded` |
+| `cancel`, phase 1 (decision) | `E` is `Running` (or already `Cancelled`) | CAS `E` → `Cancelled { fenced: false }`: the execution is **closing** |
+| `cancel`, phase 2 (fencing) | `E` is `Cancelled` | CAS every unwon `F` to `closed`; create every undecided `O(s)` as a closure tombstone; CAS `E` to `fenced: true` (**closed**); return |
+| `expire_deadline` | `now ≥ deadline`; `E` is `Running` (or already `DeadlineExceeded`) | the same two phases with `DeadlineExceeded` |
 
-`E` moves only `Running → {Published | Cancelled | DeadlineExceeded}`, exactly once. `F` moves `fence 0 → 1 → … → n`. It can freeze at `n + winner` or become `closed`, never both, and never moves after either. `O(s)` is written once, as a seal or as a tombstone.
+`E` moves only `Running → {Published | Cancelled | DeadlineExceeded}`, exactly once, then from `fenced: false` to `fenced: true`. `F` moves `fence 0 → 1 → … → n`. It can freeze at `n + winner` or become `closed`, never both, and never moves after either. `O(s)` is written once, as a seal or as a tombstone.
 
-A CAS whose outcome is unknown (a lost acknowledgement) is resolved by re-reading. A fence grant is ours only if the record holds our unique `grant_id`. If it holds another grant, the result is `CoordError::Unresolved` and never an assumed success. Other transitions write content that identifies the caller's intent exactly: the winner is the invocation, and the terminal state is the same state.
+A CAS whose outcome is unknown (a lost acknowledgement) is resolved by re-reading. A call stays "ambiguous" for its whole duration, even after a retry fails its precondition, because the earlier write may land late. On **every** re-read, a fence grant is claimed only if the record holds this call's unique `grant_id` (`<instance_id>:<ms>:<sequence>`). If the record changed to another grant, the result is `CoordError::Unresolved`, never an assumed success, and one call never spends two fences. `instance_id` is required and must be unique per coordinator process incarnation; `native::random_instance_id()` gives 128 random bits. Other transitions write content that identifies the caller's intent exactly: the winner is the invocation, and the terminal state is the same state.
+
+### Closing (two-phase)
+
+The tech-lead decision is to use an explicit two-phase contract rather than one global atomic authority:
+
+1. **The terminal decision is atomic.** Publish, cancel and deadline expiry race on one CAS of `E` from `Running`, and exactly one wins. Publication is decided by its own CAS; it has no second phase.
+2. **While closing** (`Cancelled`/`DeadlineExceeded` with `fenced: false`, observable via `ExecutionStateV3::is_closing`):
+   - An accept or seal that passed its checks before the decision may still land, but it can never lead to publication: `publish` commits only from `Running`.
+   - Every **later** call returns the decided outcome and helps close, never `ExecutionTerminal` now followed by a success later for the same task or stage.
+     - `accept` returns:
+       - the existing winner (`newly_accepted: false`) if this invocation already won;
+       - `NotWinner` if another invocation won;
+       - `TaskClosed(closure)` after closing an open task.
+     - `seal_stage` returns the stage's outcome: `Ok(seal)` if a seal landed, else it creates the closure tombstone and returns `StageClosed(closure)`.
+   - `begin_attempt` and `publish` return `ExecutionTerminal`.
+3. **Once close returns `Ok`** (`fenced: true`, observable via `is_closed`), no accept, seal or publish commits.
+4. **Only a `Published` execution's seal is externally visible output.** Consumers and downstream stages must treat any stage of a non-`Running` execution as non-authoritative, even if it was sealed while closing.
+
+The same "decided outcome" rule applies after publication. An open task or undecided stage of a `Published` execution is decided as closed (`ClosureV3::ExecutionPublished`) when an accept or seal reaches it. A repeated or interrupted `cancel`/`expire_deadline` resumes fencing from the record. A stage is registered only after every key it can ever need has been derived and validated: records, outcome, and the longest attempt keys of any valid invocation. So a registered stage is always closable.
 
 ### Invariants
 
@@ -56,8 +76,8 @@ A CAS whose outcome is unknown (a lost acknowledgement) is resolved by re-readin
 
    A supersession or close during verification makes the CAS fail.
 3. **A seal is exactly the planned tasks' frozen winners.** It is built from `P(s)` and the `F` records. An existing seal is endorsed only if it equals that rebuilt seal byte for byte.
-4. **Nothing becomes consumer-visible after `cancel` or `expire_deadline` returns.** By then, every unwon `F` is closed, so no accept can commit, and every `O(s)` is a seal or a tombstone, so no seal can commit. `E` is terminal, so no publish can commit. A commit whose clock check passed before the deadline but which stalled can still land, but only before the expiry that fences it returns.
-5. **Only a verified seal is published.** Publish re-reads the seal by size and checksum, checks its plan digest and root against `E` and the coordinator, rebuilds it from the plan and the frozen winners, and commits only from `Running` before the deadline.
+4. **Closing is two-phase, and nothing commits after it returns.** Once `cancel` or `expire_deadline` returns `Ok`, every unwon `F` is closed, so no accept can commit, and every `O(s)` is a seal or a tombstone, so no seal can commit. `E` is terminal, so no publish can commit. Between the decision and that return, an in-flight accept or seal may land, but nothing can be published, and later calls see one decided outcome per task and stage. A commit whose clock check passed before the deadline but which stalled can land late, but never after the close that fences it returns.
+5. **Only a verified seal is published.** Publish re-reads the seal by size and checksum, checks its plan digest and root against `E` and the coordinator, and compares its bytes with the canonical bytes of the seal rebuilt from the plan and the frozen winners. This is the same comparison `seal_stage` makes. It commits only from `Running` before the deadline.
 6. **GC never deletes anything that is, or can become, a winner, a seal or a record.**
    - It never lists `_control/`.
    - Within the data namespace it deletes only canonical attempt objects (receipt, manifest page, part at their exact derived keys) of planned tasks.
@@ -165,17 +185,18 @@ An existing object is never replaced.
 
 - `lease_ms`;
 - `cas_rounds` and `retries`;
-- `instance_id`, which must be unique among live coordinators;
+- `instance_id`: **required** (`CoordinatorOptions::new(id)`), unique per process incarnation, for example `native::random_instance_id()`;
 - `clock_skew_ms`, the fail-closed margin at every deadline check;
-- `max_part_bytes`, the per-part read budget during acceptance.
+- `max_part_bytes`, the per-part read budget during acceptance. It defaults to `DEFAULT_MAX_PART_BYTES` (256 MiB), the same as the consumer's; raise both together, and the plan's `max_bytes` still caps it.
 
 Immutable records are created idempotently: an identical existing record is accepted and a different one is `Conflict`. CAS records go through one read → decide → `put_if_match` loop. When a write's outcome is unknown, the loop knows whether the record still has the ETag that write was conditioned on.
 
 - `begin_attempt` writes `fence + 1`, checked, so `u64::MAX` is `FenceExhausted`, never a wrap. It also writes a unique `grant_id` and a lease. After an ambiguous write it claims the grant only if its exact `grant_id` landed. It retries if the record is unchanged, and otherwise returns `Unresolved`. It is refused for won or closed tasks, unregistered stages, terminal executions and past the deadline.
-- `accept` checks the five invariant 2 conditions (receipt, page chain, every part, totals and caps, assignment), then commits by CAS on the fence record. Rejections are `CoordError::Rejected(VerifyError)`. Admission (winner, closed, fence) is checked before the costly verification and again at the commit. Accepting the existing winner again returns `newly_accepted: false`.
+- `accept` checks the five invariant 2 conditions (receipt, page chain, every part, totals and caps, assignment), stopping as soon as running page totals exceed the receipt's, then commits by CAS on the fence record. Rejections are `CoordError::Rejected(VerifyError)`. Admission (winner, closed, fence) is checked before the costly verification and again at the commit. Accepting the existing winner again returns `newly_accepted: false`.
 - `seal_stage` needs a winner for every planned task, including empty ones; otherwise it returns `StageIncomplete { missing, examples }`. An existing outcome is endorsed only if it equals the seal rebuilt from the plan and the frozen winners. A different seal is `SealMismatch`; a closure tombstone is `StageClosed`.
 - `publish` verifies the seal reference (size, SHA-256), rebuilds the expected seal (plan digest and root checked against the execution and the coordinator) and commits from `Running` before the deadline. Re-publishing the same seal is idempotent.
-- `cancel` and `expire_deadline` decide by CAS on the execution record, fence every registered stage, and return only once the record says `fenced: true`. Repeating either completes an interrupted close. `expire_deadline` before the deadline is `DeadlineNotReached`.
+- `cancel` and `expire_deadline` follow the [two-phase contract](#closing-two-phase): decide by CAS on the execution record, fence every registered stage, and return only once the record says `fenced: true`. Repeating either completes an interrupted close. `expire_deadline` before the deadline is `DeadlineNotReached`.
+- While the execution is closing or terminal, `accept` and `seal_stage` return the task's or stage's decided outcome, closing it if it is still open.
 
 ### Consumer (`SealedInput`)
 
@@ -222,11 +243,23 @@ It preserves, and reports as `foreign`, unplanned tasks, nested roots, unknown t
   - recovered seals bound to the winners;
   - bounded reads;
   - `job:1`-style identifiers end to end.
+- `tests/close.rs` covers the two-phase close contract and the round-2 findings. The barrier tests pause the close's first CAS, its tombstone write, the accept's winner CAS and the seal's create:
+  - a paused seal and a fresh seal agree during closing, whichever lands first, and the landed seal is never publishable;
+  - an accept lands between the close decision and task close, then later calls return `NotWinner`, `TaskClosed` and `StageClosed`;
+  - expiry is observable as closing, and a retry completes an interrupted expiry;
+  - a late ambiguous grant spends exactly one fence, and one superseded before the call's reread is `Unresolved`;
+  - an over-long derived key leaves the stage unregistered and the execution closable;
+  - publish compares canonical seal bytes.
+
+  Six of these failed when run against `037f28a`. The paused-seal-lands-first case already held there and guards the contract. The superseded late grant was added after a mutation check: it fails when a failed retry clears the call's ambiguity, which is `037f28a`'s behaviour.
 - `tests/property.rs` runs 400 seeded random interleavings. Each has 1–3 tasks × 1–3 attempts × 1–3 concurrent invocations, duplicate deliveries, a superseder granting newer fences mid-flight, a garbage collector sweeping mid-flight with every lease expired, a racing publisher, and a cancel or deadline terminator. Random lost ACKs and failed requests are injected (~2,200 faults). A recorder logs every write in commit order. After each run the invariants are checked:
   - one winner per task, equal to every successful accept;
   - each winner finished writing;
   - at most one terminal kind, and it is the final state;
   - no winner, seal or publication committed after closing fenced;
+  - task records are monotone (fences never go back, grant ids are never reused across fences, winners and closures never change);
+  - once closed, every task is won or closed and the stage is decided;
+  - every reader gets only the partition it asked for;
   - GC never deleted a winner's object;
   - the seal names every planned task's winner and reads back as exactly the winners' (partition, task, sequence, payload);
   - all of the above again after a final GC.

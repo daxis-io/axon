@@ -558,6 +558,22 @@ impl Checker<'_> {
             // 3. Commit history: once closing committed `fenced`, no winner, seal or publication
             //    committed afterwards.
             self.check_history(&mut *stats);
+            // 3b. Fencing completeness: once closed, every task is won or closed and the stage
+            //     outcome is decided.
+            if execution.state.is_closed() {
+                for task in self.tasks {
+                    let record = c.task_record(EXEC, STAGE, task).await.unwrap();
+                    assert!(
+                        record.winner.is_some() || record.closed.is_some(),
+                        "seed {seed}: {task} left open after closing: {record:?}"
+                    );
+                }
+                let outcome = self.root.stage_seal(EXEC, STAGE).unwrap().object_key;
+                assert!(
+                    self.memory.peek(&outcome).is_some(),
+                    "seed {seed}: the stage is undecided after closing"
+                );
+            }
             // 4. Garbage collection in flight never deleted a winner's object.
             for w in winners.values() {
                 let prefix = self.root.attempt_prefix(&identity(w)).unwrap();
@@ -644,6 +660,42 @@ impl Checker<'_> {
                 .unwrap()
                 .state
         };
+        // Monotone task records: fences never decrease, a grant id is never reused for another
+        // fence, and a winner or a closure, once written, never changes or disappears.
+        let mut last: BTreeMap<&str, TaskFenceRecordV3> = BTreeMap::new();
+        for (k, b) in self.writes {
+            if !k.ends_with("/_fence.json") {
+                continue;
+            }
+            let record = TaskFenceRecordV3::from_json(std::str::from_utf8(b).unwrap()).unwrap();
+            if let Some(previous) = last.get(k.as_str()) {
+                assert!(
+                    record.fence >= previous.fence,
+                    "seed {seed}: fence went back on {k}"
+                );
+                if record.fence == previous.fence {
+                    assert_eq!(record.grant_id, previous.grant_id, "seed {seed}: {k}");
+                } else {
+                    assert_ne!(
+                        record.grant_id, previous.grant_id,
+                        "seed {seed}: reused grant"
+                    );
+                }
+                if previous.winner.is_some() {
+                    assert_eq!(
+                        record.winner, previous.winner,
+                        "seed {seed}: winner changed"
+                    );
+                }
+                if previous.closed.is_some() {
+                    assert_eq!(
+                        record.closed, previous.closed,
+                        "seed {seed}: closure changed"
+                    );
+                }
+            }
+            last.insert(k, record);
+        }
         let Some(fenced_at) = self.writes.iter().position(|(k, b)| {
             k == &execution_key
                 && matches!(
@@ -706,9 +758,15 @@ impl Checker<'_> {
             }
             let mut cursor = reader.parts();
             while let Some(part) = cursor.next().await.unwrap() {
+                // Every part a reader yields is in the partition it asked for.
+                assert_eq!(
+                    part.entry().partition,
+                    partition,
+                    "seed {seed}: a reader of partition {partition} got another partition"
+                );
                 let bytes = reader.read_part(&part, &LineInspector).await.unwrap();
                 all.push((
-                    part.entry().partition,
+                    partition,
                     part.task_id().to_string(),
                     part.entry().sequence,
                     payload(&bytes),

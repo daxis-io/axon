@@ -44,20 +44,12 @@ impl<'a> Commit<'a> {
         inspector: &'a dyn axon_object_commit::PartInspector,
         lease_ms: u64,
     ) -> Self {
-        // Unique among live coordinators: every fence grant is identified by it.
-        let instance_id = format!("harness-{}-{}", std::process::id(), now_ms());
+        // Unique among live coordinators on any host: every fence grant is identified by it.
+        let mut options =
+            CoordinatorOptions::new(axon_object_commit::native::random_instance_id());
+        options.lease_ms = lease_ms;
         Self {
-            inner: Coordinator::new(
-                store,
-                root,
-                clock,
-                inspector,
-                CoordinatorOptions {
-                    lease_ms,
-                    instance_id,
-                    ..CoordinatorOptions::default()
-                },
-            ),
+            inner: Coordinator::new(store, root, clock, inspector, options),
         }
     }
 
