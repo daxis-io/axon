@@ -1,7 +1,8 @@
 // Run from apps/axon-web against its production dist. Only the broker and private storage are fixtures.
-import { chromium, firefox, webkit, expect } from '@playwright/test';
+import { chromium, firefox, webkit } from '@playwright/test';
 import { preview } from 'vite';
-import { execFileSync } from 'node:child_process';
+import { verifyRenewal } from './staging-evidence.mjs';
+import { exerciseEditor } from './editor-flow.mjs';
 import { createHash } from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
 import { readFileSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
@@ -181,202 +182,18 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
       403,
     );
     control.records.length = 0;
-    const page = await ctx.newPage();
-    const errors = [];
-    page.on('pageerror', (e) => errors.push(e.name));
-    const oracle = (version) =>
-      storage.oracle.cases.find((c) => c.selection === 'Version' && c.version === version);
-    async function connect(version) {
-      if (version === 7) {
-        await page.goto(base + '/connect');
-        await page.getByRole('button', { name: 'Unity Catalog', exact: true }).click();
-      } else {
-        // Reconnect inside the same mounted editor with the v7 result still visible.
-        await expect.poll(() => page.locator('table.grid tbody tr').count()).toBe(1);
-        await page.locator('.conn-pill').click({ position: { x: 12, y: 12 } });
-        await page.getByRole('button', { name: 'Connect new source' }).click();
-        await page.getByRole('radio', { name: /Unity Catalog/ }).click();
-        await page.getByRole('button', { name: 'Continue' }).click();
-      }
-      await page.getByLabel('Table name', { exact: true }).fill(fullName);
-      await page.getByLabel('Snapshot version', { exact: true }).fill(String(version));
-      await page.getByRole('button', { name: 'Test connection' }).click();
-      await expect(page.getByRole('dialog')).toContainText('source check passed', {
-        timeout: 30000,
-      });
-      await page.getByRole('button', { name: /Discover tables/ }).click();
-      await page.getByRole('button', { name: /Connect catalog/ }).click();
-      await expect(page.getByRole('dialog')).toHaveCount(0);
-      const catalog = await page.evaluate(() =>
-        JSON.parse(localStorage.getItem('axon.connect.catalogs.v1')).find(
-          (c) => c.kind === 'unity_catalog',
-        ),
-      );
-      const metadata = catalog.schemas[0].tables[0].catalogMetadataJson;
-      assert.deepEqual(
-        metadata.columns.map((c) => [c.name, c.type, c.nullable]),
-        oracle(version).logical_schema.map(([name, type]) => [name, type, true]),
-      );
-      assert.equal(Number(metadata.latestSnapshotVersion), version);
-      assert(!JSON.stringify(catalog).includes('grantId'));
-      if (version === 6) {
-        await expect(page.locator('.snap-pill')).toHaveText('pinned v6');
-        await expect.poll(() => page.locator('table.grid tbody tr').count()).toBe(0);
-        return metadata;
-      }
-      await page.getByRole('button', { name: 'Back to workspace', exact: true }).last().click();
-      await page.locator('.conn-pill').click({ position: { x: 12, y: 12 } });
-      const panel = page.getByRole('dialog', { name: 'Connected catalogs' });
-      const expand = panel.getByRole('button', { name: 'Expand workspace', exact: true });
-      if (await expand.count()) await expand.click();
-      await panel.getByRole('button', { name: 'Activate workspace analytics orders' }).click();
-      await expect(page.locator('.queryref-bar .qref')).toContainText('orders');
-      await expect(page.locator('.snap-pill')).toHaveText('pinned v' + version);
-      return metadata;
-    }
-    const metadata = await connect(7);
-    const query = 'SELECT id, value FROM orders WHERE id >= 4 ORDER BY id';
-    const rows = page.locator('table.grid tbody tr');
-    const tabs = (text) => page.locator('.res-tab', { hasText: text });
-    const observations = {};
     const phaseNames = ['connect', 'approved', 'denied', 'recovery', 'before-connect', 'before'];
-    for (const phase of ['approved', 'denied', 'recovery', 'before']) {
-      const version = phase === 'before' ? 6 : 7;
-      if (phase === 'before') {
-        control.phase = 'before-connect';
-        const stale = await page.evaluateHandle(() => {
-          let staleRows = 0;
-          const observer = new MutationObserver(() => {
-            if (document.querySelector('.snap-pill')?.textContent?.trim() === 'pinned v6')
-              staleRows += document.querySelectorAll('table.grid tbody tr').length;
-          });
-          observer.observe(document.body, { subtree: true, childList: true, characterData: true });
-          return () => {
-            observer.disconnect();
-            return staleRows;
-          };
-        });
-        await connect(version);
-        observations.reconnect = { staleRows: await stale.evaluate((finish) => finish()) };
-        assert.equal(observations.reconnect.staleRows, 0);
-        await stale.dispose();
-      }
-      control.phase = phase;
-      const sql = phase === 'recovery' ? 'SELECT value FROM orders WHERE id = 5' : query;
-      const expectedRows = oracle(version)
-        .expected_rows.filter(([id]) => Number(id) >= 4)
-        .filter(([id]) => phase !== 'recovery' || Number(id) === 5)
-        .map((row) => (phase === 'recovery' ? [row[1]] : row));
-      await page.locator('.code-input').fill(sql);
-      if (phase === 'denied')
-        await page.evaluate(() => {
-          window.publishedRows = 0;
-          window.publicationObserver = new MutationObserver((changes) => {
-            for (const change of changes)
-              for (const node of change.addedNodes)
-                if (node instanceof Element)
-                  window.publishedRows +=
-                    Number(node.matches('table.grid tbody tr')) +
-                    node.querySelectorAll('table.grid tbody tr').length;
-          });
-          window.publicationObserver.observe(document.body, { childList: true, subtree: true });
-        });
-      // One Playwright handle observes only the next private Run worker. No app hook,
-      // extra query, or global containing the result bytes is needed.
-      const capture = await page.evaluateHandle((path) => {
-        const messages = [];
-        const NativeWorker = window.Worker;
-        window.Worker = class extends NativeWorker {
-          constructor(url, options) {
-            super(url, options);
-            if (new URL(url, location.href).href !== new URL(path, location.origin).href) return;
-            window.Worker = NativeWorker;
-            this.addEventListener('message', ({ data }) => {
-              if (data.bytes instanceof Uint8Array)
-                messages.push(data.bytes.length <= 65536 ? Array.from(data.bytes) : null);
-            });
-          }
-        };
-        return messages;
-      }, '/assets/' + workerAsset[0]);
-      await page.locator('.btn.primary', { hasText: 'Run' }).click();
-      if (phase === 'denied') {
-        await expect(page.locator('.res-meta')).toContainText('failed', { timeout: 30000 });
-        await expect.poll(() => rows.count()).toBe(0);
-        const published = await page.evaluate(() => {
-          window.publicationObserver.disconnect();
-          return window.publishedRows;
-        });
-        assert.equal(published, 0);
-        assert.equal((await capture.jsonValue()).length, 0);
-        observations.denied = { publishedRows: published, ipcMessages: 0 };
-        await tabs('History').click();
-        await expect(page.locator('.history-row.error')).toHaveCount(1);
-        await tabs('Results').click();
-      } else {
-        await expect(page.locator('.res-meta')).toContainText(/failed|rejected|browser · wasm/i, {
-          timeout: 30000,
-        });
-        if (!/browser · wasm/i.test(await page.locator('.res-meta').innerText()))
-          throw new Error('Private Run did not complete in the browser');
-        await expect.poll(() => rows.count()).toBe(expectedRows.length);
-        const expectedColumns = oracle(version).expected_columns.filter(
-          (_, i) => phase !== 'recovery' || i === 1,
-        );
-        const gridHeaders = await page.locator('table.grid thead th').evaluateAll((cells) =>
-          cells.slice(1).map((cell) => ({
-            name: cell.firstChild.textContent,
-            type: cell.querySelector('.type').textContent,
-          })),
-        );
-        assert.deepEqual(
-          gridHeaders,
-          expectedColumns.map((name) => {
-            const [, logical] = oracle(version).logical_schema.find(([n]) => n === name);
-            return { name, type: { long: 'integer', string: 'string' }[logical] };
-          }),
-        );
-        const actualRows = await rows.evaluateAll((nodes) =>
-          nodes.map((node) =>
-            [...node.querySelectorAll('td')].slice(1).map((cell) => cell.textContent),
-          ),
-        );
-        assert(
-          JSON.stringify(actualRows) === JSON.stringify(expectedRows),
-          'Grid differs from pinned oracle',
-        );
-        const captured = await capture.jsonValue();
-        assert(
-          captured.length === 1 && Array.isArray(captured[0]),
-          'Expected one bounded Run IPC message',
-        );
-        const ipc = JSON.parse(
-          execFileSync('uv', ['run', '--python', '3.11', 'tests/private-delta/check_ipc.py'], {
-            input: JSON.stringify({
-              version,
-              phase,
-              ipc: Buffer.from(captured[0]).toString('base64'),
-            }),
-            encoding: 'utf8',
-          }),
-        );
-        await tabs('Plan').click();
-        await expect(page.locator('.plan-tree')).toHaveText(
-          'deltalake_core::delta_datafusion::table_provider::next::DeltaScan · snapshot v' +
-            version,
-        );
-        observations[phase] = {
-          sql,
-          gridHeaders,
-          ipc,
-          gridRowsMatched: actualRows.length,
-          plan: await page.locator('.plan-tree').innerText(),
-        };
-        await tabs('Results').click();
-      }
-      await capture.dispose();
-    }
-    assert.deepEqual(errors, []);
+    const { metadata, observations } = await exerciseEditor({
+      page: await ctx.newPage(),
+      base,
+      fullName,
+      fixtureOracle: storage.oracle,
+      workerPath: '/assets/' + workerAsset[0],
+      phases: ['approved', 'denied', 'recovery', 'before'],
+      setPhase: (phase) => {
+        control.phase = phase;
+      },
+    });
     const records = control.records;
     for (const phase of phaseNames) {
       const ops = records.filter((r) => r.phase === phase);
@@ -427,34 +244,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
               r.storageRequests.some((s) => s.encodedPath.includes('test%25file%25prefix')),
           ),
         );
-      if (phase === 'approved' || phase === 'denied') {
-        const expired = ops.findIndex((r) => r.action === 'range' && r.status === 403);
-        assert(
-          expired > 0 &&
-            ops
-              .slice(0, expired)
-              .some(
-                (r) =>
-                  r.action === 'range' && !r.path.startsWith('_delta_log/') && r.status === 206,
-              ),
-        );
-        assert.equal(ops.filter((r) => r.action === 'plan' && r.generation === 2).length, 1);
-        assert.equal(
-          ops.find((r) => r.action === 'plan' && r.generation === 2).status,
-          phase === 'approved' ? 200 : 403,
-        );
-        if (phase === 'approved')
-          assert(
-            ops.some(
-              (r) =>
-                r.generation === 2 &&
-                r.path === ops[expired].path &&
-                r.start === ops[expired].start &&
-                r.end === ops[expired].end &&
-                r.status === 206,
-            ),
-          );
-      }
+      if (phase === 'approved' || phase === 'denied') verifyRenewal(ops, phase);
     }
     const wire = resources.find(
       (r) => r.asset.endsWith(moduleAsset) && r.bytes === compressed.length,

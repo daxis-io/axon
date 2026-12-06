@@ -54,6 +54,8 @@ export async function privateFixture() {
         phase,
         action,
         status,
+        requestId: id,
+        ...(data?.code === 'grant_expired' && { code: 'grant_expired' }),
         generation,
         scope,
         listedCommits,

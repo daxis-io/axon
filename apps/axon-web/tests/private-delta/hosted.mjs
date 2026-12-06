@@ -1,0 +1,304 @@
+import { chromium, firefox, webkit } from '@playwright/test';
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { resolve, join } from 'node:path';
+import assert from 'node:assert/strict';
+import { FACADE_MODULE } from '../../src/services/facade-assets.ts';
+import { phaseEvidence, stagingCommand } from './staging-evidence.mjs';
+import { exerciseEditor } from './editor-flow.mjs';
+import {
+  targetOrigin,
+  verifyBuild,
+  originRequest,
+  readSession,
+  originProxy,
+  browserProxyOptions,
+  validationHost,
+} from './hosted-origin.mjs';
+
+const fixtureRevision = '8d52f15dfd303e1dec500afc5fd4d3cc29d414e2';
+const engines = { chromium, firefox, webkit };
+let stage = 'configuration';
+
+async function deploymentCookies(base, bypass) {
+  if (!bypass) return [];
+  // Vercel sets the cookie on a redirect. Never follow it with the bypass header.
+  const { status, headers } = await originRequest(base, '/', { bypass, setBypassCookie: true });
+  assert(
+    status >= 300 &&
+      status < 400 &&
+      headers.location &&
+      new URL(headers.location, base).origin === base,
+  );
+  const cookies = headers['set-cookie'];
+  assert(cookies?.length);
+  return cookies.map((line) => {
+    const pair = line.split(';', 1)[0];
+    const split = pair.indexOf('=');
+    assert(split > 0);
+    return {
+      name: pair.slice(0, split),
+      value: pair.slice(split + 1),
+      url: base,
+      httpOnly: true,
+      secure: true,
+      sameSite: 'Strict',
+    };
+  });
+}
+
+function observeModules(page, base, workerPath, currentPhase) {
+  const timings = [];
+  const responses = [];
+  page.context().on('response', (response) => {
+    if (response.url() !== base + FACADE_MODULE) return;
+    const headers = response.headers();
+    responses.push({
+      phase: currentPhase(),
+      status: response.status(),
+      brotli: headers['content-encoding'] === 'br',
+      cdnCache: ['HIT', 'MISS', 'BYPASS', 'STALE', 'REVALIDATED'].includes(
+        headers['x-vercel-cache'],
+      )
+        ? headers['x-vercel-cache']
+        : null,
+    });
+  });
+  page.on('worker', (worker) => {
+    if (worker.url() !== base + workerPath) return;
+    const phase = currentPhase();
+    timings.push(
+      worker
+        .evaluate(
+          (moduleUrl) =>
+            new Promise((resolve) => {
+              const observer = new PerformanceObserver((list) => {
+                const entry = list.getEntries().find((e) => e.name === moduleUrl);
+                if (!entry) return;
+                observer.disconnect();
+                resolve({
+                  transferSize: entry.transferSize,
+                  encodedBodySize: entry.encodedBodySize,
+                  decodedBodySize: entry.decodedBodySize,
+                  durationMs: entry.duration,
+                  deliveryType: entry.deliveryType === 'cache' ? 'cache' : null,
+                });
+              });
+              observer.observe({ type: 'resource', buffered: true });
+            }),
+          base + FACADE_MODULE,
+        )
+        .then(
+          (timing) => ({ phase, timing }),
+          () => ({ phase, timing: null }),
+        ),
+    );
+  });
+  return async () => ({ responses, workers: await Promise.all(timings) });
+}
+
+async function main() {
+  assert(
+    !process.env.DEBUG &&
+      !process.env.PWDEBUG &&
+      !process.env.NODE_DEBUG &&
+      !process.env.SSLKEYLOGFILE,
+  );
+  const base = targetOrigin(process.env.PLAYWRIGHT_BASE_URL);
+  const local = new URL(base).hostname === validationHost;
+  const mode = local ? 'loopback-runner-validation' : 'hosted-origin';
+  const fullName = process.env.AXON_PRIVATE_TABLE;
+  assert(/^[a-z_]\w*\.[a-z_]\w*\.[a-z_]\w*$/i.test(fullName));
+  const names = process.argv.slice(2);
+  assert(names.length <= 1 && names.every((name) => Object.hasOwn(engines, name)));
+  const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
+  const outer = process.env.AXON_DEPLOYMENT_COOKIE_FILE
+    ? readSession(process.env.AXON_DEPLOYMENT_COOKIE_FILE, base)
+    : [];
+  const cookieHeader = (cookies) => cookies.map(({ name, value }) => name + '=' + value).join('; ');
+  const protection = { bypass, cookie: cookieHeader(outer) };
+  const control = process.env.AXON_PRIVATE_CONTROL;
+  stage = 'served build identity (before project session)';
+  const identity = await verifyBuild(base, protection, (path) => {
+    stage = 'served build identity (before project session) ' + path;
+  });
+  const body = { fullName, snapshotVersion: 7 };
+  stage = 'anonymous broker denial';
+  const planPath = '/v1/catalog/read-access-plan';
+  const anonymous = await originRequest(base, planPath, { ...protection, body });
+  assert([401, 403].includes(anonymous.status));
+  stage = 'origin-bound session file';
+  const session = readSession(process.env.AXON_PRIVATE_SESSION_FILE, base);
+  stage = 'authenticated broker authority';
+  const plan = await originRequest(base, planPath, {
+    bypass,
+    body,
+    cookie: cookieHeader([...outer, ...session]),
+  });
+  assert(plan.status === 200 && plan.headers['x-axon-snapshot-version'] === '7');
+  const grant = JSON.parse(plan.bytes);
+  assert(
+    grant.fullName === fullName &&
+      grant.plan_type === 'brokered_delta' &&
+      (['unity_catalog', 'delta_sharing'].includes(grant.policyAuthority.authority) ||
+        (local && grant.policyAuthority.authority === 'mock_broker')),
+  );
+  stage = 'deployment protection cookie';
+  const cookies = [...outer, ...(await deploymentCookies(base, bypass)), ...session];
+  const fixtureOracle = JSON.parse(
+    execFileSync('git', [
+      'show',
+      fixtureRevision +
+        ':apps/axon-web/tests/fixtures/canonical-checkpoint-v2-parquet-sidecar-tail/independent-oracle.json',
+    ]),
+  );
+  const output = resolve(process.env.AXON_RECEIPTS ?? '../../.proof/editor-private/hosted');
+  mkdirSync(output, { recursive: true });
+  const directory = mkdtempSync(join(output, mode + '-'));
+  stage = 'staging control capabilities';
+  const renewal = control
+    ? stagingCommand(control, { action: 'capabilities', origin: base, fullName }).renewal
+    : false;
+  assert(typeof renewal === 'boolean');
+  const proxy = await originProxy(base);
+  try {
+    for (const name of names.length ? names : Object.keys(engines)) {
+      stage = name + ' launch';
+      const browser = await engines[name].launch(browserProxyOptions(name, proxy));
+      try {
+        const probe = await browser.newPage({ ignoreHTTPSErrors: local, serviceWorkers: 'block' });
+        stage = name + ' origin confinement';
+        const before = proxy.admitted();
+        // Protected hosts can return 401 or redirect to SSO. Only a tunnel to our host may open.
+        await probe
+          .goto(base + '/axon-runtime-build.json', { waitUntil: 'commit', timeout: 10000 })
+          .catch(() => {});
+        assert(proxy.admitted() > before);
+        await probe.close();
+        const ctx = await browser.newContext({
+          ignoreHTTPSErrors: local,
+          serviceWorkers: 'block',
+          viewport: { width: 1600, height: 1000 },
+        });
+        const page = await ctx.newPage();
+
+        await ctx.addCookies(cookies);
+        let phase = 'connect';
+        let startedAtMs = Date.now();
+        const layers = {};
+        if (control) {
+          await page.addInitScript((table) => {
+            window.privateGateRequests = [];
+            const send = Worker.prototype.postMessage;
+            Worker.prototype.postMessage = function (message, ...args) {
+              if (message?.fullName === table && typeof message.requestId === 'string')
+                window.privateGateRequests.push(message.requestId);
+              return send.call(this, message, ...args);
+            };
+          }, fullName);
+        }
+        async function finishPhase() {
+          if (!control) return;
+          stage = name + ' ' + phase + ' evidence';
+          const requestIds = await page.evaluate(() => window.privateGateRequests.splice(0));
+          const input = {
+            action: 'collect',
+            origin: base,
+            fullName,
+            phase,
+            browser: name,
+            snapshotVersion: phase.startsWith('before') ? 6 : 7,
+            requestIds,
+            startedAtMs,
+            endedAtMs: Date.now(),
+          };
+          layers[phase] = {
+            ...phaseEvidence(input, stagingCommand(control, input)),
+            correlationSha256: createHash('sha256')
+              .update(JSON.stringify(requestIds))
+              .digest('hex'),
+            startedAtMs,
+            endedAtMs: input.endedAtMs,
+          };
+        }
+        stage = name + ' ' + phase;
+        const moduleEvidence = observeModules(page, base, identity.workerPath, () => phase);
+        const { observations } = await exerciseEditor({
+          page,
+          base,
+          fullName,
+          fixtureOracle,
+          workerPath: identity.workerPath,
+          phases: renewal ? ['approved', 'denied', 'recovery', 'before'] : ['v7', 'before'],
+          setPhase: async (next) => {
+            await finishPhase();
+            phase = next;
+            stage = name + ' ' + phase;
+            if (renewal && (phase === 'approved' || phase === 'denied'))
+              stagingCommand(control, {
+                action: 'arm',
+                origin: base,
+                fullName,
+                phase,
+                browser: name,
+                snapshotVersion: 7,
+              });
+            startedAtMs = Date.now();
+          },
+        });
+        await finishPhase();
+        await page.close();
+        // Only independently verified schema, counts and hashes leave this process.
+        const receipt = {
+          mode,
+          origin: base,
+          browser: name,
+          browserVersion: browser.version(),
+          identity,
+          fixtureRevision,
+          anonymousBrokerStatus: anonymous.status,
+          authority: grant.policyAuthority.authority,
+          exactReads: [
+            [7, observations.approved ?? observations.v7],
+            [6, observations.before],
+          ].map(([version, run]) => ({
+            version,
+            plan: run.plan,
+            ipc: run.ipc,
+            gridRowsMatched: run.gridRowsMatched,
+          })),
+          reconnect: observations.reconnect,
+          module: await moduleEvidence(),
+          compilationTiming: 'unavailable: bindgen exposes no isolated compilation interval',
+          renewalApproveDeny: renewal
+            ? {
+                approvedExactRetry: true,
+                denied: observations.denied,
+                deniedHistoryFailures: 1,
+                recoveryIpc: observations.recovery.ipc,
+              }
+            : 'unavailable: requires controlled staging expiry and broker evidence',
+          perLayerCosts: control
+            ? layers
+            : 'unavailable: requires correlated broker, storage and CDN measurements',
+        };
+        writeFileSync(join(directory, name + '.json'), JSON.stringify(receipt, null, 2) + '\n', {
+          mode: 0o600,
+          flag: 'wx',
+        });
+        console.log(mode, name, 'v7/v6 editor and IPC passed;', join(directory, name + '.json'));
+      } finally {
+        await browser.close();
+      }
+    }
+  } finally {
+    proxy.close();
+  }
+}
+
+main().catch(() => {
+  // Playwright errors can contain cookies, grant URLs, rows or DOM content.
+  console.error('Private editor gate failed at ' + stage);
+  process.exitCode = 1;
+});

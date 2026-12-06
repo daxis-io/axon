@@ -140,3 +140,53 @@ npm run test:browser:production-bundle
 ```
 
 The default output directory is `.proof/editor-private/` at the repository root. Set `AXON_RECEIPTS` to select another directory. The production-bundle command covers the default reader in each browser and the existing deployment-bypass control in Chromium. The staged deployment workflow retains its previous Chromium scope. The private-data gate uses only the loopback broker and ephemeral storage and runs separately from deployment.
+
+## Run against a signed-in staging origin
+
+The hosted command drives the production Connect and Run controls at an operator-supplied origin. It starts no preview, broker or storage. Run one browser from `apps/axon-web` with Node 25, the locked Playwright installation, `uv`/PyArrow and the #148 Git object available. Omit the browser argument to run Chromium, Firefox and WebKit serially.
+
+```sh
+cd apps/axon-web
+PLAYWRIGHT_BASE_URL=https://staging.example.org \
+AXON_PRIVATE_TABLE=project.analytics.orders \
+AXON_PRIVATE_SESSION_FILE=/secure/staging/project-session.json \
+npm run test:browser:private-delta:hosted -- chromium
+```
+
+### Inputs for the staging owner
+
+1. Serve the immutable #175 **enabled dist**, clean source `f4b6516a33259a9b1806e24607df16cfaac8fbd6`, manifest SHA-256 `ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a`. The runner obtains its expected manifest from the checked-in receipt archive. Before reading the project session it fetches the runtime manifest, both HTML routes and every file under `assets/`. Each response must match the recorded bytes. Serve the candidate `/assets/delta-facade-26909a99f44e0a05.wasm.br` as `application/wasm` with `Content-Encoding: br`. Its 5,198,389-byte wire body hashes to `28ace3d8e80daa22d52897d9c0c4a94606ac1005039eff704ab3e58c3f4c19a1`. The decoded module hashes to `26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a`. The companion JS hashes to `5249bb0160596b07ac57103466f879167b3b96f62e0d3ef6befaf87ecf39a651`.
+2. Supply the bare HTTPS origin and the three-part name of a read-only private copy of the #148 checkpoint/sidecar fixture at `8d52f15dfd303e1dec500afc5fd4d3cc29d414e2`, with the genuine v6 removal and v7 restoration. Route discovery and grant-bound object requests to the same-origin service described above. A plan request without the project session must return 401 or 403. Staging must return a confirmed Unity Catalog or Delta Sharing authority.
+3. Supply a short-lived, dedicated, signed-in **project** session as a regular JSON file owned by the runner user, mode 0600. Deliver credentials privately. Use this shape with an exact origin match. The runner installs only the name/value pairs as host-scoped, secure, HttpOnly cookies in a fresh context.
+
+   ```json
+   {"origin":"https://staging.example.org","cookies":[{"name":"project_session","value":"<short-lived value>"}]}
+   ```
+
+4. If static assets also require deployment protection, supply a separate outer-access cookie file of the same format via `AXON_DEPLOYMENT_COOKIE_FILE`, or provide `VERCEL_AUTOMATION_BYPASS_SECRET` in the runner environment for Vercel protection. Outer access must permit build inspection and leave the private broker closed without the project session. Vercel's header is used for direct same-origin probes and exchanged for a browser cookie without following the redirect. Browser traffic uses an exact-host-and-port TLS tunnel allowlist so workers retain the native HTTP cache. [Vercel automation bypass](https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/protection-bypass-automation)
+5. For controlled renewal or service measurements, supply the **absolute executable path** of the staging owner's adapter in `AXON_PRIVATE_CONTROL`. The runner works without an adapter and marks these gates unavailable.
+
+### Control and evidence contract
+
+The executable reads one JSON object on stdin per invocation. All calls include `origin` and `fullName`. It has 30 seconds to act or return evidence. A nonzero exit fails the run. The runner captures both output streams and writes only allowlisted fields to receipts. The adapter obtains its own staging control and log access.
+
+| Action | Additional inputs | Required behavior/output |
+| --- | --- | --- |
+| `capabilities` | None | Return `{"renewal":true}` for real, session-scoped expiry/approve/deny controls. Return `{"renewal":false}` for measurements alone. |
+| `arm` | `browser`, `snapshotVersion:7`, `phase` equal to `approved` or `denied` | Apply a one-shot control to this session's next Run. Allow one successful data range, expire the grant during a later range, then approve or deny the renewal. Clear the control after use and bound its lifetime if the Run never starts. Exit successfully once armed. |
+| `collect` | `browser`, `phase`, `snapshotVersion`, `requestIds`, `startedAtMs`, `endedAtMs` | Return observed `requestIds`, ordered broker `operations` for the renewal phases, and optional `layers`. IDs come from the actual browser worker's open command and match the broker's `x-daxis-request-id`. Times are Unix epoch milliseconds. |
+
+With renewal enabled the phases are `connect`, `approved`, `denied`, `recovery`, `before-connect` and `before`. Without renewal the two Runs are `v7` and `before` (v6). For either renewal phase return ordered operations for exactly the Run's execution. Each operation has `requestId`, `snapshotVersion`, `action` (`plan` or `range`), HTTP `status` and grant `generation` (1 initially, 2 on renewal). Ranges also carry `path`, integer `start`, exclusive `end`, and the broker error `code` on expiry. A consistent non-secret path digest is acceptable for data objects. Retain the `_delta_log/` prefix for log objects so a metadata read cannot stand in for a data read. The gate checks typed expiry after a successful data range, a single renewal decision and the exact generation-2 retry on approval. Denial must fail the actual Run with one history error, zero IPC and zero published rows. A different authorized Run must then recover.
+
+For each available layer (`broker`, `storage`, `cdn`), return `{"requests":N,"requestBodyBytes":N,"responseBodyBytes":N}` under `layers`. Use real correlated service logs for the dedicated session and phase. Count HTTP body bytes separately for each hop. Exclude fixture setup, preflight, the access probes, control calls and other sessions. Omit a layer when any of its counters or correlation is unavailable. A null receipt entry means unmeasured. The adapter is the trust boundary for service telemetry. The browser independently checks the v7 and v6 DeltaScan plans, the displayed schema/rows and the clicked Run's IPC against PyArrow.
+
+Receipts go in a fresh subdirectory beneath `.proof/editor-private/hosted/`, or `AXON_RECEIPTS`. Worker Resource Timing entries record transfer, encoded and decoded sizes and resource duration where exposed. A positive decoded size with zero transfer can show cache reuse. An all-zero size tuple cannot establish a cache hit. HTTP status, Brotli and recognized CDN cache headers are recorded when the browser exposes them. The pinned bindgen build exposes no separate compilation interval. Overall resource or Run duration cannot supply it.
+
+### Validate the runner using the retained dist
+
+```sh
+cd apps/axon-web
+UV_OFFLINE=1 node tests/private-delta/hosted-validation.mjs chromium
+```
+
+This deterministic command uses the existing loopback MinIO fixture, a simulated outer protection cookie and the production dist. It checks mismatched-artifact rejection before project access, origin confinement, v7/v6 IPC, expiry and denied recovery. Omit `chromium` for all three engines. Its receipts are labelled `loopback-runner-validation` and the command prints their temporary directory. For the original six-phase local qualification use `npm run test:browser:private-delta -- chromium`.

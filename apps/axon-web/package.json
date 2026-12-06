@@ -34,6 +34,7 @@
     "test:browser": "npm run test:e2e",
     "test:browser:editor-smoke": "playwright test --config=playwright.editor-smoke.config.ts",
     "test:browser:private-delta": "node tests/private-delta/editor.mjs",
+    "test:browser:private-delta:hosted": "node tests/private-delta/hosted.mjs",
     "test:browser:production-bundle": "playwright test --config=playwright.production-bundle.config.ts",
     "test:browser:public-gcs-live": "playwright test --config=playwright.public-gcs-live.config.ts",
     "test:browser:public-s3-live": "playwright test --config=playwright.public-s3-live.config.ts",
