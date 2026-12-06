@@ -2,6 +2,7 @@
 // against the configured fixture, opens the table once, and runs SQL through the
 // SDK. Translates worker events + the success envelope into UI-shaped types.
 
+import { BrowserAccessClass } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 import { clone, create, equals } from '@bufbuild/protobuf';
 import { timestampMs } from '@bufbuild/protobuf/wkt';
 import init, { resolve_delta_snapshot_from_manifest } from '../wasm/axon_web_wasm.js';
@@ -2080,6 +2081,17 @@ export async function runQuery(
             validatedInput.request.binding.case === 'browserRead'
               ? validatedInput.request.binding.value
               : undefined;
+          if (browserRead?.accessClass === BrowserAccessClass.SESSION_PROXY) {
+            const { runBrokeredQuery } = await import('./brokered-query.ts');
+            const result = await runBrokeredQuery(
+              browserRead,
+              query,
+              validatedInput.table.name,
+              deadlineSignal ? AbortSignal.any([signal, deadlineSignal]) : signal,
+            );
+            resultPageOrder = result.result_page;
+            return completedExecuteResponse(validatedInput, result, result.response.metrics, 1n);
+          }
           const requestId = executionRequestId(executionId);
           const execution = await runCancelableQueryStages({
             signal,

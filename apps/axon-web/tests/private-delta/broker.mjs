@@ -1,0 +1,146 @@
+import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
+import { once } from 'node:events';
+import assert from 'node:assert/strict';
+export const fullName = 'project.analytics.orders';
+export async function privateFixture() {
+  const child = spawn('uv', ['run', '--python', '3.11', 'tests/private-delta/minio.py'], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+  });
+  const exited = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const first = await lines.next();
+  if (first.done) throw new Error('MinIO fixture could not start.');
+  const storage = JSON.parse(first.value);
+  async function store(op, path, params = {}) {
+    child.stdin.write(JSON.stringify({ op, path, ...params }) + '\n');
+    const line = await lines.next();
+    if (line.done) throw new Error('MinIO fixture stopped.');
+    const result = JSON.parse(line.value);
+    if (result.error) throw new Error('MinIO operation failed: ' + result.error);
+    return result;
+  }
+  const session = randomUUID();
+  const grants = new Map();
+  const seen = new Map();
+  const records = [];
+  const control = { phase: 'connect', session, records };
+  async function handle(req, res, next) {
+    const url = new URL(req.url, 'https://127.0.0.1');
+    const isPlan = url.pathname === '/v1/catalog/read-access-plan';
+    const isObject = url.pathname.startsWith('/object-grants/');
+    if (!isPlan && !isObject) return next();
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const request = Buffer.concat(chunks);
+    const body = request.length ? JSON.parse(request.toString()) : {};
+    const action = isPlan ? 'plan' : url.pathname.split('/').pop();
+    const path = body.path ?? url.searchParams.get('path');
+    const { phase } = control;
+    const id = req.headers['x-daxis-request-id'];
+    let generation, storageRequests;
+    function reply(status, data, headers = {}) {
+      const bytes = Buffer.isBuffer(data) ? data : Buffer.from(JSON.stringify(data));
+      records.push({
+        phase,
+        action,
+        status,
+        generation,
+        path,
+        storageRequests,
+        snapshotVersion: seen.get(id),
+        requestBytes: request.length,
+        bodyBytes: bytes.length,
+        ...(action === 'range'
+          ? {
+              start: Number(url.searchParams.get('start')),
+              end: Number(url.searchParams.get('end')),
+            }
+          : {}),
+      });
+      res.writeHead(status, {
+        'content-type': 'application/json',
+        'cache-control': 'no-store',
+        ...headers,
+      });
+      res.end(bytes);
+    }
+    if (req.headers.cookie !== 'private_session=' + session)
+      return reply(401, { code: 'session_required' });
+
+    if (isPlan) {
+      if (body.fullName !== fullName || !id) return reply(403, { code: 'blocked' });
+      const renewal = seen.has(id);
+      const version = body.snapshotVersion;
+      if ((version !== 6 && version !== 7) || (renewal && seen.get(id) !== version))
+        return reply(403, { code: 'blocked' });
+      seen.set(id, version);
+      generation = renewal ? 2 : 1;
+      if (renewal && phase === 'denied') return reply(403, { code: 'blocked' });
+      const grantId = randomUUID();
+      const expiresAtEpochMs =
+        Date.now() + (!renewal && ['approved', 'denied'].includes(phase) ? 4500 : 60000);
+      grants.set(grantId, { id, generation, expiresAtEpochMs, started: false });
+      return reply(
+        200,
+        {
+          plan_type: 'brokered_delta',
+          fullName,
+          tableId: 'tbl-orders',
+          tableRoot: 's3://axon-private-project/orders',
+          grantId,
+          expiresAtEpochMs,
+          deltaAccessMode: 'delta_log',
+          policyAuthority: { authority: 'mock_broker', directExternalEngineRead: 'confirmed' },
+          objectAccess: {
+            list: true,
+            head: true,
+            get: true,
+            rangeGet: true,
+            batchSign: false,
+            proxyRange: true,
+          },
+        },
+        { 'x-axon-snapshot-version': String(version) },
+      );
+    }
+    const grant = grants.get(url.pathname.split('/')[2]);
+    if (!grant || grant.id !== id) return reply(403, { code: 'blocked' });
+    generation = grant.generation;
+    const dataRange = action === 'range' && path && !path.startsWith('_delta_log/');
+    if (dataRange && grant.started && generation === 1 && ['approved', 'denied'].includes(phase)) {
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.max(0, grant.expiresAtEpochMs - Date.now() + 5)),
+      );
+    }
+    if (Date.now() >= grant.expiresAtEpochMs) return reply(403, { code: 'grant_expired' });
+    if ((action === 'list' && body.prefix === '_delta_log/') || action === 'head') {
+      const result = await store(action, action === 'list' ? body.prefix : path);
+      storageRequests = result.storageRequests;
+      delete result.storageRequests;
+      return reply(200, result);
+    }
+    if (action !== 'range') return reply(400, { code: 'invalid_request' });
+    const start = Number(url.searchParams.get('start')),
+      end = Number(url.searchParams.get('end'));
+    const result = await store('range', path, { start, end });
+    storageRequests = result.storageRequests;
+    if (dataRange) grant.started = true;
+    return reply(206, Buffer.from(result.bytes, 'base64'), {
+      'content-type': 'application/octet-stream',
+      'content-range': result.range,
+      etag: result.etag,
+    });
+  }
+  return {
+    control,
+    handle,
+    storage,
+    async close() {
+      child.stdin.end();
+      const [code] = await exited;
+      assert.equal(code, 0);
+    },
+  };
+}

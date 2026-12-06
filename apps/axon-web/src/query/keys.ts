@@ -1,5 +1,6 @@
 import {
   LOCAL_DELTA_PROVIDER_NAMESPACE,
+  brokeredCanonicalTable,
   localDeltaConnectionId,
 } from '../services/canonical-table-identity.ts';
 import {
@@ -24,7 +25,7 @@ function catalogRootKey() {
 type CatalogCanonicalIdentity = Readonly<{
   providerNamespace: string;
   connectionId: string;
-  authority: 'fixture' | 'non-session';
+  authority: 'fixture' | 'non-session' | 'session';
   identityArm: 'canonicalLocator' | 'providerObjectId';
   identityValue: string;
 }>;
@@ -50,6 +51,16 @@ function catalogCanonicalIdentity(source: QueryTableSource): CatalogCanonicalIde
     };
   }
 
+  if (source.kind === 'brokered_delta') {
+    const ref = brokeredCanonicalTable(source).resource!;
+    return {
+      providerNamespace: ref.providerNamespace,
+      connectionId: ref.connectionId,
+      authority: 'session',
+      identityArm: 'providerObjectId',
+      identityValue: source.tableId,
+    };
+  }
   if (source.kind === 'local_delta') {
     return {
       providerNamespace: LOCAL_DELTA_PROVIDER_NAMESPACE,
