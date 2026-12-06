@@ -300,6 +300,107 @@ async fn measured_heap_stays_within_the_documented_bound() {
     top_k_key_scratch(&scratch).await;
     merge_cursor_holds(&scratch).await;
     merge_cursor_wide_rows(&scratch).await;
+    crowded_scratch_root().await;
+}
+
+/// R1: a scratch root shared with 150,000 unrelated entries (as the OS temporary directory can
+/// be). Creating a task's scratch directory streams the root's entries and keeps only its own
+/// candidates (`axon-stage-`, `axon-sort-`, `axon-reclaim-`), never the other names: at M10's
+/// budget (pool 128 KiB, buffer 3 MiB; bound 14.8 MB) the heap stays within the bound and does
+/// not grow with the root (under 4 MiB), M10's top-k is still declined at its admission (after
+/// its scratch directory was created), a full sort of 1,000 rows succeeds, and only the
+/// unrelated entries remain. cccf2d7 collected every name of the root before filtering (about
+/// 20 MB here, over the bound).
+async fn crowded_scratch_root() {
+    let crowded = tempfile::tempdir().unwrap();
+    for i in 0..150_000u32 {
+        std::fs::File::create(crowded.path().join(format!(
+            "unrelated-{i:06}-a-temporary-file-another-program-left-in-the-shared-tmp-dir.tmp"
+        )))
+        .unwrap();
+    }
+    let tiny = vec![field("b", RowTypeV3::Int8)];
+    let run = SortedRunSpecV3 {
+        fields: tiny.clone(),
+        order: vec![asc("b")],
+    };
+    let input = exchange(tiny.clone(), "b", 1);
+    let env = Env::new("m12").await;
+    let part = |p: i64, n: i64| {
+        let values: Vec<i8> = (0..n)
+            .map(|i| (((p * n + i) * 7919) % 251 - 125) as i8)
+            .collect();
+        let batch = RecordBatch::try_new(
+            run_schema(&run),
+            vec![Arc::new(arrow_array::Int8Array::from(values))],
+        )
+        .unwrap();
+        exchange_part(&input, 0, batch)
+    };
+    let l = limits(128 << 10, 3 << 20);
+    let bound = l.max_pool_bytes + 2 * l.max_buffered_bytes + (8 << 20);
+    let seal = env
+        .seal_exchange(
+            &input,
+            vec![
+                ("t0".into(), (0..4).map(|p| part(p, 8192)).collect()),
+                ("t1".into(), vec![part(9, 1000)]),
+            ],
+        )
+        .await;
+    for (name, task, fetch) in [
+        ("M12 LIMIT 1, crowded scratch root", "t0", Some(1)),
+        ("M12 sort of 1,000 rows, crowded scratch root", "t1", None),
+    ] {
+        let mut envelope = env
+            .sort_envelope(&input, &seal, &[task], &run, fetch, l.clone())
+            .await;
+        envelope.identity.task_id = format!("{name}-task");
+        let store: Arc<dyn CommitStore> = Arc::new(Copying(env.store.clone()));
+        let base = net(LIVE.load(Ordering::SeqCst));
+        PEAK.store(base, Ordering::SeqCst);
+        let (result, _) = run_with(
+            &store,
+            &envelope,
+            SortOptions {
+                scratch_root: Some(crowded.path().to_path_buf()),
+                ..SortOptions::default()
+            },
+        )
+        .await;
+        let heap = PEAK.load(Ordering::SeqCst).saturating_sub(base) as u64;
+        eprintln!(
+            "{name}: {:?}; heap high-water {heap} (bound {bound})",
+            result.as_ref().map_err(|(k, m)| format!("{k:?}: {m}"))
+        );
+        assert!(heap <= bound, "{name}: heap {heap} over the bound {bound}");
+        assert!(
+            heap < 4 << 20,
+            "{name}: heap {heap} grows with the root's unrelated entries"
+        );
+        match fetch {
+            Some(_) => {
+                let (kind, message) = result.expect_err("declined at its admission");
+                assert_eq!(
+                    kind,
+                    axon_scan_task::LeafErrorKindV1::LimitExceeded,
+                    "{message}"
+                );
+                assert!(message.contains("declined at admission"), "{message}");
+            }
+            None => assert_eq!(result.expect("the sort succeeds"), 1000),
+        }
+    }
+    let mut remaining = 0;
+    for entry in std::fs::read_dir(crowded.path()).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(
+            !name.to_string_lossy().starts_with("axon-"),
+            "{name:?} was left behind"
+        );
+        remaining += 1;
+    }
+    assert_eq!(remaining, 150_000);
 }
 
 /// Q4: a merge cursor's cross-part order check retains only the run's key columns of the last

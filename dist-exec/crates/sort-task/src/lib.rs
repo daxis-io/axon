@@ -158,7 +158,8 @@ pub struct SortOptions {
     pub max_pool_bytes: Option<u64>,
     /// Caps the task's scratch quota (an executor's share of its scratch disk).
     pub max_scratch_bytes: Option<u64>,
-    /// Where per-task scratch directories are created (`None`: the OS temporary directory).
+    /// Where per-task scratch directories are created: a directory dedicated to Axon (`None`:
+    /// [`scratch::default_root`], `<OS temporary directory>/axon-scratch-<uid>`).
     pub scratch_root: Option<PathBuf>,
     pub fault: Option<SortFault>,
 }
@@ -477,29 +478,38 @@ async fn run(
         limits.max_scratch_bytes = limits.max_scratch_bytes.min(cap);
     }
     // A fresh, owned scratch directory, after removing this task's lower-fence leftovers; what
-    // they still hold counts against the quota.
-    let root = options
-        .scratch_root
-        .clone()
-        .unwrap_or_else(std::env::temp_dir);
+    // they still hold counts against the quota. The root is dedicated to Axon (by default
+    // `<OS temporary directory>/axon-scratch-<uid>`, mode 0700, owned by this user).
+    let root = match &options.scratch_root {
+        Some(root) => root.clone(),
+        None => scratch::default_root().map_err(|e| {
+            error(
+                LeafErrorKindV1::Internal,
+                format!("the default scratch root: {e}"),
+            )
+        })?,
+    };
     // Locked until the invocation ends (its exclusive lock proves the directory live), then
-    // removed, its marker and lock last.
+    // removed, its marker and lock last. Listing the root retains only its scratch candidates'
+    // names, within a quarter of the task's buffer (nothing else is held yet).
     let scratch::TaskScratch {
         dir: scratch,
         leftover_bytes,
         leftover_unknown,
-    } = scratch::create(&root, &task.identity).map_err(|e| {
-        error(
-            LeafErrorKindV1::Internal,
-            format!("creating a scratch directory under {}: {e}", root.display()),
-        )
-    })?;
+    } = scratch::create_within(&root, &task.identity, limits.max_buffered_bytes / 4).map_err(
+        |e| {
+            error(
+                LeafErrorKindV1::Internal,
+                format!("creating a scratch directory under {}: {e}", root.display()),
+            )
+        },
+    )?;
     if let Some(unknown) = leftover_unknown {
         let _ = scratch.close();
         return Err(limit(format!(
             "the scratch quota is not granted: the size of a lower-fence directory of this task, \
-             or the owner of a directory under the scratch root, cannot be established \
-             ({unknown})"
+             or the owner of a directory under the scratch root, cannot be established, or the \
+             root holds more scratch directories than the task's budget lists ({unknown})"
         )));
     }
     if leftover_bytes >= limits.max_scratch_bytes {

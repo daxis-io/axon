@@ -248,13 +248,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     config.max_buffered_bytes = setting("MAX_BUFFERED_BYTES", config.max_buffered_bytes)?;
     config.max_body_bytes = setting("MAX_BODY_BYTES", config.max_body_bytes)?;
     config.timeout = Duration::from_millis(setting("REQUEST_TIMEOUT_MS", 120_000)?);
-    config.scratch_root = env::var_os("SCRATCH_DIR").map(std::path::PathBuf::from);
-    // Spill directories of sort tasks a killed executor left behind (their owner process is
-    // gone) are reclaimed before this one serves; live owners' directories are never touched.
-    let scratch_root = config
-        .scratch_root
-        .clone()
-        .unwrap_or_else(std::env::temp_dir);
+    // The scratch root is dedicated to Axon: `SCRATCH_DIR`, or
+    // `<OS temporary directory>/axon-scratch-<uid>` (created 0700; refused at startup when it is
+    // a symbolic link or another user's).
+    let scratch_root = match env::var_os("SCRATCH_DIR") {
+        Some(root) => std::path::PathBuf::from(root),
+        None => axon_sort_task::scratch::default_root()
+            .map_err(|e| format!("the default scratch root: {e}"))?,
+    };
+    config.scratch_root = Some(scratch_root.clone());
+    // Spill directories of sort tasks a killed executor left behind (no live attempt holds
+    // their lock) are reclaimed before this one serves; live attempts' are never touched.
     match axon_sort_task::sweep_abandoned_scratch(&scratch_root) {
         Ok(report) => {
             if !report.removed.is_empty() || !report.failed.is_empty() {
