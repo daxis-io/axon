@@ -1,48 +1,78 @@
 //! Per-task scratch (spill) directories that can be reclaimed after a hard kill, and never while
 //! their attempt lives.
 //!
-//! Every invocation spills into a fresh directory `axon-sort-*` directly under its scratch root.
-//! **Liveness is an OS advisory lock**: the attempt creates `axon.lock` in its directory and
-//! holds an exclusive `flock` on it for its whole lifetime; the kernel releases it when the
-//! process dies, however it dies. Only then does it write its owner marker ([`ScratchOwner`]:
-//! process id, a random instance id, execution, stage, task and fence), so a directory with a
-//! marker has had its lock taken. Markers are informational (they select which directories a
-//! retry looks at and help an operator); process ids decide nothing, so two executors sharing a
-//! scratch root with the same process id (PID 1 in two containers) cannot mistake each other's
-//! live directories for abandoned ones.
+//! **Liveness is an OS advisory lock.** Every attempt holds an exclusive `flock` on the lock file
+//! `axon.lock` in its directory for its whole lifetime; the kernel releases it when the process
+//! dies, however it dies. Process ids decide nothing: the owner marker ([`ScratchOwner`]: process
+//! id, a random instance id, execution, stage, task and fence) is informational (it selects the
+//! directories a retry counts, and helps an operator), so two executors sharing a scratch root
+//! with the same process id (PID 1 in two containers) cannot mistake each other's directories.
+//! No age is ever taken as proof of death.
 //!
-//! A directory is **reclaimed** only by a reclaimer that acquires its lock without blocking
-//! (no live attempt holds it) and removes it while holding the lock:
+//! **Creation never shows an unlocked directory.** An attempt creates its directory under a
+//! private staging name (`axon-stage-*`), creates its lock file there as `axon.lock.new`, takes
+//! the lock, renames it to `axon.lock` (so `axon.lock` is never visible unlocked while its attempt
+//! lives), writes its marker, and only then renames the directory to its final name
+//! (`axon-sort-*`, [`SCRATCH_PREFIX`]). A final-named directory always had its lock taken first.
+//!
+//! **Reclaiming claims an inode, not a name.** A reclaimer opens the directory and its lock file
+//! without following links, takes the lock without blocking (else a live attempt holds it: left
+//! alone), checks that the name and the lock file still refer to what it locked, renames the
+//! directory to a unique `axon-reclaim-*` name while holding the lock, checks again that it renamed
+//! the inode it claimed (a replacement renamed by mistake is renamed back, untouched), and removes
+//! the tree through the directory's own file descriptor, so a replacement created at the original
+//! name can never be removed. Its owner marker and lock file are removed **last**, after the rest
+//! of the tree: a cleanup that fails partway leaves a directory that still says whose it is (and
+//! is counted against that task's quota, or blocks the root's quota when it cannot be read).
 //!
 //! - **Before a higher-fence retry**, an invocation reclaims its own task's lower-fence
-//!   directories (the protocol never accepts a lower fence again). A lower-fence attempt that is
-//!   still alive keeps its directory, which counts against the retry's scratch quota, as does a
-//!   directory that cannot be removed. When a leftover's size cannot be established (an
-//!   unreadable subtree), the retry is refused (fail closed) rather than counting it as empty.
+//!   directories (the protocol never accepts a lower fence again) and any unlocked directory
+//!   whose identity cannot be read. A lower-fence directory that remains (alive, or not
+//!   removable) counts its size against the retry's scratch quota; one whose size cannot be
+//!   established, or a non-empty directory whose identity cannot be read, refuses the quota
+//!   (fail closed, until it is removed).
 //! - **At executor startup** ([`sweep_abandoned`]) every unlocked directory is reclaimed.
 //!
-//! A directory without a marker (or without its lock file) has not finished starting, or its
-//! attempt died while starting; it is reclaimed only once it is older than [`MARKERLESS_GRACE`].
-//! Nothing is followed through a symbolic link: entries are classified without following them
-//! (only real directories directly under the root are candidates), and the marker and lock file
-//! are opened with `O_NOFOLLOW`, so a link cannot point a reclaimer outside the root; a lock file
-//! that cannot be opened that way leaves its directory alone.
+//! A staging directory is reclaimed only through its own lock: one without `axon.lock` (its
+//! attempt is starting, or died before taking its lock) is never removed, never counted and holds
+//! no spill (at most an empty lock file). Nothing is followed through a symbolic link: every
+//! directory and file below the root is opened relative to its parent's descriptor with
+//! `O_NOFOLLOW` and classified with `AT_SYMLINK_NOFOLLOW`, so no link can point a reclaimer, or a
+//! size count, outside the root.
+#[cfg(not(unix))]
+compile_error!("axon-sort-task's scratch directories need Unix advisory locks (flock)");
+
+use std::ffi::{CStr, CString, OsStr};
 use std::fs::File;
 use std::hash::{BuildHasher, Hasher};
+use std::io::{Read as _, Write as _};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Duration;
 
 use axon_scan_task::v3::TaskIdentityV3;
+use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat};
+use rustix::io::Errno;
 
-/// The name prefix of every per-task scratch directory.
+/// The name prefix of every final (spilling) scratch directory.
 pub const SCRATCH_PREFIX: &str = "axon-sort-";
+/// The name prefix of a scratch directory being created (not yet locked and marked).
+pub const STAGING_PREFIX: &str = "axon-stage-";
+/// The name prefix of a scratch directory claimed by a reclaimer (being removed, or left by a
+/// removal that failed: it keeps its marker and lock file).
+pub const RECLAIM_PREFIX: &str = "axon-reclaim-";
 /// The owner marker inside each directory.
 pub const OWNER_FILE: &str = "axon-owner.json";
 /// The lock file inside each directory: its attempt holds an exclusive `flock` on it.
 pub const LOCK_FILE: &str = "axon.lock";
-/// A directory without a marker or lock file is abandoned once it is this old.
-pub const MARKERLESS_GRACE: Duration = Duration::from_secs(60);
+/// The lock file before it is locked (never looked at by a reclaimer).
+const LOCK_STAGING: &str = "axon.lock.new";
+/// The marker while it is written.
+const OWNER_PARTIAL: &str = "axon-owner.json.partial";
+/// The longest marker read.
+const MARKER_LIMIT: u64 = 64 << 10;
 
 /// This process instance: its process id and a random id drawn once (informational).
 pub fn instance_id() -> &'static str {
@@ -50,51 +80,195 @@ pub fn instance_id() -> &'static str {
     ID.get_or_init(|| {
         let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
         hasher.write_u32(std::process::id());
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        hasher.write_u128(nanos);
+        hasher.write_u128(nanos());
         format!("{}-{:016x}", std::process::id(), hasher.finish())
     })
 }
 
-/// Opens `path` for reading and writing without following a symbolic link in its last
-/// component (`O_NOFOLLOW`); `create` makes a new file (never an existing one).
-fn open_no_follow(path: &Path, create: bool) -> std::io::Result<File> {
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true).write(true);
-    if create {
-        options.create_new(true);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
-    options.open(path)
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos())
+}
+
+/// A fresh name under `prefix` (random; every rename onto it refuses an existing name anyway).
+fn unique_name(prefix: &str) -> CString {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write(instance_id().as_bytes());
+    hasher.write_u64(NEXT.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u128(nanos());
+    CString::new(format!("{prefix}{:016x}", hasher.finish())).expect("no NUL in a scratch name")
+}
+
+fn not_found(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::NotFound
+}
+
+/// Opens the scratch root (configuration: followed if it is a link).
+fn open_root(root: &Path) -> std::io::Result<OwnedFd> {
+    Ok(rustix::fs::open(
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+/// Opens the directory `name` of `parent`, never through a symbolic link.
+fn open_dir_at<P: rustix::path::Arg>(parent: impl AsFd, name: P) -> std::io::Result<OwnedFd> {
+    Ok(rustix::fs::openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+/// Opens the directory at `path`, never through a symbolic link in its last component.
+fn open_dir_path(path: &Path) -> std::io::Result<OwnedFd> {
+    Ok(rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+/// Opens (or with `OFlags::CREATE | OFlags::EXCL` creates) the file `name` of `parent`, never
+/// through a symbolic link.
+fn open_file_at<P: rustix::path::Arg>(
+    parent: impl AsFd,
+    name: P,
+    flags: OFlags,
+) -> std::io::Result<File> {
+    let fd = rustix::fs::openat(
+        parent,
+        name,
+        flags | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?;
+    Ok(File::from(fd))
+}
+
+/// `name` of `parent`, not following a symbolic link.
+fn stat_at<P: rustix::path::Arg>(parent: impl AsFd, name: P) -> std::io::Result<Stat> {
+    Ok(rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?)
+}
+
+/// Device and inode (their integer types differ by platform).
+#[allow(clippy::unnecessary_cast)]
+fn inode(stat: &Stat) -> (u64, u64) {
+    (stat.st_dev as u64, stat.st_ino as u64)
+}
+
+/// A regular file's size (its integer type differs by platform).
+#[allow(clippy::unnecessary_cast)]
+fn size(stat: &Stat) -> u64 {
+    (stat.st_size as i64).max(0) as u64
+}
+
+/// Whether `name` of `parent` is (still) the inode `claimed`.
+fn is_at<P: rustix::path::Arg>(parent: impl AsFd, name: P, claimed: &Stat) -> bool {
+    stat_at(parent, name).is_ok_and(|stat| inode(&stat) == inode(claimed))
 }
 
 /// Takes an exclusive `flock` on `file` without blocking: `Ok(true)` when taken, `Ok(false)`
 /// when another open file description holds it.
-#[cfg(unix)]
 fn try_lock(file: &File) -> std::io::Result<bool> {
-    use std::os::unix::io::AsRawFd;
-    // SAFETY: flock on a file descriptor this `File` owns for the call's duration.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-        return Ok(true);
-    }
-    let e = std::io::Error::last_os_error();
-    if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-        Ok(false)
-    } else {
-        Err(e)
+    match rustix::fs::flock(file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(true),
+        Err(Errno::WOULDBLOCK) => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
-/// Without advisory locks no directory can be proven unused: nothing is ever reclaimed.
-#[cfg(not(unix))]
-fn try_lock(_file: &File) -> std::io::Result<bool> {
-    Ok(false)
+/// Renames `from` to `to` in `dir`, never replacing an existing `to`.
+fn rename_noreplace(dir: &OwnedFd, from: &CStr, to: &CStr) -> std::io::Result<()> {
+    match rustix::fs::renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        // A filesystem without no-replace renames: only onto a name that does not exist (the
+        // names are random; the check closes all but a vanishing race).
+        Err(e) if [Errno::INVAL, Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP].contains(&e) => {
+            match stat_at(dir, to) {
+                Err(e) if not_found(&e) => Ok(rustix::fs::renameat(dir, from, dir, to)?),
+                Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// The entries of the directory `dir` (but `.` and `..`).
+fn entries(dir: impl AsFd) -> std::io::Result<Vec<CString>> {
+    let mut names = Vec::new();
+    for entry in Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name != c"." && name != c".." {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Removes the entry `name` of `parent` and, for a directory, everything below it, never
+/// through a symbolic link (a link is removed itself).
+fn remove_entry(parent: &OwnedFd, name: &CStr) -> std::io::Result<()> {
+    let stat = match stat_at(parent, name) {
+        Ok(stat) => stat,
+        Err(e) if not_found(&e) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if FileType::from_raw_mode(stat.st_mode).is_dir() {
+        let dir = open_dir_at(parent, name)?;
+        for child in entries(&dir)? {
+            remove_entry(&dir, &child)?;
+        }
+        drop(dir);
+        rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+    } else {
+        rustix::fs::unlinkat(parent, name, AtFlags::empty())?;
+    }
+    Ok(())
+}
+
+/// Removes everything in the directory `dir` (through its descriptor: only that inode's tree),
+/// its owner marker and then its lock file **last**: a removal that fails partway leaves the
+/// directory's identity.
+fn remove_tree(dir: &OwnedFd) -> std::io::Result<()> {
+    for name in entries(dir)? {
+        let bytes = name.to_bytes();
+        if bytes != OWNER_FILE.as_bytes() && bytes != LOCK_FILE.as_bytes() {
+            remove_entry(dir, &name)?;
+        }
+    }
+    for last in [OWNER_FILE, LOCK_FILE] {
+        match rustix::fs::unlinkat(dir, last, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// The bytes of the regular files below the directory `dir` (symbolic links not followed), or
+/// an error when any part of it cannot be read.
+fn tree_bytes(dir: &OwnedFd) -> std::io::Result<u64> {
+    let mut bytes = 0u64;
+    for name in entries(dir)? {
+        let stat = match stat_at(dir, &name) {
+            Ok(stat) => stat,
+            Err(e) if not_found(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        let kind = FileType::from_raw_mode(stat.st_mode);
+        if kind.is_dir() {
+            bytes = bytes.saturating_add(tree_bytes(&open_dir_at(dir, &name)?)?);
+        } else if kind.is_file() {
+            bytes = bytes.saturating_add(size(&stat));
+        }
+    }
+    Ok(bytes)
 }
 
 /// Who owns a scratch directory (informational: liveness is the lock).
@@ -121,9 +295,14 @@ impl ScratchOwner {
         }
     }
 
-    /// Writes the marker into `dir` (beside, then renamed: a reader sees all of it or none).
+    /// Writes the marker into the directory at `dir` (not through a symbolic link).
     pub fn write_to(&self, dir: &Path) -> std::io::Result<()> {
-        use std::io::Write as _;
+        self.write_at(&open_dir_path(dir)?)
+    }
+
+    /// Writes the marker into the directory `dir` (beside, then renamed: a reader sees all of
+    /// it or none).
+    fn write_at(&self, dir: &OwnedFd) -> std::io::Result<()> {
         let text = serde_json::json!({
             "pid": self.pid,
             "instance": self.instance,
@@ -133,23 +312,30 @@ impl ScratchOwner {
             "fence": self.fence,
         })
         .to_string();
-        let partial = dir.join(format!("{OWNER_FILE}.partial"));
-        let _ = std::fs::remove_file(&partial);
-        let mut file = open_no_follow(&partial, true)?;
+        match rustix::fs::unlinkat(dir, OWNER_PARTIAL, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut file = open_file_at(
+            dir,
+            OWNER_PARTIAL,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL,
+        )?;
         file.write_all(text.as_bytes())?;
         drop(file);
-        std::fs::rename(partial, dir.join(OWNER_FILE))
+        Ok(rustix::fs::renameat(dir, OWNER_PARTIAL, dir, OWNER_FILE)?)
     }
 
-    /// Reads the marker of `dir` (never through a symbolic link), if it has a readable one.
+    /// Reads the marker of the directory at `dir` (never through a symbolic link), if it has a
+    /// readable one.
     pub fn read_from(dir: &Path) -> Option<Self> {
-        use std::io::Read as _;
-        let mut file = open_no_follow(&dir.join(OWNER_FILE), false).ok()?;
+        Self::read_at(&open_dir_path(dir).ok()?)
+    }
+
+    fn read_at(dir: &OwnedFd) -> Option<Self> {
+        let file = open_file_at(dir, OWNER_FILE, OFlags::RDONLY).ok()?;
         let mut text = String::new();
-        file.by_ref()
-            .take(64 << 10)
-            .read_to_string(&mut text)
-            .ok()?;
+        file.take(MARKER_LIMIT).read_to_string(&mut text).ok()?;
         let value: serde_json::Value = serde_json::from_str(&text).ok()?;
         let string = |k: &str| value.get(k)?.as_str().map(str::to_string);
         Some(Self {
@@ -169,181 +355,359 @@ impl ScratchOwner {
     }
 }
 
-/// The real scratch directories directly under `root` (named [`SCRATCH_PREFIX`]`*`; a symbolic
-/// link is never a candidate).
-fn scratch_dirs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
-    };
-    let mut dirs = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let name = entry.file_name();
-        // `DirEntry::file_type` does not follow a symbolic link.
-        if name.to_string_lossy().starts_with(SCRATCH_PREFIX) && entry.file_type()?.is_dir() {
-            dirs.push(entry.path());
+/// What a name under the root is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Final,
+    Staging,
+    Reclaiming,
+}
+
+fn kind_of(name: &CStr) -> Option<Kind> {
+    let name = name.to_bytes();
+    [
+        (SCRATCH_PREFIX, Kind::Final),
+        (STAGING_PREFIX, Kind::Staging),
+        (RECLAIM_PREFIX, Kind::Reclaiming),
+    ]
+    .into_iter()
+    .find_map(|(prefix, kind)| name.starts_with(prefix.as_bytes()).then_some(kind))
+}
+
+/// One scratch directory under the root, opened (its descriptor pins its inode).
+struct Candidate {
+    name: CString,
+    kind: Kind,
+    dir: OwnedFd,
+}
+
+/// The real scratch directories directly under the root (a symbolic link, or any other entry,
+/// is never a candidate).
+fn candidates(root: &OwnedFd) -> std::io::Result<Vec<Candidate>> {
+    let mut found = Vec::new();
+    for name in entries(root)? {
+        let Some(kind) = kind_of(&name) else {
+            continue;
+        };
+        // Not a directory, a symbolic link, or gone meanwhile: not a candidate.
+        if let Ok(dir) = open_dir_at(root, &name) {
+            found.push(Candidate { name, kind, dir });
         }
     }
-    Ok(dirs)
+    Ok(found)
 }
 
-/// The bytes of the files below `dir` (symbolic links not followed), or an error when any part
-/// of it cannot be read.
-fn dir_bytes(dir: &Path) -> std::io::Result<u64> {
-    let mut bytes = 0u64;
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_dir() {
-            bytes = bytes.saturating_add(dir_bytes(&entry.path())?);
-        } else if kind.is_file() {
-            // `DirEntry::metadata` does not follow a symbolic link.
-            bytes = bytes.saturating_add(entry.metadata()?.len());
-        }
+/// A directory's lock, as a reclaimer finds it.
+enum Lock {
+    /// The reclaimer now holds it: no live attempt does.
+    Free(File),
+    /// A live attempt holds it.
+    Held,
+    /// No lock file.
+    Missing,
+    /// The lock file cannot be opened safely (a symbolic link, permissions): liveness unknown.
+    Unknown,
+}
+
+fn lock_of(dir: &OwnedFd) -> Lock {
+    match open_file_at(dir, LOCK_FILE, OFlags::RDWR) {
+        Ok(file) => match try_lock(&file) {
+            Ok(true) => Lock::Free(file),
+            Ok(false) => Lock::Held,
+            Err(_) => Lock::Unknown,
+        },
+        Err(e) if not_found(&e) => Lock::Missing,
+        Err(_) => Lock::Unknown,
     }
-    Ok(bytes)
 }
 
-fn older_than_grace(dir: &Path) -> bool {
-    std::fs::symlink_metadata(dir)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|age| age > MARKERLESS_GRACE)
-}
-
-/// What an attempt to reclaim one directory found.
+/// What reclaiming one directory did.
 #[derive(Debug)]
 enum Reclaim {
     Removed,
-    /// A live attempt holds its lock (or it may still be starting, or its lock file cannot be
-    /// opened safely): left alone.
-    Live,
-    /// Unlocked, but it could not be removed.
-    Failed(std::io::Error),
+    /// Not claimed (it moved or was replaced meanwhile): left alone.
+    Kept,
+    /// Claimed, but its tree could not be removed: it stays under its reclaim name with its
+    /// marker and lock file.
+    Failed(PathBuf, std::io::Error),
 }
 
-/// Reclaims `dir` only if no live attempt holds it: a directory with a marker must have its
-/// lock acquired without blocking (and is removed while it is held); one without a marker or
-/// lock file must be older than [`MARKERLESS_GRACE`].
-fn try_reclaim(dir: &Path, marked: bool) -> Reclaim {
-    let lock = match open_no_follow(&dir.join(LOCK_FILE), false) {
-        Ok(lock) => Some(lock),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        // A symbolic link or an unreadable lock file: liveness cannot be established.
-        Err(_) => return Reclaim::Live,
+/// Reclaims `candidate`, whose lock `lock` the reclaimer holds: checks it is still the claimed
+/// inode, renames it to a unique reclaim name (checking the rename moved that inode), and
+/// removes its tree through its descriptor, marker and lock last. `pause` runs after the claim
+/// is checked, before the rename (tests).
+fn reclaim(
+    root: &OwnedFd,
+    root_path: &Path,
+    candidate: &Candidate,
+    lock: File,
+    pause: &dyn Fn(&Path),
+) -> Reclaim {
+    let (Ok(claimed), Ok(locked)) = (rustix::fs::fstat(&candidate.dir), rustix::fs::fstat(&lock))
+    else {
+        return Reclaim::Kept;
     };
-    let lock = match (lock, marked) {
-        (Some(lock), true) => match try_lock(&lock) {
-            Ok(true) => Some(lock),
-            _ => return Reclaim::Live,
-        },
-        // Not finished starting (no marker, or no lock file): only once it is old.
-        (lock, _) => {
-            if !older_than_grace(dir) {
-                return Reclaim::Live;
-            }
-            match lock {
-                Some(lock) => match try_lock(&lock) {
-                    Ok(true) => Some(lock),
-                    _ => return Reclaim::Live,
-                },
-                None => None,
-            }
+    if !is_at(root, candidate.name.as_c_str(), &claimed)
+        || !is_at(&candidate.dir, LOCK_FILE, &locked)
+    {
+        return Reclaim::Kept;
+    }
+    pause(&root_path.join(OsStr::from_bytes(candidate.name.to_bytes())));
+    let target = if candidate.kind == Kind::Reclaiming {
+        candidate.name.clone()
+    } else {
+        let target = unique_name(RECLAIM_PREFIX);
+        if rename_noreplace(root, &candidate.name, &target).is_err() {
+            return Reclaim::Kept;
         }
+        if !is_at(root, target.as_c_str(), &claimed) {
+            // The name was replaced between the check and the rename: put the replacement
+            // back, untouched.
+            let _ = rename_noreplace(root, &target, &candidate.name);
+            return Reclaim::Kept;
+        }
+        target
     };
-    // Removed while the lock (if any) is held: no other reclaimer or attempt can take it.
-    let removed = std::fs::remove_dir_all(dir);
+    let removed = remove_tree(&candidate.dir).and_then(|()| {
+        rustix::fs::unlinkat(root, target.as_c_str(), AtFlags::REMOVEDIR).map_err(Into::into)
+    });
     drop(lock);
     match removed {
         Ok(()) => Reclaim::Removed,
-        Err(e) => Reclaim::Failed(e),
+        Err(e) => Reclaim::Failed(root_path.join(OsStr::from_bytes(target.to_bytes())), e),
     }
 }
 
 /// What [`sweep_abandoned`] did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SweepReport {
-    /// Abandoned directories removed.
+    /// Abandoned directories removed (by the name they were found under).
     pub removed: Vec<PathBuf>,
-    /// Directories held by a live attempt (or too recent to judge) left alone.
+    /// Directories left alone: held by a live attempt, without a lock file, or replaced while
+    /// they were claimed.
     pub live: usize,
-    /// Abandoned directories that could not be removed.
+    /// Abandoned directories that could not be removed (where they are now, and why).
     pub failed: Vec<(PathBuf, String)>,
 }
 
 /// Removes the scratch directories under `root` that no live attempt holds (see the module
 /// docs): what an executor runs at startup.
 pub fn sweep_abandoned(root: &Path) -> std::io::Result<SweepReport> {
+    sweep_abandoned_pausing(root, &|_| {})
+}
+
+/// [`sweep_abandoned`], running `pause` after each claim is checked and before its rename
+/// (tests inject races there).
+#[doc(hidden)]
+pub fn sweep_abandoned_pausing(root: &Path, pause: &dyn Fn(&Path)) -> std::io::Result<SweepReport> {
     let mut report = SweepReport::default();
-    for dir in scratch_dirs(root)? {
-        let marked = ScratchOwner::read_from(&dir).is_some();
-        match try_reclaim(&dir, marked) {
-            Reclaim::Removed => report.removed.push(dir),
-            Reclaim::Live => report.live += 1,
-            Reclaim::Failed(e) => report.failed.push((dir, e.to_string())),
+    let root_fd = match open_root(root) {
+        Ok(fd) => fd,
+        Err(e) if not_found(&e) => return Ok(report),
+        Err(e) => return Err(e),
+    };
+    for candidate in candidates(&root_fd)? {
+        let path = root.join(OsStr::from_bytes(candidate.name.to_bytes()));
+        let Lock::Free(lock) = lock_of(&candidate.dir) else {
+            report.live += 1;
+            continue;
+        };
+        match reclaim(&root_fd, root, &candidate, lock, pause) {
+            Reclaim::Removed => report.removed.push(path),
+            Reclaim::Kept => report.live += 1,
+            Reclaim::Failed(now, e) => report.failed.push((now, e.to_string())),
         }
     }
     Ok(report)
 }
 
-/// One invocation's scratch directory: removed by [`tempfile::TempDir`], its lock held by
-/// `lock` until the invocation ends.
+/// One invocation's scratch directory, locked for the invocation's lifetime: removed (marker
+/// and lock last) by [`ScratchDir::close`] or when dropped, its lock released after.
+pub struct ScratchDir {
+    root: OwnedFd,
+    name: CString,
+    path: PathBuf,
+    dir: OwnedFd,
+    lock: Option<File>,
+}
+
+impl ScratchDir {
+    /// The directory's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Removes the directory now (marker and lock last), then releases its lock.
+    pub fn close(mut self) -> std::io::Result<()> {
+        self.remove()
+    }
+
+    fn remove(&mut self) -> std::io::Result<()> {
+        if self.lock.is_none() {
+            return Ok(());
+        }
+        let removed = remove_tree(&self.dir).and_then(|()| {
+            rustix::fs::unlinkat(&self.root, self.name.as_c_str(), AtFlags::REMOVEDIR)
+                .map_err(Into::into)
+        });
+        // Released after the removal (or its failure: the directory keeps its identity).
+        self.lock = None;
+        removed
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = self.remove();
+    }
+}
+
+impl std::fmt::Debug for ScratchDir {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScratchDir")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+/// One invocation's scratch directory and what its task's leftovers hold.
+#[derive(Debug)]
 pub struct TaskScratch {
-    pub dir: tempfile::TempDir,
+    pub dir: ScratchDir,
     /// Bytes still held by this task's lower-fence directories (a live attempt's, or one that
     /// could not be removed): they count against the scratch quota.
     pub leftover_bytes: u64,
-    /// A lower-fence directory whose size could not be established (it fails the quota closed).
+    /// A leftover that fails the quota closed: a lower-fence directory of this task whose size
+    /// could not be established, or a non-empty directory whose identity cannot be read.
     pub leftover_unknown: Option<String>,
-    /// The attempt's exclusive lock on its directory: dropped after the directory.
-    pub lock: File,
 }
 
 /// Creates (and locks) the scratch directory of `identity` under `root`, after reclaiming the
-/// lower-fence directories of the same task that no live attempt holds.
+/// unlocked lower-fence directories of the same task and the unlocked directories whose
+/// identity cannot be read.
 pub fn create(root: &Path, identity: &TaskIdentityV3) -> std::io::Result<TaskScratch> {
+    create_pausing(root, identity, &|_| {})
+}
+
+/// [`create`], running `pause` after the staging directory is created and before its lock is
+/// (tests inject races there).
+#[doc(hidden)]
+pub fn create_pausing(
+    root: &Path,
+    identity: &TaskIdentityV3,
+    pause: &dyn Fn(&Path),
+) -> std::io::Result<TaskScratch> {
     std::fs::create_dir_all(root)?;
-    let mut leftover_bytes = 0u64;
-    let mut leftover_unknown = None;
-    for dir in scratch_dirs(root)? {
-        let Some(owner) = ScratchOwner::read_from(&dir) else {
-            continue;
-        };
-        if !owner.same_task(identity) || owner.fence >= identity.fence {
-            continue;
-        }
-        if let Reclaim::Removed = try_reclaim(&dir, true) {
-            continue;
-        }
-        // Still there (alive, or not removable): it counts against the quota, and only a size
-        // that can be established is granted.
-        match dir_bytes(&dir) {
-            Ok(bytes) => leftover_bytes = leftover_bytes.saturating_add(bytes),
-            Err(e) => {
-                leftover_unknown = Some(format!("{}: {e}", dir.display()));
-                leftover_bytes = u64::MAX;
-            }
+    let root_fd = open_root(root)?;
+    let (leftover_bytes, leftover_unknown) = leftovers(&root_fd, root, identity)?;
+    let staging = unique_name(STAGING_PREFIX);
+    rustix::fs::mkdirat(&root_fd, staging.as_c_str(), Mode::RWXU)?;
+    let dir = open_dir_at(&root_fd, staging.as_c_str())?;
+    let staging_path = root.join(OsStr::from_bytes(staging.to_bytes()));
+    pause(&staging_path);
+    match stage(&root_fd, &dir, &staging, identity) {
+        Ok((name, lock)) => Ok(TaskScratch {
+            dir: ScratchDir {
+                path: root.join(OsStr::from_bytes(name.to_bytes())),
+                root: root_fd,
+                name,
+                dir,
+                lock: Some(lock),
+            },
+            leftover_bytes,
+            leftover_unknown,
+        }),
+        Err(e) => {
+            let _ = remove_tree(&dir).and_then(|()| {
+                Ok(rustix::fs::unlinkat(
+                    &root_fd,
+                    &staging,
+                    AtFlags::REMOVEDIR,
+                )?)
+            });
+            Err(e)
         }
     }
-    let dir = tempfile::Builder::new()
-        .prefix(SCRATCH_PREFIX)
-        .tempdir_in(root)?;
-    let lock = open_no_follow(&dir.path().join(LOCK_FILE), true)?;
-    #[cfg(unix)]
+}
+
+/// Locks, marks and publishes the staging directory `dir` (named `staging` under `root`):
+/// returns its final name and its held lock.
+fn stage(
+    root: &OwnedFd,
+    dir: &OwnedFd,
+    staging: &CStr,
+    identity: &TaskIdentityV3,
+) -> std::io::Result<(CString, File)> {
+    // The lock file is created under a name no reclaimer opens, locked, then renamed into
+    // place: `axon.lock` is never visible unlocked while this attempt lives.
+    let lock = open_file_at(
+        dir,
+        LOCK_STAGING,
+        OFlags::RDWR | OFlags::CREATE | OFlags::EXCL,
+    )?;
     if !try_lock(&lock)? {
         return Err(std::io::Error::other(
             "a fresh scratch directory's lock is held by another process",
         ));
     }
-    // The marker last: a directory with a marker has had its lock taken.
-    ScratchOwner::current(identity).write_to(dir.path())?;
-    Ok(TaskScratch {
-        dir,
-        leftover_bytes,
-        leftover_unknown,
-        lock,
-    })
+    rustix::fs::renameat(dir, LOCK_STAGING, dir, LOCK_FILE)?;
+    ScratchOwner::current(identity).write_at(dir)?;
+    // Only a locked, marked directory gets a final name.
+    let name = unique_name(SCRATCH_PREFIX);
+    rename_noreplace(root, staging, &name)?;
+    Ok((name, lock))
+}
+
+/// Reclaims what a new attempt of `identity` may, and returns what remains against its quota:
+/// the bytes of its task's lower-fence directories that remain, and why the quota fails closed
+/// (a size that cannot be established, or a non-empty directory whose identity cannot be read).
+fn leftovers(
+    root: &OwnedFd,
+    root_path: &Path,
+    identity: &TaskIdentityV3,
+) -> std::io::Result<(u64, Option<String>)> {
+    let mut bytes = 0u64;
+    let mut unknown = None;
+    for candidate in candidates(root)? {
+        let path = root_path.join(OsStr::from_bytes(candidate.name.to_bytes()));
+        let owner = ScratchOwner::read_at(&candidate.dir);
+        let mine = match &owner {
+            // Another task's, or a fence not below this one: not this attempt's to count.
+            Some(owner) if !owner.same_task(identity) || owner.fence >= identity.fence => continue,
+            Some(_) => true,
+            None => false,
+        };
+        let lock = lock_of(&candidate.dir);
+        if owner.is_none() && candidate.kind == Kind::Staging && !matches!(lock, Lock::Free(_)) {
+            // Starting (or died before its lock): it holds no spill; never counted or removed.
+            continue;
+        }
+        if owner.is_none() && candidate.kind == Kind::Reclaiming && matches!(lock, Lock::Held) {
+            // Another reclaimer is removing it.
+            continue;
+        }
+        if let Lock::Free(lock) = lock {
+            match reclaim(root, root_path, &candidate, lock, &|_| {}) {
+                Reclaim::Removed => continue,
+                Reclaim::Kept | Reclaim::Failed(..) => {}
+            }
+        }
+        // Still there: a lower-fence directory of this task counts its size; a directory whose
+        // identity cannot be read blocks the quota unless it holds nothing.
+        match tree_bytes(&candidate.dir) {
+            Ok(held) if mine => bytes = bytes.saturating_add(held),
+            Ok(0) if entries(&candidate.dir).is_ok_and(|e| e.is_empty()) => {}
+            Ok(held) => {
+                unknown = Some(format!(
+                    "{}: its owner cannot be read and it holds {held} bytes",
+                    path.display()
+                ));
+            }
+            Err(e) => unknown = Some(format!("{}: {e}", path.display())),
+        }
+    }
+    if unknown.is_some() {
+        bytes = u64::MAX;
+    }
+    Ok((bytes, unknown))
 }

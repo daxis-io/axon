@@ -17,7 +17,7 @@ use axon_object_commit::CommitStore;
 use axon_scan_leaf::export::run_schema;
 use axon_scan_task::v3::*;
 use axon_scan_task::LeafErrorKindV1;
-use axon_sort_task::scratch::{OWNER_FILE, SCRATCH_PREFIX};
+use axon_sort_task::scratch::{LOCK_FILE, OWNER_FILE, SCRATCH_PREFIX};
 use axon_sort_task::{sweep_abandoned_scratch, ScratchOwner, SortFault, SortOptions};
 use common::*;
 
@@ -455,10 +455,11 @@ fn live_attempts_keep_their_directories_whatever_their_markers_say() {
     assert!(mine.dir.path().exists());
 }
 
-/// P2: nothing is followed through a symbolic link. A marker that is a link to a file outside
-/// the root (claiming a lower fence of this task) is not read: its directory is left alone. A
-/// lock file that is a link is not opened: left alone. An entry that is a link to a directory
-/// outside the root is never a candidate: the outside directory is untouched.
+/// P2, Q2: nothing is followed through a symbolic link. A marker that is a link to a file
+/// outside the root (claiming a lower fence of this task) is not read: its directory (its lock
+/// free, so dead) is reclaimed, the link removed itself, its target untouched. A lock file that
+/// is a link is not opened: left alone. An entry that is a link to a directory outside the root
+/// is never a candidate: the outside directory is untouched.
 #[cfg(unix)]
 #[test]
 fn symbolic_links_are_never_followed() {
@@ -496,23 +497,174 @@ fn symbolic_links_are_never_followed() {
     // A retry of "t" at fence 2 and a startup sweep follow none of them.
     let retry = axon_sort_task::scratch::create(&root, &identity("t", 2)).unwrap();
     let report = sweep_abandoned_scratch(&root).unwrap();
-    assert!(linked_marker.exists(), "a linked marker is not read");
+    assert!(
+        !linked_marker.exists(),
+        "a dead directory whose marker is a link is reclaimed (the link, not its target)"
+    );
     assert!(linked_lock.exists(), "a linked lock file is not opened");
     assert!(std::fs::symlink_metadata(&linked_entry).is_ok());
-    assert!(outside.join("precious").exists() && outside.join(OWNER_FILE).exists());
+    assert!(outside.join("precious").exists());
+    assert!(outside.join(OWNER_FILE).exists() && outside.join(LOCK_FILE).exists());
+    assert_eq!(
+        ScratchOwner::read_from(&outside),
+        Some(ScratchOwner::current(&identity("t", 1))),
+        "the linked marker's target is unchanged"
+    );
     assert!(
-        !report
-            .removed
-            .iter()
-            .any(|p| p == &linked_marker || p == &linked_lock),
+        !report.removed.iter().any(|p| p == &linked_lock),
         "{report:?}"
     );
+    assert_eq!(retry.leftover_unknown, None);
     drop(retry);
 }
 
-/// P3: a lower-fence leftover whose size cannot be established (an unreadable subtree) is not
-/// counted as empty: the retry is refused its quota (typed `LimitExceeded`). On 3cbb0ac it
-/// counted as 0 bytes and the retry ran with its whole quota.
+/// Q2: a directory is never visible unlocked. An attempt paused after creating its (staging)
+/// directory and before taking its lock: neither a startup sweep nor a retry of another task
+/// removes it, or counts it; resumed, the attempt locks it, marks it and renames it to its
+/// final name, and a sweep still leaves it alone. bfb9312 created the directory under its final
+/// name before its lock, and a reclaimer could judge it by age alone.
+#[test]
+fn a_starting_attempt_is_never_reclaimed() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel::<PathBuf>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let root_dir = root.as_path();
+        let starting = scope.spawn(move || {
+            axon_sort_task::scratch::create_pausing(root_dir, &identity("starting", 1), &|dir| {
+                paused_tx.send(dir.to_path_buf()).unwrap();
+                go_rx.recv().unwrap();
+            })
+        });
+        let staging = paused_rx.recv().unwrap();
+        assert!(staging.is_dir());
+        assert!(!staging.join(LOCK_FILE).exists(), "paused before its lock");
+        let report = sweep_abandoned_scratch(&root).unwrap();
+        assert!(report.removed.is_empty(), "{report:?}");
+        let other = axon_sort_task::scratch::create(&root, &identity("other", 2)).unwrap();
+        assert_eq!(other.leftover_bytes, 0);
+        assert_eq!(other.leftover_unknown, None);
+        assert!(
+            staging.is_dir(),
+            "the starting attempt's directory survives"
+        );
+        drop(other);
+        go_tx.send(()).unwrap();
+        let held = starting.join().unwrap().unwrap();
+        assert!(!staging.exists(), "renamed to its final name");
+        assert!(held
+            .dir
+            .path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with(SCRATCH_PREFIX));
+        assert!(held.dir.path().join(LOCK_FILE).exists());
+        let report = sweep_abandoned_scratch(&root).unwrap();
+        assert!(report.removed.is_empty(), "{report:?}");
+        assert!(held.dir.path().exists());
+        held.dir.close().unwrap();
+    });
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+}
+
+/// Q2: removal is confined to the inode that was claimed. A dead attempt's directory is claimed
+/// (its lock taken), then, before the reclaimer renames it away, it is moved aside and a
+/// replacement is created at the same name: the reclaimer renames the replacement, sees it is
+/// not what it claimed, renames it back, and removes nothing. The replacement survives, at its
+/// name, untouched. bfb9312 removed whatever was at the name (`remove_dir_all(path)`).
+#[cfg(unix)]
+#[test]
+fn a_replacement_at_the_claimed_name_survives() {
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    let dead = root.join(format!("{SCRATCH_PREFIX}dead"));
+    std::fs::create_dir_all(dead.join("datafusion-x")).unwrap();
+    std::fs::write(dead.join("datafusion-x").join("spill"), vec![1u8; 4096]).unwrap();
+    std::fs::write(dead.join(LOCK_FILE), "").unwrap();
+    ScratchOwner::current(&identity("t", 1))
+        .write_to(&dead)
+        .unwrap();
+    let aside = work.path().join("moved-aside");
+    let report = axon_sort_task::scratch::sweep_abandoned_pausing(&root, &|claimed| {
+        assert_eq!(claimed, dead.as_path());
+        std::fs::rename(&dead, &aside).unwrap();
+        std::fs::create_dir(&dead).unwrap();
+        std::fs::write(dead.join("precious"), b"a replacement").unwrap();
+    })
+    .unwrap();
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert_eq!(report.live, 1, "{report:?}");
+    assert_eq!(
+        std::fs::read(dead.join("precious")).unwrap(),
+        b"a replacement",
+        "the replacement survives at its name"
+    );
+    assert!(aside.join("datafusion-x").join("spill").exists());
+    assert_eq!(
+        std::fs::read_dir(&root).unwrap().count(),
+        1,
+        "nothing else under the root"
+    );
+}
+
+/// Q3: a directory whose identity cannot be read (no marker), whose lock is free but whose tree
+/// cannot be removed (an unreadable subtree), blocks the scratch quota of every task under that
+/// root until it is removed: a typed refusal (`leftover_unknown`), however many attempts ask.
+/// bfb9312 skipped every directory without a readable marker.
+#[cfg(unix)]
+#[test]
+fn an_unidentified_leftover_blocks_the_scratch_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("scratch");
+    let nameless = root.join(format!("{SCRATCH_PREFIX}nameless"));
+    let hidden = nameless.join("datafusion-a");
+    std::fs::create_dir_all(&hidden).unwrap();
+    std::fs::write(hidden.join("spill"), vec![1u8; 4096]).unwrap();
+    std::fs::write(nameless.join(LOCK_FILE), "").unwrap();
+    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let attempts: Vec<_> = [("a", 1), ("b", 5), ("a", 2)]
+        .into_iter()
+        .map(|(task, fence)| axon_sort_task::scratch::create(&root, &identity(task, fence)))
+        .collect();
+    let remaining: Vec<PathBuf> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.join("datafusion-a").exists())
+        .collect();
+    for dir in &remaining {
+        std::fs::set_permissions(
+            dir.join("datafusion-a"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
+    for attempt in attempts {
+        let attempt = attempt.unwrap();
+        assert!(
+            attempt.leftover_unknown.is_some(),
+            "refused while it remains: {attempt:?}"
+        );
+        assert_eq!(attempt.leftover_bytes, u64::MAX);
+    }
+    assert_eq!(remaining.len(), 1, "it remains: {remaining:?}");
+    // Readable again: the next attempt reclaims it and is granted its quota.
+    let next = axon_sort_task::scratch::create(&root, &identity("c", 1)).unwrap();
+    assert_eq!(next.leftover_unknown, None);
+    assert_eq!(next.leftover_bytes, 0);
+    assert!(!remaining[0].exists());
+}
+
+/// P3, Q3: a lower-fence leftover whose size cannot be established (an unreadable spill
+/// subtree) is not counted as empty, and its identity survives the failed cleanup (its marker
+/// and lock are removed last, after the rest of its tree): **two retries in a row** (fences 2
+/// and 3) are both refused their quota (typed `LimitExceeded`), and the directory still carries
+/// its marker. bfb9312's cleanup (`remove_dir_all`) could delete the marker before failing on
+/// the subtree, so the second retry no longer recognized the leftover and got its full quota.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unreadable_leftover_fails_the_quota_closed() {
@@ -526,7 +678,7 @@ async fn an_unreadable_leftover_fails_the_quota_closed() {
             vec![("t0".into(), vec![exchange_part(&input, 0, rows(0, 100))])],
         )
         .await;
-    let mut retry = env
+    let envelope = env
         .sort_envelope(
             &input,
             &seal,
@@ -536,30 +688,67 @@ async fn an_unreadable_leftover_fails_the_quota_closed() {
             limits(1 << 20, 8 << 20),
         )
         .await;
-    retry.identity.fence = 2;
-    let mut old = retry.identity.clone();
+    let mut old = envelope.identity.clone();
     old.fence = 1;
     // An abandoned fence-1 directory (its lock file free) with an unreadable subtree: it can
-    // neither be removed nor measured.
+    // neither be removed nor measured. Named so that a cleanup in directory order meets the
+    // marker before the subtree on APFS (directory order is filesystem-specific): one that does
+    // not remove the marker last loses the leftover's identity.
     let leftover = scratch.path().join(format!("{SCRATCH_PREFIX}unreadable"));
-    let hidden = leftover.join("datafusion-x");
+    let hidden = leftover.join("datafusion-a");
     std::fs::create_dir_all(&hidden).unwrap();
     std::fs::write(leftover.join(axon_sort_task::scratch::LOCK_FILE), "").unwrap();
     ScratchOwner::current(&old).write_to(&leftover).unwrap();
+    for name in ["0-spill", "z-spill"] {
+        std::fs::write(leftover.join(name), vec![2u8; 1024]).unwrap();
+    }
     std::fs::write(hidden.join("spill"), vec![1u8; 64 << 10]).unwrap();
     std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let (result, _) = run_with(
-        &env.store,
-        &retry,
-        SortOptions {
-            scratch_root: Some(scratch.path().to_path_buf()),
-            ..SortOptions::default()
-        },
+    let mut outcomes = Vec::new();
+    for fence in [2, 3] {
+        let mut retry = envelope.clone();
+        retry.identity.fence = fence;
+        let (result, _) = run_with(
+            &env.store,
+            &retry,
+            SortOptions {
+                scratch_root: Some(scratch.path().to_path_buf()),
+                ..SortOptions::default()
+            },
+        )
+        .await;
+        outcomes.push((fence, result));
+    }
+    // The identity of what remains: every directory left still has its marker.
+    let remaining: Vec<PathBuf> = std::fs::read_dir(scratch.path())
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let marked = remaining
+        .iter()
+        .filter(|d| d.join(OWNER_FILE).exists())
+        .count();
+    std::fs::set_permissions(
+        remaining
+            .iter()
+            .map(|d| d.join("datafusion-a"))
+            .find(|d| d.exists())
+            .unwrap_or(hidden),
+        std::fs::Permissions::from_mode(0o700),
     )
-    .await;
-    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let (kind, message) = result.unwrap_err();
-    assert_eq!(kind, LeafErrorKindV1::LimitExceeded, "{message}");
-    assert!(message.contains("cannot be established"), "{message}");
-    assert!(leftover.exists());
+    .unwrap();
+    for (fence, result) in outcomes {
+        let (kind, message) = result.expect_err("refused its quota");
+        assert_eq!(
+            kind,
+            LeafErrorKindV1::LimitExceeded,
+            "fence {fence}: {message}"
+        );
+        assert!(
+            message.contains("cannot be established"),
+            "fence {fence}: {message}"
+        );
+    }
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert_eq!(marked, 1, "the leftover keeps its identity: {remaining:?}");
 }

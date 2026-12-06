@@ -480,12 +480,12 @@ async fn run(
         .scratch_root
         .clone()
         .unwrap_or_else(std::env::temp_dir);
+    // Locked until the invocation ends (its exclusive lock proves the directory live), then
+    // removed, its marker and lock last.
     let scratch::TaskScratch {
         dir: scratch,
         leftover_bytes,
         leftover_unknown,
-        // Held until the invocation ends: its exclusive lock proves the directory live.
-        lock: _lock,
     } = scratch::create(&root, &task.identity).map_err(|e| {
         error(
             LeafErrorKindV1::Internal,
@@ -495,8 +495,9 @@ async fn run(
     if let Some(unknown) = leftover_unknown {
         let _ = scratch.close();
         return Err(limit(format!(
-            "the scratch quota is not granted: the size of a lower-fence directory of this task \
-             cannot be established ({unknown})"
+            "the scratch quota is not granted: the size of a lower-fence directory of this task, \
+             or the owner of a directory under the scratch root, cannot be established \
+             ({unknown})"
         )));
     }
     if leftover_bytes >= limits.max_scratch_bytes {

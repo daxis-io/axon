@@ -19,8 +19,8 @@ tempfile = "3"
 tokio = { workspace = true, features = ["sync"] }
 
 [target.'cfg(unix)'.dependencies]
-# kill(pid, 0): whether a scratch directory's owner process is alive.
-libc = "0.2"
+# Scratch directories: flock liveness locks, and openat/O_NOFOLLOW walks and renames.
+rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
 axon-object-commit = { path = "../object-commit", features = ["native"] }
