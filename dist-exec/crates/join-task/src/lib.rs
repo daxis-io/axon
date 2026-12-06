@@ -1760,6 +1760,9 @@ extern crate self as axon_join_task;
 mod test_common;
 
 #[cfg(test)]
+mod split_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_common::*;
