@@ -345,9 +345,9 @@ Milestone 3 PR 4 adds a hash exchange and a partitioned inner equijoin. Both inp
 
 | Measurement | Budget (bound) | Result |
 |---|---|---|
-| exchange sink, 64 hash partitions, rows up to 4 KiB, 574 parts | 8 MiB (24 MiB) | heap 4.8 MB, accounted 3.4 MB |
-| exchange sink, one partition, rows up to 8 KiB, 372 parts | 4 MiB (16 MiB) | heap 3.2 MB, accounted 2.4 MB |
-| exchange sink, `(string, bigint)` key, 16 partitions | 16 MiB (40 MiB) | heap 6.2 MB, accounted 5.3 MB |
+| exchange sink, 64 hash partitions, rows up to 4 KiB, 571 parts | 8 MiB (24 MiB) | heap 4.0 MB, accounted 3.6 MB |
+| exchange sink, one partition, rows up to 8 KiB, 370 parts | 4 MiB (16 MiB) | heap 2.9 MB, accounted 2.4 MB |
+| exchange sink, `(string, bigint)` key, 16 partitions, 55 parts | 16 MiB (40 MiB) | heap 5.8 MB, accounted 5.3 MB |
 | exchange sink, 8 KiB rows under 256 KiB | 256 KiB | typed `LimitExceeded` |
 | join pool: hot partition (10,800 rows of one key on the build side) under half its 1.76 MB peak | pool 0.88 MB | typed `LimitExceeded` ("memory pool"), nothing published |
 | join pool: 8,000-row build under 32 KiB (`join-task/tests/integrity.rs`) | pool 32 KiB | typed `LimitExceeded`, no receipt |
