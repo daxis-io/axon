@@ -21,12 +21,12 @@
 //! exceed the budget fails typed. Salting (spreading one key's build rows) is out of scope.
 use std::collections::BTreeMap;
 
+use axon_scan_task::v3::TaskIdentityV3;
 use axon_scan_task::v3::{
     HashJoinSpecV3, JoinSideV3, ObjectRefV3, OperatorSpecV3, PlannedTaskV3, ProbeSplitV3,
     SealedInputRefV3, StagePlanV3, TaskEnvelopeV3, TaskKindV3, CONTRACT_VERSION_V3,
     MAX_PROBE_SPLITS_V3,
 };
-use axon_scan_task::v3::TaskIdentityV3;
 
 use crate::{JoinPlan, PlanError};
 
@@ -148,9 +148,7 @@ impl JoinPlan {
             layout.hot_probe.push(join.partition);
             // One sub-task per `max_probe_bytes` of probe, at most one per probe part.
             let wanted = load.bytes.div_ceil(self.skew.max_probe_bytes);
-            let count = wanted
-                .min(load.parts)
-                .min(u64::from(self.skew.max_splits)) as u32;
+            let count = wanted.min(load.parts).min(u64::from(self.skew.max_splits)) as u32;
             if count < 2 {
                 layout.units.push(JoinUnit {
                     task_id: join.task_id.clone(),
@@ -250,9 +248,9 @@ impl JoinPlan {
                 sink: join.sink.clone(),
             },
         };
-        envelope.validate().map_err(|e| {
-            PlanError::InvalidRequest(format!("join split {}: {e}", unit.task_id))
-        })?;
+        envelope
+            .validate()
+            .map_err(|e| PlanError::InvalidRequest(format!("join split {}: {e}", unit.task_id)))?;
         Ok(envelope)
     }
 }

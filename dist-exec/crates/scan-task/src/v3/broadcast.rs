@@ -189,7 +189,9 @@ pub(super) fn validate_broadcast_join(
         return bad("the broadcast build is partition 0 on the build side's port");
     }
     if input.schema_fingerprint != spec.side(build_side).fingerprint() {
-        return bad("the input's schema fingerprint is not the build side's row-exchange fingerprint");
+        return bad(
+            "the input's schema fingerprint is not the build side's row-exchange fingerprint",
+        );
     }
     probe.validate().map_err(ValidationErrorV3::Scan)?;
     if probe.query_id != identity.execution_id {

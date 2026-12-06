@@ -72,7 +72,10 @@ fn fact_spec(num_partitions: u32) -> RowExchangeSpecV3 {
 /// The dimension: `customers(id int, name string)` keyed on `id`.
 fn dimension_spec(num_partitions: u32) -> RowExchangeSpecV3 {
     RowExchangeSpecV3 {
-        fields: vec![field("id", RowTypeV3::Int32), field("name", RowTypeV3::Utf8)],
+        fields: vec![
+            field("id", RowTypeV3::Int32),
+            field("name", RowTypeV3::Utf8),
+        ],
         key_columns: vec!["id".into()],
         routing: routing(num_partitions),
     }
@@ -541,7 +544,13 @@ fn probe_split_operator_rules() {
     // Ownership: every probe part number belongs to exactly one sub-task.
     for ordinal in 0..100u64 {
         let owners = (0..4)
-            .filter(|i| ProbeSplitV3 { index: *i, count: 4 }.owns(ordinal))
+            .filter(|i| {
+                ProbeSplitV3 {
+                    index: *i,
+                    count: 4,
+                }
+                .owns(ordinal)
+            })
             .count();
         assert_eq!(owners, 1);
     }

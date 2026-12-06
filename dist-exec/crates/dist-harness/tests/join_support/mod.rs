@@ -267,9 +267,6 @@ pub fn key(batch: &RecordBatch, columns: &[usize], row: usize) -> Vec<ScalarV1> 
         .collect()
 }
 
-/// Runs a join on the **hash route** (these are its tests; the planner's route choice and the
-/// broadcast route are tested in `broadcast_oracle.rs`) and reads it back, verified.
-
 /// A failed run published nothing: its execution record (under the run's root) is cancelled.
 pub async fn assert_not_published(
     out: &(Arc<dyn CommitStore>, OutputRootV3),

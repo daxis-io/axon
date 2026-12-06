@@ -41,10 +41,11 @@ use sha2::{Digest, Sha256};
 
 use crate::export::{EmptyExportTask, EMPTY_TASK_ID};
 use crate::join::{
-    check_key_types, check_request, exchange_stage, hash_plan, output_names, scan_side,
-    ScannedSide,
+    check_key_types, check_request, exchange_stage, hash_plan, output_names, scan_side, ScannedSide,
 };
-use crate::{ExchangeStage, JoinPlan, JoinSpec, PlanError, PlanStats, ScanCoordinator, ScanRequest};
+use crate::{
+    ExchangeStage, JoinPlan, JoinSpec, PlanError, PlanStats, ScanCoordinator, ScanRequest,
+};
 
 /// The default stage of the broadcast build.
 pub const BROADCAST_STAGE_ID: &str = "broadcast";
@@ -229,9 +230,10 @@ impl BroadcastJoinPlan {
         invocation_id: &str,
         deadline_at_ms: u64,
     ) -> Result<TaskEnvelopeV3, PlanError> {
-        let task = self.build.tasks.get(index).ok_or_else(|| {
-            PlanError::InvalidRequest(format!("no broadcast build task {index}"))
-        })?;
+        let task =
+            self.build.tasks.get(index).ok_or_else(|| {
+                PlanError::InvalidRequest(format!("no broadcast build task {index}"))
+            })?;
         let mut scan = task.scan.clone();
         scan.attempt = u32::try_from(fence)
             .map_err(|_| PlanError::InvalidRequest(format!("fence {fence} exceeds u32")))?;
@@ -244,9 +246,9 @@ impl BroadcastJoinPlan {
                 sink: task.sink.clone(),
             },
         };
-        envelope.validate().map_err(|e| {
-            PlanError::InvalidRequest(format!("broadcast build task {index}: {e}"))
-        })?;
+        envelope
+            .validate()
+            .map_err(|e| PlanError::InvalidRequest(format!("broadcast build task {index}: {e}")))?;
         Ok(envelope)
     }
 
@@ -380,7 +382,11 @@ pub async fn plan_equijoin(
     let replicated = estimated.saturating_mul(probe_tasks.max(1));
     let fits = estimated <= b.max_build_bytes && replicated <= b.max_replicated_bytes;
     let (route, forced, reason) = match spec.route {
-        crate::JoinRoute::Hash => (JoinRoute::Hash, true, "the request forces the hash route".into()),
+        crate::JoinRoute::Hash => (
+            JoinRoute::Hash,
+            true,
+            "the request forces the hash route".into(),
+        ),
         crate::JoinRoute::Broadcast => (
             JoinRoute::Broadcast,
             true,
@@ -417,7 +423,11 @@ pub async fn plan_equijoin(
     };
     let plan = match route {
         JoinRoute::Broadcast => RoutedPlan::Broadcast(Box::new(broadcast_plan(
-            &left_side, &right_side, dimension, &spec, &output,
+            &left_side,
+            &right_side,
+            dimension,
+            &spec,
+            &output,
         )?)),
         _ => RoutedPlan::Hash(Box::new(hash_plan(&left_side, &right_side, spec, &output)?)),
     };
@@ -552,7 +562,10 @@ fn broadcast_plan(
         "admission",
         &json(
             "broadcast admission",
-            &(spec.broadcast.max_build_bytes, spec.broadcast.max_replicated_bytes),
+            &(
+                spec.broadcast.max_build_bytes,
+                spec.broadcast.max_replicated_bytes,
+            ),
         )?,
     );
     let plan = BroadcastJoinPlan {

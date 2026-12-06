@@ -87,6 +87,11 @@ use crate::scan_files::{LogFile, PartitionKeys};
 use axon_scan_task::location::{LocationError, ResolvedLocation, TableRoot};
 
 pub use axon_scan_task;
+pub use broadcast::{
+    plan_equijoin, BroadcastJoinPlan, BroadcastSpec, EquiJoinPlan, JoinRoute, RouteChoice,
+    RoutedPlan, BROADCAST_STAGE_ID, DEFAULT_BROADCAST_BUILD_BYTES,
+    DEFAULT_BROADCAST_REPLICATED_BYTES,
+};
 pub use export::{
     EmptyExportTask, ExportPlan, ExportSpec, ExportTask, EMPTY_TASK_ID, EXPORT_STAGE_ID,
 };
@@ -97,19 +102,14 @@ pub use join::{
     DEFAULT_JOIN_OUTPUT_BYTES, DEFAULT_JOIN_OUTPUT_ROWS, DEFAULT_JOIN_PART_BYTES,
     DEFAULT_JOIN_POOL_BYTES, JOIN_STAGE_ID, LEFT_STAGE_ID, RIGHT_STAGE_ID,
 };
-pub use broadcast::{
-    plan_equijoin, BroadcastJoinPlan, BroadcastSpec, EquiJoinPlan, JoinRoute, RouteChoice,
-    RoutedPlan, BROADCAST_STAGE_ID, DEFAULT_BROADCAST_BUILD_BYTES,
-    DEFAULT_BROADCAST_REPLICATED_BYTES,
-};
 pub use protocol::SUPPORTED_READER_FEATURES;
-pub use skew::{
-    HotBuildPartition, JoinUnit, PartitionLoad, SkewLayout, SkewSpec, DEFAULT_SKEW_MAX_SPLITS,
-    DEFAULT_SKEW_PROBE_BYTES,
-};
 pub use reduce::{
     PartialTask, ReducePlan, ReduceSpec, ReducerTask, DEFAULT_REDUCER_BUFFERED_BYTES,
     DEFAULT_REDUCER_PART_BYTES, FINAL_STAGE_ID, PARTIAL_STAGE_ID,
+};
+pub use skew::{
+    HotBuildPartition, JoinUnit, PartitionLoad, SkewLayout, SkewSpec, DEFAULT_SKEW_MAX_SPLITS,
+    DEFAULT_SKEW_PROBE_BYTES,
 };
 
 /// Default suffix length read to fetch a Parquet footer in one request.

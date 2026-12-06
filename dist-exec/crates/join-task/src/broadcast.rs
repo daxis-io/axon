@@ -61,8 +61,8 @@ impl RowConsumer for ChannelConsumer<'_> {
             if self.failed.load(Ordering::Relaxed) {
                 return Err(LeafError::new(LeafErrorKindV1::Internal, STOPPED));
             }
-            let batch =
-                RecordBatch::try_new(self.schema.clone(), rows.columns().to_vec()).map_err(|e| {
+            let batch = RecordBatch::try_new(self.schema.clone(), rows.columns().to_vec())
+                .map_err(|e| {
                     LeafError::new(
                         LeafErrorKindV1::Internal,
                         format!("the probe scan's rows are not the probe side's: {e}"),
