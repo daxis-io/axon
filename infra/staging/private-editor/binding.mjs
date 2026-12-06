@@ -12,6 +12,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { readPrivate, writePrivate } from './operator-files.mjs';
+import { classifyVercelFailure, isAbsent, parseOutput } from './lookup.mjs';
 
 export const PINNED = Object.freeze({
   teamId: 'team_6IZpCCCwp6s0gWM5gVGSCQOo',
@@ -35,13 +36,19 @@ export function vercelApi(path, { method, input, confirm = false, cli } = {}) {
   // The CLI asks before DELETE; only an explicit teardown --execute confirms on the operator's behalf.
   if (method === 'DELETE' && confirm) args.push('--dangerously-skip-permissions');
   const [command, argv] = cli ? [process.execPath, [cli, ...args]] : ['vercel', args];
-  return JSON.parse(
-    execFileSync(command, argv, {
+  let out;
+  try {
+    out = execFileSync(command, argv, {
       encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 60_000,
       maxBuffer: 32 * 1024 * 1024,
-    }),
-  );
+    });
+  } catch (error) {
+    // stderr is classified, never printed.
+    throw classifyVercelFailure(error.stderr);
+  }
+  return parseOutput(out, 'provider');
 }
 
 // Provider access for a given operator directory. tools.json (owner-only, written by
@@ -202,7 +209,14 @@ export function assertJournalSettled(dir) {
 // Pure plan over provider state. Deployments not created by this tool are never touched; their
 // presence (or any alias) blocks the plan. Production promotions and deployments from interrupted
 // runs are removed. Other unbound previews are removed only when `retire` is set.
-export function reconcilePlan({ journal, deployments, aliases, boundId, retire = false }) {
+export function reconcilePlan({
+  journal,
+  deployments,
+  aliases,
+  boundId,
+  retire = false,
+  protect = [],
+}) {
   const pending = pendingRuns(journal);
   const remove = [];
   const unbound = [];
@@ -210,6 +224,10 @@ export function reconcilePlan({ journal, deployments, aliases, boundId, retire =
   for (const d of deployments) {
     if (d.projectId !== undefined && d.projectId !== PINNED.projectId) {
       refusals.push({ id: d.id, reason: 'other project' });
+      continue;
+    }
+    if (protect.includes(d.id) && d.id !== boundId) {
+      unbound.push({ id: d.id, url: d.url, protected: true });
       continue;
     }
     if (d.id === boundId) {
@@ -239,7 +257,7 @@ export function reconcilePlan({ journal, deployments, aliases, boundId, retire =
         id: a.deploymentId,
         reason: 'alias ' + a.alias + ' outside a removed deployment',
       });
-  return { boundId, remove, unbound, refusals, settle: pending.map((r) => r.runId) };
+  return { boundId, protect, remove, unbound, refusals, settle: pending.map((r) => r.runId) };
 }
 
 export function providerState(api = vercelApi) {
@@ -269,13 +287,47 @@ export function providerState(api = vercelApi) {
 }
 
 // The deployment the binding names, if binding.json exists and verifies with the provider.
+// When binding.json exists, reconciliation may proceed only if the binding verifies, or if the
+// provider positively confirms its deployment no longer exists. Any inconclusive lookup (timeout,
+// denied, malformed, unreadable record, failed check) throws and halts destructive work.
 export function boundDeployment(dir, api = providerApi(dir)) {
   if (!existsSync(join(resolve(dir), 'binding.json'))) return undefined;
   try {
     return verifyBindingRecord(dir, api).deployment.id;
-  } catch {
-    return undefined; // an unverifiable binding protects nothing
+  } catch (error) {
+    if (isAbsent(error)) return undefined;
+    throw new Error('binding could not be verified; reconciliation halted (' + error.message + ')');
   }
+}
+
+// The deployment named by binding.json, read locally. It is never removed by reconciliation,
+// whatever the provider says. An unreadable record throws.
+export function bindingRecordId(dir) {
+  const path = join(resolve(dir), 'binding.json');
+  if (!existsSync(path)) return undefined;
+  const id = readPrivate(path).deployment?.id;
+  if (!/^dpl_[A-Za-z0-9]+$/.test(id ?? '')) throw new Error('binding.json names no deployment');
+  return id;
+}
+
+// One reconciliation pass with injectable provider access, used by operator.mjs and deploy.mjs.
+export function reconcileOnce(
+  dir,
+  { api = providerApi(dir), retire = false, execute = false, remove } = {},
+) {
+  const protect = [bindingRecordId(dir)].filter(Boolean);
+  const boundId = retire ? readBinding(dir, api).deployment.id : boundDeployment(dir, api);
+  const { deployments, aliases } = providerState(api);
+  const journal = readJournal(dir);
+  const plan = reconcilePlan({ journal, deployments, aliases, boundId, retire, protect });
+  if (retire) {
+    const exported = new Set((journal.evidence ?? []).map((e) => e.deploymentId));
+    for (const r of plan.remove)
+      if (!exported.has(r.id))
+        plan.refusals.push({ id: r.id, reason: 'export its evidence first (export-evidence)' });
+  }
+  if (execute) executeReconcile(dir, plan, { api, ...(remove && { remove }) });
+  return { executed: execute, ...plan, boundId: boundId ?? null };
 }
 
 const removeDeployment = (url) =>
@@ -292,7 +344,8 @@ export function executeReconcile(
 ) {
   if (plan.refusals.length) throw new Error('reconcile refused: ' + JSON.stringify(plan.refusals));
   for (const { id, url } of plan.remove) {
-    if (id === plan.boundId) throw new Error('refusing to remove the bound deployment');
+    if (id === plan.boundId || (plan.protect ?? []).includes(id))
+      throw new Error('refusing to remove the bound deployment');
     const d = api('/v13/deployments/' + id);
     if (
       d.projectId !== PINNED.projectId ||

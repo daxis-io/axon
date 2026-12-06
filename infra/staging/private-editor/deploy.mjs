@@ -28,6 +28,7 @@ import {
   executeReconcile,
   providerState,
   boundDeployment,
+  bindingRecordId,
   readJournal,
   reconcilePlan,
   updateJournal,
@@ -131,10 +132,18 @@ if (import.meta.url === `file://${process.argv[1]}`) {
 
   // Recover any interrupted run before creating anything new. Never touches the bound preview or
   // deployments this tool did not create; refuses on any alias.
+  // An inconclusive binding lookup throws here and stops the deploy before anything changes.
   const boundId = boundDeployment(dir);
+  const protect = [bindingRecordId(dir)].filter(Boolean);
   {
     const { deployments, aliases } = providerState();
-    const plan = reconcilePlan({ journal: readJournal(dir), deployments, aliases, boundId });
+    const plan = reconcilePlan({
+      journal: readJournal(dir),
+      deployments,
+      aliases,
+      boundId,
+      protect,
+    });
     if (plan.remove.length || plan.settle.length || plan.refusals.length)
       executeReconcile(dir, plan);
   }
@@ -270,7 +279,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       journal: readJournal(dir),
       deployments: deployments.filter((d) => d.id !== deployed.id),
       aliases,
-      boundId: boundId,
+      boundId,
+      protect,
     });
     // Only this run's production promotions are removed here; the new preview is bound below.
     const promotions = plan.remove.filter((x) => x.reason === 'production promotion');

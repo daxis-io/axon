@@ -30,14 +30,11 @@ import {
 import {
   PINNED,
   bindDeployment,
-  boundDeployment,
+  reconcileOnce,
   checkProject,
-  executeReconcile,
   providerApi,
-  providerState,
   readBinding,
   readJournal,
-  reconcilePlan,
   updateJournal,
   vercelApi,
 } from './binding.mjs';
@@ -98,21 +95,6 @@ export async function revokeSession(binding, operator, sessionFile) {
     signal: AbortSignal.timeout(30_000),
   });
   return res.status;
-}
-
-function reconcileCommand(dir, { retire, execute }) {
-  // Retiring is only done around a binding that also passes the journal gate.
-  const boundId = retire ? readBinding(dir).deployment.id : boundDeployment(dir);
-  const { deployments, aliases } = providerState();
-  const plan = reconcilePlan({ journal: readJournal(dir), deployments, aliases, boundId, retire });
-  if (retire) {
-    const exported = new Set((readJournal(dir).evidence ?? []).map((e) => e.deploymentId));
-    for (const r of plan.remove)
-      if (!exported.has(r.id))
-        plan.refusals.push({ id: r.id, reason: 'export its evidence first (export-evidence)' });
-  }
-  if (execute) executeReconcile(dir, plan);
-  return { boundId: boundId ?? null, executed: execute, ...plan };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -185,9 +167,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     );
   } else if (command === 'reconcile' || command === 'retire') {
     console.log(
-      JSON.stringify(
-        reconcileCommand(dir, { retire: command === 'retire', execute: values.execute }),
-      ),
+      JSON.stringify(reconcileOnce(dir, { retire: command === 'retire', execute: values.execute })),
     );
   } else if (command === 'export-evidence') {
     // Preserves a deployment's broker evidence (sessions by token digest, executions, ordered
