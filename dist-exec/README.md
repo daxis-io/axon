@@ -40,6 +40,19 @@ Before version 2, every leaf's partial groups converged on one reducer, so the c
 
 **Exchange through object storage (later).** The harness models the exchange in memory. Between Workers and Containers, leaves would write each task attempt's slices to attempt-scoped objects, for example `exchange/{query_id}/p={partition}/{task_id}/{attempt}`, and report the payload digest in their result. The coordinator keeps the existing exactly-once ledger (one accepted attempt and digest per task) and hands each reducer the accepted `(task_id, attempt, digest)` list for its partition. Reducer `p`, a Worker for small partitions or a Container for large ones, reads only those objects, verifies digests, merges under its caps, finalizes, and writes `out/{query_id}/p={partition}`, which the coordinator concatenates or streams. Stale or duplicate attempts are never read, a failed reducer reruns alone from the same objects, and no Worker ever connects to another or holds more than its partition.
 
+## Known limits (M2)
+
+These are deliberate scope limits, each failing closed (an error, never a wrong result) unless noted:
+
+- **Files outside the table root.** Absolute data files and `p` deletion vectors in another store (`PlanError::CrossStorePath`) or elsewhere in the same store (`PlanError::PathOutsideTableRoot`), as `SHALLOW CLONE` tables and imported files can have, are valid Delta but unsupported.
+- **Encoded `?` or `#` in the table root.** Root folder names containing `%3F` or `%23` are rejected by the location contract.
+- **Type widening.** Tables with the `typeWidening` or `typeWidening-preview` reader feature are refused at plan time and by leaves (`SUPPORTED_READER_FEATURES`).
+- **Local filesystem tables are trusted dev/test targets.** Symlink containment is checked at plan time only, and the local file and local R2 modes are not an isolation boundary between tenants.
+- **Global `COUNT(DISTINCT)` uses one partition.** Without `GROUP BY` there is one group, so the whole distinct set lives in one reducer and is bounded by its `max_distinct_values`; a two-phase plan that partitions by the distinct value is future work.
+- **Version 1 differs from DataFusion by design.** All NaN group keys are one key, and integer `SUM` overflow is an `ArithmeticOverflow` error instead of wrapping (see the [harness README](crates/dist-harness/README.md) for the full list, including version 1 decimal `AVG`).
+- **No query-level deadline.** Each task has its own deadline and retry bounds; planning, queueing, reduction and the query as a whole are not time-bounded.
+- **Scans and aggregates only.** There are no joins, sorts, `LIMIT`/top-k or window functions yet; queries are a filtered projection or a (partitioned) aggregate.
+
 From this directory, run:
 
 ```sh
