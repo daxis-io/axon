@@ -483,17 +483,27 @@ async fn run(
     let scratch::TaskScratch {
         dir: scratch,
         leftover_bytes,
+        leftover_unknown,
+        // Held until the invocation ends: its exclusive lock proves the directory live.
+        lock: _lock,
     } = scratch::create(&root, &task.identity).map_err(|e| {
         error(
             LeafErrorKindV1::Internal,
             format!("creating a scratch directory under {}: {e}", root.display()),
         )
     })?;
+    if let Some(unknown) = leftover_unknown {
+        let _ = scratch.close();
+        return Err(limit(format!(
+            "the scratch quota is not granted: the size of a lower-fence directory of this task \
+             cannot be established ({unknown})"
+        )));
+    }
     if leftover_bytes >= limits.max_scratch_bytes {
         let _ = scratch.close();
         return Err(limit(format!(
-            "the scratch quota is exhausted: lower-fence directories of this task that could not \
-             be removed hold {leftover_bytes} bytes of max_scratch_bytes {}",
+            "the scratch quota is exhausted: lower-fence directories of this task (live, or \
+             not removable) hold {leftover_bytes} bytes of max_scratch_bytes {}",
             limits.max_scratch_bytes
         )));
     }

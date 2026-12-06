@@ -1,5 +1,5 @@
-//! At startup the executor reclaims sort scratch directories left by a killed executor (their
-//! owner process is gone) and leaves a live owner's alone (O2).
+//! At startup the executor reclaims sort scratch directories left by a killed executor (no live
+//! attempt holds their lock) and leaves a live attempt's alone (O2, P2).
 use std::time::{Duration, Instant};
 
 use axon_scan_task::v3::TaskIdentityV3;
@@ -26,21 +26,20 @@ fn startup_reclaims_dead_owners_scratch_and_keeps_live_ones() {
     let mut gone = std::process::Command::new("true").spawn().unwrap();
     let dead_pid = gone.id();
     gone.wait().unwrap();
+    // A killed attempt's directory: its lock file is no longer locked (the kernel released it).
     let dead = scratch.join(format!("{SCRATCH_PREFIX}dead"));
     std::fs::create_dir_all(dead.join("datafusion-x")).unwrap();
     std::fs::write(dead.join("datafusion-x").join("spill"), vec![0u8; 4096]).unwrap();
+    std::fs::write(dead.join(axon_sort_task::scratch::LOCK_FILE), "").unwrap();
     ScratchOwner {
         pid: dead_pid,
         ..ScratchOwner::current(&identity("killed"))
     }
     .write_to(&dead)
     .unwrap();
-    // A live owner: this test process.
-    let live = scratch.join(format!("{SCRATCH_PREFIX}live"));
-    std::fs::create_dir_all(&live).unwrap();
-    ScratchOwner::current(&identity("running"))
-        .write_to(&live)
-        .unwrap();
+    // A live attempt: this test process holds its lock.
+    let held = axon_sort_task::scratch::create(&scratch, &identity("running")).unwrap();
+    let live = held.dir.path().to_path_buf();
     let tables = work.path().join("tables");
     std::fs::create_dir_all(&tables).unwrap();
     let mut executor = std::process::Command::new(env!("CARGO_BIN_EXE_axon-native-executor"))
