@@ -189,17 +189,21 @@ The first version 3 workload writes a scan's rows as standalone Parquet parts an
 
   It works for all three partitionings. The protocol's `SealedInput::open_published` serves numbered partitions only (not column partitions), and a test checks the two agree on hash exports.
 
-**Measured** (at 947f659; debug builds, Apple silicon, heavily loaded host). Two figures are reported per run:
-- **Sink peak**, the encoder's accounted peak. It is about 2× the part size, because a closing part's pages and its output buffer coexist.
-- **Task peak** (`peak_buffered_bytes`), everything the task held at a passed reservation, upload copies included. It never exceeds `max_buffered_bytes`.
+**Measured** (at bac3992; debug builds, Apple silicon, heavily loaded host). Two figures per run, plus a heap figure:
+- **Sink peak**: the encoder's accounted peak, about 2× the part size (a closing part's pages and its output buffer coexist).
+- **Task peak** (`peak_buffered_bytes`): everything the task held at a passed reservation, upload copies included; never above `max_buffered_bytes`.
+- **Heap high-water**: the guarantee's measure, against the bound `2 × max_buffered_bytes + 8 MiB`.
 
 Parts exceed the advisory target (33.96 MB for 32 MiB) but stay under the hard ceiling (64 MiB).
 
-| Executor | Target / ceiling / sink budget / task limit | Largest part | Sink peak | Task peak | Memory |
+| Executor | Target / ceiling / sink budget / task limit | Largest part | Sink peak | Task peak | Heap high-water (bound) |
 |---|---|---|---|---|---|
 | native (`qualify --export-memory-rows 250000`) | 32 MiB / 64 MiB / 128 MiB / 256 MiB | 33.96 MB | 67.8 MB | 68.8 MB | n/a |
 | native, Worker-sized budget | 4 MiB / 8 MiB / 8 MiB / 16 MiB | 4.09 MB | 8.22 MB | 9.18 MB | n/a |
-| Worker, wasm32 (`e2e-fanout.sh`, local Miniflare; 2 upload copies reserved) | 4 MiB / 8 MiB / 8 MiB / 16 MiB | 3.87 MB | 7.75 MB | 12.59 MB | WASM linear memory 15.0 MiB after the task (the isolate's high-water mark; the binding's JavaScript copy is on the JS heap) |
+| Worker, wasm32 (`e2e-fanout.sh`, local Miniflare; 2 upload copies reserved) | 4 MiB / 8 MiB / 8 MiB / 16 MiB | 3.87 MB | 7.75 MB | 12.60 MB | WASM linear memory 15.0 MiB after the task (bound 40 MiB; the binding's JavaScript copy is on the JS heap) |
+| native, counting allocator: wide projection (rows up to 8 KiB) | 128 KiB / 256 KiB / 2 MiB / 4 MiB | 0.26 MB | n/a | 2.39 MB | 3.6 MB (16 MiB) |
+| native, counting allocator: 64 hash partitions, variable widths | 256 KiB / 512 KiB / 4 MiB / 8 MiB | 77 KB | n/a | 3.39 MB | 6.9 MB (24 MiB) |
+| native, counting allocator: 3,000 tiny parts, 128-byte ids, 400-byte root path | 64 KiB / 128 KiB / 2 MiB / 4 MiB | 867 B | n/a | 3.32 MB | 8.5 MB, stored manifest pages included (16 MiB) |
 
 Dictionary encoding is off. On parquet 60 a dictionary writer held 9.9 MB for 3.2 MB of encoded pages at 100k rows, with a 148 KB floor for three columns. Plain pages keep a writer's memory near its part's size, so the target bounds memory.
 
