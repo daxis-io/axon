@@ -2,19 +2,22 @@
 //! table for export part memory), then run workloads 1–3 over HTTP and against the in-process
 //! executor at the same pinned snapshot, workload 3R (the high-cardinality aggregate through
 //! remote reducers: stage 1 partial states from both leaf Workers and the native executor,
-//! stage 2 FinalAggregate reducers on the native executor, contract v3) and workload 4
-//! (partitioned Parquet export, contract v3), both through ONE shared output bucket, read back
-//! and compared with Delta Kernel `Scan::execute` + DataFusion SQL.
+//! stage 2 FinalAggregate reducers on the native executor, contract v3), workload 3J (a
+//! distributed hash join: both inputs hash-exchanged as Arrow IPC parts by both leaf Workers and
+//! the native executor, one DataFusion hash join per partition on the native executor, contract
+//! v3) and workload 4 (partitioned Parquet export, contract v3), all through ONE shared output
+//! bucket, read back and compared with Delta Kernel `Scan::execute` + DataFusion SQL.
 mod qualify_support;
 
 use axon_dist_harness::{
-    read_reduce, run_export, run_query_with_store, run_reduce, Executor, ExportFaults,
-    ExportOptions, HarnessOptions, ReduceFaults, ReduceOptions,
+    read_join, read_reduce, run_export, run_join, run_query_with_store, run_reduce, ExchangeFaults,
+    Executor, ExportFaults, ExportOptions, HarnessOptions, JoinFaults, JoinInput, JoinOptions,
+    ReduceFaults, ReduceOptions,
 };
 use axon_leaf_client::LeafClient;
 use axon_object_commit::native::ObjectStoreCommitStore;
 use axon_object_commit::CommitStore;
-use axon_scan_coordinator::{ExportSpec, ReduceSpec, ScanCoordinator};
+use axon_scan_coordinator::{ExportSpec, JoinSpec, ReduceSpec, ScanCoordinator, ScanRequest};
 use axon_scan_task::v3::{OutputRootV3, PartitioningSpecV3};
 use datafusion::{datasource::MemTable, prelude::SessionContext};
 use delta_kernel::{engine::arrow_data::ArrowEngineData, Snapshot};
@@ -59,6 +62,70 @@ async fn oracle(
         Arc::new(MemTable::try_new(batches[0].schema(), vec![batches])?),
     )?;
     Ok(rows(&context.sql(sql).await?.collect().await?))
+}
+
+/// The join oracle: Delta Kernel `Scan::execute` of both inputs at version 0 (tables `l` and
+/// `r`), then DataFusion SQL. Returns the rows and the typed schema.
+/// Every row as its typed `arrow-row` encoding (values and null-ness under `schema`'s types,
+/// never display strings), sorted.
+fn typed_rows(
+    schema: &arrow_schema::Schema,
+    batches: &[arrow_array::RecordBatch],
+) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+    use datafusion::arrow::row::{RowConverter, SortField};
+    let converter = RowConverter::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| SortField::new(f.data_type().clone()))
+            .collect(),
+    )?;
+    let mut rows = Vec::new();
+    for batch in batches {
+        let converted = converter.convert_columns(batch.columns())?;
+        rows.extend(converted.iter().map(|row| row.as_ref().to_vec()));
+    }
+    rows.sort();
+    Ok(rows)
+}
+
+/// The join oracle: DataFusion 56 SQL over the kernel scans at version 0, as typed rows
+/// ([`typed_rows`]) and the typed schema.
+async fn oracle_join(
+    store: Arc<dyn ObjectStore>,
+    left: &str,
+    right: &str,
+    sql: &str,
+) -> Result<(Vec<Vec<u8>>, Vec<(arrow_schema::DataType, bool)>), Box<dyn std::error::Error>> {
+    let context = SessionContext::new();
+    for (name, uri) in [("l", left), ("r", right)] {
+        let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
+        let snapshot = Snapshot::builder_for(uri)
+            .at_version(0)
+            .build(engine.as_ref())?;
+        let batches = snapshot
+            .scan_builder()
+            .build()?
+            .execute(engine)?
+            .map(|d| {
+                Ok(arrow_array::RecordBatch::from(
+                    *ArrowEngineData::try_from_engine_data(d?)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+        context.register_table(
+            name,
+            Arc::new(MemTable::try_new(batches[0].schema(), vec![batches])?),
+        )?;
+    }
+    let frame = context.sql(sql).await?;
+    let schema = frame.schema().as_arrow().clone();
+    let types = schema
+        .fields()
+        .iter()
+        .map(|f| (f.data_type().clone(), f.is_nullable()))
+        .collect();
+    Ok((typed_rows(&schema, &frame.collect().await?)?, types))
 }
 
 #[tokio::main]
@@ -427,6 +494,263 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "{label} wrote partial states to the shared output"
         );
         println!("  endpoint={label} stage=partial receipts={receipts}");
+    }
+
+    // Workload 3J: a distributed inner equijoin of the table with itself on its scattered key.
+    // Both inputs are hash-exchanged by both Workers and the native executor into the shared
+    // bucket as axon-row-exchange-v1 Arrow IPC parts (8 partitions); stage 2 runs one
+    // DataFusion 56 hash join per partition on the native executor, reading only its partition
+    // of both seals; the coordinator publishes it and this reads it back.
+    let join_request = |projection: &[&str]| ScanRequest {
+        query_id: "e2e-hash-join".into(),
+        snapshot_version: Some(0),
+        projection: projection.iter().map(|c| c.to_string()).collect(),
+        predicate: None,
+        aggregate: None,
+        limits: axon_scan_task::TaskLimitsV2 {
+            max_buffered_bytes: 64 << 20,
+            max_groups: 1,
+            max_output_bytes: 256 << 20,
+            deadline_ms: 600_000,
+            max_distinct_values: 1,
+        },
+        output_partitions: None,
+        target_task_bytes: 1,
+    };
+    let mut spec = JoinSpec::new(format!("{OUTPUT_ROOT}join/"), 8, &["key"], &["key"]);
+    spec.output_names = Some(
+        ["l_id", "l_key", "l_bucket", "r_key", "r_item", "r_payload"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+    );
+    let left_request = join_request(&["id", "key", "bucket"]);
+    let right_request = join_request(&["key", "item", "payload"]);
+    let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
+    let coordinator = ScanCoordinator::new(URI, engine, store.clone());
+    let planned = axon_scan_coordinator::plan_join(
+        (&coordinator, left_request.clone()),
+        (&coordinator, right_request.clone()),
+        spec.clone(),
+    )
+    .await?;
+    let exchange_ids = |side| -> Vec<String> {
+        planned
+            .stage(side)
+            .tasks
+            .iter()
+            .map(|t| t.task_id().to_string())
+            .collect()
+    };
+    let left_ids = exchange_ids(axon_scan_task::v3::JoinSideV3::Left);
+    let right_ids = exchange_ids(axon_scan_task::v3::JoinSideV3::Right);
+    // The first left task is leaf-planned (a Worker runs it); a second invocation of its attempt
+    // runs on the native executor, and both invocations' parts must be byte-identical.
+    let cross_task = left_ids[0].clone();
+    assert_eq!(
+        planned.stage(axon_scan_task::v3::JoinSideV3::Left).tasks[0].placement,
+        axon_scan_coordinator::Placement::Leaf
+    );
+    let join_options = JoinOptions {
+        executor: http.clone(),
+        native_every: Some(4),
+        faults: JoinFaults {
+            left: ExchangeFaults {
+                duplicate_invocation: [left_ids[1].clone()].into(),
+                lose_first_answer: [left_ids[2].clone()].into(),
+                cross_placement_invocation: [cross_task.clone()].into(),
+                ..ExchangeFaults::default()
+            },
+            right: ExchangeFaults {
+                duplicate_delivery: [right_ids[0].clone()].into(),
+                ..ExchangeFaults::default()
+            },
+            lose_first_join_answer: [2].into(),
+            duplicate_join_delivery: [5].into(),
+            ..JoinFaults::default()
+        },
+        ..JoinOptions::default()
+    };
+    let input = |request: ScanRequest| JoinInput {
+        table_uri: URI.into(),
+        request,
+        store: store.clone(),
+    };
+    let start = Instant::now();
+    let (sealed, summary) = run_join(
+        input(left_request),
+        input(right_request),
+        spec,
+        join_options,
+        output.clone(),
+        authorized.clone(),
+    )
+    .await?;
+    let wall = start.elapsed();
+    let (batch, parts, totals) = read_join(output.as_ref(), &sealed, &authorized).await?;
+    let (expected, expected_types) = oracle_join(
+        store.clone(),
+        URI,
+        URI,
+        "SELECT l.id AS l_id, l.key AS l_key, l.bucket AS l_bucket, r.key AS r_key, \
+         r.item AS r_item, r.payload AS r_payload FROM l JOIN r ON l.key = r.key",
+    )
+    .await?;
+    let got_types: Vec<_> = batch
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| (f.data_type().clone(), f.is_nullable()))
+        .collect();
+    assert_eq!(got_types, expected_types, "hash-join typed schema");
+    let row_count = batch.num_rows();
+    assert!(
+        typed_rows(&batch.schema(), &[batch])? == expected,
+        "hash-join: typed rows differ"
+    );
+    // WASM vs native: the same exchange attempt's parts from a Worker and the native executor.
+    let invocation_parts = |invocation: &str| {
+        let identity = axon_scan_task::v3::TaskIdentityV3 {
+            execution_id: sealed.execution_id.clone(),
+            plan_digest: sealed.plan_digest.clone(),
+            stage_id: sealed.left_stage_id.clone(),
+            task_id: cross_task.clone(),
+            fence: 1,
+            invocation_id: invocation.into(),
+        };
+        let output = output.clone();
+        let prefix: Result<String, Box<dyn std::error::Error>> =
+            OutputRootV3::parse(&sealed.output_root)
+                .map_err(Into::into)
+                .and_then(|root| root.attempt_prefix(&identity).map_err(Into::into));
+        async move {
+            let prefix = prefix?;
+            let mut parts = Vec::new();
+            for object in output.list(&prefix).await? {
+                if object.key.ends_with(".rows") {
+                    let got = output.get(&object.key, 1 << 30).await?.ok_or("part gone")?;
+                    parts.push((object.key[prefix.len()..].to_string(), got.bytes));
+                }
+            }
+            parts.sort();
+            Ok::<_, Box<dyn std::error::Error>>(parts)
+        }
+    };
+    let (worker_parts, native_parts) = (
+        invocation_parts("f1-i1").await?,
+        invocation_parts("f1-i2").await?,
+    );
+    assert!(
+        !worker_parts.is_empty(),
+        "the Worker invocation wrote parts"
+    );
+    assert!(
+        worker_parts == native_parts,
+        "WASM and native exchange parts differ"
+    );
+    let cross_bytes: usize = worker_parts.iter().map(|(_, b)| b.len()).sum();
+    let (l, r, j) = (&summary.left, &summary.right, &summary.join_stage);
+    assert_eq!((l.accepted, r.accepted, j.accepted), (l.tasks, r.tasks, 8));
+    assert_eq!((totals.parts, totals.rows), (j.parts, j.rows));
+    assert!(l.placement.leaf > 0 && l.placement.native > 0);
+    assert!(r.placement.leaf > 0 && r.placement.native > 0);
+    assert_eq!(
+        l.attempts,
+        l.tasks + 1,
+        "only the lost exchange answer reran"
+    );
+    assert_eq!(r.attempts, r.tasks);
+    assert_eq!(summary.joins[2].attempts, 2, "only partition 2 reran");
+    assert_eq!(j.redelivered, 1);
+    assert!(parts
+        .iter()
+        .all(|p| summary.joins[p.partition as usize].task_id == p.task_id));
+    println!(
+        "workload=3J-hash-join oracle=identical rows={row_count} partitions={} build={:?} \
+         keys=key total_wall_ms={}",
+        sealed.num_partitions,
+        summary.build_side.unwrap(),
+        wall.as_millis()
+    );
+    println!(
+        "  wasm-vs-native task={cross_task} parts={} bytes={cross_bytes} identical=true",
+        worker_parts.len()
+    );
+    for (name, s) in [("left", l), ("right", r)] {
+        println!(
+            "  stage={name} tasks={} leaf={} native={} attempts={} refused={} dropped={} \
+             redelivered={} parts={} rows={} bytes={} peak_sink_bytes={} max_part_bytes={} \
+             peak_task_buffered={} coordinator_payload_bytes={} max_result_bytes={} wall_ms={}",
+            s.tasks,
+            s.placement.leaf,
+            s.placement.native,
+            s.attempts,
+            s.refused,
+            s.dropped,
+            s.redelivered,
+            s.parts,
+            s.rows,
+            s.bytes,
+            s.peak_sink_bytes,
+            s.max_part_bytes,
+            s.peak_task_buffered,
+            s.coordinator_payload_bytes,
+            s.max_result_bytes,
+            s.wall.as_millis()
+        );
+    }
+    println!(
+        "  stage=join joins={} attempts={} dropped={} redelivered={} parts={} rows={} bytes={} \
+         coordinator_payload_bytes={} max_result_bytes={} max_pool_bytes={} wall_ms={}",
+        j.tasks,
+        j.attempts,
+        j.dropped,
+        j.redelivered,
+        j.parts,
+        j.rows,
+        j.bytes,
+        j.coordinator_payload_bytes,
+        j.max_result_bytes,
+        summary.max_pool_bytes(),
+        j.wall.as_millis()
+    );
+    for t in &summary.joins {
+        let m = &t.metrics;
+        assert_eq!(
+            t.endpoint.as_deref(),
+            Some(format!("{native}/v3/tasks").as_str()),
+            "joins run on the native executor"
+        );
+        println!(
+            "  join partition={} fence={} attempts={} build_parts={} build_bytes={} \
+             build_rows={} probe_parts={} probe_bytes={} probe_rows={} peak_pool_bytes={} \
+             peak_buffered_bytes={} output_rows={} output_bytes={}",
+            t.partition,
+            t.fence,
+            t.attempts,
+            m.build_parts,
+            m.build_bytes,
+            m.build_rows,
+            m.probe_parts,
+            m.probe_bytes,
+            m.probe_rows,
+            m.peak_pool_bytes,
+            m.peak_buffered_bytes,
+            m.output_rows,
+            m.output_bytes
+        );
+    }
+    for (label, url) in [("leaf-1", leaf_a), ("leaf-2", leaf_b), ("native", native)] {
+        let receipts = summary
+            .endpoints
+            .get(&format!("{url}/v3/tasks"))
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            receipts > 0,
+            "{label} wrote exchange parts to the shared output"
+        );
+        println!("  endpoint={label} stage=exchange receipts={receipts}");
     }
 
     // Part memory on the Workers: 4 MiB parts of a high-entropy table, one task per file.

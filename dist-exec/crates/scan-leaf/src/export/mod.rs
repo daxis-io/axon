@@ -1,6 +1,7 @@
-//! Contract version 3 `ScanToObjects` with a Parquet export sink or an aggregate-state exchange
+//! Contract version 3 `ScanToObjects` with a Parquet export sink, an aggregate-state exchange
 //! sink ([`agg_state`]: workload 3 over object storage, read by native `FinalAggregate`
-//! reducers).
+//! reducers) or a row exchange sink ([`row_exchange`]: hash-partitioned Arrow IPC parts read by
+//! native `HashJoin` tasks).
 //!
 //! [`execute_scan_to_objects`] runs the embedded version 2 scan through the same pipeline as
 //! [`crate::execute_task_v2`] (footer, deletion vector, row-group decode, logical
@@ -25,6 +26,7 @@ pub mod agg_state;
 mod commit;
 pub mod encoder;
 pub mod inspect;
+pub mod row_exchange;
 pub mod schema;
 
 use arrow_schema::SchemaRef;
@@ -39,9 +41,14 @@ pub use agg_state::{
     agg_state_spec, arrow_input_type, AggStatePartInspector, ExchangePartInspector,
 };
 pub use commit::ParquetPartInspector;
-pub use encoder::{check_partitioning, EncoderStats, ReadyPart};
+pub use encoder::{check_partitioning, EncoderStats, PartFormat, ReadyPart};
 pub use inspect::{
     check_partition_value, decode_part, inspect_entry, inspect_part, scalar_column, PartSchema,
+};
+pub use row_exchange::{
+    decode_part as decode_row_exchange_part, exchange_schema, join_output_schema,
+    row_exchange_spec, sink_row_exchange_spec, RowExchangeHeaderInspector,
+    RowExchangePartInspector,
 };
 pub use schema::{canonical_schema, canonical_type, schema_fingerprint};
 
@@ -80,6 +87,12 @@ pub struct ExportOptions {
     /// part's buffer), 2 for the Worker's R2 binding (a Rust copy handed to JavaScript and the
     /// JavaScript copy the binding uploads).
     pub upload_copies: u64,
+    /// The executor's per-task buffer share. A row exchange task is never shrunk to it: its
+    /// parts must depend only on the task (a retried task rewrites identical bytes on any
+    /// executor), so one whose `max_buffered_bytes` exceeds the share, or whose sink budget
+    /// (`max_buffered_bytes / 2`) exceeds `max_sink_bytes`, is refused with `LimitExceeded`.
+    /// Executors clamp other tasks themselves before the call.
+    pub max_task_bytes: Option<u64>,
 }
 
 /// What one export invocation did. Not part of the contract: executors report it out of band
@@ -321,8 +334,8 @@ async fn run(
         match &task.task {
             TaskKindV3::ScanToObjects { scan, sink } => (scan.as_ref(), sink),
             TaskKindV3::RunPartition { .. } => return Err(LeafError::unsupported(
-                "RunPartition operators (FinalAggregate reducers) run only on native placement; \
-                 a leaf runs ScanToObjects tasks",
+                "RunPartition operators (FinalAggregate reducers, HashJoin) run only on native \
+                 placement; a leaf runs ScanToObjects tasks",
             )),
         };
     if sink.output == OutputKindV3::ArrowIpcExchange {
@@ -330,13 +343,41 @@ async fn run(
             "Arrow IPC exchange sinks are not supported by this executor",
         ));
     }
+    if sink.output == OutputKindV3::RowExchange {
+        // Every budget-dependent choice (decoded batch sizes, slices, flushes, part boundaries)
+        // sees the task's own `max_buffered_bytes`: an executor that cannot provide it refuses
+        // the task rather than shrinking it, so its bytes depend on the task alone.
+        let budget = scan.limits.max_buffered_bytes;
+        if let Some(share) = options.max_task_bytes.filter(|share| *share < budget) {
+            return Err(LeafError::limit(format!(
+                "the row exchange task needs max_buffered_bytes {budget}, over this executor's \
+                 per-task share of {share} (exchange parts depend only on the task, so it is \
+                 refused rather than shrunk)"
+            )));
+        }
+        if let Some(cap) = options.max_sink_bytes.filter(|cap| *cap < budget / 2) {
+            return Err(LeafError::limit(format!(
+                "the row exchange task's sink budget of {} bytes is over this executor's sink \
+                 cap of {cap} (exchange parts depend only on the task, so it is refused rather \
+                 than shrunk)",
+                budget / 2
+            )));
+        }
+    }
     let root = check_sink_root(sink, authorized, &scan.table.root_uri)?;
-    // Part keys are fixed-width under the invocation's prefix: the manifest is charged by it.
-    let part_key_bytes = root
-        .part(&task.identity, 0, 0, sink.output.codec())
+    // Part keys are fixed-width under the invocation's prefix, and the manifest is charged by
+    // their planned bound: the key with the longest invocation id (an object key holds the id's
+    // raw bytes), so a retry's invocation id never changes a charge, a flush or a part boundary.
+    let planned = axon_scan_task::v3::TaskIdentityV3 {
+        invocation_id: "i".into(),
+        ..task.identity.clone()
+    };
+    let part_key_bytes = (root
+        .part(&planned, 0, 0, sink.output.codec())
         .map_err(|e| LeafError::invalid(e.to_string()))?
         .object_key
-        .len() as u64;
+        .len()
+        + (axon_scan_task::v3::MAX_ID_BYTES_V3 - 1)) as u64;
     let mut writer = commit::CommitWriter::open(store, task, authorized)?;
     let mut leaf = crate::exec::empty_metrics();
     let stats = if sink.output == OutputKindV3::AggregateStateExchange {

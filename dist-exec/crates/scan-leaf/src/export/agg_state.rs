@@ -45,7 +45,7 @@ const TRAILER_MAX_BYTES: u64 = 32;
 const CHECK_GROUPS: usize = 1024;
 
 /// The contract type of an aggregate input column.
-fn input_type(t: &DataType) -> Result<AggInputTypeV3> {
+pub(crate) fn input_type(t: &DataType) -> Result<AggInputTypeV3> {
     Ok(match t {
         DataType::Boolean => AggInputTypeV3::Boolean,
         DataType::Int8 => AggInputTypeV3::Int8,
@@ -495,7 +495,8 @@ impl PartInspector for AggStatePartInspector {
 }
 
 /// One inspector for every exchange codec a coordinator accepts: Parquet parts through
-/// [`super::ParquetPartInspector`], aggregate states through [`AggStatePartInspector`].
+/// [`super::ParquetPartInspector`], aggregate states through [`AggStatePartInspector`], row
+/// exchange parts through [`super::row_exchange::RowExchangePartInspector`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ExchangePartInspector;
 
@@ -503,6 +504,9 @@ impl PartInspector for ExchangePartInspector {
     fn schema_fingerprint(&self, codec: PartCodecV3, bytes: &[u8]) -> Result<String, String> {
         match codec {
             PartCodecV3::AggStateV1 => AggStatePartInspector.schema_fingerprint(codec, bytes),
+            PartCodecV3::RowExchangeV1 => {
+                super::row_exchange::RowExchangePartInspector.schema_fingerprint(codec, bytes)
+            }
             _ => super::ParquetPartInspector.schema_fingerprint(codec, bytes),
         }
     }
@@ -510,6 +514,9 @@ impl PartInspector for ExchangePartInspector {
     fn inspect_entry(&self, entry: &PartEntryV3, bytes: &[u8]) -> Result<String, String> {
         match entry.codec {
             PartCodecV3::AggStateV1 => AggStatePartInspector.inspect_entry(entry, bytes),
+            PartCodecV3::RowExchangeV1 => {
+                super::row_exchange::RowExchangePartInspector.inspect_entry(entry, bytes)
+            }
             _ => super::ParquetPartInspector.inspect_entry(entry, bytes),
         }
     }

@@ -12,6 +12,11 @@
 # http://127.0.0.1:<port>/cdn-cgi/local/r2/s3, where the native executor (object_store S3) and the
 # harness's coordinator reach the same objects. The coordinator probes that endpoint's
 # conditional writes before relying on them.
+#
+# Workload 3R runs a high-cardinality aggregate through remote reducers, and workload 3J a
+# distributed inner hash join (both inputs hash-exchanged as Arrow IPC parts by both Workers and
+# the native executor, one DataFusion hash join per partition on the native executor), both
+# through the same shared bucket, each printing `oracle=identical` and per-stage lines.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 worker="$PWD/crates/scan-leaf-worker"

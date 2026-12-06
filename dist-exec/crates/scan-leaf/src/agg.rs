@@ -324,6 +324,23 @@ impl<'a> KeyReader<'a> {
         total
     }
 
+    /// Row `row`'s `axon-key-hash-v1` partition of `num_partitions`, hashed from the borrowed
+    /// values: a string or binary key is never copied (routing allocates nothing whatever the
+    /// key's size). The same partition as `partition_of(&self.key(row), num_partitions)`.
+    pub(crate) fn partition(&self, row: usize, num_partitions: u32) -> u32 {
+        let mut h = axon_scan_task::key_hash::KeyHasher::new(self.cols.len());
+        for (col, kind) in &self.cols {
+            match col.get(row) {
+                None => h.value(&ScalarV1::Null),
+                Some(ValRef::Str(s)) => h.utf8(s),
+                Some(ValRef::Bin(b)) => h.binary(b),
+                // Bounded values: booleans, numbers, decimals, dates, timestamps.
+                Some(v) => h.value(&Val::key(v).to_scalar(kind)),
+            }
+        }
+        h.partition(num_partitions)
+    }
+
     /// Row `row`'s key tuple; nulls are `ScalarV1::Null`.
     pub(crate) fn key(&self, row: usize) -> Vec<ScalarV1> {
         self.cols

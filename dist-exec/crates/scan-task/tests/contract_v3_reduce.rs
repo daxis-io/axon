@@ -520,7 +520,7 @@ fn final_aggregate_operator_rules() {
                 partition,
                 limits,
             } => (spec, partition, limits),
-            OperatorSpecV3::Noop => unreachable!(),
+            _ => unreachable!(),
         }
     }
     let with = |f: fn(&mut TaskEnvelopeV3)| {

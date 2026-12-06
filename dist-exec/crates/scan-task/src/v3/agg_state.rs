@@ -97,7 +97,7 @@ pub enum AggInputTypeV3 {
 }
 
 impl AggInputTypeV3 {
-    fn validate(&self) -> Result<(), ValidationErrorV3> {
+    pub fn validate(&self) -> Result<(), ValidationErrorV3> {
         match self {
             AggInputTypeV3::CountOnly {
                 canonical_type_sha256,
