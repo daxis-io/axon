@@ -66,12 +66,37 @@ async fn oracle(
 
 /// The join oracle: Delta Kernel `Scan::execute` of both inputs at version 0 (tables `l` and
 /// `r`), then DataFusion SQL. Returns the rows and the typed schema.
+/// Every row as its typed `arrow-row` encoding (values and null-ness under `schema`'s types,
+/// never display strings), sorted.
+fn typed_rows(
+    schema: &arrow_schema::Schema,
+    batches: &[arrow_array::RecordBatch],
+) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+    use datafusion::arrow::row::{RowConverter, SortField};
+    let converter = RowConverter::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| SortField::new(f.data_type().clone()))
+            .collect(),
+    )?;
+    let mut rows = Vec::new();
+    for batch in batches {
+        let converted = converter.convert_columns(batch.columns())?;
+        rows.extend(converted.iter().map(|row| row.as_ref().to_vec()));
+    }
+    rows.sort();
+    Ok(rows)
+}
+
+/// The join oracle: DataFusion 56 SQL over the kernel scans at version 0, as typed rows
+/// ([`typed_rows`]) and the typed schema.
 async fn oracle_join(
     store: Arc<dyn ObjectStore>,
     left: &str,
     right: &str,
     sql: &str,
-) -> Result<(Vec<Vec<String>>, Vec<(arrow_schema::DataType, bool)>), Box<dyn std::error::Error>> {
+) -> Result<(Vec<Vec<u8>>, Vec<(arrow_schema::DataType, bool)>), Box<dyn std::error::Error>> {
     let context = SessionContext::new();
     for (name, uri) in [("l", left), ("r", right)] {
         let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
@@ -94,13 +119,13 @@ async fn oracle_join(
         )?;
     }
     let frame = context.sql(sql).await?;
-    let types = frame
-        .schema()
+    let schema = frame.schema().as_arrow().clone();
+    let types = schema
         .fields()
         .iter()
         .map(|f| (f.data_type().clone(), f.is_nullable()))
         .collect();
-    Ok((rows(&frame.collect().await?), types))
+    Ok((typed_rows(&schema, &frame.collect().await?)?, types))
 }
 
 #[tokio::main]
@@ -519,6 +544,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let left_ids = exchange_ids(axon_scan_task::v3::JoinSideV3::Left);
     let right_ids = exchange_ids(axon_scan_task::v3::JoinSideV3::Right);
+    // The first left task is leaf-planned (a Worker runs it); a second invocation of its attempt
+    // runs on the native executor, and both invocations' parts must be byte-identical.
+    let cross_task = left_ids[0].clone();
+    assert_eq!(
+        planned.stage(axon_scan_task::v3::JoinSideV3::Left).tasks[0].placement,
+        axon_scan_coordinator::Placement::Leaf
+    );
     let join_options = JoinOptions {
         executor: http.clone(),
         native_every: Some(4),
@@ -526,6 +558,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             left: ExchangeFaults {
                 duplicate_invocation: [left_ids[1].clone()].into(),
                 lose_first_answer: [left_ids[2].clone()].into(),
+                cross_placement_invocation: [cross_task.clone()].into(),
                 ..ExchangeFaults::default()
             },
             right: ExchangeFaults {
@@ -571,7 +604,51 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
     assert_eq!(got_types, expected_types, "hash-join typed schema");
     let row_count = batch.num_rows();
-    assert_eq!(rows(&[batch]), expected, "hash-join");
+    assert!(
+        typed_rows(&batch.schema(), &[batch])? == expected,
+        "hash-join: typed rows differ"
+    );
+    // WASM vs native: the same exchange attempt's parts from a Worker and the native executor.
+    let invocation_parts = |invocation: &str| {
+        let identity = axon_scan_task::v3::TaskIdentityV3 {
+            execution_id: sealed.execution_id.clone(),
+            plan_digest: sealed.plan_digest.clone(),
+            stage_id: sealed.left_stage_id.clone(),
+            task_id: cross_task.clone(),
+            fence: 1,
+            invocation_id: invocation.into(),
+        };
+        let output = output.clone();
+        let prefix: Result<String, Box<dyn std::error::Error>> =
+            OutputRootV3::parse(&sealed.output_root)
+                .map_err(Into::into)
+                .and_then(|root| root.attempt_prefix(&identity).map_err(Into::into));
+        async move {
+            let prefix = prefix?;
+            let mut parts = Vec::new();
+            for object in output.list(&prefix).await? {
+                if object.key.ends_with(".rows") {
+                    let got = output.get(&object.key, 1 << 30).await?.ok_or("part gone")?;
+                    parts.push((object.key[prefix.len()..].to_string(), got.bytes));
+                }
+            }
+            parts.sort();
+            Ok::<_, Box<dyn std::error::Error>>(parts)
+        }
+    };
+    let (worker_parts, native_parts) = (
+        invocation_parts("f1-i1").await?,
+        invocation_parts("f1-i2").await?,
+    );
+    assert!(
+        !worker_parts.is_empty(),
+        "the Worker invocation wrote parts"
+    );
+    assert!(
+        worker_parts == native_parts,
+        "WASM and native exchange parts differ"
+    );
+    let cross_bytes: usize = worker_parts.iter().map(|(_, b)| b.len()).sum();
     let (l, r, j) = (&summary.left, &summary.right, &summary.join_stage);
     assert_eq!((l.accepted, r.accepted, j.accepted), (l.tasks, r.tasks, 8));
     assert_eq!((totals.parts, totals.rows), (j.parts, j.rows));
@@ -594,6 +671,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         sealed.num_partitions,
         summary.build_side.unwrap(),
         wall.as_millis()
+    );
+    println!(
+        "  wasm-vs-native task={cross_task} parts={} bytes={cross_bytes} identical=true",
+        worker_parts.len()
     );
     for (name, s) in [("left", l), ("right", r)] {
         println!(

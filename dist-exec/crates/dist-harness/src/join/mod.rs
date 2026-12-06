@@ -77,6 +77,11 @@ pub struct ExchangeFaults {
     pub duplicate_delivery: BTreeSet<String>,
     /// Drop the first attempt's answer (the task reruns at a new fence).
     pub lose_first_answer: BTreeSet<String>,
+    /// Dispatch a second invocation of the same attempt concurrently on the other placement
+    /// (a leaf-planned task also on the native executor, and the reverse), so both write the
+    /// attempt's parts under their own invocation prefixes: the envelope is the plan's, so the
+    /// parts must be byte-identical.
+    pub cross_placement_invocation: BTreeSet<String>,
 }
 
 /// Injected faults. Exchange stages by scan task id; the join stage by partition.
@@ -275,6 +280,8 @@ struct TaskFaults {
     deliveries: usize,
     lose_first: bool,
     kill_first: bool,
+    /// The second copy runs on the other placement.
+    cross: bool,
 }
 
 #[derive(Default)]
@@ -476,6 +483,11 @@ impl Run<'_> {
             let answers = futures::future::join_all((1..=faults.copies.max(1)).map(|i| {
                 let mut copy = base.clone();
                 copy.identity.invocation_id = format!("f{fence}-i{i}");
+                let placement = match (faults.cross && i == 2, placement) {
+                    (false, placement) => placement,
+                    (true, Placement::Leaf) => Placement::Native,
+                    (true, Placement::Native) => Placement::Leaf,
+                };
                 self.dispatch(copy, placement, side, kill)
             }))
             .await;
@@ -558,8 +570,9 @@ impl Run<'_> {
             JoinSideV3::Right => &self.options.faults.right,
         };
         let placement = self.placement(side, index);
+        let cross = f.cross_placement_invocation.contains(&task_id);
         let faults = TaskFaults {
-            copies: if f.duplicate_invocation.contains(&task_id) {
+            copies: if cross || f.duplicate_invocation.contains(&task_id) {
                 2
             } else {
                 1
@@ -571,6 +584,7 @@ impl Run<'_> {
             },
             lose_first: f.lose_first_answer.contains(&task_id),
             kill_first: false,
+            cross,
         };
         // The envelope is the plan's, unchanged: its buffer is fixed by placement at planning,
         // so every attempt (on any executor) writes the same bytes.
@@ -613,6 +627,7 @@ impl Run<'_> {
             },
             lose_first: f.lose_first_join_answer.contains(&p),
             kill_first: f.kill_join.contains(&p),
+            cross: false,
         };
         let report = self
             .drive(
@@ -1039,6 +1054,25 @@ pub async fn run_join(
     Ok((sealed_reference(left_seal, right_seal, seal), summary))
 }
 
+/// Why [`read_join`] refused a published join.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ReadJoinError {
+    /// The caller's join spec derives another output fingerprint than the one the reference
+    /// records: the reference does not describe this join's result.
+    #[error(
+        "the join spec derives output fingerprint {computed}, the sealed reference records \
+         {sealed}"
+    )]
+    FingerprintMismatch { computed: String, sealed: String },
+    /// The spec has no valid output schema.
+    #[error("invalid join spec: {0}")]
+    InvalidSpec(String),
+    /// The execution record, seal, a receipt, page or part failed verification or could not be
+    /// read or decoded.
+    #[error("{0}")]
+    Read(String),
+}
+
 /// One verified result part: the join task that wrote it, its output partition and rows.
 #[derive(Debug, Clone)]
 pub struct JoinedPart {
@@ -1052,11 +1086,23 @@ pub struct JoinedPart {
 /// ([`crate::read_export`]: size, SHA-256, derived keys, schema fingerprint, footer rows), and
 /// decodes every part. Returns the concatenated rows (the joined schema even when empty), the
 /// visited parts in seal order, and the readback totals.
+///
+/// The output schema and fingerprint are derived from the caller's `sealed.spec` and must be
+/// the reference's `output_fingerprint` ([`ReadJoinError::FingerprintMismatch`] otherwise), so
+/// the parts are checked against the schema the caller expects, not one the reference claims.
 pub async fn read_join(
     store: &dyn CommitStore,
     sealed: &SealedJoin,
     authorized: &OutputRootV3,
-) -> Result<(RecordBatch, Vec<JoinedPart>, ReadbackTotals), String> {
+) -> Result<(RecordBatch, Vec<JoinedPart>, ReadbackTotals), ReadJoinError> {
+    let (schema, computed) = axon_scan_leaf::export::join_output_schema(&sealed.spec)
+        .map_err(|e| ReadJoinError::InvalidSpec(e.to_string()))?;
+    if computed != sealed.output_fingerprint {
+        return Err(ReadJoinError::FingerprintMismatch {
+            computed,
+            sealed: sealed.output_fingerprint.clone(),
+        });
+    }
     let export = SealedExport {
         execution_id: sealed.execution_id.clone(),
         plan_digest: sealed.plan_digest.clone(),
@@ -1065,8 +1111,6 @@ pub async fn read_join(
         schema_fingerprint: sealed.output_fingerprint.clone(),
         seal: sealed.seal.clone(),
     };
-    let (schema, _) =
-        axon_scan_leaf::export::join_output_schema(&sealed.spec).map_err(|e| e.to_string())?;
     let mut parts = Vec::new();
     let totals = crate::read_export(store, &export, authorized, |part| {
         let (_, batches) =
@@ -1078,9 +1122,10 @@ pub async fn read_join(
         });
         Ok(())
     })
-    .await?;
+    .await
+    .map_err(ReadJoinError::Read)?;
     let batches: Vec<RecordBatch> = parts.iter().flat_map(|p| p.batches.clone()).collect();
-    let batch =
-        axon_scan_reducer::concatenate_partitions(schema, &batches).map_err(|e| e.to_string())?;
+    let batch = axon_scan_reducer::concatenate_partitions(schema, &batches)
+        .map_err(|e| ReadJoinError::Read(e.to_string()))?;
     Ok((batch, parts, totals))
 }
