@@ -395,3 +395,117 @@ async fn a_spilling_sort_cleans_its_scratch_after_success_and_after_a_kill() {
     assert!(message.contains("scratch quota"), "{message}");
     assert_clean(&scratch);
 }
+
+/// One row too wide for its share of the pool is refused before DataFusion runs: a merge cursor's
+/// share (`max_pool_bytes / (fan-in + 1) / 2`) and a sort batch's (`max_pool_bytes / 8`). A
+/// window over a partition whose spill exceeds the scratch quota fails typed, scratch removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_too_wide_for_the_pool_and_window_quotas_fail_typed() {
+    use arrow_array::StringArray;
+    let scratch = tempfile::tempdir().unwrap();
+    let wide_fields = vec![
+        field("id", RowTypeV3::Int64),
+        field("v", RowTypeV3::Float64),
+        field("s", RowTypeV3::Utf8),
+    ];
+    let spec = SortedRunSpecV3 {
+        fields: wide_fields.clone(),
+        order: vec![asc("v"), asc("id")],
+    };
+    let wide = |ids: &[i64], width: usize| {
+        RecordBatch::try_new(
+            run_schema(&spec),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(Float64Array::from(
+                    ids.iter().map(|i| *i as f64).collect::<Vec<_>>(),
+                )),
+                Arc::new(StringArray::from(vec!["w".repeat(width); ids.len()])),
+            ],
+        )
+        .unwrap()
+    };
+    // A merge of two runs, one holding a 20 KB row, under a 64 KiB pool (10.9 KB per cursor).
+    let env = Env::new("wide-merge").await;
+    let seal = env
+        .seal_runs(
+            &spec,
+            vec![
+                ("a".into(), vec![run_part(&spec, &[wide(&[1], 20_000)])]),
+                ("b".into(), vec![run_part(&spec, &[wide(&[2], 10)])]),
+            ],
+        )
+        .await;
+    let envelope = env
+        .merge_envelope(&spec, &seal, &runs(&["a", "b"]), limits(64 << 10, 8 << 20))
+        .await;
+    let (kind, message) = run_with(&env.store, &envelope, scratch_options(&scratch))
+        .await
+        .0
+        .unwrap_err();
+    assert_eq!(kind, LeafErrorKindV1::LimitExceeded, "{message}");
+    assert!(message.contains("share of the pool"), "{message}");
+    // A sort of the same row under the same pool (8 KiB per batch).
+    let input = exchange(wide_fields.clone(), "id", 1);
+    let env = Env::new("wide-sort").await;
+    let seal = env
+        .seal_exchange(
+            &input,
+            vec![(
+                "t0".into(),
+                vec![exchange_part(&input, 0, wide(&[1], 20_000))],
+            )],
+        )
+        .await;
+    let envelope = env
+        .sort_envelope(
+            &input,
+            &seal,
+            &["t0"],
+            &spec,
+            None,
+            limits(64 << 10, 8 << 20),
+        )
+        .await;
+    let (kind, message) = run_with(&env.store, &envelope, scratch_options(&scratch))
+        .await
+        .0
+        .unwrap_err();
+    assert_eq!(kind, LeafErrorKindV1::LimitExceeded, "{message}");
+    assert!(message.contains("share of the pool"), "{message}");
+    // A window whose hot partition spills past a 16 KiB scratch quota.
+    let input = exchange(fields(), "id", 1);
+    let env = Env::new("window-quota").await;
+    let parts: Vec<Part> = (0..20)
+        .map(|p| {
+            let ids: Vec<i64> = (p * 1000..(p + 1) * 1000).collect();
+            let values: Vec<f64> = ids.iter().map(|i| ((i * 7919) % 1000) as f64).collect();
+            exchange_part(&input, 0, rows(&ids, &values))
+        })
+        .collect();
+    let seal = env.seal_exchange(&input, vec![("t0".into(), parts)]).await;
+    let window = RowNumberSpecV3 {
+        input: input.clone(),
+        order: vec![asc("v")],
+        ties: vec![asc("id")],
+        output_name: "rn".into(),
+    };
+    let envelope = env
+        .window_envelope(
+            &window,
+            &seal,
+            0,
+            SortLimitsV3 {
+                max_scratch_bytes: 16 << 10,
+                ..limits(64 << 10, 8 << 20)
+            },
+        )
+        .await;
+    let (kind, message) = run_with(&env.store, &envelope, scratch_options(&scratch))
+        .await
+        .0
+        .unwrap_err();
+    assert_eq!(kind, LeafErrorKindV1::LimitExceeded, "{message}");
+    assert!(message.contains("scratch quota"), "{message}");
+    assert_clean(&scratch);
+}

@@ -266,7 +266,7 @@ fn the_encoder_writes_runs_in_order_across_parts() {
         &schema,
         &PartitioningSpecV3::single(),
         &spec.fingerprint(),
-        limits.clone(),
+        limits,
         PartFormat::SortedRun(spec.clone()),
     )
     .unwrap();
@@ -318,7 +318,7 @@ fn the_encoder_writes_runs_in_order_across_parts() {
         &schema,
         &hash,
         &spec.fingerprint(),
-        limits.clone(),
+        limits,
         PartFormat::SortedRun(spec.clone())
     )
     .is_err());

@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatch,
-    StringArray, TimestampMicrosecondArray,
+    Date32Array, Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 use axon_dist_harness::{
@@ -22,7 +22,6 @@ use axon_scan_task::{LeafErrorKindV1, TaskLimitsV2};
 use datafusion::{datasource::MemTable, prelude::SessionContext};
 use delta_kernel::{engine::arrow_data::ArrowEngineData, Snapshot};
 use delta_kernel_default_engine::{storage::store_from_url, DefaultEngineBuilder};
-use object_store::ObjectStore;
 use parquet::{arrow::ArrowWriter, file::properties::WriterProperties};
 use serde_json::{json, Value};
 

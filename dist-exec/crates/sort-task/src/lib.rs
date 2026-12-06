@@ -860,6 +860,7 @@ impl Sorter<'_> {
     /// Feeds every part of an exchange input (of `tasks`) to `sender`, each batch sliced to
     /// `slice_rows` rows with its part's charge. Stops sending (but keeps verifying) if DataFusion stopped reading, and
     /// stops altogether once the output failed.
+    #[allow(clippy::too_many_arguments)]
     async fn feed_exchange(
         &self,
         spec: &RowExchangeSpecV3,

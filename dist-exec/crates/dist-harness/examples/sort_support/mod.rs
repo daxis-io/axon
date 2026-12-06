@@ -20,11 +20,11 @@ use delta_kernel_default_engine::DefaultEngineBuilder;
 use object_store::ObjectStore;
 
 type Error = Box<dyn std::error::Error>;
+/// Typed rows and the typed schema (name, type, nullability per column).
+type Typed = (Vec<Vec<u8>>, Vec<(String, arrow_schema::DataType, bool)>);
 
 /// Typed rows (`arrow-row` encodings) in sequence, and the typed schema.
-fn typed(
-    batches: &[RecordBatch],
-) -> Result<(Vec<Vec<u8>>, Vec<(String, arrow_schema::DataType, bool)>), Error> {
+fn typed(batches: &[RecordBatch]) -> Result<Typed, Error> {
     use datafusion::arrow::row::{RowConverter, SortField};
     let schema = batches.first().ok_or("no batch")?.schema();
     let converter = RowConverter::new(
