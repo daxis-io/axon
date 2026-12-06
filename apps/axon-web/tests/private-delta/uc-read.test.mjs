@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -120,21 +120,58 @@ test('the offline command requires both independent pins and prints only the sco
     AXON_UC_RUN_SHA256: hash(JSON.stringify(run)),
     AXON_UC_EVIDENCE_SHA256: hash(JSON.stringify(evidence)),
   };
-  const execute = (env) =>
-    spawnSync(
-      process.execPath,
-      [fileURLToPath(new URL('./uc-read.mjs', import.meta.url)), ...files],
-      { env, encoding: 'utf8' },
-    );
-  const result = execute(pins);
+  const cli = fileURLToPath(new URL('./uc-read.mjs', import.meta.url));
+  const execute = (args, env = pins) =>
+    spawnSync(process.execPath, args, { env, encoding: 'utf8' });
+  const result = execute([cli, ...files]);
   assert.equal(result.status, 0);
-  assert.equal(JSON.parse(result.stdout).runSha256, pins.AXON_UC_RUN_SHA256);
-  for (const key of Object.keys(pins)) {
-    const rejected = execute({ ...pins, [key]: hash('other') });
-    assert.equal(rejected.status, 1);
-    assert.equal(rejected.stdout, '');
-    assert.match(rejected.stderr, /UC read incomplete/);
+  assert.equal(result.stderr, '');
+  const verified = JSON.parse(result.stdout);
+  assert.equal(verified.status, 'verified');
+  assert.equal(verified.runSha256, pins.AXON_UC_RUN_SHA256);
+  assert.equal(verified.evidenceSha256, pins.AXON_UC_EVIDENCE_SHA256);
+
+  function incomplete(args, env) {
+    const result = execute(args, env);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.match(result.stderr, /UC read incomplete/);
   }
+  incomplete([cli]);
+  for (const bad of [join(dir, 'missing'), dir]) {
+    incomplete([cli, bad, files[1]]);
+    incomplete([cli, files[0], bad]);
+  }
+  if (process.getuid?.() > 0) {
+    for (const file of files) {
+      chmodSync(file, 0);
+      incomplete([cli, ...files]);
+      chmodSync(file, 0o600);
+    }
+  }
+  for (const key of Object.keys(pins))
+    incomplete([cli, ...files], { ...pins, [key]: hash('other') });
+  const label = JSON.stringify(plan);
+  writeFileSync(files[1], label);
+  incomplete([cli, ...files], { ...pins, AXON_UC_EVIDENCE_SHA256: hash(label) });
+
+  const link = join(dir, 'verify.mjs');
+  symlinkSync(cli, link);
+  incomplete([link]);
+  incomplete(['--preserve-symlinks', link]);
+});
+test('importing the offline verifier has no CLI output or exit status side effects', () => {
+  const cli = fileURLToPath(new URL('./uc-read.mjs', import.meta.url));
+  const result = spawnSync(
+    process.execPath,
+    ['--input-type=module', '-e', 'await import(process.argv[1])', cli],
+    {
+      encoding: 'utf8',
+    },
+  );
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, '');
 });
 test('a plan label alone, stale or unrelated evidence, and substituted controls never qualify', () => {
   const { run, evidence } = fixture();

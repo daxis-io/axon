@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 
 export function hash(value) {
   assert(typeof value === 'string' && value.length);
@@ -184,7 +184,12 @@ export function verifyUcRead(run, evidence) {
   );
   return {
     status: 'verified',
-    scope: 'one hosted UC S3 data read',
+    scope:
+      'At least one S3 GetObject matched the UC-issued access key ID and a browser data range by object and broker-forwarded S3 request ID.',
+    sessionToPrincipal: 'operator-attested',
+    originEnvironment: 'operator-attested',
+    denial:
+      'UC returned 403 PERMISSION_DENIED to the no-grant principal’s direct READ credential request.',
     version: 7,
     browser: run.browser,
     execution: run.execution,
@@ -192,7 +197,15 @@ export function verifyUcRead(run, evidence) {
   };
 }
 
-if (import.meta.main) {
+// On older Node, argv[1] is the script path for a file launch but a user argument under --eval.
+const entry = process.argv[1];
+if (
+  import.meta.main ??
+  (entry &&
+    !process.execArgv.some((arg) => /^(?:-[ep]+$|--(?:eval|print)(?:=|$))/.test(arg)) &&
+    (entry === import.meta.filename ||
+      (existsSync(entry) && realpathSync(entry) === import.meta.filename)))
+) {
   try {
     const [runPath, evidencePath] = process.argv.slice(2);
     const evidence = readFileSync(evidencePath);

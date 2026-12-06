@@ -1,10 +1,10 @@
 # Verify one Unity Catalog read on staging
 
-This opt-in gate verifies a single snapshot-v7 editor Run against an existing UC-governed S3 copy of the pinned fixture. The browser checks the served build, anonymous broker denial, grid, physical plan, Arrow IPC and v6 reconnect. The offline verifier qualifies the **v7 read only**. A browser pass leaves provider evidence incomplete. The ordinary hosted check and the staging test-broker trial have separate receipts. Delta Sharing remains unqualified.
+For one snapshot-v7 editor Run, this opt-in gate verifies that **at least one S3 GetObject** used the access key ID returned by UC. It joins that event's object and request ID to a browser data range using the broker-forwarded S3 response header. The browser checks the served build, anonymous broker denial, grid, physical plan, Arrow IPC and v6 reconnect. Coverage of other object reads and snapshots remains unverified. A browser pass leaves provider evidence incomplete. The ordinary hosted check and the staging test-broker trial have separate receipts. Delta Sharing remains unqualified.
 
 ## Capture the browser Run
 
-Use the pinned build, fixture, session files, Node 25 and existing staging origin described in the [hosted runner instructions](README.md#run-against-a-signed-in-staging-origin). Use a synthetic fixture and dedicated staging identities. Before starting, obtain the trusted project-session-to-UC-principal mapping from the identity owner. Fix the authority identifier (the exact staging endpoint and metastore), positive UC subject and a distinct active no-grant subject. Both users must be authenticated with the same parent/external-access prerequisites. For Databricks this includes an already external-access-enabled metastore and EXTERNAL USE SCHEMA. Have the authority owner confirm that the control lacks effective table read access, including inherited access and ownership. Reserve these identities and table for the trial.
+Use the pinned build, fixture, session files, Node 25 and existing staging origin described in the [hosted runner instructions](README.md#run-against-a-signed-in-staging-origin). Use a synthetic fixture and dedicated staging identities. The operator attests the project-session-to-UC-principal pin using the identity owner's mapping. The operator also attests that the origin belongs to staging. Matching origin digests establish agreement about the URL. Classifying a deployment as staging or production depends on that attestation. Fix the authority identifier (the exact staging endpoint and metastore), positive UC subject and a distinct active no-grant subject. Both users must be authenticated with the same parent/external-access prerequisites. For Databricks this includes an already external-access-enabled metastore and EXTERNAL USE SCHEMA. Have the authority owner confirm that the control lacks effective table read access, including inherited access and ownership. Reserve these identities and table for the trial.
 
 The staging broker must pass the upstream S3 GetObject response header `x-amz-request-id` through on the corresponding successful data range. Confirm this behavior on the existing target. A broker-generated ID, a CDN ID, or an unrelated storage request cannot establish this link. The independent observer needs existing access to the actual UC exchanges and the matching storage data event. If any of these inputs are unavailable, record the gate as incomplete. This procedure requires no new deployment, logging subscription or entitlement change.
 
@@ -23,7 +23,7 @@ Exit 2 means the runner produced a pending capture. Exit 1 means a browser or co
 
 ## Collect independent observations
 
-Use an existing authority-owner-controlled observation point, for example an authenticated UC ingress with in-memory access to request/response pairs and the resolved UC security context. Restrict it to the agreed authority, two subjects, table, endpoints and trial interval. Extract each principal from the authenticated context. Take UTC response times in epoch milliseconds from the observer's synchronized clock. Obtain the positive observations from the actual staging reader traffic. Require a temporary session attributable to that reader and table. Shared static test credentials or ambiguous reuse across principals cannot supply this observation. During the same trial, have the no-grant identity send the same valid credential request to the same authority for the known, existing table ID. An expired session, anonymous request, broker renewal refusal or unrelated HTTP 403 leaves this control incomplete.
+Use an existing authority-owner-controlled observation point, for example an authenticated UC ingress with in-memory access to request/response pairs and the resolved UC security context. Restrict it to the agreed authority, two subjects, table, endpoints and trial interval. Extract each principal from the authenticated context. Take UTC response times in epoch milliseconds from the observer's synchronized clock. Obtain the positive observations from the actual staging reader traffic. Require a temporary session attributable to that reader and table. Shared static test credentials or ambiguous reuse across principals cannot supply this observation. During the same trial, send the same valid credential request directly to UC as the no-grant identity for the known table ID. This exercises denial at the authority. Browser and broker behavior for that identity are outside the control. An expired session, anonymous request, broker renewal refusal or unrelated HTTP 403 leaves this control incomplete.
 
 | Exchange | Required evidence |
 | --- | --- |
@@ -55,7 +55,20 @@ AXON_UC_RUN_SHA256="$TRUSTED_RUNNER_DIGEST" AXON_UC_EVIDENCE_SHA256="$TRUSTED_OB
   node tests/private-delta/uc-read.mjs "$PENDING_BROWSER_JSON" "$PROJECTED_OBSERVER_JSON"
 ```
 
-Exit 0 emits a scoped result with both input digests. Missing records, mismatched identity, stale issuance, absent storage linkage or an invalid control exit 1 with `UC read incomplete`.
+Accept a successful command only after parsing its JSON output, checking `status === "verified"` and matching both output digests to their trusted pins. Missing records, mismatched identity, stale issuance, absent storage linkage or an invalid control exit 1 with `UC read incomplete`.
+
+## Reproduce the offline CLI checks
+
+From `apps/axon-web`, set the three variables below to the absolute paths of the corresponding Node executables. These subprocess tests use synthetic files and pins and require no credentials or services.
+
+```sh
+for node_bin in "$NODE_20_19_4" "$NODE_22_17_0" "$NODE_25_4_0"; do
+  "$node_bin" --version && \
+    "$node_bin" --test --test-name-pattern='offline' tests/private-delta/uc-read.test.mjs || exit 1
+done
+```
+
+The checks parse the verified fixture result, exercise missing and unreadable inputs, both wrong pins and a correctly pinned plan label alone, and check that importing the module leaves stdout, stderr and the exit status untouched.
 
 ## Local verification
 
