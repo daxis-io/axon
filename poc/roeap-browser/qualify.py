@@ -95,12 +95,14 @@ def load_inputs():
     return routes, cases + controls
 
 
-def server(routes, requests, pkg):
+def server(routes, requests, pkg, *, brotli=None):
     assets = {
         "/": (b"<!doctype html>", "text/html"),
         "/worker.js": ((HERE / "worker.js").read_bytes(), "text/javascript"),
         "/pkg/proof.js": ((pkg / "proof.js").read_bytes(), "text/javascript"),
-        "/pkg/proof_bg.wasm": ((pkg / "proof_bg.wasm").read_bytes(), "application/wasm"),
+        "/pkg/proof_bg.wasm": (
+            (brotli or pkg / "proof_bg.wasm").read_bytes(), "application/wasm"
+        ),
     }
 
     class Handler(BaseHTTPRequestHandler):
@@ -109,6 +111,8 @@ def server(routes, requests, pkg):
             if path in assets:
                 body, mime = assets[path]
                 self.send_response(200)
+                if brotli and path == "/pkg/proof_bg.wasm":
+                    self.send_header("Content-Encoding", "br")
                 self.send_header("Content-Type", mime)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -265,12 +269,15 @@ def main():
     parser.add_argument("--case", help="run only the matching oracle id")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--pkg", type=Path)
+    parser.add_argument(
+        "--brotli", type=Path, help="serve this compressed WASM with Content-Encoding: br"
+    )
     args = parser.parse_args()
     args.pkg = args.pkg or PROOF / ("pkg-stock" if args.mode == "stock" else "pkg")
     args.out.mkdir(parents=True, exist_ok=False)
     routes, cases = load_inputs()
     traffic = []
-    http = server(routes, traffic, args.pkg)
+    http = server(routes, traffic, args.pkg, brotli=args.brotli)
     threading.Thread(target=http.serve_forever, daemon=True).start()
     origin = f"http://127.0.0.1:{http.server_port}"
     failures = 0
@@ -289,6 +296,19 @@ def main():
             require(
                 digest == sha256((args.pkg / "proof_bg.wasm").read_bytes()), "served WASM digest"
             )
+            transfer = {}
+            if args.brotli:
+                transfer = page.evaluate("""() => {
+                    const [entry] = performance.getEntriesByName(new URL('/pkg/proof_bg.wasm', location).href);
+                    return {encoded: entry.encodedBodySize, decoded: entry.decodedBodySize};
+                }""")
+                require(
+                    transfer == {
+                        "encoded": args.brotli.stat().st_size,
+                        "decoded": (args.pkg / "proof_bg.wasm").stat().st_size,
+                    },
+                    f"browser WASM body sizes: {transfer}",
+                )
             console = []
             page.on(
                 "console",
@@ -324,6 +344,7 @@ def main():
                     "fixture": prefix,
                     "oracle_sha256": oracle_sha,
                     "wasm_sha256": digest,
+                    **({"wasm_body_bytes": transfer} if transfer else {}),
                     "result": result,
                     "network": list(traffic),
                     "console": list(console),
