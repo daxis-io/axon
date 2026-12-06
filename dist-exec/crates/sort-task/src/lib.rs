@@ -36,7 +36,8 @@
 //!    `limits.max_pool_bytes` and a `DiskManager` rooted in a fresh scratch directory with a
 //!    `max_scratch_bytes` quota: a sort over the pool spills; a pool or scratch overage that
 //!    cannot be absorbed is a typed `LimitExceeded`, never an abort. The scratch directory is
-//!    removed when the invocation ends, successfully or not.
+//!    removed when the invocation ends, successfully or not, once DataFusion has released it
+//!    (an aborted plan's spawned tasks drop their spill files after the plan is gone).
 //! 4. **Output.** Output batches are checked against the declared order (runs and the ordered
 //!    result) and written through the export encoder, then, once every input part has been read
 //!    and verified, the receipt (the commit point). No failed invocation writes a receipt.
@@ -55,7 +56,8 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Schema, SchemaRef};
@@ -75,7 +77,7 @@ use axon_scan_task::v3::{
 };
 use axon_scan_task::{LeafErrorKindV1, LeafErrorV1};
 use datafusion::error::DataFusionError;
-use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::disk_manager::{DiskManager, DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
 };
@@ -131,6 +133,11 @@ const OUTPUT_COPIES: u64 = 2;
 /// What the output accounting charges per output array beyond its rows' bytes (the array object
 /// and its buffers' padding), as the join counts it.
 pub const OUTPUT_ARRAY_BYTES: u64 = 512;
+/// How long an invocation waits, after its plan is dropped, for DataFusion to release the
+/// scratch directory before removing it anyway ([`Sorter::release_scratch`]).
+const SCRATCH_RELEASE_WAIT: Duration = Duration::from_secs(5);
+/// How often that wait looks.
+const SCRATCH_RELEASE_POLL: Duration = Duration::from_millis(1);
 /// The largest share of the pool reserved for a sort's spill merge
 /// (`sort_spill_reservation_bytes`): a quarter of the pool, at most DataFusion's 10 MiB default.
 const MAX_SPILL_RESERVATION: u64 = 10 << 20;
@@ -530,6 +537,7 @@ async fn run(
         limits,
         sink,
         scratch: scratch.path().to_path_buf(),
+        disks: Mutex::default(),
     };
     let input = inputs
         .first()
@@ -554,7 +562,8 @@ async fn run(
         .peak_buffered_bytes
         .max(held.peak.load(Ordering::Relaxed));
     metrics.peak_input_bytes = held.peak_input.load(Ordering::Relaxed);
-    // Every spill file is gone with the plan; the directory goes now, on success and failure.
+    // The directory goes now, on success and failure, once DataFusion has let go of it.
+    sorter.release_scratch().await;
     let cleaned = scratch.close();
     let receipt = outcome?;
     cleaned.map_err(|e| {
@@ -952,9 +961,37 @@ pub(crate) struct Sorter<'a> {
     pub limits: SortLimitsV3,
     pub sink: &'a SinkSpecV3,
     pub scratch: PathBuf,
+    /// The disk manager of every runtime built for this invocation (rooted in `scratch`):
+    /// released before the directory is removed ([`Sorter::release_scratch`]).
+    pub disks: Mutex<Vec<Arc<DiskManager>>>,
 }
 
 impl Sorter<'_> {
+    /// Waits until nothing of DataFusion's holds this invocation's disk managers, then drops
+    /// them (DataFusion deletes its working directories in the scratch directory here).
+    ///
+    /// Dropping a plan does not end its spill files: it aborts DataFusion's spawned tasks (a
+    /// spill reader holds its file, the file's directory and the disk manager), and Tokio drops
+    /// an aborted task's future later, on a runtime worker, deleting the file then. Until then
+    /// DataFusion may delete entries of the scratch directory, or, through its disk manager,
+    /// create them; a removal running meanwhile races it (and a removal that fails keeps the
+    /// directory, its marker and its lock). Each such holder keeps its disk manager alive, so
+    /// once none does, nothing but this invocation touches the directory. After
+    /// [`SCRATCH_RELEASE_WAIT`] the removal runs anyway (it tolerates entries deleted under it).
+    async fn release_scratch(&self) {
+        let disks = std::mem::take(&mut *self.disks.lock().unwrap_or_else(PoisonError::into_inner));
+        let deadline = Instant::now() + SCRATCH_RELEASE_WAIT;
+        while disks.iter().any(|disk| Arc::strong_count(disk) > 1) {
+            if Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep(SCRATCH_RELEASE_POLL).await;
+        }
+        // Pairs with the holders' last (releasing) decrements: their deletes happened before.
+        std::sync::atomic::fence(Ordering::Acquire);
+        drop(disks);
+    }
+
     pub(crate) fn check_deadline(&self) -> Result<(), LeafError> {
         let now = self.clock.now_ms();
         if now >= self.task.deadline_at_ms {
@@ -986,6 +1023,10 @@ impl Sorter<'_> {
             .with_disk_manager_builder(disk)
             .build_arc()
             .map_err(|e| error(LeafErrorKindV1::Internal, e.to_string()))?;
+        self.disks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&runtime.disk_manager));
         let reservation = (self.limits.max_pool_bytes / 4).min(MAX_SPILL_RESERVATION);
         let config = SessionConfig::new()
             .with_batch_size(usize::try_from(batch_rows).unwrap_or(1))

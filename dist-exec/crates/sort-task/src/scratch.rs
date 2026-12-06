@@ -298,22 +298,55 @@ fn remove_children(dir: &OwnedFd, keep: &[&str]) -> std::io::Result<()> {
 }
 
 /// Removes the entry `name` of `parent` and, for a directory, everything below it, never
-/// through a symbolic link (a link is removed itself).
+/// through a symbolic link (a link is removed itself). An entry deleted by someone else while
+/// it is removed (DataFusion deleting its own spill file or working directory) is removed.
 fn remove_entry(parent: &OwnedFd, name: &CStr) -> std::io::Result<()> {
     let stat = match stat_at(parent, name) {
         Ok(stat) => stat,
         Err(e) if not_found(&e) => return Ok(()),
         Err(e) => return Err(e),
     };
-    if FileType::from_raw_mode(stat.st_mode).is_dir() {
-        let dir = open_dir_at(parent, name)?;
+    let removed = if FileType::from_raw_mode(stat.st_mode).is_dir() {
+        before_step(name);
+        let dir = match open_dir_at(parent, name) {
+            Ok(dir) => dir,
+            Err(e) if not_found(&e) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         remove_children(&dir, &[])?;
         drop(dir);
-        rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
+        before_step(name);
+        rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)
     } else {
-        rustix::fs::unlinkat(parent, name, AtFlags::empty())?;
+        before_step(name);
+        rustix::fs::unlinkat(parent, name, AtFlags::empty())
+    };
+    match removed {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
     }
-    Ok(())
+}
+
+/// Runs before each step that removes an entry already looked at: tests delete it there, as a
+/// concurrent owner would. Nothing outside tests.
+#[cfg(not(test))]
+fn before_step(_name: &CStr) {}
+
+#[cfg(test)]
+type Step = Box<dyn FnMut(&CStr)>;
+
+#[cfg(test)]
+thread_local! {
+    static BEFORE_STEP: std::cell::RefCell<Option<Step>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn before_step(name: &CStr) {
+    BEFORE_STEP.with_borrow_mut(|step| {
+        if let Some(step) = step {
+            step(name)
+        }
+    });
 }
 
 /// Removes everything in the directory `dir` (through its descriptor: only that inode's tree),
@@ -874,4 +907,52 @@ fn leftovers(
         bytes = u64::MAX;
     }
     Ok((bytes, unknown))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// DataFusion deletes its spill files and working directories from its own tasks, which an
+    /// aborted plan drops later, on a runtime worker. An entry it deletes while the scratch
+    /// directory is removed (between the removal's look at it and its unlink, open or rmdir) is
+    /// removed, and the directory goes: no error, nothing left behind.
+    #[test]
+    fn entries_deleted_under_a_removal_are_removed() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = TaskIdentityV3 {
+            execution_id: "e".into(),
+            plan_digest: "0".repeat(64),
+            stage_id: "sort".into(),
+            task_id: "t".into(),
+            fence: 1,
+            invocation_id: "i".into(),
+        };
+        let scratch = create(root.path(), &identity).unwrap().dir;
+        let dir = scratch.path().to_path_buf();
+        for (working, spill) in [("datafusion-a", "spill-1"), ("datafusion-b", "spill-2")] {
+            std::fs::create_dir(dir.join(working)).unwrap();
+            std::fs::write(dir.join(working).join(spill), b"spilled").unwrap();
+        }
+        let mut steps = std::collections::HashMap::<String, usize>::new();
+        BEFORE_STEP.set(Some(Box::new(move |name: &CStr| {
+            let name = name.to_str().unwrap().to_owned();
+            let step = steps.entry(name.clone()).or_default();
+            *step += 1;
+            match (name.as_str(), *step) {
+                // A spill file deleted before its unlink.
+                ("spill-1", 1) => std::fs::remove_file(dir.join("datafusion-a/spill-1")).unwrap(),
+                // A working directory deleted once emptied, before its rmdir.
+                ("datafusion-a", 2) => std::fs::remove_dir(dir.join("datafusion-a")).unwrap(),
+                // A working directory deleted (with its file) before it is opened.
+                ("datafusion-b", 1) => std::fs::remove_dir_all(dir.join("datafusion-b")).unwrap(),
+                _ => {}
+            }
+        })));
+        let closed = scratch.close();
+        BEFORE_STEP.set(None);
+        closed.unwrap();
+        let left: Vec<_> = std::fs::read_dir(root.path()).unwrap().collect();
+        assert!(left.is_empty(), "scratch left behind: {left:?}");
+    }
 }

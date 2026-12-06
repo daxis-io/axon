@@ -51,6 +51,8 @@ fn scratch_options(dir: &tempfile::TempDir) -> SortOptions {
     }
 }
 
+/// The scratch root holds nothing (`track_caller`: a failure names the step that leaked).
+#[track_caller]
 fn assert_clean(dir: &tempfile::TempDir) {
     let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
     assert!(left.is_empty(), "scratch left behind: {left:?}");
@@ -394,6 +396,58 @@ async fn a_spilling_sort_cleans_its_scratch_after_success_and_after_a_kill() {
     assert_eq!(kind, LeafErrorKindV1::LimitExceeded, "{message}");
     assert!(message.contains("scratch quota"), "{message}");
     assert_clean(&scratch);
+}
+
+/// A sort killed mid-merge leaves no scratch behind, every time. Dropping its plan only aborts
+/// DataFusion's spill readers (spawned tasks): they release their spill files and DataFusion's
+/// working directory later, on a runtime worker, so a removal that does not wait for them races
+/// their deletes (and a failed removal keeps the directory, marker and lock). Repeated to catch
+/// the interleaving: `AXON_SORT_SCRATCH_STRESS=<n>` runs `n` kills (CI: a bounded default).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_spilling_sort_never_leaves_its_scratch_behind() {
+    let kills: usize = std::env::var("AXON_SORT_SCRATCH_STRESS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(24);
+    let scratch = tempfile::tempdir().unwrap();
+    let input = exchange(fields(), "id", 1);
+    let spec = run();
+    for kill in 0..kills {
+        let env = Env::new(&format!("killed-{kill}")).await;
+        let parts: Vec<Part> = (0..20)
+            .map(|p| {
+                let ids: Vec<i64> = (p * 1000..(p + 1) * 1000).collect();
+                let values: Vec<f64> = ids.iter().map(|i| ((i * 7919) % 1000) as f64).collect();
+                exchange_part(&input, 0, rows(&ids, &values))
+            })
+            .collect();
+        let seal = env.seal_exchange(&input, vec![("t0".into(), parts)]).await;
+        let envelope = env
+            .sort_envelope(
+                &input,
+                &seal,
+                &["t0"],
+                &spec,
+                None,
+                limits(64 << 10, 8 << 20),
+            )
+            .await;
+        let (result, _) = run_with(
+            &env.store,
+            &envelope,
+            SortOptions {
+                fault: Some(SortFault::KillAfterOutputParts(1)),
+                ..scratch_options(&scratch)
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap_err().0, LeafErrorKindV1::Internal);
+        let left: Vec<_> = std::fs::read_dir(scratch.path()).unwrap().collect();
+        assert!(
+            left.is_empty(),
+            "kill {kill} of {kills}: scratch left behind: {left:?}"
+        );
+    }
 }
 
 /// One row too wide for its share of the pool is refused before DataFusion runs: a merge cursor's
