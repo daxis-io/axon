@@ -613,8 +613,10 @@ pub struct FinalAggregateLimitsV3 {
     pub max_distinct_values: u64,
     /// The largest input part read (the consumer's per-part read budget).
     pub max_part_bytes: u64,
-    /// What the reducer may buffer at once besides its merged state: the input part being read
-    /// and decoded, and the output encoder (open writer and the part being closed).
+    /// The reducer's accounting bound (a conservative proxy, reserved before every allocation
+    /// that grows with the input): twice its merged state (`group_state_bytes` units), the input
+    /// part being read and twice its decoded chunk; then the finalized batch, the receipt and
+    /// the output encoder.
     pub max_buffered_bytes: u64,
 }
 

@@ -27,11 +27,15 @@
 //!    rows are few (one per group) so transcoding is cheap. Arrow IPC is reserved for row
 //!    exchange between stages.
 //!
-//! Memory: the merged state is bounded by the caps; besides it the reducer holds one input part
-//! and one decoded chunk (both charged against `limits.max_buffered_bytes` before the next group
-//! is admitted), then the finalized batch and the encoder (whose every allocation is reserved
-//! against `limits.max_buffered_bytes`). Time: `deadline_at_ms` is absolute and checked between
-//! parts, every chunk and before every write.
+//! Memory: `limits.max_buffered_bytes` is a conservative accounting proxy, reserved before
+//! every allocation that grows with the input. While merging it holds twice the merged state
+//! (`group_state_bytes` units: a merge stages copies of the groups it touches, and finalization
+//! later builds the batch next to the groups), the input part being read (reserved before the
+//! read) and twice its decoded chunk (the chunk and the state it adds); then the finalized
+//! batch, the receipt and the output encoder, whose every allocation is reserved too. The caps
+//! (`max_groups`, `max_distinct_values`) bound the state independently. The measured heap stays
+//! within `2 × max_buffered_bytes + 8 MiB` (`dist-harness/tests/reduce_memory.rs`). Time:
+//! `deadline_at_ms` is absolute and checked between parts, every chunk and before every write.
 //!
 //! This crate is never linked into the Worker: reducers have native placement only, and a
 //! Worker answers a `RunPartition` task with a typed `UnsupportedFeature` error.
@@ -60,6 +64,8 @@ use axon_scan_task::{GroupStateV2, LeafErrorKindV1, LeafErrorV1};
 
 /// Groups merged per `add_slice` call while a part is decoded.
 pub const CHUNK_GROUPS: usize = 4096;
+/// Reserved for the manifest pages the output writer buffers (a reducer writes a few parts).
+const MANIFEST_PAGE_RESERVE: u64 = 1 << 20;
 
 /// Test-only fault injection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,8 +115,8 @@ pub struct ReduceMetrics {
     pub output_parts: u64,
     pub output_rows: u64,
     pub output_bytes: u64,
-    /// The most bytes held besides the merged state: an input part and its decoded chunk, or
-    /// the finalized batch and the encoder.
+    /// The accounted peak: twice the merged state plus the input part and twice its decoded
+    /// chunk while merging, or the finalized batch, receipt and encoder while writing.
     pub peak_buffered_bytes: u64,
     pub max_output_part_bytes: u64,
 }
@@ -394,6 +400,8 @@ impl Reducer<'_> {
         metrics.peak_distinct_values = peak_distinct_values;
         metrics.peak_state_bytes = peak_state_bytes;
         self.check_deadline()?;
+        // Finalizing builds the batch next to the groups (at most their state).
+        self.charge(&limits, peak_state_bytes, 0, 0, "finalizing", metrics)?;
         let (batch, _) = reducer
             .finalize(input_schema(spec), &spec.aggregate)
             .map_err(reduce_error)?;
@@ -472,15 +480,10 @@ impl Reducer<'_> {
                 ));
             }
             *ledger.tasks.entry(part.task_id().to_string()).or_default() += 1;
-            if entry.bytes > limits.max_buffered_bytes {
-                return Err(error(
-                    LeafErrorKindV1::LimitExceeded,
-                    format!(
-                        "input part {} has {} bytes, over max_buffered_bytes {}",
-                        entry.key, entry.bytes, limits.max_buffered_bytes
-                    ),
-                ));
-            }
+            // The part's bytes are read next to the merged state (charged twice: see
+            // `Reducer::charge`); reserved before the read.
+            let mut state = reducer.metrics().peak_state_bytes;
+            self.charge(limits, state, entry.bytes, 0, "reading input part", metrics)?;
             let bytes = sealed
                 .read_part(&part, &inspector)
                 .await
@@ -509,35 +512,69 @@ impl Reducer<'_> {
                 let Some(group) = group else { break };
                 metrics.input_groups += 1;
                 let size = group_state_bytes(&group);
-                let over = held.saturating_add(chunk_bytes).saturating_add(size)
-                    > limits.max_buffered_bytes;
-                if !chunk.is_empty() && (chunk.len() >= CHUNK_GROUPS || over) {
+                let fits = Self::accounted(state, held, chunk_bytes.saturating_add(size))
+                    <= limits.max_buffered_bytes;
+                if !chunk.is_empty() && (chunk.len() >= CHUNK_GROUPS || !fits) {
                     self.check_deadline()?;
                     reducer
                         .add_slice(std::mem::take(&mut chunk))
                         .map_err(reduce_error)?;
+                    state = reducer.metrics().peak_state_bytes;
                     chunk_bytes = 0;
                 }
-                if held.saturating_add(size) > limits.max_buffered_bytes {
-                    return Err(error(
-                        LeafErrorKindV1::LimitExceeded,
-                        format!(
-                            "a group of input part {} needs {size} bytes besides the part's {held}, \
-                             over max_buffered_bytes {}",
-                            entry.key, limits.max_buffered_bytes
-                        ),
-                    ));
-                }
+                self.charge(
+                    limits,
+                    state,
+                    held,
+                    chunk_bytes.saturating_add(size),
+                    "merging a group",
+                    metrics,
+                )?;
                 chunk_bytes += size;
-                metrics.peak_buffered_bytes = metrics
-                    .peak_buffered_bytes
-                    .max(held.saturating_add(chunk_bytes));
                 chunk.push(group);
             }
             if !chunk.is_empty() {
                 reducer.add_slice(chunk).map_err(reduce_error)?;
             }
         }
+        Ok(())
+    }
+
+    /// What the reducer accounts as held: its merged state twice (a merge stages copies of the
+    /// groups it touches, and finalization builds the batch next to the groups), the input part
+    /// being read, and its decoded chunk twice (the chunk and the state it adds when merged).
+    /// All in `group_state_bytes` units for states and bytes for the part.
+    fn accounted(state: u64, part: u64, chunk: u64) -> u64 {
+        state
+            .saturating_mul(2)
+            .saturating_add(part)
+            .saturating_add(chunk.saturating_mul(2))
+    }
+
+    /// Refuses, with a typed `LimitExceeded`, a step that would take [`Self::accounted`] past
+    /// `limits.max_buffered_bytes`, and records the peak when it fits.
+    fn charge(
+        &self,
+        limits: &FinalAggregateLimitsV3,
+        state: u64,
+        part: u64,
+        chunk: u64,
+        what: &str,
+        metrics: &mut ReduceMetrics,
+    ) -> Result<(), LeafError> {
+        let total = Self::accounted(state, part, chunk);
+        if total > limits.max_buffered_bytes {
+            return Err(error(
+                LeafErrorKindV1::LimitExceeded,
+                format!(
+                    "{what} needs {total} accounted bytes (merged state {state} counted twice, \
+                     input part {part}, decoded chunk {chunk} counted twice), over \
+                     max_buffered_bytes {}",
+                    limits.max_buffered_bytes
+                ),
+            ));
+        }
+        metrics.peak_buffered_bytes = metrics.peak_buffered_bytes.max(total);
         Ok(())
     }
 
@@ -576,25 +613,33 @@ impl Reducer<'_> {
             max_bytes: sink.limits.max_bytes,
         };
         let mut encoder = Encoder::new(&schema, &sink.partitioning, fingerprint, encoder_limits)?;
-        // The finalized batch is held until every slice of it is encoded.
-        let outside = batch.get_array_memory_size() as u64;
+        // The finalized batch is held until every slice of it is encoded, and the writer's
+        // manifest page and receipt until it finishes (a reducer writes few parts: one page).
+        let outside = (batch.get_array_memory_size() as u64)
+            .saturating_add(axon_scan_task::v3::MAX_RECEIPT_BYTES_V3)
+            .saturating_add(MANIFEST_PAGE_RESERVE);
         if outside > limits.max_buffered_bytes {
             return Err(error(
                 LeafErrorKindV1::LimitExceeded,
                 format!(
-                    "the finalized partition holds {outside} bytes, over max_buffered_bytes {}",
+                    "the finalized partition and its receipt hold {outside} bytes, over \
+                     max_buffered_bytes {}",
                     limits.max_buffered_bytes
                 ),
             ));
         }
         let mut emitted = 0u64;
-        for slice in encoder.slices(&batch) {
+        let slices: Vec<RecordBatch> = encoder.slices(&batch).collect();
+        for slice in slices {
             for (partition, piece) in encoder.route(&slice, outside)? {
-                while let Some(part) = encoder.make_room(partition, &piece, outside)? {
-                    self.emit(&mut writer, part, &mut emitted, metrics).await?;
-                }
-                if let Some(part) = encoder.write(partition, &piece, outside)? {
-                    self.emit(&mut writer, part, &mut emitted, metrics).await?;
+                // Split by the piece's own row widths, so skewed rows never overfill a part.
+                for fitted in encoder.fit(piece) {
+                    while let Some(part) = encoder.make_room(partition, &fitted, outside)? {
+                        self.emit(&mut writer, part, &mut emitted, metrics).await?;
+                    }
+                    if let Some(part) = encoder.write(partition, &fitted, outside)? {
+                        self.emit(&mut writer, part, &mut emitted, metrics).await?;
+                    }
                 }
             }
         }
