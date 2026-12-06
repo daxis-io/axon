@@ -78,7 +78,8 @@ and measured USD).
   to the three local R2 buckets (`axon-dist-bench-fixtures`, `-exchange`, `-control`), runs the
   scorecard and a STOP rehearsal, and tears down; `scripts/teardown-local.sh WORK_DIR` stops every
   process and verifies no process, no listening port and no scratch file remains.
-- `--target cloudflare` / `--target aws-vm`: the same code against hosted endpoints. Refused
+- `--target cloudflare` / `--target aws-vm`: the same matrix client against a hosted front door
+  (the AWS VM baseline itself runs only through the runbook below). Refused
   unless every hosted guard is present (`--allow-hosted`, `--spend-cap-usd` (default $50),
   `--stop-owner`, `--bucket-allowlist` covering the catalog, output and control buckets, and
   `CLOUDFLARE_ACCOUNT_ID` / `AWS_ACCOUNT_ID`), and refused while any URL still holds a
@@ -86,6 +87,49 @@ and measured USD).
   `POST /v1/estimates` (worst case × concurrency) and stops the matrix rather than pass the cap.
   Hosted object counts come from the provider's analytics (Workers isolates cannot be sampled):
   pass no `--metrics` and the counters are zero. **Not run in this PR.**
+
+## AWS baseline runbook (`--target aws-vm`)
+
+The matched single-node baseline runs on ONE pre-existing, stopped `temporary-native-baseline`
+m7i.2xlarge in us-east-2, only through `scripts/aws-vm/baseline-runbook.sh` (config:
+`scripts/aws-vm/aws-vm.example.json`), which owns the VM's whole lifecycle. Its safeties, in
+order, each confirmed or the script refuses to go on:
+
+1. **Hosted guard** (before any AWS call): `--allow-hosted`, a positive `--spend-cap-usd`
+   (default $50) that covers the timer's worst case at `hourly_usd` ($0.4032), `--stop-owner`,
+   `AWS_ACCOUNT_ID` (12 digits) and an explicit allowlist `AXON_BASELINE_INSTANCE_IDS` holding
+   the pre-existing baseline instance ids (masked in all output and the receipt); region
+   us-east-2 only; a real `benchmark_command`.
+2. **Before start**: `InstanceInitiatedShutdownBehavior` is `stop` (never `terminate`); the
+   instance is `stopped`, of the configured type, with an instance profile (SSM); the
+   before-state is recorded.
+3. **Stop on any exit**: the trap is installed before `start-instances`; any exit (success,
+   error, `SIGINT`/`SIGTERM` to the script) stops the instance, waits for `stopped` and prints it.
+   Every wait runs in the script's own shell, so a signal is handled within one 2-second poll.
+4. **On-instance hard timer**, immediately after start: `sudo shutdown -h +N` through SSM Run
+   Command (N defaults to 90, at most 180), read back from `/run/systemd/shutdown/scheduled`
+   (`USEC=`, `MODE=poweroff`) before any benchmark work.
+5. **Off-instance switch**, independent of this session: a CloudWatch alarm with the built-in EC2
+   stop action (`arn:aws:automate:us-east-2:ec2:stop`) when average CPU stays below 5% for 3 ×
+   10-minute periods (missing data does not stop it), verified with `describe-alarms`. With
+   `scheduler_role_arn` set to an existing execution role, also an EventBridge Scheduler one-time
+   `ec2:stopInstances` at start + N + 15 minutes (`--action-after-completion DELETE`); without
+   one, the alarm alone is the backstop (the default: no IAM change).
+6. **Cleanup and receipt**, only after the confirmed stop: the alarm (and schedule) are deleted
+   — if the stop is not confirmed they are left in place and the exit code is 6 — and a receipt
+   (`axon-aws-baseline-receipt-v1`) records the before-state, start/stop timestamps, the billed
+   hours estimate and its cost at $0.4032/h, the safeties and the final state.
+
+The benchmark itself runs on the VM (`benchmark_command`), which sources read-only R2 S3
+credentials scoped to `axon-dist-bench-fixtures` from a root-only env file on the VM
+(`r2_env_file`); the runbook never handles them and passes none through SSM. It creates no
+instance, terminates nothing, and changes no security group or IAM beyond the alarm.
+`scripts/aws-vm/runbook.test.mjs` (`node --test`, in CI) drives it against a stub `aws` CLI that
+records every call: each guard's refusal with no AWS call, a `terminate` behaviour / running /
+unprofiled instance never started, the order of the safeties, the scheduler variant, an
+unconfirmed timer (stopped before any benchmark work), a failed benchmark, an unconfirmed stop
+(alarm kept), and `SIGINT` mid-benchmark (stopped, alarm deleted). **Not run against AWS in this
+PR.**
 
 Credentials come from the environment only: `COORDINATOR_SECRET`, `LEAF_SHARED_SECRET` (for
 executor metrics), `BENCH_OUTPUT_ACCESS_KEY_ID` / `BENCH_OUTPUT_SECRET_ACCESS_KEY` (read the

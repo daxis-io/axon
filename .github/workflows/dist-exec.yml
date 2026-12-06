@@ -57,6 +57,8 @@ jobs:
         working-directory: dist-exec/crates/scan-leaf-worker
       - run: node --test
         working-directory: dist-exec/crates/front-door/worker
+      - run: node --test
+        working-directory: dist-exec/crates/dist-bench/scripts/aws-vm
       - run: cargo clippy -p axon-scan-leaf-worker --target wasm32-unknown-unknown --locked -- -D warnings
       - run: crates/scan-leaf/scripts/check-wasm.sh
       - run: crates/scan-leaf-worker/scripts/smoke.sh
