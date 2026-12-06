@@ -64,9 +64,12 @@ pub struct Config {
     pub stop_check: Duration,
     gate: Arc<Semaphore>,
     queued: AtomicUsize,
-    stop_cache: Mutex<Option<(Instant, Result<Option<StopRecordV1>, String>)>>,
+    stop_cache: Mutex<Option<(Instant, StopState)>>,
     counters: Arc<ExecutorCounters>,
 }
+
+/// A read of the STOP record: the record when stopped, or why it could not be read.
+type StopState = Result<Option<StopRecordV1>, String>;
 
 /// What the executor has done since it started (`GET /v1/metrics`).
 #[derive(Debug, Default)]

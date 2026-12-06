@@ -229,16 +229,19 @@ mod tests {
         ];
         let m = |batches: &[RecordBatch]| digest(batches, Compare::Multiset).unwrap();
         let s = |batches: &[RecordBatch]| digest(batches, Compare::Sequence).unwrap();
-        assert_eq!(m(&[a.clone()]), m(&[b.clone()]));
-        assert_eq!(m(&[b.clone()]), m(&split));
-        assert_eq!(s(&[b.clone()]), s(&split));
-        assert_ne!(s(&[a.clone()]), s(&[b]));
+        assert_eq!(m(std::slice::from_ref(&a)), m(std::slice::from_ref(&b)));
+        assert_eq!(m(std::slice::from_ref(&b)), m(&split));
+        assert_eq!(s(std::slice::from_ref(&b)), s(&split));
+        assert_ne!(s(std::slice::from_ref(&a)), s(&[b]));
         // A changed value, a lost or a duplicated row all differ.
         assert_ne!(
-            m(&[a.clone()]),
+            m(std::slice::from_ref(&a)),
             m(&[batch(&[1, 2, 3], &[Some(1.0), None, Some(2.0)])])
         );
-        assert_ne!(m(&[a.clone()]), m(&[batch(&[1, 2], &[Some(1.0), None])]));
+        assert_ne!(
+            m(std::slice::from_ref(&a)),
+            m(&[batch(&[1, 2], &[Some(1.0), None])])
+        );
         assert_ne!(
             m(&[a]),
             m(&[batch(

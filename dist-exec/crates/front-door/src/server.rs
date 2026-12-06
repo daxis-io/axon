@@ -369,7 +369,7 @@ impl FrontDoor {
             handle.block_on(door.admit_and_run(query, limits, received, deadline_at_ms))
         });
         match actor.await {
-            Ok(Ok(response) | Err(response)) => response,
+            Ok(response) => response,
             Err(e) => {
                 self.forget(&id);
                 error(
@@ -387,7 +387,7 @@ impl FrontDoor {
         limits: crate::budget::BudgetLimitsV1,
         received: Instant,
         deadline_at_ms: u64,
-    ) -> Result<Response, Response> {
+    ) -> Response {
         let id = query.execution_id.clone();
         let refuse = |response: Response| {
             self.forget(&id);
@@ -400,11 +400,11 @@ impl FrontDoor {
         ));
         let Ok(Ok(_planning)) = tokio::time::timeout(wait, self.planning.acquire()).await else {
             self.admission.refused_busy.fetch_add(1, Ordering::Relaxed);
-            return Err(refuse(reply(
+            return refuse(reply(
                 StatusCode::SERVICE_UNAVAILABLE,
                 body("busy", Some("planning capacity is full".into()), None),
                 Some(self.config.retry_after_secs),
-            )));
+            ));
         };
         let root = format!("{}x/{id}/", self.config.run.authorized.url());
         let planned = plan(
@@ -426,7 +426,7 @@ impl FrontDoor {
                     PlanFailure::Invalid(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
                     PlanFailure::Plan(_) => (StatusCode::UNPROCESSABLE_ENTITY, "plan_refused"),
                 };
-                return Err(refuse(error(status, code, Some(e.to_string()))));
+                return refuse(error(status, code, Some(e.to_string())));
             }
         };
         // The budget, before admission.
@@ -438,7 +438,7 @@ impl FrontDoor {
         );
         if let Err(refusal) = check(&estimate, &limits) {
             self.counters.refused_budget.fetch_add(1, Ordering::Relaxed);
-            return Err(refuse(reply(
+            return refuse(reply(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 body(
                     "budget_exceeded",
@@ -449,22 +449,22 @@ impl FrontDoor {
                     Some(serde_json::json!({"refusal": refusal, "estimate": estimate})),
                 ),
                 None,
-            )));
+            ));
         }
         let reservation = match self.ledger.reserve(&estimate, now_ms()).await {
             Ok(r) => r,
             Err(crate::budget::LedgerError::Unavailable(message)) => {
-                return Err(refuse(reply(
+                return refuse(reply(
                     StatusCode::SERVICE_UNAVAILABLE,
                     body("ledger_unavailable", Some(message), None),
                     Some(self.config.retry_after_secs),
-                )));
+                ));
             }
             Err(crate::budget::LedgerError::Refused(refusal)) => {
                 self.counters
                     .refused_global_budget
                     .fetch_add(1, Ordering::Relaxed);
-                return Err(refuse(reply(
+                return refuse(reply(
                     StatusCode::TOO_MANY_REQUESTS,
                     body(
                         "global_budget_exhausted",
@@ -475,7 +475,7 @@ impl FrontDoor {
                         Some(serde_json::json!({"refusal": refusal})),
                     ),
                     None,
-                )));
+                ));
             }
         };
         // Admission, waiting at most until the deadline.
@@ -484,7 +484,7 @@ impl FrontDoor {
             Ok(permit) => permit,
             Err(_) => {
                 let _ = self.ledger.refund(&reservation, now_ms()).await;
-                return Err(refuse(reply(
+                return refuse(reply(
                     StatusCode::SERVICE_UNAVAILABLE,
                     body(
                         "busy",
@@ -496,14 +496,14 @@ impl FrontDoor {
                         None,
                     ),
                     Some(self.config.retry_after_secs),
-                )));
+                ));
             }
         };
         let queued_ms = received.elapsed().as_millis() as u64;
         // A STOP set while it waited still refuses it.
         if let Some(stopped) = self.stopped_response(self.stop_state().await) {
             let _ = self.ledger.refund(&reservation, now_ms()).await;
-            return Err(refuse(stopped));
+            return refuse(stopped);
         }
         let remaining = deadline_at_ms.saturating_sub(now_ms());
         // The commit protocol refuses commits within its clock-skew allowance of the deadline:
@@ -513,7 +513,7 @@ impl FrontDoor {
             self.counters
                 .deadline_exceeded
                 .fetch_add(1, Ordering::Relaxed);
-            return Err(refuse(reply(
+            return refuse(reply(
                 StatusCode::GATEWAY_TIMEOUT,
                 body(
                     "deadline_exceeded",
@@ -525,7 +525,7 @@ impl FrontDoor {
                     Some(serde_json::json!({"deadline_at_ms": deadline_at_ms})),
                 ),
                 None,
-            )));
+            ));
         }
         let control = RunControl::new();
         self.executions
@@ -581,7 +581,7 @@ impl FrontDoor {
             (status, value)
         }
         .await;
-        Ok(reply(outcome.0, outcome.1, None))
+        reply(outcome.0, outcome.1, None)
     }
 
     /// `POST /v1/estimates`: plans a query (metadata only) and answers its estimate and the

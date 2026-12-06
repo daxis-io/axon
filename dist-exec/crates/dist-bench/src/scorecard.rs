@@ -254,7 +254,7 @@ mod tests {
         };
         let mut bad = ok.clone();
         bad.oracle = "mismatch".into();
-        let good = summarize("W1", "n", "sql", 3, &[ok.clone()]);
+        let good = summarize("W1", "n", "sql", 3, std::slice::from_ref(&ok));
         assert!(good.all_identical && good.cold_ms == Some(10));
         let failed = summarize("W1", "n", "sql", 3, &[ok, bad]);
         assert_eq!(failed.failures, 1);

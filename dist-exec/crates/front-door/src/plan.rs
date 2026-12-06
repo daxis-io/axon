@@ -87,8 +87,10 @@ impl Default for PlanDefaults {
     }
 }
 
-/// A planned query: the driver call to make.
+/// A planned query: the driver call to make. Built once per query and moved into its actor, so
+/// the variants' size difference does not matter.
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum Planned {
     Aggregate {
         uri: String,
