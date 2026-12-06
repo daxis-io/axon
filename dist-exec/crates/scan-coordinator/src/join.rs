@@ -37,7 +37,9 @@ use axon_scan_task::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::broadcast::{BroadcastSpec, JoinRoute};
 use crate::export::{EmptyExportTask, EMPTY_TASK_ID};
+use crate::skew::SkewSpec;
 use crate::{Placement, PlanError, PlanStats, ScanCoordinator, ScanRequest};
 
 /// The default stage of the left input's exchange.
@@ -101,6 +103,13 @@ pub struct JoinSpec {
     /// smaller refuses it with `LimitExceeded`.
     pub leaf_max_buffered_bytes: u64,
     pub native_max_buffered_bytes: u64,
+    /// Which route runs the join: [`JoinRoute::Auto`] (the default) lets the planner choose
+    /// ([`crate::plan_equijoin`]); `Hash` and `Broadcast` force one (tests).
+    pub route: JoinRoute,
+    /// The broadcast route's stage id and caps.
+    pub broadcast: BroadcastSpec,
+    /// The hash route's skew controls.
+    pub skew: SkewSpec,
 }
 
 impl JoinSpec {
@@ -134,6 +143,9 @@ impl JoinSpec {
             part_target_bytes: None,
             leaf_max_buffered_bytes: DEFAULT_EXCHANGE_LEAF_BUFFERED_BYTES,
             native_max_buffered_bytes: DEFAULT_EXCHANGE_NATIVE_BUFFERED_BYTES,
+            route: JoinRoute::Auto,
+            broadcast: BroadcastSpec::default(),
+            skew: SkewSpec::default(),
         }
     }
 
@@ -217,7 +229,10 @@ pub struct JoinPlan {
     pub output_partitioning: PartitioningSpecV3,
     pub exchange_limits: SinkLimitsV3,
     pub output_limits: SinkLimitsV3,
+    /// One join per partition (the unsplit layout; the skew controls may split some).
     pub joins: Vec<JoinTask>,
+    /// The skew controls the run applies once both exchanges are sealed.
+    pub skew: SkewSpec,
 }
 
 fn identity(
@@ -422,16 +437,82 @@ fn json(what: &str, value: &impl serde::Serialize) -> Result<Vec<u8>, PlanError>
     })
 }
 
-/// One input planned as an exchange stage (no fingerprint check against the other side yet).
-async fn plan_side(
+/// One input planned as a scan (each side is planned once, whichever route runs it).
+#[derive(Debug, Clone)]
+pub(crate) struct ScannedSide {
+    pub(crate) side: &'static str,
+    pub(crate) keys: Vec<String>,
+    pub(crate) limits: axon_scan_task::TaskLimitsV2,
+    pub(crate) plan: crate::ScanPlan,
+    /// The plan's template as a version 2 row scan with no files: an exchange spec derives
+    /// from it, so it exists (and is fingerprinted) even when the snapshot selects no files.
+    pub(crate) template: ScanTaskV2,
+}
+
+impl ScannedSide {
+    /// Planned rows after deletion vectors.
+    pub(crate) fn planned_rows(&self) -> u64 {
+        self.plan
+            .stats
+            .rows
+            .saturating_sub(self.plan.stats.rows_deleted_by_dv)
+    }
+
+    /// The projected columns' uncompressed Parquet bytes of every planned task: the planner's
+    /// estimate of the side's decoded size.
+    pub(crate) fn estimated_bytes(&self) -> u64 {
+        self.plan
+            .tasks
+            .iter()
+            .map(|t| t.projected_uncompressed_bytes)
+            .fold(0u64, u64::saturating_add)
+    }
+
+    /// The side's row exchange spec routed into `partitions` partitions (typed key errors).
+    pub(crate) fn exchange_spec(&self, partitions: u32) -> Result<RowExchangeSpecV3, PlanError> {
+        let side = self.side;
+        let keys = &self.keys;
+        row_exchange_spec(&self.template, keys, partitions).map_err(|e| {
+            if e.kind == LeafErrorKindV1::UnsupportedFeature && e.message.starts_with("join key") {
+                PlanError::UnsupportedJoinKey {
+                    side: side.into(),
+                    column: keys
+                        .iter()
+                        .find(|k| e.message.starts_with(&format!("join key {k} ")))
+                        .cloned()
+                        .unwrap_or_default(),
+                    reason: e.message.clone(),
+                }
+            } else {
+                PlanError::InvalidRequest(format!("{side} row exchange: {e}"))
+            }
+        })
+    }
+
+    /// The side's scan tasks as version 2 row scans (attempt 0), with their placements.
+    pub(crate) fn scans(&self) -> Result<Vec<(ScanTaskV2, Placement)>, PlanError> {
+        self.plan
+            .tasks
+            .iter()
+            .map(|planned| match &planned.task {
+                ScanTask::V1(task) => Ok((as_v2(task.clone(), &self.limits), planned.placement)),
+                ScanTask::V2(_) => Err(PlanError::Internal(
+                    "a row plan produced a version 2 task".into(),
+                )),
+            })
+            .collect()
+    }
+}
+
+/// Plans one input as a scan of rows: no aggregate, no output partitions, its join keys
+/// projected, its table sharing no objects with the output root.
+pub(crate) async fn scan_side(
     coordinator: &ScanCoordinator,
     request: ScanRequest,
-    side: &str,
-    stage_id: &str,
+    side: &'static str,
     keys: &[String],
-    spec: &JoinSpec,
     output: &OutputRootV3,
-) -> Result<ExchangeStage, PlanError> {
+) -> Result<ScannedSide, PlanError> {
     let invalid = |m: String| PlanError::InvalidRequest(m);
     if request.aggregate.is_some() || request.output_partitions.is_some() {
         return Err(invalid(format!(
@@ -451,9 +532,7 @@ async fn plan_side(
             table.url()
         )));
     }
-    // The exchange spec comes from the plan's template, so it is known (and fingerprinted)
-    // even when the snapshot selects no files.
-    let probe = ScanTaskV2 {
+    let template = ScanTaskV2 {
         contract_version: CONTRACT_VERSION_V2,
         query_id,
         task_id: EMPTY_TASK_ID.into(),
@@ -478,21 +557,29 @@ async fn plan_side(
             });
         }
     }
-    let exchange = row_exchange_spec(&probe, keys, spec.partitions).map_err(|e| {
-        if e.kind == LeafErrorKindV1::UnsupportedFeature && e.message.starts_with("join key") {
-            PlanError::UnsupportedJoinKey {
-                side: side.into(),
-                column: keys
-                    .iter()
-                    .find(|k| e.message.starts_with(&format!("join key {k} ")))
-                    .cloned()
-                    .unwrap_or_default(),
-                reason: e.message.clone(),
-            }
-        } else {
-            invalid(format!("{side} row exchange: {e}"))
-        }
-    })?;
+    let scanned = ScannedSide {
+        side,
+        keys: keys.to_vec(),
+        limits,
+        plan,
+        template,
+    };
+    // Key types are checked (typed) whatever route runs the join.
+    scanned.exchange_spec(1)?;
+    Ok(scanned)
+}
+
+/// One scanned input as an exchange stage routed into `partitions` partitions: a row exchange
+/// (`OutputKindV3::RowExchange`, the hash route) or a broadcast build
+/// (`OutputKindV3::BroadcastExchange`, single routing).
+pub(crate) fn exchange_stage(
+    scanned: &ScannedSide,
+    stage_id: &str,
+    partitions: u32,
+    output_kind: OutputKindV3,
+    spec: &JoinSpec,
+) -> Result<ExchangeStage, PlanError> {
+    let exchange = scanned.exchange_spec(partitions)?;
     let fingerprint = exchange.fingerprint();
     let target = |placement: Placement| {
         spec.part_target_bytes.unwrap_or(match placement {
@@ -501,25 +588,17 @@ async fn plan_side(
         })
     };
     let sink = |placement: Placement| SinkSpecV3 {
-        output: OutputKindV3::RowExchange,
+        output: output_kind,
         output_root: spec.output_root.clone(),
         partitioning: exchange.partitioning(),
         schema_fingerprint: fingerprint.clone(),
         part_target_bytes: target(placement).min(spec.exchange_limits.max_bytes),
         limits: spec.exchange_limits.clone(),
     };
-    let mut tasks = Vec::with_capacity(plan.tasks.len());
-    for planned in plan.tasks {
-        let mut scan = match planned.task {
-            ScanTask::V1(task) => as_v2(task, &limits),
-            ScanTask::V2(_) => {
-                return Err(PlanError::Internal(
-                    "a row plan produced a version 2 task".into(),
-                ))
-            }
-        };
+    let mut tasks = Vec::with_capacity(scanned.plan.tasks.len());
+    for (mut scan, placement) in scanned.scans()? {
         // The task's buffer is fixed here, by placement: executors refuse rather than shrink it.
-        scan.limits.max_buffered_bytes = match planned.placement {
+        scan.limits.max_buffered_bytes = match placement {
             Placement::Leaf => scan
                 .limits
                 .max_buffered_bytes
@@ -530,8 +609,8 @@ async fn plan_side(
                 .max(spec.native_max_buffered_bytes),
         };
         tasks.push(ExchangeTask {
-            sink: sink(planned.placement),
-            placement: planned.placement,
+            sink: sink(placement),
+            placement,
             scan,
         });
     }
@@ -541,46 +620,36 @@ async fn plan_side(
     });
     Ok(ExchangeStage {
         stage_id: stage_id.into(),
-        snapshot_version: plan.snapshot_version,
-        table_root: plan.table_root,
+        snapshot_version: scanned.plan.snapshot_version,
+        table_root: scanned.plan.table_root.clone(),
         spec: exchange,
         fingerprint,
         tasks,
         empty,
-        stats: plan.stats,
+        stats: scanned.plan.stats.clone(),
     })
 }
 
-/// Plans an inner equijoin of `left`'s and `right`'s rows as three stages over object storage
-/// (see the module docs). Each input is planned by its own coordinator (its own table and
-/// pinned snapshot); both requests must name the same `query_id`, the execution id.
-pub async fn plan_join(
-    left: (&ScanCoordinator, ScanRequest),
-    right: (&ScanCoordinator, ScanRequest),
-    spec: JoinSpec,
-) -> Result<JoinPlan, PlanError> {
+/// Checks a join request's identifiers, partition count and key pairs, and parses its output
+/// root (the checks every route shares).
+pub(crate) fn check_request(
+    left: &ScanRequest,
+    right: &ScanRequest,
+    spec: &JoinSpec,
+    stage_ids: &[&str],
+) -> Result<OutputRootV3, PlanError> {
     let invalid = |m: String| PlanError::InvalidRequest(m);
-    let execution_id = left.1.query_id.clone();
-    if right.1.query_id != execution_id {
+    if right.query_id != left.query_id {
         return Err(invalid(
             "both inputs of a join need the same query_id (the execution id)".into(),
         ));
     }
-    for (field, id) in [
-        ("query_id", execution_id.as_str()),
-        ("left_stage_id", spec.left_stage_id.as_str()),
-        ("right_stage_id", spec.right_stage_id.as_str()),
-        ("join_stage_id", spec.join_stage_id.as_str()),
-    ] {
-        validate_id(field, id).map_err(|e| invalid(e.to_string()))?;
-    }
-    let stages = [
-        &spec.left_stage_id,
-        &spec.right_stage_id,
-        &spec.join_stage_id,
-    ];
-    if stages[0] == stages[1] || stages[0] == stages[2] || stages[1] == stages[2] {
-        return Err(invalid("the three stages need distinct ids".into()));
+    validate_id("query_id", &left.query_id).map_err(|e| invalid(e.to_string()))?;
+    for (i, id) in stage_ids.iter().enumerate() {
+        validate_id("stage_id", id).map_err(|e| invalid(e.to_string()))?;
+        if stage_ids[..i].contains(id) {
+            return Err(invalid("the join's stages need distinct ids".into()));
+        }
     }
     if !(1..=MAX_OUTPUT_PARTITIONS).contains(&spec.partitions) {
         return Err(invalid(format!(
@@ -593,63 +662,107 @@ pub async fn plan_join(
             "a join needs one or more key pairs (left_keys and right_keys of equal length)".into(),
         ));
     }
-    let output =
-        OutputRootV3::parse(&spec.output_root).map_err(|e| invalid(format!("output root: {e}")))?;
-    let left_stage = plan_side(
-        left.0,
-        left.1,
-        "left",
-        &spec.left_stage_id,
-        &spec.left_keys,
-        &spec,
-        &output,
-    )
-    .await?;
-    let right_stage = plan_side(
-        right.0,
-        right.1,
-        "right",
-        &spec.right_stage_id,
-        &spec.right_keys,
-        &spec,
-        &output,
-    )
-    .await?;
-    // Explicit key coercion: both sides route on the same key types, or the plan is refused.
-    for (i, (l, r)) in left_stage
-        .spec
+    OutputRootV3::parse(&spec.output_root).map_err(|e| invalid(format!("output root: {e}")))
+}
+
+/// Explicit key coercion: both sides route on the same key types, or the plan is refused.
+pub(crate) fn check_key_types(
+    left: &RowExchangeSpecV3,
+    right: &RowExchangeSpecV3,
+    spec: &JoinSpec,
+) -> Result<(), PlanError> {
+    for (i, (l, r)) in left
         .routing
         .key_types
         .iter()
-        .zip(&right_stage.spec.routing.key_types)
+        .zip(&right.routing.key_types)
         .enumerate()
     {
         if l != r {
-            let field_type = |stage: &ExchangeStage, column: &str| {
-                stage
-                    .spec
+            let field_type = |exchange: &RowExchangeSpecV3, column: &str| {
+                exchange
                     .field(column)
                     .map(|f| format!("{:?}", f.data_type))
                     .unwrap_or_default()
             };
             return Err(PlanError::JoinKeyMismatch {
                 left_column: spec.left_keys[i].clone(),
-                left_type: format!("{} as {l:?}", field_type(&left_stage, &spec.left_keys[i])),
+                left_type: format!("{} as {l:?}", field_type(left, &spec.left_keys[i])),
                 right_column: spec.right_keys[i].clone(),
-                right_type: format!("{} as {r:?}", field_type(&right_stage, &spec.right_keys[i])),
+                right_type: format!("{} as {r:?}", field_type(right, &spec.right_keys[i])),
             });
         }
     }
-    let output_names = match &spec.output_names {
+    Ok(())
+}
+
+/// The join's output names: the request's, or the projected names of both sides.
+pub(crate) fn output_names(
+    left: &RowExchangeSpecV3,
+    right: &RowExchangeSpecV3,
+    spec: &JoinSpec,
+) -> Vec<String> {
+    match &spec.output_names {
         Some(names) => names.clone(),
-        None => left_stage
-            .spec
+        None => left
             .fields
             .iter()
-            .chain(&right_stage.spec.fields)
+            .chain(&right.fields)
             .map(|f| f.name.clone())
             .collect(),
-    };
+    }
+}
+
+/// Plans an inner equijoin of `left`'s and `right`'s rows as three stages over object storage
+/// (see the module docs): the hash route, whatever the sizes. Each input is planned by its own
+/// coordinator (its own table and pinned snapshot); both requests must name the same
+/// `query_id`, the execution id.
+pub async fn plan_join(
+    left: (&ScanCoordinator, ScanRequest),
+    right: (&ScanCoordinator, ScanRequest),
+    spec: JoinSpec,
+) -> Result<JoinPlan, PlanError> {
+    let output = check_request(
+        &left.1,
+        &right.1,
+        &spec,
+        &[
+            &spec.left_stage_id,
+            &spec.right_stage_id,
+            &spec.join_stage_id,
+        ],
+    )?;
+    let left_side = scan_side(left.0, left.1, "left", &spec.left_keys, &output).await?;
+    let right_side = scan_side(right.0, right.1, "right", &spec.right_keys, &output).await?;
+    hash_plan(&left_side, &right_side, spec, &output)
+}
+
+/// The hash route of two scanned inputs: both exchanged into `spec.partitions` hash partitions,
+/// one join per partition (split into probe sub-tasks by the skew controls at run time).
+pub(crate) fn hash_plan(
+    left_side: &ScannedSide,
+    right_side: &ScannedSide,
+    spec: JoinSpec,
+    output: &OutputRootV3,
+) -> Result<JoinPlan, PlanError> {
+    let invalid = |m: String| PlanError::InvalidRequest(m);
+    let execution_id = left_side.template.query_id.clone();
+    let left_stage = exchange_stage(
+        left_side,
+        &spec.left_stage_id,
+        spec.partitions,
+        OutputKindV3::RowExchange,
+        &spec,
+    )?;
+    let right_stage = exchange_stage(
+        right_side,
+        &spec.right_stage_id,
+        spec.partitions,
+        OutputKindV3::RowExchange,
+        &spec,
+    )?;
+    check_key_types(&left_stage.spec, &right_stage.spec, &spec)?;
+    let output_names = output_names(&left_stage.spec, &right_stage.spec, &spec);
     let build_side =
         spec.build_side
             .unwrap_or(if left_stage.planned_rows() <= right_stage.planned_rows() {
@@ -731,6 +844,8 @@ pub async fn plan_join(
     digest_part(&mut digest, "join", spec.join_stage_id.as_bytes());
     digest_part(&mut digest, "spec", &json("join spec", &join_spec)?);
     digest_part(&mut digest, "limits", &json("join limits", &join_limits)?);
+    spec.skew.validate()?;
+    digest_part(&mut digest, "skew", &json("skew controls", &spec.skew)?);
     for join in &joins {
         digest_part(
             &mut digest,
@@ -753,6 +868,7 @@ pub async fn plan_join(
         exchange_limits: spec.exchange_limits,
         output_limits: spec.output_limits,
         joins,
+        skew: spec.skew,
     };
     // Every envelope must validate before anything is registered or dispatched.
     for side in [JoinSideV3::Left, JoinSideV3::Right] {

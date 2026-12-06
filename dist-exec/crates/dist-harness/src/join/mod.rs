@@ -1,24 +1,29 @@
-//! Distributed inner equijoin over object storage (contract version 3, Milestone 3 PR 4).
+//! Distributed inner equijoin over object storage (contract version 3, Milestone 3 PRs 4 and 5).
 //!
-//! [`run_join`] plans a three-stage join ([`plan_join`]), starts one execution in the output
-//! store once it confirms it owns it, and registers all three stages before any attempt:
+//! [`run_join`] plans the join on the route the planner chooses ([`plan_equijoin`]; the request
+//! can force one): the **broadcast route** ([`broadcast`]: the dimension scanned and sealed once,
+//! one fused probe scan + join per probe scan task) or the **hash route** below. It starts one
+//! execution in the output store once it confirms it owns it.
 //!
-//! 1. **Exchange (`left`, `right`).** Every scan task of each input runs as a `ScanToObjects`
-//!    task with a row exchange sink on its planned placement (in process, or over HTTP to the
-//!    Worker or native pool), writing its filtered rows per hash partition as
-//!    `axon-row-exchange-v1` Arrow IPC parts. Each task gets a fence, one invocation (more
-//!    under fault injection), and its receipt is offered for acceptance, which decodes every
-//!    part and checks every row's partition; `Io`, `Internal` and transient HTTP failures retry
-//!    at a new fence. Both stages are then **sealed** (not published).
-//! 2. **Admission.** A build stage whose sealed bytes exceed `P × max_build_bytes` has at least
-//!    one partition over the join's budget: the run is declined with a typed `LimitExceeded`
-//!    before any join starts (each join also declines its own over-budget partition from its
-//!    manifests before reading a part).
-//! 3. **Join (`join`).** One `RunPartition` `HashJoin` per partition, native placement only,
-//!    each reading only its partition of both seals and joining them in DataFusion 56. A failed
-//!    or lost join is rerun alone, at a new fence, from the same sealed inputs: the exchanges
-//!    never run again. The stage is sealed, every stage's totals are read back and verified, and
-//!    only then is the join stage **published** as the execution's result.
+//! 1. **Exchange (`left`, `right`).** Both exchange stages are registered, then every scan task
+//!    of each input runs as a `ScanToObjects` task with a row exchange sink on its planned
+//!    placement (in process, or over HTTP to the Worker or native pool), writing its filtered
+//!    rows per hash partition as `axon-row-exchange-v1` Arrow IPC parts. Each task gets a fence,
+//!    one invocation (more under fault injection), and its receipt is offered for acceptance,
+//!    which decodes every part and checks every row's partition; `Io`, `Internal` and transient
+//!    HTTP failures retry at a new fence. Both stages are then **sealed** (not published).
+//! 2. **Admission and skew controls.** A build stage whose sealed bytes exceed
+//!    `P × max_build_bytes` is declined with a typed `LimitExceeded`. Otherwise both stages'
+//!    per-partition histogram is read from their manifests (every document reserved before it is
+//!    read): a partition whose build side exceeds `max_build_bytes` is a typed `LimitExceeded`
+//!    before any join starts, and a partition whose probe side exceeds the skew target is split
+//!    into probe sub-tasks. Only then is the join stage registered, with that layout.
+//! 3. **Join (`join`).** One `RunPartition` `HashJoin` per partition (or `HashJoinProbeSplit`
+//!    per sub-task), native placement only, each reading only its partition of both seals and
+//!    joining them in DataFusion 56. A failed or lost join is rerun alone, at a new fence, from
+//!    the same sealed inputs: the exchanges never run again. The stage is sealed, every stage's
+//!    totals are read back and verified, and only then is the join stage **published** as the
+//!    execution's result.
 //!
 //! The coordinator holds receipt references and bounded counters, never rows. [`run_join`]
 //! returns only the sealed reference ([`SealedJoin`]) and a [`JoinSummary`]; [`read_join`] reads
@@ -39,13 +44,14 @@ use arrow_array::RecordBatch;
 use axon_join_task::{JoinFault, JoinMetrics};
 use axon_object_commit::CommitStore;
 use axon_scan_coordinator::{
-    plan_join, EmptyExportTask, JoinPlan, JoinSpec, Placement, PlanError, ScanCoordinator,
-    ScanRequest,
+    plan_equijoin, EmptyExportTask, JoinPlan, JoinRoute, JoinSpec, JoinUnit, PartitionLoad,
+    Placement, PlanError, RouteChoice, RoutedPlan, ScanCoordinator, ScanRequest,
 };
-use axon_scan_leaf::{EpochClock, ObjectStoreRangeReader};
+use axon_scan_leaf::{EpochClock, ObjectStoreRangeReader, RangeReader};
 use axon_scan_task::v3::{
-    HashJoinSpecV3, JoinSideV3, ObjectRefV3, OutputRootV3, PartitioningSpecV3, TaskEnvelopeV3,
-    TaskIdentityV3, TaskKindV3, TaskOutputV3, TaskResultV3,
+    HashJoinSpecV3, JoinSideV3, ObjectRefV3, OutputRootV3, PartitioningSpecV3, ProbeSplitV3,
+    SinkSpecV3, StagePlanV3, TaskEnvelopeV3, TaskIdentityV3, TaskKindV3, TaskOutputV3,
+    TaskResultV3,
 };
 use axon_scan_task::LeafErrorKindV1;
 use bytes::Bytes;
@@ -59,6 +65,9 @@ use crate::export::readback::ReadbackTotals;
 use crate::export::{ExportError, SealedExport, MAX_EXPORT_DEADLINE_MS};
 use crate::reduce::StageSummary;
 use crate::{Executor, PlacementCounts};
+
+pub mod broadcast;
+mod skew;
 
 /// One input of a join: its table, scan request (rows, no aggregate) and store.
 #[derive(Debug, Clone)]
@@ -84,11 +93,20 @@ pub struct ExchangeFaults {
     pub cross_placement_invocation: BTreeSet<String>,
 }
 
-/// Injected faults. Exchange stages by scan task id; the join stage by partition.
+/// Injected faults. Exchange stages by scan task id; the join stage by partition (every task of
+/// the partition) or by task id.
 #[derive(Debug, Clone, Default)]
 pub struct JoinFaults {
     pub left: ExchangeFaults,
     pub right: ExchangeFaults,
+    /// The broadcast route's build stage, by scan task id.
+    pub broadcast: ExchangeFaults,
+    /// In process only: kill the join-stage task's first attempt mid-run (a hash join
+    /// `join-00003`, a probe split `join-00003-s01`, or a broadcast join, named by its probe scan
+    /// task id). Only that task reruns, at a new fence.
+    pub kill_task: BTreeSet<String>,
+    /// Drop the join-stage task's first answer (its receipt exists but is never accepted).
+    pub lose_first_task_answer: BTreeSet<String>,
     /// In process only: kill the partition's first attempt mid-run (after its first output
     /// part, before its receipt). Only that partition reruns, at a new fence.
     pub kill_join: BTreeSet<u32>,
@@ -102,6 +120,17 @@ pub struct JoinFaults {
     /// stored object is replaced, its manifest checksum is not): every join reading it must
     /// fail closed and nothing is published.
     pub corrupt_left_part: bool,
+    /// The broadcast route's: after the build is sealed, flip one byte of its first part.
+    pub corrupt_build_part: bool,
+    /// After both exchanges are sealed, flip one byte of the left exchange's first winner's
+    /// receipt: the skew histogram, which walks every receipt, must fail closed (`Corrupt`).
+    pub corrupt_left_receipt: bool,
+    /// Flip one byte of this stage's seal right after it is sealed, before its first read
+    /// (any route's stage: `broadcast`, `left`, `right`, `join`).
+    pub corrupt_seal: Option<String>,
+    /// Append one byte to this stage's seal right after it is sealed, before its first read
+    /// (the store then refuses the read as over the referenced size).
+    pub append_to_seal: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,17 +173,18 @@ pub struct SealedJoin {
     pub execution_id: String,
     pub plan_digest: String,
     pub output_root: String,
-    pub left_stage_id: String,
-    pub right_stage_id: String,
+    /// The route that ran (`Hash` or `Broadcast`).
+    pub route: JoinRoute,
+    /// The joins' only inputs: the hash route's left and right exchanges, or the broadcast
+    /// build; each stage id with its seal.
+    pub inputs: Vec<(String, ObjectRefV3)>,
     pub join_stage_id: String,
     /// The join (both exchange specs, the build side and the output names).
     pub spec: HashJoinSpecV3,
     pub output_fingerprint: String,
+    /// The output's partitions: `P` (hash route), 1 (broadcast route: `Single`).
     pub num_partitions: u32,
     pub partitioning: PartitioningSpecV3,
-    /// The exchanges' seals (the joins' only inputs).
-    pub left_seal: ObjectRefV3,
-    pub right_seal: ObjectRefV3,
     /// The join stage's seal: the published result.
     pub seal: ObjectRefV3,
 }
@@ -164,6 +194,8 @@ pub struct SealedJoin {
 pub struct JoinTaskSummary {
     pub partition: u32,
     pub task_id: String,
+    /// A probe split sub-task's share.
+    pub split: Option<ProbeSplitV3>,
     /// Fences granted (1 unless the partition was rerun).
     pub attempts: u64,
     /// The accepted invocation's fence.
@@ -175,11 +207,29 @@ pub struct JoinTaskSummary {
 
 #[derive(Debug, Clone, Default)]
 pub struct JoinSummary {
+    /// The route the planner chose (or the request forced) and why.
+    pub route: Option<JoinRoute>,
+    pub choice: Option<RouteChoice>,
+    /// The hash route's exchanges.
     pub left: StageSummary,
     pub right: StageSummary,
+    /// The broadcast route's build stage.
+    pub broadcast_stage: StageSummary,
     pub join_stage: StageSummary,
-    /// In partition order.
+    /// In join-stage order: partitions (a split partition's sub-tasks together) or, on the
+    /// broadcast route, probe tasks.
     pub joins: Vec<JoinTaskSummary>,
+    /// The hash route's per-partition histogram of the sealed exchanges (build and probe
+    /// sides by the plan's build side), read from their manifests before any join started.
+    pub build_loads: Vec<PartitionLoad>,
+    pub probe_loads: Vec<PartitionLoad>,
+    /// Partitions whose probe side exceeded the skew target, and the split ones' sub-tasks.
+    pub hot_probe: Vec<u32>,
+    pub probe_splits: BTreeMap<u32, u32>,
+    /// The broadcast route's admitted build (sealed manifest bytes) and its replication
+    /// (bytes × probe tasks).
+    pub broadcast_build_bytes: u64,
+    pub broadcast_replicated_bytes: u64,
     /// The build side the plan chose.
     pub build_side: Option<JoinSideV3>,
     /// Exchange answers per `/v3/tasks` endpoint (HTTP).
@@ -352,8 +402,9 @@ fn transient(e: &axon_leaf_client::ClientError) -> bool {
     }
 }
 
-struct Run<'a> {
-    plan: &'a JoinPlan,
+pub(crate) struct Run<'a> {
+    execution_id: &'a str,
+    plan_digest: &'a str,
     options: &'a JoinOptions,
     stages: &'a Stages<'a>,
     output: &'a dyn CommitStore,
@@ -364,10 +415,12 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
-    fn placement(&self, side: JoinSideV3, index: usize) -> Placement {
+    /// A task's placement: as planned, unless the test-only override sends every `n`-th task
+    /// (1-based, in plan order) to the native pool.
+    fn placement(&self, planned: Placement, index: usize) -> Placement {
         match self.options.native_every {
             Some(n) if n > 0 && (index + 1).is_multiple_of(n) => Placement::Native,
-            _ => self.plan.stage(side).tasks[index].placement,
+            _ => planned,
         }
     }
 
@@ -378,6 +431,9 @@ impl Run<'_> {
         }
     }
 
+    /// Dispatches one invocation. `side` names the table a task reads: an exchange's scan, or a
+    /// broadcast join's fused probe scan (`None` for a hash join, which reads sealed inputs
+    /// only).
     async fn dispatch(
         &self,
         envelope: TaskEnvelopeV3,
@@ -402,8 +458,10 @@ impl Run<'_> {
                         (outcome.result, outcome.metrics.header_json(&[]))
                     }
                     _ => {
-                        let outcome = axon_join_task::execute_run_partition(
+                        let table = side.map(|s| self.reader(s) as &dyn RangeReader);
+                        let outcome = axon_join_task::execute_join_task(
                             &envelope,
+                            table,
                             self.output,
                             self.authorized,
                             &EpochClock,
@@ -465,13 +523,12 @@ impl Run<'_> {
         faults: TaskFaults,
         envelope: impl Fn(u64, &str) -> Result<TaskEnvelopeV3, JoinRunError>,
     ) -> Result<TaskReport, JoinRunError> {
-        let plan = self.plan;
         let mut report = TaskReport::default();
         let mut last_error = None;
         for attempt in 0..=self.options.max_retries {
             let Some(fence) = self
                 .stages
-                .begin(&plan.execution_id, stage_id, task_id)
+                .begin(self.execution_id, stage_id, task_id)
                 .await
                 .map_err(JoinRunError::Commit)?
             else {
@@ -557,35 +614,58 @@ impl Run<'_> {
         )))
     }
 
+    /// The faults of one exchange task (`faults` by scan task id).
+    fn exchange_faults(faults: &ExchangeFaults, task_id: &str) -> TaskFaults {
+        let cross = faults.cross_placement_invocation.contains(task_id);
+        TaskFaults {
+            copies: if cross || faults.duplicate_invocation.contains(task_id) {
+                2
+            } else {
+                1
+            },
+            deliveries: if faults.duplicate_delivery.contains(task_id) {
+                2
+            } else {
+                1
+            },
+            lose_first: faults.lose_first_answer.contains(task_id),
+            kill_first: false,
+            cross,
+        }
+    }
+
+    /// The faults of one join-stage task: by its partition (`None` on the broadcast route) or
+    /// by its task id.
+    fn join_faults(&self, partition: Option<u32>, task_id: &str) -> TaskFaults {
+        let f = &self.options.faults;
+        let by = |set: &BTreeSet<u32>| partition.is_some_and(|p| set.contains(&p));
+        TaskFaults {
+            copies: if by(&f.duplicate_join_invocation) {
+                2
+            } else {
+                1
+            },
+            deliveries: if by(&f.duplicate_join_delivery) { 2 } else { 1 },
+            lose_first: by(&f.lose_first_join_answer) || f.lose_first_task_answer.contains(task_id),
+            kill_first: by(&f.kill_join) || f.kill_task.contains(task_id),
+            cross: false,
+        }
+    }
+
     async fn exchange_task(
         &self,
+        plan: &JoinPlan,
         side: JoinSideV3,
         index: usize,
     ) -> Result<(JoinSideV3, TaskReport), JoinRunError> {
-        let plan = self.plan;
         let stage = plan.stage(side);
-        let task_id = stage.tasks[index].task_id().to_string();
+        let task = &stage.tasks[index];
+        let task_id = task.task_id().to_string();
         let f = match side {
             JoinSideV3::Left => &self.options.faults.left,
             JoinSideV3::Right => &self.options.faults.right,
         };
-        let placement = self.placement(side, index);
-        let cross = f.cross_placement_invocation.contains(&task_id);
-        let faults = TaskFaults {
-            copies: if cross || f.duplicate_invocation.contains(&task_id) {
-                2
-            } else {
-                1
-            },
-            deliveries: if f.duplicate_delivery.contains(&task_id) {
-                2
-            } else {
-                1
-            },
-            lose_first: f.lose_first_answer.contains(&task_id),
-            kill_first: false,
-            cross,
-        };
+        let placement = self.placement(task.placement, index);
         // The envelope is the plan's, unchanged: its buffer is fixed by placement at planning,
         // so every attempt (on any executor) writes the same bytes.
         let report = self
@@ -594,7 +674,7 @@ impl Run<'_> {
                 &task_id,
                 placement,
                 Some(side),
-                faults,
+                Self::exchange_faults(f, &task_id),
                 |fence, invocation| {
                     plan.exchange_envelope(side, index, fence, invocation, self.deadline_at_ms)
                         .map_err(|e| JoinRunError::Invalid(e.to_string()))
@@ -604,41 +684,26 @@ impl Run<'_> {
         Ok((side, report))
     }
 
-    async fn join_task(
+    /// One task of the hash route's join stage: a partition's `HashJoin`, or one of its probe
+    /// split sub-tasks.
+    async fn join_unit(
         &self,
+        plan: &JoinPlan,
         index: usize,
+        unit: &JoinUnit,
         left_seal: &ObjectRefV3,
         right_seal: &ObjectRefV3,
     ) -> Result<(usize, TaskReport), JoinRunError> {
-        let plan = self.plan;
-        let join = &plan.joins[index];
-        let f = &self.options.faults;
-        let p = join.partition;
-        let faults = TaskFaults {
-            copies: if f.duplicate_join_invocation.contains(&p) {
-                2
-            } else {
-                1
-            },
-            deliveries: if f.duplicate_join_delivery.contains(&p) {
-                2
-            } else {
-                1
-            },
-            lose_first: f.lose_first_join_answer.contains(&p),
-            kill_first: f.kill_join.contains(&p),
-            cross: false,
-        };
         let report = self
             .drive(
                 &plan.join_stage_id,
-                &join.task_id,
+                &unit.task_id,
                 Placement::Native,
                 None,
-                faults,
+                self.join_faults(Some(unit.partition), &unit.task_id),
                 |fence, invocation| {
-                    plan.join_envelope(
-                        index,
+                    plan.unit_envelope(
+                        unit,
                         fence,
                         invocation,
                         self.deadline_at_ms,
@@ -652,25 +717,25 @@ impl Run<'_> {
         Ok((index, report))
     }
 
-    /// Completes an exchange's known-empty task (its snapshot selects no files) with an empty
-    /// receipt written and accepted by the coordinator.
+    /// Completes a known-empty task (an exchange or broadcast build whose snapshot selects no
+    /// files, or the broadcast join stage of an empty probe side) with an empty receipt written
+    /// and accepted by the coordinator.
     async fn empty_task(
         &self,
         stage_id: &str,
         empty: &EmptyExportTask,
     ) -> Result<(), JoinRunError> {
-        let plan = self.plan;
         let Some(fence) = self
             .stages
-            .begin(&plan.execution_id, stage_id, &empty.task_id)
+            .begin(self.execution_id, stage_id, &empty.task_id)
             .await
             .map_err(JoinRunError::Commit)?
         else {
             return Ok(());
         };
         let identity = TaskIdentityV3 {
-            execution_id: plan.execution_id.clone(),
-            plan_digest: plan.plan_digest.clone(),
+            execution_id: self.execution_id.into(),
+            plan_digest: self.plan_digest.into(),
             stage_id: stage_id.into(),
             task_id: empty.task_id.clone(),
             fence,
@@ -694,27 +759,33 @@ impl Run<'_> {
         }
     }
 
-    /// Fault injection: replaces the left exchange's first part with a copy that differs in one
-    /// byte (the manifest's size and SHA-256 are unchanged, so every reader must refuse it).
-    async fn corrupt_left_part(&self, left_seal: &ObjectRefV3) -> Result<(), JoinRunError> {
-        let plan = self.plan;
-        let root = OutputRootV3::parse(&plan.output_root)
-            .map_err(|e| JoinRunError::Execution(e.to_string()))?;
+    /// Fault injection: replaces the first part of a sealed stage (`partitions` partitions,
+    /// under `output_root`) with a copy that differs in one byte (the manifest's size and
+    /// SHA-256 are unchanged, so every reader must refuse it).
+    async fn corrupt_first_part(
+        &self,
+        output_root: &str,
+        (stage_id, fingerprint): (&str, &str),
+        partitions: u32,
+        seal: &ObjectRefV3,
+    ) -> Result<(), JoinRunError> {
+        let root =
+            OutputRootV3::parse(output_root).map_err(|e| JoinRunError::Execution(e.to_string()))?;
         let mut input = None;
-        for partition in 0..plan.num_partitions {
+        for partition in 0..partitions {
             let reference = axon_scan_task::v3::SealedInputRefV3 {
                 port: 0,
-                input_root: plan.output_root.clone(),
-                stage_id: plan.left.stage_id.clone(),
+                input_root: output_root.into(),
+                stage_id: stage_id.into(),
                 partition,
-                schema_fingerprint: plan.left.fingerprint.clone(),
-                seal: left_seal.clone(),
+                schema_fingerprint: fingerprint.into(),
+                seal: seal.clone(),
             };
             let sealed = axon_object_commit::SealedInput::open(
                 self.output,
                 &reference,
-                &plan.execution_id,
-                &plan.plan_digest,
+                self.execution_id,
+                self.plan_digest,
                 &root,
             )
             .await
@@ -730,8 +801,47 @@ impl Run<'_> {
             }
         }
         let key = input.ok_or_else(|| {
-            JoinRunError::Execution("the left exchange has no part to corrupt".into())
+            JoinRunError::Execution(format!("the {stage_id} stage has no part to corrupt"))
         })?;
+        self.flip_byte(&key).await
+    }
+
+    /// Fault injection: replaces the sealed stage's first winner's receipt with a copy that
+    /// differs in one byte (the seal's size and SHA-256 for it are unchanged).
+    async fn corrupt_first_receipt(&self, seal: &ObjectRefV3) -> Result<(), JoinRunError> {
+        let stored = self
+            .output
+            .get(&seal.key, seal.bytes)
+            .await
+            .map_err(|e| JoinRunError::Execution(e.to_string()))?
+            .ok_or_else(|| JoinRunError::Execution(format!("{} is missing", seal.key)))?;
+        let text = std::str::from_utf8(&stored.bytes)
+            .map_err(|e| JoinRunError::Execution(e.to_string()))?;
+        let sealed = axon_scan_task::v3::StageSealV3::from_json(text)
+            .map_err(|e| JoinRunError::Execution(e.to_string()))?;
+        let winner = sealed
+            .winners
+            .first()
+            .ok_or_else(|| JoinRunError::Execution("the stage has no winner".into()))?;
+        self.flip_byte(&winner.receipt.receipt.key).await
+    }
+
+    /// Replaces object `key` with a copy that differs in its middle byte.
+    async fn flip_byte(&self, key: &str) -> Result<(), JoinRunError> {
+        self.rewrite(key, |bytes| {
+            let middle = bytes.len() / 2;
+            bytes[middle] ^= 0x5a;
+        })
+        .await
+    }
+
+    /// Replaces object `key` with its bytes changed by `change`.
+    async fn rewrite(
+        &self,
+        key: &str,
+        change: impl FnOnce(&mut Vec<u8>),
+    ) -> Result<(), JoinRunError> {
+        let key = key.to_string();
         let stored = self
             .output
             .get(&key, 1 << 30)
@@ -739,8 +849,7 @@ impl Run<'_> {
             .map_err(|e| JoinRunError::Execution(e.to_string()))?
             .ok_or_else(|| JoinRunError::Execution(format!("{key} is missing")))?;
         let mut bytes = stored.bytes.to_vec();
-        let middle = bytes.len() / 2;
-        bytes[middle] ^= 0x5a;
+        change(&mut bytes);
         self.output
             .delete(&key)
             .await
@@ -751,165 +860,70 @@ impl Run<'_> {
             .map_err(|e| JoinRunError::Execution(e.to_string()))?;
         Ok(())
     }
-}
 
-fn reader_for(
-    store: Arc<dyn ObjectStore>,
-    table_root: &str,
-) -> Result<ObjectStoreRangeReader, JoinRunError> {
-    let mut url = delta_kernel::try_parse_uri(table_root)
-        .map_err(|e| JoinRunError::Invalid(e.to_string()))?;
-    url.set_path("/");
-    url.set_query(None);
-    url.set_fragment(None);
-    Ok(ObjectStoreRangeReader::new(store, url.as_str()))
-}
+    /// Registers a stage of this run's execution.
+    async fn register(&self, plan: &StagePlanV3) -> Result<(), JoinRunError> {
+        self.stages
+            .register(plan)
+            .await
+            .map_err(JoinRunError::Commit)
+    }
 
-/// Plans and runs an inner equijoin of `left` and `right` as three stages over object storage
-/// (see the module docs), committing through `output`, whose keys address `authorized` (which
-/// must contain `spec.output_root`).
-pub async fn run_join(
-    left: JoinInput,
-    right: JoinInput,
-    spec: JoinSpec,
-    options: JoinOptions,
-    output: Arc<dyn CommitStore>,
-    authorized: OutputRootV3,
-) -> Result<(SealedJoin, JoinSummary), JoinRunError> {
-    let started = Instant::now();
-    if options.max_concurrency == 0 || options.join_concurrency == 0 {
-        return Err(JoinRunError::Invalid(
-            "max_concurrency and join_concurrency must be positive".into(),
-        ));
-    }
-    if matches!(options.executor, Executor::Http { .. }) && !options.faults.kill_join.is_empty() {
-        return Err(JoinRunError::HttpKill);
-    }
-    let coordinator = |input: &JoinInput| {
-        let engine = Arc::new(DefaultEngineBuilder::new(input.store.clone()).build());
-        ScanCoordinator::new(&input.table_uri, engine, input.store.clone())
-    };
-    let (left_coordinator, right_coordinator) = (coordinator(&left), coordinator(&right));
-    let mut plan = plan_join(
-        (&left_coordinator, left.request.clone()),
-        (&right_coordinator, right.request.clone()),
-        spec,
-    )
-    .await
-    .map_err(JoinRunError::Plan)?;
-    if options.deadline_ms == 0 || options.deadline_ms > MAX_EXPORT_DEADLINE_MS {
-        return Err(JoinRunError::Invalid(format!(
-            "deadline_ms must be in 1..={MAX_EXPORT_DEADLINE_MS}"
-        )));
-    }
-    let root = OutputRootV3::parse(&plan.output_root)
-        .map_err(|e| JoinRunError::Invalid(format!("output root: {e}")))?;
-    // Before anything is registered: every sink root is authorized, has no reserved segment
-    // below the authorized root and shares no objects with either table.
-    for side in [JoinSideV3::Left, JoinSideV3::Right] {
-        let stage = plan.stage(side);
-        for sink in stage
-            .tasks
-            .iter()
-            .map(|t| &t.sink)
-            .chain(stage.empty.iter().map(|e| &e.sink))
-            .chain(plan.joins.iter().map(|j| &j.sink))
-        {
-            axon_scan_leaf::export::check_sink_root(sink, &authorized, &stage.table_root)
-                .map_err(|e| JoinRunError::Invalid(e.to_string()))?;
+    /// Seals a stage and reads its totals back (verified) into `summary`.
+    async fn seal_into(
+        &self,
+        stage_id: &str,
+        summary: &mut StageSummary,
+    ) -> Result<ObjectRefV3, JoinRunError> {
+        let seal = self
+            .stages
+            .seal(self.execution_id, stage_id)
+            .await
+            .map_err(JoinRunError::Commit)?;
+        if self.options.faults.corrupt_seal.as_deref() == Some(stage_id) {
+            self.flip_byte(&seal.key).await?;
         }
-    }
-    // Joins are native: an HTTP run always needs the native pool.
-    if let Executor::Http {
-        native_pool: None, ..
-    } = &options.executor
-    {
-        return Err(JoinRunError::MissingNativePool);
-    }
-    let left_reader = reader_for(left.store.clone(), &plan.left.table_root)?;
-    let right_reader = reader_for(right.store.clone(), &plan.right.table_root)?;
-    let clock = axon_object_commit::clock::SystemClock;
-    let inspector = axon_scan_leaf::export::ExchangePartInspector;
-    let stages = Stages::new(output.as_ref(), root, &clock, &inspector, options.lease_ms);
-    // The run commits under its own digest (the plan's, bound to this run's owner token), as an
-    // export does: the execution record it creates is provably this run's, so only this run
-    // grants fences, cancels or publishes; every stage plan, envelope and seal carries it.
-    plan.plan_digest = stages.run_digest(&plan.plan_digest);
-    let deadline_at_ms = now_ms()
-        .checked_add(options.deadline_ms)
-        .ok_or_else(|| JoinRunError::Invalid("the deadline overflows".into()))?;
-    let run = Run {
-        plan: &plan,
-        options: &options,
-        stages: &stages,
-        output: output.as_ref(),
-        authorized: &authorized,
-        left_reader: &left_reader,
-        right_reader: &right_reader,
-        deadline_at_ms,
-    };
-    let mut summary = JoinSummary {
-        build_side: Some(plan.spec.build_side),
-        ..JoinSummary::default()
-    };
-    for side in [JoinSideV3::Left, JoinSideV3::Right] {
-        let stage = plan.stage(side);
-        let mut placement = PlacementCounts::default();
-        for index in 0..stage.tasks.len() {
-            match run.placement(side, index) {
-                Placement::Leaf => placement.leaf += 1,
-                Placement::Native => placement.native += 1,
-            }
+        if self.options.faults.append_to_seal.as_deref() == Some(stage_id) {
+            self.rewrite(&seal.key, |bytes| bytes.push(b'\n')).await?;
         }
-        let s = match side {
-            JoinSideV3::Left => &mut summary.left,
-            JoinSideV3::Right => &mut summary.right,
-        };
-        s.tasks = (stage.tasks.len() + usize::from(stage.empty.is_some())) as u64;
-        s.placement = placement;
+        // The seal's first read after it is persisted keeps the failure's kind: a seal that
+        // fails its checksum is a typed `Corrupt`, as a consumer's read of it would be.
+        let (totals, winners) = self
+            .stages
+            .sealed_totals_typed(self.output, &seal)
+            .await
+            .map_err(|e| JoinRunError::Task {
+                stage: stage_id.into(),
+                task_id: "*".into(),
+                kind: e.kind,
+                message: e.message,
+            })?;
+        summary.accepted = winners;
+        summary.parts = totals.parts;
+        summary.rows = totals.rows;
+        summary.bytes = totals.bytes;
+        Ok(seal)
     }
-    summary.join_stage.tasks = plan.joins.len() as u64;
-    summary.join_stage.placement.native = plan.joins.len() as u64;
-    // The execution is this run's only if its record carries this run's digest: any other record
-    // under the id (another caller's, even of the identical plan and deadline) is a conflict,
-    // returned without touching it, so only the creating run grants fences or cancels.
-    stages
-        .start_owned(&plan.exchange_stage_plan(JoinSideV3::Left), deadline_at_ms)
-        .await
-        .map_err(JoinRunError::from_commit)?;
-    let sealed_reference =
-        |left_seal: ObjectRefV3, right_seal: ObjectRefV3, seal: ObjectRefV3| SealedJoin {
-            execution_id: plan.execution_id.clone(),
-            plan_digest: plan.plan_digest.clone(),
-            output_root: plan.output_root.clone(),
-            left_stage_id: plan.left.stage_id.clone(),
-            right_stage_id: plan.right.stage_id.clone(),
-            join_stage_id: plan.join_stage_id.clone(),
-            spec: plan.spec.clone(),
-            output_fingerprint: plan.output_fingerprint.clone(),
-            num_partitions: plan.num_partitions,
-            partitioning: plan.output_partitioning.clone(),
-            left_seal,
-            right_seal,
-            seal,
-        };
-    let outcome = async {
-        for stage in [
-            plan.exchange_stage_plan(JoinSideV3::Left),
-            plan.exchange_stage_plan(JoinSideV3::Right),
-            plan.join_stage_plan(),
-        ] {
-            stages
-                .register(&stage)
-                .await
-                .map_err(JoinRunError::Commit)?;
+
+    /// The hash route: both exchanges, their histogram and the skew layout, then the joins.
+    /// Returns the exchanges' seals and the join stage's.
+    async fn hash_route(
+        &self,
+        plan: &JoinPlan,
+        summary: &mut JoinSummary,
+    ) -> Result<(Vec<(String, ObjectRefV3)>, ObjectRefV3), JoinRunError> {
+        let options = self.options;
+        // The exchanges are registered now; the join stage once its layout is known (the skew
+        // controls split hot partitions from the sealed exchanges' histogram).
+        for side in [JoinSideV3::Left, JoinSideV3::Right] {
+            self.register(&plan.exchange_stage_plan(side)).await?;
         }
         // Stage 1: both exchanges, tasks of both inputs in flight together.
         let stage_started = Instant::now();
         for side in [JoinSideV3::Left, JoinSideV3::Right] {
             let stage = plan.stage(side);
             if let Some(empty) = &stage.empty {
-                run.empty_task(&stage.stage_id, empty).await?;
+                self.empty_task(&stage.stage_id, empty).await?;
             }
         }
         let tasks: Vec<(JoinSideV3, usize)> = [JoinSideV3::Left, JoinSideV3::Right]
@@ -917,7 +931,7 @@ pub async fn run_join(
             .flat_map(|side| (0..plan.stage(side).tasks.len()).map(move |i| (side, i)))
             .collect();
         let mut reports = stream::iter(tasks)
-            .map(|(side, index)| run.exchange_task(side, index))
+            .map(|(side, index)| self.exchange_task(plan, side, index))
             .buffer_unordered(options.max_concurrency);
         while let Some(report) = reports.next().await {
             let (side, report) = report?;
@@ -931,32 +945,26 @@ pub async fn run_join(
             }
         }
         drop(reports);
-        let left_seal = stages
-            .seal(&plan.execution_id, &plan.left.stage_id)
-            .await
-            .map_err(JoinRunError::Commit)?;
-        let right_seal = stages
-            .seal(&plan.execution_id, &plan.right.stage_id)
-            .await
-            .map_err(JoinRunError::Commit)?;
+        let left_seal = self
+            .seal_into(&plan.left.stage_id, &mut summary.left)
+            .await?;
+        let right_seal = self
+            .seal_into(&plan.right.stage_id, &mut summary.right)
+            .await?;
         let exchange_wall = stage_started.elapsed();
         summary.left.wall = exchange_wall;
         summary.right.wall = exchange_wall;
-        for (stage, sealed) in [
-            (&mut summary.left, &left_seal),
-            (&mut summary.right, &right_seal),
-        ] {
-            let (totals, winners) = stages
-                .sealed_totals(output.as_ref(), sealed)
-                .await
-                .map_err(JoinRunError::Commit)?;
-            stage.accepted = winners;
-            stage.parts = totals.parts;
-            stage.rows = totals.rows;
-            stage.bytes = totals.bytes;
+        if options.faults.corrupt_left_receipt {
+            self.corrupt_first_receipt(&left_seal).await?;
         }
         if options.faults.corrupt_left_part {
-            run.corrupt_left_part(&left_seal).await?;
+            self.corrupt_first_part(
+                &plan.output_root,
+                (&plan.left.stage_id, &plan.left.fingerprint),
+                plan.num_partitions,
+                &left_seal,
+            )
+            .await?;
         }
         // Admission: a build stage over P x max_build_bytes has a partition over the budget.
         let build = match plan.spec.build_side {
@@ -977,19 +985,61 @@ pub async fn run_join(
                 ),
             });
         }
-        // Stage 2: one join per partition, from the sealed inputs only.
+        // Skew controls: the sealed exchanges' per-partition histogram (manifests only, every
+        // document reserved before it is read), before any join starts.
+        let (left_loads, right_loads) = (
+            skew::histogram(self, plan, JoinSideV3::Left, &left_seal).await?,
+            skew::histogram(self, plan, JoinSideV3::Right, &right_seal).await?,
+        );
+        let (build_loads, probe_loads) = match plan.spec.build_side {
+            JoinSideV3::Left => (left_loads, right_loads),
+            JoinSideV3::Right => (right_loads, left_loads),
+        };
+        let layout = match plan.skew_layout(&build_loads, &probe_loads) {
+            Ok(layout) => layout,
+            Err(hot) => {
+                let first = &hot[0];
+                return Err(JoinRunError::Task {
+                    stage: plan.join_stage_id.clone(),
+                    task_id: plan.joins[first.partition as usize].task_id.clone(),
+                    kind: LeafErrorKindV1::LimitExceeded,
+                    message: format!(
+                        "declined before any join started: the build side of partition {} \
+                         holds {} bytes, over max_build_bytes {} ({} hot partition(s): {:?}). \
+                         More partitions spread colliding keys, not one hot key; a hot key's \
+                         build rows must fit one join (salting is out of scope)",
+                        first.partition,
+                        first.bytes,
+                        first.max_build_bytes,
+                        hot.len(),
+                        hot.iter().map(|h| h.partition).collect::<Vec<_>>()
+                    ),
+                });
+            }
+        };
+        summary.build_loads = build_loads;
+        summary.probe_loads = probe_loads;
+        summary.hot_probe = layout.hot_probe.clone();
+        summary.probe_splits = layout.splits.clone();
+        summary.join_stage.tasks = layout.units.len() as u64;
+        summary.join_stage.placement.native = layout.units.len() as u64;
+        self.register(&plan.join_stage_plan_for(&layout.units))
+            .await?;
+        // Stage 2: one join per partition (a hot partition's probe split into sub-tasks), from
+        // the sealed inputs only.
         let stage_started = Instant::now();
-        let mut joins = vec![JoinTaskSummary::default(); plan.joins.len()];
-        let mut reports = stream::iter(0..plan.joins.len())
-            .map(|index| run.join_task(index, &left_seal, &right_seal))
+        let mut joins = vec![JoinTaskSummary::default(); layout.units.len()];
+        let mut reports = stream::iter(layout.units.iter().enumerate())
+            .map(|(index, unit)| self.join_unit(plan, index, unit, &left_seal, &right_seal))
             .buffer_unordered(options.join_concurrency);
         while let Some(report) = reports.next().await {
             let (index, report) = report?;
             add(&mut summary.join_stage, &report);
-            let join = &plan.joins[index];
+            let unit = &layout.units[index];
             joins[index] = JoinTaskSummary {
-                partition: join.partition,
-                task_id: join.task_id.clone(),
+                partition: unit.partition,
+                task_id: unit.task_id.clone(),
+                split: unit.split,
                 attempts: report.attempts,
                 fence: report.fence,
                 metrics: report
@@ -1001,36 +1051,262 @@ pub async fn run_join(
             };
         }
         drop(reports);
-        let seal = stages
-            .seal(&plan.execution_id, &plan.join_stage_id)
-            .await
-            .map_err(JoinRunError::Commit)?;
         // The join stage's totals are the frozen winners', read back from the verified seal
         // **before** publication, so nothing after a successful publish can fail.
-        let (totals, winners) = stages
-            .sealed_totals(output.as_ref(), &seal)
-            .await
-            .map_err(JoinRunError::Commit)?;
-        let j = &mut summary.join_stage;
-        j.accepted = winners;
-        j.parts = totals.parts;
-        j.rows = totals.rows;
-        j.bytes = totals.bytes;
+        let seal = self
+            .seal_into(&plan.join_stage_id, &mut summary.join_stage)
+            .await?;
         summary.join_stage.wall = stage_started.elapsed();
         summary.joins = joins;
-        Ok::<_, JoinRunError>((left_seal, right_seal, seal))
+        Ok((
+            vec![
+                (plan.left.stage_id.clone(), left_seal),
+                (plan.right.stage_id.clone(), right_seal),
+            ],
+            seal,
+        ))
     }
-    .await;
-    let (left_seal, right_seal, seal) = match outcome {
+}
+
+fn reader_for(
+    store: Arc<dyn ObjectStore>,
+    table_root: &str,
+) -> Result<ObjectStoreRangeReader, JoinRunError> {
+    let mut url = delta_kernel::try_parse_uri(table_root)
+        .map_err(|e| JoinRunError::Invalid(e.to_string()))?;
+    url.set_path("/");
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(ObjectStoreRangeReader::new(store, url.as_str()))
+}
+
+/// Plans and runs an inner equijoin of `left` and `right` over object storage on the route the
+/// planner chooses ([`plan_equijoin`]; `spec.route` forces one): the hash route's three stages
+/// (see the module docs) or the broadcast route's two ([`broadcast`]). Commits through
+/// `output`, whose keys address `authorized` (which must contain `spec.output_root`).
+pub async fn run_join(
+    left: JoinInput,
+    right: JoinInput,
+    spec: JoinSpec,
+    options: JoinOptions,
+    output: Arc<dyn CommitStore>,
+    authorized: OutputRootV3,
+) -> Result<(SealedJoin, JoinSummary), JoinRunError> {
+    let started = Instant::now();
+    if options.max_concurrency == 0 || options.join_concurrency == 0 {
+        return Err(JoinRunError::Invalid(
+            "max_concurrency and join_concurrency must be positive".into(),
+        ));
+    }
+    if matches!(options.executor, Executor::Http { .. })
+        && (!options.faults.kill_join.is_empty() || !options.faults.kill_task.is_empty())
+    {
+        return Err(JoinRunError::HttpKill);
+    }
+    let coordinator = |input: &JoinInput| {
+        let engine = Arc::new(DefaultEngineBuilder::new(input.store.clone()).build());
+        ScanCoordinator::new(&input.table_uri, engine, input.store.clone())
+    };
+    let (left_coordinator, right_coordinator) = (coordinator(&left), coordinator(&right));
+    let planned = plan_equijoin(
+        (&left_coordinator, left.request.clone()),
+        (&right_coordinator, right.request.clone()),
+        spec,
+    )
+    .await
+    .map_err(JoinRunError::Plan)?;
+    if options.deadline_ms == 0 || options.deadline_ms > MAX_EXPORT_DEADLINE_MS {
+        return Err(JoinRunError::Invalid(format!(
+            "deadline_ms must be in 1..={MAX_EXPORT_DEADLINE_MS}"
+        )));
+    }
+    let mut routed = planned.plan;
+    let (execution_id, output_root, left_root, right_root) = match &routed {
+        RoutedPlan::Hash(plan) => (
+            plan.execution_id.clone(),
+            plan.output_root.clone(),
+            plan.left.table_root.clone(),
+            plan.right.table_root.clone(),
+        ),
+        RoutedPlan::Broadcast(plan) => {
+            let (build, probe) = (plan.build.table_root.clone(), plan.probe_table_root.clone());
+            let (left_root, right_root) = match plan.build_side() {
+                JoinSideV3::Left => (build, probe),
+                JoinSideV3::Right => (probe, build),
+            };
+            (
+                plan.execution_id.clone(),
+                plan.output_root.clone(),
+                left_root,
+                right_root,
+            )
+        }
+    };
+    let root = OutputRootV3::parse(&output_root)
+        .map_err(|e| JoinRunError::Invalid(format!("output root: {e}")))?;
+    // Before anything is registered: every sink root is authorized, has no reserved segment
+    // below the authorized root and shares no objects with either table.
+    let sinks: Vec<&SinkSpecV3> = match &routed {
+        RoutedPlan::Hash(plan) => [JoinSideV3::Left, JoinSideV3::Right]
+            .into_iter()
+            .flat_map(|side| {
+                let stage = plan.stage(side);
+                stage
+                    .tasks
+                    .iter()
+                    .map(|t| &t.sink)
+                    .chain(stage.empty.iter().map(|e| &e.sink))
+            })
+            .chain(plan.joins.iter().map(|j| &j.sink))
+            .collect(),
+        RoutedPlan::Broadcast(plan) => plan
+            .build
+            .tasks
+            .iter()
+            .map(|t| &t.sink)
+            .chain(plan.build.empty.iter().map(|e| &e.sink))
+            .chain(std::iter::once(&plan.join_sink))
+            .collect(),
+    };
+    for sink in sinks {
+        for table_root in [&left_root, &right_root] {
+            axon_scan_leaf::export::check_sink_root(sink, &authorized, table_root)
+                .map_err(|e| JoinRunError::Invalid(e.to_string()))?;
+        }
+    }
+    // Joins are native: an HTTP run always needs the native pool.
+    if let Executor::Http {
+        native_pool: None, ..
+    } = &options.executor
+    {
+        return Err(JoinRunError::MissingNativePool);
+    }
+    let left_reader = reader_for(left.store.clone(), &left_root)?;
+    let right_reader = reader_for(right.store.clone(), &right_root)?;
+    let clock = axon_object_commit::clock::SystemClock;
+    let inspector = axon_scan_leaf::export::ExchangePartInspector;
+    let stages = Stages::new(output.as_ref(), root, &clock, &inspector, options.lease_ms);
+    // The run commits under its own digest (the plan's, bound to this run's owner token), as an
+    // export does: the execution record it creates is provably this run's, so only this run
+    // grants fences, cancels or publishes; every stage plan, envelope and seal carries it.
+    let first_stage = match &mut routed {
+        RoutedPlan::Hash(plan) => {
+            plan.plan_digest = stages.run_digest(&plan.plan_digest);
+            plan.exchange_stage_plan(JoinSideV3::Left)
+        }
+        RoutedPlan::Broadcast(plan) => {
+            plan.plan_digest = stages.run_digest(&plan.plan_digest);
+            plan.build_stage_plan()
+        }
+    };
+    let plan_digest = first_stage.plan_digest.clone();
+    let deadline_at_ms = now_ms()
+        .checked_add(options.deadline_ms)
+        .ok_or_else(|| JoinRunError::Invalid("the deadline overflows".into()))?;
+    let run = Run {
+        execution_id: &execution_id,
+        plan_digest: &plan_digest,
+        options: &options,
+        stages: &stages,
+        output: output.as_ref(),
+        authorized: &authorized,
+        left_reader: &left_reader,
+        right_reader: &right_reader,
+        deadline_at_ms,
+    };
+    let mut summary = JoinSummary {
+        route: Some(planned.choice.route),
+        choice: Some(planned.choice.clone()),
+        ..JoinSummary::default()
+    };
+    match &routed {
+        RoutedPlan::Hash(plan) => {
+            summary.build_side = Some(plan.spec.build_side);
+            for side in [JoinSideV3::Left, JoinSideV3::Right] {
+                let stage = plan.stage(side);
+                let mut placement = PlacementCounts::default();
+                for (index, task) in stage.tasks.iter().enumerate() {
+                    match run.placement(task.placement, index) {
+                        Placement::Leaf => placement.leaf += 1,
+                        Placement::Native => placement.native += 1,
+                    }
+                }
+                let s = match side {
+                    JoinSideV3::Left => &mut summary.left,
+                    JoinSideV3::Right => &mut summary.right,
+                };
+                s.tasks = (stage.tasks.len() + usize::from(stage.empty.is_some())) as u64;
+                s.placement = placement;
+            }
+            summary.join_stage.tasks = plan.joins.len() as u64;
+            summary.join_stage.placement.native = plan.joins.len() as u64;
+        }
+        RoutedPlan::Broadcast(plan) => {
+            summary.build_side = Some(plan.build_side());
+            let mut placement = PlacementCounts::default();
+            for (index, task) in plan.build.tasks.iter().enumerate() {
+                match run.placement(task.placement, index) {
+                    Placement::Leaf => placement.leaf += 1,
+                    Placement::Native => placement.native += 1,
+                }
+            }
+            summary.broadcast_stage.tasks =
+                (plan.build.tasks.len() + usize::from(plan.build.empty.is_some())) as u64;
+            summary.broadcast_stage.placement = placement;
+            let joins = plan.join_task_ids().len() as u64;
+            summary.join_stage.tasks = joins;
+            summary.join_stage.placement.native = joins;
+        }
+    }
+    // The execution is this run's only if its record carries this run's digest: any other record
+    // under the id (another caller's, even of the identical plan and deadline) is a conflict,
+    // returned without touching it, so only the creating run grants fences or cancels.
+    stages
+        .start_owned(&first_stage, deadline_at_ms)
+        .await
+        .map_err(JoinRunError::from_commit)?;
+    let outcome = match &routed {
+        RoutedPlan::Hash(plan) => run.hash_route(plan, &mut summary).await,
+        RoutedPlan::Broadcast(plan) => run.broadcast_route(plan, &mut summary).await,
+    };
+    let (inputs, seal) = match outcome {
         Ok(seals) => seals,
         Err(e) => {
             // This run created the execution and nothing of it was published: cancel it so
             // nothing of it can become visible.
             let _ = stages
-                .cancel(&plan.execution_id, &format!("join failed: {e}"))
+                .cancel(&execution_id, &format!("join failed: {e}"))
                 .await;
             return Err(e);
         }
+    };
+    let sealed = match &routed {
+        RoutedPlan::Hash(plan) => SealedJoin {
+            execution_id: plan.execution_id.clone(),
+            plan_digest: plan.plan_digest.clone(),
+            output_root: plan.output_root.clone(),
+            route: JoinRoute::Hash,
+            inputs,
+            join_stage_id: plan.join_stage_id.clone(),
+            spec: plan.spec.clone(),
+            output_fingerprint: plan.output_fingerprint.clone(),
+            num_partitions: plan.num_partitions,
+            partitioning: plan.output_partitioning.clone(),
+            seal,
+        },
+        RoutedPlan::Broadcast(plan) => SealedJoin {
+            execution_id: plan.execution_id.clone(),
+            plan_digest: plan.plan_digest.clone(),
+            output_root: plan.output_root.clone(),
+            route: JoinRoute::Broadcast,
+            inputs,
+            join_stage_id: plan.join_stage_id.clone(),
+            spec: plan.spec.clone(),
+            output_fingerprint: plan.output_fingerprint.clone(),
+            num_partitions: 1,
+            partitioning: plan.output_partitioning.clone(),
+            seal,
+        },
     };
     // Publication settles its own outcome, as an export's does: a failed or unacknowledged
     // publish is reconciled against the record (this seal published is success; any other
@@ -1038,20 +1314,20 @@ pub async fn run_join(
     // record reads `Running` or cannot be read is it settled by cancelling; if neither outcome
     // can be established it is `OutcomeUnknown`. Nothing after it cancels.
     match stages
-        .publish(&plan.execution_id, &plan.join_stage_id, &seal)
+        .publish(&execution_id, &sealed.join_stage_id, &sealed.seal)
         .await
     {
         Ok(()) => {}
         Err(ExportError::OutcomeUnknown(reason)) => {
             return Err(JoinRunError::OutcomeUnknown {
-                sealed: Box::new(sealed_reference(left_seal, right_seal, seal)),
+                sealed: Box::new(sealed),
                 reason,
             })
         }
         Err(e) => return Err(JoinRunError::from_commit(e)),
     }
     summary.wall = started.elapsed();
-    Ok((sealed_reference(left_seal, right_seal, seal), summary))
+    Ok((sealed, summary))
 }
 
 /// Why [`read_join`] refused a published join.

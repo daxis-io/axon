@@ -368,23 +368,42 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
             return error(StatusCode::SERVICE_UNAVAILABLE, "lease_expired");
         }
         let share = config.max_buffered_bytes / config.concurrency as u64;
-        if let TaskKindV3::RunPartition { operator, .. } = &task.task {
-            // A reducer or a join reads sealed inputs from and writes to the output store only;
-            // its absolute deadline is cut to this request's lease.
+        if let TaskKindV3::RunPartition { operator, .. } = &mut task.task {
+            // A reducer or a join reads sealed inputs from and writes to the output store only
+            // (a broadcast join also scans its probe table, through the scoped reader); its
+            // absolute deadline is cut to this request's lease.
             let lease_end = axon_scan_leaf::Clock::now_ms(&EpochClock).saturating_add(remaining);
-            let join = matches!(operator, OperatorSpecV3::HashJoin { .. });
+            let join = matches!(
+                operator,
+                OperatorSpecV3::HashJoin { .. }
+                    | OperatorSpecV3::HashJoinProbeSplit { .. }
+                    | OperatorSpecV3::BroadcastJoin { .. }
+            );
+            // The share is split: a quarter for the output path's accounting, the rest for the
+            // DataFusion memory pool (the build side and its hash table); a broadcast join's
+            // fused probe scan takes a quarter of the pool's part (the leaf memory contract).
+            let mut pool = share - share / 4;
+            if let OperatorSpecV3::BroadcastJoin { probe, .. } = operator {
+                probe.limits.deadline_ms = probe.limits.deadline_ms.min(remaining);
+                probe.limits.max_buffered_bytes =
+                    probe.limits.max_buffered_bytes.min((share / 4).max(1));
+                pool -= share / 4;
+            }
             task.deadline_at_ms = task.deadline_at_ms.min(lease_end);
             if join {
-                // The share is split: a quarter for the output path's accounting, the rest for
-                // the DataFusion memory pool (the build side and its hash table).
-                return match axon_join_task::execute_run_partition(
+                let reader = ScopedReader {
+                    reader: &config.reader,
+                    root: root.clone(),
+                };
+                return match axon_join_task::execute_join_task(
                     &task,
+                    Some(&reader),
                     output.store.as_ref(),
                     &output.root,
                     &EpochClock,
                     axon_join_task::JoinOptions {
                         max_buffered_bytes: Some(share / 4),
-                        max_pool_bytes: Some(share - share / 4),
+                        max_pool_bytes: Some(pool),
                         ..axon_join_task::JoinOptions::default()
                     },
                 )
@@ -435,9 +454,12 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         let mut max_task_bytes = None;
         if let TaskKindV3::ScanToObjects { scan, sink } = &mut task.task {
             scan.limits.deadline_ms = scan.limits.deadline_ms.min(remaining);
-            if sink.output == OutputKindV3::RowExchange {
-                // A row exchange is never shrunk (its parts depend only on the task): the leaf
-                // refuses one over this share.
+            if matches!(
+                sink.output,
+                OutputKindV3::RowExchange | OutputKindV3::BroadcastExchange
+            ) {
+                // A row (or broadcast) exchange is never shrunk (its parts depend only on the
+                // task): the leaf refuses one over this share.
                 max_task_bytes = Some(share);
             } else {
                 scan.limits.max_buffered_bytes = scan.limits.max_buffered_bytes.min(share);

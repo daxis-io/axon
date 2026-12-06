@@ -25,12 +25,14 @@ use crate::{
 };
 
 pub mod agg_state;
+pub mod broadcast;
 pub mod keys;
 pub mod row_exchange;
 pub use agg_state::{
     AggInputFieldV3, AggInputTypeV3, AggStateError, AggStatePartHeaderV1, AggStateSpecV3,
     AggStateTrailerV1, AGG_STATE_CODEC_V1,
 };
+pub use broadcast::{BroadcastJoinLimitsV3, ProbeSplitV3, MAX_PROBE_SPLITS_V3};
 pub use keys::{AttemptObjectV3, OutputRootV3, StageObjectV3};
 pub use row_exchange::{
     HashJoinLimitsV3, HashJoinSpecV3, JoinKeyTypeV3, JoinSideV3, JoinTypeV3, RowExchangeHeaderV1,
@@ -324,6 +326,10 @@ pub enum OutputKindV3 {
     /// IPC stream parts in the versioned [`row_exchange`] codec (`axon-row-exchange-v1`), one
     /// header per part naming the codec, schema fingerprint, partition and routing.
     RowExchange,
+    /// The build side of a broadcast join: rows in the same `axon-row-exchange-v1` codec with
+    /// single routing (hash-partitioned by the key columns into exactly one partition), sealed
+    /// once as one immutable build that every probe task reads whole (see [`broadcast`]).
+    BroadcastExchange,
 }
 
 impl OutputKindV3 {
@@ -332,7 +338,9 @@ impl OutputKindV3 {
             OutputKindV3::ParquetExport => PartCodecV3::Parquet,
             OutputKindV3::ArrowIpcExchange => PartCodecV3::ArrowIpcStream,
             OutputKindV3::AggregateStateExchange => PartCodecV3::AggStateV1,
-            OutputKindV3::RowExchange => PartCodecV3::RowExchangeV1,
+            OutputKindV3::RowExchange | OutputKindV3::BroadcastExchange => {
+                PartCodecV3::RowExchangeV1
+            }
         }
     }
 }
@@ -605,8 +613,10 @@ impl SealedInputRefV3 {
 
 /// The operator a `RunPartition` task runs. `Noop` exercises the envelope (its goldens are
 /// unchanged); `FinalAggregate` is the remote partitioned reducer; `HashJoin` is the
-/// partitioned inner equijoin.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// partitioned inner equijoin; `HashJoinProbeSplit` is one sub-task of a hot partition whose
+/// probe side is split; `BroadcastJoin` joins a broadcast build with one fused probe scan (see
+/// [`broadcast`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum OperatorSpecV3 {
     Noop,
@@ -630,6 +640,24 @@ pub enum OperatorSpecV3 {
         spec: Box<HashJoinSpecV3>,
         partition: u32,
         limits: HashJoinLimitsV3,
+    },
+    /// A `HashJoin` of `partition` that reads the partition's whole build side but only the
+    /// share `split` of its probe parts (skew control: a hot partition whose build side fits
+    /// but whose probe side is large runs as `split.count` such sub-tasks). Native only.
+    HashJoinProbeSplit {
+        spec: Box<HashJoinSpecV3>,
+        partition: u32,
+        split: ProbeSplitV3,
+        limits: HashJoinLimitsV3,
+    },
+    /// Inner equijoin of the whole broadcast build (the one sealed `BroadcastExchange` input,
+    /// on the build side's port) with the rows of the embedded probe scan, which the join task
+    /// runs itself (fused scan + join; the probe side is never exchanged), writing Parquet parts
+    /// with `Single` partitioning. Native only: a Worker refuses it with `UnsupportedFeature`.
+    BroadcastJoin {
+        spec: Box<HashJoinSpecV3>,
+        probe: Box<ScanTaskV2>,
+        limits: BroadcastJoinLimitsV3,
     },
 }
 
@@ -726,7 +754,7 @@ impl TaskEnvelopeV3 {
                 sink,
             } => {
                 self.validate_run_partition(inputs, *output_partition, sink)?;
-                validate_operator(operator, inputs, *output_partition, sink)
+                validate_operator(operator, &self.identity, inputs, *output_partition, sink)
             }
         }
     }
@@ -785,6 +813,9 @@ impl TaskEnvelopeV3 {
                     "an unpartitioned aggregate-state exchange writes a single partition",
                 ));
             }
+        }
+        if sink.output == OutputKindV3::BroadcastExchange {
+            broadcast::validate_broadcast_sink(scan, sink)?;
         }
         if sink.output == OutputKindV3::RowExchange {
             if scan.aggregate.is_some() || scan.output_partitioning.is_some() {
@@ -846,6 +877,11 @@ impl TaskEnvelopeV3 {
                 "aggregate states are written only by an aggregate ScanToObjects",
             ));
         }
+        if sink.output == OutputKindV3::BroadcastExchange {
+            return Err(ValidationErrorV3::InvalidSink(
+                "a broadcast build is written only by a row ScanToObjects",
+            ));
+        }
         if let Some(partition) = output_partition {
             if matches!(sink.partitioning.scheme, PartitionSchemeV3::Columns { .. }) {
                 return Err(ValidationErrorV3::InvalidSink(
@@ -861,6 +897,7 @@ impl TaskEnvelopeV3 {
 /// The operator's own rules on top of the generic `RunPartition` ones.
 fn validate_operator(
     operator: &OperatorSpecV3,
+    identity: &TaskIdentityV3,
     inputs: &[SealedInputRefV3],
     output_partition: Option<u32>,
     sink: &SinkSpecV3,
@@ -872,6 +909,30 @@ fn validate_operator(
             partition,
             limits,
         } => return validate_hash_join(spec, *partition, limits, inputs, output_partition, sink),
+        OperatorSpecV3::HashJoinProbeSplit {
+            spec,
+            partition,
+            split,
+            limits,
+        } => {
+            split.validate()?;
+            return validate_hash_join(spec, *partition, limits, inputs, output_partition, sink);
+        }
+        OperatorSpecV3::BroadcastJoin {
+            spec,
+            probe,
+            limits,
+        } => {
+            return broadcast::validate_broadcast_join(
+                spec,
+                probe,
+                limits,
+                identity,
+                inputs,
+                output_partition,
+                sink,
+            )
+        }
         OperatorSpecV3::FinalAggregate {
             spec,
             partition,

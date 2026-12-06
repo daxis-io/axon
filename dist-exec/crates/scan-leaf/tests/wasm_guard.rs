@@ -24,6 +24,7 @@ const WASM_REACHABLE: &[(&str, &str)] = &[
         include_str!("../src/export/inspect.rs"),
     ),
     ("export/mod.rs", include_str!("../src/export/mod.rs")),
+    ("export/probe.rs", include_str!("../src/export/probe.rs")),
     (
         "export/row_exchange.rs",
         include_str!("../src/export/row_exchange.rs"),

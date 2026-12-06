@@ -240,9 +240,12 @@ mod worker_impl {
         let mut max_task_bytes = None;
         if let TaskKindV3::ScanToObjects { scan, sink } = &mut task.task {
             scan.limits.deadline_ms = clamp(scan.limits.deadline_ms, remaining);
-            if sink.output == OutputKindV3::RowExchange {
-                // A row exchange is never shrunk (its parts depend only on the task): the leaf
-                // refuses one over this share.
+            if matches!(
+                sink.output,
+                OutputKindV3::RowExchange | OutputKindV3::BroadcastExchange
+            ) {
+                // A row (or broadcast) exchange is never shrunk (its parts depend only on the
+                // task): the leaf refuses one over this share.
                 max_task_bytes = Some(share);
             } else {
                 scan.limits.max_buffered_bytes = clamp(scan.limits.max_buffered_bytes, share);

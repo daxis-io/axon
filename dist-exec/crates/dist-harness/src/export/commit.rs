@@ -31,6 +31,13 @@ pub(crate) enum Offer {
     Lost(String),
 }
 
+/// A failed read of a just-persisted seal, with the kind a consumer's read of it would give.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SealedReadError {
+    pub(crate) kind: axon_scan_task::LeafErrorKindV1,
+    pub(crate) message: String,
+}
+
 pub(crate) struct Commit<'a> {
     inner: Coordinator<'a, dyn CommitStore + 'a>,
     /// This run's owner token: the coordinator instance id, unique among live coordinators.
@@ -288,21 +295,56 @@ impl<'a> Commit<'a> {
         store: &(dyn CommitStore + '_),
         seal: &ObjectRefV3,
     ) -> Result<(SealTotalsV3, u64), String> {
-        let fail = |e: String| format!("reading the sealed totals: {e}");
+        self.sealed_totals_typed(store, seal)
+            .await
+            .map_err(|e| e.message)
+    }
+
+    /// [`Self::sealed_totals`] with the failure's kind kept: a seal over its ceiling is a cap
+    /// (`LimitExceeded`); a missing seal, a size or SHA-256 mismatch (a stored seal longer than
+    /// its reference included, which the store refuses before delivering its body, as the
+    /// shared consumer classifies it) or an invalid document is `Corrupt`; a failed store read
+    /// is `Io`.
+    pub(crate) async fn sealed_totals_typed(
+        &self,
+        store: &(dyn CommitStore + '_),
+        seal: &ObjectRefV3,
+    ) -> Result<(SealTotalsV3, u64), SealedReadError> {
+        use axon_scan_task::LeafErrorKindV1 as Kind;
+        let fail = |kind: Kind, e: String| SealedReadError {
+            kind,
+            message: format!("reading the sealed totals: {e}"),
+        };
         if seal.bytes > MAX_STAGE_OUTCOME_BYTES_V3 {
-            return Err(fail(format!("seal {} is over its ceiling", seal.key)));
+            return Err(fail(
+                Kind::LimitExceeded,
+                format!("seal {} is over its ceiling", seal.key),
+            ));
         }
         let stored = store
             .get(&seal.key, seal.bytes)
             .await
-            .map_err(|e| fail(e.to_string()))?
-            .ok_or_else(|| fail(format!("seal {} is missing", seal.key)))?;
+            .map_err(|e| match e {
+                axon_object_commit::StoreError::TooLarge { size, .. } => fail(
+                    Kind::Corrupt,
+                    format!(
+                        "seal {} holds {size} bytes, its reference {}",
+                        seal.key, seal.bytes
+                    ),
+                ),
+                other => fail(Kind::Io, other.to_string()),
+            })?
+            .ok_or_else(|| fail(Kind::Corrupt, format!("seal {} is missing", seal.key)))?;
         if !axon_object_commit::checksum::verifies(&stored.bytes, seal) {
-            return Err(fail(format!("seal {} fails its size or SHA-256", seal.key)));
+            return Err(fail(
+                Kind::Corrupt,
+                format!("seal {} fails its size or SHA-256", seal.key),
+            ));
         }
-        let text = std::str::from_utf8(&stored.bytes).map_err(|e| fail(e.to_string()))?;
-        let seal = StageSealV3::from_json(text).map_err(|e| fail(e.to_string()))?;
-        seal.validate().map_err(|e| fail(e.to_string()))?;
+        let corrupt = |e: String| fail(Kind::Corrupt, e);
+        let text = std::str::from_utf8(&stored.bytes).map_err(|e| corrupt(e.to_string()))?;
+        let seal = StageSealV3::from_json(text).map_err(|e| corrupt(e.to_string()))?;
+        seal.validate().map_err(|e| corrupt(e.to_string()))?;
         Ok((seal.totals, seal.winners.len() as u64))
     }
 }

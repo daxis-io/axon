@@ -41,7 +41,9 @@ pub mod conformance;
 pub mod native;
 
 pub use clock::{Clock, ManualClock};
-pub use consumer::{ConsumeError, ConsumerOptions, PartCursor, SealedInput, VerifiedPart};
+pub use consumer::{
+    ConsumeError, ConsumerOptions, EntryCursor, PartCursor, SealedInput, VerifiedPart,
+};
 pub use coordinator::{Acceptance, AttemptGrant, CoordError, Coordinator, CoordinatorOptions};
 pub use faults::{Fault, FaultRule, FaultyStore, Op};
 pub use gc::{sweep_stage, GcError, GcOptions, GcReport};
