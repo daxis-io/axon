@@ -279,6 +279,19 @@ describe('execution contract codegen', () => {
     });
   });
 
+  it('preserves ordered SQL parameter tags and empty UTF8 values', () => {
+    const query: QueryRequest = {
+      table_uri: 'https://example.test/events',
+      preferred_target: 'browser_wasm',
+      sql: 'SELECT * FROM events WHERE day = $1 AND name = $2',
+      parameters: [{ type: 'date32', value: '2024-02-29' }, { type: 'utf8', value: '' }],
+    };
+    const decoded = fromJson(QueryRequestSchema, normalizeQueryRequest(query));
+    expect(decoded.parameters.map(({ value }) => value)).toEqual([
+      { case: 'date32', value: '2024-02-29' }, { case: 'utf8', value: '' },
+    ]);
+  });
+
   it('round-trips the reserved remote-service execution target', () => {
     const query: ContractQueryRequest = {
       table_uri: 's3://axon-fixtures/remote-table',
@@ -796,6 +809,7 @@ describe('execution contract codegen', () => {
       'sql',
       'preferred_target',
       'options',
+      'parameters',
     ]);
     expect(runtimeLimits.fields.map((field: DescField) => field.name)).toEqual([
       'max_result_rows',
@@ -1505,6 +1519,7 @@ function normalizeQueryRequest(request: ContractQueryRequest): JsonObject {
   const options = request.options ?? {};
   return compact({
     sql: request.sql,
+    parameters: request.parameters?.map(({ type, value }) => ({ [type]: value })),
     preferred_target: enumSymbol('EXECUTION_TARGET', request.preferred_target),
     options: compact({
       include_explain: options.include_explain ?? false,

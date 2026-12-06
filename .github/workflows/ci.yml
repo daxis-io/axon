@@ -334,6 +334,23 @@ jobs:
         working-directory: apps/axon-web
         run: npx playwright install --with-deps chromium
 
+      - name: Verify the installed preview package against this commit's browser build
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          AXON_CI_BUILD_COMMIT: ${{ github.sha }}
+        run: |
+          node packages/browser-engine/pack.mjs --ci-dist apps/axon-web/dist "$GITHUB_SHA" "$RUNNER_TEMP/sdk-preview"
+          node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium
+          sha256sum "$RUNNER_TEMP"/sdk-preview/*.tgz
+
+      - name: Retain the tested CI preview tarball
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-engine-ci-preview
+          path: ${{ runner.temp }}/sdk-preview/*.tgz
+          if-no-files-found: error
+
       - name: Query the built bundle under production routing and headers
         working-directory: apps/axon-web
         run: npm run test:browser:production-bundle

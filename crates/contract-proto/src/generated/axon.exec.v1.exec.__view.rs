@@ -898,6 +898,11 @@ pub struct QueryRequestView<'a> {
     pub options: ::buffa::MessageFieldView<
         super::super::__buffa::view::QueryExecutionOptionsView<'a>,
     >,
+    /// Field 6: `parameters`
+    pub parameters: ::buffa::RepeatedView<
+        'a,
+        super::super::__buffa::view::QueryParameterView<'a>,
+    >,
     pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
 }
 impl<'a> ::buffa::MessageView<'a> for QueryRequestView<'a> {
@@ -964,6 +969,21 @@ impl<'a> ::buffa::MessageView<'a> for QueryRequestView<'a> {
                     }
                 }
             }
+            6u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let __sub_ctx = ctx.descend()?;
+                let sub = ::buffa::types::borrow_bytes(&mut cur)?;
+                view.parameters
+                    .push(
+                        <super::super::__buffa::view::QueryParameterView as ::buffa::MessageView>::decode_view_ctx(
+                            sub,
+                            __sub_ctx,
+                        )?,
+                    );
+            }
             _ => {
                 ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
                 let span_len = before_tag.len() - cur.len();
@@ -996,6 +1016,11 @@ impl<'a> ::buffa::MessageView<'a> for QueryRequestView<'a> {
                 }
                 None => ::buffa::MessageField::none(),
             },
+            parameters: self
+                .parameters
+                .iter()
+                .map(|v| v.to_owned_from_source(__buffa_src))
+                .collect::<::core::result::Result<_, ::buffa::DecodeError>>()?,
             __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
             ..::core::default::Default::default()
         })
@@ -1024,6 +1049,14 @@ impl<'a> ::buffa::ViewEncode<'a> for QueryRequestView<'a> {
                 += 1u32 + ::buffa::encoding::varint_len(inner_size as u64) as u32
                     + inner_size;
         }
+        for v in &self.parameters {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u32 + ::buffa::encoding::varint_len(inner_size as u64) as u32
+                    + inner_size;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u32;
         size
     }
@@ -1047,6 +1080,10 @@ impl<'a> ::buffa::ViewEncode<'a> for QueryRequestView<'a> {
         if self.options.is_set() {
             ::buffa::types::put_len_delimited_header(5u32, __cache.consume_next(), buf);
             self.options.write_to(__cache, buf);
+        }
+        for v in &self.parameters {
+            ::buffa::types::put_len_delimited_header(6u32, __cache.consume_next(), buf);
+            v.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -1155,6 +1192,16 @@ impl QueryRequestOwnedView {
         super::super::__buffa::view::QueryExecutionOptionsView<'_>,
     > {
         &self.0.reborrow().options
+    }
+    /// Field 6: `parameters`
+    #[must_use]
+    pub fn parameters(
+        &self,
+    ) -> &::buffa::RepeatedView<
+        '_,
+        super::super::__buffa::view::QueryParameterView<'_>,
+    > {
+        &self.0.reborrow().parameters
     }
 }
 impl ::core::convert::From<::buffa::OwnedView<QueryRequestView<'static>>>
@@ -20694,4 +20741,271 @@ for CancelResponseOwnedView {
 impl ::buffa::HasMessageView for super::super::CancelResponse {
     type View<'a> = CancelResponseView<'a>;
     type ViewHandle = CancelResponseOwnedView;
+}
+/// A non-null positional browser SQL binding. Dates use the YYYY-MM-DD calendar form.
+#[derive(Clone, Debug, Default)]
+pub struct QueryParameterView<'a> {
+    pub value: ::core::option::Option<
+        super::super::__buffa::view::oneof::query_parameter::Value<'a>,
+    >,
+    pub __buffa_unknown_fields: ::buffa::UnknownFieldsView<'a>,
+}
+impl<'a> ::buffa::MessageView<'a> for QueryParameterView<'a> {
+    type Owned = super::super::QueryParameter;
+    fn decode_view(buf: &'a [u8]) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        let __limit = ::core::cell::Cell::new(::buffa::DEFAULT_UNKNOWN_FIELD_LIMIT);
+        <Self as ::buffa::MessageView>::decode_view_ctx(
+            buf,
+            ::buffa::DecodeContext::new(::buffa::RECURSION_LIMIT, &__limit),
+        )
+    }
+    fn decode_view_with_ctx(
+        buf: &'a [u8],
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        <Self as ::buffa::MessageView>::decode_view_ctx(buf, ctx)
+    }
+    fn merge_view_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        cur: &'a [u8],
+        before_tag: &'a [u8],
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<&'a [u8], ::buffa::DecodeError> {
+        let _ = ctx;
+        #[allow(unused_variables)]
+        let view = self;
+        let mut cur = cur;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                view.value = Some(
+                    super::super::__buffa::view::oneof::query_parameter::Value::Date32(
+                        ::buffa::types::borrow_str(&mut cur)?,
+                    ),
+                );
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                view.value = Some(
+                    super::super::__buffa::view::oneof::query_parameter::Value::Utf8(
+                        ::buffa::types::borrow_str(&mut cur)?,
+                    ),
+                );
+            }
+            _ => {
+                ::buffa::encoding::skip_field_depth(tag, &mut cur, ctx.depth())?;
+                let span_len = before_tag.len() - cur.len();
+                view.__buffa_unknown_fields.push_record(before_tag, span_len, ctx)?;
+            }
+        }
+        ::core::result::Result::Ok(cur)
+    }
+    fn to_owned_message(
+        &self,
+    ) -> ::core::result::Result<super::super::QueryParameter, ::buffa::DecodeError> {
+        self.to_owned_from_source(None)
+    }
+    #[allow(clippy::useless_conversion, clippy::needless_update)]
+    fn to_owned_from_source(
+        &self,
+        __buffa_src: ::core::option::Option<&::buffa::bytes::Bytes>,
+    ) -> ::core::result::Result<super::super::QueryParameter, ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::alloc::string::ToString as _;
+        let _ = __buffa_src;
+        ::core::result::Result::Ok(super::super::QueryParameter {
+            value: self
+                .value
+                .as_ref()
+                .map(|v| match v {
+                    super::super::__buffa::view::oneof::query_parameter::Value::Date32(
+                        v,
+                    ) => {
+                        super::super::__buffa::oneof::query_parameter::Value::Date32(
+                            v.to_string(),
+                        )
+                    }
+                    super::super::__buffa::view::oneof::query_parameter::Value::Utf8(
+                        v,
+                    ) => {
+                        super::super::__buffa::oneof::query_parameter::Value::Utf8(
+                            v.to_string(),
+                        )
+                    }
+                }),
+            __buffa_unknown_fields: self.__buffa_unknown_fields.to_owned()?.into(),
+            ..::core::default::Default::default()
+        })
+    }
+}
+impl<'a> ::buffa::ViewEncode<'a> for QueryParameterView<'a> {
+    #[allow(clippy::needless_borrow, clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u32;
+        if let ::core::option::Option::Some(ref v) = self.value {
+            match v {
+                super::super::__buffa::view::oneof::query_parameter::Value::Date32(
+                    x,
+                ) => {
+                    size += 1u32 + ::buffa::types::string_encoded_len(x) as u32;
+                }
+                super::super::__buffa::view::oneof::query_parameter::Value::Utf8(x) => {
+                    size += 1u32 + ::buffa::types::string_encoded_len(x) as u32;
+                }
+            }
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u32;
+        size
+    }
+    #[allow(clippy::needless_borrow)]
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::bytes::BufMut,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if let ::core::option::Option::Some(ref v) = self.value {
+            match v {
+                super::super::__buffa::view::oneof::query_parameter::Value::Date32(
+                    x,
+                ) => {
+                    ::buffa::types::put_string_field(1u32, x, buf);
+                }
+                super::super::__buffa::view::oneof::query_parameter::Value::Utf8(x) => {
+                    ::buffa::types::put_string_field(2u32, x, buf);
+                }
+            }
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+}
+impl<'a> ::buffa::MessageName for QueryParameterView<'a> {
+    const PACKAGE: &'static str = "axon.exec.v1";
+    const NAME: &'static str = "QueryParameter";
+    const FULL_NAME: &'static str = "axon.exec.v1.QueryParameter";
+    const TYPE_URL: &'static str = "type.googleapis.com/axon.exec.v1.QueryParameter";
+}
+::buffa::impl_default_view_instance!(QueryParameterView);
+::buffa::impl_view_reborrow!(QueryParameterView);
+/** Self-contained, `'static` owned view of a `QueryParameter` message.
+
+ Wraps [`::buffa::OwnedView`]`<`[`QueryParameterView`]`<'static>>`: the decoded view and the [`::buffa::bytes::Bytes`] buffer it borrows from travel together, so the handle is `'static` and `Send + Sync` — suitable for async handlers, spawned tasks, and anywhere a `'static` bound is required.
+
+ Field accessors return borrows tied to `&self`. Use [`Self::view`] to get the full [`QueryParameterView`] when you need struct patterns, iteration helpers, or to pass the view to lifetime-parameterised code.*/
+#[derive(Clone, Debug)]
+pub struct QueryParameterOwnedView(::buffa::OwnedView<QueryParameterView<'static>>);
+impl QueryParameterOwnedView {
+    /// Decode an owned view from a [`::buffa::bytes::Bytes`] buffer.
+    ///
+    /// The view borrows directly from the buffer's data; the buffer is
+    /// retained inside the returned handle.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the buffer contains invalid
+    /// protobuf data.
+    pub fn decode(
+        bytes: ::buffa::bytes::Bytes,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            QueryParameterOwnedView(::buffa::OwnedView::decode(bytes)?),
+        )
+    }
+    /// Decode with custom [`::buffa::DecodeOptions`] (recursion limit,
+    /// max message size).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the buffer is invalid or
+    /// exceeds the configured limits.
+    pub fn decode_with_options(
+        bytes: ::buffa::bytes::Bytes,
+        opts: &::buffa::DecodeOptions,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            QueryParameterOwnedView(
+                ::buffa::OwnedView::decode_with_options(bytes, opts)?,
+            ),
+        )
+    }
+    /// Build from an owned message via an encode → decode round-trip.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`::buffa::DecodeError`] if the re-encoded bytes are
+    /// somehow invalid (should not happen for well-formed messages).
+    pub fn from_owned(
+        msg: &super::super::QueryParameter,
+    ) -> ::core::result::Result<Self, ::buffa::DecodeError> {
+        ::core::result::Result::Ok(
+            QueryParameterOwnedView(::buffa::OwnedView::from_owned(msg)?),
+        )
+    }
+    /// Borrow the full [`QueryParameterView`] with its lifetime tied to `&self`.
+    #[must_use]
+    pub fn view(&self) -> &QueryParameterView<'_> {
+        self.0.reborrow()
+    }
+    /// Convert to the owned message type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if re-materializing preserved unknown fields
+    /// fails (e.g. the unknown-field limit is exceeded).
+    pub fn to_owned_message(
+        &self,
+    ) -> ::core::result::Result<super::super::QueryParameter, ::buffa::DecodeError> {
+        self.0.to_owned_message()
+    }
+    /// The underlying bytes buffer.
+    #[must_use]
+    pub fn bytes(&self) -> &::buffa::bytes::Bytes {
+        self.0.bytes()
+    }
+    /// Consume the handle, returning the underlying bytes buffer.
+    #[must_use]
+    pub fn into_bytes(self) -> ::buffa::bytes::Bytes {
+        self.0.into_bytes()
+    }
+    /// Oneof `value`.
+    #[must_use]
+    pub fn value(
+        &self,
+    ) -> ::core::option::Option<
+        &super::super::__buffa::view::oneof::query_parameter::Value<'_>,
+    > {
+        self.0.reborrow().value.as_ref()
+    }
+}
+impl ::core::convert::From<::buffa::OwnedView<QueryParameterView<'static>>>
+for QueryParameterOwnedView {
+    fn from(inner: ::buffa::OwnedView<QueryParameterView<'static>>) -> Self {
+        QueryParameterOwnedView(inner)
+    }
+}
+impl ::core::convert::From<QueryParameterOwnedView>
+for ::buffa::OwnedView<QueryParameterView<'static>> {
+    fn from(wrapper: QueryParameterOwnedView) -> Self {
+        wrapper.0
+    }
+}
+impl ::core::convert::AsRef<::buffa::OwnedView<QueryParameterView<'static>>>
+for QueryParameterOwnedView {
+    fn as_ref(&self) -> &::buffa::OwnedView<QueryParameterView<'static>> {
+        &self.0
+    }
+}
+impl ::buffa::HasMessageView for super::super::QueryParameter {
+    type View<'a> = QueryParameterView<'a>;
+    type ViewHandle = QueryParameterOwnedView;
 }

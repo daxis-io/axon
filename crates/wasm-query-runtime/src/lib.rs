@@ -2344,6 +2344,7 @@ fn validate_snapshot_request_match(
     snapshot: &BootstrappedBrowserSnapshot,
     request: &QueryRequest,
 ) -> Result<(), QueryError> {
+    request.require_unparameterized(runtime_target())?;
     if request.table_uri != snapshot.table_uri() {
         return Err(invalid_query_request(format!(
             "request table_uri '{}' did not match the bootstrapped snapshot table_uri '{}'",
@@ -2369,6 +2370,7 @@ fn validate_materialized_snapshot_request_match(
     snapshot: &MaterializedBrowserSnapshot,
     request: &QueryRequest,
 ) -> Result<(), QueryError> {
+    request.require_unparameterized(runtime_target())?;
     if request.table_uri != snapshot.table_uri() {
         return Err(invalid_query_request(format!(
             "request table_uri '{}' did not match the materialized snapshot table_uri '{}'",

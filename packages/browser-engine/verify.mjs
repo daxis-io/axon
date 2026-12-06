@@ -95,7 +95,14 @@ for (const { path, sha256: digest } of Object.values(manifest.assets)) {
   assert.equal(sha256(readFileSync(asset)), digest, path);
   payload.push(path);
 }
-assert.equal(manifest.assets.wasm.sha256, manifest.source.qualification.attestation.wasm_sha256);
+if (process.env.AXON_CI_BUILD_COMMIT) {
+  assert.equal(manifest.source.ciBuild.source_commit, process.env.AXON_CI_BUILD_COMMIT);
+  assert.equal(manifest.source.commit, process.env.AXON_CI_BUILD_COMMIT);
+  assert.equal(manifest.source.ciBuild.source_dirty, false);
+  assert.equal(manifest.assets.wasm.sha256, manifest.assets.wasm.buildSha256);
+} else {
+  assert.equal(manifest.assets.wasm.sha256, manifest.source.qualification.attestation.wasm_sha256);
+}
 const files = execFileSync('tar', ['-tzf', join(work, 'engine.tgz')])
   .toString()
   .trim()

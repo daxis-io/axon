@@ -540,8 +540,7 @@ impl SandboxQuerySession {
         request_json: String,
         preview_limit: u32,
     ) -> Result<SandboxSqlStream, JsValue> {
-        let request = serde_json::from_str::<QueryRequest>(&request_json)
-            .map_err(|error| JsValue::from_str(&format!("invalid query request: {error}")))?;
+        let request = decode_query_request(&request_json)?;
         let (cursor, cache_metrics) = self
             .start_browser_sql_cursor(&name, &request, preview_limit)
             .await
@@ -561,8 +560,7 @@ impl SandboxQuerySession {
         request_json: String,
         preview_limit: u32,
     ) -> Result<JsValue, JsValue> {
-        let request = serde_json::from_str::<QueryRequest>(&request_json)
-            .map_err(|error| JsValue::from_str(&format!("invalid query request: {error}")))?;
+        let request = decode_query_request(&request_json)?;
         let (mut cursor, cache_metrics) = self
             .start_browser_sql_cursor(&name, &request, preview_limit)
             .await
@@ -1132,6 +1130,16 @@ fn parquet_preflight_field(
         repetition: format!("{:?}", field.repetition),
         nullable: field.nullable,
     }
+}
+
+fn decode_query_request(json: &str) -> Result<QueryRequest, JsValue> {
+    serde_json::from_str(json).map_err(|_| {
+        query_error_to_js_value(QueryError::new(
+            QueryErrorCode::InvalidRequest,
+            "invalid query request or SQL parameter encoding",
+            ExecutionTarget::BrowserWasm,
+        ))
+    })
 }
 
 fn query_error_to_js_value(error: QueryError) -> JsValue {

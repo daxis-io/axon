@@ -106,7 +106,10 @@ export type QueryRuntimeLimits = {
   max_scan_overfetch_bytes?: number;
 };
 
+export type QueryParameter = { type: 'date32' | 'utf8'; value: string };
+
 export type QueryRequest = {
+  parameters?: readonly QueryParameter[];
   table_uri: string;
   snapshot_version?: number;
   sql: string;
@@ -1168,6 +1171,7 @@ export type AxonQueryOptions = AxonQueryRequestOptions & {
   snapshotVersion?: number;
   preferredTarget?: ExecutionTarget;
   queryOptions?: QueryExecutionOptions;
+  parameters?: readonly QueryParameter[];
 };
 
 export type PlatformFeatures = {
@@ -1551,6 +1555,7 @@ export function createQueryRequest(
     table_uri: tableUri,
     sql,
     preferred_target: options.preferredTarget ?? PREFERRED_TARGET,
+    ...(options.parameters === undefined ? {} : { parameters: options.parameters }),
     options: {
       include_explain: false,
       collect_metrics: true,
@@ -4355,6 +4360,34 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
     const requestId = options.requestId ?? this.requestId();
     const queryRequest =
       typeof request === 'string' ? this.queryRequestFromSql(name, request, options) : request;
+    if (typeof request !== 'string' && 'parameters' in options) {
+      throw new AxonWorkerError({
+        request_id: requestId,
+        error: {
+          code: 'invalid_request',
+          target: 'browser_wasm',
+          message: 'put parameters on the query request',
+        },
+      });
+    }
+    const { parameters } = queryRequest;
+    if (
+      parameters !== undefined &&
+      (!Array.isArray(parameters) ||
+        !parameters.every(
+          (p: QueryParameter | null) =>
+            p && (p.type === 'date32' || p.type === 'utf8') && typeof p.value === 'string',
+        ))
+    ) {
+      throw new AxonWorkerError({
+        request_id: requestId,
+        error: {
+          code: 'invalid_request',
+          target: 'browser_wasm',
+          message: 'invalid SQL parameter encoding',
+        },
+      });
+    }
     const safeRequest = queryRequestWithBrowserSafeDefaults(queryRequest);
     const response = await this.send(
       queryCommand(requestId, name, safeRequest, options.delivery),
@@ -4462,6 +4495,7 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
       snapshotVersion: options.snapshotVersion ?? openedSnapshot?.snapshot_version,
       preferredTarget: options.preferredTarget,
       queryOptions: options.queryOptions,
+      parameters: options.parameters,
     });
   }
 
