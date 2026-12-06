@@ -52,7 +52,7 @@ use bytes::Bytes;
 use delta_kernel_default_engine::DefaultEngineBuilder;
 use futures::{stream, StreamExt};
 
-use crate::export::commit::{now_ms, Commit as Stages, Offer};
+use crate::export::commit::{Commit as Stages, Offer};
 use crate::export::readback::{read_export_inspected, ReadbackTotals};
 use crate::export::{ExportError, SealedExport, MAX_EXPORT_DEADLINE_MS};
 use crate::join::{ExchangeFaults, JoinInput};
@@ -92,6 +92,9 @@ pub struct SortRunOptions {
     pub max_retries: u32,
     /// The execution deadline, from the start of the run: 1 ms through seven days.
     pub deadline_ms: u64,
+    /// The execution's absolute deadline (Unix ms), used unchanged when given (the front door
+    /// passes the instant it fixed at admission); `deadline_ms` is then ignored.
+    pub deadline_at_ms: Option<u64>,
     pub lease_ms: u64,
     /// In-process sort tasks: where their scratch directories go (`None`: the OS temporary
     /// directory).
@@ -113,6 +116,7 @@ impl Default for SortRunOptions {
             task_concurrency: 4,
             max_retries: 2,
             deadline_ms: 600_000,
+            deadline_at_ms: None,
             lease_ms: 120_000,
             scratch_root: None,
             faults: SortFaults::default(),
@@ -264,6 +268,10 @@ pub enum SortRunError {
     /// (`DeadlineExceeded`) and nothing of it is published.
     #[error("deadline exceeded at {deadline_at_ms} ms")]
     DeadlineExceeded { deadline_at_ms: u64 },
+    /// Interrupted (or cancelled after sealing), but the closure failed and the record does not
+    /// show the execution closed: its state is not established (never claimed `Cancelled`).
+    #[error("the execution could not be closed: {0}")]
+    CloseFailed(String),
 }
 
 impl From<crate::control::Interrupt> for SortRunError {
@@ -871,11 +879,13 @@ fn preflight(
             "max_concurrency and task_concurrency must be positive".into(),
         ));
     }
-    if options.deadline_ms == 0 || options.deadline_ms > MAX_EXPORT_DEADLINE_MS {
-        return Err(SortRunError::Invalid(format!(
-            "deadline_ms must be in 1..={MAX_EXPORT_DEADLINE_MS}"
-        )));
-    }
+    // The deadline: the caller's absolute instant, or one derived from `deadline_ms`.
+    crate::control::absolute_deadline(
+        options.deadline_at_ms,
+        options.deadline_ms,
+        MAX_EXPORT_DEADLINE_MS,
+    )
+    .map_err(SortRunError::Invalid)?;
     if matches!(options.executor, Executor::Http { .. }) && !options.faults.kill.is_empty() {
         return Err(SortRunError::HttpKill);
     }
@@ -956,9 +966,14 @@ pub async fn run_order_by(
         options.lease_ms,
     );
     plan.plan_digest = stages.run_digest(&plan.plan_digest);
-    let deadline_at_ms = now_ms()
-        .checked_add(options.deadline_ms)
-        .ok_or_else(|| SortRunError::Invalid("the deadline overflows".into()))?;
+    // The caller's absolute instant unchanged (the front door's, fixed at admission), else
+    // now + `deadline_ms`.
+    let deadline_at_ms = crate::control::absolute_deadline(
+        options.deadline_at_ms,
+        options.deadline_ms,
+        MAX_EXPORT_DEADLINE_MS,
+    )
+    .map_err(SortRunError::Invalid)?;
     let driver = Driver {
         execution_id: &plan.execution_id,
         plan_digest: &plan.plan_digest,
@@ -1042,27 +1057,41 @@ pub async fn run_order_by(
         Ok(outcome) => outcome,
         Err(interrupt) => {
             // Interrupted (a cancellation or the deadline): close the execution through the
-            // adapter so nothing of it can be published.
-            let _ = stages
+            // adapter so nothing of it can be published. The terminal state is claimed only once
+            // the closure (or the record) confirms it.
+            if let Err(reason) = stages
                 .close_interrupted(&plan.execution_id, &interrupt)
-                .await;
+                .await
+            {
+                return Err(SortRunError::CloseFailed(format!("{interrupt}: {reason}")));
+            }
             return Err(interrupt.into());
         }
     };
-    // A cancellation that arrived after sealing still wins over publication.
-    let outcome = match (outcome, options.control.reason()) {
-        (Ok(_), Some(reason)) => Err(SortRunError::Cancelled(reason)),
-        (outcome, _) => outcome,
+    // A cancellation that arrived after sealing, or a refusal of the publication gate (the
+    // front door's durable STOP read), still wins over publication.
+    let outcome = match outcome {
+        Ok(sealed) => match options.control.admit_publication().await {
+            Ok(()) => Ok(sealed),
+            Err(reason) => Err(SortRunError::Cancelled(reason)),
+        },
+        failed => failed,
     };
     let seals = match outcome {
         Ok(seals) => seals,
         Err(e) => {
             // This run created the execution and nothing of it was published: cancel it so
             // nothing of it can become visible.
-            let _ = stages
-                .cancel(&plan.execution_id, &format!("order by failed: {e}"))
+            let closed = stages
+                .cancel_confirmed(&plan.execution_id, &format!("order by failed: {e}"))
                 .await;
-            return Err(e);
+            // A cancellation is claimed only once the closure is confirmed.
+            return Err(match (e, closed) {
+                (SortRunError::Cancelled(reason), Err(why)) => {
+                    SortRunError::CloseFailed(format!("cancelled ({reason}): {why}"))
+                }
+                (e, _) => e,
+            });
         }
     };
     let result_stage = plan.result_stage_id().to_string();
@@ -1126,9 +1155,14 @@ pub async fn run_row_number(
     let inspector = axon_scan_leaf::export::ExchangePartInspector;
     let stages = Stages::new(output.as_ref(), root, &clock, &inspector, options.lease_ms);
     plan.plan_digest = stages.run_digest(&plan.plan_digest);
-    let deadline_at_ms = now_ms()
-        .checked_add(options.deadline_ms)
-        .ok_or_else(|| SortRunError::Invalid("the deadline overflows".into()))?;
+    // The caller's absolute instant unchanged (the front door's, fixed at admission), else
+    // now + `deadline_ms`.
+    let deadline_at_ms = crate::control::absolute_deadline(
+        options.deadline_at_ms,
+        options.deadline_ms,
+        MAX_EXPORT_DEADLINE_MS,
+    )
+    .map_err(SortRunError::Invalid)?;
     let driver = Driver {
         execution_id: &plan.execution_id,
         plan_digest: &plan.plan_digest,
@@ -1178,25 +1212,39 @@ pub async fn run_row_number(
         Ok(outcome) => outcome,
         Err(interrupt) => {
             // Interrupted (a cancellation or the deadline): close the execution through the
-            // adapter so nothing of it can be published.
-            let _ = stages
+            // adapter so nothing of it can be published. The terminal state is claimed only once
+            // the closure (or the record) confirms it.
+            if let Err(reason) = stages
                 .close_interrupted(&plan.execution_id, &interrupt)
-                .await;
+                .await
+            {
+                return Err(SortRunError::CloseFailed(format!("{interrupt}: {reason}")));
+            }
             return Err(interrupt.into());
         }
     };
-    // A cancellation that arrived after sealing still wins over publication.
-    let outcome = match (outcome, options.control.reason()) {
-        (Ok(_), Some(reason)) => Err(SortRunError::Cancelled(reason)),
-        (outcome, _) => outcome,
+    // A cancellation that arrived after sealing, or a refusal of the publication gate (the
+    // front door's durable STOP read), still wins over publication.
+    let outcome = match outcome {
+        Ok(sealed) => match options.control.admit_publication().await {
+            Ok(()) => Ok(sealed),
+            Err(reason) => Err(SortRunError::Cancelled(reason)),
+        },
+        failed => failed,
     };
     let (exchange_seal, seal) = match outcome {
         Ok(seals) => seals,
         Err(e) => {
-            let _ = stages
-                .cancel(&plan.execution_id, &format!("window failed: {e}"))
+            let closed = stages
+                .cancel_confirmed(&plan.execution_id, &format!("window failed: {e}"))
                 .await;
-            return Err(e);
+            // A cancellation is claimed only once the closure is confirmed.
+            return Err(match (e, closed) {
+                (SortRunError::Cancelled(reason), Err(why)) => {
+                    SortRunError::CloseFailed(format!("cancelled ({reason}): {why}"))
+                }
+                (e, _) => e,
+            });
         }
     };
     match stages

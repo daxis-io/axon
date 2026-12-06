@@ -90,8 +90,8 @@ fn every_command_refuses_a_hosted_configuration_without_every_guard() {
             "{command}: {text}"
         );
         // Each guard missing in turn (flags), and the account id missing from the environment.
-        // The spend cap defaults to $50 when omitted; an invalid one is refused.
-        for index in [2, 5, 7] {
+        // The spend cap has no default: omitted, it is missing like the others.
+        for index in [2, 3, 5, 7] {
             let mut args = base.clone();
             args.extend(without(index));
             let (ok, text) = run(&args, Some(ACCOUNT));
@@ -101,6 +101,12 @@ fn every_command_refuses_a_hosted_configuration_without_every_guard() {
                 "{command} without {}: {text}",
                 ALL[index]
             );
+            if index == 3 {
+                assert!(
+                    text.contains("explicit positive spend cap"),
+                    "{command}: no silent default: {text}"
+                );
+            }
         }
         for bad in ["0", "NaN", "inf"] {
             let mut args = base.clone();
@@ -140,4 +146,70 @@ fn every_command_refuses_a_hosted_configuration_without_every_guard() {
             }
         }
     }
+}
+
+/// A `file:///` output with a real control bucket is hosted: STOP, resume and status write or
+/// read that bucket, so they need the guard (classified from the store the command would use).
+#[test]
+fn a_file_output_with_a_real_control_bucket_needs_the_guard() {
+    for command in ["stop", "resume", "status"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_axon-front-door"));
+        cmd.env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("OUTPUT_URI_PREFIX", "file:///tmp/axon-front-door-refusal/")
+            .env("CONTROL_BUCKET", "axon-dist-bench-control")
+            .env(
+                "CONTROL_AWS_ENDPOINT",
+                format!("https://{ACCOUNT}.r2.cloudflarestorage.com"),
+            )
+            .env("CONTROL_AWS_ACCESS_KEY_ID", "placeholder-control-key")
+            .env(
+                "CONTROL_AWS_SECRET_ACCESS_KEY",
+                "placeholder-control-secret",
+            )
+            .env("CLOUDFLARE_ACCOUNT_ID", ACCOUNT)
+            .arg(command);
+        if command == "stop" {
+            cmd.args(["--owner", "ops-oncall"]);
+        }
+        let output = cmd.output().unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!output.status.success(), "{command}: {text}");
+        assert!(
+            text.contains("refusing: this configuration is hosted")
+                && text.contains("control store axon-dist-bench-control"),
+            "{command}: {text}"
+        );
+        assert!(!text.contains(ACCOUNT) && !text.contains("placeholder-control-secret"));
+    }
+}
+
+/// `AWS_ENDPOINT_URL_S3` wins over `AWS_ENDPOINT` when the store is built, so a loopback
+/// `AWS_ENDPOINT` next to a real `AWS_ENDPOINT_URL_S3` reaches the real one: hosted.
+#[test]
+fn an_aws_endpoint_url_s3_override_is_classified_hosted() {
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_axon-front-door"));
+    hosted_env(&mut serve)
+        .env(
+            "AWS_ENDPOINT_URL_S3",
+            format!("https://{ACCOUNT}.r2.cloudflarestorage.com"),
+        )
+        .env("AWS_ENDPOINT", "http://127.0.0.1:9/s3")
+        .env("OUTPUT_AWS_ENDPOINT", "http://127.0.0.1:9/s3")
+        .env("LEAF_ENDPOINTS", "http://127.0.0.1:9/leaf")
+        .env("NATIVE_ENDPOINTS", "http://127.0.0.1:9/native")
+        .arg("serve");
+    let output = serve.output().unwrap();
+    let text = String::from_utf8_lossy(&output.stderr).to_string();
+    assert!(!output.status.success(), "{text}");
+    assert!(
+        text.contains("refusing: this configuration is hosted") && text.contains("table store"),
+        "{text}"
+    );
+    assert!(!text.contains("output store"), "{text}");
+    assert!(!text.contains(ACCOUNT), "{text}");
 }

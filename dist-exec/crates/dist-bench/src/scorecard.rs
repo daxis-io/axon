@@ -34,6 +34,10 @@ pub struct RunRecord {
     /// Priced from measured counters (see `UsageNote`).
     pub measured_usd: f64,
     pub error: Option<String>,
+    /// The run's objects were kept (not deleted): anything but a verified publication of this
+    /// run's own execution (a transport error, `409` in progress, a failure, a mismatch) is
+    /// preserved for reconciliation, as is everything under `--keep-results`.
+    pub retained: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -251,6 +255,7 @@ mod tests {
             estimate_worst_case_usd: 0.003,
             measured_usd: 0.002,
             error: None,
+            retained: false,
         };
         let mut bad = ok.clone();
         bad.oracle = "mismatch".into();

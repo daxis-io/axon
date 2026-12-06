@@ -49,13 +49,24 @@ Durable Objects, the scan Workers, local R2) is the same code under `wrangler de
 
 | Hop | Credential | Refusal |
 |---|---|---|
-| client → front door Worker | `x-axon-coordinator-secret` = `COORDINATOR_SECRET` | 401 |
+| client → front door Worker | `x-axon-coordinator-secret` = `COORDINATOR_SECRET`; then the hosted authorization (below) before any Durable Object, container or R2 call | 401 / 503 `hosted_not_authorized` |
 | Worker → Execution DO | the same header, checked again | 401 |
 | Execution DO → CoordinatorContainer | the same header, checked again | 401 |
 | container → `axon-front-door serve` | the same header, checked again (every route but `/healthz`) | 401 |
 | coordinator → scan Worker | `x-leaf-shared-secret` = `LEAF_SHARED_SECRET` | 401 |
-| coordinator → Worker `/native/*` | `x-leaf-shared-secret`, checked by the Worker | 401 |
-| Worker → NativeExecutor DO → native executor | the same header, checked by the DO and the executor | 401 |
+| coordinator → Worker `/native/*` | `x-leaf-shared-secret`, checked by the Worker (every path; `/native/healthz` is answered by the Worker itself) | 401 |
+| Worker → NativeExecutor DO → native executor | the same header, checked by the DO (every path, `/healthz` included) and the executor | 401 |
+
+**Nothing billable before authorization.** `/healthz` and `/native/healthz` are answered by the
+Worker itself (public liveness: no Durable Object, container or R2 call). Every other path checks
+its secret, then the hosted authorization (`worker/src/lib.js` `hostedMissing`: `ALLOW_HOSTED =
+"1"`, an explicit positive `SPEND_CAP_USD` (no default), a `STOP_OWNER`, the
+`CLOUDFLARE_ACCOUNT_ID` secret and a `BUCKET_ALLOWLIST` covering every configured bucket), and
+only then reads R2 (the STOP record) or calls a Durable Object; the container classes check the
+same authorization again before they start a container. Without it the answer is `503
+hosted_not_authorized` naming what is missing (never a value). Locally (`LOCAL_CONTAINER_STUBS =
+"1"`, `wrangler dev`) nothing is billable. The Worker's query body limit (64 KiB) counts UTF-8
+bytes as the body streams.
 
 `COORDINATOR_SECRET` must differ from `LEAF_SHARED_SECRET` (startup refuses equal ones), so an
 executor credential can never submit queries. Comparisons are constant time. Secrets come only
@@ -75,8 +86,8 @@ account ids and id-like tokens in URLs are redacted (`hosted::redact`). Tests: `
 |---|---|---|---|
 | CI deploy identity (Cloudflare API token) | `CLOUDFLARE_API_TOKEN` in CI | Account · Workers Scripts **Edit**; Account · Containers **Edit** (deploys the Workers, Durable Object classes and images); `wrangler secret put` for the Workers | R2 Storage Edit (cannot create, delete or reconfigure buckets) |
 | Setup identity (separate token, a human) | used once per environment | Account · Workers R2 Storage **Edit** (create the buckets, mint the bucket-scoped S3 keys below) | used by CI or at runtime |
-| Coordinator (container env) | `TABLES_READ_*`, `OUTPUT_*` S3 keys | tables bucket: **object read** only; output bucket/prefix: object read + write (commit records, STOP record) | write to the tables |
-| Native executors (container env) | `TABLES_READ_*`, `OUTPUT_*` S3 keys | tables: read only; output prefix: read + write (create-only parts, receipts); `_control/` may be denied (IAM on S3; a separate bucket on R2); `_ops/stop.json` read | write to the tables, write `_ops/` |
+| Coordinator (container env) | `TABLES_READ_*`, `OUTPUT_*`, `CONTROL_*` S3 keys | fixtures: **object read** only; exchange: read + write; control: read + write (commit records, running markers, the STOP record, the spend ledger) — the **only** identity with control write | write to the tables |
+| Native executors (container env) | `TABLES_READ_*`, `OUTPUT_*`, `CONTROL_READ_*` S3 keys | fixtures: read only; exchange: read + write (create-only parts, receipts); control: **read only** (seals, the STOP record) | write to the tables or anything in control (`_control/`, `_ops/`) |
 | Scan Workers | `TABLES`, `OUTPUT` bindings | TABLES read; OUTPUT read + write | — |
 | Stop owner (a named human) | the setup/coordinator output key, or any R2 client | write/delete `<output root>_ops/stop.json` | — |
 
@@ -85,16 +96,21 @@ policies on the bucket ARNs and prefixes.
 
 ## Saturation, deadlines and typed errors
 
-- **Admission** (coordinator): `MAX_CONCURRENT_EXECUTIONS` run, `MAX_QUEUED_EXECUTIONS` wait at
-  most `QUEUE_WAIT_MS` (never past their deadline), anything else is `503 busy` with
-  `Retry-After: RETRY_AFTER_SECS`; planning (metadata reads before admission) is bounded by
-  `MAX_PLANNING` with the same bounded wait. A refused query never starts an execution and may be
-  re-sent with the same id.
+- **Admission** (coordinator): outstanding requests (planning, queued and running) are bounded
+  by `MAX_CONCURRENT_EXECUTIONS + MAX_QUEUED_EXECUTIONS` **at arrival, before the request gets
+  an actor**: beyond it the answer is `503 busy` with `Retry-After: RETRY_AFTER_SECS` at once.
+  `MAX_CONCURRENT_EXECUTIONS` run; planning (metadata reads before admission) is bounded by
+  `MAX_PLANNING`; every wait (planning, admission) is bounded by what is left of `QUEUE_WAIT_MS`
+  **counted from arrival**, and by the deadline. A refused query never starts an execution and
+  may be re-sent with the same id.
 - **Admission** (executors): the native executor's `MAX_CONCURRENT_SCANS` + `MAX_QUEUED_TASKS`
   (bounded wait `QUEUE_WAIT_MS`), then `503 busy` + `Retry-After`; the scan Worker's lease gate
   (`503 busy`, `Retry-After: 1`). The drivers retry `busy` at a new fence.
-- **Deadlines** are absolute: `deadline_at_ms = received + deadline_ms` (queueing and planning
-  count), propagated into every task envelope (executors cut it to their lease). The drivers race
+- **Deadlines** are absolute: `deadline_at_ms = received + deadline_ms` is fixed once, at
+  arrival (queueing and planning count), and passed **unchanged** to the driver (its options'
+  `deadline_at_ms`), so the driver's own replanning, every task envelope (executors cut it to
+  their lease) and the commit closure all use that instant; nothing recomputes `now + remaining`
+  (`tests/front_door.rs`: a replan that stalls for the whole deadline publishes nothing). The drivers race
   their work against it: at `deadline − clock skew` (the protocol refuses commits from then on)
   the run stops and the execution is closed **through the #160/#162 commit adapter**
   (`expire_deadline` → `DeadlineExceeded`); the answer is `504 deadline_exceeded`. A deadline that
@@ -119,8 +135,16 @@ them) — **USD is checked at its worst case** (every retry used) — and then r
 global ledger (USD, scan bytes, executions per window). The ledger is **durable**: one record,
 `<authorized root>_ops/ledger.json` (in the control bucket), updated by compare-and-swap like
 the commit protocol's records, so a restarted (or second) coordinator continues the same window;
-an invalid or unreadable record refuses everything (`503 ledger_unavailable`). Only then does the query wait for
-admission; a query refused at admission is refunded. `POST /v1/estimates` answers the estimate
+an invalid or unreadable record refuses everything (`503 ledger_unavailable`). Every change is
+**idempotent by operation id**: a reservation is recorded under its own id in the record's
+`open` map, a refund releases only an entry that is still open, and a started execution settles
+its entry (the spend stays). The compare-and-swap is retried only on a confirmed precondition
+conflict or an ambiguous write (re-read; an applied operation re-applies as a no-op); any other
+write failure is returned. So a refund whose acknowledgement was lost can never release another
+execution's spend (`budget.rs` tests). Only then does the query wait for admission; a query
+refused at admission is refunded. The USD estimate prices the native executors' work, the
+coordinator container awake for the run (until the deadline in the worst case) and each woken
+container's idle tail (`model.container_idle_tail_seconds`, the 60 s inactivity timeout). `POST /v1/estimates` answers the estimate
 and the check without admitting anything (the scorecard's client-side spend cap uses it).
 
 ## STOP (kill switch)
@@ -130,15 +154,30 @@ bucket when control records are split from data (below). Its presence means
 stopped; every reader fails closed (unreadable or invalid counts as stopped). `_ops/` is a
 reserved segment no sink can write, so executors can read but never clear it.
 
-- `axon-front-door stop --owner NAME --reason TEXT` sets it, `resume` clears it, `status` prints
-  it (the same hosted guard applies to a hosted store). Any client that can write the object can
-  set it: it is independent of every running service.
-- The front door Worker refuses new queries (`503 stopped`). The coordinator refuses new queries
-  and polls the record every `STOP_POLL_MS`, **cancelling every running execution** through the
-  commit adapter (`Cancelled`, nothing published; the answer is `503 stopped` naming the owner).
+- `axon-front-door stop --owner NAME --reason TEXT` sets it, then **fences** (below) and only
+  then acknowledges (`STOP acknowledged`; it exits non-zero, the STOP still set, if an execution
+  could not be confirmed closed). `resume` clears it, `status` prints it (the same hosted guard
+  applies to a hosted store, classified from the store the command would use: a `file:///` output
+  with a real control bucket is hosted).
+- **An acknowledged STOP is never followed by a publication.** The coordinator writes each
+  execution's running marker (`_ops/running/<id>`) before it creates the execution record, and
+  the driver re-reads STOP through its publication gate immediately before the publication CAS
+  (a refusal cancels through the adapter). The STOP command's fence cancels, by CAS, the record of
+  every marked execution before it acknowledges: an execution that existed when the STOP was
+  written is closed (its record can never become `Published`), and one created later reads the
+  STOP at its gate (`axon_object_commit::fence_running`; `tests/front_door.rs` injects the STOP
+  after the seal and at the publication CAS).
+- The front door Worker refuses new queries (`503 stopped`; no `CONTROL` binding is `503
+  stop_unknown`). The coordinator refuses new queries and polls the record every `STOP_POLL_MS`
+  (at most 2 s), **cancelling every running execution** through the commit adapter. A run that
+  fails while STOP is set is reported `503 stopped` only once its record is confirmed closed; the
+  driver's own settlement stands otherwise (`outcome_unknown` stays `outcome_unknown`).
 - The scan Worker and the native executor refuse new tasks (`503 stopped`, `Retry-After: 5`)
-  after credentials and before admission; their in-flight tasks **drain** (whatever they still
-  write can never be accepted). The native executor reuses a read for `STOP_CHECK_MS`.
+  after credentials, before admission and again once a request holds its slot; a configuration
+  that should hold a STOP record but cannot read it is `503 stop_unknown` (only an explicit
+  `SCAN_ONLY` executor has none). Their in-flight tasks **drain**, and a native task makes no new
+  write once STOP is seen (cleanup deletes still pass). The native executor reuses a read for
+  `STOP_CHECK_MS` (at most 2 s).
 - Rehearsed locally by `bench-local.sh` (see the dry-run report) and tested in
   `tests/front_door.rs`.
 
@@ -158,13 +197,20 @@ and `axon-dist-bench-control`; the local dry run uses the same three names on lo
 
 Any configuration that reaches beyond loopback endpoints and local stores is **hosted**, and every
 command (`serve`, `stop`, `resume`, `status`) refuses it unless **all** of these are present:
-`--allow-hosted`, `--hosted-target cloudflare|aws-vm`, `--spend-cap-usd` (default **$50**,
-overridable, must be positive; it also caps the coordinator's global ledger), `--stop-owner`
+`--allow-hosted`, `--hosted-target cloudflare|aws-vm`, an explicit `--spend-cap-usd` (**no
+default**: $50 is the approved figure the hosted configs pass; positive; it also caps the
+coordinator's global ledger), `--stop-owner`
 (free text, recorded in `/v1/metrics` and the scorecard), `--bucket-allowlist` covering every
 bucket in use, and the account id in the environment (`CLOUDFLARE_ACCOUNT_ID` /
 `AWS_ACCOUNT_ID`, well-formed). A refusal lists every
 missing guard and prints no secret or account id (`tests/hosted_refusal.rs`). The hosted path is
 not exercised in this PR.
+
+The classification reads the **effective** store configuration: every S3 store is built from the
+same `AWS_*` settings the classification reads (object_store's own precedence: an
+`AWS_ENDPOINT_URL_S3` wins over `AWS_ENDPOINT`; an `OUTPUT_AWS_ENDPOINT` / `CONTROL_AWS_ENDPOINT`
+override replaces both), so what is classified local is what does the I/O; a process environment
+holding an `AWS_*` store setting outside that list is refused at startup.
 
 ## Configuration (`serve`, environment)
 
@@ -175,8 +221,9 @@ executors: results go to `<root>x/<execution>/`, the STOP record to `<root>_ops/
 `TABLE_LOCAL_STORE_ROOT` locally); `LEAF_ENDPOINTS`, `NATIVE_ENDPOINTS`, `LEAF_CONCURRENCY`,
 `NATIVE_CONCURRENCY`; `PRICING_CONFIG`, `SPEND_GUARD_CONFIG`; `MAX_CONCURRENT_EXECUTIONS` (4),
 `MAX_QUEUED_EXECUTIONS` (8), `QUEUE_WAIT_MS` (30000), `MAX_PLANNING` (4), `RETRY_AFTER_SECS` (2),
-`STOP_POLL_MS` (500), `MAX_TASKS_IN_FLIGHT` (8), `MAX_NATIVE_TASKS_IN_FLIGHT` (4),
-`LEAF_MAX_BUFFERED_BYTES` (16 MiB: the leaf floor), `TARGET_TASK_BYTES` (32 MiB),
+`STOP_POLL_MS` (500, at most 2000), `MAX_TASKS_IN_FLIGHT` (8), `MAX_NATIVE_TASKS_IN_FLIGHT` (4),
+`LEAF_MAX_BUFFERED_BYTES` (16 MiB: the leaf floor), `TARGET_TASK_BYTES` (32 MiB, positive; a
+query's `target_task_bytes` may only lower it and is refused at zero),
 `NATIVE_MAX_BUFFERED_BYTES` (256 MiB), `LISTEN_ADDR` (127.0.0.1:8090).
 
 ## Hosted shape (configuration only)
@@ -192,14 +239,21 @@ executors: results go to `<root>x/<execution>/`, the STOP record to `<root>_ops/
   native executors (1 vCPU, 6 GiB RAM, 12 GB disk; `max_instances = 2`, equal to
   `NATIVE_INSTANCES`), and a 60 s inactivity timeout (`setInactivityTimeout`; an alarm destroys
   an idle container as a backstop) so idle instances scale to zero.
+- The native executors' `TABLE_URI_PREFIX` is the tier's prefix inside the fixtures bucket
+  (`r2://axon-dist-bench-fixtures/<TIER>/`), never the bucket root, so `ALLOW_ROOT_PREFIX` stays
+  unset; they get the control bucket's **read-only** keys (`CONTROL_READ_*`), the coordinator the
+  read-write ones. `../native-executor/tests/hosted_env.rs` starts the real native executor with
+  the exact environment the hosted config produces (`worker/tools/hosted-native-env.mjs`).
 - Images: `Dockerfile` (coordinator) and `../native-executor/Dockerfile`, base images pinned by
   digest, non-root users, no secret baked in (`tests/hosted_config.rs`). They are **never built
   on the deploying machine**: `.github/workflows/dist-exec-images.yml` builds both on a pushed
   `dist-images/*` tag (ubuntu-24.04 x64, buildx `--platform linux/amd64`) and pushes
   `ghcr.io/daxis-io/axon-{native-executor,front-door}:<sha>` with the built-in `GITHUB_TOKEN`
   (no Cloudflare credential in GitHub); `scripts/publish-images-to-cloudflare.sh` (guarded)
-  copies each **by digest** to `registry.cloudflare.com/<account>/…:<tag>` with `crane`,
-  verifies the digest and writes a receipt; the hosted config's `image =` values are the
+  copies each **by digest** to `registry.cloudflare.com/<account>/…:<tag>` with `crane` (a
+  15-minute push **and pull** credential: pull reads the copied digest back), verifies the
+  digest and writes a receipt, masking the account id in everything printed, crane's own stderr
+  included; it needs the full hosted guard (an explicit spend cap and the bucket allowlist too); the hosted config's `image =` values are the
   receipt's registry references (`tests/images.rs` lints the workflow and the script).
 
 ## Limits
@@ -210,4 +264,5 @@ executors: results go to `<root>x/<execution>/`, the STOP record to `<root>_ops/
   (billable GETs) even for a query the budget then refuses.
 - The estimate model is linear and its throughput inputs are assumptions; the scorecard measures
   the same lines so the model can be recalibrated.
-- STOP cancels at the next poll (`STOP_POLL_MS`); a publication already decided completes.
+- STOP cancels running work at the next poll (`STOP_POLL_MS`, at most 2 s); publication is
+  fenced (above), so the poll interval bounds wasted work, not correctness.

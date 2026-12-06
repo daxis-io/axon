@@ -1,14 +1,28 @@
 //! The coordinator's HTTP service.
 //!
-//! `POST /v1/queries` checks, in order: the coordinator credential (`401`), the STOP record
-//! (`503 stopped` / `stop_unknown`), the body and request (`413`, `400`), the execution id
-//! (`409` while it runs; a finished one replays its recorded answer), planning capacity
-//! (`503 busy`), the plan (`404 unknown_table`, `400`, `422 plan_refused`), the per-execution
-//! budget (`422 budget_exceeded`), the global ledger (`429 global_budget_exhausted`), and only
-//! then admission (`503 busy` with `Retry-After`). An admitted query runs as its own task (the
-//! execution's actor, the local stand-in for its Durable Object): a client that disconnects
-//! does not stop it; STOP, its deadline or `POST /v1/queries/{id}/cancel` do, through the
-//! commit adapter, and nothing of it is published.
+//! `POST /v1/queries` checks, in order: the coordinator credential (`401`, before the method's
+//! `405`), the STOP record (`503 stopped` / `stop_unknown`), the body and request (`413`,
+//! `400`), the execution id (`409` while it runs; a finished one replays its recorded answer),
+//! the bound on outstanding requests (`503 busy` with `Retry-After` at once, before any actor is
+//! spawned), planning capacity (`503 busy`), the plan (`404 unknown_table`, `400`,
+//! `422 plan_refused`), the per-execution budget (`422 budget_exceeded`), the global ledger
+//! (`429 global_budget_exhausted`), and only then admission (`503 busy` with `Retry-After`).
+//! Every wait (planning, admission) is bounded by the queue wait counted **from arrival** and by
+//! the deadline. An admitted query runs as its own task (the execution's actor, the local
+//! stand-in for its Durable Object): a client that disconnects does not stop it; STOP, its
+//! deadline or `POST /v1/queries/{id}/cancel` do, through the commit adapter, and nothing of it
+//! is published.
+//!
+//! **Deadline.** `deadline_at_ms` is fixed once, at arrival, and passed unchanged to the driver:
+//! planning, task envelopes and the commit closure all use that instant.
+//!
+//! **STOP and publication.** Before it creates the execution record the coordinator writes the
+//! execution's running marker (`_ops/running/<id>`), and the driver re-reads STOP through the
+//! publication gate immediately before its publication CAS; `axon-front-door stop` cancels every
+//! marked execution's record by CAS before it acknowledges. An acknowledged STOP is therefore
+//! never followed by a publication (see `axon_object_commit::fence_running`). A run that fails
+//! while STOP is set is reported `stopped` only once its record is confirmed closed; an
+//! `outcome_unknown` (or a publication) is reported as the driver settled it.
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -162,6 +176,29 @@ impl FrontDoor {
         ok
     }
 
+    /// True once the execution's record is confirmed closed (`Cancelled` or `DeadlineExceeded`).
+    async fn confirmed_closed(&self, execution_id: &str) -> bool {
+        let Ok(root) = crate::run::execution_root(&self.config.run.authorized, execution_id) else {
+            return false;
+        };
+        let Ok(key) = root.execution_record(execution_id) else {
+            return false;
+        };
+        let Ok(Some(stored)) = self.config.run.output.get(&key.object_key, 1 << 20).await else {
+            return false;
+        };
+        let Ok(record) =
+            serde_json::from_slice::<axon_scan_task::v3::ExecutionRecordV3>(&stored.bytes)
+        else {
+            return false;
+        };
+        matches!(
+            record.state,
+            axon_scan_task::v3::ExecutionStateV3::Cancelled { .. }
+                | axon_scan_task::v3::ExecutionStateV3::DeadlineExceeded { .. }
+        )
+    }
+
     /// The STOP record, read now (fail closed).
     async fn stop_state(&self) -> Result<Option<StopRecordV1>, String> {
         axon_object_commit::read_stop(self.config.run.output.as_ref(), &self.config.run.authorized)
@@ -264,10 +301,8 @@ impl FrontDoor {
         }
     }
 
+    /// `POST /v1/queries` (authenticated by the route).
     async fn query(self: Arc<Self>, headers: HeaderMap, request: Request) -> Response {
-        if !self.authenticated(&headers) {
-            return error(StatusCode::UNAUTHORIZED, "unauthorized", None);
-        }
         let received = Instant::now();
         let received_ms = now_ms();
         if let Some(stopped) = self.stopped_response(self.stop_state().await) {
@@ -357,6 +392,24 @@ impl FrontDoor {
                 }
             }
         }
+        // Outstanding requests are bounded before any actor is spawned: beyond the running and
+        // queued capacity the answer is `503 busy` at once.
+        let Some(ticket) = self.admission.arrive(received) else {
+            self.forget(&id);
+            return reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                body(
+                    "busy",
+                    Some(format!(
+                        "{} requests outstanding (the bound is {})",
+                        self.admission.outstanding(),
+                        self.admission.max_outstanding()
+                    )),
+                    None,
+                ),
+                Some(self.config.retry_after_secs),
+            );
+        };
         // Planning, the budget, admission and the run happen on the execution's actor: a
         // blocking thread of this runtime driving the future (same IO driver and HTTP
         // connection pools). The planner's and drivers' futures are not provably `Send` for
@@ -366,7 +419,7 @@ impl FrontDoor {
         let door = self.clone();
         let handle = tokio::runtime::Handle::current();
         let actor = tokio::task::spawn_blocking(move || {
-            handle.block_on(door.admit_and_run(query, limits, received, deadline_at_ms))
+            handle.block_on(door.admit_and_run(query, limits, ticket, deadline_at_ms))
         });
         match actor.await {
             Ok(response) => response,
@@ -385,19 +438,18 @@ impl FrontDoor {
         self: Arc<Self>,
         query: QueryRequestV1,
         limits: crate::budget::BudgetLimitsV1,
-        received: Instant,
+        ticket: crate::admission::Ticket,
         deadline_at_ms: u64,
     ) -> Response {
         let id = query.execution_id.clone();
+        let received = ticket.arrived();
         let refuse = |response: Response| {
             self.forget(&id);
             response
         };
-        // Planning capacity: wait for a planner at most the queue wait (and never past the
-        // deadline), else `503 busy`.
-        let wait = self.config.queue_wait.min(Duration::from_millis(
-            deadline_at_ms.saturating_sub(now_ms()),
-        ));
+        // Planning capacity: wait for a planner at most what is left of the queue wait counted
+        // from arrival (and never past the deadline), else `503 busy`.
+        let wait = ticket.wait_left(deadline_at_ms.saturating_sub(now_ms()));
         let Ok(Ok(_planning)) = tokio::time::timeout(wait, self.planning.acquire()).await else {
             self.admission.refused_busy.fetch_add(1, Ordering::Relaxed);
             return refuse(reply(
@@ -451,7 +503,14 @@ impl FrontDoor {
                 None,
             ));
         }
-        let reservation = match self.ledger.reserve(&estimate, now_ms()).await {
+        // Every reservation has its own operation id (idempotent ledger changes).
+        static RESERVATIONS: AtomicU64 = AtomicU64::new(0);
+        let op_id = format!(
+            "{id}@{}-{}",
+            now_ms(),
+            RESERVATIONS.fetch_add(1, Ordering::Relaxed)
+        );
+        let reservation = match self.ledger.reserve(&op_id, &estimate, now_ms()).await {
             Ok(r) => r,
             Err(crate::budget::LedgerError::Unavailable(message)) => {
                 return refuse(reply(
@@ -478,9 +537,10 @@ impl FrontDoor {
                 ));
             }
         };
-        // Admission, waiting at most until the deadline.
-        let remaining = deadline_at_ms.saturating_sub(now_ms());
-        let permit = match self.admission.admit(Duration::from_millis(remaining)).await {
+        // Admission, waiting at most what is left of the queue wait (from arrival) and never
+        // past the deadline.
+        let wait = ticket.wait_left(deadline_at_ms.saturating_sub(now_ms()));
+        let permit = match self.admission.admit(wait).await {
             Ok(permit) => permit,
             Err(_) => {
                 let _ = self.ledger.refund(&reservation, now_ms()).await;
@@ -505,10 +565,11 @@ impl FrontDoor {
             let _ = self.ledger.refund(&reservation, now_ms()).await;
             return refuse(stopped);
         }
-        let remaining = deadline_at_ms.saturating_sub(now_ms());
         // The commit protocol refuses commits within its clock-skew allowance of the deadline:
         // an execution started that late could never publish.
-        if remaining <= axon_dist_harness::control::commit_skew_ms() + 250 {
+        if deadline_at_ms.saturating_sub(now_ms())
+            <= axon_dist_harness::control::commit_skew_ms() + 250
+        {
             let _ = self.ledger.refund(&reservation, now_ms()).await;
             self.counters
                 .deadline_exceeded
@@ -527,7 +588,56 @@ impl FrontDoor {
                 None,
             ));
         }
-        let control = RunControl::new();
+        // The running marker, durable before the execution record exists: a STOP's fence then
+        // finds this execution (or this execution's publication gate finds the STOP).
+        let marker = axon_object_commit::RunningMarkerV1 {
+            version: 1,
+            execution_id: id.clone(),
+            execution_root: match crate::run::execution_root(&self.config.run.authorized, &id) {
+                Ok(root) => root.url(),
+                Err(e) => {
+                    return refuse(error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_execution_id",
+                        Some(e),
+                    ))
+                }
+            },
+            at_ms: now_ms(),
+        };
+        if let Err(e) = axon_object_commit::mark_running(
+            self.config.run.output.as_ref(),
+            &self.config.run.authorized,
+            &marker,
+        )
+        .await
+        {
+            let _ = self.ledger.refund(&reservation, now_ms()).await;
+            return refuse(reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                body(
+                    "control_unavailable",
+                    Some(format!("the running marker cannot be written: {e}")),
+                    None,
+                ),
+                Some(self.config.retry_after_secs),
+            ));
+        }
+        // The execution starts: its reservation is spent (settled; best effort, an unsettled one
+        // only stays open and counted).
+        let _ = self.ledger.settle(&reservation, now_ms()).await;
+        // The publication gate: STOP re-read durably immediately before the publication CAS.
+        let gate_door = self.clone();
+        let control = RunControl::new().with_publish_gate(Arc::new(move || {
+            let door = gate_door.clone();
+            Box::pin(async move {
+                match door.stop_state().await {
+                    Ok(None) => Ok(()),
+                    Ok(Some(record)) => Err(format!("stopped: {}", record.describe())),
+                    Err(e) => Err(format!("stopped: the STOP record cannot be read ({e})")),
+                }
+            })
+        }));
         self.executions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -536,12 +646,13 @@ impl FrontDoor {
         let door = self.clone();
         let outcome = async move {
             let _permit = permit;
+            let _ticket = ticket;
             let before = door.coordinator_ops();
             let outcome = run(
                 &door.config.run,
                 planned,
                 control,
-                remaining,
+                deadline_at_ms,
                 limits.max_retries,
             )
             .await;
@@ -564,19 +675,41 @@ impl FrontDoor {
                         serde_json::to_value(response).unwrap_or_default(),
                     )
                 }
-                // A failure while STOP is set (an executor refusing with 503 stopped before the
-                // watcher cancelled the run) is the STOP's: the run was closed, nothing published.
-                Err(e) => match (&e, door.stop_state().await) {
-                    (RunError::Cancelled(_), _) | (_, Ok(None)) => door.failure(e),
-                    (_, Ok(Some(record))) => door.failure(RunError::Cancelled(format!(
-                        "stopped: {} (the run failed with: {e})",
-                        record.describe()
-                    ))),
-                    (_, Err(_)) => door.failure(RunError::Cancelled(format!(
-                        "stopped: the STOP record cannot be read (the run failed with: {e})"
-                    ))),
+                // The driver's settlement stands: `Cancelled`, `DeadlineExceeded` (closure
+                // confirmed by the driver) and `OutcomeUnknown` are reported as returned. Any
+                // other failure while STOP is set (an executor refusing with 503 stopped before
+                // the watcher cancelled the run) is the STOP's only once the record is confirmed
+                // closed.
+                Err(e) => match e {
+                    RunError::Cancelled(_)
+                    | RunError::DeadlineExceeded { .. }
+                    | RunError::OutcomeUnknown(_) => door.failure(e),
+                    other => match door.stop_state().await {
+                        Ok(None) => door.failure(other),
+                        stop => {
+                            if door.confirmed_closed(&id).await {
+                                let why = match stop {
+                                    Ok(Some(record)) => record.describe(),
+                                    _ => "the STOP record cannot be read".into(),
+                                };
+                                door.failure(RunError::Cancelled(format!(
+                                    "stopped: {why} (the run failed with: {other})"
+                                )))
+                            } else {
+                                door.failure(other)
+                            }
+                        }
+                    },
                 },
             };
+            // Settled: the marker is no longer needed (a leftover one only makes a later fence
+            // re-check a terminal record).
+            let _ = axon_object_commit::unmark_running(
+                door.config.run.output.as_ref(),
+                &door.config.run.authorized,
+                &id,
+            )
+            .await;
             door.finish(&id, status, value.clone());
             (status, value)
         }
@@ -587,10 +720,7 @@ impl FrontDoor {
     /// `POST /v1/estimates`: plans a query (metadata only) and answers its estimate and the
     /// per-execution check, without admitting or running anything. Clients (the scorecard's
     /// spend cap) use it to price a query before sending it.
-    async fn estimate_only(self: Arc<Self>, headers: HeaderMap, request: Request) -> Response {
-        if !self.authenticated(&headers) {
-            return error(StatusCode::UNAUTHORIZED, "unauthorized", None);
-        }
+    async fn estimate_only(self: Arc<Self>, request: Request) -> Response {
         let Ok(bytes) = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES).await else {
             return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", None);
         };
@@ -845,6 +975,10 @@ pub fn app(door: Arc<FrontDoor>) -> Router {
             "/v1/queries",
             any(
                 |State(door): State<Arc<FrontDoor>>, headers: HeaderMap, request: Request| async move {
+                    // The credential first: nothing (not even the method) is answered without it.
+                    if !door.authenticated(&headers) {
+                        return error(StatusCode::UNAUTHORIZED, "unauthorized", None);
+                    }
                     if request.method() != Method::POST {
                         return method_not_allowed("POST");
                     }
@@ -856,10 +990,13 @@ pub fn app(door: Arc<FrontDoor>) -> Router {
             "/v1/estimates",
             any(
                 |State(door): State<Arc<FrontDoor>>, headers: HeaderMap, request: Request| async move {
+                    if !door.authenticated(&headers) {
+                        return error(StatusCode::UNAUTHORIZED, "unauthorized", None);
+                    }
                     if request.method() != Method::POST {
                         return method_not_allowed("POST");
                     }
-                    door.estimate_only(headers, request).await
+                    door.estimate_only(request).await
                 },
             ),
         )

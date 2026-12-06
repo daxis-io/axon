@@ -271,14 +271,58 @@ impl<'a> Commit<'a> {
         }
     }
 
+    /// After a failed closure: `Ok` only when the record itself shows the execution closed
+    /// (`Cancelled` or `DeadlineExceeded`: nothing of it can be published), else the failure.
+    async fn confirm_closed(&self, execution_id: &str, failure: String) -> Result<(), String> {
+        match self.inner.execution(execution_id).await {
+            Ok(record)
+                if matches!(
+                    record.state,
+                    ExecutionStateV3::Cancelled { .. } | ExecutionStateV3::DeadlineExceeded { .. }
+                ) =>
+            {
+                Ok(())
+            }
+            Ok(record) => Err(format!("{failure}; the execution is {:?}", record.state)),
+            Err(e) => Err(format!(
+                "{failure}; the execution record cannot be read: {}",
+                message(e)
+            )),
+        }
+    }
+
+    /// Cancels an execution this run created and confirms it closed: `Err` when the cancellation
+    /// failed and the record does not show it closed (the caller must not claim `Cancelled`).
+    pub(crate) async fn cancel_confirmed(
+        &self,
+        execution_id: &str,
+        reason: &str,
+    ) -> Result<(), String> {
+        match self.cancel(execution_id, reason).await {
+            Ok(()) => Ok(()),
+            Err(failure) => self.confirm_closed(execution_id, failure).await,
+        }
+    }
+
     /// Closes an execution this run created whose work was interrupted
     /// ([`crate::control::RunControl`] or the deadline), so nothing of it can be published: a
     /// cancellation is `Cancelled` with its reason; the deadline is the protocol's
     /// `DeadlineExceeded` (`expire_deadline`), or a cancellation when the store's record says the
-    /// deadline is not reached yet (clock skew) or the expiry cannot be recorded. Returns the
-    /// closure's outcome for the error message; the closure is best effort exactly as a failed
-    /// run's cancellation is (a later `cancel` completes an interrupted one).
+    /// deadline is not reached yet (clock skew) or the expiry cannot be recorded. `Err` only when
+    /// the closure failed **and** the record does not show the execution closed: the driver then
+    /// returns that failure instead of a terminal state it could not confirm.
     pub(crate) async fn close_interrupted(
+        &self,
+        execution_id: &str,
+        interrupt: &crate::control::Interrupt,
+    ) -> Result<(), String> {
+        match self.close_interrupted_once(execution_id, interrupt).await {
+            Ok(()) => Ok(()),
+            Err(failure) => self.confirm_closed(execution_id, failure).await,
+        }
+    }
+
+    async fn close_interrupted_once(
         &self,
         execution_id: &str,
         interrupt: &crate::control::Interrupt,

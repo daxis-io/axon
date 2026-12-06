@@ -28,7 +28,7 @@ use axon_scan_task::{
     LeafErrorKindV1, LeafMetricsV1, LeafPayloadV1, LeafPayloadV2, LeafResult, PartialAggSpecV1,
     ScanTask,
 };
-pub use control::RunControl;
+pub use control::{PublishGate, RunControl};
 use delta_kernel::{engine::arrow_conversion::TryIntoArrow, Snapshot};
 use delta_kernel_default_engine::{storage::store_from_url, DefaultEngineBuilder};
 pub use exchange::ExchangeMetrics;

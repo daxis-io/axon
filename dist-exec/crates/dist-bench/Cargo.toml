@@ -14,6 +14,7 @@ axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
 axon-scan-task = { path = "../scan-task" }
 arrow-array.workspace = true
 arrow-cast.workspace = true
+arrow-row.workspace = true
 arrow-schema.workspace = true
 clap = { version = "4.6", features = ["derive"] }
 datafusion.workspace = true

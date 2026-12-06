@@ -90,6 +90,14 @@ pub struct EstimateModelV1 {
     /// Coordinator object operations per task (fence grant, acceptance, reads) and per stage.
     pub control_ops_per_task: f64,
     pub control_ops_per_stage: f64,
+    /// How long an idle container stays awake after its last request before it sleeps (the
+    /// deployment's `CONTAINER_IDLE_TIMEOUT_MS`): billed once per container a query wakes.
+    #[serde(default = "default_idle_tail_seconds")]
+    pub container_idle_tail_seconds: f64,
+}
+
+fn default_idle_tail_seconds() -> f64 {
+    60.0
 }
 
 impl PricingV1 {
@@ -125,6 +133,7 @@ impl PricingV1 {
             self.model.aggregate_output_fraction,
             self.model.control_ops_per_task,
             self.model.control_ops_per_stage,
+            self.model.container_idle_tail_seconds,
         ];
         if rates.iter().any(|r| !r.is_finite() || *r < 0.0) {
             return Err("every rate must be a finite, non-negative number".into());
@@ -412,7 +421,12 @@ pub fn estimate(
         r2_class_a: e.put_ops as f64,
         r2_class_b: e.get_ops as f64,
         r2_bytes_stored: written,
-        container_seconds: native_cpu_s.max(if native_tasks > 0.0 { 1.0 } else { 0.0 }),
+        // The native executors' work, the coordinator container awake for the run, and the
+        // idle tail of each container the query wakes (the coordinator; a native executor when
+        // the plan has native tasks).
+        container_seconds: native_cpu_s.max(if native_tasks > 0.0 { 1.0 } else { 0.0 })
+            + e.cpu_seconds.max(1.0)
+            + idle_tails(model, native_tasks),
     };
     let factor = 1.0 + f64::from(max_retries);
     e.worst_case_attempts = e.tasks * (1 + u64::from(max_retries));
@@ -424,11 +438,21 @@ pub fn estimate(
         r2_class_a: e.usage.r2_class_a * factor,
         r2_class_b: e.usage.r2_class_b * factor,
         r2_bytes_stored: e.usage.r2_bytes_stored * factor,
-        container_seconds: e.usage.container_seconds * factor,
+        // Every retry's native work, the coordinator awake until the deadline, and the tails.
+        container_seconds: native_cpu_s.max(if native_tasks > 0.0 { 1.0 } else { 0.0 }) * factor
+            + wall_seconds.max(e.cpu_seconds.max(1.0))
+            + idle_tails(model, native_tasks),
     };
     e.usd = pricing.cost(&e.usage).total;
     e.worst_case_usd = pricing.cost(&e.worst_case_usage).total;
     e
+}
+
+/// The idle tails a query pays for: the coordinator's, and a native executor's when it has
+/// native tasks.
+fn idle_tails(model: &EstimateModelV1, native_tasks: f64) -> f64 {
+    let containers = 1.0 + if native_tasks > 0.0 { 1.0 } else { 0.0 };
+    containers * model.container_idle_tail_seconds
 }
 
 /// A refused budget: which dimension, the estimate and the cap.
@@ -474,7 +498,7 @@ pub fn check(estimate: &EstimateV1, limits: &BudgetLimitsV1) -> Result<(), Budge
     Ok(())
 }
 
-/// The global ledger's record: the current window and what it holds.
+/// The global ledger's record: the current window, what it holds, and its open reservations.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LedgerStateV1 {
@@ -483,11 +507,28 @@ pub struct LedgerStateV1 {
     pub usd: f64,
     pub scan_bytes: u64,
     pub executions: u64,
+    /// Reservations whose execution has not started yet, by operation id: a refund releases only
+    /// an entry that is here (so it applies at most once), a reservation whose id is here is
+    /// already applied, and settling (the execution started) removes the entry and keeps the
+    /// spend.
+    #[serde(default)]
+    pub open: std::collections::BTreeMap<String, OpenReservationV1>,
 }
 
-/// A reservation against the ledger: released (refunded) if the execution never starts.
+/// One open reservation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenReservationV1 {
+    pub usd: f64,
+    pub scan_bytes: u64,
+}
+
+/// A reservation against the ledger: refunded if the execution never starts, settled (its spend
+/// kept) once it does.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reservation {
+    /// The operation id recorded in the ledger (unique per reservation).
+    pub op_id: String,
     pub window_start_ms: u64,
     pub usd: f64,
     pub scan_bytes: u64,
@@ -496,7 +537,9 @@ pub struct Reservation {
 /// The ledger record's path below the authorized root (a reserved `_ops` segment: in the
 /// control bucket when control records are split from data).
 pub const LEDGER_RECORD: &str = "_ops/ledger.json";
-const MAX_LEDGER_BYTES: u64 = 4096;
+const MAX_LEDGER_BYTES: u64 = 256 << 10;
+/// At most this many reservations may be open (unsettled) at once; beyond it, refused.
+pub const MAX_OPEN_RESERVATIONS: usize = 1024;
 
 /// Why the ledger refused.
 #[derive(Debug, Clone, PartialEq)]
@@ -512,6 +555,12 @@ pub enum LedgerError {
 /// (or a second one) continues the same window instead of resetting the budget. Reservations
 /// are the worst-case estimate; an execution that never started is refunded, one that ran keeps
 /// its reservation (spent, conservatively). An unreadable or invalid record fails closed.
+///
+/// Every reservation carries an operation id recorded in the record, so each change applies at
+/// most once: the compare-and-swap is retried only on a confirmed precondition conflict or an
+/// ambiguous write (re-read, and re-applying an already applied operation changes nothing), and
+/// any other write failure is returned. A refund whose acknowledgement was lost can therefore
+/// never release another execution's spend.
 pub struct Ledger {
     caps: GlobalCapsV1,
     store: Arc<dyn CommitStore>,
@@ -554,7 +603,11 @@ impl Ledger {
             Ok(Some(stored)) => {
                 let state: LedgerStateV1 = serde_json::from_slice(&stored.bytes)
                     .map_err(|e| format!("the ledger record is invalid: {e}"))?;
-                if state.version != 1 || !state.usd.is_finite() || state.usd < 0.0 {
+                let valid = |usd: f64| usd.is_finite() && usd >= 0.0;
+                if state.version != 1
+                    || !valid(state.usd)
+                    || state.open.values().any(|r| !valid(r.usd))
+                {
                     return Err("the ledger record is invalid".into());
                 }
                 Ok((Some(stored.etag), state))
@@ -563,7 +616,9 @@ impl Ledger {
         }
     }
 
-    /// Applies `change` to the current window by compare-and-swap, retrying on contention.
+    /// Applies `change` (idempotent by operation id) to the current window by compare-and-swap.
+    /// Retried only on a confirmed precondition conflict or an ambiguous write; nothing is
+    /// written when the change finds its operation already applied.
     async fn update<R>(
         &self,
         now_ms: u64,
@@ -571,23 +626,35 @@ impl Ledger {
     ) -> Result<R, LedgerError> {
         for _ in 0..32 {
             let (etag, state) = self.read().await.map_err(LedgerError::Unavailable)?;
+            let before = state.clone();
             let mut next = self.rolled(state, now_ms);
             let out = change(&mut next).map_err(LedgerError::Refused)?;
+            if etag.is_some() && next == before {
+                return Ok(out);
+            }
             let body = Bytes::from(
                 serde_json::to_vec(&next).map_err(|e| LedgerError::Unavailable(e.to_string()))?,
             );
             let written = match &etag {
-                None => matches!(
-                    self.store.put_if_absent(&self.key, body).await,
-                    Ok(PutIfAbsent::Created)
-                ),
-                Some(etag) => matches!(
-                    self.store.put_if_match(&self.key, body, etag).await,
-                    Ok(PutIfMatch::Updated(_))
-                ),
+                None => self
+                    .store
+                    .put_if_absent(&self.key, body)
+                    .await
+                    .map(|r| matches!(r, PutIfAbsent::Created)),
+                Some(etag) => self
+                    .store
+                    .put_if_match(&self.key, body, etag)
+                    .await
+                    .map(|r| matches!(r, PutIfMatch::Updated(_))),
             };
-            if written {
-                return Ok(out);
+            match written {
+                Ok(true) => return Ok(out),
+                // A confirmed conflict: another writer changed the record; read it again.
+                Ok(false) => continue,
+                // It may have been applied with its acknowledgement lost: read it again (the
+                // operation id makes re-applying it a no-op if it was).
+                Err(e) if e.is_ambiguous() => continue,
+                Err(e) => return Err(LedgerError::Unavailable(format!("writing the ledger: {e}"))),
             }
         }
         Err(LedgerError::Unavailable(
@@ -600,14 +667,24 @@ impl Ledger {
         Ok(self.rolled(self.read().await?.1, now_ms))
     }
 
-    /// Reserves `estimate` (worst case) or refuses with the exhausted dimension.
+    /// Reserves `estimate` (worst case) under operation id `op_id`, or refuses with the
+    /// exhausted dimension. Re-reserving an id that is already open returns that reservation.
     pub async fn reserve(
         &self,
+        op_id: &str,
         estimate: &EstimateV1,
         now_ms: u64,
     ) -> Result<Reservation, LedgerError> {
         let caps = &self.caps;
         self.update(now_ms, |state| {
+            if let Some(open) = state.open.get(op_id) {
+                return Ok(Reservation {
+                    op_id: op_id.into(),
+                    window_start_ms: state.window_start_ms,
+                    usd: open.usd,
+                    scan_bytes: open.scan_bytes,
+                });
+            }
             let checks = [
                 (
                     "global_usd",
@@ -624,6 +701,11 @@ impl Ledger {
                     (state.executions + 1) as f64,
                     caps.max_executions as f64,
                 ),
+                (
+                    "open_reservations",
+                    (state.open.len() + 1) as f64,
+                    MAX_OPEN_RESERVATIONS as f64,
+                ),
             ];
             for (dimension, estimated, cap) in checks {
                 if estimated > cap {
@@ -637,7 +719,15 @@ impl Ledger {
             state.usd += estimate.worst_case_usd;
             state.scan_bytes += estimate.scan_bytes;
             state.executions += 1;
+            state.open.insert(
+                op_id.into(),
+                OpenReservationV1 {
+                    usd: estimate.worst_case_usd,
+                    scan_bytes: estimate.scan_bytes,
+                },
+            );
             Ok(Reservation {
+                op_id: op_id.into(),
                 window_start_ms: state.window_start_ms,
                 usd: estimate.worst_case_usd,
                 scan_bytes: estimate.scan_bytes,
@@ -646,15 +736,26 @@ impl Ledger {
         .await
     }
 
-    /// Refunds a reservation whose execution never started (refused at admission). A refund
-    /// into a newer window does nothing.
+    /// Refunds a reservation whose execution never started (refused at admission): releases its
+    /// open entry, at most once. A refund of an id no longer open (already refunded or settled,
+    /// or from an older window) changes nothing.
     pub async fn refund(&self, reservation: &Reservation, now_ms: u64) -> Result<(), LedgerError> {
         self.update(now_ms, |state| {
-            if state.window_start_ms == reservation.window_start_ms {
-                state.usd = (state.usd - reservation.usd).max(0.0);
-                state.scan_bytes = state.scan_bytes.saturating_sub(reservation.scan_bytes);
+            if let Some(open) = state.open.remove(&reservation.op_id) {
+                state.usd = (state.usd - open.usd).max(0.0);
+                state.scan_bytes = state.scan_bytes.saturating_sub(open.scan_bytes);
                 state.executions = state.executions.saturating_sub(1);
             }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Settles a reservation whose execution started: its spend stays, its open entry goes (a
+    /// later refund of it changes nothing).
+    pub async fn settle(&self, reservation: &Reservation, now_ms: u64) -> Result<(), LedgerError> {
+        self.update(now_ms, |state| {
+            state.open.remove(&reservation.op_id);
             Ok(())
         })
         .await
@@ -699,6 +800,25 @@ mod tests {
         bad = p;
         bad.model.part_bytes = 0.0;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn container_time_includes_the_coordinator_and_the_idle_tails() {
+        let p = pricing();
+        let e = estimate(&shape(), &p, 2, 600.0);
+        let native_cpu_s = (shape().scans[0].uncompressed_bytes as f64 + shape().run_bytes as f64)
+            / p.model.native_bytes_per_cpu_second;
+        let tails = 2.0 * p.model.container_idle_tail_seconds;
+        // At least the coordinator (awake for the run) and two idle tails beyond native work.
+        assert!(
+            e.usage.container_seconds >= e.cpu_seconds.max(1.0) + tails,
+            "{:?}",
+            e.usage
+        );
+        // The worst case keeps the coordinator awake until the deadline.
+        assert!(e.worst_case_usage.container_seconds >= 600.0 + tails);
+        assert!(native_cpu_s > 0.0);
+        assert_eq!(p.model.container_idle_tail_seconds, 60.0);
     }
 
     #[test]
@@ -767,16 +887,18 @@ mod tests {
         };
         let ledger = ledger(caps, memory());
         assert_eq!(ledger.key(), "bench/_ops/ledger.json");
-        let first = ledger.reserve(&e, 10).await.unwrap();
-        ledger.reserve(&e, 20).await.unwrap();
-        let refusal = ledger.reserve(&e, 30).await.unwrap_err();
+        let first = ledger.reserve("a", &e, 10).await.unwrap();
+        ledger.reserve("b", &e, 20).await.unwrap();
+        let refusal = ledger.reserve("c", &e, 30).await.unwrap_err();
         assert!(matches!(&refusal, LedgerError::Refused(r) if r.dimension == "global_usd"));
         ledger.refund(&first, 35).await.unwrap();
-        ledger.reserve(&e, 40).await.unwrap();
+        // Refunding it again changes nothing.
+        ledger.refund(&first, 36).await.unwrap();
+        ledger.reserve("d", &e, 40).await.unwrap();
         assert_eq!(ledger.state(50).await.unwrap().executions, 2);
         // A new window starts empty.
         assert_eq!(ledger.state(2_000).await.unwrap().executions, 0);
-        ledger.reserve(&e, 2_001).await.unwrap();
+        ledger.reserve("e", &e, 2_001).await.unwrap();
     }
 
     #[tokio::test]
@@ -790,14 +912,14 @@ mod tests {
         };
         let store = memory();
         ledger(caps.clone(), store.clone())
-            .reserve(&e, 10)
+            .reserve("a", &e, 10)
             .await
             .unwrap();
         // A restarted coordinator (a new ledger over the same record) cannot spend it again.
         let restarted = ledger(caps.clone(), store.clone());
         assert_eq!(restarted.state(20).await.unwrap().executions, 1);
         assert!(matches!(
-            restarted.reserve(&e, 20).await,
+            restarted.reserve("b", &e, 20).await,
             Err(LedgerError::Refused(_))
         ));
         // Concurrent coordinators: compare-and-swap keeps every reservation.
@@ -809,7 +931,7 @@ mod tests {
             ledger(wide.clone(), store.clone()),
             ledger(wide.clone(), store.clone()),
         );
-        let (x, y) = futures::join!(a.reserve(&e, 30), b.reserve(&e, 30));
+        let (x, y) = futures::join!(a.reserve("c", &e, 30), b.reserve("d", &e, 30));
         x.unwrap();
         y.unwrap();
         assert_eq!(a.state(40).await.unwrap().executions, 3);
@@ -820,8 +942,183 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            a.reserve(&e, 50).await,
+            a.reserve("e", &e, 50).await,
             Err(LedgerError::Unavailable(_))
         ));
+    }
+
+    /// A store whose next write of the ledger is applied, then answered ambiguously (the
+    /// acknowledgement lost) after another coordinator reserved concurrently.
+    struct LostAck {
+        inner: Arc<dyn CommitStore>,
+        armed: std::sync::atomic::AtomicBool,
+        concurrent: Ledger,
+        estimate: EstimateV1,
+    }
+
+    impl CommitStore for LostAck {
+        fn put_if_absent<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: Bytes,
+        ) -> axon_object_commit::StoreFuture<'a, PutIfAbsent> {
+            self.inner.put_if_absent(key, bytes)
+        }
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+            max: u64,
+        ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+            self.inner.get(key, max)
+        }
+        fn put_if_match<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: Bytes,
+            etag: &'a ETag,
+        ) -> axon_object_commit::StoreFuture<'a, PutIfMatch> {
+            Box::pin(async move {
+                let applied = self.inner.put_if_match(key, bytes, etag).await?;
+                if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    // Applied; meanwhile another execution reserves; the ack is lost.
+                    self.concurrent
+                        .reserve("other", &self.estimate, 12)
+                        .await
+                        .unwrap();
+                    return Err(axon_object_commit::StoreError::Ambiguous {
+                        op: "put_if_match",
+                        key: key.into(),
+                        message: "connection reset after the write".into(),
+                    });
+                }
+                Ok(applied)
+            })
+        }
+        fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+            self.inner.delete(key)
+        }
+        fn list<'a>(
+            &'a self,
+            prefix: &'a str,
+        ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+            self.inner.list(prefix)
+        }
+        fn backend(&self) -> String {
+            "lost-ack".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refund_whose_ack_was_lost_never_releases_another_executions_spend() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let caps = GlobalCapsV1 {
+            window_ms: 86_400_000,
+            max_usd: 1e9,
+            max_scan_bytes: u64::MAX,
+            max_executions: 100,
+        };
+        let inner = memory();
+        let store = Arc::new(LostAck {
+            inner: inner.clone(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            concurrent: ledger(caps.clone(), inner.clone()),
+            estimate: e.clone(),
+        });
+        let ours = ledger(caps.clone(), store.clone());
+        let mine = ours.reserve("mine", &e, 10).await.unwrap();
+        store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        ours.refund(&mine, 11).await.unwrap();
+        let state = ours.state(20).await.unwrap();
+        // Exactly the other execution's reservation remains: the refund applied once.
+        assert_eq!(state.executions, 1, "{state:?}");
+        assert!((state.usd - e.worst_case_usd).abs() < 1e-9, "{state:?}");
+        assert_eq!(state.scan_bytes, e.scan_bytes);
+        assert_eq!(state.open.keys().collect::<Vec<_>>(), vec!["other"]);
+        // A reservation retried after an ambiguous write is not applied twice either.
+        store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        // (the armed write is the reservation's own; "other" is already open, so the concurrent
+        // re-reservation is a no-op)
+        ours.reserve("again", &e, 13).await.unwrap();
+        let state = ours.state(20).await.unwrap();
+        assert_eq!(state.executions, 2, "{state:?}");
+        // Settling keeps the spend and closes the entry; a refund after it changes nothing.
+        let again = Reservation {
+            op_id: "again".into(),
+            window_start_ms: state.window_start_ms,
+            usd: e.worst_case_usd,
+            scan_bytes: e.scan_bytes,
+        };
+        ours.settle(&again, 14).await.unwrap();
+        ours.refund(&again, 15).await.unwrap();
+        let state = ours.state(20).await.unwrap();
+        assert_eq!(state.executions, 2);
+        assert!(!state.open.contains_key("again"));
+    }
+
+    #[tokio::test]
+    async fn a_definite_write_failure_is_not_retried() {
+        struct Refusing(Arc<dyn CommitStore>, std::sync::atomic::AtomicU32);
+        impl CommitStore for Refusing {
+            fn put_if_absent<'a>(
+                &'a self,
+                key: &'a str,
+                _bytes: Bytes,
+            ) -> axon_object_commit::StoreFuture<'a, PutIfAbsent> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    Err(axon_object_commit::StoreError::Failed {
+                        op: "put_if_absent",
+                        key: key.into(),
+                        message: "access denied".into(),
+                    })
+                })
+            }
+            fn get<'a>(
+                &'a self,
+                key: &'a str,
+                max: u64,
+            ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>>
+            {
+                self.0.get(key, max)
+            }
+            fn put_if_match<'a>(
+                &'a self,
+                key: &'a str,
+                bytes: Bytes,
+                etag: &'a ETag,
+            ) -> axon_object_commit::StoreFuture<'a, PutIfMatch> {
+                self.0.put_if_match(key, bytes, etag)
+            }
+            fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+                self.0.delete(key)
+            }
+            fn list<'a>(
+                &'a self,
+                prefix: &'a str,
+            ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>>
+            {
+                self.0.list(prefix)
+            }
+            fn backend(&self) -> String {
+                "refusing".into()
+            }
+        }
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let store = Arc::new(Refusing(memory(), std::sync::atomic::AtomicU32::new(0)));
+        let caps = GlobalCapsV1 {
+            window_ms: 1_000,
+            max_usd: 1e9,
+            max_scan_bytes: u64::MAX,
+            max_executions: 10,
+        };
+        let error = ledger(caps, store.clone())
+            .reserve("a", &e, 10)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, LedgerError::Unavailable(m) if m.contains("access denied")),
+            "{error:?}"
+        );
+        assert_eq!(store.1.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

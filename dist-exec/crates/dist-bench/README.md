@@ -28,9 +28,20 @@ planning.
 
 **Oracle.** A result is read back through its manifest reference with the
 `axon-dist-harness` readers (execution record `Published` with this seal; seal, receipts, pages
-and parts verified by size and SHA-256) and digested: each row rendered with Arrow's display
-formatter, hashed (SHA-256), and combined as a multiset (row count + order-free sums) or, for a
-total order, as a sequence. **A mismatch, a readback error or any non-200 answer is a failure.**
+and parts verified by size and SHA-256) and digested as **typed rows**: each row in Arrow's row
+format (`arrow-row`: type-aware, length-delimited, explicit null markers, so an integer never
+equals the string of its digits and a null never equals a marker string), hashed (SHA-256), and
+combined as a multiset (row count + order-free sums) or, for a total order, as a sequence; the
+column types are compared too (only representation-only variants are folded: string, binary,
+view and dictionary encodings). A run counts only when the answer's execution id, the submitted
+id and the manifest's agree and the manifest's output root is that execution's own run root.
+Every input of every query (both join sides included) carries the snapshot version pinned at the
+start of the run, for the estimate and the execution alike, so a table that advances mid-run
+cannot desynchronize the oracle. **A mismatch, a readback error or any non-200 answer is a
+failure.** Only a verified, matching publication of the run's own execution is deleted
+afterwards; anything else (a transport error, `409`, a failure, a mismatch) is kept
+(`retained`) and listed in `retained_for_reconciliation`. The client follows no redirect (every
+request carries a secret).
 
 ## Measurements (per run)
 
@@ -61,8 +72,8 @@ bytes; Container seconds = native busy time + the coordinator awake for the run)
           spilled_bytes, leaf_invocations, native_invocations,
           usage { front_door, workers, native: { get, put, list, delete, table_bytes_read,
                   output_bytes_read, bytes_written, busy_ms } },
-          estimate_usd, estimate_worst_case_usd, measured_usd, error } ],
-  stopped, verdict { all_identical, failures, wall_s } }
+          estimate_usd, estimate_worst_case_usd, measured_usd, error, retained } ],
+  stopped, retained_for_reconciliation[], verdict { all_identical, failures, wall_s } }
 ```
 
 The markdown table has one row per workload (rows, oracle, cold, warm and c=8 percentiles, MB
@@ -74,13 +85,18 @@ and measured USD).
 - `--target local` (default): loopback endpoints and a local table directory only (anything
   else is refused). `scripts/bench-local.sh` brings up the topology (`wrangler dev --local`:
   router, two scan Workers, the front door Worker with its Container stubs; the native executor
-  with a dedicated `SCRATCH_DIR`; the coordinator), checks 401 at every hop, writes the fixtures
+  with a dedicated `SCRATCH_DIR`; the coordinator) in its **own new directory** inside
+  `BENCH_WORK_DIR` (`scripts/work-dir.sh`; nothing that was there before is touched, and the
+  report goes beside it, never inside), checks 401 at every hop, writes the fixtures
   to the three local R2 buckets (`axon-dist-bench-fixtures`, `-exchange`, `-control`), runs the
-  scorecard and a STOP rehearsal, and tears down; `scripts/teardown-local.sh WORK_DIR` stops every
-  process and verifies no process, no listening port and no scratch file remains.
+  scorecard and a STOP rehearsal, and tears down; `scripts/teardown-local.sh RUN_DIR` stops every
+  process, verifies no process, no listening port and no scratch file remains, and removes only
+  that marked run directory (`tests/work_dir.rs`). The matrix (workload ids, concurrency, reps)
+  is validated before anything runs.
 - `--target cloudflare` / `--target aws-vm`: the same matrix client against a hosted front door
   (the AWS VM baseline itself runs only through the runbook below). Refused
-  unless every hosted guard is present (`--allow-hosted`, `--spend-cap-usd` (default $50),
+  unless every hosted guard is present (`--allow-hosted`, an explicit `--spend-cap-usd` (no
+  default),
   `--stop-owner`, `--bucket-allowlist` covering the catalog, output and control buckets, and
   `CLOUDFLARE_ACCOUNT_ID` / `AWS_ACCOUNT_ID`), and refused while any URL still holds a
   `<placeholder>`. Before every batch the client-side spend cap prices it with
@@ -95,20 +111,24 @@ m7i.2xlarge in us-east-2, only through `scripts/aws-vm/baseline-runbook.sh` (con
 `scripts/aws-vm/aws-vm.example.json`), which owns the VM's whole lifecycle. Its safeties, in
 order, each confirmed or the script refuses to go on:
 
-1. **Hosted guard** (before any AWS call): `--allow-hosted`, a positive `--spend-cap-usd`
-   (default $50) that covers the timer's worst case at `hourly_usd` ($0.4032), `--stop-owner`,
-   `AWS_ACCOUNT_ID` (12 digits) and an explicit allowlist `AXON_BASELINE_INSTANCE_IDS` holding
-   the pre-existing baseline instance ids (masked in all output and the receipt); region
-   us-east-2 only; a real `benchmark_command`.
+1. **Hosted guard** (before any AWS call): `--allow-hosted`, an explicit positive
+   `--spend-cap-usd` (no default) that covers the timer's worst case at `hourly_usd` ($0.4032),
+   `--stop-owner`, `AWS_ACCOUNT_ID` (12 digits), an explicit allowlist
+   `AXON_BASELINE_INSTANCE_IDS` holding the pre-existing baseline instance ids (masked in all
+   output and the receipt) and `--bucket-allowlist` covering the config's `fixtures_bucket`;
+   region us-east-2 only; a real `benchmark_command`.
 2. **Before start**: `InstanceInitiatedShutdownBehavior` is `stop` (never `terminate`); the
    instance is `stopped`, of the configured type, with an instance profile (SSM); the
    before-state is recorded.
-3. **Stop on any exit**: the trap is installed before `start-instances`; any exit (success,
-   error, `SIGINT`/`SIGTERM` to the script) stops the instance, waits for `stopped` and prints it.
-   Every wait runs in the script's own shell, so a signal is handled within one 2-second poll.
+3. **Stop on any exit**: the trap is armed for an *attempted* start, before `start-instances` is
+   called; any exit after it (success, error, `SIGINT`/`SIGTERM` to the script, a start whose
+   response the CLI lost) stops the instance (up to three times), waits for `stopped`, reconciles
+   the state with `describe-instances` and prints it. Every wait runs in the script's own shell,
+   so a signal is handled within one 2-second poll.
 4. **On-instance hard timer**, immediately after start: `sudo shutdown -h +N` through SSM Run
    Command (N defaults to 90, at most 180), read back from `/run/systemd/shutdown/scheduled`
-   (`USEC=`, `MODE=poweroff`) before any benchmark work.
+   before any benchmark work: `MODE=poweroff` (or `halt`) and a `USEC=` deadline within two
+   minutes of arming + N minutes; an empty `USEC=` or any other deadline fails.
 5. **Off-instance switch**, independent of this session: a CloudWatch alarm with the built-in EC2
    stop action (`arn:aws:automate:us-east-2:ec2:stop`) when average CPU stays below 5% for 3 ×
    10-minute periods (missing data does not stop it), verified with `describe-alarms`. With
@@ -116,9 +136,11 @@ order, each confirmed or the script refuses to go on:
    `ec2:stopInstances` at start + N + 15 minutes (`--action-after-completion DELETE`); without
    one, the alarm alone is the backstop (the default: no IAM change).
 6. **Cleanup and receipt**, only after the confirmed stop: the alarm (and schedule) are deleted
-   — if the stop is not confirmed they are left in place and the exit code is 6 — and a receipt
-   (`axon-aws-baseline-receipt-v1`) records the before-state, start/stop timestamps, the billed
-   hours estimate and its cost at $0.4032/h, the safeties and the final state.
+   and a receipt (`axon-aws-baseline-receipt-v1`, `status` `completed` or `stopped after a
+   failure`) records the before-state, start/stop timestamps, the billed hours estimate and its
+   cost at $0.4032/h, the safeties and the final state. If `stopped` is never confirmed there is
+   **no** completion receipt: the alarm and schedule stay in place, a loud message and a
+   `<receipt>.FAILURE.json` name the unconfirmed state, and the exit code is 6.
 
 The benchmark itself runs on the VM (`benchmark_command`), which sources read-only R2 S3
 credentials scoped to `axon-dist-bench-fixtures` from a root-only env file on the VM
@@ -127,8 +149,10 @@ instance, terminates nothing, and changes no security group or IAM beyond the al
 `scripts/aws-vm/runbook.test.mjs` (`node --test`, in CI) drives it against a stub `aws` CLI that
 records every call: each guard's refusal with no AWS call, a `terminate` behaviour / running /
 unprofiled instance never started, the order of the safeties, the scheduler variant, an
-unconfirmed timer (stopped before any benchmark work), a failed benchmark, an unconfirmed stop
-(alarm kept), and `SIGINT` mid-benchmark (stopped, alarm deleted). **Not run against AWS in this
+unconfirmed timer (none, an empty `USEC=`, a wrong deadline: stopped before any benchmark
+work), a start whose CLI response was lost (still stopped and reconciled), a failed benchmark,
+an instance that never reaches `stopped` (no completion receipt, a FAILURE receipt, alarm kept),
+and `SIGINT` mid-benchmark (stopped, alarm deleted). **Not run against AWS in this
 PR.**
 
 Credentials come from the environment only: `COORDINATOR_SECRET`, `LEAF_SHARED_SECRET` (for

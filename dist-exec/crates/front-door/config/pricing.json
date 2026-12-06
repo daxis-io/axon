@@ -32,6 +32,7 @@
     "aggregate_output_fraction": 0.05,
     "part_bytes": 4194304.0,
     "control_ops_per_task": 6.0,
-    "control_ops_per_stage": 4.0
+    "control_ops_per_stage": 4.0,
+    "container_idle_tail_seconds": 60.0
   }
 }

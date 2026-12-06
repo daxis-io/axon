@@ -13,11 +13,14 @@
 #
 # Usage: crates/dist-bench/scripts/bench-local.sh   (from dist-exec/ or anywhere)
 # Settings (environment):
-#   BENCH_WORK_DIR   work directory (fixtures, local R2 state, logs; deleted by the teardown)
+#   BENCH_WORK_DIR   parent directory: this run creates its OWN new subdirectory in it
+#                    (fixtures, local R2 state, logs; only that subdirectory is deleted by the
+#                    teardown, nothing that was in BENCH_WORK_DIR before)
 #   BENCH_ROWS / BENCH_FILES   fact rows and files (default 750000 / 24)
 #   BENCH_REPS / BENCH_CONCURRENCY / BENCH_WORKLOADS   matrix (default 3 / 1,8 / all)
 #   BENCH_PROFILE    cargo profile of the binaries (default release)
-#   BENCH_OUT        where the scorecard JSON and markdown go (default $BENCH_WORK_DIR/out)
+#   BENCH_OUT        where the scorecard JSON and markdown go (default <run directory>-out, a
+#                    sibling of the run directory; never inside it)
 #   BENCH_KEEP=1     leave the stack running (teardown-local.sh stops it later)
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -31,11 +34,13 @@ done
 wrangler="$worker/node_modules/.bin/wrangler"
 [[ -x "$wrangler" ]] || { echo "error: run npm ci in crates/scan-leaf-worker first" >&2; exit 1; }
 profile=${BENCH_PROFILE:-release}
-work=${BENCH_WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/axon-bench.XXXXXX")}
-mkdir -p "$work"
-touch "$work/.axon-bench-work"
-out=${BENCH_OUT:-$work/out}
-mkdir -p "$out" "$work/store" "$work/state" "$work/scratch-native" "$work/logs"
+# shellcheck source=work-dir.sh
+. "$root/crates/dist-bench/scripts/work-dir.sh"
+bench_work_dir
+work=$BENCH_RUN_DIR
+out=$BENCH_RUN_OUT
+echo "run directory: $work (removed by the teardown); report: $out"
+mkdir -p "$work/store" "$work/state" "$work/scratch-native" "$work/logs"
 chmod 700 "$work/scratch-native"
 : >"$work/pids"
 : >"$work/ports"

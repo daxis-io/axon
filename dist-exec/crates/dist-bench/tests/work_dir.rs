@@ -1,0 +1,101 @@
+//! bench-local.sh's work directory: the run creates its own new directory inside
+//! BENCH_WORK_DIR and the teardown removes only that one, never what was there before, and the
+//! report is kept outside it.
+use std::path::Path;
+use std::process::Command;
+
+fn scripts() -> &'static Path {
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts"))
+}
+
+/// Sources work-dir.sh with BENCH_WORK_DIR=`parent` (and BENCH_OUT when given); returns the
+/// run directory and the report directory, or the error text.
+fn work_dir(parent: &Path, out: Option<&Path>) -> Result<(String, String), String> {
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(format!(
+            ". '{}' && bench_work_dir && printf '%s\\n%s\\n' \"$BENCH_RUN_DIR\" \"$BENCH_RUN_OUT\"",
+            scripts().join("work-dir.sh").display()
+        ))
+        .env("BENCH_WORK_DIR", parent);
+    if let Some(out) = out {
+        command.env("BENCH_OUT", out);
+    }
+    let output = command.output().unwrap();
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into());
+    }
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines = text.lines();
+    Ok((
+        lines.next().unwrap().to_string(),
+        lines.next().unwrap().to_string(),
+    ))
+}
+
+fn teardown(dir: &str) -> (bool, String) {
+    let output = Command::new("bash")
+        .arg(scripts().join("teardown-local.sh"))
+        .arg(dir)
+        .output()
+        .unwrap();
+    (
+        output.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+}
+
+#[test]
+fn a_run_uses_its_own_directory_and_the_teardown_keeps_everything_else() {
+    let parent = tempfile::tempdir().unwrap();
+    std::fs::write(parent.path().join("keep.txt"), "pre-existing").unwrap();
+    std::fs::create_dir(parent.path().join("earlier-results")).unwrap();
+    let (run, out) = work_dir(parent.path(), None).unwrap();
+    assert!(
+        run.starts_with(&parent.path().display().to_string()),
+        "{run}"
+    );
+    assert_ne!(Path::new(&run), parent.path(), "a new subdirectory");
+    assert!(
+        !out.starts_with(&format!("{run}/")),
+        "the report is outside the run: {out}"
+    );
+    std::fs::write(Path::new(&out).join("scorecard.md"), "report").unwrap();
+    std::fs::create_dir(Path::new(&run).join("logs")).unwrap();
+    let (ok, text) = teardown(&run);
+    assert!(ok, "{text}");
+    assert!(!Path::new(&run).exists(), "the run directory is removed");
+    assert!(
+        parent.path().join("keep.txt").exists(),
+        "pre-existing contents stay"
+    );
+    assert!(parent.path().join("earlier-results").exists());
+    assert!(
+        Path::new(&out).join("scorecard.md").exists(),
+        "the report stays"
+    );
+    // The parent itself carries no marker: a teardown of it is refused, nothing deleted.
+    let (ok, text) = teardown(&parent.path().display().to_string());
+    assert!(!ok && text.contains("not a bench work directory"), "{text}");
+    assert!(parent.path().join("keep.txt").exists());
+}
+
+#[test]
+fn two_runs_never_share_a_directory_and_reports_default_beside_them() {
+    let parent = tempfile::tempdir().unwrap();
+    let (a, a_out) = work_dir(parent.path(), None).unwrap();
+    let (b, b_out) = work_dir(parent.path(), None).unwrap();
+    assert_ne!(a, b);
+    assert_eq!(a_out, format!("{a}-out"));
+    assert_eq!(b_out, format!("{b}-out"));
+    // An explicit report directory is used as given.
+    let explicit = parent.path().join("reports");
+    let (_, out) = work_dir(parent.path(), Some(&explicit)).unwrap();
+    assert_eq!(out, explicit.display().to_string());
+    assert!(explicit.is_dir());
+}

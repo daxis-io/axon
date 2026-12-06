@@ -200,11 +200,16 @@ fn request(
             max_distinct_values: defaults.max_distinct_values,
         },
         output_partitions: None,
-        target_task_bytes: input
-            .target_task_bytes
-            .map_or(defaults.target_task_bytes, |t| {
-                t.clamp(1, defaults.target_task_bytes)
-            }),
+        // A request may only lower the deployment's task size (never zero, never above it).
+        target_task_bytes: match input.target_task_bytes {
+            None => defaults.target_task_bytes,
+            Some(0) => {
+                return Err(PlanFailure::Invalid(
+                    "target_task_bytes must be positive".into(),
+                ))
+            }
+            Some(t) => t.min(defaults.target_task_bytes),
+        },
     })
 }
 
@@ -467,7 +472,20 @@ mod tests {
         assert_eq!(packing(None), defaults.target_task_bytes);
         assert_eq!(packing(Some(1 << 20)), 1 << 20);
         assert_eq!(packing(Some(1 << 40)), defaults.target_task_bytes);
-        assert_eq!(packing(Some(0)), 1);
+        // Zero is refused at the request boundary (never clamped, never a panic).
+        let zero = request("q", &input(Some(0)), &defaults, 1_000).unwrap_err();
+        assert!(zero.to_string().contains("positive"), "{zero}");
+        // A deployment whose default is smaller than an override: capped, no panic.
+        let tiny = PlanDefaults {
+            target_task_bytes: 1,
+            ..PlanDefaults::default()
+        };
+        assert_eq!(
+            request("q", &input(Some(1 << 20)), &tiny, 1_000)
+                .unwrap()
+                .target_task_bytes,
+            1
+        );
     }
 
     #[test]

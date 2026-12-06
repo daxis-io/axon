@@ -481,3 +481,227 @@ async fn a_client_cancel_closes_the_execution() {
         Some("Cancelled")
     );
 }
+
+/// A front door whose view of the output is a [`HookStore`] firing on the first write `trigger`
+/// matches, with its STOP watcher effectively off (so only the publication path can see STOP).
+async fn hooked(
+    stack: &mut Stack,
+    trigger: impl Fn(&str, &str, &[u8]) -> Act + Send + Sync + 'static,
+) -> (
+    String,
+    std::sync::Arc<axon_front_door::FrontDoor>,
+    std::sync::Arc<HookStore>,
+) {
+    let hook = std::sync::Arc::new(HookStore {
+        inner: stack.output.clone(),
+        authorized: stack.authorized.clone(),
+        trigger: Box::new(trigger),
+        fired: Default::default(),
+        unreadable_records: Default::default(),
+    });
+    let output = hook.clone() as std::sync::Arc<dyn axon_object_commit::CommitStore>;
+    let pool = stack.executor_url.clone();
+    let (url, door) = stack
+        .front_door_with(&pool, LEAF_SECRET, 2, 2, None, |config| {
+            config.run.output = output;
+            config.stop_poll = Duration::from_secs(3600);
+        })
+        .await;
+    (url, door, hook)
+}
+
+/// A STOP set after the stage sealed (the watcher has not seen it) is read at the publication
+/// gate, immediately before the publication CAS: the execution is cancelled, not published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_set_after_sealing_is_read_at_the_publication_gate() {
+    let mut stack = Stack::new(4).await;
+    let (url, _door, hook) = hooked(&mut stack, |op, key, _| {
+        if op == "put_if_absent" && key.ends_with("_seal.json") {
+            Act::Stop
+        } else {
+            Act::Pass
+        }
+    })
+    .await;
+    let (status, _, body) = post_query(
+        &url,
+        Some(COORDINATOR_SECRET),
+        &export_query("gated", 60_000),
+    )
+    .await;
+    assert!(hook.fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (503, Some("stopped")),
+        "{body}"
+    );
+    assert_eq!(
+        stack.execution_state("gated").await.as_deref(),
+        Some("Cancelled")
+    );
+}
+
+/// The STOP command's fence: a STOP acknowledged after the publication gate passed (the record
+/// is set and every marked execution cancelled by CAS) is never followed by a publication.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_acknowledged_stop_fences_a_publication_already_past_its_gate() {
+    let mut stack = Stack::new(4).await;
+    let (url, _door, hook) = hooked(&mut stack, |op, key, bytes| {
+        if publishing(op, key, bytes) {
+            Act::StopAndFence
+        } else {
+            Act::Pass
+        }
+    })
+    .await;
+    let (status, _, body) = post_query(
+        &url,
+        Some(COORDINATOR_SECRET),
+        &export_query("fenced", 60_000),
+    )
+    .await;
+    assert!(hook.fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_ne!(status, 200, "{body}");
+    assert_eq!(body["error"].as_str(), Some("stopped"), "{body}");
+    assert_eq!(
+        stack.execution_state("fenced").await.as_deref(),
+        Some("Cancelled")
+    );
+}
+
+/// A STOP never overwrites the driver's settlement: a publication whose outcome is unknown
+/// stays `outcome_unknown`, never reported `stopped`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_never_overwrites_an_unknown_outcome() {
+    let mut stack = Stack::new(4).await;
+    let (url, _door, hook) = hooked(&mut stack, |op, key, bytes| {
+        if publishing(op, key, bytes) {
+            Act::StopThenLoseTheAck
+        } else {
+            Act::Pass
+        }
+    })
+    .await;
+    let (status, _, body) = post_query(
+        &url,
+        Some(COORDINATOR_SECRET),
+        &export_query("unknown", 60_000),
+    )
+    .await;
+    assert!(hook.fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (500, Some("outcome_unknown")),
+        "{body}"
+    );
+}
+
+/// The deadline is the instant fixed at admission, carried unchanged into the driver: a slow
+/// replan inside the driver (its table reads stall) can never move it, so nothing is published
+/// after `deadline_at_ms`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_replan_never_extends_the_deadline() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut stack = Stack::new(4).await;
+    let slow = std::sync::Arc::new(SlowStore::new(std::sync::Arc::new(
+        object_store::local::LocalFileSystem::new(),
+    )));
+    let table_store = slow.clone() as std::sync::Arc<dyn object_store::ObjectStore>;
+    let pool = stack.executor_url.clone();
+    let (url, _door) = stack
+        .front_door_with(&pool, LEAF_SECRET, 2, 2, None, |config| {
+            config.run.table_store = table_store;
+        })
+        .await;
+    // How many table reads one planning makes (the front door's, before admission).
+    let query = export_query("replan", 4_000);
+    let response = reqwest::Client::new()
+        .post(format!("{url}/v1/estimates"))
+        .header("x-axon-coordinator-secret", COORDINATOR_SECRET)
+        .json(&query)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status().as_u16(), 200);
+    let per_plan = slow.calls.load(SeqCst);
+    assert!(per_plan > 0);
+    // The query's own planning runs at full speed; the driver's replanning (the next read)
+    // stalls for the whole deadline.
+    slow.after.store(slow.calls.load(SeqCst) + per_plan, SeqCst);
+    slow.first_ms.store(4_000, SeqCst);
+    let started = std::time::Instant::now();
+    let (status, _, body) = post_query(&url, Some(COORDINATOR_SECRET), &query).await;
+    assert_ne!(status, 200, "published after its deadline: {body}");
+    assert_eq!(body["error"].as_str(), Some("deadline_exceeded"), "{body}");
+    assert!(started.elapsed() >= Duration::from_millis(3_900));
+    assert_ne!(
+        stack.execution_state("replan").await.as_deref(),
+        Some("Published")
+    );
+}
+
+/// Outstanding requests are bounded before any actor is spawned: beyond running + queued, the
+/// answer is `503 busy` with `Retry-After` at once (not after a queue wait).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outstanding_requests_are_bounded_before_any_actor_is_spawned() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mut stack = Stack::new(4).await;
+    let slow = std::sync::Arc::new(SlowStore::new(std::sync::Arc::new(
+        object_store::local::LocalFileSystem::new(),
+    )));
+    slow.each_ms.store(300, SeqCst);
+    let table_store = slow.clone() as std::sync::Arc<dyn object_store::ObjectStore>;
+    let pool = stack.executor_url.clone();
+    let (url, _door) = stack
+        .front_door_with(&pool, LEAF_SECRET, 1, 1, None, |config| {
+            config.run.table_store = table_store;
+            config.max_planning = 1;
+        })
+        .await;
+    let requests: Vec<_> = (0..4)
+        .map(|i| {
+            let url = url.clone();
+            tokio::spawn(async move {
+                let started = std::time::Instant::now();
+                let answer = post_query(
+                    &url,
+                    Some(COORDINATOR_SECRET),
+                    &aggregate_query(&format!("bounded-{i}"), 60_000),
+                )
+                .await;
+                (answer, started.elapsed())
+            })
+        })
+        .collect();
+    let mut busy_at_once = 0;
+    for request in requests {
+        let ((status, retry, body), elapsed) = request.await.unwrap();
+        if status == 503 && body["error"] == "busy" && elapsed < Duration::from_millis(250) {
+            assert!(retry.is_some(), "{body}");
+            busy_at_once += 1;
+        }
+    }
+    assert_eq!(busy_at_once, 2, "two of four refused at arrival");
+}
+
+/// Nothing (not even the method's 405) is answered without the coordinator credential.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_credential_is_checked_before_the_method() {
+    let mut stack = Stack::new(1).await;
+    let pool = stack.executor_url.clone();
+    let (url, _door) = stack.front_door(&pool, LEAF_SECRET, 1, 1, None).await;
+    for path in ["/v1/queries", "/v1/estimates"] {
+        let (status, body) = get_json(&url, path, None).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (401, Some("unauthorized")),
+            "{path}"
+        );
+        let (status, body) = get_json(&url, path, Some(COORDINATOR_SECRET)).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (405, Some("method_not_allowed")),
+            "{path}"
+        );
+    }
+}

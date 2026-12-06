@@ -6,8 +6,9 @@ mod r2_store;
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
     use super::pure::{
-        body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, output_setting,
-        read_header, secret_eq, stop_root, Config, Gate, Prefix, Rejection, SECRET_HEADER,
+        body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, note_table_get,
+        output_setting, read_header, secret_eq, stop_source, Config, Gate, Prefix, Rejection,
+        StopSource, SECRET_HEADER,
     };
     use super::r2_store::R2CommitStore;
     use axon_object_commit::{CountingStore, OpCounts};
@@ -71,24 +72,29 @@ mod worker_impl {
                     .checked_sub(range.start)
                     .filter(|n| *n > 0)
                     .ok_or_else(|| IoError::new("invalid range"))?;
-                let object = self
-                    .bucket
-                    .get(&key)
-                    .range(worker::Range::OffsetWithLength {
-                        offset: range.start,
-                        length,
-                    })
-                    .execute()
-                    .await
-                    .map_err(|e| IoError::new(e.to_string()))?
-                    .ok_or_else(|| IoError::new("object missing"))?;
-                let bytes = object
-                    .body()
-                    .ok_or_else(|| IoError::new("object body missing"))?
-                    .bytes()
-                    .await
-                    .map_err(|e| IoError::new(e.to_string()))?;
-                self.counts.note_get(bytes.len() as u64);
+                let got = async {
+                    let object = self
+                        .bucket
+                        .get(&key)
+                        .range(worker::Range::OffsetWithLength {
+                            offset: range.start,
+                            length,
+                        })
+                        .execute()
+                        .await
+                        .map_err(|e| IoError::new(e.to_string()))?
+                        .ok_or_else(|| IoError::new("object missing"))?;
+                    object
+                        .body()
+                        .ok_or_else(|| IoError::new("object body missing"))?
+                        .bytes()
+                        .await
+                        .map_err(|e| IoError::new(e.to_string()))
+                }
+                .await;
+                // Every GET is counted, a failed one included.
+                note_table_get(|n| self.counts.note_get(n), &got);
+                let bytes = got?;
                 if bytes.len() as u64 != length {
                     return Err(IoError::new("short R2 range"));
                 }
@@ -198,21 +204,37 @@ mod worker_impl {
         // fails closed. In-flight tasks drain.
         let output_prefix = env.var("OUTPUT_URI_PREFIX").ok().map(|v| v.to_string());
         // The record lives in the CONTROL bucket when one is bound (control records apart from
-        // data), else in OUTPUT, under the same key.
-        if let (Some(root), Ok(bucket)) = (
-            stop_root(output_prefix.as_deref(), &config.prefix),
-            env.bucket("CONTROL").or_else(|_| env.bucket("OUTPUT")),
+        // data), else in OUTPUT, under the same key. A configuration that should hold one but
+        // cannot be read fails closed; only an explicit SCAN_ONLY leaf has none.
+        let scan_only = env.var("SCAN_ONLY").ok().map(|v| v.to_string());
+        let bucket = env.bucket("CONTROL").or_else(|_| env.bucket("OUTPUT"));
+        match stop_source(
+            output_prefix.as_deref(),
+            scan_only.as_deref(),
+            &config.prefix,
+            bucket.is_ok(),
         ) {
-            let store = CountingStore::new(R2CommitStore { bucket }, counters.output.clone());
-            match axon_object_commit::read_stop(&store, &root).await {
-                Ok(None) => {}
-                Ok(Some(_)) => {
-                    bump(&counters.refused_stopped);
-                    return error(503, "stopped");
-                }
-                Err(_) => {
+            StopSource::ScanOnly => {}
+            StopSource::Unusable(_) => {
+                bump(&counters.refused_stopped);
+                return error(503, "stop_unknown");
+            }
+            StopSource::Record(root) => {
+                let Ok(bucket) = bucket else {
                     bump(&counters.refused_stopped);
                     return error(503, "stop_unknown");
+                };
+                let store = CountingStore::new(R2CommitStore { bucket }, counters.output.clone());
+                match axon_object_commit::read_stop(&store, &root).await {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
+                        bump(&counters.refused_stopped);
+                        return error(503, "stopped");
+                    }
+                    Err(_) => {
+                        bump(&counters.refused_stopped);
+                        return error(503, "stop_unknown");
+                    }
                 }
             }
         }
