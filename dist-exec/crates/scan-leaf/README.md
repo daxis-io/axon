@@ -306,13 +306,16 @@ A `ScanToObjects` task with a `ParquetExport` sink runs the embedded version 2 s
   - **Reconstruction** (`dictionary.rs`).
     - **Dictionaries.** Byte-array leaves whose column chunk has a dictionary page are decoded as `Int32` dictionaries: a schema hint per row group, through structs, lists and maps. The leaf expands them after the deletion vector, so the Parquet reader never expands them.
     - **Admission.** Each row range of a decoded batch is admitted before it is reconstructed, next to what the task holds, the decoder's buffers and the decoded batch. The admission is exact: dictionary expansion is summed from the keys without allocating; literals (partition values, missing columns, the row index) at their exact width a row.
-    - **Schema evolution.** Nested fields missing from the file are null-filled by `conform`. `schema::missing_nested_bytes` counts that exactly from the decoded arrays against the requested types, through structs, list elements and map entries, with the same field matching. Missing top-level columns are counted recursively by type (`null_row_bytes`).
+    - **Schema evolution.** Nested fields missing from the file are null-filled by `conform`. A sliced list or map rebuilds only the elements its offsets reference (`visible_elements`, its offsets rebased when the range does not start at 0), never the parent's whole child array. `schema::missing_nested_bytes` counts that exactly from the decoded arrays against the requested types, through structs, list elements and map entries, with the same field matching. Missing top-level columns are counted recursively by type (`null_row_bytes`).
     - **Ranges.** A batch whose reconstruction (dictionaries, literals, evolution nulls) exceeds `max_buffered_bytes / 16` is halved into ranges until each fits, or is one row.
     - **Dictionary→plain fallback.** Parquet 60's reader expands a batch's dictionary rows itself when a chunk falls back to plain pages mid-batch. So before the batch is requested, every hinted chunk not proven all-dictionary by its page-encoding statistics gets a bound:
-      - its dictionary page alone is fetched, decompressed through Parquet's page reader and scanned for the longest value;
-      - an unreadable page falls back to the chunk's uncompressed size;
-      - batch rows are capped so rows × the sum of those lengths fits `max_buffered_bytes / 16`;
-      - one row over what the budget leaves is `LimitExceeded` before decoding.
+      - its dictionary page alone is fetched;
+      - the page's declared uncompressed size (from its Thrift header, `page_uncompressed_size`) is admitted before decompression, else `LimitExceeded`;
+      - it is decompressed through Parquet's page reader and scanned for the longest value;
+      - an unreadable page or header falls back to the chunk's uncompressed size;
+      - a non-repeated leaf adds its longest value a row; a repeated leaf (list or map) adds its whole chunk, `num_values × longest`, since one row can hold any number of its values;
+      - batch rows are capped so the total fits `max_buffered_bytes / 16`, one row a batch once a repeated leaf's chunk bound alone passes it;
+      - one row's bound over what the budget leaves is `LimitExceeded` before decoding.
     - **Failure.** A range that does not fit is `LimitExceeded` before anything is expanded or rebuilt.
   - **Routing.**
     - **Slices.** Zero-copy slices are taken lazily, at most `min(budget / 16, max_part_bytes / 2)` bytes by the batch's average width.
@@ -364,7 +367,11 @@ A `ScanToObjects` task with a `ParquetExport` sink runs the embedded version 2 s
   - 256 hash partitions of 128 booleans;
   - routing a 4 MiB partition value, or 600 quotes, refused without cloning it;
   - schema evolution (512 added fields: refused before any row at 4 MiB, exported in ranges at 16 MiB);
-  - a dictionary→plain fallback after 6,000 refs to a 4 KiB string, and its 1.5 MiB `LimitExceeded` path;
+  - a dictionary→plain fallback after 6,000 refs to a 4 KiB string, and its 1.5 MiB `LimitExceeded` path (refused before decompressing its dictionary page);
+  - 1,024 lists of 32 structs that gained 128 fields, rebuilt per sliced range (also read back identical to the kernel in `tests/export.rs`);
+  - one list row of 6,000 dictionary refs followed by plain pages (`LimitExceeded` before decoding);
+  - a ~13 MiB dictionary page stored in ~0.6 MB under 2 MiB (`LimitExceeded` before decompressing);
+  - `AXON_MEM_CASE=<name>` runs a single scenario;
   - a footer-dominated split into 512 children handed out one at a time;
 - `max_parts` and `max_bytes`, fingerprint mismatch, an unauthorized root, a passed deadline (no I/O) and an unechoable identity;
 - empty output (a receipt with no parts);

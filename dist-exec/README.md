@@ -157,13 +157,17 @@ The first version 3 workload writes a scan's rows as standalone Parquet parts an
       - **reconstruction**:
         - dictionary-encoded strings and binaries are decoded as Arrow dictionaries and expanded by the leaf, not inside the Parquet reader;
         - literal columns (partition values, missing columns, the row index) are rebuilt once per row;
-        - nested fields added after a file was written (schema evolution) are null-filled; their cost is derived recursively from the decoded arrays against the requested types (structs, list elements and map entries), exactly as `conform` will build them;
+        - nested fields added after a file was written (schema evolution) are null-filled; their cost is derived recursively from the decoded arrays against the requested types (structs, list elements and map entries), exactly as `conform` will build them; a sliced list or map (a range of a larger batch) rebuilds only the elements its offsets reference, with its offsets rebased (charged), never its parent's whole child array;
         - each row range is admitted at its exact size (expansion from the keys, literals at their width, evolution nulls) before it is built;
         - a decoded batch whose reconstruction exceeds the per-batch allowance is processed in smaller ranges;
         - **dictionary→plain fallback** (Parquet 60's reader expands a batch's dictionary rows itself when it meets a plain page):
-          - before a batch is requested, each hinted chunk that its page-encoding statistics do not prove all-dictionary has its dictionary page read (that page only) and scanned for the longest value;
-          - batch rows are capped so rows × that length fits the per-batch allowance;
-          - a single row over the remaining budget is `LimitExceeded` before decoding;
+          - before a batch is requested, each hinted chunk that its page-encoding statistics do not prove all-dictionary has its dictionary page read (that page only);
+          - the page's declared uncompressed size (its header) is admitted before it is decompressed; if it does not fit, that is `LimitExceeded`. An unparseable header is bounded by the chunk's uncompressed size;
+          - the page is then scanned for the longest value;
+          - a non-repeated leaf is bounded per row by that length;
+          - a repeated leaf (inside a list or map) can hold any number of values in one row, so it is bounded by its whole chunk, `num_values × longest`, whatever the batch's rows;
+          - batch rows are capped so the bound fits the per-batch allowance, one row a batch once a repeated leaf's chunk bound alone passes it;
+          - one row's bound over what the budget leaves is `LimitExceeded` before decoding;
           - an unreadable dictionary page falls back to the chunk's uncompressed size as the bound;
       - **routing**:
         - lazy slices;
@@ -204,7 +208,8 @@ The first version 3 workload writes a scan's rows as standalone Parquet parts an
     - **Conflicts.** Any other record under the id, an identical concurrent run included, is `ExportError::Conflict`, returned without touching it. Only the creator ever cancels.
     - **Deadlines.** Deadlines are real instants: `deadline_ms` must be in `1..=MAX_EXPORT_DEADLINE_MS` (7 days), never saturated to a value two runs could share.
   - **Publication.** The stage is sealed, and its totals are read back and verified *before* publication. The creator settles a failed or unacknowledged publish:
-    - it reconciles against the record, whose first successful read classifies every terminal state: this seal published is success; any other terminal state (cancelled, deadline exceeded) is a definitive failure, with no cancellation attempt;
+    - a terminal state that the protocol's publish itself reports settles it at once (this seal published: success; anything else, such as a cancellation that won after the totals were verified: definitive failure), with no re-read and no cancellation;
+    - otherwise it reconciles against the record, whose first successful read classifies every terminal state: this seal published is success; any other terminal state (cancelled, deadline exceeded) is a definitive failure, with no cancellation attempt;
     - only when the record reads `Running` (or cannot be read) does it cancel;
     - a cancellation refused because this seal is published (a publish that landed late) is success;
     - if storage prevents establishing either terminal state, the result is `ExportError::OutcomeUnknown`, and a later read of the execution record settles it.
@@ -245,6 +250,9 @@ Parts exceed the advisory target (33.99 MB for 32 MiB) but stay under the hard c
 | native, counting allocator: the same at a 16 MiB budget | 1 MiB / 2 MiB / 8 MiB / 16 MiB | 0.21 MB | n/a | 4.34 MB | 4.7 MB (40 MiB); 35.1 MB with the evolution cost removed |
 | native, counting allocator: dictionary→plain fallback after 6,000 refs to a 4 KiB string | 256 KiB / 512 KiB / 2 MiB / 4 MiB | 0.24 MB | n/a | 1.01 MB | 1.6 MB (16 MiB); 59.2 MB with the batch cap removed |
 | native, counting allocator: fallback with a 1.5 MiB dictionary string | 256 KiB / 512 KiB / 512 KiB / 1 MiB | `LimitExceeded` before decoding | n/a | 0.60 MB | 2.1 MB (10 MiB) |
+| native, counting allocator: 1,024 lists of 32 structs that gained 128 nullable fields, in sliced ranges | 256 KiB / 512 KiB / 2 MiB / 4 MiB | 0.21 MB | n/a | 1.21 MB | 2.9 MB (16 MiB); 27.6 MB rebuilding whole child arrays |
+| native, counting allocator: one list row of 6,000 refs to a 4 KiB dictionary string, then plain pages | 256 KiB / 512 KiB / 2 MiB / 4 MiB | `LimitExceeded` before decoding | n/a | 0.13 MB | 78 KB (16 MiB); 59.4 MB bounding the repeated leaf per row |
+| native, counting allocator: a ~13 MiB dictionary page stored in ~0.6 MB, 2 MiB budget | 256 KiB / 512 KiB / 1 MiB / 2 MiB | `LimitExceeded` before decompressing | n/a | 0.64 MB | 9 KB (12 MiB); 28.0 MB decompressing it unadmitted |
 | encoder, counting allocator: footer-dominated split into 512 one-row children (40 columns, 1,000-byte names) | ceiling = a one-row file (197.5 KB) + 256 B; task limit 4 MiB | 197.8 KB | n/a | 0.83 MB | 1.4 MB (16 MiB) |
 
 Routing a column-partition value of 4 MiB, or 600 quotes that JSON escapes to 1,200 bytes, is refused after 328 bytes of heap (the value is never cloned).
@@ -264,6 +272,9 @@ These are deliberate scope limits, each failing closed (an error, never a wrong 
 - **Global `COUNT(DISTINCT)` uses one partition.** Without `GROUP BY` there is one group, so the whole distinct set lives in one reducer and is bounded by its `max_distinct_values`; a two-phase plan that partitions by the distinct value is future work.
 - **Version 1 differs from DataFusion by design.** All NaN group keys are one key, and integer `SUM` overflow is an `ArithmeticOverflow` error instead of wrapping (see the [harness README](crates/dist-harness/README.md) for the full list, including version 1 decimal `AVG`).
 - **No query-level deadline.** Each task has its own deadline and retry bounds; planning, queueing, reduction and the query as a whole are not time-bounded.
+- **Export memory: the reader's own page decompression.** The export admits compressed bytes as they are fetched, every allocation that grows with the decoded rows, and the dictionary page of every chunk that may fall back to plain pages (its declared size). The Parquet reader's own decompression of other pages (data pages, and dictionary pages of chunks proven all-dictionary) is a transient bounded by the writer's page sizes, not admitted separately.
+- **Export memory: repeated dictionary leaves that fall back to plain pages** are bounded by their whole column chunk (`num_values × longest value`), a conservative bound. Such a chunk whose bound exceeds the budget is refused (`LimitExceeded`), and one past the per-batch allowance is decoded a row at a time.
+- **Local sink containment is case-insensitive by fallback (follow-up).** Resolving a local sink against the authorized root compares paths exactly and then, unconditionally, lowercased. On a case-sensitive volume, a sibling directory that differs only in case can be misclassified as inside the authorized root. Local file system targets are trusted dev/test targets; a volume-aware comparison is a follow-up.
 - **Scans and aggregates only.** There are no joins, sorts, `LIMIT`/top-k or window functions yet; queries are a filtered projection or a (partitioned) aggregate.
 
 From this directory, run:
