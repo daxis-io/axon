@@ -35,7 +35,7 @@ use axon_scan_task::MAX_OUTPUT_PARTITIONS;
 use sha2::{Digest, Sha256};
 
 use crate::export::EmptyExportTask;
-use crate::join::{plan_side, ExchangeStage, JoinSpec};
+use crate::join::{consumer_part_target, plan_side, ExchangeStage, JoinSpec};
 use crate::{PlanError, ScanCoordinator, ScanRequest};
 
 /// The default stage of the row exchange.
@@ -882,6 +882,8 @@ pub async fn plan_order_by(
         std::slice::from_ref(&routing),
         &join,
         &output,
+        // Every sort task reads one exchange within its planned buffer.
+        consumer_part_target(limits.max_buffered_bytes, 1),
     )
     .await
     .map_err(|e| match e {
@@ -1109,6 +1111,7 @@ pub async fn plan_row_number(
         &spec.partition_by,
         &join,
         &output,
+        consumer_part_target(limits.max_buffered_bytes, 1),
     )
     .await
     .map_err(|e| match e {

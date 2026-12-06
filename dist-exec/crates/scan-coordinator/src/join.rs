@@ -422,7 +422,28 @@ fn json(what: &str, value: &impl serde::Serialize) -> Result<Vec<u8>, PlanError>
     })
 }
 
+/// What a consumer of an exchange (a join side, a sort, a window) holds of one input at most, in
+/// part ceilings: the part being verified ([`PART_VERIFY_FACTOR`] times its size) and three more
+/// alive (the batches queued for DataFusion and the one being sent).
+pub(crate) const EXCHANGE_PART_HOLD: u64 = 3 + 3;
+/// A consumer reads an exchange part at this many times its size while it verifies it (its
+/// bytes, a canonical batch copy and the re-encoding): `axon_join_task::PART_VERIFY_FACTOR` and
+/// `axon_sort_task::PART_VERIFY_FACTOR`.
+const PART_VERIFY_FACTOR: u64 = 3;
+
+/// The largest exchange part target a consumer with `max_buffered_bytes` (outside its pool)
+/// reading `inputs` exchanges at once can hold: each input's [`EXCHANGE_PART_HOLD`] part
+/// ceilings (twice the target) within half the buffer (the other half is the consumer's output
+/// path's). Exchange sinks are planned at most this, so the consumer never refuses a part its
+/// planner produced.
+pub(crate) fn consumer_part_target(max_buffered_bytes: u64, inputs: u64) -> u64 {
+    debug_assert!(EXCHANGE_PART_HOLD > PART_VERIFY_FACTOR);
+    (max_buffered_bytes / 2 / (inputs.max(1) * EXCHANGE_PART_HOLD) / 2).max(1)
+}
+
 /// One input planned as an exchange stage (no fingerprint check against the other side yet).
+/// Its sinks' part target is at most `max_part_target` (see [`consumer_part_target`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn plan_side(
     coordinator: &ScanCoordinator,
     request: ScanRequest,
@@ -431,6 +452,7 @@ pub(crate) async fn plan_side(
     keys: &[String],
     spec: &JoinSpec,
     output: &OutputRootV3,
+    max_part_target: u64,
 ) -> Result<ExchangeStage, PlanError> {
     let invalid = |m: String| PlanError::InvalidRequest(m);
     if request.aggregate.is_some() || request.output_partitions.is_some() {
@@ -494,11 +516,15 @@ pub(crate) async fn plan_side(
         }
     })?;
     let fingerprint = exchange.fingerprint();
+    // The consumer must be able to hold the parts: verify one while others of its input are
+    // alive, within its planned buffer.
     let target = |placement: Placement| {
-        spec.part_target_bytes.unwrap_or(match placement {
-            Placement::Leaf => DEFAULT_PART_TARGET_BYTES_WORKER,
-            Placement::Native => DEFAULT_PART_TARGET_BYTES_NATIVE,
-        })
+        spec.part_target_bytes
+            .unwrap_or(match placement {
+                Placement::Leaf => DEFAULT_PART_TARGET_BYTES_WORKER,
+                Placement::Native => DEFAULT_PART_TARGET_BYTES_NATIVE,
+            })
+            .min(max_part_target)
     };
     let sink = |placement: Placement| SinkSpecV3 {
         output: OutputKindV3::RowExchange,
@@ -595,6 +621,15 @@ pub async fn plan_join(
     }
     let output =
         OutputRootV3::parse(&spec.output_root).map_err(|e| invalid(format!("output root: {e}")))?;
+    let join_limits = spec
+        .join
+        .clone()
+        .unwrap_or_else(JoinSpec::default_join_limits);
+    join_limits
+        .validate()
+        .map_err(|e| invalid(format!("join limits: {e}")))?;
+    // Both sides are read at once by every join: their parts fit the join's buffer together.
+    let max_part_target = consumer_part_target(join_limits.max_buffered_bytes, 2);
     let left_stage = plan_side(
         left.0,
         left.1,
@@ -603,6 +638,7 @@ pub async fn plan_join(
         &spec.left_keys,
         &spec,
         &output,
+        max_part_target,
     )
     .await?;
     let right_stage = plan_side(
@@ -613,6 +649,7 @@ pub async fn plan_join(
         &spec.right_keys,
         &spec,
         &output,
+        max_part_target,
     )
     .await?;
     // Explicit key coercion: both sides route on the same key types, or the plan is refused.
@@ -679,13 +716,7 @@ pub async fn plan_join(
     };
     axon_scan_leaf::export::check_partitioning(&output_schema, &output_partitioning)
         .map_err(|e| invalid(format!("join output partitioning: {e}")))?;
-    let join_limits = spec
-        .join
-        .clone()
-        .unwrap_or_else(JoinSpec::default_join_limits);
-    join_limits
-        .validate()
-        .map_err(|e| invalid(format!("join limits: {e}")))?;
+
     let target = spec
         .part_target_bytes
         .unwrap_or(DEFAULT_PART_TARGET_BYTES_NATIVE)

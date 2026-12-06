@@ -1583,3 +1583,181 @@ async fn order_by_and_row_number_run_over_http_executors_into_one_store() {
     assert_eq!(summary.stage("window").unwrap().redelivered, 1);
     scratch.assert_clean("native executor scratch");
 }
+
+/// A narrow table whose one row group (1.3M rows of `id bigint, k int, v double`, ~26 MB)
+/// exceeds a 4 MiB leaf buffer ([`native_request`]): its scan task is placed natively.
+fn native_request(query_id: &str, projection: &[&str]) -> ScanRequest {
+    let mut request = request(query_id, projection);
+    request.limits.max_buffered_bytes = 4 << 20;
+    request
+}
+
+fn narrow_native_table() -> (tempfile::TempDir, String) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("k", DataType::Int32, true),
+        Field::new("v", DataType::Float64, true),
+    ]));
+    let n = 1_300_000i64;
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..n)),
+            Arc::new(Int32Array::from_iter_values((0..n).map(|i| (i % 7) as i32))),
+            Arc::new(Float64Array::from_iter_values(
+                (0..n).map(|i| ((i * 7919) % 100_003) as f64),
+            )),
+        ],
+    )
+    .unwrap();
+    write_table(
+        &[batch],
+        delta_schema(&[("id", "long"), ("k", "integer"), ("v", "double")]),
+        n as usize,
+        None,
+    )
+}
+
+/// O3: exchange parts fit what their consumer can hold at the planners' **default** settings:
+/// every exchange sink's hard part ceiling (twice its target) times the parts a consumer holds
+/// of one input (the part verified at three times its size, three more alive) fits half the
+/// consumer's buffer, for both sides of a join together and for a sort's or window's one input.
+/// On 4b786d7 a native exchange task kept its 32 MiB target (a 64 MiB ceiling).
+#[tokio::test(flavor = "multi_thread")]
+async fn exchange_parts_fit_their_consumers_at_default_settings() {
+    use axon_scan_coordinator::{
+        default_sort_limits, plan_join, plan_order_by, plan_row_number, JoinSpec, Placement,
+        ScanCoordinator,
+    };
+    let (_dir, uri) = narrow_native_table();
+    let store = store_from_url(&delta_kernel::try_parse_uri(&uri).unwrap()).unwrap();
+    let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
+    let coordinator = ScanCoordinator::new(&uri, engine, store);
+    let ceiling = |sink: &axon_scan_task::v3::SinkSpecV3| {
+        (2 * sink.part_target_bytes).min(sink.limits.max_bytes)
+    };
+    const HOLD: u64 = 3 + 3;
+    // The join: both sides at once within half the join's buffer.
+    let mut spec = JoinSpec::new(format!("{AUTHORIZED}parts-join/"), 4, &["id"], &["id"]);
+    spec.output_names = Some(vec!["lid".into(), "k".into(), "rid".into(), "v".into()]);
+    let join = plan_join(
+        (&coordinator, native_request("parts", &["id", "k"])),
+        (&coordinator, native_request("parts", &["id", "v"])),
+        spec,
+    )
+    .await
+    .unwrap();
+    let join_buffer = JoinSpec::default_join_limits().max_buffered_bytes;
+    for side in [
+        axon_scan_task::v3::JoinSideV3::Left,
+        axon_scan_task::v3::JoinSideV3::Right,
+    ] {
+        let stage = join.stage(side);
+        assert!(stage.tasks.iter().any(|t| t.placement == Placement::Native));
+        for task in &stage.tasks {
+            assert!(
+                2 * HOLD * ceiling(&task.sink) <= join_buffer / 2,
+                "join exchange part ceiling {} does not fit the join's {join_buffer}-byte \
+                 buffer with both sides",
+                ceiling(&task.sink)
+            );
+        }
+    }
+    // ORDER BY and ROW_NUMBER: one input within half the task's buffer.
+    let sort_buffer = default_sort_limits().max_buffered_bytes;
+    let sort = plan_order_by(
+        &coordinator,
+        native_request("parts", &["id", "v"]),
+        OrderBySpec::new(
+            format!("{AUTHORIZED}parts-sort/"),
+            vec![asc("v"), asc("id")],
+            2,
+        ),
+    )
+    .await
+    .unwrap();
+    let window = plan_row_number(
+        &coordinator,
+        native_request("parts", &["id", "k", "v"]),
+        RowNumberSpec::new(
+            format!("{AUTHORIZED}parts-window/"),
+            4,
+            &["k"],
+            vec![asc("v")],
+            vec![asc("id")],
+        ),
+    )
+    .await
+    .unwrap();
+    for stage in [&sort.exchange, &window.exchange] {
+        assert!(stage.tasks.iter().all(|t| t.placement == Placement::Native));
+        for task in &stage.tasks {
+            assert!(
+                HOLD * ceiling(&task.sink) <= sort_buffer / 2,
+                "exchange part ceiling {} does not fit the consumer's {sort_buffer}-byte buffer",
+                ceiling(&task.sink)
+            );
+        }
+    }
+}
+
+/// O3: at default settings, a native exchange of narrow rows (~26 MB in one scan task) is read
+/// by the sort and window tasks without a verification refusal, and matches the oracle. On
+/// 4b786d7 the exchange wrote one ~27 MB part, which a sort task (32 MiB buffer) refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn default_settings_read_a_native_exchange_of_narrow_rows() {
+    let (_dir, uri) = narrow_native_table();
+    let scratch = Scratch::new();
+    let out = output();
+    let order = vec![asc("v"), asc("id")];
+    let (sealed, summary) = run_order_by(
+        input(&uri, native_request("narrow-sort", &["id", "v"])),
+        OrderBySpec::new(format!("{AUTHORIZED}narrow-sort/"), order.clone(), 2),
+        scratch.options(),
+        out.0.clone(),
+        out.1.clone(),
+    )
+    .await
+    .unwrap();
+    let (got, _, _) = read_sorted(out.0.as_ref(), &sealed, &out.1).await.unwrap();
+    print("narrow default sort", &summary);
+    assert_eq!(summary.exchange.placement.native, summary.exchange.tasks);
+    assert!(
+        summary.exchange.parts > 1,
+        "the exchange wrote parts its consumer can hold"
+    );
+    let expected = oracle(&uri, None, &order_sql(&["id", "v"], &order)).await;
+    assert_same_sequence("narrow default sort", &got, &expected);
+    let (sealed, summary) = run_row_number(
+        input(&uri, native_request("narrow-window", &["id", "k", "v"])),
+        RowNumberSpec::new(
+            format!("{AUTHORIZED}narrow-window/"),
+            4,
+            &["k"],
+            vec![asc("v")],
+            vec![asc("id")],
+        ),
+        scratch.options(),
+        out.0.clone(),
+        out.1.clone(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.exchange.placement.native, summary.exchange.tasks);
+    let (got, _, _) = read_row_number(out.0.as_ref(), &sealed, &out.1)
+        .await
+        .unwrap();
+    assert_eq!(got.num_rows(), 1_300_000);
+    let expected = oracle(
+        &uri,
+        None,
+        "SELECT id, k, v, ROW_NUMBER() OVER (PARTITION BY k ORDER BY v ASC NULLS LAST, id ASC NULLS LAST) AS row_number FROM t",
+    )
+    .await;
+    assert!(
+        typed_multiset(&expected[0].schema(), std::slice::from_ref(&got))
+            == typed_multiset(&expected[0].schema(), &expected),
+        "narrow default window: typed rows differ"
+    );
+    scratch.assert_clean("narrow defaults");
+}
