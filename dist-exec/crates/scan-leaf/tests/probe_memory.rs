@@ -6,8 +6,8 @@
 //! peak never exceeds `max_buffered_bytes`. The consumer here stands in for the join's probe
 //! side: it really holds the last four batches it was handed (the channel's two, the one
 //! DataFusion probes and one more, as the join's consumer charges), and reports them as held,
-//! so the scan charges them before every fetch and decode. Every scenario runs in one test
-//! function so no other test allocates concurrently.
+//! so the scan charges them before every fetch and decode. The tests share the process-wide
+//! counters, so each holds one lock for its whole run and no other test allocates concurrently.
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -75,6 +75,15 @@ fn high_water<R>(f: impl FnOnce() -> R) -> (R, u64) {
 
 /// A commit store that keeps documents but drops part bodies (they are uploads, not memory the
 /// task holds once written), so the measurement is the task's own heap.
+/// The tests of this binary share the process-wide counters: they run one at a time.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The join's probe side as the scan sees it (a slow consumer): holds the last four batches,
 /// charges what they retain, and records the most any batch retained beyond its own rows.
 #[derive(Default)]
@@ -319,6 +328,7 @@ fn scan(dir: &std::path::Path, budget: u64) -> ScanTaskV2 {
 
 #[test]
 fn measured_fused_probe_scan_heap_stays_within_twice_the_budget_plus_8_mib() {
+    let _serial = serial();
     for (name, dir, rows, budget, ok) in [
         // Rows up to 8 KiB (about 48 MB of payload) under 4 MiB.
         (
@@ -409,6 +419,7 @@ fn measured_fused_probe_scan_heap_stays_within_twice_the_budget_plus_8_mib() {
 /// typed.
 #[test]
 fn a_slow_consumer_never_pins_decoded_batches_beyond_its_charge() {
+    let _serial = serial();
     let dir = skewed_plain_table("probe-mem-pinned", 16);
     for (budget, ok) in [(4u64 << 20, true), (16u64 << 10, false)] {
         let mut task = scan(&dir, budget);
