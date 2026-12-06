@@ -34,7 +34,7 @@ use axon_scan_task::{LeafErrorV1, LeafMetricsV1, ScanTaskV2};
 
 pub use commit::ParquetPartInspector;
 pub use encoder::{EncoderStats, ReadyPart};
-pub use inspect::{decode_part, inspect_part, scalar_column, PartSchema};
+pub use inspect::{decode_part, inspect_entry, inspect_part, scalar_column, PartSchema};
 pub use schema::{canonical_schema, schema_fingerprint};
 
 use crate::agg::Semantics;
@@ -67,6 +67,11 @@ pub trait PartWriter: MaybeSendSync {
 pub struct ExportOptions {
     /// Caps the sink's byte budget below `max_buffered_bytes / 2`.
     pub max_sink_bytes: Option<u64>,
+    /// Extra copies of a part the executor's store makes while uploading it, reserved against
+    /// `max_buffered_bytes` before each upload: 0 for `object_store` (the payload shares the
+    /// part's buffer), 2 for the Worker's R2 binding (a Rust copy handed to JavaScript and the
+    /// JavaScript copy the binding uploads).
+    pub upload_copies: u64,
 }
 
 /// What one export invocation did. Not part of the contract: executors report it out of band
@@ -77,9 +82,10 @@ pub struct ExportMetrics {
     pub parts: u64,
     pub rows: u64,
     pub bytes: u64,
-    /// The encoder's byte budget and effective part target.
+    /// The encoder's byte budget, effective (advisory) part target and hard part ceiling.
     pub sink_budget: u64,
     pub part_target: u64,
+    pub max_part_bytes: u64,
     pub encoder: EncoderStats,
 }
 
@@ -94,6 +100,7 @@ impl ExportMetrics {
             ("bytes", self.bytes),
             ("sink_budget", self.sink_budget),
             ("part_target", self.part_target),
+            ("max_part_bytes_ceiling", self.max_part_bytes),
             ("peak_sink_bytes", self.encoder.peak_held_bytes),
             ("max_part_bytes", self.encoder.max_part_bytes),
             ("budget_flushes", self.encoder.budget_flushes),
@@ -153,6 +160,41 @@ pub fn moved_columns(sink: &SinkSpecV3) -> Vec<String> {
         PartitionSchemeV3::Columns { columns } => columns.clone(),
         _ => Vec::new(),
     }
+}
+
+/// Checks a sink's output root before anything is opened or registered, and returns it parsed:
+/// it lies inside `authorized`, no segment below `authorized` starts with `_` (the protocol's
+/// reserved namespace, such as the coordinator's `_control/` records), and it shares no objects
+/// with the table it reads, comparing physical stores (`s3://` and `r2://` name the same
+/// bucket) and decoded path segments.
+pub fn check_sink_root(
+    sink: &SinkSpecV3,
+    authorized: &OutputRootV3,
+    table_root_uri: &str,
+) -> Result<OutputRootV3> {
+    let root = sink
+        .authorize(authorized)
+        .map_err(|e| LeafError::invalid(e.to_string()))?;
+    let relative = authorized
+        .table_root()
+        .relative_segments(root.table_root())
+        .ok_or_else(|| LeafError::invalid("the output root is not inside the authorized root"))?;
+    if let Some(segment) = relative.iter().find(|s| s.starts_with('_')) {
+        return Err(LeafError::invalid(format!(
+            "output root {} has the reserved segment {segment:?} below the authorized root",
+            root.url()
+        )));
+    }
+    let table = axon_scan_task::location::TableRoot::parse(table_root_uri)
+        .map_err(|e| LeafError::invalid(format!("table root: {e}")))?;
+    if root.table_root().physically_overlaps(&table) {
+        return Err(LeafError::invalid(format!(
+            "output root {} shares objects with table root {}",
+            root.url(),
+            table.url()
+        )));
+    }
+    Ok(root)
 }
 
 /// The schema fingerprint an export of `scan` through `sink`'s partitioning writes.
@@ -240,6 +282,7 @@ async fn run(
             "only Parquet export sinks are supported by this executor",
         ));
     }
+    check_sink_root(sink, authorized, &scan.table.root_uri)?;
     let mut writer = commit::CommitWriter::open(store, task, authorized)?;
     let mut leaf = crate::exec::empty_metrics();
     let stats = crate::exec::run_export(

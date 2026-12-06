@@ -214,6 +214,32 @@ impl TableRoot {
             && other.segments.starts_with(&self.segments)
     }
 
+    /// The physical store this root names. `s3://` and `r2://` with the same bucket are one
+    /// store (an R2 bucket is reachable through both spellings); every other scheme is its own.
+    fn physical_store(&self) -> (&str, &str) {
+        let scheme = match self.scheme.as_str() {
+            s if s.eq_ignore_ascii_case("r2") || s.eq_ignore_ascii_case("s3") => "s3",
+            s => s,
+        };
+        (scheme, self.authority.as_str())
+    }
+
+    /// True when this root and `other` can name the same objects: they are in the same physical
+    /// store ([`Self::physical_store`]) and one root's decoded segments are a prefix of the
+    /// other's. Use this, not [`Self::contains_root`], to keep two roots apart.
+    pub fn physically_overlaps(&self, other: &TableRoot) -> bool {
+        self.physical_store() == other.physical_store()
+            && (other.segments.starts_with(&self.segments)
+                || self.segments.starts_with(&other.segments))
+    }
+
+    /// The decoded segments of `other` below this root, when `other` is this root or lies below
+    /// it ([`Self::contains_root`]); empty when they are the same root.
+    pub fn relative_segments<'a>(&self, other: &'a TableRoot) -> Option<&'a [String]> {
+        self.contains_root(other)
+            .then(|| &other.segments[self.segments.len()..])
+    }
+
     /// Resolve a relative encoded path or an absolute URL strictly below this root.
     pub fn resolve_file(&self, path: &str) -> Result<ResolvedLocation, LocationError> {
         // A path with "://" but no valid scheme (`1x://a`, `a/b://c`) holds an empty segment, so

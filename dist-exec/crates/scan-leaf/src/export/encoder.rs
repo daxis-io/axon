@@ -2,25 +2,42 @@
 //!
 //! It receives the scan's filtered logical rows (after deletion vectors, logical reconstruction
 //! and the residual filter), routes them by the sink's partitioning and encodes each output
-//! partition with its own `ArrowWriter` into memory. All open writers share **one** byte budget:
-//! before a slice of rows is encoded, the encoder closes the largest open writer while the slice
-//! would take the held bytes past the writers' half of the budget, and it closes the least
-//! recently written writer when a new partition would exceed `max_open_partitions`. A writer
-//! that reaches the part target (at most the writers' half) is closed too. Closing copies a
-//! writer's buffered pages into one output buffer, so a close briefly needs up to the part's size
-//! again: that transient is what the other half of the budget is for. A closed writer becomes a
-//! [`ReadyPart`] that the caller writes to the store before more rows are encoded, so at most one
-//! finished part is held at a time.
+//! partition with its own `ArrowWriter` into memory.
+//!
+//! **Budgets.** Every allocation is checked **before** it is made against the task's whole
+//! buffer limit (`max_buffered_bytes`): the caller passes what the task holds outside the
+//! encoder (`outside`: the decoder's buffers, the retained deletion vector, the batch being
+//! encoded, routed pieces not yet written and the manifest page being built), and the encoder adds
+//! what it holds and what it is about to allocate. A check that fails is `LimitExceeded`, raised
+//! before the allocation. Within that, the open writers (and the column-partition index) share
+//! half of the sink budget: before a slice is encoded the largest writer closes early while the
+//! slice would overflow that half, and the least recently written writer closes when a new
+//! partition would exceed `max_open_partitions`. Closing copies a writer's pages into one output
+//! buffer, so a close needs up to the part's size again; the other half of the sink budget is for
+//! that. A closed writer becomes a [`ReadyPart`] that the caller writes before more rows are
+//! encoded, so at most one finished part is held at a time.
+//!
+//! **Part size.** `part_target_bytes` is advisory: a writer closes once it holds at least the
+//! (budget-capped) target. The hard per-part ceiling is [`EncoderLimits::max_part_bytes`]
+//! (`min(2 × part_target_bytes, max_bytes, 256 MiB)`): a writer that a slice would take past it
+//! closes first, slices are at most half of it, and every encoded part is checked against it
+//! before it is written; a part that still exceeds it (a single row plus the footer) is
+//! `LimitExceeded`.
+//!
+//! **Rows.** A part file always records its rows: when no output column remains in the file
+//! (every projected column is a column partition, or nothing is projected) the file holds one
+//! all-null placeholder column, [`ROW_PLACEHOLDER`], so the Parquet footer's row count is the
+//! manifest's.
 //!
 //! Held bytes per open writer are `memory_size()` (buffered pages and encoder state) plus the
-//! capacity of its output buffer; the encoder records the peak, including closes. A part is one
-//! standalone Parquet file (one row group, plain encoding, 64 KiB Snappy pages, the Arrow schema
-//! and the export schema metadata embedded), with no Delta transaction and no global order.
+//! capacity of its output buffer. A part is one standalone Parquet file (one row group, plain
+//! encoding, 64 KiB Snappy pages, the Arrow schema and the export schema metadata embedded), with
+//! no Delta transaction and no global order.
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, UInt32Array};
-use arrow_schema::{Field, Schema, SchemaRef};
+use arrow_array::{ArrayRef, NullArray, RecordBatch, RecordBatchOptions, UInt32Array};
+use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use axon_scan_task::key_hash::encode_key;
 use axon_scan_task::partition_of;
 use axon_scan_task::v3::{PartitionSchemeV3, PartitioningSpecV3};
@@ -40,13 +57,15 @@ pub const META_SCHEMA_FINGERPRINT: &str = "axon.schema_fingerprint";
 pub const META_OUTPUT_SCHEMA: &str = "axon.output_schema";
 /// Part metadata key: the partition columns moved out of the part file (a JSON string array).
 pub const META_PARTITION_COLUMNS: &str = "axon.partition_columns";
+/// The all-null column a part file holds when no output column remains in it, so the file
+/// still records its rows.
+pub const ROW_PLACEHOLDER: &str = "_axon_rows";
 
 /// Charged per distinct column-partition value tuple the encoder indexes (plus its encoding).
 pub const PARTITION_INDEX_BYTES: u64 = 64;
-/// Slack reserved for the footer when a part's buffer is sized before closing.
-const FOOTER_SLACK: usize = 64 * 1024;
-/// A slice of rows is at most this fraction of the budget (by Arrow memory), so one write
-/// overshoots the budget by at most that much.
+/// The largest part any reader accepts (the commit protocol's default part read budget).
+pub const MAX_PART_BYTES_CEILING: u64 = 256 << 20;
+/// A slice of rows is at most this fraction of the sink budget (by Arrow memory).
 const SLICE_FRACTION: u64 = 16;
 /// Uncompressed page buffers are flushed (compressed) at this size, so each column of an open
 /// writer holds at most one small uncompressed page.
@@ -55,14 +74,31 @@ pub const DATA_PAGE_BYTES: usize = 64 * 1024;
 /// The limits one encoder runs under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncoderLimits {
+    /// The task's whole buffer limit (`max_buffered_bytes`): what the encoder holds plus what
+    /// the caller reports as held outside it may never exceed this.
+    pub task_limit: u64,
     /// The sink's byte budget: open writers and the partition index share half of it, and the
     /// other half covers closing one part.
     pub budget: u64,
-    /// Close a writer once it holds at least this many bytes (capped at half the budget).
+    /// Advisory: close a writer once it holds at least this many bytes (capped at half the
+    /// budget).
     pub part_target: u64,
+    /// Hard: no encoded part may exceed this.
+    pub max_part_bytes: u64,
     pub max_open_partitions: usize,
     pub max_parts: u64,
     pub max_bytes: u64,
+}
+
+impl EncoderLimits {
+    /// The hard per-part ceiling for a sink's advisory target and byte cap:
+    /// `min(2 × part_target_bytes, max_bytes, MAX_PART_BYTES_CEILING)`.
+    pub fn part_ceiling(part_target_bytes: u64, max_bytes: u64) -> u64 {
+        part_target_bytes
+            .saturating_mul(2)
+            .min(max_bytes)
+            .min(MAX_PART_BYTES_CEILING)
+    }
 }
 
 /// A finished part, ready to be written.
@@ -77,7 +113,8 @@ pub struct ReadyPart {
 /// What the encoder did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EncoderStats {
-    /// The most bytes held at once: open writers, the partition index and the part being closed.
+    /// The most bytes the encoder held at once: open writers, the partition index, routed
+    /// pieces and the part being closed.
     pub peak_held_bytes: u64,
     /// The largest part.
     pub max_part_bytes: u64,
@@ -85,8 +122,13 @@ pub struct EncoderStats {
     pub budget_flushes: u64,
     /// Parts closed early because `max_open_partitions` writers were open.
     pub open_partition_flushes: u64,
+    /// Parts closed early because a slice would take them past the hard part ceiling.
+    pub ceiling_flushes: u64,
     /// The most writers open at once.
     pub peak_open_partitions: u64,
+    /// The most the whole task held at a reservation that passed: bytes outside the encoder,
+    /// the encoder's and the allocation being reserved. Never above `max_buffered_bytes`.
+    pub peak_task_bytes: u64,
 }
 
 enum Router {
@@ -119,12 +161,15 @@ impl Open {
 }
 
 pub struct Encoder {
-    /// Output schema columns written to part files (indices into the output schema).
+    /// Output schema columns written to part files (indices into the output schema); empty
+    /// when the file holds only [`ROW_PLACEHOLDER`].
     file_columns: Vec<usize>,
     file_schema: SchemaRef,
     router: Router,
     props: WriterProperties,
     limits: EncoderLimits,
+    /// A generous bound on a part's footer: column chunk metadata plus the key-value metadata.
+    footer_bytes: u64,
     open: Vec<Open>,
     index_bytes: u64,
     parts: u64,
@@ -136,7 +181,8 @@ pub struct Encoder {
 impl Encoder {
     /// An encoder for rows of `output` (the scan's projected schema) under `partitioning`.
     /// Column partitioning moves its columns out of the part files (Delta style: their values
-    /// travel in the manifest), so `file_schema` is `output` without them.
+    /// travel in the manifest), so `file_schema` is `output` without them (or the row
+    /// placeholder when nothing remains).
     pub fn new(
         output: &SchemaRef,
         partitioning: &PartitioningSpecV3,
@@ -144,9 +190,9 @@ impl Encoder {
         limits: EncoderLimits,
     ) -> Result<Self> {
         let index = |name: &String| {
-            output.index_of(name).map_err(|_| {
-                LeafError::invalid(format!("partition column {name} is not projected"))
-            })
+            output
+                .index_of(name)
+                .map_err(|_| LeafError::invalid(format!("partition column {name} is not projected")))
         };
         let (router, moved) = match &partitioning.scheme {
             PartitionSchemeV3::Single => (Router::Single, Vec::new()),
@@ -190,16 +236,38 @@ impl Encoder {
         let file_columns: Vec<usize> = (0..output.fields().len())
             .filter(|i| !moved.contains(i))
             .collect();
-        let file_schema = Arc::new(Schema::new(
+        let file_schema = Arc::new(Schema::new(if file_columns.is_empty() {
+            vec![Field::new(ROW_PLACEHOLDER, DataType::Null, true)]
+        } else {
             file_columns
                 .iter()
                 .map(|i| output.field(*i).clone())
-                .collect::<Vec<Field>>(),
-        ));
+                .collect::<Vec<Field>>()
+        }));
         let partition_columns: Vec<String> = moved
             .iter()
             .map(|i| output.field(*i).name().clone())
             .collect();
+        let metadata = vec![
+            KeyValue::new(
+                META_SCHEMA_FINGERPRINT.into(),
+                schema_fingerprint.to_string(),
+            ),
+            KeyValue::new(META_OUTPUT_SCHEMA.into(), encode_arrow_schema(output)),
+            KeyValue::new(
+                META_PARTITION_COLUMNS.into(),
+                serde_json::to_string(&partition_columns)
+                    .map_err(|e| LeafError::internal(format!("partition columns: {e}")))?,
+            ),
+        ];
+        let metadata_bytes: u64 = metadata
+            .iter()
+            .map(|kv| (kv.key.len() + kv.value.as_ref().map_or(0, String::len)) as u64)
+            .sum();
+        let footer_bytes = 16 * 1024
+            + 1024 * file_schema.flattened_fields().len() as u64
+            // The Arrow schema is embedded twice (ARROW:schema and the output schema).
+            + 2 * metadata_bytes;
         let props = WriterProperties::builder()
             .set_compression(Compression::SNAPPY)
             // Dictionary encoders hold far more than they emit (measured on parquet 60: 9.9 MB
@@ -213,20 +281,13 @@ impl Encoder {
             .set_max_row_group_row_count(None)
             .set_max_row_group_bytes(None)
             .set_created_by("axon-scan-leaf export".into())
-            .set_key_value_metadata(Some(vec![
-                KeyValue::new(
-                    META_SCHEMA_FINGERPRINT.into(),
-                    schema_fingerprint.to_string(),
-                ),
-                KeyValue::new(META_OUTPUT_SCHEMA.into(), encode_arrow_schema(output)),
-                KeyValue::new(
-                    META_PARTITION_COLUMNS.into(),
-                    serde_json::to_string(&partition_columns)
-                        .map_err(|e| LeafError::internal(format!("partition columns: {e}")))?,
-                ),
-            ]))
+            .set_key_value_metadata(Some(metadata))
             .build();
-        if limits.budget < 2 || limits.part_target == 0 || limits.max_open_partitions == 0 {
+        if limits.budget < 2
+            || limits.part_target == 0
+            || limits.max_part_bytes == 0
+            || limits.max_open_partitions == 0
+        {
             return Err(LeafError::invalid("export sink limits must be positive"));
         }
         let limits = EncoderLimits {
@@ -239,6 +300,7 @@ impl Encoder {
             router,
             props,
             limits,
+            footer_bytes,
             open: Vec::new(),
             index_bytes: 0,
             parts: 0,
@@ -256,9 +318,14 @@ impl Encoder {
         self.stats
     }
 
-    /// The effective part target (at most half the budget).
+    /// The effective (advisory) part target: at most half the budget.
     pub fn part_target(&self) -> u64 {
         self.limits.part_target
+    }
+
+    /// The hard per-part ceiling.
+    pub fn max_part_bytes(&self) -> u64 {
+        self.limits.max_part_bytes
     }
 
     /// The bytes open writers may hold together: half the budget.
@@ -280,15 +347,68 @@ impl Encoder {
         self.stats.peak_held_bytes = self.stats.peak_held_bytes.max(held);
     }
 
-    /// Splits `rows` (in output-schema order) into `(partition, file rows)` pieces, in ascending
-    /// partition order for hash partitioning and first-seen order for column partitioning.
-    pub fn route(&mut self, rows: &RecordBatch) -> Result<Vec<(u32, RecordBatch)>> {
+    /// Refuses an allocation of `incoming` bytes that would take the task past its limit, and
+    /// records the task's peak when it fits.
+    fn reserve(&mut self, what: &str, outside: u64, incoming: u64) -> Result<()> {
+        let total = outside
+            .saturating_add(self.held())
+            .saturating_add(incoming);
+        if total > self.limits.task_limit {
+            return Err(LeafError::limit(format!(
+                "{what} needs {incoming} bytes; holding {} in the sink and {outside} outside it \
+                 would exceed max_buffered_bytes {}",
+                self.held(),
+                self.limits.task_limit
+            )));
+        }
+        self.stats.peak_task_bytes = self.stats.peak_task_bytes.max(total);
+        Ok(())
+    }
+
+    /// The largest slice of rows encoded at once: `min(budget / 16, max_part_bytes / 2)`
+    /// bytes of Arrow memory.
+    fn slice_cap(&self) -> u64 {
+        (self.limits.budget / SLICE_FRACTION)
+            .min(self.limits.max_part_bytes / 2)
+            .max(1)
+    }
+
+    /// Zero-copy slices of `rows`, each at most [`Self::slice_cap`] bytes of Arrow memory
+    /// unless a single row is larger.
+    pub fn slices(&self, rows: &RecordBatch) -> Vec<RecordBatch> {
+        let n = rows.num_rows();
+        if n == 0 {
+            return Vec::new();
+        }
+        let memory = slice_cost(rows).max(1);
+        let cap = self.slice_cap();
+        if memory <= cap {
+            return vec![rows.clone()];
+        }
+        let per_slice = ((n as u64).saturating_mul(cap) / memory).max(1) as usize;
+        (0..n)
+            .step_by(per_slice)
+            .map(|start| rows.slice(start, per_slice.min(n - start)))
+            .collect()
+    }
+
+    /// Splits a bounded slice of `rows` (in output-schema order) into `(partition, file rows)`
+    /// pieces: ascending partition order for hash partitioning, first-seen order for column
+    /// partitioning. The copies routing makes (about the slice's size, plus four bytes a row for
+    /// the assignment) are reserved first against the task limit, with `outside` held elsewhere.
+    pub fn route(&mut self, rows: &RecordBatch, outside: u64) -> Result<Vec<(u32, RecordBatch)>> {
         let n = rows.num_rows();
         if n == 0 {
             return Ok(Vec::new());
         }
+        if matches!(self.router, Router::Single) {
+            // A column projection of the batch: no copy.
+            return Ok(vec![(0, self.file_rows(rows)?)]);
+        }
+        let routing = slice_cost(rows).saturating_add(4 * n as u64);
+        self.reserve("routing a slice", outside, routing)?;
         let assignment: Vec<u32> = match &mut self.router {
-            Router::Single => return Ok(vec![(0, self.file_rows(rows)?)]),
+            Router::Single => unreachable!("handled above"),
             Router::Hash {
                 columns,
                 partitions,
@@ -328,9 +448,20 @@ impl Encoder {
                                     self.limits.max_parts
                                 )));
                             }
-                            self.index_bytes = self.index_bytes.saturating_add(
-                                PARTITION_INDEX_BYTES.saturating_add(encoded.len() as u64 * 2),
-                            );
+                            let entry =
+                                PARTITION_INDEX_BYTES.saturating_add(encoded.len() as u64 * 2);
+                            let total = outside
+                                .saturating_add(self.index_bytes)
+                                .saturating_add(entry)
+                                .saturating_add(routing);
+                            if total > self.limits.task_limit {
+                                return Err(LeafError::limit(format!(
+                                    "the column-partition index would exceed \
+                                     max_buffered_bytes {}",
+                                    self.limits.task_limit
+                                )));
+                            }
+                            self.index_bytes = self.index_bytes.saturating_add(entry);
                             ordinals.insert(encoded.clone(), o);
                             values.push(key);
                             o
@@ -341,7 +472,7 @@ impl Encoder {
                 out
             }
         };
-        self.note(0);
+        self.note(routing);
         let first = assignment[0];
         if assignment.iter().all(|p| *p == first) {
             return Ok(vec![(first, self.file_rows(rows)?)]);
@@ -355,6 +486,7 @@ impl Encoder {
             });
             groups[i].1.push(row as u32);
         }
+        drop(assignment);
         if matches!(self.router, Router::Hash { .. }) {
             groups.sort_by_key(|(p, _)| *p);
         }
@@ -369,13 +501,19 @@ impl Encoder {
     }
 
     fn file_rows(&self, rows: &RecordBatch) -> Result<RecordBatch> {
-        Ok(RecordBatch::try_new_with_options(
-            self.file_schema.clone(),
+        let n = rows.num_rows();
+        let columns: Vec<ArrayRef> = if self.file_columns.is_empty() {
+            vec![Arc::new(NullArray::new(n))]
+        } else {
             self.file_columns
                 .iter()
                 .map(|c| rows.column(*c).clone())
-                .collect(),
-            &RecordBatchOptions::new().with_row_count(Some(rows.num_rows())),
+                .collect()
+        };
+        Ok(RecordBatch::try_new_with_options(
+            self.file_schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(n)),
         )?)
     }
 
@@ -387,30 +525,16 @@ impl Encoder {
         }
     }
 
-    /// Slices of `rows` small enough to encode one at a time: each at most `budget /
-    /// SLICE_FRACTION` bytes of Arrow memory, unless a single row is larger.
-    pub fn slices(&self, rows: &RecordBatch) -> Result<Vec<RecordBatch>> {
-        let n = rows.num_rows();
-        if n == 0 {
-            return Ok(Vec::new());
-        }
-        let memory = slice_cost(rows).max(1);
-        let cap = (self.limits.budget / SLICE_FRACTION).max(1);
-        if memory <= cap {
-            return Ok(vec![rows.clone()]);
-        }
-        let per_slice = ((n as u64).saturating_mul(cap) / memory).max(1) as usize;
-        Ok((0..n)
-            .step_by(per_slice)
-            .map(|start| rows.slice(start, per_slice.min(n - start)))
-            .collect())
-    }
-
-    /// Makes room to encode `slice` into `partition`: returns a writer closed to make room (the
-    /// caller writes it and asks again), or `None` when the slice may be written now.
-    pub fn make_room(&mut self, partition: u32, slice: &RecordBatch) -> Result<Option<ReadyPart>> {
-        let is_open = self.open.iter().any(|o| o.partition == partition);
-        if !is_open && self.open.len() >= self.limits.max_open_partitions {
+    /// Makes room to encode `piece` into `partition`: returns a writer closed to make room (the
+    /// caller writes it and asks again), or `None` when the piece may be encoded now.
+    pub fn make_room(
+        &mut self,
+        partition: u32,
+        piece: &RecordBatch,
+        outside: u64,
+    ) -> Result<Option<ReadyPart>> {
+        let position = self.open.iter().position(|o| o.partition == partition);
+        if position.is_none() && self.open.len() >= self.limits.max_open_partitions {
             // Close the least recently written writer to open this partition.
             let victim = self
                 .open
@@ -420,10 +544,23 @@ impl Encoder {
                 .map(|(i, _)| i)
                 .ok_or_else(|| LeafError::internal("no open writer to close"))?;
             self.stats.open_partition_flushes += 1;
-            return self.close(victim).map(Some);
+            return self.close(victim, outside).map(Some);
         }
-        let incoming = slice_cost(slice);
-        if self.held().saturating_add(incoming) > self.writer_budget() {
+        let incoming = slice_cost(piece);
+        // The hard part ceiling: this writer closes before the piece would take it past it.
+        if let Some(i) = position {
+            let o = &self.open[i];
+            if o.rows > 0 && o.held.saturating_add(incoming) > self.limits.max_part_bytes {
+                self.stats.ceiling_flushes += 1;
+                return self.close(i, outside).map(Some);
+            }
+        }
+        let over_writers = self.held().saturating_add(incoming) > self.writer_budget();
+        let over_task = outside
+            .saturating_add(self.held())
+            .saturating_add(incoming)
+            > self.limits.task_limit;
+        if over_writers || over_task {
             let largest = self
                 .open
                 .iter()
@@ -433,24 +570,32 @@ impl Encoder {
                 .map(|(i, _)| i);
             if let Some(i) = largest {
                 self.stats.budget_flushes += 1;
-                return self.close(i).map(Some);
+                return self.close(i, outside).map(Some);
             }
             if self.held().saturating_add(incoming) > self.writer_budget() {
                 return Err(LeafError::limit(format!(
                     "encoding {} rows ({incoming} bytes) alone exceeds the export writers' \
                      budget {} (holding {})",
-                    slice.num_rows(),
+                    piece.num_rows(),
                     self.writer_budget(),
                     self.held()
                 )));
             }
         }
+        // The pages the piece adds, reserved before it is encoded.
+        self.reserve("encoding a slice", outside, incoming)?;
         Ok(None)
     }
 
-    /// Encodes `slice` into `partition`; returns the part if the writer reached the part target.
-    pub fn write(&mut self, partition: u32, slice: &RecordBatch) -> Result<Option<ReadyPart>> {
-        if slice.num_rows() == 0 {
+    /// Encodes `piece` into `partition` (after [`Self::make_room`]); returns the part if the
+    /// writer reached the part target.
+    pub fn write(
+        &mut self,
+        partition: u32,
+        piece: &RecordBatch,
+        outside: u64,
+    ) -> Result<Option<ReadyPart>> {
+        if piece.num_rows() == 0 {
             return Ok(None);
         }
         let i = match self.open.iter().position(|o| o.partition == partition) {
@@ -475,34 +620,38 @@ impl Encoder {
         };
         self.writes += 1;
         let o = &mut self.open[i];
-        o.writer.write(slice)?;
-        o.rows += slice.num_rows() as u64;
+        o.writer.write(piece)?;
+        o.rows += piece.num_rows() as u64;
         o.touched = self.writes;
         let held = o.measure();
         self.note(0);
         if held >= self.limits.part_target {
-            return self.close(i).map(Some);
+            return self.close(i, outside).map(Some);
         }
         Ok(None)
     }
 
     /// Closes the open writer with the lowest partition, if any (call until `None`).
-    pub fn close_next(&mut self) -> Result<Option<ReadyPart>> {
+    pub fn close_next(&mut self, outside: u64) -> Result<Option<ReadyPart>> {
         let lowest = self
             .open
             .iter()
             .enumerate()
             .min_by_key(|(_, o)| o.partition)
             .map(|(i, _)| i);
-        lowest.map(|i| self.close(i)).transpose()
+        lowest.map(|i| self.close(i, outside)).transpose()
     }
 
-    fn close(&mut self, i: usize) -> Result<ReadyPart> {
+    fn close(&mut self, i: usize, outside: u64) -> Result<ReadyPart> {
+        // The output buffer is sized once for the row group and footer (the buffered pages are
+        // copied into it): that is the close transient, reserved before it is allocated.
+        let need =
+            (self.open[i].writer.in_progress_size() as u64).saturating_add(self.footer_bytes);
+        self.reserve("closing a part", outside, need)?;
         let mut open = self.open.remove(i);
-        // Size the output buffer once for the row group and footer: the buffered pages are
-        // copied into it, so this is the close transient.
-        let need = open.writer.in_progress_size().saturating_add(FOOTER_SLACK);
-        open.writer.inner_mut().reserve_exact(need);
+        open.writer
+            .inner_mut()
+            .reserve_exact(usize::try_from(need).unwrap_or(usize::MAX));
         let reserved = (open.writer.memory_size() + open.writer.inner().capacity()) as u64;
         self.note(reserved);
         open.writer.finish()?;
@@ -511,6 +660,13 @@ impl Encoder {
         drop(open.writer);
         let size = buffer.len() as u64;
         self.note(buffer.capacity() as u64);
+        if size > self.limits.max_part_bytes {
+            return Err(LeafError::limit(format!(
+                "a part of {} rows encodes to {size} bytes, over the hard part ceiling {} \
+                 (part_target_bytes is advisory; a single row and the footer must fit)",
+                open.rows, self.limits.max_part_bytes
+            )));
+        }
         let parts = self.parts + 1;
         if parts > self.limits.max_parts {
             return Err(LeafError::limit(format!(
@@ -538,8 +694,8 @@ impl Encoder {
 }
 
 /// The bytes a slice may add to a writer: the Arrow memory its rows occupy (an upper bound for
-/// their encoded pages in practice; dictionary state is measured after the write). Sliced
-/// arrays share their parent's buffers, so only the slice's own range counts.
+/// their encoded pages in practice; writer state is measured after the write). Sliced arrays
+/// share their parent's buffers, so only the slice's own range counts.
 pub(crate) fn slice_cost(slice: &RecordBatch) -> u64 {
     slice
         .columns()

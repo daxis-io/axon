@@ -32,7 +32,7 @@ use crate::agg::{Aggregator, Semantics};
 use crate::clock::{Clock, Deadline};
 use crate::dv::{self, DvBounds, DvSource, VERSION_BYTE_COALESCE};
 use crate::error::{LeafError, Result, TaskRejected};
-use crate::export::encoder::{Encoder, EncoderLimits, ReadyPart};
+use crate::export::encoder::{slice_cost, Encoder, EncoderLimits, ReadyPart};
 use crate::export::{moved_columns, schema_fingerprint, ExportMetrics, ExportOptions, PartWriter};
 use crate::filter::keep_mask;
 use crate::io::{coalesce, RangeReader};
@@ -732,7 +732,8 @@ async fn scan_file(
                         process_batch(ctx, plan, fp, &layout, batch, start, dv.as_ref(), sink)?;
                     deleted += removed;
                     if let (Some(rows), Sink::Export(export)) = (rows, &mut *sink) {
-                        export.push(ctx, rows).await?;
+                        let buffered = decoder.buffered_bytes();
+                        export.push(ctx, rows, buffered).await?;
                     }
                 }
                 DecodeResult::Finished => break,
@@ -1077,14 +1078,37 @@ struct ExportSink<'w> {
     columns: Vec<usize>,
     schema: SchemaRef,
     writer: &'w mut dyn PartWriter,
+    /// Extra copies of a part an upload makes (the executor's `ExportOptions::upload_copies`).
+    upload_copies: u64,
+    /// Bytes held by the decoded batch being encoded and the routed pieces not yet written.
+    transient: u64,
+    /// The decoder's buffers while a batch is encoded.
+    decoder: u64,
     parts: u64,
     rows: u64,
     bytes: u64,
+    /// A proxy for the manifest page the writer is building (entries since the last page).
+    manifest: u64,
 }
 
+/// Charged per manifest entry the writer buffers until its page is written (plus the entry's
+/// partition values): key, checksum, counts and JSON framing.
+pub(crate) const MANIFEST_ENTRY_BYTES: u64 = 512;
+
 impl ExportSink<'_> {
-    /// Encodes filtered working rows, writing every part that closes before encoding more.
-    async fn push(&mut self, ctx: &mut Ctx<'_>, work: RecordBatch) -> Result<()> {
+    /// What the task holds outside the encoder: the retained deletion vector, the decoder's
+    /// buffers, the batch and pieces in flight and the manifest page being built.
+    fn outside(&self, ctx: &Ctx<'_>) -> u64 {
+        ctx.retained
+            .saturating_add(self.decoder)
+            .saturating_add(self.transient)
+            .saturating_add(self.manifest)
+    }
+
+    /// Encodes filtered working rows in bounded slices, writing every part that closes before
+    /// encoding more. `decoder` is what the decoder buffers meanwhile. Every allocation is
+    /// reserved against `max_buffered_bytes` before it is made.
+    async fn push(&mut self, ctx: &mut Ctx<'_>, work: RecordBatch, decoder: u64) -> Result<()> {
         if work.num_rows() == 0 {
             return Ok(());
         }
@@ -1097,60 +1121,102 @@ impl ExportSink<'_> {
             &RecordBatchOptions::new().with_row_count(Some(work.num_rows())),
         )?;
         drop(work);
-        let pieces = self.encoder.route(&rows)?;
-        drop(rows);
+        self.decoder = decoder;
+        // The decoded batch is held until every slice of it is encoded.
+        let batch = slice_cost(&rows);
+        self.transient = batch;
         self.charge(ctx)?;
-        for (partition, piece) in pieces {
-            for slice in self.encoder.slices(&piece)? {
-                while let Some(part) = self.encoder.make_room(partition, &slice)? {
+        for slice in self.encoder.slices(&rows) {
+            let pieces = self.encoder.route(&slice, self.outside(ctx))?;
+            let routed: u64 = pieces.iter().map(|(_, p)| slice_cost(p)).sum();
+            self.transient = batch.saturating_add(routed);
+            self.charge(ctx)?;
+            for (partition, piece) in pieces {
+                while let Some(part) =
+                    self.encoder
+                        .make_room(partition, &piece, self.outside(ctx))?
+                {
                     self.emit(ctx, part).await?;
                 }
-                if let Some(part) = self.encoder.write(partition, &slice)? {
+                if let Some(part) = self.encoder.write(partition, &piece, self.outside(ctx))? {
                     self.emit(ctx, part).await?;
                 }
+                self.transient = self.transient.saturating_sub(slice_cost(&piece));
+                drop(piece);
                 self.charge(ctx)?;
             }
+            self.transient = batch;
         }
+        self.transient = 0;
+        self.decoder = 0;
+        self.charge(ctx)?;
         ctx.deadline.check(ctx.clock)
     }
 
     /// Writes every still-open partition, lowest partition first, one part at a time.
     async fn finish(&mut self, ctx: &mut Ctx<'_>) -> Result<()> {
-        while let Some(part) = self.encoder.close_next()? {
+        while let Some(part) = self.encoder.close_next(self.outside(ctx))? {
             self.emit(ctx, part).await?;
         }
         Ok(())
     }
 
-    /// Writes one closed part; its bytes stay charged until the write returns.
+    /// Writes one closed part. Its bytes stay charged until the write returns, and the copies
+    /// the upload makes are reserved against `max_buffered_bytes` before it starts.
     async fn emit(&mut self, ctx: &mut Ctx<'_>, part: ReadyPart) -> Result<()> {
         ctx.deadline.check(ctx.clock)?;
-        ctx.state = self.encoder.held().saturating_add(part.bytes.len() as u64);
-        ctx.note_buffered(ctx.held());
-        self.parts += 1;
-        self.rows += part.rows;
-        self.bytes += part.bytes.len() as u64;
-        self.writer.write_part(part).await?;
-        self.charge(ctx)
-    }
-
-    /// Charges the encoder's held bytes like task state (every fetch check includes them).
-    fn charge(&self, ctx: &mut Ctx<'_>) -> Result<()> {
-        ctx.state = self.encoder.held();
-        // The encoder's own peak (a part being closed) counts toward the task's peak too.
-        ctx.note_buffered(
-            ctx.retained
-                .saturating_add(self.encoder.stats().peak_held_bytes),
+        let size = part.bytes.len() as u64;
+        let entry = MANIFEST_ENTRY_BYTES.saturating_add(
+            part.partition_values
+                .as_ref()
+                .map_or(0, |v| serde_json::to_vec(v).map_or(0, |j| j.len() as u64)),
         );
-        ctx.note_buffered(ctx.held());
-        if ctx.held() > ctx.limits.max_buffered_bytes {
+        let uploading = size.saturating_mul(1 + self.upload_copies);
+        let total = self
+            .outside(ctx)
+            .saturating_add(self.encoder.held())
+            .saturating_add(uploading)
+            .saturating_add(entry);
+        if total > ctx.limits.max_buffered_bytes {
             return Err(LeafError::limit(format!(
-                "the export sink holds {} bytes (holding {} total), max_buffered_bytes {}",
-                ctx.state,
-                ctx.held(),
+                "uploading a {size}-byte part ({} copies) while holding {} would exceed                  max_buffered_bytes {}",
+                self.upload_copies,
+                total - uploading,
                 ctx.limits.max_buffered_bytes
             )));
         }
+        ctx.note_buffered(total);
+        self.parts += 1;
+        self.rows += part.rows;
+        self.bytes += size;
+        self.writer.write_part(part).await?;
+        // The writer buffers one manifest page of 1,024 entries before writing it.
+        self.manifest = if self.parts % axon_scan_task::v3::MAX_PAGE_ENTRIES_V3 as u64 == 0 {
+            0
+        } else {
+            self.manifest.saturating_add(entry)
+        };
+        self.charge(ctx)
+    }
+
+    /// Charges what the sink holds like task state (every fetch check includes it) and records
+    /// the task's peak, including the encoder's own transients.
+    fn charge(&self, ctx: &mut Ctx<'_>) -> Result<()> {
+        ctx.state = self
+            .encoder
+            .held()
+            .saturating_add(self.transient)
+            .saturating_add(self.manifest);
+        let total = ctx.held().saturating_add(self.decoder);
+        if total > ctx.limits.max_buffered_bytes {
+            return Err(LeafError::limit(format!(
+                "the export sink holds {} bytes (holding {total} total), max_buffered_bytes {}",
+                ctx.state, ctx.limits.max_buffered_bytes
+            )));
+        }
+        // The task's peak includes the encoder's reservations (closing a part, routing).
+        ctx.note_buffered(total);
+        ctx.note_buffered(self.encoder.stats().peak_task_bytes);
         Ok(())
     }
 }
@@ -1190,8 +1256,10 @@ pub(crate) async fn run_export(
         .min(options.max_sink_bytes.unwrap_or(u64::MAX))
         .max(2);
     let limits = EncoderLimits {
+        task_limit: task.limits.max_buffered_bytes,
         budget,
         part_target: sink.part_target_bytes.min(budget),
+        max_part_bytes: EncoderLimits::part_ceiling(sink.part_target_bytes, sink.limits.max_bytes),
         max_open_partitions: usize::try_from(sink.limits.max_open_partitions).unwrap_or(usize::MAX),
         max_parts: sink.limits.max_parts,
         max_bytes: sink.limits.max_bytes,
@@ -1204,6 +1272,7 @@ pub(crate) async fn run_export(
     )?;
     export.sink_budget = limits.budget;
     export.part_target = encoder.part_target();
+    export.max_part_bytes = encoder.max_part_bytes();
     let mut ctx = Ctx {
         io,
         clock,
@@ -1219,9 +1288,13 @@ pub(crate) async fn run_export(
         columns,
         schema,
         writer,
+        upload_copies: options.upload_copies,
+        transient: 0,
+        decoder: 0,
         parts: 0,
         rows: 0,
         bytes: 0,
+        manifest: 0,
     }));
     let result = async {
         for (file, fp) in task.files.iter().zip(&plan.files) {

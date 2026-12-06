@@ -5,7 +5,9 @@
 //! implements the consumer's `PartInspector` with [`super::inspect::inspect_part`]. When the
 //! writer or consumer API changes, this file is what changes.
 use axon_object_commit::{AttemptWriter, CommitStore, PartInspector, WriteError, WriterOptions};
-use axon_scan_task::v3::{CompletionReceiptRefV3, OutputRootV3, PartCodecV3, TaskEnvelopeV3};
+use axon_scan_task::v3::{
+    CompletionReceiptRefV3, OutputRootV3, PartCodecV3, PartEntryV3, TaskEnvelopeV3,
+};
 
 use super::encoder::ReadyPart;
 use super::{PartWriter, WriteFuture};
@@ -61,5 +63,14 @@ impl PartInspector for ParquetPartInspector {
         }
         // Footer only, borrowed: cheap enough for acceptance to inspect every part.
         super::inspect::inspect_part(bytes).map(|schema| schema.fingerprint)
+    }
+
+    /// The footer's rows must be the manifest entry's (a part file always records its rows,
+    /// see `encoder::ROW_PLACEHOLDER`), and partition values must match partition columns.
+    fn inspect_entry(&self, entry: &PartEntryV3, bytes: &[u8]) -> Result<String, String> {
+        if entry.codec != PartCodecV3::Parquet {
+            return Err(format!("{:?} parts are not Parquet", entry.codec));
+        }
+        super::inspect::inspect_entry(entry, bytes).map(|schema| schema.fingerprint)
     }
 }

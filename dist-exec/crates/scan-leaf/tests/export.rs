@@ -11,7 +11,9 @@ use axon_object_commit::{CommitStore, MemoryCommitStore};
 use axon_scan_leaf::export::{
     decode_part, export_fingerprint, inspect_part, DEFAULT_PART_TARGET_BYTES_WORKER,
 };
-use axon_scan_leaf::{execute_scan_to_objects, ExportOptions, ExportOutcome, ManualClock};
+use axon_scan_leaf::{
+    execute_scan_to_objects, ExportOptions, ExportOutcome, ManualClock, MemoryRangeReader,
+};
 use axon_scan_task::v3::*;
 use axon_scan_task::*;
 use common::*;
@@ -372,7 +374,8 @@ fn the_shared_budget_and_open_partition_cap_flush_small_parts() {
     let m = &outcome.metrics;
     assert_eq!((m.sink_budget, m.part_target), (1 << 20, 512 << 10));
     assert!(entries.len() > 1, "{} parts", entries.len());
-    assert!(m.encoder.max_part_bytes <= m.part_target + (m.part_target / 4));
+    // `part_target_bytes` is advisory; the hard ceiling is min(2 x target, max_bytes, 256 MiB).
+    assert!(m.encoder.max_part_bytes <= m.max_part_bytes, "{m:?}");
     assert!(
         m.encoder.peak_held_bytes <= m.sink_budget + m.sink_budget / 16,
         "{m:?}"
@@ -518,4 +521,221 @@ fn an_empty_result_writes_a_receipt_without_parts() {
     assert_eq!(reference.totals.pages, 0);
     let (entries, batches) = read_back(&store, &reference);
     assert!(entries.is_empty() && batches.is_empty());
+}
+
+/// A one-file table of the given `(id, payload)` rows (`bucket = id % 7`), in row groups of
+/// 1,024 rows, without a deletion vector.
+fn rows_table(name: &str, rows: &[(i64, String)]) -> std::path::PathBuf {
+    use arrow_array::{Int64Array, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    let dir = scratch_dir(name);
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("bucket", DataType::Int64, true),
+        Field::new("payload", DataType::Utf8, true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+            Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0 % 7))),
+            Arc::new(StringArray::from_iter_values(rows.iter().map(|r| r.1.as_str()))),
+        ],
+    )
+    .unwrap();
+    let props = parquet::file::properties::WriterProperties::builder()
+        .set_max_row_group_row_count(Some(1024))
+        .build();
+    let file = dir.join("part-0.parquet");
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(std::fs::File::create(&file).unwrap(), schema, Some(props))
+            .unwrap();
+    writer.write(&batch).unwrap();
+    writer.close().unwrap();
+    let add = serde_json::json!({
+        "path": "part-0.parquet", "partitionValues": {},
+        "size": std::fs::metadata(&file).unwrap().len(), "modificationTime": 0, "dataChange": true,
+        "stats": serde_json::json!({"numRecords": rows.len()}).to_string()});
+    let delta_schema = serde_json::json!({"type": "struct", "fields": [
+        {"name": "id", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "bucket", "type": "long", "nullable": true, "metadata": {}},
+        {"name": "payload", "type": "string", "nullable": true, "metadata": {}}]});
+    write_log(&dir, &delta_schema, &[add]);
+    dir
+}
+
+#[test]
+fn partition_only_and_empty_projections_keep_their_rows() {
+    // Before the row placeholder, a part file with no column left recorded zero rows while the
+    // manifest claimed N.
+    let dir = generated_table("export-rows", 5_000);
+    let io = memory_reader(&dir);
+    let (task, kernel) = table_task(&dir, &["bucket"]);
+    let store = new_store();
+    let partitioning = PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Columns {
+            columns: vec!["bucket".into()],
+        },
+    };
+    let outcome = export(&envelope(v2(&task), sink(partitioning), "inv-1"), &io, &store);
+    let (entries, batches) = read_back(&store, &receipt(&outcome));
+    assert_eq!(entries.len(), 7);
+    // Duplicate-preserving: every row of every bucket comes back.
+    assert_same_rows(&batches, &kernel.rows);
+    assert_eq!(total_rows(&batches), 5_000 - 5);
+    for entry in &entries {
+        let bytes = store.peek(&entry.key).unwrap();
+        let schema = inspect_part(&bytes).unwrap();
+        assert_eq!(schema.rows, entry.rows, "the footer records the entry's rows");
+        let reader =
+            parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes.clone())
+                .unwrap();
+        let names: Vec<_> = reader.schema().fields().iter().map(|f| f.name().clone()).collect();
+        assert_eq!(names, ["_axon_rows"]);
+        // The inspector compares the footer with the manifest entry.
+        let mut wrong = entry.clone();
+        wrong.rows += 1;
+        assert!(axon_scan_leaf::export::inspect_entry(&wrong, &bytes).is_err());
+        assert!(axon_scan_leaf::export::inspect_entry(entry, &bytes).is_ok());
+    }
+
+    // Nothing projected, one partition: the rows still come back. (The kernel helper cannot
+    // scan an empty projection, so the task is the one above without columns.)
+    let mut task = task;
+    task.projection.clear();
+    let store = new_store();
+    let outcome = export(&envelope(v2(&task), sink(PartitioningSpecV3::single()), "inv-2"), &io, &store);
+    let (entries, batches) = read_back(&store, &receipt(&outcome));
+    assert_eq!(total_rows(&batches), 5_000 - 5);
+    assert_eq!(entries.iter().map(|e| e.rows).sum::<u64>(), 5_000 - 5);
+}
+
+#[test]
+fn sink_roots_with_reserved_segments_or_physical_overlap_are_refused() {
+    let dir = table_dir("table-with-dv-small");
+    let (task, _) = table_task(&dir, &["value"]);
+    let store = new_store();
+    for root in ["s3://exports/_control/", "s3://exports/out/_x/", "s3://exports/_y/z/"] {
+        let mut task = envelope(v2(&task), sink(PartitioningSpecV3::single()), "inv-1");
+        if let TaskKindV3::ScanToObjects { sink, .. } = &mut task.task {
+            sink.output_root = root.into();
+        }
+        let reader = memory_reader(&dir);
+        let e = error(&export(&task, &reader, &store));
+        assert_eq!(e.kind, LeafErrorKindV1::InvalidTask, "{root}");
+        assert!(e.message.contains("reserved"), "{root}: {e:?}");
+        assert!(reader.requests().is_empty() && store.keys().is_empty(), "{root}");
+    }
+    // `r2://` and `s3://` name the same bucket: an output under the table is refused even when
+    // the spellings differ (contract validation compares spellings only).
+    let mut scan = v2(&task);
+    scan.table.root_uri = "s3://tables/t/".into();
+    for file in &mut scan.files {
+        let name = file.path.rsplit('/').next().unwrap().to_string();
+        file.path = format!("s3://tables/t/{name}");
+        file.deletion_vector = None;
+    }
+    let mut task = envelope(scan, sink(PartitioningSpecV3::single()), "inv-1");
+    if let TaskKindV3::ScanToObjects { sink, .. } = &mut task.task {
+        sink.output_root = "r2://tables/t/out/".into();
+    }
+    task.validate().expect("the contract compares spellings");
+    let authorized = OutputRootV3::parse("r2://tables/").unwrap();
+    let outcome = futures::executor::block_on(execute_scan_to_objects(
+        &task,
+        &MemoryRangeReader::new(),
+        &store,
+        &authorized,
+        &ManualClock::new(NOW),
+        ExportOptions::default(),
+    ))
+    .unwrap();
+    let e = error(&outcome);
+    assert_eq!(e.kind, LeafErrorKindV1::InvalidTask);
+    assert!(e.message.contains("shares objects"), "{e:?}");
+}
+
+#[test]
+fn the_task_budget_is_reserved_before_every_allocation() {
+    // Variable-width rows (0..4,000 bytes) into 64 hash partitions.
+    let rows: Vec<(i64, String)> = (0..6_000i64)
+        .map(|i| (i, "w".repeat(((i * 7_919) % 4_000) as usize)))
+        .collect();
+    let dir = rows_table("export-budget-wide", &rows);
+    let io = memory_reader(&dir);
+    let (task, kernel) = table_task(&dir, &["id", "payload"]);
+    let hash = PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Hash {
+            hash: KeyHashV2::AxonKeyHashV1,
+            columns: vec!["id".into()],
+            num_partitions: 64,
+        },
+    };
+    let mut s = sink(hash);
+    s.limits.max_parts = 100_000;
+    for (budget, fits) in [(24u64 << 20, true), (8 << 20, true), (1 << 20, false)] {
+        let mut scan = v2(&task);
+        scan.limits.max_buffered_bytes = budget;
+        let store = new_store();
+        let outcome = export(&envelope(scan, s.clone(), "inv-1"), &io, &store);
+        let m = &outcome.metrics;
+        let peak = m.scan.as_ref().unwrap().peak_buffered_bytes;
+        assert!(peak <= budget, "budget {budget}: peak {peak} {m:?}");
+        assert!(m.encoder.peak_task_bytes <= budget, "{m:?}");
+        match &outcome.result.outcome {
+            Ok(TaskOutputV3::ObjectsWritten { receipt }) => {
+                assert!(fits, "budget {budget} unexpectedly fits");
+                let (_, batches) = read_back(&store, receipt);
+                assert_same_rows(&batches, &kernel.rows);
+            }
+            Ok(_) => unreachable!(),
+            Err(e) => {
+                assert!(!fits, "budget {budget}: {e:?}");
+                assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{e:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_hard_part_ceiling_splits_parts_or_fails_typed() {
+    let dir = generated_table("export-ceiling", 40_000);
+    let io = memory_reader(&dir);
+    let (task, kernel) = table_task(&dir, &["id", "bucket", "payload"]);
+    // A 64 KiB advisory target: the hard ceiling is 128 KiB and no part exceeds it.
+    let store = new_store();
+    let mut s = sink(PartitioningSpecV3::single());
+    s.part_target_bytes = 64 << 10;
+    let outcome = export(&envelope(v2(&task), s.clone(), "inv-1"), &io, &store);
+    let (entries, batches) = read_back(&store, &receipt(&outcome));
+    assert_same_rows(&batches, &kernel.rows);
+    let m = &outcome.metrics;
+    assert_eq!(m.max_part_bytes, 128 << 10);
+    assert!(entries.len() > 2);
+    assert!(entries.iter().all(|e| e.bytes <= 128 << 10), "{m:?}");
+
+    // A single row larger than the ceiling cannot be split: LimitExceeded, nothing committed.
+    // High-entropy text, so compression cannot shrink the row below the ceiling.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let noisy: String = (0..400 << 10)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            char::from(b'!' + (state % 90) as u8)
+        })
+        .collect();
+    let rows = vec![(1i64, "x".repeat(64)), (2, noisy), (3, "z".into())];
+    let dir = rows_table("export-ceiling-row", &rows);
+    let io = memory_reader(&dir);
+    let (task, _) = table_task(&dir, &["id", "payload"]);
+    let store = new_store();
+    let mut scan = v2(&task);
+    scan.limits.max_buffered_bytes = 16 << 20;
+    let e = error(&export(&envelope(scan, s, "inv-1"), &io, &store));
+    assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded);
+    assert!(e.message.contains("hard part ceiling"), "{e:?}");
+    assert!(!store.keys().iter().any(|k| k.ends_with("_receipt.json")));
 }

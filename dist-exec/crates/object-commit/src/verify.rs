@@ -24,6 +24,14 @@ pub const DEFAULT_MAX_PART_BYTES: u64 = 256 << 20;
 /// schema message). Format readers arrive with the sinks that write them.
 pub trait PartInspector: MaybeSendSync {
     fn schema_fingerprint(&self, codec: PartCodecV3, bytes: &[u8]) -> Result<String, String>;
+
+    /// Checks a part's bytes against its manifest entry beyond size and SHA-256 (for example
+    /// that the rows its footer records are the entry's `rows`) and returns its declared schema
+    /// fingerprint. Acceptance and consumers call this; the default checks nothing more than
+    /// [`Self::schema_fingerprint`].
+    fn inspect_entry(&self, entry: &PartEntryV3, bytes: &[u8]) -> Result<String, String> {
+        self.schema_fingerprint(entry.codec, bytes)
+    }
 }
 
 /// Why stored data was rejected.
@@ -337,7 +345,7 @@ pub(crate) async fn read_part<S: CommitStore + ?Sized>(
     };
     let bytes = fetch(store, retries, "part", &object, budget).await?;
     let actual = inspector
-        .schema_fingerprint(entry.codec, &bytes)
+        .inspect_entry(entry, &bytes)
         .map_err(|message| VerifyError::Uninspectable {
             key: entry.key.clone(),
             message,

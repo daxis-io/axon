@@ -77,6 +77,8 @@ fn field(out: &mut String, f: &Field) -> Result<()> {
 
 fn data_type(out: &mut String, t: &DataType) -> Result<()> {
     let simple = match t {
+        // Only the row placeholder of a part file without output columns has this type.
+        DataType::Null => "\"null\"",
         DataType::Boolean => "\"boolean\"",
         DataType::Int8 => "\"int8\"",
         DataType::Int16 => "\"int16\"",
