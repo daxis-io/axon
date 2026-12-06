@@ -39,3 +39,10 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 
 [patch.crates-io]
 delta_kernel = { path = "vendor/delta_kernel" }
+
+[profile.release-worker]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true

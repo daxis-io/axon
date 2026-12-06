@@ -1,0 +1,15 @@
+name = "axon-scan-leaf-worker"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+
+[build]
+command = "worker-build --profile release-worker --no-opt -- --locked"
+
+[vars]
+TABLE_URI_PREFIX = "s3://tables/"
+MAX_CONCURRENT_SCANS = "1"
+MAX_BUFFERED_BYTES = "16777216"
+
+[[r2_buckets]]
+binding = "TABLES"
+bucket_name = "tables"
