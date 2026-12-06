@@ -109,7 +109,7 @@ pub fn agg_state_spec(scan: &ScanTaskV2) -> Result<AggStateSpecV3> {
             .field_with_name(&name)
             .map_err(|_| LeafError::invalid(format!("column {name} is not in the scan")))?;
         // A column only COUNT reads may be of any type (a list, map or struct): its values never
-        // reach the exchange, so it is fingerprinted by its canonical type text.
+        // reach the exchange, so it is fingerprinted by the SHA-256 of its canonical type text.
         let count_only = !aggregate.group_by.contains(&name)
             && aggregate
                 .aggs
@@ -117,8 +117,11 @@ pub fn agg_state_spec(scan: &ScanTaskV2) -> Result<AggStateSpecV3> {
                 .all(|a| a.column.as_ref() != Some(&name) || a.func == AggFuncV2::Count);
         let data_type = match input_type(field.data_type()) {
             Ok(t) => t,
+            // Fixed-size whatever the type's width (a struct of hundreds of children).
             Err(_) if count_only => AggInputTypeV3::CountOnly {
-                canonical_type: super::canonical_type(field.data_type())?,
+                canonical_type_sha256: super::schema::sha256_hex(
+                    super::canonical_type(field.data_type())?.as_bytes(),
+                ),
             },
             Err(e) => return Err(e),
         };

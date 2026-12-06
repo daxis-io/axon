@@ -1850,3 +1850,85 @@ async fn only_the_creator_of_the_execution_fences_or_cancels() {
     .await;
     assert_eq!(rows(&[batch]), rows(&expected));
 }
+
+/// `k` long, `s` a struct of 100 nullable long children (its canonical type text is about 4.7
+/// KB): rows `(1, NULL)` and `(1, {...})`.
+fn wide_struct_table() -> (tempfile::TempDir, String) {
+    use arrow_array::builder::{Int64Builder, StructBuilder};
+    let children: Vec<Field> = (0..100)
+        .map(|i| Field::new(format!("c{i:03}"), DataType::Int64, true))
+        .collect();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("k", DataType::Int64, true),
+        Field::new("s", DataType::Struct(children.clone().into()), true),
+    ]));
+    let mut builder = StructBuilder::from_fields(children, 2);
+    for valid in [false, true] {
+        for i in 0..100 {
+            let child = builder.field_builder::<Int64Builder>(i).unwrap();
+            if valid {
+                child.append_value(i as i64);
+            } else {
+                child.append_null();
+            }
+        }
+        builder.append(valid);
+    }
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(vec![1i64, 1])),
+            Arc::new(builder.finish()),
+        ],
+    )
+    .unwrap();
+    let fields: Vec<Value> = (0..100)
+        .map(|i| json!({"name": format!("c{i:03}"), "type": "long", "nullable": true, "metadata": {}}))
+        .collect();
+    let delta_schema = json!({"type":"struct","fields":[
+        {"name":"k","type":"long","nullable":true,"metadata":{}},
+        {"name":"s","type":{"type":"struct","fields":fields},"nullable":true,"metadata":{}}]});
+    write_table(&[batch], delta_schema, 1024, None)
+}
+
+/// COUNT of a column of any version 2 type crosses the exchange however wide its type: a
+/// count-only column is fingerprinted by the SHA-256 of its canonical type text.
+#[tokio::test(flavor = "multi_thread")]
+async fn count_of_a_wide_struct_column_crosses_the_exchange() {
+    let (_dir, uri) = wide_struct_table();
+    for (grouped, sql) in [
+        (false, "SELECT COUNT(s) AS c FROM t"),
+        (true, "SELECT k, COUNT(s) AS c FROM t GROUP BY k"),
+    ] {
+        let expected = oracle(&uri, sql).await;
+        let one = if grouped { vec!["1", "1"] } else { vec!["1"] };
+        assert_eq!(
+            rows(&expected),
+            vec![one.iter().map(|s| s.to_string()).collect::<Vec<_>>()],
+            "one NULL row and one non-NULL row count 1"
+        );
+        let aggregate = spec(
+            if grouped { &["k"] } else { &[] },
+            &[(AggFuncV2::Count, Some("s"), "c")],
+        );
+        let out = output();
+        let got = reduce(
+            &uri,
+            request(
+                &format!("wide-{grouped}"),
+                &["k", "s"],
+                aggregate,
+                1000,
+                1000,
+                1,
+            ),
+            ReduceSpec::new(format!("{AUTHORIZED}wide/"), 2),
+            ReduceOptions::default(),
+            &out,
+        )
+        .await
+        .unwrap();
+        assert_eq!(types(&got.batch), types(&expected[0]), "{sql}");
+        assert_eq!(rows(&[got.batch]), rows(&expected), "{sql}");
+    }
+}

@@ -205,7 +205,7 @@ Immutable records are created idempotently: an identical existing record is acce
 
 `parts()` walks winners in plan order. For each winner it verifies the receipt against the sealed winner, then walks its pages from last to first, one page in memory at a time. It checks each page's size and SHA-256, identity, derived entry keys, codec, partitions and assignment. It also checks that sequences are dense and that checked totals add up.
 
-The cursor commits progress only after a step verifies, so it is cancellation-safe. Structural errors are sticky. `Ok(None)` means every receipt verified; output read before that is provisional.
+The cursor commits progress only after a step verifies, so it is cancellation-safe. `PartCursor::next_budgeted(reserve)` is `next` with a callback that receives every document it is about to read (a winner's receipt or a manifest page, with its declared size) before the read, so a consumer can reserve its memory first; an error from the callback is returned without reading or advancing. Structural errors are sticky. `Ok(None)` means every receipt verified; output read before that is provisional.
 
 `read_part` refuses a `VerifiedPart` bound to another input, seal or partition (`ForeignPart`). It reads within the part budget, then checks size, SHA-256 and the schema fingerprint the bytes declare, through a `PartInspector`; format inspectors come with the sinks in later pull requests. Every failure is a typed `VerifyError` (alias `ConsumeError`).
 

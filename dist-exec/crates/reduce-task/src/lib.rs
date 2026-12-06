@@ -39,6 +39,7 @@
 //!
 //! This crate is never linked into the Worker: reducers have native placement only, and a
 //! Worker answers a `RunPartition` task with a typed `UnsupportedFeature` error.
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -54,6 +55,7 @@ use axon_scan_reducer::{
     finalize_aggregates_v2, group_state_bytes, PartitionMetrics, PartitionReducer, ReduceError,
     ReducerLimits,
 };
+use axon_scan_task::key_hash::cmp_canonical_keys;
 use axon_scan_task::v3::agg_state::AggStatePartDecoder;
 use axon_scan_task::v3::{
     AggStateSpecV3, CompletionReceiptRefV3, FinalAggregateLimitsV3, OperatorSpecV3, OutputKindV3,
@@ -313,6 +315,99 @@ const LEDGER_ENTRY_BYTES: u64 = 64;
 /// Decoding a state line allocates at most this many times its length (decoded scalars and
 /// their vectors, with capacity growth); reserved before the line is decoded.
 pub const LINE_DECODE_FACTOR: u64 = 3;
+/// Reading a protocol document (the input's seal, a winner's receipt, a manifest page) holds at
+/// most this many times its declared size: its bytes and the decoded document. Reserved before
+/// the document is read.
+pub const DOCUMENT_DECODE_FACTOR: u64 = 3;
+
+/// What the reducer accounts as held, against `limits.max_buffered_bytes` (see [`Held::total`]).
+#[derive(Debug, Default, Clone, Copy)]
+struct Held {
+    /// Merged state, in `group_state_bytes` units.
+    state: u64,
+    /// The input ledger's retained keys.
+    ledger: u64,
+    /// The open input's seal, the current winner's receipt and manifest page: declared sizes.
+    seal: u64,
+    receipt: u64,
+    page: u64,
+    /// The input part being read.
+    part: u64,
+    /// The decoded chunk, plus a line about to be decoded at [`LINE_DECODE_FACTOR`] times its
+    /// length.
+    chunk: u64,
+}
+
+impl Held {
+    /// Twice the merged state (a merge stages copies of the groups it touches, and finalization
+    /// builds the batch next to the groups), the ledger, [`DOCUMENT_DECODE_FACTOR`] times each
+    /// document held, the input part, and twice the decoded chunk (the chunk and the state it
+    /// adds when merged).
+    fn total(&self) -> u64 {
+        self.state
+            .saturating_mul(2)
+            .saturating_add(self.ledger)
+            .saturating_add(
+                self.seal
+                    .saturating_add(self.receipt)
+                    .saturating_add(self.page)
+                    .saturating_mul(DOCUMENT_DECODE_FACTOR),
+            )
+            .saturating_add(self.part)
+            .saturating_add(self.chunk.saturating_mul(2))
+    }
+}
+
+/// Refuses, with a typed `LimitExceeded`, a step that would take [`Held::total`] past
+/// `limits.max_buffered_bytes`, and records the peak when it fits.
+fn charge(
+    limits: &FinalAggregateLimitsV3,
+    held: &Held,
+    what: &str,
+    metrics: &mut ReduceMetrics,
+) -> Result<(), LeafError> {
+    let total = held.total();
+    if total > limits.max_buffered_bytes {
+        return Err(error(
+            LeafErrorKindV1::LimitExceeded,
+            format!(
+                "{what} needs {total} accounted bytes ({held:?}), over max_buffered_bytes {}",
+                limits.max_buffered_bytes
+            ),
+        ));
+    }
+    metrics.peak_buffered_bytes = metrics.peak_buffered_bytes.max(total);
+    Ok(())
+}
+
+/// The bytes a retained key tuple is charged: its vector and every scalar with its text.
+fn key_bytes(keys: &[axon_scan_task::ScalarV1]) -> u64 {
+    use axon_scan_task::ScalarV1;
+    24 + keys
+        .iter()
+        .map(|k| {
+            40 + match k {
+                ScalarV1::Utf8(s) | ScalarV1::Binary(s) => s.len() as u64,
+                ScalarV1::Decimal128 { value, .. } => value.len() as u64,
+                ScalarV1::TimestampMicros { tz: Some(tz), .. } => tz.len() as u64,
+                _ => 0,
+            }
+        })
+        .sum::<u64>()
+}
+
+/// The key order of one input task's parts of this partition: the codec's strictly ascending
+/// key order holds **across** a task's parts in sequence order, so no group can appear in two
+/// parts of one task (two parts each counting the same group once would merge to twice its
+/// count). The cursor yields a task's parts page by page, last page first, so each part's first
+/// and last keys are kept by sequence and checked against its neighbours as it arrives.
+#[derive(Default)]
+struct TaskOrder {
+    task: Option<(String, String)>,
+    parts: BTreeMap<u64, (Vec<axon_scan_task::ScalarV1>, Vec<axon_scan_task::ScalarV1>)>,
+    /// The ledger bytes charged for the keys kept here.
+    bytes: u64,
+}
 
 struct Reducer<'a> {
     task: &'a TaskEnvelopeV3,
@@ -416,7 +511,15 @@ impl Reducer<'_> {
         // Finalizing builds the batch next to the groups (at most their state); the ledger is
         // released once every input is merged.
         drop(ledger);
-        self.charge(&limits, peak_state_bytes, 0, 0, 0, "finalizing", metrics)?;
+        charge(
+            &limits,
+            &Held {
+                state: peak_state_bytes,
+                ..Held::default()
+            },
+            "finalizing",
+            metrics,
+        )?;
         let (batch, _) = reducer
             .finalize(input_schema(spec), &spec.aggregate)
             .map_err(reduce_error)?;
@@ -443,6 +546,15 @@ impl Reducer<'_> {
         metrics: &mut ReduceMetrics,
     ) -> Result<(), LeafError> {
         let id = &self.task.identity;
+        let mut held = Held {
+            state: reducer.metrics().peak_state_bytes,
+            ledger: ledger.bytes,
+            // The seal (every winner, up to the document ceiling) is read and decoded when the
+            // input opens: reserved from its declared size before it is fetched.
+            seal: input.seal.bytes,
+            ..Held::default()
+        };
+        charge(limits, &held, "opening the sealed input", metrics)?;
         let sealed = SealedInput::open_with(
             self.store,
             input,
@@ -482,15 +594,49 @@ impl Reducer<'_> {
         }
         let inspector = AggStatePartInspector;
         let mut cursor = sealed.parts();
+        let mut order = TaskOrder::default();
         loop {
             self.check_deadline()?;
-            let Some(part) = cursor.next().await.map_err(consume_error)? else {
+            held.state = reducer.metrics().peak_state_bytes;
+            held.ledger = ledger.bytes;
+            held.part = 0;
+            held.chunk = 0;
+            // Every receipt and manifest page is reserved from its declared size before it is
+            // read; a page's entries stay buffered until they are yielded.
+            let next = cursor
+                .next_budgeted(|what, object| {
+                    match what {
+                        "receipt" => {
+                            held.receipt = object.bytes;
+                            held.page = 0;
+                        }
+                        _ => held.page = object.bytes,
+                    }
+                    charge(limits, &held, &format!("reading a {what}"), metrics).map_err(|_| {
+                        ConsumeError::TooLarge {
+                            what,
+                            key: object.key.clone(),
+                            limit: limits.max_buffered_bytes,
+                            size: held.total(),
+                        }
+                    })
+                })
+                .await
+                .map_err(consume_error)?;
+            let Some(part) = next else {
                 break;
             };
             let entry = part.entry();
-            let mut state = reducer.metrics().peak_state_bytes;
-            // The ledger's new keys are charged before they are held.
             let task_key = (input.stage_id.clone(), part.task_id().to_string());
+            if order.task.as_ref() != Some(&task_key) {
+                // A winner's parts come together: the previous task is complete.
+                ledger.bytes = ledger.bytes.saturating_sub(order.bytes);
+                order = TaskOrder {
+                    task: Some(task_key.clone()),
+                    ..TaskOrder::default()
+                };
+            }
+            // The ledger's new keys are charged before they are held.
             let new_task = !ledger.tasks.contains_key(&task_key);
             let grow = (entry.key.len() as u64 + LEDGER_ENTRY_BYTES).saturating_add(if new_task {
                 (task_key.0.len() + task_key.1.len()) as u64 + LEDGER_ENTRY_BYTES
@@ -498,15 +644,8 @@ impl Reducer<'_> {
                 0
             });
             ledger.bytes = ledger.bytes.saturating_add(grow);
-            self.charge(
-                limits,
-                state,
-                ledger.bytes,
-                0,
-                0,
-                "recording an input part",
-                metrics,
-            )?;
+            held.ledger = ledger.bytes;
+            charge(limits, &held, "recording an input part", metrics)?;
             if !ledger.parts.insert(entry.key.clone()) {
                 return Err(error(
                     LeafErrorKindV1::Corrupt,
@@ -524,16 +663,9 @@ impl Reducer<'_> {
                     ),
                 ));
             }
-            // The part's bytes are read next to the merged state; reserved before the read.
-            self.charge(
-                limits,
-                state,
-                ledger.bytes,
-                entry.bytes,
-                0,
-                "reading an input part",
-                metrics,
-            )?;
+            // The part's bytes are read next to everything held; reserved before the read.
+            held.part = entry.bytes;
+            charge(limits, &held, "reading an input part", metrics)?;
             let bytes = sealed
                 .read_part(&part, &inspector)
                 .await
@@ -541,114 +673,105 @@ impl Reducer<'_> {
             metrics.input_parts += 1;
             metrics.input_bytes += bytes.len() as u64;
             metrics.max_input_part_bytes = metrics.max_input_part_bytes.max(bytes.len() as u64);
-            let held = bytes.len() as u64;
-            let corrupt = |e: axon_scan_task::v3::AggStateError| {
+            held.part = bytes.len() as u64;
+            let corrupt = |reason: String| {
                 error(
                     LeafErrorKindV1::Corrupt,
-                    format!("input part {}: {e}", entry.key),
+                    format!("input part {}: {reason}", entry.key),
                 )
             };
             let mut decoder =
                 AggStatePartDecoder::new(&bytes, spec, reducer.partition(), num_partitions)
-                    .map_err(corrupt)?;
+                    .map_err(|e| corrupt(e.to_string()))?;
+            let sequence = entry.sequence;
+            let mut first_key: Option<Vec<axon_scan_task::ScalarV1>> = None;
             let mut chunk: Vec<GroupStateV2> = Vec::new();
             let mut chunk_bytes = 0u64;
             loop {
                 let Some(line) = decoder.next_line_len() else {
                     // Past the last line: the decoder checks the trailer's count.
-                    if decoder.next_group().map_err(corrupt)?.is_some() {
+                    if decoder
+                        .next_group()
+                        .map_err(|e| corrupt(e.to_string()))?
+                        .is_some()
+                    {
                         return Err(error(LeafErrorKindV1::Internal, "a line was not counted"));
                     }
                     break;
                 };
                 // What decoding the line allocates is reserved before it is decoded.
                 let reserve = line.saturating_mul(LINE_DECODE_FACTOR);
-                let fits = Self::accounted(
-                    state,
-                    ledger.bytes,
-                    held,
-                    chunk_bytes.saturating_add(reserve),
-                ) <= limits.max_buffered_bytes;
+                held.chunk = chunk_bytes.saturating_add(reserve);
+                let fits = held.total() <= limits.max_buffered_bytes;
                 if !chunk.is_empty() && (chunk.len() >= CHUNK_GROUPS || !fits) {
                     self.check_deadline()?;
                     reducer
                         .add_slice(std::mem::take(&mut chunk))
                         .map_err(reduce_error)?;
-                    state = reducer.metrics().peak_state_bytes;
+                    held.state = reducer.metrics().peak_state_bytes;
                     chunk_bytes = 0;
+                    held.chunk = reserve;
                 }
-                self.charge(
+                charge(
                     limits,
-                    state,
-                    ledger.bytes,
-                    held,
-                    chunk_bytes.saturating_add(reserve),
+                    &held,
                     &format!("decoding a {line}-byte state line"),
                     metrics,
                 )?;
                 let group = decoder
                     .next_group()
-                    .map_err(corrupt)?
+                    .map_err(|e| corrupt(e.to_string()))?
                     .ok_or_else(|| error(LeafErrorKindV1::Internal, "a counted line is missing"))?;
+                if first_key.is_none() {
+                    // The part's first key must follow the last key of the task's previous part
+                    // (by sequence), before any of this part is merged.
+                    let kept = key_bytes(&group.keys).saturating_add(LEDGER_ENTRY_BYTES);
+                    ledger.bytes = ledger.bytes.saturating_add(kept);
+                    order.bytes = order.bytes.saturating_add(kept);
+                    held.ledger = ledger.bytes;
+                    charge(limits, &held, "keeping a part's first key", metrics)?;
+                    if let Some((_, (_, previous_last))) = order.parts.range(..sequence).next_back()
+                    {
+                        if cmp_canonical_keys(previous_last, &group.keys) != Ordering::Less {
+                            return Err(corrupt(
+                                "its first group does not follow the last group of the task's \
+                                 previous part (keys must ascend across a task's parts)"
+                                    .into(),
+                            ));
+                        }
+                    }
+                    first_key = Some(group.keys.clone());
+                }
                 metrics.input_groups += 1;
                 chunk_bytes = chunk_bytes.saturating_add(group_state_bytes(&group));
-                self.charge(
-                    limits,
-                    state,
-                    ledger.bytes,
-                    held,
-                    chunk_bytes,
-                    "merging a group",
-                    metrics,
-                )?;
+                held.chunk = chunk_bytes;
+                charge(limits, &held, "merging a group", metrics)?;
                 chunk.push(group);
             }
+            // The part's last key must precede the first key of the task's next part.
+            let (Some(first), Some(last)) = (first_key, decoder.last_key()) else {
+                return Err(error(LeafErrorKindV1::Internal, "a part without groups"));
+            };
+            let kept = key_bytes(last);
+            ledger.bytes = ledger.bytes.saturating_add(kept);
+            order.bytes = order.bytes.saturating_add(kept);
+            held.ledger = ledger.bytes;
+            charge(limits, &held, "keeping a part's last key", metrics)?;
+            if let Some((_, (next_first, _))) = order.parts.range(sequence + 1..).next() {
+                if cmp_canonical_keys(last, next_first) != Ordering::Less {
+                    return Err(corrupt(
+                        "its last group does not precede the first group of the task's next \
+                         part (keys must ascend across a task's parts)"
+                            .into(),
+                    ));
+                }
+            }
+            order.parts.insert(sequence, (first, last.to_vec()));
             if !chunk.is_empty() {
                 reducer.add_slice(chunk).map_err(reduce_error)?;
             }
         }
-        Ok(())
-    }
-
-    /// What the reducer accounts as held: its merged state twice (a merge stages copies of the
-    /// groups it touches, and finalization builds the batch next to the groups), the input
-    /// ledger's keys, the input part being read, and its decoded chunk twice (the chunk and the
-    /// state it adds when merged; a line not yet decoded counts [`LINE_DECODE_FACTOR`] times its
-    /// length). States are in `group_state_bytes` units, the rest in bytes.
-    fn accounted(state: u64, ledger: u64, part: u64, chunk: u64) -> u64 {
-        state
-            .saturating_mul(2)
-            .saturating_add(ledger)
-            .saturating_add(part)
-            .saturating_add(chunk.saturating_mul(2))
-    }
-
-    /// Refuses, with a typed `LimitExceeded`, a step that would take [`Self::accounted`] past
-    /// `limits.max_buffered_bytes`, and records the peak when it fits.
-    #[allow(clippy::too_many_arguments)]
-    fn charge(
-        &self,
-        limits: &FinalAggregateLimitsV3,
-        state: u64,
-        ledger: u64,
-        part: u64,
-        chunk: u64,
-        what: &str,
-        metrics: &mut ReduceMetrics,
-    ) -> Result<(), LeafError> {
-        let total = Self::accounted(state, ledger, part, chunk);
-        if total > limits.max_buffered_bytes {
-            return Err(error(
-                LeafErrorKindV1::LimitExceeded,
-                format!(
-                    "{what} needs {total} accounted bytes (merged state {state} counted twice, \
-                     input ledger {ledger}, input part {part}, decoded chunk {chunk} counted \
-                     twice), over max_buffered_bytes {}",
-                    limits.max_buffered_bytes
-                ),
-            ));
-        }
-        metrics.peak_buffered_bytes = metrics.peak_buffered_bytes.max(total);
+        ledger.bytes = ledger.bytes.saturating_sub(order.bytes);
         Ok(())
     }
 

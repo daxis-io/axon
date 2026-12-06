@@ -54,8 +54,6 @@ pub const AGG_STATE_CODEC_V1: &str = "axon-agg-state-v1";
 pub const MAX_AGG_INPUT_FIELDS_V3: usize = 256;
 /// The longest timestamp zone name, in UTF-8 bytes.
 pub const MAX_TZ_BYTES_V3: usize = 64;
-/// The longest canonical type text of a [`AggInputTypeV3::CountOnly`] column, in UTF-8 bytes.
-pub const MAX_CANONICAL_TYPE_BYTES_V3: usize = 4096;
 
 /// One column an aggregate reads, with the Arrow type the leaf reads it as.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,26 +86,22 @@ pub enum AggInputTypeV3 {
         #[serde(deserialize_with = "Option::deserialize")]
         tz: Option<String>,
     },
-    /// A column only `COUNT(column)` reads, of any type (a list, map or struct): its values never
-    /// reach the exchange, only whether they are null. `canonical_type` is the export schema
-    /// text of its Arrow type (`axon_scan_leaf::export::canonical_type`), so the fingerprint
-    /// still covers it.
+    /// A column only `COUNT(column)` reads, of any type (a list, map or struct of any width): its
+    /// values never reach the exchange, only whether they are null. `canonical_type_sha256` is
+    /// the SHA-256 (64 lowercase hex digits) of the export schema text of its Arrow type
+    /// (`axon_scan_leaf::export::canonical_type`): fixed-size whatever the type, so the
+    /// fingerprint covers the type without a cap on its width.
     CountOnly {
-        canonical_type: String,
+        canonical_type_sha256: String,
     },
 }
 
 impl AggInputTypeV3 {
     fn validate(&self) -> Result<(), ValidationErrorV3> {
         match self {
-            AggInputTypeV3::CountOnly { canonical_type }
-                if canonical_type.is_empty()
-                    || canonical_type.len() > MAX_CANONICAL_TYPE_BYTES_V3 =>
-            {
-                Err(ValidationErrorV3::InvalidAggStateSpec(
-                    "a count-only column's canonical type must be 1..=4096 bytes",
-                ))
-            }
+            AggInputTypeV3::CountOnly {
+                canonical_type_sha256,
+            } => super::validate_digest("canonical_type_sha256", canonical_type_sha256),
             AggInputTypeV3::Decimal128 { precision, scale } => {
                 if !(1..=38).contains(precision) || *scale < 0 || *scale as u8 > *precision {
                     return Err(ValidationErrorV3::InvalidAggStateSpec(
@@ -245,7 +239,12 @@ impl AggStateSpecV3 {
                     return Err(format!("group key {name} is not a canonical float"));
                 }
             }
-            if !matches!(key, ScalarV1::Null) && !fits(t, key) {
+            if matches!(key, ScalarV1::Null) {
+                // A NULL key exists only for a nullable key column.
+                if !self.field(name).is_some_and(|f| f.nullable) {
+                    return Err(format!("group key {name} is NULL in a NOT NULL column"));
+                }
+            } else if !fits(t, key) {
                 return Err(format!("group key {name} does not fit {t:?}"));
             }
         }
@@ -668,6 +667,12 @@ impl<'a> AggStatePartDecoder<'a> {
     /// The part's group count (its trailer's, checked against its lines).
     pub fn groups(&self) -> u64 {
         self.groups
+    }
+
+    /// The keys of the last group decoded so far (the part's last key once every group is
+    /// decoded): a reader carries it across a task's parts, whose keys ascend across parts too.
+    pub fn last_key(&self) -> Option<&[ScalarV1]> {
+        self.previous.as_deref()
     }
 
     /// The byte length of the next group's line (without its newline), or `None` after the
