@@ -1,12 +1,15 @@
+import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 
-import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Page, type Response } from '@playwright/test';
 
+import type { BrowserWorkerCommand } from '../src/axon-browser-sdk.ts';
 import {
   buildPublicDeltaLogManifest,
   parsePublicObjectStorageTableRoot,
   publicObjectUrlForDeltaPath,
 } from '../src/services/object-storage.ts';
+import { authorizeDeploymentRequests, observeCrossOriginHeaders } from './deployment-access.ts';
 
 const liveTableUri = process.env.AXON_LIVE_PUBLIC_S3_TABLE_URI;
 const liveRegion = process.env.AXON_LIVE_PUBLIC_S3_REGION;
@@ -76,6 +79,8 @@ type ProjectedExecution = {
 type CapturedQueryEvidence = {
   metrics: LiveMetricsInput;
   ownedMemory: unknown;
+  snapshot_version: unknown;
+  table_uri: unknown;
   execution: unknown;
 };
 const currentMainBaseCommit = 'ee6a430afe99144c5e5780952b45a335d15e89c3';
@@ -737,6 +742,12 @@ test('public S3 evidence requires successful browser WASM execution without fall
     });
 
   expect(buildWithExecution(exampleExecution).execution).toEqual(exampleExecution);
+  expect(
+    buildWithExecution({
+      executed_on: 'browser_wasm',
+      fallback_event_observed: false,
+    }).execution,
+  ).toEqual(exampleExecution);
   expect(() => buildWithExecution({ ...exampleExecution, executed_on: 'native' })).toThrow(
     'browser_wasm',
   );
@@ -797,35 +808,43 @@ test('public S3 query evidence correlates the latest success without inheriting 
   const requestBMetrics = { context: { request_id: 'request-b' }, bytes_fetched: 2 };
   const requestBOwnedMemory = { context: { request_id: 'request-b' }, marker: 'b' };
 
-  expect(
-    correlateCapturedQueryEvidence([
-      { kind: 'range_read_metrics', value: requestAMetrics },
-      { kind: 'owned_memory_metrics', value: requestAOwnedMemory },
-      {
-        kind: 'success',
-        request_id: 'request-a',
-        executed_on: 'browser_wasm',
-        response_fallback_reason: null,
-      },
-      { kind: 'fallback', request_id: 'request-a' },
-      { kind: 'range_read_metrics', value: requestBMetrics },
-      { kind: 'owned_memory_metrics', value: requestBOwnedMemory },
-      {
-        kind: 'success',
-        request_id: 'request-b',
-        executed_on: 'browser_wasm',
-        response_fallback_reason: null,
-      },
-    ]),
-  ).toEqual({
+  const records = [
+    { kind: 'range_read_metrics', value: requestAMetrics },
+    { kind: 'owned_memory_metrics', value: requestAOwnedMemory },
+    {
+      kind: 'success',
+      request_id: 'request-a',
+      executed_on: 'browser_wasm',
+      response_fallback_reason: null,
+    },
+    { kind: 'fallback', request_id: 'request-a' },
+    { kind: 'range_read_metrics', value: requestBMetrics },
+    { kind: 'owned_memory_metrics', value: requestBOwnedMemory },
+    {
+      kind: 'success',
+      request_id: 'request-b',
+      snapshot_version: 10,
+      table_uri: pinnedFixtureProvenance.table_uri,
+      executed_on: 'browser_wasm',
+      response_fallback_reason: null,
+    },
+  ];
+  expect(correlateCapturedQueryEvidence(records)).toEqual({
     metrics: requestBMetrics,
     ownedMemory: requestBOwnedMemory,
+    snapshot_version: 10,
+    table_uri: pinnedFixtureProvenance.table_uri,
     execution: {
       executed_on: 'browser_wasm',
       fallback_event_observed: false,
       response_fallback_reason: null,
     },
   });
+  const withFallback = correlateCapturedQueryEvidence([
+    ...records,
+    { kind: 'fallback', request_id: 'request-b' },
+  ]);
+  expect(() => requireBrowserWasmExecution(withFallback?.execution)).toThrow(/no fallback event/);
 });
 
 test('public S3 live evidence requires finite nonnegative cache, readahead, and IPC metrics', () => {
@@ -894,6 +913,224 @@ test('public S3 live evidence rejects a cursor transport chunk peak above 1 MiB'
       cursor_peak_transport_chunk_bytes: browserSafeCursorTransportChunkBytes + 1,
     }),
   ).toThrow(/cursor_peak_transport_chunk_bytes.*1 MiB/i);
+});
+
+test('hosted public S3 checkpoint and range query', async ({
+  page,
+  baseURL,
+  request,
+}, testInfo) => {
+  testInfo.setTimeout(240_000);
+  const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
+  const commit = process.env.QUALIFIED_COMMIT;
+  const ciRunId = process.env.QUALIFIED_CI_RUN_ID;
+  if (!process.env.PLAYWRIGHT_BASE_URL || !baseURL || !bypass?.trim()) {
+    throw new Error('hosted public S3 smoke requires PLAYWRIGHT_BASE_URL and deployment bypass');
+  }
+  const deployment = new URL(baseURL);
+  if (deployment.protocol !== 'https:' || deployment.href !== `${deployment.origin}/`) {
+    throw new Error('PLAYWRIGHT_BASE_URL must be an HTTPS deployment origin');
+  }
+  if (!commit || !/^[0-9a-f]{40}$/.test(commit) || !ciRunId || !/^[1-9][0-9]*$/.test(ciRunId)) {
+    throw new Error('hosted public S3 smoke requires the qualified commit and CI run ID');
+  }
+  const { table_uri: tableUri, region } = pinnedFixtureProvenance;
+  if (liveTableUri !== tableUri || liveRegion !== region) {
+    throw new Error('hosted public S3 smoke requires the exact pinned fixture URI and region');
+  }
+  const root = parsePublicObjectStorageTableRoot({ provider: 's3', tableUri, region });
+  const inventory = await readFile(
+    new URL('../public/fixtures/s3-perf/s3-perf-object-sha256.txt', import.meta.url),
+    'utf8',
+  );
+  const sha256 = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
+  expect(sha256(inventory)).toBe(pinnedFixtureProvenance.object_checksums_sha256);
+  const objects = inventory
+    .trimEnd()
+    .split('\n')
+    .map((line) => {
+      const [digest, path] = line.split('  table/');
+      return { digest, path, url: publicObjectUrlForDeltaPath(root, path) };
+    });
+  const logs = objects.filter(({ path }) => path.startsWith('_delta_log/'));
+  const activeUrls = new Set(
+    objects.filter(({ path }) => !path.startsWith('_delta_log/')).map(({ url }) => url),
+  );
+  expect(logs).toHaveLength(13);
+  expect(activeUrls.size).toBe(pinnedFixtureProvenance.active_file_count);
+
+  const context = page.context();
+  const responses: Response[] = [];
+  const pageErrors: string[] = [];
+  const preCheckpointJson = new Set(
+    logs.filter(({ path }) => /^_delta_log\/0{19}[01]\.json$/.test(path)).map(({ url }) => url),
+  );
+  expect(preCheckpointJson.size).toBe(2);
+  let preCheckpointReads = 0;
+  context.on('request', (request) => {
+    if (request.method() === 'GET' && preCheckpointJson.has(request.url())) preCheckpointReads += 1;
+  });
+  const crossOriginHeaders = observeCrossOriginHeaders(context, deployment.origin);
+  context.on('response', (response) => responses.push(response));
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  const assertAuthorizedRequests = await authorizeDeploymentRequests(
+    context,
+    deployment.origin,
+    bypass,
+  );
+  await installQueryEvidenceCapture(page);
+  await connectPublicS3Table(page);
+  await selectPersistedPublicTable(page, 'table');
+  expect(new URL(page.url()).origin).toBe(deployment.origin);
+  const runtimeBuild = await page.evaluate(async () => {
+    const response = await fetch('/axon-runtime-build.json');
+    if (response.status !== 200) throw new Error('qualified runtime manifest unavailable');
+    return response.json();
+  });
+  expect(runtimeBuild).toMatchObject({
+    schema_version: 1,
+    tier: 'external-memory',
+    browser_external_memory: true,
+    source_commit: commit,
+    source_dirty: false,
+  });
+  expect(await page.evaluate(() => globalThis.crossOriginIsolated)).toBe(false);
+
+  const sql =
+    'SELECT COUNT(*) AS row_count, MIN(event_id) AS first_id, MAX(event_id) AS last_id, SUM(event_id - 20000000000) AS id_offset_sum FROM "table"';
+  await page.locator('.code-input').fill(sql);
+  const scanStart = responses.length;
+  await page.locator('.btn.primary', { hasText: 'Run' }).click();
+  await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, { timeout: 90_000 });
+  const rows = page.locator('table.grid tbody tr');
+  await expect(rows).toHaveCount(1);
+  const columns = page
+    .locator('table.grid th')
+    .filter({ hasText: /row_count|first_id|last_id|id_offset_sum/ });
+  await expect(columns).toContainText(['row_count', 'first_id', 'last_id', 'id_offset_sum']);
+  const result = (await rows.locator('td:not(.gutter-cell)').allTextContents()).map((cell) =>
+    cell.trim().replaceAll(',', ''),
+  );
+  expect(result).toEqual(['1048576', '20000000000', '20001048575', '549755289600']);
+  const resultDigest = sha256(result.join(','));
+  expect(resultDigest).toBe('2ba8cf341ff449c72530427c88fda79aa17e47fd51a958b296d549ef52e7fdc5');
+
+  const queryEvidence = await latestCapturedQueryEvidence(page);
+  expect(queryEvidence.snapshot_version).toBe(10);
+  expect(queryEvidence.table_uri).toBe(tableUri);
+  const execution =
+    await test.step('Require correlated browser WASM success without fallback', () =>
+      requireBrowserWasmExecution(queryEvidence.execution));
+  const scanDataRangeReads = requiredMetric(queryEvidence.metrics, 'scan_data_range_reads');
+  expect(scanDataRangeReads).toBeGreaterThan(0);
+
+  const checkpoint = '_delta_log/00000000000000000002.checkpoint.parquet';
+  const tail = Array.from(
+    { length: 8 },
+    (_, i) => `_delta_log/${String(i + 3).padStart(20, '0')}.json`,
+  );
+  const replayReads = [checkpoint, ...tail].map((path) => {
+    const url = publicObjectUrlForDeltaPath(root, path);
+    const response = responses.find(
+      (response) =>
+        response.url() === url &&
+        response.request().method() === 'GET' &&
+        (response.status() === 200 || (path === checkpoint && response.status() === 206)),
+    );
+    expect(response, `browser read ${path} from S3`).toBeTruthy();
+    return { path, status: response!.status() };
+  });
+  const activeRanges = responses.slice(scanStart).filter((response) => {
+    if (
+      !activeUrls.has(response.url()) ||
+      response.request().method() !== 'GET' ||
+      !response.request().headers().range?.startsWith('bytes=') ||
+      response.status() !== 206
+    ) {
+      return false;
+    }
+    const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers()['content-range'] ?? '');
+    if (!match) return false;
+    const [start, end, total] = match.slice(1).map(Number);
+    return Number.isSafeInteger(total) && start <= end && end < total && end - start + 1 < total;
+  });
+  expect(
+    activeRanges.length,
+    'at least one partial active Parquet 206 during the query',
+  ).toBeGreaterThan(0);
+  const assetPaths = responses
+    .filter(
+      (response) =>
+        new URL(response.url()).origin === deployment.origin && response.status() === 200,
+    )
+    .map((response) => new URL(response.url()).pathname);
+  const workerAsset = assetPaths.find((path) =>
+    /^\/assets\/sandbox-query-child-worker-[\w-]+\.js$/.test(path),
+  );
+  const wasmAsset = assetPaths.find((path) =>
+    /^\/assets\/axon_web_wasm_bg-[\w-]+\.wasm$/.test(path),
+  );
+  expect(workerAsset, 'loaded a built query child worker').toBeTruthy();
+  expect(wasmAsset, 'loaded a built WASM asset').toBeTruthy();
+
+  // This separate anonymous read verifies the full log bytes even if the resolver used ranges.
+  await Promise.all(
+    logs.map(async ({ path, url, digest }) => {
+      const response = await request.get(url, { maxRedirects: 0 });
+      expect(response.status(), path).toBe(200);
+      expect(sha256(await response.body()), path).toBe(digest);
+    }),
+  );
+  await expect
+    .poll(() => crossOriginHeaders().pending, 'terminal cross-origin header observations')
+    .toBe(0);
+  await page.close();
+  assertAuthorizedRequests();
+  const headerEvidence = crossOriginHeaders();
+  expect(
+    headerEvidence,
+    'all observed cross-origin requests had inspectable headers and no bypass',
+  ).toMatchObject({
+    pending: 0,
+    unavailable: 0,
+    with_bypass_header: 0,
+  });
+  expect(headerEvidence.checked).toBeGreaterThan(0);
+  expect(
+    preCheckpointReads,
+    'browser did not fetch the v0/v1 JSON commits before the v2 checkpoint',
+  ).toBe(0);
+  expect(pageErrors).toEqual([]);
+
+  const evidence = {
+    schema: 'axon.hosted-public-s3-query.v1',
+    deployment_url: deployment.origin,
+    qualified_commit: commit,
+    qualified_ci_run_id: ciRunId,
+    fixture: pinnedFixtureProvenance,
+    verified_log_objects: logs.length,
+    checkpoint_version: 2,
+    snapshot_version: queryEvidence.snapshot_version,
+    browser_replay_reads: replayReads,
+    browser_pre_checkpoint_json_reads: preCheckpointReads,
+    active_parquet_partial_206_responses: activeRanges.length,
+    sample_active_parquet_range: {
+      path: new URL(activeRanges[0].url()).pathname,
+      content_range: activeRanges[0].headers()['content-range'],
+    },
+    scan_data_range_reads: scanDataRangeReads,
+    page_errors: pageErrors.length,
+    cross_origin_headers: headerEvidence,
+    worker_asset: workerAsset,
+    wasm_asset: wasmAsset,
+    execution,
+    result,
+    result_sha256: resultDigest,
+  };
+  await writeFile(
+    testInfo.outputPath('hosted-public-s3-query-evidence.json'),
+    `${JSON.stringify(evidence, null, 2)}\n`,
+  );
 });
 
 test.describe('public S3 live smoke', () => {
@@ -1128,6 +1365,27 @@ async function installQueryEvidenceCapture(page: Page): Promise<void> {
 
     const OriginalWorker = window.Worker;
     class InstrumentedWorker extends OriginalWorker {
+      private readonly queries = new Map<
+        string,
+        Pick<CapturedQueryEvidence, 'table_uri' | 'snapshot_version'>
+      >();
+
+      override postMessage(
+        message: unknown,
+        options?: Transferable[] | StructuredSerializeOptions,
+      ): void {
+        const command = message as BrowserWorkerCommand | undefined;
+        if (command && typeof command === 'object' && 'sql' in command && command.sql?.query) {
+          const {
+            request_id,
+            query: { table_uri, snapshot_version },
+          } = command.sql;
+          this.queries.set(request_id, { table_uri, snapshot_version });
+        }
+        if (Array.isArray(options)) super.postMessage(message, options);
+        else super.postMessage(message, options);
+      }
+
       constructor(scriptURL: string | URL, options?: WorkerOptions) {
         super(scriptURL, options);
         this.addEventListener('message', (event: MessageEvent<unknown>) => {
@@ -1160,6 +1418,9 @@ async function installQueryEvidenceCapture(page: Page): Promise<void> {
             });
           }
           if ('success' in data && data.success && typeof data.success === 'object') {
+            const requestId = 'request_id' in data.success ? data.success.request_id : undefined;
+            const query = typeof requestId === 'string' ? this.queries.get(requestId) : undefined;
+            if (typeof requestId === 'string') this.queries.delete(requestId);
             const response =
               'response' in data.success &&
               data.success.response &&
@@ -1168,7 +1429,8 @@ async function installQueryEvidenceCapture(page: Page): Promise<void> {
                 : undefined;
             captured.push({
               kind: 'success',
-              request_id: 'request_id' in data.success ? data.success.request_id : undefined,
+              request_id: requestId,
+              ...query,
               executed_on: response && 'executed_on' in response ? response.executed_on : undefined,
               response_fallback_reason:
                 response && 'fallback_reason' in response
@@ -1261,6 +1523,8 @@ function correlateCapturedQueryEvidence(captured: unknown): CapturedQueryEvidenc
   return {
     metrics: metrics as LiveMetricsInput,
     ownedMemory,
+    snapshot_version: success.snapshot_version,
+    table_uri: success.table_uri,
     execution: {
       executed_on: success.executed_on,
       fallback_event_observed: records.some(
@@ -1283,7 +1547,7 @@ function buildPublicS3PerformanceEvidence(input: {
 }): PublicS3PerformanceEvidence {
   const metrics = projectLiveMetrics(input.metrics);
   const ownedMemory = projectOwnedMemory(input.ownedMemory);
-  const execution = projectExecution(input.execution);
+  const execution = requireBrowserWasmExecution(input.execution);
   const currentComparison = Object.fromEntries(
     comparisonMetricKeys.map((key) => [key, metrics[key]]),
   ) as Record<ComparisonMetricKey, number>;
@@ -1335,7 +1599,7 @@ function buildPublicS3RepeatEvidence(input: {
       scalar_result: run.scalar_result,
       metrics: projectLiveMetrics(run.metrics),
       owned_memory: projectOwnedMemory(run.ownedMemory),
-      execution: projectExecution(run.execution),
+      execution: requireBrowserWasmExecution(run.execution),
     })),
   };
   if (evidence.fixture_provenance) {
@@ -1471,7 +1735,7 @@ function projectOwnedMemory(input: unknown): ProjectedOwnedMemory {
   return { coordinator, datafusion };
 }
 
-function projectExecution(input: unknown): ProjectedExecution {
+function requireBrowserWasmExecution(input: unknown): ProjectedExecution {
   const execution = requiredObject(input, 'execution');
   if (execution.executed_on !== 'browser_wasm') {
     throw new Error("live public S3 evidence requires executed_on 'browser_wasm'");
