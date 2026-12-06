@@ -497,6 +497,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-object-commit"
+version = "0.1.0"
+dependencies = [
+ "axon-object-commit",
+ "axon-scan-task",
+ "bytes",
+ "futures",
+ "object_store",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "axon-scan-coordinator"
 version = "0.1.0"
 dependencies = [

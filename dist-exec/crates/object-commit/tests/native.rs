@@ -1,0 +1,137 @@
+//! The protocol suite against `object_store` backends (feature `native`).
+//!
+//! `InMemory` supports both conditional writes, so every scenario runs. `LocalFileSystem`
+//! supports `PutMode::Create` but not `PutMode::Update`: the probe must report compare-and-swap
+//! as unsupported (fail closed), the writer scenarios must pass, and the coordinator scenarios are
+//! skipped with that reason.
+use std::sync::Arc;
+
+use axon_object_commit::clock::{Clock, SystemClock};
+use axon_object_commit::conformance::{self, Env, Status};
+use axon_object_commit::native::ObjectStoreCommitStore;
+use axon_object_commit::probe::{probe, Outcome};
+use axon_object_commit::{CommitStore, ETag, ManualClock, PutIfMatch, StoreError};
+use axon_scan_task::v3::OutputRootV3;
+use bytes::Bytes;
+use object_store::local::LocalFileSystem;
+use object_store::memory::InMemory;
+
+async fn suite(store: &ObjectStoreCommitStore, cas: bool) -> Vec<conformance::Outcome> {
+    let clock = ManualClock::new(SystemClock.now_ms());
+    let env = Env {
+        store,
+        root: OutputRootV3::parse("s3://exchange/axon/").unwrap(),
+        clock: &clock,
+        store_clock: &SystemClock,
+        cas,
+    };
+    let outcomes = conformance::run_all(&env).await;
+    println!("{}:\n{}", store.backend(), conformance::render(&outcomes));
+    outcomes
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn object_store_in_memory_runs_the_whole_suite() {
+    let store = ObjectStoreCommitStore::new(Arc::new(InMemory::new()));
+    let report = probe(&store, "probe/", 8).await;
+    println!("{}", report.render());
+    assert!(report.supports_protocol(), "{}", report.render());
+    let outcomes = suite(&store, true).await;
+    assert_eq!(outcomes.len(), 11);
+    assert!(outcomes.iter().all(|o| o.status == Status::Passed));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_filesystem_is_create_only_and_the_coordinator_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ObjectStoreCommitStore::new(Arc::new(
+        LocalFileSystem::new_with_prefix(dir.path()).unwrap(),
+    ));
+    let report = probe(&store, "probe/", 8).await;
+    println!("{}", report.render());
+    assert!(report.create_only(), "{}", report.render());
+    assert!(!report.compare_and_swap());
+    for check in &report.checks {
+        match check.name {
+            "if_match_wrong_etag"
+            | "if_match_current_etag"
+            | "if_match_stale_etag"
+            | "if_match_missing_object"
+            | "if_match_race" => {
+                assert!(
+                    matches!(check.outcome, Outcome::Unsupported(_)),
+                    "{check:?}"
+                )
+            }
+            _ => assert_eq!(check.outcome, Outcome::Honoured, "{check:?}"),
+        }
+    }
+    // put_if_match is a typed refusal, never an unconditional write.
+    let error = store
+        .put_if_match("k", Bytes::from_static(b"x"), &ETag::new("\"e\""))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            StoreError::Unsupported {
+                op: "put_if_match",
+                ..
+            }
+        ),
+        "{error}"
+    );
+    assert!(store.get("k").await.unwrap().is_none());
+    let outcomes = suite(&store, false).await;
+    let passed = outcomes
+        .iter()
+        .filter(|o| o.status == Status::Passed)
+        .count();
+    let skipped = outcomes
+        .iter()
+        .filter(|o| matches!(&o.status, Status::Skipped(why) if why.contains("put_if_match")))
+        .count();
+    assert_eq!(
+        (passed, skipped),
+        (2, 9),
+        "{}",
+        conformance::render(&outcomes)
+    );
+}
+
+#[tokio::test]
+async fn in_memory_compare_and_swap_maps_to_put_mode_update() {
+    let store = ObjectStoreCommitStore::new(Arc::new(InMemory::new()));
+    store
+        .put_if_absent("a/b", Bytes::from_static(b"1"))
+        .await
+        .unwrap();
+    let current = store.get("a/b").await.unwrap().unwrap().etag;
+    let PutIfMatch::Updated(next) = store
+        .put_if_match("a/b", Bytes::from_static(b"2"), &current)
+        .await
+        .unwrap()
+    else {
+        panic!("CAS failed")
+    };
+    assert_ne!(next, current);
+    assert_eq!(
+        store
+            .put_if_match("a/b", Bytes::from_static(b"3"), &current)
+            .await
+            .unwrap(),
+        PutIfMatch::PreconditionFailed
+    );
+    assert_eq!(
+        store
+            .put_if_match("a/missing", Bytes::from_static(b"3"), &current)
+            .await
+            .unwrap(),
+        PutIfMatch::PreconditionFailed
+    );
+    let listed = store.list("a/").await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].last_modified_ms > 1_600_000_000_000);
+    store.delete("a/b").await.unwrap();
+    store.delete("a/b").await.unwrap();
+}

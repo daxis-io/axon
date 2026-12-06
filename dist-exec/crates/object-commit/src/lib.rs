@@ -1,0 +1,50 @@
+//! Exactly-once object commit for contract version 3.
+//!
+//! Workers and native executors write task output straight to object storage (R2, S3), and the
+//! coordinator decides which output is visible without ever handling rows. Exactly-once is a
+//! property of **acceptance**, not execution: any number of attempts and invocations may run
+//! and write, but each task accepts at most one invocation, a stage becomes readable only when
+//! its immutable seal names one winner for every planned task, and an execution publishes at
+//! most one result. The protocol needs two conditional writes and nothing else:
+//! `put_if_absent` (create-only) and `put_if_match` (ETag compare-and-swap). It never lists to
+//! decide visibility and never renames.
+//!
+//! - [`writer::AttemptWriter`]: create-only parts, paged manifest, one immutable receipt.
+//! - [`coordinator::Coordinator`]: fences, winners, seals and the execution state, all in the
+//!   store, so a restarted coordinator resumes from the store alone.
+//! - [`consumer::SealedInput`]: reads only sealed stages and verifies every receipt, page and
+//!   part (size, checksum, schema fingerprint, identity) before use.
+//! - [`gc::sweep_stage`]: deletes losing and superseded attempts after their lease and a grace
+//!   period, never winners, seals or records.
+//!
+//! The core is wasm32-clean: no Tokio, no `std::time` (time comes from an injected
+//! [`clock::Clock`]) and `?Send` futures on wasm32. Feature `native` adds an `object_store`
+//! backend and a wall clock; feature `conformance` exposes the backend-agnostic scenario suite.
+pub mod checksum;
+pub mod clock;
+pub mod consumer;
+pub mod coordinator;
+pub mod doc;
+pub mod faults;
+pub mod gc;
+pub mod memory;
+pub mod probe;
+pub mod store;
+pub mod writer;
+
+#[cfg(feature = "conformance")]
+pub mod conformance;
+#[cfg(feature = "native")]
+pub mod native;
+
+pub use clock::{Clock, ManualClock};
+pub use consumer::{ConsumeError, PartInspector, SealedInput, VerifiedPart};
+pub use coordinator::{Acceptance, AttemptGrant, CoordError, Coordinator, CoordinatorOptions};
+pub use faults::{Fault, FaultRule, FaultyStore, Op};
+pub use gc::{sweep_stage, GcError, GcOptions, GcReport};
+pub use memory::MemoryCommitStore;
+pub use store::{
+    CommitStore, ETag, ListedObject, MaybeSendSync, PutIfAbsent, PutIfMatch, StoreError,
+    StoreFuture, StoredObject,
+};
+pub use writer::{task_result, AttemptWriter, WriteError, WriterOptions};
