@@ -5,23 +5,37 @@ async () => {
     Array.from(new Uint8Array(buffer), (b) =>
       b.toString(16).padStart(2, "0"),
     ).join("");
-  window.newWorker = () => {
+  let generation = 0;
+  let busy = false;
+  function replaceWorker() {
+    generation++;
     window.worker?.terminate();
     window.worker = new Worker("/observe.js", { type: "module" });
-  };
+  }
   window.begin = (data) => {
+    if (busy) throw new Error("Driver already has an active query");
+    busy = true;
+    const owner = window.worker;
+    const workerGeneration = generation;
     const started = performance.now();
     window.result = new Promise((resolve) => {
       let reply, delivery;
+      const done = (value) => {
+        if (!busy || owner !== window.worker) return;
+        busy = false;
+        clearTimeout(timer);
+        owner.onmessage = owner.onerror = null;
+        if (value.unusable) replaceWorker();
+        resolve({ ...value, worker_generation: workerGeneration });
+      };
       const timer = setTimeout(
-        () => resolve({ error: "worker timeout" }),
+        () => done({ id: data.id, error: "worker timeout", unusable: true }),
         45000,
       );
-      worker.onerror = (e) => {
-        clearTimeout(timer);
-        resolve({ error: e.message });
+      owner.onerror = (e) => {
+        done({ id: data.id, error: e.message, unusable: true });
       };
-      worker.onmessage = ({ data }) => {
+      owner.onmessage = ({ data }) => {
         if (!data.observation) {
           reply = data;
           delivery = performance.now() - started;
@@ -37,16 +51,16 @@ async () => {
             parts.push(String.fromCharCode(...part.subarray(i, i + 32768)));
           }
         }
-        resolve({
+        done({
           ...rest,
           ...data.observation,
           delivery_ms: delivery,
           output: btoa(parts.join("")),
         });
       };
-      worker.postMessage({ ...data, module });
+      owner.postMessage({ ...data, module });
     });
   };
-  newWorker();
+  replaceWorker();
   return hex(await crypto.subtle.digest("SHA-256", bytes));
 };
