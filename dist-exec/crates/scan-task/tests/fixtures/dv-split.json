@@ -1,0 +1,55 @@
+{
+  "contract_version": 1,
+  "query_id": "q",
+  "task_id": "t",
+  "attempt": 0,
+  "table": {
+    "root_uri": "s3://bucket/table",
+    "snapshot_version": 4,
+    "column_mapping_mode": "None",
+    "reader_features": []
+  },
+  "physical_schema": {},
+  "logical_schema": {},
+  "physical_predicate": null,
+  "files": [
+    {
+      "path": "part.parquet",
+      "size": 100,
+      "modification_time": 1,
+      "num_records": 10,
+      "partition_values": {},
+      "deletion_vector": {
+        "storageType": "u",
+        "pathOrInlineDv": "ab^-aqEH.-t@S}K{vb[*k^",
+        "offset": 1,
+        "sizeInBytes": 20,
+        "cardinality": 2
+      },
+      "transform": null,
+      "row_groups": [
+        {
+          "index": 2,
+          "first_row_index": 20,
+          "num_rows": 10
+        },
+        {
+          "index": 4,
+          "first_row_index": 40,
+          "num_rows": 10
+        }
+      ]
+    }
+  ],
+  "projection": [
+    "x"
+  ],
+  "residual_filter": null,
+  "aggregate": null,
+  "limits": {
+    "max_buffered_bytes": 1024,
+    "max_groups": 10,
+    "max_output_bytes": 1024,
+    "deadline_ms": 1000
+  }
+}

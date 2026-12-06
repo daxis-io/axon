@@ -1,0 +1,37 @@
+[package]
+name = "axon-kernel-wasm-check"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+delta_kernel.workspace = true
+delta_kernel_default_engine = { workspace = true, optional = true }
+datafusion = { workspace = true, optional = true }
+arrow = { workspace = true, optional = true }
+arrow-arith = { workspace = true, optional = true }
+arrow-array = { workspace = true, optional = true }
+arrow-buffer = { workspace = true, optional = true }
+arrow-cast = { workspace = true, optional = true }
+arrow-csv = { workspace = true, optional = true }
+arrow-data = { workspace = true, optional = true }
+arrow-ipc = { workspace = true, optional = true }
+arrow-json = { workspace = true, optional = true }
+arrow-ord = { workspace = true, optional = true }
+arrow-row = { workspace = true, optional = true }
+arrow-schema = { workspace = true, optional = true }
+arrow-select = { workspace = true, optional = true }
+arrow-string = { workspace = true, optional = true }
+parquet = { workspace = true, optional = true }
+object_store = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+roaring = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+worker = { workspace = true, optional = true }
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+uuid.workspace = true
+getrandom.workspace = true
