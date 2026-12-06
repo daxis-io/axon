@@ -215,9 +215,21 @@ impl GroupReducerV2 {
     }
 
     /// Merges every group of `other`. Atomic: the whole merge is staged first, so on any error
-    /// the reducer is unchanged. `other`'s groups are staged in canonical key order, so which
-    /// error a failing merge reports never depends on hash order.
+    /// the reducer is unchanged.
+    ///
+    /// Error precedence is fixed. First, without allocating: the merged reducer holds at least
+    /// `other`'s groups and at least its distinct values, so `other.len() > max_groups` is
+    /// `GroupLimit` and then `other.distinct_values() > max_distinct_values` is
+    /// `DistinctLimit`, before `other` is collected or sorted. Then `other`'s groups are staged
+    /// in canonical key order and the first error in that order is returned, so it never
+    /// depends on hash order.
     pub fn merge(&mut self, other: Self) -> Result<(), ReduceError> {
+        if other.len() > self.max_groups {
+            return Err(ReduceError::GroupLimit);
+        }
+        if other.distinct_values > self.max_distinct_values {
+            return Err(ReduceError::DistinctLimit);
+        }
         let staged = self.stage(other.into_groups())?;
         self.commit(staged);
         Ok(())

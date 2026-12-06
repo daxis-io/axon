@@ -475,9 +475,15 @@ impl GroupReducer {
 
     /// Merges every group of `other`. Atomic: every merge is computed first (`other`'s keys are
     /// distinct, so each lands on a different held group or is new), then all are applied.
-    /// `other`'s groups are visited in canonical key order, so which error a failing merge
-    /// reports never depends on hash order.
+    ///
+    /// Error precedence is fixed. First, without allocating: the merged reducer holds at least
+    /// `other`'s groups, so `other.len() > limit` is `GroupLimit` before `other` is collected or
+    /// sorted. Then `other`'s groups are visited in canonical key order and the first error in
+    /// that order is returned, so it never depends on hash order.
     pub fn merge(&mut self, other: Self) -> Result<(), ReduceError> {
+        if other.len() > self.limit {
+            return Err(ReduceError::GroupLimit);
+        }
         let mut groups: Vec<GroupStateV1> = other.groups.into_values().collect();
         groups.sort_unstable_by(|a, b| cmp_canonical_keys(&a.keys, &b.keys));
         let mut updates = Vec::new();
