@@ -473,7 +473,11 @@ fn average_sum_and_count_must_agree() {
                 states: vec![AggStateV1::Avg { sum, count }],
             }],
         });
-        assert_eq!(result.validate().is_ok(), valid);
+        if valid {
+            assert_eq!(result.validate(), Ok(()));
+        } else {
+            assert_eq!(result.validate(), Err(ValidationError::InvalidAverageState));
+        }
     }
 }
 
@@ -535,13 +539,23 @@ fn task_validation_checks_each_file_and_deletion_vector_with_typed_errors() {
         size_in_bytes: 1,
         cardinality: 1,
     });
+    second.path = "second.parquet".into();
     t.files.push(second);
+    let error = t.validate().unwrap_err();
     assert!(matches!(
-        t.validate(),
-        Err(ValidationError::InvalidDeletionVectorLocation(
-            path, LocationError::Invalid(_)
-        )) if path == "a%3FvBn[lx{q8@P<9BNH/isA"
+        &error,
+        ValidationError::InvalidDeletionVectorLocation {
+            file,
+            dv,
+            error: LocationError::Invalid(_),
+        } if file == "second.parquet" && dv == "a%3FvBn[lx{q8@P<9BNH/isA"
     ));
+    // The message names both the vector and the data file it belongs to.
+    let message = error.to_string();
+    assert!(
+        message.contains("a%3FvBn[lx{q8@P<9BNH/isA") && message.contains("second.parquet"),
+        "{message}"
+    );
 }
 
 #[test]

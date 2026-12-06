@@ -91,6 +91,11 @@ fn partition_values<'de, D: Deserializer<'de>>(
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileTaskV1 {
+    /// The data file's location. Coordinators emit its **canonical absolute URL**
+    /// (`ResolvedLocation::url` from [`location::TableRoot::resolve_file`]: the table root's
+    /// scheme and authority, then each once-decoded segment in canonical percent encoding).
+    /// `validate()` resolves it with the same rules, which also accept a path relative to the
+    /// table root.
     pub path: String,
     pub size: u64,
     pub modification_time: i64,
@@ -290,8 +295,14 @@ pub enum ValidationError {
     InvalidTableRoot(location::LocationError),
     #[error("invalid file location {0}: {1}")]
     InvalidFileLocation(String, location::LocationError),
-    #[error("invalid deletion vector location {0}: {1}")]
-    InvalidDeletionVectorLocation(String, location::LocationError),
+    #[error("invalid deletion vector location {dv} of file {file}: {error}")]
+    InvalidDeletionVectorLocation {
+        /// The data file's `FileTaskV1::path`.
+        file: String,
+        /// The descriptor's `path_or_inline_dv`.
+        dv: String,
+        error: location::LocationError,
+    },
     #[error("task has no files")]
     EmptyFiles,
     #[error("file {0} has no row groups")]
@@ -395,7 +406,11 @@ pub(crate) fn validate_files(
             .map_err(|error| ValidationError::InvalidFileLocation(file.path.clone(), error))?;
         if let Some(dv) = &file.deletion_vector {
             root.resolve_deletion_vector(dv).map_err(|error| {
-                ValidationError::InvalidDeletionVectorLocation(dv.path_or_inline_dv.clone(), error)
+                ValidationError::InvalidDeletionVectorLocation {
+                    file: file.path.clone(),
+                    dv: dv.path_or_inline_dv.clone(),
+                    error,
+                }
             })?;
         }
         if file.row_groups.is_empty() {

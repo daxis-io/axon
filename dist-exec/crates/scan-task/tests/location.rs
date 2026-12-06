@@ -352,6 +352,47 @@ fn single_slash_file_uris_and_scheme_detection() {
 }
 
 #[test]
+fn only_file_urls_drop_a_localhost_authority() {
+    // `file://localhost` is the empty file authority; for any other scheme `localhost` is a host.
+    let r = TableRoot::parse("hdfs://localhost/t").unwrap();
+    let resolved = r.resolve_file("x.parquet").unwrap();
+    assert_eq!(resolved.url, "hdfs://localhost/t/x.parquet");
+    assert_eq!(resolved.object_key, "t/x.parquet");
+    assert_eq!(
+        r.resolve_file("hdfs://localhost/t/x.parquet").unwrap().url,
+        "hdfs://localhost/t/x.parquet"
+    );
+    assert_eq!(
+        r.resolve_file("hdfs:///t/x.parquet"),
+        Err(LocationError::Invalid("invalid URL authority".into()))
+    );
+    assert_eq!(
+        TableRoot::parse("hdfs://LOCALHOST/t")
+            .unwrap()
+            .resolve_file("hdfs://localhost/t/x.parquet"),
+        Err(LocationError::CrossStore)
+    );
+}
+
+#[test]
+fn schemeless_double_slash_paths_are_relative_and_rejected() {
+    // No valid scheme, so these are relative paths, and every "://" leaves an empty segment.
+    let r = root();
+    for bad in [
+        "1x://bucket/tables/t1/a",
+        "a/b://c",
+        "://a",
+        "-s3://bucket/x",
+        "a b://c",
+    ] {
+        assert!(
+            matches!(r.resolve_file(bad), Err(LocationError::Invalid(_))),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
 fn rejects_control_characters_and_invalid_authorities() {
     for bad in [
         "s3://bucket?x/t",
