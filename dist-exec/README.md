@@ -75,9 +75,9 @@ Identifiers are 1–128 bytes. They obey the location segment rules (no `/`, `\`
 **Records.** These are coordinator-only:
 
 - `StagePlanV3`: the planned tasks (`PlannedTaskV3 { task_id, output_partition }`), the stage's output, schema, partitioning and sink caps.
-- `TaskFenceRecordV3`: the fence, a unique `grant_id`, the current and latest lease expiry, the execution's deadline, then a frozen `winner` or a `closed` closure (never both).
+- `TaskFenceRecordV3`: the fence, a unique `grant_id`, the current and latest lease expiry, the execution's deadline, then a frozen `winner` or a `closed` closure (never both). The closure is `Cancelled`, `DeadlineExceeded` or `ExecutionPublished`.
 - `StageSealV3`: one winner per planned task. Its closure tombstone `StageClosedV3` shares the seal's key, so a stage is sealed or closed, never both.
-- `ExecutionRecordV3`: the deadline, the registered stages (at most 256) and the state. The state is `Running`, `Published`, or `Cancelled` / `DeadlineExceeded` with `fenced`.
+- `ExecutionRecordV3`: the deadline, the registered stages (at most 256) and the state. The state is `Running`, `Published`, or `Cancelled` / `DeadlineExceeded` with `fenced`. `fenced: false` is the observable **closing** phase, `fenced: true` is closed.
 
 Every stored document type has a byte ceiling (`MAX_*_BYTES_V3`). Writers refuse to create a larger document, and readers bound the store read by it.
 
@@ -114,7 +114,7 @@ Each transition commits in one store operation on an object that closing fences 
 
 - At most one winner per task. A winner is frozen only after its receipt, page chain and every part are verified.
 - A seal is exactly the planned tasks' frozen winners. An existing seal is endorsed only if it equals the rebuilt one.
-- Nothing becomes visible after `cancel` or `expire_deadline` returns.
+- Closing is two-phase. The terminal decision (publish vs cancel vs deadline) is one atomic CAS. While closing, an in-flight accept or seal may land but can never be published, and later calls return each task's and stage's decided outcome. Once `cancel` or `expire_deadline` returns, nothing commits. Only a `Published` execution's seal is externally visible output.
 - Only a verified seal is published.
 - Deadlines are checked at each commit with a clock-skew allowance.
 - A lost acknowledgement is resolved by reading back, never by overwriting. A fence grant is claimed only if its own unique grant id landed.
