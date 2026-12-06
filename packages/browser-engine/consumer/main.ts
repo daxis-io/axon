@@ -1,0 +1,129 @@
+import {
+  AxonSdkError,
+  AxonWorkerError,
+  createAxonBrowserClient,
+  type BrowserHttpSnapshotDescriptor,
+  type BrowserWorkerEventEnvelope,
+  type QueryRequest,
+} from '@axon/browser-engine';
+import { tableFromIPC } from 'apache-arrow';
+import descriptor from './snapshot.json';
+
+const snapshot: BrowserHttpSnapshotDescriptor = {
+  ...descriptor,
+  partition_column_types: { event_date: 'string', region: 'string' },
+};
+const request: QueryRequest = {
+  table_uri: snapshot.table_uri,
+  snapshot_version: snapshot.snapshot_version,
+  preferred_target: 'browser_wasm',
+  sql: 'SELECT COUNT(*) AS row_count, MIN(event_id) AS first_id, MAX(event_id) AS last_id, SUM(event_id - 20000000000) AS id_offset_sum FROM "table"',
+};
+const assetManifest = new URL('./runtime/asset-manifest.json', location.href);
+const response = await fetch(assetManifest);
+if (!response.ok) throw new Error('SDK asset manifest not served');
+const { assets } = await response.json();
+const workerUrl = new URL(assets.coordinator.path, assetManifest);
+const events: BrowserWorkerEventEnvelope[] = [];
+const client = createAxonBrowserClient({ workerUrl, onEvent: (event) => events.push(event) });
+
+async function refusal(run: () => Promise<unknown>) {
+  try {
+    await run();
+  } catch (error) {
+    if (error instanceof AxonWorkerError) {
+      return { kind: error.name, requestId: error.requestId, ...error.queryError };
+    }
+    if (error instanceof AxonSdkError) return { kind: error.name, message: error.message };
+    throw error;
+  }
+  throw new Error('expected typed SDK refusal');
+}
+
+async function query(requestId: string) {
+  const outcome = await client.query('table', request, { requestId });
+  const { result } = outcome;
+  const table = tableFromIPC(result.bytes);
+  const columns = table.schema.fields.map(({ name }) => name);
+  const row = columns.map((name) => String(table.getChild(name)?.get(0)));
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(row.join(',')));
+  const ipcDigest = await crypto.subtle.digest('SHA-256', Uint8Array.from(result.bytes));
+  const hex = (buffer: ArrayBuffer) =>
+    Array.from(new Uint8Array(buffer), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return {
+    requestId: outcome.request_id,
+    executedOn: outcome.response.executed_on,
+    fallbackReason: outcome.fallbackReason ?? null,
+    scanDataRangeReads: outcome.response.metrics.scan_data_range_reads,
+    tableReuseCount: outcome.response.metrics.opened_table_reuse_count,
+    complete: outcome.rowLimit.complete,
+    row,
+    columns,
+    rowCount: table.numRows,
+    digest: hex(digest),
+    ipc: {
+      format: result.format,
+      contentType: result.content_type,
+      byteLength: result.byte_length,
+      decodedBytes: result.bytes.byteLength,
+      sha256: hex(ipcDigest),
+    },
+  };
+}
+
+Object.assign(window, {
+  proof: {
+    open: () => client.openDeltaTable('table', snapshot, { requestId: 'open-v10' }),
+    query,
+    capability: async () => {
+      await client.openDeltaTable('unsupported', {
+        ...snapshot,
+        browser_compatibility: { capabilities: { deletion_vectors: 'unsupported' } },
+        required_capabilities: { capabilities: { deletion_vectors: 'supported' } },
+      });
+      try {
+        return await refusal(() =>
+          client.query('unsupported', 'SELECT event_id FROM unsupported LIMIT 1', {
+            requestId: 'unsupported',
+          }),
+        );
+      } finally {
+        await client.dispose('unsupported');
+      }
+    },
+    wrongSnapshot: () =>
+      refusal(() =>
+        client.query('table', { ...request, snapshot_version: 9 }, { requestId: 'wrong-snapshot' }),
+      ),
+    invalidSql: () =>
+      refusal(() =>
+        client.query(
+          'table',
+          {
+            ...request,
+            sql: 'CREATE TABLE copied AS SELECT * FROM "table"',
+          },
+          { requestId: 'invalid-sql' },
+        ),
+      ),
+    dispose: () => client.dispose('table', { requestId: 'dispose-v10' }),
+    afterDispose: () =>
+      refusal(() => client.query('table', request, { requestId: 'after-dispose' })),
+    terminate: () => client.terminate(),
+    events: () => events,
+    absentAsset: async () => {
+      const missingClient = createAxonBrowserClient({
+        workerUrl: new URL(assets.coordinator.path, new URL('./missing/', assetManifest)),
+      });
+      try {
+        return await refusal(() =>
+          missingClient.openDeltaTable('table', snapshot, {
+            requestId: 'missing-wasm',
+          }),
+        );
+      } finally {
+        missingClient.terminate();
+      }
+    },
+  },
+});
