@@ -736,17 +736,153 @@ fn published_results_are_read_only_through_the_execution_record() {
                 .await,
             Err(VerifyError::SchemaMismatch { .. })
         ));
-        // A cancelled execution has no result, even with a stage sealed while closing.
-        let (clock2, store2) = mem();
-        setup(&store2, &root, &clock2, "e", &[("t", None)]).await;
-        coord(&store2, &root, &clock2, "x")
-            .cancel("e", "user")
+        // Published results also open with configured options (a larger part budget).
+        let wide = SealedInput::open_published_with(
+            &store,
+            &root,
+            "e",
+            plan_digest,
+            &fingerprint,
+            0,
+            &root,
+            ConsumerOptions {
+                max_part_bytes: 1 << 30,
+                retries: 1,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(wide.seal(), reader.seal());
+    });
+}
+
+#[test]
+fn a_stage_sealed_while_closing_is_never_a_published_result() {
+    // The seal passed its checks before the decision and lands while the cancel is closing (it
+    // waits before its tombstone write). The durable seal exists, but it is not a result.
+    let (clock, store) = mem();
+    let root = root();
+    let plan_digest = axon_object_commit::conformance::PLAN;
+    let fingerprint = axon_object_commit::conformance::schema("a");
+    block_on(async {
+        ready_to_seal(&store, &root, &clock).await;
+        let ps = Pause::new(&store, "put_if_absent", "_seal.json", 0);
+        let pc = Pause::new(&store, "put_if_absent", "_seal.json", 0);
+        let (sealed, c) = join(coord(&ps, &root, &clock, "s").seal_stage("e", "s"), async {
+            ps.gate.reached().await;
+            let (c, ()) = join(coord(&pc, &root, &clock, "c").cancel("e", "user"), async {
+                pc.gate.reached().await;
+                ps.gate.release();
+                settle().await;
+                pc.gate.release();
+            })
+            .await;
+            c
+        })
+        .await;
+        let seal = sealed.expect("the seal passed its checks before the decision");
+        assert!(matches!(
+            c.unwrap().state,
+            ExecutionStateV3::Cancelled { fenced: true, .. }
+        ));
+        let stored = store.peek(&seal.key).unwrap();
+        assert!(StageSealV3::from_json(std::str::from_utf8(&stored).unwrap()).is_ok());
+        let result =
+            SealedInput::open_published(&store, &root, "e", plan_digest, &fingerprint, 0, &root)
+                .await;
+        assert!(
+            matches!(result, Err(VerifyError::NotPublished(_))),
+            "{:?}",
+            result.err()
+        );
+    });
+}
+
+#[test]
+fn a_seal_rebuilt_after_cancel_and_past_the_deadline_settles_as_closed() {
+    // The seal read Running and is rebuilding; the cancel decides (before the deadline) and waits
+    // before fencing; then the clock passes the deadline. The seal must take the settled outcome,
+    // not report the deadline and leave the stage undecided.
+    let (clock, store) = mem();
+    let root = root();
+    block_on(async {
+        ready_to_seal(&store, &root, &clock).await;
+        let ps = Pause::new(&store, "get", "_stage.json", 0);
+        let pc = Pause::new(&store, "get", "_stage.json", 0);
+        let (sealed, c) = join(coord(&ps, &root, &clock, "s").seal_stage("e", "s"), async {
+            ps.gate.reached().await;
+            let (c, ()) = join(coord(&pc, &root, &clock, "c").cancel("e", "user"), async {
+                pc.gate.reached().await;
+                clock.set(DEADLINE + 1);
+                ps.gate.release();
+                settle().await;
+                pc.gate.release();
+            })
+            .await;
+            c
+        })
+        .await;
+        assert!(
+            matches!(sealed, Err(CoordError::StageClosed(ClosureV3::Cancelled))),
+            "{sealed:?}"
+        );
+        assert!(matches!(
+            c.unwrap().state,
+            ExecutionStateV3::Cancelled { fenced: true, .. }
+        ));
+        let key = root.stage_seal("e", "s").unwrap().object_key;
+        let outcome = store.peek(&key).expect("the stage outcome is durable");
+        assert_eq!(
+            StageClosedV3::from_json(std::str::from_utf8(&outcome).unwrap())
+                .unwrap()
+                .closure,
+            ClosureV3::Cancelled
+        );
+        let again = coord(&store, &root, &clock, "b").seal_stage("e", "s").await;
+        assert_eq!(again, sealed, "an identical retry gets the same outcome");
+    });
+}
+
+#[test]
+fn an_accept_verified_after_cancel_and_past_the_deadline_settles_as_closed() {
+    // The accept analogue (audited: accept re-reads the execution before its CAS step, where
+    // the deadline is checked).
+    let (clock, store) = mem();
+    let root = root();
+    block_on(async {
+        setup(&store, &root, &clock, "e", &[("t", None)]).await;
+        let c0 = coord(&store, &root, &clock, "setup2");
+        let t = c0
+            .begin_attempt("e", "s", "t")
+            .await
+            .unwrap()
+            .identity("inv");
+        let rt = write(&store, &root, &t, &[(0, "a", "t")]).await;
+        let pa = Pause::new(&store, "get", "_receipt.json", 0);
+        let pc = Pause::new(&store, "get", "_stage.json", 0);
+        let (a, c) = join(coord(&pa, &root, &clock, "a").accept(&t, &rt), async {
+            pa.gate.reached().await;
+            let (c, ()) = join(coord(&pc, &root, &clock, "c").cancel("e", "user"), async {
+                pc.gate.reached().await;
+                clock.set(DEADLINE + 1);
+                pa.gate.release();
+                settle().await;
+                pc.gate.release();
+            })
+            .await;
+            c
+        })
+        .await;
+        assert!(
+            matches!(a, Err(CoordError::TaskClosed(ClosureV3::Cancelled))),
+            "{a:?}"
+        );
+        assert!(c.is_ok());
+        let record = coord(&store, &root, &clock, "check")
+            .task_record("e", "s", "t")
             .await
             .unwrap();
-        assert!(matches!(
-            SealedInput::open_published(&store2, &root, "e", plan_digest, &fingerprint, 0, &root)
-                .await,
-            Err(VerifyError::NotPublished(_))
-        ));
+        assert_eq!(record.closed, Some(ClosureV3::Cancelled));
+        assert!(record.winner.is_none());
     });
 }
