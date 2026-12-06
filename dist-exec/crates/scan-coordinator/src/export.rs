@@ -239,7 +239,7 @@ impl ScanCoordinator {
         let schema_fingerprint = fingerprint.unwrap_or_default();
         let mut digest_input = Vec::new();
         for (what, bytes) in [
-            ("execution", plan.table_root.as_bytes().to_vec()),
+            ("table", plan.table_root.as_bytes().to_vec()),
             ("stage", spec.stage_id.as_bytes().to_vec()),
             ("snapshot", plan.snapshot_version.to_le_bytes().to_vec()),
         ] {
