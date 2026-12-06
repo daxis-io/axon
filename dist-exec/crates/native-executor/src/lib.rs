@@ -148,37 +148,9 @@ pub fn output_prefix_setting(
     }
 }
 
-/// The filesystem identity of a local root: its longest existing ancestor canonicalized
-/// (symlinks resolved), with the missing segments appended.
-fn local_identity(root: &TableRoot) -> Option<std::path::PathBuf> {
-    if !root.url().starts_with("file:") {
-        return None;
-    }
-    let path = std::path::PathBuf::from(format!("/{}", root.object_prefix()));
-    let mut existing = path.as_path();
-    let mut missing = Vec::new();
-    while !existing.exists() {
-        missing.push(existing.file_name()?.to_os_string());
-        existing = existing.parent()?;
-    }
-    let mut identity = existing.canonicalize().ok()?;
-    for segment in missing.iter().rev() {
-        identity.push(segment);
-    }
-    Some(identity)
-}
-
-/// True when two local (`file:///`) roots can name the same files: their filesystem identities
-/// nest, compared exactly and case-insensitively (default macOS and Windows volumes ignore case;
-/// on a case-sensitive volume this only refuses more). Local stores are trusted dev/test targets.
-pub fn local_roots_overlap(a: &TableRoot, b: &TableRoot) -> bool {
-    let (Some(a), Some(b)) = (local_identity(a), local_identity(b)) else {
-        return false;
-    };
-    let nested = |x: &std::path::Path, y: &std::path::Path| x.starts_with(y) || y.starts_with(x);
-    let lower = |p: &std::path::Path| std::path::PathBuf::from(p.to_string_lossy().to_lowercase());
-    nested(&a, &b) || nested(&lower(&a), &lower(&b))
-}
+/// True when two local (`file:///`) roots can name the same files, by filesystem identity
+/// (shared with the leaf's sink-root check).
+pub use axon_scan_leaf::local_roots_overlap;
 
 pub fn app(config: Arc<Config>) -> Router {
     Router::new()

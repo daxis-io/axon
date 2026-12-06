@@ -6,6 +6,7 @@ use std::path::Path;
 const WASM_REACHABLE: &[(&str, &str)] = &[
     ("agg.rs", include_str!("../src/agg.rs")),
     ("clock.rs", include_str!("../src/clock.rs")),
+    ("dictionary.rs", include_str!("../src/dictionary.rs")),
     ("dv.rs", include_str!("../src/dv.rs")),
     ("error.rs", include_str!("../src/error.rs")),
     ("exec.rs", include_str!("../src/exec.rs")),

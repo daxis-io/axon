@@ -33,14 +33,16 @@
 //! capacity of its output buffer. A part is one standalone Parquet file (one row group, plain
 //! encoding, 64 KiB Snappy pages, the Arrow schema and the export schema metadata embedded), with
 //! no Delta transaction and no global order.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, NullArray, RecordBatch, RecordBatchOptions, UInt32Array};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use axon_scan_task::key_hash::encode_key;
 use axon_scan_task::partition_of;
-use axon_scan_task::v3::{PartitionSchemeV3, PartitioningSpecV3};
+use axon_scan_task::v3::{
+    partition_values_json_len, PartitionSchemeV3, PartitioningSpecV3, MAX_PARTITION_VALUES_BYTES_V3,
+};
 use axon_scan_task::ScalarV1;
 use bytes::Bytes;
 use parquet::arrow::{encode_arrow_schema, ArrowWriter};
@@ -101,6 +103,15 @@ impl EncoderLimits {
     }
 }
 
+/// Charged for every array a partition group's `take` builds, beyond its rows' bytes: the
+/// array's own structures and each buffer's 64-byte allocation granule.
+pub const TAKE_ARRAY_BYTES: u64 = 512;
+/// Charged per leaf column of every open writer, beyond the memory the writer reports: the
+/// column writer's own state (level encoders, page and statistics builders). Measured on
+/// parquet 60 at about 4.6 KB a column after a first write, of which `memory_size` reports at
+/// most 256 bytes.
+pub const WRITER_COLUMN_BYTES: u64 = 4608;
+
 /// A finished part, ready to be written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReadyPart {
@@ -129,6 +140,8 @@ pub struct EncoderStats {
     pub ceiling_flushes: u64,
     /// The most writers open at once.
     pub peak_open_partitions: u64,
+    /// Oversized multi-row parts re-encoded as smaller parts.
+    pub split_parts: u64,
     /// The most the whole task held at a reservation that passed: bytes outside the encoder,
     /// the encoder's and the allocation being reserved. Never above `max_buffered_bytes`.
     pub peak_task_bytes: u64,
@@ -181,15 +194,25 @@ struct Open {
     partition: u32,
     writer: ArrowWriter<Vec<u8>>,
     rows: u64,
+    /// What the writer holds: its data (`data`) and its column writers' fixed state.
     held: u64,
+    /// The writer's reported memory and buffer capacity: about the part's size so far.
+    data: u64,
+    /// The column writers' state `memory_size` does not report ([`WRITER_COLUMN_BYTES`] a
+    /// leaf column).
+    overhead: u64,
+    /// The Arrow bytes of the rows written (what decoding the part back takes).
+    input: u64,
     /// Write sequence of the last write, for picking a writer to close.
     touched: u64,
 }
 
 impl Open {
+    /// Updates `data` and `held`; returns `data`.
     fn measure(&mut self) -> u64 {
-        self.held = (self.writer.memory_size() + self.writer.inner().capacity()) as u64;
-        self.held
+        self.data = (self.writer.memory_size() + self.writer.inner().capacity()) as u64;
+        self.held = self.data.saturating_add(self.overhead);
+        self.data
     }
 }
 
@@ -203,7 +226,13 @@ pub struct Encoder {
     limits: EncoderLimits,
     /// A generous bound on a part's footer: column chunk metadata plus the key-value metadata.
     footer_bytes: u64,
+    /// Arrays in a file row (nested children included): what one group's `take` builds.
+    file_arrays: u64,
+    /// The fixed state of one open writer ([`WRITER_COLUMN_BYTES`] a leaf column).
+    writer_bytes: u64,
     open: Vec<Open>,
+    /// Parts closed and not yet handed out (the halves of a re-encoded oversized part).
+    ready: VecDeque<ReadyPart>,
     index_bytes: u64,
     parts: u64,
     bytes: u64,
@@ -264,6 +293,17 @@ impl Encoder {
                 .map(|i| output.field(*i).clone())
                 .collect::<Vec<Field>>()
         }));
+        let file_arrays = file_schema
+            .fields()
+            .iter()
+            .map(|f| array_count(f.data_type()))
+            .sum();
+        let writer_bytes = file_schema
+            .fields()
+            .iter()
+            .map(|f| leaf_count(f.data_type()))
+            .sum::<u64>()
+            .saturating_mul(WRITER_COLUMN_BYTES);
         let partition_columns: Vec<String> = moved
             .iter()
             .map(|i| output.field(*i).name().clone())
@@ -321,7 +361,10 @@ impl Encoder {
             props,
             limits,
             footer_bytes,
+            file_arrays,
+            writer_bytes,
             open: Vec::new(),
+            ready: VecDeque::new(),
             index_bytes: 0,
             parts: 0,
             bytes: 0,
@@ -353,11 +396,12 @@ impl Encoder {
         self.limits.budget / 2
     }
 
-    /// Bytes held now: open writers plus the column-partition index.
+    /// Bytes held now: open writers, parts not yet handed out and the column-partition index.
     pub fn held(&self) -> u64 {
         self.open
             .iter()
             .map(|o| o.held)
+            .chain(self.ready.iter().map(|p| p.retained))
             .sum::<u64>()
             .saturating_add(self.index_bytes)
     }
@@ -391,62 +435,61 @@ impl Encoder {
             .max(1)
     }
 
-    /// Zero-copy slices of `rows` for routing, produced lazily, each about
-    /// [`Self::slice_cap`] bytes of Arrow memory at the batch's average row width. Pieces whose
-    /// actual width is larger are split again by [`Self::fit`] before they are encoded.
-    pub fn slices<'r>(&self, rows: &'r RecordBatch) -> impl Iterator<Item = RecordBatch> + 'r {
+    /// Rows per routing slice of `rows`: about [`Self::slice_cap`] bytes of Arrow memory at the
+    /// batch's average row width. Pieces whose actual width is larger are split again by
+    /// [`Self::fit`] before they are encoded.
+    pub fn slice_rows(&self, rows: &RecordBatch) -> usize {
         let n = rows.num_rows();
         let memory = slice_cost(rows).max(1);
         let cap = self.slice_cap();
-        let per_slice = if memory <= cap {
+        if memory <= cap {
             n.max(1)
         } else {
             ((n as u64).saturating_mul(cap) / memory).max(1) as usize
-        };
+        }
+    }
+
+    /// Zero-copy slices of `rows` for routing ([`Self::slice_rows`] each), produced lazily.
+    pub fn slices<'r>(&self, rows: &'r RecordBatch) -> impl Iterator<Item = RecordBatch> + 'r {
+        let n = rows.num_rows();
+        let per_slice = self.slice_rows(rows);
         (0..n)
             .step_by(per_slice)
             .map(move |start| rows.slice(start, per_slice.min(n - start)))
     }
 
-    /// Splits `piece` into zero-copy halves until each is at most [`Self::slice_cap`] bytes of
-    /// Arrow memory **by its own rows** (not the batch average), or a single row. Skewed widths
-    /// (adjacent wide rows) therefore never make a multi-row part pass the hard ceiling while
-    /// the rows are still at hand; only a single row and the footer over it fail.
-    pub fn fit(&self, piece: RecordBatch) -> Vec<RecordBatch> {
-        let cap = self.slice_cap();
-        let mut out = Vec::new();
-        let mut stack = vec![piece];
-        while let Some(piece) = stack.pop() {
-            let n = piece.num_rows();
-            if n > 1 && slice_cost(&piece) > cap {
-                let half = n / 2;
-                // Second half pushed first so pieces come out in row order.
-                stack.push(piece.slice(half, n - half));
-                stack.push(piece.slice(0, half));
-            } else if n > 0 {
-                out.push(piece);
-            }
+    /// Splits `piece` lazily into zero-copy halves until each is at most [`Self::slice_cap`]
+    /// bytes of Arrow memory **by its own rows** (not the batch average), or a single row, in
+    /// row order. Skewed widths (adjacent wide rows) therefore never make a multi-row part pass
+    /// the hard ceiling while the rows are still at hand. At most one pending half per level is
+    /// held, never every piece at once.
+    pub fn fit(&self, piece: RecordBatch) -> Fit {
+        Fit {
+            cap: self.slice_cap(),
+            stack: vec![piece],
         }
-        out
     }
 
-    /// Splits a bounded slice of `rows` (in output-schema order) into `(partition, file rows)`
-    /// pieces: ascending partition order for hash partitioning, first-seen order for column
-    /// partitioning. The copies routing makes (about the slice's size, plus four bytes a row for
-    /// the assignment) are reserved first against the task limit, with `outside` held elsewhere.
-    pub fn route(&mut self, rows: &RecordBatch, outside: u64) -> Result<Vec<(u32, RecordBatch)>> {
+    /// Routes a bounded slice of `rows` (in output-schema order) to partitions: ascending
+    /// partition order for hash partitioning, first-seen order for column partitioning. The
+    /// routing state (the assignment, the grouped row indices and one group header per row at
+    /// most) is reserved first against the task limit, with `outside` held elsewhere. Pieces are
+    /// materialized one group at a time by [`Routed::next`], each reserved before its `take`.
+    ///
+    /// Column partitioning refuses a row whose partition values cannot fit the protocol's
+    /// 1,024-byte encoding before cloning them (their string and binary bytes alone already
+    /// exceed it), and counts a new partition's exact encoding without building it.
+    pub fn route(&mut self, rows: &RecordBatch, outside: u64) -> Result<Routed> {
         let n = rows.num_rows();
+        let take_bytes = slice_cost(rows).saturating_add(self.file_arrays * TAKE_ARRAY_BYTES);
         if n == 0 {
-            return Ok(Vec::new());
+            return Ok(Routed::empty(self.file_rows(rows)?, take_bytes));
         }
         if matches!(self.router, Router::Single) {
             // A column projection of the batch: no copy.
-            return Ok(vec![(0, self.file_rows(rows)?)]);
+            return Ok(Routed::single(0, self.file_rows(rows)?, take_bytes));
         }
-        // Everything routing builds, reserved before any of it exists: the per-partition copies
-        // (`take`, about the slice), the assignment (4 bytes a row), the grouped row indices
-        // (4 bytes a row) and one group header per row at most.
-        let routing = slice_cost(rows).saturating_add(n as u64 * (4 + 4 + 32));
+        let routing = n as u64 * (4 + 4 + 32);
         self.reserve("routing a slice", outside, routing)?;
         let assignment: Vec<u32> = match &mut self.router {
             Router::Single => unreachable!("handled above"),
@@ -472,12 +515,21 @@ impl Encoder {
                 let mut out = Vec::with_capacity(n);
                 let mut encoded = Vec::new();
                 for row in 0..n {
+                    // The values' own bytes bound their JSON from below: refuse before cloning.
+                    if keys.value_bytes(row) > MAX_PARTITION_VALUES_BYTES_V3 as u64 {
+                        return Err(partition_values_too_large());
+                    }
                     let key = keys.key(row);
                     encoded.clear();
                     encode_key(&key, &mut encoded);
                     let ordinal = match ordinals.get(&encoded) {
                         Some(o) => *o,
                         None => {
+                            if partition_values_json_len(&key, MAX_PARTITION_VALUES_BYTES_V3)
+                                .is_none()
+                            {
+                                return Err(partition_values_too_large());
+                            }
                             let o = u32::try_from(values.len()).map_err(|_| {
                                 LeafError::limit("more than 2^32 column partitions")
                             })?;
@@ -491,11 +543,12 @@ impl Encoder {
                             }
                             let entry =
                                 PARTITION_INDEX_BYTES.saturating_add(encoded.len() as u64 * 2);
-                            // Open writers and the index (`held`) count too.
+                            // Open writers, ready parts and the index (`held`) count too.
                             let held = self
                                 .open
                                 .iter()
                                 .map(|o| o.held)
+                                .chain(self.ready.iter().map(|p| p.retained))
                                 .sum::<u64>()
                                 .saturating_add(self.index_bytes);
                             let total = outside
@@ -523,7 +576,7 @@ impl Encoder {
         self.note(routing);
         let first = assignment[0];
         if assignment.iter().all(|p| *p == first) {
-            return Ok(vec![(first, self.file_rows(rows)?)]);
+            return Ok(Routed::single(first, self.file_rows(rows)?, take_bytes));
         }
         let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
         let mut slot: HashMap<u32, usize> = HashMap::new();
@@ -534,18 +587,18 @@ impl Encoder {
             });
             groups[i].1.push(row as u32);
         }
+        drop(slot);
         drop(assignment);
         if matches!(self.router, Router::Hash { .. }) {
             groups.sort_by_key(|(p, _)| *p);
         }
-        let file = self.file_rows(rows)?;
-        groups
-            .into_iter()
-            .map(|(p, idx)| {
-                let idx = UInt32Array::from(idx);
-                Ok((p, arrow_select::take::take_record_batch(&file, &idx)?))
-            })
-            .collect()
+        Ok(Routed {
+            file: self.file_rows(rows)?,
+            single: None,
+            held: n as u64 * (4 + 32),
+            groups: groups.into(),
+            take_bytes,
+        })
     }
 
     fn file_rows(&self, rows: &RecordBatch) -> Result<RecordBatch> {
@@ -581,6 +634,9 @@ impl Encoder {
         piece: &RecordBatch,
         outside: u64,
     ) -> Result<Option<ReadyPart>> {
+        if let Some(part) = self.ready.pop_front() {
+            return Ok(Some(part));
+        }
         let position = self.open.iter().position(|o| o.partition == partition);
         if position.is_none() && self.open.len() >= self.limits.max_open_partitions {
             // Close the least recently written writer to open this partition.
@@ -594,15 +650,22 @@ impl Encoder {
             self.stats.open_partition_flushes += 1;
             return self.close(victim, outside).map(Some);
         }
+        // The piece's pages, and a new writer's fixed state when the partition has none open.
         let incoming = slice_cost(piece);
+        let opening = if position.is_none() {
+            self.writer_bytes
+        } else {
+            0
+        };
         // The hard part ceiling: this writer closes before the piece would take it past it.
         if let Some(i) = position {
             let o = &self.open[i];
-            if o.rows > 0 && o.held.saturating_add(incoming) > self.limits.max_part_bytes {
+            if o.rows > 0 && o.data.saturating_add(incoming) > self.limits.max_part_bytes {
                 self.stats.ceiling_flushes += 1;
                 return self.close(i, outside).map(Some);
             }
         }
+        let incoming = incoming.saturating_add(opening);
         let over_writers = self.held().saturating_add(incoming) > self.writer_budget();
         let over_task =
             outside.saturating_add(self.held()).saturating_add(incoming) > self.limits.task_limit;
@@ -656,7 +719,10 @@ impl Encoder {
                     partition,
                     writer,
                     rows: 0,
-                    held: 0,
+                    held: self.writer_bytes,
+                    data: 0,
+                    overhead: self.writer_bytes,
+                    input: 0,
                     touched: 0,
                 });
                 self.stats.peak_open_partitions =
@@ -668,17 +734,22 @@ impl Encoder {
         let o = &mut self.open[i];
         o.writer.write(piece)?;
         o.rows += piece.num_rows() as u64;
+        o.input = o.input.saturating_add(slice_cost(piece));
         o.touched = self.writes;
-        let held = o.measure();
+        let data = o.measure();
         self.note(0);
-        if held >= self.limits.part_target {
+        if data >= self.limits.part_target {
             return self.close(i, outside).map(Some);
         }
         Ok(None)
     }
 
-    /// Closes the open writer with the lowest partition, if any (call until `None`).
+    /// Hands out a part not yet handed out, else closes the open writer with the lowest
+    /// partition, if any (call until `None`).
     pub fn close_next(&mut self, outside: u64) -> Result<Option<ReadyPart>> {
+        if let Some(part) = self.ready.pop_front() {
+            return Ok(Some(part));
+        }
         let lowest = self
             .open
             .iter()
@@ -704,13 +775,23 @@ impl Encoder {
         // The writer is finished: take its buffer (`into_inner` would finish it again).
         let buffer = std::mem::take(open.writer.inner_mut());
         drop(open.writer);
-        let size = buffer.len() as u64;
         self.note(buffer.capacity() as u64);
+        if buffer.len() as u64 > self.limits.max_part_bytes && open.rows > 1 {
+            // Footer-dominated: every row fits but not all of them together. Split the part's
+            // rows (decoded back from it) in halves and encode each again.
+            return self.split(open.partition, open.rows, open.input, buffer, outside);
+        }
+        self.admit(open.partition, open.rows, buffer)
+    }
+
+    /// Counts a closed part against the sink's caps and makes it ready.
+    fn admit(&mut self, partition: u32, rows: u64, buffer: Vec<u8>) -> Result<ReadyPart> {
+        let size = buffer.len() as u64;
         if size > self.limits.max_part_bytes {
             return Err(LeafError::limit(format!(
-                "a part of {} rows encodes to {size} bytes, over the hard part ceiling {} \
+                "a part of {rows} rows encodes to {size} bytes, over the hard part ceiling {} \
                  (part_target_bytes is advisory; a single row and the footer must fit)",
-                open.rows, self.limits.max_part_bytes
+                self.limits.max_part_bytes
             )));
         }
         let parts = self.parts + 1;
@@ -732,12 +813,190 @@ impl Encoder {
         self.stats.max_part_bytes = self.stats.max_part_bytes.max(size);
         let retained = buffer.capacity() as u64;
         Ok(ReadyPart {
-            partition: open.partition,
-            partition_values: self.values(open.partition),
-            rows: open.rows,
+            partition,
+            partition_values: self.values(partition),
+            rows,
             bytes: Bytes::from(buffer),
             retained,
         })
+    }
+
+    /// Re-encodes an oversized multi-row part as parts of half its rows (recursively), in row
+    /// order: the first is returned, the rest wait in `ready`. What it holds at once (the
+    /// decoded rows, the oversized part, and the halves' writers and buffers) is reserved first.
+    fn split(
+        &mut self,
+        partition: u32,
+        rows: u64,
+        input: u64,
+        buffer: Vec<u8>,
+        outside: u64,
+    ) -> Result<ReadyPart> {
+        let size = buffer.len() as u64;
+        let need = input.saturating_add(size).saturating_mul(2);
+        self.reserve("splitting an oversized part", outside, need)?;
+        self.note(need);
+        self.stats.split_parts += 1;
+        let decoded = {
+            let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                Bytes::from(buffer),
+            )?
+            .with_batch_size(usize::try_from(rows).unwrap_or(usize::MAX))
+            .build()?;
+            let mut batches = reader.collect::<std::result::Result<Vec<_>, _>>()?;
+            match batches.len() {
+                1 => batches.pop().expect("one batch"),
+                _ => arrow_select::concat::concat_batches(&self.file_schema, &batches)?,
+            }
+        };
+        let mut done = Vec::new();
+        let mut stack = vec![decoded];
+        while let Some(rows) = stack.pop() {
+            let n = rows.num_rows();
+            let mut writer = ArrowWriter::try_new(
+                Vec::new(),
+                self.file_schema.clone(),
+                Some(self.props.clone()),
+            )?;
+            writer.write(&rows)?;
+            let buffer = writer.into_inner()?;
+            if buffer.len() as u64 > self.limits.max_part_bytes && n > 1 {
+                let half = n / 2;
+                // Second half pushed first so parts come out in row order.
+                stack.push(rows.slice(half, n - half));
+                stack.push(rows.slice(0, half));
+                continue;
+            }
+            done.push(self.admit(partition, n as u64, buffer)?);
+        }
+        let mut done = done.into_iter();
+        let first = done
+            .next()
+            .ok_or_else(|| LeafError::internal("an oversized part split into nothing"))?;
+        self.ready.extend(done);
+        Ok(first)
+    }
+}
+
+/// The routed pieces of one slice, materialized one partition group at a time.
+pub struct Routed {
+    file: RecordBatch,
+    /// The whole slice goes to this partition (no copy).
+    single: Option<u32>,
+    groups: VecDeque<(u32, Vec<u32>)>,
+    /// The most one group's `take` allocates: the slice's Arrow memory plus
+    /// [`TAKE_ARRAY_BYTES`] for every array it builds.
+    take_bytes: u64,
+    /// The routing state still held: the grouped row indices and their headers.
+    held: u64,
+}
+
+impl Routed {
+    fn empty(file: RecordBatch, take_bytes: u64) -> Self {
+        Self {
+            file,
+            single: None,
+            groups: VecDeque::new(),
+            take_bytes,
+            held: 0,
+        }
+    }
+
+    fn single(partition: u32, file: RecordBatch, take_bytes: u64) -> Self {
+        Self {
+            single: Some(partition),
+            ..Self::empty(file, take_bytes)
+        }
+    }
+
+    /// The routing state this holds until it is dropped.
+    pub fn held(&self) -> u64 {
+        self.held
+    }
+
+    /// The next `(partition, file rows)` piece: the slice itself when it goes to one
+    /// partition, else one group's `take`, reserved against the task limit (with `outside` and
+    /// the routing state) before it is built.
+    pub fn next(
+        &mut self,
+        encoder: &mut Encoder,
+        outside: u64,
+    ) -> Result<Option<(u32, RecordBatch)>> {
+        if let Some(partition) = self.single.take() {
+            return Ok(Some((partition, self.file.clone())));
+        }
+        let Some((partition, rows)) = self.groups.pop_front() else {
+            return Ok(None);
+        };
+        encoder.reserve(
+            "materializing a partition group",
+            outside.saturating_add(self.held),
+            self.take_bytes,
+        )?;
+        let indices = UInt32Array::from(rows);
+        let piece = arrow_select::take::take_record_batch(&self.file, &indices)?;
+        Ok(Some((partition, piece)))
+    }
+}
+
+/// Lazily splits a piece into zero-copy halves of at most a byte cap ([`Encoder::fit`]).
+pub struct Fit {
+    cap: u64,
+    stack: Vec<RecordBatch>,
+}
+
+impl Iterator for Fit {
+    type Item = RecordBatch;
+
+    fn next(&mut self) -> Option<RecordBatch> {
+        while let Some(piece) = self.stack.pop() {
+            let n = piece.num_rows();
+            if n > 1 && slice_cost(&piece) > self.cap {
+                let half = n / 2;
+                // Second half pushed first so pieces come out in row order.
+                self.stack.push(piece.slice(half, n - half));
+                self.stack.push(piece.slice(0, half));
+            } else if n > 0 {
+                return Some(piece);
+            }
+        }
+        None
+    }
+}
+
+fn partition_values_too_large() -> LeafError {
+    LeafError::limit(format!(
+        "a row's partition values encode to more than {MAX_PARTITION_VALUES_BYTES_V3} bytes (the \
+         manifest's limit)"
+    ))
+}
+
+/// The Parquet leaf columns an Arrow field of `data_type` is written as.
+fn leaf_count(data_type: &DataType) -> u64 {
+    match data_type {
+        DataType::Struct(fields) => fields.iter().map(|f| leaf_count(f.data_type())).sum(),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => leaf_count(f.data_type()),
+        _ => 1,
+    }
+}
+
+/// The arrays one array of `data_type` is built from (itself and its nested children).
+fn array_count(data_type: &DataType) -> u64 {
+    1 + match data_type {
+        DataType::Struct(fields) => fields.iter().map(|f| array_count(f.data_type())).sum(),
+        DataType::List(f)
+        | DataType::LargeList(f)
+        | DataType::ListView(f)
+        | DataType::LargeListView(f)
+        | DataType::FixedSizeList(f, _)
+        | DataType::Map(f, _) => array_count(f.data_type()),
+        DataType::Dictionary(_, value) => array_count(value),
+        _ => 0,
     }
 }
 
