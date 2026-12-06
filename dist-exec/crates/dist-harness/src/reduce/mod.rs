@@ -18,7 +18,8 @@
 //! [`run_reduce`] returns only the sealed reference ([`SealedReduce`]) and a [`ReduceSummary`];
 //! [`read_reduce`] reads the published result back, verifying every document and part. Any
 //! failure after the execution may have started cancels it, so a failed run publishes nothing.
-mod commit;
+// Shared with the join driver (`crate::join`), which registers and seals three stages.
+pub(crate) mod commit;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

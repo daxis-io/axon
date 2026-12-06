@@ -54,6 +54,7 @@
 
 mod export;
 mod footer;
+mod join;
 mod packing;
 mod protocol;
 mod reduce;
@@ -86,6 +87,12 @@ use axon_scan_task::location::{LocationError, ResolvedLocation, TableRoot};
 pub use axon_scan_task;
 pub use export::{
     EmptyExportTask, ExportPlan, ExportSpec, ExportTask, EMPTY_TASK_ID, EXPORT_STAGE_ID,
+};
+pub use join::{
+    plan_join, ExchangeStage, ExchangeTask, JoinPlan, JoinSpec, JoinTask, DEFAULT_JOIN_BATCH_ROWS,
+    DEFAULT_JOIN_BUFFERED_BYTES, DEFAULT_JOIN_BUILD_BYTES, DEFAULT_JOIN_OUTPUT_BYTES,
+    DEFAULT_JOIN_OUTPUT_ROWS, DEFAULT_JOIN_PART_BYTES, DEFAULT_JOIN_POOL_BYTES, JOIN_STAGE_ID,
+    LEFT_STAGE_ID, RIGHT_STAGE_ID,
 };
 pub use protocol::SUPPORTED_READER_FEATURES;
 pub use reduce::{
@@ -260,6 +267,27 @@ pub enum PlanError {
     },
     #[error("internal: {0}")]
     Internal(String),
+    /// A join key the row exchange cannot route: not projected, or not an integer or string
+    /// column (the explicit key coercion covers `tinyint` through `bigint` as `bigint`, and
+    /// `string`). Raised at planning, before anything is started.
+    #[error("unsupported join key {side}.{column}: {reason}")]
+    UnsupportedJoinKey {
+        side: String,
+        column: String,
+        reason: String,
+    },
+    /// The two sides' join keys coerce to different types (for example an integer and a
+    /// string), so equal SQL values could not meet in one partition. Raised at planning.
+    #[error(
+        "join keys {left_column} ({left_type}) and {right_column} ({right_type}) have \
+         different key types"
+    )]
+    JoinKeyMismatch {
+        left_column: String,
+        left_type: String,
+        right_column: String,
+        right_type: String,
+    },
 }
 
 /// Plans scans of one Delta table.

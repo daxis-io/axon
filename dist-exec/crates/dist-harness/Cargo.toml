@@ -14,6 +14,7 @@ axon-scan-task = { path = "../scan-task" }
 axon-object-commit = { path = "../object-commit", features = ["native"] }
 # Remote partitioned reducers: the FinalAggregate task, in process.
 axon-reduce-task = { path = "../reduce-task" }
+axon-join-task = { path = "../join-task" }
 bytes.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"

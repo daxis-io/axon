@@ -9,6 +9,7 @@
 //! they finalize independently and are concatenated.
 mod exchange;
 pub mod export;
+pub mod join;
 pub mod reduce;
 
 use arrow_array::RecordBatch;
@@ -32,6 +33,10 @@ pub use export::{
     read_export, run_export, ExportError, ExportFaults, ExportOptions, ExportSummary, SealedExport,
 };
 use futures::{stream, StreamExt};
+pub use join::{
+    read_join, run_join, ExchangeFaults, JoinFaults, JoinInput, JoinOptions, JoinRunError,
+    JoinSummary, JoinTaskSummary, JoinedPart, SealedJoin,
+};
 use object_store::ObjectStore;
 pub use reduce::{
     read_reduce, run_reduce, ReduceFaults, ReduceOptions, ReduceRunError, ReduceSummary,
