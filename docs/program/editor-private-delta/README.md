@@ -209,3 +209,51 @@ UV_OFFLINE=1 node tests/private-delta/hosted-validation.mjs chromium
 ```
 
 This deterministic command uses the existing loopback MinIO fixture, a simulated outer protection cookie and the production dist. It checks mismatched-artifact rejection before project access, origin confinement, v7/v6 IPC, expiry and denied recovery. Omit `chromium` for all three engines. Its receipts are labelled `loopback-runner-validation` and the command prints their temporary directory. For the original six-phase local qualification use `npm run test:browser:private-delta -- chromium`.
+
+### Recorded three-browser staging trial, broker `75ff1795`
+
+On December 6, 2026 the signed-in production Connect → Run flow completed on the protected Vercel preview and private S3 fixture in Chromium 143.0.7499.4, Firefox 144.0.2 and WebKit 26.0. The authenticated authority was `mock_broker`. Coverage is **hosted staging test-broker, sequential renewal after expiry**. Final broker sign-off is pending. Terminal denial while an old grant is live, concurrent range reservation, and real Unity Catalog or Delta Sharing entitlements remain unexercised.
+
+The committed runner was `a5ac72de2097ae950e694d57810caf40898e482d`. All three receipts bind the same clean application `f4b6516a33259a9b1806e24607df16cfaac8fbd6`, fixture `8d52f15dfd303e1dec500afc5fd4d3cc29d414e2` and broker `75ff17955763c40dce5ce3d92fa4ae0c933c2c03`. Each trial verified the 24 served build paths before project sign-in. Without the project session the broker returned 401.
+
+Each engine observed a successful first-generation data range, a typed `403 grant_expired` on a later range, one approved renewal and a 206 for the same object and byte interval on generation two. In a separate Run, the renewal returned 403 after expiry. The editor recorded one failure and published zero rows and zero IPC messages. The next authorized query recovered. The correlated renewal operations contained zero service failures. Reconnecting to v6 cleared the v7 rows.
+
+| Independent PyArrow result | Rows | IPC bytes | SHA-256 |
+| --- | ---: | ---: | --- |
+| v7 approved | 2 | 712 | `2073e059014c218f174984fb593d103bd8010c12338927192a932fa054a6291e` |
+| v7 recovery | 1 | 456 | `2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12` |
+| v6 pinned | 1 | 712 | `2a5ee489b5ea297931c49f439c95e385c01819126d6f1e497b7b4ffbe71c3de9` |
+
+Service counts matched across engines. Each six-phase trial produced 60 broker requests (1,131 request-body bytes and 238,437 response-body bytes) and 62 S3 requests (zero request-body bytes and 251,830 response-body bytes). Storage counters come from the broker's S3 client. The per-phase counts, independent IPC schema controls, worker timings and original receipt digests are in the [sanitized receipt](./hosted-staging-75ff179.json), SHA-256 `4c57cda1ce524181eccb39c1e98a934db765fe2ea5f8830077358fa9e34bd9ae`.
+
+| Worker module observation | Chromium | Firefox | WebKit |
+| --- | --- | --- | --- |
+| First Connect transfer / encoded / decoded bytes | 5,198,689 / 5,198,389 / 38,730,156 | Same as Chromium | All zero |
+| Five subsequent worker loads | Zero transfer, positive body sizes, delivery type `cache` | Zero transfer, positive body sizes | All zero, client-cache behavior indeterminate |
+| Six browser-visible responses | 200, Brotli, `x-vercel-cache: HIT` | Same as Chromium | Same as Chromium |
+
+CDN service counters and isolated WebAssembly compilation time were unavailable. A cached HTTP response can repeat a previous CDN header. Those headers cannot measure round trips to the edge.
+
+**Reproduce this trial.** Use the retained app dependencies, browsers and fixture at the runner commit above. Set `NODE_BIN` to the Node 25.4.0 bin directory. Supply `OPERATOR_DIR` with the private handoff files, `STAGING_WORKTREE` with the matching adapter, and a new owner-only `PRIVATE_OUTPUT_DIR`. From `apps/axon-web` run:
+
+```sh
+umask 077
+test "$(git rev-parse HEAD)" = a5ac72de2097ae950e694d57810caf40898e482d || exit 1
+broker=75ff17955763c40dce5ce3d92fa4ae0c933c2c03
+git -C "$STAGING_WORKTREE" diff --quiet "$broker" -- \
+  infra/staging/private-editor/control.mjs infra/staging/private-editor/binding.mjs \
+  infra/staging/private-editor/operator-files.mjs || exit 1
+origin=https://axon-private-editor-staging-r0iv3rymz-daxis-tech.vercel.app
+env -i HOME="$HOME" PATH="$NODE_BIN:$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+  TMPDIR="$TMPDIR" UV_OFFLINE=1 PLAYWRIGHT_BASE_URL="$origin" \
+  AXON_PRIVATE_TABLE=axon_staging.analytics.orders \
+  AXON_STAGING_VERIFICATION_FILE="$OPERATOR_DIR/verification.json" \
+  AXON_STAGING_VERIFICATION_SHA256=91225af69f3e0aa0a893156539907c6a5da9e126898cce470c07f50e1384b15c \
+  AXON_PRIVATE_SESSION_FILE="$OPERATOR_DIR/session.json" \
+  AXON_DEPLOYMENT_COOKIE_FILE="$OPERATOR_DIR/deployment-cookies.json" \
+  AXON_STAGING_OPERATOR_DIR="$OPERATOR_DIR" \
+  AXON_PRIVATE_CONTROL="$STAGING_WORKTREE/infra/staging/private-editor/control.mjs" \
+  AXON_RECEIPTS="$PRIVATE_OUTPUT_DIR" "$NODE_BIN/node" tests/private-delta/hosted.mjs --staging-test-broker
+```
+
+This invocation requires the same active deployment and valid scoped cookies. For a new broker revision, obtain the operator's verified immutable origin, receipt digest, broker commit, deployment-bound cookie files and matching control adapter afresh.
