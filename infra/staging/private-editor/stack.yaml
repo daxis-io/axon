@@ -70,8 +70,12 @@ Resources:
         AttributeName: ttl
         Enabled: true
 
+  # Team-scoped issuer that other Daxis stacks may come to trust. Deleting this stack retains it;
+  # teardown.mjs deletes it only on request and only when no other role trusts it.
   VercelOidcProvider:
     Type: AWS::IAM::OIDCProvider
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
       Url: https://oidc.vercel.com/daxis-tech
       ClientIdList:
@@ -112,9 +116,13 @@ Resources:
                 Resource: !Sub '${FixtureBucket.Arn}/orders/*'
               - Sid: BrokerState
                 Effect: Allow
+                # Conditional transitions run as TransactWriteItems, which authorizes each item
+                # action separately (Put, Update, ConditionCheck).
                 Action:
                   - dynamodb:GetItem
                   - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:ConditionCheckItem
                   - dynamodb:Query
                 Resource: !GetAtt StateTable.Arn
 

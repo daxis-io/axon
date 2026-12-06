@@ -108,7 +108,16 @@ export async function assumeRoleWithWebIdentity({ region, roleArn, token, sessio
   };
 }
 
-export function createAws({ region, credentials, fetchImpl = fetch }) {
+export class StorageError extends Error {
+  constructor(status) {
+    super('storage_' + (status ?? 'network'));
+    this.status = status;
+  }
+}
+
+const transient = (status) => status === null || status >= 500 || status === 429;
+
+export function createAws({ region, credentials, fetchImpl = fetch, sleep, attempts = 3 }) {
   async function send({ service, host, method, path, query, headers, body = '' }) {
     const signed = signRequest({
       method,
@@ -131,12 +140,39 @@ export function createAws({ region, credentials, fetchImpl = fetch }) {
 
   function s3(bucket) {
     const host = `${bucket}.s3.${region}.amazonaws.com`;
-    // Each upstream request is described for receipts: method, encoded path, status, body bytes.
+    // Every attempt is traced for receipts. A request whose response never arrived (or whose body
+    // could not be read) is recorded with null status and byte counts: unknown, never zero.
+    // Reads are idempotent, so transient failures are retried a bounded number of times.
     async function call(trace, method, path, { query, headers } = {}) {
-      const response = await send({ service: 's3', host, method, path, query, headers });
-      const bytes = method === 'HEAD' ? Buffer.alloc(0) : Buffer.from(await response.arrayBuffer());
-      trace.push({ method, encodedPath: path, status: response.status, bodyBytes: bytes.length });
-      return { response, bytes };
+      for (let attempt = 1; ; attempt++) {
+        let response;
+        let bytes;
+        try {
+          response = await send({ service: 's3', host, method, path, query, headers });
+          bytes = method === 'HEAD' ? Buffer.alloc(0) : Buffer.from(await response.arrayBuffer());
+          trace.push({
+            method,
+            encodedPath: path,
+            status: response.status,
+            bodyBytes: bytes.length,
+          });
+        } catch {
+          trace.push({
+            method,
+            encodedPath: path,
+            status: null,
+            bodyBytes: null,
+            error: 'network',
+          });
+          response = null;
+        }
+        const status = response ? response.status : null;
+        if (!transient(status) || attempt >= attempts) {
+          if (!response) throw new StorageError(null);
+          return { response, bytes };
+        }
+        await sleep(50 * 2 ** (attempt - 1));
+      }
     }
     return {
       async list(trace, prefix, pageSize) {
@@ -146,7 +182,7 @@ export function createAws({ region, credentials, fetchImpl = fetch }) {
           const query = { 'list-type': '2', prefix, 'max-keys': String(pageSize) };
           if (token) query['continuation-token'] = token;
           const { response, bytes } = await call(trace, 'GET', '/', { query });
-          if (response.status !== 200) throw new Error('s3_list_' + response.status);
+          if (response.status !== 200) throw new StorageError(response.status);
           const xml = bytes.toString('utf8');
           for (const [, entry] of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g))
             objects.push({
@@ -160,7 +196,7 @@ export function createAws({ region, credentials, fetchImpl = fetch }) {
       },
       async head(trace, key) {
         const { response } = await call(trace, 'HEAD', encodeKeyPath(key));
-        if (response.status !== 200) throw new Error('s3_head_' + response.status);
+        if (response.status !== 200) throw new StorageError(response.status);
         return {
           sizeBytes: Number(response.headers.get('content-length')),
           etag: response.headers.get('etag'),
@@ -180,7 +216,9 @@ export function createAws({ region, credentials, fetchImpl = fetch }) {
     };
   }
 
-  async function dynamodb(operation, payload) {
+  // Raw DynamoDB JSON call for ddb.mjs: resolves with the HTTP outcome, throws only when no
+  // response was received (outcome unknown).
+  async function dynamodbCall(operation, payload) {
     const response = await send({
       service: 'dynamodb',
       host: `dynamodb.${region}.amazonaws.com`,
@@ -192,21 +230,17 @@ export function createAws({ region, credentials, fetchImpl = fetch }) {
       },
       body: JSON.stringify(payload),
     });
-    const result = await response.json();
-    if (!response.ok) {
-      const error = new Error(
-        'dynamodb_' +
-          String(result.__type ?? response.status)
-            .split('#')
-            .pop(),
-      );
-      error.conditional = String(result.__type).endsWith('ConditionalCheckFailedException');
-      throw error;
+    const text = await response.text();
+    let body = {};
+    try {
+      body = text ? JSON.parse(text) : {};
+    } catch {
+      body = {};
     }
-    return result;
+    return { ok: response.ok, status: response.status, body };
   }
 
-  return { s3, dynamodb };
+  return { s3, dynamodbCall };
 }
 
 // Caches role credentials per function instance and refreshes them before expiry.
@@ -216,7 +250,19 @@ export function webIdentityCredentials({ region, roleArn, sessionName, token }) 
     if (cached && cached.expiresAtEpochMs - Date.now() > 120_000) return cached;
     const value = token();
     if (!value) throw new Error('oidc_token_missing');
-    cached = await assumeRoleWithWebIdentity({ region, roleArn, token: value, sessionName });
-    return cached;
+    // STS is idempotent for this call; retry transient failures a bounded number of times.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        cached = await assumeRoleWithWebIdentity({ region, roleArn, token: value, sessionName });
+        return cached;
+      } catch (error) {
+        if (
+          attempt >= 3 ||
+          /^sts_(AccessDenied|InvalidIdentityToken|ExpiredToken)/.test(error.message)
+        )
+          throw error;
+        await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+      }
+    }
   };
 }

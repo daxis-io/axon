@@ -1,89 +1,160 @@
 # Private editor staging target (#175)
 
-This is a disposable staging target for the opt-in private Delta reader in [#175](https://github.com/daxis-io/axon/pull/175), hosted by the qualification runner in [#178](https://github.com/daxis-io/axon/pull/178). It serves the recorded #175 enabled build unchanged, behind Vercel deployment protection, with a same-origin broker over a private S3 copy of the synthetic #148 fixture. It is not production, it holds no customer data, and it is meant to be torn down after the live test.
+This is a disposable staging target for the opt-in private Delta reader in [#175](https://github.com/daxis-io/axon/pull/175), consumed by the hosted runner in [#178](https://github.com/daxis-io/axon/pull/178) in its `--staging-test-broker` mode. It serves the recorded #175 enabled build unchanged, behind Vercel deployment protection, with a same-origin test broker over a private S3 copy of the synthetic #148 fixture. It is not production, holds no customer data, and is meant to be torn down after the live trial.
 
 ## What runs where
 
-| Piece          | Where                                                                                                                                                                | Identity                                                                                                                                                                                          |
-| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Editor         | Vercel project `daxis-tech/axon-private-editor-staging`, **preview** deployments only, Vercel Authentication (standard protection), preview toolbar off              | Clean build `f4b6516a33259a9b1806e24607df16cfaac8fbd6`, 56-file manifest SHA-256 `ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a`, decoded facade `26909a99…`, wire `28ace3d8…` |
-| Broker         | Two Node functions in the same deployment (`cle1`). Rewrites send `/v1/catalog/read-access-plan`, `/object-grants/:grant/:action` and `/v1/staging-test/:op` to them | Code in `broker/`, deployed from a clean commit recorded as `stagingCommit`                                                                                                                       |
-| Fixture        | S3 bucket `axon-private-editor-stg-<account>-<stamp>` (us-east-2) under `orders/`. Block Public Access on, TLS only, SSE-S3                                          | #148 `8d52f15dfd303e1dec500afc5fd4d3cc29d414e2`: v5 V2 checkpoint and sidecar, v6 removal, v7 restore, fixture-only v8 copy of v6                                                                 |
-| Broker state   | DynamoDB `axon-private-editor-stg-<stamp>`, on demand, TTL                                                                                                           | Sessions (stored as SHA-256 of the token), executions, grants, per-session operation records                                                                                                      |
-| Storage access | IAM role `axon-private-editor-stg-broker-<stamp>`, assumed with the deployment's Vercel OIDC token                                                                   | Trusts only `owner:daxis-tech:project:axon-private-editor-staging:environment:preview`. It can list `orders/_delta_log/`, get `orders/*` and use the one state table                              |
+| Piece          | Where                                                                                                                                                                                                                 | Identity                                                                                                                                                                                                |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Editor         | Vercel project `daxis-tech/axon-private-editor-staging` (`prj_gRVB3XOA2cm3WxMtl9v6Op9slfin`). **Preview** deployments only, Vercel Authentication (standard protection), preview toolbar off, no env vars, no domains | Clean build `f4b6516a33259a9b1806e24607df16cfaac8fbd6`, 56-file manifest `ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a`, facade wire `28ace3d8…` decoding to `26909a99…`            |
+| Broker         | Two Node functions in the same deployment (`cle1`). Rewrites send `/v1/catalog/read-access-plan`, `/object-grants/:grant/:action` and `/v1/staging-test/:op` to them                                                  | Code in `broker/`, deployed from a clean commit recorded in deployment metadata (`stagingCommit`) and reported by its health endpoint                                                                   |
+| Fixture        | Private S3 bucket `axon-private-editor-stg-<account>-<stamp>` under `orders/`. Block Public Access on, TLS-only policy, SSE-S3, bucket-owner-enforced                                                                 | #148 `8d52f15`: v5 V2 checkpoint and sidecar, v6 removal, v7 restore, fixture-only v8 copy of v6                                                                                                        |
+| Broker state   | DynamoDB `axon-private-editor-stg-<stamp>`, on demand, TTL                                                                                                                                                            | Sessions (by SHA-256 of the token, bound to one deployment ID), executions, grants, operation markers and records                                                                                       |
+| Storage access | Role `axon-private-editor-stg-broker-<stamp>`, assumed with the deployment's Vercel OIDC token                                                                                                                        | Trusts only `owner:daxis-tech:project:axon-private-editor-staging:environment:preview`. It can list `orders/_delta_log/`, get `orders/*`, and get, put, update, condition-check and query the one table |
 
-The AWS resources are one CloudFormation stack (`stack.yaml`) in the Axon development account (`axon-dev` SSO session, us-east-2). They are tagged `Project=Axon`, `Environment=staging`, `Purpose=private-editor-qualification`, `PullRequest=daxis-io/axon/pull/175` and `Teardown=infra/staging/private-editor/README.md`. That account already hosts the public S3 fixture used by the deploy workflow and other Daxis staging stacks. It is also the organization's management account. A dedicated member account would be better for anything long-lived.
+The AWS resources form one CloudFormation stack (`stack.yaml`) in the Axon development account (`axon-dev` SSO, us-east-2). The stack carries the tags `Project=Axon`, `Environment=staging`, `Purpose=private-editor-qualification`, `PullRequest=daxis-io/axon/pull/175` and `Teardown=infra/staging/private-editor/README.md`. That account already hosts Axon's public S3 fixture and other Daxis staging stacks. It is also the organization's management account, so a dedicated member account would be better for anything long-lived.
 
-The project has no environment variables, no custom domain and no production deployment. Its only secrets live in an owner-only directory outside the repository (default `~/.config/axon/private-editor-staging/`, mode 0700, files 0600):
+## Coverage: HTTP versus browser
 
-| File                      | Contents                                                                                                        | Used by                                               |
-| ------------------------- | --------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
-| `operator.json`           | Origin, the operator key (its SHA-256 is baked into the deployment) and the project's automation-bypass secret  | `operator.mjs`, `control.mjs`, `verify.mjs`           |
-| `session.json`            | `{"origin","cookies":[{"name":"private_session","value"}]}`, a table-scope project session, 8 h                 | Runner `AXON_PRIVATE_SESSION_FILE`, and `control.mjs` |
-| `deployment-cookies.json` | `{"origin","cookies":[{"name":"_vercel_jwt","value"}]}`, Vercel's protection cookie for this deployment, 7 days | Runner `AXON_DEPLOYMENT_COOKIE_FILE`                  |
+`verify.mjs` is **HTTP-only**. It issues direct requests, without a browser, against the bound deployment and the bucket. It establishes:
 
-Nothing prints these values. `verify.mjs` refuses to write a receipt that contains any of them.
+- served build bytes
+- deployment protection and broker or operator rejection without credentials
+- storage privacy
+- scoped listings and reads
+- controlled renewal through `control.mjs`
 
-## Runner inputs (#178)
+It says nothing about the editor UI, workers, WASM compilation, browser caching or CDN behaviour as seen by a browser.
+
+Browser coverage belongs to the #178 runner. Earlier diagnostic browser runs used a modified copy of the runner (labelled `NOT-QUALIFYING`). They are not qualification evidence and are not part of this PR.
+
+Access-control invariants under concurrency, partial failure and retries are exercised only by the deterministic local tests in `test/`, on synthetic state. They are not tested by probing the live deployment.
+
+## Trusted binding to one deployment
+
+Every command that sends a secret goes through `binding.mjs`: `operator.mjs login`/`revoke`, `control.mjs` and `verify.mjs`.
+
+- **Pinned in code:** the team (`team_6IZpCCCwp6s0gWM5gVGSCQOo`, `daxis-tech`), project ID and name, preview target, OIDC subject and deployment purpose.
+- **`binding.json`** (owner-only) names one immutable deployment ID, its URL, origin and broker commit. `operator.mjs bind` (or `deploy.mjs`) writes it only after fetching that deployment from the Vercel API and checking every pinned field. The deployment must be `READY`, private, not deleted, with no aliases, the right purpose and the exact OIDC claims.
+- **Before each use** the record is re-checked against the pins, and the deployment is re-fetched by ID and re-checked. A provider error, a changed commit or URL, a production target or a tampered origin throws before any request is sent. An unreconciled deploy run in the journal blocks it too.
+- **Session and cookie files** carry `origin` and `deploymentId`, and must match the binding.
+- **Server-side**, each session is bound to the runtime `VERCEL_DEPLOYMENT_ID` that minted it, so it cannot be used on another deployment. Login checks that the server's deployment ID is the bound one.
+- **`tools.json`** (owner-only, `operator.mjs tools`) pins the Vercel CLI entry script. The runner starts `control.mjs` with a minimal `env -i` PATH, so the CLI is run with the same Node.
+
+## State model
+
+All transitions are conditional and run as `TransactWriteItems` with a `ClientRequestToken`. A retry after an ambiguous failure (the request was sent but the outcome is unknown) is therefore idempotent. Transient failures get at most three attempts; conditional failures are answers, not retries. The invariants, each tested in `test/state.test.mjs`:
+
+- **Terminal revocation.** Nothing clears `revoked`. Arming, creating an execution, renewing and issuing a grant all require `revoked = false` in the same transaction, so a reader holding a pre-revocation copy also fails.
+- **Stable execution binding.** The first plan creates the execution (version, scope, mode, generation 1) and its grant atomically. A renewal advances `generation` by exactly one from the value read, with version, mode and scope unchanged. Concurrent first plans or renewals yield contiguous generations with none lost.
+- **Single arm consumption.** An arm is removed in the same transaction that creates the one execution it applies to, conditioned on its `armId` and window. A racing execution sees the cancellation and proceeds ordinary. `collect` clears only the arm it observed.
+- **First-range reservation before storage I/O.** On an armed first grant exactly one data range (path, start, end) is reserved before any S3 request. The holder may retry it. Every other data range waits for expiry without touching storage, then returns `grant_expired`.
+- **Fail closed on reads.** A failed session read returns 503 and touches neither storage nor records. Any other state or storage failure returns 503 and is recorded as failed traffic.
+
+## Evidence and counters
+
+Each attributable broker operation (valid session and `x-daxis-request-id`) writes a start marker before doing any work and a record after replying. Records are ordered by an atomic per-execution completion counter, not by clocks, so causally later requests sort later across function instances. `collect` returns:
+
+- `operations` in completion order. Operations include failed ones (`failed: true`, 5xx).
+- `completeness`: `started`, `recorded`, `unknownOutcome` (markers without a record), `failed`, and `storageUnknown` (S3 attempts with no response, recorded with null status and bytes).
+- `layers`:
+  - `broker` only when `unknownOutcome` is 0.
+  - `storage` only when, in addition, `storageUnknown` is 0.
+  - `cdn` never, because no CDN logs are available.
+
+  A missing layer means unmeasured, never zero.
+
+`control.mjs` exits non-zero for an `approved` or `denied` collect with any unknown outcome.
+
+Requests that fail before attribution are not counted. That covers no session, a session read failure and a failed start marker. They never reach storage. Broker counts are the bodies the function received and emitted, not edge-observed bytes. Storage counts are the bodies of the broker's own S3 responses, not S3 server logs.
+
+## Verification receipt
 
 ```sh
-cd apps/axon-web            # in the #178 checkout, Node 25.4.0
-export PLAYWRIGHT_BASE_URL=https://<preview>.vercel.app
-export AXON_PRIVATE_TABLE=axon_staging.analytics.orders
-export AXON_DEPLOYMENT_COOKIE_FILE=$HOME/.config/axon/private-editor-staging/deployment-cookies.json
-export AXON_PRIVATE_SESSION_FILE=$HOME/.config/axon/private-editor-staging/session.json
-export AXON_PRIVATE_CONTROL=<this checkout>/infra/staging/private-editor/control.mjs
-# Optional; this is the default:
-export AXON_STAGING_OPERATOR_DIR=$HOME/.config/axon/private-editor-staging
-unset VERCEL_AUTOMATION_BYPASS_SECRET   # not needed; the cookie file carries outer access
-node tests/private-delta/hosted.mjs [chromium|firefox|webkit]
+node infra/staging/private-editor/verify.mjs --origin "$(node infra/staging/private-editor/operator.mjs origin)" \
+  --expect-commit <broker commit> --receipt ~/.config/axon/private-editor-staging/verification.json
 ```
 
-`control.mjs` implements the #178 control contract:
+The verifier prints the receipt path and its SHA-256. The receipt is written only after every check and comparison passed, with `"status": "verified"`, and it contains no secret. It records:
 
-- **`capabilities`** returns `{"renewal":true}`.
-- **`arm`** sets a one-shot control on the runner's own session. The session's next new execution gets an 8 s first grant. Its second data range is held until that grant expires and then returns the typed `grant_expired`. The renewal is then approved (generation 2, 60 s grant, exact retry) or denied with `403 blocked`. An arm that is not used within 180 s lapses.
-- **`collect`** returns that session's broker operations for the given `x-daxis-request-id`s, in order. Each operation carries `requestId`, `snapshotVersion`, `action`, `status`, `generation`, `path`, `start`/`end` and `code`. `collect` also returns the `broker` and `storage` layers. `collect` also clears any unused arm.
+- **`expected`:** the pinned team and project, the requested origin, the expected broker commit, `target: preview` and the OIDC subject.
+- **`provider.atStart` / `provider.atEnd`:** the Vercel API's view of the deployment before and after verification. That is owner and team, project ID and name, immutable deployment ID and URL, target (`preview`), readiness, OIDC subject and deployment metadata (broker commit, stack, build, fixture).
+- **`health`:** the running broker's own deployment ID, project, environment, commit, stack, bucket, table, `tableRoot`, inventory digest and config digest.
+- **`stack`, `privacy`, `build`, `module`, `checks`:**
+  - stack ownership
+  - the `tableRoot` returned by a real plan
+  - the live bucket inventory digest against the pinned fixture and the broker's baked inventory
+  - Block Public Access, policy status and anonymous list and GET results
+  - served bytes, scope and renewal results
+- **`comparisons`:** every equality the success depends on, all `true`.
 
-The `broker` counts are the bodies the function received and sent. The `storage` counts are the S3 requests the broker made and the bodies it received. Both are attributed by session and execution. Fixture setup, probes, control calls and other sessions are excluded. `cdn` is omitted because Vercel CDN logs are not available on this plan without a paid drain.
+Fields read by the #178 runner (`qualificationTarget` at `de8ff7c`) keep their v1 locations:
 
-Operations contain no grant IDs, cookies or row data. Paths are the synthetic fixture keys.
+| Runner check                                               | Receipt field                                                                                      |
+| ---------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| `schema === 'axon.private-editor-staging-verification.v1'` | `schema`                                                                                           |
+| exact origin                                               | `origin` (equals `expected.origin` and `provider.atEnd.origin`)                                    |
+| `authority === 'mock_broker'`                              | `deployment.authority`                                                                             |
+| broker revision (40 hex, not the withdrawn `622e1b5`)      | `deployment.stagingCommit` (equals `provider.atEnd.meta.stagingCommit` and `health.stagingCommit`) |
+| app manifest                                               | `build.manifestSha256`                                                                             |
+| fixture                                                    | `fixtureRevision`                                                                                  |
+| table                                                      | `fullName`                                                                                         |
 
-### The one incompatibility: policy authority
+## Runner inputs (#178 `--staging-test-broker`)
 
-#178 requires a hosted plan to report `policyAuthority.authority` as `unity_catalog` or `delta_sharing`. This broker is neither. It is a first-party test broker that enforces a fixed fixture allowlist and snapshot or table scope over a private bucket. The only honest value in the editor's enum (`unity_catalog | delta_sharing | mock_broker`) is `mock_broker`, and that is what staging returns.
+| Input                              | Value                                                                                            |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `PLAYWRIGHT_BASE_URL`              | the bound origin (`operator.mjs origin`)                                                         |
+| `AXON_PRIVATE_TABLE`               | `axon_staging.analytics.orders`                                                                  |
+| `AXON_STAGING_VERIFICATION_FILE`   | `~/.config/axon/private-editor-staging/verification.json`                                        |
+| `AXON_STAGING_VERIFICATION_SHA256` | the SHA-256 printed by `verify.mjs`, confirmed independently                                     |
+| `AXON_DEPLOYMENT_COOKIE_FILE`      | `~/.config/axon/private-editor-staging/deployment-cookies.json`                                  |
+| `AXON_PRIVATE_SESSION_FILE`        | `~/.config/axon/private-editor-staging/session.json` (table scope, 8 h, bound to the deployment) |
+| `AXON_PRIVATE_CONTROL`             | absolute path of `infra/staging/private-editor/control.mjs`                                      |
+| `AXON_STAGING_OPERATOR_DIR`        | optional; defaults to `~/.config/axon/private-editor-staging` under `HOME`                       |
 
-Unmodified, #178 therefore verifies the served build, anonymous broker denial and the session file. It then stops at `authenticated broker authority`. Making that check pass would require either a real Unity Catalog or Delta Sharing authority behind the broker, or a runner decision to accept `mock_broker` for an explicitly declared staging target and record it as such.
+The runner checks the receipt digest and fields before reading either cookie file. `control.mjs` implements the contract:
+
+- `capabilities` returns `{"renewal":true}`.
+- `arm` is one-shot. The next new execution gets an 8 s first grant, one reserved data range, `grant_expired` on a later range, then an approved (generation 2, 60 s) or denied renewal. An unused arm lapses after 180 s.
+- `collect` returns the session's ordered operations with completeness and layers.
+
+Staging reports `policyAuthority.authority: mock_broker`. That is the only honest value for a first-party test broker. #178 classifies these receipts as `hosted-staging-test-broker`, separate from Unity Catalog or Delta Sharing qualification.
 
 ## Trust: this trial versus production
 
-| Concern          | This staging target                                                                                                                                           | What production needs                                                                                  |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| Outer access     | Vercel Authentication for team members. Automation bypass (`_vercel_jwt` cookie, 7 days) for the runner                                                       | Production domain and auth with no automation bypass                                                   |
-| Project identity | Test-only login. Holding the operator key mints a random 256-bit `private_session` cookie (HttpOnly, Secure, SameSite=Strict, 8 h, revocable). No IdP or user | IdP-backed Daxis session tied to a real user and project, with server-side revocation and audit        |
-| Policy authority | The broker itself (`mock_broker`): fixture allowlist, snapshot or table scope, grants bound to session, execution, table, version and generation              | Unity Catalog or Delta Sharing entitlements per user and table, and row filter, mask and view handling |
-| Renewal control  | Operator-armed, one-shot, scoped to the caller's session                                                                                                      | Policy-driven renewal with no test controls deployed                                                   |
-| Storage          | Private S3, role reachable only from this project's preview OIDC subject. Read-only list on the log prefix and read-only get on the table prefix              | Per-tenant roles or credential vending with CloudTrail and S3 access logging                           |
-| Telemetry        | Self-reported by the broker (function bodies and its own S3 requests). No CDN layer                                                                           | Independent service logs (CDN, load balancer, S3 server access logs)                                   |
-| Data             | Synthetic #148 fixture only                                                                                                                                   | Customer data with retention, encryption and incident controls                                         |
+| Concern             | This staging target                                                                                                                                                                                    | What production needs                                                                                  |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------ |
+| Outer access        | Vercel Authentication. The runner uses an automation bypass exchanged for a `_vercel_jwt` cookie (7 days)                                                                                              | Production domain and auth, no automation bypass                                                       |
+| Project identity    | Test-only login with the operator key. A random 256-bit `private_session` cookie (HttpOnly, Secure, SameSite=Strict, 8 h, terminally revocable, bound to one deployment). No identity provider or user | Identity-provider-backed Daxis session for a real user and project, with audit                         |
+| Policy authority    | The broker itself (`mock_broker`): fixture allowlist, snapshot or table scope, grants bound to session, execution, table, version and generation                                                       | Unity Catalog or Delta Sharing entitlements per user and table, including row filters, masks and views |
+| Renewal control     | Operator-armed, one-shot, scoped to the caller's session                                                                                                                                               | Policy-driven, with no test controls deployed                                                          |
+| Storage             | Private S3. The role is reachable only from this project's preview OIDC subject and is read-only on the table prefix                                                                                   | Per-tenant credentials with CloudTrail and S3 access logs                                              |
+| Telemetry           | Self-reported by the broker, with completeness. No CDN layer                                                                                                                                           | Independent service logs                                                                               |
+| Deployment identity | Provider-verified binding plus a verified receipt pinned by digest                                                                                                                                     | Release workflow attestation (`deploy-axon-web.yml`)                                                   |
 
-What this target does establish:
+## Pinned revisions
 
-- The production-built editor and worker run against a real protected origin, with real CDN delivery of the Brotli facade.
-- The private bucket rejects anonymous list and GET.
-- The broker rejects callers without a session.
-- A real object store serves complete scoped listings with continuation tokens, half-open ranges, ETags and literal `%` keys.
-- Expiry, approval and denial happen against wall-clock grants over the network.
+| Pin                                        | Use                                                                              | Ancestor of this branch?                                                                                |
+| ------------------------------------------ | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| `f4b6516a33259a9b1806e24607df16cfaac8fbd6` | #175 clean build source                                                          | yes                                                                                                     |
+| `0aa3812b0b2de252665e666a369714616044e88b` | #175 head and receipt archive (`bundle-manifest.json`)                           | yes (this PR's base)                                                                                    |
+| `8d52f15dfd303e1dec500afc5fd4d3cc29d414e2` | #148 fixture and oracle (`fixture.mjs`, `seed.mjs`, `verify.mjs`, tests)         | **no**: `git fetch origin 8d52f15dfd303e1dec500afc5fd4d3cc29d414e2` (`refs/pull/148/head`)              |
+| `8bd7b122c06b6465a3d6d5563cefb107aeb72426` | #178 evidence contract (`staging-evidence.mjs`) loaded by tests and the verifier | **no**: `git fetch origin 8bd7b122c06b6465a3d6d5563cefb107aeb72426`, an ancestor of #178 head `de8ff7c` |
+
+Tools that need a non-ancestor pin read it with `git show <sha>:<path>` and fail if the object is missing.
 
 ## Operator runbook
 
-All commands run from the repository root. They need the AWS CLI on the `axon-dev` SSO profile and the Vercel CLI signed in with access to `daxis-tech`. Each command passes `--scope daxis-tech` explicitly and never changes the CLI's default team.
+Run these from the repository root with the `axon-dev` AWS profile and a Vercel CLI login that can access `daxis-tech`. Each command passes the team explicitly and never changes the CLI's default team.
 
 ```sh
-# 1. Secrets (owner-only, outside the repository)
-node infra/staging/private-editor/operator.mjs init
+D=~/.config/axon/private-editor-staging
+node infra/staging/private-editor/operator.mjs init            # operator key and bypass secret (0600)
+node infra/staging/private-editor/operator.mjs tools           # pin the Vercel CLI entry for env -i callers
+node infra/staging/private-editor/operator.mjs register-bypass # once, on the pinned project ID
 
-# 2. AWS (us-east-2): stack, then the fixture
+# AWS: create (or update) the stack, then seed the fixture
 STAMP=$(date -u +%Y%m%dt%H%Mz)
 aws cloudformation create-stack --region us-east-2 --stack-name axon-private-editor-stg-$STAMP \
   --template-body file://infra/staging/private-editor/stack.yaml --capabilities CAPABILITY_NAMED_IAM \
@@ -91,59 +162,62 @@ aws cloudformation create-stack --region us-east-2 --stack-name axon-private-edi
   --tags Key=Project,Value=Axon Key=Environment,Value=staging \
     Key=Purpose,Value=private-editor-qualification Key=Owner,Value=ethan-urbanski \
     Key=PullRequest,Value=daxis-io/axon/pull/175 Key=Teardown,Value=infra/staging/private-editor/README.md
-aws cloudformation wait stack-create-complete --region us-east-2 --stack-name axon-private-editor-stg-$STAMP
 node infra/staging/private-editor/seed.mjs axon-private-editor-stg-<account>-$STAMP
 
-# 3. Vercel project (once): create it, set Node 24.x and disable preview feedback
-#    (the toolbar would inject a script into HTML), then register the runner's bypass
-vercel project add axon-private-editor-staging --scope daxis-tech
-printf '{"nodeVersion":"24.x","enablePreviewFeedback":false}' > /tmp/p.json
-vercel api /v9/projects/axon-private-editor-staging -X PATCH --input /tmp/p.json --scope daxis-tech
-node infra/staging/private-editor/operator.mjs register-bypass
-
-# 4. Deploy the verified #175 dist (any checkout whose dist matches the manifest)
+# Deploy from a clean commit. Reconciles, journals, deploys a preview and writes binding.json.
 node infra/staging/private-editor/deploy.mjs --stack axon-private-editor-stg-$STAMP \
-  --dist <checkout>/apps/axon-web/dist --out <empty scratch dir>
-node infra/staging/private-editor/operator.mjs set-origin --origin <printed origin>
+  --dist <checkout>/apps/axon-web/dist --out <empty scratch dir> --operator-dir $D
 
-# 5. Verify, then mint the runner's files
-node infra/staging/private-editor/verify.mjs --stack axon-private-editor-stg-$STAMP --receipt <path>
+# Verify (HTTP-only), then retire superseded previews and mint the runner's files
+node infra/staging/private-editor/verify.mjs --origin "$(node infra/staging/private-editor/operator.mjs origin)" \
+  --expect-commit <deployed commit> --receipt $D/verification.json
+node infra/staging/private-editor/operator.mjs retire            # dry run; review, then --execute
 node infra/staging/private-editor/operator.mjs login --scope table
 ```
 
-`deploy.mjs` checks the project before deploying: protection on, team OIDC, preview feedback off, Node 24.x, no environment variables. It also requires a clean `infra/staging/private-editor` tree. It verifies the dist against the archived #175 manifest both before and after `vercel build`, deploys with `--target=preview` and confirms the target.
+Before the first deploy, set the project to Node 24.x and disable preview feedback (`PATCH /v9/projects/<id>` with `{"nodeVersion":"24.x","enablePreviewFeedback":false}`). The toolbar injects a script into HTML at deploy time. `deploy.mjs` refuses to run unless protection, team OIDC, Node 24.x, preview feedback off and no env vars all hold.
 
-While a project has no production deployment, Vercel promotes a CLI deployment to production even with `--target=preview`. Such a deployment is inert here, because its OIDC subject is not trusted, and protected. The script deploys again and removes it. The project ends up with only previews and no aliases.
+### Recovering an interrupted deploy
 
-Re-mint `session.json` with `operator.mjs login` whenever it expires. Revoke a session through `POST /v1/staging-test/control {"action":"revoke"}`.
+`deploy.mjs` writes a journal entry (`journal.json`) before calling Vercel. The entry lists the deployments that already exist. Each new deployment ID, URL, target and alias set is recorded as soon as it is known.
 
-Unit tests run without network or AWS and load #178's pinned evidence contract from Git:
+While Vercel shows no production deployment, it promotes the next CLI deployment to production even with `--target=preview`. Such deployments are recorded and removed. They are inert, because the broker role does not trust `environment:production`.
+
+If a run stops partway, every credential-bearing command refuses until the journal is reconciled:
 
 ```sh
-node --test infra/staging/private-editor/test/broker.test.mjs
+node infra/staging/private-editor/operator.mjs reconcile           # dry run: shows what would be removed and why
+node infra/staging/private-editor/operator.mjs reconcile --execute
+```
+
+Reconcile only ever removes deployments of the pinned project that carry this tool's purpose metadata. That covers production promotions and deployments created by an interrupted run, which are found through the journal or the provider listing. Each one's ownership is re-checked by ID before removal. Reconcile never removes the bound deployment. Any foreign deployment or surviving alias makes it refuse.
+
+## Gates
+
+```sh
+node --test infra/staging/private-editor/test/*.test.mjs   # 30 offline tests (state, broker, binding, teardown)
+aws cloudformation validate-template --region us-east-2 \
+  --template-body file://infra/staging/private-editor/stack.yaml
+node infra/staging/private-editor/verify.mjs --origin <origin> --expect-commit <sha> --receipt <path>
 ```
 
 ## Cost
 
-Everything is serverless and idle-priced:
-
-- S3 storage of about 45 KB.
-- DynamoDB on demand with TTL.
-- Two Vercel functions within the Pro plan's included usage.
-- IAM and the OIDC provider have no charge.
-
-No plan was upgraded and no paid add-on is used.
+Everything is serverless and idle-priced: about 45 KB in S3, DynamoDB on demand with TTL, two Vercel functions within the Pro plan's included usage, and IAM at no cost. No plan was upgraded and no paid add-on is used.
 
 ## Teardown
 
-Run this after the live test, in this order:
+`teardown.mjs` plans from verified ownership and is a dry run unless `--execute`:
+
+- **Vercel project:** removed only when it is the pinned project ID, every deployment carries this tool's purpose, and there are no aliases or domains.
+- **Fixture objects:** deleted only when the bucket holds exactly the pinned fixture inventory.
+- **Stack:** deleted only when its name pattern, tags and status match. The stack template must also retain the OIDC provider.
+- **OIDC provider:** the team-scoped `oidc.vercel.com/daxis-tech` provider is **retained** by default (`DeletionPolicy: Retain`). It is deleted only with `--delete-oidc-provider`, and only when no IAM role other than this stack's broker role trusts it.
+- **Local files:** the owner-only operator directory is removed last.
 
 ```sh
-vercel project rm axon-private-editor-staging --scope daxis-tech   # deployments, bypass, functions
-aws s3 rm --region us-east-2 s3://axon-private-editor-stg-<account>-<stamp> --recursive
-aws cloudformation delete-stack --region us-east-2 --stack-name axon-private-editor-stg-<stamp>
-aws cloudformation wait stack-delete-complete --region us-east-2 --stack-name axon-private-editor-stg-<stamp>
-rm -rf ~/.config/axon/private-editor-staging
+node infra/staging/private-editor/teardown.mjs --stack axon-private-editor-stg-<stamp>            # plan
+node infra/staging/private-editor/teardown.mjs --stack axon-private-editor-stg-<stamp> --execute  # after the trial
 ```
 
-Deleting the stack removes the bucket, table, broker role and the account's `oidc.vercel.com/daxis-tech` OIDC provider. The stack created that provider, and nothing else uses it. Deleting the project invalidates the bypass secret, the `_vercel_jwt` cookies and every session, because no deployment remains to accept them.
+Any refusal blocks the whole teardown. Resources are retained for the live trial.

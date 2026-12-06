@@ -15,7 +15,7 @@ import assert from 'node:assert/strict';
 
 export const DEFAULT_OPERATOR_DIR = join(homedir(), '.config/axon/private-editor-staging');
 
-export function readPrivate(path) {
+export function readPrivate(path, maxBytes = 32768) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
@@ -23,7 +23,7 @@ export function readPrivate(path) {
       stat.isFile() &&
         stat.uid === process.getuid() &&
         (stat.mode & 0o077) === 0 &&
-        stat.size <= 32768,
+        stat.size <= maxBytes,
       'expected a private owner-only regular file: ' + path,
     );
     return JSON.parse(readFileSync(fd, 'utf8'));
@@ -45,16 +45,21 @@ export function readOperator(dir = DEFAULT_OPERATOR_DIR) {
   assert(
     /^[\w-]{43}$/.test(operator.operatorKey) && /^[A-Za-z0-9]{32}$/.test(operator.bypassSecret),
   );
+  // The origin is never taken from this file; credential-bearing commands use binding.mjs.
+  const { origin: _ignored, ...rest } = operator;
   return {
-    ...operator,
+    ...rest,
     dir: resolve(dir),
     operatorKeySha256: createHash('sha256').update(operator.operatorKey).digest('hex'),
   };
 }
 
-// Same shape the #178 runner reads: {"origin": ..., "cookies": [{"name", "value"}]}.
-export function readCookieFile(path, origin) {
+// Same shape the #178 runner reads: {"origin", "deploymentId", "cookies": [{"name", "value"}]}.
+// Both the origin and the deployment must match the verified binding.
+export function readCookieFile(path, binding) {
   const file = readPrivate(path);
-  assert(file.origin === origin && Array.isArray(file.cookies) && file.cookies.length > 0);
+  assert(file.origin === binding.origin, 'cookie file belongs to another origin');
+  assert(file.deploymentId === binding.deployment.id, 'cookie file belongs to another deployment');
+  assert(Array.isArray(file.cookies) && file.cookies.length > 0);
   return file.cookies.map(({ name, value }) => name + '=' + value).join('; ');
 }

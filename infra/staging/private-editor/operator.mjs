@@ -1,31 +1,56 @@
 #!/usr/bin/env node
 // Operator commands for the private editor staging target. Secrets stay in owner-only files under
-// --operator-dir (default ~/.config/axon/private-editor-staging) and are never printed.
+// --operator-dir (default ~/.config/axon/private-editor-staging) and are never printed. Every
+// command that sends a secret first verifies the binding against the Vercel API (binding.mjs).
 //
-//   init                      create operator.json with a fresh operator key and bypass secret
-//   register-bypass           register the bypass secret as this project's automation bypass
-//   set-origin --origin URL   record the deployed preview origin
+//   init                       create operator.json with a fresh operator key and bypass secret
+//   tools                      pin the Vercel CLI entry script for minimal-PATH callers
+//   register-bypass            register the bypass secret on the pinned project (by project ID)
+//   bind --deployment dpl_...  provider-verify a preview and write binding.json
+//   reconcile [--execute]      recover from an interrupted deploy run (dry run by default)
+//   retire [--execute]         remove this tool's unbound previews (dry run by default)
+//   origin                     print the verified origin
 //   login [--scope table|snapshot] [--ttl-seconds N] [--session-file P] [--deployment-cookie-file P]
-//                             mint a project session and the Vercel protection cookie as runner files
-import { execFileSync } from 'node:child_process';
+//                              mint a deployment-bound project session and the protection cookie
+//   revoke --session-file P    terminally revoke a session minted for the bound deployment
 import { randomBytes, randomInt } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, realpathSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import assert from 'node:assert/strict';
-import { DEFAULT_OPERATOR_DIR, readOperator, writePrivate } from './operator-files.mjs';
+import {
+  DEFAULT_OPERATOR_DIR,
+  readCookieFile,
+  readOperator,
+  writePrivate,
+} from './operator-files.mjs';
+import {
+  PINNED,
+  bindDeployment,
+  checkProject,
+  executeReconcile,
+  providerApi,
+  providerState,
+  readBinding,
+  readJournal,
+  reconcilePlan,
+  updateJournal,
+  vercelApi,
+} from './binding.mjs';
 
-const PROJECT = 'axon-private-editor-staging';
-const TEAM = 'daxis-tech';
-
-export async function deploymentCookie(origin, bypass) {
-  const res = await fetch(origin + '/', {
+// Every request below goes only to the verified binding's origin and never follows redirects.
+export async function deploymentCookie(binding, operator) {
+  const res = await fetch(binding.origin + '/', {
     redirect: 'manual',
-    headers: { 'x-vercel-protection-bypass': bypass, 'x-vercel-set-bypass-cookie': 'true' },
+    headers: {
+      'x-vercel-protection-bypass': operator.bypassSecret,
+      'x-vercel-set-bypass-cookie': 'true',
+    },
     signal: AbortSignal.timeout(30_000),
   });
   assert(res.status >= 300 && res.status < 400, 'bypass did not return a cookie redirect');
-  assert.equal(new URL(res.headers.get('location'), origin).origin, origin);
+  assert.equal(new URL(res.headers.get('location'), binding.origin).origin, binding.origin);
   const cookies = res.headers
     .getSetCookie()
     .map((c) => c.split(';')[0])
@@ -34,8 +59,8 @@ export async function deploymentCookie(origin, bypass) {
   return cookies;
 }
 
-export async function projectSession(origin, operator, { scope, ttlSeconds }) {
-  const res = await fetch(origin + '/v1/staging-test/session', {
+export async function projectSession(binding, operator, { scope, ttlSeconds }) {
+  const res = await fetch(binding.origin + '/v1/staging-test/session', {
     method: 'POST',
     redirect: 'manual',
     headers: {
@@ -47,10 +72,44 @@ export async function projectSession(origin, operator, { scope, ttlSeconds }) {
     signal: AbortSignal.timeout(30_000),
   });
   assert.equal(res.status, 201, 'session login failed with ' + res.status);
-  const { expiresAtEpochMs } = await res.json();
+  const { expiresAtEpochMs, deploymentId } = await res.json();
+  // The server binds the session to its own runtime deployment ID; it must be the bound one.
+  assert.equal(deploymentId, binding.deployment.id, 'session minted by another deployment');
   const cookie = res.headers.getSetCookie().find((c) => c.startsWith('private_session='));
   const value = cookie.split(';')[0].slice('private_session='.length);
   return { cookies: [{ name: 'private_session', value }], expiresAtEpochMs };
+}
+
+export async function revokeSession(binding, operator, sessionFile) {
+  const res = await fetch(binding.origin + '/v1/staging-test/control', {
+    method: 'POST',
+    redirect: 'manual',
+    headers: {
+      'content-type': 'application/json',
+      'x-vercel-protection-bypass': operator.bypassSecret,
+      'x-axon-staging-operator': operator.operatorKey,
+      cookie: readCookieFile(sessionFile, binding),
+    },
+    body: JSON.stringify({ action: 'revoke' }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  return res.status;
+}
+
+function reconcileCommand(dir, { retire, execute }) {
+  let boundId;
+  if (retire)
+    boundId = readBinding(dir).deployment.id; // only retire around a verified binding
+  else if (existsSync(join(dir, 'binding.json')))
+    try {
+      boundId = readBinding(dir).deployment.id;
+    } catch {
+      boundId = undefined; // an invalid binding protects nothing
+    }
+  const { deployments, aliases } = providerState();
+  const plan = reconcilePlan({ journal: readJournal(dir), deployments, aliases, boundId, retire });
+  if (execute) executeReconcile(dir, plan);
+  return { boundId: boundId ?? null, executed: execute, ...plan };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -58,11 +117,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     allowPositionals: true,
     options: {
       'operator-dir': { type: 'string', default: DEFAULT_OPERATOR_DIR },
-      origin: { type: 'string' },
+      deployment: { type: 'string' },
       scope: { type: 'string', default: 'table' },
       'ttl-seconds': { type: 'string' },
       'session-file': { type: 'string' },
       'deployment-cookie-file': { type: 'string' },
+      execute: { type: 'boolean', default: false },
     },
   });
   const dir = resolve(values['operator-dir']);
@@ -73,7 +133,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
     writePrivate(join(dir, 'operator.json'), {
       schema: 'axon.private-editor-staging-operator.v1',
-      project: TEAM + '/' + PROJECT,
+      project: PINNED.teamSlug + '/' + PINNED.projectName,
       operatorKey: randomBytes(32).toString('base64url'),
       bypassSecret: Array.from({ length: 32 }, () => alphabet[randomInt(alphabet.length)]).join(''),
     });
@@ -83,66 +143,82 @@ if (import.meta.url === `file://${process.argv[1]}`) {
         operatorKeySha256: readOperator(dir).operatorKeySha256,
       }),
     );
+  } else if (command === 'tools') {
+    // Pin the CLI entry for minimal-PATH callers such as the runner's control subprocess.
+    const found = execFileSync('sh', ['-c', 'command -v vercel'], { encoding: 'utf8' }).trim();
+    const vercelCli = realpathSync(found);
+    assert(/\/vercel\/dist\/vc\.js$/.test(vercelCli), 'unexpected Vercel CLI layout');
+    writePrivate(join(dir, 'tools.json'), { vercelCli });
+    checkProject(providerApi(dir)('/v9/projects/' + PINNED.projectId));
+    console.log(JSON.stringify({ toolsFile: join(dir, 'tools.json'), vercelCli }));
   } else if (command === 'register-bypass') {
     const operator = readOperator(dir);
+    checkProject(vercelApi('/v9/projects/' + PINNED.projectId));
     const body = join(dir, 'bypass-request.json');
     writePrivate(body, {
       generate: { secret: operator.bypassSecret, note: 'axon #175 private editor staging runner' },
     });
     try {
-      execFileSync(
-        'vercel',
-        [
-          'api',
-          `/v1/projects/${PROJECT}/protection-bypass`,
-          '-X',
-          'PATCH',
-          '--input',
-          body,
-          '--silent',
-          '--scope',
-          TEAM,
-        ],
-        { stdio: ['ignore', 'ignore', 'inherit'] },
-      );
+      vercelApi(`/v1/projects/${PINNED.projectId}/protection-bypass`, {
+        method: 'PATCH',
+        input: body,
+      });
     } finally {
       rmSync(body, { force: true });
     }
-    console.log(JSON.stringify({ registered: true, project: TEAM + '/' + PROJECT }));
-  } else if (command === 'set-origin') {
-    const operator = readOperator(dir);
-    const origin = new URL(values.origin).origin;
-    assert.equal(origin, values.origin.replace(/\/$/, ''));
-    const { dir: _d, operatorKeySha256: _h, ...stored } = operator;
-    writePrivate(join(dir, 'operator.json'), { ...stored, origin });
-    console.log(JSON.stringify({ origin }));
+    console.log(JSON.stringify({ registered: true, projectId: PINNED.projectId }));
+  } else if (command === 'bind') {
+    assert(/^dpl_[A-Za-z0-9]+$/.test(values.deployment ?? ''), '--deployment dpl_... is required');
+    const record = bindDeployment(dir, values.deployment);
+    updateJournal(dir, (j) => {
+      j.bindings = [...(j.bindings ?? []), { id: record.deployment.id, at: record.verifiedAt }];
+    });
+    console.log(
+      JSON.stringify({
+        bound: record.deployment.id,
+        origin: record.origin,
+        bindingFile: join(dir, 'binding.json'),
+      }),
+    );
+  } else if (command === 'reconcile' || command === 'retire') {
+    console.log(
+      JSON.stringify(
+        reconcileCommand(dir, { retire: command === 'retire', execute: values.execute }),
+      ),
+    );
+  } else if (command === 'origin') {
+    console.log(readBinding(dir).origin);
   } else if (command === 'login') {
+    const binding = readBinding(dir);
     const operator = readOperator(dir);
-    assert(operator.origin, 'run set-origin first');
     assert(['table', 'snapshot'].includes(values.scope));
     const sessionFile = resolve(values['session-file'] ?? join(dir, 'session.json'));
     const cookieFile = resolve(
       values['deployment-cookie-file'] ?? join(dir, 'deployment-cookies.json'),
     );
     const ttlSeconds = values['ttl-seconds'] ? Number(values['ttl-seconds']) : undefined;
-    const outer = await deploymentCookie(operator.origin, operator.bypassSecret);
-    writePrivate(cookieFile, { origin: operator.origin, cookies: outer });
-    const session = await projectSession(operator.origin, operator, {
-      scope: values.scope,
-      ttlSeconds,
-    });
-    writePrivate(sessionFile, { origin: operator.origin, cookies: session.cookies });
+    const bound = { origin: binding.origin, deploymentId: binding.deployment.id };
+    writePrivate(cookieFile, { ...bound, cookies: await deploymentCookie(binding, operator) });
+    const session = await projectSession(binding, operator, { scope: values.scope, ttlSeconds });
+    writePrivate(sessionFile, { ...bound, cookies: session.cookies });
     console.log(
       JSON.stringify({
-        origin: operator.origin,
+        origin: binding.origin,
+        deploymentId: binding.deployment.id,
         scope: values.scope,
         sessionFile,
         sessionExpiresAt: new Date(session.expiresAtEpochMs).toISOString(),
         deploymentCookieFile: cookieFile,
       }),
     );
+  } else if (command === 'revoke') {
+    const binding = readBinding(dir);
+    const status = await revokeSession(binding, readOperator(dir), resolve(values['session-file']));
+    console.log(JSON.stringify({ revoked: status === 200, status }));
   } else {
-    console.error('usage: operator.mjs init|register-bypass|set-origin|login [options]');
+    console.error(
+      'usage: operator.mjs init|register-bypass|bind|reconcile|retire|origin|login|revoke',
+    );
     process.exitCode = 2;
   }
 }

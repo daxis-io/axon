@@ -2,8 +2,9 @@
 //
 // This ports the semantics of apps/axon-web/tests/private-delta/broker.mjs and minio.py to a hosted
 // deployment: a session-bound plan, grants bound to session + execution + table + snapshot, a server
-// enforced object allowlist, a complete scoped `_delta_log/` listing, and controlled renewal.
-import { randomUUID, createHash, timingSafeEqual } from 'node:crypto';
+// enforced object allowlist, a complete scoped `_delta_log/` listing, and controlled renewal. State
+// transitions are atomic (see state.mjs). Storage or state failures fail closed with 503.
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { validGrantId, validRequestId } from './state.mjs';
 
 export const MAX_RANGE_BYTES = 4 * 1024 * 1024;
@@ -86,7 +87,22 @@ export function createBroker({ config, s3, state, now = Date.now, sleep }) {
       path: typeof pathParam === 'string' ? pathParam : undefined,
       requestBytes: raw.length,
     };
-    const session = await state.session(cookie(headers.cookie, 'private_session'));
+    // Session reads that fail cannot be attributed to a session; they fail closed unrecorded.
+    let session;
+    try {
+      session = await state.session(cookie(headers.cookie, 'private_session'));
+    } catch {
+      return json(503, { code: 'broker_unavailable' });
+    }
+    if (!session) return json(401, { code: 'session_required' });
+    let opId;
+    if (record.requestId) {
+      try {
+        opId = await state.beginOp(session, requestId);
+      } catch {
+        return json(503, { code: 'broker_unavailable' });
+      }
+    }
     async function reply(status, data, extra = {}) {
       const response = Buffer.isBuffer(data)
         ? { status, headers: { 'cache-control': 'no-store', ...extra }, body: data }
@@ -96,133 +112,129 @@ export function createBroker({ config, s3, state, now = Date.now, sleep }) {
         bodyBytes: response.body.length,
         atMs: now(),
         ...(data?.code === 'grant_expired' && { code: 'grant_expired' }),
+        ...(status >= 500 && { failed: true, code: data?.code }),
       });
-      if (session && record.requestId) await state.appendRecord(session, record);
+      // A lost record leaves its start marker unmatched, which collect reports as unknown.
+      if (opId) await state.finishOp(session, requestId, opId, record).catch(() => {});
       return response;
     }
-    if (!session) return reply(401, { code: 'session_required' });
-    if (body === null || typeof body !== 'object' || Array.isArray(body))
-      return reply(400, { code: 'invalid_request' });
-
-    if (r.op === 'plan') {
-      if (method !== 'POST') return reply(400, { code: 'invalid_request' });
-      if (body.fullName !== config.fullName || !record.requestId)
-        return reply(403, { code: 'blocked' });
-      const version = body.snapshotVersion;
-      if (!config.versions.includes(version)) return reply(403, { code: 'blocked' });
-      const execution = await state.getExecution(session, requestId);
-      if (execution && execution.version !== version) return reply(403, { code: 'blocked' });
-      const generation = execution ? execution.generation + 1 : 1;
-      let mode = execution?.mode ?? 'ordinary';
-      let lifetime = config.grantMs;
-      // An arm is one-shot: the session's next new execution consumes it. An unused arm lapses.
-      if (!execution && session.armed) {
-        if (session.armedUntilEpochMs > now()) {
-          mode = session.armed;
-          lifetime = session.armedGrantMs ?? config.armedGrantMs;
-        }
-        Object.assign(session, { armed: null, armedGrantMs: null, armedUntilEpochMs: null });
-        await state.saveSession(session);
-      }
-      const scope = execution ? execution.scope : session.scope;
-      Object.assign(record, { generation, scope, mode, snapshotVersion: version });
-      if (generation > config.maxGenerations) return reply(403, { code: 'blocked' });
-      await state.putExecution(session, requestId, { version, scope, mode, generation });
-      if (execution && mode === 'denied') return reply(403, { code: 'blocked' });
-      const grantId = randomUUID();
-      const expiresAtEpochMs = now() + lifetime;
-      await state.putGrant(session, grantId, {
-        session: session.id,
-        requestId,
-        version,
-        scope,
-        mode,
-        generation,
-        expiresAtEpochMs,
-        started: false,
+    try {
+      return await serve();
+    } catch (error) {
+      return reply(error?.status === 416 ? 416 : 503, {
+        code: error?.status === 416 ? 'invalid_range' : 'broker_unavailable',
       });
-      return reply(
-        200,
-        {
-          plan_type: 'brokered_delta',
-          fullName: config.fullName,
-          tableId: config.tableId,
-          tableRoot: config.tableRoot,
-          grantId,
-          expiresAtEpochMs,
-          deltaAccessMode: 'delta_log',
-          policyAuthority: { authority: config.authority, directExternalEngineRead: 'confirmed' },
-          objectAccess: {
-            list: true,
-            head: true,
-            get: true,
-            rangeGet: true,
-            batchSign: false,
-            proxyRange: true,
+    }
+
+    async function serve() {
+      if (body === null || typeof body !== 'object' || Array.isArray(body))
+        return reply(400, { code: 'invalid_request' });
+
+      if (r.op === 'plan') {
+        if (method !== 'POST') return reply(400, { code: 'invalid_request' });
+        if (body.fullName !== config.fullName || !record.requestId)
+          return reply(403, { code: 'blocked' });
+        const version = body.snapshotVersion;
+        if (!config.versions.includes(version)) return reply(403, { code: 'blocked' });
+        const result = await state.plan(session, requestId, version);
+        if (result.outcome === 'closed') return reply(401, { code: 'session_required' });
+        if (result.outcome === 'blocked') return reply(403, { code: 'blocked' });
+        Object.assign(record, {
+          generation: result.generation,
+          scope: result.scope,
+          mode: result.mode,
+          snapshotVersion: version,
+        });
+        if (result.outcome === 'denied') return reply(403, { code: 'blocked' });
+        return reply(
+          200,
+          {
+            plan_type: 'brokered_delta',
+            fullName: config.fullName,
+            tableId: config.tableId,
+            tableRoot: config.tableRoot,
+            grantId: result.grantId,
+            expiresAtEpochMs: result.expiresAt,
+            deltaAccessMode: 'delta_log',
+            policyAuthority: { authority: config.authority, directExternalEngineRead: 'confirmed' },
+            objectAccess: {
+              list: true,
+              head: true,
+              get: true,
+              rangeGet: true,
+              batchSign: false,
+              proxyRange: true,
+            },
           },
-        },
-        { 'x-axon-snapshot-version': String(version) },
-      );
-    }
+          { 'x-axon-snapshot-version': String(version) },
+        );
+      }
 
-    const grant = validGrantId(r.grantId) ? await state.getGrant(r.grantId) : null;
-    if (!grant || grant.session !== session.id || grant.requestId !== requestId)
-      return reply(403, { code: 'blocked' });
-    Object.assign(record, {
-      generation: grant.generation,
-      scope: grant.scope,
-      mode: grant.mode,
-      snapshotVersion: grant.version,
-    });
-    const path = record.path;
-    const dataRange = action === 'range' && path !== undefined && !path.startsWith('_delta_log/');
-    const start = Number(url.searchParams.get('start'));
-    const end = Number(url.searchParams.get('end'));
-    if (action === 'range' && Number.isSafeInteger(start) && Number.isSafeInteger(end))
-      Object.assign(record, { start, end });
-    // An armed execution's first grant stalls its second data range until expiry, so the browser
-    // must renew mid-scan and retry the exact failed range.
-    if (dataRange && grant.started && grant.generation === 1 && ARMED.has(grant.mode))
-      await sleep(Math.max(0, grant.expiresAtEpochMs - now() + 5));
-    if (now() >= grant.expiresAtEpochMs) return reply(403, { code: 'grant_expired' });
-    const trace = [];
-    record.storageRequests = trace;
-
-    if (action === 'list' && method === 'POST' && body.prefix === '_delta_log/') {
-      const objects = (await s3.list(trace, config.prefix + '_delta_log/', config.listPageSize))
-        .map((o) => ({
-          path: o.key.slice(config.prefix.length),
-          sizeBytes: o.sizeBytes,
-          etag: o.etag,
-        }))
-        .filter((o) => visible(o.path, grant.version, grant.scope, fixture));
-      record.listedCommits = objects.flatMap(({ path }) => {
-        const commit = /^_delta_log\/(\d{20})\.json$/.exec(path);
-        return commit ? [Number(commit[1])] : [];
+      const grant = validGrantId(r.grantId) ? await state.grant(r.grantId) : null;
+      if (!grant || grant.sessionId !== session.id || grant.requestId !== requestId)
+        return reply(403, { code: 'blocked' });
+      Object.assign(record, {
+        generation: grant.generation,
+        scope: grant.scope,
+        mode: grant.mode,
+        snapshotVersion: grant.version,
       });
-      return reply(200, { objects });
-    }
-    if (action === 'head' && method === 'POST') {
+      const path = record.path;
+      const dataRange = action === 'range' && path !== undefined && !path.startsWith('_delta_log/');
+      const start = Number(url.searchParams.get('start'));
+      const end = Number(url.searchParams.get('end'));
+      if (action === 'range' && Number.isSafeInteger(start) && Number.isSafeInteger(end))
+        Object.assign(record, { start, end });
+      if (now() >= grant.expiresAt) return reply(403, { code: 'grant_expired' });
+      // An armed first grant permits exactly one data range. It is reserved before storage I/O;
+      // every other data range waits for expiry without reading storage, so the browser must
+      // renew mid-scan and retry the exact failed range.
+      if (
+        dataRange &&
+        record.start !== undefined &&
+        grant.generation === 1 &&
+        ARMED.has(grant.mode) &&
+        !(await state.reserveFirstRange(r.grantId, JSON.stringify([path, start, end])))
+      ) {
+        await sleep(Math.max(0, grant.expiresAt - now() + 5));
+        return reply(403, { code: 'grant_expired' });
+      }
+      const trace = [];
+      record.storageRequests = trace;
+
+      if (action === 'list' && method === 'POST' && body.prefix === '_delta_log/') {
+        const objects = (await s3.list(trace, config.prefix + '_delta_log/', config.listPageSize))
+          .map((o) => ({
+            path: o.key.slice(config.prefix.length),
+            sizeBytes: o.sizeBytes,
+            etag: o.etag,
+          }))
+          .filter((o) => visible(o.path, grant.version, grant.scope, fixture));
+        record.listedCommits = objects.flatMap(({ path }) => {
+          const commit = /^_delta_log\/(\d{20})\.json$/.exec(path);
+          return commit ? [Number(commit[1])] : [];
+        });
+        return reply(200, { objects });
+      }
+      if (action === 'head' && method === 'POST') {
+        if (path === undefined || !visible(path, grant.version, grant.scope, fixture))
+          return reply(403, { code: 'blocked' });
+        const head = await s3.head(trace, config.prefix + path);
+        return reply(200, { path, ...head });
+      }
+      if (action !== 'range' || method !== 'GET') return reply(400, { code: 'invalid_request' });
+      if (record.start === undefined || start < 0 || end <= start || end - start > MAX_RANGE_BYTES)
+        return reply(400, { code: 'invalid_request' });
       if (path === undefined || !visible(path, grant.version, grant.scope, fixture))
         return reply(403, { code: 'blocked' });
-      const head = await s3.head(trace, config.prefix + path);
-      return reply(200, { path, ...head });
+      const result = await s3.range(trace, config.prefix + path, start, end);
+      if (result.status === 416) return reply(416, { code: 'invalid_range' });
+      if (result.status !== 206) return reply(502, { code: 'storage' });
+      return reply(206, result.bytes, {
+        'content-type': 'application/octet-stream',
+        'content-range': result.contentRange,
+        etag: result.etag,
+      });
     }
-    if (action !== 'range' || method !== 'GET') return reply(400, { code: 'invalid_request' });
-    if (record.start === undefined || start < 0 || end <= start || end - start > MAX_RANGE_BYTES)
-      return reply(400, { code: 'invalid_request' });
-    if (path === undefined || !visible(path, grant.version, grant.scope, fixture))
-      return reply(403, { code: 'blocked' });
-    const result = await s3.range(trace, config.prefix + path, start, end);
-    if (result.status !== 206) return reply(result.status === 416 ? 416 : 502, { code: 'storage' });
-    if (dataRange && !grant.started) {
-      grant.started = true;
-      await state.putGrant(session, r.grantId, grant);
-    }
-    return reply(206, result.bytes, {
-      'content-type': 'application/octet-stream',
-      'content-range': result.contentRange,
-      etag: result.etag,
-    });
   };
 }

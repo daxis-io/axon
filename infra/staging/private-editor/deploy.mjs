@@ -2,10 +2,15 @@
 // Assembles and deploys the protected staging preview: the verified #175 enabled dist, unchanged,
 // plus the same-origin staging broker. It never deploys to production and never assigns a domain.
 //
+// Recovery: an interrupted earlier run is reconciled first. Each run is journaled before Vercel is
+// called, every deployment ID is journaled as soon as it is known, and the new preview is bound
+// through the provider (binding.mjs) at the end. Superseded previews are retired separately, after
+// verification, with `operator.mjs retire --execute`.
+//
 //   node infra/staging/private-editor/deploy.mjs --stack <name> --dist <apps/axon-web/dist> \
 //     --out <empty scratch dir> --operator-dir <owner-only dir created by operator.mjs init>
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
 import { cpSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
@@ -14,9 +19,23 @@ import { parseArgs } from 'node:util';
 import assert from 'node:assert/strict';
 import { loadFixture, FIXTURE_REVISION } from './fixture.mjs';
 import { readOperator } from './operator-files.mjs';
+import { describeOwnedStack } from './aws-operator.mjs';
+import { inventorySha256 } from './broker/lib/inventory.mjs';
+import {
+  PINNED,
+  bindDeployment,
+  checkProject,
+  executeReconcile,
+  providerState,
+  readBinding,
+  readJournal,
+  reconcilePlan,
+  updateJournal,
+  vercelApi,
+} from './binding.mjs';
 
-export const PROJECT = 'axon-private-editor-staging';
-export const TEAM = 'daxis-tech';
+export const PROJECT = PINNED.projectName;
+export const TEAM = PINNED.teamSlug;
 export const FULL_NAME = 'axon_staging.analytics.orders';
 export const BUILD_SOURCE = 'f4b6516a33259a9b1806e24607df16cfaac8fbd6';
 export const MANIFEST_SHA256 = 'ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a';
@@ -59,28 +78,6 @@ export function verifyDist(dist) {
   };
 }
 
-function stackOutputs(stack) {
-  const out = JSON.parse(
-    execFileSync(
-      'aws',
-      [
-        '--region',
-        'us-east-2',
-        '--output',
-        'json',
-        'cloudformation',
-        'describe-stacks',
-        '--stack-name',
-        stack,
-        '--query',
-        'Stacks[0].Outputs',
-      ],
-      { encoding: 'utf8' },
-    ),
-  );
-  return Object.fromEntries(out.map((o) => [o.OutputKey, o.OutputValue]));
-}
-
 function vercel(cwd, ...args) {
   return execFileSync('vercel', [...args, '--scope', TEAM, '--cwd', cwd], {
     encoding: 'utf8',
@@ -98,8 +95,10 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       'operator-dir': { type: 'string' },
     },
   });
+  const dir = resolve(values['operator-dir']);
   const out = resolve(values.out);
   assert(!existsSync(out) || readdirSync(out).length === 0, '--out must be empty');
+
   // The deployed broker must be exactly the committed infra code.
   const stagingCommit = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], {
     encoding: 'utf8',
@@ -115,10 +114,41 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     '',
     'commit infra/staging/private-editor before deploying',
   );
+
+  // Project by pinned ID. Served bytes must equal the recorded build, so preview feedback (which
+  // injects a script into HTML at deploy time) must be off.
+  const project = checkProject(vercelApi('/v9/projects/' + PINNED.projectId));
+  assert.equal(project.ssoProtection?.deploymentType, 'all_except_custom_domains');
+  assert.deepEqual(project.oidcTokenConfig, { enabled: true, issuerMode: 'team' });
+  assert.equal(project.enablePreviewFeedback, false, 'disable preview feedback first');
+  assert.equal(project.nodeVersion, '24.x');
+  assert.equal(project.passwordProtection ?? null, null);
+  assert.equal(
+    (project.env ?? []).length,
+    0,
+    'the staging project carries no environment variables',
+  );
+
+  // Recover any interrupted run before creating anything new. Never touches the bound preview or
+  // deployments this tool did not create; refuses on any alias.
+  let boundId;
+  try {
+    boundId = readBinding(dir).deployment.id;
+  } catch {
+    boundId = undefined;
+  }
+  {
+    const { deployments, aliases } = providerState();
+    const plan = reconcilePlan({ journal: readJournal(dir), deployments, aliases, boundId });
+    if (plan.remove.length || plan.settle.length || plan.refusals.length)
+      executeReconcile(dir, plan);
+  }
+
   const dist = verifyDist(values.dist);
-  const stack = stackOutputs(values.stack);
-  const operator = readOperator(values['operator-dir']);
+  const stack = describeOwnedStack(values.stack);
+  const operator = readOperator(dir);
   const { objects, removedKey } = loadFixture();
+  const inventory = objects.map(({ path, sizeBytes, etag }) => ({ path, sizeBytes, etag }));
 
   mkdirSync(out, { recursive: true });
   // APFS clones keep the reused build free of extra disk use and byte-identical.
@@ -127,6 +157,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   cpSync(join(here, 'broker/lib'), join(out, 'lib'), { recursive: true });
   const config = {
     region: 'us-east-2',
+    stack: stack.name,
+    stackId: stack.id,
     bucket: stack.Bucket,
     table: stack.Table,
     roleArn: stack.RoleArn,
@@ -141,7 +173,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     listPageSize: 2,
     // The only honest value in the editor's enum for a first-party test broker. See README.
     authority: 'mock_broker',
-    inventory: objects.map(({ path, sizeBytes, etag }) => ({ path, sizeBytes, etag })),
+    inventory,
+    inventorySha256: inventorySha256(inventory),
     removedKey,
     operatorKeySha256: operator.operatorKeySha256,
     fixtureRevision: FIXTURE_REVISION,
@@ -175,31 +208,29 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   };
   writeFileSync(join(out, 'vercel.json'), JSON.stringify(vercelJson, null, 2) + '\n');
 
-  // The served bytes must equal the recorded build. Preview feedback (the Vercel toolbar) injects a
-  // third-party script into HTML at deploy time, so it must be off before deploying.
-  const project = JSON.parse(
-    execFileSync('vercel', ['api', '/v9/projects/' + PROJECT, '--scope', TEAM], {
-      encoding: 'utf8',
-    }),
-  );
-  assert.equal(project.ssoProtection?.deploymentType, 'all_except_custom_domains');
-  assert.deepEqual(project.oidcTokenConfig, { enabled: true, issuerMode: 'team' });
-  assert.equal(project.enablePreviewFeedback, false, 'disable preview feedback first');
-  assert.equal(project.nodeVersion, '24.x');
-  assert.equal(project.passwordProtection ?? null, null);
-  assert.equal(
-    (project.env ?? []).length,
-    0,
-    'the staging project carries no environment variables',
-  );
-
   vercel(out, 'link', '--yes', '--project', PROJECT);
   vercel(out, 'pull', '--yes', '--environment=preview');
   vercel(out, 'build', '--yes');
   verifyDist(join(out, '.vercel/output/static'));
+
+  // Journal the run before Vercel creates anything, with the deployments that already exist.
+  const runId = randomUUID();
+  updateJournal(dir, (j) => {
+    j.runs.push({
+      runId,
+      startedAt: Date.now(),
+      stagingCommit,
+      stack: stack.name,
+      status: 'started',
+      before: providerState().deployments.map((d) => d.id),
+      deployments: [],
+    });
+  });
+  const run = (change) => updateJournal(dir, (j) => change(j.runs.find((r) => r.runId === runId)));
+
   // While a project has no production deployment, Vercel promotes the next CLI deployment to
   // production even with --target=preview. Such a deployment is inert here (the broker role trusts
-  // only the preview OIDC subject) and protected, but it is removed once the preview exists.
+  // only the preview OIDC subject) and protected; it is journaled and then removed.
   const deploy = () => {
     const output = vercel(
       out,
@@ -208,7 +239,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       '--target=preview',
       '--yes',
       '--meta',
-      'purpose=axon-175-private-editor-staging',
+      'purpose=' + PINNED.purpose,
       '--meta',
       'buildSource=' + BUILD_SOURCE,
       '--meta',
@@ -216,42 +247,64 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       '--meta',
       'stagingCommit=' + stagingCommit,
       '--meta',
-      'stack=' + values.stack,
+      'stack=' + stack.name,
     ).trim();
     const url = output.startsWith('{')
-      ? 'https://' + JSON.parse(output).deployment.url.replace(/^https:\/\//, '')
-      : output.split('\n').pop();
-    assert.match(url, /^https:\/\/axon-private-editor-staging-[a-z0-9-]+\.vercel\.app$/);
-    const inspected = JSON.parse(
-      execFileSync('vercel', ['api', '/v13/deployments/' + new URL(url).host, '--scope', TEAM], {
-        encoding: 'utf8',
+      ? JSON.parse(output).deployment.url.replace(/^https:\/\//, '')
+      : new URL(output.split('\n').pop()).host;
+    const d = vercelApi('/v13/deployments/' + url);
+    run((r) =>
+      r.deployments.push({
+        id: d.id,
+        url: d.url,
+        target: d.target ?? null,
+        aliases: [...(d.alias ?? []), ...(d.automaticAliases ?? [])],
+        createdAt: d.createdAt,
+        disposition: 'pending',
       }),
     );
-    return { url, target: inspected.target ?? 'preview' };
+    return d;
   };
   let deployed = deploy();
-  const promoted = [];
-  if (deployed.target === 'production') {
-    promoted.push(deployed.url);
-    deployed = deploy();
+  if ((deployed.target ?? null) === 'production') deployed = deploy();
+  assert.equal(deployed.target ?? null, null, 'deployment is not a preview');
+  run((r) => (r.status = 'deployed'));
+  {
+    const { deployments, aliases } = providerState();
+    const plan = reconcilePlan({
+      journal: readJournal(dir),
+      deployments: deployments.filter((d) => d.id !== deployed.id),
+      aliases,
+      boundId: boundId,
+    });
+    // Only this run's production promotions are removed here; the new preview is bound below.
+    const promotions = plan.remove.filter((x) => x.reason === 'production promotion');
+    executeReconcile(dir, { ...plan, remove: promotions, settle: [] });
   }
-  assert.equal(deployed.target, 'preview', 'deployment is not a preview');
-  for (const url of promoted) vercel(out, 'remove', new URL(url).host, '--yes');
-  const url = deployed.url;
+  const binding = bindDeployment(dir, deployed.id);
+  run((r) => {
+    r.status = 'bound';
+    for (const x of r.deployments) if (x.id === deployed.id) x.disposition = 'bound';
+  });
   const record = {
     schema: 'axon.private-editor-staging-deployment.v1',
-    origin: url,
-    project: TEAM + '/' + PROJECT,
-    target: 'preview',
-    stack: values.stack,
+    origin: binding.origin,
+    teamId: binding.team.id,
+    projectId: binding.project.id,
+    deploymentId: binding.deployment.id,
+    target: binding.target,
+    stack: stack.name,
+    stackId: stack.id,
     bucket: stack.Bucket,
     table: stack.Table,
-    roleArn: stack.RoleArn,
+    tableRoot: config.tableRoot,
+    inventorySha256: config.inventorySha256,
     fullName: FULL_NAME,
     fixtureRevision: FIXTURE_REVISION,
     dist,
     stagingCommit,
-    deployedAt: new Date().toISOString(),
+    runId,
+    bindingFile: join(dir, 'binding.json'),
   };
   writeFileSync(join(out, 'deployment.json'), JSON.stringify(record, null, 2) + '\n');
   console.log(JSON.stringify(record));

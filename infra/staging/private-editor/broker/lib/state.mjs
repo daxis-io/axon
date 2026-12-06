@@ -1,124 +1,306 @@
-// Broker state. Sessions are stored by SHA-256 of the bearer token, never by the token itself.
-// Every item expires through DynamoDB TTL one day after the owning session.
-import { createHash, randomBytes } from 'node:crypto';
+// Broker state with atomic, conditional transitions.
+//
+// Invariants (exercised by test/state.test.mjs against the in-memory store):
+// - A session is stored by SHA-256 of its bearer token and is bound to one deployment.
+// - Revocation is terminal. Nothing sets `revoked` back, and every arm, execution, renewal and
+//   grant transition requires `revoked = false` in the same transaction.
+// - An execution binds version, scope and mode once. Each renewal advances `generation` by exactly
+//   one from the value it read.
+// - An arm is consumed by at most one new execution, atomically with that execution's creation.
+// - On an armed first grant, exactly one data range (by path and bounds) is reserved before any
+//   storage I/O. Every other data range on that grant waits for expiry without touching storage.
+// - Every attributable broker operation writes a start marker before work and a record after.
+//   A marker without a record is reported as an operation of unknown outcome. Records are ordered
+//   by an atomic per-execution completion counter.
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { eq, exists, gt, missing, or, withRetries } from './ddb.mjs';
 
 const DAY_MS = 86_400_000;
+const ARM = ['armId', 'armPhase', 'armGrantMs', 'armUntil'];
 export const tokenId = (token) => createHash('sha256').update(token).digest('hex');
 export const validToken = (token) => typeof token === 'string' && /^[\w-]{43}$/.test(token);
 export const validRequestId = (id) => typeof id === 'string' && /^[\w.:-]{1,128}$/.test(id);
 export const validGrantId = (id) => typeof id === 'string' && /^[0-9a-f-]{36}$/.test(id);
 
-let sequence = 0;
-// Records sort by time, then by a per-instance counter. Causally ordered requests are milliseconds apart.
-const recordKey = (atMs) =>
-  String(atMs).padStart(15, '0') +
-  '#' +
-  String(sequence++ % 1e6).padStart(6, '0') +
-  randomBytes(3).toString('hex');
+const sessionKey = (sid) => ({ pk: 'session#' + sid, sk: '-' });
+const execKey = (sid, rid) => ({ pk: 'exec#' + sid, sk: rid });
+const grantKey = (gid) => ({ pk: 'grant#' + gid, sk: '-' });
+const opsPk = (sid, rid) => 'ops#' + sid + '#' + rid;
 
-function core(store, now) {
-  const ttl = (session) => Math.ceil((session.expiresAtEpochMs + DAY_MS) / 1000);
+export function createState({
+  store,
+  config,
+  deploymentId,
+  now = Date.now,
+  sleep,
+  random = randomUUID,
+}) {
+  const retry = (fn) => withRetries(fn, { sleep });
+  // One token per logical transition, reused across retries, makes every write idempotent.
+  const tx = (ops) => {
+    const token = random();
+    return retry(() => store.transact(ops, token));
+  };
+  const read = (key) => retry(() => store.get(key));
+  const canceled = (e) => e.code === 'TransactionCanceled';
+  const ttl = (session) => Math.ceil((session.expiresAt + DAY_MS) / 1000);
+  const live = () => [
+    exists('pk'),
+    eq('revoked', false),
+    gt('expiresAt', now()),
+    eq('deploymentId', deploymentId),
+  ];
+  const usable = (s) =>
+    s && s.revoked === false && s.expiresAt > now() && s.deploymentId === deploymentId;
+
   return {
+    deploymentId,
     async createSession({ scope, ttlMs }) {
       const token = randomBytes(32).toString('base64url');
-      const session = {
-        id: tokenId(token),
-        scope,
-        armed: null,
-        armedGrantMs: null,
-        revoked: false,
-        createdAtEpochMs: now(),
-        expiresAtEpochMs: now() + ttlMs,
-      };
-      await store.put('session#' + session.id, '-', session, ttl(session), true);
-      return { token, session };
+      const id = tokenId(token);
+      const t = now();
+      const session = { scope, deploymentId, createdAt: t, expiresAt: t + ttlMs, revoked: false };
+      await tx([
+        {
+          put: { key: sessionKey(id), item: { kind: 'session', ...session, ttl: ttl(session) } },
+          condition: [missing('pk')],
+        },
+      ]);
+      return { token, session: { id, ...session } };
     },
+
+    // Returns the usable session or null. A storage failure throws; callers fail closed.
     async session(token) {
       if (!validToken(token)) return null;
-      const session = await store.get('session#' + tokenId(token), '-');
-      if (!session || session.revoked || session.expiresAtEpochMs <= now()) return null;
-      return session;
+      const id = tokenId(token);
+      const item = await read(sessionKey(id));
+      return usable(item) ? { ...item, id } : null;
     },
-    async saveSession(session) {
-      await store.put('session#' + session.id, '-', session, ttl(session));
-    },
-    getExecution: (session, requestId) => store.get('exec#' + session.id, requestId),
-    putExecution: (session, requestId, execution) =>
-      store.put('exec#' + session.id, requestId, execution, ttl(session)),
-    getGrant: (grantId) => store.get('grant#' + grantId, '-'),
-    putGrant: (session, grantId, grant) => store.put('grant#' + grantId, '-', grant, ttl(session)),
-    appendRecord: (session, record) =>
-      store.put(
-        'rec#' + session.id + '#' + record.requestId,
-        recordKey(record.atMs),
-        record,
-        ttl(session),
-      ),
-    async records(session, requestId) {
-      return (await store.query('rec#' + session.id + '#' + requestId)).map(([sk, value]) => ({
-        sk,
-        value,
-      }));
-    },
-  };
-}
 
-export function dynamoState({ dynamodb, table, now = Date.now }) {
-  const key = (pk, sk) => ({ pk: { S: pk }, sk: { S: sk } });
-  const store = {
-    async get(pk, sk) {
-      const result = await dynamodb('GetItem', {
-        TableName: table,
-        Key: key(pk, sk),
-        ConsistentRead: true,
-      });
-      return result.Item ? JSON.parse(result.Item.data.S) : null;
+    async revoke(session) {
+      await tx([
+        {
+          update: { key: sessionKey(session.id), update: { set: { revoked: true }, remove: ARM } },
+          condition: [exists('pk')],
+        },
+      ]);
     },
-    async put(pk, sk, value, ttl, mustBeNew = false) {
-      await dynamodb('PutItem', {
-        TableName: table,
-        Item: { ...key(pk, sk), data: { S: JSON.stringify(value) }, ttl: { N: String(ttl) } },
-        ...(mustBeNew && { ConditionExpression: 'attribute_not_exists(pk)' }),
-      });
-    },
-    async query(pk) {
-      const items = [];
-      let start;
-      do {
-        const result = await dynamodb('Query', {
-          TableName: table,
-          KeyConditionExpression: 'pk = :pk',
-          ExpressionAttributeValues: { ':pk': { S: pk } },
-          ConsistentRead: true,
-          ...(start && { ExclusiveStartKey: start }),
-        });
-        for (const item of result.Items ?? []) items.push([item.sk.S, JSON.parse(item.data.S)]);
-        start = result.LastEvaluatedKey;
-      } while (start);
-      return items;
-    },
-  };
-  return core(store, now);
-}
 
-export function memoryState({ now = Date.now } = {}) {
-  const items = new Map();
-  const id = (pk, sk) => pk + '\u0000' + sk;
-  const store = {
-    async get(pk, sk) {
-      const value = items.get(id(pk, sk));
-      return value ? structuredClone(value) : null;
+    async arm(session, { phase, grantMs, windowMs }) {
+      const arm = {
+        armId: random(),
+        armPhase: phase,
+        armGrantMs: grantMs,
+        armUntil: now() + windowMs,
+      };
+      try {
+        await tx([
+          { update: { key: sessionKey(session.id), update: { set: arm } }, condition: live() },
+        ]);
+        return arm;
+      } catch (e) {
+        if (canceled(e)) return null;
+        throw e;
+      }
     },
-    async put(pk, sk, value, _ttl, mustBeNew) {
-      if (mustBeNew && items.has(id(pk, sk))) throw new Error('conditional');
-      items.set(id(pk, sk), structuredClone(value));
+
+    // Clears only the arm that was observed, never a newer one.
+    async disarm(session, armId) {
+      if (!armId) return false;
+      try {
+        await tx([
+          {
+            update: { key: sessionKey(session.id), update: { remove: ARM } },
+            condition: [exists('pk'), eq('revoked', false), eq('armId', armId)],
+          },
+        ]);
+        return true;
+      } catch (e) {
+        if (canceled(e)) return false;
+        throw e;
+      }
     },
-    async query(pk) {
-      return [...items.entries()]
-        .filter(([k]) => k.startsWith(pk + '\u0000'))
-        .map(([k, v]) => [k.slice(pk.length + 1), structuredClone(v)])
-        .sort(([a], [b]) => (a < b ? -1 : 1));
+
+    // Admits a first plan or a renewal for one execution. Outcomes: granted, denied (renewal of a
+    // denied execution), blocked (pin or generation), closed (session no longer usable).
+    async plan(session, requestId, version) {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const s =
+          attempt === 0 ? session : { ...(await read(sessionKey(session.id))), id: session.id };
+        if (!usable(s)) return { outcome: 'closed' };
+        const exec = await read(execKey(s.id, requestId));
+        const grantId = random();
+        const t = now();
+        if (!exec) {
+          const armed = s.armId && s.armUntil > t ? s : null;
+          const binding = {
+            version,
+            scope: s.scope,
+            mode: armed ? armed.armPhase : 'ordinary',
+            generation: 1,
+          };
+          const expiresAt = t + (armed ? armed.armGrantMs : config.grantMs);
+          try {
+            await tx([
+              {
+                put: {
+                  key: execKey(s.id, requestId),
+                  item: { kind: 'execution', ...binding, ttl: ttl(s) },
+                },
+                condition: [missing('pk')],
+              },
+              armed
+                ? {
+                    update: { key: sessionKey(s.id), update: { remove: ARM } },
+                    condition: [...live(), eq('armId', armed.armId), gt('armUntil', t)],
+                  }
+                : { check: { key: sessionKey(s.id) }, condition: live() },
+              {
+                put: {
+                  key: grantKey(grantId),
+                  item: {
+                    kind: 'grant',
+                    sessionId: s.id,
+                    requestId,
+                    ...binding,
+                    expiresAt,
+                    ttl: ttl(s),
+                  },
+                },
+                condition: [missing('pk')],
+              },
+            ]);
+            return { outcome: 'granted', ...binding, grantId, expiresAt };
+          } catch (e) {
+            if (canceled(e)) continue; // created concurrently, arm taken, or session closed
+            throw e;
+          }
+        }
+        if (exec.version !== version) return { outcome: 'blocked', reason: 'pin' };
+        const generation = exec.generation + 1;
+        if (generation > config.maxGenerations) return { outcome: 'blocked', reason: 'generation' };
+        const binding = { version, scope: exec.scope, mode: exec.mode, generation };
+        const denied = exec.mode === 'denied';
+        const expiresAt = t + config.grantMs;
+        try {
+          await tx([
+            {
+              update: { key: execKey(s.id, requestId), update: { set: { generation } } },
+              condition: [
+                eq('generation', exec.generation),
+                eq('version', version),
+                eq('mode', exec.mode),
+                eq('scope', exec.scope),
+              ],
+            },
+            { check: { key: sessionKey(s.id) }, condition: live() },
+            ...(denied
+              ? []
+              : [
+                  {
+                    put: {
+                      key: grantKey(grantId),
+                      item: {
+                        kind: 'grant',
+                        sessionId: s.id,
+                        requestId,
+                        ...binding,
+                        expiresAt,
+                        ttl: ttl(s),
+                      },
+                    },
+                    condition: [missing('pk')],
+                  },
+                ]),
+          ]);
+          return denied
+            ? { outcome: 'denied', ...binding }
+            : { outcome: 'granted', ...binding, grantId, expiresAt };
+        } catch (e) {
+          if (canceled(e)) continue; // another renewal advanced the generation, or session closed
+          throw e;
+        }
+      }
+      throw Object.assign(new Error('contention'), { code: 'contention' });
+    },
+
+    grant: (grantId) => read(grantKey(grantId)),
+
+    // Reserves the single permitted data range of an armed first grant. Idempotent for the holder.
+    async reserveFirstRange(grantId, rangeKey) {
+      try {
+        await tx([
+          {
+            update: { key: grantKey(grantId), update: { set: { firstRange: rangeKey } } },
+            condition: [exists('pk'), or(missing('firstRange'), eq('firstRange', rangeKey))],
+          },
+        ]);
+        return true;
+      } catch (e) {
+        if (canceled(e)) return false;
+        throw e;
+      }
+    },
+
+    async beginOp(session, requestId) {
+      const opId = random().replaceAll('-', '').slice(0, 16);
+      await tx([
+        {
+          put: {
+            key: { pk: opsPk(session.id, requestId), sk: 'b#' + opId },
+            item: { kind: 'op-start', startedAt: now(), ttl: ttl(session) },
+          },
+          condition: [missing('pk')],
+        },
+      ]);
+      return opId;
+    },
+
+    // Records are ordered by an atomic per-execution completion counter, not by clocks. A
+    // causally later request increments it after the earlier reply was sent, so its position is
+    // strictly later even across function instances with skewed clocks.
+    async finishOp(session, requestId, opId, record) {
+      const pk = opsPk(session.id, requestId);
+      const seq = await retry(() => store.increment({ pk, sk: 'seq' }, 'n'));
+      await tx([
+        {
+          put: {
+            key: { pk, sk: 'r#' + String(seq).padStart(12, '0') + '#' + opId },
+            item: { kind: 'op', data: JSON.stringify(record), ttl: ttl(session) },
+          },
+          condition: [missing('pk')],
+        },
+      ]);
+    },
+
+    // Ordered records for these executions in this session, with what could not be accounted for.
+    async evidence(session, requestIds) {
+      const started = new Set();
+      const finished = [];
+      for (const requestId of requestIds)
+        for (const item of await retry(() => store.query(opsPk(session.id, requestId))))
+          if (item.sk === 'seq') continue;
+          else if (item.sk.startsWith('b#')) started.add(item.sk.slice(2));
+          else
+            finished.push({
+              sk: item.sk,
+              opId: item.sk.split('#').pop(),
+              ...JSON.parse(item.data),
+            });
+      finished.sort((a, b) => (a.sk < b.sk ? -1 : a.sk > b.sk ? 1 : 0));
+      const done = new Set(finished.map((r) => r.opId));
+      const operations = finished.map(({ sk: _sk, opId: _op, ...record }) => record);
+      const storage = operations.flatMap((o) => o.storageRequests ?? []);
+      return {
+        operations,
+        completeness: {
+          started: started.size,
+          recorded: finished.length,
+          unknownOutcome: [...started].filter((id) => !done.has(id)).length,
+          failed: operations.filter((o) => o.failed).length,
+          storageUnknown: storage.filter((r) => r.status === null).length,
+        },
+      };
     },
   };
-  return { ...core(store, now), items };
 }
