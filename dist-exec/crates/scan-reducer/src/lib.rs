@@ -200,12 +200,6 @@ impl<R: ReducibleResult> Reducer<R> {
     }
 
     fn add_inner(&mut self, result: R) -> Result<(), ReduceError> {
-        if let (Some(expected), Some(actual)) = (self.shape, result.payload_shape()) {
-            if expected != actual {
-                return Err(ReduceError::IncompatibleState);
-            }
-        }
-        result.validate()?;
         let (task_id, payload) = self.admit(result)?;
         if let Some(previous) = self.released.get(&task_id) {
             return if *previous == R::digest(&payload)? {
@@ -381,6 +375,7 @@ fn payloads_equal(a: &LeafPayloadV1, b: &LeafPayloadV1) -> Result<bool, ReduceEr
     }
 }
 
+use axon_scan_task::key_hash::cmp_canonical_keys;
 use axon_scan_task::{AggStateV1, AggStateV2, GroupStateV1, GroupStateV2, ScalarV1};
 use std::cmp::Ordering;
 
@@ -480,10 +475,14 @@ impl GroupReducer {
 
     /// Merges every group of `other`. Atomic: every merge is computed first (`other`'s keys are
     /// distinct, so each lands on a different held group or is new), then all are applied.
+    /// `other`'s groups are visited in canonical key order, so which error a failing merge
+    /// reports never depends on hash order.
     pub fn merge(&mut self, other: Self) -> Result<(), ReduceError> {
+        let mut groups: Vec<GroupStateV1> = other.groups.into_values().collect();
+        groups.sort_unstable_by(|a, b| cmp_canonical_keys(&a.keys, &b.keys));
         let mut updates = Vec::new();
         let mut new = 0usize;
-        for group in other.groups.into_values() {
+        for group in groups {
             let hash = self.groups.hash(&group.keys);
             match self.merged(hash, group)? {
                 Ok((pos, merged)) => updates.push((hash, Some(pos), merged)),
@@ -614,18 +613,7 @@ fn extremum(a: &mut Option<ScalarV1>, b: Option<ScalarV1>, max: bool) -> Result<
             .map_err(|_| ReduceError::IncompatibleState)?
             .cmp(&b.parse().map_err(|_| ReduceError::IncompatibleState)?),
         (ScalarV1::Utf8(a), ScalarV1::Utf8(b)) => a.cmp(b),
-        (ScalarV1::Binary(a), ScalarV1::Binary(b)) => {
-            use base64::Engine as _;
-            let engine = base64::engine::general_purpose::STANDARD;
-            engine
-                .decode(a)
-                .map_err(|_| ReduceError::IncompatibleState)?
-                .cmp(
-                    &engine
-                        .decode(b)
-                        .map_err(|_| ReduceError::IncompatibleState)?,
-                )
-        }
+        (ScalarV1::Binary(a), ScalarV1::Binary(b)) => cmp_base64_decoded(a, b),
         (ScalarV1::Date32(a), ScalarV1::Date32(b)) => a.cmp(b),
         (
             ScalarV1::TimestampMicros { value: a, tz: at },
@@ -637,6 +625,22 @@ fn extremum(a: &mut Option<ScalarV1>, b: Option<ScalarV1>, max: bool) -> Result<
         *a = Some(b);
     }
     Ok(())
+}
+
+/// Compares two canonical standard padded base64 strings (validated before any merge) by their
+/// decoded bytes, without decoding them: the 6-bit groups compare like the bits they encode,
+/// canonical padding bits are zero, and a strict prefix sorts first, as with byte slices.
+fn cmp_base64_decoded(a: &str, b: &str) -> Ordering {
+    fn sextets(s: &str) -> impl Iterator<Item = u8> + '_ {
+        s.bytes().filter(|c| *c != b'=').map(|c| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        })
+    }
+    sextets(a).cmp(sextets(b))
 }
 
 fn strip_metadata(field: &arrow_schema::Field) -> arrow_schema::Field {
@@ -1066,4 +1070,42 @@ fn average_value(
     S::Decimal256(Some(avg), *p, *s)
         .cast_to(target)
         .map_err(|e| ReduceError::Arrow(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmp_base64_decoded;
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    #[test]
+    fn base64_order_is_decoded_byte_order() {
+        // Every pair over a set of byte strings with shared prefixes, all lengths mod 3, and
+        // every high/low bit pattern at the boundaries.
+        let mut values: Vec<Vec<u8>> = vec![vec![]];
+        for len in 1..=7usize {
+            for fill in [0x00u8, 0x01, 0x7f, 0x80, 0xfe, 0xff] {
+                values.push(vec![fill; len]);
+                let mut v = vec![0u8; len];
+                v[len - 1] = fill;
+                values.push(v);
+            }
+        }
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        for _ in 0..400 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let len = (state % 9) as usize;
+            values.push((0..len).map(|i| (state >> (i * 7)) as u8).collect());
+        }
+        for a in &values {
+            for b in &values {
+                assert_eq!(
+                    cmp_base64_decoded(&STANDARD.encode(a), &STANDARD.encode(b)),
+                    a.cmp(b),
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
 }

@@ -555,3 +555,99 @@ fn deliveries_are_admitted_without_copying_untrusted_ids() {
     ));
     assert!(matches!(r.finish(), Err(ReduceError::PreviousFailure)));
 }
+
+#[test]
+fn merge_errors_do_not_depend_on_hash_order() {
+    use axon_scan_reducer::GroupReducer;
+    use axon_scan_task::{AggStateV1, GroupStateV1};
+    // The receiver is full (one group, max_groups = 1) and its count is at u64::MAX. Merging
+    // key 1 overflows; key 2 is a new group at a full cap. Visiting in canonical key order,
+    // every run reports the overflow first, whatever the random hash keys.
+    let mut v2_errors = std::collections::BTreeSet::new();
+    let mut v1_errors = std::collections::BTreeSet::new();
+    for _ in 0..256 {
+        let count = |key: i64, n: u64| GroupStateV2 {
+            keys: vec![ScalarV1::Int64(key)],
+            states: vec![AggStateV2::Count(n)],
+        };
+        let mut receiver = GroupReducerV2::new(1, 10);
+        receiver.add(count(1, u64::MAX)).unwrap();
+        let mut other = GroupReducerV2::new(10, 10);
+        other.add(count(1, 1)).unwrap();
+        other.add(count(2, 1)).unwrap();
+        let error = receiver.merge(other).unwrap_err();
+        v2_errors.insert(format!("{error:?}"));
+        assert_eq!(receiver.into_groups(), vec![count(1, u64::MAX)]);
+
+        let count = |key: i64, n: u64| GroupStateV1 {
+            keys: vec![ScalarV1::Int64(key)],
+            states: vec![AggStateV1::Count(n)],
+        };
+        let mut receiver = GroupReducer::new(1);
+        receiver.add(count(1, u64::MAX)).unwrap();
+        let mut other = GroupReducer::new(10);
+        other.add(count(1, 1)).unwrap();
+        other.add(count(2, 1)).unwrap();
+        let error = receiver.merge(other).unwrap_err();
+        v1_errors.insert(format!("{error:?}"));
+        assert_eq!(receiver.into_groups(), vec![count(1, u64::MAX)]);
+    }
+    assert_eq!(
+        v2_errors.into_iter().collect::<Vec<_>>(),
+        ["ArithmeticOverflow"]
+    );
+    assert_eq!(
+        v1_errors.into_iter().collect::<Vec<_>>(),
+        ["ArithmeticOverflow"]
+    );
+}
+
+/// `values` as a canonical distinct set (sorted by canonical encoding).
+fn distinct_ints(values: impl Iterator<Item = i64>) -> Vec<ScalarV1> {
+    let AggStateV2::CountDistinct { values } = group(values).states.remove(0) else {
+        unreachable!()
+    };
+    values
+}
+
+#[test]
+fn every_admission_check_runs_before_any_state_is_merged() {
+    // An existing group holds 8 of 10 distinct values. The incoming group carries a 1 MiB
+    // binary MAX and 5 new distinct values (only 2 fit): DistinctLimit before the MAX is
+    // compared or any state is built, in either aggregate order.
+    let huge = ScalarV1::Binary("QUFB".repeat(1 << 18));
+    let small = ScalarV1::Binary("QUFB".into());
+    for distinct_first in [false, true] {
+        let make = |max: &ScalarV1, values: Vec<ScalarV1>| {
+            let mut states = vec![
+                AggStateV2::Max(Some(max.clone())),
+                AggStateV2::CountDistinct { values },
+            ];
+            if distinct_first {
+                states.reverse();
+            }
+            GroupStateV2 {
+                keys: vec![ScalarV1::Int64(7)],
+                states,
+            }
+        };
+        let receiver = || {
+            let mut r = GroupReducerV2::new(10, 10);
+            r.add(make(&small, distinct_ints(0..8))).unwrap();
+            r
+        };
+        let mut r = receiver();
+        let incoming = make(&huge, distinct_ints(100..105));
+        let (outcome, peak) = peak_allocation(|| r.add(incoming));
+        eprintln!(
+            "MAX(1 MiB binary) + over-budget COUNT(DISTINCT), distinct_first={distinct_first}: \
+             peak {peak} bytes"
+        );
+        assert!(
+            matches!(outcome, Err(ReduceError::DistinctLimit)),
+            "{outcome:?}"
+        );
+        assert_eq!(peak, 0, "allocated {peak} bytes");
+        assert_eq!(snapshot(r), snapshot(receiver()));
+    }
+}

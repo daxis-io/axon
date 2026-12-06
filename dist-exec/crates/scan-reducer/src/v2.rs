@@ -164,9 +164,9 @@ impl GroupReducerV2 {
             let remaining = self.max_distinct_values - staged.distinct_values;
             match existing {
                 Some((existing, target)) => {
-                    if existing.states.len() != group.states.len() {
-                        return Err(ReduceError::IncompatibleState);
-                    }
+                    // Every allocation-free admission check runs before any state is merged,
+                    // so what a merge may allocate does not depend on the aggregate order.
+                    admit_merge(existing, &group, remaining)?;
                     let before = group_state_bytes(existing);
                     let mut left = remaining;
                     let GroupStateV2 { keys, states } = group;
@@ -215,9 +215,10 @@ impl GroupReducerV2 {
     }
 
     /// Merges every group of `other`. Atomic: the whole merge is staged first, so on any error
-    /// the reducer is unchanged.
+    /// the reducer is unchanged. `other`'s groups are staged in canonical key order, so which
+    /// error a failing merge reports never depends on hash order.
     pub fn merge(&mut self, other: Self) -> Result<(), ReduceError> {
-        let staged = self.stage(other.groups.into_values())?;
+        let staged = self.stage(other.into_groups())?;
         self.commit(staged);
         Ok(())
     }
@@ -291,6 +292,60 @@ pub(crate) fn distinct_total(group: &GroupStateV2) -> u64 {
             _ => 0,
         })
         .sum()
+}
+
+/// The allocation-free checks that admit merging `incoming` into the held group `existing`:
+/// the same number and kinds of states, distinct sets of one value type, and at most
+/// `remaining` new distinct values across every `CountDistinct` state (counted without
+/// building the unions).
+fn admit_merge(
+    existing: &GroupStateV2,
+    incoming: &GroupStateV2,
+    remaining: u64,
+) -> Result<(), ReduceError> {
+    if existing.states.len() != incoming.states.len() {
+        return Err(ReduceError::IncompatibleState);
+    }
+    let mut added = 0u64;
+    for (a, b) in existing.states.iter().zip(&incoming.states) {
+        if std::mem::discriminant(a) != std::mem::discriminant(b) {
+            return Err(ReduceError::IncompatibleState);
+        }
+        if let (AggStateV2::CountDistinct { values: a }, AggStateV2::CountDistinct { values: b }) =
+            (a, b)
+        {
+            if let (Some(x), Some(y)) = (a.first(), b.first()) {
+                if !same_scalar_type(x, y) {
+                    return Err(ReduceError::IncompatibleState);
+                }
+            }
+            added = added.saturating_add(new_values(a, b));
+        }
+    }
+    if added > remaining {
+        return Err(ReduceError::DistinctLimit);
+    }
+    Ok(())
+}
+
+/// How many values of `b` are not in `a` (both sorted strictly ascending by canonical
+/// encoding), without allocating.
+fn new_values(a: &[ScalarV1], b: &[ScalarV1]) -> u64 {
+    let mut left = a.iter().peekable();
+    let mut new = 0u64;
+    for value in b {
+        while left
+            .next_if(|x| cmp_canonical_values(x, value).is_lt())
+            .is_some()
+        {}
+        if left
+            .next_if(|x| cmp_canonical_values(x, value).is_eq())
+            .is_none()
+        {
+            new += 1;
+        }
+    }
+    new
 }
 
 /// Merges `b` into a copy of `a`. A distinct union may add at most `remaining` new values; it
