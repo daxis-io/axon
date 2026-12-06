@@ -20,16 +20,24 @@
 // refuses any non-loopback target.
 //
 // STOP: before forwarding a query, the Worker reads `<OUTPUT_URI_PREFIX>_ops/stop.json` through
-// its CONTROL R2 binding (when bound): present means 503 stopped; unreadable means 503
-// stop_unknown (fail closed). The coordinator and every executor check the same record.
+// its CONTROL R2 binding: present means 503 stopped; unreadable, or no CONTROL binding, means
+// 503 stop_unknown (fail closed). The coordinator and every executor check the same record.
+//
+// Nothing billable runs before authorization: `/healthz` and `/native/healthz` are answered by
+// this Worker itself (public liveness; no Durable Object, container or R2 call); every other path
+// checks its secret first, then the hosted authorization (`hostedMissing` in lib.js: ALLOW_HOSTED,
+// an explicit SPEND_CAP_USD, STOP_OWNER, CLOUDFLARE_ACCOUNT_ID and BUCKET_ALLOWLIST), and only
+// then reads R2 or calls a Durable Object; a container is started only past the same checks.
 
 import {
   COORDINATOR_HEADER,
   LEAF_HEADER,
   MAX_QUERY_BYTES,
   authorized,
+  hostedRefusal,
   isLoopback,
   json,
+  readLimited,
   refuse,
   stopRefusal,
   validExecutionId,
@@ -64,6 +72,9 @@ class ContainerProcess {
     };
     const container = this.ctx && this.ctx.container;
     if (container) {
+      // Never start (or reach) a container without the hosted authorization.
+      const unauthorized = hostedRefusal(this.env);
+      if (unauthorized) return unauthorized;
       if (!container.running) {
         container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
         // Sleep after this long without activity (the documented inactivity timeout).
@@ -97,8 +108,10 @@ class ContainerProcess {
   }
 }
 
-// Store settings shared by both containers: read-only fixtures keys, exchange keys, control keys.
-function storeEnv(env) {
+// Store settings of both containers: read-only fixtures keys, exchange keys and control keys
+// (read-write for the coordinator alone: it writes the control records and the spend ledger;
+// read-only for the native executors, which only read the STOP record).
+function storeEnv(env, control) {
   return {
     OUTPUT_URI_PREFIX: env.OUTPUT_URI_PREFIX,
     CONTROL_BUCKET: env.CONTROL_BUCKET,
@@ -110,8 +123,8 @@ function storeEnv(env) {
     OUTPUT_AWS_REGION: "auto",
     OUTPUT_AWS_ACCESS_KEY_ID: env.OUTPUT_ACCESS_KEY_ID,
     OUTPUT_AWS_SECRET_ACCESS_KEY: env.OUTPUT_SECRET_ACCESS_KEY,
-    CONTROL_AWS_ACCESS_KEY_ID: env.CONTROL_ACCESS_KEY_ID,
-    CONTROL_AWS_SECRET_ACCESS_KEY: env.CONTROL_SECRET_ACCESS_KEY,
+    CONTROL_AWS_ACCESS_KEY_ID: control.accessKeyId,
+    CONTROL_AWS_SECRET_ACCESS_KEY: control.secretAccessKey,
   };
 }
 
@@ -124,11 +137,12 @@ export class CoordinatorContainer {
       stubUrl: env.COORDINATOR_URL,
       entrypoint: (env) => [
         "axon-front-door", "serve", "--allow-hosted", "--hosted-target", "cloudflare",
-        "--spend-cap-usd", env.SPEND_CAP_USD ?? "50", "--stop-owner", env.STOP_OWNER ?? "",
-        "--bucket-allowlist", "axon-dist-bench-fixtures,axon-dist-bench-exchange,axon-dist-bench-control",
+        // Explicit values only (hostedMissing refused a start without them): no default cap.
+        "--spend-cap-usd", env.SPEND_CAP_USD, "--stop-owner", env.STOP_OWNER,
+        "--bucket-allowlist", env.BUCKET_ALLOWLIST,
       ],
       startEnv: (env) => ({
-        ...storeEnv(env),
+        ...storeEnv(env, { accessKeyId: env.CONTROL_ACCESS_KEY_ID, secretAccessKey: env.CONTROL_SECRET_ACCESS_KEY }),
         COORDINATOR_SECRET: env.COORDINATOR_SECRET,
         LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
         CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID,
@@ -161,7 +175,7 @@ export class NativeExecutor {
       stubUrl: env.NATIVE_EXECUTOR_URL,
       entrypoint: () => ["axon-native-executor"],
       startEnv: (env) => ({
-        ...storeEnv(env),
+        ...storeEnv(env, { accessKeyId: env.CONTROL_READ_ACCESS_KEY_ID, secretAccessKey: env.CONTROL_READ_SECRET_ACCESS_KEY }),
         LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
         TABLE_URI_PREFIX: env.TABLE_URI_PREFIX,
         MAX_CONCURRENT_SCANS: env.NATIVE_MAX_CONCURRENT_SCANS ?? "2",
@@ -171,9 +185,10 @@ export class NativeExecutor {
     this.env = env;
   }
 
+  // Every path needs the leaf secret (public liveness is the Worker's own /native/healthz).
   async fetch(request) {
     const url = new URL(request.url);
-    if (url.pathname !== "/healthz" && !authorized(request, this.env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
+    if (!authorized(request, this.env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
       return refuse(401, "unauthorized");
     }
     return this.process.forward(request, url.pathname);
@@ -266,12 +281,15 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
-    if (path === "/healthz") return new Response("ok");
+    // Public liveness: this Worker answers it itself (nothing billable behind it).
+    if (path === "/healthz" || path === "/native/healthz") return new Response("ok");
     if (path.startsWith("/native/")) {
       const inner = path.slice("/native".length);
-      if (inner !== "/healthz" && !authorized(request, env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
+      if (!authorized(request, env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
         return refuse(401, "unauthorized");
       }
+      const unauthorized = hostedRefusal(env);
+      if (unauthorized) return unauthorized;
       const n = Math.max(1, Number.parseInt(env.NATIVE_INSTANCES ?? "1", 10) || 1);
       const instance = Math.floor(Math.random() * n);
       const stub = env.NATIVE_EXECUTOR.get(env.NATIVE_EXECUTOR.idFromName(`native-${instance}`));
@@ -283,6 +301,8 @@ export default {
     if (!authorized(request, env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
       return refuse(401, "unauthorized");
     }
+    const unauthorized = hostedRefusal(env);
+    if (unauthorized) return unauthorized;
     if (path === "/v1/metrics" || path === "/v1/estimates") {
       return coordinator(env).fetch(new Request(`https://coordinator${path}`, request));
     }
@@ -290,10 +310,9 @@ export default {
       if (request.method !== "POST") return refuse(405, "method_not_allowed", { allow: "POST" });
       const stopped = await stopRefusal(env);
       if (stopped) return stopped;
-      const length = Number.parseInt(request.headers.get("content-length") ?? "0", 10);
-      if (length > MAX_QUERY_BYTES) return refuse(413, "body_too_large");
-      const body = await request.text();
-      if (body.length > MAX_QUERY_BYTES) return refuse(413, "body_too_large");
+      // The limit is in UTF-8 bytes and enforced while the body streams.
+      const body = await readLimited(request, MAX_QUERY_BYTES);
+      if (body === null) return refuse(413, "body_too_large");
       let id;
       try {
         id = JSON.parse(body).execution_id;

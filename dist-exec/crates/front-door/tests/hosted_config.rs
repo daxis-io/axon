@@ -252,7 +252,26 @@ fn durable_objects_containers_and_migrations_are_consistent() {
         Some("2"),
         "NATIVE_INSTANCES equals the native max_instances"
     );
+    // The approved spend cap is passed explicitly (the coordinator has no default); nothing
+    // billable runs until ALLOW_HOSTED is flipped to "1" in the hosted phase.
     assert_eq!(vars["SPEND_CAP_USD"].as_str(), Some("50"));
+    assert!(
+        vars["ALLOW_HOSTED"].as_str().unwrap().starts_with('<'),
+        "ALLOW_HOSTED is a placeholder until the hosted phase"
+    );
+    assert_eq!(
+        vars["BUCKET_ALLOWLIST"].as_str(),
+        Some("axon-dist-bench-fixtures,axon-dist-bench-exchange,axon-dist-bench-control")
+    );
+    assert!(!module.contains("?? \"50\""), "no silent spend cap default");
+    // The native executors read their tables under the tier prefix, never the bucket root.
+    let table_prefix = vars["TABLE_URI_PREFIX"].as_str().unwrap();
+    assert!(
+        table_prefix.starts_with("r2://axon-dist-bench-fixtures/")
+            && table_prefix.len() > "r2://axon-dist-bench-fixtures/".len(),
+        "{table_prefix}"
+    );
+    assert!(!vars.contains_key("ALLOW_ROOT_PREFIX"));
     assert_eq!(
         vars["CONTROL_BUCKET"].as_str(),
         Some("axon-dist-bench-control")
