@@ -122,7 +122,7 @@ async function main() {
   assert(names.length <= 1 && names.every((name) => Object.hasOwn(engines, name)));
   const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
   const outer = process.env.AXON_DEPLOYMENT_COOKIE_FILE
-    ? readSession(process.env.AXON_DEPLOYMENT_COOKIE_FILE, base)
+    ? readSession(process.env.AXON_DEPLOYMENT_COOKIE_FILE, base, stagingVerification?.deploymentId)
     : [];
   const cookieHeader = (cookies) => cookies.map(({ name, value }) => name + '=' + value).join('; ');
   const protection = { bypass, cookie: cookieHeader(outer) };
@@ -153,7 +153,11 @@ async function main() {
   const anonymous = await originRequest(base, planPath, { ...protection, body });
   assert([401, 403].includes(anonymous.status));
   stage = 'origin-bound session file';
-  const session = readSession(process.env.AXON_PRIVATE_SESSION_FILE, base);
+  const session = readSession(
+    process.env.AXON_PRIVATE_SESSION_FILE,
+    base,
+    stagingVerification?.deploymentId,
+  );
   stage = 'authenticated broker authority';
   const plan = await originRequest(base, planPath, {
     bypass,
@@ -196,6 +200,9 @@ async function main() {
         ...browserProxyOptions(name, proxy),
         ...(stagingTestBroker && { env: childEnv }),
       });
+      const layers = {};
+      const renewalTraffic = {};
+      const observations = {};
       try {
         const probe = await browser.newPage({ ignoreHTTPSErrors: local, serviceWorkers: 'block' });
         stage = name + ' origin confinement';
@@ -216,7 +223,16 @@ async function main() {
         await ctx.addCookies(cookies);
         let phase = 'connect';
         let startedAtMs = Date.now();
-        const layers = {};
+        if (stagingTestBroker) {
+          page.on('response', (response) => {
+            if (!['approved', 'denied'].includes(phase)) return;
+            const url = new URL(response.url());
+            if (url.origin !== base || !url.pathname.startsWith('/v1/')) return;
+            const traffic = (renewalTraffic[phase] ??= {});
+            const status = response.status();
+            traffic[status] = (traffic[status] ?? 0) + 1;
+          });
+        }
         if (control) {
           await page.addInitScript((table) => {
             window.privateGateRequests = [];
@@ -243,8 +259,15 @@ async function main() {
             startedAtMs,
             endedAtMs: Date.now(),
           };
+          const evidence = runControl(input);
+          if (stagingTestBroker && ['approved', 'denied'].includes(phase)) {
+            assert(!evidence.operations.some((r) => r.status >= 500 || r.failed));
+            assert(
+              !Object.keys(renewalTraffic[phase] ?? {}).some((status) => Number(status) >= 500),
+            );
+          }
           layers[phase] = {
-            ...phaseEvidence(input, runControl(input)),
+            ...phaseEvidence(input, evidence),
             correlationSha256: createHash('sha256')
               .update(JSON.stringify(requestIds))
               .digest('hex'),
@@ -254,7 +277,8 @@ async function main() {
         }
         stage = name + ' ' + phase;
         const moduleEvidence = observeModules(page, base, identity.workerPath, () => phase);
-        const { observations } = await exerciseEditor({
+        await exerciseEditor({
+          observations,
           page,
           base,
           fullName,
@@ -307,6 +331,10 @@ async function main() {
           compilationTiming: 'unavailable: bindgen exposes no isolated compilation interval',
           renewalApproveDeny: renewal
             ? {
+                ...(stagingTestBroker && {
+                  denialCase: 'sequential renewal after typed grant expiry',
+                  browserResponseStatuses: renewalTraffic,
+                }),
                 approvedExactRetry: true,
                 denied: observations.denied,
                 deniedHistoryFailures: 1,
@@ -324,6 +352,30 @@ async function main() {
         if (stagingTestBroker) console.log(mode, name, 'v7/v6 editor and IPC passed');
         else
           console.log(mode, name, 'v7/v6 editor and IPC passed;', join(directory, name + '.json'));
+      } catch (error) {
+        if (stagingTestBroker) {
+          const partial = {
+            mode,
+            browser: name,
+            stage,
+            stagingVerification,
+            identity,
+            authority: grant.policyAuthority.authority,
+            completedLayers: layers,
+            browserResponseStatuses: renewalTraffic,
+            ipc: Object.fromEntries(
+              Object.entries(observations)
+                .filter(([, run]) => run.ipc)
+                .map(([phase, run]) => [phase, run.ipc]),
+            ),
+          };
+          writeFileSync(
+            join(directory, name + '.partial.json'),
+            JSON.stringify(partial, null, 2) + '\n',
+            { mode: 0o600, flag: 'wx' },
+          );
+        }
+        throw error;
       } finally {
         await browser.close();
       }

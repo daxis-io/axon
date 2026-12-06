@@ -39,7 +39,42 @@ export function qualificationTarget(origin, staging) {
     assert.equal(digest(bytes), sha256);
     const receipt = JSON.parse(bytes);
     assert.equal(receipt.schema, 'axon.private-editor-staging-verification.v1');
+    assert.equal(receipt.status, 'verified');
     assert.equal(receipt.origin, origin);
+    assert.equal(receipt.expected.origin, origin);
+    assert.equal(receipt.expected.stagingCommit, receipt.deployment.stagingCommit);
+    assert.equal(receipt.deployment.url, new URL(origin).host);
+    assert.equal(receipt.deployment.target, 'preview');
+    assert.match(receipt.deployment.id, /^dpl_[A-Za-z0-9]+$/);
+    for (const provider of [receipt.provider.atStart, receipt.provider.atEnd]) {
+      assert.equal(provider.deploymentId, receipt.deployment.id);
+      assert.equal(provider.origin, origin);
+      assert.equal(provider.meta.stagingCommit, receipt.deployment.stagingCommit);
+      assert.equal(provider.target, 'preview');
+      assert.equal(provider.readyState, 'READY');
+      assert.equal(provider.public, false);
+    }
+    assert.equal(receipt.health.deploymentId, receipt.deployment.id);
+    assert.equal(receipt.health.stagingCommit, receipt.deployment.stagingCommit);
+    assert.equal(receipt.health.authority, 'mock_broker');
+    for (const check of [
+      'providerTeamIsExpected',
+      'providerProjectIsExpected',
+      'providerTargetIsPreview',
+      'providerOriginIsRequested',
+      'providerCommitIsExpected',
+      'providerUnchangedDuringVerification',
+      'healthDeploymentIsProvider',
+      'healthProjectIsProvider',
+      'healthCommitIsProvider',
+      'healthStackIsProvider',
+      'grantRootIsStackBucket',
+      'grantRootIsHealth',
+      'liveInventoryIsPinnedFixture',
+      'brokerInventoryIsPinnedFixture',
+    ])
+      assert.equal(receipt.comparisons[check], true);
+    assert(Object.values(receipt.comparisons).every((passed) => passed === true));
     assert.equal(receipt.deployment.authority, 'mock_broker');
     assert.match(receipt.deployment.stagingCommit, /^[0-9a-f]{40}$/);
     // The first staging deployment was withdrawn pending a broker correction.
@@ -50,7 +85,11 @@ export function qualificationTarget(origin, staging) {
     return {
       mode: 'hosted-staging-test-broker',
       authorities: ['mock_broker'],
-      stagingVerification: { sha256, stagingCommit: receipt.deployment.stagingCommit },
+      stagingVerification: {
+        sha256,
+        stagingCommit: receipt.deployment.stagingCommit,
+        deploymentId: receipt.deployment.id,
+      },
     };
   }
   const authorities = ['unity_catalog', 'delta_sharing'];
@@ -132,7 +171,7 @@ export async function verifyBuild(origin, protection, onPath) {
   };
 }
 
-export function readSession(path, origin) {
+export function readSession(path, origin, deploymentId) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = fstatSync(fd);
@@ -147,6 +186,7 @@ export function readSession(path, origin) {
     assert(
       session.origin === origin && Array.isArray(session.cookies) && session.cookies.length > 0,
     );
+    if (deploymentId !== undefined) assert.equal(session.deploymentId, deploymentId);
     return session.cookies.map(({ name, value }) => {
       validateHeaderName(name);
       assert(

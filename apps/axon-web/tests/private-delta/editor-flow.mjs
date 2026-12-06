@@ -9,6 +9,7 @@ export async function exerciseEditor({
   fixtureOracle,
   workerPath,
   oracleEnv,
+  observations = {},
   phases,
   setPhase,
 }) {
@@ -71,7 +72,6 @@ export async function exerciseEditor({
   const query = `SELECT id, value FROM ${table} WHERE id >= 4 ORDER BY id`;
   const rows = page.locator('table.grid tbody tr');
   const tabs = (text) => page.locator('.res-tab', { hasText: text });
-  const observations = {};
   for (const phase of phases) {
     const version = phase === 'before' ? 6 : 7;
     if (phase === 'before') {

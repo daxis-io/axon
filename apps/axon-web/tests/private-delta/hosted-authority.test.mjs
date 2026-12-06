@@ -1,20 +1,67 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
-import { fixtureRevision, qualificationTarget, targetOrigin } from './hosted-origin.mjs';
+import {
+  fixtureRevision,
+  qualificationTarget,
+  readSession,
+  targetOrigin,
+} from './hosted-origin.mjs';
 
 const staging = 'https://axon-private-editor-staging-abcdef123-daxis-tech.vercel.app';
 const other = 'https://another-preview.example';
 const loopback = 'https://private-editor.test:4242';
 const fullName = 'axon_staging.analytics.orders';
-const receipt = {
-  schema: 'axon.private-editor-staging-verification.v1',
-  origin: staging,
-  fullName,
-  fixtureRevision,
-  deployment: { authority: 'mock_broker', stagingCommit: 'a'.repeat(40) },
-  build: { manifestSha256: 'ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a' },
-};
+function verifiedReceipt(origin) {
+  const stagingCommit = 'a'.repeat(40);
+  const id = 'dpl_Example';
+  const provider = {
+    deploymentId: id,
+    origin,
+    target: 'preview',
+    readyState: 'READY',
+    public: false,
+    meta: { stagingCommit },
+  };
+  return {
+    schema: 'axon.private-editor-staging-verification.v1',
+    status: 'verified',
+    origin,
+    fullName,
+    fixtureRevision,
+    expected: { origin, stagingCommit },
+    deployment: {
+      authority: 'mock_broker',
+      stagingCommit,
+      id,
+      target: 'preview',
+      url: new URL(origin).host,
+    },
+    health: { authority: 'mock_broker', stagingCommit, deploymentId: id },
+    provider: { atStart: provider, atEnd: structuredClone(provider) },
+    comparisons: {
+      providerTeamIsExpected: true,
+      providerProjectIsExpected: true,
+      providerTargetIsPreview: true,
+      providerOriginIsRequested: true,
+      providerCommitIsExpected: true,
+      providerUnchangedDuringVerification: true,
+      healthDeploymentIsProvider: true,
+      healthProjectIsProvider: true,
+      healthCommitIsProvider: true,
+      healthStackIsProvider: true,
+      grantRootIsStackBucket: true,
+      grantRootIsHealth: true,
+      liveInventoryIsPinnedFixture: true,
+      brokerInventoryIsPinnedFixture: true,
+    },
+    build: { manifestSha256: 'ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a' },
+  };
+}
+const receipt = verifiedReceipt(staging);
 function bind(value) {
   const bytes = Buffer.from(JSON.stringify(value));
   return { bytes, sha256: createHash('sha256').update(bytes).digest('hex'), fullName };
@@ -25,12 +72,16 @@ test('the operator pin binds the exact verified preview, table, and test authori
   assert.deepEqual(qualificationTarget(targetOrigin(staging), pin), {
     mode: 'hosted-staging-test-broker',
     authorities: ['mock_broker'],
-    stagingVerification: { sha256: pin.sha256, stagingCommit: receipt.deployment.stagingCommit },
+    stagingVerification: {
+      sha256: pin.sha256,
+      stagingCommit: receipt.deployment.stagingCommit,
+      deploymentId: receipt.deployment.id,
+    },
   });
   const next = staging.replace('abcdef123', 'abcdef124');
   assert.throws(() => qualificationTarget(next, pin));
   assert.equal(
-    qualificationTarget(next, bind({ ...receipt, origin: next })).mode,
+    qualificationTarget(next, bind(verifiedReceipt(next))).mode,
     'hosted-staging-test-broker',
   );
   assert.throws(() => qualificationTarget(staging, { ...pin, sha256: '0'.repeat(64) }));
@@ -55,7 +106,37 @@ test('the operator pin binds the exact verified preview, table, and test authori
     ),
   );
   for (const origin of [other, staging + '.example.org', staging + ':444', loopback])
-    assert.throws(() => qualificationTarget(targetOrigin(origin), bind({ ...receipt, origin })));
+    assert.throws(() => qualificationTarget(targetOrigin(origin), bind(verifiedReceipt(origin))));
+});
+
+test('even a pinned receipt needs completed comparisons and matching provider identity', () => {
+  for (const change of [
+    (r) => delete r.status,
+    (r) => delete r.comparisons.grantRootIsHealth,
+    (r) => (r.comparisons.liveInventoryIsPinnedFixture = false),
+    (r) => (r.provider.atStart.deploymentId = 'dpl_Other'),
+    (r) => (r.provider.atEnd.origin = other),
+    (r) => (r.health.authority = 'unity_catalog'),
+    (r) => (r.health.deploymentId = 'dpl_Other'),
+    (r) => (r.deployment.url = new URL(other).host),
+  ]) {
+    const r = verifiedReceipt(staging);
+    change(r);
+    assert.throws(() => qualificationTarget(staging, bind(r)));
+  }
+});
+
+test('staging cookies belong to the verified deployment', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'private-editor-cookie-'));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const path = join(dir, 'cookie.json');
+  const cookie = { origin: staging, cookies: [{ name: 'example', value: 'example' }] };
+  for (const deploymentId of [undefined, 'dpl_Other', receipt.deployment.id]) {
+    writeFileSync(path, JSON.stringify({ ...cookie, deploymentId }), { mode: 0o600 });
+    if (deploymentId === receipt.deployment.id)
+      assert.equal(readSession(path, staging, receipt.deployment.id).length, 1);
+    else assert.throws(() => readSession(path, staging, receipt.deployment.id));
+  }
 });
 
 test('normal hosted qualification rejects mock_broker even on the staging deployment', () => {
