@@ -812,21 +812,26 @@ async fn client_queued_tasks_keep_their_scan_budget() {
 }
 
 /// An HTTP server whose `/scan` returns `result` (echoing the attempt); the first request waits
-/// for `release` after notifying `entered`. Returns its address and task.
+/// for `release` after notifying `entered`. Every request's `deadline_ms` is recorded as it
+/// arrives. Returns its address, the recorded deadlines and its task.
 async fn held_scan_server(
     result: axon_scan_task::LeafResultV1,
     entered: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
 ) -> (
     std::net::SocketAddr,
+    Arc<std::sync::Mutex<Vec<u64>>>,
     tokio::task::JoinHandle<std::io::Result<()>>,
 ) {
     use axum::{routing::post, Json, Router};
     use std::sync::atomic::{AtomicBool, Ordering};
     let held = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
     let router = Router::new().route(
         "/scan",
         post(move |Json(request): Json<axon_scan_task::ScanTaskV1>| {
+            record.lock().unwrap().push(request.limits.deadline_ms);
             let (entered, release, held) = (entered.clone(), release.clone(), held.clone());
             let result = result.clone();
             async move {
@@ -845,6 +850,7 @@ async fn held_scan_server(
     let addr = listener.local_addr().unwrap();
     (
         addr,
+        seen,
         tokio::spawn(axum::serve(listener, router).into_future()),
     )
 }
@@ -865,7 +871,7 @@ async fn client_resend_after_a_dead_endpoint_waits_on_the_scan_budget() {
     drop(unused);
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let (slow, server) = held_scan_server(result, entered.clone(), release.clone()).await;
+    let (slow, _, server) = held_scan_server(result, entered.clone(), release.clone()).await;
     // Round robin: the first call occupies the slow endpoint; the second starts at the dead
     // one, fails to connect, and must wait for the slow endpoint longer than the slack.
     let mut client = axon_leaf_client::LeafClient::new(
@@ -931,7 +937,7 @@ async fn client_resends_when_a_connection_closes_without_a_response() {
     let release = Arc::new(tokio::sync::Notify::new());
     release.notify_one();
     let entered = Arc::new(tokio::sync::Notify::new());
-    let (good, server) = held_scan_server(result, entered, release).await;
+    let (good, _, server) = held_scan_server(result, entered, release).await;
     let client = axon_leaf_client::LeafClient::new(
         vec![format!("http://{closer}"), format!("http://{good}")],
         "secret".into(),
@@ -1055,7 +1061,9 @@ async fn client_first_dispatch_sends_the_task_deadline_unchanged() {
 
 #[tokio::test]
 async fn client_reduces_the_deadline_only_on_a_transport_resend() {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
+    const DEADLINE_MS: u64 = 10_000;
+    const HOLD: Duration = Duration::from_millis(600);
     let task = fixture();
     let result = axon_scan_leaf::execute_task(
         &task,
@@ -1067,32 +1075,60 @@ async fn client_reduces_the_deadline_only_on_a_transport_resend() {
     let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dead = unused.local_addr().unwrap();
     drop(unused);
-    let (live, seen, server) = deadline_recording_server(result).await;
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (slow, seen, server) = held_scan_server(result, entered.clone(), release.clone()).await;
+    // Round robin over [slow, dead], one slot each. The first call occupies the slow endpoint's
+    // slot until `HOLD` has passed; the second starts at the dead endpoint, fails to connect,
+    // backs off 100 ms, and its resend waits for that slot far beyond the 50 ms slack.
     let mut client = axon_leaf_client::LeafClient::new(
-        vec![format!("http://{dead}"), format!("http://{live}")],
+        vec![format!("http://{slow}"), format!("http://{dead}")],
         "secret".into(),
         1,
     )
     .unwrap();
-    client.timeout_slack = Duration::ZERO;
+    client.timeout_slack = Duration::from_millis(50);
     let mut t = task.clone();
-    t.limits.deadline_ms = 2_000;
-    // Round robin: the first call starts at the dead endpoint and is resent to the live one
-    // after a transport failure and its backoff; the second starts at the live one.
-    let (_, first) = client
-        .execute_with_attempts(&axon_scan_task::ScanTask::V1(t.clone()))
-        .await
-        .unwrap();
-    assert_eq!(first.len(), 2);
-    let (_, second) = client
+    t.limits.deadline_ms = DEADLINE_MS;
+    let client = Arc::new(client);
+    let occupying = {
+        let (client, task) = (client.clone(), t.clone());
+        tokio::spawn(async move { client.execute(&task).await })
+    };
+    entered.notified().await;
+    let started = Instant::now();
+    let waiting = axon_scan_task::ScanTask::V1(t.clone());
+    let (resent, ()) = tokio::join!(client.execute_with_attempts(&waiting), async {
+        tokio::time::sleep(HOLD).await;
+        release.notify_one();
+    });
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let (_, attempts) = resent.unwrap();
+    assert_eq!(attempts.len(), 2, "a transport failure, then the resend");
+    assert!(occupying.await.unwrap().unwrap().outcome.is_ok());
+    // Control: a call that starts at the (now idle) slow endpoint sends the deadline unchanged.
+    let (_, direct) = client
         .execute_with_attempts(&axon_scan_task::ScanTask::V1(t))
         .await
         .unwrap();
-    assert_eq!(second.len(), 1);
+    assert_eq!(direct.len(), 1);
+
     let seen = seen.lock().unwrap().clone();
-    assert_eq!(seen.len(), 2, "{seen:?}");
-    // The resend carries what the failed request and the 100 ms backoff left.
-    assert!(seen[0] > 0 && seen[0] <= 1_900, "{seen:?}");
-    assert_eq!(seen[1], 2_000, "{seen:?}");
+    assert_eq!(
+        seen.len(),
+        3,
+        "occupying call, resend, direct call: {seen:?}"
+    );
+    assert_eq!((seen[0], seen[2]), (DEADLINE_MS, DEADLINE_MS), "{seen:?}");
+    // The resend cannot be sent before the slot frees at `HOLD`, so the failed request, its
+    // backoff and the queue wait together take at least 600 ms, of which only the 50 ms slack
+    // is free: at most 9,450 ms are left. The failed request and the 100 ms backoff alone would
+    // leave about 9,900 ms, so this bound holds only if the queue wait was deducted.
+    let resend = seen[1];
+    assert!(resend <= 9_600, "the queue wait was not deducted: {seen:?}");
+    assert!(
+        resend + 1 >= DEADLINE_MS.saturating_sub(elapsed_ms),
+        "deducted more than the call's {elapsed_ms} ms: {seen:?}"
+    );
     server.abort();
 }
