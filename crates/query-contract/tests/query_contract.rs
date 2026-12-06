@@ -1452,6 +1452,35 @@ fn query_response_serializes_arrow_ipc_preview_and_phase_metrics() {
 }
 
 #[test]
+fn positional_parameters_preserve_wire_types_and_unknown_request_fields() {
+    let request = json!({
+        "table_uri": "events", "sql": "select * from events where day = $1 and name = $2",
+        "preferred_target": "browser_wasm", "future_field": true,
+        "options": { "future_option": true },
+        "parameters": [{"type": "date32", "value": "2024-02-29"}, {"type": "utf8", "value": ""}]
+    });
+    let parsed: QueryRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&parsed).unwrap()["parameters"],
+        request["parameters"]
+    );
+    assert!(parsed
+        .require_unparameterized(ExecutionTarget::Native)
+        .is_err());
+    for invalid in [
+        json!(null),
+        json!([null]),
+        json!([{"type":"utf8","value":null}]),
+        json!([{"type":"int64","value":"2"}]),
+        json!([{"type":"date32"}]),
+    ] {
+        let mut bad = request.clone();
+        bad["parameters"] = invalid;
+        assert!(serde_json::from_value::<QueryRequest>(bad).is_err());
+    }
+}
+
+#[test]
 fn query_request_defaults_execution_options_when_omitted() {
     let request: QueryRequest = serde_json::from_value(json!({
         "table_uri": "gs://axon-fixtures/sample_table",

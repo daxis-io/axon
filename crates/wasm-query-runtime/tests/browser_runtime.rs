@@ -21,10 +21,10 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 use query_contract::{
-    BrowserAccessMode, BrowserHttpFileDescriptor, BrowserHttpSnapshotDescriptor, CapabilityKey,
-    CapabilityReport, CapabilityState, ExecutionTarget, FallbackReason, PageIndexMode,
-    PartitionColumnType, QueryErrorCode, QueryRequest, ResolvedFileDescriptor,
-    ResolvedSnapshotDescriptor, SnapshotResolutionRequest,
+    BrowserAccessMode, BrowserHttpFileDescriptor, BrowserHttpParquetDatasetDescriptor,
+    BrowserHttpSnapshotDescriptor, CapabilityKey, CapabilityReport, CapabilityState,
+    ExecutionTarget, FallbackReason, PageIndexMode, PartitionColumnType, QueryErrorCode,
+    QueryRequest, ResolvedFileDescriptor, ResolvedSnapshotDescriptor, SnapshotResolutionRequest,
 };
 use serde::Deserialize;
 use support::TestTableFixture;
@@ -2530,6 +2530,244 @@ fn bootstrap_snapshot_metadata_hard_fails_unsupported_capabilities_before_networ
     assert_eq!(error.fallback_reason, None);
     assert!(error.message.contains("UnknownProtocolFeatures"));
     assert!(server.recorded_paths().is_empty());
+}
+
+// A host-authored descriptor may populate the two capability reports differently. Each is gating
+// policy on its own, so a capability named in only one of them still has to stop the query.
+#[test]
+fn required_capabilities_gate_a_snapshot_whose_browser_compatibility_names_other_capabilities() {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())
+        .expect("default config should be supported");
+    let object = parquet_like_object(b"rows", b"footer");
+    let server = RequestCapturingObjectServer::from_objects(BTreeMap::from([(
+        "/part-000.parquet".to_string(),
+        object.clone(),
+    )]));
+    let materialized = session
+        .materialize_resolved_snapshot(
+            &ResolvedSnapshotDescriptor {
+                table_uri: "gs://axon-fixtures/deletion-vectors".to_string(),
+                snapshot_version: 3,
+                partition_column_types: BTreeMap::new(),
+                browser_compatibility: CapabilityReport::from_pairs([(
+                    CapabilityKey::SignedUrlAccess,
+                    CapabilityState::Supported,
+                )]),
+                required_capabilities: CapabilityReport::from_pairs([(
+                    CapabilityKey::DeletionVectors,
+                    CapabilityState::NativeOnly,
+                )]),
+                active_files: vec![ResolvedFileDescriptor {
+                    path: "part-000.parquet".to_string(),
+                    size_bytes: object.len() as u64,
+                    partition_values: BTreeMap::new(),
+                    stats: None,
+                }],
+            },
+            |file| BrowserObjectSource::from_url(server.url_for_path(&file.path)),
+        )
+        .expect("resolved snapshot should materialize");
+
+    let error = runtime()
+        .block_on(session.bootstrap_snapshot_metadata(&materialized))
+        .expect_err("a native-only required capability should stop before snapshot bootstrap");
+
+    assert_eq!(error.code, QueryErrorCode::FallbackRequired);
+    assert_eq!(
+        error.fallback_reason,
+        Some(FallbackReason::CapabilityGate {
+            capability: CapabilityKey::DeletionVectors,
+            required_state: CapabilityState::NativeOnly,
+        })
+    );
+    assert!(server.recorded_paths().is_empty());
+}
+
+#[test]
+fn required_capabilities_gate_a_parquet_dataset_whose_browser_compatibility_names_other_capabilities(
+) {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())
+        .expect("default config should be supported");
+    let object = parquet_like_object(b"rows", b"footer");
+    let server = RequestCapturingObjectServer::from_objects(BTreeMap::from([(
+        "/part-000.parquet".to_string(),
+        object.clone(),
+    )]));
+    let materialized = session
+        .materialize_parquet_dataset(&BrowserHttpParquetDatasetDescriptor {
+            table_uri: "gs://axon-fixtures/column-mapping".to_string(),
+            partition_column_types: BTreeMap::new(),
+            browser_compatibility: CapabilityReport::from_pairs([(
+                CapabilityKey::RangeReads,
+                CapabilityState::Supported,
+            )]),
+            required_capabilities: CapabilityReport::from_pairs([(
+                CapabilityKey::ColumnMapping,
+                CapabilityState::NativeOnly,
+            )]),
+            files: vec![BrowserHttpFileDescriptor {
+                path: "part-000.parquet".to_string(),
+                url: server.url_for_path("part-000.parquet"),
+                size_bytes: object.len() as u64,
+                partition_values: BTreeMap::new(),
+                stats: None,
+                object_etag: None,
+            }],
+        })
+        .expect("loopback dataset descriptors should materialize in host tests");
+
+    let error = runtime()
+        .block_on(session.bootstrap_snapshot_metadata(&materialized))
+        .expect_err("a native-only required capability should stop before dataset bootstrap");
+
+    assert_eq!(error.code, QueryErrorCode::FallbackRequired);
+    assert_eq!(
+        error.fallback_reason,
+        Some(FallbackReason::CapabilityGate {
+            capability: CapabilityKey::ColumnMapping,
+            required_state: CapabilityState::NativeOnly,
+        })
+    );
+    assert!(server.recorded_paths().is_empty());
+}
+
+#[test]
+fn materialized_snapshot_reports_capabilities_from_both_descriptor_reports() {
+    let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())
+        .expect("default config should be supported");
+    let materialized = session
+        .materialize_snapshot(&BrowserHttpSnapshotDescriptor {
+            table_uri: "gs://axon-fixtures/deletion-vectors".to_string(),
+            snapshot_version: 3,
+            partition_column_types: BTreeMap::new(),
+            browser_compatibility: CapabilityReport::from_pairs([(
+                CapabilityKey::SignedUrlAccess,
+                CapabilityState::Supported,
+            )]),
+            required_capabilities: CapabilityReport::from_pairs([(
+                CapabilityKey::DeletionVectors,
+                CapabilityState::NativeOnly,
+            )]),
+            active_files: vec![BrowserHttpFileDescriptor {
+                path: "part-000.parquet".to_string(),
+                url: "https://example.com/part-000.parquet".to_string(),
+                size_bytes: 128,
+                partition_values: BTreeMap::new(),
+                stats: None,
+                object_etag: None,
+            }],
+        })
+        .expect("https descriptors should materialize");
+
+    assert_eq!(
+        materialized.required_capabilities(),
+        &CapabilityReport::from_pairs([
+            (CapabilityKey::DeletionVectors, CapabilityState::NativeOnly),
+            (CapabilityKey::SignedUrlAccess, CapabilityState::Supported),
+        ])
+    );
+}
+
+#[test]
+fn capability_gate_enforces_the_most_restrictive_state_when_the_reports_disagree() {
+    #[derive(Debug, PartialEq)]
+    enum Gate {
+        Fallback(CapabilityState),
+        HardFail,
+    }
+
+    for (browser_state, required_state, expected) in [
+        (
+            CapabilityState::Supported,
+            CapabilityState::NativeOnly,
+            Gate::Fallback(CapabilityState::NativeOnly),
+        ),
+        (
+            CapabilityState::NativeOnly,
+            CapabilityState::Supported,
+            Gate::Fallback(CapabilityState::NativeOnly),
+        ),
+        (
+            CapabilityState::Supported,
+            CapabilityState::Experimental,
+            Gate::Fallback(CapabilityState::Experimental),
+        ),
+        (
+            CapabilityState::Experimental,
+            CapabilityState::NativeOnly,
+            Gate::Fallback(CapabilityState::NativeOnly),
+        ),
+        (
+            CapabilityState::NativeOnly,
+            CapabilityState::Unsupported,
+            Gate::HardFail,
+        ),
+        (
+            CapabilityState::Unsupported,
+            CapabilityState::Supported,
+            Gate::HardFail,
+        ),
+    ] {
+        let session = BrowserRuntimeSession::new(BrowserRuntimeConfig::default())
+            .expect("default config should be supported");
+        let object = parquet_like_object(b"rows", b"footer");
+        let server = RequestCapturingObjectServer::from_objects(BTreeMap::from([(
+            "/part-000.parquet".to_string(),
+            object.clone(),
+        )]));
+        let materialized = session
+            .materialize_resolved_snapshot(
+                &ResolvedSnapshotDescriptor {
+                    table_uri: "gs://axon-fixtures/deletion-vectors".to_string(),
+                    snapshot_version: 3,
+                    partition_column_types: BTreeMap::new(),
+                    browser_compatibility: CapabilityReport::from_pairs([(
+                        CapabilityKey::DeletionVectors,
+                        browser_state,
+                    )]),
+                    required_capabilities: CapabilityReport::from_pairs([(
+                        CapabilityKey::DeletionVectors,
+                        required_state,
+                    )]),
+                    active_files: vec![ResolvedFileDescriptor {
+                        path: "part-000.parquet".to_string(),
+                        size_bytes: object.len() as u64,
+                        partition_values: BTreeMap::new(),
+                        stats: None,
+                    }],
+                },
+                |file| BrowserObjectSource::from_url(server.url_for_path(&file.path)),
+            )
+            .expect("resolved snapshot should materialize");
+
+        let error = runtime()
+            .block_on(session.bootstrap_snapshot_metadata(&materialized))
+            .expect_err("a restricted capability should stop before snapshot bootstrap");
+
+        let observed = match error.code {
+            QueryErrorCode::UnsupportedFeature => Gate::HardFail,
+            QueryErrorCode::FallbackRequired => match error.fallback_reason {
+                Some(FallbackReason::CapabilityGate {
+                    capability: CapabilityKey::DeletionVectors,
+                    required_state,
+                }) => Gate::Fallback(required_state),
+                other => panic!("unexpected fallback reason {other:?}"),
+            },
+            other => panic!(
+                "browser_compatibility {browser_state:?} with required_capabilities \
+                 {required_state:?} was not gated: {other:?}: {}",
+                error.message
+            ),
+        };
+        assert_eq!(
+            observed, expected,
+            "browser_compatibility {browser_state:?}, required_capabilities {required_state:?}"
+        );
+        assert!(
+            server.recorded_paths().is_empty(),
+            "browser_compatibility {browser_state:?}, required_capabilities {required_state:?}"
+        );
+    }
 }
 
 #[test]

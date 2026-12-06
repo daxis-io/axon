@@ -216,7 +216,16 @@ const fn default_collect_metrics() -> bool {
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
+#[serde(tag = "type", content = "value", rename_all = "lowercase")]
+pub enum QueryParameter {
+    Date32(String),
+    Utf8(String),
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
 pub struct QueryRequest {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<QueryParameter>,
     pub table_uri: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot_version: Option<i64>,
@@ -236,9 +245,21 @@ impl QueryRequest {
             table_uri: table_uri.into(),
             snapshot_version: None,
             sql: sql.into(),
+            parameters: Vec::new(),
             preferred_target,
             options: QueryExecutionOptions::default(),
         }
+    }
+
+    pub fn require_unparameterized(&self, target: ExecutionTarget) -> Result<(), QueryError> {
+        if self.parameters.is_empty() {
+            return Ok(());
+        }
+        Err(QueryError::new(
+            QueryErrorCode::InvalidRequest,
+            "SQL parameters require the browser DataFusion runtime",
+            target,
+        ))
     }
 
     pub fn with_options(mut self, options: QueryExecutionOptions) -> Self {

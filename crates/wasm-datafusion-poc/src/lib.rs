@@ -49,6 +49,7 @@ use datafusion::logical_expr::{Expr, Operator, TableProviderFilterPushDown, Tabl
 use datafusion::physical_expr::EquivalenceProperties;
 use datafusion::physical_plan::{
     execution_plan::{execute_stream, Boundedness, EmissionType},
+    sorts::sort_preserving_merge::SortPreservingMergeExec,
     stream::RecordBatchStreamAdapter,
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
     SendableRecordBatchStream,
@@ -59,9 +60,9 @@ use futures_util::{
     StreamExt, TryStreamExt,
 };
 use query_contract::{
-    BrowserHttpSnapshotDescriptor, ExecutionTarget, FallbackReason, PageIndexDecisionSummary,
-    PageIndexMode, PartitionColumnType, PartitionLiteralValue, QueryError, QueryErrorCode,
-    QueryResource, QueryResourceDetails, QueryResourceReason,
+    BrowserHttpSnapshotDescriptor, CapabilityKey, CapabilityState, ExecutionTarget, FallbackReason,
+    PageIndexDecisionSummary, PageIndexMode, PartitionColumnType, PartitionLiteralValue,
+    QueryError, QueryErrorCode, QueryResource, QueryResourceDetails, QueryResourceReason,
 };
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
@@ -2179,6 +2180,65 @@ fn validate_query_budget_for_plan(
     )
 }
 
+/// Refuses a physical plan whose partitions the browser cannot merge.
+///
+/// DataFusion merges unordered partitions by spawning one task per partition onto a Tokio
+/// runtime. wasm32-unknown-unknown has no such runtime: the spawn panics and aborts the module.
+/// A set operation is enough to plan such a merge even at `target_partitions = 1`, so the plan is
+/// refused before it runs, with the capability error a router can reroute on.
+fn validate_plan_partition_merges(plan: &Arc<dyn ExecutionPlan>) -> Result<(), QueryError> {
+    if !cfg!(target_arch = "wasm32") {
+        return Ok(());
+    }
+    let Some(operator) = spawning_partition_merge(plan) else {
+        return Ok(());
+    };
+
+    Err(QueryError::new(
+        QueryErrorCode::FallbackRequired,
+        format!(
+            "browser runtime only supports single-partition execution; the query plan merges partitions at {operator}"
+        ),
+        runtime_target(),
+    )
+    .with_fallback_reason(FallbackReason::CapabilityGate {
+        capability: CapabilityKey::MultiPartitionExecution,
+        required_state: CapabilityState::NativeOnly,
+    }))
+}
+
+/// Names the first operator that would merge several partitions by spawning tasks.
+///
+/// `execute_stream` puts a `CoalescePartitionsExec` over a multi-partition root. Inside the plan,
+/// an operator with one output partition over a multi-partition input is a merge, and
+/// `SortPreservingMergeExec` is the only one known to poll its inputs in place when no
+/// multi-threaded runtime is present. Any other merge is treated as one that spawns.
+fn spawning_partition_merge(plan: &Arc<dyn ExecutionPlan>) -> Option<String> {
+    if plan_partition_count(plan) > 1 {
+        return Some(format!("the plan root ({})", plan.name()));
+    }
+    spawning_partition_merge_below(plan)
+}
+
+fn spawning_partition_merge_below(plan: &Arc<dyn ExecutionPlan>) -> Option<String> {
+    let merges_partitions = plan_partition_count(plan) <= 1
+        && plan
+            .children()
+            .into_iter()
+            .any(|child| plan_partition_count(child) > 1);
+    if merges_partitions && !plan.as_any().is::<SortPreservingMergeExec>() {
+        return Some(plan.name().to_string());
+    }
+
+    plan.children()
+        .into_iter()
+        .find_map(spawning_partition_merge_below)
+}
+
+fn plan_partition_count(plan: &Arc<dyn ExecutionPlan>) -> usize {
+    plan.properties().output_partitioning().partition_count()
+}
+
 fn datafusion_planned_scan_bytes_from_plan(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<u64, QueryError> {
@@ -2584,6 +2644,7 @@ impl WasmDataFusionEngine {
             .create_physical_plan()
             .await
             .map_err(map_datafusion_error)?;
+        validate_plan_partition_merges(&plan)?;
         validate_query_budget_for_plan(&plan, self.query_budget)?;
         cancellation.check_cancelled_at("record batch output")?;
         let batches = collect_record_batches_with_controls(
@@ -3171,6 +3232,58 @@ mod tests {
             error.to_string().contains("DiskManager is disabled"),
             "expected a disabled-disk-manager error, got: {error}"
         );
+    }
+
+    #[test]
+    fn spawning_partition_merge_names_the_merges_that_cannot_run_in_the_browser() {
+        test_runtime().block_on(async {
+            let batch = synthetic_record_batch().expect("synthetic batch should construct");
+            let mut engine = WasmDataFusionEngine::new();
+            engine
+                .register_record_batches("t", batch.schema(), vec![batch])
+                .await
+                .expect("synthetic table should register");
+
+            for (sql, expected) in [
+                ("SELECT id FROM t WHERE value > 10", None),
+                // An ordered merge polls its inputs in place.
+                (
+                    "SELECT id FROM t UNION ALL SELECT id FROM t ORDER BY id",
+                    None,
+                ),
+                // The union feeds the probe side of the semi join, so the root has two partitions.
+                (
+                    "SELECT id FROM t WHERE id IN (SELECT id FROM t UNION ALL SELECT id FROM t)",
+                    Some("the plan root (HashJoinExec)"),
+                ),
+                (
+                    "SELECT id FROM t WHERE id IN (SELECT id FROM t UNION ALL SELECT id FROM t) \
+                     LIMIT 501 OFFSET 0",
+                    Some("CoalescePartitionsExec"),
+                ),
+                (
+                    "SELECT id FROM t WHERE value > (SELECT max(value) FROM \
+                     (SELECT value FROM t UNION ALL SELECT value FROM t) AS u)",
+                    Some("CoalescePartitionsExec"),
+                ),
+            ] {
+                let plan = engine
+                    .ctx
+                    .sql(sql)
+                    .await
+                    .expect("statement should plan")
+                    .create_physical_plan()
+                    .await
+                    .expect("physical plan should build");
+
+                assert_eq!(
+                    spawning_partition_merge(&plan).as_deref(),
+                    expected,
+                    "{sql}\n{}",
+                    datafusion::physical_plan::displayable(plan.as_ref()).indent(false)
+                );
+            }
+        });
     }
 
     #[test]
