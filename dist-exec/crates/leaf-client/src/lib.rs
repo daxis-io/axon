@@ -1,4 +1,4 @@
-use axon_scan_task::{LeafResultV1, ScanTaskV1};
+use axon_scan_task::{LeafResult, LeafResultV1, ScanTask, ScanTaskV1};
 use futures::StreamExt;
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
@@ -25,6 +25,13 @@ struct Endpoint {
     url: String,
     gate: Semaphore,
 }
+/// One HTTP dispatch, including a failed request that was retried within the pool.
+#[derive(Debug, Clone)]
+pub struct EndpointAttempt {
+    pub endpoint: String,
+    pub wall: Duration,
+}
+
 pub struct LeafClient {
     http: reqwest::Client,
     endpoints: Vec<Endpoint>,
@@ -34,6 +41,14 @@ pub struct LeafClient {
     pub timeout_slack: Duration,
     pub max_retries: u32,
 }
+impl std::fmt::Debug for LeafClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeafClient")
+            .field("endpoint_count", &self.endpoints.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl LeafClient {
     pub fn new(
         endpoints: Vec<String>,
@@ -53,6 +68,8 @@ impl LeafClient {
             let mut url = reqwest::Url::parse(&endpoint).map_err(|_| ClientError::InvalidConfig)?;
             if !matches!(url.scheme(), "http" | "https")
                 || url.host_str().is_none()
+                || !url.username().is_empty()
+                || url.password().is_some()
                 || url.query().is_some()
                 || url.fragment().is_some()
             {
@@ -80,7 +97,25 @@ impl LeafClient {
         })
     }
     pub async fn execute(&self, task: &ScanTaskV1) -> Result<LeafResultV1, ClientError> {
-        let budget = Duration::from_millis(task.limits.deadline_ms);
+        match self.execute_task(&ScanTask::V1(task.clone())).await? {
+            LeafResult::V1(result) => Ok(result),
+            LeafResult::V2(_) => unreachable!("execute_task checks the result version"),
+        }
+    }
+
+    /// Executes either wire contract, returning a result in the task's version.
+    pub async fn execute_task(&self, task: &ScanTask) -> Result<LeafResult, ClientError> {
+        self.execute_with_attempts(task)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// Returns the validated result and the HTTP dispatches in order, including resends.
+    pub async fn execute_with_attempts(
+        &self,
+        task: &ScanTask,
+    ) -> Result<(LeafResult, Vec<EndpointAttempt>), ClientError> {
+        let budget = Duration::from_millis(task.deadline_ms());
         let start = tokio::time::Instant::now();
         tokio::time::timeout(
             budget.saturating_add(self.timeout_slack),
@@ -89,19 +124,25 @@ impl LeafClient {
         .await
         .map_err(|_| ClientError::Deadline)?
     }
+
     async fn execute_inner(
         &self,
-        task: &ScanTaskV1,
+        task: &ScanTask,
         start: tokio::time::Instant,
         budget: Duration,
-    ) -> Result<LeafResultV1, ClientError> {
-        let max_response_bytes = task
-            .limits
-            .max_output_bytes
+    ) -> Result<(LeafResult, Vec<EndpointAttempt>), ClientError> {
+        let max_output_bytes = match task {
+            ScanTask::V1(t) => t.limits.max_output_bytes,
+            ScanTask::V2(t) => t.limits.max_output_bytes,
+        };
+        let max_response_bytes = max_output_bytes
             .saturating_mul(4)
             .saturating_div(3)
             .saturating_add(64 * 1024)
             .clamp(1024 * 1024, 64 * 1024 * 1024) as usize;
+        let mut dispatches = Vec::new();
+        let mut previous = None;
+        let mut dispatched = task.clone();
         for attempt in 0..=self.max_retries {
             if attempt > 0 && start.elapsed() >= budget {
                 return Err(ClientError::Deadline);
@@ -111,17 +152,22 @@ impl LeafClient {
                 .await
                 .map_err(|_| ClientError::Deadline)?
                 .map_err(|_| ClientError::InvalidConfig)?;
-            let first = self.next.fetch_add(1, Ordering::Relaxed) % self.endpoints.len();
-            let (endpoint, permit) = (0..self.endpoints.len())
+            let first = previous.map_or_else(
+                || self.next.fetch_add(1, Ordering::Relaxed) % self.endpoints.len(),
+                |index| (index + 1) % self.endpoints.len(),
+            );
+            let (index, endpoint, permit) = (0..self.endpoints.len())
                 .find_map(|offset| {
-                    let endpoint = &self.endpoints[(first + offset) % self.endpoints.len()];
+                    let index = (first + offset) % self.endpoints.len();
+                    let endpoint = &self.endpoints[index];
                     endpoint
                         .gate
                         .try_acquire()
                         .ok()
-                        .map(|permit| (endpoint, permit))
+                        .map(|permit| (index, endpoint, permit))
                 })
                 .ok_or(ClientError::InvalidConfig)?;
+            previous = Some(index);
             let remaining_ms = budget
                 .saturating_sub(start.elapsed())
                 .as_millis()
@@ -129,8 +175,12 @@ impl LeafClient {
             if remaining_ms == 0 {
                 return Err(ClientError::Deadline);
             }
-            let mut dispatched = task.clone();
-            dispatched.limits.deadline_ms = remaining_ms;
+            dispatched.set_deadline_ms(remaining_ms);
+            let sent_at = tokio::time::Instant::now();
+            let dispatch = || EndpointAttempt {
+                endpoint: endpoint.url.clone(),
+                wall: sent_at.elapsed(),
+            };
             let response = self
                 .http
                 .post(&endpoint.url)
@@ -141,6 +191,7 @@ impl LeafClient {
             let response = match response {
                 Ok(r) => r,
                 Err(e) if e.is_connect() && attempt < self.max_retries => {
+                    dispatches.push(dispatch());
                     drop(permit);
                     drop(pool_permit);
                     let delay = Duration::from_millis(100 * (1 << attempt.min(5)))
@@ -174,6 +225,7 @@ impl LeafClient {
                 }
                 body.extend_from_slice(&chunk);
             }
+            dispatches.push(dispatch());
             drop(permit);
             drop(pool_permit);
             if !status.is_success() {
@@ -198,21 +250,28 @@ impl LeafClient {
                     code,
                 });
             }
-            let result: LeafResultV1 = serde_json::from_slice(&body)
-                .map_err(|e| ClientError::InvalidResult(e.to_string()))?;
-            result
-                .validate()
-                .map_err(|e| ClientError::InvalidResult(e.to_string()))?;
-            if result.query_id != task.query_id
-                || result.task_id != task.task_id
-                || result.attempt != task.attempt
-            {
-                return Err(ClientError::InvalidResult("identity mismatch".into()));
-            }
-            return Ok(result);
+            return Ok((decode_result(task, &body)?, dispatches));
         }
         unreachable!()
     }
+}
+
+fn decode_result(task: &ScanTask, body: &[u8]) -> Result<LeafResult, ClientError> {
+    let result = match task {
+        ScanTask::V1(_) => serde_json::from_slice(body).map(LeafResult::V1),
+        ScanTask::V2(_) => serde_json::from_slice(body).map(LeafResult::V2),
+    }
+    .map_err(|e| ClientError::InvalidResult(e.to_string()))?;
+    result
+        .validate()
+        .map_err(|e| ClientError::InvalidResult(e.to_string()))?;
+    if result.query_id() != task.query_id()
+        || result.task_id() != task.task_id()
+        || result.attempt() != task.attempt()
+    {
+        return Err(ClientError::InvalidResult("identity mismatch".into()));
+    }
+    Ok(result)
 }
 
 fn retry_delay(retry_after: Option<u64>, attempt: u32, remaining: Duration) -> Duration {

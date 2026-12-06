@@ -96,7 +96,7 @@ async fn fixture_matches_direct_execution_and_protocol_errors() {
     for (body, status, code) in [
         ("{", 400, "invalid_task_json"),
         (
-            "{\"contract_version\":2}",
+            "{\"contract_version\":3}",
             400,
             "unsupported_contract_version",
         ),
@@ -378,6 +378,54 @@ async fn client_rejects_wrong_identity_and_oversized_response() {
         Err(axon_leaf_client::ClientError::ResponseTooLarge)
     ));
     server.abort();
+}
+
+#[tokio::test]
+async fn v2_client_rejects_invalid_and_oversized_results() {
+    use axon_leaf_client::{ClientError, LeafClient};
+    use axon_scan_task::ScanTask;
+    use axum::{routing::post, Router};
+
+    let task = ScanTask::from_json(include_str!(
+        "../../scan-task/tests/fixtures/v2-partitioned.json"
+    ))
+    .unwrap();
+    let result: serde_json::Value = serde_json::from_str(include_str!(
+        "../../scan-task/tests/fixtures/v2-partitioned-result.json"
+    ))
+    .unwrap();
+    let mut wrong_version = result.clone();
+    wrong_version["contract_version"] = 1.into();
+    let mut wrong_attempt = result.clone();
+    wrong_attempt["attempt"] = 1.into();
+    let mut wrong_partition = result.clone();
+    wrong_partition["outcome"]["Ok"]["PartitionedAggregates"]["partitions"][1]["partition"] =
+        8.into();
+    for (body, oversized) in [
+        (serde_json::to_vec(&wrong_version).unwrap(), false),
+        (serde_json::to_vec(&wrong_attempt).unwrap(), false),
+        (serde_json::to_vec(&wrong_partition).unwrap(), false),
+        (vec![b'x'; 2 * 1024 * 1024], true),
+    ] {
+        let router = Router::new().route(
+            "/scan",
+            post(move || {
+                let body = body.clone();
+                async move { body }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(axum::serve(listener, router).into_future());
+        let client = LeafClient::new(vec![format!("http://{addr}")], "secret".into(), 1).unwrap();
+        let error = client.execute_task(&task).await.unwrap_err();
+        if oversized {
+            assert!(matches!(error, ClientError::ResponseTooLarge));
+        } else {
+            assert!(matches!(error, ClientError::InvalidResult(_)));
+        }
+        server.abort();
+    }
 }
 
 #[tokio::test]
