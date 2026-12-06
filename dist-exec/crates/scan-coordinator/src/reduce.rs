@@ -407,8 +407,12 @@ impl ScanCoordinator {
         };
         let state = agg_state_spec(&probe).map_err(|e| invalid(format!("aggregate state: {e}")))?;
         let state_fingerprint = state.fingerprint();
-        let (_, output_fingerprint) = axon_reduce_task::output_schema(&state)
+        let (output_schema, output_fingerprint) = axon_reduce_task::output_schema(&state)
             .map_err(|e| invalid(format!("final aggregate schema: {e}")))?;
+        // The reducers' output partitioning must route the finalized rows (checked for every
+        // plan, populated or empty, as an export's is).
+        axon_scan_leaf::export::check_partitioning(&output_schema, &partitioning)
+            .map_err(|e| invalid(format!("final aggregate partitioning: {e}")))?;
         let target = |placement: Placement| {
             spec.part_target_bytes.unwrap_or(match placement {
                 Placement::Leaf => DEFAULT_PART_TARGET_BYTES_WORKER,

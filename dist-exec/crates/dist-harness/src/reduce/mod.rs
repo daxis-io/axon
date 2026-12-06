@@ -309,13 +309,18 @@ impl StageSummary {
     }
 }
 
-/// Client errors worth a new attempt: no complete answer, the call deadline, or a 503.
+/// Client errors worth a new attempt: no complete answer, the call deadline, or a 503 that says
+/// the executor was busy or its lease ran out. Structured 503s for configuration do not change
+/// at a new fence.
 fn transient(e: &axon_leaf_client::ClientError) -> bool {
     use axon_leaf_client::ClientError;
-    matches!(
-        e,
-        ClientError::Transport(_) | ClientError::Deadline | ClientError::Http { status: 503, .. }
-    )
+    match e {
+        ClientError::Transport(_) | ClientError::Deadline => true,
+        ClientError::Http { status: 503, code } => {
+            matches!(code.as_str(), "busy" | "lease_expired")
+        }
+        _ => false,
+    }
 }
 
 struct Run<'a> {
@@ -709,16 +714,19 @@ pub async fn run_reduce(
     }
     summary.final_stage.tasks = plan.reducers.len() as u64;
     summary.final_stage.placement.native = plan.reducers.len() as u64;
+    // The execution is this caller's only once the start is confirmed: a conflict with another
+    // caller's execution under the same id is returned without touching it.
+    stages
+        .start_owned(&plan.execution_id, &plan.plan_digest, deadline_at_ms)
+        .await
+        .map_err(ReduceRunError::Commit)?;
     let outcome = async {
-        stages
-            .start(
-                &plan.execution_id,
-                &plan.plan_digest,
-                deadline_at_ms,
-                &[plan.partial_stage_plan(), plan.final_stage_plan()],
-            )
-            .await
-            .map_err(ReduceRunError::Commit)?;
+        for stage in [plan.partial_stage_plan(), plan.final_stage_plan()] {
+            stages
+                .register(&stage)
+                .await
+                .map_err(ReduceRunError::Commit)?;
+        }
         // Stage 1: partial aggregate states.
         let stage_started = Instant::now();
         if let Some(empty) = &plan.empty {
@@ -768,12 +776,8 @@ pub async fn run_reduce(
             .seal(&plan.execution_id, &plan.final_stage_id)
             .await
             .map_err(ReduceRunError::Commit)?;
-        stages
-            .publish(&plan.execution_id, &plan.final_stage_id, &seal)
-            .await
-            .map_err(ReduceRunError::Commit)?;
-        summary.final_stage.wall = stage_started.elapsed();
-        summary.reducers = reducers;
+        // Both stages' totals are the frozen winners', read back from the verified seals
+        // **before** publication, so nothing after a successful publish can fail.
         for (stage, sealed) in [
             (&mut summary.partial, &partial_seal),
             (&mut summary.final_stage, &seal),
@@ -787,13 +791,20 @@ pub async fn run_reduce(
             stage.rows = totals.rows;
             stage.bytes = totals.bytes;
         }
+        stages
+            .publish(&plan.execution_id, &plan.final_stage_id, &seal)
+            .await
+            .map_err(ReduceRunError::Commit)?;
+        summary.final_stage.wall = stage_started.elapsed();
+        summary.reducers = reducers;
         Ok::<_, ReduceRunError>((partial_seal, seal))
     }
     .await;
     let (partial_seal, seal) = match outcome {
         Ok(seals) => seals,
         Err(e) => {
-            // Nothing of a failed run may ever become visible.
+            // This caller owns the execution and it is not published (a publish that landed
+            // is reconciled as success above): cancel it so nothing of it can become visible.
             let _ = stages
                 .cancel(&plan.execution_id, &format!("reduce failed: {e}"))
                 .await;
