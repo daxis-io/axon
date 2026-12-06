@@ -49,6 +49,9 @@ pub(crate) struct Held {
     /// The batch being encoded, the encoder, the manifest reserve and the receipt.
     pub output: AtomicU64,
     pub peak: AtomicU64,
+    /// The peak of everything held outside the output path (the input side: documents,
+    /// ledgers, parts alive and batch copies).
+    pub peak_input: AtomicU64,
 }
 
 impl Held {
@@ -78,6 +81,8 @@ impl Held {
             )));
         }
         self.peak.fetch_max(total, Ordering::Relaxed);
+        self.peak_input
+            .fetch_max(self.outside_output(), Ordering::Relaxed);
         Ok(())
     }
 
@@ -398,12 +403,15 @@ pub(crate) async fn collect_runs(
             let entry = part.entry();
             if entry.bytes > per_part {
                 return Err(limit(format!(
-                    "run part {} has {} bytes: verifying it and holding one more ({}x) exceeds \
-                     the merge's per-cursor budget of {per_part} bytes \
-                     (max_buffered_bytes / 2 / fan-in)",
+                    "run part {} has {} bytes: a cursor holding {}x its run's largest part \
+                     (one verified at {PART_VERIFY_FACTOR}x, the parts behind DataFusion's \
+                     current batch and the channel slot, and those two batch copies) exceeds \
+                     the merge's per-cursor budget (max_buffered_bytes / 2 / fan-in), {} bytes \
+                     per part",
                     entry.key,
                     entry.bytes,
-                    PART_VERIFY_FACTOR + 1
+                    crate::MERGE_CURSOR_HOLD,
+                    per_part
                 )));
             }
             let growth = 2 * entry.key.len() as u64 + COLLECTED_ENTRY_BYTES;

@@ -297,6 +297,120 @@ async fn measured_heap_stays_within_the_documented_bound() {
     assert!(metrics.spill_count > 0, "the hot partition spilled");
     top_k_and_merge_fetch(&scratch).await;
     top_k_heap_capacity(&scratch).await;
+    merge_cursor_holds(&scratch).await;
+}
+
+/// P4: a merge at the default fan-in (16) and default limits (96 MiB pool, 32 MiB buffer) over
+/// runs whose parts are at the largest size a cursor admits (`max_buffered_bytes / 2 / 16 /
+/// MERGE_CURSOR_HOLD`, ~146 KiB): the input side's accounted peak stays within the cursors' half
+/// of the buffer and the heap within the bound. Parts of ~240 KB (which 3cbb0ac admitted: it
+/// counted two part holds per cursor, not seven) are declined before any part is read.
+async fn merge_cursor_holds(scratch: &tempfile::TempDir) {
+    let spec = run();
+    let defaults = SortLimitsV3 {
+        max_part_bytes: 64 << 20,
+        max_pool_bytes: 96 << 20,
+        max_scratch_bytes: 16 << 30,
+        batch_rows: 8192,
+        max_buffered_bytes: 32 << 20,
+    };
+    let runs = |rows_per_part: i64| -> Vec<(String, Vec<Part>)> {
+        (0..16i64)
+            .map(|r| {
+                let parts = (0..6i64)
+                    .map(|p| {
+                        let ids: Vec<i64> = (0..rows_per_part)
+                            .map(|i| (p * rows_per_part + i) * 16 + r)
+                            .collect();
+                        let batch = RecordBatch::try_new(
+                            run_schema(&spec),
+                            vec![
+                                Arc::new(Int64Array::from(ids.clone())),
+                                Arc::new(Float64Array::from(
+                                    ids.iter().map(|i| *i as f64).collect::<Vec<_>>(),
+                                )),
+                                Arc::new(StringArray::from(vec!["p".repeat(100); ids.len()])),
+                            ],
+                        )
+                        .unwrap();
+                        run_part(&spec, &[batch])
+                    })
+                    .collect();
+                (format!("run-{r:02}"), parts)
+            })
+            .collect()
+    };
+    let per_part = defaults.max_buffered_bytes / 2 / 16 / axon_sort_task::MERGE_CURSOR_HOLD;
+    let env = Env::new("m9").await;
+    let tasks = runs(1000);
+    let largest = tasks
+        .iter()
+        .flat_map(|(_, parts)| parts.iter().map(|p| p.bytes.len() as u64))
+        .max()
+        .unwrap();
+    assert!(
+        largest <= per_part && largest > per_part * 3 / 4,
+        "{largest} vs {per_part}"
+    );
+    let names: Vec<String> = tasks.iter().map(|(n, _)| n.clone()).collect();
+    let seal = env.seal_runs(&spec, tasks).await;
+    let envelope = env
+        .merge_envelope(&spec, &seal, &names, defaults.clone())
+        .await;
+    let (rows_out, metrics, heap) = measure(
+        "M9 16-way merge at defaults",
+        &env,
+        &envelope,
+        &defaults,
+        scratch,
+    )
+    .await;
+    assert_eq!(rows_out, 16 * 6 * 1000);
+    let allowance = defaults.max_buffered_bytes / 2;
+    eprintln!(
+        "M9: input accounted peak {} (allowance {allowance}), heap {heap}",
+        metrics.peak_input_bytes
+    );
+    assert!(
+        metrics.peak_input_bytes <= allowance,
+        "the input side's accounted peak {} exceeds the cursors' half {allowance}",
+        metrics.peak_input_bytes
+    );
+    assert!(
+        heap <= metrics.peak_pool_bytes + allowance + defaults.max_buffered_bytes / 2 + (8 << 20),
+        "heap {heap} beyond the pool's peak, the input allowance, the output half and 8 MiB"
+    );
+    // Parts of ~240 KB: a cursor could hold seven of them, beyond its share: declined.
+    let env = Env::new("m9-wide").await;
+    let tasks = runs(2000);
+    let names: Vec<String> = tasks.iter().map(|(n, _)| n.clone()).collect();
+    let seal = env.seal_runs(&spec, tasks).await;
+    let envelope = env
+        .merge_envelope(&spec, &seal, &names, defaults.clone())
+        .await;
+    let (result, metrics, _) = measure_result(
+        "M9 16-way merge of 240 KB parts",
+        &env,
+        &envelope,
+        &defaults,
+        scratch,
+    )
+    .await;
+    match result {
+        Err((kind, message)) => {
+            assert_eq!(
+                kind,
+                axon_scan_task::LeafErrorKindV1::LimitExceeded,
+                "{message}"
+            );
+            assert!(message.contains("per-cursor budget"), "{message}");
+        }
+        Ok(_) => assert!(
+            metrics.peak_input_bytes <= allowance,
+            "admitted, and the input side's accounted peak {} exceeds {allowance}",
+            metrics.peak_input_bytes
+        ),
+    }
 }
 
 /// P1: a top-k's admission counts DataFusion's TopK heap (40-byte entries, capacity growing by
@@ -427,10 +541,10 @@ async fn top_k_and_merge_fetch(scratch: &tempfile::TempDir) {
     let env = Env::new("m6").await;
     let tasks: Vec<(String, Vec<Part>)> = (0..8i64)
         .map(|r| {
-            // 30 parts of 25 rows (~100 KiB each, within a cursor's share of the buffer).
-            let parts = (0..30i64)
+            // 50 parts of 15 rows (~62 KB each, within a cursor's share of the buffer).
+            let parts = (0..50i64)
                 .map(|p| {
-                    let ids: Vec<i64> = (0..25).map(|i| (p * 25 + i) * 8 + r).collect();
+                    let ids: Vec<i64> = (0..15).map(|i| (p * 15 + i) * 8 + r).collect();
                     run_part(&wide_run, &[wide_batch(ids, false)])
                 })
                 .collect();

@@ -2042,3 +2042,43 @@ async fn row_number_over_composite_partition_keys_with_partial_nulls() {
     );
     scratch.assert_clean("composite");
 }
+
+/// P4: at the default fan-in (16) and limits, the planner sizes run parts so a merge cursor can
+/// hold everything it holds at once (the part verified at three times its size, the parts
+/// behind DataFusion's current batch and the channel slot, and those two batch copies: seven
+/// part ceilings) within its share of the cursors' half of the buffer. On 3cbb0ac runs were
+/// sized for four (a 256 KiB ceiling: 16 x 7 x 256 KiB = 28 MiB over the 16 MiB half).
+#[tokio::test(flavor = "multi_thread")]
+async fn run_parts_fit_merge_cursors_at_the_default_fan_in() {
+    use axon_scan_coordinator::{
+        default_sort_limits, plan_order_by, ScanCoordinator, DEFAULT_MERGE_FAN_IN,
+    };
+    let (_dir, uri) = typed_table(2, 400, None);
+    let store = store_from_url(&delta_kernel::try_parse_uri(&uri).unwrap()).unwrap();
+    let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
+    let coordinator = ScanCoordinator::new(&uri, engine, store);
+    let spec = OrderBySpec::new(format!("{AUTHORIZED}cursor-holds/"), vec![asc("id")], 8);
+    assert_eq!(spec.fan_in, DEFAULT_MERGE_FAN_IN);
+    let plan = plan_order_by(&coordinator, request("cursor-holds", ALL), spec)
+        .await
+        .unwrap();
+    let half = default_sort_limits().max_buffered_bytes / 2;
+    let fan_in = u64::from(DEFAULT_MERGE_FAN_IN);
+    for sink in plan
+        .sorts
+        .iter()
+        .map(|s| &s.sink)
+        .chain(
+            plan.passes
+                .iter()
+                .flat_map(|p| p.tasks.iter().map(|t| &t.sink)),
+        )
+        .filter(|s| s.output == axon_scan_task::v3::OutputKindV3::SortedRunExchange)
+    {
+        let ceiling = (2 * sink.part_target_bytes).min(sink.limits.max_bytes);
+        assert!(
+            fan_in * 7 * ceiling <= half,
+            "run part ceiling {ceiling}: {fan_in} cursors holding seven each exceed {half}"
+        );
+    }
+}

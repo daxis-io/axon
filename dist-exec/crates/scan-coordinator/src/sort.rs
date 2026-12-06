@@ -65,9 +65,10 @@ pub const DEFAULT_SORT_BUFFERED_BYTES: u64 = 32 << 20;
 pub const DEFAULT_MERGE_FAN_IN: u32 = 16;
 /// The default cap of `offset + k` (top-k memory is proportional to it).
 pub const DEFAULT_MAX_TOP_K_ROWS: u64 = 1 << 20;
-/// What a merge cursor holds of its run per part byte: the part verified (three times its size)
-/// while the previous part may still be held.
-const MERGE_PART_FACTOR: u64 = 4;
+/// What a merge cursor can hold at once, in part ceilings: the part being verified (three times
+/// its size), the parts behind DataFusion's current batch and the channel slot, and those two
+/// batch copies (`axon_sort_task::MERGE_CURSOR_HOLD`).
+const MERGE_PART_FACTOR: u64 = 3 + 2 + 2;
 
 /// The default per-task caps of sorts, merges and windows.
 pub fn default_sort_limits() -> SortLimitsV3 {
@@ -911,8 +912,8 @@ pub async fn plan_order_by(
         .min(inputs.len())
         .max(inputs.len().div_ceil(MAX_SORT_INPUT_TASKS_V3))
         .max(1);
-    // Each run part must fit a merge cursor's share of the buffer (verified while the cursor's
-    // previous part may still be held): the part ceiling (twice the target) within it.
+    // Each run part must fit a merge cursor's share of the buffer, counting everything a cursor
+    // holds at once (MERGE_PART_FACTOR part ceilings): the ceiling (twice the target) within it.
     let per_part = limits.max_buffered_bytes / 2 / u64::from(spec.fan_in) / MERGE_PART_FACTOR;
     let run_target = (per_part / 2)
         .min(

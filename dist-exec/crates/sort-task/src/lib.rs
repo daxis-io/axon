@@ -47,7 +47,7 @@
 //! ledgers, each part at [`PART_VERIFY_FACTOR`] times its size while verified and then at its
 //! size while any of its batches lives outside the pool, the batch being encoded, the encoder, a
 //! manifest page and the receipt). A merge also bounds each cursor: no run part may exceed
-//! `max_buffered_bytes / 2 / fan-in / 4` (verifying it while the previous part is held).
+//! `max_buffered_bytes / 2 / fan-in / `[`MERGE_CURSOR_HOLD`] (everything a cursor holds at once).
 //! Measured heap: within `max_pool_bytes + 2 × max_buffered_bytes + 8 MiB`.
 //!
 //! This crate is never linked into the Worker (sorts have native placement only; a Worker
@@ -115,6 +115,12 @@ pub const DOCUMENT_DECODE_FACTOR: u64 = 3;
 /// Verifying a part holds at most this many times its size: its bytes, the canonical copy of one
 /// of its batches and that batch's re-encoding.
 pub const PART_VERIFY_FACTOR: u64 = 3;
+/// What one merge cursor can hold at once, in its run's part ceilings: the part being verified
+/// ([`PART_VERIFY_FACTOR`] times its size), the parts behind DataFusion's current batch and the
+/// channel slot (one each), and those two batches' compact copies (each at most a part). The
+/// cursors share half of `max_buffered_bytes`, so a run part may be at most
+/// `max_buffered_bytes / 2 / fan-in / MERGE_CURSOR_HOLD`; the planner sizes runs to fit.
+pub const MERGE_CURSOR_HOLD: u64 = PART_VERIFY_FACTOR + 2 + 2;
 /// The output allowance is this share of `max_buffered_bytes`: what one output batch may take as
 /// DataFusion materializes it.
 pub const OUTPUT_ALLOWANCE_SHARE: u64 = 4;
@@ -209,6 +215,8 @@ pub struct SortMetrics {
     pub peak_pool_bytes: u64,
     /// The accounted peak outside the pool (`max_buffered_bytes`).
     pub peak_buffered_bytes: u64,
+    /// The accounted peak of the input side (documents, ledgers, parts alive, batch copies).
+    pub peak_input_bytes: u64,
     /// `SortExec`'s spills: files written, bytes and rows spilled.
     pub spill_count: u64,
     pub spilled_bytes: u64,
@@ -222,7 +230,7 @@ pub struct SortMetrics {
 }
 
 impl SortMetrics {
-    fn fields(&self) -> [(&'static str, u64); 19] {
+    fn fields(&self) -> [(&'static str, u64); 20] {
         let kind = match self.kind {
             SortKind::Sort => 1,
             SortKind::Merge => 2,
@@ -241,6 +249,7 @@ impl SortMetrics {
             ("max_part_bytes", self.max_output_part_bytes),
             ("peak_pool_bytes", self.peak_pool_bytes),
             ("peak_buffered_bytes", self.peak_buffered_bytes),
+            ("peak_input_bytes", self.peak_input_bytes),
             ("spill_count", self.spill_count),
             ("spilled_bytes", self.spilled_bytes),
             ("spilled_rows", self.spilled_rows),
@@ -287,6 +296,7 @@ impl SortMetrics {
             max_output_part_bytes: get("max_part_bytes"),
             peak_pool_bytes: get("peak_pool_bytes"),
             peak_buffered_bytes: get("peak_buffered_bytes"),
+            peak_input_bytes: get("peak_input_bytes"),
             spill_count: get("spill_count"),
             spilled_bytes: get("spilled_bytes"),
             spilled_rows: get("spilled_rows"),
@@ -520,6 +530,7 @@ async fn run(
     metrics.peak_buffered_bytes = metrics
         .peak_buffered_bytes
         .max(held.peak.load(Ordering::Relaxed));
+    metrics.peak_input_bytes = held.peak_input.load(Ordering::Relaxed);
     // Every spill file is gone with the plan; the directory goes now, on success and failure.
     let cleaned = scratch.close();
     let receipt = outcome?;
@@ -1223,7 +1234,7 @@ impl Sorter<'_> {
         // (PART_VERIFY_FACTOR times its size) while the cursor's previous part may still be held.
         let fan_in = spec.runs.len() as u64;
         let per_cursor = self.limits.max_buffered_bytes / 2 / fan_in.max(1);
-        let per_part = per_cursor / (PART_VERIFY_FACTOR + 1);
+        let per_part = per_cursor / MERGE_CURSOR_HOLD;
         let collected = collect_runs(self, &sealed, &spec.runs, per_part, held).await?;
         let result = async {
             // The batch size from the widest row of every run (a first pass when a column is
