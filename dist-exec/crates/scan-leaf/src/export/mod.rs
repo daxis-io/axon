@@ -43,7 +43,7 @@ pub use encoder::{check_partitioning, EncoderStats, ReadyPart};
 pub use inspect::{
     check_partition_value, decode_part, inspect_entry, inspect_part, scalar_column, PartSchema,
 };
-pub use schema::{canonical_schema, schema_fingerprint};
+pub use schema::{canonical_schema, canonical_type, schema_fingerprint};
 
 use crate::agg::Semantics;
 use crate::clock::{Clock, Deadline};

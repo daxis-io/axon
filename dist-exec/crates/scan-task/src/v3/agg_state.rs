@@ -22,7 +22,10 @@
 //!    fingerprint ([`AggStateSpecV3::fingerprint`]), the part's partition and the partition
 //!    count (`Single` partitioning is partition 0 of 1).
 //! 2. One line per group, at least one: a valid [`GroupStateV2`] of the aggregate's shape (one
-//!    key per group-by column, one state per aggregate of the matching kind) whose keys hash to
+//!    key per group-by column, one state per aggregate of the matching kind) whose every value
+//!    fits the fingerprinted input types ([`AggStateSpecV3::check_types`]: keys, `MIN`/`MAX`
+//!    values and every `COUNT(DISTINCT)` member of the column's type and width, sums of the
+//!    leaf's state type, float keys canonical so `-0.0` is spelled `0.0`), whose keys hash to
 //!    the header's partition, strictly ascending by canonical key
 //!    ([`crate::key_hash::cmp_canonical_keys`]), so no group appears twice in a part. A task's
 //!    groups of one partition are split into consecutive parts of that order.
@@ -39,9 +42,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{ValidationErrorV3, MAX_COLUMN_NAME_BYTES_V3};
-use crate::key_hash::{cmp_canonical_keys, partition_of};
+use crate::key_hash::{canonical_f64_bits, cmp_canonical_keys, partition_of};
 use crate::{
-    AggFuncV2, AggStateV2, GroupStateV2, PartialAggSpecV2, ScalarV1, MAX_OUTPUT_PARTITIONS,
+    AggFuncV2, AggStateV2, GroupStateV2, PartialAggSpecV2, ScalarV1, SumValueV2,
+    MAX_OUTPUT_PARTITIONS,
 };
 
 /// The codec name every part's header carries.
@@ -50,6 +54,8 @@ pub const AGG_STATE_CODEC_V1: &str = "axon-agg-state-v1";
 pub const MAX_AGG_INPUT_FIELDS_V3: usize = 256;
 /// The longest timestamp zone name, in UTF-8 bytes.
 pub const MAX_TZ_BYTES_V3: usize = 64;
+/// The longest canonical type text of a [`AggInputTypeV3::CountOnly`] column, in UTF-8 bytes.
+pub const MAX_CANONICAL_TYPE_BYTES_V3: usize = 4096;
 
 /// One column an aggregate reads, with the Arrow type the leaf reads it as.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,11 +88,26 @@ pub enum AggInputTypeV3 {
         #[serde(deserialize_with = "Option::deserialize")]
         tz: Option<String>,
     },
+    /// A column only `COUNT(column)` reads, of any type (a list, map or struct): its values never
+    /// reach the exchange, only whether they are null. `canonical_type` is the export schema
+    /// text of its Arrow type (`axon_scan_leaf::export::canonical_type`), so the fingerprint
+    /// still covers it.
+    CountOnly {
+        canonical_type: String,
+    },
 }
 
 impl AggInputTypeV3 {
     fn validate(&self) -> Result<(), ValidationErrorV3> {
         match self {
+            AggInputTypeV3::CountOnly { canonical_type }
+                if canonical_type.is_empty()
+                    || canonical_type.len() > MAX_CANONICAL_TYPE_BYTES_V3 =>
+            {
+                Err(ValidationErrorV3::InvalidAggStateSpec(
+                    "a count-only column's canonical type must be 1..=4096 bytes",
+                ))
+            }
             AggInputTypeV3::Decimal128 { precision, scale } => {
                 if !(1..=38).contains(precision) || *scale < 0 || *scale as u8 > *precision {
                     return Err(ValidationErrorV3::InvalidAggStateSpec(
@@ -189,6 +210,73 @@ impl AggStateSpecV3 {
                 return bad("an input column name must be 1..=256 bytes");
             }
             field.data_type.validate()?;
+            if let AggInputTypeV3::CountOnly { .. } = field.data_type {
+                let count_only = !agg.group_by.contains(&field.name)
+                    && agg.aggs.iter().all(|a| {
+                        a.column.as_ref() != Some(&field.name) || a.func == AggFuncV2::Count
+                    });
+                if !count_only {
+                    return bad("a count-only column is read only by COUNT(column)");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The input type of column `name` (`None` for `COUNT(*)` or an unknown column).
+    fn input_type(&self, name: Option<&String>) -> Option<&AggInputTypeV3> {
+        name.and_then(|n| self.field(n)).map(|f| &f.data_type)
+    }
+
+    /// Checks that every value of `group` fits the type the spec fingerprints (after
+    /// [`Self::check_shape`]): each key is null or a value of its column's type (integers in
+    /// their width, `Float32` values exactly representable, decimals of the column's precision
+    /// and scale, timestamps of its zone) with canonical float bits (`-0.0` is spelled `0.0`),
+    /// each `MIN`/`MAX` value and every `COUNT(DISTINCT)` member a value of its column's type,
+    /// and each `SUM`/`AVG` sum of the state type the leaf accumulates for that type.
+    pub fn check_types(&self, group: &GroupStateV2) -> Result<(), String> {
+        let agg = &self.aggregate;
+        for (name, key) in agg.group_by.iter().zip(&group.keys) {
+            let t = self
+                .input_type(Some(name))
+                .ok_or_else(|| format!("group key {name} has no input type"))?;
+            if let ScalarV1::Float64(v) = key {
+                if v.to_bits() != canonical_f64_bits(*v) {
+                    return Err(format!("group key {name} is not a canonical float"));
+                }
+            }
+            if !matches!(key, ScalarV1::Null) && !fits(t, key) {
+                return Err(format!("group key {name} does not fit {t:?}"));
+            }
+        }
+        for (a, state) in agg.aggs.iter().zip(&group.states) {
+            let t = self.input_type(a.column.as_ref());
+            let ok = match (state, t) {
+                (AggStateV2::Count(_), _) => true,
+                (AggStateV2::Min(v) | AggStateV2::Max(v), Some(t)) => {
+                    v.as_ref().is_none_or(|v| fits(t, v))
+                }
+                (AggStateV2::CountDistinct { values }, Some(t)) => {
+                    if let Some(bad) = values.iter().position(|v| !fits(t, v)) {
+                        return Err(format!(
+                            "COUNT(DISTINCT) member {bad} of {} does not fit {t:?}",
+                            a.alias
+                        ));
+                    }
+                    true
+                }
+                (AggStateV2::Sum(v), Some(t)) => v.as_ref().is_none_or(|v| sum_fits(t, v, false)),
+                (AggStateV2::Avg { sum, .. }, Some(t)) => {
+                    sum.as_ref().is_none_or(|v| sum_fits(t, v, true))
+                }
+                _ => false,
+            };
+            if !ok {
+                return Err(format!(
+                    "the state of {} does not fit its input type {t:?}",
+                    a.alias
+                ));
+            }
         }
         Ok(())
     }
@@ -236,6 +324,72 @@ impl AggStateSpecV3 {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether `v` is a value the leaf produces for a column of type `t` (integers widen to `Int64`
+/// within their width, floats to `Float64`; `CountOnly` columns carry no values).
+fn fits(t: &AggInputTypeV3, v: &ScalarV1) -> bool {
+    match (t, v) {
+        (AggInputTypeV3::Boolean, ScalarV1::Boolean(_)) => true,
+        (AggInputTypeV3::Int8, ScalarV1::Int64(x)) => i8::try_from(*x).is_ok(),
+        (AggInputTypeV3::Int16, ScalarV1::Int64(x)) => i16::try_from(*x).is_ok(),
+        (AggInputTypeV3::Int32, ScalarV1::Int64(x)) => i32::try_from(*x).is_ok(),
+        (AggInputTypeV3::Int64, ScalarV1::Int64(_)) => true,
+        (AggInputTypeV3::Float32, ScalarV1::Float64(x)) => {
+            x.is_nan() || f64::from(*x as f32).to_bits() == x.to_bits()
+        }
+        (AggInputTypeV3::Float64, ScalarV1::Float64(_)) => true,
+        (AggInputTypeV3::Date32, ScalarV1::Date32(_)) => true,
+        (AggInputTypeV3::Utf8, ScalarV1::Utf8(_)) => true,
+        (AggInputTypeV3::Binary, ScalarV1::Binary(_)) => true,
+        (
+            AggInputTypeV3::Decimal128 { precision, scale },
+            ScalarV1::Decimal128 {
+                precision: p,
+                scale: s,
+                ..
+            },
+        ) => p == precision && s == scale,
+        (AggInputTypeV3::TimestampMicros { tz }, ScalarV1::TimestampMicros { tz: z, .. }) => {
+            tz == z
+        }
+        _ => false,
+    }
+}
+
+/// Whether `v` is the `SUM` (or, with `avg`, the contract version 2 `AVG`) state the leaf
+/// accumulates for a column of type `t`: `Int64` for integers, `Float64` for floats,
+/// `Decimal128(min(38, p + 10), s)` for a decimal sum, and DataFusion 56's `AVG` state
+/// (`Decimal128(38, s)` when `p + 13 <= 38`, else `Decimal256(76, s)`) for a decimal average.
+fn sum_fits(t: &AggInputTypeV3, v: &SumValueV2, avg: bool) -> bool {
+    use AggInputTypeV3 as T;
+    match (t, v) {
+        (T::Int8 | T::Int16 | T::Int32 | T::Int64, SumValueV2::Int64(_)) => true,
+        (T::Float32 | T::Float64, SumValueV2::Float64(_)) => true,
+        (
+            T::Decimal128 { precision, scale },
+            SumValueV2::Decimal128 {
+                precision: p,
+                scale: s,
+                ..
+            },
+        ) if s == scale => {
+            if avg {
+                precision.saturating_add(13) <= 38 && *p == 38
+            } else {
+                *p == precision.saturating_add(10).min(38)
+            }
+        }
+        (
+            T::Decimal128 { precision, scale },
+            SumValueV2::Decimal256 {
+                precision: p,
+                scale: s,
+                ..
+            },
+        ) => avg && s == scale && precision.saturating_add(13) > 38 && *p == 76,
+        _ => false,
     }
 }
 
@@ -372,6 +526,27 @@ fn split(bytes: &[u8]) -> Result<Lines<'_>, AggStateError> {
     Ok((&body[..first], &body[first + 1..=last], &body[last + 1..]))
 }
 
+/// A writer that compares what is written with `expected`, allocating nothing.
+struct Compare<'a> {
+    expected: &'a [u8],
+    at: usize,
+    equal: bool,
+}
+
+impl std::io::Write for Compare<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let end = self.at.saturating_add(buf.len());
+        if self.equal && self.expected.get(self.at..end) != Some(buf) {
+            self.equal = false;
+        }
+        self.at = end;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn decode_canonical<'a, T: Deserialize<'a> + Serialize>(
     line: &'a [u8],
     number: u64,
@@ -380,9 +555,15 @@ fn decode_canonical<'a, T: Deserialize<'a> + Serialize>(
         line: number,
         message: e.to_string(),
     })?;
-    let mut again = Vec::with_capacity(line.len());
-    serde_json::to_writer(&mut again, &value).map_err(|e| AggStateError::Encode(e.to_string()))?;
-    if again != line {
+    // Re-encode into a comparing writer: canonical bytes are checked without a second copy.
+    let mut compare = Compare {
+        expected: line,
+        at: 0,
+        equal: true,
+    };
+    serde_json::to_writer(&mut compare, &value)
+        .map_err(|e| AggStateError::Encode(e.to_string()))?;
+    if !compare.equal || compare.at != line.len() {
         return Err(AggStateError::NotCanonical { line: number });
     }
     Ok(value)
@@ -489,6 +670,16 @@ impl<'a> AggStatePartDecoder<'a> {
         self.groups
     }
 
+    /// The byte length of the next group's line (without its newline), or `None` after the
+    /// last: a reader reserves what decoding it will allocate before calling
+    /// [`Self::next_group`].
+    pub fn next_line_len(&self) -> Option<u64> {
+        self.rest
+            .iter()
+            .position(|b| *b == b'\n')
+            .map(|end| end as u64)
+    }
+
     /// The next group, or `None` after the last.
     pub fn next_group(&mut self) -> Result<Option<GroupStateV2>, AggStateError> {
         if self.failed {
@@ -524,6 +715,12 @@ impl<'a> AggStatePartDecoder<'a> {
             line: number,
             reason: e.to_string(),
         })?;
+        self.spec
+            .check_types(&group)
+            .map_err(|reason| AggStateError::Shape {
+                line: number,
+                reason,
+            })?;
         let expected = partition_of(&group.keys, self.header.num_partitions);
         if expected != self.header.partition {
             return Err(AggStateError::WrongPartition {

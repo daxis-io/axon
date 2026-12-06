@@ -799,6 +799,11 @@ impl TaskEnvelopeV3 {
                 });
             }
         }
+        if sink.output == OutputKindV3::AggregateStateExchange {
+            return Err(ValidationErrorV3::InvalidSink(
+                "aggregate states are written only by an aggregate ScanToObjects",
+            ));
+        }
         if let Some(partition) = output_partition {
             if matches!(sink.partitioning.scheme, PartitionSchemeV3::Columns { .. }) {
                 return Err(ValidationErrorV3::InvalidSink(

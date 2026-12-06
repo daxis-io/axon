@@ -28,7 +28,7 @@ use axon_scan_task::v3::agg_state::{
 use axon_scan_task::v3::{
     AggInputFieldV3, AggInputTypeV3, AggStatePartHeaderV1, AggStateSpecV3, PartCodecV3, PartEntryV3,
 };
-use axon_scan_task::{GroupStateV2, ScanTaskV2};
+use axon_scan_task::{AggFuncV2, GroupStateV2, ScanTaskV2};
 use bytes::Bytes;
 
 use super::encoder::{EncoderLimits, ReadyPart};
@@ -89,6 +89,8 @@ pub fn arrow_input_type(t: &AggInputTypeV3) -> DataType {
         AggInputTypeV3::TimestampMicros { tz } => {
             DataType::Timestamp(TimeUnit::Microsecond, tz.as_deref().map(Into::into))
         }
+        // Only COUNT reads it, and COUNT's result does not depend on the input type.
+        AggInputTypeV3::CountOnly { .. } => DataType::Null,
     }
 }
 
@@ -106,9 +108,23 @@ pub fn agg_state_spec(scan: &ScanTaskV2) -> Result<AggStateSpecV3> {
             .work_schema
             .field_with_name(&name)
             .map_err(|_| LeafError::invalid(format!("column {name} is not in the scan")))?;
+        // A column only COUNT reads may be of any type (a list, map or struct): its values never
+        // reach the exchange, so it is fingerprinted by its canonical type text.
+        let count_only = !aggregate.group_by.contains(&name)
+            && aggregate
+                .aggs
+                .iter()
+                .all(|a| a.column.as_ref() != Some(&name) || a.func == AggFuncV2::Count);
+        let data_type = match input_type(field.data_type()) {
+            Ok(t) => t,
+            Err(_) if count_only => AggInputTypeV3::CountOnly {
+                canonical_type: super::canonical_type(field.data_type())?,
+            },
+            Err(e) => return Err(e),
+        };
         input_fields.push(AggInputFieldV3 {
             nullable: field.is_nullable(),
-            data_type: input_type(field.data_type())?,
+            data_type,
             name,
         });
     }
@@ -140,6 +156,8 @@ pub(crate) struct StateSink<'w> {
     writer: &'w mut dyn PartWriter,
     clock: &'w dyn Clock,
     deadline: Deadline,
+    /// Every group is checked against it before it is encoded (shape, types, canonical keys).
+    spec: AggStateSpecV3,
     fingerprint: String,
     num_partitions: u32,
     task_limit: u64,
@@ -163,7 +181,7 @@ impl<'w> StateSink<'w> {
         writer: &'w mut dyn PartWriter,
         clock: &'w dyn Clock,
         deadline: Deadline,
-        fingerprint: String,
+        spec: AggStateSpecV3,
         num_partitions: u32,
         max_buffered_bytes: u64,
         sink: &axon_scan_task::v3::SinkSpecV3,
@@ -173,18 +191,29 @@ impl<'w> StateSink<'w> {
         let budget = (max_buffered_bytes / 2)
             .min(options.max_sink_bytes.unwrap_or(u64::MAX))
             .max(2);
+        // Part boundaries depend on the task's sink spec only (its target and ceiling), never
+        // on the executor's limits, so a retried task writes the same parts anywhere; an
+        // executor whose budget cannot hold a part of the ceiling refuses the task.
+        let part_target = sink.part_target_bytes.max(1);
         let max_part_bytes =
-            EncoderLimits::part_ceiling(sink.part_target_bytes, sink.limits.max_bytes).min(budget);
-        let part_target = sink.part_target_bytes.min(budget / 2).max(1);
+            EncoderLimits::part_ceiling(sink.part_target_bytes, sink.limits.max_bytes);
         if max_part_bytes == 0 {
             return Err(LeafError::invalid(
                 "aggregate-state sink limits must be positive",
             ));
         }
+        if max_part_bytes > budget {
+            return Err(LeafError::limit(format!(
+                "the task's {max_part_bytes}-byte state part ceiling does not fit this \
+                 executor's sink budget of {budget} bytes (half of max_buffered_bytes)"
+            )));
+        }
+        let fingerprint = spec.fingerprint();
         Ok(Self {
             writer,
             clock,
             deadline,
+            spec,
             fingerprint,
             num_partitions,
             task_limit: max_buffered_bytes,
@@ -297,6 +326,13 @@ impl<'w> StateSink<'w> {
                     return Err(LeafError::internal("duplicate group key in one task"));
                 }
             }
+            // Only valid, canonical groups are encoded (one accepted encoding per group).
+            self.spec
+                .check_shape(&group)
+                .map_err(|e| LeafError::internal(format!("a state group: {e}")))?;
+            self.spec
+                .check_types(&group)
+                .map_err(|e| LeafError::internal(format!("a state group: {e}")))?;
             let line = group_line_len(&group).map_err(|e| LeafError::internal(e.to_string()))?;
             if fixed.saturating_add(line) > self.max_part_bytes {
                 return Err(LeafError::limit(format!(

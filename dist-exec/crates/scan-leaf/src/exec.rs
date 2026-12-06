@@ -1469,7 +1469,7 @@ pub(crate) async fn run_agg_exchange(
         writer,
         clock,
         deadline,
-        fingerprint,
+        spec,
         num_partitions,
         task.limits.max_buffered_bytes,
         sink,
