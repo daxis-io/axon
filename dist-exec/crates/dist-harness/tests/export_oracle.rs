@@ -753,7 +753,8 @@ fn empty_table() -> (tempfile::TempDir, String) {
     std::fs::create_dir_all(dir.path().join("_delta_log")).unwrap();
     let schema_json = serde_json::json!({"type":"struct","fields":[
         {"name":"id","type":"long","nullable":true,"metadata":{}},
-        {"name":"v","type":"string","nullable":true,"metadata":{}}]})
+        {"name":"v","type":"string","nullable":true,"metadata":{}},
+        {"name":"f","type":"double","nullable":true,"metadata":{}}]})
     .to_string();
     let actions = [
         serde_json::json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2}}),
@@ -957,8 +958,12 @@ async fn hash_exports_agree_with_the_published_consumer() {
     let _ = ConsumerOptions::default();
     let root = OutputRootV3::parse(&got.sealed.output_root).unwrap();
     let inspector = axon_scan_leaf::export::ParquetPartInspector;
-    let mut consumed = Vec::new();
-    for partition in 0..4 {
+    for partition in 0..4u32 {
+        // read_export's rows of this partition, duplicate-preserving.
+        let mut expected = Vec::new();
+        for part in got.parts.iter().filter(|p| p.entry.partition == partition) {
+            expected.extend(decode_part(part.bytes.clone(), None).unwrap().1);
+        }
         let input = SealedInput::open_published(
             out.0.as_ref(),
             &root,
@@ -970,17 +975,18 @@ async fn hash_exports_agree_with_the_published_consumer() {
         )
         .await
         .unwrap();
+        let mut consumed = Vec::new();
         let mut cursor = input.parts();
         while let Some(part) = cursor.next().await.unwrap() {
             let bytes = input.read_part(&part, &inspector).await.unwrap();
-            let (_, batches) = decode_part(bytes, None).unwrap();
-            consumed.extend(batches);
+            consumed.extend(decode_part(bytes, None).unwrap().1);
         }
+        assert_eq!(
+            qualify_support::rows(&consumed),
+            qualify_support::rows(&expected),
+            "partition {partition}"
+        );
     }
-    assert_eq!(
-        qualify_support::rows(&consumed),
-        qualify_support::rows(&got.batches)
-    );
 }
 
 #[tokio::test]
@@ -1113,4 +1119,443 @@ async fn permanent_http_errors_are_not_retried_at_a_new_fence() {
         execution_state(&out, "auth", "auth").await,
         ExecutionStateV3::Cancelled { .. }
     ));
+}
+
+/// A coordinator over `out` for tests that drive the commit protocol directly.
+fn coordinator<'a>(
+    out: &'a (Arc<dyn CommitStore>, OutputRootV3),
+    root: &str,
+    clock: &'a dyn axon_object_commit::Clock,
+    inspector: &'a dyn axon_object_commit::PartInspector,
+) -> axon_object_commit::Coordinator<'a, dyn CommitStore> {
+    axon_object_commit::Coordinator::new(
+        out.0.as_ref(),
+        OutputRootV3::parse(root).unwrap(),
+        clock,
+        inspector,
+        axon_object_commit::CoordinatorOptions::new("test-coordinator"),
+    )
+}
+
+#[tokio::test]
+async fn a_second_caller_never_cancels_another_execution() {
+    let (_dir, uri) = generated(200);
+    let clock = axon_object_commit::clock::SystemClock;
+    let inspector = axon_scan_leaf::export::ParquetPartInspector;
+    // Another caller's live execution under the same id (its own deadline, so another start).
+    let out = output();
+    coordinator(&out, &format!("{AUTHORIZED}owner/"), &clock, &inspector)
+        .start_execution("owned", &"d".repeat(64), u64::MAX / 2)
+        .await
+        .unwrap();
+    let error = export(
+        &uri,
+        request("owned", &["id"], None),
+        spec("owner", PartitioningSpecV3::single()),
+        ExportOptions::default(),
+        &out,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, ExportError::Commit(m) if m.contains("not this caller's")),
+        "{error}"
+    );
+    assert_eq!(
+        execution_state(&out, "owner", "owned").await,
+        ExecutionStateV3::Running,
+        "the other caller's execution is untouched"
+    );
+
+    // A published execution stays published when a second run reuses its id.
+    let out = output();
+    let first = export(
+        &uri,
+        request("twice", &["id"], None),
+        spec("twice", PartitioningSpecV3::single()),
+        ExportOptions::default(),
+        &out,
+    )
+    .await
+    .unwrap();
+    let error = export(
+        &uri,
+        request("twice", &["id"], None),
+        spec("twice", PartitioningSpecV3::single()),
+        ExportOptions::default(),
+        &out,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, ExportError::Commit(m) if m.contains("not this caller's")),
+        "{error}"
+    );
+    match execution_state(&out, "twice", "twice").await {
+        ExecutionStateV3::Published { seal, .. } => assert_eq!(seal, first.sealed.seal),
+        other => panic!("{other:?}"),
+    }
+    read_export(out.0.as_ref(), &first.sealed, &out.1, |_| Ok(()))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn totals_are_read_before_publication_and_nothing_follows_it() {
+    use axon_object_commit::{Fault, FaultRule, FaultyStore, MemoryCommitStore, Op};
+    let (_dir, uri) = generated(200);
+    let authorized = OutputRootV3::parse(AUTHORIZED).unwrap();
+    let new_store = || {
+        Arc::new(FaultyStore::new(MemoryCommitStore::new(Arc::new(
+            axon_object_commit::ManualClock::new(1),
+        ))))
+    };
+    let req = || {
+        let mut r = request("order", &["id"], None);
+        r.target_task_bytes = u64::MAX;
+        r
+    };
+    let store = new_store();
+    run_export(
+        &uri,
+        req(),
+        spec("order", PartitioningSpecV3::single()),
+        ExportOptions::default(),
+        table_store(&uri),
+        store.clone(),
+        authorized.clone(),
+    )
+    .await
+    .unwrap();
+    let log = store.log();
+    let publish = log
+        .iter()
+        .rposition(|op| op.op == Op::PutIfMatch && op.key.ends_with("_execution.json"))
+        .expect("the publication CAS");
+    let seal_gets: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| op.op == Op::Get && op.key.ends_with("_seal.json"))
+        .map(|(i, _)| i)
+        .collect();
+    let totals_read = *seal_gets.last().unwrap();
+    assert!(
+        totals_read < publish,
+        "the seal is read for totals before publication"
+    );
+    assert!(
+        log[publish + 1..]
+            .iter()
+            .all(|op| !op.key.ends_with("_seal.json")),
+        "nothing reads the seal after publication"
+    );
+
+    // A failed totals read happens before publication: the execution is cancelled and nothing
+    // is published.
+    let store = new_store();
+    store.add_rule(
+        FaultRule::new(Op::Get, "_seal.json", Fault::FailBefore)
+            .skip(seal_gets.len() as u32 - 1)
+            .times(u32::MAX),
+    );
+    let out: (Arc<dyn CommitStore>, OutputRootV3) = (store.clone(), authorized.clone());
+    let error = run_export(
+        &uri,
+        req(),
+        spec("order", PartitioningSpecV3::single()),
+        ExportOptions::default(),
+        table_store(&uri),
+        store.clone(),
+        authorized,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(error, ExportError::Commit(_)), "{error}");
+    assert!(matches!(
+        execution_state(&out, "order", "order").await,
+        ExecutionStateV3::Cancelled { .. }
+    ));
+}
+
+#[tokio::test]
+async fn accept_and_readback_refuse_partition_values_that_cannot_rebuild_their_column() {
+    use arrow_array::Int8Array;
+    use arrow_schema::{DataType, Field, Schema};
+    use axon_object_commit::{AttemptWriter, PartInspector, WriterOptions};
+    use axon_scan_leaf::export::encoder::{Encoder, EncoderLimits};
+    use axon_scan_task::v3::{
+        CompletionReceiptRefV3, OutputKindV3, PlannedTaskV3, SinkLimitsV3, SinkSpecV3, StagePlanV3,
+        TaskIdentityV3, CONTRACT_VERSION_V3,
+    };
+    // A real part of an Int8 column partition `p` = 1 ...
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("p", DataType::Int8, true),
+    ]));
+    let partitioning = columns(&["p"]);
+    let fingerprint =
+        axon_scan_leaf::export::schema_fingerprint(schema.fields(), &["p".into()]).unwrap();
+    let limits = EncoderLimits {
+        task_limit: 64 << 20,
+        budget: 32 << 20,
+        part_target: 1 << 20,
+        max_part_bytes: 2 << 20,
+        max_open_partitions: 4,
+        max_parts: 16,
+        max_bytes: 1 << 30,
+    };
+    let mut encoder = Encoder::new(&schema, &partitioning, &fingerprint, limits).unwrap();
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![1, 2, 3])),
+            Arc::new(Int8Array::from(vec![1, 1, 1])),
+        ],
+    )
+    .unwrap();
+    for (p, piece) in encoder.route(&batch, 0).unwrap() {
+        assert!(encoder.make_room(p, &piece, 0).unwrap().is_none());
+        assert!(encoder.write(p, &piece, 0).unwrap().is_none());
+    }
+    let part = encoder.close_next(0).unwrap().unwrap();
+    assert_eq!(part.partition_values, Some(vec![ScalarV1::Int64(1)]));
+
+    // ... committed with a value that passes arity and standalone scalar checks but cannot
+    // rebuild an Int8 column.
+    let commit = |case: &'static str, inspector: &'static dyn PartInspector| {
+        let part = part.clone();
+        let fingerprint = fingerprint.clone();
+        let partitioning = partitioning.clone();
+        async move {
+            let out = output();
+            let root = format!("{AUTHORIZED}{case}/");
+            let clock = axon_object_commit::clock::SystemClock;
+            let c = coordinator(&out, &root, &clock, inspector);
+            let digest = "e".repeat(64);
+            let sink = SinkSpecV3 {
+                output: OutputKindV3::ParquetExport,
+                output_root: root.clone(),
+                partitioning: partitioning.clone(),
+                schema_fingerprint: fingerprint.clone(),
+                part_target_bytes: 1 << 20,
+                limits: SinkLimitsV3 {
+                    max_parts: 16,
+                    max_open_partitions: 4,
+                    max_bytes: 1 << 30,
+                },
+            };
+            c.start_execution(case, &digest, u64::MAX / 2)
+                .await
+                .unwrap();
+            c.register_stage(&StagePlanV3 {
+                contract_version: CONTRACT_VERSION_V3,
+                execution_id: case.into(),
+                plan_digest: digest.clone(),
+                stage_id: "export".into(),
+                output_root: root,
+                output: OutputKindV3::ParquetExport,
+                schema_fingerprint: fingerprint,
+                partitioning,
+                limits: sink.limits.clone(),
+                tasks: vec![PlannedTaskV3 {
+                    task_id: "t".into(),
+                    output_partition: None,
+                }],
+            })
+            .await
+            .unwrap();
+            let grant = c.begin_attempt(case, "export", "t").await.unwrap();
+            let identity: TaskIdentityV3 = grant.identity("inv-1");
+            let mut writer = AttemptWriter::for_sink(
+                out.0.as_ref(),
+                identity.clone(),
+                &sink,
+                &out.1,
+                WriterOptions::default(),
+            )
+            .unwrap();
+            writer
+                .write_part(0, Some(vec![ScalarV1::Int64(300)]), part.rows, part.bytes)
+                .await
+                .unwrap();
+            let receipt: CompletionReceiptRefV3 = writer.finish().await.unwrap();
+            let accepted = c.accept(&identity, &receipt).await;
+            (out, accepted.map(|_| ()).map_err(|e| e.to_string()), digest)
+        }
+    };
+    // Through acceptance: the Parquet inspector refuses it before a winner is frozen.
+    static PARQUET: axon_scan_leaf::export::ParquetPartInspector =
+        axon_scan_leaf::export::ParquetPartInspector;
+    let (_, accepted, _) = commit("through-accept", &PARQUET).await;
+    let error = accepted.unwrap_err();
+    assert!(error.contains("does not fit"), "{error}");
+
+    // Through readback: accepted by an inspector that only checks fingerprints, then refused by
+    // read_export even with a visitor that never decodes.
+    struct FingerprintOnly;
+    impl PartInspector for FingerprintOnly {
+        fn schema_fingerprint(
+            &self,
+            codec: axon_scan_task::v3::PartCodecV3,
+            bytes: &[u8],
+        ) -> Result<String, String> {
+            PARQUET.schema_fingerprint(codec, bytes)
+        }
+    }
+    static LENIENT: FingerprintOnly = FingerprintOnly;
+    let (out, accepted, digest) = commit("through-readback", &LENIENT).await;
+    accepted.unwrap();
+    let clock = axon_object_commit::clock::SystemClock;
+    let c = coordinator(
+        &out,
+        &format!("{AUTHORIZED}through-readback/"),
+        &clock,
+        &LENIENT,
+    );
+    let seal = c.seal_stage("through-readback", "export").await.unwrap();
+    c.publish("through-readback", "export", &seal)
+        .await
+        .unwrap();
+    let sealed = SealedExport {
+        execution_id: "through-readback".into(),
+        plan_digest: digest,
+        stage_id: "export".into(),
+        output_root: format!("{AUTHORIZED}through-readback/"),
+        schema_fingerprint: fingerprint.clone(),
+        seal,
+    };
+    let error = read_export(out.0.as_ref(), &sealed, &out.1, |_| Ok(()))
+        .await
+        .unwrap_err();
+    assert!(error.contains("does not fit"), "{error}");
+}
+
+#[tokio::test]
+async fn invalid_partitioning_fails_whatever_the_input() {
+    use delta_kernel::expressions::{Expression, Scalar};
+    let populated = fixture("basic_partitioned");
+    let (_dir, empty) = empty_table();
+    let pruned_predicate = || {
+        Predicate::gt(
+            Expression::column(["number"]),
+            Expression::Literal(Scalar::Long(1_000_000)),
+        )
+    };
+    let pruned_plan = axon_scan_coordinator::plan_scan(
+        &populated,
+        request(
+            "pruned-check",
+            &["number", "a_float"],
+            Some(pruned_predicate()),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(pruned_plan.tasks.is_empty(), "every file is pruned");
+    for (input, uri, projection, float, predicate) in [
+        (
+            "populated",
+            &populated,
+            ["number", "a_float"],
+            "a_float",
+            None,
+        ),
+        ("empty", &empty, ["id", "f"], "f", None),
+        (
+            "pruned",
+            &populated,
+            ["number", "a_float"],
+            "a_float",
+            Some(pruned_predicate()),
+        ),
+    ] {
+        for (case, partitioning) in [
+            ("float", columns(&[float])),
+            ("unprojected", hash("not_projected", 4)),
+        ] {
+            let out = output();
+            let name = format!("invalid-{input}-{case}");
+            let error = export(
+                uri,
+                request(&name, &projection, predicate.clone()),
+                spec(&name, partitioning),
+                ExportOptions::default(),
+                &out,
+            )
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name}: an invalid spec must fail"));
+            assert!(matches!(&error, ExportError::Plan(_)), "{name}: {error}");
+            assert!(
+                out.0.list("").await.unwrap().is_empty(),
+                "{name}: nothing written"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn structured_503s_are_not_retried_at_a_new_fence() {
+    use axon_native_executor::{app, Config};
+    let (_dir, uri) = generated(200);
+    let (store, authorized) = output();
+    let prefix = {
+        let path = uri.trim_end_matches('/');
+        format!("{}/", &path[..path.rfind('/').unwrap()])
+    };
+    let mut config = Config::new(
+        SECRET.into(),
+        axon_scan_leaf::ObjectStoreRangeReader::local(),
+        prefix,
+    );
+    config.output_error = Some("invalid OUTPUT_URI_PREFIX".into());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app(Arc::new(config))).into_future());
+    let pool = Arc::new(LeafClient::new(vec![url], SECRET.into(), 1).unwrap());
+    let options = ExportOptions {
+        executor: Executor::Http {
+            leaf_pool: pool,
+            native_pool: None,
+        },
+        max_concurrency: 1,
+        ..ExportOptions::default()
+    };
+    let out = (store.clone(), authorized);
+    let req = request("misconfigured", &["id"], None);
+    let first = axon_scan_coordinator::plan_scan(&uri, req.clone())
+        .await
+        .unwrap()
+        .tasks[0]
+        .task
+        .task_id()
+        .to_string();
+    let error = export(
+        &uri,
+        req,
+        spec("misconfigured", PartitioningSpecV3::single()),
+        options,
+        &out,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, ExportError::Http(axon_leaf_client::ClientError::Http { status: 503, code }) if code == "invalid_output_config"),
+        "{error}"
+    );
+    let root = OutputRootV3::parse(&format!("{AUTHORIZED}misconfigured/")).unwrap();
+    let key = root
+        .task_fence("misconfigured", "export", &first)
+        .unwrap()
+        .object_key;
+    let fence = store.get(&key, 1 << 20).await.unwrap().unwrap();
+    let fence = axon_scan_task::v3::TaskFenceRecordV3::from_json(
+        std::str::from_utf8(&fence.bytes).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fence.fence, 1, "a configuration 503 is not retried");
 }

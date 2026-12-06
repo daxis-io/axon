@@ -4,7 +4,7 @@ The binary serves `GET /healthz` and the Worker-compatible `POST /scan` for both
 
 `POST /v3/tasks` (contract version 3, internal) runs one `ScanToObjects` Parquet export with the same secret, admission, body, timeout and buffer rules as `/scan`. It answers with the `TaskResultV3` (receipt reference only) and an `x-axon-export-metrics` header. It needs `OUTPUT_URI_PREFIX`, the authorized output root: `file:///…/`, `s3://bucket/…/` or `r2://bucket/…/`. That root must not share objects with `TABLE_URI_PREFIX`: `s3://` and `r2://` name the same bucket, and decoded segments are compared. A bucket root needs `ALLOW_OUTPUT_ROOT_PREFIX=1`.
 
-Output errors never stop `/scan`. Without `OUTPUT_URI_PREFIX` the route answers 503 `output_not_configured`. An invalid or overlapping one is logged at startup, and the route answers 503 `invalid_output_config`. Errors are checked in the Worker's order:
+Output errors never stop `/scan`. Without `OUTPUT_URI_PREFIX`, or with it set to the empty string (as on the Worker), the route answers 503 `output_not_configured`. A local `file:///` output is also compared with the tables by filesystem identity: the longest existing ancestor is canonicalized and the comparison is case-insensitive, so a symlinked or differently cased spelling of the table directory is refused. An invalid or overlapping one is logged at startup, and the route answers 503 `invalid_output_config`. Errors are checked in the Worker's order:
 1. credentials (an unreadable one is 401);
 2. configuration;
 3. admission;
