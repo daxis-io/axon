@@ -43,9 +43,11 @@ def main():
         if ".checkpoint." in o["relative_path"]
         and "_sidecars/" not in o["relative_path"]
     )
-    metadata = pq.read_table(
-        pa.BufferReader(fixture("table/" + cp["relative_path"])), columns=["metaData"]
-    )
+    # A single in-memory checkpoint needs no dataset scanner or background I/O pool.
+    with pq.ParquetFile(
+        pa.BufferReader(fixture("table/" + cp["relative_path"]))
+    ) as checkpoint:
+        metadata = checkpoint.read(columns=["metaData"], use_threads=False)
     schema = next(
         json.loads(row["schemaString"])["fields"]
         for row in metadata["metaData"].to_pylist()
