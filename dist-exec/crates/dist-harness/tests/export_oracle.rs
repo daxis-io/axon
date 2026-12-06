@@ -23,7 +23,7 @@ use axon_scan_coordinator::{ExportSpec, ScanRequest};
 use axon_scan_leaf::export::decode_part;
 use axon_scan_task::v3::{
     ExecutionRecordV3, ExecutionStateV3, OutputRootV3, PartitionSchemeV3, PartitioningSpecV3,
-    PARTITIONING_VERSION_V3,
+    StageClosedV3, StageSealV3, PARTITIONING_VERSION_V3,
 };
 use axon_scan_task::{partition_of, KeyHashV2, LeafErrorKindV1, ScalarV1, TaskLimitsV2};
 use datafusion::{datasource::MemTable, prelude::SessionContext};
@@ -370,7 +370,7 @@ async fn execution_state(
 ) -> ExecutionStateV3 {
     let root = OutputRootV3::parse(&format!("{AUTHORIZED}{case}/")).unwrap();
     let key = root.execution_record(execution).unwrap().object_key;
-    let bytes = out.0.get(&key).await.unwrap().unwrap().bytes;
+    let bytes = out.0.get(&key, 1 << 20).await.unwrap().unwrap().bytes;
     ExecutionRecordV3::from_json(std::str::from_utf8(&bytes).unwrap())
         .unwrap()
         .state
@@ -426,8 +426,13 @@ async fn exceeded_caps_fail_typed_and_publish_nothing() {
             "{case}"
         );
         let root = OutputRootV3::parse(&format!("{AUTHORIZED}{case}/")).unwrap();
+        // The stage outcome is absent or a closure, never a seal.
         let seal = root.stage_seal(&execution, "export").unwrap().object_key;
-        assert!(out.0.get(&seal).await.unwrap().is_none(), "{case}: no seal");
+        if let Some(outcome) = out.0.get(&seal, 64 << 20).await.unwrap() {
+            let text = std::str::from_utf8(&outcome.bytes).unwrap();
+            assert!(StageSealV3::from_json(text).is_err(), "{case}: no seal");
+            StageClosedV3::from_json(text).expect("a stage closure");
+        }
     }
 }
 

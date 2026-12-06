@@ -122,18 +122,31 @@ impl CommitStore for HttpCommitStore {
         })
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<StoredObject>> {
+    fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>> {
         Box::pin(async move {
             let op = "get";
-            let (status, etag, body) = self
-                .send(op, key, self.client.get(self.url("get", key, "")))
-                .await?;
+            let url = self.url("get", key, &format!("&max={max_bytes}"));
+            let (status, etag, body) = self.send(op, key, self.client.get(url)).await?;
             match (status, etag) {
+                (200, Some(_)) if body.len() as u64 > max_bytes => Err(StoreError::TooLarge {
+                    op,
+                    key: key.into(),
+                    limit: max_bytes,
+                    size: body.len() as u64,
+                }),
                 (200, Some(etag)) => Ok(Some(StoredObject {
                     bytes: body,
                     etag: ETag::new(etag),
                 })),
                 (404, _) => Ok(None),
+                (413, _) => Err(StoreError::TooLarge {
+                    op,
+                    key: key.into(),
+                    limit: max_bytes,
+                    size: Self::json(op, key, &body)?["size"]
+                        .as_u64()
+                        .unwrap_or(u64::MAX),
+                }),
                 _ => Err(Self::failed(op, key, status, &body)),
             }
         })
@@ -232,9 +245,11 @@ fn verdict(report: &ProbeReport, names: &[&str]) -> &'static str {
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     let (Some(base), Some(secret)) = (args.get(1), args.get(2)) else {
-        eprintln!("usage: r2_parity <bridge-url> <secret>");
+        eprintln!("usage: r2_parity <bridge-url> <secret> [--allow-skips]");
         return ExitCode::from(2);
     };
+    // Strict by default: any unsupported spelling or skipped scenario fails the run.
+    let allow_skips = args.iter().any(|a| a == "--allow-skips");
     let client = reqwest::Client::new();
     let store = |variant| HttpCommitStore {
         client: client.clone(),
@@ -292,7 +307,6 @@ async fn main() -> ExitCode {
             store: &store,
             root: OutputRootV3::parse(&format!("r2://exchange/{run}/")).unwrap(),
             clock: &clock,
-            store_clock: &SystemClock,
             cas,
         };
         println!();
@@ -314,7 +328,21 @@ async fn main() -> ExitCode {
     println!(
         "summary: {passed} passed, {failed} failed, {skipped} skipped; hosted R2 parity (S3 API and Workers binding, ambiguous writes) is NOT verified here: it is a later gate"
     );
-    if failed == 0 {
+    let unsupported: Vec<_> = reports
+        .iter()
+        .filter(|(_, r)| !r.supports_protocol())
+        .map(|(v, _)| *v)
+        .collect();
+    if !unsupported.is_empty() {
+        println!("onlyIf spellings without full support: {unsupported:?}");
+    }
+    let strict_failure = !allow_skips && (skipped > 0 || !unsupported.is_empty());
+    if strict_failure {
+        println!(
+            "strict mode: skipped scenarios or unsupported spellings fail the run (--allow-skips relaxes it)"
+        );
+    }
+    if failed == 0 && !strict_failure {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

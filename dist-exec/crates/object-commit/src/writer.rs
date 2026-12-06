@@ -6,12 +6,15 @@
 //! the last part is acknowledged, [`AttemptWriter::finish`] writes the final page and then the
 //! single immutable receipt, which is the invocation's commit point. A lost acknowledgement (or a
 //! duplicate writer) is resolved by reading the existing object back and comparing bytes, never
-//! by replacing it.
+//! by replacing it. A task with a fixed output partition ([`AttemptWriter::assigned`], or a
+//! `RunPartition` task's `output_partition`) writes only that partition and records it in the
+//! receipt, where acceptance checks it against the stage plan.
 use axon_scan_task::v3::{
     CompletionReceiptRefV3, CompletionReceiptV3, ManifestPageV3, ManifestTotalsV3, ObjectRefV3,
-    OutputKindV3, OutputRootV3, PartEntryV3, PartitioningSpecV3, SinkLimitsV3, SinkSpecV3,
-    TaskEnvelopeV3, TaskIdentityV3, TaskOutputV3, TaskResultV3, ValidationErrorV3,
-    CONTRACT_VERSION_V3, MAX_PAGE_ENTRIES_V3,
+    OutputKindV3, OutputRootV3, PartEntryV3, PartitionSchemeV3, PartitioningSpecV3, SinkLimitsV3,
+    SinkSpecV3, TaskEnvelopeV3, TaskIdentityV3, TaskKindV3, TaskOutputV3, TaskResultV3,
+    ValidationErrorV3, CONTRACT_VERSION_V3, MAX_PAGE_BYTES_V3, MAX_PAGE_ENTRIES_V3,
+    MAX_RECEIPT_BYTES_V3,
 };
 use axon_scan_task::{LeafErrorKindV1, LeafErrorV1, ScalarV1};
 use bytes::Bytes;
@@ -49,6 +52,8 @@ pub enum WriteError {
     LimitExceeded(&'static str),
     #[error("a part must have at least one byte")]
     EmptyPart,
+    #[error("partition {partition} is outside the task's assigned output partition {assigned}")]
+    OutsideAssignment { partition: u32, assigned: u32 },
     #[error("{what} {key} already exists with different bytes; it is never overwritten")]
     Conflict { what: &'static str, key: String },
     #[error("receipt {key} already exists for {reason}")]
@@ -67,9 +72,10 @@ impl WriteError {
     /// The leaf error kind a task result reports for this failure.
     pub fn kind(&self) -> LeafErrorKindV1 {
         match self {
-            WriteError::Invalid(_) | WriteError::InvalidOptions(_) | WriteError::EmptyPart => {
-                LeafErrorKindV1::InvalidTask
-            }
+            WriteError::Invalid(_)
+            | WriteError::InvalidOptions(_)
+            | WriteError::EmptyPart
+            | WriteError::OutsideAssignment { .. } => LeafErrorKindV1::InvalidTask,
             WriteError::LimitExceeded(_) => LeafErrorKindV1::LimitExceeded,
             WriteError::Conflict { .. }
             | WriteError::ReceiptConflict { .. }
@@ -88,6 +94,7 @@ pub struct AttemptWriter<'s, S: CommitStore + ?Sized> {
     output: OutputKindV3,
     schema_fingerprint: String,
     partitioning: PartitioningSpecV3,
+    output_partition: Option<u32>,
     limits: SinkLimitsV3,
     options: WriterOptions,
     totals: ManifestTotalsV3,
@@ -97,7 +104,8 @@ pub struct AttemptWriter<'s, S: CommitStore + ?Sized> {
 }
 
 impl<'s, S: CommitStore + ?Sized> AttemptWriter<'s, S> {
-    /// A writer for `task`, whose sink root must lie inside `authorized`.
+    /// A writer for `task`, whose sink root must lie inside `authorized`. A `RunPartition` task's
+    /// `output_partition` binds the writer to that partition ([`AttemptWriter::assigned`]).
     pub fn new(
         store: &'s S,
         task: &TaskEnvelopeV3,
@@ -105,16 +113,23 @@ impl<'s, S: CommitStore + ?Sized> AttemptWriter<'s, S> {
         options: WriterOptions,
     ) -> Result<Self, WriteError> {
         task.validate()?;
-        Self::for_sink(
+        let writer = Self::for_sink(
             store,
             task.identity.clone(),
             task.sink(),
             authorized,
             options,
-        )
+        )?;
+        match &task.task {
+            TaskKindV3::RunPartition {
+                output_partition: Some(partition),
+                ..
+            } => writer.assigned(*partition),
+            _ => Ok(writer),
+        }
     }
 
-    /// A writer for one invocation and sink.
+    /// A writer for one invocation and sink, with no fixed output partition.
     pub fn for_sink(
         store: &'s S,
         identity: TaskIdentityV3,
@@ -135,6 +150,7 @@ impl<'s, S: CommitStore + ?Sized> AttemptWriter<'s, S> {
             output: sink.output,
             schema_fingerprint: sink.schema_fingerprint.clone(),
             partitioning: sink.partitioning.clone(),
+            output_partition: None,
             limits: sink.limits.clone(),
             options,
             totals: ManifestTotalsV3 {
@@ -147,6 +163,20 @@ impl<'s, S: CommitStore + ?Sized> AttemptWriter<'s, S> {
             last_page: None,
             poisoned: false,
         })
+    }
+
+    /// Binds the writer to one output partition (single or hash partitioning): every part must be
+    /// in it, and the receipt records it so acceptance can check it against the stage plan.
+    pub fn assigned(mut self, partition: u32) -> Result<Self, WriteError> {
+        if matches!(self.partitioning.scheme, PartitionSchemeV3::Columns { .. }) {
+            return Err(ValidationErrorV3::InvalidSink(
+                "a fixed output partition needs single or hash partitioning",
+            )
+            .into());
+        }
+        self.partitioning.check_partition(partition, None)?;
+        self.output_partition = Some(partition);
+        Ok(self)
     }
 
     pub fn identity(&self) -> &TaskIdentityV3 {
@@ -186,6 +216,14 @@ impl<'s, S: CommitStore + ?Sized> AttemptWriter<'s, S> {
         }
         self.partitioning
             .check_partition(partition, partition_values.as_deref())?;
+        if let Some(assigned) = self.output_partition {
+            if partition != assigned {
+                return Err(WriteError::OutsideAssignment {
+                    partition,
+                    assigned,
+                });
+            }
+        }
         let size = bytes.len() as u64;
         let parts = self.totals.parts + 1;
         if parts > self.limits.max_parts {
@@ -208,7 +246,6 @@ impl<'s, S: CommitStore + ?Sized> AttemptWriter<'s, S> {
             .root
             .part(&self.identity, partition, sequence, codec)?
             .object_key;
-        self.create("part", &key, &bytes).await?;
         let entry = PartEntryV3 {
             key,
             partition,
@@ -219,6 +256,9 @@ impl<'s, S: CommitStore + ?Sized> AttemptWriter<'s, S> {
             bytes: size,
             checksum: checksum(&bytes),
         };
+        // Validate the entry (partition-value bounds included) before writing the part.
+        entry.validate()?;
+        self.create("part", &entry.key, &bytes, size).await?;
         self.totals.parts = parts;
         self.totals.rows = total_rows;
         self.totals.bytes = total_bytes;
@@ -249,21 +289,33 @@ impl<'s, S: CommitStore + ?Sized> AttemptWriter<'s, S> {
             output: self.output,
             schema_fingerprint: self.schema_fingerprint.clone(),
             partitioning: self.partitioning.clone(),
+            output_partition: self.output_partition,
             totals: self.totals,
             first_page: self.last_page.clone(),
         };
         receipt.validate()?;
         let key = self.root.receipt(&self.identity)?.object_key;
         let bytes = doc::encode(&key, &receipt)?;
-        match create_immutable(self.store, &key, &bytes, self.options.retries).await {
+        match create_immutable(
+            self.store,
+            &key,
+            &bytes,
+            MAX_RECEIPT_BYTES_V3,
+            self.options.retries,
+        )
+        .await
+        {
             Ok(()) => {}
             Err(CreateError::Differs(existing)) => {
-                let reason = match doc::decode::<CompletionReceiptV3>(&key, &existing.bytes) {
-                    Ok(other) if other.identity == self.identity => {
+                let decoded = existing
+                    .as_ref()
+                    .map(|e| doc::decode::<CompletionReceiptV3>(&key, &e.bytes));
+                let reason = match decoded {
+                    Some(Ok(other)) if other.identity == self.identity => {
                         "the same invocation with a different manifest"
                     }
-                    Ok(_) => "another identity",
-                    Err(_) => "an invalid document",
+                    Some(Ok(_)) => "another identity",
+                    Some(Err(_)) | None => "an invalid document",
                 };
                 return Err(WriteError::ReceiptConflict { key, reason });
             }
@@ -287,14 +339,21 @@ impl<'s, S: CommitStore + ?Sized> AttemptWriter<'s, S> {
         };
         let key = self.root.manifest_page(&self.identity, index)?.object_key;
         let bytes = doc::encode(&key, &page)?;
-        self.create("manifest page", &key, &bytes).await?;
+        self.create("manifest page", &key, &bytes, MAX_PAGE_BYTES_V3)
+            .await?;
         self.totals.pages = index + 1;
         self.last_page = Some(object_ref(key, &bytes));
         Ok(())
     }
 
-    async fn create(&self, what: &'static str, key: &str, bytes: &Bytes) -> Result<(), WriteError> {
-        match create_immutable(self.store, key, bytes, self.options.retries).await {
+    async fn create(
+        &self,
+        what: &'static str,
+        key: &str,
+        bytes: &Bytes,
+        read_limit: u64,
+    ) -> Result<(), WriteError> {
+        match create_immutable(self.store, key, bytes, read_limit, self.options.retries).await {
             Ok(()) => Ok(()),
             Err(CreateError::Differs(_)) => Err(WriteError::Conflict {
                 what,

@@ -10,7 +10,8 @@
 use axon_object_commit::CommitStore;
 use axon_scan_task::v3::{
     CompletionReceiptV3, ExecutionRecordV3, ExecutionStateV3, ManifestPageV3, ObjectRefV3,
-    OutputRootV3, PartEntryV3, StageSealV3,
+    OutputRootV3, PartEntryV3, StageSealV3, MAX_EXECUTION_RECORD_BYTES_V3, MAX_PAGE_BYTES_V3,
+    MAX_RECEIPT_BYTES_V3, MAX_STAGE_OUTCOME_BYTES_V3,
 };
 use bytes::Bytes;
 use sha2::{Digest, Sha256};
@@ -24,9 +25,22 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-async fn fetch(store: &dyn CommitStore, what: &str, object: &ObjectRefV3) -> Result<Bytes, String> {
+/// Reads a referenced object with its declared size as the read limit (which must fit
+/// `ceiling`), so nothing larger is ever buffered, then checks size and SHA-256.
+async fn fetch(
+    store: &dyn CommitStore,
+    what: &str,
+    object: &ObjectRefV3,
+    ceiling: u64,
+) -> Result<Bytes, String> {
+    if object.bytes > ceiling {
+        return Err(format!(
+            "{what} {} declares {} bytes, over the {ceiling}-byte ceiling",
+            object.key, object.bytes
+        ));
+    }
     let stored = store
-        .get(&object.key)
+        .get(&object.key, object.bytes)
         .await
         .map_err(|e| format!("{what} {}: {e}", object.key))?
         .ok_or_else(|| format!("{what} {} is missing", object.key))?;
@@ -73,6 +87,17 @@ pub async fn read_export(
     authorized: &OutputRootV3,
     mut visit: impl FnMut(VerifiedExportPart) -> Result<(), String>,
 ) -> Result<ReadbackTotals, String> {
+    read_export_bounded(store, export, authorized, 1 << 30, &mut visit).await
+}
+
+/// [`read_export`] with a per-part read budget (`max_part_bytes`).
+pub async fn read_export_bounded(
+    store: &dyn CommitStore,
+    export: &SealedExport,
+    authorized: &OutputRootV3,
+    max_part_bytes: u64,
+    visit: &mut dyn FnMut(VerifiedExportPart) -> Result<(), String>,
+) -> Result<ReadbackTotals, String> {
     let root = OutputRootV3::parse(&export.output_root).map_err(|e| e.to_string())?;
     if !authorized.contains(&root) {
         return Err(format!("{} is not inside {}", root.url(), authorized.url()));
@@ -83,7 +108,7 @@ pub async fn read_export(
         .map_err(|e| e.to_string())?
         .object_key;
     let record = store
-        .get(&record_key)
+        .get(&record_key, MAX_EXECUTION_RECORD_BYTES_V3)
         .await
         .map_err(|e| e.to_string())?
         .ok_or("the execution record is missing")?;
@@ -93,8 +118,10 @@ pub async fn read_export(
             if *stage_id == export.stage_id && *seal == export.seal => {}
         other => return Err(format!("the export is not published: {other:?}")),
     }
-    let seal = StageSealV3::from_json(text(&fetch(store, "seal", &export.seal).await?)?)
-        .map_err(|e| e.to_string())?;
+    let seal = StageSealV3::from_json(text(
+        &fetch(store, "seal", &export.seal, MAX_STAGE_OUTCOME_BYTES_V3).await?,
+    )?)
+    .map_err(|e| e.to_string())?;
     seal.validate().map_err(|e| e.to_string())?;
     if seal.execution_id != export.execution_id
         || seal.plan_digest != export.plan_digest
@@ -107,7 +134,13 @@ pub async fn read_export(
     let mut totals = ReadbackTotals::default();
     for winner in &seal.winners {
         let receipt = CompletionReceiptV3::from_json(text(
-            &fetch(store, "receipt", &winner.receipt.receipt).await?,
+            &fetch(
+                store,
+                "receipt",
+                &winner.receipt.receipt,
+                MAX_RECEIPT_BYTES_V3,
+            )
+            .await?,
         )?)
         .map_err(|e| e.to_string())?;
         receipt.validate().map_err(|e| e.to_string())?;
@@ -147,8 +180,10 @@ pub async fn read_export(
         let mut expected_page = receipt.totals.pages;
         let mut expected_end = receipt.totals.parts;
         while let Some(page_ref) = next {
-            let page = ManifestPageV3::from_json(text(&fetch(store, "page", &page_ref).await?)?)
-                .map_err(|e| e.to_string())?;
+            let page = ManifestPageV3::from_json(text(
+                &fetch(store, "page", &page_ref, MAX_PAGE_BYTES_V3).await?,
+            )?)
+            .map_err(|e| e.to_string())?;
             page.validate().map_err(|e| e.to_string())?;
             page.validate_against(&receipt, &root)
                 .map_err(|e| e.to_string())?;
@@ -176,7 +211,7 @@ pub async fn read_export(
                 bytes: entry.bytes,
                 checksum: entry.checksum.clone(),
             };
-            let bytes = fetch(store, "part", &object).await?;
+            let bytes = fetch(store, "part", &object, max_part_bytes).await?;
             let schema = axon_scan_leaf::export::inspect_part(&bytes)?;
             if schema.fingerprint != seal.schema_fingerprint {
                 return Err(format!("part {} declares another schema", entry.key));

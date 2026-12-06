@@ -57,7 +57,7 @@ impl CommitStore for R2CommitStore {
         })
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<StoredObject>> {
+    fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>> {
         Box::pin(async move {
             let op = "get";
             let Some(object) = self
@@ -69,6 +69,15 @@ impl CommitStore for R2CommitStore {
             else {
                 return Ok(None);
             };
+            // The size is metadata: an oversized object's body is never read.
+            if object.size() > max_bytes {
+                return Err(StoreError::TooLarge {
+                    op,
+                    key: key.into(),
+                    limit: max_bytes,
+                    size: object.size(),
+                });
+            }
             let etag = ETag(object.etag());
             let body = object.body().ok_or_else(|| StoreError::Ambiguous {
                 op,

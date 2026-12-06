@@ -34,9 +34,20 @@ pub struct PartSchema {
 }
 
 /// Reads and verifies the schema a Parquet export part declares.
-pub fn inspect_part(bytes: &Bytes) -> std::result::Result<PartSchema, String> {
-    let metadata = ParquetMetaDataReader::new()
-        .parse_and_finish(bytes)
+///
+/// Cheap: it decodes only the footer (the last `8 + footer length` bytes, borrowed, never the
+/// column data), so acceptance can inspect every part. Size and SHA-256 are the caller's checks.
+pub fn inspect_part(bytes: &[u8]) -> std::result::Result<PartSchema, String> {
+    let n = bytes.len();
+    if n < 12 || &bytes[..4] != b"PAR1" || &bytes[n - 4..] != b"PAR1" {
+        return Err("not a Parquet file (magic)".into());
+    }
+    let footer = u32::from_le_bytes(bytes[n - 8..n - 4].try_into().expect("4 bytes")) as usize;
+    let start = n
+        .checked_sub(8 + footer)
+        .filter(|s| *s >= 4)
+        .ok_or("Parquet footer length exceeds the file")?;
+    let metadata = ParquetMetaDataReader::decode_metadata(&bytes[start..n - 8])
         .map_err(|e| format!("parquet footer: {e}"))?;
     let file = metadata.file_metadata();
     let kv = file.key_value_metadata();

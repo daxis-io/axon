@@ -59,7 +59,7 @@ impl PartInspector for ParquetPartInspector {
         if codec != PartCodecV3::Parquet {
             return Err(format!("{codec:?} parts are not Parquet"));
         }
-        super::inspect::inspect_part(&bytes::Bytes::copy_from_slice(bytes))
-            .map(|schema| schema.fingerprint)
+        // Footer only, borrowed: cheap enough for acceptance to inspect every part.
+        super::inspect::inspect_part(bytes).map(|schema| schema.fingerprint)
     }
 }

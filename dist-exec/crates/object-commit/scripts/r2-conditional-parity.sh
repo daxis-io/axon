@@ -52,4 +52,6 @@ done
 curl -fsS --max-time 2 "$url/healthz" >/dev/null || { cat "$tmp/wrangler.log" >&2; exit 1; }
 status=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$url/put-if-absent?key=x")
 [[ $status == 401 ]] || { echo "error: the bridge accepted a request without its secret" >&2; exit 1; }
-"$CARGO_TARGET_DIR/debug/examples/r2_parity" "$url" "$secret"
+# Strict: fails if any onlyIf spelling lacks full support or any scenario is skipped. Extra
+# arguments (--allow-skips) pass through.
+"$CARGO_TARGET_DIR/debug/examples/r2_parity" "$url" "$secret" "$@"

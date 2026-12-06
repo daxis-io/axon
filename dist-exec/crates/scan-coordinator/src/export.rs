@@ -15,8 +15,8 @@ use axon_scan_leaf::export::{
     export_fingerprint, DEFAULT_PART_TARGET_BYTES_NATIVE, DEFAULT_PART_TARGET_BYTES_WORKER,
 };
 use axon_scan_task::v3::{
-    validate_id, OutputKindV3, OutputRootV3, PartitioningSpecV3, SinkLimitsV3, SinkSpecV3,
-    StagePlanV3, TaskEnvelopeV3, TaskIdentityV3, TaskKindV3, CONTRACT_VERSION_V3,
+    validate_id, OutputKindV3, OutputRootV3, PartitioningSpecV3, PlannedTaskV3, SinkLimitsV3,
+    SinkSpecV3, StagePlanV3, TaskEnvelopeV3, TaskIdentityV3, TaskKindV3, CONTRACT_VERSION_V3,
 };
 use axon_scan_task::{ScanTask, ScanTaskV1, ScanTaskV2, CONTRACT_VERSION_V2};
 use sha2::{Digest, Sha256};
@@ -83,6 +83,8 @@ pub struct ExportPlan {
     pub output_root: String,
     pub schema_fingerprint: String,
     pub partitioning: PartitioningSpecV3,
+    /// Every task's sink caps; the stage plan carries them and acceptance enforces them.
+    pub limits: SinkLimitsV3,
     pub tasks: Vec<ExportTask>,
     pub stats: PlanStats,
 }
@@ -99,7 +101,15 @@ impl ExportPlan {
             output: OutputKindV3::ParquetExport,
             schema_fingerprint: self.schema_fingerprint.clone(),
             partitioning: self.partitioning.clone(),
-            tasks: self.tasks.iter().map(|t| t.scan.task_id.clone()).collect(),
+            limits: self.limits.clone(),
+            tasks: self
+                .tasks
+                .iter()
+                .map(|t| PlannedTaskV3 {
+                    task_id: t.scan.task_id.clone(),
+                    output_partition: None,
+                })
+                .collect(),
         }
     }
 
@@ -267,6 +277,7 @@ impl ScanCoordinator {
             output_root: spec.output_root,
             schema_fingerprint,
             partitioning: spec.partitioning,
+            limits: spec.limits,
             tasks,
             stats: plan.stats,
         };

@@ -1,33 +1,38 @@
-//! Garbage collection of losing and superseded attempts.
+//! Garbage collection of attempts that can never be accepted.
 //!
-//! GC lists one stage prefix (the only use of listing in the protocol) and deletes an attempt's
-//! objects only when that attempt can **never** be accepted, judged from the CAS-protected task
-//! records, and only once the object is older than the lease plus a grace period:
+//! GC lists one stage's **data** prefix (the only use of listing in the protocol); coordinator
+//! records live under `_control/` and are never listed. It deletes an object only when all of
+//! these hold:
 //!
-//! - a **loser**: the task's winner is frozen and this is another invocation;
-//! - **superseded**: the attempt's fence is below the task's current fence (accept rejects stale
-//!   fences, and fences only grow);
-//! - an **orphan**: the task is not in the immutable stage plan (accept rejects unplanned tasks).
+//! - the stage is owned: the execution record lists it, and the stage plan names this execution,
+//!   stage, plan digest and this exact root;
+//! - the object is a canonical attempt object (receipt, manifest page or part at exactly the key
+//!   this root derives for it) of a **planned** task; anything else, including an unplanned
+//!   task's prefix or a nested root's objects, is foreign and preserved;
+//! - the task's fence record exists and names this execution, plan, stage and task;
+//! - the attempt can never be accepted: it lost to the frozen winner, its fence is below the
+//!   record's current fence, or the task was closed;
+//! - the record's latest lease has expired by more than the clock-skew allowance (a durable
+//!   cutoff from the record, not a caller-supplied age).
 //!
-//! It never deletes the accepted winner's objects, the seal, the stage plan or any task record,
-//! and it keeps attempts at a task's current fence while the task has no winner (they may still
-//! win), attempts at fences never granted, unknown objects, and everything in a stage without a
-//! plan. Deleting is idempotent, so GC can rerun or race another GC. Expiring whole executions
-//! (scratch older than the maximum recovery time) is a separate, later policy.
+//! It never deletes a winner's objects, a seal or a record, and keeps attempts at a task's current
+//! fence while the task is open and unwon (they may still win). Deleting is idempotent, so GC can
+//! rerun or race another GC. Expiring whole executions is a separate, later policy.
 use std::collections::BTreeMap;
 
 use axon_scan_task::v3::{
-    OutputRootV3, StageObjectV3, StagePlanV3, TaskFenceRecordV3, ValidationErrorV3,
+    ExecutionRecordV3, OutputRootV3, StageObjectV3, StagePlanV3, TaskFenceRecordV3,
+    ValidationErrorV3,
 };
 
 use crate::clock::Clock;
-use crate::doc::{self, DocumentError};
+use crate::doc::{self, Document, DocumentError};
 use crate::store::{get_retrying, CommitStore, StoreError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GcOptions {
-    pub lease_ms: u64,
-    pub grace_ms: u64,
+    /// How far the collector's clock may run ahead of the coordinators' clocks.
+    pub max_clock_skew_ms: u64,
     /// Report what would be deleted without deleting anything.
     pub dry_run: bool,
 }
@@ -37,14 +42,15 @@ pub struct GcOptions {
 pub struct GcReport {
     pub dry_run: bool,
     pub listed: usize,
-    /// Records, the seal and the winners' objects.
+    /// The winners' objects.
     pub protected: usize,
-    /// Attempts that may still win: the current fence without a winner, or a fence never granted.
+    /// Attempts that may still win: the current fence of an open, unwon task.
     pub pending: usize,
-    /// Collectable but younger than lease + grace.
-    pub young: usize,
-    /// Objects GC does not recognise, or in a task whose record is missing.
-    pub unknown: usize,
+    /// Collectable, but the task's latest lease (plus the skew allowance) has not expired.
+    pub leased: usize,
+    /// Not ours to judge: non-canonical keys, unplanned tasks, nested roots, missing or foreign
+    /// records.
+    pub foreign: usize,
     pub deleted: Vec<String>,
 }
 
@@ -56,16 +62,30 @@ pub enum GcError {
     Document(#[from] DocumentError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// The stage is not provably owned by this execution under this root; nothing is deleted.
+    #[error("refusing to sweep: {0}")]
+    NotOwned(&'static str),
 }
 
 enum Verdict {
     Protected,
     Pending,
-    Collectable,
-    Unknown,
+    Collectable { lease_ends_at_ms: u64 },
+    Foreign,
 }
 
-/// Sweeps one stage of one execution under `root`.
+async fn read<S: CommitStore + ?Sized, T: Document>(
+    store: &S,
+    key: &str,
+) -> Result<Option<T>, GcError> {
+    match get_retrying(store, key, T::MAX_BYTES, 3).await? {
+        Some(object) => Ok(Some(doc::decode(key, &object.bytes)?)),
+        None => Ok(None),
+    }
+}
+
+/// Sweeps one stage of one execution under `root`. `clock` must share the coordinators' time
+/// base (milliseconds since the Unix epoch).
 pub async fn sweep_stage<S: CommitStore + ?Sized>(
     store: &S,
     root: &OutputRootV3,
@@ -74,68 +94,84 @@ pub async fn sweep_stage<S: CommitStore + ?Sized>(
     stage_id: &str,
     options: GcOptions,
 ) -> Result<GcReport, GcError> {
-    let retries = 3;
+    let execution: ExecutionRecordV3 =
+        read(store, &root.execution_record(execution_id)?.object_key)
+            .await?
+            .ok_or(GcError::NotOwned("the execution record is missing"))?;
+    if execution.execution_id != execution_id || !execution.stages.iter().any(|s| s == stage_id) {
+        return Err(GcError::NotOwned(
+            "the stage is not registered by the execution",
+        ));
+    }
+    let plan: StagePlanV3 = read(store, &root.stage_plan(execution_id, stage_id)?.object_key)
+        .await?
+        .ok_or(GcError::NotOwned("the stage plan is missing"))?;
+    if plan.execution_id != execution_id
+        || plan.stage_id != stage_id
+        || plan.plan_digest != execution.plan_digest
+        || OutputRootV3::parse(&plan.output_root).ok().as_ref() != Some(root)
+    {
+        return Err(GcError::NotOwned(
+            "the stage plan names another execution, plan or root",
+        ));
+    }
     let mut report = GcReport {
         dry_run: options.dry_run,
         ..GcReport::default()
     };
-    let prefix = root.stage_prefix(execution_id, stage_id)?;
-    let listed = store.list(&prefix).await?;
+    let listed = store
+        .list(&root.stage_prefix(execution_id, stage_id)?)
+        .await?;
     report.listed = listed.len();
-    let plan_key = root.stage_plan(execution_id, stage_id)?.object_key;
-    let plan: Option<StagePlanV3> = match get_retrying(store, &plan_key, retries).await? {
-        Some(object) => Some(doc::decode(&plan_key, &object.bytes)?),
-        None => None,
-    };
     let now = clock.now_ms();
-    let cutoff = options.lease_ms.saturating_add(options.grace_ms);
     let mut records: BTreeMap<String, Option<TaskFenceRecordV3>> = BTreeMap::new();
     for object in listed {
         let verdict = match root.classify(execution_id, stage_id, &object.key) {
-            None | Some(StageObjectV3::Unknown) => Verdict::Unknown,
-            Some(StageObjectV3::StagePlan | StageObjectV3::StageSeal) => Verdict::Protected,
-            Some(StageObjectV3::TaskFence { .. }) => Verdict::Protected,
             Some(StageObjectV3::Attempt {
                 task_id,
                 fence,
                 invocation_id,
                 ..
-            }) => match &plan {
-                None => Verdict::Unknown,
-                Some(plan) if !plan.tasks.contains(&task_id) => Verdict::Collectable,
-                Some(_) => {
-                    if !records.contains_key(&task_id) {
-                        let key = root
-                            .task_fence(execution_id, stage_id, &task_id)?
-                            .object_key;
-                        let record = match get_retrying(store, &key, retries).await? {
-                            Some(object) => Some(doc::decode(&key, &object.bytes)?),
-                            None => None,
-                        };
-                        records.insert(task_id.clone(), record);
-                    }
-                    match records.get(&task_id).and_then(Option::as_ref) {
-                        None => Verdict::Unknown,
-                        Some(record) => match &record.winner {
+            }) if plan.task(&task_id).is_some() => {
+                if !records.contains_key(&task_id) {
+                    let key = root
+                        .task_fence(execution_id, stage_id, &task_id)?
+                        .object_key;
+                    let record: Option<TaskFenceRecordV3> = read(store, &key).await?;
+                    let record = record.filter(|r| {
+                        r.is_for(execution_id, &execution.plan_digest, stage_id, &task_id)
+                    });
+                    records.insert(task_id.clone(), record);
+                }
+                match records.get(&task_id).and_then(Option::as_ref) {
+                    None => Verdict::Foreign,
+                    Some(record) => {
+                        let lease_ends_at_ms = record
+                            .max_lease_expires_at_ms
+                            .saturating_add(options.max_clock_skew_ms);
+                        match &record.winner {
                             Some(w) if w.fence == fence && w.invocation_id == invocation_id => {
                                 Verdict::Protected
                             }
-                            Some(_) => Verdict::Collectable,
-                            None if fence < record.fence => Verdict::Collectable,
+                            Some(_) => Verdict::Collectable { lease_ends_at_ms },
+                            None if record.closed.is_some() || fence < record.fence => {
+                                Verdict::Collectable { lease_ends_at_ms }
+                            }
                             None => Verdict::Pending,
-                        },
+                        }
                     }
                 }
-            },
+            }
+            _ => Verdict::Foreign,
         };
         match verdict {
             Verdict::Protected => report.protected += 1,
             Verdict::Pending => report.pending += 1,
-            Verdict::Unknown => report.unknown += 1,
-            Verdict::Collectable if object.last_modified_ms.saturating_add(cutoff) > now => {
-                report.young += 1
+            Verdict::Foreign => report.foreign += 1,
+            Verdict::Collectable { lease_ends_at_ms } if now < lease_ends_at_ms => {
+                report.leased += 1
             }
-            Verdict::Collectable => {
+            Verdict::Collectable { .. } => {
                 if !options.dry_run {
                     store.delete(&object.key).await?;
                 }

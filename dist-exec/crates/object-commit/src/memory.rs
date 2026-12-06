@@ -6,7 +6,7 @@ use bytes::Bytes;
 
 use crate::clock::Clock;
 use crate::store::{
-    CommitStore, ETag, ListedObject, PutIfAbsent, PutIfMatch, StoreFuture, StoredObject,
+    CommitStore, ETag, ListedObject, PutIfAbsent, PutIfMatch, StoreError, StoreFuture, StoredObject,
 };
 
 #[derive(Debug, Clone)]
@@ -87,12 +87,21 @@ impl CommitStore for MemoryCommitStore {
         })
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<StoredObject>> {
+    fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>> {
         Box::pin(async move {
-            Ok(self.lock().objects.get(key).map(|e| StoredObject {
-                bytes: e.bytes.clone(),
-                etag: e.etag.clone(),
-            }))
+            match self.lock().objects.get(key) {
+                None => Ok(None),
+                Some(e) if e.bytes.len() as u64 > max_bytes => Err(StoreError::TooLarge {
+                    op: "get",
+                    key: key.into(),
+                    limit: max_bytes,
+                    size: e.bytes.len() as u64,
+                }),
+                Some(e) => Ok(Some(StoredObject {
+                    bytes: e.bytes.clone(),
+                    etag: e.etag.clone(),
+                })),
+            }
         })
     }
 

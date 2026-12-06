@@ -113,7 +113,7 @@ fn error(outcome: &ExportOutcome) -> LeafErrorV1 {
 }
 
 fn get(store: &dyn CommitStore, object: &ObjectRefV3) -> bytes::Bytes {
-    let stored = futures::executor::block_on(store.get(&object.key))
+    let stored = futures::executor::block_on(store.get(&object.key, object.bytes))
         .unwrap()
         .expect("object exists");
     assert!(verifies(&stored.bytes, object), "{} verifies", object.key);

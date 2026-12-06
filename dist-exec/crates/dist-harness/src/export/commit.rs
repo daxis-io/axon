@@ -35,19 +35,26 @@ fn message(e: CoordError) -> String {
 }
 
 impl<'a> Commit<'a> {
+    /// Acceptance verifies every part (size, SHA-256 and, through `inspector`, the schema
+    /// fingerprint its Parquet footer declares) before it freezes a winner.
     pub(crate) fn new(
         store: &'a (dyn CommitStore + 'a),
         root: OutputRootV3,
         clock: &'a dyn axon_object_commit::Clock,
+        inspector: &'a dyn axon_object_commit::PartInspector,
         lease_ms: u64,
     ) -> Self {
+        // Unique among live coordinators: every fence grant is identified by it.
+        let instance_id = format!("harness-{}-{}", std::process::id(), now_ms());
         Self {
             inner: Coordinator::new(
                 store,
                 root,
                 clock,
+                inspector,
                 CoordinatorOptions {
                     lease_ms,
+                    instance_id,
                     ..CoordinatorOptions::default()
                 },
             ),
@@ -97,7 +104,8 @@ impl<'a> Commit<'a> {
             Err(
                 e @ (CoordError::NotWinner { .. }
                 | CoordError::StaleFence { .. }
-                | CoordError::TaskAlreadyAccepted { .. }),
+                | CoordError::TaskAlreadyAccepted { .. }
+                | CoordError::TaskClosed(_)),
             ) => Ok(Offer::Lost(e.to_string())),
             Err(e) => Err(message(e)),
         }

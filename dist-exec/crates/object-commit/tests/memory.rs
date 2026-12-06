@@ -28,7 +28,6 @@ fn suite<S: CommitStore + ?Sized>(store: &S, clock: &ManualClock) -> Vec<conform
         store,
         root: OutputRootV3::parse("r2://exchange/axon/").unwrap(),
         clock,
-        store_clock: clock,
         cas: true,
     };
     block_on(conformance::run_all(&env))
@@ -62,7 +61,6 @@ fn protocol_suite_passes_on_tokio_with_real_concurrency() {
             store: &*store,
             root: OutputRootV3::parse("r2://exchange/").unwrap(),
             clock: &clock,
-            store_clock: &*clock,
             cas: true,
         };
         conformance::run_all(&env).await
@@ -98,7 +96,7 @@ fn fault_rules_fire_as_configured() {
             .await
             .unwrap_err()
             .is_ambiguous());
-        assert!(store.get("a").await.unwrap().is_none());
+        assert!(store.get("a", 1 << 20).await.unwrap().is_none());
         assert_eq!(
             store
                 .put_if_absent("a", Bytes::from_static(b"1"))
@@ -119,7 +117,16 @@ fn fault_rules_fire_as_configured() {
             .await
             .unwrap_err()
             .is_ambiguous());
-        assert_eq!(store.get("b2").await.unwrap().unwrap().bytes.as_ref(), b"y");
+        assert_eq!(
+            store
+                .get("b2", 1 << 20)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes
+                .as_ref(),
+            b"y"
+        );
         assert!(store
             .put_if_absent("b3", Bytes::from_static(b"z"))
             .await
@@ -145,7 +152,7 @@ fn etags_change_on_every_write_and_cas_needs_the_current_one() {
             .put_if_absent("k", Bytes::from_static(b"same"))
             .await
             .unwrap();
-        let first = store.get("k").await.unwrap().unwrap().etag;
+        let first = store.get("k", 1 << 20).await.unwrap().unwrap().etag;
         let PutIfMatch::Updated(second) = store
             .put_if_match("k", Bytes::from_static(b"same"), &first)
             .await
@@ -169,6 +176,10 @@ fn etags_change_on_every_write_and_cas_needs_the_current_one() {
         let listed = store.list("dir/").await.unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].last_modified_ms, T0 + 5);
+        assert!(matches!(
+            store.get("dir/a", 0).await,
+            Err(axon_object_commit::StoreError::TooLarge { size: 1, .. })
+        ));
         assert!(store.list("di/").await.unwrap().is_empty());
     });
 }

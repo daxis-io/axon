@@ -256,8 +256,8 @@ impl<S: CommitStore + MaybeSendSync> CommitStore for FaultyStore<S> {
         }))
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<StoredObject>> {
-        Box::pin(self.run(Op::Get, key, move || self.inner.get(key)))
+    fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>> {
+        Box::pin(self.run(Op::Get, key, move || self.inner.get(key, max_bytes)))
     }
 
     fn put_if_match<'a>(

@@ -302,7 +302,7 @@ A `ScanToObjects` task with a `ParquetExport` sink runs the embedded version 2 s
 
   A writer reaching the target closes. Every closed part is written (create-only, through `axon-object-commit`'s writer behind `export/commit.rs`) before more rows are encoded. The sink's held bytes are charged like task state, so every fetch check and `peak_buffered_bytes` include them.
 - **Caps and time.** `max_parts` and `max_bytes` are enforced before a part is written. A failure leaves no receipt. The budget is `min(scan.deadline_ms, deadline_at_ms - now)`. The clock must read epoch milliseconds (`EpochClock` natively, `Date.now()` in the Worker). It is checked through the scan, before every part write and before the receipt.
-- **Readback.** `inspect_part` recomputes the fingerprint from the embedded schema and checks the file schema is the output schema minus the partition columns. `ParquetPartInspector` implements the commit consumer's `PartInspector`. `decode_part` rebuilds partition columns from the typed values.
+- **Readback.** `inspect_part` recomputes the fingerprint from the embedded schema and checks the file schema is the output schema minus the partition columns. `ParquetPartInspector` implements the commit protocol's `PartInspector`, which acceptance and consumers both use. It decodes only the borrowed footer, so inspecting every part stays cheap. `decode_part` rebuilds partition columns from the typed values.
 - **Metrics** (`ExportMetrics`, out of band): parts, rows, bytes, sink budget, effective part target, peak sink bytes, largest part, budget and open-partition flushes, peak open partitions, and the scan's `LeafMetricsV1`. `header_json` renders them for `x-axon-export-metrics`.
 
 `tests/export.rs` covers:

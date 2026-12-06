@@ -107,7 +107,7 @@ impl CommitStore for ObjectStoreCommitStore {
         })
     }
 
-    fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Option<StoredObject>> {
+    fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>> {
         Box::pin(async move {
             let op = "get";
             let path = Self::path(op, key)?;
@@ -116,8 +116,22 @@ impl CommitStore for ObjectStoreCommitStore {
                 Err(OsError::NotFound { .. }) => return Ok(None),
                 Err(e) => return Err(self.error(op, key, e)),
             };
+            // The object's size is known from the response metadata before its body is read;
+            // an oversized object's body stream is dropped unread.
+            let too_large = |size: u64| StoreError::TooLarge {
+                op,
+                key: key.into(),
+                limit: max_bytes,
+                size,
+            };
+            if result.meta.size > max_bytes {
+                return Err(too_large(result.meta.size));
+            }
             let etag = self.etag(op, key, result.meta.e_tag.clone())?;
             let bytes = result.bytes().await.map_err(|e| self.error(op, key, e))?;
+            if bytes.len() as u64 > max_bytes {
+                return Err(too_large(bytes.len() as u64));
+            }
             Ok(Some(StoredObject { bytes, etag }))
         })
     }

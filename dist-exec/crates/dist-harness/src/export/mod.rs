@@ -436,7 +436,8 @@ pub async fn run_export(
     url.set_fragment(None);
     let reader = ObjectStoreRangeReader::new(table_store, url.as_str());
     let clock = axon_object_commit::clock::SystemClock;
-    let commit = Commit::new(output.as_ref(), root, &clock, options.lease_ms);
+    let inspector = axon_scan_leaf::export::ParquetPartInspector;
+    let commit = Commit::new(output.as_ref(), root, &clock, &inspector, options.lease_ms);
     let deadline_at_ms = commit::now_ms().saturating_add(options.deadline_ms);
     let stage = plan.stage_plan();
     commit
