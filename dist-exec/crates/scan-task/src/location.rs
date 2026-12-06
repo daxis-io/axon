@@ -105,6 +105,15 @@ fn decode_segment(segment: &str) -> Result<String, LocationError> {
         }
     }
     let decoded = String::from_utf8(decoded).map_err(|_| invalid("path is not UTF-8"))?;
+    validate_segment(&decoded)?;
+    Ok(decoded)
+}
+
+/// Checks one **decoded** path segment against the rules every location segment obeys: not
+/// empty, not `.` or `..`, and no `/`, `\`, `?`, `#`, C0 control or DEL. Object-key builders
+/// (contract version 3) apply it to raw identifiers before encoding them with
+/// [`encode_segment`].
+pub fn validate_segment(decoded: &str) -> Result<(), LocationError> {
     if decoded.is_empty()
         || decoded == "."
         || decoded == ".."
@@ -113,14 +122,16 @@ fn decode_segment(segment: &str) -> Result<String, LocationError> {
     {
         return Err(invalid("empty, dot, or forbidden path segment"));
     }
-    Ok(decoded)
+    Ok(())
 }
 
 fn segments(path: &str) -> Result<Vec<String>, LocationError> {
     path.split('/').map(decode_segment).collect()
 }
 
-fn encode_segment(segment: &str) -> String {
+/// Percent-encodes one decoded segment with the canonical RFC 3986 `pchar` set used for every
+/// resolved URL: ASCII alphanumerics and `-._~!$&'()*+,;=:@` stay, every other byte is `%XX`.
+pub fn encode_segment(segment: &str) -> String {
     use std::fmt::Write;
     let mut encoded = String::new();
     for b in segment.bytes() {
@@ -172,6 +183,35 @@ impl TableRoot {
             authority: authority.into(),
             segments: parts,
         })
+    }
+
+    /// The canonical root URL with one trailing slash (`scheme://authority/seg/.../`).
+    pub fn url(&self) -> String {
+        let mut url = format!("{}://{}/", self.scheme, self.authority);
+        for segment in &self.segments {
+            url.push_str(&encode_segment(segment));
+            url.push('/');
+        }
+        url
+    }
+
+    /// The once-decoded object-key prefix of everything below this root: empty for a bucket
+    /// root, otherwise the root's segments joined by `/` with a trailing `/`.
+    pub fn object_prefix(&self) -> String {
+        let mut prefix = String::new();
+        for segment in &self.segments {
+            prefix.push_str(segment);
+            prefix.push('/');
+        }
+        prefix
+    }
+
+    /// True when `other` is this root or lies below it (same scheme and authority, and this
+    /// root's segments are a prefix of `other`'s).
+    pub fn contains_root(&self, other: &TableRoot) -> bool {
+        self.scheme == other.scheme
+            && self.authority == other.authority
+            && other.segments.starts_with(&self.segments)
     }
 
     /// Resolve a relative encoded path or an absolute URL strictly below this root.
