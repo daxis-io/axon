@@ -47,6 +47,7 @@ impl Clock for ManualClock {
 }
 
 /// `deadline_ms` is a budget measured from the start of `execute_task`.
+#[derive(Clone, Copy)]
 pub(crate) struct Deadline {
     start: u64,
     budget: u64,

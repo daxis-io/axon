@@ -1,5 +1,6 @@
 //! Native scan coordinator: resolves one Delta snapshot with `delta_kernel` and emits
-//! [`ScanTaskV1`]s.
+//! [`ScanTaskV1`]s, or [`ScanTaskV2`]s when the request needs contract version 2 (output
+//! partitioning or `COUNT(DISTINCT)`).
 //!
 //! The coordinator replays the log **once**, at a pinned version (or the latest version, which is
 //! then recorded), checks the reader protocol against [`SUPPORTED_READER_FEATURES`], builds a
@@ -43,6 +44,13 @@
 //! predicate, aggregate, limits, target bytes) and the task's files and row groups. Task ids are
 //! therefore unique within a `query_id` across scans that differ in any of those inputs; two
 //! byte-identical scans in one query describe identical work and get identical ids.
+//!
+//! # Contract version
+//!
+//! A request emits version 1 tasks unless it sets `output_partitions` or uses
+//! `AggFuncV2::CountDistinct`; then every task of the plan is version 2. Version 1 tasks, and
+//! their ids, are byte-for-byte what a request without those features always produced (the
+//! version 2 limit `max_distinct_values` is not part of a version 1 task or its identity).
 
 mod footer;
 mod packing;
@@ -53,8 +61,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use axon_scan_task::{
-    ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1, PartialAggSpecV1, RowGroupRefV1, ScanTaskV1,
-    TableRefV1, TaskLimitsV1, ValidationError, CONTRACT_VERSION,
+    ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1, KeyHashV2, OutputPartitioningV2,
+    PartialAggSpecV1, PartialAggSpecV2, RowGroupRefV1, ScanTask, ScanTaskV1, ScanTaskV2,
+    TableRefV1, TaskLimitsV1, TaskLimitsV2, ValidationError, CONTRACT_VERSION, CONTRACT_VERSION_V2,
+    MAX_OUTPUT_PARTITIONS,
 };
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{Engine, KernelError, Predicate, Snapshot};
@@ -90,8 +100,13 @@ pub struct ScanRequest {
     /// Row filter in logical column names. Used for kernel file skipping and shipped to leaves
     /// as the residual filter.
     pub predicate: Option<Predicate>,
-    pub aggregate: Option<PartialAggSpecV1>,
-    pub limits: TaskLimitsV1,
+    /// `AggFuncV2::CountDistinct` makes the plan contract version 2.
+    pub aggregate: Option<PartialAggSpecV2>,
+    /// Copied into every task (version 1 tasks omit `max_distinct_values`).
+    pub limits: TaskLimitsV2,
+    /// Hash-partition aggregate groups by their `group_by` keys into this many partitions
+    /// (1 through 4096) with `axon-key-hash-v1`. Requires `aggregate`; makes the plan version 2.
+    pub output_partitions: Option<u32>,
     /// Row groups are packed into a task until its projected compressed bytes would exceed this.
     pub target_task_bytes: u64,
 }
@@ -110,7 +125,8 @@ pub enum Placement {
 /// One emitted task and its sizing.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlannedTask {
-    pub task: ScanTaskV1,
+    /// Version 1 unless the request uses version 2 features.
+    pub task: ScanTask,
     pub placement: Placement,
     pub projected_compressed_bytes: u64,
     pub projected_uncompressed_bytes: u64,
@@ -143,6 +159,8 @@ pub struct PlanStats {
 /// A resolved scan: one snapshot version and the tasks that read it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanPlan {
+    /// The contract version of every task (1, or 2 for partitioning / `COUNT(DISTINCT)`).
+    pub contract_version: u32,
     pub snapshot_version: u64,
     /// Table root URL every task's file paths resolve against.
     pub table_root: String,
@@ -356,8 +374,19 @@ fn validate_request(request: &ScanRequest) -> Result<(), PlanError> {
         || l.max_groups == 0
         || l.max_output_bytes == 0
         || l.deadline_ms == 0
+        || l.max_distinct_values == 0
     {
         return invalid("all limits must be positive".into());
+    }
+    if let Some(n) = request.output_partitions {
+        if !(1..=MAX_OUTPUT_PARTITIONS).contains(&n) {
+            return invalid(format!(
+                "output_partitions {n} is outside 1..={MAX_OUTPUT_PARTITIONS}"
+            ));
+        }
+        if request.aggregate.is_none() {
+            return invalid("output_partitions requires an aggregate".into());
+        }
     }
     let mut seen = HashSet::new();
     for column in &request.projection {
@@ -373,6 +402,11 @@ fn validate_request(request: &ScanRequest) -> Result<(), PlanError> {
         for column in referenced {
             if !seen.contains(column) {
                 return invalid(format!("aggregate column {column} is not projected"));
+            }
+        }
+        for a in &agg.aggs {
+            if a.func == axon_scan_task::AggFuncV2::CountDistinct && a.column.is_none() {
+                return invalid(format!("COUNT(DISTINCT) {} needs a column", a.alias));
             }
         }
     }
@@ -851,7 +885,8 @@ fn build_plan(
         column_mapping_mode: resolved.column_mapping_mode.clone(),
         reader_features: resolved.reader_features.clone(),
     };
-    let plan_identity = plan_identity(request, &resolved)?;
+    let version = contract_version(request);
+    let plan_identity = plan_identity(request, &resolved, version)?;
     let mut tasks_per_file = vec![0u32; resolved.files.len()];
     let mut tasks = Vec::with_capacity(drafts.len());
     for (seq, draft) in drafts.into_iter().enumerate() {
@@ -886,20 +921,39 @@ fn build_plan(
             stats.rows += slice.row_groups.iter().map(|rg| rg.num_rows).sum::<u64>();
         }
         let task_id = task_id(seq, &plan_identity, &files);
-        let task = ScanTaskV1 {
-            contract_version: CONTRACT_VERSION,
-            query_id: request.query_id.clone(),
-            task_id: task_id.clone(),
-            attempt: 0,
-            table: table.clone(),
-            physical_schema: resolved.physical_schema.clone(),
-            logical_schema: resolved.logical_schema.clone(),
-            physical_predicate: resolved.physical_predicate.clone(),
-            files,
-            projection: request.projection.clone(),
-            residual_filter: resolved.residual_filter.clone(),
-            aggregate: request.aggregate.clone(),
-            limits: request.limits.clone(),
+        let task = if version == CONTRACT_VERSION {
+            ScanTask::V1(ScanTaskV1 {
+                contract_version: CONTRACT_VERSION,
+                query_id: request.query_id.clone(),
+                task_id: task_id.clone(),
+                attempt: 0,
+                table: table.clone(),
+                physical_schema: resolved.physical_schema.clone(),
+                logical_schema: resolved.logical_schema.clone(),
+                physical_predicate: resolved.physical_predicate.clone(),
+                files,
+                projection: request.projection.clone(),
+                residual_filter: resolved.residual_filter.clone(),
+                aggregate: v1_aggregate(request)?,
+                limits: request.limits.to_v1(),
+            })
+        } else {
+            ScanTask::V2(ScanTaskV2 {
+                contract_version: CONTRACT_VERSION_V2,
+                query_id: request.query_id.clone(),
+                task_id: task_id.clone(),
+                attempt: 0,
+                table: table.clone(),
+                physical_schema: resolved.physical_schema.clone(),
+                logical_schema: resolved.logical_schema.clone(),
+                physical_predicate: resolved.physical_predicate.clone(),
+                files,
+                projection: request.projection.clone(),
+                residual_filter: resolved.residual_filter.clone(),
+                aggregate: request.aggregate.clone(),
+                output_partitioning: output_partitioning(request),
+                limits: request.limits.clone(),
+            })
         };
         // Every emitted task must satisfy the contract.
         task.validate()
@@ -922,6 +976,7 @@ fn build_plan(
     stats.split_files = tasks_per_file.iter().filter(|&&n| n > 1).count() as u64;
 
     Ok(ScanPlan {
+        contract_version: version,
         snapshot_version: resolved.snapshot_version,
         table_root: resolved.table_root,
         reader_features: resolved.reader_features,
@@ -958,9 +1013,46 @@ fn check_footer(file: &LogFile, footer: &FooterInfo) -> Result<(), PlanError> {
     Ok(())
 }
 
+/// The contract version a request needs: 2 for output partitioning or `COUNT(DISTINCT)`.
+pub fn contract_version(request: &ScanRequest) -> u32 {
+    let distinct = request
+        .aggregate
+        .as_ref()
+        .is_some_and(PartialAggSpecV2::requires_v2);
+    if request.output_partitions.is_some() || distinct {
+        CONTRACT_VERSION_V2
+    } else {
+        CONTRACT_VERSION
+    }
+}
+
+fn v1_aggregate(request: &ScanRequest) -> Result<Option<PartialAggSpecV1>, PlanError> {
+    request
+        .aggregate
+        .clone()
+        .map(PartialAggSpecV1::try_from)
+        .transpose()
+        .map_err(|e| PlanError::Internal(format!("version 1 aggregate: {e}")))
+}
+
+fn output_partitioning(request: &ScanRequest) -> Option<OutputPartitioningV2> {
+    request
+        .output_partitions
+        .map(|num_partitions| OutputPartitioningV2 {
+            num_partitions,
+            hash: KeyHashV2::AxonKeyHashV1,
+        })
+}
+
 /// Canonical bytes of everything that scopes a plan's task ids: query id, table root, snapshot
-/// version and the request.
-fn plan_identity(request: &ScanRequest, resolved: &Resolved) -> Result<Vec<u8>, PlanError> {
+/// version and the request. Version 1 plans serialize exactly the version 1 request fields under
+/// the version 1 scheme, so their ids are unchanged; version 2 plans add the distinct limit and
+/// partitioning under their own scheme.
+fn plan_identity(
+    request: &ScanRequest,
+    resolved: &Resolved,
+    version: u32,
+) -> Result<Vec<u8>, PlanError> {
     #[derive(Serialize)]
     struct Identity<'a> {
         scheme: &'static str,
@@ -973,18 +1065,46 @@ fn plan_identity(request: &ScanRequest, resolved: &Resolved) -> Result<Vec<u8>, 
         limits: &'a TaskLimitsV1,
         target_task_bytes: u64,
     }
-    serde_json::to_vec(&Identity {
-        scheme: "axon-scan-coordinator/task-id/1",
-        query_id: &request.query_id,
-        table_root: &resolved.table_root,
-        snapshot_version: resolved.snapshot_version,
-        projection: &request.projection,
-        predicate: &resolved.residual_filter,
-        aggregate: &request.aggregate,
-        limits: &request.limits,
-        target_task_bytes: request.target_task_bytes,
-    })
-    .map_err(|source| PlanError::Serialize {
+    #[derive(Serialize)]
+    struct IdentityV2<'a> {
+        scheme: &'static str,
+        query_id: &'a str,
+        table_root: &'a str,
+        snapshot_version: u64,
+        projection: &'a [String],
+        predicate: &'a Option<Value>,
+        aggregate: &'a Option<PartialAggSpecV2>,
+        output_partitioning: Option<OutputPartitioningV2>,
+        limits: &'a TaskLimitsV2,
+        target_task_bytes: u64,
+    }
+    let bytes = if version == CONTRACT_VERSION {
+        serde_json::to_vec(&Identity {
+            scheme: "axon-scan-coordinator/task-id/1",
+            query_id: &request.query_id,
+            table_root: &resolved.table_root,
+            snapshot_version: resolved.snapshot_version,
+            projection: &request.projection,
+            predicate: &resolved.residual_filter,
+            aggregate: &v1_aggregate(request)?,
+            limits: &request.limits.to_v1(),
+            target_task_bytes: request.target_task_bytes,
+        })
+    } else {
+        serde_json::to_vec(&IdentityV2 {
+            scheme: "axon-scan-coordinator/task-id/2",
+            query_id: &request.query_id,
+            table_root: &resolved.table_root,
+            snapshot_version: resolved.snapshot_version,
+            projection: &request.projection,
+            predicate: &resolved.residual_filter,
+            aggregate: &request.aggregate,
+            output_partitioning: output_partitioning(request),
+            limits: &request.limits,
+            target_task_bytes: request.target_task_bytes,
+        })
+    };
+    bytes.map_err(|source| PlanError::Serialize {
         what: "task identity".to_string(),
         source,
     })

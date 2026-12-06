@@ -1,8 +1,8 @@
 #!/bin/sh
 # Builds axon-scan-leaf for wasm32-unknown-unknown (the feature set the Worker shim uses: no
-# `native`) and proves no std::time panic path is reachable from `execute_task`.
+# `native`) and proves no std::time panic path is reachable from `execute` (contract v1 and v2).
 #
-# The `wasm_probe` example is a cdylib exporting one function that runs `execute_task`; the
+# The `wasm_probe` example is a cdylib exporting one function that runs `execute`; the
 # linker keeps exactly what that call graph can reach. std's wasm32-unknown-unknown
 # `Instant::now`/`SystemTime::now` panic with "time not implemented on this platform", so that
 # string appearing in the probe means a reachable wall-clock call.
@@ -25,7 +25,7 @@ if ! LC_ALL=C grep -a -q axon_scan_leaf_probe "$probe"; then
     exit 1
 fi
 if LC_ALL=C grep -a -q "time not implemented on this platform" "$probe"; then
-    echo "error: a std::time call is reachable from execute_task on wasm32" >&2
+    echo "error: a std::time call is reachable from execute on wasm32" >&2
     exit 1
 fi
 echo "ok: no std::time panic path in $probe ($(wc -c < "$probe" | tr -d ' ') bytes)"

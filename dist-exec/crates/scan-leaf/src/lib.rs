@@ -1,4 +1,5 @@
-//! Leaf executor for `ScanTaskV1`, built for native targets and wasm32-unknown-unknown.
+//! Leaf executor for `ScanTaskV1` and `ScanTaskV2`, built for native targets and
+//! wasm32-unknown-unknown.
 //!
 //! [`execute_task`] reads only the task's row groups of each Parquet file through a
 //! caller-supplied [`RangeReader`] (ranged GETs only, never HEAD), applies the file's Delta
@@ -20,11 +21,12 @@ mod native;
 mod plan;
 mod schema;
 
+pub use agg::{DISTINCT_VALUE_BYTES, GROUP_BYTES, GROUP_SLOT_BYTES};
 pub use clock::{Clock, ManualClock};
 pub use error::{LeafError, TaskRejected};
 pub use exec::{
-    execute_task, BATCH_ROWS, COALESCE_MAX_GAP, COALESCE_MAX_LEN, FETCH_CONCURRENCY,
-    FOOTER_PREFETCH,
+    execute, execute_task, execute_task_v2, BATCH_ROWS, COALESCE_MAX_GAP, COALESCE_MAX_LEN,
+    FETCH_CONCURRENCY, FOOTER_PREFETCH,
 };
 pub use io::{Bytes, IoError, MaybeSendSync, MemoryRangeReader, RangeFuture, RangeReader};
 #[cfg(feature = "native")]
