@@ -1,24 +1,29 @@
-//! Distributed inner equijoin over object storage (contract version 3, Milestone 3 PR 4).
+//! Distributed inner equijoin over object storage (contract version 3, Milestone 3 PRs 4 and 5).
 //!
-//! [`run_join`] plans a three-stage join ([`plan_join`]), starts one execution in the output
-//! store once it confirms it owns it, and registers all three stages before any attempt:
+//! [`run_join`] plans the join on the route the planner chooses ([`plan_equijoin`]; the request
+//! can force one): the **broadcast route** ([`broadcast`]: the dimension scanned and sealed once,
+//! one fused probe scan + join per probe scan task) or the **hash route** below. It starts one
+//! execution in the output store once it confirms it owns it.
 //!
-//! 1. **Exchange (`left`, `right`).** Every scan task of each input runs as a `ScanToObjects`
-//!    task with a row exchange sink on its planned placement (in process, or over HTTP to the
-//!    Worker or native pool), writing its filtered rows per hash partition as
-//!    `axon-row-exchange-v1` Arrow IPC parts. Each task gets a fence, one invocation (more
-//!    under fault injection), and its receipt is offered for acceptance, which decodes every
-//!    part and checks every row's partition; `Io`, `Internal` and transient HTTP failures retry
-//!    at a new fence. Both stages are then **sealed** (not published).
-//! 2. **Admission.** A build stage whose sealed bytes exceed `P × max_build_bytes` has at least
-//!    one partition over the join's budget: the run is declined with a typed `LimitExceeded`
-//!    before any join starts (each join also declines its own over-budget partition from its
-//!    manifests before reading a part).
-//! 3. **Join (`join`).** One `RunPartition` `HashJoin` per partition, native placement only,
-//!    each reading only its partition of both seals and joining them in DataFusion 56. A failed
-//!    or lost join is rerun alone, at a new fence, from the same sealed inputs: the exchanges
-//!    never run again. The stage is sealed, every stage's totals are read back and verified, and
-//!    only then is the join stage **published** as the execution's result.
+//! 1. **Exchange (`left`, `right`).** Both exchange stages are registered, then every scan task
+//!    of each input runs as a `ScanToObjects` task with a row exchange sink on its planned
+//!    placement (in process, or over HTTP to the Worker or native pool), writing its filtered
+//!    rows per hash partition as `axon-row-exchange-v1` Arrow IPC parts. Each task gets a fence,
+//!    one invocation (more under fault injection), and its receipt is offered for acceptance,
+//!    which decodes every part and checks every row's partition; `Io`, `Internal` and transient
+//!    HTTP failures retry at a new fence. Both stages are then **sealed** (not published).
+//! 2. **Admission and skew controls.** A build stage whose sealed bytes exceed
+//!    `P × max_build_bytes` is declined with a typed `LimitExceeded`. Otherwise both stages'
+//!    per-partition histogram is read from their manifests (every document reserved before it is
+//!    read): a partition whose build side exceeds `max_build_bytes` is a typed `LimitExceeded`
+//!    before any join starts, and a partition whose probe side exceeds the skew target is split
+//!    into probe sub-tasks. Only then is the join stage registered, with that layout.
+//! 3. **Join (`join`).** One `RunPartition` `HashJoin` per partition (or `HashJoinProbeSplit`
+//!    per sub-task), native placement only, each reading only its partition of both seals and
+//!    joining them in DataFusion 56. A failed or lost join is rerun alone, at a new fence, from
+//!    the same sealed inputs: the exchanges never run again. The stage is sealed, every stage's
+//!    totals are read back and verified, and only then is the join stage **published** as the
+//!    execution's result.
 //!
 //! The coordinator holds receipt references and bounded counters, never rows. [`run_join`]
 //! returns only the sealed reference ([`SealedJoin`]) and a [`JoinSummary`]; [`read_join`] reads

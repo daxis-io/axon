@@ -59,11 +59,11 @@ Identifiers are 1–128 bytes. They obey the location segment rules (no `/`, `\`
 **Tasks.** A `TaskEnvelopeV3` carries `identity`, an absolute `deadline_at_ms` and one `TaskKindV3`:
 
 - `ScanToObjects { scan: Box<ScanTaskV2>, sink }`. The scan's `query_id`, `task_id` and `attempt` must equal the identity's execution, task and fence. The output root may not overlap the table root. A Parquet export takes rows, not aggregate states. A partitioned aggregate needs the same hash partitioning in its sink.
-- `RunPartition { operator, inputs, output_partition, sink }`. It takes 1–64 sealed inputs, each with its seal at the derived key, none from its own stage, and no duplicate port, stage and partition. `OperatorSpecV3` is `Noop` (the envelope placeholder; its golden is unchanged), `FinalAggregate { spec, partition, limits }` (see [remote partitioned reducers](#workload-3-over-object-storage-remote-partitioned-reducers)) or `HashJoin { spec, partition, limits }` (see [the distributed hash join](#workload-5-over-object-storage-distributed-inner-hash-join)). Broadcast joins, sorts and windows arrive later.
+- `RunPartition { operator, inputs, output_partition, sink }`. It takes 1–64 sealed inputs, each with its seal at the derived key, none from its own stage, and no duplicate port, stage and partition. `OperatorSpecV3` is `Noop` (the envelope placeholder; its golden is unchanged), `FinalAggregate { spec, partition, limits }` (see [remote partitioned reducers](#workload-3-over-object-storage-remote-partitioned-reducers)), `HashJoin { spec, partition, limits }` (see [the distributed hash join](#workload-5-over-object-storage-distributed-inner-hash-join)), `HashJoinProbeSplit { spec, partition, split, limits }` or `BroadcastJoin { spec, probe, limits }` (see [broadcast joins and skew controls](#join-routes-broadcast-joins-and-skew-controls)). Sorts and windows arrive later.
 
 `SinkSpecV3` fixes the sink:
 
-- the output (`ParquetExport`, `ArrowIpcExchange` (a placeholder no executor writes), `AggregateStateExchange`, whose parts use the `axon-agg-state-v1` codec, or `RowExchange`, whose parts use the `axon-row-exchange-v1` Arrow IPC codec);
+- the output (`ParquetExport`, `ArrowIpcExchange` (a placeholder no executor writes), `AggregateStateExchange`, whose parts use the `axon-agg-state-v1` codec, `RowExchange`, whose parts use the `axon-row-exchange-v1` Arrow IPC codec, or `BroadcastExchange`, the same codec with single routing: a broadcast join's build);
 - an output root, parsed with the shared `location` rules. Executors accept it only inside their configured authorized root (`SinkSpecV3::authorize`), so a task can never name another bucket or prefix;
 - a versioned partitioning: `{ version: 1, scheme: Single | Columns { columns } | Hash { "axon-key-hash-v1", columns, num_partitions } }`;
 - the schema fingerprint;
@@ -124,7 +124,7 @@ The crate README's "State machine and invariants" section is the normative descr
 
 **Later pull requests** add:
 
-- more `RunPartition` operators (broadcast joins, skew controls, sort, top-k and windows on DataFusion 56; the row exchange and partitioned inner hash joins landed in Milestone 3 PR 4);
+- more `RunPartition` operators (sort, top-k and windows on DataFusion 56; the row exchange and partitioned inner hash joins landed in Milestone 3 PR 4, broadcast joins and skew controls in PR 5);
 - a per-partition index for manifest fan-in (today every reducer walks every receipt and page of its input stage, reading only its own partition's parts);
 - execution-level scratch expiry;
 - hosted R2 qualification.
@@ -398,13 +398,119 @@ Milestone 3 PR 4 adds a hash exchange and a partitioned inner equijoin. Both inp
 
 **Known risks.**
 
-- **No spill, no skew control.** A hot key is one partition's build side; if it exceeds the pool the join fails typed. Raising `P` does not split a hot key; skew controls and salting are PR 5, broadcast joins too.
+- **No spill.** A hot key is one partition's build side; if it exceeds the budget the join fails typed. Raising `P` does not split a hot key. PR 5 adds [probe splitting and broadcast joins](#join-routes-broadcast-joins-and-skew-controls); a hot key's build rows must still fit one join (salting is out of scope).
 - **The build side is a planning heuristic** (planned rows after deletion vectors, before the residual filter); a larger post-filter build side still fails typed through admission or the pool, never wrongly.
 - **Exchange parts are uncompressed Arrow IPC** (about their Arrow memory), larger than Parquet; a compressed codec needs a new codec name. NULL-key rows are exchanged although an inner join never matches them.
 - **Manifest fan-in.** Every join walks every receipt and manifest page of both input stages (the build side twice: admission, then reading); P = 64 with about 2,000 exchange parts took about 12–16 s in a debug build. A per-partition index is later work. Acceptance decodes every exchange part (CPU proportional to exchange bytes at the coordinator).
 - **Small parts at high `P`.** Each open exchange writer holds at least one 16 KiB chunk and shares half the sink budget, so a Worker writing 64 partitions closes many small parts.
 - `max_output_bytes` measures Arrow memory of the joined rows, not encoded bytes.
 - **Exchange budgets are fixed, not shrunk.** An executor whose per-task share is below an exchange task's planned buffer refuses it (typed `LimitExceeded`, not retried): native executors need a share of at least 128 MiB by default (`MAX_BUFFERED_BYTES / MAX_CONCURRENT_SCANS`), Workers 16 MiB.
+
+## Join routes: broadcast joins and skew controls
+
+Milestone 3 PR 5 lets the **same inner-equijoin request** run on two routes, chosen by the planner, and adds skew controls to the hash route. Results still leave as manifests, never rows, and both routes commit exactly as workload 5 does (#162's shared adapter: run-owned digest, owned start, cancel on failure, settled publication).
+
+```text
+ plan_equijoin: plan each side once, check key types (typed), choose the route
+   ├─ hash route (plan_join): left, right exchanges ─▶ seal ─▶ histogram ─▶ skew layout ─▶ join stage ─▶ publish
+   └─ broadcast route: dimension ─▶ `broadcast` stage (BroadcastExchange, single routing) ─▶ seal once
+                        admission: sealed bytes ≤ max_build_bytes, bytes × probe tasks ≤ max_replicated_bytes
+                        `join` stage: one BroadcastJoin per probe scan task (native):
+                             fused probe scan (DV ▶ column mapping ▶ filter) ─┐
+                             whole broadcast build (verified, decoded, capped) ─┴▶ HashJoinExec ▶ Parquet parts
+                        ─▶ seal ─▶ publish
+```
+
+### Routes
+
+- **Choice** (`axon_scan_coordinator::plan_equijoin`, `JoinSpec::route`). With `JoinRoute::Auto` (the default) the planner broadcasts the *dimension* (the requested build side, or else the side with the smaller estimate) when its estimated decoded size, the projected uncompressed Parquet bytes of its planned tasks, is at most `BroadcastSpec::max_build_bytes` (64 MiB by default) **and** that size times the other side's planned scan tasks is at most `max_replicated_bytes` (4 GiB); otherwise it falls back to the hash route. `JoinRoute::Hash` and `JoinRoute::Broadcast` force a route (tests). Key types are checked, typed, before either route is chosen. `JoinSummary::choice` records the decision and its inputs.
+- **Hash route** (workload 5): both sides hash-exchanged, one join per partition, with the skew controls below.
+- **Broadcast route** (two stages, `broadcast` and `join`):
+  - *Build.* One `ScanToObjects` task per scan task of the dimension, on its planned placement (Workers or native), with a `BroadcastExchange` sink. The stage is sealed **once**: the immutable broadcast build every probe task reads whole. A dimension that selects no files is one known-empty task.
+  - *Admission, before any probe task starts.* The sealed build's manifest bytes (its decoded estimate) must be at most `max_build_bytes`, and those bytes times the number of probe tasks at most `max_replicated_bytes`. Otherwise the run is a typed `LimitExceeded` (stage `join`, task `*`), the execution is cancelled and nothing is published; no join fence is ever granted. A forced broadcast skips the planner's estimate and is admitted here, on the real sealed bytes.
+  - *Join.* One native `RunPartition` `BroadcastJoin` per probe scan task (its task id is the probe scan's). The **probe side is never exchanged**: the join task runs that scan itself and joins its rows with the whole build. A probe side that selects no files is one known-empty join task. A failed or lost join task reruns alone, at a new fence, from the same seal; the build never reruns.
+  - *Output.* Parquet parts with `Single` partitioning (one output partition, no fixed output partition per task); `read_join` reads either route's result.
+
+### Contract additions (version 3, additive)
+
+No existing byte changes: every earlier golden round-trips byte for byte. New goldens pin the additions (`crates/scan-task/tests/contract_v3_broadcast.rs`: `task-scan-to-objects-broadcast-exchange`, `task-run-partition-broadcast-join`, `task-run-partition-hash-join-probe-split` and the single-routing spec fingerprint).
+
+- `OutputKindV3::BroadcastExchange`: rows in the unchanged `axon-row-exchange-v1` codec (`.rows` parts) with **single routing**: the sink is `Hash { axon-key-hash-v1, keys, 1 }`, so every row's coerced key hashes to partition 0, which the codec checks like any partition. The output kind is what makes it a broadcast: the stage plan and seal say `BroadcastExchange`, and a `BroadcastJoin` accepts nothing else. Only a row `ScanToObjects` writes it; like a row exchange it is never shrunk by an executor.
+- `OperatorSpecV3::BroadcastJoin { spec, probe, limits }`: `spec` is a `HashJoinSpecV3` whose exchange specs route to one partition (the build side's is the broadcast exchange's; the probe side's describes the probe scan's rows); `probe` is a version 2 row scan bound to the task identity (its `query_id`, `task_id` and `attempt` are the execution, task and fence), projecting its keys, of a table the output root does not overlap; exactly one input, the broadcast build on the build side's port, partition 0, with the build side's fingerprint; no fixed output partition; a Parquet sink with `Single` partitioning. `BroadcastJoinLimitsV3` has the `HashJoin` caps, with `max_build_bytes` the build's **decoded** Arrow bytes. The join executor also checks that the probe scan's derived row spec is the probe side's.
+- `OperatorSpecV3::HashJoinProbeSplit { spec, partition, split: { index, count }, limits }`: a `HashJoin` of `partition` (same rules) that reads the partition's whole build side but only the probe parts numbered `index` modulo `count` (2..=64) in the consumer's canonical order (seal winners in order, each winner's pages last to first, entries in page order).
+- `OperatorSpecV3` is no longer `Eq` (it embeds a `ScanTaskV2`). A Worker answers both new operators, as every `RunPartition`, with a typed `UnsupportedFeature`; so does a join executor without a table reader for a `BroadcastJoin`.
+
+### Caps
+
+| Cap | Where | Failure |
+|---|---|---|
+| `BroadcastSpec::max_build_bytes` (decoded build) | planner estimate (auto route); run admission of the sealed manifest bytes before any probe task; each join task's `limits.max_build_bytes` from the manifest before any part is read and from the decoded batches while reading | auto: hash route; forced or measured: `LimitExceeded`, nothing published |
+| `BroadcastSpec::max_replicated_bytes` (build × probe tasks) | planner estimate; run admission | auto: hash route; forced or measured: `LimitExceeded` |
+| `max_part_bytes` | every broadcast part, before it is read | `LimitExceeded` |
+| DataFusion pool (`max_pool_bytes`) | the build's batches, their concatenation and the hash table (no spill) | `LimitExceeded` ("memory pool"), never an abort |
+| `max_output_rows`, `max_output_bytes` | every task on every route (a broadcast join, a split sub-task, a partition join) | `LimitExceeded`, nothing published |
+| `max_build_bytes` (hash route, per partition) | the histogram, before any join starts; each join from its manifests | `LimitExceeded`, nothing published |
+
+The codec is uncompressed Arrow IPC, so a part's bytes bound the decoded buffers sliced from it: the manifest estimate is an upper bound, and the decoder re-measures (`JoinMetrics::build_decoded_bytes`, the buffers' `get_slice_memory_size`).
+
+### Skew controls (hash route)
+
+Once both exchanges are sealed, the coordinator reads their **per-partition histogram** (bytes, rows and parts of each side) from the sealed manifests alone (seal, receipts, pages; no part), through the commit consumer's new `SealedInput::entries()` walk (verified exactly as a join's reads; every document reserved, at three times its declared size, against a 192 MiB budget before it is read; `P` counters held, never a row). **Before any join starts**, `JoinPlan::skew_layout`:
+
+1. refuses every partition whose **build** side exceeds the join's `max_build_bytes`: a typed `LimitExceeded` naming the partition's join task, the execution cancelled and the join stage never registered (so no join of it ever starts or publishes);
+2. splits every partition whose build side fits but whose **probe** side exceeds `SkewSpec::max_probe_bytes` (512 MiB by default) into `k = min(ceil(probe bytes / max_probe_bytes), probe parts, max_splits)` `HashJoinProbeSplit` sub-tasks (`join-<p>-s<i>`; `max_splits` 16 by default, at most 64; 1 disables splitting). Each sub-task reads the whole build partition and every `k`-th probe part, is a separate fenced task with its own receipt, and writes output partition `p`; a failed or lost sub-task reruns alone. Inner joins only: every output row pairs one probe row with one build row, so the sub-tasks' outputs are disjoint and their union is the partition's join;
+3. registers the join stage with that layout (`join_stage_plan_for`). The skew controls are in the plan digest; the layout depends only on the sealed exchanges, which a retry rewrites byte for byte.
+
+`max_probe_bytes` is a work-balancing target, not a memory cap: the probe side is streamed. **More partitions fix collisions, not a single hot key**: several warm keys sharing a partition spread out at a larger `P`, but every row of one key hashes to one partition at any `P` (the oracle shows the hot key's partition keeping its 60% of the probe side at `P` = 4 and 16). Probe splitting spreads a hot key's probe rows; a hot key whose *build* rows alone exceed the budget fails typed. **Salting** (spreading one key's build rows by a random suffix and replicating the probe side) is out of scope.
+
+### Memory
+
+The fused probe scan honours the leaf memory contract under the probe scan's own `limits.max_buffered_bytes` (`axon_scan_leaf::export::scan_rows`: the export pipeline's admissions, every input-proportional allocation reserved before it is made); the probe batches in flight to the join (the channel's two, the one DataFusion probes, one more) are charged to it as task state, and each batch is charged before it is handed over. The broadcast build read is reserved before it is read and decoded (twice the part's size, plus documents at three times their size), against the join's `max_buffered_bytes`; DataFusion's pool then holds the build. The native executor splits its per-task share: a quarter for the join's output path, a quarter for the probe scan, half for the pool. Counting allocator (`scan-leaf/tests/probe_memory.rs`, `dist-harness/tests/broadcast_memory.rs`):
+
+| Measurement | Budget (bound) | Result |
+|---|---|---|
+| fused probe scan, 12,000 rows up to 8 KiB (78 MB fetched) | 4 MiB (16 MiB) | heap 3.3 MB, accounted 2.9 MB |
+| fused probe scan, 40,000 rows up to 2 KiB | 16 MiB (40 MiB) | heap 2.3 MB, accounted 1.7 MB |
+| fused probe scan, dictionary-encoded 4 KiB strings (40 MB expanded) | 2 MiB (12 MiB) | heap 0.8 MB, accounted 0.6 MB |
+| fused probe scan, 8 KiB rows | 256 KiB | typed `LimitExceeded` (heap 34 KB) |
+| broadcast join: 70-part build of 40,000 rows (4.55 MB), one probe task | join 8 MiB, pool 32 MiB, probe 4 MiB (96 MiB) | heap 5.6 MB; join accounted 1.7 MB; pool peak 9.4 MB |
+| the same, pool 2 MiB | 2 MiB pool | typed `LimitExceeded` ("memory pool"), heap 0.4 MB |
+| the same, join buffer 96 KiB (below one part's reservation) | 96 KiB | typed `LimitExceeded` before the part is read or decoded, heap 0.2 MB |
+| broadcast join: fused probe scan of 12,000 × 4 KiB rows (48 MB) against a 64-row build | join 8 MiB, pool 16 MiB, probe 4 MiB (64 MiB) | heap 2.9 MB; probe scan accounted 2.5 MB |
+
+### Exactly once and integrity
+
+As workload 5, for every route: the shared commit adapter, one accepted receipt per planned task (broadcast builds, broadcast joins, partition joins and split sub-tasks alike), acceptance that decodes every exchange part (row and broadcast) and checks every row's partition, joins that verify every part they read (size, SHA-256, fingerprint, partition, row count) through the #160 consumer, part caps and read budgets as typed `LimitExceeded`, and corrupt bytes as typed `Corrupt` with nothing published (`JoinFaults::corrupt_build_part` flips a sealed broadcast part: every join refuses it).
+
+### Oracle
+
+`crates/dist-harness/tests/broadcast_oracle.rs`: DataFusion 56 SQL over Kernel `Scan::execute` of both pinned snapshots; typed schema and duplicate-preserving multiset, for the hash route and the broadcast route of the same request.
+
+| Case | Result |
+|---|---|
+| many-to-many `bigint` ⋈ `int` keys, NULL keys on both sides, DVs on split row groups (18 + 14 tasks) | both routes identical (46,618 rows); broadcast: one build of 5,000 rows read whole by each of 18 fused probe joins; the planner alone chooses broadcast |
+| string key; `(string, bigint ⋈ int)` key with the left side broadcast; `multi-rg-dv` self-join; `dv-with-columnmapping`; column mapping name ⋈ id (`int`, `smallint ⋈ bigint`) | both routes identical |
+| empty build (pruned: one known-empty build task), empty probe (one known-empty join task), every row filtered at the leaves, an empty result | both routes identical, zero or more rows, verified |
+| hot key (60% of 16,000 probe rows, three dimension rows) at P = 4 and 16 | unsplit: one join probes the whole hot partition; with a target just above every other partition: only the hot partition is split (4 and 5 sub-tasks), each reads the whole build partition, together every probe part once; identical (35,086 rows); broadcast identical |
+| a lost and a killed probe sub-task | only those two rerun (fence 2); exchanges never rerun; identical |
+| hot build partition over `max_build_bytes` (stage-wide admission passes) | typed `LimitExceeded` naming the partition's join, before any join (stage never registered), nothing published |
+| dimension over the broadcast cap or its replication, auto | falls back to the hash route, identical |
+| the same, forced broadcast | typed `LimitExceeded` before any probe task (every join fence at 0), nothing published |
+| a join task's own decoded cap below the build; a broadcast part over `max_part_bytes`; a corrupt broadcast part | typed `LimitExceeded` / `LimitExceeded` / `Corrupt`, nothing published |
+| output rows or bytes over the cap on the broadcast route; on a split sub-task | typed `LimitExceeded`, nothing published |
+| a lost and a killed broadcast join, a lost / duplicated / redelivered build answer | only those rerun (fence 2); the build sealed once; identical |
+| a Worker given a `BroadcastJoin`; a join executor without a table reader; a reducer | typed `UnsupportedFeature` |
+| both routes over HTTP executors (broadcast builds on both pools, joins and split sub-tasks on the native pool, lost join answers) | identical |
+
+`e2e-fanout.sh` workload **3B** joins the qualify table (DVs on split row groups) with a small dimension: the planner broadcasts it (build tasks on both Workers and the native executor), the native executor runs 16 fused probe scans + joins, a lost build answer and a lost join answer rerun alone. Workload **3S** joins a fact table whose key 42 holds 60% of its rows with the same dimension on the hash route (8 partitions): the histogram finds the hot partition (5,127 of 8,000 probe rows) and splits it into 4 sub-tasks, and a lost sub-task answer reruns alone. Both print `oracle=identical` with per-stage, per-partition (histogram and split counts) and per-task lines.
+
+### Limits and risks
+
+- **Estimates.** The planner's dimension estimate is the Parquet projected uncompressed size (before deletion vectors and the filter; dictionary pages can make it smaller than the decoded rows). The run's admission uses the sealed manifest bytes, so a wrong estimate is a fallback the run cannot take any more: a forced or misestimated broadcast over its caps fails typed (nothing published) rather than switching routes mid-run.
+- **Replication.** Every probe task reads, verifies and builds a hash table of the whole broadcast build: build bytes × probe tasks of reads and CPU (bounded by `max_replicated_bytes`).
+- **Manifest fan-in.** Every broadcast join walks the build's receipts and pages; the hash route's histogram adds one manifest walk per exchange; split sub-tasks each walk their partition's build and probe manifests.
+- **Small tasks.** A split sub-task's share is a count of parts, not of bytes: uneven parts give uneven shares (at most one part's size apart).
+- **Inner joins only.** Probe splitting and broadcasting the build side are valid for inner joins; outer, semi and anti joins need new rules.
 
 ## Known limits (M2)
 
@@ -421,7 +527,7 @@ These are deliberate scope limits, each failing closed (an error, never a wrong 
 - **Export memory: the reader's own page decompression.** The export admits compressed bytes as they are fetched, every allocation that grows with the decoded rows, and the dictionary page of every chunk that may fall back to plain pages (its declared size). The Parquet reader's own decompression of other pages (data pages, and dictionary pages of chunks proven all-dictionary) is a transient bounded by the writer's page sizes, not admitted separately.
 - **Export memory: repeated dictionary leaves that fall back to plain pages** are bounded by their whole column chunk (`num_values × longest value`), a conservative bound. Such a chunk whose bound exceeds the budget is refused (`LimitExceeded`), and one past the per-batch allowance is decoded a row at a time.
 - **Local sink containment is case-insensitive by fallback (follow-up).** Resolving a local sink against the authorized root compares paths exactly and then, unconditionally, lowercased. On a case-sensitive volume, a sibling directory that differs only in case can be misclassified as inside the authorized root. Local file system targets are trusted dev/test targets; a volume-aware comparison is a follow-up.
-- **Scans, aggregates and inner equijoins only.** Partitioned inner hash joins on integer and string keys exist over object storage (workload 5); there are no outer, semi or anti joins, broadcast joins, skew controls, sorts, `LIMIT`/top-k or window functions yet.
+- **Scans, aggregates and inner equijoins only.** Inner equijoins on integer and string keys run over object storage on two routes, hash (with probe splitting of hot partitions) and broadcast (workload 5); there are no outer, semi or anti joins, no salting of a hot build key, and no sorts, `LIMIT`/top-k or window functions yet.
 
 From this directory, run:
 
