@@ -784,11 +784,17 @@ function resultPageWithBrowserSafeDefaults(
   page: QueryResultPageRequest | undefined,
 ): QueryResultPageRequest {
   if (!page) return { limit: BROWSER_SAFE_RESULT_ROW_LIMIT, offset: 0 };
+  const limit = requirePositiveInteger(page.limit, 'result_page.limit');
+  // A caller that asked for more rows than it gets would read a short page as the end of the
+  // result, so an oversized page is refused rather than shrunk.
+  if (limit > BROWSER_SAFE_RESULT_ROW_LIMIT) {
+    throw queryError(
+      'invalid_request',
+      `result_page.limit ${limit} exceeds browser-safe maximum ${BROWSER_SAFE_RESULT_ROW_LIMIT}`,
+    );
+  }
   return {
-    limit: Math.min(
-      requirePositiveInteger(page.limit, 'result_page.limit'),
-      BROWSER_SAFE_RESULT_ROW_LIMIT,
-    ),
+    limit,
     offset: requireNonNegativeInteger(page.offset, 'result_page.offset'),
   };
 }

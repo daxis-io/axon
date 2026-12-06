@@ -106,7 +106,10 @@ export type QueryRuntimeLimits = {
   max_scan_overfetch_bytes?: number;
 };
 
+export type QueryParameter = { type: 'date32' | 'utf8'; value: string };
+
 export type QueryRequest = {
+  parameters?: readonly QueryParameter[];
   table_uri: string;
   snapshot_version?: number;
   sql: string;
@@ -1137,8 +1140,22 @@ export type WireBrowserWorkerMessageEnvelope =
   | WireBrowserWorkerResponseEnvelope
   | BrowserWorkerEventEnvelope;
 
+// The row limit applied to a query result. Every query runs under one, so a caller has to read
+// `complete` before treating the rows as the whole answer.
+export type AxonResultRowLimit = {
+  limit: number;
+  offset: number;
+  // The request named no `result_page`, so the SDK applied its browser-safe default.
+  defaulted: boolean;
+  // True only when the worker reported fewer rows than `limit`: the result then holds every row
+  // of the query from `offset` on. False when the limit was reached, so more rows may exist, and
+  // when the worker reported no row count.
+  complete: boolean;
+};
+
 export type AxonQueryResult = BrowserWorkerSuccessEnvelope & {
   fallbackReason?: FallbackReason;
+  rowLimit: AxonResultRowLimit;
 };
 
 export type AxonRequestOptions = {
@@ -1154,6 +1171,7 @@ export type AxonQueryOptions = AxonQueryRequestOptions & {
   snapshotVersion?: number;
   preferredTarget?: ExecutionTarget;
   queryOptions?: QueryExecutionOptions;
+  parameters?: readonly QueryParameter[];
 };
 
 export type PlatformFeatures = {
@@ -1537,6 +1555,7 @@ export function createQueryRequest(
     table_uri: tableUri,
     sql,
     preferred_target: options.preferredTarget ?? PREFERRED_TARGET,
+    ...(options.parameters === undefined ? {} : { parameters: options.parameters }),
     options: {
       include_explain: false,
       collect_metrics: true,
@@ -1551,7 +1570,14 @@ export function createQueryRequest(
   return request;
 }
 
-function queryRequestWithBrowserSafeDefaults(request: QueryRequest): QueryRequest {
+type BrowserSafeQueryRequest = QueryRequest & {
+  options: QueryExecutionOptions & {
+    result_page: QueryResultPageRequest;
+    runtime_limits: QueryRuntimeLimits;
+  };
+};
+
+function queryRequestWithBrowserSafeDefaults(request: QueryRequest): BrowserSafeQueryRequest {
   const options: QueryExecutionOptions = {
     include_explain: false,
     collect_metrics: true,
@@ -1567,6 +1593,19 @@ function queryRequestWithBrowserSafeDefaults(request: QueryRequest): QueryReques
       result_page: resultPage,
       runtime_limits: runtimeLimits,
     },
+  };
+}
+
+function resultRowLimit(
+  page: QueryResultPageRequest,
+  defaulted: boolean,
+  preview: BrowserWorkerResultPreview | undefined,
+): AxonResultRowLimit {
+  return {
+    limit: page.limit,
+    offset: page.offset,
+    defaulted,
+    complete: preview !== undefined && preview.row_count < page.limit,
   };
 }
 
@@ -4321,13 +4360,37 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
     const requestId = options.requestId ?? this.requestId();
     const queryRequest =
       typeof request === 'string' ? this.queryRequestFromSql(name, request, options) : request;
+    if (typeof request !== 'string' && 'parameters' in options) {
+      throw new AxonWorkerError({
+        request_id: requestId,
+        error: {
+          code: 'invalid_request',
+          target: 'browser_wasm',
+          message: 'put parameters on the query request',
+        },
+      });
+    }
+    const { parameters } = queryRequest;
+    if (
+      parameters !== undefined &&
+      (!Array.isArray(parameters) ||
+        !parameters.every(
+          (p: QueryParameter | null) =>
+            p && (p.type === 'date32' || p.type === 'utf8') && typeof p.value === 'string',
+        ))
+    ) {
+      throw new AxonWorkerError({
+        request_id: requestId,
+        error: {
+          code: 'invalid_request',
+          target: 'browser_wasm',
+          message: 'invalid SQL parameter encoding',
+        },
+      });
+    }
+    const safeRequest = queryRequestWithBrowserSafeDefaults(queryRequest);
     const response = await this.send(
-      queryCommand(
-        requestId,
-        name,
-        queryRequestWithBrowserSafeDefaults(queryRequest),
-        options.delivery,
-      ),
+      queryCommand(requestId, name, safeRequest, options.delivery),
       'success',
     );
     if (!('success' in response)) {
@@ -4339,6 +4402,11 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
     return {
       ...success,
       fallbackReason: success.response.fallback_reason,
+      rowLimit: resultRowLimit(
+        safeRequest.options.result_page,
+        !queryRequest.options?.result_page,
+        success.preview,
+      ),
     };
   }
 
@@ -4427,6 +4495,7 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
       snapshotVersion: options.snapshotVersion ?? openedSnapshot?.snapshot_version,
       preferredTarget: options.preferredTarget,
       queryOptions: options.queryOptions,
+      parameters: options.parameters,
     });
   }
 

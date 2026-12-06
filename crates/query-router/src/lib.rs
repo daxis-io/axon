@@ -26,7 +26,10 @@ pub fn reroute_browser_failure(
     request: &QueryRequest,
     error: QueryError,
 ) -> Result<RouteDecision, QueryError> {
-    if request.preferred_target == ExecutionTarget::BrowserWasm && error.requires_fallback() {
+    if request.parameters.is_empty()
+        && request.preferred_target == ExecutionTarget::BrowserWasm
+        && error.requires_fallback()
+    {
         return Ok(RouteDecision {
             target: ExecutionTarget::Native,
             fallback_reason: error.fallback_reason,

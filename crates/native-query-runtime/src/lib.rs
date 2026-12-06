@@ -87,6 +87,7 @@ pub fn execute_query(request: QueryRequest) -> Result<NativeQueryResult, QueryEr
 async fn execute_query_async(request: QueryRequest) -> Result<NativeQueryResult, QueryError> {
     let operation_started_at = Instant::now();
 
+    request.require_unparameterized(runtime_target())?;
     if request.sql.trim().is_empty() {
         return Err(QueryError::new(
             QueryErrorCode::InvalidRequest,

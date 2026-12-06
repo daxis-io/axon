@@ -247,3 +247,7 @@ pub use self::__buffa::view::CancelRequestOwnedView;
 pub use self::__buffa::view::CancelResponseView;
 #[doc(inline)]
 pub use self::__buffa::view::CancelResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::QueryParameterView;
+#[doc(inline)]
+pub use self::__buffa::view::QueryParameterOwnedView;
