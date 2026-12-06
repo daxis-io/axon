@@ -752,7 +752,7 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         // The checks are complete: re-read the execution state immediately before the winner
         // CAS. If closing has begun, this call became eligible only after the decision, so it
         // takes the settled outcome; if it is still running, it races the task's fence as
-        // intended.
+        // intended. The deadline is checked only after this, inside the CAS step.
         let execution = self
             .registered(&identity.execution_id, &identity.stage_id)
             .await?;
@@ -1016,17 +1016,19 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
                 .await;
         }
         let seal = self.expected_seal(&execution, stage_id).await?;
-        // The commit point is the create below; the deadline is checked immediately before it.
-        self.deadline_gate(execution.deadline_at_ms)?;
-        // The complete seal is rebuilt: re-read the execution state immediately before the
-        // create. If closing has begun, this call became eligible only after the decision, so it
-        // takes the settled outcome; if it is still running, it races the closure tombstone.
+        // The complete seal is rebuilt: re-read the execution state and handle any closure
+        // first. If closing has begun, this call became eligible only after the decision, so it
+        // takes the settled outcome (whatever the clock says now); if it is still running, it
+        // races the closure tombstone.
         let execution = self.registered(execution_id, stage_id).await?;
         if let Some(closure) = execution.state.closure() {
             return self
                 .settled_stage(&execution, stage_id, &key, closure)
                 .await;
         }
+        // Only the Running path is gated on the clock, immediately before the create (the
+        // commit point).
+        self.deadline_gate(execution.deadline_at_ms)?;
         match self.create("stage seal", &key, &seal).await? {
             Ok(bytes) => Ok(object_ref(key, &bytes)),
             Err(existing) => {

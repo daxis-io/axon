@@ -187,6 +187,32 @@ impl<'s, S: CommitStore + ?Sized> SealedInput<'s, S> {
         partition: u32,
         authorized: &OutputRootV3,
     ) -> Result<Self, ConsumeError> {
+        Self::open_published_with(
+            store,
+            root,
+            execution_id,
+            plan_digest,
+            schema_fingerprint,
+            partition,
+            authorized,
+            ConsumerOptions::default(),
+        )
+        .await
+    }
+
+    /// [`SealedInput::open_published`] with configured options (for example a larger part
+    /// budget).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_published_with(
+        store: &'s S,
+        root: &OutputRootV3,
+        execution_id: &str,
+        plan_digest: &str,
+        schema_fingerprint: &str,
+        partition: u32,
+        authorized: &OutputRootV3,
+        options: ConsumerOptions,
+    ) -> Result<Self, ConsumeError> {
         if !authorized.contains(root) {
             return Err(ConsumeError::Unauthorized {
                 input: root.url(),
@@ -194,17 +220,13 @@ impl<'s, S: CommitStore + ?Sized> SealedInput<'s, S> {
             });
         }
         let key = root.execution_record(execution_id)?.object_key;
-        let stored = crate::store::get_retrying(
-            store,
-            &key,
-            ExecutionRecordV3::MAX_BYTES,
-            ConsumerOptions::default().retries,
-        )
-        .await?
-        .ok_or_else(|| ConsumeError::Missing {
-            what: "execution record",
-            key: key.clone(),
-        })?;
+        let stored =
+            crate::store::get_retrying(store, &key, ExecutionRecordV3::MAX_BYTES, options.retries)
+                .await?
+                .ok_or_else(|| ConsumeError::Missing {
+                    what: "execution record",
+                    key: key.clone(),
+                })?;
         let record: ExecutionRecordV3 = crate::doc::decode(&key, &stored.bytes)?;
         if record.execution_id != execution_id || record.plan_digest != plan_digest {
             return Err(ConsumeError::IdentityMismatch {
@@ -224,7 +246,15 @@ impl<'s, S: CommitStore + ?Sized> SealedInput<'s, S> {
             schema_fingerprint: schema_fingerprint.into(),
             seal,
         };
-        Self::open(store, &input, execution_id, plan_digest, authorized).await
+        Self::open_with(
+            store,
+            &input,
+            execution_id,
+            plan_digest,
+            authorized,
+            options,
+        )
+        .await
     }
 
     pub fn seal(&self) -> &StageSealV3 {

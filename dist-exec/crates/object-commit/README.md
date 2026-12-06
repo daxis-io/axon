@@ -51,7 +51,7 @@ The tech-lead decision is to use an explicit two-phase contract rather than one 
 
 1. **The terminal decision is atomic.** Publish, cancel and deadline expiry race on one CAS of `E` from `Running`, and exactly one wins. Publication is decided by its own CAS; it has no second phase.
 2. **While closing** (`Cancelled`/`DeadlineExceeded` with `fenced: false`, observable via `ExecutionStateV3::is_closing`):
-   - An accept or seal that **passed its checks before the decision** may still land, but it can never lead to publication: `publish` commits only from `Running`. "Passed its checks" is precise. An accept re-reads `E` after verifying the receipt, pages and parts, immediately before its winner CAS. A seal re-reads `E` after rebuilding the complete seal, immediately before its create. Only a call that still sees `Running` there may race the per-key fence. A call that sees closing at either read became eligible only after the decision and takes the settled outcome. So a seal whose last winner landed after the decision is never created.
+   - An accept or seal that **passed its checks before the decision** may still land, but it can never lead to publication: `publish` commits only from `Running`. "Passed its checks" is precise. An accept re-reads `E` after verifying the receipt, pages and parts, immediately before its winner CAS. A seal re-reads `E` after rebuilding the complete seal, immediately before its create. Only a call that still sees `Running` there may race the per-key fence. A call that sees closing at either read became eligible only after the decision and takes the settled outcome. The closure is handled **before** the deadline check, which applies only on the `Running` path. So a cancel decided before the deadline still settles the stage as `StageClosed(Cancelled)` even if the clock passes the deadline while the seal is being rebuilt. So a seal whose last winner landed after the decision is never created.
    - Every **later** call returns the decided outcome and helps close, never `ExecutionTerminal` now followed by a success later for the same task or stage. A request delivered during closing is classified only on the **settled** record: the task is closed first if still open. It never gets a fence verdict such as `StaleFence`, so an identical request always gets the same answer.
      - `accept` returns:
        - the existing winner (`newly_accepted: false`) if this invocation already won;
@@ -60,7 +60,7 @@ The tech-lead decision is to use an explicit two-phase contract rather than one 
      - `seal_stage` returns the stage's outcome: `Ok(seal)` if a seal landed, else it creates the closure tombstone and returns `StageClosed(closure)`.
    - `begin_attempt` and `publish` return `ExecutionTerminal`.
 3. **Once close returns `Ok`** (`fenced: true`, observable via `is_closed`), no accept, seal or publish commits.
-4. **Only a `Published` execution's seal is externally visible output.** Consumers and downstream stages must treat any stage of a non-`Running` execution as non-authoritative, even if it was sealed while closing. External results must be read through the execution record's `Published { stage_id, seal }`, the exact stage and seal reference. `SealedInput::open_published(store, root, execution, plan, schema, partition, authorized)` enforces this and returns `VerifyError::NotPublished` otherwise.
+4. **Only a `Published` execution's seal is externally visible output.** Consumers and downstream stages must treat any stage of a non-`Running` execution as non-authoritative, even if it was sealed while closing. External results must be read through the execution record's `Published { stage_id, seal }`, the exact stage and seal reference. `SealedInput::open_published(store, root, execution, plan, schema, partition, authorized)` enforces this and returns `VerifyError::NotPublished` otherwise. `open_published_with` does the same with `ConsumerOptions`, for example a larger part budget.
 
 The same "decided outcome" rule applies after publication. An open task or undecided stage of a `Published` execution is decided as closed (`ClosureV3::ExecutionPublished`) when an accept or seal reaches it. A repeated or interrupted `cancel`/`expire_deadline` resumes fencing from the record. A stage is registered only after every key it can ever need has been derived and validated: records, outcome, and the longest attempt keys of any valid invocation. So a registered stage is always closable.
 
@@ -185,7 +185,7 @@ An existing object is never replaced.
 
 - `lease_ms`;
 - `cas_rounds` and `retries`;
-- `instance_id`: **required** (`CoordinatorOptions::new(id)`), unique per process incarnation, for example `native::random_instance_id()` (16 bytes from the OS random number generator);
+- `instance_id`: **required** (`CoordinatorOptions::new(id)`), unique per process incarnation, for example `native::random_instance_id()`. That draws 16 bytes from the OS random number generator (`getrandom`). If the OS generator fails, it falls back to two 64-bit values from the standard library's OS-seeded hasher keys mixed with the process id and the wall clock: still random per process, but not a direct OS draw;
 - `clock_skew_ms`, the fail-closed margin at every deadline check;
 - `max_part_bytes`, the per-part read budget during acceptance. It defaults to `DEFAULT_MAX_PART_BYTES` (256 MiB), the same as the consumer's; raise both together, and the plan's `max_bytes` still caps it.
 
@@ -254,7 +254,8 @@ It preserves, and reports as `foreign`, unplanned tasks, nested roots, unknown t
   - a superseded receipt delivered during closing, or after another stage published, gets the settled outcome;
   - a seal that becomes complete only after the decision is not created, and an accept still verifying at the decision does not land;
   - concurrent identical publishes both succeed;
-  - published results are readable only through the execution record.
+  - published results are readable only through the execution record (a stage sealed while closing is never one);
+  - a seal or accept that completes its checks after the cancel decision and past the deadline settles as closed (cancelled), not `DeadlinePassed`.
 
   The five round-3 cases failed against `ddc7b04`. Six of the round-2 cases failed against `037f28a`. The paused-seal-lands-first case already held there and guards the contract. The superseded late grant was added after a mutation check: it fails when a failed retry clears the call's ambiguity, which is `037f28a`'s behaviour.
 - `tests/property.rs` runs 400 seeded random interleavings. Each has 1–3 tasks × 1–3 attempts × 1–3 concurrent invocations, duplicate deliveries, a superseder granting newer fences mid-flight, a garbage collector sweeping mid-flight with every lease expired, a racing publisher, and a cancel or deadline terminator. Random lost ACKs and failed requests are injected (~2,200 faults). A recorder logs every write in commit order. After each run the invariants are checked:
