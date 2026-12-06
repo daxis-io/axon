@@ -1,6 +1,10 @@
 # Shipping size of the registered Delta facade
 
-The #165 semantic facade with Axon's production build settings transfers **5,196,403 bytes** at Brotli quality 11. It clears the 6,291,456-byte module budget by **1,095,053 bytes** and saves **5,148,618 bytes** over the retained #165 artifact. The #171 proof worker ran the output of the app's Rust size profile and bindgen name removal directly. The deployed editor has its own runtime. [Parent qualification](../qualification/README.md)
+The selected #165 registered facade transfers **5,196,403 bytes** at Brotli quality 11. The original speed-optimized proof measured 10,345,021 compressed bytes at the same quality. The #171 proof worker at `e27767fa` ran both packages. The deployed editor uses a separate runtime. [Original proof measurement](../qualification/README.md#identity-and-size)
+
+**The 1,095,053 bytes of headroom apply only to this artifact and dependency graph.** The 6,291,456-byte gate passed for Kernel `ce6b798ab6de5e508a219f44e4a9a26b59a61f94`, delta-rs `fb524abf2c71227186560ea022fff78cc297c618`, DataFusion 54.0.0, semantic consumer Cargo.lock SHA-256 `66cbc63e0aa77cced2aa4b64c0b369ed402ec6c31bc632d48d648086669973f3`, and decoded WASM SHA-256 `3999516180e56df7266ab00bf5664bf6d302357da923e229d63718ccd61141b3`. Any change to Kernel, delta-rs, DataFusion, the resolved graph or the toolchain requires a fresh Brotli q11 measurement and fresh registered-corpus and worker/S3 checks in all three browsers.
+
+The proof matched the app's release `opt-level = "z"` and bindgen flags `--target web --typescript --remove-name-section`. It used rustc **1.91.1** and wasm-bindgen CLI **0.2.126**. Axon's app CI at the stack base pins rustc **1.95.0** and wasm-bindgen CLI **0.2.114**. [Release profile](../../../Cargo.toml) · [Bindgen invocation](../../../apps/axon-web/package.json) · [App CI toolchain](../../../.github/workflows/ci.yml)
 
 | Same semantic facade | Raw WASM bytes | Brotli q11 bytes | Against 6,291,456 |
 | --- | ---: | ---: | ---: |
@@ -10,13 +14,13 @@ The #165 semantic facade with Axon's production build settings transfers **5,196
 | **Rust `z`, remove names (production settings)** | **38,732,076** | **5,196,403** | **1,095,053 under** |
 | Rust `z`, remove names + Binaryen 129 `-Oz` | 31,459,493 | 5,158,312 | 1,133,144 under |
 
-Binaryen saved another 38,091 wire bytes on the size build and added 141,780 on the speed build. The selected package clears the gate using the production pipeline alone.
+Binaryen saved another 38,091 wire bytes on the size build and added 141,780 on the speed build. The selected package clears the gate before the Binaryen pass.
 
-The production-profile WASM SHA-256 is `3999516180e56df7266ab00bf5664bf6d302357da923e229d63718ccd61141b3`. Its Brotli SHA-256 is `345022594a60fbd4e3d0b10705225589825f15981a591da6c9331969a0963411`. The changed closure export names require the matching JS glue in the archive. WASM and glue digests for every row are in the [size receipt](sizes.json).
+The selected package’s Brotli SHA-256 is `345022594a60fbd4e3d0b10705225589825f15981a591da6c9331969a0963411`. The changed closure export names require the matching JS glue in the archive. WASM and glue digests for every row are in the [size receipt](sizes.json).
 
 ## Browser results
 
-Chromium 143.0.7499.4, Firefox 144.0.2 and WebKit 26.0 each reported 5,196,403 encoded and 38,732,076 decoded WASM body bytes on loopback. The page hashed and compiled the same response and passed that module to the #171 worker. The registered facade opened the requested Delta version and returned core's `DeltaScan` provider. [Facade entry](../src/browser.rs) · [Wire and Arrow receipts](receipts.tar.gz)
+Chromium 143.0.7499.4, Firefox 144.0.2 and WebKit 26.0 each reported 5,196,403 encoded and 38,732,076 decoded WASM body bytes on loopback during the 162 registered-corpus cases. The separate 57-observation worker/S3 run served the same decoded WASM uncompressed. In both runs each browser hashed and compiled the response and passed the module to the #171 worker. The registered facade opened the requested Delta version and returned core's `DeltaScan` provider. [Facade entry](../src/browser.rs) · [Wire and Arrow receipts](receipts.tar.gz)
 
 | Gate on the production-profile artifact | Observed in each browser |
 | --- | --- |
@@ -29,7 +33,7 @@ Both the retained release input and the semantic package kept their original dig
 
 ## Repeat the browser and size checks
 
-Run from the Axon worktree root with Python 3.11+, uv, Brotli CLI 1.2.0 and the three Playwright 1.57 browser binaries. The candidate archive contains the exact compressed module and its matching bindgen JavaScript. Use a new scratch directory for each run. The public S3 case requires network access.
+Run from the Axon worktree root with Git (including fixture commit `8d52f15`), tar, jq, Python 3.11+, uv, Brotli CLI 1.2.0 and the three Playwright 1.57.0 browser binaries. uv resolves Playwright 1.57.0 and PyArrow 22.0.0 from the runner scripts. The candidate archive contains the exact compressed module and its matching bindgen JavaScript. Use a new scratch directory for each run. The public S3 case requires network access.
 
 ```sh
 set -eu
@@ -54,10 +58,9 @@ PIN=$(jq -r '.z.sha256' "$S/sizes.json")
 uv run --python 3.11 "$P/qualification/runtime.py" --pkg "$OUT/pkg" \
   --expected-wasm-sha256 "$PIN" --hosted --out "$OUT/worker.jsonl"
 python3 "$S/check.py" z "$OUT/corpus" --worker "$OUT/worker.jsonl" --pkg "$OUT/pkg"
-test "$(wc -c < "$OUT/pkg/proof_bg.wasm.br")" -le 6291456
 ```
 
-All four transformed packages passed the same 162 registered cases and 57 worker/S3 observations per package. The receipt archive SHA-256 is `4e7a1a2743c228862801ecce75206147adf3724bc42d862278555b3b482a8535`. It can be checked offline with Python 3.11+. The checker compares every successful selection's Arrow stream to the #165 receipt, checks the raw rows, versions, schemas and data GETs, and matches the #171 worker and S3 observations by browser and case.
+All four transformed packages passed the same 162 registered cases and 57 worker/S3 observations per package. The receipt archive SHA-256 is `4e7a1a2743c228862801ecce75206147adf3724bc42d862278555b3b482a8535`. It can be checked offline with tar and Python 3.11+. The checker enforces the 6,291,456-byte cap for the selected `z` receipt and compares it with the observed encoded size. With `--pkg` it also checks the actual file size and hashes. The checker compares every successful selection's Arrow stream to the #165 receipt, checks the raw rows, versions, schemas and data GETs, and matches the #171 worker and S3 observations by browser and case.
 
 ```sh
 S=poc/roeap-browser/size
@@ -70,13 +73,13 @@ done
 
 ## Reproduce the transformations
 
-The retained #165 inputs used here are in the sibling proof worktree. On a new machine, the parent semantic build instructions produce the pinned consumer and dependencies. For byte-for-byte verification across machines use the candidate archive above. Rust and its dependencies can embed source paths. [Semantic build](../README.md)
+The paths below are local to the qualification host. Set `R` to a prepared #165 proof directory and `WASM_BINDGEN` to the 0.2.126 executable for your platform. The parent semantic build prepares the pinned consumer and dependency cache. The rebuild also needs Bash, Git, shasum, jq, Python 3.11+, Rust/Cargo 1.91.1 with the `wasm32-unknown-unknown` target, Binaryen 129, Brotli 1.2.0 and 20 GiB free at startup. Rust and its dependencies can embed checkout and cache paths. A build at different paths can produce different bytes with the same pins and flags. Use the archived package for exact-byte verification on another host, and qualify a rebuilt package under its own digest. [Semantic build](../README.md)
 
 ```sh
 set -eu
 S="$PWD/poc/roeap-browser/size"
-R=$(cd ../roeap-core-browser-proof/.proof && pwd)
-export WASM_BINDGEN="$R/wasm-bindgen-0.2.126-aarch64-apple-darwin/wasm-bindgen"
+R=${R:-$(cd ../roeap-core-browser-proof/.proof && pwd)}
+export WASM_BINDGEN="${WASM_BINDGEN:-$R/wasm-bindgen-0.2.126-aarch64-apple-darwin/wasm-bindgen}"
 mkdir -p .proof
 OUT=$(mktemp -d "$PWD/.proof/size-build.XXXXXX")
 RAW="$R/target/wasm32-unknown-unknown/release/roeap_browser_semantic.wasm"

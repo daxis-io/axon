@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+BROTLI_BUDGET_BYTES = 6_291_456
 
 
 def require(condition, context):
@@ -131,6 +132,11 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
     pin = json.loads((HERE / "sizes.json").read_text())[args.variant]
+    if args.variant == "z":
+        require(
+            pin["br_bytes"] <= BROTLI_BUDGET_BYTES,
+            f"selected z Brotli body is {pin['br_bytes']} bytes, budget {BROTLI_BUDGET_BYTES}",
+        )
     if args.pkg:
         for filename, digest in (
             ("proof_bg.wasm", "sha256"),
