@@ -636,6 +636,43 @@ Milestone 3 PR 6 adds a distributed total `ORDER BY`, top-k (`ORDER BY … LIMIT
 - **The batch size costs a first pass** over inputs with string or binary columns, as for joins.
 - **Spill I/O is DataFusion's.** Its spill merge may re-spill (multi-level merge), so spilled bytes can exceed the input several times; the quota bounds what is on disk at once.
 
+## Delta semantics: what kernel owns vs what Axon owns and why
+
+delta-kernel-rs (0.30.1, vendored with a wasm32 patch) is the authority on Delta semantics. Axon re-implements a piece only where the distributed, budgeted, range-read and wasm32 execution model rules kernel's code out today. Each such piece is tested against kernel, so a divergence fails CI. Kernel wins every disagreement.
+
+**Kernel owns** (the coordinator calls it; Axon adds no logic of its own):
+
+- Snapshot resolution, time travel by version, commit replay, classic/multipart/V2 checkpoints with sidecars and `_last_checkpoint`.
+- Protocol validation and read support: `TableConfiguration::ensure_operation_supported(Operation::Scan)` runs **first**. Axon's allowlist is only a further restriction.
+- The active file set, partition and statistics file skipping, the physical and logical read schemas, and the column mapping mode.
+- Each file's transform: the partition literals (parsed by kernel's `parse_scalar`) and the physical-to-logical renames.
+- Deletion vector descriptor validation (`DeletionVectorDescriptor::try_new`) and the DV location (`absolute_path`). Axon checks that its own reading of both agrees exactly.
+
+**Axon owns**, why, and what keeps it honest:
+
+| Axon-owned piece | Why not kernel | Differential / pinning test |
+|---|---|---|
+| Reader-feature allowlist and reader-version rules (`axon_scan_task::delta`), applied by the coordinator and by every leaf | Leaves implement a subset of what kernel reads (no type widening, variants, geospatial). A leaf cannot run kernel's check: the task carries no protocol, and kernel exposes the check only under `internal-api`, which the wasm32 leaf does not build. | `scan-task` `delta::tests`; coordinator `plan.rs` (`type-widening`: kernel reads, Axon refuses; `unknown-reader-feature`: kernel refuses) |
+| File row-count rule (`delta::check_file_rows`): `numRecords`, when present, equals the footer's physical rows (DV deletes included, per the Delta protocol); `0 <= cardinality <= rows` | Kernel never checks it. Axon tasks carry footer-derived row groups, and leaves rely on file-relative positions. | `kernel_diff_dv::dv_file_row_count_rule_is_the_same_at_planning_and_in_the_leaf` |
+| A second read of the DV descriptor columns of kernel's scan rows (coordinator `scan_files`) | `DvInfo` has no descriptor accessor in 0.30.1. The descriptor is validated by `try_new` and must equal kernel's `DvInfo` field by field (`DvInfo: From<descriptor> + PartialEq`). | `scan_files::tests`; `kernel_diff_dv` |
+| Locations and containment (`axon_scan_task::location`): original-spelling roots, once-decoded keys, `u`/`p` DV paths, R2 key boundary, symlink checks | Application policy: kernel's URL joining does not enforce root containment or the object-key contract. Kernel's `absolute_path` must resolve to the same object. | `tests::deletion_vector_paths_must_agree_with_kernel`; coordinator location tests; `kernel_diff_dv` (prefixed `u`, `p`) |
+| Footer reading, row-group packing, placement | `Scan::execute` reads whole files. Distributed tasks need row-group granularity and per-task byte budgets. | `kernel_diff_dv` (split masks reassemble); oracle tests |
+| Leaf Parquet I/O (ranged reads, push decoder, coalescing, budgets) | It runs on wasm32 with non-`Send` futures and ranged GETs. Kernel's default engine is native-only and reads files through its own handler. | every `kernel_diff_*` test (leaf output equals kernel's) |
+| DV loading and decoding (`scan-leaf` `dv.rs`) | Kernel's stored-DV read fetches the whole object synchronously. Axon does one exact ranged read and bounds positions, cardinality and deadline while it parses. | `scan-leaf` `dv_kernel_diff` (decoder vs `row_indexes`, kernel-written DVs); `kernel_diff_dv` (end to end) |
+| Applying DVs to split row ranges | Kernel's selection vector serves sequential whole-file reads. Axon tasks hold arbitrary row-group ranges of a file. | `kernel_diff_dv::split_deletion_vector_masks_reassemble_to_kernels_selection_vectors` |
+| Logical reconstruction: column-mapping resolution (strict id matching), schema evolution, the transform interpreter, literal materialization, the raw partition-value fallback | Kernel's Arrow expression evaluator does not build for the wasm32 leaf. | `kernel_diff_logical` (each case also without the transform) |
+| Residual filter evaluator | Kernel's evaluation handler is not available on wasm32, and kernel's file skipping is best effort. | `kernel_diff_filter` (kernel scan + exact DataFusion post-filter) |
+| Kernel JSON in the contract (`axon_scan_task::kernel_json`) | `serde_json::Value` holds neither 128-bit integers nor NaN. Decimal `bits` wider than 64 bits travel as digit strings. Non-finite partition literals are restored by the leaf from the raw partition value. Non-finite predicate literals are refused at planning. | `kernel_json::tests`; `kernel_diff_logical` (wide decimal, NaN/infinity partitions); `kernel_diff_filter` (wide-decimal and non-finite literals) |
+
+**Differences kept on purpose.** The leaf's filter also compares mixed integer/float and mixed-scale decimals, but kernel refuses those predicates while it builds the scan, so planning never reaches the leaf (`mixed_type_comparisons_are_refused_like_kernel`). `IN` follows SQL (NULL when nothing matches and the list holds NULL), as DataFusion does; kernel's own `In` evaluator is null-tolerant. A transform's required struct-patch entry must name a physical column even when an optional entry is present. This follows kernel's documented contract; kernel 0.30.1's evaluator counts all matched patches and would accept it.
+
+Run the differential suites:
+
+```sh
+cargo test -p axon-scan-leaf --lib dv_kernel_diff
+cargo test -p axon-dist-harness --test kernel_diff_dv --test kernel_diff_logical --test kernel_diff_filter
+```
+
 ## Known limits (M2)
 
 These are deliberate scope limits, each failing closed (an error, never a wrong result) unless noted:
@@ -643,6 +680,7 @@ These are deliberate scope limits, each failing closed (an error, never a wrong 
 - **Files outside the table root.** Absolute data files and `p` deletion vectors in another store (`PlanError::CrossStorePath`) or elsewhere in the same store (`PlanError::PathOutsideTableRoot`), as `SHALLOW CLONE` tables and imported files can have, are valid Delta but unsupported.
 - **Encoded `?` or `#` in the table root.** Root folder names containing `%3F` or `%23` are rejected by the location contract.
 - **Type widening.** Tables with the `typeWidening` or `typeWidening-preview` reader feature are refused at plan time and by leaves (`SUPPORTED_READER_FEATURES`).
+- **NaN or infinite predicate literals.** Kernel's predicate JSON writes NaN and infinity as `null`, so a residual filter with such a literal is refused at plan time (`PlanError::UnsupportedFeature`, feature `non-finite float literal`). Partition values of that kind are read correctly.
 - **Local filesystem tables are trusted dev/test targets.** Symlink containment is checked at plan time only, and the local file and local R2 modes are not an isolation boundary between tenants.
 - **Global `COUNT(DISTINCT)` uses one partition.** Without `GROUP BY` there is one group, so the whole distinct set lives in one reducer and is bounded by its `max_distinct_values`; a two-phase plan that partitions by the distinct value is future work.
 - **Integer `AVG` is exact.** Versions 1 and 2 and the remote reducers compute `AVG` over integers as a checked `Int64` sum divided by the count; DataFusion 56 accumulates it in `Float64`. Beyond 2^53 the two differ, and Axon's is the exact mean: `AVG` of `9007199254740993` and `-9007199254740992` is 0.5 in Axon and 0.0 in DataFusion. The oracle tests state this policy (`integer_avg_is_the_exact_sum_divided_by_the_count`).
