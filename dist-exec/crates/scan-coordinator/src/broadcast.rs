@@ -3,15 +3,17 @@
 //! [`plan_equijoin`] plans each input once as a scan, checks the key types (typed, whatever the
 //! route) and chooses the route ([`RouteChoice`]):
 //!
-//! - **Broadcast** when the smaller side (the *dimension*; or the requested build side) is
-//!   estimated to decode to at most [`BroadcastSpec::max_build_bytes`] **and** replicating it to
-//!   every probe task stays within [`BroadcastSpec::max_replicated_bytes`]
-//!   (`estimated build bytes × probe tasks`). The estimate is the build side's planned tasks'
-//!   projected uncompressed Parquet bytes.
+//! - **Broadcast** of the *dimension*: the smaller side that is estimated to decode to at most
+//!   [`BroadcastSpec::max_build_bytes`] **and** whose replication to every probe task stays
+//!   within [`BroadcastSpec::max_replicated_bytes`] (`estimated build bytes × the other side's
+//!   planned scan tasks`; no probe task replicates nothing). The estimate is the side's planned
+//!   tasks' projected uncompressed Parquet bytes. `JoinSpec::build_side` does not steer this
+//!   choice: it applies to the hash route and to a forced route.
 //! - **Hash** otherwise ([`crate::plan_join`], with skew controls at run time).
 //!
-//! [`JoinSpec::route`] can force either route (tests): a forced broadcast skips the estimate,
-//! and the run declines it with a typed `LimitExceeded` once the sealed build is measured.
+//! [`JoinSpec::route`] can force either route (tests): a forced broadcast (of `build_side`, else
+//! the smaller side) skips the estimate, and the run declines it with a typed `LimitExceeded`
+//! once the sealed build is measured.
 //!
 //! The broadcast route is two stages of one execution under one output root:
 //!
@@ -25,9 +27,9 @@
 //!   side that selects no files plans one known-empty join task the coordinator completes.
 //!
 //! The run admits the sealed build before any probe task starts: its manifest bytes (the
-//! decoded estimate) must be within `max_build_bytes` and, times the number of probe tasks,
-//! within `max_replicated_bytes`; otherwise it is a typed `LimitExceeded` and nothing is
-//! published. Each join task checks the decoded cap again, from the manifest before reading and
+//! decoded estimate) must be within the lower of `max_build_bytes` and the join tasks' own
+//! decoded cap and, times the number of probe tasks, within `max_replicated_bytes`; otherwise it
+//! is a typed `LimitExceeded` and nothing is published. Each join task checks the decoded cap again, from the manifest before reading and
 //! from the decoded batches while reading.
 use axon_scan_leaf::export::{join_output_schema, DEFAULT_PART_TARGET_BYTES_NATIVE};
 use axon_scan_task::v3::{
@@ -108,6 +110,17 @@ pub struct RouteChoice {
     pub reason: String,
 }
 
+/// One side considered as the broadcast build.
+#[derive(Debug, Clone, Copy)]
+struct Candidate {
+    side: JoinSideV3,
+    estimated: u64,
+    rows: u64,
+    probe_tasks: u64,
+    replicated: u64,
+    fits: bool,
+}
+
 /// A planned broadcast join.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BroadcastJoinPlan {
@@ -136,7 +149,9 @@ pub struct BroadcastJoinPlan {
     pub output_limits: SinkLimitsV3,
     /// Every join task's sink.
     pub join_sink: SinkSpecV3,
-    /// The run's admission of the sealed build.
+    /// The run's admission of the sealed build: the lower of the route's cap and the join
+    /// tasks' own decoded cap (`limits.max_build_bytes`), so no join that must decline is ever
+    /// fenced.
     pub max_build_bytes: u64,
     pub max_replicated_bytes: u64,
 }
@@ -365,54 +380,100 @@ pub async fn plan_equijoin(
             "broadcast caps must be positive".into(),
         ));
     }
-    let dimension = spec.build_side.unwrap_or_else(|| {
-        let (l, r) = (left_side.estimated_bytes(), right_side.estimated_bytes());
-        if (l, left_side.planned_rows()) <= (r, right_side.planned_rows()) {
-            JoinSideV3::Left
-        } else {
-            JoinSideV3::Right
+    // Each side as the broadcast build: its estimate and its replication to the other side's
+    // planned probe tasks (zero probe tasks replicate nothing), against both caps.
+    let candidate = |side: JoinSideV3| {
+        let (build, probe) = match side {
+            JoinSideV3::Left => (&left_side, &right_side),
+            JoinSideV3::Right => (&right_side, &left_side),
+        };
+        let estimated = build.estimated_bytes();
+        let probe_tasks = probe.plan.tasks.len() as u64;
+        let replicated = estimated.saturating_mul(probe_tasks);
+        Candidate {
+            side,
+            estimated,
+            rows: build.planned_rows(),
+            probe_tasks,
+            replicated,
+            fits: estimated <= b.max_build_bytes && replicated <= b.max_replicated_bytes,
         }
-    });
-    let (build, probe) = match dimension {
-        JoinSideV3::Left => (&left_side, &right_side),
-        JoinSideV3::Right => (&right_side, &left_side),
     };
-    let estimated = build.estimated_bytes();
-    let probe_tasks = probe.plan.tasks.len() as u64;
-    let replicated = estimated.saturating_mul(probe_tasks.max(1));
-    let fits = estimated <= b.max_build_bytes && replicated <= b.max_replicated_bytes;
-    let (route, forced, reason) = match spec.route {
+    let (left_candidate, right_candidate) =
+        (candidate(JoinSideV3::Left), candidate(JoinSideV3::Right));
+    let (smaller, larger) = if (left_candidate.estimated, left_candidate.rows)
+        <= (right_candidate.estimated, right_candidate.rows)
+    {
+        (left_candidate, right_candidate)
+    } else {
+        (right_candidate, left_candidate)
+    };
+    let describe = |c: &Candidate| {
+        format!(
+            "the {:?} side is estimated at {} bytes (cap {}), {} bytes replicated to {} probe \
+             tasks (cap {})",
+            c.side,
+            c.estimated,
+            b.max_build_bytes,
+            c.replicated,
+            c.probe_tasks,
+            b.max_replicated_bytes
+        )
+    };
+    let forced_side = |requested: Option<JoinSideV3>| match requested {
+        Some(JoinSideV3::Left) => left_candidate,
+        Some(JoinSideV3::Right) => right_candidate,
+        None => smaller,
+    };
+    // `build_side` applies to the hash route and to a forced route; the planner's own choice
+    // broadcasts the smaller side that fits both caps, whatever `build_side` says.
+    let (route, forced, dimension, reason) = match spec.route {
         crate::JoinRoute::Hash => (
             JoinRoute::Hash,
             true,
-            "the request forces the hash route".into(),
+            forced_side(spec.build_side),
+            "the request forces the hash route".to_string(),
         ),
         crate::JoinRoute::Broadcast => (
             JoinRoute::Broadcast,
             true,
+            forced_side(spec.build_side),
             "the request forces the broadcast route (the sealed build is admitted at run time)"
-                .into(),
+                .to_string(),
         ),
-        crate::JoinRoute::Auto if fits => (
-            JoinRoute::Broadcast,
-            false,
-            format!(
-                "the {dimension:?} side is estimated at {estimated} bytes (cap {}), {replicated} \
-                 bytes replicated to {probe_tasks} probe tasks (cap {})",
-                b.max_build_bytes, b.max_replicated_bytes
+        crate::JoinRoute::Auto => match [smaller, larger].into_iter().find(|c| c.fits) {
+            Some(eligible) => (
+                JoinRoute::Broadcast,
+                false,
+                eligible,
+                format!(
+                    "broadcasts the smaller eligible side: {}{}",
+                    describe(&eligible),
+                    if eligible.side == smaller.side {
+                        String::new()
+                    } else {
+                        format!(" (the smaller side does not fit: {})", describe(&smaller))
+                    }
+                ),
             ),
-        ),
-        crate::JoinRoute::Auto => (
-            JoinRoute::Hash,
-            false,
-            format!(
-                "falls back to the hash route: the {dimension:?} side is estimated at \
-                 {estimated} bytes (cap {}), {replicated} bytes replicated to {probe_tasks} \
-                 probe tasks (cap {})",
-                b.max_build_bytes, b.max_replicated_bytes
+            None => (
+                JoinRoute::Hash,
+                false,
+                smaller,
+                format!(
+                    "falls back to the hash route: no side fits both broadcast caps ({}; {})",
+                    describe(&smaller),
+                    describe(&larger)
+                ),
             ),
-        ),
+        },
     };
+    let Candidate {
+        side: dimension,
+        estimated,
+        probe_tasks,
+        ..
+    } = dimension;
     let choice = RouteChoice {
         route,
         forced,
@@ -557,15 +618,13 @@ fn broadcast_plan(
     digest_part(&mut digest, "spec", &json("join spec", &join_spec)?);
     digest_part(&mut digest, "limits", &json("broadcast limits", &limits)?);
     digest_part(&mut digest, "sink", &json("join sink", &join_sink)?);
+    let max_build_bytes = spec.broadcast.max_build_bytes.min(limits.max_build_bytes);
     digest_part(
         &mut digest,
         "admission",
         &json(
             "broadcast admission",
-            &(
-                spec.broadcast.max_build_bytes,
-                spec.broadcast.max_replicated_bytes,
-            ),
+            &(max_build_bytes, spec.broadcast.max_replicated_bytes),
         )?,
     );
     let plan = BroadcastJoinPlan {
@@ -586,7 +645,7 @@ fn broadcast_plan(
         exchange_limits: spec.exchange_limits.clone(),
         output_limits: spec.output_limits.clone(),
         join_sink,
-        max_build_bytes: spec.broadcast.max_build_bytes,
+        max_build_bytes,
         max_replicated_bytes: spec.broadcast.max_replicated_bytes,
     };
     // Every envelope must validate before anything is registered or dispatched.
