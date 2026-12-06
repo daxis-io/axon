@@ -33,6 +33,14 @@
 //!   (fail closed, until it is removed).
 //! - **At executor startup** ([`sweep_abandoned`]) every unlocked directory is reclaimed.
 //!
+//! **The root is dedicated to Axon** (an executor's `SCRATCH_DIR`; by default [`default_root`],
+//! `<OS temporary directory>/axon-scratch-<uid>`, mode 0700, owned by this user). Listing it
+//! streams its entries and retains only scratch candidates' names, within a budget (a task's:
+//! [`create_within`]); the root is never modified while it is read. A candidate that exists but
+//! cannot be opened (permission denied) blocks the quota like an unreadable one. Where the
+//! filesystem has no atomic no-replace rename, each rename falls back to check-then-rename (a
+//! directory created at the target name in between could be replaced or fail the rename).
+//!
 //! A staging directory is reclaimed only through its own lock: one without `axon.lock` (its
 //! attempt is starting, or died before taking its lock) is never removed, never counted and holds
 //! no spill (at most an empty lock file). Nothing is followed through a symbolic link: every
@@ -55,6 +63,48 @@ use std::sync::OnceLock;
 use axon_scan_task::v3::TaskIdentityV3;
 use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat};
 use rustix::io::Errno;
+
+/// The default scratch root: `<OS temporary directory>/axon-scratch-<uid>`, dedicated to Axon
+/// and to this user. Created mode `0700` if missing; it must be a real directory (not a symbolic
+/// link) owned by this process's uid, else an error (an executor refuses to start). Its mode is
+/// narrowed to `0700` if wider.
+pub fn default_root() -> std::io::Result<PathBuf> {
+    let uid = rustix::process::getuid().as_raw();
+    let root = std::env::temp_dir().join(format!("axon-scratch-{uid}"));
+    match rustix::fs::mkdir(&root, Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(e) => return Err(e.into()),
+    }
+    let dir = rustix::fs::open(
+        &root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        std::io::Error::new(
+            std::io::Error::from(e).kind(),
+            format!(
+                "the scratch root {} is not a directory (a symbolic link?): {e}",
+                root.display()
+            ),
+        )
+    })?;
+    let stat = rustix::fs::fstat(&dir)?;
+    if stat.st_uid != uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "the scratch root {} is owned by uid {}, not this process's uid {uid}",
+                root.display(),
+                stat.st_uid
+            ),
+        ));
+    }
+    if stat.st_mode & 0o077 != 0 {
+        rustix::fs::fchmod(&dir, Mode::RWXU)?;
+    }
+    Ok(root)
+}
 
 /// The name prefix of every final (spilling) scratch directory.
 pub const SCRATCH_PREFIX: &str = "axon-sort-";
@@ -198,17 +248,53 @@ fn rename_noreplace(dir: &OwnedFd, from: &CStr, to: &CStr) -> std::io::Result<()
     }
 }
 
-/// The entries of the directory `dir` (but `.` and `..`).
-fn entries(dir: impl AsFd) -> std::io::Result<Vec<CString>> {
-    let mut names = Vec::new();
+/// Calls `visit` with each entry name of the directory `dir` (but `.` and `..`) as it is read,
+/// retaining none of them; `visit` returns `false` to stop.
+fn for_each_entry(
+    dir: impl AsFd,
+    mut visit: impl FnMut(&CStr) -> std::io::Result<bool>,
+) -> std::io::Result<()> {
     for entry in Dir::read_from(dir)? {
         let entry = entry?;
         let name = entry.file_name();
-        if name != c"." && name != c".." {
-            names.push(name.to_owned());
+        if name != c"." && name != c".." && !visit(name)? {
+            break;
         }
     }
-    Ok(names)
+    Ok(())
+}
+
+/// Whether the directory `dir` has no entry (it stops at the first).
+fn is_empty(dir: &OwnedFd) -> std::io::Result<bool> {
+    let mut empty = true;
+    for_each_entry(dir, |_| {
+        empty = false;
+        Ok(false)
+    })?;
+    Ok(empty)
+}
+
+/// At most this many names are held while a directory's entries are removed.
+const REMOVE_BATCH: usize = 256;
+
+/// Removes the entries of the directory `dir` but those named in `keep`, in batches of at most
+/// [`REMOVE_BATCH`] names (each batch read afresh: a directory is never read while it shrinks).
+fn remove_children(dir: &OwnedFd, keep: &[&str]) -> std::io::Result<()> {
+    loop {
+        let mut batch = Vec::with_capacity(REMOVE_BATCH);
+        for_each_entry(dir, |name| {
+            if !keep.iter().any(|k| k.as_bytes() == name.to_bytes()) {
+                batch.push(name.to_owned());
+            }
+            Ok(batch.len() < REMOVE_BATCH)
+        })?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        for name in &batch {
+            remove_entry(dir, name)?;
+        }
+    }
 }
 
 /// Removes the entry `name` of `parent` and, for a directory, everything below it, never
@@ -221,9 +307,7 @@ fn remove_entry(parent: &OwnedFd, name: &CStr) -> std::io::Result<()> {
     };
     if FileType::from_raw_mode(stat.st_mode).is_dir() {
         let dir = open_dir_at(parent, name)?;
-        for child in entries(&dir)? {
-            remove_entry(&dir, &child)?;
-        }
+        remove_children(&dir, &[])?;
         drop(dir);
         rustix::fs::unlinkat(parent, name, AtFlags::REMOVEDIR)?;
     } else {
@@ -236,12 +320,7 @@ fn remove_entry(parent: &OwnedFd, name: &CStr) -> std::io::Result<()> {
 /// its owner marker and then its lock file **last**: a removal that fails partway leaves the
 /// directory's identity.
 fn remove_tree(dir: &OwnedFd) -> std::io::Result<()> {
-    for name in entries(dir)? {
-        let bytes = name.to_bytes();
-        if bytes != OWNER_FILE.as_bytes() && bytes != LOCK_FILE.as_bytes() {
-            remove_entry(dir, &name)?;
-        }
-    }
+    remove_children(dir, &[OWNER_FILE, LOCK_FILE])?;
     for last in [OWNER_FILE, LOCK_FILE] {
         match rustix::fs::unlinkat(dir, last, AtFlags::empty()) {
             Ok(()) | Err(Errno::NOENT) => {}
@@ -251,23 +330,24 @@ fn remove_tree(dir: &OwnedFd) -> std::io::Result<()> {
     Ok(())
 }
 
-/// The bytes of the regular files below the directory `dir` (symbolic links not followed), or
-/// an error when any part of it cannot be read.
+/// The bytes of the regular files below the directory `dir` (symbolic links not followed, no
+/// name retained), or an error when any part of it cannot be read.
 fn tree_bytes(dir: &OwnedFd) -> std::io::Result<u64> {
     let mut bytes = 0u64;
-    for name in entries(dir)? {
-        let stat = match stat_at(dir, &name) {
+    for_each_entry(dir, |name| {
+        let stat = match stat_at(dir, name) {
             Ok(stat) => stat,
-            Err(e) if not_found(&e) => continue,
+            Err(e) if not_found(&e) => return Ok(true),
             Err(e) => return Err(e),
         };
         let kind = FileType::from_raw_mode(stat.st_mode);
         if kind.is_dir() {
-            bytes = bytes.saturating_add(tree_bytes(&open_dir_at(dir, &name)?)?);
+            bytes = bytes.saturating_add(tree_bytes(&open_dir_at(dir, name)?)?);
         } else if kind.is_file() {
             bytes = bytes.saturating_add(size(&stat));
         }
-    }
+        Ok(true)
+    })?;
     Ok(bytes)
 }
 
@@ -374,6 +454,38 @@ fn kind_of(name: &CStr) -> Option<Kind> {
     .find_map(|(prefix, kind)| name.starts_with(prefix.as_bytes()).then_some(kind))
 }
 
+/// What one retained candidate name costs at most while the root is listed (its name's
+/// allocation and its slot in a growing list): charged against the listing's budget.
+const CANDIDATE_OVERHEAD: u64 = 128;
+/// The listing budget of [`create`] (callers with a task budget use [`create_within`]).
+pub const DEFAULT_LISTING_BYTES: u64 = 4 << 20;
+
+/// The root's scratch candidates by name (`axon-stage-`, `axon-sort-`, `axon-reclaim-`), its
+/// entries streamed and filtered as they are read: no other name is ever retained. Each kept
+/// name is charged its length plus [`CANDIDATE_OVERHEAD`]; beyond `max_bytes`, `None` (the
+/// caller fails closed). The root is only read here: candidates are opened and reclaimed
+/// afterwards, so no entry is renamed while the listing runs.
+fn candidate_names(
+    root: &OwnedFd,
+    max_bytes: u64,
+) -> std::io::Result<Option<Vec<(Kind, CString)>>> {
+    let mut names = Vec::new();
+    let mut charged = 0u64;
+    let mut within = true;
+    for_each_entry(root, |name| {
+        let Some(kind) = kind_of(name) else {
+            return Ok(true);
+        };
+        charged = charged.saturating_add(name.to_bytes().len() as u64 + CANDIDATE_OVERHEAD);
+        within = charged <= max_bytes;
+        if within {
+            names.push((kind, name.to_owned()));
+        }
+        Ok(within)
+    })?;
+    Ok(within.then_some(names))
+}
+
 /// One scratch directory under the root, opened (its descriptor pins its inode).
 struct Candidate {
     name: CString,
@@ -381,20 +493,27 @@ struct Candidate {
     dir: OwnedFd,
 }
 
-/// The real scratch directories directly under the root (a symbolic link, or any other entry,
-/// is never a candidate).
-fn candidates(root: &OwnedFd) -> std::io::Result<Vec<Candidate>> {
-    let mut found = Vec::new();
-    for name in entries(root)? {
-        let Some(kind) = kind_of(&name) else {
-            continue;
-        };
-        // Not a directory, a symbolic link, or gone meanwhile: not a candidate.
-        if let Ok(dir) = open_dir_at(root, &name) {
-            found.push(Candidate { name, kind, dir });
-        }
+/// What opening a candidate name found.
+enum Opened {
+    Dir(Candidate),
+    /// A symbolic link, another kind of entry, or gone meanwhile: not a candidate.
+    NotCandidate,
+    /// It exists but cannot be opened (permissions, or another error): neither its owner nor
+    /// its size can be established.
+    Inaccessible(std::io::Error),
+}
+
+fn open_candidate(root: &OwnedFd, kind: Kind, name: CString) -> Opened {
+    match rustix::fs::openat(
+        root,
+        name.as_c_str(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(dir) => Opened::Dir(Candidate { name, kind, dir }),
+        Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => Opened::NotCandidate,
+        Err(e) => Opened::Inaccessible(e.into()),
     }
-    Ok(found)
 }
 
 /// A directory's lock, as a reclaimer finds it.
@@ -486,7 +605,8 @@ pub struct SweepReport {
     /// Directories left alone: held by a live attempt, without a lock file, or replaced while
     /// they were claimed.
     pub live: usize,
-    /// Abandoned directories that could not be removed (where they are now, and why).
+    /// Abandoned directories that could not be removed, or directories that cannot be opened
+    /// (where they are now, and why).
     pub failed: Vec<(PathBuf, String)>,
 }
 
@@ -506,8 +626,18 @@ pub fn sweep_abandoned_pausing(root: &Path, pause: &dyn Fn(&Path)) -> std::io::R
         Err(e) if not_found(&e) => return Ok(report),
         Err(e) => return Err(e),
     };
-    for candidate in candidates(&root_fd)? {
-        let path = root.join(OsStr::from_bytes(candidate.name.to_bytes()));
+    // Startup (no task budget): every candidate name is listed.
+    let names = candidate_names(&root_fd, u64::MAX)?.unwrap_or_default();
+    for (kind, name) in names {
+        let path = root.join(OsStr::from_bytes(name.to_bytes()));
+        let candidate = match open_candidate(&root_fd, kind, name) {
+            Opened::Dir(candidate) => candidate,
+            Opened::NotCandidate => continue,
+            Opened::Inaccessible(e) => {
+                report.failed.push((path, format!("cannot be opened: {e}")));
+                continue;
+            }
+        };
         let Lock::Free(lock) = lock_of(&candidate.dir) else {
             report.live += 1;
             continue;
@@ -584,22 +714,34 @@ pub struct TaskScratch {
 
 /// Creates (and locks) the scratch directory of `identity` under `root`, after reclaiming the
 /// unlocked lower-fence directories of the same task and the unlocked directories whose
-/// identity cannot be read.
+/// identity cannot be read; the root's listing within [`DEFAULT_LISTING_BYTES`].
 pub fn create(root: &Path, identity: &TaskIdentityV3) -> std::io::Result<TaskScratch> {
-    create_pausing(root, identity, &|_| {})
+    create_within(root, identity, DEFAULT_LISTING_BYTES)
 }
 
-/// [`create`], running `pause` after the staging directory is created and before its lock is
-/// (tests inject races there).
+/// [`create`], retaining at most `max_listing_bytes` of candidate names while it lists the root
+/// (a task's budget): beyond it, the quota fails closed (`leftover_unknown`).
+pub fn create_within(
+    root: &Path,
+    identity: &TaskIdentityV3,
+    max_listing_bytes: u64,
+) -> std::io::Result<TaskScratch> {
+    create_pausing(root, identity, max_listing_bytes, &|_| {})
+}
+
+/// [`create_within`], running `pause` after the staging directory is created and before its
+/// lock is (tests inject races there).
 #[doc(hidden)]
 pub fn create_pausing(
     root: &Path,
     identity: &TaskIdentityV3,
+    max_listing_bytes: u64,
     pause: &dyn Fn(&Path),
 ) -> std::io::Result<TaskScratch> {
     std::fs::create_dir_all(root)?;
     let root_fd = open_root(root)?;
-    let (leftover_bytes, leftover_unknown) = leftovers(&root_fd, root, identity)?;
+    let (leftover_bytes, leftover_unknown) =
+        leftovers(&root_fd, root, identity, max_listing_bytes)?;
     let staging = unique_name(STAGING_PREFIX);
     rustix::fs::mkdirat(&root_fd, staging.as_c_str(), Mode::RWXU)?;
     let dir = open_dir_at(&root_fd, staging.as_c_str())?;
@@ -665,11 +807,33 @@ fn leftovers(
     root: &OwnedFd,
     root_path: &Path,
     identity: &TaskIdentityV3,
+    max_listing_bytes: u64,
 ) -> std::io::Result<(u64, Option<String>)> {
+    let Some(names) = candidate_names(root, max_listing_bytes)? else {
+        return Ok((
+            u64::MAX,
+            Some(format!(
+                "{}: listing its scratch directories needs more than {max_listing_bytes} bytes \
+                 (is SCRATCH_DIR dedicated to Axon?)",
+                root_path.display()
+            )),
+        ));
+    };
     let mut bytes = 0u64;
     let mut unknown = None;
-    for candidate in candidates(root)? {
-        let path = root_path.join(OsStr::from_bytes(candidate.name.to_bytes()));
+    for (kind, name) in names {
+        let path = root_path.join(OsStr::from_bytes(name.to_bytes()));
+        let candidate = match open_candidate(root, kind, name) {
+            Opened::Dir(candidate) => candidate,
+            Opened::NotCandidate => continue,
+            // Starting (or died before its lock): a staging directory holds no spill.
+            Opened::Inaccessible(_) if kind == Kind::Staging => continue,
+            // Neither its owner nor its size can be established: the quota fails closed.
+            Opened::Inaccessible(e) => {
+                unknown = Some(format!("{}: cannot be opened: {e}", path.display()));
+                break;
+            }
+        };
         let owner = ScratchOwner::read_at(&candidate.dir);
         let mine = match &owner {
             // Another task's, or a fence not below this one: not this attempt's to count.
@@ -696,7 +860,7 @@ fn leftovers(
         // identity cannot be read blocks the quota unless it holds nothing.
         match tree_bytes(&candidate.dir) {
             Ok(held) if mine => bytes = bytes.saturating_add(held),
-            Ok(0) if entries(&candidate.dir).is_ok_and(|e| e.is_empty()) => {}
+            Ok(0) if is_empty(&candidate.dir).unwrap_or(false) => {}
             Ok(held) => {
                 unknown = Some(format!(
                     "{}: its owner cannot be read and it holds {held} bytes",

@@ -45,8 +45,9 @@ pub struct Config {
     pub max_buffered_bytes: u64,
     pub max_body_bytes: usize,
     pub timeout: Duration,
-    /// Where sort, merge and window tasks create their per-task scratch (spill) directories
-    /// (`SCRATCH_DIR`; `None`: the OS temporary directory).
+    /// Where sort, merge and window tasks create their per-task scratch (spill) directories: a
+    /// directory dedicated to Axon (`SCRATCH_DIR`; `None`:
+    /// `axon_sort_task::scratch::default_root()`, `<OS temporary directory>/axon-scratch-<uid>`).
     pub scratch_root: Option<std::path::PathBuf>,
     /// Each sort or window task's scratch quota is at most this (`MAX_SCRATCH_BYTES`).
     pub max_scratch_bytes: Option<u64>,

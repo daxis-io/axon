@@ -20,7 +20,7 @@ tokio = { workspace = true, features = ["sync"] }
 
 [target.'cfg(unix)'.dependencies]
 # Scratch directories: flock liveness locks, and openat/O_NOFOLLOW walks and renames.
-rustix = { version = "1.1", features = ["fs"] }
+rustix = { version = "1.1", features = ["fs", "process"] }
 
 [dev-dependencies]
 axon-object-commit = { path = "../object-commit", features = ["native"] }

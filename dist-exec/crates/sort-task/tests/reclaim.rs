@@ -533,7 +533,9 @@ fn a_starting_attempt_is_never_reclaimed() {
     std::thread::scope(|scope| {
         let root_dir = root.as_path();
         let starting = scope.spawn(move || {
-            axon_sort_task::scratch::create_pausing(root_dir, &identity("starting", 1), &|dir| {
+            let starting = identity("starting", 1);
+            let budget = axon_sort_task::scratch::DEFAULT_LISTING_BYTES;
+            axon_sort_task::scratch::create_pausing(root_dir, &starting, budget, &|dir| {
                 paused_tx.send(dir.to_path_buf()).unwrap();
                 go_rx.recv().unwrap();
             })
@@ -751,4 +753,54 @@ async fn an_unreadable_leftover_fails_the_quota_closed() {
     }
     assert_eq!(remaining.len(), 1, "{remaining:?}");
     assert_eq!(marked, 1, "the leftover keeps its identity: {remaining:?}");
+}
+
+/// FU1: a final or reclaim directory that exists but cannot be opened (permission denied) is
+/// neither a symbolic link nor gone: its owner and size cannot be established, so it blocks
+/// every attempt's quota (`leftover_unknown`, as Q3) and a sweep reports it as failed. An
+/// inaccessible staging directory (starting, no spill) does not block. Once it can be opened
+/// again (empty, no lock file) it no longer blocks. cccf2d7 skipped it like a symbolic link.
+#[cfg(unix)]
+#[test]
+fn an_inaccessible_scratch_dir_blocks_the_quota() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("scratch");
+    std::fs::create_dir_all(&root).unwrap();
+    let staging = root.join(format!("{}closed", axon_sort_task::scratch::STAGING_PREFIX));
+    std::fs::create_dir(&staging).unwrap();
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let granted = axon_sort_task::scratch::create(&root, &identity("a", 1)).unwrap();
+    assert_eq!(
+        granted.leftover_unknown, None,
+        "a closed staging directory does not block"
+    );
+    drop(granted);
+    for prefix in [SCRATCH_PREFIX, axon_sort_task::scratch::RECLAIM_PREFIX] {
+        let closed = root.join(format!("{prefix}closed"));
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let refused = axon_sort_task::scratch::create(&root, &identity("b", 2));
+        let report = sweep_abandoned_scratch(&root);
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let refused = refused.unwrap();
+        let unknown = refused.leftover_unknown.clone().expect("blocked");
+        assert!(unknown.contains("cannot be opened"), "{unknown}");
+        assert_eq!(refused.leftover_bytes, u64::MAX);
+        drop(refused);
+        let report = report.unwrap();
+        assert!(
+            report
+                .failed
+                .iter()
+                .any(|(p, why)| p == &closed && why.contains("cannot be opened")),
+            "{report:?}"
+        );
+        // Accessible again (empty, no lock file): it no longer blocks.
+        let granted = axon_sort_task::scratch::create(&root, &identity("b", 3)).unwrap();
+        assert_eq!(granted.leftover_unknown, None);
+        drop(granted);
+        std::fs::remove_dir(&closed).unwrap();
+    }
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
