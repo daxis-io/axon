@@ -29,11 +29,14 @@ describe('CI coverage of the shipped browser bundle', () => {
   });
 
   it('requires asset verification and a real staged query before promotion', () => {
-    const smoke = deploy.indexOf('- name: Verify staged deployment');
-    const promote = deploy.indexOf('- name: Promote the exact staged deployment');
+    const smoke = deploy.search(/^ {6}- name: Verify staged deployment$/m);
+    const promote = deploy.search(
+      /^ {6}- name: Promote the exact staged deployment without rebuilding$/m,
+    );
     expect(smoke).toBeGreaterThanOrEqual(0);
+    expect(promote).toBeGreaterThanOrEqual(0);
     expect(promote).toBeGreaterThan(smoke);
-    const step = deploy.slice(smoke, promote);
+    const step = deploy.slice(smoke, deploy.indexOf('\n      - ', smoke));
     expect(step).toContain('verify-deployment.sh');
     expect(step).toContain(
       'PLAYWRIGHT_BASE_URL="$STAGED_URL" npm run test:browser:production-bundle',

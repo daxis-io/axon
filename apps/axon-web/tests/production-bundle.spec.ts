@@ -13,9 +13,9 @@ test('queries the bundled sample table through the built app under production he
   baseURL,
 }) => {
   const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
-  if (bypass) {
-    await authorizeDeploymentRequests(page.context(), baseURL!, bypass);
-  }
+  const assertAuthorizedRequests = bypass
+    ? await authorizeDeploymentRequests(page.context(), baseURL!, bypass)
+    : undefined;
   const pageErrors: string[] = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   const requests: Request[] = [];
@@ -50,4 +50,5 @@ test('queries the bundled sample table through the built app under production he
     return (await fetch('/assets/sandbox-query-child-worker-missing.js')).status;
   });
   expect(missingStatus).toBe(404);
+  assertAuthorizedRequests?.();
 });

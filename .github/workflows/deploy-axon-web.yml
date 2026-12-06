@@ -300,6 +300,40 @@ jobs:
           bash scripts/verify-deployment.sh "$STAGED_URL" ../../.vercel/output/static
           PLAYWRIGHT_BASE_URL="$STAGED_URL" npm run test:browser:production-bundle
 
+      - name: Verify staged public S3 query
+        if: inputs.environment == 'staged'
+        working-directory: apps/axon-web
+        env:
+          PLAYWRIGHT_BASE_URL: ${{ steps.stage.outputs.url }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+          QUALIFIED_COMMIT: ${{ inputs.qualified_commit }}
+          QUALIFIED_CI_RUN_ID: ${{ inputs.qualified_ci_run_id }}
+          AXON_LIVE_PUBLIC_S3_TABLE_URI: s3://axon-public-s3-fixture-452456948477/fixtures/s3-browser-perf/table
+          AXON_LIVE_PUBLIC_S3_REGION: us-east-2
+        run: |
+          if [[ ! "$PLAYWRIGHT_BASE_URL" =~ ^https://[a-zA-Z0-9.-]+\.vercel\.app$ ]]; then
+            echo "expected an immutable staged Vercel deployment URL" >&2
+            exit 1
+          fi
+          output=../../target/staged-production/public-s3-query
+          npm run test:browser:public-s3-live -- \
+            --project chromium --grep 'hosted public S3 checkpoint and range query$' \
+            --forbid-only --reporter=line --output "$output"
+          evidence=("$output"/*/hosted-public-s3-query-evidence.json)
+          if [[ ${#evidence[@]} -ne 1 || ! -s "${evidence[0]}" ]]; then
+            echo "expected evidence from exactly one passing hosted public S3 query" >&2
+            exit 1
+          fi
+
+      - name: Upload staged public S3 query evidence
+        if: inputs.environment == 'staged'
+        uses: actions/upload-artifact@v4
+        with:
+          name: axon-web-staged-public-s3-query
+          path: target/staged-production/public-s3-query/*/hosted-public-s3-query-evidence.json
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Promote the exact staged deployment without rebuilding
         if: inputs.environment == 'production'
         env:
