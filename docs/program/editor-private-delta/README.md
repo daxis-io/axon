@@ -201,6 +201,17 @@ For each available layer (`broker`, `storage`, `cdn`), return `{"requests":N,"re
 
 Receipts go in a fresh subdirectory beneath `.proof/editor-private/hosted/`, or `AXON_RECEIPTS`. Worker Resource Timing entries record transfer, encoded and decoded sizes and resource duration where exposed. A positive decoded size with zero transfer can show cache reuse. An all-zero size tuple cannot establish a cache hit. HTTP status, Brotli and recognized CDN cache headers are recorded when the browser exposes them. The pinned bindgen build exposes no separate compilation interval. Overall resource or Run duration cannot supply it.
 
+### Publish a sanitized three-engine summary
+
+From `apps/axon-web`, run the offline redactor on the private directory containing the three completed engine JSON files. Supply the commit used to launch the runner and the independently confirmed verification digest. Write the summary to a new file. The raw files remain private.
+
+```sh
+python3 tests/private-delta/summarize_hosted.py "$COMPLETED_RECEIPT_DIR" \
+  "$RUNNER_COMMIT" "$VERIFIED_RECEIPT_SHA256" > "$SUMMARY_JSON"
+```
+
+Each engine entry carries its source receipt digest. The `browser` section preserves that engine's IPC hashes, row counts, denial history, worker resource timings and visible HTTP status counts. `brokerCorrelated` carries the runner's checked renewal verdict and per-phase service counters. The anonymous-plan status comes from the runner's preflight. Missing status observations and unavailable counters remain null. The runner commit is operator-supplied. The redactor checks agreement on the application, fixture, broker and verification pins, and rejects an incomplete three-engine set before emitting JSON. Partial receipts remain private evidence of the interrupted trial.
+
 ### Validate the runner using the retained dist
 
 ```sh
@@ -216,7 +227,9 @@ On December 6, 2026 the signed-in production Connect → Run flow completed on t
 
 The committed runner was `a5ac72de2097ae950e694d57810caf40898e482d`. All three receipts bind the same clean application `f4b6516a33259a9b1806e24607df16cfaac8fbd6`, fixture `8d52f15dfd303e1dec500afc5fd4d3cc29d414e2` and broker `75ff17955763c40dce5ce3d92fa4ae0c933c2c03`. Each trial verified the 24 served build paths before project sign-in. Without the project session the broker returned 401.
 
-Each engine observed a successful first-generation data range, a typed `403 grant_expired` on a later range, one approved renewal and a 206 for the same object and byte interval on generation two. In a separate Run, the renewal returned 403 after expiry. The editor recorded one failure and published zero rows and zero IPC messages. The next authorized query recovered. The correlated renewal operations contained zero service failures. Reconnecting to v6 cleared the v7 rows.
+For each engine, the runner checked correlated broker operations for a successful first-generation data range, a typed `403 grant_expired` on a later range, and one approved renewal followed by a 206 for the same object and byte interval on generation two. In the separate denial case, the broker records showed a 403 renewal decision after expiry. All three runs passed the check for service failures in those renewal records. The private receipts retain the verdict and per-phase counters. They omit the underlying operation records, object keys and byte offsets.
+
+In each browser the denied Run produced one failed history entry, zero published rows and zero IPC messages. The next authorized query recovered, and reconnecting to v6 cleared the v7 rows. Each browser's same-origin `/v1/` response listener counted two HTTP 200s during approval, and one 200 and one 403 during denial. These are counts by phase. The listener does not attribute an individual response to a grant generation or byte range.
 
 | Independent PyArrow result | Rows | IPC bytes | SHA-256 |
 | --- | ---: | ---: | --- |
@@ -224,7 +237,7 @@ Each engine observed a successful first-generation data range, a typed `403 gran
 | v7 recovery | 1 | 456 | `2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12` |
 | v6 pinned | 1 | 712 | `2a5ee489b5ea297931c49f439c95e385c01819126d6f1e497b7b4ffbe71c3de9` |
 
-Service counts matched across engines. Each six-phase trial produced 60 broker requests (1,131 request-body bytes and 238,437 response-body bytes) and 62 S3 requests (zero request-body bytes and 251,830 response-body bytes). Storage counters come from the broker's S3 client. The per-phase counts, independent IPC schema controls, worker timings and original receipt digests are in the [sanitized receipt](./hosted-staging-75ff179.json), SHA-256 `4c57cda1ce524181eccb39c1e98a934db765fe2ea5f8830077358fa9e34bd9ae`.
+Service counts matched across engines. Each six-phase trial produced 60 broker requests (1,131 request-body bytes and 238,437 response-body bytes) and 62 upstream S3 requests with 251,830 response-body bytes. The storage request count and response-body bytes come from the broker's S3 client. Its read requests are bodyless by construction, so the adapter supplies zero for request-body bytes. The per-phase counts, independent IPC schema controls, worker timings and original receipt digests are in the [sanitized receipt](./hosted-staging-75ff179.json), SHA-256 `4c57cda1ce524181eccb39c1e98a934db765fe2ea5f8830077358fa9e34bd9ae`.
 
 | Worker module observation | Chromium | Firefox | WebKit |
 | --- | --- | --- | --- |
