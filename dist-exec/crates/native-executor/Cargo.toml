@@ -16,6 +16,10 @@ futures.workspace = true
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service", "server-graceful"] }
 
+[target.'cfg(unix)'.dependencies]
+# getrlimit(RLIMIT_NOFILE), to keep MAX_CONNECTIONS within the open-file limit.
+libc = "0.2"
+
 [dev-dependencies]
 axon-leaf-client = { path = "../leaf-client" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }

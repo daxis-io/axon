@@ -3,7 +3,10 @@ mod pure;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
-    use super::pure::{body_chunk_ok, body_length_ok, clamp, key, secret_eq, Config, Gate};
+    use super::pure::{
+        body_chunk_ok, body_length_ok, clamp, lease_remaining, read_header, secret_eq, Config,
+        Gate, Prefix, Rejection, SECRET_HEADER,
+    };
     use axon_scan_leaf::{Bytes, Clock, IoError, RangeFuture, RangeReader, TaskRejected};
     use axon_scan_task::{DecodeError, ScanTask};
     use futures::StreamExt;
@@ -14,13 +17,14 @@ mod worker_impl {
     thread_local! { static GATE: Rc<Gate> = Rc::new(Gate::default()); }
     struct R2Reader {
         bucket: Bucket,
-        prefix: String,
+        prefix: Prefix,
     }
     impl RangeReader for R2Reader {
         fn get_range<'a>(&'a self, location: &'a str, range: Range<u64>) -> RangeFuture<'a> {
             Box::pin(async move {
-                let key = key(&self.prefix, location)
-                    .ok_or_else(|| IoError::new("location outside TABLE_URI_PREFIX or invalid"))?;
+                let key = self.prefix.key(location).map_err(|e| {
+                    IoError::new(format!("location refused by TABLE_URI_PREFIX: {e}"))
+                })?;
                 let length = range
                     .end
                     .checked_sub(range.start)
@@ -56,8 +60,19 @@ mod worker_impl {
             js_sys::Date::now() as u64
         }
     }
-    fn error(status: u16, code: &str) -> Result<Response> {
-        Ok(Response::from_json(&serde_json::json!({"error": code}))?.with_status(status))
+    /// The response for a refused request: exactly `Rejection`'s status, body and headers.
+    fn reject(rejection: Rejection) -> Result<Response> {
+        let mut response =
+            Response::from_bytes(rejection.body().into_bytes())?.with_status(rejection.status);
+        let headers = response.headers_mut();
+        headers.set("Content-Type", "application/json")?;
+        for (name, value) in rejection.headers() {
+            headers.set(name, value)?;
+        }
+        Ok(response)
+    }
+    fn error(status: u16, code: &'static str) -> Result<Response> {
+        reject(Rejection::new(status, code))
     }
     fn method_not_allowed(allow: &str) -> Result<Response> {
         let mut response = error(405, "method_not_allowed")?;
@@ -84,9 +99,9 @@ mod worker_impl {
             Ok(s) if !s.to_string().is_empty() => s.to_string(),
             _ => return error(503, "secret_not_configured"),
         };
-        let supplied = match req.headers().get("x-leaf-shared-secret") {
+        let supplied = match read_header(SECRET_HEADER, req.headers().get(SECRET_HEADER)) {
             Ok(value) => value.unwrap_or_default(),
-            Err(_) => return error(400, "invalid_task_json"),
+            Err(rejection) => return reject(rejection),
         };
         if !secret_eq(secret.as_bytes(), supplied.as_bytes()) {
             return error(401, "unauthorized");
@@ -108,15 +123,11 @@ mod worker_impl {
         let expires_at = WallClock.now_ms().saturating_add(config.lease_ms);
         let _permit = match gate.acquire(config.concurrency, WallClock.now_ms(), config.lease_ms) {
             Some(p) => p,
-            None => {
-                let mut response = error(503, "busy")?;
-                response.headers_mut().set("Retry-After", "1")?;
-                return Ok(response);
-            }
+            None => return error(503, "busy"),
         };
-        let length = match req.headers().get("content-length") {
+        let length = match read_header("content-length", req.headers().get("content-length")) {
             Ok(v) => v,
-            Err(_) => return error(400, "invalid_task_json"),
+            Err(rejection) => return reject(rejection),
         };
         if !body_length_ok(length.as_deref(), MAX_BODY) {
             return error(413, "body_too_large");
@@ -148,10 +159,10 @@ mod worker_impl {
             }
             Err(_) => return error(400, "invalid_task_json"),
         };
-        let remaining = expires_at.saturating_sub(WallClock.now_ms());
-        if remaining == 0 {
-            return error(503, "lease_expired");
-        }
+        let remaining = match lease_remaining(expires_at, WallClock.now_ms()) {
+            Ok(remaining) => remaining,
+            Err(rejection) => return reject(rejection),
+        };
         task.set_deadline_ms(clamp(task.deadline_ms(), remaining));
         task.set_max_buffered_bytes(clamp(
             task.max_buffered_bytes(),

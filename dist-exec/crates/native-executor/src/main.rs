@@ -4,6 +4,71 @@ use axon_scan_leaf::ObjectStoreRangeReader;
 use object_store::aws::AmazonS3Builder;
 use std::{env, error::Error, sync::Arc, time::Duration};
 
+/// Descriptors kept free for everything but accepted connections: stdio, the listener, the
+/// runtime, and object-store reads (local files or S3 connections).
+const FD_HEADROOM: u64 = 64;
+
+/// The open-file limit leaves no descriptors for connections once [`FD_HEADROOM`] is reserved.
+#[derive(Debug, PartialEq, Eq)]
+struct NoConnectionCapacity {
+    open_files: u64,
+}
+impl std::fmt::Display for NoConnectionCapacity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the open-file limit (RLIMIT_NOFILE) of {} leaves no connections after the {} \
+             descriptors reserved for the listener, stdio and object-store reads; raise it \
+             (ulimit -n) above {}",
+            self.open_files, FD_HEADROOM, FD_HEADROOM
+        )
+    }
+}
+impl Error for NoConnectionCapacity {}
+
+/// `requested` connections, at most the open-file limit less [`FD_HEADROOM`], so accepting
+/// connections cannot exhaust the descriptors that scans need. A known limit that leaves no
+/// connection at all is an error, never a cap that eats into the reserve.
+fn connection_cap(
+    requested: usize,
+    open_files: Option<u64>,
+) -> Result<usize, NoConnectionCapacity> {
+    let Some(limit) = open_files else {
+        return Ok(requested);
+    };
+    match limit.saturating_sub(FD_HEADROOM) {
+        0 => Err(NoConnectionCapacity { open_files: limit }),
+        usable => Ok(requested.min(usize::try_from(usable).unwrap_or(usize::MAX))),
+    }
+}
+
+/// An `rlim_t` as `u64`: it is unsigned on Linux and macOS but `i64` on FreeBSD, where a
+/// negative value is not a usable limit.
+#[cfg(unix)]
+fn rlim_to_u64(value: impl TryInto<u64>) -> Option<u64> {
+    value.try_into().ok()
+}
+
+/// The soft `RLIMIT_NOFILE`, or `None` when it is unlimited or unknown.
+#[cfg(unix)]
+fn open_file_limit() -> Option<u64> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes one `rlimit` through a valid, exclusive pointer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0
+        || limit.rlim_cur == libc::RLIM_INFINITY
+    {
+        return None;
+    }
+    rlim_to_u64(limit.rlim_cur)
+}
+#[cfg(not(unix))]
+fn open_file_limit() -> Option<u64> {
+    None
+}
+
 fn setting<T: std::str::FromStr>(name: &str, default: T) -> Result<T, Box<dyn Error>> {
     match env::var(name) {
         Ok(s) => s.parse().map_err(|_| format!("invalid {name}").into()),
@@ -104,14 +169,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
     )
     .await
     .map_err(|_| "listener bind failed")?;
-    let max_connections: usize = setting("MAX_CONNECTIONS", 1024)?;
+    let requested_connections: usize = setting("MAX_CONNECTIONS", 1024)?;
     let header_timeout: u64 = setting("HEADER_TIMEOUT_MS", 10_000)?;
     let drain_timeout: u64 = setting(
         "SHUTDOWN_DRAIN_MS",
         config.timeout.as_millis().min(u64::MAX as u128) as u64,
     )?;
-    if max_connections == 0 || header_timeout == 0 || drain_timeout == 0 {
+    if requested_connections == 0 || header_timeout == 0 || drain_timeout == 0 {
         return Err("invalid connection limits".into());
+    }
+    let open_files = open_file_limit();
+    let max_connections =
+        connection_cap(requested_connections, open_files).map_err(|e| e.to_string())?;
+    if let Some(limit) = open_files.filter(|_| max_connections < requested_connections) {
+        eprintln!(
+            "MAX_CONNECTIONS {requested_connections} exceeds the open-file limit {limit} less \
+             {FD_HEADROOM} reserved descriptors; accepting at most {max_connections} connections"
+        );
     }
     let router = app(Arc::new(config));
     let log_scans = env::var("LEAF_LOG_LEVEL").is_ok_and(|v| v == "debug");
@@ -155,6 +229,40 @@ async fn shutdown() {
 mod server_tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn connections_stay_within_the_open_file_limit() {
+        assert_eq!(connection_cap(1024, None), Ok(1024));
+        assert_eq!(connection_cap(1024, Some(1 << 20)), Ok(1024));
+        assert_eq!(
+            connection_cap(1024, Some(256)),
+            Ok(256 - FD_HEADROOM as usize)
+        );
+        assert_eq!(connection_cap(1024, Some(1024 + FD_HEADROOM)), Ok(1024));
+        // The boundary: one descriptor above the reserve is one connection; at or below the
+        // reserve there is no capacity, and startup fails instead of eating into the reserve.
+        assert_eq!(connection_cap(1024, Some(FD_HEADROOM + 1)), Ok(1));
+        for limit in [FD_HEADROOM, FD_HEADROOM - 1, 0] {
+            assert_eq!(
+                connection_cap(1024, Some(limit)),
+                Err(NoConnectionCapacity { open_files: limit })
+            );
+        }
+        let message = connection_cap(1024, Some(FD_HEADROOM))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            message.contains("RLIMIT_NOFILE") && message.contains("64"),
+            "{message}"
+        );
+        #[cfg(unix)]
+        {
+            assert!(open_file_limit().is_none_or(|limit| limit > 0));
+            assert_eq!(rlim_to_u64(65u64), Some(65));
+            assert_eq!(rlim_to_u64(65i64), Some(65));
+            assert_eq!(rlim_to_u64(-1i64), None);
+        }
+    }
 
     #[tokio::test]
     async fn accept_error_does_not_stop_server() {

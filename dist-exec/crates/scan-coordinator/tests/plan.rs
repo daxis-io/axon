@@ -1786,3 +1786,224 @@ async fn alias_dot_segments_and_sibling_prefixes_are_rejected() {
         assert!(footer_reads.is_empty(), "{test}: {footer_reads:?}");
     }
 }
+
+/// Plans `s3://bucket/t/` from an in-memory store holding a one-commit log of `adds` and a copy
+/// of the small data file; returns the result and every object path either store read.
+async fn plan_s3_recorded(adds: Vec<Value>) -> (Result<ScanPlan, PlanError>, Vec<String>) {
+    use object_store::{memory::InMemory, path::Path, ObjectStoreExt};
+    let store = Arc::new(InMemory::new());
+    let mut actions = protocol_and_metadata("s3-spellings");
+    actions.extend(adds);
+    let log: Vec<String> = actions.iter().map(Value::to_string).collect();
+    let data = std::fs::read(format!("{}/{SMALL_FILE}", table_path(MULTI_RG))).unwrap();
+    for (key, bytes) in [
+        ("t/_delta_log/00000000000000000000.json", lines_bytes(&log)),
+        (&format!("t/{SMALL_FILE}")[..], data),
+    ] {
+        store.put(&Path::from(key), bytes.into()).await.unwrap();
+    }
+    let engine_store = Arc::new(RecordingStore::new(store.clone()));
+    let footer_store = Arc::new(RecordingStore::new(store));
+    let engine = Arc::new(DefaultEngineBuilder::new(engine_store.clone()).build());
+    let result = ScanCoordinator::new("s3://bucket/t/", engine, footer_store.clone())
+        .plan_scan(request(&["id"]))
+        .await;
+    let mut reads: Vec<String> = Vec::new();
+    for store in [&engine_store, &footer_store] {
+        reads.extend(store.gets.lock().unwrap().iter().map(|g| g.path.clone()));
+    }
+    (result, reads)
+}
+
+fn lines_bytes(lines: &[String]) -> Vec<u8> {
+    (lines.join("\n") + "\n").into_bytes()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn userinfo_port_host_case_and_dot_segments_are_refused_before_any_read() {
+    let size = small_file_size();
+    let dv = |path: &str| {
+        json!({"storageType": "p", "pathOrInlineDv": path,
+            "offset": 1, "sizeInBytes": 34, "cardinality": 1})
+    };
+    let cross_store = [
+        // Bucket (host) names compare exactly; only the scheme is case-insensitive.
+        format!("s3://BUCKET/t/{SMALL_FILE}"),
+        format!("s3://user@bucket/t/{SMALL_FILE}"),
+        format!("s3://user:secret@bucket/t/{SMALL_FILE}"),
+        format!("s3://bucket:443/t/{SMALL_FILE}"),
+    ];
+    let outside = [
+        // Dot segments are refused, never normalised, even when they land back inside the root.
+        format!("s3://bucket/t/sub/../{SMALL_FILE}"),
+        format!("s3://bucket/u/../t/{SMALL_FILE}"),
+        format!("s3://bucket/t/%2e%2e/t/{SMALL_FILE}"),
+        format!("s3://bucket/t/./{SMALL_FILE}"),
+    ];
+    for (path, cross) in cross_store
+        .iter()
+        .map(|p| (p, true))
+        .chain(outside.iter().map(|p| (p, false)))
+    {
+        for as_dv in [false, true] {
+            let add = if as_dv {
+                add_action(SMALL_FILE, size, None, Some(dv(path)))
+            } else {
+                add_action(path, size, None, None)
+            };
+            let (result, reads) = plan_s3_recorded(vec![add]).await;
+            let refused = match (&result, cross) {
+                (Err(PlanError::CrossStorePath { path, .. }), true) => path,
+                (Err(PlanError::PathOutsideTableRoot { path, .. }), false) => path,
+                _ => panic!("{path} (dv: {as_dv}): unexpected {result:?}"),
+            };
+            assert_eq!(refused, path, "dv: {as_dv}");
+            assert!(
+                reads.iter().all(|r| !r.ends_with(SMALL_FILE)),
+                "{path} (dv: {as_dv}): read before refusing: {reads:?}"
+            );
+        }
+    }
+
+    // An upper-case scheme is the same store and is emitted in canonical form.
+    let (result, reads) = plan_s3_recorded(vec![add_action(
+        &format!("S3://bucket/t/{SMALL_FILE}"),
+        size,
+        None,
+        None,
+    )])
+    .await;
+    let plan = result.unwrap();
+    assert_eq!(
+        plan.tasks[0].task.v1().files[0].path,
+        format!("s3://bucket/t/{SMALL_FILE}")
+    );
+    assert!(reads.iter().any(|r| r == &format!("t/{SMALL_FILE}")));
+    assert_contract_round_trip(&plan);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_columns_size_every_leaf_chunk_under_their_root() {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    for table in [
+        "table-with-columnmapping-mode-name",
+        "table-with-columnmapping-mode-id",
+    ] {
+        let plan = plan(table, request(&["nested_struct"])).await;
+        let mut expected = 0u64;
+        let mut leaves = 0usize;
+        for task in all_tasks(&plan) {
+            let physical = &task.physical_schema["fields"][0];
+            assert_eq!(task.physical_schema["fields"].as_array().unwrap().len(), 1);
+            for file in &task.files {
+                let path = format!("{}/{}", table_path(table), relative(&plan, &file.path));
+                let reader = SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap();
+                let schema = reader.metadata().file_metadata().schema_descr();
+                // The struct's root, by physical name or by field id as the table's mode says.
+                let root = schema
+                    .root_schema()
+                    .get_fields()
+                    .iter()
+                    .position(
+                        |f| match physical["metadata"]["parquet.field.id"].as_i64() {
+                            Some(id) => {
+                                f.get_basic_info().has_id()
+                                    && i64::from(f.get_basic_info().id()) == id
+                            }
+                            None => f.name() == physical["name"].as_str().unwrap(),
+                        },
+                    )
+                    .unwrap();
+                for rg in &file.row_groups {
+                    let row_group = reader.metadata().row_group(rg.index as usize);
+                    for (leaf, chunk) in row_group.columns().iter().enumerate() {
+                        if schema.get_column_root_idx(leaf) == root {
+                            expected += chunk.compressed_size() as u64;
+                            leaves += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(leaves > 1, "{table}: the struct has several leaves");
+        assert_eq!(plan.stats.projected_compressed_bytes, expected, "{table}");
+        let scalar = plan_scan(&table_path(table), request(&["IntegerType"]))
+            .await
+            .unwrap();
+        assert!(
+            expected > scalar.stats.projected_compressed_bytes,
+            "{table}: a struct is sized as all its leaves"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_p_deletion_vector_symlinked_outside_the_root_is_rejected() {
+    let base = temp_dir("symlink-p-dv-escape");
+    let table_url = |table: &std::path::Path| {
+        object_store::signer::Url::from_file_path(table.join(MULTI_RG_DV_FILE))
+            .unwrap()
+            .to_string()
+    };
+    let dv_url = table_url(&base.join("table"));
+    let dv = json!({"storageType": "p", "pathOrInlineDv": dv_url,
+        "offset": 1, "sizeInBytes": 42, "cardinality": 5});
+    let add = add_action(SMALL_FILE, small_file_size(), None, Some(dv));
+    let (table, outside) = local_symlink_layout("symlink-p-dv-escape", &[add]);
+    std::fs::copy(outside.join(SMALL_FILE), table.join(SMALL_FILE)).unwrap();
+    std::os::unix::fs::symlink(outside.join(MULTI_RG_DV_FILE), table.join(MULTI_RG_DV_FILE))
+        .unwrap();
+    let (result, _, footer_reads) = plan_with_hook(table.to_str().unwrap(), &["id"], None).await;
+    assert_symlink_escape(&result, MULTI_RG_DV_FILE);
+    assert!(footer_reads.is_empty(), "footer read: {footer_reads:?}");
+
+    // The same `p` vector as a regular file inside the root plans.
+    std::fs::remove_file(table.join(MULTI_RG_DV_FILE)).unwrap();
+    std::fs::copy(outside.join(MULTI_RG_DV_FILE), table.join(MULTI_RG_DV_FILE)).unwrap();
+    let (result, ..) = plan_with_hook(table.to_str().unwrap(), &["id"], None).await;
+    let plan = result.unwrap();
+    let file = &plan.tasks[0].task.v1().files[0];
+    assert_eq!(
+        file.deletion_vector.as_ref().unwrap().path_or_inline_dv,
+        dv_url
+    );
+    assert_contract_round_trip(&plan);
+}
+
+/// The local containment check leaves a missing file to the read that follows: it is reported
+/// as that read's failure, not as a symlink escape.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn local_missing_data_file_fails_at_its_read_not_as_an_escape() {
+    let add = add_action(SMALL_FILE, small_file_size(), None, None);
+    let (table, _) = local_symlink_layout("missing-local-file", &[add]);
+    assert!(!table.join(SMALL_FILE).exists());
+    let (result, _, footer_reads) = plan_with_hook(table.to_str().unwrap(), &["id"], None).await;
+    match &result {
+        Err(PlanError::ObjectStore { path, source }) => {
+            assert!(path.ends_with(SMALL_FILE), "{path}");
+            assert!(
+                matches!(source, object_store::Error::NotFound { .. }),
+                "{source:?}"
+            );
+        }
+        other => panic!("expected the footer read to fail with NotFound, got {other:?}"),
+    }
+    assert_eq!(footer_reads.len(), 1, "{footer_reads:?}");
+
+    // A dangling symlink (its target missing) is likewise the read's failure.
+    let outside_missing = table.parent().unwrap().join("outside/gone.parquet");
+    std::os::unix::fs::symlink(&outside_missing, table.join(SMALL_FILE)).unwrap();
+    let (result, ..) = plan_with_hook(table.to_str().unwrap(), &["id"], None).await;
+    assert!(
+        matches!(
+            &result,
+            Err(PlanError::ObjectStore {
+                source: object_store::Error::NotFound { .. },
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}

@@ -810,3 +810,325 @@ async fn client_queued_tasks_keep_their_scan_budget() {
     }
     server.abort();
 }
+
+/// An HTTP server whose `/scan` returns `result` (echoing the attempt); the first request waits
+/// for `release` after notifying `entered`. Every request's `deadline_ms` is recorded as it
+/// arrives. Returns its address, the recorded deadlines and its task.
+async fn held_scan_server(
+    result: axon_scan_task::LeafResultV1,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+) -> (
+    std::net::SocketAddr,
+    Arc<std::sync::Mutex<Vec<u64>>>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    use axum::{routing::post, Json, Router};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let held = Arc::new(AtomicBool::new(false));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let router = Router::new().route(
+        "/scan",
+        post(move |Json(request): Json<axon_scan_task::ScanTaskV1>| {
+            record.lock().unwrap().push(request.limits.deadline_ms);
+            let (entered, release, held) = (entered.clone(), release.clone(), held.clone());
+            let result = result.clone();
+            async move {
+                if !held.swap(true, Ordering::SeqCst) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Json(axon_scan_task::LeafResultV1 {
+                    attempt: request.attempt,
+                    ..result
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    (
+        addr,
+        seen,
+        tokio::spawn(axum::serve(listener, router).into_future()),
+    )
+}
+
+#[tokio::test]
+async fn client_resend_after_a_dead_endpoint_waits_on_the_scan_budget() {
+    use std::time::Duration;
+    let task = fixture();
+    let result = axon_scan_leaf::execute_task(
+        &task,
+        &axon_scan_leaf::ObjectStoreRangeReader::local(),
+        &axon_scan_leaf::SystemClock::default(),
+    )
+    .await
+    .unwrap();
+    let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = unused.local_addr().unwrap();
+    drop(unused);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (slow, _, server) = held_scan_server(result, entered.clone(), release.clone()).await;
+    // Round robin: the first call occupies the slow endpoint; the second starts at the dead
+    // one, fails to connect, and must wait for the slow endpoint longer than the slack.
+    let mut client = axon_leaf_client::LeafClient::new(
+        vec![format!("http://{slow}"), format!("http://{dead}")],
+        "secret".into(),
+        1,
+    )
+    .unwrap();
+    client.timeout_slack = Duration::from_millis(50);
+    let client = Arc::new(client);
+    let occupied = {
+        let (client, task) = (client.clone(), task.clone());
+        tokio::spawn(async move { client.execute(&task).await })
+    };
+    entered.notified().await;
+    let mut waiting = task.clone();
+    waiting.limits.deadline_ms = 10_000;
+    let waiting = axon_scan_task::ScanTask::V1(waiting);
+    let (second, ()) = tokio::join!(client.execute_with_attempts(&waiting), async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        release.notify_one();
+    });
+    let (result, attempts) = second.unwrap();
+    assert!(result.error().is_none());
+    let endpoints: Vec<&str> = attempts.iter().map(|a| a.endpoint.as_str()).collect();
+    assert_eq!(
+        endpoints,
+        [
+            format!("http://{dead}/scan").as_str(),
+            format!("http://{slow}/scan").as_str()
+        ]
+    );
+    assert!(occupied.await.unwrap().unwrap().outcome.is_ok());
+    server.abort();
+}
+
+#[tokio::test]
+async fn client_resends_when_a_connection_closes_without_a_response() {
+    use tokio::io::AsyncReadExt;
+    let task = fixture();
+    let result = axon_scan_leaf::execute_task(
+        &task,
+        &axon_scan_leaf::ObjectStoreRangeReader::local(),
+        &axon_scan_leaf::SystemClock::default(),
+    )
+    .await
+    .unwrap();
+    // As when a server closes an idle keep-alive connection just as a request is written: the
+    // request is read, and the connection closes with no response.
+    let closing = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closer = closing.local_addr().unwrap();
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = requests.clone();
+    let closer_task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = closing.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf).await;
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            drop(stream);
+        }
+    });
+    let release = Arc::new(tokio::sync::Notify::new());
+    release.notify_one();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let (good, _, server) = held_scan_server(result, entered, release).await;
+    let client = axon_leaf_client::LeafClient::new(
+        vec![format!("http://{closer}"), format!("http://{good}")],
+        "secret".into(),
+        1,
+    )
+    .unwrap();
+    let (result, attempts) = client
+        .execute_with_attempts(&axon_scan_task::ScanTask::V1(task))
+        .await
+        .unwrap();
+    assert!(result.error().is_none());
+    // The same attempt was resent once, on the other endpoint.
+    assert_eq!(result.attempt(), 0);
+    let endpoints: Vec<&str> = attempts.iter().map(|a| a.endpoint.as_str()).collect();
+    assert_eq!(
+        endpoints,
+        [
+            format!("http://{closer}/scan").as_str(),
+            format!("http://{good}/scan").as_str()
+        ]
+    );
+    assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 1);
+    closer_task.abort();
+    server.abort();
+}
+
+#[test]
+fn context_root_dockerignore_mirrors_the_dockerfile_ignore() {
+    let rules = |path: &str| -> Vec<String> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        std::fs::read_to_string(dir.join(path))
+            .unwrap_or_else(|e| panic!("{path}: {e}"))
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_owned)
+            .collect()
+    };
+    let per_dockerfile = rules("Dockerfile.dockerignore");
+    assert!(!per_dockerfile.is_empty());
+    assert_eq!(rules("../../.dockerignore"), per_dockerfile);
+}
+
+/// A `/scan` server that records every request's `deadline_ms` and answers with `result`.
+async fn deadline_recording_server(
+    result: axon_scan_task::LeafResultV1,
+) -> (
+    std::net::SocketAddr,
+    Arc<std::sync::Mutex<Vec<u64>>>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
+    use axum::{routing::post, Json, Router};
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let router = Router::new().route(
+        "/scan",
+        post(move |Json(task): Json<axon_scan_task::ScanTaskV1>| {
+            record.lock().unwrap().push(task.limits.deadline_ms);
+            let result = result.clone();
+            async move {
+                Json(axon_scan_task::LeafResultV1 {
+                    attempt: task.attempt,
+                    ..result
+                })
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    (
+        addr,
+        seen,
+        tokio::spawn(axum::serve(listener, router).into_future()),
+    )
+}
+
+#[tokio::test]
+async fn client_first_dispatch_sends_the_task_deadline_unchanged() {
+    use std::time::Duration;
+    let task = fixture();
+    let result = axon_scan_leaf::execute_task(
+        &task,
+        &axon_scan_leaf::ObjectStoreRangeReader::local(),
+        &axon_scan_leaf::SystemClock::default(),
+    )
+    .await
+    .unwrap();
+    let (addr, seen, server) = deadline_recording_server(result).await;
+    // An idle pool and no slack: taking a free slot costs none of the scan budget.
+    let mut client =
+        axon_leaf_client::LeafClient::new(vec![format!("http://{addr}")], "secret".into(), 1)
+            .unwrap();
+    client.timeout_slack = Duration::ZERO;
+    let mut t = task.clone();
+    t.limits.deadline_ms = 2_000;
+    assert!(client.execute(&t).await.unwrap().outcome.is_ok());
+    assert_eq!(*seen.lock().unwrap(), [2_000]);
+
+    // A 1 ms deadline is sent whole, never refused before sending. (The call itself has 1 ms
+    // in all, so it may time out before the answer arrives; it is repeated until the server
+    // has seen a request.)
+    t.limits.deadline_ms = 1;
+    seen.lock().unwrap().clear();
+    for _ in 0..50 {
+        let _ = client.execute(&t).await;
+        for _ in 0..20 {
+            if !seen.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if !seen.lock().unwrap().is_empty() {
+            break;
+        }
+    }
+    let seen = seen.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "a 1 ms task was never sent");
+    assert!(seen.iter().all(|ms| *ms == 1), "{seen:?}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn client_reduces_the_deadline_only_on_a_transport_resend() {
+    use std::time::{Duration, Instant};
+    const DEADLINE_MS: u64 = 10_000;
+    const HOLD: Duration = Duration::from_millis(600);
+    let task = fixture();
+    let result = axon_scan_leaf::execute_task(
+        &task,
+        &axon_scan_leaf::ObjectStoreRangeReader::local(),
+        &axon_scan_leaf::SystemClock::default(),
+    )
+    .await
+    .unwrap();
+    let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = unused.local_addr().unwrap();
+    drop(unused);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (slow, seen, server) = held_scan_server(result, entered.clone(), release.clone()).await;
+    // Round robin over [slow, dead], one slot each. The first call occupies the slow endpoint's
+    // slot until `HOLD` has passed; the second starts at the dead endpoint, fails to connect,
+    // backs off 100 ms, and its resend waits for that slot far beyond the 50 ms slack.
+    let mut client = axon_leaf_client::LeafClient::new(
+        vec![format!("http://{slow}"), format!("http://{dead}")],
+        "secret".into(),
+        1,
+    )
+    .unwrap();
+    client.timeout_slack = Duration::from_millis(50);
+    let mut t = task.clone();
+    t.limits.deadline_ms = DEADLINE_MS;
+    let client = Arc::new(client);
+    let occupying = {
+        let (client, task) = (client.clone(), t.clone());
+        tokio::spawn(async move { client.execute(&task).await })
+    };
+    entered.notified().await;
+    let started = Instant::now();
+    let waiting = axon_scan_task::ScanTask::V1(t.clone());
+    let (resent, ()) = tokio::join!(client.execute_with_attempts(&waiting), async {
+        tokio::time::sleep(HOLD).await;
+        release.notify_one();
+    });
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let (_, attempts) = resent.unwrap();
+    assert_eq!(attempts.len(), 2, "a transport failure, then the resend");
+    assert!(occupying.await.unwrap().unwrap().outcome.is_ok());
+    // Control: a call that starts at the (now idle) slow endpoint sends the deadline unchanged.
+    let (_, direct) = client
+        .execute_with_attempts(&axon_scan_task::ScanTask::V1(t))
+        .await
+        .unwrap();
+    assert_eq!(direct.len(), 1);
+
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.len(),
+        3,
+        "occupying call, resend, direct call: {seen:?}"
+    );
+    assert_eq!((seen[0], seen[2]), (DEADLINE_MS, DEADLINE_MS), "{seen:?}");
+    // The resend cannot be sent before the slot frees at `HOLD`, so the failed request, its
+    // backoff and the queue wait together take at least 600 ms, of which only the 50 ms slack
+    // is free: at most 9,450 ms are left. The failed request and the 100 ms backoff alone would
+    // leave about 9,900 ms, so this bound holds only if the queue wait was deducted.
+    let resend = seen[1];
+    assert!(resend <= 9_600, "the queue wait was not deducted: {seen:?}");
+    assert!(
+        resend + 1 >= DEADLINE_MS.saturating_sub(elapsed_ms),
+        "deducted more than the call's {elapsed_ms} ms: {seen:?}"
+    );
+    server.abort();
+}

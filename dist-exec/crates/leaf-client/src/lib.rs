@@ -168,19 +168,30 @@ impl LeafClient {
         let mut previous = None;
         let mut queue_slack = self.timeout_slack;
         let mut dispatched = task.clone();
+        // Whether the previous request failed in transport (no complete response).
+        let mut after_transport_failure = false;
         for resend in 0..=self.max_retries {
             // Remaining time excludes waits for a pool slot, including on retries.
-            let remaining_ms = remaining.as_millis() as u64;
+            let mut remaining_ms = remaining.as_millis() as u64;
             if remaining_ms == 0 {
                 return Err(ClientError::Deadline);
             }
+            // Pool waits spend slack, not the scan budget, except that a resend after a
+            // transport failure may also wait on the scan budget it did not use: otherwise one
+            // unreachable endpoint fails the call whenever the others are busy for longer than
+            // the slack (for example with slow tasks).
+            let wait_limit = if after_transport_failure {
+                queue_slack.saturating_add(remaining)
+            } else {
+                queue_slack
+            };
             let queued_at = Instant::now();
-            let (pool_permit, index, permit) = tokio::time::timeout(queue_slack, async {
+            let (pool_permit, index, permit) = tokio::time::timeout(wait_limit, async {
                 let pool_permit = self
                     .dispatch_slots
                     .acquire()
                     .await
-                    .map_err(|_| ClientError::InvalidConfig)?;
+                    .expect("dispatch semaphore is never closed");
                 let count = self.endpoints.len();
                 let first = previous.map_or_else(
                     || self.next.fetch_add(1, Ordering::Relaxed) % count,
@@ -204,14 +215,23 @@ impl LeafClient {
                             .gate
                             .acquire()
                             .await
-                            .map_err(|_| ClientError::InvalidConfig)?,
+                            .expect("endpoint semaphores are never closed"),
                     ),
                 };
-                Ok::<_, ClientError>((pool_permit, index, permit))
+                (pool_permit, index, permit)
             })
             .await
-            .map_err(|_| ClientError::Deadline)??;
-            queue_slack = queue_slack.saturating_sub(queued_at.elapsed());
+            .map_err(|_| ClientError::Deadline)?;
+            let waited = queued_at.elapsed();
+            if after_transport_failure && waited > queue_slack {
+                // This resend waited beyond the slack, on the scan budget.
+                remaining = remaining.saturating_sub(waited - queue_slack);
+                remaining_ms = remaining.as_millis() as u64;
+                if remaining_ms == 0 {
+                    return Err(ClientError::Deadline);
+                }
+            }
+            queue_slack = queue_slack.saturating_sub(waited);
             previous = Some(index);
             let endpoint = &self.endpoints[index];
 
@@ -229,6 +249,7 @@ impl LeafClient {
             });
             remaining = remaining.saturating_sub(wall);
 
+            after_transport_failure = matches!(response, Err(ClientError::Transport(_)));
             let retry_after = match response {
                 Ok((status, _, body)) if status.is_success() => {
                     return Ok((decode_result(task, &body)?, dispatches));

@@ -488,6 +488,7 @@ dependencies = [
  "futures",
  "hyper",
  "hyper-util",
+ "libc",
  "object_store",
  "reqwest",
  "serde_json",
@@ -549,7 +550,6 @@ dependencies = [
  "axon-scan-task",
  "futures",
  "js-sys",
- "serde_json",
  "subtle",
  "worker",
 ]

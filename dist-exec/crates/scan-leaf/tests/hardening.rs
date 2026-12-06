@@ -790,6 +790,45 @@ fn malformed_tasks_are_typed_errors() {
             }),
             LeafErrorKindV1::InvalidTask,
         ),
+        (
+            "negative DV cardinality",
+            Box::new(|t| {
+                t.files[0].deletion_vector = Some(DeletionVectorDescriptorV1 {
+                    storage_type: DvStorageTypeV1::Inline,
+                    path_or_inline_dv: String::new(),
+                    offset: None,
+                    size_in_bytes: 0,
+                    cardinality: -1,
+                })
+            }),
+            LeafErrorKindV1::InvalidTask,
+        ),
+        (
+            "negative DV offset",
+            Box::new(|t| {
+                t.files[0].deletion_vector = Some(DeletionVectorDescriptorV1 {
+                    storage_type: DvStorageTypeV1::Uuid,
+                    path_or_inline_dv: "vBn[lx{q8@P<9BNH/isA".into(),
+                    offset: Some(-1),
+                    size_in_bytes: 4,
+                    cardinality: 1,
+                })
+            }),
+            LeafErrorKindV1::InvalidTask,
+        ),
+        (
+            "inline DV with an offset",
+            Box::new(|t| {
+                t.files[0].deletion_vector = Some(DeletionVectorDescriptorV1 {
+                    storage_type: DvStorageTypeV1::Inline,
+                    path_or_inline_dv: String::new(),
+                    offset: Some(1),
+                    size_in_bytes: 0,
+                    cardinality: 0,
+                })
+            }),
+            LeafErrorKindV1::InvalidTask,
+        ),
     ];
     for (name, mutate, kind) in cases {
         let mut t = task.clone();
@@ -1877,4 +1916,86 @@ fn inline_dv_with_a_data_file_larger_than_the_budget() {
     t.limits.max_buffered_bytes = needed - 1;
     let e = err(&run(&t, &memory_reader(&dir))).clone();
     assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{}", e.message);
+}
+
+// ---- R9: a footer larger than the speculative suffix -----------------------------------------
+
+#[test]
+fn footer_larger_than_the_speculative_suffix_falls_back_to_one_exact_read() {
+    use parquet::file::metadata::KeyValue;
+    // A 96 KiB key-value entry makes the footer larger than the 64 KiB speculative suffix.
+    let dir = scratch_dir("big-footer");
+    let rows_n = 1_000i64;
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)])),
+        vec![Arc::new(Int64Array::from((0..rows_n).collect::<Vec<_>>()))],
+    )
+    .unwrap();
+    let props = WriterProperties::builder()
+        .set_key_value_metadata(Some(vec![KeyValue::new(
+            "pad".into(),
+            "x".repeat(96 * 1024),
+        )]))
+        .build();
+    let mut w = ArrowWriter::try_new(
+        fs::File::create(dir.join(PARQUET)).unwrap(),
+        batch.schema(),
+        Some(props),
+    )
+    .unwrap();
+    w.write(&batch).unwrap();
+    w.close().unwrap();
+    let file_bytes = fs::read(dir.join(PARQUET)).unwrap();
+    let size = file_bytes.len() as u64;
+    let n = file_bytes.len();
+    let footer_len = u64::from(u32::from_le_bytes(
+        file_bytes[n - 8..n - 4].try_into().unwrap(),
+    )) + 8;
+    let prefetch = axon_scan_leaf::FOOTER_PREFETCH;
+    assert!(footer_len > prefetch && footer_len < size, "{footer_len}");
+
+    let fields = vec![delta_field("id", "long", json!({}))];
+    let mut t = hand_task(
+        &dir,
+        ColumnMappingModeV1::None,
+        schema(fields.clone()),
+        schema(fields),
+        &["id"],
+    );
+    t.aggregate = Some(agg(
+        &[],
+        &[(AggFuncV1::CountStar, None), (AggFuncV1::Sum, Some("id"))],
+    ));
+    // The exact footer fits the budget, but not beside the speculative suffix: the suffix must
+    // be released before the exact read.
+    t.limits.max_buffered_bytes = footer_len;
+    let reader = memory_reader(&dir);
+    let result = run(&t, &reader);
+    assert_eq!(
+        groups(ok(&result))[0].states,
+        vec![
+            AggStateV1::Count(rows_n as u64),
+            AggStateV1::Sum(Some(ScalarV1::Int64((0..rows_n).sum())))
+        ]
+    );
+    assert!(result.metrics.peak_buffered_bytes <= footer_len);
+    let reads: Vec<_> = reader.requests().into_iter().map(|(_, r)| r).collect();
+    assert_eq!(
+        reads[..2],
+        [size - prefetch..size, size - footer_len..size],
+        "one speculative suffix, then one exact footer read: {reads:?}"
+    );
+    assert!(
+        reads[2..].iter().all(|r| r.end <= size - footer_len),
+        "no further footer reads: {reads:?}"
+    );
+
+    // A budget below the footer itself is refused before the exact read is fetched.
+    t.limits.max_buffered_bytes = footer_len - 1;
+    let reader = memory_reader(&dir);
+    let e = err(&run(&t, &reader)).clone();
+    assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{}", e.message);
+    let reads: Vec<_> = reader.requests().into_iter().map(|(_, r)| r).collect();
+    assert_eq!(reads.len(), 1, "only the speculative suffix: {reads:?}");
+    assert_eq!(reads[0], size - prefetch..size);
 }

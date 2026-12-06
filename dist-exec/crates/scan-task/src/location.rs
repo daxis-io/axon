@@ -176,7 +176,9 @@ impl TableRoot {
 
     /// Resolve a relative encoded path or an absolute URL strictly below this root.
     pub fn resolve_file(&self, path: &str) -> Result<ResolvedLocation, LocationError> {
-        let parts = if scheme_prefix(path).is_some() || path.contains("://") {
+        // A path with "://" but no valid scheme (`1x://a`, `a/b://c`) holds an empty segment, so
+        // the relative branch rejects it.
+        let parts = if scheme_prefix(path).is_some() {
             let (scheme, authority, path) = split_url(path)?;
             if !scheme.eq_ignore_ascii_case(&self.scheme) || authority != self.authority {
                 return Err(LocationError::CrossStore);
