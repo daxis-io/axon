@@ -5,7 +5,13 @@ use axon_native_executor::{app, Config};
 use axon_scan_coordinator::ScanRequest;
 use axon_scan_leaf::ObjectStoreRangeReader;
 use axon_scan_task::{AggFuncV2, AggSpecV2, PartialAggSpecV2, TaskLimitsV2};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::{
     net::TcpListener,
     sync::{oneshot, Notify},
@@ -24,6 +30,7 @@ fn uri() -> String {
 
 struct Server {
     url: String,
+    scans: Arc<AtomicUsize>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<()>,
 }
@@ -32,6 +39,19 @@ impl Server {
     async fn start(router: axum::Router) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let scans = Arc::new(AtomicUsize::new(0));
+        let router = router.layer(axum::middleware::from_fn({
+            let scans = scans.clone();
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let scans = scans.clone();
+                async move {
+                    if req.uri().path() == "/scan" {
+                        scans.fetch_add(1, Ordering::Relaxed);
+                    }
+                    next.run(req).await
+                }
+            }
+        }));
         let (stop, shutdown) = oneshot::channel();
         let task = tokio::spawn(async move {
             axum::serve(listener, router)
@@ -41,7 +61,12 @@ impl Server {
                 .await
                 .unwrap();
         });
-        Self { url, stop, task }
+        Self {
+            url,
+            scans,
+            stop,
+            task,
+        }
     }
 
     async fn stop(self) {
@@ -237,10 +262,16 @@ async fn native_placement_routes_only_to_native_and_requires_a_pool() {
             + metrics.endpoints[&second.scan_url()].tasks_served,
         4
     );
+    assert_eq!(
+        first.scans.swap(0, Ordering::Relaxed) + second.scans.swap(0, Ordering::Relaxed),
+        4
+    );
     assert!(matches!(
         run_query(&uri, request, options(&[&first, &second], None)).await,
         Err(HarnessError::MissingNativePool)
     ));
+    assert_eq!(first.scans.load(Ordering::Relaxed), 0);
+    assert_eq!(second.scans.load(Ordering::Relaxed), 0);
     first.stop().await;
     second.stop().await;
     native.stop().await;
@@ -325,4 +356,104 @@ async fn retryable_http_leaf_outcome_keeps_exactly_once_partition_reduction() {
     assert_eq!(metrics.exchange.slices, metrics.tasks);
     first.stop().await;
     second.stop().await;
+}
+
+#[tokio::test]
+async fn interrupted_http_response_retries_the_same_attempt() {
+    use axon_scan_task::ScanTask;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let uri = uri();
+    let surviving = Server::start(router(&uri).layer(axum::middleware::from_fn(
+        |req: axum::extract::Request, next: axum::middleware::Next| async move {
+            let (parts, body) = req.into_parts();
+            let bytes = axum::body::to_bytes(body, 1 << 20).await.unwrap();
+            let task = ScanTask::from_json(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            assert_eq!(task.attempt(), 0, "transport resend must keep the attempt");
+            next.run(axum::http::Request::from_parts(
+                parts,
+                axum::body::Body::from(bytes),
+            ))
+            .await
+        },
+    )))
+    .await;
+
+    // Drop one accepted connection per case. In the second case the status and some of the
+    // body arrive, but the Content-Length makes the missing bytes a transport error.
+    for prefix in [
+        b"".as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 128\r\n\r\n{",
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let failing = format!("http://{}", listener.local_addr().unwrap());
+        let crash = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            drop(listener);
+            let mut stream = BufReader::new(stream);
+            let mut line = String::new();
+            let mut length = None;
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = Some(value.trim().parse().unwrap());
+                    }
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            stream.read_exact(&mut body).await.unwrap();
+            let task = ScanTask::from_json(std::str::from_utf8(&body).unwrap()).unwrap();
+            assert_eq!(task.attempt(), 0);
+            stream.get_mut().write_all(prefix).await.unwrap();
+            stream.get_mut().shutdown().await.unwrap();
+        });
+
+        let leaf_pool = Arc::new(
+            LeafClient::new(
+                vec![failing.clone(), surviving.url.clone()],
+                SECRET.into(),
+                1,
+            )
+            .unwrap(),
+        );
+        let options = HarnessOptions {
+            executor: Executor::Http {
+                leaf_pool,
+                native_pool: None,
+            },
+            max_concurrency: 1,
+            max_retries: 0,
+            ..Default::default()
+        };
+        let mut request = request();
+        request.aggregate = Some(aggregate(AggFuncV2::Sum, false));
+        let (_, metrics) = compare(&uri, request, options).await;
+        crash.await.unwrap();
+        assert_eq!(
+            metrics.endpoints[&format!("{failing}/scan")].tasks_served,
+            0
+        );
+        assert_eq!(metrics.endpoints[&surviving.scan_url()].tasks_served, 5);
+        assert!(metrics.endpoints[&surviving.scan_url()].retries > 0);
+    }
+    surviving.stop().await;
+}
+
+#[tokio::test]
+async fn http_rejects_fail_first_fault_injection_before_dispatch() {
+    let uri = uri();
+    let leaf = Server::start(router(&uri)).await;
+    let mut options = options(&[&leaf], None);
+    options.fault_injection.fail_first.insert("task".into());
+    assert!(matches!(
+        run_query(&uri, request(), options).await,
+        Err(HarnessError::HttpFailFirst)
+    ));
+    assert_eq!(leaf.scans.load(Ordering::Relaxed), 0);
+    leaf.stop().await;
 }

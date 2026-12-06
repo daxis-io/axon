@@ -36,7 +36,7 @@ use std::{
 
 #[derive(Debug, Clone, Default)]
 pub struct FaultInjection {
-    /// Inject a failed first range read in the in-process executor.
+    /// Inject a failed first range read. Nonempty sets are rejected with the HTTP executor.
     pub fail_first: BTreeSet<String>,
     pub duplicate: BTreeSet<String>,
     pub duplicate_late: BTreeSet<String>,
@@ -158,6 +158,8 @@ pub enum HarnessError {
     Execution(String),
     #[error("plan requires native placement but no native HTTP pool is configured")]
     MissingNativePool,
+    #[error("fail_first range fault injection requires the in-process executor")]
+    HttpFailFirst,
     #[error(transparent)]
     Http(#[from] axon_leaf_client::ClientError),
     #[error(transparent)]
@@ -277,6 +279,11 @@ pub async fn run_query_with_store(
         return Err(HarnessError::Execution(
             "max_concurrency and reducer_concurrency must be positive".into(),
         ));
+    }
+    if matches!(options.executor, Executor::Http { .. })
+        && !options.fault_injection.fail_first.is_empty()
+    {
+        return Err(HarnessError::HttpFailFirst);
     }
     let engine = Arc::new(DefaultEngineBuilder::new(store.clone()).build());
     let coordinator = ScanCoordinator::new(table_uri, engine.clone(), store.clone());
@@ -547,10 +554,19 @@ fn accumulate(metrics: &mut Metrics, attempts: Vec<Attempt>) -> Result<(), Harne
         metrics.retries = metrics.retries.checked_add(retries).ok_or_else(overflow)?;
         for (request_index, request) in http.into_iter().enumerate() {
             let endpoint = metrics.endpoints.entry(request.endpoint).or_default();
-            endpoint.wall += request.wall;
-            endpoint.retries += u64::from(attempt_index > 0 || request_index > 0);
+            endpoint.wall = endpoint
+                .wall
+                .checked_add(request.wall)
+                .ok_or_else(overflow)?;
+            endpoint.retries = endpoint
+                .retries
+                .checked_add(u64::from(attempt_index > 0 || request_index > 0))
+                .ok_or_else(overflow)?;
             if request_index + 1 == request_count {
-                endpoint.tasks_served += u64::from(succeeded);
+                endpoint.tasks_served = endpoint
+                    .tasks_served
+                    .checked_add(u64::from(succeeded))
+                    .ok_or_else(overflow)?;
                 endpoint.bytes_fetched = endpoint
                     .bytes_fetched
                     .checked_add(m.bytes_fetched)
@@ -559,4 +575,59 @@ fn accumulate(metrics: &mut Metrics, attempts: Vec<Attempt>) -> Result<(), Harne
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoint_metrics_overflow_is_reported() {
+        let endpoint = "http://localhost/scan";
+        for saturated in [
+            EndpointMetrics {
+                wall: Duration::MAX,
+                ..Default::default()
+            },
+            EndpointMetrics {
+                retries: u64::MAX,
+                ..Default::default()
+            },
+            EndpointMetrics {
+                tasks_served: u64::MAX,
+                ..Default::default()
+            },
+            EndpointMetrics {
+                bytes_fetched: u64::MAX,
+                ..Default::default()
+            },
+        ] {
+            let mut metrics = Metrics {
+                endpoints: BTreeMap::from([(endpoint.into(), saturated)]),
+                ..Default::default()
+            };
+            let http = vec![
+                EndpointAttempt {
+                    endpoint: "http://other/scan".into(),
+                    wall: Duration::ZERO,
+                },
+                EndpointAttempt {
+                    endpoint: endpoint.into(),
+                    wall: Duration::from_millis(1),
+                },
+            ];
+            let leaf = LeafMetricsV1 {
+                rows_read: 0,
+                rows_after_dv: 0,
+                rows_after_filter: 0,
+                bytes_fetched: 1,
+                row_groups_read: 0,
+                peak_buffered_bytes: 0,
+            };
+            assert!(matches!(
+                accumulate(&mut metrics, vec![Attempt { leaf, http, succeeded: true }]),
+                Err(HarnessError::Execution(message)) if message == "metrics overflow"
+            ));
+        }
+    }
 }

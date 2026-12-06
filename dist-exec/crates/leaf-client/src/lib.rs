@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
-use tokio::sync::Semaphore;
+use tokio::{sync::Semaphore, time::Instant};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -87,6 +87,8 @@ impl LeafClient {
         Ok(Self {
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                // Count every resend against this client's retry limit.
+                .retry(reqwest::retry::never())
                 .build()?,
             endpoints: pool,
             capacity: Semaphore::new(capacity),
@@ -110,16 +112,17 @@ impl LeafClient {
             .map(|(result, _)| result)
     }
 
-    /// Returns the validated result and the HTTP dispatches in order, including resends.
+    /// Returns the validated result and HTTP dispatches, including resends. The call is
+    /// bounded by the task deadline plus timeout slack. Pool waits spend slack, not the scan
+    /// and retry budget.
     pub async fn execute_with_attempts(
         &self,
         task: &ScanTask,
     ) -> Result<(LeafResult, Vec<EndpointAttempt>), ClientError> {
         let budget = Duration::from_millis(task.deadline_ms());
-        let start = tokio::time::Instant::now();
         tokio::time::timeout(
             budget.saturating_add(self.timeout_slack),
-            self.execute_inner(task, start, budget),
+            self.execute_inner(task, budget),
         )
         .await
         .map_err(|_| ClientError::Deadline)?
@@ -128,8 +131,7 @@ impl LeafClient {
     async fn execute_inner(
         &self,
         task: &ScanTask,
-        start: tokio::time::Instant,
-        budget: Duration,
+        mut remaining: Duration,
     ) -> Result<(LeafResult, Vec<EndpointAttempt>), ClientError> {
         let max_output_bytes = match task {
             ScanTask::V1(t) => t.limits.max_output_bytes,
@@ -142,117 +144,141 @@ impl LeafClient {
             .clamp(1024 * 1024, 64 * 1024 * 1024) as usize;
         let mut dispatches = Vec::new();
         let mut previous = None;
+        let mut queue_slack = self.timeout_slack;
         let mut dispatched = task.clone();
-        for attempt in 0..=self.max_retries {
-            if attempt > 0 && start.elapsed() >= budget {
-                return Err(ClientError::Deadline);
-            }
-            let remaining = budget.saturating_sub(start.elapsed());
-            let pool_permit = tokio::time::timeout(remaining, self.capacity.acquire())
-                .await
-                .map_err(|_| ClientError::Deadline)?
-                .map_err(|_| ClientError::InvalidConfig)?;
-            let first = previous.map_or_else(
-                || self.next.fetch_add(1, Ordering::Relaxed) % self.endpoints.len(),
-                |index| (index + 1) % self.endpoints.len(),
-            );
-            let (index, endpoint, permit) = (0..self.endpoints.len())
-                .find_map(|offset| {
-                    let index = (first + offset) % self.endpoints.len();
-                    let endpoint = &self.endpoints[index];
-                    endpoint
-                        .gate
-                        .try_acquire()
-                        .ok()
-                        .map(|permit| (index, endpoint, permit))
-                })
-                .ok_or(ClientError::InvalidConfig)?;
-            previous = Some(index);
-            let remaining_ms = budget
-                .saturating_sub(start.elapsed())
-                .as_millis()
-                .min(u64::MAX as u128) as u64;
+        for resend in 0..=self.max_retries {
+            // Remaining time excludes waits for a pool slot, including on retries.
+            let remaining_ms = remaining.as_millis() as u64;
             if remaining_ms == 0 {
                 return Err(ClientError::Deadline);
             }
+            let queued_at = Instant::now();
+            let (pool_permit, index, permit) = tokio::time::timeout(queue_slack, async {
+                let pool_permit = self
+                    .capacity
+                    .acquire()
+                    .await
+                    .map_err(|_| ClientError::InvalidConfig)?;
+                let count = self.endpoints.len();
+                let first = previous.map_or_else(
+                    || self.next.fetch_add(1, Ordering::Relaxed) % count,
+                    |index| (index + 1) % count,
+                );
+                // A resend uses a different endpoint when the pool has one.
+                let choices = count - usize::from(previous.is_some() && count > 1);
+                let available = (0..choices).find_map(|offset| {
+                    let index = (first + offset) % count;
+                    self.endpoints[index]
+                        .gate
+                        .try_acquire()
+                        .ok()
+                        .map(|permit| (index, permit))
+                });
+                let (index, permit) = match available {
+                    Some(slot) => slot,
+                    None => (
+                        first,
+                        self.endpoints[first]
+                            .gate
+                            .acquire()
+                            .await
+                            .map_err(|_| ClientError::InvalidConfig)?,
+                    ),
+                };
+                Ok::<_, ClientError>((pool_permit, index, permit))
+            })
+            .await
+            .map_err(|_| ClientError::Deadline)??;
+            queue_slack = queue_slack.saturating_sub(queued_at.elapsed());
+            previous = Some(index);
+            let endpoint = &self.endpoints[index];
+
             dispatched.set_deadline_ms(remaining_ms);
-            let sent_at = tokio::time::Instant::now();
-            let dispatch = || EndpointAttempt {
-                endpoint: endpoint.url.clone(),
-                wall: sent_at.elapsed(),
-            };
+            let sent_at = Instant::now();
             let response = self
-                .http
-                .post(&endpoint.url)
-                .header("x-leaf-shared-secret", self.secret.clone())
-                .json(&dispatched)
-                .send()
+                .receive(endpoint, &dispatched, max_response_bytes)
                 .await;
-            let response = match response {
-                Ok(r) => r,
-                Err(e) if e.is_connect() && attempt < self.max_retries => {
-                    dispatches.push(dispatch());
-                    drop(permit);
-                    drop(pool_permit);
-                    let delay = Duration::from_millis(100 * (1 << attempt.min(5)))
-                        .min(budget.saturating_sub(start.elapsed()));
-                    if delay.is_zero() {
-                        return Err(ClientError::Deadline);
-                    }
-                    tokio::time::sleep(delay).await;
-                    continue;
-                }
-                Err(e) => return Err(e.into()),
-            };
-            let status = response.status();
-            let retry_after = response
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok());
-            if response
-                .content_length()
-                .is_some_and(|n| n > max_response_bytes as u64)
-            {
-                return Err(ClientError::ResponseTooLarge);
-            }
-            let mut body = Vec::new();
-            let mut stream = response.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk?;
-                if chunk.len() > max_response_bytes.saturating_sub(body.len()) {
-                    return Err(ClientError::ResponseTooLarge);
-                }
-                body.extend_from_slice(&chunk);
-            }
-            dispatches.push(dispatch());
+            let wall = sent_at.elapsed();
             drop(permit);
             drop(pool_permit);
-            if !status.is_success() {
-                let code = serde_json::from_slice::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| "invalid_error_response".into());
-                if status == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                    && code == "busy"
-                    && attempt < self.max_retries
-                {
-                    let remaining = budget.saturating_sub(start.elapsed());
-                    if remaining.is_zero() {
-                        return Err(ClientError::Deadline);
-                    }
-                    let delay = retry_delay(retry_after, attempt, remaining);
-                    tokio::time::sleep(delay).await;
-                    continue;
+            dispatches.push(EndpointAttempt {
+                endpoint: endpoint.url.clone(),
+                wall,
+            });
+            remaining = remaining.saturating_sub(wall);
+
+            let retry_after = match response {
+                Ok((status, _, body)) if status.is_success() => {
+                    return Ok((decode_result(task, &body)?, dispatches));
                 }
-                return Err(ClientError::Http {
-                    status: status.as_u16(),
-                    code,
-                });
+                Ok((status, retry_after, body)) => {
+                    let code = serde_json::from_slice::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "invalid_error_response".into());
+                    if status != reqwest::StatusCode::SERVICE_UNAVAILABLE
+                        || code != "busy"
+                        || resend == self.max_retries
+                    {
+                        return Err(ClientError::Http {
+                            status: status.as_u16(),
+                            code,
+                        });
+                    }
+                    retry_after
+                }
+                // No complete response arrived. The scan is read-only, and a resend
+                // preserves the contract attempt. Builder errors never dispatched a scan.
+                Err(ClientError::Transport(e)) if !e.is_builder() && resend < self.max_retries => {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if remaining.is_zero() {
+                return Err(ClientError::Deadline);
             }
-            return Ok((decode_result(task, &body)?, dispatches));
+            let backoff_at = Instant::now();
+            tokio::time::sleep(retry_delay(retry_after, resend, remaining)).await;
+            remaining = remaining.saturating_sub(backoff_at.elapsed());
         }
         unreachable!()
+    }
+
+    async fn receive(
+        &self,
+        endpoint: &Endpoint,
+        task: &ScanTask,
+        max_response_bytes: usize,
+    ) -> Result<(reqwest::StatusCode, Option<u64>, Vec<u8>), ClientError> {
+        let response = self
+            .http
+            .post(&endpoint.url)
+            .header("x-leaf-shared-secret", self.secret.clone())
+            .json(task)
+            .send()
+            .await?;
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if response
+            .content_length()
+            .is_some_and(|n| n > max_response_bytes as u64)
+        {
+            return Err(ClientError::ResponseTooLarge);
+        }
+        let mut body = Vec::new();
+        let mut stream = response.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if chunk.len() > max_response_bytes.saturating_sub(body.len()) {
+                return Err(ClientError::ResponseTooLarge);
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok((status, retry_after, body))
     }
 }
 

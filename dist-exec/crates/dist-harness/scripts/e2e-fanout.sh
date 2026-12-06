@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
 worker="$PWD/crates/scan-leaf-worker"
-for tool in worker-build wasm-bindgen; do
+for tool in worker-build wasm-bindgen python3 curl; do
     command -v "$tool" >/dev/null || { echo "error: $tool must be on PATH (see scan-leaf-worker/README.md)" >&2; exit 1; }
 done
 wrangler="$worker/node_modules/.bin/wrangler"
@@ -15,8 +15,8 @@ export LEAF_SHARED_SECRET=smoke-secret
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/axon-e2e-fanout.XXXXXX")
 pids=()
 cleanup() {
-    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
-    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
+    for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" 2>/dev/null || true; done
     rm -rf "$tmp"
 }
 trap cleanup EXIT
