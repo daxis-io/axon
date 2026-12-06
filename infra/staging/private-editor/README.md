@@ -209,7 +209,7 @@ Everything is serverless and idle-priced: about 45 KB in S3, DynamoDB on demand 
 
 `teardown.mjs` plans from verified ownership and is a dry run unless `--execute`:
 
-- **Vercel project:** removed only when it is the pinned project ID, every deployment carries this tool's purpose, and there are no aliases or domains.
+- **Vercel project:** removed only when it is the pinned project ID, every deployment carries this tool's purpose, and there are no aliases or custom domains. The project's own default `axon-private-editor-staging.vercel.app` domain goes with it. That domain exists from the first-deploy production promotion and serves nothing.
 - **Fixture objects:** deleted only when the bucket holds exactly the pinned fixture inventory.
 - **Stack:** deleted only when its name pattern, tags and status match. The stack template must also retain the OIDC provider.
 - **OIDC provider:** the team-scoped `oidc.vercel.com/daxis-tech` provider is **retained** by default (`DeletionPolicy: Retain`). It is deleted only with `--delete-oidc-provider`, and only when no IAM role other than this stack's broker role trusts it.

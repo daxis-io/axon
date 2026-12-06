@@ -37,8 +37,14 @@ export function teardownPlan({
   try {
     checkProject(project);
     const foreign = deployments.filter((d) => d.meta?.purpose !== PINNED.purpose);
+    // The project's own default vercel.app domains go with the project; anything else is foreign.
+    const own = new Set([
+      `${PINNED.projectName}.vercel.app`,
+      `${PINNED.projectName}-${PINNED.teamSlug}.vercel.app`,
+    ]);
     if (foreign.length) refusals.push('project has deployments not created by this tool');
-    else if (aliases.length || domains.length) refusals.push('project has aliases or domains');
+    else if (aliases.length || domains.some((d) => !own.has(d.name)))
+      refusals.push('project has aliases or custom domains');
     else
       actions.push({
         kind: 'remove-vercel-project',

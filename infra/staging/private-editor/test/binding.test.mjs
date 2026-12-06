@@ -226,6 +226,7 @@ test('teardown removes only proven-owned resources and retains the OIDC provider
   const refusal = (over) => teardownPlan({ ...base, ...over }).refusals;
   assert.notDeepEqual(refusal({ deployments: [{ id: 'x', meta: {} }] }), []);
   assert.notDeepEqual(refusal({ domains: [{ name: 'staging.example' }] }), []);
+  assert.deepEqual(refusal({ domains: [{ name: 'axon-private-editor-staging.vercel.app' }] }), []);
   assert.notDeepEqual(
     refusal({ objects: [...objects, { key: 'orders/extra', sizeBytes: 1, etag: '"e"' }] }),
     [],
