@@ -59,11 +59,11 @@ Identifiers are 1–128 bytes. They obey the location segment rules (no `/`, `\`
 **Tasks.** A `TaskEnvelopeV3` carries `identity`, an absolute `deadline_at_ms` and one `TaskKindV3`:
 
 - `ScanToObjects { scan: Box<ScanTaskV2>, sink }`. The scan's `query_id`, `task_id` and `attempt` must equal the identity's execution, task and fence. The output root may not overlap the table root. A Parquet export takes rows, not aggregate states. A partitioned aggregate needs the same hash partitioning in its sink.
-- `RunPartition { operator, inputs, output_partition, sink }`. It takes 1–64 sealed inputs, each with its seal at the derived key, none from its own stage, and no duplicate port, stage and partition. `OperatorSpecV3` has only `Noop` in this pull request; operators arrive with the reducers and joins.
+- `RunPartition { operator, inputs, output_partition, sink }`. It takes 1–64 sealed inputs, each with its seal at the derived key, none from its own stage, and no duplicate port, stage and partition. `OperatorSpecV3` is `Noop` (the envelope placeholder; its golden is unchanged) or `FinalAggregate { spec, partition, limits }` (see [remote partitioned reducers](#workload-3-over-object-storage-remote-partitioned-reducers)). Joins, sorts and windows arrive later.
 
 `SinkSpecV3` fixes the sink:
 
-- the output (`ParquetExport` or `ArrowIpcExchange`);
+- the output (`ParquetExport`, `ArrowIpcExchange` or `AggregateStateExchange`, whose parts use the `axon-agg-state-v1` codec);
 - an output root, parsed with the shared `location` rules. Executors accept it only inside their configured authorized root (`SinkSpecV3::authorize`), so a task can never name another bucket or prefix;
 - a versioned partitioning: `{ version: 1, scheme: Single | Columns { columns } | Hash { "axon-key-hash-v1", columns, num_partitions } }`;
 - the schema fingerprint;
@@ -90,7 +90,7 @@ Every stored document type has a byte ceiling (`MAX_*_BYTES_V3`). Writers refuse
 <root>/_control/<execution>/<stage>/<task>/_fence.json                 task fence record (CAS)
 <root>/<execution>/<stage>/<task>/<fence>/<invocation>/_receipt.json            completion receipt
 <root>/<execution>/<stage>/<task>/<fence>/<invocation>/_manifest/<page>.json    manifest page
-<root>/<execution>/<stage>/<task>/<fence>/<invocation>/<partition>/<sequence>.<parquet|arrows>
+<root>/<execution>/<stage>/<task>/<fence>/<invocation>/<partition>/<sequence>.<parquet|arrows|aggstate>
 ```
 
 **Commit protocol.** [`axon-object-commit`](crates/object-commit/README.md) implements exactly-once acceptance over two conditional writes: create-only and ETag compare-and-swap.
@@ -124,10 +124,9 @@ The crate README's "State machine and invariants" section is the normative descr
 
 **Later pull requests** add:
 
-- the Arrow IPC exchange and a versioned aggregate-state codec for remote partitioned reducers;
-- `RunPartition` operators (hash exchange and joins, broadcast, sort, top-k and windows on DataFusion 56);
-- dispatch of version 3 tasks to Workers and the native executor;
-- a per-partition index for manifest fan-in;
+- the Arrow IPC row exchange;
+- more `RunPartition` operators (hash exchange and joins, broadcast, sort, top-k and windows on DataFusion 56);
+- a per-partition index for manifest fan-in (today every reducer walks every receipt and page of its input stage, reading only its own partition's parts);
 - execution-level scratch expiry;
 - hosted R2 qualification.
 
@@ -184,6 +183,60 @@ Parts exceed the advisory target (33.96 MB for 32 MiB) but stay under the hard c
 Dictionary encoding is off. On parquet 60 a dictionary writer held 9.9 MB for 3.2 MB of encoded pages at 100k rows, with a 148 KB floor for three columns. Plain pages keep a writer's memory near its part's size, so the target bounds memory.
 
 The coordinator holds one receipt reference per task. In `coordinator_payload_stays_flat_as_output_grows`, 32× the rows and over 8× the bytes leave the largest result within 16 bytes (the digits of its totals). The qualify run's largest result is 579 bytes.
+
+## Workload 3 over object storage: remote partitioned reducers
+
+Milestone 3 PR 3 moves the version 2 partitioned final aggregation out of the harness process. Partial aggregate states travel through object storage (R2, S3) and one native reducer task per hash partition merges them. The coordinator never holds a group, a state or a row.
+
+```text
+ harness (coordinator)            stage 1 `partial` (Workers or native)              stage 2 `final` (native only)           output root
+ plan_reduce ─▶ two stage plans, one plan digest
+ start + register both stages ───────────────────────────────────────────────────────────────────────────────────────▶ _control/<exec>/…
+ per scan task: fence ─▶ ScanToObjects{scan, AggregateStateExchange sink}
+                          scan ▶ DV ▶ filter ▶ partial aggregate ▶ route by axon-key-hash-v1
+                          ▶ per partition: groups sorted ▶ axon-agg-state-v1 parts ────────────────────────────────▶ partial/<task>/<f>/<inv>/<p>/<seq>.aggstate
+ accept (ExchangePartInspector) ◀── receipt ref
+ seal `partial` (not published) ──────────────────────────────────────────────────────────────────────────────────────▶ _control/<exec>/partial/_seal.json
+ per partition p: fence ─▶ RunPartition{FinalAggregate{spec, p, limits}, input = partial seal / partition p}
+                                                     consumer: seal ▶ receipts ▶ pages ▶ parts of p only
+                                                     decode ▶ PartitionReducer merge (caps) ▶ finalize
+                                                     ▶ Parquet parts in output partition p ──────────────────────▶ final/reduce-p/<f>/<inv>/<p>/<seq>.parquet
+ accept ◀── receipt ref
+ seal + publish `final` ───────────────────────────────────────────────────────────────────────────────────────────────▶ _control/<exec>/final/_seal.json, Published
+ read_reduce: execution ▶ seal ▶ receipts ▶ pages ▶ parts (verified) ▶ rows
+```
+
+**Contract.** Additive to version 3; no version 1, version 2 or earlier version 3 bytes change, and new goldens pin the additions (`tests/contract_v3_reduce.rs`: `task-scan-to-objects-agg-state`, `task-run-partition-final-aggregate`, `agg-state-part.aggstate` and the spec fingerprint).
+
+- `OutputKindV3::AggregateStateExchange` writes `PartCodecV3::AggStateV1` parts (`.aggstate`). Only an aggregate `ScanToObjects` may use it, and its sink partitioning is the scan's own: `Hash { axon-key-hash-v1, group_by, P }` when the scan is partitioned, `Single` otherwise.
+- `AggStateSpecV3 { aggregate, input_fields }`: the partial aggregate and the Arrow type the leaf reads each input column as (group keys first, then aggregate inputs, each once). Its **fingerprint** is SHA-256 of the canonical JSON `{"codec":"axon-agg-state-v1","spec":…}`; it is the state stage's `schema_fingerprint`, so a reducer accepts only parts of its own aggregate over the same types.
+- **Codec `axon-agg-state-v1`** (`axon_scan_task::v3::agg_state`). A part is `\n`-terminated lines of canonical `serde_json`: a header `{"codec","schema_fingerprint","partition","num_partitions"}`, one `GroupStateV2` per line, and a trailer `{"groups":n}`. Groups are the version 2 states exactly: exact `COUNT(DISTINCT)` sets (canonical values sorted by their key encoding), DataFusion 56's `AVG` states (Decimal256(76, s) above precision 25), checked sums. Groups are strictly ascending by canonical key (so no group repeats in a part, and a retried task writes the same bytes), and each must hash to the part's partition. Decoding rejects any line that is not byte for byte the canonical encoding of what it decodes to, a group of another shape, partition or order, and a wrong trailer count, so a part has exactly one valid encoding. The manifest entry's `rows` is the group count and its SHA-256 is the per-part checksum. Acceptance inspects the header and trailer (fingerprint, partition, count); the reducer decodes every line.
+- `OperatorSpecV3::FinalAggregate { spec, partition, limits: { max_groups, max_distinct_values, max_part_bytes, max_buffered_bytes } }`. Validation binds every input to port 0, the reducer's partition and the spec's fingerprint; the output partition to the reducer's; and the sink to Parquet, hash-partitioned by the group keys (`Single` for a global aggregate).
+
+**Placement.** Stage 1 runs where the scan planned it (Workers for qualified scans, native for oversized row groups). Stage 2 runs only on native executors (Containers): the Worker never links the reducer and answers a `RunPartition` with a typed `UnsupportedFeature`; the harness sends reducers only to the native pool and refuses an HTTP run without one (`MissingNativePool`).
+
+**Leaf sink** (`axon_scan_leaf::export::agg_state`). The version 2 partial aggregation runs unchanged (same caps, same routing), then each partition's groups are sorted and encoded line by line. Each line is measured before it is encoded; every buffer growth, the upload's copies and the manifest page are reserved against `max_buffered_bytes` together with the aggregation state still held, before they are allocated. Parts close at the target (4 MiB Worker, 32 MiB native) and never exceed the export's hard ceiling (`min(2 × target, max_bytes, 256 MiB)`, at most the sink budget); a single group over it is `LimitExceeded`. The deadline is checked every 1,024 groups and before every part.
+
+**Reducer** ([`axon-reduce-task`](crates/reduce-task/README.md)). It opens its input with the object-commit consumer bound to its partition, so it reads every receipt and page of the sealed stage (one page at a time) but only its own partition's parts, each verified (size, SHA-256, identity) before use. It merges chunks of decoded groups into one `axon_scan_reducer::PartitionReducer`, the same merge, caps and atomic failure as version 2. Exactly once per input task: the seal names one winner per task (losing attempts and duplicates are never read), the cursor yields each of its parts once, and a ledger refuses a part key merged twice. Output is finalized rows as standalone **Parquet** parts, chosen so the published result reads back through the workload 4 readback and any Parquet reader; result rows are one per group, so transcoding is cheap. Arrow IPC stays for future row exchange.
+
+**Coordinator** (`axon_dist_harness::run_reduce`). It registers both stages before any attempt, drives stage 1 to one accepted winner per task (retries at new fences), **seals** stage 1, runs one reducer per partition from that seal, then seals and **publishes** stage 2. A failed or lost reducer reruns alone at a new fence from the same sealed inputs; stage 1 never reruns. Any non-retryable failure (a cap, an overflow, a corrupt input) cancels the execution, so nothing is published. It returns only `SealedReduce` (references) and `ReduceSummary` (per-stage counters and per-reducer metrics: input tasks, parts, bytes and groups, peak groups, distinct values and state bytes, output rows). `read_reduce` reads the published result through `read_export`. Fault injection: stage 1 duplicate invocations, duplicate deliveries and lost answers; stage 2 a reducer killed mid-run (in process: an output part written, no receipt), a lost reducer answer, duplicate reducer invocations and deliveries.
+
+**Oracle** (`crates/dist-harness/tests/reduce_oracle.rs`, DataFusion 56 over Kernel `Scan::execute`):
+
+| Case | Result |
+|---|---|
+| `GROUP BY k` (109,911 groups, DV table, 32 tasks) with `COUNT(*)`, `COUNT(DISTINCT v)`, `SUM(v)` at P = 8 and 64, with stage 1 and stage 2 duplicates and a lost answer | identical; every reducer within 10% of `G / P` (P = 8: 13,539–14,048 groups per reducer, ideal 13,739); every output row hashes to its part's partition |
+| per-reducer cap of 16,384 groups | P = 1: typed `LimitExceeded`, execution cancelled; P = 8: identical |
+| `COUNT(DISTINCT)` global and grouped over the Delta fixtures (DVs, split DV files, NULLs, column mapping name and id, string, binary, date, timestamp, decimal, double) at P = 1 and 8 | identical (a global aggregate uses one reducer) |
+| decimal `AVG`/`SUM` with `x decimal(36,2)` and `y decimal(26,2)` (Decimal256 states), grouped and global, P = 1 and 4, split and whole files | identical; `SUM(x)` past 38 digits is a typed `ArithmeticOverflow` from the reducer |
+| hot-group skew (one key with 30,000 distinct values) | identical, the hot reducer holds > 20× any other's distinct values; with a distinct cap between them only the hot reducer fails, typed, and nothing is published |
+| reducer 3 killed mid-run, reducer 5's answer lost | identical; only partitions 3 and 5 rerun (fence 2), stage 1 one fence per task; the killed attempt's part stays invisible |
+| empty input (every file pruned) | verified result: zero rows grouped, one `COUNT = 0` row global |
+| both stages over HTTP executors into one store | identical; reducers answered only by the native pool |
+
+`e2e-fanout.sh` workload **3R** runs the same high-cardinality aggregate through both local Workers and the native executor (stage 1) and the native executor (stage 2) over the shared local R2 bucket, with a lost reducer answer and a duplicate reducer delivery, and compares with Kernel + DataFusion (`oracle=identical`). It prints per-stage tasks, parts, bytes, attempts and wall time, and every reducer's inputs, peak state and output.
+
+**Limits.** A global aggregate is one group, so one reducer holds a global `COUNT(DISTINCT)` (as in version 2). A hot key's distinct set is not split; it is exact within the reducer's caps or a typed failure. Every reducer reads all of its input stage's receipts and manifest pages (manifest fan-in grows with tasks × pages); a per-partition index is later work.
 
 ## Known limits (M2)
 

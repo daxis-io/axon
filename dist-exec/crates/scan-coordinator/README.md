@@ -125,3 +125,11 @@ Every envelope and the stage plan are validated at planning: ids, partition colu
 
 The output schema and fingerprint come from `ScanPlan::template` (the table, schemas and residual filter every task shares). They are known even when the snapshot selects no files, as for an empty table or a predicate that prunes every file. Such a plan has no scan tasks and one known-empty task, `EmptyExportTask` (`empty`). The coordinator completes it with an empty receipt, so the export still seals and publishes a verified zero-row result.
 
+## Two-stage aggregation planning (contract version 3)
+
+`ScanCoordinator::plan_reduce(request, ReduceSpec)` plans an aggregate request as two stages of one execution under one output root (remote partitioned reducers). The scan is planned exactly as `plan_scan` plans it with `output_partitions = P` (the same snapshot, task ids and placement), and:
+
+- **Stage 1 (`partial`)**: one `ScanToObjects` envelope per task, each with an `AggregateStateExchange` sink: `Hash { axon-key-hash-v1, group_by, P }` (or `Single` for a global aggregate, which always has one partition), the aggregate-state fingerprint (`axon_scan_leaf::export::agg_state_spec` over the plan's template, so it exists even when nothing is read), a 4 MiB part target for Worker tasks and 32 MiB for native ones, and `ReduceSpec::partial_limits`. A snapshot that selects no files plans one known-empty task.
+- **Stage 2 (`final`)**: one `RunPartition` `FinalAggregate` task per partition (`reduce-<p>`, native placement, assigned output partition `p`), with a Parquet sink partitioned like stage 1 whose fingerprint is that of the finalized rows (`axon_reduce_task::output_schema`). Reducer caps default to the request's `max_groups` and `max_distinct_values` (the same per-reducer caps as version 2), a 64 MiB part read budget and a 256 MiB buffer.
+
+`ReducePlan::partial_envelope` and `final_envelope` build one invocation's envelope; a stage 2 envelope names stage 1's seal, so it is built once stage 1 is sealed. The plan digest covers both stages (every scan and sink, the spec and the reducer caps), never the seal. `partial_stage_plan` and `final_stage_plan` are the immutable stage plans. Every envelope and both stage plans are validated before the plan is returned.

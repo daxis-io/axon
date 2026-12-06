@@ -56,6 +56,20 @@ Any failure after the execution may have started cancels it, so a failed export 
 
 `examples/qualify.rs` workload 4 prints parts, rows, bytes, peak sink buffer, coordinator payload bytes and wall time for column (`bucket`) and hash (`key`) partitioning. `--export-memory-rows N` adds the part-memory measurement at the 4 MiB and 32 MiB targets.
 
+### Workload 3 over object storage: remote partitioned reducers
+
+`run_reduce(table_uri, request, ReduceSpec, ReduceOptions, table_store, output, authorized)` plans a two-stage aggregation (`ScanCoordinator::plan_reduce`) and runs it through the commit protocol in the `output` store. See the [workspace README](../../README.md#workload-3-over-object-storage-remote-partitioned-reducers) for the contract and codec.
+1. **Before starting.** Every sink root is checked (authorized, no reserved segment, no overlap with the table). An HTTP run needs a native pool (reducers are native only); a reducer kill fault is refused over HTTP (`HttpKill`).
+2. **Registration.** The execution and both stages (`partial`, `final`) are registered before any attempt.
+3. **Stage 1.** Every scan task runs as a `ScanToObjects` task with an aggregate-state sink on its placement (in process, or `LeafClient::execute_v3` to the pool its placement selects), with at most `max_concurrency` in flight. Receipts are accepted through `axon_scan_leaf::export::ExchangePartInspector`. `Io`/`Internal` and transient HTTP failures retry at a new fence. A snapshot that selects no files gets one known-empty task completed by the coordinator. The stage is then sealed, not published.
+4. **Stage 2.** One `RunPartition` `FinalAggregate` reducer per partition (`reducer_concurrency` in flight), always native, each reading only its partition of stage 1's seal. A failed or lost reducer reruns alone at a new fence from the same seal; stage 1 never reruns. The stage is sealed and published.
+
+Any failure after the execution may have started cancels it. The result is only a `SealedReduce` (the execution, plan digest, both stages, the aggregate-state spec, both fingerprints, the partitioning and both seal references) and a bounded `ReduceSummary`: per stage (`partial`, `final_stage`) tasks, placement, attempts, invocations, accepted, refused, dropped, redelivered, failed, retries, HTTP resends, sealed parts/rows/bytes, coordinator payload bytes, the largest result, sink and part peaks and wall time; per reducer its fences, the accepted fence, its endpoint and `ReduceMetrics` (input tasks, parts, bytes and groups, peak groups, distinct values and state bytes, peak buffer, output parts, rows and bytes); stage 1 receipts per endpoint. `read_reduce` reads the published result back through `read_export` (every document and part verified) and decodes it.
+
+`ReduceFaults`: stage 1 by task id (`duplicate_invocation`, `duplicate_delivery`, `lose_first_answer`); stage 2 by partition (`kill_reducer`, in process only: the first attempt writes an output part and dies before its receipt; `lose_first_reducer_answer`; `duplicate_reducer_invocation`; `duplicate_reducer_delivery`). `native_every` is a test-only stage 1 placement override.
+
+`tests/reduce_oracle.rs` compares with Kernel `Scan::execute` + DataFusion 56: 109,911 groups at P = 8 and 64 with faults in both stages (per-reducer groups within 10% of ideal, every output row in its partition, every sealed state merged exactly once); a 16,384-group reducer cap (typed `LimitExceeded` and a cancelled execution at P = 1, identical at P = 8); `COUNT(DISTINCT)` global and grouped over the Delta fixtures (DVs, split files, NULLs, column mapping); decimal `SUM`/`AVG` with Decimal256 states and a typed `SUM` overflow; hot-group skew (exact, or a typed `DistinctLimit` on the hot reducer only with nothing published); a killed and a lost reducer rerun alone at fence 2; empty input; a leaf refusing a reducer; both stages over HTTP executors into one store.
+
 ### Local HTTP fan-out
 
 With the [Worker toolchain](../scan-leaf-worker/README.md) on `PATH`, run from `dist-exec/`:
@@ -84,6 +98,8 @@ Two `wrangler dev` sessions never share local storage, so this one session is wh
 - `export-part-memory` exports the high-entropy table in 4 MiB parts on the Workers and reports WASM memory.
 
 Both read every part back from the shared bucket and compare with Kernel + DataFusion (`oracle=identical`).
+
+**Workload 3R.** `remote-reducers` runs the eight-partition high-cardinality aggregate as two stages through the shared bucket: stage 1 on both Workers and the native executor (every fourth task), stage 2 (eight `FinalAggregate` reducers) on the native executor, with one lost reducer answer (that partition alone reruns) and one duplicate reducer delivery. It reads the published result back, compares with Kernel + DataFusion (`oracle=identical`) and prints per-stage tasks, attempts, parts, bytes, payload and wall time, every reducer's inputs, peak state bytes and output, and stage 1 receipts per endpoint.
 
 The script prints placement, endpoint, bytes, buffer, sink, retry and wall metrics. It shuts down its servers and removes its temporary fixture. It needs no Cloudflare login or deployment.
 

@@ -289,7 +289,7 @@ pub fn export::decode_part(bytes: Bytes, partition_values: Option<&[ScalarV1]>)
     -> Result<(PartSchema, Vec<RecordBatch>), LeafError>;                     // full output rows
 ```
 
-A `ScanToObjects` task with a `ParquetExport` sink runs the embedded version 2 scan through the pipeline above. Rows reach the sink after deletion vectors, logical reconstruction and the residual filter (step 3.4). `RunPartition` and Arrow IPC sinks are `UnsupportedFeature`. `Err(TaskRejectedV3)` (version or identity) is the only non-result. Every other failure is a typed `LeafErrorV1` in the `TaskResultV3`.
+A `ScanToObjects` task with a `ParquetExport` sink runs the embedded version 2 scan through the pipeline above. Rows reach the sink after deletion vectors, logical reconstruction and the residual filter (step 3.4). A `RunPartition` task (a `FinalAggregate` reducer: native placement only, see `axon-reduce-task`) and Arrow IPC sinks are `UnsupportedFeature`. `Err(TaskRejectedV3)` (version or identity) is the only non-result. Every other failure is a typed `LeafErrorV1` in the `TaskResultV3`.
 
 - **Before any I/O.** The envelope is validated, then `check_sink_root`. A sink root is `InvalidTask` when it is outside `authorized`, has a `_`-prefixed (reserved) segment below it, or shares objects with the table (physical stores compared: `s3://` and `r2://` name the same bucket). The writer is opened. The output schema's fingerprint must equal the sink's, else `InvalidTask`.
 - **Schema fingerprint.** SHA-256 of a hand-built canonical text: output fields in projection order (name, nullability and type, recursively; metadata ignored), then the column-partitioning columns. It does not depend on `serde_json` features, so wasm32 and native agree.
@@ -373,3 +373,13 @@ The cases cover:
 - fail-closed rejections
 
 Fixture provenance is listed in `tests/data/README.md`.
+
+## Contract version 3: aggregate-state exchange (`export::agg_state`)
+
+A `ScanToObjects` task with an `AggregateStateExchange` sink (an aggregate scan; the sink is the scan's own hash partitioning, or `Single` when unpartitioned) runs the version 2 partial aggregation exactly as `execute_task_v2` does: same pipeline, caps (`max_groups`, `max_distinct_values` charged against `max_buffered_bytes`) and `axon-key-hash-v1` routing. Instead of an inline payload it writes each partition's groups, lowest partition first, as `axon-agg-state-v1` parts (see `axon_scan_task::v3::agg_state`): groups sorted strictly ascending by canonical key, one canonical JSON line each, a header and a trailer count. A retried task therefore writes byte-identical parts.
+
+- `agg_state_spec(scan)` derives the `AggStateSpecV3` (aggregate plus the Arrow types the leaf reads its input columns as) from the compiled plan; its fingerprint must equal the sink's, or the task is `InvalidTask` before any I/O. The coordinator calls the same function.
+- **Bounds.** Each group's line is measured before it is encoded. Every growth of the part buffer (capacity doubling up to the ceiling), the upload's copies (`upload_copies`) and the manifest page being built are reserved against `max_buffered_bytes`, together with the aggregation state still held, before they are allocated; a failed check is `LimitExceeded`. Parts close at `part_target_bytes` (advisory, at most a quarter of `max_buffered_bytes`) and never exceed the hard ceiling `min(2 × part_target_bytes, max_bytes, 256 MiB, sink budget)`; one group whose line exceeds it is `LimitExceeded`. `max_parts` and `max_bytes` fail typed. The deadline is checked every 1,024 groups and before every part.
+- Metrics (`x-axon-export-metrics`): `parts`, `rows` (groups), `bytes`, `peak_sink_bytes`, `max_part_bytes` and the scan's counters.
+- `AggStatePartInspector` checks a state part's header and trailer (canonical), its partition and group count against the manifest entry, and returns its fingerprint; `ExchangePartInspector` dispatches Parquet and state parts, for a coordinator accepting both stages of a two-stage aggregation.
+- `arrow_input_type` maps a contract input type back to Arrow (the reducer's input schema).
