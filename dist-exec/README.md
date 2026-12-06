@@ -27,6 +27,7 @@ Version 2 adds hash-partitioned partial aggregation, exact `COUNT(DISTINCT)` and
 3. The coordinator emits the lowest version that expresses a request: version 2 exactly when it sets `output_partitions` or uses `COUNT(DISTINCT)`. Every task of a plan has the plan's version.
 4. A leaf answers in its task's version; a reducer accepts only results of its plan's version.
 5. An incompatible change to a version needs a new version and explicit reader support; a different partitioning hash needs a new hash name.
+6. Version 3 is internal (see [Contract version 3](#contract-version-3)). `POST /scan` and the version-dispatching readers never accept it, so a version 3 document sent there is `UnsupportedVersion(3)`, exactly as before it existed.
 
 ## Design note: partitioned final aggregation
 
@@ -39,6 +40,97 @@ Before version 2, every leaf's partial groups converged on one reducer, so the c
 **Bounded exchange.** Merged state alone is not enough: slices waiting to be merged are state too. Partition reducers merge each slice as it arrives (no inbox), and the harness's in-memory exchange queues at most `max_queued_slices` slices and `max_queued_bytes` bytes between acceptance and merge, with backpressure on acceptance. So memory is bounded by the leaf results in flight (`max_concurrency`), the queue bounds, and each reducer's caps, independent of the number of tasks: 500 tasks repeating the same groups hold exactly the merged state that 50 do, with the queue at its 4-slice bound.
 
 **Exchange through object storage (later).** The harness models the exchange in memory. Between Workers and Containers, leaves would write each task attempt's slices to attempt-scoped objects, for example `exchange/{query_id}/p={partition}/{task_id}/{attempt}`, and report the payload digest in their result. The coordinator keeps the existing exactly-once ledger (one accepted attempt and digest per task) and hands each reducer the accepted `(task_id, attempt, digest)` list for its partition. Reducer `p`, a Worker for small partitions or a Container for large ones, reads only those objects, verifies digests, merges under its caps, finalizes, and writes `out/{query_id}/p={partition}`, which the coordinator concatenates or streams. Stale or duplicate attempts are never read, a failed reducer reruns alone from the same objects, and no Worker ever connects to another or holds more than its partition.
+
+## Contract version 3
+
+Version 3 is the internal envelope for object-backed execution (Milestone 3). It lives in `axon_scan_task::v3`, is never served on `POST /scan`, and leaves versions 1 and 2 byte-identical (`v1_golden` and the version 2 fixtures are unchanged). Its JSON is pinned by golden fixtures in `crates/scan-task/tests/fixtures/v3/`. `crates/scan-task/tests/contract_v3.rs` round-trips each fixture byte for byte and validates it. Version 3 may still gain fields while Milestone 3 is open; every such change is a deliberate golden update (`BLESS_V3_GOLDENS=1`), and it freezes like version 2 once a release depends on it. Every document has a typed reader (`::from_json`, which rejects other versions, unknown fields and missing nullable fields) and a typed `validate()` returning `ValidationErrorV3`.
+
+**Identity.** `TaskIdentityV3` has six fields:
+
+- `execution_id`;
+- `plan_digest` (SHA-256 of the physical plan);
+- `stage_id`;
+- `task_id`;
+- `fence`, the attempt fence (u64, at least 1);
+- `invocation_id`, unique per dispatched copy, so concurrent resends never share keys.
+
+Identifiers are 1–128 bytes. They obey the location segment rules (no `/`, `\`, `?`, `#`, control characters or dot segments) and may not start with `_`, which is reserved for protocol records. Consumers name what they read with `SealedInputRefV3`: input port, input root, producing stage, input partition, schema fingerprint and the seal's `ObjectRefV3` (key, size, SHA-256). Every part entry carries its output partition.
+
+**Tasks.** A `TaskEnvelopeV3` carries `identity`, an absolute `deadline_at_ms` and one `TaskKindV3`:
+
+- `ScanToObjects { scan: Box<ScanTaskV2>, sink }`. The scan's `query_id`, `task_id` and `attempt` must equal the identity's execution, task and fence. The output root may not overlap the table root. A Parquet export takes rows, not aggregate states. A partitioned aggregate needs the same hash partitioning in its sink.
+- `RunPartition { operator, inputs, output_partition, sink }`. It takes 1–64 sealed inputs, each with its seal at the derived key, none from its own stage, and no duplicate port, stage and partition. `OperatorSpecV3` has only `Noop` in this pull request; operators arrive with the reducers and joins.
+
+`SinkSpecV3` fixes the sink:
+
+- the output (`ParquetExport` or `ArrowIpcExchange`);
+- an output root, parsed with the shared `location` rules. Executors accept it only inside their configured authorized root (`SinkSpecV3::authorize`), so a task can never name another bucket or prefix;
+- a versioned partitioning: `{ version: 1, scheme: Single | Columns { columns } | Hash { "axon-key-hash-v1", columns, num_partitions } }`;
+- the schema fingerprint;
+- the part target bytes;
+- caps: `max_parts`, `max_open_partitions` and `max_bytes`.
+
+**Results.** A `TaskResultV3` is `ObjectsWritten { receipt: CompletionReceiptRefV3 }` or a `LeafErrorV1`, and never carries rows. The receipt reference is the receipt's key, size and SHA-256 plus totals (parts, rows, bytes, pages). The receipt records the task's fixed `output_partition`, if it has one, and names a paged manifest. Each `ManifestPageV3` holds 1–1,024 `PartEntryV3 { key, partition, partition_values, sequence, codec, rows, bytes, checksum: { algorithm: "sha256", value } }` and links the previous page by key, size and checksum. The receipt references the last page, so readers walk pages last to first and verify each one before use. Partition values encode to at most 1 KiB per entry, and partitioning has at most 32 columns of at most 256 bytes.
+
+**Records.** These are coordinator-only:
+
+- `StagePlanV3`: the planned tasks (`PlannedTaskV3 { task_id, output_partition }`), the stage's output, schema, partitioning and sink caps.
+- `TaskFenceRecordV3`: the fence, a unique `grant_id`, the current and latest lease expiry, the execution's deadline, then a frozen `winner` or a `closed` closure (never both). The closure is `Cancelled`, `DeadlineExceeded` or `ExecutionPublished`.
+- `StageSealV3`: one winner per planned task. Its closure tombstone `StageClosedV3` shares the seal's key, so a stage is sealed or closed, never both.
+- `ExecutionRecordV3`: the deadline, the registered stages (at most 256) and the state. The state is `Running`, `Published`, or `Cancelled` / `DeadlineExceeded` with `fenced`. `fenced: false` is the observable **closing** phase, `fenced: true` is closed.
+
+Every stored document type has a byte ceiling (`MAX_*_BYTES_V3`). Writers refuse to create a larger document, and readers bound the store read by it.
+
+**Keys.** `v3::keys::OutputRootV3` derives every key from validated identifiers. Each one is percent-encoded with the shared `location::encode_segment`. The key is built as a canonical absolute URL under the root, so an identifier such as `job:1` is never taken for a URL scheme, and resolved with `TableRoot::resolve_file`, so every key is strictly below the root. Coordinator records live under `_control/`, apart from the data executors write. A deployment can therefore deny executors that prefix: an IAM policy on S3, or a separate bucket on R2. Fences and sequences are 20-digit zero-padded decimals, and partitions and pages 10-digit, so listing order is numeric order:
+
+```text
+<root>/_control/<execution>/_execution.json                            execution record (CAS)
+<root>/_control/<execution>/<stage>/_stage.json                        stage plan (create-only)
+<root>/_control/<execution>/<stage>/_seal.json                         stage seal or closure (create-only)
+<root>/_control/<execution>/<stage>/<task>/_fence.json                 task fence record (CAS)
+<root>/<execution>/<stage>/<task>/<fence>/<invocation>/_receipt.json            completion receipt
+<root>/<execution>/<stage>/<task>/<fence>/<invocation>/_manifest/<page>.json    manifest page
+<root>/<execution>/<stage>/<task>/<fence>/<invocation>/<partition>/<sequence>.<parquet|arrows>
+```
+
+**Commit protocol.** [`axon-object-commit`](crates/object-commit/README.md) implements exactly-once acceptance over two conditional writes: create-only and ETag compare-and-swap.
+
+```text
+ executor (per invocation)              store                         coordinator
+ parts, pages ──create-only──▶ <task>/<fence>/<inv>/...
+ receipt ─────create-only──▶ .../_receipt.json   (commit point)
+ result { receipt ref } ───────────────────────────────────────────▶ accept: verify receipt,
+                                                                       every page and every part
+                                 _fence.json ◀──CAS── winner (current fence, open, before deadline)
+                                 _seal.json  ◀──create── exactly the planned tasks' frozen winners
+                             _execution.json ◀──CAS── Published (verified seal, before deadline)
+                             _execution.json ◀──CAS── Cancelled | DeadlineExceeded, then every
+                                 unwon _fence.json ◀──CAS── closed, every missing _seal.json ◀── closure,
+                             _execution.json ◀──CAS── fenced → return
+ consumer ──▶ seal ──▶ receipts ──▶ pages ──▶ parts   (bounded, size + SHA-256 + identity at each step)
+```
+
+Each transition commits in one store operation on an object that closing fences before it returns, which gives these guarantees:
+
+- At most one winner per task. A winner is frozen only after its receipt, page chain and every part are verified.
+- A seal is exactly the planned tasks' frozen winners. An existing seal is endorsed only if it equals the rebuilt one.
+- Closing is two-phase. The terminal decision (publish vs cancel vs deadline) is one atomic CAS. While closing, an in-flight accept or seal may land but can never be published, and later calls return each task's and stage's decided outcome. Once `cancel` or `expire_deadline` returns, nothing commits. Only a `Published` execution's seal is externally visible output, read through the execution record's exact `Published { stage_id, seal }` (`SealedInput::open_published`). An accept or seal that only becomes eligible after the decision never commits.
+- Only a verified seal is published.
+- Deadlines are checked at each commit with a clock-skew allowance.
+- A lost acknowledgement is resolved by reading back, never by overwriting. A fence grant is claimed only if its own unique grant id landed.
+- GC deletes only canonical attempt objects of planned tasks that can never be accepted, after the task's latest lease plus a skew allowance. It never deletes records, seals, winners, or another (nested) root's objects.
+
+The crate README's "State machine and invariants" section is the normative description. Local R2 (`wrangler dev --local`) honours create-only, `If-Match` and bounded reads in both `onlyIf` spellings (`crates/object-commit/scripts/r2-conditional-parity.sh`, strict by default). Hosted R2 parity is a later gate.
+
+**Later pull requests** add:
+
+- the Parquet export sink (Worker and native) and its `PartInspector`;
+- the Arrow IPC exchange and a versioned aggregate-state codec for remote partitioned reducers;
+- `RunPartition` operators (hash exchange and joins, broadcast, sort, top-k and windows on DataFusion 56);
+- dispatch of version 3 tasks to Workers and the native executor;
+- a per-partition index for manifest fan-in;
+- execution-level scratch expiry;
+- hosted R2 qualification.
 
 ## Known limits (M2)
 
@@ -61,6 +153,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo check -p axon-scan-task --target wasm32-unknown-unknown --locked
 cargo check -p axon-kernel-wasm-check --target wasm32-unknown-unknown --locked
+cargo check -p axon-object-commit --target wasm32-unknown-unknown --locked
 ```
 
 The check crate activates the wasm randomness shims when compiling the vendored kernel. Later Parquet wasm builds with zstd require clang with the wasm target (on macOS use Homebrew LLVM and `CC_wasm32_unknown_unknown`; Apple clang may lack that target).

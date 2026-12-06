@@ -5,6 +5,7 @@
 pub mod key_hash;
 pub mod location;
 mod v2;
+pub mod v3;
 pub use key_hash::{partition_of, KEY_HASH_V1};
 pub use v2::*;
 
