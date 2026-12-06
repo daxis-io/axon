@@ -60,13 +60,14 @@ use axon_scan_leaf::export::row_exchange::ExpectedPart;
 use axon_scan_leaf::export::{
     decode_row_exchange_part, exchange_schema, join_output_schema, RowExchangeHeaderInspector,
 };
-use axon_scan_leaf::{Clock, LeafError, TaskRejectedV3};
+use axon_scan_leaf::{Clock, LeafError, RangeReader, TaskRejectedV3};
 use axon_scan_task::v3::{
     CompletionReceiptRefV3, HashJoinLimitsV3, HashJoinSpecV3, JoinKeyTypeV3, JoinSideV3,
-    ObjectRefV3, OperatorSpecV3, OutputKindV3, OutputRootV3, RowExchangeSpecV3, SealedInputRefV3,
-    SinkSpecV3, TaskEnvelopeV3, TaskKindV3, TaskOutputV3, TaskResultV3, CONTRACT_VERSION_V3,
+    ObjectRefV3, OperatorSpecV3, OutputKindV3, OutputRootV3, ProbeSplitV3, RowExchangeSpecV3,
+    SealedInputRefV3, SinkSpecV3, TaskEnvelopeV3, TaskKindV3, TaskOutputV3, TaskResultV3,
+    CONTRACT_VERSION_V3,
 };
-use axon_scan_task::{LeafErrorKindV1, LeafErrorV1};
+use axon_scan_task::{LeafErrorKindV1, LeafErrorV1, ScanTaskV2};
 use datafusion::common::{JoinType, NullEquality};
 use datafusion::error::DataFusionError;
 use datafusion::execution::memory_pool::{
@@ -84,6 +85,8 @@ use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
 use datafusion::prelude::SessionConfig;
 use futures::StreamExt;
 use tokio::sync::mpsc;
+
+mod broadcast;
 
 /// Decoded batches buffered between an input reader and the join, per side.
 pub const CHANNEL_BATCHES: usize = 2;
@@ -153,11 +156,23 @@ pub struct JoinMetrics {
     /// The output path's accounted peak (`max_buffered_bytes`).
     pub peak_buffered_bytes: u64,
     pub max_output_part_bytes: u64,
+    /// 1 for a `BroadcastJoin` (the probe side is this task's fused scan), 0 otherwise.
+    pub broadcast: u64,
+    /// A `HashJoinProbeSplit` sub-task's share (`split_count` 0 when the probe side is whole).
+    pub split_index: u64,
+    pub split_count: u64,
+    /// The build side's decoded Arrow bytes (what a broadcast join's `max_build_bytes` caps).
+    pub build_decoded_bytes: u64,
+    /// A broadcast join's fused probe scan: rows read (before deletion vectors and the filter),
+    /// bytes fetched and its accounted peak (`probe.limits.max_buffered_bytes`).
+    pub probe_rows_read: u64,
+    pub probe_bytes_fetched: u64,
+    pub probe_peak_buffered_bytes: u64,
 }
 
 impl JoinMetrics {
-    fn fields(&self) -> [(&'static str, u64); 18] {
-        [
+    fn fields(&self) -> Vec<(&'static str, u64)> {
+        vec![
             ("partition", u64::from(self.partition)),
             ("build_port", u64::from(self.build_port)),
             ("build_tasks", self.build_tasks),
@@ -176,6 +191,13 @@ impl JoinMetrics {
             ("peak_buffered_bytes", self.peak_buffered_bytes),
             ("max_part_bytes", self.max_output_part_bytes),
             ("join", 1),
+            ("broadcast", self.broadcast),
+            ("split_index", self.split_index),
+            ("split_count", self.split_count),
+            ("build_decoded_bytes", self.build_decoded_bytes),
+            ("probe_rows_read", self.probe_rows_read),
+            ("probe_bytes_fetched", self.probe_bytes_fetched),
+            ("probe_peak_buffered_bytes", self.probe_peak_buffered_bytes),
         ]
     }
 
@@ -216,6 +238,13 @@ impl JoinMetrics {
             peak_pool_bytes: get("peak_pool_bytes"),
             peak_buffered_bytes: get("peak_buffered_bytes"),
             max_output_part_bytes: get("max_part_bytes"),
+            broadcast: get("broadcast"),
+            split_index: get("split_index"),
+            split_count: get("split_count"),
+            build_decoded_bytes: get("build_decoded_bytes"),
+            probe_rows_read: get("probe_rows_read"),
+            probe_bytes_fetched: get("probe_bytes_fetched"),
+            probe_peak_buffered_bytes: get("probe_peak_buffered_bytes"),
         })
     }
 }
@@ -274,13 +303,28 @@ fn datafusion_error(e: &DataFusionError) -> LeafError {
     }
 }
 
-/// Executes one `RunPartition` `HashJoin` task.
+/// Executes one `RunPartition` `HashJoin` or `HashJoinProbeSplit` task (a `BroadcastJoin` needs
+/// a table reader: [`execute_join_task`]).
 ///
 /// Returns `Err` only when the identity cannot be echoed (wrong version or an invalid
 /// identity); every other failure is a typed `LeafErrorV1` in the result. Inputs are read from
 /// and output written to `store`, all under `authorized`.
 pub async fn execute_run_partition(
     task: &TaskEnvelopeV3,
+    store: &dyn CommitStore,
+    authorized: &OutputRootV3,
+    clock: &dyn Clock,
+    options: JoinOptions,
+) -> Result<JoinOutcome, TaskRejectedV3> {
+    execute_join_task(task, None, store, authorized, clock, options).await
+}
+
+/// Executes one join task: a `HashJoin`, a `HashJoinProbeSplit` sub-task or a `BroadcastJoin`,
+/// whose fused probe scan reads its table through `table` (an executor without one answers a
+/// `BroadcastJoin` with a typed `UnsupportedFeature`). Results as [`execute_run_partition`].
+pub async fn execute_join_task(
+    task: &TaskEnvelopeV3,
+    table: Option<&dyn RangeReader>,
     store: &dyn CommitStore,
     authorized: &OutputRootV3,
     clock: &dyn Clock,
@@ -299,6 +343,7 @@ pub async fn execute_run_partition(
         authorized,
         clock,
         options,
+        table,
     }
     .run(&mut metrics)
     .await;
@@ -440,6 +485,12 @@ struct SideMetrics {
     parts: u64,
     bytes: u64,
     rows: u64,
+    /// The decoded batches' Arrow bytes.
+    decoded_bytes: u64,
+    /// A fused probe scan's leaf metrics.
+    rows_read: u64,
+    bytes_fetched: u64,
+    peak_buffered_bytes: u64,
 }
 
 /// How one input is read.
@@ -529,12 +580,31 @@ enum Role {
     Probe,
 }
 
+/// Where the probe side's batches come from.
+enum ProbeSource<'a, 's> {
+    /// The sealed exchange parts of this partition: all of them, or a probe split's share.
+    Exchange {
+        input: &'a Input<'a>,
+        sealed: &'a Sealed<'s>,
+        split: Option<ProbeSplitV3>,
+    },
+    /// A broadcast join's fused probe scan of its table.
+    Scan {
+        scan: &'a ScanTaskV2,
+        io: &'a dyn RangeReader,
+        /// The probe side's exchange schema (the rows' types, as the join plans them).
+        schema: SchemaRef,
+    },
+}
+
 struct Joiner<'a> {
     task: &'a TaskEnvelopeV3,
     store: &'a dyn CommitStore,
     authorized: &'a OutputRootV3,
     clock: &'a dyn Clock,
     options: JoinOptions,
+    /// The table reader of a `BroadcastJoin`'s fused probe scan.
+    table: Option<&'a dyn RangeReader>,
 }
 
 type Sealed<'s> = SealedInput<'s, dyn CommitStore + 's>;
@@ -566,19 +636,40 @@ impl Joiner<'_> {
                 "a join runs RunPartition tasks only",
             ));
         };
-        let OperatorSpecV3::HashJoin {
-            spec,
-            partition,
-            limits,
-        } = operator
-        else {
-            return Err(error(
-                LeafErrorKindV1::UnsupportedFeature,
-                "this executor runs the HashJoin operator only",
-            ));
+        let (spec, partition, limits, split) = match operator {
+            OperatorSpecV3::HashJoin {
+                spec,
+                partition,
+                limits,
+            } => (spec, *partition, limits, None),
+            OperatorSpecV3::HashJoinProbeSplit {
+                spec,
+                partition,
+                split,
+                limits,
+            } => (spec, *partition, limits, Some(*split)),
+            OperatorSpecV3::BroadcastJoin {
+                spec,
+                probe,
+                limits,
+            } => {
+                return self
+                    .run_broadcast(spec, probe, limits, inputs, sink, metrics)
+                    .await
+            }
+            _ => {
+                return Err(error(
+                    LeafErrorKindV1::UnsupportedFeature,
+                    "this executor runs the HashJoin, HashJoinProbeSplit and BroadcastJoin \
+                     operators only",
+                ))
+            }
         };
-        let partition = *partition;
         metrics.partition = partition;
+        if let Some(split) = split {
+            metrics.split_index = u64::from(split.index);
+            metrics.split_count = u64::from(split.count);
+        }
         check_sink_root(sink, self.authorized)?;
         let (out_schema, fingerprint) = output_schema(spec)?;
         if fingerprint != sink.schema_fingerprint {
@@ -616,21 +707,28 @@ impl Joiner<'_> {
             reference: input(probe_side)?,
         };
         let held = Held::default();
-        let build_sealed = self.open(&build, &limits, &held).await?;
-        let probe_sealed = self.open(&probe, &limits, &held).await?;
+        let build_sealed = self
+            .open(&build, &limits, &held, OutputKindV3::RowExchange)
+            .await?;
+        let probe_sealed = self
+            .open(&probe, &limits, &held, OutputKindV3::RowExchange)
+            .await?;
         // Admission: the build partition's size from its manifests alone.
         self.admit(&build_sealed, &limits, &held).await?;
         self.check_deadline()?;
         let receipt = self
             .join(
                 spec,
-                partition,
                 sink,
                 &out_schema,
                 &fingerprint,
                 &limits,
-                (&build, &build_sealed),
-                (&probe, &probe_sealed),
+                (&build, &build_sealed, None),
+                ProbeSource::Exchange {
+                    input: &probe,
+                    sealed: &probe_sealed,
+                    split,
+                },
                 &held,
                 metrics,
             )
@@ -641,13 +739,14 @@ impl Joiner<'_> {
         receipt
     }
 
-    /// Opens one input bound to its partition and checks that it is a row exchange of its
-    /// side's spec.
+    /// Opens one input bound to its partition and checks that it is a row exchange (of the
+    /// `output` kind) of its side's spec.
     async fn open<'s>(
         &'s self,
         input: &Input<'_>,
         limits: &HashJoinLimitsV3,
         held: &Held,
+        output: OutputKindV3,
     ) -> Result<Sealed<'s>, LeafError> {
         let id = &self.task.identity;
         // The seal (every winner, up to the document ceiling) is read and decoded when the input
@@ -672,9 +771,9 @@ impl Joiner<'_> {
         .await
         .map_err(consume_error)?;
         let seal = sealed.seal();
-        if seal.output != OutputKindV3::RowExchange {
+        if seal.output != output {
             return Err(invalid(format!(
-                "the {} input is not a row exchange stage",
+                "the {} input is not a {output:?} stage",
                 input.name
             )));
         }
@@ -725,9 +824,11 @@ impl Joiner<'_> {
         Ok(())
     }
 
-    /// Reads every part of one input's partition, verifies and decodes it, and sends its
-    /// batches to the join. Stops sending (but keeps verifying) if the join stopped reading,
-    /// and stops altogether once the output has failed.
+    /// Reads every part of one input's partition (with `split`, only the probe parts whose
+    /// number in the cursor's order is the split's share), verifies and decodes it, and sends
+    /// its batches to the join. With `decoded_cap` (a broadcast build), the decoded Arrow bytes
+    /// are verified against it while reading. Stops sending (but keeps verifying) if the join
+    /// stopped reading, and stops altogether once the output has failed.
     #[allow(clippy::too_many_arguments)]
     async fn feed(
         &self,
@@ -738,6 +839,8 @@ impl Joiner<'_> {
         held: &Held,
         limits: &HashJoinLimitsV3,
         failed: &AtomicBool,
+        split: Option<ProbeSplitV3>,
+        decoded_cap: Option<u64>,
     ) -> Result<SideMetrics, LeafError> {
         let max = limits.max_buffered_bytes;
         let docs = match role {
@@ -752,6 +855,7 @@ impl Joiner<'_> {
             let mut tasks: HashSet<String> = HashSet::new();
             let mut previous = 0u64;
             let mut receipt = 0u64;
+            let mut ordinal = 0u64;
             let mut cursor = sealed.parts();
             loop {
                 if failed.load(Ordering::Relaxed) {
@@ -775,6 +879,13 @@ impl Joiner<'_> {
                         LeafErrorKindV1::Corrupt,
                         format!("{} part {} would be read twice", input.name, entry.key),
                     ));
+                }
+                // A probe split reads only its share of the partition's parts, numbered in the
+                // cursor's canonical order (the other sub-tasks read the rest).
+                let number = ordinal;
+                ordinal += 1;
+                if split.is_some_and(|s| !s.owns(number)) {
+                    continue;
                 }
                 tasks.insert(part.task_id().to_string());
                 // A verified part over the read budget is a cap, refused before it is read.
@@ -823,6 +934,21 @@ impl Joiner<'_> {
                 metrics.parts += 1;
                 metrics.bytes += bytes.len() as u64;
                 metrics.rows += decoded.rows;
+                let decoded_bytes: u64 = decoded
+                    .batches
+                    .iter()
+                    .map(axon_scan_leaf::export::encoder::slice_cost)
+                    .sum();
+                metrics.decoded_bytes = metrics.decoded_bytes.saturating_add(decoded_bytes);
+                if let Some(cap) = decoded_cap {
+                    if metrics.decoded_bytes > cap {
+                        return Err(limit(format!(
+                            "the broadcast build decodes to more than {} Arrow bytes, over \
+                             max_build_bytes {cap}",
+                            metrics.decoded_bytes
+                        )));
+                    }
+                }
                 if role == Role::Probe {
                     held.probe
                         .store(previous.saturating_add(entry.bytes), Ordering::Relaxed);
@@ -867,13 +993,12 @@ impl Joiner<'_> {
     async fn join(
         &self,
         spec: &HashJoinSpecV3,
-        partition: u32,
         sink: &SinkSpecV3,
         out_schema: &SchemaRef,
         fingerprint: &str,
         limits: &HashJoinLimitsV3,
-        (build, build_sealed): (&Input<'_>, &Sealed<'_>),
-        (probe, probe_sealed): (&Input<'_>, &Sealed<'_>),
+        (build, build_sealed, decoded_cap): (&Input<'_>, &Sealed<'_>, Option<u64>),
+        probe: ProbeSource<'_, '_>,
         held: &Held,
         metrics: &mut JoinMetrics,
     ) -> Result<CompletionReceiptRefV3, LeafError> {
@@ -936,16 +1061,34 @@ impl Joiner<'_> {
             held,
             limits,
             &failed,
+            None,
+            decoded_cap,
         );
-        let probe_fut = self.feed(
-            probe,
-            probe_sealed,
-            probe_tx,
-            Role::Probe,
-            held,
-            limits,
-            &failed,
-        );
+        let probe_fut = async {
+            match probe {
+                ProbeSource::Exchange {
+                    input,
+                    sealed,
+                    split,
+                } => {
+                    self.feed(
+                        input,
+                        sealed,
+                        probe_tx,
+                        Role::Probe,
+                        held,
+                        limits,
+                        &failed,
+                        split,
+                        None,
+                    )
+                    .await
+                }
+                ProbeSource::Scan { scan, io, schema } => {
+                    self.scan_probe(scan, io, schema, probe_tx, &failed).await
+                }
+            }
+        };
         let output = async {
             let result = self
                 .write_output(
@@ -976,11 +1119,14 @@ impl Joiner<'_> {
         metrics.build_parts = build_metrics.parts;
         metrics.build_bytes = build_metrics.bytes;
         metrics.build_rows = build_metrics.rows;
+        metrics.build_decoded_bytes = build_metrics.decoded_bytes;
         metrics.probe_tasks = probe_metrics.tasks;
         metrics.probe_parts = probe_metrics.parts;
         metrics.probe_bytes = probe_metrics.bytes;
         metrics.probe_rows = probe_metrics.rows;
-        let _ = partition;
+        metrics.probe_rows_read = probe_metrics.rows_read;
+        metrics.probe_bytes_fetched = probe_metrics.bytes_fetched;
+        metrics.probe_peak_buffered_bytes = probe_metrics.peak_buffered_bytes;
         if let Some(JoinFault::KillAfterOutputParts(_)) = self.options.fault {
             return Err(error(
                 LeafErrorKindV1::Internal,
