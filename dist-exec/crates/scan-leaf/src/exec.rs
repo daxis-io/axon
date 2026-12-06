@@ -30,6 +30,7 @@ use roaring::RoaringTreemap;
 
 use crate::agg::{Aggregator, Semantics};
 use crate::clock::{Clock, Deadline};
+use crate::dictionary;
 use crate::dv::{self, DvBounds, DvSource, VERSION_BYTE_COALESCE};
 use crate::error::{LeafError, Result, TaskRejected};
 use crate::export::encoder::{slice_cost, Encoder, EncoderLimits, ReadyPart};
@@ -49,6 +50,8 @@ pub const FETCH_CONCURRENCY: usize = 4;
 pub const FOOTER_PREFETCH: u64 = 64 * 1024;
 /// Rows per decoded batch.
 pub const BATCH_ROWS: usize = 8192;
+/// An export decodes, and reconstructs at once, at most `max_buffered_bytes / 16` of data.
+const EXPORT_BATCH_FRACTION: u64 = 16;
 
 /// Executes one version 1 scan task. Never panics on bad input: every failure becomes a typed
 /// `LeafErrorV1`, and metrics reflect the work done up to that point.
@@ -728,24 +731,79 @@ async fn scan_file(
     );
 
     let covers_file = file.row_groups.len() == metadata.num_row_groups();
+    let export = matches!(&*sink, Sink::Export(_));
+    // An export admits what rebuilding a row allocates beyond its decoded columns (literals,
+    // missing columns, the row index) and decodes dictionary-encoded byte arrays as
+    // dictionaries, expanding them itself once their exact size is admitted.
+    let row_bytes = if export {
+        let missing = layout
+            .iter()
+            .filter(|(_, r)| matches!(r, Root::Missing))
+            .count();
+        let row_index = layout.iter().any(|(_, r)| matches!(r, Root::RowIndex));
+        dictionary::reconstruction_row_bytes(&fp.sources, missing, row_index)
+    } else {
+        0
+    };
+    let plain: Vec<arrow_schema::DataType> = roots_needed
+        .iter()
+        .map(|r| file_fields[*r].data_type().clone())
+        .collect();
     let mut deleted_in_file = 0u64;
     for rg in &file.row_groups {
         ctx.deadline.check(ctx.clock)?;
-        let mut decoder = ParquetPushDecoderBuilder::new_with_metadata(reader_md.clone())
-            .with_projection(mask.clone())
-            .with_row_groups(vec![rg.index as usize])
-            .with_batch_size(match &*sink {
-                Sink::Export(_) => {
-                    let group = metadata.row_group(rg.index as usize);
-                    ExportSink::batch_rows(
-                        ctx.limits.max_buffered_bytes,
-                        group.total_byte_size(),
-                        group.num_rows(),
-                    )
-                }
-                _ => BATCH_ROWS,
-            })
-            .build()?;
+        let group = metadata.row_group(rg.index as usize);
+        let descr = metadata.file_metadata().schema_descr();
+        let hint = if export {
+            dictionary::dictionary_hint(
+                reader_md.schema(),
+                &roots_needed,
+                descr.num_columns(),
+                &|leaf| {
+                    let chunk = group.column(leaf);
+                    chunk.dictionary_page_offset().is_some()
+                        || chunk.encodings().any(|e| {
+                            matches!(
+                                e,
+                                parquet::basic::Encoding::PLAIN_DICTIONARY
+                                    | parquet::basic::Encoding::RLE_DICTIONARY
+                            )
+                        })
+                },
+            )
+        } else {
+            None
+        };
+        let hinted = hint.as_ref().and_then(|hint| {
+            ArrowReaderMetadata::try_new(
+                metadata.clone(),
+                ArrowReaderOptions::new().with_schema(hint.clone()),
+            )
+            .ok()
+        });
+        let dictionaries = hinted.is_some();
+        let mut decoder = ParquetPushDecoderBuilder::new_with_metadata(
+            hinted.unwrap_or_else(|| reader_md.clone()),
+        )
+        .with_projection(mask.clone())
+        .with_row_groups(vec![rg.index as usize])
+        .with_batch_size(if export {
+            // The projected columns' decoded bytes (dictionary keys for dictionary
+            // columns), plus what rebuilding each row adds.
+            let projected: u64 = (0..descr.num_columns())
+                .filter(|c| roots_needed.contains(&descr.get_column_root_idx(*c)))
+                .map(|c| u64::try_from(group.column(c).uncompressed_size()).unwrap_or(0))
+                .sum();
+            let rows = u64::try_from(group.num_rows()).unwrap_or(0);
+            ExportSink::batch_rows(
+                ctx.limits.max_buffered_bytes,
+                projected.saturating_add(rows.saturating_mul(row_bytes)),
+                rows,
+            )
+        } else {
+            BATCH_ROWS
+        })
+        .build()?;
         let mut offset = 0u64;
         let mut deleted = 0u64;
         loop {
@@ -769,12 +827,56 @@ async fn scan_file(
                     let n = batch.num_rows() as u64;
                     offset += n;
                     ctx.metrics.rows_read += n;
-                    let (removed, rows) =
-                        process_batch(ctx, plan, fp, &layout, batch, start, dv.as_ref(), sink)?;
-                    deleted += removed;
-                    if let (Some(rows), Sink::Export(export)) = (rows, &mut *sink) {
-                        let buffered = decoder.buffered_bytes();
-                        export.push(ctx, rows, buffered).await?;
+                    if !export {
+                        let (removed, _) = process_batch(
+                            ctx,
+                            plan,
+                            fp,
+                            &layout,
+                            batch,
+                            start,
+                            dv.as_ref(),
+                            sink,
+                            None,
+                        )?;
+                        deleted += removed;
+                        continue;
+                    }
+                    // Each row range is admitted (its dictionaries expanded and its literals
+                    // rebuilt, exactly) before it is reconstructed; a batch whose
+                    // reconstruction exceeds the per-batch allowance goes in smaller ranges.
+                    let batch_bytes = slice_cost(&batch);
+                    // Expanded dictionaries do not share the decoded batch's buffers: it stays
+                    // held next to them.
+                    let held = decoder.buffered_bytes().saturating_add(if dictionaries {
+                        batch_bytes
+                    } else {
+                        0
+                    });
+                    let allowance = (ctx.limits.max_buffered_bytes / EXPORT_BATCH_FRACTION).max(1);
+                    for (at, len) in dictionary::Ranges::new(&batch, row_bytes, allowance) {
+                        let range = batch.slice(at, len);
+                        admit_reconstruction(
+                            ctx,
+                            &range,
+                            row_bytes,
+                            decoder.buffered_bytes().saturating_add(batch_bytes),
+                        )?;
+                        let (removed, rows) = process_batch(
+                            ctx,
+                            plan,
+                            fp,
+                            &layout,
+                            range,
+                            start + at as u64,
+                            dv.as_ref(),
+                            sink,
+                            dictionaries.then_some(plain.as_slice()),
+                        )?;
+                        deleted += removed;
+                        if let (Some(rows), Sink::Export(export)) = (rows, &mut *sink) {
+                            export.push(ctx, rows, held).await?;
+                        }
                     }
                 }
                 DecodeResult::Finished => break,
@@ -811,6 +913,31 @@ async fn scan_file(
     Ok(())
 }
 
+/// Admits reconstructing `range` (an export's decoded rows): its dictionaries expanded and its
+/// literals rebuilt ([`dictionary::reconstruction_bytes`], exact), next to what the task holds
+/// and `held` (the decoder's buffers and the decoded batch). Refused with `LimitExceeded`
+/// before anything is allocated.
+fn admit_reconstruction(
+    ctx: &mut Ctx<'_>,
+    range: &RecordBatch,
+    row_bytes: u64,
+    held: u64,
+) -> Result<()> {
+    let extra = dictionary::reconstruction_bytes(range, row_bytes);
+    let besides = ctx.held().saturating_add(held);
+    let total = besides.saturating_add(extra);
+    if total > ctx.limits.max_buffered_bytes {
+        return Err(LeafError::limit(format!(
+            "reconstructing {} rows (dictionaries expanded, literals rebuilt) needs {extra} \
+             bytes; holding {besides} besides would exceed max_buffered_bytes {}",
+            range.num_rows(),
+            ctx.limits.max_buffered_bytes
+        )));
+    }
+    ctx.note_buffered(total);
+    Ok(())
+}
+
 /// Keep-mask for file rows `start..start+n`, or `None` when nothing in the range is deleted.
 fn dv_mask(bitmap: &RoaringTreemap, start: u64, n: u64) -> Option<(BooleanArray, u64)> {
     let deleted = bitmap.range_cardinality(start..start + n);
@@ -839,6 +966,7 @@ fn process_batch(
     start: u64,
     dv: Option<&RoaringTreemap>,
     sink: &mut Sink<'_>,
+    plain: Option<&[arrow_schema::DataType]>,
 ) -> Result<(u64, Option<RecordBatch>)> {
     let n = batch.num_rows();
     let keep = dv.and_then(|b| dv_mask(b, start, n as u64));
@@ -859,6 +987,12 @@ fn process_batch(
         let col = match &keep {
             Some((mask, _)) => filter_array(col.as_ref(), mask)?,
             None => col,
+        };
+        // Dictionaries (an export's hint) are expanded after the deletion vector, once the
+        // caller admitted their size.
+        let col = match (plain, root) {
+            (Some(plain), Root::Column(c)) => dictionary::expand(col, &plain[*c])?,
+            _ => col,
         };
         physical.insert(*pi, col);
     }
@@ -1153,8 +1287,10 @@ impl ExportSink<'_> {
     }
 
     /// Encodes filtered working rows in bounded slices, writing every part that closes before
-    /// encoding more. `decoder` is what the decoder buffers meanwhile. Every allocation is
-    /// reserved against `max_buffered_bytes` before it is made.
+    /// encoding more. `decoder` is what the decoder side holds meanwhile. Every allocation is
+    /// reserved against `max_buffered_bytes` before it is made: slices are taken lazily, each
+    /// slice's partition groups are materialized one at a time, and each group's pieces are
+    /// fitted lazily, so what routing holds never scales with partitions × columns.
     async fn push(&mut self, ctx: &mut Ctx<'_>, work: RecordBatch, decoder: u64) -> Result<()> {
         if work.num_rows() == 0 {
             return Ok(());
@@ -1173,21 +1309,26 @@ impl ExportSink<'_> {
         let batch = slice_cost(&rows);
         self.transient = batch;
         self.charge(ctx)?;
-        let slices: Vec<(usize, usize)> = self
-            .encoder
-            .slices(&rows)
-            .map(|s| (s.num_rows(), 0))
-            .collect();
+        let n = rows.num_rows();
+        let per_slice = self.encoder.slice_rows(&rows);
         let mut start = 0;
-        for (len, _) in slices {
+        while start < n {
+            let len = per_slice.min(n - start);
             let slice = rows.slice(start, len);
             start += len;
-            let pieces = self.encoder.route(&slice, self.outside(ctx))?;
-            let routed: u64 = pieces.iter().map(|(_, p)| slice_cost(p)).sum();
-            self.transient = batch.saturating_add(routed);
+            let mut routed = self.encoder.route(&slice, self.outside(ctx))?;
+            drop(slice);
+            self.transient = batch.saturating_add(routed.held());
             self.charge(ctx)?;
-            for (partition, piece) in pieces {
-                let cost = slice_cost(&piece);
+            loop {
+                let outside = self.outside(ctx);
+                let Some((partition, piece)) = routed.next(&mut self.encoder, outside)? else {
+                    break;
+                };
+                self.transient = batch
+                    .saturating_add(routed.held())
+                    .saturating_add(slice_cost(&piece));
+                self.charge(ctx)?;
                 // Split by the piece's own widths, so skewed rows never overfill a part.
                 for fitted in self.encoder.fit(piece) {
                     while let Some(part) =
@@ -1200,9 +1341,10 @@ impl ExportSink<'_> {
                         self.emit(ctx, part).await?;
                     }
                 }
-                self.transient = self.transient.saturating_sub(cost);
+                self.transient = batch.saturating_add(routed.held());
                 self.charge(ctx)?;
             }
+            drop(routed);
             self.transient = batch;
         }
         self.transient = 0;
@@ -1228,11 +1370,14 @@ impl ExportSink<'_> {
         let size = part.bytes.len() as u64;
         let entry = MANIFEST_ENTRY_BYTES
             .saturating_add(self.part_key_bytes)
-            .saturating_add(
-                part.partition_values
-                    .as_ref()
-                    .map_or(0, |v| serde_json::to_vec(v).map_or(0, |j| j.len() as u64)),
-            );
+            .saturating_add(part.partition_values.as_ref().map_or(0, |v| {
+                // Counted without building the JSON; routing refused anything over the cap.
+                axon_scan_task::v3::partition_values_json_len(
+                    v,
+                    axon_scan_task::v3::MAX_PARTITION_VALUES_BYTES_V3,
+                )
+                .map_or(u64::MAX, |n| n as u64)
+            }));
         let page_entries = axon_scan_task::v3::MAX_PAGE_ENTRIES_V3 as u64;
         let flushes = (self.parts + 1).is_multiple_of(page_entries);
         let page = if flushes {
@@ -1295,14 +1440,13 @@ impl ExportSink<'_> {
         Ok(())
     }
 
-    /// Rows per decoded batch for an export: about `max_buffered_bytes / 16` of decoded data by
-    /// the row group's uncompressed width (the decoded batch and the pipeline's copies of it are
-    /// held while it is encoded), at most [`BATCH_ROWS`].
-    fn batch_rows(max_buffered: u64, uncompressed: i64, rows: i64) -> usize {
-        let uncompressed = u64::try_from(uncompressed).unwrap_or(0);
-        let rows = u64::try_from(rows.max(1)).unwrap_or(1);
-        let width = (uncompressed / rows).max(1);
-        usize::try_from((max_buffered / 16) / width)
+    /// Rows per decoded batch for an export: about `max_buffered_bytes / 16` of data by the
+    /// row group's width (`bytes` over `rows`: the projected columns' decoded bytes plus what
+    /// rebuilding each row adds), at most [`BATCH_ROWS`]. Reconstruction is admitted per row
+    /// range after decoding, so a batch this underestimates is split, never over-allocated.
+    fn batch_rows(max_buffered: u64, bytes: u64, rows: u64) -> usize {
+        let width = (bytes / rows.max(1)).max(1);
+        usize::try_from((max_buffered / EXPORT_BATCH_FRACTION) / width)
             .unwrap_or(BATCH_ROWS)
             .clamp(1, BATCH_ROWS)
     }

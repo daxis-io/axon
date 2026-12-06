@@ -277,6 +277,19 @@ impl<'a> KeyReader<'a> {
         self.cols.iter().any(|(_, k)| *k == Kind::Float)
     }
 
+    /// The string bytes (and base64 bytes of binaries) row `row`'s key values carry, read
+    /// without copying: a lower bound on the length of the key's JSON.
+    pub(crate) fn value_bytes(&self, row: usize) -> u64 {
+        self.cols
+            .iter()
+            .map(|(col, _)| match col.get(row) {
+                Some(ValRef::Str(s)) => s.len() as u64,
+                Some(ValRef::Bin(b)) => (b.len() as u64).div_ceil(3) * 4,
+                _ => 0,
+            })
+            .sum()
+    }
+
     /// Row `row`'s key tuple; nulls are `ScalarV1::Null`.
     pub(crate) fn key(&self, row: usize) -> Vec<ScalarV1> {
         self.cols

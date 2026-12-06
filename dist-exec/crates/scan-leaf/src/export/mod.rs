@@ -174,7 +174,8 @@ pub fn moved_columns(sink: &SinkSpecV3) -> Vec<String> {
 /// it lies inside `authorized`, no segment below `authorized` starts with `_` (the protocol's
 /// reserved namespace, such as the coordinator's `_control/` records), and it shares no objects
 /// with the table it reads, comparing physical stores (`s3://` and `r2://` name the same
-/// bucket) and decoded path segments.
+/// bucket) and decoded path segments, and (feature `native`) local `file:///` roots by
+/// filesystem identity.
 pub fn check_sink_root(
     sink: &SinkSpecV3,
     authorized: &OutputRootV3,
@@ -198,6 +199,16 @@ pub fn check_sink_root(
     if root.table_root().physically_overlaps(&table) {
         return Err(LeafError::invalid(format!(
             "output root {} shares objects with table root {}",
+            root.url(),
+            table.url()
+        )));
+    }
+    // Local roots (trusted dev/test targets) are compared by filesystem identity too: the
+    // actual sink directory, through symlinks and case, must not nest with the table's.
+    #[cfg(feature = "native")]
+    if crate::native::local_roots_overlap(root.table_root(), &table) {
+        return Err(LeafError::invalid(format!(
+            "output root {} is the same local directory as, or nests with, table root {}",
             root.url(),
             table.url()
         )));

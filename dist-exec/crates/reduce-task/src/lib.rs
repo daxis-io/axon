@@ -705,13 +705,19 @@ impl Reducer<'_> {
         let mut emitted = 0u64;
         // Slices are produced lazily (zero-copy views of the batch), never collected.
         for slice in encoder.slices(&batch) {
-            for (partition, piece) in encoder.route(&slice, outside)? {
+            // Routing is drained one partition group at a time; what it holds (the row index
+            // groups) counts as held outside the encoder.
+            let mut routed = encoder.route(&slice, outside)?;
+            while let Some((partition, piece)) =
+                routed.next(&mut encoder, outside.saturating_add(routed.held()))?
+            {
+                let held = outside.saturating_add(routed.held());
                 // Split by the piece's own row widths, so skewed rows never overfill a part.
                 for fitted in encoder.fit(piece) {
-                    while let Some(part) = encoder.make_room(partition, &fitted, outside)? {
+                    while let Some(part) = encoder.make_room(partition, &fitted, held)? {
                         self.emit(&mut writer, part, &mut emitted, metrics).await?;
                     }
-                    if let Some(part) = encoder.write(partition, &fitted, outside)? {
+                    if let Some(part) = encoder.write(partition, &fitted, held)? {
                         self.emit(&mut writer, part, &mut emitted, metrics).await?;
                     }
                 }

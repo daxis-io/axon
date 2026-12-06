@@ -17,13 +17,18 @@ Keep the native executor behind a trusted Containers Worker or on a private netw
 ### Workload 4: manifest-only Parquet export
 
 `run_export(table_uri, request, ExportSpec, ExportOptions, table_store, output, authorized)` plans the export and runs it.
-1. **Before starting.** It checks every sink root (authorized, no reserved segment, no overlap with the table) and the placement prerequisites (a native pool). The coordinator checks the partitioning against the output schema at planning, empty input included. The execution becomes the caller's only once its start is confirmed (a `Running` record with this digest and deadline). A conflict with another caller's execution under the same id is returned without touching it.
+1. **Before starting.** It checks every sink root (authorized, no reserved segment, no overlap with the table) and the placement prerequisites (a native pool). The coordinator checks the partitioning against the output schema at planning, empty input included. The run commits under its own digest (the plan's, bound to a random per-run owner token), so the execution is provably this run's once a `Running` record with it is read. Another caller's execution under the same id, an identical concurrent run included, is `ExportError::Conflict`, returned without touching it. `deadline_ms` must be in `1..=MAX_EXPORT_DEADLINE_MS`.
 2. **Registration.** It registers the execution and stage in the output `CommitStore`.
 3. **Tasks.** For each task it grants a fence and dispatches one invocation, in process (`execute_scan_to_objects`) or with `LeafClient::execute_v3` to the pool the task's placement selects. It accepts the receipt.
    - It retries `Io`/`Internal` failures, and transient HTTP failures (no complete answer, the call deadline, a 503), at a new fence (`max_retries`).
    - Permanent client errors (authentication, an invalid answer) are not retried.
    - A known-empty export's single task is completed by the coordinator with an empty receipt.
-4. **Seal and publish.** It seals, reads the seal's totals back and verifies them, then publishes. A publish whose acknowledgement is lost is reconciled against the execution record. Nothing runs after a successful publish.
+4. **Seal and publish.** It seals, reads the seal's totals back and verifies them, then publishes. A failed or unacknowledged publish is settled by the creator:
+   - it reconciles against the record, then cancels unless the record is terminal;
+   - a cancellation refused because this seal is published (a late-landing publish) is success;
+   - when storage prevents establishing either terminal state, the result is `ExportError::OutcomeUnknown`.
+
+   Nothing runs after a successful publish.
 
 Any failure of an execution this caller owns, before it is published, cancels it, so a failed export publishes nothing. Structured 503s retry at a new fence only for `busy` and `lease_expired`. It returns only a `SealedExport` (execution, plan digest, stage, root, schema fingerprint, seal reference) and an `ExportSummary`:
 - accepted winners, parts, rows and bytes, read back from the published seal and verified;
@@ -55,7 +60,14 @@ Any failure of an execution this caller owns, before it is published, cancels it
 - a 401 is not retried at a new fence, and the execution is cancelled;
 - a configuration 503 (`invalid_output_config`) is not retried either;
 - a second caller under the same execution id never cancels the first, whether it is running or published;
-- the seal's totals are read before publication (from the store's operation log), and a failed totals read cancels instead of publishing;
+- an identical concurrent run (same request, spec and options) while the first is live gets `Conflict` and leaves the live execution untouched; the first publishes;
+- at the adapter: two runs of the identical plan with the identical deadline get distinct run digests, and only the creator owns and cancels the execution;
+- publication settling:
+  - a publish that lands late (after the protocol gave up and the record read `Running`) is success;
+  - a clean failure is cancelled;
+  - an unreachable record is `OutcomeUnknown`;
+- deadlines of 0, `u64::MAX` and over 7 days are refused before anything starts;
+- the seal's totals are read before publication (from the store's operation log); the fault targets exactly the adapter's totals read (the first seal read after its creation, not the protocol's own verification during publish), which cancels instead of publishing;
 - a partition value that cannot rebuild its column (`Int64(300)` for an `Int8` column) is refused through acceptance, and through readback with a visitor that never decodes;
 - invalid partitioning (a float column partition, an unprojected key) fails at planning for populated, empty and fully pruned inputs;
 - `open_published` agrees with `read_export` per hash partition, duplicate-preserving.

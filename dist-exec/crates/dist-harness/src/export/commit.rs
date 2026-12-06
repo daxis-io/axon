@@ -5,9 +5,12 @@
 use axon_object_commit::{
     AttemptWriter, CommitStore, CoordError, Coordinator, CoordinatorOptions, WriterOptions,
 };
+use sha2::{Digest, Sha256};
+
+use super::ExportError;
 use axon_scan_task::v3::{
-    CompletionReceiptRefV3, ExecutionRecordV3, ExecutionStateV3, ObjectRefV3, OutputRootV3,
-    SealTotalsV3, SinkSpecV3, StagePlanV3, StageSealV3, TaskIdentityV3, MAX_STAGE_OUTCOME_BYTES_V3,
+    CompletionReceiptRefV3, ExecutionStateV3, ObjectRefV3, OutputRootV3, SealTotalsV3, SinkSpecV3,
+    StagePlanV3, StageSealV3, TaskIdentityV3, MAX_STAGE_OUTCOME_BYTES_V3,
 };
 
 /// Wall-clock milliseconds since the Unix epoch, for leases and the execution deadline.
@@ -30,6 +33,8 @@ pub(crate) enum Offer {
 
 pub(crate) struct Commit<'a> {
     inner: Coordinator<'a, dyn CommitStore + 'a>,
+    /// This run's owner token: the coordinator instance id, unique among live coordinators.
+    owner: String,
 }
 
 fn message(e: CoordError) -> String {
@@ -47,28 +52,40 @@ impl<'a> Commit<'a> {
         lease_ms: u64,
     ) -> Self {
         // Unique among live coordinators on any host: every fence grant is identified by it.
-        let mut options = CoordinatorOptions::new(axon_object_commit::native::random_instance_id());
+        let owner = axon_object_commit::native::random_instance_id();
+        let mut options = CoordinatorOptions::new(owner.clone());
         options.lease_ms = lease_ms;
         Self {
             inner: Coordinator::new(store, root, clock, inspector, options),
+            owner,
         }
     }
 
-    /// Starts the execution and confirms that **this caller owns it**: the stored record is
-    /// `Running` with this plan digest and deadline. An ambiguous start is reconciled against
-    /// the stored record. Any other outcome (another caller's execution under the same id, a
-    /// terminal one, an unresolvable start) is an error the caller must not answer by cancelling:
-    /// the execution is not this caller's.
+    /// The plan digest this run commits under: the plan's digest bound to this run's owner
+    /// token, `SHA-256("axon-export-run-v1\n" || plan digest || "\n" || owner)`. The execution
+    /// record persists it, so a record carrying it can only have been created by this run: no
+    /// other caller (an identical concurrent run included) can produce it.
+    pub(crate) fn run_digest(&self, plan_digest: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(b"axon-export-run-v1\n");
+        hash.update(plan_digest.as_bytes());
+        hash.update(b"\n");
+        hash.update(self.owner.as_bytes());
+        hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Starts the execution and confirms that **this run created it**. `plan.plan_digest` must
+    /// be [`Self::run_digest`]: the stored record carries it, and only this run can produce it,
+    /// so a `Running` record with it was created by this run (an ambiguous create is reconciled
+    /// by reading the record back). Any other record under the id belongs to another caller:
+    /// that is [`ExportError::Conflict`], and the caller must never cancel it. A start whose
+    /// outcome cannot be read back is a commit error; the record, if it landed, carries this
+    /// run's digest and nobody else can ever publish under it.
     pub(crate) async fn start_owned(
         &self,
         plan: &StagePlanV3,
         deadline_at_ms: u64,
-    ) -> Result<(), String> {
-        let ours = |record: &ExecutionRecordV3| {
-            record.plan_digest == plan.plan_digest
-                && record.deadline_at_ms == deadline_at_ms
-                && record.state == ExecutionStateV3::Running
-        };
+    ) -> Result<(), ExportError> {
         let record = match self
             .inner
             .start_execution(&plan.execution_id, &plan.plan_digest, deadline_at_ms)
@@ -79,22 +96,27 @@ impl<'a> Commit<'a> {
                 .inner
                 .execution(&plan.execution_id)
                 .await
-                .map_err(|read| format!("unresolved start ({e}); reading it back: {read}"))?,
-            Err(e) => {
-                return Err(format!(
-                    "execution {} is not this caller's: {}",
-                    plan.execution_id,
-                    message(e)
-                ))
+                .map_err(|read| {
+                    ExportError::Commit(format!("unresolved start ({e}); reading it back: {read}"))
+                })?,
+            Err(CoordError::Conflict { .. }) => {
+                return Err(ExportError::Conflict(format!(
+                    "execution {} already exists for another run",
+                    plan.execution_id
+                )))
             }
+            Err(e) => return Err(ExportError::Commit(message(e))),
         };
-        if ours(&record) {
+        if record.plan_digest == plan.plan_digest
+            && record.deadline_at_ms == deadline_at_ms
+            && record.state == ExecutionStateV3::Running
+        {
             Ok(())
         } else {
-            Err(format!(
-                "execution {} is not this caller's (digest {}, deadline {}, {:?})",
-                plan.execution_id, record.plan_digest, record.deadline_at_ms, record.state
-            ))
+            Err(ExportError::Conflict(format!(
+                "execution {} already exists for another run ({:?})",
+                plan.execution_id, record.state
+            )))
         }
     }
 
@@ -153,30 +175,66 @@ impl<'a> Commit<'a> {
             .map_err(message)
     }
 
-    /// Publishes the sealed stage. A failed or ambiguous publish is reconciled against the
-    /// execution record: if it reads `Published` with this seal, the result is visible and this
-    /// succeeds.
+    /// Publishes the sealed stage and settles the outcome; only the execution's creator calls
+    /// it. `Ok` exactly when this seal is the published result. A publish that fails (or whose
+    /// acknowledgement is lost) is reconciled against the record; unless that shows a terminal
+    /// state, the creator cancels. A cancellation refused because this seal was published (a
+    /// publish that landed late) is success too. If storage prevents establishing either
+    /// terminal state, the outcome is [`ExportError::OutcomeUnknown`]: the export may or may
+    /// not be visible, and a later read of the execution record settles it.
     pub(crate) async fn publish(
         &self,
         execution_id: &str,
         stage_id: &str,
         seal: &ObjectRefV3,
-    ) -> Result<(), String> {
+    ) -> Result<(), ExportError> {
         let error = match self.inner.publish(execution_id, stage_id, seal).await {
             Ok(_) => return Ok(()),
             Err(e) => message(e),
         };
+        let ours = |state: &ExecutionStateV3| {
+            matches!(
+                state,
+                ExecutionStateV3::Published { stage_id: s, seal: x, .. }
+                    if s == stage_id && x == seal
+            )
+        };
+        let not_published = |state: &ExecutionStateV3| {
+            ExportError::Commit(format!(
+                "publishing failed ({error}); the execution is {state:?}"
+            ))
+        };
+        // 1. Reconcile against the record (a read error falls through to cancellation).
+        if let Ok(record) = self.inner.execution(execution_id).await {
+            if ours(&record.state) {
+                return Ok(());
+            }
+        }
+        // 2. Settle it: cancel (completing any interrupted cancellation). The publish may still
+        //    land before the cancellation's decision; then the cancellation is refused with
+        //    this very seal published.
+        let cancel = match self
+            .inner
+            .cancel(execution_id, &format!("publishing failed: {error}"))
+            .await
+        {
+            Ok(record) => return Err(not_published(&record.state)),
+            Err(CoordError::ExecutionTerminal(state)) if ours(&state) => return Ok(()),
+            Err(CoordError::ExecutionTerminal(state)) => return Err(not_published(&state)),
+            Err(e) => message(e),
+        };
+        // 3. The cancellation's outcome is unknown too: one last read.
         match self.inner.execution(execution_id).await {
-            Ok(ExecutionRecordV3 {
-                state:
-                    ExecutionStateV3::Published {
-                        stage_id: published,
-                        seal: published_seal,
-                        ..
-                    },
-                ..
-            }) if published == stage_id && published_seal == *seal => Ok(()),
-            _ => Err(error),
+            Ok(record) if ours(&record.state) => Ok(()),
+            Ok(record) if record.state.is_terminal() => Err(not_published(&record.state)),
+            last => Err(ExportError::OutcomeUnknown(format!(
+                "execution {execution_id}: publishing failed ({error}), cancelling failed \
+                 ({cancel}), and the record reads {}",
+                match last {
+                    Ok(record) => format!("{:?}", record.state),
+                    Err(e) => format!("unreadable ({e})"),
+                }
+            ))),
         }
     }
 
@@ -206,28 +264,98 @@ impl<'a> Commit<'a> {
             .map_err(|e| e.to_string())
     }
 
-    /// The published seal's totals and winner count, read back (bounded by the reference's size)
-    /// and verified (size, SHA-256, document validation): the export's totals come from what is
-    /// frozen, not from what this coordinator happened to observe.
+    /// The sealed totals and winner count, read back (bounded by the reference's size) and
+    /// verified (size, SHA-256, document validation) **before** publication: the export's
+    /// totals come from what is frozen, not from what this coordinator happened to observe.
     pub(crate) async fn sealed_totals(
         &self,
         store: &(dyn CommitStore + '_),
         seal: &ObjectRefV3,
     ) -> Result<(SealTotalsV3, u64), String> {
+        let fail = |e: String| format!("reading the sealed totals: {e}");
         if seal.bytes > MAX_STAGE_OUTCOME_BYTES_V3 {
-            return Err(format!("seal {} is over its ceiling", seal.key));
+            return Err(fail(format!("seal {} is over its ceiling", seal.key)));
         }
         let stored = store
             .get(&seal.key, seal.bytes)
             .await
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("seal {} is missing", seal.key))?;
+            .map_err(|e| fail(e.to_string()))?
+            .ok_or_else(|| fail(format!("seal {} is missing", seal.key)))?;
         if !axon_object_commit::checksum::verifies(&stored.bytes, seal) {
-            return Err(format!("seal {} fails its size or SHA-256", seal.key));
+            return Err(fail(format!("seal {} fails its size or SHA-256", seal.key)));
         }
-        let text = std::str::from_utf8(&stored.bytes).map_err(|e| e.to_string())?;
-        let seal = StageSealV3::from_json(text).map_err(|e| e.to_string())?;
-        seal.validate().map_err(|e| e.to_string())?;
+        let text = std::str::from_utf8(&stored.bytes).map_err(|e| fail(e.to_string()))?;
+        let seal = StageSealV3::from_json(text).map_err(|e| fail(e.to_string()))?;
+        seal.validate().map_err(|e| fail(e.to_string()))?;
         Ok((seal.totals, seal.winners.len() as u64))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axon_scan_task::v3::{
+        OutputKindV3, PartitioningSpecV3, PlannedTaskV3, SinkLimitsV3, CONTRACT_VERSION_V3,
+    };
+
+    use super::*;
+
+    fn plan(digest: String) -> StagePlanV3 {
+        StagePlanV3 {
+            contract_version: CONTRACT_VERSION_V3,
+            execution_id: "twins".into(),
+            plan_digest: digest,
+            stage_id: "export".into(),
+            output_root: "s3://exports/twins/".into(),
+            output: OutputKindV3::ParquetExport,
+            schema_fingerprint: "f".repeat(64),
+            partitioning: PartitioningSpecV3::single(),
+            limits: SinkLimitsV3 {
+                max_parts: 1,
+                max_open_partitions: 1,
+                max_bytes: 1,
+            },
+            tasks: vec![PlannedTaskV3 {
+                task_id: "t".into(),
+                output_partition: None,
+            }],
+        }
+    }
+
+    /// Two runs of the identical plan with the identical deadline: only the run that created
+    /// the execution owns it; the other gets a conflict and never touches it.
+    #[tokio::test]
+    async fn identical_starts_leave_the_execution_to_its_creator() {
+        let clock = axon_object_commit::ManualClock::new(1);
+        let store = axon_object_commit::MemoryCommitStore::new(Arc::new(
+            axon_object_commit::ManualClock::new(1),
+        ));
+        let inspector = axon_scan_leaf::export::ParquetPartInspector;
+        let root = OutputRootV3::parse("s3://exports/twins/").unwrap();
+        let creator = Commit::new(&store, root.clone(), &clock, &inspector, 60_000);
+        let observer = Commit::new(&store, root, &clock, &inspector, 60_000);
+        let digest = "a".repeat(64);
+        let deadline = 1_000_000;
+        assert_ne!(creator.run_digest(&digest), observer.run_digest(&digest));
+        let theirs = plan(creator.run_digest(&digest));
+        creator.start_owned(&theirs, deadline).await.unwrap();
+        let error = observer
+            .start_owned(&plan(observer.run_digest(&digest)), deadline)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ExportError::Conflict(_)), "{error}");
+        assert_eq!(
+            creator.inner.execution("twins").await.unwrap().state,
+            ExecutionStateV3::Running
+        );
+        // The creator's repeated start (an ambiguous create read back) is still its own, and
+        // only it settles the execution.
+        creator.start_owned(&theirs, deadline).await.unwrap();
+        creator.cancel("twins", "creator failed").await.unwrap();
+        assert!(matches!(
+            creator.inner.execution("twins").await.unwrap().state,
+            ExecutionStateV3::Cancelled { .. }
+        ));
     }
 }

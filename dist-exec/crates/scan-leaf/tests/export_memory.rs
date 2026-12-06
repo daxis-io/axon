@@ -111,73 +111,140 @@ impl CommitStore for DropParts {
     }
 }
 
-fn table(name: &str, rows: usize, width: usize) -> std::path::PathBuf {
-    use arrow_array::{Int64Array, RecordBatch, StringArray};
+/// Deterministic incompressible text of `len` bytes.
+fn noise(len: usize, state: &mut u64) -> String {
+    (0..len)
+        .map(|_| {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            char::from(b'!' + (*state % 90) as u8)
+        })
+        .collect()
+}
+
+/// The tables the scenarios export.
+enum Table {
+    /// `id` and an incompressible `payload` of variable width up to `width`.
+    Payload { rows: usize, width: usize },
+    /// `id`, and a Delta partition column `p` whose (literal) value is `value` bytes: absent
+    /// from the file, rebuilt once per row.
+    Literal { rows: usize, value: usize },
+    /// `id`, and `v`: one `value`-byte string on every row, dictionary-encoded in the file.
+    Dictionary { rows: usize, value: usize },
+    /// `id` and `columns` boolean columns.
+    Booleans { rows: usize, columns: usize },
+}
+
+/// Writes `table` as a one-file Delta table; returns its directory and projection.
+fn write(name: &str, table: &Table) -> (std::path::PathBuf, Vec<String>) {
+    use arrow_array::{ArrayRef, BooleanArray, Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     let dir = scratch_dir(name);
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, true),
-        Field::new("payload", DataType::Utf8, true),
-    ]));
     let mut state = 0x2545_F491_4F6C_DD1Du64;
-    let payload: Vec<String> = (0..rows)
-        .map(|i| {
-            // Variable widths up to `width`, incompressible.
-            let len = (i * 7_919) % width.max(1);
-            (0..len)
-                .map(|_| {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    char::from(b'!' + (state % 90) as u8)
-                })
-                .collect()
-        })
-        .collect();
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int64Array::from_iter_values(0..rows as i64)),
-            Arc::new(StringArray::from(payload)),
-        ],
-    )
-    .unwrap();
-    let props = parquet::file::properties::WriterProperties::builder()
-        .set_max_row_group_row_count(Some(256))
-        .build();
+    let rows = match table {
+        Table::Payload { rows, .. }
+        | Table::Literal { rows, .. }
+        | Table::Dictionary { rows, .. }
+        | Table::Booleans { rows, .. } => *rows,
+    };
+    let mut fields = vec![Field::new("id", DataType::Int64, true)];
+    let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(0..rows as i64))];
+    let mut delta = vec![serde_json::json!(
+        {"name": "id", "type": "long", "nullable": true, "metadata": {}})];
+    let mut partition_values = serde_json::json!({});
+    let mut partition_columns: Vec<&str> = Vec::new();
+    let mut projection = vec!["id".to_string()];
+    let mut props = parquet::file::properties::WriterProperties::builder()
+        .set_compression(parquet::basic::Compression::SNAPPY)
+        .set_max_row_group_row_count(Some(256));
+    match table {
+        Table::Payload { width, .. } => {
+            let payload: Vec<String> = (0..rows)
+                .map(|i| noise((i * 7_919) % (*width).max(1), &mut state))
+                .collect();
+            fields.push(Field::new("payload", DataType::Utf8, true));
+            columns.push(Arc::new(StringArray::from(payload)));
+            delta.push(serde_json::json!(
+                {"name": "payload", "type": "string", "nullable": true, "metadata": {}}));
+            projection.push("payload".into());
+        }
+        Table::Literal { value, .. } => {
+            delta.push(serde_json::json!(
+                {"name": "p", "type": "string", "nullable": true, "metadata": {}}));
+            partition_values = serde_json::json!({ "p": noise(*value, &mut state) });
+            partition_columns.push("p");
+            projection.push("p".into());
+            props = props.set_max_row_group_row_count(Some(rows.max(1)));
+        }
+        Table::Dictionary { value, .. } => {
+            let v = "ab".repeat(value / 2);
+            fields.push(Field::new("v", DataType::Utf8, true));
+            columns.push(Arc::new(StringArray::from_iter_values(
+                std::iter::repeat_n(v.as_str(), rows),
+            )));
+            delta.push(serde_json::json!(
+                {"name": "v", "type": "string", "nullable": true, "metadata": {}}));
+            projection.push("v".into());
+            props = props
+                .set_max_row_group_row_count(Some(rows.max(1)))
+                .set_dictionary_page_size_limit(8 << 20);
+        }
+        Table::Booleans { columns: n, .. } => {
+            for c in 0..*n {
+                let name = format!("b{c}");
+                fields.push(Field::new(&name, DataType::Boolean, true));
+                columns.push(Arc::new(BooleanArray::from_iter(
+                    (0..rows).map(|i| Some((i + c) % 3 == 0)),
+                )));
+                delta.push(serde_json::json!(
+                    {"name": name, "type": "boolean", "nullable": true, "metadata": {}}));
+                projection.push(name);
+            }
+            props = props.set_max_row_group_row_count(Some(rows.max(1)));
+        }
+    }
+    let schema = Arc::new(Schema::new(fields));
+    let batch = arrow_array::RecordBatch::try_new(schema.clone(), columns).unwrap();
     let file = dir.join("part-0.parquet");
     let mut writer = parquet::arrow::ArrowWriter::try_new(
         std::fs::File::create(&file).unwrap(),
         schema,
-        Some(props),
+        Some(props.build()),
     )
     .unwrap();
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let add = serde_json::json!({
-        "path": "part-0.parquet", "partitionValues": {},
+        "path": "part-0.parquet", "partitionValues": partition_values,
         "size": std::fs::metadata(&file).unwrap().len(), "modificationTime": 0, "dataChange": true,
         "stats": serde_json::json!({"numRecords": rows}).to_string()});
-    let delta_schema = serde_json::json!({"type": "struct", "fields": [
-        {"name": "id", "type": "long", "nullable": true, "metadata": {}},
-        {"name": "payload", "type": "string", "nullable": true, "metadata": {}}]});
-    write_log(&dir, &delta_schema, &[add]);
-    dir
+    let delta_schema = serde_json::json!({"type": "struct", "fields": delta});
+    write_partitioned_log(&dir, &delta_schema, &partition_columns, &[add]);
+    (dir, projection)
+}
+
+/// What a scenario must end with.
+enum Expect {
+    Ok,
+    /// `LimitExceeded` with this in its message.
+    Limit(&'static str),
 }
 
 struct Case {
     name: &'static str,
-    rows: usize,
-    width: usize,
+    table: Table,
     budget: u64,
     target: u64,
     partitioning: PartitioningSpecV3,
     long_keys: bool,
+    expect: Expect,
 }
 
 fn run(case: &Case) -> (TaskResultV3, axon_scan_leaf::ExportMetrics, u64) {
-    let dir = table(case.name, case.rows, case.width);
-    let (task, _) = table_task(&dir, &["id", "payload"]);
+    let (dir, projection) = write(case.name, &case.table);
+    let projection: Vec<&str> = projection.iter().map(String::as_str).collect();
+    let (task, _) = table_task(&dir, &projection);
     let io = memory_reader(&dir);
     let store = DropParts(MemoryCommitStore::new(Arc::new(
         axon_object_commit::ManualClock::new(1),
@@ -282,54 +349,173 @@ fn measured_heap_stays_within_twice_the_budget_plus_8_mib() {
         // A wide projection (rows up to 8 KiB) under a small target and budget.
         Case {
             name: "mem-wide",
-            rows: 12_000,
-            width: 8_192,
+            table: Table::Payload {
+                rows: 12_000,
+                width: 8_192,
+            },
             budget: 4 << 20,
             target: 128 << 10,
             partitioning: PartitioningSpecV3::single(),
             long_keys: false,
+            expect: Expect::Ok,
         },
         // Many hash partitions, variable widths.
         Case {
             name: "mem-hash",
-            rows: 12_000,
-            width: 4_096,
+            table: Table::Payload {
+                rows: 12_000,
+                width: 4_096,
+            },
             budget: 8 << 20,
             target: 256 << 10,
             partitioning: hash(64),
             long_keys: false,
+            expect: Expect::Ok,
         },
         // Thousands of tiny parts (three manifest pages) with the longest legal keys.
         Case {
             name: "mem-keys",
-            rows: 3_000,
-            width: 16,
+            table: Table::Payload {
+                rows: 3_000,
+                width: 16,
+            },
             budget: 4 << 20,
             target: 64 << 10,
             partitioning: by_id,
             long_keys: true,
+            expect: Expect::Ok,
+        },
+        // A 4 KiB partition value (a literal, absent from the file) on 20,000 rows: 8,192 rows
+        // of it would be 32 MiB at once.
+        Case {
+            name: "mem-literal",
+            table: Table::Literal {
+                rows: 20_000,
+                value: 4 << 10,
+            },
+            budget: 4 << 20,
+            target: 256 << 10,
+            partitioning: PartitioningSpecV3::single(),
+            long_keys: false,
+            expect: Expect::Ok,
+        },
+        // A 1.5 MiB literal under a 1 MiB budget: refused before one row of it is rebuilt.
+        Case {
+            name: "mem-literal-limit",
+            table: Table::Literal {
+                rows: 8,
+                value: 3 << 19,
+            },
+            budget: 1 << 20,
+            target: 256 << 10,
+            partitioning: PartitioningSpecV3::single(),
+            long_keys: false,
+            expect: Expect::Limit("reconstructing"),
+        },
+        // One dictionary-encoded 4 KiB string on 10,000 rows: a few KiB of pages that a plain
+        // decode of 8,192 rows would expand to 32 MiB.
+        Case {
+            name: "mem-dictionary",
+            table: Table::Dictionary {
+                rows: 10_000,
+                value: 4 << 10,
+            },
+            budget: 4 << 20,
+            target: 256 << 10,
+            partitioning: PartitioningSpecV3::single(),
+            long_keys: false,
+            expect: Expect::Ok,
+        },
+        // A dictionary-encoded 1.5 MiB string under a 1 MiB budget: refused before expansion.
+        Case {
+            name: "mem-dictionary-limit",
+            table: Table::Dictionary {
+                rows: 8,
+                value: 3 << 19,
+            },
+            budget: 1 << 20,
+            target: 256 << 10,
+            partitioning: PartitioningSpecV3::single(),
+            long_keys: false,
+            expect: Expect::Limit("reconstructing"),
+        },
+        // 256 hash partitions of a wide projection (128 booleans): per-array allocations of
+        // every group at once would scale with partitions x columns.
+        Case {
+            name: "mem-booleans",
+            table: Table::Booleans {
+                rows: 4_000,
+                columns: 128,
+            },
+            budget: 4 << 20,
+            target: 64 << 10,
+            partitioning: hash(256),
+            long_keys: false,
+            expect: Expect::Ok,
         },
     ];
     for case in &cases {
         let (result, metrics, peak) = run(case);
         let bound = 2 * case.budget + (8 << 20);
-        let scan = metrics.scan.clone().unwrap();
+        let accounted = metrics.scan.as_ref().map_or(0, |s| s.peak_buffered_bytes);
         eprintln!(
-            "{}: heap high-water {peak} bytes (bound {bound}), accounted peak {} (budget {}), \
-             parts {}, max part {}",
-            case.name,
-            scan.peak_buffered_bytes,
-            case.budget,
-            metrics.parts,
-            metrics.encoder.max_part_bytes
+            "{}: heap high-water {peak} bytes (bound {bound}), accounted peak {accounted} \
+             (budget {}), parts {}, max part {}",
+            case.name, case.budget, metrics.parts, metrics.encoder.max_part_bytes
         );
-        assert!(
-            result.outcome.is_ok(),
-            "{}: {:?}",
-            case.name,
-            result.outcome
-        );
-        assert!(scan.peak_buffered_bytes <= case.budget, "{}", case.name);
+        match (&case.expect, &result.outcome) {
+            (Expect::Ok, Ok(_)) => {}
+            (Expect::Limit(what), Err(e))
+                if e.kind == axon_scan_task::LeafErrorKindV1::LimitExceeded
+                    && e.message.contains(what) => {}
+            (_, outcome) => panic!("{}: {outcome:?}", case.name),
+        }
+        assert!(accounted <= case.budget, "{}", case.name);
         assert!(peak <= bound, "{}: heap {peak} > {bound}", case.name);
     }
+
+    // Column partitioning refuses partition values over the manifest's 1,024-byte limit before
+    // cloning them: routing a 4 MiB value allocates almost nothing.
+    use arrow_array::{Int64Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
+    use axon_scan_leaf::export::encoder::{Encoder, EncoderLimits};
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("p", DataType::Utf8, true),
+    ]));
+    let big = "x".repeat(4 << 20);
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![1])),
+            Arc::new(StringArray::from(vec![big.as_str()])),
+        ],
+    )
+    .unwrap();
+    let partitioning = PartitioningSpecV3 {
+        version: PARTITIONING_VERSION_V3,
+        scheme: PartitionSchemeV3::Columns {
+            columns: vec!["p".into()],
+        },
+    };
+    let mut encoder = Encoder::new(
+        &schema,
+        &partitioning,
+        &"f".repeat(64),
+        EncoderLimits {
+            task_limit: 64 << 20,
+            budget: 32 << 20,
+            part_target: 1 << 20,
+            max_part_bytes: 2 << 20,
+            max_open_partitions: 4,
+            max_parts: 16,
+            max_bytes: 1 << 30,
+        },
+    )
+    .unwrap();
+    let (routed, peak) = high_water(|| encoder.route(&batch, 0).map(|_| ()));
+    let error = routed.unwrap_err();
+    eprintln!("route-partition-values: heap high-water {peak} bytes for a 4 MiB value");
+    assert!(error.to_string().contains("1024 bytes"), "{error}");
+    assert!(peak < 64 << 10, "routing allocated {peak} bytes");
 }
