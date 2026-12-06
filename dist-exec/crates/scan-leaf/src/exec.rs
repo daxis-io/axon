@@ -767,7 +767,14 @@ async fn scan_file(
         // pages: the Parquet reader then expands the batch's dictionary rows itself (parquet 60's
         // spill) before anything is admitted. Bound each batch by the longest dictionary value,
         // read from the dictionary page, before the batch is requested.
-        let mut spill = 0u64;
+        //
+        // A non-repeated leaf holds one value a row: it can expand `longest` bytes a row
+        // (`spill_row`). A repeated leaf (inside a list or map) can hold any number of values in
+        // one row, so it is bounded by its whole chunk, `num_values x longest`, whatever the
+        // batch's rows (`spill_fixed`). One row's bound over what the budget leaves is
+        // `LimitExceeded` before anything is decoded.
+        let mut spill_row = 0u64;
+        let mut spill_fixed = 0u64;
         if dictionaries {
             for leaf in &hinted_leaves {
                 let chunk = group.column(*leaf);
@@ -778,15 +785,22 @@ async fn scan_file(
                 if !all_dictionary {
                     let rows = usize::try_from(group.num_rows()).unwrap_or(0);
                     let longest = longest_dictionary_value(ctx, &fp.location, chunk, rows).await?;
-                    spill = spill.saturating_add(longest.saturating_add(4));
+                    let per_value = longest.saturating_add(4);
+                    if descr.column(*leaf).max_rep_level() > 0 {
+                        let values = u64::try_from(chunk.num_values()).unwrap_or(u64::MAX);
+                        spill_fixed = spill_fixed.saturating_add(values.saturating_mul(per_value));
+                    } else {
+                        spill_row = spill_row.saturating_add(per_value);
+                    }
                 }
             }
+            let one_row = spill_fixed.saturating_add(spill_row);
             let remaining = ctx.limits.max_buffered_bytes.saturating_sub(ctx.held());
-            if spill > remaining {
+            if one_row > remaining {
                 return Err(LeafError::limit(format!(
-                    "{}: a dictionary column that may fall back to plain pages can expand {spill} \
-                     bytes a row inside the Parquet reader, over the {remaining} bytes \
-                     max_buffered_bytes leaves",
+                    "{}: dictionary columns that may fall back to plain pages can expand \
+                     {one_row} bytes for one row inside the Parquet reader, over the {remaining} \
+                     bytes max_buffered_bytes leaves",
                     file.path
                 )));
             }
@@ -809,17 +823,21 @@ async fn scan_file(
                 projected.saturating_add(rows.saturating_mul(row_bytes)),
                 rows,
             );
-            match spill {
-                0 => rows_per_batch,
-                // At most the per-batch allowance expanded by a fallback.
-                spill => rows_per_batch.min(
-                    usize::try_from(
-                        (ctx.limits.max_buffered_bytes / EXPORT_BATCH_FRACTION) / spill,
-                    )
-                    .unwrap_or(usize::MAX)
-                    .max(1),
-                ),
-            }
+            // At most the per-batch allowance expanded by a fallback: the repeated leaves' fixed
+            // bound plus `spill_row` a row (one row a batch once the fixed bound alone passes
+            // the allowance; it fits what the budget leaves, checked above).
+            let allowance = ctx.limits.max_buffered_bytes / EXPORT_BATCH_FRACTION;
+            let cap = if spill_fixed >= allowance && spill_fixed > 0 {
+                1
+            } else {
+                // No per-row bound (`spill_row` 0): no cap.
+                (allowance - spill_fixed)
+                    .checked_div(spill_row)
+                    .map_or(usize::MAX, |rows| {
+                        usize::try_from(rows).unwrap_or(usize::MAX).max(1)
+                    })
+            };
+            rows_per_batch.min(cap)
         } else {
             BATCH_ROWS
         })
@@ -1011,8 +1029,9 @@ fn evolution_bytes(
 }
 
 /// The longest value in a byte-array column chunk's dictionary page: that page alone is read,
-/// decompressed and scanned (PLAIN values: a 4-byte length and the bytes). When the page cannot
-/// be located or decoded, the chunk's uncompressed size (which bounds any value in it) is used.
+/// its declared uncompressed size admitted, then it is decompressed and scanned (PLAIN values:
+/// a 4-byte length and the bytes). When the page cannot be located or decoded, the chunk's
+/// uncompressed size (which bounds any value in it) is used.
 async fn longest_dictionary_value(
     ctx: &mut Ctx<'_>,
     location: &str,
@@ -1040,6 +1059,19 @@ async fn longest_dictionary_value(
     else {
         return Ok(bound);
     };
+    // Admit the page's declared uncompressed size (its Thrift header) before it is
+    // decompressed; a header that does not parse is bounded by the chunk's uncompressed size.
+    let declared = dictionary::page_uncompressed_size(&bytes).unwrap_or(bound);
+    let held = ctx.held().saturating_add(bytes.len() as u64);
+    let total = held.saturating_add(declared);
+    if total > ctx.limits.max_buffered_bytes {
+        return Err(LeafError::limit(format!(
+            "{location}: decompressing a {declared}-byte dictionary page (holding {held}) would \
+             exceed max_buffered_bytes {}",
+            ctx.limits.max_buffered_bytes
+        )));
+    }
+    ctx.note_buffered(total);
     let reader = Arc::new(PageBytes {
         offset: start,
         bytes,

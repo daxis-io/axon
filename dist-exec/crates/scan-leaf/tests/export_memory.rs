@@ -137,6 +137,30 @@ enum Table {
     /// `id` and a struct `s` written with one field and read with `added` more (nullable longs
     /// added after the file was written).
     Evolved { rows: usize, added: usize },
+    /// `id` and a list `l` of `per_list` one-field structs a row, read with `added` more fields
+    /// added to the element struct.
+    ListEvolved {
+        rows: usize,
+        per_list: usize,
+        added: usize,
+    },
+    /// `id`, and a list of strings `l`: row 0 holds `refs` references to one `value`-byte string,
+    /// then `tail` rows hold one distinct `tail_len`-byte string each, overflowing a
+    /// `dictionary`-byte dictionary page (dictionary pages, then plain pages).
+    ListFallback {
+        refs: usize,
+        value: usize,
+        tail: usize,
+        tail_len: usize,
+        dictionary: usize,
+    },
+    /// `id`, and `v`: `values` distinct, highly compressible `value_len`-byte strings in one
+    /// dictionary page of up to `dictionary` bytes, then a plain page.
+    BigDictionary {
+        values: usize,
+        value_len: usize,
+        dictionary: usize,
+    },
     /// `id`, and `v`: `refs` rows of one `value`-byte string, then `tail` distinct `tail_len`-byte
     /// strings that overflow a `dictionary`-byte dictionary page, so the column chunk falls back
     /// from dictionary to plain pages.
@@ -161,13 +185,27 @@ fn write(name: &str, table: &Table) -> (std::path::PathBuf, Vec<String>) {
             vec!["id".into(), "s".into()],
         );
     }
+    if let Table::ListEvolved {
+        rows,
+        per_list,
+        added,
+    } = table
+    {
+        return (
+            list_evolved_table(name, *rows, *per_list, *added),
+            vec!["id".into(), "l".into()],
+        );
+    }
     let rows = match table {
         Table::Payload { rows, .. }
         | Table::Literal { rows, .. }
         | Table::Dictionary { rows, .. }
         | Table::Booleans { rows, .. }
-        | Table::Evolved { rows, .. } => *rows,
+        | Table::Evolved { rows, .. }
+        | Table::ListEvolved { rows, .. } => *rows,
         Table::Fallback { refs, tail, .. } => refs + tail,
+        Table::ListFallback { tail, .. } => tail + 1,
+        Table::BigDictionary { values, .. } => values + 16,
     };
     let mut fields = vec![Field::new("id", DataType::Int64, true)];
     let mut columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from_iter_values(0..rows as i64))];
@@ -244,7 +282,60 @@ fn write(name: &str, table: &Table) -> (std::path::PathBuf, Vec<String>) {
                 .set_max_row_group_row_count(Some(rows.max(1)))
                 .set_dictionary_page_size_limit(*dictionary);
         }
-        Table::Evolved { .. } => unreachable!("written above"),
+        Table::ListFallback {
+            refs,
+            value,
+            tail,
+            tail_len,
+            dictionary,
+        } => {
+            use arrow_array::builder::{ListBuilder, StringBuilder};
+            let v = "ab".repeat(value / 2);
+            let mut list = ListBuilder::new(StringBuilder::new());
+            for _ in 0..*refs {
+                list.values().append_value(&v);
+            }
+            list.append(true);
+            for _ in 0..*tail {
+                list.values().append_value(noise(*tail_len, &mut state));
+                list.append(true);
+            }
+            fields.push(Field::new(
+                "l",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ));
+            columns.push(Arc::new(list.finish()));
+            delta.push(serde_json::json!({"name": "l", "type": {"type": "array",
+                "elementType": "string", "containsNull": true}, "nullable": true,
+                "metadata": {}}));
+            projection.push("l".into());
+            props = props
+                .set_max_row_group_row_count(Some(rows))
+                .set_write_batch_size(64)
+                .set_dictionary_page_size_limit(*dictionary);
+        }
+        Table::BigDictionary {
+            values,
+            value_len,
+            dictionary,
+        } => {
+            // Distinct but compressible: one long run each, then a distinct suffix; then a few
+            // more that overflow the dictionary page, so the rest are plain.
+            let v: Vec<String> = (0..values + 16)
+                .map(|i| format!("{}{i:08}", "a".repeat(value_len - 8)))
+                .collect();
+            fields.push(Field::new("v", DataType::Utf8, true));
+            columns.push(Arc::new(StringArray::from(v)));
+            delta.push(serde_json::json!(
+                {"name": "v", "type": "string", "nullable": true, "metadata": {}}));
+            projection.push("v".into());
+            props = props
+                .set_max_row_group_row_count(Some(rows))
+                .set_write_batch_size(8)
+                .set_dictionary_page_size_limit(*dictionary);
+        }
+        Table::Evolved { .. } | Table::ListEvolved { .. } => unreachable!("written above"),
     }
     let schema = Arc::new(Schema::new(fields));
     let batch = arrow_array::RecordBatch::try_new(schema.clone(), columns).unwrap();
@@ -263,7 +354,8 @@ fn write(name: &str, table: &Table) -> (std::path::PathBuf, Vec<String>) {
         "stats": serde_json::json!({"numRecords": rows}).to_string()});
     let delta_schema = serde_json::json!({"type": "struct", "fields": delta});
     write_partitioned_log(&dir, &delta_schema, &partition_columns, &[add]);
-    if let Table::Fallback { .. } = table {
+    if let Table::Fallback { .. } | Table::ListFallback { .. } | Table::BigDictionary { .. } = table
+    {
         // The column chunk really holds dictionary-encoded and plain data pages.
         let encodings = data_page_encodings(&file, 1);
         assert!(
@@ -557,7 +649,8 @@ fn measured_heap_stays_within_twice_the_budget_plus_8_mib() {
             long_keys: false,
             expect: Expect::Ok,
         },
-        // A 1.5 MiB dictionary string that may fall back, under 1 MiB: refused before decoding.
+        // A 1.5 MiB dictionary string that may fall back, under 1 MiB: refused before its
+        // dictionary page is even decompressed (its declared size does not fit).
         Case {
             name: "mem-fallback-limit",
             table: Table::Fallback {
@@ -571,7 +664,56 @@ fn measured_heap_stays_within_twice_the_budget_plus_8_mib() {
             target: 256 << 10,
             partitioning: PartitioningSpecV3::single(),
             long_keys: false,
-            expect: Expect::Limit("fall back"),
+            expect: Expect::Limit("decompressing"),
+        },
+        // 1,024 lists of 32 structs that gained 128 nullable longs: each admitted range (a slice
+        // whose child array is the whole batch's) rebuilds only its visible elements.
+        Case {
+            name: "mem-list-evolved",
+            table: Table::ListEvolved {
+                rows: 1_024,
+                per_list: 32,
+                added: 128,
+            },
+            budget: 4 << 20,
+            target: 256 << 10,
+            partitioning: PartitioningSpecV3::single(),
+            long_keys: false,
+            expect: Expect::Ok,
+        },
+        // One list row with 6,000 refs to a 4 KiB dictionary string, then 400 one-string rows
+        // that overflow the dictionary onto plain pages. A batch spanning both would expand the
+        // big row inside the reader (24 MiB); a repeated leaf is bounded by its whole chunk
+        // (6,400 values x 4 KiB), over a 4 MiB budget: refused before decoding.
+        Case {
+            name: "mem-list-fallback",
+            table: Table::ListFallback {
+                refs: 6_000,
+                value: 4 << 10,
+                tail: 400,
+                tail_len: 1 << 10,
+                dictionary: 64 << 10,
+            },
+            budget: 4 << 20,
+            target: 256 << 10,
+            partitioning: PartitioningSpecV3::single(),
+            long_keys: false,
+            expect: Expect::Limit("for one row"),
+        },
+        // A dictionary page of ~13 MiB that compresses to a small stored range, under 2 MiB:
+        // refused from its declared size before it is decompressed.
+        Case {
+            name: "mem-big-dictionary",
+            table: Table::BigDictionary {
+                values: 200,
+                value_len: 64 << 10,
+                dictionary: 13 << 20,
+            },
+            budget: 2 << 20,
+            target: 256 << 10,
+            partitioning: PartitioningSpecV3::single(),
+            long_keys: false,
+            expect: Expect::Limit("decompressing"),
         },
         // 256 hash partitions of a wide projection (128 booleans): per-array allocations of
         // every group at once would scale with partitions x columns.
@@ -588,7 +730,12 @@ fn measured_heap_stays_within_twice_the_budget_plus_8_mib() {
             expect: Expect::Ok,
         },
     ];
+    // `AXON_MEM_CASE=<name>` runs one scenario (regression checks).
+    let only = std::env::var("AXON_MEM_CASE").ok();
     for case in &cases {
+        if only.as_deref().is_some_and(|only| only != case.name) {
+            continue;
+        }
         let (result, metrics, peak) = run(case);
         let bound = 2 * case.budget + (8 << 20);
         let accounted = metrics.scan.as_ref().map_or(0, |s| s.peak_buffered_bytes);

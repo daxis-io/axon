@@ -355,3 +355,42 @@ pub(crate) fn longest_plain_value(page: &[u8], values: u32) -> Option<u64> {
     }
     Some(longest)
 }
+
+/// The `uncompressed_page_size` a Parquet page header (Thrift compact protocol) declares:
+/// field 1 (`type`) then field 2, both `i32`, as writers emit them. `None` when the header does
+/// not start that way (callers then fall back to a conservative bound).
+pub(crate) fn page_uncompressed_size(header: &[u8]) -> Option<u64> {
+    let mut at = 0usize;
+    let mut field = 0u8;
+    while field < 2 {
+        let byte = *header.get(at)?;
+        at += 1;
+        let (delta, kind) = (byte >> 4, byte & 0x0f);
+        // A long-form field id (delta 0), a stop byte or a non-`i32` field: not a header this
+        // reads.
+        if delta == 0 || kind != 5 {
+            return None;
+        }
+        field = field.checked_add(delta)?;
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let b = *header.get(at)?;
+            at += 1;
+            value |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+            shift += 7;
+            if shift > 63 {
+                return None;
+            }
+        }
+        if field == 2 {
+            // Zigzag: a negative size is not a size.
+            let size = (value >> 1) as i64 ^ -((value & 1) as i64);
+            return u64::try_from(size).ok();
+        }
+    }
+    None
+}
