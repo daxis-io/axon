@@ -1553,3 +1553,78 @@ async fn a_joined_row_too_wide_for_the_output_allowance_fails_typed_on_every_rou
     assert!(err.to_string().contains("output allowance"), "{err}");
     assert_not_published(&out, &format!("{AUTHORIZED}swide/"), "swide").await;
 }
+
+/// An empty side means an empty result, so the output admission is skipped (both sides are
+/// still read and verified, and the empty result is published) on the broadcast route too: an
+/// empty broadcast build, and an empty probe whose fixed width the admission would refuse (a
+/// measuring pass of the probe scan finds it empty), under an allowance no joined row fits.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_side_skips_the_output_admission_on_the_broadcast_route() {
+    use delta_kernel::expressions::{Expression, Scalar};
+    let ((_l, left), (_r, right)) = many_to_many_tables();
+    let small = fixture("table-with-dv-small");
+    let defaults = JoinSpec::default_join_limits();
+    let zero_capacity = |spec: &mut JoinSpec| {
+        spec.route = JoinRoute::Broadcast;
+        spec.broadcast.limits = Some(BroadcastJoinLimitsV3 {
+            max_part_bytes: defaults.max_part_bytes,
+            max_build_bytes: spec.broadcast.max_build_bytes,
+            max_pool_bytes: defaults.max_pool_bytes,
+            batch_rows: defaults.batch_rows,
+            max_output_rows: defaults.max_output_rows,
+            max_output_bytes: 16,
+            max_buffered_bytes: defaults.max_buffered_bytes,
+        });
+    };
+    // The broadcast build is pruned by its statistics: one known-empty build task.
+    let mut pruned = request("zempty-build", &["value"]);
+    pruned.predicate = Some(delta_kernel::Predicate::gt(
+        Expression::column(["value"]),
+        Expression::Literal(Scalar::Integer(1_000_000)),
+    ));
+    let mut spec = spec_for("zempty-build", 4, &["k"], &["value"], &["lk", "la", "rv"]);
+    spec.build_side = Some(JoinSideV3::Right);
+    zero_capacity(&mut spec);
+    let out = output();
+    let got = run_route(
+        input(&left, request("zempty-build", &["k", "a"])),
+        input(&small, pruned),
+        spec,
+        JoinOptions::default(),
+        &out,
+    )
+    .await
+    .unwrap();
+    print_route("zero capacity, empty build", &got.summary);
+    assert_eq!(got.batch.num_rows(), 0);
+    assert!(got.summary.joins.len() > 1);
+    assert!(got.summary.joins.iter().all(|j| j.metrics.probe_rows > 0));
+    // The probe (fixed-width `k`, `a`) filters every row at the leaves: the measuring pass
+    // finds it empty and the admission is skipped.
+    let mut filtered = request("zempty-probe", &["k", "a"]);
+    filtered.predicate = Some(delta_kernel::Predicate::gt(
+        Expression::column(["a"]),
+        Expression::Literal(Scalar::Long(1_000_000_000)),
+    ));
+    let mut spec = spec_for("zempty-probe", 4, &["k"], &["k"], &MANY_NAMES);
+    spec.build_side = Some(JoinSideV3::Right);
+    zero_capacity(&mut spec);
+    let out = output();
+    let got = run_route(
+        input(&left, filtered),
+        input(&right, request("zempty-probe", &["k", "b"])),
+        spec,
+        JoinOptions::default(),
+        &out,
+    )
+    .await
+    .unwrap();
+    print_route("zero capacity, empty probe", &got.summary);
+    assert_eq!(got.batch.num_rows(), 0);
+    assert!(got.summary.broadcast_stage.rows > 0);
+    assert!(got
+        .summary
+        .joins
+        .iter()
+        .all(|j| j.metrics.probe_rows == 0 && j.metrics.build_rows > 0));
+}
