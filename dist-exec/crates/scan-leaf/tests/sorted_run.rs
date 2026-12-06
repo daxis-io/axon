@@ -331,3 +331,103 @@ fn the_encoder_writes_runs_in_order_across_parts() {
     )
     .is_err());
 }
+
+/// The offset of the first record batch's body in an IPC stream part: after the schema message
+/// (framed) and the batch's own framed header.
+fn first_body_offset(part: &[u8]) -> usize {
+    let framed = |at: usize| {
+        let length = u32::from_le_bytes(part[at + 4..at + 8].try_into().unwrap()) as usize;
+        at + 8 + length
+    };
+    // The schema message has no body; the batch's body follows its header.
+    framed(framed(0))
+}
+
+/// Header first: a part whose header is foreign (another run spec; for a row exchange, another
+/// partition) is refused from its schema message alone, before any record batch body is handed
+/// to Arrow. The batch body here is deliberately undecodable (its first offset points far past
+/// its values), so any body decode would fail with an Arrow IPC error first: the refusal must be
+/// the header's.
+#[test]
+fn foreign_headers_are_refused_before_any_batch_body_is_decoded() {
+    use axon_scan_leaf::export::row_exchange::{decode_part, ExpectedPart};
+    let string_spec = SortedRunSpecV3 {
+        fields: vec![field("s", RowTypeV3::Utf8)],
+        order: vec![SortKeyV3 {
+            column: "s".into(),
+            descending: false,
+            nulls_first: false,
+        }],
+    };
+    let rows = RecordBatch::try_new(
+        run_schema(&string_spec),
+        vec![Arc::new(StringArray::from(vec!["a", "b", "c"]))],
+    )
+    .unwrap();
+    let poison = |part: Bytes| {
+        let mut bytes = part.to_vec();
+        // The body's first buffer is the offsets (no validity bitmap without NULLs): offset 1
+        // becomes 2^30, far past the values.
+        let at = first_body_offset(&bytes) + 4;
+        bytes[at..at + 4].copy_from_slice(&(1i32 << 30).to_le_bytes());
+        Bytes::from(bytes)
+    };
+    // The poisoned body alone is an Arrow IPC failure under the right header.
+    let part = poison(encode_run_part(&string_spec, std::slice::from_ref(&rows)).unwrap());
+    let (k, m) = kind(decode_run_part(&part, Some(&string_spec)).unwrap_err());
+    assert_eq!(k, LeafErrorKindV1::Corrupt, "{m}");
+    assert!(m.contains("Arrow IPC"), "the body is undecodable: {m}");
+    // A foreign run header: refused from the header, the body never decoded.
+    let mut foreign = string_spec.clone();
+    foreign.order[0].descending = true;
+    let (k, m) = kind(decode_run_part(&part, Some(&foreign)).unwrap_err());
+    assert_eq!(k, LeafErrorKindV1::Corrupt, "{m}");
+    assert!(
+        m.contains("fingerprint") && !m.contains("Arrow IPC"),
+        "header first: {m}"
+    );
+    // The same with a valid body: refused by its header.
+    let valid = encode_run_part(&string_spec, std::slice::from_ref(&rows)).unwrap();
+    let (_, m) = kind(decode_run_part(&valid, Some(&foreign)).unwrap_err());
+    assert!(m.contains("fingerprint"), "{m}");
+    // A row exchange part of another partition, with an undecodable body: refused by its header.
+    let exchange = RowExchangeSpecV3 {
+        fields: string_spec.fields.clone(),
+        key_columns: vec!["s".into()],
+        routing: RowRoutingV3 {
+            version: ROW_ROUTING_VERSION_V1,
+            hash: KeyHashV2::AxonKeyHashV1,
+            key_types: vec![JoinKeyTypeV3::Utf8],
+            num_partitions: 1,
+        },
+    };
+    let part = poison(encode_part(&exchange, 0, std::slice::from_ref(&rows)).unwrap());
+    let e = decode_row_exchange_part(
+        &part,
+        Some(ExpectedPart {
+            spec: &exchange,
+            partition: 0,
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        e.message.contains("Arrow IPC"),
+        "the body is undecodable: {}",
+        e.message
+    );
+    let mut other = exchange.clone();
+    other.routing.num_partitions = 2;
+    let e = decode_part(
+        &part,
+        Some(ExpectedPart {
+            spec: &other,
+            partition: 0,
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        e.message.contains("fingerprint") && !e.message.contains("Arrow IPC"),
+        "header first: {}",
+        e.message
+    );
+}

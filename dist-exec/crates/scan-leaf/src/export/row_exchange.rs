@@ -220,8 +220,9 @@ pub fn decode_part(bytes: &Bytes, expected: Option<ExpectedPart<'_>>) -> Result<
 
 /// Decodes and verifies one Arrow IPC part of a codec that shares the row exchange's framing
 /// (`axon-row-exchange-v1`, `axon-sorted-run-v1`; `what` names it in errors): the end-of-stream
-/// marker, every message header before any body (`check_messages`), the header (`header`, from
-/// the stream schema), no empty record batch, every value against its field, each batch through
+/// marker, every message header before any body (`check_messages`), the part's header
+/// (`header_of`, from the schema message alone, **before any record batch body is decoded**),
+/// no empty record batch, every value against its field, each batch through
 /// `rows` (with the index of its first row), nothing after the stream, at least one row, and the
 /// **canonical encoding**: the batches, in canonical form, re-encoded under `schema(header)` must
 /// reproduce the part exactly. Every failure is a typed `Corrupt`.
@@ -239,24 +240,25 @@ pub(crate) fn decode_stream<H>(
     // Every message header is checked before any body is decoded: nothing is decompressed,
     // and no dictionary or foreign message is read.
     check_messages(bytes, None, what)?;
+    // The part's header (codec, fingerprint, partition, spec) is checked from the schema
+    // message alone, before Arrow is handed any record batch body.
+    let schema_first = schema_message(bytes, what)?;
+    let header = header_of(&schema_first)?;
     let mut buffer = Buffer::from(bytes.clone());
     let mut decoder = StreamDecoder::new();
-    let mut header: Option<H> = None;
     let mut batches = Vec::new();
     let mut rows = 0u64;
     loop {
         let batch = decoder
             .decode(&mut buffer)
             .map_err(|e| corrupt(format!("Arrow IPC: {e}")))?;
-        if header.is_none() {
-            if let Some(schema) = decoder.schema() {
-                header = Some(header_of(&schema)?);
-            }
+        if decoder.schema().is_some_and(|s| s != schema_first) {
+            return Err(corrupt(
+                "the stream schema is not its first message's".into(),
+            ));
         }
         let Some(batch) = batch else { break };
-        let h = header
-            .as_ref()
-            .ok_or_else(|| corrupt("a record batch before the schema".into()))?;
+        let h = &header;
         if batch.num_rows() == 0 {
             return Err(corrupt("an empty record batch".into()));
         }
@@ -271,7 +273,6 @@ pub(crate) fn decode_stream<H>(
     if !buffer.is_empty() {
         return Err(corrupt("bytes after the end of the stream".into()));
     }
-    let header = header.ok_or_else(|| corrupt("no schema message".into()))?;
     if rows == 0 {
         return Err(corrupt("a part holds at least one row".into()));
     }
