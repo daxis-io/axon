@@ -1,0 +1,765 @@
+{
+ "numpy": "2.2.6",
+ "pyarrow": "22.0.0",
+ "tables": {
+  "actions-1024": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     42614
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     1,
+     91722
+    ]
+   },
+   "bytes": 134481,
+   "manifest_sha256": "1d791482c8f2960d5901b8137a32e977112cecf63780806943b82d412ed1fbd0",
+   "objects": 3
+  },
+  "actions-16": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13078
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     1,
+     91709
+    ]
+   },
+   "bytes": 104932,
+   "manifest_sha256": "e769270b4b9d10e34ca4dba597f2792e11cb72297f439e13637f17c2b4c1f6bc",
+   "objects": 3
+  },
+  "actions-16384": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     484711
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     1,
+     91711
+    ]
+   },
+   "bytes": 576567,
+   "manifest_sha256": "1abdd4e16751bbcd58face92438ecd1553a89ac99832807f22df86f658d7ca75",
+   "objects": 3
+  },
+  "actions-4": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     12681
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     1,
+     91722
+    ]
+   },
+   "bytes": 104548,
+   "manifest_sha256": "3b32f55429cc8ebbd12d0ed4a6945cadaf6e2634d7fa9ac028746faaa2ddeced",
+   "objects": 3
+  },
+  "actions-65536": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     1830194
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     1,
+     91681
+    ]
+   },
+   "bytes": 1922020,
+   "manifest_sha256": "ff004e5e3914d8835204da25a1e5143943e83a5fa86517e0224b979597ce7cfe",
+   "objects": 3
+  },
+  "history-200": {
+   "by_class": {
+    "checkpoint": [
+     9,
+     141926
+    ],
+    "commit": [
+     200,
+     95132
+    ],
+    "data": [
+     1,
+     91774
+    ]
+   },
+   "bytes": 328832,
+   "manifest_sha256": "624bf7cbbd72882805eafa9874886b8212d6d2af9b0f2e5ea32aae9317bbf162",
+   "objects": 210
+  },
+  "m-actions-16": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13843
+    ],
+    "data": [
+     16,
+     395336
+    ]
+   },
+   "bytes": 409179,
+   "manifest_sha256": "3bb647734da355455a9506d58032db71fd5088a397afd8f31a3674e8694c7f37",
+   "objects": 17
+  },
+  "m-actions-32": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     15156
+    ],
+    "data": [
+     32,
+     790741
+    ]
+   },
+   "bytes": 805897,
+   "manifest_sha256": "50edbcbf140edaffcadd0b85917ca24e9ae6987ae5b759cf5f3f28b5283ffb11",
+   "objects": 33
+  },
+  "m-actions-4": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     12803
+    ],
+    "data": [
+     4,
+     98816
+    ]
+   },
+   "bytes": 111619,
+   "manifest_sha256": "0fe416e7c7ec2cc4888ba4867a6cb5d32c47b90b34ba551779ea3c23a4227acc",
+   "objects": 5
+  },
+  "m-actions-48": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     16477
+    ],
+    "data": [
+     48,
+     1186202
+    ]
+   },
+   "bytes": 1202679,
+   "manifest_sha256": "f6be741bada72f533444588d16811a410d81cbf572c7f7c12fca1e88c5efcfa3",
+   "objects": 49
+  },
+  "m-actions-60": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     17456
+    ],
+    "data": [
+     60,
+     1482772
+    ]
+   },
+   "bytes": 1500228,
+   "manifest_sha256": "42d5e658dd40ad6ebeb3c880e47085274b1feb1ae452268d86b4a14d2cd2107b",
+   "objects": 61
+  },
+  "m-actions-64": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     18099
+    ],
+    "data": [
+     64,
+     1581606
+    ]
+   },
+   "bytes": 1599705,
+   "manifest_sha256": "037db64b0550bc11edc0fe1937b7709cbcc9151bc8bd5065edfec65290b0719f",
+   "objects": 65
+  },
+  "m-adds-tail-12": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13536
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     12,
+     296456
+    ]
+   },
+   "bytes": 310137,
+   "manifest_sha256": "aa9b188060ff38e07e4d37ae4d42a9ca8672f67d0e8c2ef3d4f9e3267d471587",
+   "objects": 14
+  },
+  "m-adds-tail-16": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13843
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     16,
+     395336
+    ]
+   },
+   "bytes": 409324,
+   "manifest_sha256": "9efd5ad6b9de2ab401621c874955fd2e216181d1aafeaebd2750b71b570e5712",
+   "objects": 18
+  },
+  "m-adds-tail-6": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     12977
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     6,
+     148175
+    ]
+   },
+   "bytes": 161297,
+   "manifest_sha256": "91cf0d6c288d0be5b18c9e559dbcbb00339fb719eedab8c1658dd2fa32b7624f",
+   "objects": 8
+  },
+  "m-adds-tail-8": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13209
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     8,
+     197580
+    ]
+   },
+   "bytes": 210934,
+   "manifest_sha256": "f9bbc1087917113aa8f8b3e95f0a7730396ddd04440f1205bfc0777e17fa296f",
+   "objects": 10
+  },
+  "m-sidecars-0": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     15464
+    ],
+    "data": [
+     16,
+     395336
+    ]
+   },
+   "bytes": 410800,
+   "manifest_sha256": "ddb36b1acb7bcaf6dcc3cd58da8b7545d0cbf55dc97972c47a773486f9881f16",
+   "objects": 17
+  },
+  "m-sidecars-1": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13323
+    ],
+    "data": [
+     16,
+     395336
+    ],
+    "sidecar": [
+     1,
+     8473
+    ]
+   },
+   "bytes": 417132,
+   "manifest_sha256": "6b9667893dda6cf13b8c521807e1995a1879eb4f864e7ac4f67e06bbc30d541f",
+   "objects": 18
+  },
+  "m-sidecars-16": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     14113
+    ],
+    "data": [
+     16,
+     395336
+    ],
+    "sidecar": [
+     16,
+     115813
+    ]
+   },
+   "bytes": 525262,
+   "manifest_sha256": "3e268d3f9e6db926f05f2eccf3a35ec385ea7124d3a5109701d1fc56c18ee816",
+   "objects": 33
+  },
+  "m-sidecars-4": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13493
+    ],
+    "data": [
+     16,
+     395336
+    ],
+    "sidecar": [
+     4,
+     30047
+    ]
+   },
+   "bytes": 438876,
+   "manifest_sha256": "60eee593a1202573474b7cac01ad97cca9850fe18f9af2d3fc2fca99fc840450",
+   "objects": 21
+  },
+  "m-sidecars-8": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13748
+    ],
+    "data": [
+     16,
+     395336
+    ],
+    "sidecar": [
+     8,
+     58645
+    ]
+   },
+   "bytes": 467729,
+   "manifest_sha256": "45746c41cc3f06ace39df1cc8e4bb556a1cda6b0996a876d590dfe9f8da7e834",
+   "objects": 25
+  },
+  "m-tail-1": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     12803
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     4,
+     98816
+    ]
+   },
+   "bytes": 111764,
+   "manifest_sha256": "dc0b1ee6f94a9fe5e81903d0f1998a27958696b051cf1b5d0a14aaa3ee20ad78",
+   "objects": 6
+  },
+  "m-tail-2": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     12803
+    ],
+    "commit": [
+     2,
+     290
+    ],
+    "data": [
+     4,
+     98816
+    ]
+   },
+   "bytes": 111909,
+   "manifest_sha256": "124bb07962a078e3c5924ac638b6eb460fe60da6a5c7acc43702e8420f41a2c8",
+   "objects": 7
+  },
+  "m-tail-32": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     12803
+    ],
+    "commit": [
+     32,
+     4664
+    ],
+    "data": [
+     4,
+     98816
+    ]
+   },
+   "bytes": 116283,
+   "manifest_sha256": "4bb450cbf2e2f1bded54d4b2334d0394f4140bc43721649ccaffda54095f8aad",
+   "objects": 37
+  },
+  "m-tail-4": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     12803
+    ],
+    "commit": [
+     4,
+     580
+    ],
+    "data": [
+     4,
+     98816
+    ]
+   },
+   "bytes": 112199,
+   "manifest_sha256": "c6eb7f17244790a980ffbaa09bb7257117f6e68a0766503f9a7456fc24654978",
+   "objects": 9
+  },
+  "m-tail-58": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     12803
+    ],
+    "commit": [
+     58,
+     8460
+    ],
+    "data": [
+     4,
+     98816
+    ]
+   },
+   "bytes": 120079,
+   "manifest_sha256": "e718eae58dff68aaba457346ded0e2678b8e417f07391cc4c8d101b7cf0d69c5",
+   "objects": 63
+  },
+  "m-tail-60": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     12803
+    ],
+    "commit": [
+     60,
+     8752
+    ],
+    "data": [
+     4,
+     98816
+    ]
+   },
+   "bytes": 120371,
+   "manifest_sha256": "954b9ccaa4f9983edb7f6337dbf2347a321a57b5d0d3e591d4c8ed3c2c2ea134",
+   "objects": 65
+  },
+  "m-tail-8": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     12803
+    ],
+    "commit": [
+     8,
+     1160
+    ],
+    "data": [
+     4,
+     98816
+    ]
+   },
+   "bytes": 112779,
+   "manifest_sha256": "4af4cf5fe378b9adcd76dcd7aa3d768bc07977ea9f197e9acd3d866f8e960c97",
+   "objects": 13
+  },
+  "pidx-hist": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     11456
+    ],
+    "data": [
+     1,
+     654095
+    ]
+   },
+   "bytes": 665551,
+   "manifest_sha256": "c5ff220f0d67e48befd3ed9a02427c7f72e371d7f420295b6167722c1c60d88c",
+   "objects": 2
+  },
+  "scan-l": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13132
+    ],
+    "commit": [
+     2,
+     654
+    ],
+    "data": [
+     9,
+     103671482
+    ]
+   },
+   "bytes": 103685268,
+   "manifest_sha256": "eab6f112daa654a05ac1e9a345b9779cc2c261fb07a92c43fee731ab5f81d1f4",
+   "objects": 12
+  },
+  "scan-s": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     12781
+    ],
+    "commit": [
+     2,
+     650
+    ],
+    "data": [
+     5,
+     5429750
+    ]
+   },
+   "bytes": 5443181,
+   "manifest_sha256": "dbba3b6f2a8bed31e494bc98b4341452abaaa74a115382475df29287982ea55c",
+   "objects": 8
+  },
+  "sidecars-0": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     486463
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     1,
+     91711
+    ]
+   },
+   "bytes": 578319,
+   "manifest_sha256": "61dcf32bee5b79e9ac2fa3610c2b29b0880549d835d5151eca8e2fb141aa13c3",
+   "objects": 3
+  },
+  "sidecars-1": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13323
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     1,
+     91711
+    ],
+    "sidecar": [
+     1,
+     479029
+    ]
+   },
+   "bytes": 584208,
+   "manifest_sha256": "b191b3fb95707a2b07a052372ffa9a9c3d1cf5e2ded927f909e11372e66bfa45",
+   "objects": 4
+  },
+  "sidecars-16": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     14146
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     1,
+     91711
+    ],
+    "sidecar": [
+     16,
+     594421
+    ]
+   },
+   "bytes": 700423,
+   "manifest_sha256": "dfbfbe374d2c2b231501b1a5aff993ede93f14be0c7534350b8ec269877b0866",
+   "objects": 19
+  },
+  "sidecars-4": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13492
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     1,
+     91711
+    ],
+    "sidecar": [
+     4,
+     512470
+    ]
+   },
+   "bytes": 617818,
+   "manifest_sha256": "d164f7c457d14b55cfbf2dfacda3d6875f39fc129872c989684236cc8a271012",
+   "objects": 7
+  },
+  "sidecars-64": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     16849
+    ],
+    "commit": [
+     1,
+     145
+    ],
+    "data": [
+     1,
+     91711
+    ],
+    "sidecar": [
+     64,
+     940811
+    ]
+   },
+   "bytes": 1049516,
+   "manifest_sha256": "0b5e26616d660c65a9a5ef25668dccc33fb26a9ca89988bdbb3dd2a58e3e7132",
+   "objects": 67
+  },
+  "tail-0": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13078
+    ],
+    "data": [
+     1,
+     91709
+    ]
+   },
+   "bytes": 104787,
+   "manifest_sha256": "15b10db177d088f3036b6b3d8e5a37cb5bedd4f3a54e9c50b5492db53dd6594b",
+   "objects": 2
+  },
+  "tail-200": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13078
+    ],
+    "commit": [
+     200,
+     29294
+    ],
+    "data": [
+     1,
+     91709
+    ]
+   },
+   "bytes": 134081,
+   "manifest_sha256": "9f127e9d15a5d4413c2fe9ffa67f06749ef1d79aa703734a6ef04d50cdb2a701",
+   "objects": 202
+  },
+  "tail-48": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13078
+    ],
+    "commit": [
+     48,
+     7000
+    ],
+    "data": [
+     1,
+     91709
+    ]
+   },
+   "bytes": 111787,
+   "manifest_sha256": "369718fd51160085de45d0736ea473957b7adcee44d2b103e04a2b6dae81fc69",
+   "objects": 50
+  },
+  "tail-520": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13078
+    ],
+    "commit": [
+     520,
+     76334
+    ],
+    "data": [
+     1,
+     91709
+    ]
+   },
+   "bytes": 181121,
+   "manifest_sha256": "dcf40faad680015b9e961df1254a14707f3f0bbb62c2844eae10cdce7125550f",
+   "objects": 522
+  },
+  "tail-8": {
+   "by_class": {
+    "checkpoint": [
+     1,
+     13078
+    ],
+    "commit": [
+     8,
+     1160
+    ],
+    "data": [
+     1,
+     91709
+    ]
+   },
+   "bytes": 105947,
+   "manifest_sha256": "27403e79230c23772c8a5891c2daca2907cb7722e7ece5c44c5d1f4453ae2119",
+   "objects": 10
+  }
+ }
+}
