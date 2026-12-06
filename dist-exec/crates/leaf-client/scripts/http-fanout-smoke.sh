@@ -5,13 +5,15 @@ root=$PWD
 worker="$root/crates/scan-leaf-worker"
 export CARGO_INCREMENTAL=0
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$(git rev-parse --path-format=absolute --git-common-dir)/../target}
-command -v worker-build >/dev/null || { echo "error: worker-build 0.9.0 must be on PATH" >&2; exit 1; }
+for tool in worker-build wasm-bindgen python3 curl; do
+    command -v "$tool" >/dev/null || { echo "error: $tool must be on PATH (see scan-leaf-worker/README.md)" >&2; exit 1; }
+done
 if command -v cargo-shared >/dev/null; then cargo_cmd=(cargo shared); else cargo_cmd=(cargo); fi
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/axon-http-fanout.XXXXXX")
 pids=()
 cleanup() {
-    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
-    for pid in "${pids[@]}"; do wait "$pid" 2>/dev/null || true; done
+    for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
+    for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" 2>/dev/null || true; done
     rm -rf "$tmp"
 }
 trap cleanup EXIT

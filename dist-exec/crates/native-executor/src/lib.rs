@@ -2,7 +2,7 @@ use axon_scan_leaf::{
     IoError, ObjectStoreRangeReader, RangeFuture, RangeReader, SystemClock, TaskRejected,
 };
 use axon_scan_task::location::TableRoot;
-use axon_scan_task::{DecodeError, ScanTaskV1};
+use axon_scan_task::{DecodeError, ScanTask};
 use axum::{
     extract::{Request, State},
     http::{header, Method, StatusCode},
@@ -168,7 +168,7 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
             }
             body.extend_from_slice(&chunk);
         }
-        let mut task = match std::str::from_utf8(&body).ok().map(ScanTaskV1::from_json) {
+        let mut task = match std::str::from_utf8(&body).ok().map(ScanTask::from_json) {
             Some(Ok(t)) => t,
             Some(Err(DecodeError::UnsupportedVersion(_))) => {
                 return error(StatusCode::BAD_REQUEST, "unsupported_contract_version")
@@ -185,12 +185,12 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
         if remaining == 0 {
             return error(StatusCode::SERVICE_UNAVAILABLE, "lease_expired");
         }
-        task.limits.deadline_ms = task.limits.deadline_ms.min(remaining);
-        task.limits.max_buffered_bytes = task
-            .limits
-            .max_buffered_bytes
-            .min(config.max_buffered_bytes / config.concurrency as u64);
-        match axon_scan_leaf::execute_task(
+        task.set_deadline_ms(task.deadline_ms().min(remaining));
+        task.set_max_buffered_bytes(
+            task.max_buffered_bytes()
+                .min(config.max_buffered_bytes / config.concurrency as u64),
+        );
+        match axon_scan_leaf::execute(
             &task,
             &ScopedReader {
                 reader: &config.reader,

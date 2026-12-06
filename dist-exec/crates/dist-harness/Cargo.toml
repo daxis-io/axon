@@ -5,6 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+axon-leaf-client = { path = "../leaf-client" }
 axon-scan-coordinator = { path = "../scan-coordinator" }
 axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
 axon-scan-reducer = { path = "../scan-reducer" }
@@ -20,6 +21,8 @@ tokio = { workspace = true, features = ["sync"] }
 thiserror.workspace = true
 
 [dev-dependencies]
+axon-native-executor = { path = "../native-executor" }
+axum = "0.8"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 datafusion.workspace = true
 arrow-cast.workspace = true
