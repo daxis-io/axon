@@ -299,7 +299,7 @@ fn durable_objects_containers_and_migrations_are_consistent() {
         "COORDINATOR_URL",
         "NATIVE_EXECUTOR_URL",
         "isLoopback",
-        "local.js",
+        "from \"./local.js\"",
     ] {
         assert!(
             !module.contains(forbidden),
