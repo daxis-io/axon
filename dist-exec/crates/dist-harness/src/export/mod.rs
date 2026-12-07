@@ -686,19 +686,19 @@ pub async fn run_export(
         Err(e) => {
             // This run created the execution and nothing of it was published: cancel it so
             // nothing of it can become visible.
+            let reason = match &e {
+                ExportError::Cancelled(reason) => reason.clone(),
+                _ => format!("export failed: {e}"),
+            };
             let closed = commit
-                .cancel_confirmed(
-                    &plan.execution_id,
-                    &format!("export failed: {e}"),
-                    deadline_at_ms,
-                )
+                .cancel_confirmed(&plan.execution_id, &reason, deadline_at_ms)
                 .await;
             // A cancellation is reported as the durable record establishes it: `Cancelled`
             // (with its own reason), the deadline's `DeadlineExceeded` if that closed it first,
             // or `CloseFailed` when no closure is established.
             return Err(match (e, closed) {
-                (ExportError::Cancelled(reason), Ok(crate::control::Interrupt::Cancelled(_))) => {
-                    ExportError::Cancelled(reason)
+                (_, Ok(crate::control::Interrupt::Cancelled(durable))) if durable != reason => {
+                    ExportError::Cancelled(durable)
                 }
                 (ExportError::Cancelled(_), Ok(closed)) => closed.into(),
                 (ExportError::Cancelled(reason), Err(why)) => {

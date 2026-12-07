@@ -57,8 +57,13 @@ enum Command {
         #[command(flatten)]
         hosted: Hosted,
     },
-    /// Set the STOP record: new queries are refused and running ones cancelled.
+    /// Refuse new queries and fence publication until resume. Executors refuse writes
+    /// once they observe STOP. A dispatched write may still land after acknowledgement.
+    /// Provider completion has no enforced deadline (quiesced_by is null).
     Stop {
+        /// Emit one JSON acknowledgement on stdout.
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         owner: String,
         #[arg(long, default_value = "operator stop")]
@@ -192,6 +197,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Command::Stop {
+            json,
             owner,
             reason,
             hosted,
@@ -200,7 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             guard(&reach, &hosted)?;
             let record = StopRecordV1::new(owner, reason, now_ms());
             axon_object_commit::set_stop(store.as_ref(), &root, &record).await?;
-            println!("STOP set: {}", record.describe());
+            eprintln!("STOP set: {}", record.describe());
             // The fence: every execution marked running is closed before the acknowledgement.
             let report = axon_object_commit::fence_running(
                 store.as_ref(),
@@ -209,7 +215,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &format!("stopped: {}", record.describe()),
             )
             .await?;
-            println!(
+            eprintln!(
                 "fenced: {} cancelled, {} already terminal, {} not started",
                 report.cancelled.len(),
                 report.terminal.len(),
@@ -225,7 +231,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .into());
             }
-            println!("STOP acknowledged");
+            let ack = serde_json::json!({
+                "acknowledged_at_ms": now_ms(), "quiesced_by": null, "publication_fenced": true,
+                "fence": report,
+            });
+            if json {
+                println!("{ack}");
+            } else {
+                println!("STOP acknowledged: {ack}");
+            }
             Ok(())
         }
         Command::Resume { hosted } => {

@@ -132,7 +132,7 @@ pub const RUNNING_DIR: &str = "_ops/running/";
 /// Readers bound a running marker's read by this many bytes.
 pub const MAX_RUNNING_MARKER_BYTES: u64 = 4096;
 
-/// A running marker's object key under `root`.
+/// Legacy marker key and prefix for owner-specific keys under `root`.
 pub fn running_marker_key(root: &OutputRootV3, execution_id: &str) -> String {
     format!("{}{RUNNING_DIR}{execution_id}", root.object_prefix())
 }
@@ -161,73 +161,126 @@ pub enum MarkerError {
     Store(#[from] StoreError),
 }
 
-async fn read_marker<S: CommitStore + ?Sized>(
-    store: &S,
-    key: &str,
-) -> Result<Option<RunningMarkerV1>, StoreError> {
-    match store.get(key, MAX_RUNNING_MARKER_BYTES).await? {
-        None => Ok(None),
-        Some(stored) => serde_json::from_slice(&stored.bytes)
-            .map(Some)
-            .map_err(|e| StoreError::Failed {
-                op: "read_marker",
-                key: key.into(),
-                message: format!("invalid running marker: {e}"),
-            }),
-    }
+// One permanent CAS slot per execution, outside STOP's live-marker listing. A released slot
+// retains its generation so a stale CAS cannot match a later release. Every active generation has a fresh, never reused owner token.
+fn owner_slot(root: &OutputRootV3, execution_id: &str) -> String {
+    format!("{}_ops/owners/{execution_id}", root.object_prefix())
 }
 
-/// Writes the running marker, create-only and **exclusive**: an existing marker of another
-/// owner is a [`MarkerError::Conflict`], never success; one of this owner (an earlier,
-/// ambiguous attempt) is success. Must be durable before the execution record is created.
+fn checked_marker_key(root: &OutputRootV3, id: &str, owner: &str) -> Result<String, StoreError> {
+    let key = running_marker_key(root, id);
+    for segment in [id, owner] {
+        if segment.is_empty()
+            || !segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        {
+            return Err(StoreError::Failed {
+                op: "running_marker",
+                key,
+                message: "invalid marker identity".into(),
+            });
+        }
+    }
+    Ok(format!("{key}~{owner}"))
+}
+
+/// Acquire the execution's slot before installing its owner-specific, listable marker.
+/// The caller may create its execution only after both writes succeed.
 pub async fn mark_running<S: CommitStore + ?Sized>(
     store: &S,
     root: &OutputRootV3,
     marker: &RunningMarkerV1,
 ) -> Result<(), MarkerError> {
-    let key = running_marker_key(root, &marker.execution_id);
+    let id = &marker.execution_id;
+    let key = checked_marker_key(root, id, &marker.owner)?;
+    // A pre-upgrade live marker still owns the execution.
+    if store
+        .get(&running_marker_key(root, id), MAX_RUNNING_MARKER_BYTES)
+        .await?
+        .is_some()
+    {
+        return Err(MarkerError::Conflict(id.clone()));
+    }
+    let slot = owner_slot(root, id);
+    let token = Bytes::copy_from_slice(marker.owner.as_bytes());
+    match store.put_if_absent(&slot, token.clone()).await {
+        Ok(PutIfAbsent::Created) => {}
+        Err(e) if !e.is_ambiguous() => return Err(e.into()),
+        _ => {
+            let current = store.get(&slot, MAX_RUNNING_MARKER_BYTES).await?;
+            match current {
+                Some(s) if s.bytes == token => {}
+                Some(s)
+                    if s.bytes
+                        .strip_prefix(b"released:")
+                        .is_some_and(|previous| previous != token.as_ref()) =>
+                {
+                    match store.put_if_match(&slot, token, &s.etag).await? {
+                        PutIfMatch::Updated(_) => {}
+                        PutIfMatch::PreconditionFailed => {
+                            return Err(MarkerError::Conflict(id.clone()))
+                        }
+                    }
+                }
+                _ => return Err(MarkerError::Conflict(id.clone())),
+            }
+        }
+    }
     let body = Bytes::from(serde_json::to_vec(marker).map_err(|e| StoreError::Failed {
         op: "mark_running",
         key: key.clone(),
         message: e.to_string(),
     })?);
-    let ambiguous = match store.put_if_absent(&key, body).await {
-        Ok(PutIfAbsent::Created) => return Ok(()),
-        Ok(PutIfAbsent::AlreadyExists(_)) => None,
-        Err(e) if e.is_ambiguous() => Some(e),
-        Err(e) => return Err(e.into()),
-    };
-    match read_marker(store, &key).await? {
-        Some(existing) if existing.owner == marker.owner => Ok(()),
-        Some(_) => Err(MarkerError::Conflict(marker.execution_id.clone())),
-        None => Err(ambiguous
-            .unwrap_or_else(|| StoreError::Ambiguous {
-                op: "mark_running",
-                key,
-                message: "the marker vanished".into(),
-            })
-            .into()),
+    match store.put_if_absent(&key, body.clone()).await {
+        Ok(PutIfAbsent::Created) => Ok(()),
+        Err(e) if !e.is_ambiguous() => Err(e.into()),
+        _ => {
+            if store
+                .get(&key, MAX_RUNNING_MARKER_BYTES)
+                .await?
+                .is_some_and(|m| m.bytes == body)
+            {
+                Ok(())
+            } else {
+                Err(StoreError::Ambiguous {
+                    op: "mark_running",
+                    key,
+                    message: "owner marker unconfirmed".into(),
+                }
+                .into())
+            }
+        }
     }
 }
 
-/// Removes this owner's running marker; a marker of another owner (or none) is left alone and
-/// `Ok(false)` returned. Markers are create-only and only their owner removes one (the fence
-/// never does), so between the owner check and the delete nobody else can replace it. Callers
-/// remove a marker only once the execution record reads terminal.
+/// Release only this generation, after its execution reads terminal. Replaying either
+/// operation after a successor acquires the slot cannot affect the successor.
 pub async fn unmark_running<S: CommitStore + ?Sized>(
     store: &S,
     root: &OutputRootV3,
     execution_id: &str,
     owner: &str,
 ) -> Result<bool, StoreError> {
-    let key = running_marker_key(root, execution_id);
-    match read_marker(store, &key).await? {
-        Some(marker) if marker.owner == owner => {
-            store.delete(&key).await?;
-            Ok(true)
-        }
-        _ => Ok(false),
+    let key = checked_marker_key(root, execution_id, owner)?;
+    let slot = owner_slot(root, execution_id);
+    let Some(current) = store.get(&slot, MAX_RUNNING_MARKER_BYTES).await? else {
+        return Ok(false);
+    };
+    if current.bytes.as_ref() != owner.as_bytes() {
+        return Ok(false);
     }
+    store.delete(&key).await?;
+    Ok(matches!(
+        store
+            .put_if_match(
+                &slot,
+                Bytes::from(format!("released:{owner}")),
+                &current.etag
+            )
+            .await?,
+        PutIfMatch::Updated(_)
+    ))
 }
 
 /// What [`fence_running`] did.
@@ -265,7 +318,7 @@ impl crate::verify::PartInspector for NoInspection {
 
 /// Cancels (by CAS, through the commit protocol) the execution record of every execution with a
 /// running marker under `root`. Run after the STOP record is written and before the STOP is
-/// acknowledged. Markers of executions already terminal are removed.
+/// acknowledged. Only the marker owner releases a terminal execution.
 pub async fn fence_running<S: CommitStore + ?Sized>(
     store: &S,
     root: &OutputRootV3,
@@ -275,7 +328,11 @@ pub async fn fence_running<S: CommitStore + ?Sized>(
     let prefix = format!("{}{RUNNING_DIR}", root.object_prefix());
     let mut report = FenceReport::default();
     for listed in store.list(&prefix).await? {
-        let id = listed.key[prefix.len()..].to_string();
+        let relative = &listed.key[prefix.len()..];
+        let (id, owner) = relative
+            .split_once('~')
+            .map_or((relative, None), |(id, owner)| (id, Some(owner)));
+        let id = id.to_string();
         let marker = match store.get(&listed.key, MAX_RUNNING_MARKER_BYTES).await {
             Ok(Some(stored)) => {
                 serde_json::from_slice::<RunningMarkerV1>(&stored.bytes).map_err(|e| e.to_string())
@@ -284,7 +341,7 @@ pub async fn fence_running<S: CommitStore + ?Sized>(
             Err(e) => Err(e.to_string()),
         };
         let execution_root = marker.and_then(|m| {
-            if m.execution_id != id {
+            if m.execution_id != id || owner.is_some_and(|owner| owner != m.owner) {
                 return Err(format!("the marker names {}", m.execution_id));
             }
             let execution_root =
@@ -466,6 +523,18 @@ impl OpCounts {
             put_ambiguous: self.put_ambiguous.load(Ordering::Relaxed),
             bytes_ambiguous: self.bytes_ambiguous.load(Ordering::Relaxed),
         }
+    }
+
+    /// Count the attempt on first poll, even when the caller drops the pending read.
+    pub async fn count_range_get<B: AsRef<[u8]>, E>(
+        &self,
+        read: impl std::future::Future<Output = Result<B, E>>,
+    ) -> Result<B, E> {
+        self.get.fetch_add(1, Ordering::Relaxed);
+        let bytes = read.await?;
+        self.bytes_read
+            .fetch_add(bytes.as_ref().len() as u64, Ordering::Relaxed);
+        Ok(bytes)
     }
 
     /// Records one read (a GET or ranged GET) of `bytes` bytes.

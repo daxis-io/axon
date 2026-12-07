@@ -928,21 +928,20 @@ pub async fn run_reduce(
         Err(e) => {
             // This run created the execution and nothing of it was published: cancel it so
             // nothing of it can become visible.
+            let reason = match &e {
+                ReduceRunError::Cancelled(reason) => reason.clone(),
+                _ => format!("reduce failed: {e}"),
+            };
             let closed = stages
-                .cancel_confirmed(
-                    &plan.execution_id,
-                    &format!("reduce failed: {e}"),
-                    deadline_at_ms,
-                )
+                .cancel_confirmed(&plan.execution_id, &reason, deadline_at_ms)
                 .await;
             // A cancellation is reported as the durable record establishes it: `Cancelled`
             // (with its own reason), the deadline's `DeadlineExceeded` if that closed it first,
             // or `CloseFailed` when no closure is established.
             return Err(match (e, closed) {
-                (
-                    ReduceRunError::Cancelled(reason),
-                    Ok(crate::control::Interrupt::Cancelled(_)),
-                ) => ReduceRunError::Cancelled(reason),
+                (_, Ok(crate::control::Interrupt::Cancelled(durable))) if durable != reason => {
+                    ReduceRunError::Cancelled(durable)
+                }
                 (ReduceRunError::Cancelled(_), Ok(closed)) => closed.into(),
                 (ReduceRunError::Cancelled(reason), Err(why)) => {
                     ReduceRunError::CloseFailed(format!("cancelled ({reason}): {why}"))

@@ -94,19 +94,19 @@ impl Sample {
         }
     }
 
-    /// `self / n`, rounded down (per query in a batch of `n`).
-    pub fn per(&self, n: u64) -> Sample {
-        let n = n.max(1);
+    /// Give the first remainder queries one extra unit of each indivisible counter.
+    pub fn share(&self, n: u64, index: u64) -> Sample {
+        let split = |v: u64| v / n + u64::from(index < v % n);
         Sample {
-            get: self.get / n,
-            put: self.put / n,
-            list: self.list / n,
-            delete: self.delete / n,
-            table_bytes_read: self.table_bytes_read / n,
-            output_bytes_read: self.output_bytes_read / n,
-            bytes_written: self.bytes_written / n,
-            bytes_ambiguous: self.bytes_ambiguous / n,
-            busy_ms: self.busy_ms / n,
+            get: split(self.get),
+            put: split(self.put),
+            list: split(self.list),
+            delete: split(self.delete),
+            table_bytes_read: split(self.table_bytes_read),
+            output_bytes_read: split(self.output_bytes_read),
+            bytes_written: split(self.bytes_written),
+            bytes_ambiguous: split(self.bytes_ambiguous),
+            busy_ms: split(self.busy_ms),
         }
     }
 }
@@ -179,11 +179,11 @@ impl Snapshot {
         self.front_door.plus(&self.workers).plus(&self.native)
     }
 
-    pub fn per(&self, n: u64) -> Snapshot {
+    pub fn share(&self, n: u64, index: u64) -> Snapshot {
         Snapshot {
-            front_door: self.front_door.per(n),
-            workers: self.workers.per(n),
-            native: self.native.per(n),
+            front_door: self.front_door.share(n, index),
+            workers: self.workers.share(n, index),
+            native: self.native.share(n, index),
         }
     }
 }
@@ -195,6 +195,9 @@ pub async fn snapshot(
     coordinator_secret: &str,
     leaf_secret: &str,
 ) -> Result<Snapshot, Error> {
+    if sources.is_empty() {
+        return Err("no metrics sources configured".into());
+    }
     let mut out = Snapshot::default();
     for source in sources {
         let (header, secret) = match source.kind {
@@ -250,7 +253,8 @@ mod tests {
         let d = normalize(Kind::FrontDoor, &door);
         assert_eq!((d.get, d.put, d.table_bytes_read), (8, 9, 60));
         assert_eq!(s.plus(&w).since(&w), s);
-        assert_eq!(s.per(5).get, 1);
+        let combined = (0..8).fold(Sample::default(), |sum, i| sum.plus(&s.share(8, i)));
+        assert_eq!(combined, s);
         assert!(Source::parse("leaf-0=worker=http://127.0.0.1:1/leaf-0").is_ok());
         assert!(Source::parse("x=gpu=http://h").is_err());
         assert!(Source::parse("x").is_err());

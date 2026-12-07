@@ -164,3 +164,26 @@ fn a_mismatch_or_a_retained_run_keeps_the_runs_state() {
     assert!(output.status.success());
     assert!(Path::new(&run).join("state").exists(), "evidence kept");
 }
+
+#[test]
+fn rehearsal_failure_marks_a_clean_matrix_scorecard_for_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let (run, out) = work_dir(dir.path(), None).unwrap();
+    let card = Path::new(&out).join("scorecard.json");
+    std::fs::write(&card, r#"{"verdict":{"all_identical":true,"failures":0}}"#).unwrap();
+    let status = Command::new("bash")
+        .args([
+            "-c",
+            ". \"$1\" && bench_record_failure \"$2\" \"$3\"",
+            "test",
+        ])
+        .arg(scripts().join("work-dir.sh"))
+        .args([&run, &out])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(card).unwrap()).unwrap();
+    assert_eq!(doc["evidence_dir"], run);
+    assert_eq!(doc["qualification_passed"], false);
+    assert_eq!(doc["verdict"]["all_identical"], true);
+}

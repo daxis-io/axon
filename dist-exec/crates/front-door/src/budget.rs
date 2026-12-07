@@ -372,6 +372,16 @@ pub fn estimate(
     max_retries: u32,
     wall_seconds: f64,
 ) -> EstimateV1 {
+    estimate_with_native_resends(shape, pricing, max_retries, wall_seconds, 0)
+}
+
+pub(crate) fn estimate_with_native_resends(
+    shape: &PlanShape,
+    pricing: &PricingV1,
+    max_retries: u32,
+    wall_seconds: f64,
+    max_native_resends: u32,
+) -> EstimateV1 {
     let model = &pricing.model;
     let mut e = EstimateV1 {
         snapshot_versions: shape.snapshot_versions.clone(),
@@ -450,7 +460,10 @@ pub fn estimate(
         // Every retry's native work, the coordinator awake until the deadline, and the tails.
         container_seconds: native_cpu_s.max(if native_tasks > 0.0 { 1.0 } else { 0.0 }) * factor
             + wall_seconds.max(e.cpu_seconds.max(1.0))
-            + idle_tails(model, native_tasks),
+            + idle_tails(
+                model,
+                native_tasks * factor * (1.0 + f64::from(max_native_resends)),
+            ),
     };
     e.usd = pricing.cost(&e.usage).total;
     e.worst_case_usd = pricing.cost(&e.worst_case_usage).total;
@@ -819,6 +832,34 @@ mod tests {
         bad = p;
         bad.model.part_bytes = 0.0;
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn one_native_task_can_wake_another_instance_on_retry() {
+        let mut p = pricing();
+        let mut shape = shape();
+        shape.scans.clear();
+        shape.run_tasks = 1;
+        let with_tails = estimate(&shape, &p, 4, 600.0);
+        let resent = estimate_with_native_resends(&shape, &p, 0, 600.0, 1);
+        let no_resend = estimate(&shape, &p, 0, 600.0);
+        assert!(
+            (resent.worst_case_usage.container_seconds
+                - no_resend.worst_case_usage.container_seconds
+                - p.model.container_idle_tail_seconds)
+                .abs()
+                < 1e-8
+        );
+        let tail = p.model.container_idle_tail_seconds;
+        p.model.container_idle_tail_seconds = 0.0;
+        let baseline = estimate(&shape, &p, 4, 600.0);
+        assert!(
+            (with_tails.worst_case_usage.container_seconds
+                - baseline.worst_case_usage.container_seconds
+                - 3.0 * tail)
+                .abs()
+                < 1e-8
+        );
     }
 
     #[test]

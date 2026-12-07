@@ -175,10 +175,9 @@ impl RangeReader for ScopedReader<'_> {
                 .root
                 .resolve_file(location)
                 .map_err(|_| IoError::new("location outside TABLE_URI_PREFIX or invalid"))?;
-            let got = self.reader.get_range(&resolved.url, range).await;
             self.counts
-                .note_get(got.as_ref().map_or(0, |b| b.len() as u64));
-            got
+                .count_range_get(self.reader.get_range(&resolved.url, range))
+                .await
         })
     }
 }

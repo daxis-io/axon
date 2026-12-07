@@ -415,3 +415,17 @@ test("the execution alarm passes the hosted authorization before the backstop ca
   assert.equal(authorized.COORDINATOR.calls.length, 1);
   assert.match(authorized.COORDINATOR.calls[0].url, /\/v1\/queries\/q-9\/cancel$/);
 });
+
+test("the local stand-in rejects redirects at the first hop", async (t) => {
+  const calls = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    calls.push([url, init.redirect]);
+    return new Response(null, {status: 307, headers: {Location: "https://example.invalid/"}});
+  });
+  const target = "http://127.0.0.1:8090";
+  const response = await new CoordinatorContainer({}, env({COORDINATOR_URL: target})).fetch(
+    new Request("https://coordinator/v1/metrics", {headers: {[COORDINATOR_HEADER]: COORDINATOR_SECRET}}));
+  assert.deepEqual(calls, [[target + "/v1/metrics", "manual"]]);
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get("location"), null);
+});

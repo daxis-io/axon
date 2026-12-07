@@ -26,10 +26,12 @@ const STUB = `#!/usr/bin/env bash
 echo "$*" >> "$STUB_LOG"
 args="$*"
 case "$args" in
-  *describe-instance-attribute*) echo "\${STUB_BEHAVIOR:-stop}" ;;
+  *describe-instance-attribute*)
+    if [[ -n "\${STUB_DIAGNOSTIC:-}" ]]; then echo "caller account $AWS_ACCOUNT_ID" >&2; echo "$AWS_ACCOUNT_ID"; exit 42; fi
+    echo "\${STUB_BEHAVIOR:-stop}" ;;
   *"ec2 describe-instances"*)
     if [[ "$args" == *InstanceType* ]]; then
-      printf '%s\t%s\t%s\n' "\${STUB_STATE:-stopped}" m7i.2xlarge "\${STUB_PROFILE:-arn:aws:iam::123456789012:instance-profile/baseline}"
+      printf '%s\t%s\t%s\tUser initiated (2020-01-01 00:00:00 GMT)\n' "\${STUB_STATE:-stopped}" m7i.2xlarge "\${STUB_PROFILE:-arn:aws:iam::123456789012:instance-profile/baseline}"
     else
       if [[ -n "\${STUB_DESCRIBE:-}" ]]; then state=$STUB_DESCRIBE
       elif [[ -f "$STUB_LOG.stopped" ]]; then state=\${STUB_FINAL:-stopped}
@@ -37,6 +39,7 @@ case "$args" in
       else state=\${STUB_STATE:-stopped}; fi
       if [[ "$args" == *StateTransitionReason* ]]; then
         when=$(date -u '+%Y-%m-%d %H:%M:%S')
+        [[ -n "\${STUB_RECENT_STALE:-}" ]] && when=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(seconds=10)).strftime("%Y-%m-%d %H:%M:%S"))')
         [[ -n "\${STUB_STALE:-}" || -n "\${STUB_DESCRIBE:-}" ]] && when="2020-01-01 00:00:00"
         printf '%s\tUser initiated (%s GMT)\n' "$state" "$when"
       else echo "$state"; fi
@@ -47,10 +50,11 @@ case "$args" in
   *stop-instances*)
     [[ "\${STUB_STOP:-ok}" == fail ]] && { echo "An error occurred (RequestLimitExceeded)" >&2; exit 255; }
     [[ -f "$STUB_LOG.started" ]] && touch "$STUB_LOG.stopped"
-    printf 'running\tstopping\n' ;;
+    sleep 1
+    printf '%s\n' "\${STUB_STOP_STATES:-running stopping}" ;;
   *"wait instance-stopped"*)
     [[ -n "\${STUB_WAIT_SLEEP:-}" ]] && sleep "$STUB_WAIT_SLEEP"
-    [[ "\${STUB_FINAL:-stopped}" == stopped ]] || exit 255 ;;
+    [[ "\${STUB_WAITER:-ok}" == ok && "\${STUB_FINAL:-stopped}" == stopped ]] || exit 255 ;;
   *"wait instance-"*) ;;
   *describe-instance-information*) echo Online ;;
   *send-command*)
@@ -259,7 +263,7 @@ test("an instance that never reaches stopped: no completion receipt, a loud FAIL
   const r = run(box, GUARDED(box), { STUB_FINAL: "stopping" });
   assert.equal(r.code, 6, r.text);
   assert.equal(index(r.calls, "delete-alarms"), -1);
-  assert.equal(r.calls.filter((c) => c.includes("stop-instances")).length, 3, "retried");
+  assert.ok(index(r.calls, "wait instance-stopped") >= 0);
   assert.match(r.text, /FAILURE: instance .* NOT confirmed stopped/);
   assert.ok(!existsSync(box.receipt), "no completion receipt");
   const failure = JSON.parse(readFileSync(box.receipt.replace(/\.json$/, ".FAILURE.json"), "utf8"));
@@ -326,4 +330,24 @@ test("a second TERM during reconciliation never interrupts it", async () => {
   assert.equal(receipt.final_state, "stopped");
   assert.match(receipt.status, /stopped after a failure \(exit 143\)/);
   assert.ok(receipt.stop_unix > 0 && receipt.observed_unix > 0);
+});
+
+test("stop requires an attributable transition and a successful waiter", () => {
+  for (const extra of [{ STUB_WAITER: "fail" }, { STUB_WAITER: "fail", STUB_RECENT_STALE: "1" },
+                       { STUB_RECENT_STALE: "1" }, { STUB_STOP_STATES: "stopped stopped" }]) {
+    const box = sandbox();
+    const r = run(box, GUARDED(box), extra);
+    assert.equal(r.code, 6);
+    assert.ok(!existsSync(box.receipt));
+    assert.equal(index(r.calls, "delete-alarms"), -1);
+    assert.equal(JSON.parse(readFileSync(box.receipt.replace(".json", ".FAILURE.json"))).stop_unix, null);
+  }
+});
+
+test("provider diagnostics are masked and CLI failure status survives", () => {
+  const box = sandbox();
+  const r = run(box, GUARDED(box), { STUB_DIAGNOSTIC: "1" });
+  assert.equal(r.code, 42);
+  assert.ok(r.text.includes("caller account <AWS_ACCOUNT_ID>"));
+  assert.equal(r.text.includes(ACCOUNT), false);
 });

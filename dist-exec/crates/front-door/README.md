@@ -166,17 +166,15 @@ reserved segment no sink can write, so executors can read but never clear it.
   could not be confirmed closed). `resume` clears it, `status` prints it (the same hosted guard
   applies to a hosted store, classified from the store the command would use: a `file:///` output
   with a real control bucket is hosted).
-- **An acknowledged STOP is never followed by a publication.** The coordinator writes each
-  execution's running marker (`_ops/running/<id>`, create-only and exclusive: it carries a random
-  per-run owner token; another run's marker for the id is `409 execution_conflict`, and only the
-  owner removes its marker, once the record reads terminal: after an unknown outcome it stays
-  listed for the next STOP) before it creates the execution record, and
-  the driver re-reads STOP through its publication gate immediately before the publication CAS
-  (a refusal cancels through the adapter). The STOP command's fence cancels, by CAS, the record of
-  every marked execution before it acknowledges: an execution that existed when the STOP was
-  written is closed (its record can never become `Published`), and one created later reads the
-  STOP at its gate (`axon_object_commit::fence_running`, which never removes a marker;
-  `tests/front_door.rs` injects the STOP after the seal and at the publication CAS).
+- **Publication is fenced from acknowledgement until resume.** Before creating an execution,
+  the coordinator claims `_ops/owners/<id>` using create or a generation-conditional update,
+  installs `_ops/running/<id>~<owner>`, and reads STOP again. A competing run gets
+  `409 execution_conflict`. After a terminal record, the owner deletes its marker and releases
+  its slot by CAS. A replayed delete can only reach that owner's key. An unresolved execution
+  stays listed. A crash during acquisition or release can leave the slot held for reconciliation.
+- STOP lists both current and pre-upgrade markers. It closes existing execution records by CAS.
+  A later execution encounters STOP at the driver's publication gate. Retire older coordinator
+  binaries before enabling new admissions.
 - The front door Worker refuses new queries (`503 stopped`; no `CONTROL` binding is `503
   stop_unknown`). The coordinator refuses new queries and polls the record every `STOP_POLL_MS`
   (at most 2 s), **cancelling every running execution** through the commit adapter. A run that
@@ -187,7 +185,12 @@ reserved segment no sink can write, so executors can read but never clear it.
   that should hold a STOP record but cannot read it is `503 stop_unknown` (only an explicit
   `SCAN_ONLY` executor has none). Their in-flight tasks **drain**, and a native task makes no new
   write once STOP is seen (cleanup deletes still pass). The native executor reuses a read for
-  `STOP_CHECK_MS` (at most 2 s).
+  `STOP_CHECK_MS` (at most 2 s). The Worker checks STOP before each task write.
+  A write already past its gate may still reach storage after acknowledgement, even after its
+  client times out. Neither a cache interval nor a client deadline bounds provider completion.
+  The acknowledgement (also available with `stop --json`) reports `quiesced_by: null`.
+  Keep unpublished objects for reconciliation. An executor reporting zero in-flight tasks
+  measures local activity only.
 - Rehearsed locally by `bench-local.sh` (see the dry-run report) and tested in
   `tests/front_door.rs`.
 

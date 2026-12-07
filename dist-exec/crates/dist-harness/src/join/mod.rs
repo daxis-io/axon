@@ -1347,15 +1347,19 @@ pub async fn run_join(
         Err(e) => {
             // This run created the execution and nothing of it was published: cancel it so
             // nothing of it can become visible.
+            let reason = match &e {
+                JoinRunError::Cancelled(reason) => reason.clone(),
+                _ => format!("join failed: {e}"),
+            };
             let closed = stages
-                .cancel_confirmed(&execution_id, &format!("join failed: {e}"), deadline_at_ms)
+                .cancel_confirmed(&execution_id, &reason, deadline_at_ms)
                 .await;
             // A cancellation is reported as the durable record establishes it: `Cancelled`
             // (with its own reason), the deadline's `DeadlineExceeded` if that closed it first,
             // or `CloseFailed` when no closure is established.
             return Err(match (e, closed) {
-                (JoinRunError::Cancelled(reason), Ok(crate::control::Interrupt::Cancelled(_))) => {
-                    JoinRunError::Cancelled(reason)
+                (_, Ok(crate::control::Interrupt::Cancelled(durable))) if durable != reason => {
+                    JoinRunError::Cancelled(durable)
                 }
                 (JoinRunError::Cancelled(_), Ok(closed)) => closed.into(),
                 (JoinRunError::Cancelled(reason), Err(why)) => {

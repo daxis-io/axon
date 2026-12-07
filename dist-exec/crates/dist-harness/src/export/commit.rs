@@ -262,21 +262,18 @@ impl<'a> Commit<'a> {
     }
 
     /// The closed state an execution's record establishes, as an [`Interrupt`]: `Cancelled`
-    /// (keeping `cancel_reason` when this run's own cancellation is what closed it) or
+    /// (carrying the durable reason) or
     /// `DeadlineExceeded` (at `deadline_at_ms`, this run's deadline). Any other state is not a
     /// closure this run can report.
     ///
     /// [`Interrupt`]: crate::control::Interrupt
     fn closed_state(
         state: &ExecutionStateV3,
-        cancel_reason: Option<&str>,
         deadline_at_ms: u64,
     ) -> Result<crate::control::Interrupt, String> {
         use crate::control::Interrupt;
         match state {
-            ExecutionStateV3::Cancelled { reason, .. } => Ok(Interrupt::Cancelled(
-                cancel_reason.map_or_else(|| reason.clone(), str::to_string),
-            )),
+            ExecutionStateV3::Cancelled { reason, .. } => Ok(Interrupt::Cancelled(reason.clone())),
             ExecutionStateV3::DeadlineExceeded { .. } => {
                 Ok(Interrupt::DeadlineExceeded { deadline_at_ms })
             }
@@ -300,14 +297,13 @@ impl<'a> Commit<'a> {
         &self,
         execution_id: &str,
         attempt: Result<ExecutionStateV3, String>,
-        cancel_reason: Option<&str>,
         deadline_at_ms: u64,
     ) -> Result<crate::control::Interrupt, String> {
         let state = match attempt {
             Ok(state) => state,
             Err(failure) => match self.inner.execution(execution_id).await {
                 Ok(record) => {
-                    return Self::closed_state(&record.state, cancel_reason, deadline_at_ms)
+                    return Self::closed_state(&record.state, deadline_at_ms)
                         .map_err(|state| format!("{failure}; {state}"))
                 }
                 Err(e) => {
@@ -318,7 +314,7 @@ impl<'a> Commit<'a> {
                 }
             },
         };
-        Self::closed_state(&state, cancel_reason, deadline_at_ms)
+        Self::closed_state(&state, deadline_at_ms)
     }
 
     /// Cancels an execution this run created and returns the closed state its record
@@ -331,7 +327,7 @@ impl<'a> Commit<'a> {
         deadline_at_ms: u64,
     ) -> Result<crate::control::Interrupt, String> {
         let attempt = Self::settled(self.inner.cancel(execution_id, reason).await);
-        self.durable_closure(execution_id, attempt, None, deadline_at_ms)
+        self.durable_closure(execution_id, attempt, deadline_at_ms)
             .await
     }
 
@@ -352,20 +348,15 @@ impl<'a> Commit<'a> {
         deadline_at_ms: u64,
     ) -> Result<crate::control::Interrupt, String> {
         use crate::control::Interrupt;
-        let (attempt, cancel_reason) = match interrupt {
-            Interrupt::Cancelled(reason) => (
-                Self::settled(
-                    self.inner
-                        .cancel(execution_id, &format!("cancelled: {reason}"))
-                        .await,
-                ),
-                Some(reason.as_str()),
-            ),
+        let attempt = match interrupt {
+            Interrupt::Cancelled(reason) => {
+                Self::settled(self.inner.cancel(execution_id, reason).await)
+            }
             Interrupt::DeadlineExceeded { deadline_at_ms } => {
                 // `DeadlineExceeded` is recorded only once the deadline itself has passed.
                 crate::control::deadline_reached(*deadline_at_ms).await;
                 let expired = Self::settled(self.inner.expire_deadline(execution_id).await);
-                let attempt = match expired {
+                match expired {
                     Ok(state) => Ok(state),
                     Err(first) => Self::settled(
                         self.inner
@@ -375,11 +366,10 @@ impl<'a> Commit<'a> {
                             )
                             .await,
                     ),
-                };
-                (attempt, None)
+                }
             }
         };
-        self.durable_closure(execution_id, attempt, cancel_reason, deadline_at_ms)
+        self.durable_closure(execution_id, attempt, deadline_at_ms)
             .await
     }
 

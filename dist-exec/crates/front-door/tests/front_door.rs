@@ -541,6 +541,29 @@ async fn a_stop_set_after_sealing_is_read_at_the_publication_gate() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_during_marker_acquisition_refuses_admission() {
+    let mut stack = Stack::new(4).await;
+    let (url, _, hook) = hooked(&mut stack, |op, key, _| {
+        if op == "put_if_absent" && key.contains("/_ops/running/") {
+            Act::Stop
+        } else {
+            Act::Pass
+        }
+    })
+    .await;
+    let (status, _, body) = post_query(
+        &url,
+        Some(COORDINATOR_SECRET),
+        &export_query("marked", 60_000),
+    )
+    .await;
+    assert!(hook.fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!((status, body["error"].as_str()), (503, Some("stopped")));
+    assert!(stack.execution_state("marked").await.is_none());
+    assert!(marker(&stack, "marked").await.is_none());
+}
+
 /// The STOP command's fence: a STOP acknowledged after the publication gate passed (the record
 /// is set and every marked execution cancelled by CAS) is never followed by a publication.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -708,7 +731,12 @@ async fn the_credential_is_checked_before_the_method() {
 
 async fn marker(stack: &Stack, execution_id: &str) -> Option<axon_object_commit::RunningMarkerV1> {
     let key = axon_object_commit::running_marker_key(&stack.authorized, execution_id);
-    let stored = stack.output.get(&key, 4096).await.unwrap()?;
+    let listed = stack.output.list(&format!("{key}~")).await.unwrap();
+    let stored = stack
+        .output
+        .get(&listed.first()?.key, 4096)
+        .await
+        .unwrap()?;
     Some(serde_json::from_slice(&stored.bytes).unwrap())
 }
 

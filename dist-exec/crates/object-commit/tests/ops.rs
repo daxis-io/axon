@@ -251,7 +251,10 @@ async fn the_stop_fence_cancels_every_marked_running_execution_by_cas() {
     // The fence never removes a marker (only its owner does): every one stays listed.
     for id in ["q1", "q2", "q3", "q4"] {
         assert!(store
-            .get(&running_marker_key(&root, id), 4096)
+            .get(
+                &format!("{}~owner-of-{id}", running_marker_key(&root, id)),
+                4096
+            )
             .await
             .unwrap()
             .is_some());
@@ -282,7 +285,7 @@ async fn a_marker_belongs_to_one_owner_and_only_its_owner_removes_it() {
     assert!(!unmark_running(&store, &root, "q1", "token-b")
         .await
         .unwrap());
-    let key = running_marker_key(&root, "q1");
+    let key = format!("{}~token-a", running_marker_key(&root, "q1"));
     assert!(store.get(&key, 4096).await.unwrap().is_some());
     // The owner can.
     assert!(unmark_running(&store, &root, "q1", "token-a")
@@ -292,17 +295,49 @@ async fn a_marker_belongs_to_one_owner_and_only_its_owner_removes_it() {
     assert!(!unmark_running(&store, &root, "q1", "token-a")
         .await
         .unwrap());
+    let other = owned_marker(&root, "q1", "token-c");
+    let (b, c) = futures::join!(
+        mark_running(&store, &root, &loser),
+        mark_running(&store, &root, &other)
+    );
+    assert_ne!(b.is_ok(), c.is_ok());
+    let successor = if b.is_ok() { &loser } else { &other };
+    // Replay the exact backend DELETE issued by A after its successor acquired the slot.
+    store.delete(&key).await.unwrap();
+    assert!(store
+        .get(
+            &format!("{}~{}", running_marker_key(&root, "q1"), successor.owner),
+            4096
+        )
+        .await
+        .unwrap()
+        .is_some());
+    let report = fence_running(
+        &store,
+        &root,
+        &axon_object_commit::clock::SystemClock,
+        "stopped",
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.not_started, ["q1"]);
 }
 
 /// A store whose writes never complete.
-struct Hanging;
+#[derive(Default)]
+struct Hanging {
+    dispatched: Option<tokio::sync::mpsc::UnboundedSender<(String, Bytes)>>,
+}
 
 impl CommitStore for Hanging {
     fn put_if_absent<'a>(
         &'a self,
-        _key: &'a str,
-        _bytes: Bytes,
+        key: &'a str,
+        bytes: Bytes,
     ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfAbsent> {
+        if let Some(sender) = &self.dispatched {
+            sender.send((key.into(), bytes)).unwrap();
+        }
         Box::pin(std::future::pending())
     }
     fn get<'a>(
@@ -343,7 +378,7 @@ impl CommitStore for Hanging {
 #[tokio::test]
 async fn attempts_count_at_dispatch_and_unknown_outcomes_count_as_possibly_stored() {
     let counts = Arc::new(OpCounts::default());
-    let store = CountingStore::new(Hanging, counts.clone());
+    let store = CountingStore::new(Hanging::default(), counts.clone());
     // A write dropped in flight (its caller gave up): an attempt, outcome unknown.
     let dropped = tokio::time::timeout(
         std::time::Duration::from_millis(20),
@@ -406,4 +441,85 @@ async fn a_stop_fenced_store_reads_stop_before_every_write_and_lets_cleanup_pass
         .put_if_absent("bench/x/q/part-2", Bytes::from_static(b"d"))
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn range_reads_count_at_dispatch_even_if_dropped() {
+    use futures::FutureExt;
+    let counts = axon_object_commit::OpCounts::default();
+    assert!(counts
+        .count_range_get(futures::future::pending::<Result<Vec<u8>, ()>>())
+        .now_or_never()
+        .is_none());
+    assert_eq!(counts.snapshot().get, 1);
+    counts
+        .count_range_get(async { Ok::<_, ()>([0; 7]) })
+        .await
+        .unwrap();
+    assert!(counts
+        .count_range_get(async { Err::<Vec<u8>, _>(()) })
+        .await
+        .is_err());
+    let s = counts.snapshot();
+    assert_eq!((s.get, s.bytes_read), (3, 7));
+}
+
+#[tokio::test]
+async fn a_dispatched_write_can_land_after_timeout_and_stop_acknowledgement() {
+    let store = store();
+    let root = OutputRootV3::parse("s3://exports/bench/").unwrap();
+    let marker = marker(&root, "late");
+    mark_running(&store, &root, &marker).await.unwrap();
+    let clock = axon_object_commit::clock::SystemClock;
+    let coordinator = Coordinator::new(
+        &store,
+        OutputRootV3::parse(&marker.execution_root).unwrap(),
+        &clock,
+        &axon_object_commit::conformance::LineInspector,
+        CoordinatorOptions::new("test"),
+    );
+    coordinator
+        .start_execution(
+            "late",
+            axon_object_commit::conformance::PLAN,
+            4_000_000_000_000,
+        )
+        .await
+        .unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let data = Hanging {
+        dispatched: Some(tx),
+    };
+    let fenced = StopFencedStore {
+        data: &data,
+        control: &store,
+        root: root.clone(),
+    };
+    let part = "bench/x/late/part";
+    assert!(tokio::time::timeout(
+        std::time::Duration::from_millis(5),
+        fenced.put_if_absent(part, Bytes::from_static(b"part"))
+    )
+    .await
+    .is_err());
+    let (key, bytes) = rx.try_recv().unwrap();
+    set_stop(&store, &root, &StopRecordV1::new("ops", "now", 2))
+        .await
+        .unwrap();
+    let ack = fence_running(&store, &root, &clock, "stopped")
+        .await
+        .unwrap();
+    assert!(ack.is_complete());
+    assert_eq!(ack.cancelled, ["late"]);
+    // Provider processes the received request independently of the timed-out caller.
+    store.put_if_absent(&key, bytes).await.unwrap();
+    assert!(store.get(part, 8).await.unwrap().is_some());
+    assert!(fenced
+        .put_if_absent("bench/x/late/next", Bytes::new())
+        .await
+        .is_err());
+    assert!(matches!(
+        coordinator.execution("late").await.unwrap().state,
+        axon_scan_task::v3::ExecutionStateV3::Cancelled { .. }
+    ));
 }

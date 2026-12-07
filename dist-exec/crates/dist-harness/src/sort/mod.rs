@@ -1086,19 +1086,19 @@ pub async fn run_order_by(
         Err(e) => {
             // This run created the execution and nothing of it was published: cancel it so
             // nothing of it can become visible.
+            let reason = match &e {
+                SortRunError::Cancelled(reason) => reason.clone(),
+                _ => format!("order by failed: {e}"),
+            };
             let closed = stages
-                .cancel_confirmed(
-                    &plan.execution_id,
-                    &format!("order by failed: {e}"),
-                    deadline_at_ms,
-                )
+                .cancel_confirmed(&plan.execution_id, &reason, deadline_at_ms)
                 .await;
             // A cancellation is reported as the durable record establishes it: `Cancelled`
             // (with its own reason), the deadline's `DeadlineExceeded` if that closed it first,
             // or `CloseFailed` when no closure is established.
             return Err(match (e, closed) {
-                (SortRunError::Cancelled(reason), Ok(crate::control::Interrupt::Cancelled(_))) => {
-                    SortRunError::Cancelled(reason)
+                (_, Ok(crate::control::Interrupt::Cancelled(durable))) if durable != reason => {
+                    SortRunError::Cancelled(durable)
                 }
                 (SortRunError::Cancelled(_), Ok(closed)) => closed.into(),
                 (SortRunError::Cancelled(reason), Err(why)) => {
@@ -1253,19 +1253,19 @@ pub async fn run_row_number(
     let (exchange_seal, seal) = match outcome {
         Ok(seals) => seals,
         Err(e) => {
+            let reason = match &e {
+                SortRunError::Cancelled(reason) => reason.clone(),
+                _ => format!("window failed: {e}"),
+            };
             let closed = stages
-                .cancel_confirmed(
-                    &plan.execution_id,
-                    &format!("window failed: {e}"),
-                    deadline_at_ms,
-                )
+                .cancel_confirmed(&plan.execution_id, &reason, deadline_at_ms)
                 .await;
             // A cancellation is reported as the durable record establishes it: `Cancelled`
             // (with its own reason), the deadline's `DeadlineExceeded` if that closed it first,
             // or `CloseFailed` when no closure is established.
             return Err(match (e, closed) {
-                (SortRunError::Cancelled(reason), Ok(crate::control::Interrupt::Cancelled(_))) => {
-                    SortRunError::Cancelled(reason)
+                (_, Ok(crate::control::Interrupt::Cancelled(durable))) if durable != reason => {
+                    SortRunError::Cancelled(durable)
                 }
                 (SortRunError::Cancelled(_), Ok(closed)) => closed.into(),
                 (SortRunError::Cancelled(reason), Err(why)) => {

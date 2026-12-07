@@ -188,13 +188,7 @@ fn durable_objects_containers_and_migrations_are_consistent() {
         assert!(migrated.contains(class), "{class} has no migration");
     }
     let entry = read(&crates().join("front-door/worker/src/index.js"));
-    // The hosted bundle: the hosted entry and what it imports (never src/local.js).
-    let module = [
-        entry.clone(),
-        read(&crates().join("front-door/worker/src/shared.js")),
-        read(&crates().join("front-door/worker/src/lib.js")),
-    ]
-    .join("\n");
+    let shared = read(&crates().join("front-door/worker/src/shared.js"));
     for class in &classes {
         assert!(
             entry.contains(&format!("export class {class} ")),
@@ -251,7 +245,7 @@ fn durable_objects_containers_and_migrations_are_consistent() {
         .unwrap();
     assert!((1..=600_000).contains(&idle), "idle timeout {idle} ms");
     assert!(
-        module.contains("setInactivityTimeout"),
+        shared.contains("setInactivityTimeout"),
         "the documented inactivity timeout"
     );
     assert_eq!(
@@ -270,7 +264,7 @@ fn durable_objects_containers_and_migrations_are_consistent() {
         vars["BUCKET_ALLOWLIST"].as_str(),
         Some("axon-dist-bench-fixtures,axon-dist-bench-exchange,axon-dist-bench-control")
     );
-    assert!(!module.contains("?? \"50\""), "no silent spend cap default");
+    assert!(!shared.contains("?? \"50\""), "no silent spend cap default");
     // The native executors read their tables under the tier prefix, never the bucket root.
     let table_prefix = vars["TABLE_URI_PREFIX"].as_str().unwrap();
     assert!(
@@ -284,28 +278,17 @@ fn durable_objects_containers_and_migrations_are_consistent() {
         Some("axon-dist-bench-control")
     );
     assert!(
-        module.contains("container.destroy()"),
+        shared.contains("container.destroy()"),
         "the idle alarm stops the container"
     );
     assert!(
-        module.contains("\"--allow-hosted\""),
+        shared.contains("\"--allow-hosted\""),
         "the coordinator starts with every hosted guard"
     );
     // The hosted bundle cannot contain a stand-in path: no local flag, no loopback targets, no
     // import of the local entry. Only src/local.js (wrangler dev) holds them.
     assert_eq!(config["main"].as_str(), Some("src/index.js"));
-    for forbidden in [
-        "LOCAL_CONTAINER_STUBS",
-        "COORDINATOR_URL",
-        "NATIVE_EXECUTOR_URL",
-        "isLoopback",
-        "from \"./local.js\"",
-    ] {
-        assert!(
-            !module.contains(forbidden),
-            "the hosted bundle names {forbidden}"
-        );
-    }
+    // The Node suite resolves and inspects the complete hosted module graph with esbuild.
     assert!(entry.contains("gate: hostedRefusal"));
     let local = read(&crates().join("front-door/worker/src/local.js"));
     assert!(

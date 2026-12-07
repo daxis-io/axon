@@ -28,10 +28,11 @@ function localGate(env) {
   return null;
 }
 
-function standIn(role, env, path, init) {
+async function standIn(role, env, path, init) {
   const target = role === "coordinator" ? env.COORDINATOR_URL : env.NATIVE_EXECUTOR_URL;
   if (!target || !isLoopback(target)) return refuse(503, "container_unavailable");
-  return fetch(`${target.replace(/\/$/, "")}${path}`, init);
+  const response = await fetch(`${target.replace(/\/$/, "")}${path}`, { ...init, redirect: "manual" });
+  return response.status >= 300 && response.status < 400 ? refuse(502, "container_redirect") : response;
 }
 
 const local = makeFrontDoor({ gate: localGate, local: true, standIn });

@@ -68,7 +68,7 @@ say() {
     local line="$*"
     [[ -n "$instance" ]] && line=${line//$instance/$(mask "$instance")}
     [[ -n "$account" ]] && line=${line//$account/<AWS_ACCOUNT_ID>}
-    printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$line"
+    printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$line" | mask_provider
 }
 cfg() {
     python3 -c 'import json,sys; v=json.load(open(sys.argv[1])).get(sys.argv[2]); print("" if v is None else v)' "$config" "$1"
@@ -134,17 +134,28 @@ period=$(cfg alarm_period_seconds); periods=$(cfg alarm_evaluation_periods); thr
 alarm="axon-baseline-idle-stop-${instance}"
 schedule="axon-baseline-stop-${instance}"
 receipt=${receipt:-$(cd "$(dirname "$0")/../../../.." && pwd)/docs/qualification/aws-baseline-receipt-$(date -u +%Y%m%dT%H%M%SZ).json}
-ec2() { aws --region "$region" --output text ec2 "$@"; }
+# Keep machine-readable values intact. Mask both streams wherever they reach the operator.
+mask_provider() {
+    python3 -u -c 'import re,sys
+for line in sys.stdin:
+    sys.stdout.write(re.sub(r"(?<![0-9])[0-9]{12}(?![0-9])", "<AWS_ACCOUNT_ID>", line))'
+}
+aws_value() { command aws "$@" 2> >(mask_provider >&2); }
+aws() { aws_value "$@" | mask_provider; }
+ec2_value() { aws_value --region "$region" --output text ec2 "$@"; }
+ec2() { ec2_value "$@" | mask_provider; }
 say "hosted guard passed: account=<AWS_ACCOUNT_ID> instance=$instance spend_cap_usd=$cap stop_owner=$owner_clean timer=${timer}m"
 
 # 1. Before start.
-behavior=$(ec2 describe-instance-attribute --instance-id "$instance" --attribute instanceInitiatedShutdownBehavior --query 'InstanceInitiatedShutdownBehavior.Value')
+behavior=$(ec2_value describe-instance-attribute --instance-id "$instance" --attribute instanceInitiatedShutdownBehavior --query 'InstanceInitiatedShutdownBehavior.Value')
 if [[ "$behavior" != stop ]]; then
     say "refusing: InstanceInitiatedShutdownBehavior is '$behavior', not 'stop' (an on-instance shutdown could terminate it)"
     exit 4
 fi
-read -r before_state before_type before_profile < <(ec2 describe-instances --instance-ids "$instance" \
-    --query 'Reservations[0].Instances[0].[State.Name,InstanceType,IamInstanceProfile.Arn]')
+before=$(ec2_value describe-instances --instance-ids "$instance" \
+    --query 'Reservations[0].Instances[0].[State.Name,InstanceType,IamInstanceProfile.Arn,StateTransitionReason]')
+[[ "$before" != *$'\n'* ]] || { say "refusing: ambiguous pre-start observation"; exit 4; }
+read -r before_state before_type before_profile before_reason <<<"$before"
 say "before: state=$before_state type=$before_type shutdown_behavior=$behavior"
 [[ "$before_state" == stopped ]] || { say "refusing: the instance is '$before_state', not 'stopped' (in use?)"; exit 4; }
 [[ "$before_type" == "$instance_type" ]] || { say "refusing: the instance is a $before_type, not $instance_type"; exit 4; }
@@ -156,18 +167,18 @@ schedule_created=no bench_status=not-run
 # The state and its transition reason (EC2 records "User initiated (YYYY-MM-DD HH:MM:SS GMT)"
 # when an API call stops it); "unknown" when the describe fails.
 state_and_reason() {
-    ec2 describe-instances --instance-ids "$instance" \
-        --query 'Reservations[0].Instances[0].[State.Name,StateTransitionReason]' 2>/dev/null || echo unknown
+    ec2_value describe-instances --instance-ids "$instance" \
+        --query 'Reservations[0].Instances[0].[State.Name,StateTransitionReason]'
 }
-# True when the transition reason's time is not older than the start attempt (30 s tolerance
-# for clock skew): the stopped state then belongs to this attempt, not to an earlier stop.
-transition_after() {
+transition_epoch() {
     python3 -c '
 import calendar, re, sys, time
-m = re.search(r"\((\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) GMT\)", sys.argv[1])
-sys.exit(0 if m and calendar.timegm(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) >= int(sys.argv[2]) - 30 else 1)
-' "$1" "$2"
+m = re.fullmatch(r".+ \((\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) GMT\)", sys.argv[1])
+if not m: sys.exit(1)
+print(calendar.timegm(time.strptime(m[1], "%Y-%m-%d %H:%M:%S")))
+' "$1"
 }
+before_transition=$(transition_epoch "$before_reason") || { say "refusing: missing dated pre-start transition"; exit 4; }
 write_receipt() {
     python3 - "$1" "$2" "$(mask "$instance")" "$region" "$before_type" "$owner_clean" "$cap" \
         "$before_state" "$behavior" "$timer" "$timer_armed" "$alarm_created" "$schedule_created" \
@@ -220,22 +231,37 @@ stop_now() {
         # older than the start attempt. Every exit status is checked; anything else is ambiguous.
         confirmed=no observed_ts=
         for attempt in 1 2 3; do
-            if ! ec2 stop-instances --instance-ids "$instance" \
-                --query 'StoppingInstances[0].[PreviousState.Name,CurrentState.Name]' >/dev/null; then
+            if ! stop_states=$(ec2_value stop-instances --instance-ids "$instance" \
+                --query 'StoppingInstances[0].[PreviousState.Name,CurrentState.Name]'); then
                 say "stop request failed (attempt $attempt)"
                 sleep 2
                 continue
             fi
+            read -r previous current extra <<<"$stop_states"
+            if [[ "$stop_states" == *$'\n'* || "$previous" != running || ! "$current" =~ ^(stopping|stopped)$ || -n "$extra" ]]; then
+                say "stop response did not establish a fresh transition"
+                break
+            fi
+            waiter_ok=yes
             if ! ec2 wait instance-stopped --instance-ids "$instance"; then
+                waiter_ok=no
                 say "waiting for stopped failed (attempt $attempt)"
             fi
             observed_ts=$(date -u +%s)
-            read -r final_state reason <<<"$(state_and_reason)"
-            if [[ "$final_state" == stopped ]] && transition_after "$reason" "$start_ts"; then
+            if ! observed=$(state_and_reason) || [[ "$observed" == *$'\n'* ]]; then
+                final_state=unknown
+                break
+            fi
+            read -r final_state reason <<<"$observed"
+            [[ "$waiter_ok" == yes ]] || break
+            if [[ "$final_state" == stopped && "$reason" != "$before_reason" ]] &&
+                transition=$(transition_epoch "$reason") &&
+                (( transition > before_transition && transition > start_ts && transition <= observed_ts )); then
                 confirmed=yes
                 break
             fi
             say "not confirmed stopped (state $final_state, attempt $attempt)"
+            break
         done
         [[ -n "$observed_ts" ]] || observed_ts=$(date -u +%s)
         say "instance state: $final_state (confirmed: $confirmed)"
@@ -256,7 +282,7 @@ stop_now() {
         else
             rc=6
             stop_ts=
-            echo "!!!!!!!! FAILURE: instance $(mask "$instance") NOT confirmed stopped by this run (state $final_state)." >&2
+            echo "!!!!!!!! FAILURE: instance $(mask "$instance") NOT confirmed stopped by this run (state $final_state)." | mask_provider >&2
             echo "!!!!!!!! The alarm${role:+ and schedule} stay in place as the backstop; stop it by hand." >&2
             write_receipt "${receipt%.json}.FAILURE.json" "FAILURE: not confirmed stopped" "$rc" >&2
         fi
@@ -274,14 +300,14 @@ ec2 start-instances --instance-ids "$instance" >/dev/null
 ec2 wait instance-running --instance-ids "$instance"
 say "running; waiting for SSM"
 for _ in $(seq 1 60); do
-    ping=$(aws --region "$region" --output text ssm describe-instance-information \
+    ping=$(aws_value --region "$region" --output text ssm describe-instance-information \
         --filters "Key=InstanceIds,Values=$instance" --query 'InstanceInformationList[0].PingStatus' || true)
     [[ "$ping" == Online ]] && break
     sleep 5
 done
 [[ "$ping" == Online ]] || { say "refusing: SSM is not online on the instance; cannot arm the timer"; exit 5; }
 run_on_instance() {
-    aws --region "$region" --output text ssm send-command --instance-ids "$instance" \
+    aws_value --region "$region" --output text ssm send-command --instance-ids "$instance" \
         --document-name AWS-RunShellScript --parameters "commands=[\"$1\"]" --query 'Command.CommandId'
 }
 # Waits for an SSM command in THIS shell (never a `$(…)` subshell, so a signal to the script is
@@ -291,12 +317,12 @@ wait_command() {
     local id=$1 limit=$2
     CMD_STATUS=Pending
     for _ in $(seq 1 "$limit"); do
-        CMD_STATUS=$(aws --region "$region" --output text ssm get-command-invocation \
+        CMD_STATUS=$(aws_value --region "$region" --output text ssm get-command-invocation \
             --command-id "$id" --instance-id "$instance" --query 'Status' || echo Pending)
         case "$CMD_STATUS" in Success|Failed|Cancelled|TimedOut) break ;; esac
         sleep 2
     done
-    CMD_OUTPUT=$(aws --region "$region" --output text ssm get-command-invocation --command-id "$id" \
+    CMD_OUTPUT=$(aws_value --region "$region" --output text ssm get-command-invocation --command-id "$id" \
         --instance-id "$instance" --query 'StandardOutputContent' || true)
 }
 armed_at=$(date -u +%s)
@@ -332,7 +358,7 @@ aws --region "$region" cloudwatch put-metric-alarm --alarm-name "$alarm" \
     --comparison-operator LessThanThreshold --treat-missing-data notBreaching \
     --alarm-actions "$stop_arn"
 alarm_created=yes
-actions=$(aws --region "$region" --output text cloudwatch describe-alarms --alarm-names "$alarm" \
+actions=$(aws_value --region "$region" --output text cloudwatch describe-alarms --alarm-names "$alarm" \
     --query 'MetricAlarms[0].[ActionsEnabled,AlarmActions[0]]')
 [[ "$actions" == "True"*"$stop_arn"* ]] || { say "refusing: the idle-stop alarm could not be confirmed"; exit 5; }
 say "off-instance switch: CloudWatch alarm (EC2 stop action, CPU < $threshold% for $periods × ${period}s)"

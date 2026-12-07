@@ -6,9 +6,9 @@ mod r2_store;
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
     use super::pure::{
-        body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, note_table_get,
-        output_setting, read_header, secret_eq, stop_source, Config, Gate, Prefix, Rejection,
-        StopSource, SECRET_HEADER,
+        body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, output_setting,
+        read_header, secret_eq, stop_source, Config, Gate, Prefix, Rejection, StopSource,
+        SECRET_HEADER,
     };
     use super::r2_store::R2CommitStore;
     use axon_object_commit::{CountingStore, OpCounts};
@@ -72,29 +72,28 @@ mod worker_impl {
                     .checked_sub(range.start)
                     .filter(|n| *n > 0)
                     .ok_or_else(|| IoError::new("invalid range"))?;
-                let got = async {
-                    let object = self
-                        .bucket
-                        .get(&key)
-                        .range(worker::Range::OffsetWithLength {
-                            offset: range.start,
-                            length,
-                        })
-                        .execute()
-                        .await
-                        .map_err(|e| IoError::new(e.to_string()))?
-                        .ok_or_else(|| IoError::new("object missing"))?;
-                    object
-                        .body()
-                        .ok_or_else(|| IoError::new("object body missing"))?
-                        .bytes()
-                        .await
-                        .map_err(|e| IoError::new(e.to_string()))
-                }
-                .await;
-                // Every GET is counted, a failed one included.
-                note_table_get(|n| self.counts.note_get(n), &got);
-                let bytes = got?;
+                let bytes = self
+                    .counts
+                    .count_range_get(async {
+                        let object = self
+                            .bucket
+                            .get(&key)
+                            .range(worker::Range::OffsetWithLength {
+                                offset: range.start,
+                                length,
+                            })
+                            .execute()
+                            .await
+                            .map_err(|e| IoError::new(e.to_string()))?
+                            .ok_or_else(|| IoError::new("object missing"))?;
+                        object
+                            .body()
+                            .ok_or_else(|| IoError::new("object body missing"))?
+                            .bytes()
+                            .await
+                            .map_err(|e| IoError::new(e.to_string()))
+                    })
+                    .await?;
                 if bytes.len() as u64 != length {
                     return Err(IoError::new("short R2 range"));
                 }

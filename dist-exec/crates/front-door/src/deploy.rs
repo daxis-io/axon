@@ -159,8 +159,23 @@ pub const CREDENTIAL_DISCOVERY: &[&str] = &[
 /// itself hosted): a closed loopback port, so no credential lookup can reach a metadata service.
 pub const NO_METADATA_ENDPOINT: &str = "http://127.0.0.1:9";
 
+/// Be conservative about bypass rules: a configured non-loopback proxy requires the hosted guard.
+pub fn remote_proxy(env: Lookup<'_>) -> bool {
+    [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| var(env, name).is_some_and(|v| !is_loopback_url(&v)))
+}
+
 /// An S3 store's effective settings: the builder that does the I/O and the endpoint it will use.
 pub struct S3Settings {
+    remote_egress: bool,
     builder: AmazonS3Builder,
     /// `AWS_ENDPOINT_URL_S3` takes precedence over the other endpoint settings at build time;
     /// this is that resolved value (`None`: AWS S3 itself).
@@ -226,6 +241,10 @@ impl S3Settings {
         let static_credentials =
             present(AmazonS3ConfigKey::AccessKeyId) && present(AmazonS3ConfigKey::SecretAccessKey);
         Self {
+            remote_egress: bucket.ends_with("--x-s3")
+                || var(env, "AWS_S3_EXPRESS").is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+                || var(env, "AWS_PROXY_URL").is_some_and(|v| !is_loopback_url(&v))
+                || remote_proxy(env),
             builder,
             endpoint,
             static_credentials,
@@ -240,6 +259,10 @@ impl S3Settings {
         let at = self.endpoint.as_deref().unwrap_or("AWS S3");
         if !self.endpoint.as_deref().is_some_and(is_loopback_url) {
             reach.hosted.push(redact(&format!("{what} at {at}")));
+        } else if self.remote_egress {
+            reach
+                .hosted
+                .push(format!("{what}: S3 Express or proxy egress configured"));
         } else if !self.static_credentials {
             reach.hosted.push(redact(&format!(
                 "{what} at {at} without static credentials (a provider chain could reach \
@@ -393,6 +416,9 @@ pub fn from_env(env: Lookup<'_>) -> Result<(FrontDoorConfig, Reach), String> {
                 reach.buckets.push(bucket);
             }
         }
+    }
+    if remote_proxy(env) {
+        reach.hosted.push("executor HTTP proxy".into());
     }
     let leaf_endpoints = list(env, "LEAF_ENDPOINTS");
     let native_endpoints = list(env, "NATIVE_ENDPOINTS");
@@ -622,6 +648,25 @@ mod tests {
         let mut reach = Reach::default();
         output_reach(&env(&pairs), &mut reach).unwrap();
         assert!(reach.is_hosted(), "{reach:?}");
+    }
+
+    #[test]
+    fn express_and_proxy_egress_require_the_hosted_guard() {
+        for (bucket, name, value, hosted) in [
+            ("exports", "AWS_S3_EXPRESS", "true", true),
+            ("exports--zone--x-s3", "AWS_S3_EXPRESS", "false", true),
+            ("exports", "AWS_PROXY_URL", "https://example.invalid", true),
+            ("exports", "HTTP_PROXY", "https://example.invalid", true),
+            ("exports", "https_proxy", "https://example.invalid", true),
+            ("exports", "ALL_PROXY", "https://example.invalid", true),
+            ("exports", "all_proxy", "http://127.0.0.1:8080", false),
+        ] {
+            let mut pairs = local();
+            pairs.push((name, value));
+            let mut reach = Reach::default();
+            S3Settings::resolve(&env(&pairs), bucket, &["OUTPUT"]).classify("output", &mut reach);
+            assert_eq!(reach.is_hosted(), hosted, "{bucket} {name}");
+        }
     }
 
     #[test]

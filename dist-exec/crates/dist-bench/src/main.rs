@@ -150,6 +150,16 @@ fn check_target(args: &RunArgs, catalog: &axon_front_door::Catalog) -> Result<()
     urls.extend(args.tables_s3_endpoint.clone());
     let target = match args.target {
         Target::Local => {
+            if axon_front_door::deploy::remote_proxy(&|k| std::env::var(k).ok())
+                || bucket_of(&args.output_root)
+                    .iter()
+                    .chain(args.control_bucket.iter())
+                    .any(|b| b.ends_with("--x-s3"))
+            {
+                return Err(
+                    "refusing: --target local has hosted proxy or S3 Express egress".into(),
+                );
+            }
             let remote: Vec<&String> = urls.iter().filter(|u| !is_loopback_url(u)).collect();
             if !remote.is_empty() || args.tables_dir.is_none() {
                 return Err(format!(
@@ -422,28 +432,34 @@ impl Ctx {
     }
 
     /// The client-side spend cap: refuses a batch whose worst case could pass the cap.
-    async fn within_cap(&self, request: &serde_json::Value, n: u32) -> Result<(), Error> {
-        // Hosted targets passed the guard with an explicit cap; locally only when given.
-        let cap = match (self.args.target, self.args.spend_cap_usd) {
-            (_, Some(cap)) => cap,
-            (Target::Local, None) => return Ok(()),
-            (_, None) => return Err("refusing: a hosted target needs --spend-cap-usd".into()),
-        };
+    async fn preflight(&self, request: &serde_json::Value, n: u32) -> Result<(f64, f64), Error> {
         let (status, estimate) = self.post("/v1/estimates", request).await?;
         if status != 200 {
             return Err(format!("estimate refused ({status}): {estimate}").into());
         }
-        let worst = estimate["estimate"]["worst_case_usd"]
-            .as_f64()
-            .unwrap_or(f64::INFINITY);
-        let spent = *self.spent_usd.lock().unwrap();
-        if spent + worst * f64::from(n) > cap {
-            return Err(format!(
-                "spend cap: {spent:.4} USD spent + {n} × {worst:.4} worst case > {cap} USD"
-            )
-            .into());
+        let cost = |field: &str| {
+            estimate["estimate"][field]
+                .as_f64()
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .ok_or_else(|| format!("invalid preflight estimate: {field}"))
+        };
+        let usd = cost("usd")?;
+        let worst = cost("worst_case_usd")?;
+        if worst < usd {
+            return Err("invalid preflight bound".into());
         }
-        Ok(())
+        if let Some(cap) = self.args.spend_cap_usd {
+            let spent = *self.spent_usd.lock().unwrap();
+            if spent + worst * f64::from(n) > cap {
+                return Err(format!(
+                    "spend cap: {spent:.4} USD spent + {n} × {worst:.4} worst case > {cap} USD"
+                )
+                .into());
+            }
+        } else if !matches!(self.args.target, Target::Local) {
+            return Err("refusing: a hosted target needs --spend-cap-usd".into());
+        }
+        Ok((usd, worst))
     }
 
     fn usage(
@@ -493,14 +509,14 @@ async fn run_batch(
                 "query": query})
         })
         .collect();
-    ctx.within_cap(&requests[0], concurrency).await?;
+    let (estimate_usd, worst) = ctx.preflight(&requests[0], concurrency).await?;
     let before = metrics::snapshot(
         &ctx.client,
         &ctx.sources,
         &ctx.coordinator_secret,
         &ctx.leaf_secret,
     )
-    .await?;
+    .await;
     let answers = futures::future::join_all(requests.iter().map(|request| async move {
         let started = Instant::now();
         let answer = ctx.post("/v1/queries", request).await;
@@ -509,25 +525,19 @@ async fn run_batch(
     .await;
     // A failed sample after the batch never loses its answers: they are recorded with their
     // usage marked unavailable (and charged at their worst-case estimate).
-    let (share, usage_status) = match metrics::snapshot(
-        &ctx.client,
-        &ctx.sources,
-        &ctx.coordinator_secret,
-        &ctx.leaf_secret,
-    )
-    .await
-    {
-        Ok(after) => (
-            Some(after.since(&before).per(u64::from(concurrency))),
-            "measured".to_string(),
-        ),
-        Err(e) => {
-            eprintln!("the metrics sample after the batch failed: {e}");
-            (None, format!("unavailable: {e}"))
-        }
+    let delta = match before {
+        Err(e) => Err(e),
+        Ok(before) => metrics::snapshot(
+            &ctx.client,
+            &ctx.sources,
+            &ctx.coordinator_secret,
+            &ctx.leaf_secret,
+        )
+        .await
+        .map(|after| after.since(&before)),
     };
     let mut records = Vec::new();
-    for ((answer, wall_ms), id) in answers.into_iter().zip(&ids) {
+    for (index, ((answer, wall_ms), id)) in answers.into_iter().zip(&ids).enumerate() {
         let (status, body, error) = match answer {
             Ok((status, body)) => (status, body, None),
             Err(e) => (0, serde_json::Value::Null, Some(e.to_string())),
@@ -535,6 +545,26 @@ async fn run_batch(
         let m = &body["metrics"];
         let n = |v: &serde_json::Value| v.as_u64().unwrap_or(0);
         let stages = m["stages"].as_array().cloned().unwrap_or_default();
+        let share = delta
+            .as_ref()
+            .ok()
+            .map(|d| d.share(u64::from(concurrency), index as u64));
+        let (usage_status, charge) = match (&delta, share, status) {
+            (Ok(_), Some(s), 200)
+                if m["leaf_invocations"].is_u64() && body["execution_id"] == id.as_str() =>
+            {
+                (
+                    "measured".to_string(),
+                    ctx.pricing.cost(&ctx.usage(&body, wall_ms, &s)).total,
+                )
+            }
+            (Err(e), _, _) => (format!("unavailable: {e}"), worst),
+            _ => (
+                "unavailable: incomplete execution response".to_string(),
+                worst,
+            ),
+        };
+        *ctx.spent_usd.lock().unwrap() += charge;
         let mut record = RunRecord {
             workload: workload.id.into(),
             concurrency,
@@ -555,10 +585,10 @@ async fn run_batch(
             leaf_invocations: n(&m["leaf_invocations"]),
             native_invocations: n(&m["native_invocations"]),
             usage: share.unwrap_or_default(),
-            usage_status: usage_status.clone(),
-            estimate_usd: body["estimate"]["usd"].as_f64().unwrap_or(0.0),
-            estimate_worst_case_usd: body["estimate"]["worst_case_usd"].as_f64().unwrap_or(0.0),
-            measured_usd: 0.0,
+            usage_status,
+            estimate_usd,
+            estimate_worst_case_usd: worst,
+            measured_usd: charge,
             error,
             retained: true,
         };
@@ -567,12 +597,6 @@ async fn run_batch(
         // reconciliation.
         let mut settled_and_owned = false;
         if status == 200 {
-            record.measured_usd = match &share {
-                Some(share) => ctx.pricing.cost(&ctx.usage(&body, wall_ms, share)).total,
-                // No measurement: the client-side cap counts the worst case.
-                None => record.estimate_worst_case_usd,
-            };
-            *ctx.spent_usd.lock().unwrap() += record.measured_usd;
             match serde_json::from_value::<ManifestRefV1>(body["manifest"].clone()) {
                 Ok(manifest) => match owned(&body, &manifest, &ctx.authorized, id) {
                     Err(e) => record.error = Some(format!("ownership: {e}")),
@@ -1153,6 +1177,11 @@ mod tests {
                     } else {
                         ("500 Internal Server Error", "{}")
                     }
+                } else if text.starts_with("POST /v1/estimates") {
+                    (
+                        "200 OK",
+                        r#"{"estimate":{"usd":0.25,"worst_case_usd":1.25}}"#,
+                    )
                 } else {
                     ("503 Service Unavailable", "{\"error\":\"busy\"}")
                 };
@@ -1199,7 +1228,25 @@ mod tests {
                 "{}",
                 record.usage_status
             );
+            assert_eq!(record.measured_usd, 1.25);
             assert!(record.retained, "an unsettled run is never cleaned up");
         }
+        assert_eq!(*ctx.spent_usd.lock().unwrap(), 2.5);
+        let mut ctx = ctx;
+        ctx.sources.clear();
+        let records = run_batch(
+            &ctx,
+            &workload,
+            &workload.query,
+            &expected,
+            1,
+            0,
+            false,
+            "empty",
+        )
+        .await
+        .unwrap();
+        assert!(records[0].usage_status.contains("no metrics sources"));
+        assert_eq!(records[0].measured_usd, 1.25);
     }
 }

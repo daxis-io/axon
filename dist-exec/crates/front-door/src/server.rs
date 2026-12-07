@@ -44,7 +44,7 @@ use crate::api::{
     valid_execution_id, ErrorBodyV1, QueryRequestV1, QueryResponseV1, COORDINATOR_SECRET_HEADER,
     MAX_REQUEST_BYTES,
 };
-use crate::budget::{check, estimate, Ledger, PricingV1, SpendGuardV1};
+use crate::budget::{check, estimate_with_native_resends, Ledger, PricingV1, SpendGuardV1};
 use crate::ops::TableOps;
 use crate::plan::{plan, Catalog, PlanDefaults, PlanFailure};
 use crate::run::{run, RunContext, RunError};
@@ -139,6 +139,16 @@ fn error(status: StatusCode, code: &str, message: Option<String>) -> Response {
 }
 
 impl FrontDoor {
+    fn native_resends(&self) -> u32 {
+        match &self.config.run.executor {
+            axon_dist_harness::Executor::Http {
+                native_pool: Some(pool),
+                ..
+            } => pool.max_retries,
+            _ => 0,
+        }
+    }
+
     pub fn new(config: FrontDoorConfig) -> Arc<Self> {
         Arc::new(Self {
             admission: Admission::new(config.max_running, config.max_queued, config.queue_wait),
@@ -493,11 +503,12 @@ impl FrontDoor {
             }
         };
         // The budget, before admission.
-        let estimate = estimate(
+        let estimate = estimate_with_native_resends(
             &shape,
             &self.config.pricing,
             limits.max_retries,
             query.deadline_ms as f64 / 1000.0,
+            self.native_resends(),
         );
         if let Err(refusal) = check(&estimate, &limits) {
             self.counters.refused_budget.fetch_add(1, Ordering::Relaxed);
@@ -660,6 +671,19 @@ impl FrontDoor {
                 Some(self.config.retry_after_secs),
             ));
         }
+        // Marker acquisition may have waited across STOP. This read linearizes admission:
+        // the marker is now listable and no execution record has been created by this run.
+        if let Some(stopped) = self.stopped_response(self.stop_state().await) {
+            let _ = axon_object_commit::unmark_running(
+                self.config.run.output.as_ref(),
+                &self.config.run.authorized,
+                &id,
+                &owner,
+            )
+            .await;
+            let _ = self.ledger.refund(&reservation, now_ms()).await;
+            return refuse(stopped);
+        }
         // The execution starts: its reservation is spent (settled; best effort, an unsettled one
         // only stays open and counted).
         let _ = self.ledger.settle(&reservation, now_ms()).await;
@@ -811,11 +835,12 @@ impl FrontDoor {
                 )
                 .await
                 .map(|(_, shape)| {
-                    let e = estimate(
+                    let e = estimate_with_native_resends(
                         &shape,
                         &door.config.pricing,
                         limits.max_retries,
                         query.deadline_ms as f64 / 1000.0,
+                        door.native_resends(),
                     );
                     let refusal = check(&e, &limits).err();
                     (e, limits, refusal)

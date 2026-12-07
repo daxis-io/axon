@@ -2481,12 +2481,15 @@ async fn an_interrupt_reports_the_cancellation_that_closed_the_record_first() {
         expire: false,
         raced: Default::default(),
     });
+    let control = axon_dist_harness::RunControl::new();
+    control.cancel("local cancellation");
     let error = export(
         &uri,
         request("fenced", &["id"], None),
         spec("fenced", PartitioningSpecV3::single()),
         ExportOptions {
-            deadline_at_ms: Some(now_ms() + 50),
+            control,
+            deadline_at_ms: Some(now_ms() + 60_000),
             ..ExportOptions::default()
         },
         &(store, authorized),

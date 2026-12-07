@@ -190,12 +190,6 @@ pub fn stop_source(
     }
 }
 
-/// Counts one table GET whatever its outcome (a failed or short GET is still a billed request;
-/// it read no bytes for the caller): `note(bytes)` is called exactly once.
-pub fn note_table_get<T: AsRef<[u8]>, E>(note: impl FnOnce(u64), got: &Result<T, E>) {
-    note(got.as_ref().map_or(0, |b| b.as_ref().len() as u64));
-}
-
 /// `GET /v1/metrics`'s body: a flat JSON object of counters (names are fixed identifiers).
 pub fn metrics_json(fields: &[(&str, u64)]) -> String {
     let body: Vec<String> = fields.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
@@ -356,15 +350,7 @@ mod review_tests {
     }
 
     #[test]
-    fn failed_table_gets_are_counted() {
-        let (gets, bytes) = (Cell::new(0u64), Cell::new(0u64));
-        let note = |n: u64| {
-            gets.set(gets.get() + 1);
-            bytes.set(bytes.get() + n);
-        };
-        note_table_get(note, &Ok::<_, ()>(vec![0u8; 7]));
-        note_table_get(note, &Err::<Vec<u8>, _>("object missing"));
-        assert_eq!((gets.get(), bytes.get()), (2, 7));
+    fn metrics_document_reports_counters() {
         assert_eq!(
             metrics_json(&[("admitted", 2), ("refused_stopped", 0)]),
             "{\"admitted\":2,\"refused_stopped\":0}"

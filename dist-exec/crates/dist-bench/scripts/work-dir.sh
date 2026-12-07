@@ -42,3 +42,23 @@ clean = (
 sys.exit(1 if clean else 0)
 PY
 }
+
+# Record failures even if the matrix never produced a scorecard. Keep a malformed card intact.
+bench_record_failure() {
+    printf '%s\n' "$1" >"$2/evidence-dir.txt"
+    python3 - "$1" "$2/scorecard.json" <<'PY'
+import json, os, pathlib, sys, tempfile
+work, path = sys.argv[1], pathlib.Path(sys.argv[2])
+try:
+    card = json.loads(path.read_text())
+except FileNotFoundError:
+    card = {}
+except ValueError:
+    path = path.with_name("scorecard.failure.json")
+    card = {}
+card.update(evidence_dir=work, qualification_passed=False)
+with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+    json.dump(card, f, indent=2)
+os.replace(f.name, path)
+PY
+}
