@@ -24,12 +24,12 @@ use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use axon_scan_leaf::{Clock, LeafError};
+use axon_scan_leaf::Clock;
 use axon_scan_task::LeafErrorKindV1;
 use datafusion::execution::DiskManager;
 
 use crate::scratch::ScratchDir;
-use crate::{error, limit};
+use crate::{error, SortError};
 
 /// How often an invocation looks whether DataFusion has released its scratch directory.
 const POLL: Duration = Duration::from_millis(1);
@@ -119,7 +119,7 @@ impl Cleanup {
         mut self,
         clock: &dyn Clock,
         deadline_at_ms: u64,
-    ) -> Result<(), LeafError> {
+    ) -> Result<(), SortError> {
         match wait(&self.disks, clock, deadline_at_ms, self.probe.as_ref()).await {
             Release::Released => {
                 let Some(dir) = self.dir.take() else {
@@ -135,17 +135,22 @@ impl Cleanup {
                         LeafErrorKindV1::Internal,
                         format!("removing the scratch directory: {e}"),
                     )
+                    .into()
                 })
             }
             Release::TimedOut { holders } => {
-                let path = self.dir.as_ref().map(|d| d.path().display().to_string());
+                let path = self
+                    .dir
+                    .as_ref()
+                    .expect("unsettled directory")
+                    .path()
+                    .to_owned();
                 self.drain();
-                Err(limit(format!(
-                    "deadline exceeded: at deadline_at_ms {deadline_at_ms}, {holders} \
-                     reference(s) of DataFusion's still hold the scratch directory {}; it stays \
-                     locked until they are released, then is removed",
-                    path.unwrap_or_default()
-                )))
+                Err(SortError::ScratchBusy {
+                    deadline_at_ms,
+                    holders,
+                    path,
+                })
             }
         }
     }
@@ -307,3 +312,45 @@ impl PartialEq for SpillProbe {
 }
 
 impl Eq for SpillProbe {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axon_scan_leaf::ManualClock;
+    use axon_scan_task::v3::TaskIdentityV3;
+    use datafusion::execution::disk_manager::DiskManagerBuilder;
+
+    #[tokio::test]
+    async fn held_disk_returns_scratch_busy_before_wire_conversion() {
+        let root = tempfile::tempdir().unwrap();
+        let identity = TaskIdentityV3 {
+            execution_id: "e".into(),
+            plan_digest: "0".repeat(64),
+            stage_id: "sort".into(),
+            task_id: "t".into(),
+            fence: 1,
+            invocation_id: "i".into(),
+        };
+        let dir = crate::scratch::create(root.path(), &identity).unwrap().dir;
+        let path = dir.path().to_owned();
+        let mut cleanup = Cleanup::new(dir, None);
+        let holder = Arc::new(DiskManagerBuilder::default().build().unwrap());
+        cleanup.track(&holder);
+        let error = cleanup.settle(&ManualClock::new(42), 42).await.unwrap_err();
+        assert!(matches!(&error, SortError::ScratchBusy {
+            deadline_at_ms: 42, holders: 1, path: held
+        } if held == &path));
+        assert_eq!(
+            axon_scan_task::LeafErrorV1::from(error).kind,
+            LeafErrorKindV1::LimitExceeded
+        );
+        drop(holder);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while root.path().read_dir().unwrap().next().is_some() {
+                tokio::time::sleep(DRAIN_POLL).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+}

@@ -376,12 +376,50 @@ fn datafusion_error(e: &DataFusionError) -> LeafError {
     }
 }
 
+/// A sort invocation's failure before it is encoded in a TaskResultV3.
+#[derive(Debug)]
+enum SortError {
+    Leaf(LeafError),
+    ScratchBusy {
+        deadline_at_ms: u64,
+        holders: usize,
+        path: PathBuf,
+    },
+}
+
+impl From<LeafError> for SortError {
+    fn from(error: LeafError) -> Self {
+        Self::Leaf(error)
+    }
+}
+
+impl From<SortError> for LeafErrorV1 {
+    fn from(error: SortError) -> Self {
+        match error {
+            SortError::Leaf(error) => error.into(),
+            // The v1 wire contract represents deadlines with LimitExceeded.
+            SortError::ScratchBusy {
+                deadline_at_ms,
+                holders,
+                path,
+            } => limit(format!(
+                "deadline exceeded: at deadline_at_ms {deadline_at_ms}, {holders} \
+                 reference(s) of DataFusion's still hold the scratch directory {}; it stays \
+                 locked until they are released, then is removed",
+                path.display()
+            ))
+            .into(),
+        }
+    }
+}
+
 /// Executes one `RunPartition` `SortRun`, `MergeRuns` or `RowNumber` task.
 ///
 /// Returns `Err` only when the identity cannot be echoed (wrong version or an invalid
 /// identity); every other failure is a typed `LeafErrorV1` in the result. Inputs are read from
 /// and output written to `store`, all under `authorized`; spills go to a fresh directory under
-/// `options.scratch_root`, removed before this returns.
+/// `options.scratch_root`, removed before success. On a cleanup timeout a drainer owns the directory
+/// until the holders release it.
 pub async fn execute_run_partition(
     task: &TaskEnvelopeV3,
     store: &dyn CommitStore,
@@ -441,13 +479,14 @@ async fn run(
     clock: &dyn Clock,
     options: &SortOptions,
     metrics: &mut SortMetrics,
-) -> Result<CompletionReceiptRefV3, LeafError> {
+) -> Result<CompletionReceiptRefV3, SortError> {
     let now = clock.now_ms();
     if now >= task.deadline_at_ms {
         return Err(limit(format!(
             "deadline exceeded: now {now} ms, deadline_at_ms {}",
             task.deadline_at_ms
-        )));
+        ))
+        .into());
     }
     task.validate().map_err(|e| invalid(e.to_string()))?;
     let TaskKindV3::RunPartition {
@@ -460,7 +499,8 @@ async fn run(
         return Err(error(
             LeafErrorKindV1::UnsupportedFeature,
             "a sort runs RunPartition tasks only",
-        ));
+        )
+        .into());
     };
     let (limits, partition) = match operator {
         OperatorSpecV3::SortRun { limits, .. } | OperatorSpecV3::MergeRuns { limits, .. } => {
@@ -473,7 +513,8 @@ async fn run(
             return Err(error(
                 LeafErrorKindV1::UnsupportedFeature,
                 "this executor runs the SortRun, MergeRuns and RowNumber operators only",
-            ))
+            )
+            .into())
         }
     };
     metrics.partition = partition;
@@ -521,7 +562,8 @@ async fn run(
             "the scratch quota is not granted: the size of a lower-fence directory of this task, \
              or the owner of a directory under the scratch root, cannot be established, or the \
              root holds more scratch directories than the task's budget lists ({unknown})"
-        )));
+        ))
+        .into());
     }
     if leftover_bytes >= limits.max_scratch_bytes {
         let _ = scratch.close();
@@ -529,7 +571,8 @@ async fn run(
             "the scratch quota is exhausted: lower-fence directories of this task (live, or \
              not removable) hold {leftover_bytes} bytes of max_scratch_bytes {}",
             limits.max_scratch_bytes
-        )));
+        ))
+        .into());
     }
     limits.max_scratch_bytes -= leftover_bytes;
     let sorter = Sorter {
@@ -969,7 +1012,7 @@ impl Sorter<'_> {
     /// Settles the scratch directory (once): waits, within the task's deadline, until DataFusion
     /// has released it, then removes it ([`release::Cleanup::settle`]). An error is the
     /// invocation's: no receipt follows it.
-    async fn settle_scratch(&self) -> Result<(), LeafError> {
+    async fn settle_scratch(&self) -> Result<(), SortError> {
         let pending = self
             .cleanup
             .lock()
@@ -1191,9 +1234,9 @@ impl Sorter<'_> {
         input: &SealedInputRefV3,
         held: &Held,
         metrics: &mut SortMetrics,
-    ) -> Result<CompletionReceiptRefV3, LeafError> {
+    ) -> Result<CompletionReceiptRefV3, SortError> {
         if self.sink.schema_fingerprint != spec.run.fingerprint() {
-            return Err(invalid("the sink's fingerprint is not the run's"));
+            return Err(invalid("the sink's fingerprint is not the run's").into());
         }
         let sealed = open(self, input, held).await?;
         self.check_seal(
@@ -1207,7 +1250,8 @@ impl Sorter<'_> {
                 return Err(error(
                     LeafErrorKindV1::Corrupt,
                     format!("the input seal has no winner for task {task}"),
-                ));
+                )
+                .into());
             }
         }
         let schema = exchange_schema(&spec.input);
@@ -1274,7 +1318,7 @@ impl Sorter<'_> {
         input: &SealedInputRefV3,
         held: &Held,
         metrics: &mut SortMetrics,
-    ) -> Result<CompletionReceiptRefV3, LeafError> {
+    ) -> Result<CompletionReceiptRefV3, SortError> {
         let run_spec = &spec.run;
         let schema = run_schema(run_spec);
         let (format, encoder_fingerprint) = match self.sink.output {
@@ -1284,7 +1328,8 @@ impl Sorter<'_> {
                     return Err(invalid(format!(
                         "the ordered result has fingerprint {ordered}, the sink expects {}",
                         self.sink.schema_fingerprint
-                    )));
+                    ))
+                    .into());
                 }
                 (
                     PartFormat::Parquet,
@@ -1415,13 +1460,14 @@ impl Sorter<'_> {
         input: &SealedInputRefV3,
         held: &Held,
         metrics: &mut SortMetrics,
-    ) -> Result<CompletionReceiptRefV3, LeafError> {
+    ) -> Result<CompletionReceiptRefV3, SortError> {
         let (out_schema, fingerprint) = row_number_output(spec)?;
         if self.sink.schema_fingerprint != fingerprint {
             return Err(invalid(format!(
                 "the numbered rows have fingerprint {fingerprint}, the sink expects {}",
                 self.sink.schema_fingerprint
-            )));
+            ))
+            .into());
         }
         let sealed = open(self, input, held).await?;
         self.check_seal(
@@ -1493,7 +1539,8 @@ impl Sorter<'_> {
             return Err(error(
                 LeafErrorKindV1::Internal,
                 "the DataFusion window does not produce the planned output schema",
-            ));
+            )
+            .into());
         }
         let execution = Execution {
             plan: window,
@@ -1535,7 +1582,7 @@ impl Sorter<'_> {
         held: &Held,
         failed: &AtomicBool,
         metrics: &mut SortMetrics,
-    ) -> Result<(Vec<ReadMetrics>, CompletionReceiptRefV3), LeafError> {
+    ) -> Result<(Vec<ReadMetrics>, CompletionReceiptRefV3), SortError> {
         let mut writer = AttemptWriter::new(
             self.store,
             self.task,
@@ -1580,7 +1627,8 @@ impl Sorter<'_> {
             return Err(error(
                 LeafErrorKindV1::Internal,
                 "sort task killed before its receipt (fault injection)",
-            ));
+            )
+            .into());
         }
         // Every input part was read and verified, and every output part written. The scratch
         // directory is settled first, within the task's deadline: no receipt exists for an
