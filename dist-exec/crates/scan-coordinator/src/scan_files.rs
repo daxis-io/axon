@@ -1,21 +1,16 @@
 //! Turns kernel `ScanMetadata` into per-file planning inputs.
 //!
-//! `ScanFile::dv_info` keeps its descriptor `pub(crate)` in kernel 0.30.1 and has no accessor, so
-//! the exact deletion vector descriptor is read a second time, from the `deletionVector.*`
-//! columns of `ScanMetadata::scan_files` (the scan-row projection of `add.deletionVector`, not a
-//! second read of the log). Every visited row is then checked against the `ScanFile` the kernel
-//! produced for the same row:
+//! Each file's deletion vector descriptor is kernel's own, borrowed from the `ScanFile`
+//! (`ScanFile::deletion_vector_descriptor`, a Daxis fork accessor): it fills Axon's
+//! `DeletionVectorDescriptorV1` field by field, after kernel's `DeletionVectorDescriptor::try_new`
+//! validates it (the log-replay visitor builds descriptors without that check). The planner then
+//! compares kernel's `DeletionVectorDescriptor::absolute_path` with the location Axon resolves
+//! (see `resolve_file`).
 //!
-//! * the descriptor must pass kernel's own `DeletionVectorDescriptor::try_new` validation, and
-//! * `DvInfo::from(descriptor)` must **equal** the kernel's `DvInfo` (`DvInfo` is public,
-//!   `PartialEq` and `From<DeletionVectorDescriptor>`), which compares all five fields — storage
-//!   type, path or inline payload, offset, size and cardinality — not only the presence and
-//!   cardinality its accessors expose. Equal `DvInfo`s read the same rows through kernel's
-//!   `DvInfo::get_row_indexes`, so no plan-time DV read is needed for this check.
-//!
-//! The planner also compares kernel's `DeletionVectorDescriptor::absolute_path` with the location
-//! Axon resolves (see `resolve_file`). When kernel gains a borrowed descriptor accessor this
-//! module can drop its visitor and keep only those checks.
+//! The scan rows are still visited once more, for two columns: `path` and the raw `stats`
+//! string. Kernel parses `numRecords` as `u64` and turns any failure into "no stats", so a
+//! present but invalid count would otherwise read as absent; Axon refuses it as a corrupt log
+//! (`raw_num_records`).
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -24,7 +19,7 @@ use axon_scan_task::{DeletionVectorDescriptorV1, DvStorageTypeV1};
 use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use delta_kernel::engine_data::{FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData};
 use delta_kernel::expressions::ColumnName;
-use delta_kernel::scan::state::{DvInfo, ScanFile};
+use delta_kernel::scan::state::ScanFile;
 use delta_kernel::scan::ScanMetadata;
 use delta_kernel::schema::DataType;
 use delta_kernel::KernelResult;
@@ -43,53 +38,35 @@ pub(crate) struct LogFile {
     pub num_records: Option<u64>,
     pub partition_values: BTreeMap<String, Option<String>>,
     pub deletion_vector: Option<DeletionVectorDescriptorV1>,
-    /// `deletion_vector` as kernel's validated descriptor, equal to the kernel's own `DvInfo`
-    /// for this file (always the descriptor as logged, before any root rebasing).
+    /// Kernel's descriptor for this file, validated by `try_new` (always the descriptor as
+    /// logged, before any root rebasing). `deletion_vector` is its field-by-field copy.
     pub kernel_deletion_vector: Option<DeletionVectorDescriptor>,
     pub transform: Option<Value>,
 }
 
-/// The `stats` and `deletionVector.*` values of one selected scan row.
+/// The `stats` value of one selected scan row.
 #[derive(Debug)]
-struct RawDvRow {
+struct RawStatsRow {
     path: String,
     /// `add.stats` exactly as logged (a JSON string), or `None` when the action has none.
     stats: Option<String>,
-    deletion_vector: Option<DeletionVectorDescriptorV1>,
 }
 
-static DV_COLUMNS: LazyLock<(Vec<ColumnName>, Vec<DataType>)> = LazyLock::new(|| {
-    let dv = |leaf: &str| ColumnName::new(["deletionVector", leaf]);
+static STATS_COLUMNS: LazyLock<(Vec<ColumnName>, Vec<DataType>)> = LazyLock::new(|| {
     (
-        vec![
-            ColumnName::new(["path"]),
-            ColumnName::new(["stats"]),
-            dv("storageType"),
-            dv("pathOrInlineDv"),
-            dv("offset"),
-            dv("sizeInBytes"),
-            dv("cardinality"),
-        ],
-        vec![
-            DataType::STRING,
-            DataType::STRING,
-            DataType::STRING,
-            DataType::STRING,
-            DataType::INTEGER,
-            DataType::INTEGER,
-            DataType::LONG,
-        ],
+        vec![ColumnName::new(["path"]), ColumnName::new(["stats"])],
+        vec![DataType::STRING, DataType::STRING],
     )
 });
 
 #[derive(Default)]
-struct DvVisitor {
-    rows: Vec<RawDvRow>,
+struct StatsVisitor {
+    rows: Vec<RawStatsRow>,
 }
 
-impl FilteredRowVisitor for DvVisitor {
+impl FilteredRowVisitor for StatsVisitor {
     fn selected_column_names_and_types(&self) -> (&'static [ColumnName], &'static [DataType]) {
-        (&DV_COLUMNS.0, &DV_COLUMNS.1)
+        (&STATS_COLUMNS.0, &STATS_COLUMNS.1)
     }
 
     fn visit_filtered<'a>(
@@ -103,36 +80,9 @@ impl FilteredRowVisitor for DvVisitor {
                 continue;
             };
             let stats: Option<String> = getters[1].get_opt(row, "stats")?;
-            let storage_type: Option<String> =
-                getters[2].get_opt(row, "deletionVector.storageType")?;
-            let deletion_vector = match storage_type {
-                None => None,
-                Some(storage_type) => Some(DeletionVectorDescriptorV1 {
-                    storage_type: parse_storage_type(&storage_type)?,
-                    path_or_inline_dv: getters[3].get(row, "deletionVector.pathOrInlineDv")?,
-                    offset: getters[4].get_opt(row, "deletionVector.offset")?,
-                    size_in_bytes: getters[5].get(row, "deletionVector.sizeInBytes")?,
-                    cardinality: getters[6].get(row, "deletionVector.cardinality")?,
-                }),
-            };
-            self.rows.push(RawDvRow {
-                path,
-                stats,
-                deletion_vector,
-            });
+            self.rows.push(RawStatsRow { path, stats });
         }
         Ok(())
-    }
-}
-
-fn parse_storage_type(value: &str) -> KernelResult<DvStorageTypeV1> {
-    match value {
-        "u" => Ok(DvStorageTypeV1::Uuid),
-        "i" => Ok(DvStorageTypeV1::Inline),
-        "p" => Ok(DvStorageTypeV1::AbsolutePath),
-        other => Err(delta_kernel::KernelError::DeletionVector(format!(
-            "unsupported deletion vector storageType {other:?}"
-        ))),
     }
 }
 
@@ -150,16 +100,16 @@ pub(crate) fn collect_batch(
     out: &mut Vec<LogFile>,
 ) -> Result<(), PlanError> {
     let scan_files = metadata.visit_scan_files(Vec::new(), push_scan_file)?;
-    let mut dv_visitor = DvVisitor::default();
-    dv_visitor.visit_rows_of(&metadata.scan_files)?;
-    if scan_files.len() != dv_visitor.rows.len() {
+    let mut stats_visitor = StatsVisitor::default();
+    stats_visitor.visit_rows_of(&metadata.scan_files)?;
+    if scan_files.len() != stats_visitor.rows.len() {
         return Err(PlanError::InvalidLog(format!(
-            "kernel visited {} scan files but {} deletion-vector rows",
+            "kernel visited {} scan files but {} stats rows",
             scan_files.len(),
-            dv_visitor.rows.len()
+            stats_visitor.rows.len()
         )));
     }
-    for (file, raw) in scan_files.into_iter().zip(dv_visitor.rows) {
+    for (file, raw) in scan_files.into_iter().zip(stats_visitor.rows) {
         out.push(to_log_file(file, raw, partition_keys)?);
     }
     Ok(())
@@ -167,35 +117,26 @@ pub(crate) fn collect_batch(
 
 fn to_log_file(
     file: ScanFile,
-    raw: RawDvRow,
+    raw: RawStatsRow,
     partition_keys: &PartitionKeys,
 ) -> Result<LogFile, PlanError> {
     if file.path != raw.path {
         return Err(PlanError::InvalidLog(format!(
-            "scan row order mismatch: kernel file {} vs deletion-vector row {}",
+            "scan row order mismatch: kernel file {} vs stats row {}",
             file.path, raw.path
         )));
     }
-    // Cross-check our column read against the kernel's own descriptor for this row: validated
-    // by kernel, then compared field by field through `DvInfo` equality.
-    let kernel_deletion_vector = raw
-        .deletion_vector
-        .as_ref()
-        .map(|dv| kernel_descriptor(&file.path, dv))
+    // Kernel's own descriptor, revalidated by kernel's constructor and copied into the task DTO.
+    let kernel_deletion_vector = file
+        .deletion_vector_descriptor()
+        .map(|dv| validated_descriptor(&file.path, dv))
         .transpose()?;
-    let ours = kernel_deletion_vector
-        .clone()
-        .map(DvInfo::from)
-        .unwrap_or_default();
-    if ours != file.dv_info {
-        return Err(PlanError::InvalidLog(format!(
-            "deletion vector of {} disagrees with the kernel's DvInfo: Axon read {ours:?}, \
-             kernel holds {:?}",
-            file.path, file.dv_info
-        )));
-    }
-    // `numRecords` from the logged stats. Kernel 0.30.1 parses it as `u64` and turns any failure
-    // into "no stats", so a present but invalid count would otherwise read as absent.
+    let deletion_vector = kernel_deletion_vector
+        .as_ref()
+        .map(|dv| task_descriptor(&file.path, dv))
+        .transpose()?;
+    // `numRecords` from the logged stats. Kernel parses it as `u64` and turns any failure into
+    // "no stats", so a present but invalid count would otherwise read as absent.
     let num_records = raw_num_records(&file.path, raw.stats.as_deref())?;
     if num_records != file.stats.as_ref().map(|s| s.num_records) {
         return Err(PlanError::InvalidLog(format!(
@@ -228,9 +169,54 @@ fn to_log_file(
         modification_time: file.modification_time,
         num_records,
         partition_values,
-        deletion_vector: raw.deletion_vector,
+        deletion_vector,
         kernel_deletion_vector,
         transform,
+    })
+}
+
+/// Kernel's descriptor for a file, rebuilt through kernel's validating constructor
+/// (`DeletionVectorDescriptor::try_new`: non-negative size, cardinality and offset; no offset on
+/// an inline vector; a `u` path ending in a Z85 UUID; a `p` path that parses as a URL).
+fn validated_descriptor(
+    path: &str,
+    dv: &DeletionVectorDescriptor,
+) -> Result<DeletionVectorDescriptor, PlanError> {
+    DeletionVectorDescriptor::try_new(
+        dv.storage_type,
+        dv.path_or_inline_dv.clone(),
+        dv.offset,
+        dv.size_in_bytes,
+        dv.cardinality,
+    )
+    .map_err(|e| PlanError::InvalidLog(format!("deletion vector of {path}: {e}")))
+}
+
+/// The task contract's copy of kernel's descriptor: the same five fields. The contract carries
+/// only the protocol's `u`, `i` and `p` storage types; any other kernel storage type (the `r`
+/// relative-path type of kernel's `adaptive-metadata-in-dev` feature) is refused.
+fn task_descriptor(
+    path: &str,
+    dv: &DeletionVectorDescriptor,
+) -> Result<DeletionVectorDescriptorV1, PlanError> {
+    #[allow(unreachable_patterns)]
+    let storage_type = match dv.storage_type {
+        DeletionVectorStorageType::PersistedRelative => DvStorageTypeV1::Uuid,
+        DeletionVectorStorageType::Inline => DvStorageTypeV1::Inline,
+        DeletionVectorStorageType::PersistedAbsolute => DvStorageTypeV1::AbsolutePath,
+        other => {
+            return Err(PlanError::UnsupportedFeature {
+                feature: format!("deletion vector storage type {other}"),
+                reason: format!("{path}: leaves read only the u, i and p storage types"),
+            })
+        }
+    };
+    Ok(DeletionVectorDescriptorV1 {
+        storage_type,
+        path_or_inline_dv: dv.path_or_inline_dv.clone(),
+        offset: dv.offset,
+        size_in_bytes: dv.size_in_bytes,
+        cardinality: dv.cardinality,
     })
 }
 
@@ -258,6 +244,7 @@ pub(crate) fn raw_num_records(path: &str, stats: Option<&str>) -> Result<Option<
 /// Axon's descriptor as kernel's [`DeletionVectorDescriptor`], validated by kernel's own
 /// constructor (non-negative size, cardinality and offset; no offset on an inline vector; a
 /// `u` path ending in a Z85 UUID; a `p` path that parses as a URL).
+#[cfg(test)]
 pub(crate) fn kernel_descriptor(
     path: &str,
     dv: &DeletionVectorDescriptorV1,
@@ -280,6 +267,7 @@ pub(crate) fn kernel_descriptor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use delta_kernel::scan::state::DvInfo;
 
     const UUID_Z85: &str = "vBn[lx{q8@P<9BNH/isA";
 
@@ -293,64 +281,101 @@ mod tests {
         }
     }
 
-    fn scan_file(kernel_dv: Option<&DeletionVectorDescriptorV1>) -> ScanFile {
+    /// A scan file whose `DvInfo` holds `kernel` exactly as given (no `try_new`), as kernel's
+    /// log-replay visitor builds it.
+    fn scan_file(kernel: Option<DeletionVectorDescriptor>) -> ScanFile {
         ScanFile {
             path: "f.parquet".into(),
             size: 10,
             modification_time: 0,
             stats: None,
-            dv_info: kernel_dv
-                .map(|d| DvInfo::from(kernel_descriptor("f.parquet", d).unwrap()))
-                .unwrap_or_default(),
+            dv_info: kernel.map(DvInfo::from).unwrap_or_default(),
             transform: None,
             partition_values: Default::default(),
         }
     }
 
-    fn log_file(
-        kernel: Option<&DeletionVectorDescriptorV1>,
-        ours: Option<DeletionVectorDescriptorV1>,
-    ) -> Result<LogFile, PlanError> {
-        let raw = RawDvRow {
+    fn log_file(kernel: Option<DeletionVectorDescriptor>) -> Result<LogFile, PlanError> {
+        let raw = RawStatsRow {
             path: "f.parquet".into(),
             stats: None,
-            deletion_vector: ours,
         };
         to_log_file(scan_file(kernel), raw, &PartitionKeys(Vec::new()))
     }
 
-    #[test]
-    fn descriptor_must_equal_the_kernels_dv_info_field_by_field() {
-        let kernel = dv(Some(1), 3);
-        let file = log_file(Some(&kernel), Some(kernel.clone())).unwrap();
-        assert_eq!(file.deletion_vector, Some(kernel.clone()));
-        assert!(file.kernel_deletion_vector.is_some());
-        assert_eq!(log_file(None, None).unwrap().kernel_deletion_vector, None);
-
-        // Fields kernel's accessors do not expose (offset, size, path) are compared too.
-        let mut moved = kernel.clone();
-        moved.offset = Some(5);
-        let mut resized = kernel.clone();
-        resized.size_in_bytes = 41;
-        let mut renamed = kernel.clone();
-        renamed.path_or_inline_dv = format!("ab{UUID_Z85}");
-        for (what, ours, kernel) in [
-            ("offset", Some(moved), Some(&kernel)),
-            ("size", Some(resized), Some(&kernel)),
-            ("path", Some(renamed), Some(&kernel)),
-            ("cardinality", Some(dv(Some(1), 4)), Some(&kernel)),
-            ("presence (ours only)", Some(kernel.clone()), None),
-            ("presence (kernel only)", None, Some(&kernel)),
-        ] {
-            match log_file(kernel, ours) {
-                Err(PlanError::InvalidLog(m)) => assert!(m.contains("DvInfo"), "{what}: {m}"),
-                other => panic!("{what}: {other:?}"),
-            }
+    fn raw(
+        storage_type: DeletionVectorStorageType,
+        path: &str,
+        offset: Option<i32>,
+        size: i32,
+        cardinality: i64,
+    ) -> DeletionVectorDescriptor {
+        DeletionVectorDescriptor {
+            storage_type,
+            path_or_inline_dv: path.into(),
+            offset,
+            size_in_bytes: size,
+            cardinality,
         }
     }
 
     #[test]
+    fn the_task_descriptor_is_kernels_field_by_field() {
+        for (storage_type, ours, path, offset) in [
+            (
+                DeletionVectorStorageType::PersistedRelative,
+                DvStorageTypeV1::Uuid,
+                format!("ab{UUID_Z85}"),
+                Some(7),
+            ),
+            (
+                DeletionVectorStorageType::Inline,
+                DvStorageTypeV1::Inline,
+                "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L".to_string(),
+                None,
+            ),
+            (
+                DeletionVectorStorageType::PersistedAbsolute,
+                DvStorageTypeV1::AbsolutePath,
+                "s3://bucket/table/dv.bin".to_string(),
+                Some(1),
+            ),
+        ] {
+            let kernel = raw(storage_type, &path, offset, 40, 3);
+            let file = log_file(Some(kernel.clone())).unwrap();
+            assert_eq!(
+                file.deletion_vector,
+                Some(DeletionVectorDescriptorV1 {
+                    storage_type: ours,
+                    path_or_inline_dv: path.clone(),
+                    offset,
+                    size_in_bytes: 40,
+                    cardinality: 3,
+                }),
+                "{storage_type:?}"
+            );
+            assert_eq!(file.kernel_deletion_vector, Some(kernel), "{storage_type:?}");
+        }
+        let none = log_file(None).unwrap();
+        assert_eq!((none.deletion_vector, none.kernel_deletion_vector), (None, None));
+    }
+
+    #[test]
     fn descriptors_are_validated_by_kernel() {
+        use DeletionVectorStorageType::*;
+        for (what, bad) in [
+            ("inline with an offset", raw(Inline, "abcde", Some(1), 4, 0)),
+            ("negative offset", raw(PersistedRelative, UUID_Z85, Some(-1), 40, 1)),
+            ("negative cardinality", raw(PersistedRelative, UUID_Z85, Some(1), 40, -1)),
+            ("negative size", raw(PersistedRelative, UUID_Z85, Some(1), -1, 1)),
+            ("short u path", raw(PersistedRelative, "abc", Some(1), 40, 1)),
+            ("relative p path", raw(PersistedAbsolute, "dv.bin", Some(1), 40, 1)),
+        ] {
+            match log_file(Some(bad)) {
+                Err(PlanError::InvalidLog(m)) => assert!(m.contains("f.parquet"), "{what}: {m}"),
+                other => panic!("{what}: {other:?}"),
+            }
+        }
         for (what, bad) in [
             ("inline with an offset", {
                 let mut d = dv(Some(1), 0);
@@ -359,17 +384,6 @@ mod tests {
             }),
             ("negative offset", dv(Some(-1), 1)),
             ("negative cardinality", dv(Some(1), -1)),
-            ("short u path", {
-                let mut d = dv(Some(1), 1);
-                d.path_or_inline_dv = "abc".into();
-                d
-            }),
-            ("relative p path", {
-                let mut d = dv(Some(1), 1);
-                d.storage_type = DvStorageTypeV1::AbsolutePath;
-                d.path_or_inline_dv = "dv.bin".into();
-                d
-            }),
         ] {
             assert!(
                 matches!(kernel_descriptor("f", &bad), Err(PlanError::InvalidLog(_))),
