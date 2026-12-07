@@ -693,7 +693,28 @@ mod tests {
             {"name": "pb", "type": "double", "nullable": true, "metadata": {}},
         ]}))
         .unwrap();
-        let file = FileTaskV1 {
+        let file = partition_file(
+            Some(json!({"StructPatch": {
+                "input_path": null,
+                "field_patches": field_patches,
+                "prepended_fields": [],
+                "appended_fields": appended,
+            }})),
+            raw,
+            listed,
+        );
+        match super::transform(&file, &physical(), &logical, &ColumnMappingModeV1::None)? {
+            Expression::StructPatch(p) => Ok(p.appended_fields),
+            _ => unreachable!(),
+        }
+    }
+
+    fn partition_file(
+        transform: Option<serde_json::Value>,
+        raw: [Option<&str>; 2],
+        listed: &[&str],
+    ) -> FileTaskV1 {
+        FileTaskV1 {
             path: "f.parquet".into(),
             size: 1,
             modification_time: 0,
@@ -704,18 +725,9 @@ mod tests {
             ]
             .into(),
             deletion_vector: None,
-            transform: Some(json!({"StructPatch": {
-                "input_path": null,
-                "field_patches": field_patches,
-                "prepended_fields": [],
-                "appended_fields": appended,
-            }})),
+            transform,
             row_groups: vec![],
             non_finite_partitions: listed.iter().map(|s| s.to_string()).collect(),
-        };
-        match super::transform(&file, &physical(), &logical, &ColumnMappingModeV1::None)? {
-            Expression::StructPatch(p) => Ok(p.appended_fields),
-            _ => unreachable!(),
         }
     }
 
@@ -723,7 +735,7 @@ mod tests {
         json!({ "Literal": scalar })
     }
 
-    fn invalid(result: Result<Vec<ExpressionRef>>) -> String {
+    fn invalid<T: std::fmt::Debug>(result: Result<T>) -> String {
         let e = result.unwrap_err();
         assert_eq!(
             e.kind,
@@ -866,27 +878,96 @@ mod tests {
             {"name": "pb", "type": "double", "nullable": true, "metadata": {}},
         ]}))
         .unwrap();
-        let file = FileTaskV1 {
-            path: "f.parquet".into(),
-            size: 1,
-            modification_time: 0,
-            num_records: None,
-            partition_values: [
-                ("pa".to_string(), Some("NaN".to_string())),
-                ("pb".to_string(), None),
-            ]
-            .into(),
-            deletion_vector: None,
-            transform: Some(json),
-            row_groups: vec![],
-            non_finite_partitions: vec!["pa".into()],
-        };
+        let file = partition_file(Some(json), [Some("NaN"), None], &["pa"]);
         let Expression::Struct(sources, None) =
             super::transform(&file, &physical(), &logical, &ColumnMappingModeV1::None).unwrap()
         else {
             panic!()
         };
         assert!(matches!(*sources[2], Expression::Literal(Scalar::Double(v)) if v.is_nan()));
+    }
+
+    fn replaced_columns(file: &FileTaskV1) -> Result<(f64, i64)> {
+        use delta_kernel::schema::StructField;
+        let logical = StructType::try_new([
+            StructField::nullable("pa", DataType::DOUBLE),
+            StructField::nullable("b", DataType::LONG),
+        ])
+        .unwrap();
+        use arrow_array::{Float64Array, Int64Array};
+        let physical = Arc::new(physical());
+        let expr = transform(file, &physical, &logical, &ColumnMappingModeV1::None)?;
+        let batch = RecordBatch::try_from_iter([
+            ("a", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
+            ("b", Arc::new(Int64Array::from(vec![2])) as ArrayRef),
+        ])
+        .unwrap();
+        let data = transform_to_logical_with_handler(
+            &ArrowEvaluationHandler,
+            Box::new(ArrowEngineData::new(batch)),
+            &physical,
+            &logical,
+            Some(Arc::new(expr)),
+        )
+        .unwrap();
+        let data = ArrowEngineData::try_from_engine_data(data).unwrap();
+        let rows = data.record_batch();
+        Ok((
+            rows.column(0)
+                .as_any()
+                .downcast_ref::<Float64Array>()
+                .unwrap()
+                .value(0),
+            rows.column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .value(0),
+        ))
+    }
+
+    #[test]
+    fn same_width_patch_replacements_preserve_non_finite_provenance() {
+        // Replace physical a with partition pa. The two output columns still match the input width.
+        let insertions = [lit(json!({"Double": null}))];
+        for field in [
+            json!({"keep_input": false, "insertions": insertions, "optional": false}),
+            json!([false, insertions, false]),
+        ] {
+            let fields = json!({"a": field});
+            for patch in [
+                json!({"input_path": null, "field_patches": fields,
+                    "prepended_fields": [], "appended_fields": []}),
+                json!([null, fields, [], []]),
+            ] {
+                let mut file = partition_file(
+                    Some(json!({"StructPatch": patch})),
+                    [Some("NaN"), None],
+                    &[],
+                );
+                invalid(replaced_columns(&file));
+                file.non_finite_partitions.push("pa".into());
+                let (pa, b) = replaced_columns(&file).unwrap();
+                assert!(pa.is_nan());
+                assert_eq!(b, 2);
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_provenance_requires_a_transform_before_parsing_raw_values() {
+        for transform in [None, Some(serde_json::Value::Null)] {
+            let mut file = partition_file(transform, [Some("abc"), None], &["pa"]);
+            invalid(replaced_columns(&file));
+            file.non_finite_partitions.clear();
+            assert_eq!(
+                replaced_columns(&file).unwrap_err().kind,
+                axon_scan_task::LeafErrorKindV1::Corrupt
+            );
+            file.partition_values
+                .insert("pa".into(), Some("1.5".into()));
+            assert_eq!(replaced_columns(&file).unwrap(), (1.5, 2));
+        }
     }
 
     /// A listed column whose raw value does not parse is an invalid task, not a corrupt file.
