@@ -13,6 +13,7 @@ jobs:
       matrix:
         revision: [baseline, adoption]
     env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -61,6 +62,7 @@ jobs:
       - name: Check WASM consumers and warnings
         if: matrix.revision == 'adoption'
         run: |
+          crates/scan-leaf/scripts/check-wasm.sh
           cargo check --locked --target wasm32-unknown-unknown -p axon-scan-task -p axon-kernel-wasm-check -p axon-object-commit -p axon-scan-leaf
           cargo clippy --locked --target wasm32-unknown-unknown -p axon-scan-leaf-worker -p axon-scan-leaf -p axon-scan-task -- -D warnings
   native:
