@@ -1,0 +1,668 @@
+{
+  "qualification": "hosted-staging-test-broker",
+  "authority": "mock_broker",
+  "runnerCommit": "a5ac72de2097ae950e694d57810caf40898e482d",
+  "stagingVerificationSha256": "91225af69f3e0aa0a893156539907c6a5da9e126898cce470c07f50e1384b15c",
+  "browsers": {
+    "chromium": {
+      "sourceReceiptSha256": "79eefb8da5ad1f307e5b4901c492fc55743f593c4ddfbdeee47f31aafdfa0975",
+      "version": "143.0.7499.4",
+      "anonymousPlanStatus": 401,
+      "verifiedExactRetry": true,
+      "deniedHistoryFailures": 1,
+      "deniedIpcMessages": 0,
+      "deniedPublishedRows": 0,
+      "staleRowsAfterReconnect": 0,
+      "renewalTypedExpiryVerified": true,
+      "recordedRenewalServiceFailures": 0,
+      "layers": {
+        "connect": {
+          "broker": {
+            "requests": 6,
+            "requestBodyBytes": 88,
+            "responseBodyBytes": 39213
+          },
+          "storage": {
+            "requests": 7,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 41669
+          },
+          "cdn": null
+        },
+        "approved": {
+          "broker": {
+            "requests": 18,
+            "requestBodyBytes": 342,
+            "responseBodyBytes": 41479
+          },
+          "storage": {
+            "requests": 17,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 43105
+          },
+          "cdn": null
+        },
+        "denied": {
+          "broker": {
+            "requests": 10,
+            "requestBodyBytes": 247,
+            "responseBodyBytes": 39420
+          },
+          "storage": {
+            "requests": 9,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 41677
+          },
+          "cdn": null
+        },
+        "recovery": {
+          "broker": {
+            "requests": 11,
+            "requestBodyBytes": 183,
+            "responseBodyBytes": 40088
+          },
+          "storage": {
+            "requests": 12,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 42387
+          },
+          "cdn": null
+        },
+        "before-connect": {
+          "broker": {
+            "requests": 5,
+            "requestBodyBytes": 88,
+            "responseBodyBytes": 38681
+          },
+          "storage": {
+            "requests": 6,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 41137
+          },
+          "cdn": null
+        },
+        "before": {
+          "broker": {
+            "requests": 10,
+            "requestBodyBytes": 183,
+            "responseBodyBytes": 39556
+          },
+          "storage": {
+            "requests": 11,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 41855
+          },
+          "cdn": null
+        }
+      },
+      "module": {
+        "responses": [
+          {
+            "phase": "connect",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "approved",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "denied",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "recovery",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "before-connect",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "before",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          }
+        ],
+        "workers": [
+          {
+            "phase": "connect",
+            "timing": {
+              "transferSize": 5198689,
+              "encodedBodySize": 5198389,
+              "decodedBodySize": 38730156,
+              "durationMs": 378.6000000089407,
+              "deliveryType": null
+            }
+          },
+          {
+            "phase": "approved",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 5198389,
+              "decodedBodySize": 38730156,
+              "durationMs": 93.79999999701977,
+              "deliveryType": "cache"
+            }
+          },
+          {
+            "phase": "denied",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 5198389,
+              "decodedBodySize": 38730156,
+              "durationMs": 97.20000000298023,
+              "deliveryType": "cache"
+            }
+          },
+          {
+            "phase": "recovery",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 5198389,
+              "decodedBodySize": 38730156,
+              "durationMs": 97.20000000298023,
+              "deliveryType": "cache"
+            }
+          },
+          {
+            "phase": "before-connect",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 5198389,
+              "decodedBodySize": 38730156,
+              "durationMs": 93.3999999910593,
+              "deliveryType": "cache"
+            }
+          },
+          {
+            "phase": "before",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 5198389,
+              "decodedBodySize": 38730156,
+              "durationMs": 92.79999999701977,
+              "deliveryType": "cache"
+            }
+          }
+        ]
+      }
+    },
+    "firefox": {
+      "sourceReceiptSha256": "f75af84dad0e8ff726b616274bffc6c70aee001ba79fa3dca13465a33bcd2be5",
+      "version": "144.0.2",
+      "anonymousPlanStatus": 401,
+      "verifiedExactRetry": true,
+      "deniedHistoryFailures": 1,
+      "deniedIpcMessages": 0,
+      "deniedPublishedRows": 0,
+      "staleRowsAfterReconnect": 0,
+      "renewalTypedExpiryVerified": true,
+      "recordedRenewalServiceFailures": 0,
+      "layers": {
+        "connect": {
+          "broker": {
+            "requests": 6,
+            "requestBodyBytes": 88,
+            "responseBodyBytes": 39213
+          },
+          "storage": {
+            "requests": 7,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 41669
+          },
+          "cdn": null
+        },
+        "approved": {
+          "broker": {
+            "requests": 18,
+            "requestBodyBytes": 342,
+            "responseBodyBytes": 41479
+          },
+          "storage": {
+            "requests": 17,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 43105
+          },
+          "cdn": null
+        },
+        "denied": {
+          "broker": {
+            "requests": 10,
+            "requestBodyBytes": 247,
+            "responseBodyBytes": 39420
+          },
+          "storage": {
+            "requests": 9,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 41677
+          },
+          "cdn": null
+        },
+        "recovery": {
+          "broker": {
+            "requests": 11,
+            "requestBodyBytes": 183,
+            "responseBodyBytes": 40088
+          },
+          "storage": {
+            "requests": 12,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 42387
+          },
+          "cdn": null
+        },
+        "before-connect": {
+          "broker": {
+            "requests": 5,
+            "requestBodyBytes": 88,
+            "responseBodyBytes": 38681
+          },
+          "storage": {
+            "requests": 6,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 41137
+          },
+          "cdn": null
+        },
+        "before": {
+          "broker": {
+            "requests": 10,
+            "requestBodyBytes": 183,
+            "responseBodyBytes": 39556
+          },
+          "storage": {
+            "requests": 11,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 41855
+          },
+          "cdn": null
+        }
+      },
+      "module": {
+        "responses": [
+          {
+            "phase": "connect",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "approved",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "denied",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "recovery",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "before-connect",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "before",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          }
+        ],
+        "workers": [
+          {
+            "phase": "connect",
+            "timing": {
+              "transferSize": 5198689,
+              "encodedBodySize": 5198389,
+              "decodedBodySize": 38730156,
+              "durationMs": 1202,
+              "deliveryType": null
+            }
+          },
+          {
+            "phase": "approved",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 5198389,
+              "decodedBodySize": 38730156,
+              "durationMs": 157,
+              "deliveryType": null
+            }
+          },
+          {
+            "phase": "denied",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 5198389,
+              "decodedBodySize": 38730156,
+              "durationMs": 95,
+              "deliveryType": null
+            }
+          },
+          {
+            "phase": "recovery",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 5198389,
+              "decodedBodySize": 38730156,
+              "durationMs": 79,
+              "deliveryType": null
+            }
+          },
+          {
+            "phase": "before-connect",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 5198389,
+              "decodedBodySize": 38730156,
+              "durationMs": 121,
+              "deliveryType": null
+            }
+          },
+          {
+            "phase": "before",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 5198389,
+              "decodedBodySize": 38730156,
+              "durationMs": 105,
+              "deliveryType": null
+            }
+          }
+        ]
+      }
+    },
+    "webkit": {
+      "sourceReceiptSha256": "b077cbef49f007815db2051ec9373aef1eacc4742169557982dfa485f96af252",
+      "version": "26.0",
+      "anonymousPlanStatus": 401,
+      "verifiedExactRetry": true,
+      "deniedHistoryFailures": 1,
+      "deniedIpcMessages": 0,
+      "deniedPublishedRows": 0,
+      "staleRowsAfterReconnect": 0,
+      "renewalTypedExpiryVerified": true,
+      "recordedRenewalServiceFailures": 0,
+      "layers": {
+        "connect": {
+          "broker": {
+            "requests": 6,
+            "requestBodyBytes": 88,
+            "responseBodyBytes": 39213
+          },
+          "storage": {
+            "requests": 7,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 41669
+          },
+          "cdn": null
+        },
+        "approved": {
+          "broker": {
+            "requests": 18,
+            "requestBodyBytes": 342,
+            "responseBodyBytes": 41479
+          },
+          "storage": {
+            "requests": 17,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 43105
+          },
+          "cdn": null
+        },
+        "denied": {
+          "broker": {
+            "requests": 10,
+            "requestBodyBytes": 247,
+            "responseBodyBytes": 39420
+          },
+          "storage": {
+            "requests": 9,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 41677
+          },
+          "cdn": null
+        },
+        "recovery": {
+          "broker": {
+            "requests": 11,
+            "requestBodyBytes": 183,
+            "responseBodyBytes": 40088
+          },
+          "storage": {
+            "requests": 12,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 42387
+          },
+          "cdn": null
+        },
+        "before-connect": {
+          "broker": {
+            "requests": 5,
+            "requestBodyBytes": 88,
+            "responseBodyBytes": 38681
+          },
+          "storage": {
+            "requests": 6,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 41137
+          },
+          "cdn": null
+        },
+        "before": {
+          "broker": {
+            "requests": 10,
+            "requestBodyBytes": 183,
+            "responseBodyBytes": 39556
+          },
+          "storage": {
+            "requests": 11,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 41855
+          },
+          "cdn": null
+        }
+      },
+      "module": {
+        "responses": [
+          {
+            "phase": "connect",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "approved",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "denied",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "recovery",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "before-connect",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          },
+          {
+            "phase": "before",
+            "status": 200,
+            "brotli": true,
+            "cdnCache": "HIT"
+          }
+        ],
+        "workers": [
+          {
+            "phase": "connect",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 0,
+              "decodedBodySize": 0,
+              "durationMs": 388,
+              "deliveryType": null
+            }
+          },
+          {
+            "phase": "approved",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 0,
+              "decodedBodySize": 0,
+              "durationMs": 429,
+              "deliveryType": null
+            }
+          },
+          {
+            "phase": "denied",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 0,
+              "decodedBodySize": 0,
+              "durationMs": 361,
+              "deliveryType": null
+            }
+          },
+          {
+            "phase": "recovery",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 0,
+              "decodedBodySize": 0,
+              "durationMs": 547,
+              "deliveryType": null
+            }
+          },
+          {
+            "phase": "before-connect",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 0,
+              "decodedBodySize": 0,
+              "durationMs": 379,
+              "deliveryType": null
+            }
+          },
+          {
+            "phase": "before",
+            "timing": {
+              "transferSize": 0,
+              "encodedBodySize": 0,
+              "decodedBodySize": 0,
+              "durationMs": 1358,
+              "deliveryType": null
+            }
+          }
+        ]
+      }
+    }
+  },
+  "build": {
+    "sourceCommit": "f4b6516a33259a9b1806e24607df16cfaac8fbd6",
+    "manifestSha256": "ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a",
+    "moduleWireSha256": "28ace3d8e80daa22d52897d9c0c4a94606ac1005039eff704ab3e58c3f4c19a1",
+    "verifiedPaths": 24
+  },
+  "brokerCommit": "75ff17955763c40dce5ce3d92fa4ae0c933c2c03",
+  "fixtureRevision": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+  "ipc": {
+    "v7Approved": {
+      "sha256": "2073e059014c218f174984fb593d103bd8010c12338927192a932fa054a6291e",
+      "rows": 2,
+      "bytes": 712,
+      "fields": [
+        {
+          "name": "id",
+          "physical": "int64",
+          "logical": "long",
+          "nullable": true
+        },
+        {
+          "name": "value",
+          "physical": "string_view",
+          "logical": "string",
+          "nullable": true
+        }
+      ],
+      "rejectedControls": [
+        "id_as_text",
+        "renamed_id",
+        "field_order",
+        "required_id"
+      ]
+    },
+    "v6Pinned": {
+      "sha256": "2a5ee489b5ea297931c49f439c95e385c01819126d6f1e497b7b4ffbe71c3de9",
+      "rows": 1,
+      "bytes": 712,
+      "fields": [
+        {
+          "name": "id",
+          "physical": "int64",
+          "logical": "long",
+          "nullable": true
+        },
+        {
+          "name": "value",
+          "physical": "string_view",
+          "logical": "string",
+          "nullable": true
+        }
+      ],
+      "rejectedControls": [
+        "id_as_text",
+        "renamed_id",
+        "field_order",
+        "required_id"
+      ]
+    },
+    "v7Recovery": {
+      "sha256": "2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12",
+      "rows": 1,
+      "bytes": 456,
+      "fields": [
+        {
+          "name": "value",
+          "physical": "string_view",
+          "logical": "string",
+          "nullable": true
+        }
+      ],
+      "rejectedControls": []
+    }
+  },
+  "exercisedCase": "Sequential approval or denial of renewal after typed expiry of the first grant",
+  "terminalDenialWithLiveGrant": "unexercised",
+  "concurrentRangeReservations": "unexercised",
+  "isolatedCompilationTimeMs": null
+}
