@@ -56,6 +56,8 @@ pub struct Sample {
     /// Output-store bytes read (exchange, run and manifest reads).
     pub output_bytes_read: u64,
     pub bytes_written: u64,
+    /// Bytes of writes whose outcome is unknown (possibly stored; priced as stored).
+    pub bytes_ambiguous: u64,
     pub busy_ms: u64,
 }
 
@@ -73,6 +75,7 @@ impl Sample {
                 .output_bytes_read
                 .saturating_sub(before.output_bytes_read),
             bytes_written: self.bytes_written.saturating_sub(before.bytes_written),
+            bytes_ambiguous: self.bytes_ambiguous.saturating_sub(before.bytes_ambiguous),
             busy_ms: self.busy_ms.saturating_sub(before.busy_ms),
         }
     }
@@ -86,6 +89,7 @@ impl Sample {
             table_bytes_read: self.table_bytes_read + other.table_bytes_read,
             output_bytes_read: self.output_bytes_read + other.output_bytes_read,
             bytes_written: self.bytes_written + other.bytes_written,
+            bytes_ambiguous: self.bytes_ambiguous + other.bytes_ambiguous,
             busy_ms: self.busy_ms + other.busy_ms,
         }
     }
@@ -101,6 +105,7 @@ impl Sample {
             table_bytes_read: self.table_bytes_read / n,
             output_bytes_read: self.output_bytes_read / n,
             bytes_written: self.bytes_written / n,
+            bytes_ambiguous: self.bytes_ambiguous / n,
             busy_ms: self.busy_ms / n,
         }
     }
@@ -125,6 +130,7 @@ pub fn normalize(kind: Kind, m: &serde_json::Value) -> Sample {
             table_bytes_read: u(m, &["table_ops", "bytes_read"]),
             output_bytes_read: u(m, &["output_ops", "bytes_read"]),
             bytes_written: u(m, &["output_ops", "bytes_written"]),
+            bytes_ambiguous: u(m, &["output_ops", "bytes_ambiguous"]),
             busy_ms: 0,
         },
         Kind::Worker => Sample {
@@ -135,6 +141,7 @@ pub fn normalize(kind: Kind, m: &serde_json::Value) -> Sample {
             table_bytes_read: u(m, &["table_bytes_read"]),
             output_bytes_read: u(m, &["output_bytes_read"]),
             bytes_written: u(m, &["output_bytes_written"]),
+            bytes_ambiguous: u(m, &["output_bytes_ambiguous"]),
             busy_ms: 0,
         },
         Kind::Native => Sample {
@@ -145,6 +152,7 @@ pub fn normalize(kind: Kind, m: &serde_json::Value) -> Sample {
             table_bytes_read: u(m, &["table", "bytes_read"]),
             output_bytes_read: u(m, &["output", "bytes_read"]),
             bytes_written: u(m, &["output", "bytes_written"]),
+            bytes_ambiguous: u(m, &["output", "bytes_ambiguous"]),
             busy_ms: u(m, &["busy_ms"]),
         },
     }

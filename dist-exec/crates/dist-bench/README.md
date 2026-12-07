@@ -33,8 +33,10 @@ format (`arrow-row`: type-aware, length-delimited, explicit null markers, so an 
 equals the string of its digits and a null never equals a marker string), hashed (SHA-256), and
 combined as a multiset (row count + order-free sums) or, for a total order, as a sequence; the
 column types are compared too (only representation-only variants are folded: string, binary,
-view and dictionary encodings). A run counts only when the answer's execution id, the submitted
-id and the manifest's agree and the manifest's output root is that execution's own run root.
+view and dictionary encodings). A result without types (an empty export: no part to read them
+from) is `unverified`, never `identical`. A run counts only when the answer's execution id, the
+submitted id and the manifest's agree and the manifest's output root **equals** that execution's
+canonical run root (never a prefix match; cleanup deletes exactly that root).
 Every input of every query (both join sides included) carries the snapshot version pinned at the
 start of the run, for the estimate and the execution alike, so a table that advances mid-run
 cannot desynchronize the oracle. **A mismatch, a readback error or any non-200 answer is a
@@ -91,7 +93,11 @@ and measured USD).
   to the three local R2 buckets (`axon-dist-bench-fixtures`, `-exchange`, `-control`), runs the
   scorecard and a STOP rehearsal, and tears down; `scripts/teardown-local.sh RUN_DIR` stops every
   process, verifies no process, no listening port and no scratch file remains, and removes only
-  that marked run directory (`tests/work_dir.rs`). The matrix (workload ids, concurrency, reps)
+  that marked run directory (`tests/work_dir.rs`). A mismatch, an unverified or retained run, or a
+  failed bench or STOP rehearsal keeps the whole run directory (local R2 state, logs) as evidence:
+  it is named in the scorecard (`evidence_dir`) and `<report>/evidence-dir.txt`, and the teardown
+  stops the processes but removes nothing. A failed metrics sample after a batch still records
+  the batch's answers (`usage_status: unavailable`, priced at the worst-case estimate). The matrix (workload ids, concurrency, reps)
   is validated before anything runs.
 - `--target cloudflare` / `--target aws-vm`: the same matrix client against a hosted front door
   (the AWS VM baseline itself runs only through the runbook below). Refused
@@ -123,8 +129,12 @@ order, each confirmed or the script refuses to go on:
 3. **Stop on any exit**: the trap is armed for an *attempted* start, before `start-instances` is
    called; any exit after it (success, error, `SIGINT`/`SIGTERM` to the script, a start whose
    response the CLI lost) stops the instance (up to three times), waits for `stopped`, reconciles
-   the state with `describe-instances` and prints it. Every wait runs in the script's own shell,
-   so a signal is handled within one 2-second poll.
+   the state with `describe-instances` and prints it. A stop is **confirmed only when attributable
+   to this attempt**: a successful stop request, then a describe reading `stopped` whose
+   transition time (`StateTransitionReason`) is not older than the start attempt (30 s skew
+   tolerance); every stop and wait exit status is checked. Reconciliation ignores further
+   `SIGINT`/`SIGTERM`. Every wait runs in the script's own shell, so a signal is handled within
+   one 2-second poll.
 4. **On-instance hard timer**, immediately after start: `sudo shutdown -h +N` through SSM Run
    Command (N defaults to 90, at most 180), read back from `/run/systemd/shutdown/scheduled`
    before any benchmark work: `MODE=poweroff` (or `halt`) and a `USEC=` deadline within two
@@ -138,9 +148,11 @@ order, each confirmed or the script refuses to go on:
 6. **Cleanup and receipt**, only after the confirmed stop: the alarm (and schedule) are deleted
    and a receipt (`axon-aws-baseline-receipt-v1`, `status` `completed` or `stopped after a
    failure`) records the before-state, start/stop timestamps, the billed hours estimate and its
-   cost at $0.4032/h, the safeties and the final state. If `stopped` is never confirmed there is
-   **no** completion receipt: the alarm and schedule stay in place, a loud message and a
-   `<receipt>.FAILURE.json` name the unconfirmed state, and the exit code is 6.
+   cost at $0.4032/h, the safeties, the final state and when it was observed (`observed_unix`). If
+   `stopped` is never confirmed (a failed stop request, a stale `stopped` view) there is **no**
+   completion receipt: the alarm and schedule stay in place, a loud message and a
+   `<receipt>.FAILURE.json` name the unconfirmed state with the stop time and the cost left open
+   (`null`), and the exit code is 6.
 
 The benchmark itself runs on the VM (`benchmark_command`), which sources read-only R2 S3
 credentials scoped to `axon-dist-bench-fixtures` from a root-only env file on the VM

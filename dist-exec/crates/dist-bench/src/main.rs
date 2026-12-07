@@ -100,6 +100,10 @@ struct RunArgs {
     /// Keep published results instead of deleting each after its check.
     #[arg(long)]
     keep_results: bool,
+    /// Where the run's state (local R2, logs) is kept when a run mismatches or is retained:
+    /// named in the scorecard (`evidence_dir`) in that case.
+    #[arg(long)]
+    evidence_dir: Option<PathBuf>,
     // The hosted guard (required for cloudflare and aws-vm).
     #[arg(long)]
     allow_hosted: bool,
@@ -317,11 +321,16 @@ fn owned(
             manifest.execution_id()
         ));
     }
-    let root = format!("{}x/{id}/", authorized.url());
-    if !manifest.output_root().starts_with(&root) {
+    // Equality with the canonical run root (never a prefix: a descendant root can never
+    // authorize reading or deleting its parent).
+    let root = axon_front_door::run::execution_root(authorized, id)?;
+    let published = OutputRootV3::parse(manifest.output_root())
+        .map_err(|e| format!("the manifest's output root is invalid: {e}"))?;
+    if published.url() != root.url() {
         return Err(format!(
-            "the manifest's output root {} is not this execution's run root {root}",
-            manifest.output_root()
+            "the manifest's output root {} is not this execution's run root {}",
+            published.url(),
+            root.url()
         ));
     }
     Ok(())
@@ -365,7 +374,11 @@ fn cleanup_allowed(status: u16, owned: bool, oracle: &str, keep_results: bool) -
 
 /// Deletes everything under a finished execution's run root.
 async fn cleanup(store: &dyn CommitStore, authorized: &OutputRootV3, id: &str) {
-    let prefix = format!("{}x/{id}/", authorized.object_prefix());
+    // The canonical run root of a valid execution id, exactly (never another's parent).
+    let Ok(root) = axon_front_door::run::execution_root(authorized, id) else {
+        return;
+    };
+    let prefix = root.object_prefix();
     if let Ok(objects) = store.list(&prefix).await {
         for object in objects {
             let _ = store.delete(&object.key).await;
@@ -450,7 +463,8 @@ impl Ctx {
             do_seconds: wall_s,
             r2_class_a: (total.put + total.list) as f64,
             r2_class_b: total.get as f64,
-            r2_bytes_stored: total.bytes_written as f64,
+            // A write whose outcome is unknown may have stored its bytes: priced as stored.
+            r2_bytes_stored: (total.bytes_written + total.bytes_ambiguous) as f64,
             // Native executor busy time (measured) plus the coordinator awake for the run.
             container_seconds: share.native.busy_ms as f64 / 1000.0 + wall_s,
         }
@@ -493,14 +507,25 @@ async fn run_batch(
         (answer, started.elapsed().as_millis() as u64)
     }))
     .await;
-    let after = metrics::snapshot(
+    // A failed sample after the batch never loses its answers: they are recorded with their
+    // usage marked unavailable (and charged at their worst-case estimate).
+    let (share, usage_status) = match metrics::snapshot(
         &ctx.client,
         &ctx.sources,
         &ctx.coordinator_secret,
         &ctx.leaf_secret,
     )
-    .await?;
-    let share = after.since(&before).per(u64::from(concurrency));
+    .await
+    {
+        Ok(after) => (
+            Some(after.since(&before).per(u64::from(concurrency))),
+            "measured".to_string(),
+        ),
+        Err(e) => {
+            eprintln!("the metrics sample after the batch failed: {e}");
+            (None, format!("unavailable: {e}"))
+        }
+    };
     let mut records = Vec::new();
     for ((answer, wall_ms), id) in answers.into_iter().zip(&ids) {
         let (status, body, error) = match answer {
@@ -529,7 +554,8 @@ async fn run_batch(
             spilled_bytes: n(&m["spilled_bytes"]),
             leaf_invocations: n(&m["leaf_invocations"]),
             native_invocations: n(&m["native_invocations"]),
-            usage: share,
+            usage: share.unwrap_or_default(),
+            usage_status: usage_status.clone(),
             estimate_usd: body["estimate"]["usd"].as_f64().unwrap_or(0.0),
             estimate_worst_case_usd: body["estimate"]["worst_case_usd"].as_f64().unwrap_or(0.0),
             measured_usd: 0.0,
@@ -541,7 +567,11 @@ async fn run_batch(
         // reconciliation.
         let mut settled_and_owned = false;
         if status == 200 {
-            record.measured_usd = ctx.pricing.cost(&ctx.usage(&body, wall_ms, &share)).total;
+            record.measured_usd = match &share {
+                Some(share) => ctx.pricing.cost(&ctx.usage(&body, wall_ms, share)).total,
+                // No measurement: the client-side cap counts the worst case.
+                None => record.estimate_worst_case_usd,
+            };
             *ctx.spent_usd.lock().unwrap() += record.measured_usd;
             match serde_json::from_value::<ManifestRefV1>(body["manifest"].clone()) {
                 Ok(manifest) => match owned(&body, &manifest, &ctx.authorized, id) {
@@ -556,11 +586,14 @@ async fn run_batch(
                         )
                         .await
                         {
-                            Ok(actual) if actual.matches(expected) => {
+                            Ok(actual)
+                                if oracle::compare(&actual, expected)
+                                    == oracle::Verdict::Identical =>
+                            {
                                 record.oracle = "identical".into()
                             }
                             Ok(actual) => {
-                                record.oracle = "mismatch".into();
+                                record.oracle = oracle::compare(&actual, expected).as_str().into();
                                 record.error = Some(format!(
                                     "rows {} vs oracle {}; digest {} vs {}; types {:?} vs {:?}",
                                     actual.rows,
@@ -757,6 +790,11 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         "summaries": summaries,
         "runs": all_runs,
         "stopped": stopped,
+        "evidence_dir": if all_identical && !all_runs.iter().any(|r| r["retained"] == true && r["oracle"] != "identical") {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(ctx.args.evidence_dir)
+        },
         "retained_for_reconciliation": all_runs
             .iter()
             .filter(|r| r["retained"] == true && r["oracle"] != "identical")
@@ -835,6 +873,7 @@ mod tests {
             json: PathBuf::new(),
             markdown: PathBuf::new(),
             keep_results: false,
+            evidence_dir: None,
             allow_hosted: false,
             spend_cap_usd: None,
             stop_owner: None,
@@ -964,14 +1003,30 @@ mod tests {
             })
         };
         let body = |id: &str| serde_json::json!({"execution_id": id});
-        let ours = "s3://exchange/bench/x/q-1/out/";
+        let ours = "s3://exchange/bench/x/q-1/";
         assert!(owned(&body("q-1"), &manifest("q-1", ours), &authorized, "q-1").is_ok());
         // Another execution's answer or manifest, or another run root: not ours.
         assert!(owned(&body("q-2"), &manifest("q-1", ours), &authorized, "q-1").is_err());
         assert!(owned(&body("q-1"), &manifest("q-2", ours), &authorized, "q-1").is_err());
         assert!(owned(
             &body("q-1"),
-            &manifest("q-1", "s3://exchange/bench/x/q-10/out/"),
+            &manifest("q-1", "s3://exchange/bench/x/q-10/"),
+            &authorized,
+            "q-1"
+        )
+        .is_err());
+        // A descendant of the run root is not the run root: equality, never a prefix.
+        assert!(owned(
+            &body("q-1"),
+            &manifest("q-1", "s3://exchange/bench/x/q-1/out/"),
+            &authorized,
+            "q-1"
+        )
+        .is_err());
+        // Nor is the authorized root (a parent).
+        assert!(owned(
+            &body("q-1"),
+            &manifest("q-1", "s3://exchange/bench/"),
             &authorized,
             "q-1"
         )
@@ -1052,5 +1107,99 @@ mod tests {
         a.concurrency = vec![1];
         a.reps = 0;
         assert!(validate_matrix(&a).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_failed_metrics_sample_after_the_batch_keeps_the_answers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A fake front door: the first /v1/metrics answers, later ones fail; queries are busy.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut samples = 0;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                let mut buf = [0u8; 8192];
+                // Read the head and any declared body.
+                loop {
+                    let n = socket.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&request).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let length = text
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if request.len() >= end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&request).to_string();
+                let (status, body) = if text.starts_with("GET /v1/metrics") {
+                    samples += 1;
+                    if samples == 1 {
+                        ("200 OK", "{}")
+                    } else {
+                        ("500 Internal Server Error", "{}")
+                    }
+                } else {
+                    ("503 Service Unavailable", "{\"error\":\"busy\"}")
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(answer.as_bytes()).await;
+            }
+        });
+        let mut run_args = args(Target::Local, &url);
+        run_args.workloads = vec!["W1".into()];
+        let ctx = Ctx {
+            args: run_args,
+            client: client().unwrap(),
+            sources: vec![Source::parse(&format!("door=front-door={url}")).unwrap()],
+            coordinator_secret: "coordinator".into(),
+            leaf_secret: "leaf".into(),
+            output: Arc::new(axon_object_commit::MemoryCommitStore::new(Arc::new(
+                axon_object_commit::ManualClock::new(1),
+            ))),
+            authorized: OutputRootV3::parse("s3://exports/bench/").unwrap(),
+            pricing: PricingV1::from_json(include_str!("../../front-door/config/pricing.json"))
+                .unwrap(),
+            spent_usd: std::sync::Mutex::new(0.0),
+        };
+        let workload = workloads::matrix()
+            .into_iter()
+            .find(|w| w.id == "W1")
+            .unwrap();
+        let expected = oracle::Digest {
+            rows: 0,
+            value: String::new(),
+            types: vec![],
+        };
+        let records = run_batch(&ctx, &workload, &workload.query, &expected, 2, 0, true, "t")
+            .await
+            .expect("the batch's answers are kept");
+        assert_eq!(records.len(), 2);
+        for record in &records {
+            assert_eq!(record.status, 503, "{:?}", record.error);
+            assert!(
+                record.usage_status.starts_with("unavailable"),
+                "{}",
+                record.usage_status
+            );
+            assert!(record.retained, "an unsettled run is never cleaned up");
+        }
     }
 }

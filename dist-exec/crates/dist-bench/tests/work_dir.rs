@@ -99,3 +99,68 @@ fn two_runs_never_share_a_directory_and_reports_default_beside_them() {
     assert_eq!(out, explicit.display().to_string());
     assert!(explicit.is_dir());
 }
+
+fn keep_evidence(scorecard: &Path) -> bool {
+    Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            ". '{}' && bench_keep_evidence '{}'",
+            scripts().join("work-dir.sh").display(),
+            scorecard.display()
+        ))
+        .status()
+        .unwrap()
+        .success()
+}
+
+#[test]
+fn a_mismatch_or_a_retained_run_keeps_the_runs_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let card = |name: &str, value: serde_json::Value| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, value.to_string()).unwrap();
+        path
+    };
+    let clean = card(
+        "clean.json",
+        serde_json::json!({"verdict": {"all_identical": true, "failures": 0},
+            "retained_for_reconciliation": [], "stopped": null}),
+    );
+    assert!(!keep_evidence(&clean), "a clean run keeps nothing");
+    for (name, value) in [
+        (
+            "mismatch.json",
+            serde_json::json!({"verdict": {"all_identical": false, "failures": 1},
+            "retained_for_reconciliation": []}),
+        ),
+        (
+            "retained.json",
+            serde_json::json!({"verdict": {"all_identical": true, "failures": 0},
+            "retained_for_reconciliation": ["bench-W1-c1-r0-0-x"]}),
+        ),
+        (
+            "stopped.json",
+            serde_json::json!({"verdict": {"all_identical": true, "failures": 0},
+            "retained_for_reconciliation": [], "stopped": "spend cap"}),
+        ),
+    ] {
+        assert!(keep_evidence(&card(name, value)), "{name}");
+    }
+    assert!(
+        keep_evidence(&dir.path().join("missing.json")),
+        "no scorecard"
+    );
+    std::fs::write(dir.path().join("broken.json"), "{").unwrap();
+    assert!(keep_evidence(&dir.path().join("broken.json")));
+    // The teardown then stops the processes but keeps the run directory.
+    let (run, _) = work_dir(dir.path(), None).unwrap();
+    std::fs::create_dir(Path::new(&run).join("state")).unwrap();
+    let output = Command::new("bash")
+        .arg(scripts().join("teardown-local.sh"))
+        .arg(&run)
+        .env("BENCH_KEEP_WORK", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(Path::new(&run).join("state").exists(), "evidence kept");
+}

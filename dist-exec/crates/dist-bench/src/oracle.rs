@@ -37,14 +37,39 @@ pub struct Digest {
     pub types: Vec<String>,
 }
 
-impl Digest {
-    /// The same rows (typed) and the same column types (an empty result has no types to
-    /// compare when one side saw no batch at all).
-    pub fn matches(&self, other: &Digest) -> bool {
-        self.rows == other.rows
-            && self.value == other.value
-            && (self.types == other.types
-                || (self.rows == 0 && (self.types.is_empty() || other.types.is_empty())))
+/// How a result compares with the oracle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The same typed rows and the same column types.
+    Identical,
+    Mismatch,
+    /// The rows agree but the result's column types could not be verified (an empty export
+    /// with no part to read them from): never certified identical.
+    Unverified,
+}
+
+impl Verdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Verdict::Identical => "identical",
+            Verdict::Mismatch => "mismatch",
+            Verdict::Unverified => "unverified",
+        }
+    }
+}
+
+/// Compares a result's digest with the oracle's (whose types always come from its schema).
+pub fn compare(actual: &Digest, expected: &Digest) -> Verdict {
+    if actual.rows != expected.rows || actual.value != expected.value {
+        return Verdict::Mismatch;
+    }
+    if actual.types.is_empty() {
+        return Verdict::Unverified;
+    }
+    if actual.types == expected.types {
+        Verdict::Identical
+    } else {
+        Verdict::Mismatch
     }
 }
 
@@ -322,17 +347,17 @@ mod tests {
     #[test]
     fn values_of_other_types_or_nulls_never_collide() {
         use arrow_array::{DictionaryArray, StringArray, StringViewArray};
-        for compare in [Compare::Multiset, Compare::Sequence] {
-            let d = |b: RecordBatch| digest(&[b], compare).unwrap();
+        for how in [Compare::Multiset, Compare::Sequence] {
+            let d = |b: RecordBatch| digest(&[b], how).unwrap();
             // An integer and the string of its digits.
             let int = d(one_column(Arc::new(Int64Array::from(vec![1, 22]))));
             let text = d(one_column(Arc::new(StringArray::from(vec!["1", "22"]))));
-            assert!(!int.matches(&text), "{int:?} {text:?}");
+            assert_eq!(compare(&int, &text), Verdict::Mismatch, "{int:?} {text:?}");
             // A null and a string that reads like a null marker.
             let null = d(one_column(Arc::new(StringArray::from(vec![None::<&str>]))));
             for marker in ["\u{0}NULL", "NULL", ""] {
                 let value = d(one_column(Arc::new(StringArray::from(vec![Some(marker)]))));
-                assert!(!null.matches(&value), "{marker:?}");
+                assert_eq!(compare(&null, &value), Verdict::Mismatch, "{marker:?}");
             }
             // A field separator inside a value cannot shift a column boundary.
             let two = |a: &str, b: &str| {
@@ -348,7 +373,10 @@ mod tests {
                 )
                 .unwrap())
             };
-            assert!(!two("a\u{1f}b", "c").matches(&two("a", "b\u{1f}c")));
+            assert_eq!(
+                compare(&two("a\u{1f}b", "c"), &two("a", "b\u{1f}c")),
+                Verdict::Mismatch
+            );
             // Representation-only differences are the same values.
             let view = d(one_column(Arc::new(StringViewArray::from(vec!["1", "22"]))));
             let dict = d(one_column(Arc::new(
@@ -356,12 +384,40 @@ mod tests {
                     .into_iter()
                     .collect::<DictionaryArray<arrow_array::types::Int32Type>>(),
             )));
-            assert!(text.matches(&view) && text.matches(&dict));
+            assert_eq!(compare(&view, &text), Verdict::Identical);
+            assert_eq!(compare(&dict, &text), Verdict::Identical);
             // A numeric type is a type: Int64 and UInt64 holding the same numbers differ.
             let unsigned = d(one_column(Arc::new(arrow_array::UInt64Array::from(vec![
                 1, 22,
             ]))));
-            assert!(!int.matches(&unsigned));
+            assert_eq!(compare(&unsigned, &int), Verdict::Mismatch);
         }
+    }
+
+    #[test]
+    fn an_empty_result_without_types_is_unverified_never_identical() {
+        // The oracle's empty result still has its schema's types.
+        let expected = digest(
+            &[RecordBatch::new_empty(Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+            ])))],
+            Compare::Multiset,
+        )
+        .unwrap();
+        assert_eq!(expected.types, vec!["Int64".to_string()]);
+        // An empty export: no part, so no batch and no types to check.
+        let empty_export = digest(&[], Compare::Multiset).unwrap();
+        assert_eq!(compare(&empty_export, &expected), Verdict::Unverified);
+        assert_eq!(Verdict::Unverified.as_str(), "unverified");
+        // An empty result whose types were read and agree is identical; other types are not.
+        assert_eq!(compare(&expected, &expected), Verdict::Identical);
+        let other = digest(
+            &[RecordBatch::new_empty(Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+            ])))],
+            Compare::Multiset,
+        )
+        .unwrap();
+        assert_eq!(compare(&other, &expected), Verdict::Mismatch);
     }
 }

@@ -126,7 +126,7 @@ done
 # The front door Worker with its Containers classes stubbed to the loopback processes.
 cat >"$work/front-door.toml" <<CONFIG
 name = "axon-bench-front-door"
-main = "$door/worker/src/index.js"
+main = "$door/worker/src/local.js"
 compatibility_date = "2026-11-01"
 [vars]
 COORDINATOR_SECRET = "$COORDINATOR_SECRET"
@@ -203,6 +203,7 @@ set +e
     --workloads "${BENCH_WORKLOADS:-W1,W2,W3,W4,J,B,S,O,K,R}" --reps "${BENCH_REPS:-3}" \
     --concurrency "${BENCH_CONCURRENCY:-1,8}" --pricing "$door/config/pricing.json" \
     --dataset "$work/store/bench-dataset.json" --json "$out/scorecard.json" --markdown "$out/scorecard.md" \
+    --evidence-dir "$work" \
     | tee "$out/bench.log"
 bench=${PIPESTATUS[0]}
 set -e
@@ -255,6 +256,13 @@ print(f"stop-rehearsal running answer: {running_body.get('error')}: {running_bod
 sys.exit(0 if all(checks.values()) else 1)
 PY
 stop_ok=${PIPESTATUS[0]}
+# Evidence: a mismatch, an unverified or retained run, a failed bench or STOP rehearsal keeps the
+# run's whole state (local R2, logs); the teardown then stops the processes and removes nothing.
+if bench_keep_evidence "$out/scorecard.json" || [[ $bench != 0 || $stop_ok != 0 ]]; then
+    export BENCH_KEEP_WORK=1
+    echo "$work" >"$out/evidence-dir.txt"
+    echo "evidence: the run's state is kept at $work (named in $out/evidence-dir.txt and the scorecard)"
+fi
 du -sh "$work/state" "$work/store" | tee "$out/disk.txt"
 echo "bench exit=$bench stop_rehearsal_exit=$stop_ok scorecard=$out/scorecard.md"
 [[ $bench == 0 && $stop_ok == 0 ]]
