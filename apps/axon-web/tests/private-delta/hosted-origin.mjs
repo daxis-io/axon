@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import {
+  BUILD_SOURCE,
+  MANIFEST_SHA256 as manifestSha256,
+  combined,
+  expectedManifest,
+} from './build-pin.mjs';
 import { createHash } from 'node:crypto';
 import { constants, openSync, fstatSync, readFileSync, closeSync } from 'node:fs';
 import { request } from 'node:https';
@@ -10,7 +15,6 @@ import { FACADE_MODULE } from '../../src/services/facade-assets.ts';
 
 export const fixtureRevision = '8d52f15dfd303e1dec500afc5fd4d3cc29d414e2';
 export const validationHost = 'private-editor.test';
-const manifestSha256 = 'ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a';
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 export function targetOrigin(input) {
@@ -37,6 +41,7 @@ export function qualificationTarget(origin, staging) {
       /^https:\/\/axon-private-editor-staging-[a-z0-9]{9}-daxis-tech\.vercel\.app$/,
     );
     assert.equal(digest(bytes), sha256);
+    expectedManifest();
     const receipt = JSON.parse(bytes);
     assert.equal(receipt.schema, 'axon.private-editor-staging-verification.v1');
     assert.equal(receipt.status, 'verified');
@@ -80,6 +85,9 @@ export function qualificationTarget(origin, staging) {
     // The first staging deployment was withdrawn pending a broker correction.
     assert.notEqual(receipt.deployment.stagingCommit, '622e1b57b99ceee0789996fe9d52322af79db92e');
     assert.equal(receipt.build.manifestSha256, manifestSha256);
+    assert.equal(receipt.build.sourceCommit, BUILD_SOURCE);
+    for (const provider of [receipt.provider.atStart, receipt.provider.atEnd])
+      assert.equal(provider.meta.buildSource, BUILD_SOURCE);
     assert.equal(receipt.fixtureRevision, fixtureRevision);
     assert.equal(receipt.fullName, fullName);
     return {
@@ -92,6 +100,7 @@ export function qualificationTarget(origin, staging) {
       },
     };
   }
+  assert(!combined, 'combined build requires the verified staging-test-broker deployment');
   const authorities = ['unity_catalog', 'delta_sharing'];
   if (new URL(origin).hostname === validationHost)
     return { mode: 'loopback-runner-validation', authorities: [...authorities, 'mock_broker'] };
@@ -134,15 +143,14 @@ export async function originRequest(origin, path, { bypass, cookie, body, setByp
 }
 
 export async function verifyBuild(origin, protection, onPath) {
-  const manifest = execFileSync(
-    'tar',
-    ['-xOzf', '../../docs/program/editor-private-delta/receipts.tar.gz', 'bundle-manifest.json'],
-    { env: { PATH: process.env.PATH } },
-  );
-  assert.equal(digest(manifest), manifestSha256);
-  const hashes = JSON.parse(manifest);
+  const hashes = expectedManifest();
   const assets = Object.keys(hashes).filter((key) => key.startsWith('assets/'));
-  const paths = ['axon-runtime-build.json', 'connect', '', ...assets];
+  const paths = [
+    'axon-runtime-build.json',
+    'connect',
+    '',
+    ...(combined ? Object.keys(hashes).filter((p) => p !== 'axon-runtime-build.json') : assets),
+  ];
   let build;
   for (const path of paths) {
     onPath('/' + path);
@@ -150,9 +158,13 @@ export async function verifyBuild(origin, protection, onPath) {
     assert(
       status === 200 &&
         digest(bytes) === hashes[path === 'connect' || path === '' ? 'index.html' : path],
-      'Served #175 build mismatch at /' + path,
+      'Served build mismatch at /' + path,
     );
-    if (path === 'axon-runtime-build.json') build = JSON.parse(bytes);
+    if (path === 'axon-runtime-build.json') {
+      build = JSON.parse(bytes);
+      assert.equal(build.source_commit, BUILD_SOURCE);
+      assert.equal(build.source_dirty, false);
+    }
     if ('/' + path === FACADE_MODULE)
       assert(
         headers['content-encoding'] === 'br' &&
