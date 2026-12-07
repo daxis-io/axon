@@ -1,0 +1,58 @@
+{
+  "before": {
+    "observedAt": "2026-12-07T01:19:45.955Z",
+    "teamId": "team_6IZpCCCwp6s0gWM5gVGSCQOo",
+    "projectId": "prj_gRVB3XOA2cm3WxMtl9v6Op9slfin",
+    "project": "axon-private-editor-staging",
+    "protection": "all_except_custom_domains",
+    "oidc": {
+      "enabled": true,
+      "issuerMode": "team"
+    },
+    "production": null,
+    "boundPreview": "dpl_7kLMnYMoVroc1Zx8K5xBA3Yjaeve",
+    "buildSource": "f4b6516a33259a9b1806e24607df16cfaac8fbd6",
+    "stagingCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+    "stack": "axon-private-editor-stg-20261206t2024z",
+    "aliases": 0,
+    "deployments": [
+      {
+        "id": "dpl_7kLMnYMoVroc1Zx8K5xBA3Yjaeve",
+        "environment": "preview",
+        "state": "READY"
+      }
+    ]
+  },
+  "after": {
+    "observedAt": "2026-12-07T01:22:58.309Z",
+    "projectId": "prj_gRVB3XOA2cm3WxMtl9v6Op9slfin",
+    "teamId": "team_6IZpCCCwp6s0gWM5gVGSCQOo",
+    "protection": "all_except_custom_domains",
+    "oidc": {
+      "enabled": true,
+      "issuerMode": "team"
+    },
+    "production": null,
+    "aliases": 0,
+    "deployments": [
+      {
+        "id": "dpl_7kLMnYMoVroc1Zx8K5xBA3Yjaeve",
+        "origin": "https://axon-private-editor-staging-alsd9zrin-daxis-tech.vercel.app",
+        "target": "preview",
+        "stagingCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+        "buildSource": "f4b6516a33259a9b1806e24607df16cfaac8fbd6",
+        "fixture": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+        "stack": "axon-private-editor-stg-20261206t2024z"
+      },
+      {
+        "id": "dpl_XtRyrV4UtrxWMQ7g38Pe7dYnG2pv",
+        "origin": "https://axon-private-editor-staging-cr80eyqss-daxis-tech.vercel.app",
+        "target": "preview",
+        "stagingCommit": "882063d52744837c16571e862345bdf520a67d64",
+        "buildSource": "cdaefab1ea2a36c5450761193e3dafd47b1d8b85",
+        "fixture": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+        "stack": "axon-private-editor-stg-20261206t2024z"
+      }
+    ]
+  }
+}
