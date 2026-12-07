@@ -1,5 +1,10 @@
 //! Private single-request local process. The caller supplies a verified, immutable Delta directory.
+mod local_worker;
 use arrow_array::{Array, Date32Array, Int64Array, RecordBatch};
+use axon_front_door::api::{
+    AggFuncV1, AggregateQueryV1, AggregateV1, CmpOpV1, ComparisonV1, InputV1, QuerySpecV1,
+};
+use axon_front_door::budget::RequestBudgetV1;
 use axon_front_door::ops::{CountingObjectStore, TableOps};
 use axon_front_door::{
     app, Catalog, FrontDoor, FrontDoorConfig, ManifestRefV1, PlanDefaults, PricingV1,
@@ -11,6 +16,7 @@ use axon_scan_task::v3::OutputRootV3;
 use chrono::{Datelike, NaiveDate};
 use delta_kernel::Snapshot;
 use delta_kernel_default_engine::DefaultEngineBuilder;
+use local_worker::LocalWorker;
 use object_store::{memory::InMemory, ObjectStoreExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -120,11 +126,29 @@ fn daily(batch: &RecordBatch) -> Result<Vec<Value>> {
 // Freeze the bounded log and exactly the active files it resolves. Both HTTP stages read
 // this same store; pruning predicates therefore cannot hide an unauthorized active file.
 async fn frozen_source(req: &OrdersRevenueV1) -> Result<(Arc<InMemory>, Value)> {
-    let source = object_store::local::LocalFileSystem::new_with_prefix(&req.delta_directory)?;
     let frozen = Arc::new(InMemory::new());
+    let identity = freeze(
+        &req.delta_directory,
+        req.delta_version,
+        &req.active_snapshot_sha256,
+        &req.manifest_sha256,
+        frozen.clone(),
+    )
+    .await?;
+    Ok((frozen, identity))
+}
+
+async fn freeze(
+    directory: &std::path::Path,
+    pin: u64,
+    active_hash: &str,
+    owner_hash: &str,
+    frozen: Arc<dyn object_store::ObjectStore>,
+) -> Result<Value> {
+    let source = object_store::local::LocalFileSystem::new_with_prefix(directory)?;
     let mut remaining = 8 * 1024 * 1024;
     let mut owner_entries = Vec::new();
-    for number in 0..=req.delta_version {
+    for number in 0..=pin {
         let key = format!("_delta_log/{number:020}.json").into();
         let log = source.get(&key).await?;
         if log.meta.size > (256 * 1024).min(remaining) {
@@ -141,7 +165,6 @@ async fn frozen_source(req: &OrdersRevenueV1) -> Result<(Arc<InMemory>, Value)> 
         frozen.put(&key, bytes.into()).await?;
     }
     let logs = frozen.clone();
-    let pin = req.delta_version;
     let (version, active) = tokio::task::spawn_blocking(move || -> Result<_> {
         let engine = DefaultEngineBuilder::new(logs).build();
         let snapshot = Snapshot::builder_for(TABLE)
@@ -200,13 +223,12 @@ async fn frozen_source(req: &OrdersRevenueV1) -> Result<(Arc<InMemory>, Value)> 
             .map(|(name, size, hash)| json!({"byte_size":size,"path":name,"sha256":hash})),
     );
     let manifest_sha = sha256_hex(&serde_json::to_vec(&owner_entries)?);
-    if version != pin || sha != req.active_snapshot_sha256 || manifest_sha != req.manifest_sha256 {
+    if version != pin || sha != active_hash || manifest_sha != owner_hash {
         return Err(MISMATCH.into());
     }
-    Ok((
-        frozen,
+    Ok(
         json!({"delta_version":version,"file_count":entries.len(),"sha256":sha,"manifest_sha256":manifest_sha}),
-    ))
+    )
 }
 
 fn front_door_refusal(code: &str, detail: Option<&Value>) -> Option<Refusal> {
@@ -220,20 +242,9 @@ fn front_door_refusal(code: &str, detail: Option<&Value>) -> Option<Refusal> {
     }
 }
 
-async fn execute(req: OrdersRevenueV1) -> Result<Value> {
-    let started = std::time::Instant::now();
-    let start = date32(&req.start_date)?;
-    let end = date32(&req.end_date)?;
-    if req.delta_version > 15 {
-        return Err(Refusal("LIMIT_EXCEEDED").into());
-    }
-    if req.contract != "orders_revenue_v1"
-        || req.status.len() > 4096
-        || !req.delta_directory.is_absolute()
-    {
-        return Err("invalid parameters".into());
-    }
-    let (store, resolved_source) = frozen_source(&req).await?;
+async fn loopback(
+    store: Arc<InMemory>,
+) -> Result<(String, String, OutputRootV3, Arc<dyn CommitStore>)> {
     let root = OutputRootV3::parse("s3://private-results/attempt/")?;
     let output: Arc<dyn CommitStore> = Arc::new(MemoryCommitStore::new(Arc::new(
         axon_object_commit::clock::SystemClock,
@@ -296,19 +307,87 @@ async fn execute(req: OrdersRevenueV1) -> Result<Value> {
         stop_owner: None,
     };
     let door = serve(app(FrontDoor::new(config))).await?;
+    Ok((door, coordinator_secret, root, output))
+}
+
+async fn execute(
+    req: OrdersRevenueV1,
+    route: Option<(LocalWorker, String, String)>,
+) -> Result<Value> {
+    let started = std::time::Instant::now();
+    let start = date32(&req.start_date)?;
+    let end = date32(&req.end_date)?;
+    if req.delta_version > 15 {
+        return Err(Refusal("LIMIT_EXCEEDED").into());
+    }
+    if req.contract != "orders_revenue_v1"
+        || req.status.len() > 4096
+        || !req.delta_directory.is_absolute()
+    {
+        return Err("invalid parameters".into());
+    }
+    let (store, resolved_source) = frozen_source(&req).await?;
+    let worker = route.is_some();
+    let (door, coordinator_secret, root, output, execution_id, table) = match route {
+        Some((route, snapshot, invocation)) => {
+            let id = route.execution_id(&req, &snapshot, &invocation)?;
+            let (root, store) = route.output()?;
+            (
+                format!("http://127.0.0.1:{}/front-door", route.port),
+                route.coordinator_secret,
+                root,
+                store,
+                id,
+                snapshot,
+            )
+        }
+        None => {
+            let (door, secret, root, store) = loopback(store).await?;
+            (door, secret, root, store, "revenue".into(), "orders".into())
+        }
+    };
     let remaining = req
         .deadline_ms
         .saturating_sub(started.elapsed().as_millis() as u64);
     if remaining == 0 {
         return Err(Refusal("DEADLINE_EXCEEDED").into());
     }
-    let query = json!({"execution_id":"revenue","deadline_ms":remaining,
-        "budget":{"max_scan_bytes":8388608,"max_tasks":128,"max_retries":0},
-        "query":{"kind":"aggregate","spec":{"input":{"table":"orders","projection":["day","status","amount_cents"],
-            "snapshot_version":req.delta_version,"predicate":[{"column":"day","op":"ge","value":{"date32":start}},
-            {"column":"day","op":"lt","value":{"date32":end}},{"column":"status","op":"eq","value":req.status}]},
-            "group_by":["day","amount_cents"],"aggregates":[{"func":"count_star","alias":"n"}],"partitions":1}}});
-    let response = reqwest::Client::builder()
+    let compare = |column: &str, op, value| ComparisonV1 {
+        column: column.into(),
+        op,
+        value,
+    };
+    let query = axon_front_door::QueryRequestV1 {
+        execution_id: execution_id.clone(),
+        deadline_ms: remaining,
+        budget: Some(RequestBudgetV1 {
+            max_scan_bytes: Some(8 << 20),
+            max_tasks: Some(128),
+            max_retries: Some(0),
+            ..Default::default()
+        }),
+        query: QuerySpecV1::Aggregate(AggregateQueryV1 {
+            input: InputV1 {
+                table: table.clone(),
+                projection: vec!["day".into(), "status".into(), "amount_cents".into()],
+                snapshot_version: Some(req.delta_version),
+                target_task_bytes: None,
+                predicate: vec![
+                    compare("day", CmpOpV1::Ge, json!({"date32":start})),
+                    compare("day", CmpOpV1::Lt, json!({"date32":end})),
+                    compare("status", CmpOpV1::Eq, req.status.into()),
+                ],
+            },
+            group_by: vec!["day".into(), "amount_cents".into()],
+            aggregates: vec![AggregateV1 {
+                func: AggFuncV1::CountStar,
+                column: None,
+                alias: "n".into(),
+            }],
+            partitions: 1,
+        }),
+    };
+    let mut response = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()?
@@ -317,16 +396,26 @@ async fn execute(req: OrdersRevenueV1) -> Result<Value> {
         .json(&query)
         .send()
         .await?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let error: axon_front_door::api::ErrorBodyV1 = response.json().await?;
+    let status = response.status();
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > (64 * 1024usize).saturating_sub(body.len()) {
+            return Err(TOO_LARGE.into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if !status.is_success() {
+        let error: axon_front_door::api::ErrorBodyV1 = serde_json::from_slice(&body)?;
         if let Some(refusal) = front_door_refusal(&error.error, error.detail.as_ref()) {
             return Err(refusal.into());
         }
         return Err(format!("front door returned {status} ({})", error.error).into());
     }
-    let answer: QueryResponseV1 = response.json().await?;
-    if answer.estimate.snapshot_versions != [req.delta_version] {
+    let answer: QueryResponseV1 = serde_json::from_slice(&body)?;
+    if answer.execution_id != execution_id
+        || answer.state != "published"
+        || answer.estimate.snapshot_versions != [req.delta_version]
+    {
         return Err(MISMATCH.into());
     }
     if answer.metrics.result_rows > 1_000_000 || answer.metrics.result_bytes > MEMORY {
@@ -335,16 +424,46 @@ async fn execute(req: OrdersRevenueV1) -> Result<Value> {
     let ManifestRefV1::Reduce(seal) = answer.manifest else {
         return Err("unexpected stage".into());
     };
-    let (batch, _, _) = axon_dist_harness::read_reduce(output.as_ref(), &seal, &root).await?;
+    if seal.execution_id != execution_id
+        || seal.output_root != format!("{}x/{execution_id}/", root.url())
+    {
+        return Err(MISMATCH.into());
+    }
+    let refs = if worker {
+        Some(local_worker::result_refs(output.as_ref(), &root, &seal).await?)
+    } else {
+        None
+    };
+    let (batch, _, totals) = axon_dist_harness::read_reduce(output.as_ref(), &seal, &root).await?;
+    if totals.rows != answer.metrics.result_rows
+        || totals.bytes != answer.metrics.result_bytes
+        || totals.parts != answer.metrics.result_parts
+    {
+        return Err(MISMATCH.into());
+    }
+    let mut config = json!({"engine":"axon/dist-exec","front_door":"POST /v1/queries","executor":"POST /v3/tasks",
+        "plan_digest":seal.plan_digest,"seal_sha256":seal.seal.checksum.value,"stages":answer.metrics.stages});
+    if let Some(refs) = refs {
+        config["worker_route"] = json!({"execution_id":execution_id,"catalog_snapshot":table,
+            "partial_seal":seal.partial_seal,"final_seal":seal.seal,
+            "parts":refs,
+            "verified_rows":totals.rows,"verified_bytes":totals.bytes,
+            "coordinator_ops":answer.coordinator_ops});
+    }
     Ok(
-        json!({"contract":req.contract,"rows":daily(&batch)?,"delta_version":answer.estimate.snapshot_versions[0],"resolved_source":resolved_source,
-        "execution_config":{"engine":"axon/dist-exec","front_door":"POST /v1/queries","executor":"POST /v3/tasks",
-        "plan_digest":seal.plan_digest,"seal_sha256":seal.seal.checksum.value,"stages":answer.metrics.stages}}),
+        json!({"contract":req.contract,"rows":daily(&batch)?,"delta_version":req.delta_version,
+              "resolved_source":resolved_source,"execution_config":config}),
     )
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, file, sha] = args.as_slice() {
+        if mode == "--fixture-coordinator" {
+            return LocalWorker::load(file, sha)?.serve().await;
+        }
+    }
     let mut input = Vec::new();
     io::stdin().take(65537).read_to_end(&mut input)?;
     if input.len() > 65536 {
@@ -373,22 +492,34 @@ async fn main() -> Result<()> {
             }
         }
     }
-    let output =
-        match tokio::time::timeout(Duration::from_millis(req.deadline_ms), execute(req)).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(e)) => match e.downcast_ref::<Refusal>() {
-                Some(refusal) => json!({"error":refusal.0}),
-                None if matches!(
-                    e.downcast_ref::<delta_kernel::KernelError>(),
-                    Some(delta_kernel::KernelError::Unsupported(_))
-                ) =>
-                {
-                    json!({"error":"UNSUPPORTED_ENFORCEMENT"})
-                }
-                None => return Err(e),
-            },
-            Err(_) => json!({"error":"DEADLINE_EXCEEDED"}),
+    let timeout = Duration::from_millis(req.deadline_ms);
+    let run = async {
+        let route = match args.as_slice() {
+            [] => None,
+            [mode, file, sha, snapshot, invocation] if mode == "--local-worker" => Some((
+                LocalWorker::load(file, sha)?,
+                snapshot.clone(),
+                invocation.clone(),
+            )),
+            _ => return Err("invalid local adapter arguments".into()),
         };
+        execute(req, route).await
+    };
+    let output = match tokio::time::timeout(timeout, run).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => match e.downcast_ref::<Refusal>() {
+            Some(refusal) => json!({"error":refusal.0}),
+            None if matches!(
+                e.downcast_ref::<delta_kernel::KernelError>(),
+                Some(delta_kernel::KernelError::Unsupported(_))
+            ) =>
+            {
+                json!({"error":"UNSUPPORTED_ENFORCEMENT"})
+            }
+            None => return Err(e),
+        },
+        Err(_) => json!({"error":"DEADLINE_EXCEEDED"}),
+    };
     serde_json::to_writer(io::stdout().lock(), &output)?;
     Ok(())
 }
@@ -397,12 +528,48 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use arrow_array::ArrayRef;
+    use local_worker::Fixture;
 
     const LOG0: &str = "_delta_log/00000000000000000000.json";
     const LOG1: &str = "_delta_log/00000000000000000001.json";
     const FILE: &str = "part-00000-517f5d32-9c95-48e8-82b4-0229cc194867-c000.snappy.parquet";
     // Independent compact-JSON SHA-256 vectors for the two logs followed by the data file.
     const OWNER_MANIFEST: &str = "9bbd8122efab041c3a190806fb562ec74f9728824adf18312fac50de34bf6fdf";
+
+    #[test]
+    fn fixture_route_binds_snapshot_and_query_to_execution() {
+        let (_dir, req) = fixture();
+        let snapshot = "a".repeat(64);
+        let route = LocalWorker {
+            port: 1234,
+            coordinator_secret: "test".into(),
+            output_key: "local".into(),
+            output_secret: "test".into(),
+            fixtures: BTreeMap::from([(
+                snapshot.clone(),
+                Fixture {
+                    delta_directory: req.delta_directory.clone(),
+                    delta_version: req.delta_version,
+                    active_snapshot_sha256: req.active_snapshot_sha256.clone(),
+                    manifest_sha256: req.manifest_sha256.clone(),
+                },
+            )]),
+        };
+        let id = route.execution_id(&req, &snapshot, "call").unwrap();
+        assert_eq!(id, route.execution_id(&req, &snapshot, "call").unwrap());
+        assert_ne!(
+            id,
+            route.execution_id(&req, &snapshot, "other-call").unwrap()
+        );
+        let mut changed = req;
+        changed.status.push('x');
+        assert_ne!(id, route.execution_id(&changed, &snapshot, "call").unwrap());
+        changed.manifest_sha256 = "0".repeat(64);
+        assert!(route.execution_id(&changed, &snapshot, "call").is_err());
+        assert!(route
+            .execution_id(&changed, &"b".repeat(64), "call")
+            .is_err());
+    }
 
     fn fixture() -> (tempfile::TempDir, OrdersRevenueV1) {
         let root = tempfile::tempdir().unwrap();
@@ -480,7 +647,7 @@ mod tests {
         );
         req.delta_version = 16;
         assert_eq!(
-            execute(req).await.unwrap_err().to_string(),
+            execute(req, None).await.unwrap_err().to_string(),
             "LIMIT_EXCEEDED"
         );
     }
