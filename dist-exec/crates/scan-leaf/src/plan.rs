@@ -21,7 +21,7 @@ use arrow_schema::{DataType as ArrowType, Field, Schema, SchemaRef};
 use axon_scan_task::location::TableRoot;
 use axon_scan_task::{ColumnMappingModeV1, FileTaskV1, ScanTaskV2};
 use delta_kernel::engine::arrow_conversion::TryFromKernel;
-use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::engine::arrow_data::{ArrowEngineData, EngineDataArrowExt};
 use delta_kernel::engine::arrow_expression::ArrowEvaluationHandler;
 use delta_kernel::engine::parquet_read_plan::ParquetFieldMatching;
 use delta_kernel::expressions::{
@@ -52,7 +52,7 @@ pub(crate) struct FilePlan {
     pub location: String,
     pub dv: Option<DvPlan>,
     /// The transform kernel evaluates over the physical batch to produce the logical schema.
-    pub transform: ExpressionRef,
+    pub transform: Transform,
     /// Bytes per row the transform's literals take once materialized (export admission).
     pub literal_row_bytes: u64,
 }
@@ -78,7 +78,6 @@ pub(crate) struct Plan {
     pub mode: ColumnMappingModeV1,
     /// Kernel's strict field matching for the mode: `Id` for id mode, `Name` otherwise.
     pub matching: ParquetFieldMatching,
-    pub physical: KernelSchemaRef,
     pub logical: KernelSchemaRef,
     /// The physical fields read from files: those the working columns need, in physical order.
     pub read: KernelSchemaRef,
@@ -143,7 +142,7 @@ pub(crate) fn compile(task: &ScanTaskV2, semantics: Semantics) -> Result<Plan> {
     axon_scan_task::delta::check_reader_features(&task.table.reader_features)
         .map_err(|e| LeafError::unsupported(format!("reader feature {}", e.feature)))?;
     let mode = task.table.column_mapping_mode.clone();
-    let physical = parse_schema(&task.physical_schema, "physical_schema")?;
+    let physical = Arc::new(parse_schema(&task.physical_schema, "physical_schema")?);
     let logical = parse_schema(&task.logical_schema, "logical_schema")?;
     let matching = match mode {
         ColumnMappingModeV1::Id => {
@@ -229,8 +228,8 @@ pub(crate) fn compile(task: &ScanTaskV2, semantics: Semantics) -> Result<Plan> {
         .map(|file| transform(file, &physical, &logical, &mode))
         .collect::<Result<Vec<_>>>()?;
     let mut needed = BTreeSet::new();
-    for expr in &transforms {
-        read_columns(expr, &physical, &work, &mut needed);
+    for t in &transforms {
+        read_columns(&t.expr, &t.input, &work, &mut needed);
     }
     let mut read_fields = Vec::new();
     let mut layout = Vec::with_capacity(physical.num_fields());
@@ -260,7 +259,6 @@ pub(crate) fn compile(task: &ScanTaskV2, semantics: Semantics) -> Result<Plan> {
         StructType::try_new(read_fields)
             .map_err(|e| LeafError::invalid(format!("physical_schema: {e}")))?,
     );
-    let physical = Arc::new(physical);
     let logical = Arc::new(logical);
 
     // Locations follow the shared contract (`axon_scan_task::location`); `validate()` above has
@@ -270,7 +268,6 @@ pub(crate) fn compile(task: &ScanTaskV2, semantics: Semantics) -> Result<Plan> {
     let mut plan = Plan {
         mode,
         matching,
-        physical,
         logical,
         read,
         layout,
@@ -372,7 +369,7 @@ fn compile_file(
     file: &FileTaskV1,
     plan: &Plan,
     empty: &RecordBatch,
-    expr: Expression,
+    transform: Transform,
 ) -> Result<FilePlan> {
     // The canonical absolute URL is what the RangeReader receives.
     let location = root
@@ -384,32 +381,55 @@ fn compile_file(
         .as_ref()
         .map(|d| dv::plan(d, root, max_buffered))
         .transpose()?;
-    let transform = Arc::new(expr);
-    // Kernel's evaluator checks the transform against the schemas; on zero rows, before I/O.
-    transform_to_logical_with_handler(
-        &ArrowEvaluationHandler,
-        Box::new(ArrowEngineData::new(empty.clone())),
-        &plan.physical,
-        &plan.logical,
-        Some(transform.clone()),
-    )
-    .map_err(|e| LeafError::invalid(format!("transform of {}: {e}", file.path)))?;
+    // Validate the same transform and input order used at execution, before any I/O.
+    transform
+        .evaluate(empty, &plan.logical)
+        .map_err(|e| LeafError::invalid(format!("transform of {}: {e}", file.path)))?;
     Ok(FilePlan {
         location,
         dv,
-        literal_row_bytes: literal_row_bytes(&transform, true),
+        literal_row_bytes: literal_row_bytes(&transform.expr, true),
         transform,
     })
+}
+
+#[derive(Debug)]
+pub(crate) struct Transform {
+    expr: ExpressionRef,
+    input: KernelSchemaRef,
+    // Old tasks can request physical columns in a different order from the file schema.
+    projection: Option<Vec<usize>>,
+}
+
+impl Transform {
+    pub(crate) fn evaluate(
+        &self,
+        batch: &RecordBatch,
+        logical: &StructType,
+    ) -> delta_kernel::error::KernelResult<RecordBatch> {
+        let batch = match &self.projection {
+            Some(indices) => batch.project(indices)?,
+            None => batch.clone(),
+        };
+        transform_to_logical_with_handler(
+            &ArrowEvaluationHandler,
+            Box::new(ArrowEngineData::new(batch)),
+            &self.input,
+            logical,
+            Some(self.expr.clone()),
+        )?
+        .try_into_record_batch()
+    }
 }
 
 /// The file's kernel transform (non-finite literals restored) or, for a task without one, the
 /// partition-map fallback.
 fn transform(
     file: &FileTaskV1,
-    physical: &StructType,
+    physical: &KernelSchemaRef,
     logical: &StructType,
     mode: &ColumnMappingModeV1,
-) -> Result<Expression> {
+) -> Result<Transform> {
     let Some(json) = file.transform.as_ref().filter(|json| !json.is_null()) else {
         if !file.non_finite_partitions.is_empty() {
             return Err(LeafError::invalid(
@@ -423,47 +443,66 @@ fn transform(
     let mut expr: Expression = axon_scan_task::kernel_json::from_value(&decodable)
         .map_err(|e| LeafError::invalid(format!("transform is not a kernel expression: {e}")))?;
     restore_non_finite_partition_literals(&mut expr, json, file, physical, logical, mode)?;
-    Ok(expr)
+    Ok(Transform {
+        expr: Arc::new(expr),
+        input: physical.clone(),
+        projection: None,
+    })
 }
 
 /// For tasks without a transform: every logical field is the physical column of its physical
 /// name, else a partition value parsed from the file's raw partition map (Delta's partition value
 /// serialization, kernel's `parse_scalar`).
 ///
-/// A StructPatch applies the kernel's nested physical-to-logical renames. Its explicit output
-/// expressions also support old tasks whose logical schema reorders the physical columns.
+/// Keep physical columns as patch inputs. Kernel then applies the logical schema's nested
+/// names by position, including under lists and maps, and keeps nested null masks.
 fn fallback_transform(
     file: &FileTaskV1,
     physical: &StructType,
     logical: &StructType,
     mode: &ColumnMappingModeV1,
-) -> Result<Expression> {
+) -> Result<Transform> {
     let mut patch = ExpressionStructPatch::default();
-    for pf in physical.fields() {
-        patch.field_patches.insert(
-            pf.name().clone(),
-            ExpressionFieldPatch {
-                keep_input: false,
-                insertions: Vec::new(),
-                optional: false,
-            },
-        );
-    }
+    let mut names = Vec::new();
+    let mut indices = Vec::new();
     for lf in logical.fields() {
         let name = physical_name(lf, mode);
-        let expr = if physical.field(&name).is_some() {
-            Expression::column([name])
+        if let Some(index) = physical.index_of(&name) {
+            names.push(name);
+            indices.push(index);
         } else if let Some(raw) = file.partition_values.get(&name) {
-            Expression::literal(parse_partition_value(raw.as_deref(), lf.data_type())?)
+            let literal = Arc::new(Expression::literal(parse_partition_value(
+                raw.as_deref(),
+                lf.data_type(),
+            )?));
+            match names.last() {
+                Some(previous) => patch
+                    .field_patches
+                    .entry(previous.clone())
+                    .or_insert_with(|| ExpressionFieldPatch {
+                        keep_input: true,
+                        insertions: Vec::new(),
+                        optional: false,
+                    })
+                    .insertions
+                    .push(literal),
+                None => patch.prepended_fields.push(literal),
+            }
         } else {
             return Err(LeafError::invalid(format!(
                 "logical column {} has no physical column or partition value",
                 lf.name()
             )));
-        };
-        patch.appended_fields.push(Arc::new(expr));
+        }
     }
-    Ok(Expression::StructPatch(patch))
+    let input = physical
+        .project(&names)
+        .map_err(|e| LeafError::invalid(format!("legacy physical projection: {e}")))?;
+    Ok(Transform {
+        expr: Arc::new(Expression::StructPatch(patch)),
+        input,
+        projection: Some(indices),
+    })
 }
 
 /// Pair each emitted kernel expression with its original wire literal before kernel evaluates
@@ -641,12 +680,14 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn physical() -> StructType {
-        serde_json::from_value(json!({"type": "struct", "fields": [
-            {"name": "a", "type": "long", "nullable": true, "metadata": {}},
-            {"name": "b", "type": "long", "nullable": true, "metadata": {}},
-        ]}))
-        .unwrap()
+    fn physical() -> KernelSchemaRef {
+        Arc::new(
+            serde_json::from_value(json!({"type": "struct", "fields": [
+                {"name": "a", "type": "long", "nullable": true, "metadata": {}},
+                {"name": "b", "type": "long", "nullable": true, "metadata": {}},
+            ]}))
+            .unwrap(),
+        )
     }
 
     /// A file of `physical()` partitioned by double `p`, with kernel's transform appending `p`'s
@@ -703,8 +744,11 @@ mod tests {
             raw,
             listed,
         );
-        match super::transform(&file, &physical(), &logical, &ColumnMappingModeV1::None)? {
-            Expression::StructPatch(p) => Ok(p.appended_fields),
+        match super::transform(&file, &physical(), &logical, &ColumnMappingModeV1::None)?
+            .expr
+            .as_ref()
+        {
+            Expression::StructPatch(p) => Ok(p.appended_fields.clone()),
             _ => unreachable!(),
         }
     }
@@ -879,9 +923,9 @@ mod tests {
         ]}))
         .unwrap();
         let file = partition_file(Some(json), [Some("NaN"), None], &["pa"]);
-        let Expression::Struct(sources, None) =
-            super::transform(&file, &physical(), &logical, &ColumnMappingModeV1::None).unwrap()
-        else {
+        let compiled =
+            super::transform(&file, &physical(), &logical, &ColumnMappingModeV1::None).unwrap();
+        let Expression::Struct(sources, None) = compiled.expr.as_ref() else {
             panic!()
         };
         assert!(matches!(*sources[2], Expression::Literal(Scalar::Double(v)) if v.is_nan()));
@@ -895,23 +939,14 @@ mod tests {
         ])
         .unwrap();
         use arrow_array::{Float64Array, Int64Array};
-        let physical = Arc::new(physical());
+        let physical = physical();
         let expr = transform(file, &physical, &logical, &ColumnMappingModeV1::None)?;
         let batch = RecordBatch::try_from_iter([
             ("a", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
             ("b", Arc::new(Int64Array::from(vec![2])) as ArrayRef),
         ])
         .unwrap();
-        let data = transform_to_logical_with_handler(
-            &ArrowEvaluationHandler,
-            Box::new(ArrowEngineData::new(batch)),
-            &physical,
-            &logical,
-            Some(Arc::new(expr)),
-        )
-        .unwrap();
-        let data = ArrowEngineData::try_from_engine_data(data).unwrap();
-        let rows = data.record_batch();
+        let rows = expr.evaluate(&batch, &logical).unwrap();
         Ok((
             rows.column(0)
                 .as_any()
@@ -987,7 +1022,7 @@ mod tests {
         let (mut file, logical) = partitioned_file(json!({"Double": 0.0}), Some("2.5"));
         file.transform = None;
         let expr = transform(&file, &physical(), &logical, &ColumnMappingModeV1::None).unwrap();
-        assert_eq!(appended_or_inserted(&expr), Scalar::Double(2.5));
+        assert_eq!(appended_or_inserted(&expr.expr), Scalar::Double(2.5));
         // Logical `b, p` of physical `a, b`: `a` is dropped, `p` follows `b`.
         let narrow: StructType = serde_json::from_value(json!({"type": "struct", "fields": [
             {"name": "b", "type": "long", "nullable": true, "metadata": {}},
@@ -995,11 +1030,11 @@ mod tests {
         ]}))
         .unwrap();
         let expr = transform(&file, &physical(), &narrow, &ColumnMappingModeV1::None).unwrap();
-        let Expression::StructPatch(patch) = &expr else {
+        let Expression::StructPatch(patch) = expr.expr.as_ref() else {
             panic!("{expr:?}")
         };
-        assert!(!patch.field_patches["a"].keep_input);
-        assert!(!patch.field_patches["b"].keep_input);
+        assert_eq!(expr.projection.as_deref(), Some(&[1][..]));
+        assert!(patch.field_patches["b"].keep_input);
         // Legacy logical schemas can reorder the physical inputs.
         let reversed: StructType = serde_json::from_value(json!({"type": "struct", "fields": [
             {"name": "b", "type": "long", "nullable": true, "metadata": {}},
@@ -1008,7 +1043,7 @@ mod tests {
         .unwrap();
         let expr = transform(&file, &physical(), &reversed, &ColumnMappingModeV1::None).unwrap();
         let mut needed = BTreeSet::new();
-        read_columns(&expr, &physical(), &[0], &mut needed);
+        read_columns(&expr.expr, &expr.input, &[0], &mut needed);
         assert_eq!(needed, BTreeSet::from(["b".to_string()]));
         file.partition_values.clear();
         let e = transform(&file, &physical(), &logical, &ColumnMappingModeV1::None).unwrap_err();
@@ -1020,7 +1055,7 @@ mod tests {
         let Expression::StructPatch(patch) = expr else {
             panic!("{expr:?}")
         };
-        match patch.appended_fields.last().unwrap().as_ref() {
+        match patch.field_patches["b"].insertions.last().unwrap().as_ref() {
             Expression::Literal(s) => s.clone(),
             other => panic!("{other:?}"),
         }

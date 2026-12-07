@@ -2,7 +2,7 @@ name: Kernel adoption qualification
 on:
   push:
     branches: [polly/dist-kernel-adopt]
-    paths: ['.github/workflows/kernel-adoption-qualification.yml']
+    paths: ['.github/workflows/kernel-adoption-qualification.yml', 'dist-exec/**/*.rs', 'dist-exec/**/Cargo.toml', 'dist-exec/Cargo.lock']
 permissions:
   contents: read
 jobs:

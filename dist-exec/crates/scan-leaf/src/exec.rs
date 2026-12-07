@@ -16,10 +16,7 @@ use axon_scan_task::{
 use base64::Engine as _;
 use bytes::Bytes;
 use delta_kernel::actions::deletion_vector::DvDecodeLimits;
-use delta_kernel::engine::arrow_data::ArrowEngineData;
-use delta_kernel::engine::arrow_expression::ArrowEvaluationHandler;
 use delta_kernel::engine::parquet_read_plan::ParquetReadPlan;
-use delta_kernel::scan::state::transform_to_logical_with_handler;
 use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
@@ -1228,16 +1225,10 @@ impl FileRead<'_> {
             )?,
         };
         let physical = plan.physical_batch(&read)?;
-        let logical = transform_to_logical_with_handler(
-            &ArrowEvaluationHandler,
-            Box::new(ArrowEngineData::new(physical)),
-            &plan.physical,
-            &plan.logical,
-            Some(fp.transform.clone()),
-        )
-        .and_then(ArrowEngineData::try_from_engine_data)
-        .map_err(|e| LeafError::corrupt(format!("{}: transform: {e}", fp.location)))?;
-        let logical = logical.record_batch();
+        let logical = fp
+            .transform
+            .evaluate(&physical, &plan.logical)
+            .map_err(|e| LeafError::corrupt(format!("{}: transform: {e}", fp.location)))?;
         let columns = plan
             .work
             .iter()
