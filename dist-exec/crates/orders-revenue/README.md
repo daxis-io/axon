@@ -13,3 +13,34 @@ Build from `dist-exec/` with `cargo shared build --locked -p axon-orders-revenue
 For Turntable's opt-in local qualification, `--fixture-coordinator CATALOG SHA256` verifies and freezes each of up to four preprovisioned synthetic snapshots into one read-only planning store. The table name is the complete owner snapshot ID. The long-lived coordinator uses the standard HTTP task pools. The qualification binds a separate private Miniflare R2 table bucket to each WASM leaf, verifies its full contents before admitting callers, and shares a local exchange with the native final reducer. The table buckets have no S3 credentials. The loopback Worker and its Execution and container Durable Objects run under workerd.
 
 The typed producer accepts the original stdin contract with `--local-worker CATALOG SHA256 SNAPSHOT INVOCATION`. It independently verifies the admitted directory, checks the private catalog version and both hashes, and uses the hash of the contract, invocation, snapshot and typed parameters as the execution ID. Each process verifies the exact private configuration bytes against the pinned SHA-256 before using its loopback port and credentials. Before finalization the producer checks the returned execution and publication root, the immutable manifest entries (up to 128 parts, 64 MiB and one million intermediate rows) before loading Parquet, and the V3 execution record, seal, receipts, pages and Parquet parts. An identical resubmission reads and verifies the sealed result again. The Turntable trial owns local fixture provisioning, process lifetime, the shared deadline, and final delivery authorization.
+
+## Private synthetic Worker trial
+
+The opt-in adapter accepts the ordinary owner-verified request on stdin. Its private profile supplies all origins, credentials, physical roots and fixture names. The hosted deployment requires the revenue changes and the hosted safeguards from Axon #186 at `9a55ba5e8723fff2979837a4a79af7c3a3404362`. The dedicated entry imports the guarded Worker implementation from that revision. Turntable's synthetic qualification pins and checks the combined source tree.
+
+```sh
+# Both checks are offline. The hosted-shaped profile requires the explicit flag.
+axon-orders-revenue --check-hosted-worker "$PROFILE" "$PROFILE_SHA" --allow-hosted
+# Actual submission, exclusively by the configured supervisor under separate trial authority.
+axon-orders-revenue --hosted-worker "$PROFILE" "$PROFILE_SHA" "$SNAPSHOT" "$INVOCATION" --allow-hosted < "$AUTHORIZED_REQUEST"
+```
+
+Use a regular mode-0600 JSON file outside source control. The schema is closed. The fields are:
+
+| Fields | Value supplied by the operator |
+|---|---|
+| `profile`, `safeguards_revision` | `orders_revenue_v1/hosted-worker/1` and the full #186 SHA above |
+| `front_door`, `account_id`, `s3_endpoint` | Dedicated HTTPS Worker origin, approved account's 32 hex characters, and `https://<account>.r2.cloudflarestorage.com` |
+| `output_uri_prefix`, `control_bucket`, `bucket_allowlist` | `r2://<exchange>/synthetic-orders-v1/<64-lowercase-hex-trial-id>/`, separate control bucket and explicit fixture/exchange/control bucket names |
+| `stop_owner`, `spend_cap_usd` | Named operator with STOP authority and positive approved USD cap. The #186 coordinator's global spend ledger uses the deployment cap. |
+| `cleanup_ttl_hours`, `expires_at_ms` | Integer 1–24 hours and an absolute Unix millisecond expiry within that window. Both adapter and trial ingress check the window. |
+| `coordinator_secret`, `exchange_read_key`, `exchange_read_secret`, `control_read_key`, `control_read_secret` | Dedicated coordinator credential and separate read-only exchange/control credentials. The adapter needs no table credential. |
+| `fixtures` | One to four entries keyed by the owner's complete snapshot ID. Each contains exactly `delta_version`, `active_snapshot_sha256`, `manifest_sha256` and `table_uri`. |
+
+Preprovision each synthetic fixture under `r2://<tables>/synthetic-orders-v1/<manifest_sha256>/<snapshot_id>/`. Store the owner's numbered Delta logs and active Parquet files at their relative keys. Store the canonical owner manifest array at `_fixture.json`. Each object has the keys `byte_size`, `path`, `sha256`, in that order, encoded as compact UTF-8 JSON without a trailing newline. List numbered commits first, then active data files in path order. The SHA-256 of those exact bytes must equal the owner's manifest digest. The two owner identities and their authorized active fingerprints come from the existing Arco descriptor/read protocol.
+
+The coordinator freezes the manifest's complete log and data objects, verifying each size and hash before listening. The R2 WASM reader checks the manifest from the physical root and hashes each fetched whole object before returning any byte range to Parquet. A reader may reuse the last verified byte buffer within one task. Native input scans refuse the reserved prefix. Native final reduction reads sealed exchange inputs. The producer sends the typed query and an absolute deadline and checks publication, metadata budgets, part sizes and checksums before returning rows.
+
+Use a dedicated copy of #186's hosted topology with `src/synthetic-hosted.js` as the front Worker entry. Set `TABLE_URI_PREFIX=r2://<tables>/synthetic-orders-v1/` and `TABLES_CATALOG=<snapshot_id>=<table_uri>,...` from the profile. Bind the leaf's TABLES, OUTPUT and CONTROL to those exact buckets. Set the leaf and native endpoints to the dedicated routes. Keep #186's distinct coordinator and executor control credentials, guarded admission, STOP polling, bounded container instances and idle timeout. Supply `SYNTHETIC_PROFILE_SHA256` as the hash of the adapter's private file, `SYNTHETIC_EXPIRES_AT_MS` from that file, and `SYNTHETIC_STOP_OWNER` and `SYNTHETIC_SPEND_CAP_USD` equal to the deployment's explicit `STOP_OWNER` and `SPEND_CAP_USD`. Use privately supplied secrets for authentication at each hop. The trial route admits a named aggregate at `/synthetic/v1/<snapshot_id>/<manifest_sha256>/queries`.
+
+Before a provider trial, the stop owner must verify the deployed source and image digests, effective token scopes, account, bucket bindings, spend ledger and scoped lifecycle rules. Reserve a fresh trial prefix in exchange and control. Record expiration for those exact prefixes, the fixture prefixes and the dedicated trial DO namespace. At expiry close ingress, apply STOP, drain and retain the receipt before authorized retirement. Preserve shared fixtures when their owner requires retention. Admission expiry closes the trial window. Object expiration, DO retirement and the final provider bill require provider-side evidence. No profile check performs them.
