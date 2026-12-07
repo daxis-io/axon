@@ -36,6 +36,8 @@ futures.workspace = true
 roaring.workspace = true
 serde_json.workspace = true
 base64.workspace = true
+# Kernel's deletion vector ranges take the table root as a `url::Url` (already in the graph).
+url = "2"
 object_store = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

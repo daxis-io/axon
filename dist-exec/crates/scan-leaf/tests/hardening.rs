@@ -1006,8 +1006,9 @@ fn deletion_vector_with_high_32_bit_positions() {
     );
     let e = err(&run(&t, &memory_reader(&dir))).clone();
     assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{}", e.message);
+    // Kernel's decoder stops at the first position past the file's 300 rows.
     assert!(
-        e.message.contains(&((1u64 << 32) + 5).to_string()),
+        e.message.contains("deletes row 300 or later"),
         "{}",
         e.message
     );
@@ -1152,7 +1153,11 @@ fn crafted_bitmap_arrays_cannot_resurrect_deleted_rows() {
         );
         let e = err(&run(&t, &memory_reader(&dir))).clone();
         assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{name}: {}", e.message);
-        assert!(e.message.contains("bitmap"), "{name}: {}", e.message);
+        assert!(
+            e.message.to_lowercase().contains("deletion vector"),
+            "{name}: {}",
+            e.message
+        );
     }
     // The same layout with distinct ascending keys is accepted.
     let payload = raw_bitmap_array(&[(0, &[5, 7])], &[]);
@@ -1818,7 +1823,11 @@ fn invalid_inline_alphabet_is_corrupt_before_any_data_read() {
     let reader = memory_reader(&dir);
     let e = err(&run(&task, &reader)).clone();
     assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{}", e.message);
-    assert!(e.message.contains("invalid z85 character"), "{}", e.message);
+    assert!(
+        e.message.to_lowercase().contains("invalid inline z85"),
+        "{}",
+        e.message
+    );
     assert!(
         reader.requests().is_empty(),
         "read before validating: {:?}",

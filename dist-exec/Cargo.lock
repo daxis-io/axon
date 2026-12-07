@@ -758,6 +758,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tokio",
+ "url",
  "uuid",
 ]
 
@@ -2017,7 +2018,7 @@ dependencies = [
 [[package]]
 name = "delta_kernel"
 version = "0.31.0"
-source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=7b39f9f505f682a3080a530dbdcdc0ed041851fa#7b39f9f505f682a3080a530dbdcdc0ed041851fa"
+source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=216e06c67784bc77e372afa7d37689386dd9276b#216e06c67784bc77e372afa7d37689386dd9276b"
 dependencies = [
  "arrow",
  "bytes",
@@ -2052,7 +2053,7 @@ dependencies = [
 [[package]]
 name = "delta_kernel_default_engine"
 version = "0.31.0"
-source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=7b39f9f505f682a3080a530dbdcdc0ed041851fa#7b39f9f505f682a3080a530dbdcdc0ed041851fa"
+source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=216e06c67784bc77e372afa7d37689386dd9276b#216e06c67784bc77e372afa7d37689386dd9276b"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2073,7 +2074,7 @@ dependencies = [
 [[package]]
 name = "delta_kernel_derive"
 version = "0.31.0"
-source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=7b39f9f505f682a3080a530dbdcdc0ed041851fa#7b39f9f505f682a3080a530dbdcdc0ed041851fa"
+source = "git+https://github.com/daxis-io/delta-kernel-rs?rev=216e06c67784bc77e372afa7d37689386dd9276b#216e06c67784bc77e372afa7d37689386dd9276b"
 dependencies = [
  "proc-macro2",
  "quote",

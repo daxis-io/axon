@@ -8,22 +8,19 @@
 //!   absent from the file and rebuilt once per row.
 //!
 //! For an export, byte-array leaves whose column chunk has a dictionary page are decoded as
-//! Arrow dictionaries ([`dictionary_hint`]), so the expansion happens here ([`expand`]) and its
-//! exact size ([`expanded_bytes`]) is known from the keys first. Literal widths are exact per row
-//! ([`reconstruction_row_bytes`]). The scan admits each row range of a decoded batch against
-//! `max_buffered_bytes` before reconstructing it, splitting a batch whose reconstruction would
-//! exceed the per-batch allowance into smaller ranges ([`Ranges`]).
+//! Arrow dictionaries ([`dictionary_hint`]), so the expansion happens in kernel's read fixup
+//! (after the deletion vector) and its exact size ([`expanded_bytes`]) is known from the keys
+//! first. Literal widths are exact per row (the plan's transform literals). The scan admits each
+//! row range of a decoded batch against `max_buffered_bytes` before reconstructing it, splitting
+//! a batch whose reconstruction would exceed the per-batch allowance into smaller ranges
+//! ([`Ranges`]).
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::types::ArrowDictionaryKeyType;
-use arrow_array::{downcast_dictionary_array, Array, ArrayRef, RecordBatch};
+use arrow_array::{downcast_dictionary_array, Array, RecordBatch};
 use arrow_buffer::ArrowNativeType;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use delta_kernel::expressions::Scalar;
-
-use crate::error::{LeafError, Result};
-use crate::plan::Source;
 
 /// Bytes counted per row of a dictionary column besides its expanded values: keys, offsets and
 /// validity.
@@ -199,29 +196,6 @@ fn dictionary_bytes(array: &dyn Array) -> u64 {
     )
 }
 
-/// `array` with its dictionaries expanded to `plain` (its type without the hint); unchanged
-/// when it already is. Callers admit [`expanded_bytes`] first.
-pub(crate) fn expand(array: ArrayRef, plain: &DataType) -> Result<ArrayRef> {
-    if array.data_type() == plain {
-        return Ok(array);
-    }
-    arrow_cast::cast(&array, plain)
-        .map_err(|e| LeafError::corrupt(format!("expanding a dictionary column: {e}")))
-}
-
-/// The bytes rebuilding one row of a file allocates beyond its decoded columns: every literal
-/// (partition values and other constants, at their exact width), every column missing from the
-/// file (`missing`: its all-null array, nested children included) and the row index.
-pub(crate) fn reconstruction_row_bytes(
-    sources: &[Source],
-    missing: &[DataType],
-    row_index: bool,
-) -> u64 {
-    sources.iter().map(source_row_bytes).sum::<u64>()
-        + missing.iter().map(null_row_bytes).sum::<u64>()
-        + if row_index { 8 } else { 0 }
-}
-
 /// The bytes one element of an all-null array of `data_type` takes (`new_null_array`: zeroed
 /// values or offsets, validity, and every struct child), padding aside.
 pub(crate) fn null_row_bytes(data_type: &DataType) -> u64 {
@@ -244,25 +218,6 @@ pub(crate) fn null_bytes(data_type: &DataType, len: u64) -> u64 {
     null_row_bytes(data_type)
         .saturating_mul(len)
         .saturating_add(ARRAY_PADDING_BYTES)
-}
-
-fn source_row_bytes(source: &Source) -> u64 {
-    match source {
-        Source::Physical(_) => 0,
-        Source::Struct(children) => 1 + children.iter().map(source_row_bytes).sum::<u64>(),
-        Source::Literal(scalar) => match scalar {
-            // The value, its offset, and the builder's iteration of it.
-            Scalar::String(v) => v.len() as u64 + 4,
-            Scalar::Binary(v) => v.len() as u64 + 4,
-            // `vec![v; n]` then its bitmap.
-            Scalar::Boolean(_) | Scalar::Byte(_) => 1,
-            Scalar::Short(_) => 2,
-            Scalar::Integer(_) | Scalar::Float(_) | Scalar::Date(_) => 4,
-            Scalar::Decimal(_) => 16,
-            // Long, double, timestamps; nulls (zeroed values or offsets).
-            _ => 8,
-        },
-    }
 }
 
 /// What reconstructing `rows` allocates: its dictionaries expanded, plus `row_bytes` a row.

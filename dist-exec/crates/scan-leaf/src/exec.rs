@@ -1,16 +1,12 @@
 //! `execute_task`: footer, deletion vectors, row-group decode, logical reconstruction, residual
 //! filter and partial aggregation / Arrow IPC output.
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use arrow_array::{
-    new_null_array, Array, ArrayRef, BooleanArray, Int64Array, RecordBatch, RecordBatchOptions,
-};
+use arrow_array::{BooleanArray, RecordBatch, RecordBatchOptions};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::SchemaRef;
-use arrow_select::filter::filter as filter_array;
 use axon_scan_task::v3::{OutputKindV3, SinkSpecV3};
 use axon_scan_task::{
     partition_of, ColumnMappingModeV1, FileTaskV1, GroupStateV2, LeafErrorV1, LeafMetricsV1,
@@ -19,9 +15,13 @@ use axon_scan_task::{
 };
 use base64::Engine as _;
 use bytes::Bytes;
-use delta_kernel::schema::{DataType, MetadataColumnSpec};
+use delta_kernel::actions::deletion_vector::DvDecodeLimits;
+use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::engine::arrow_expression::ArrowEvaluationHandler;
+use delta_kernel::engine::parquet_read_plan::ParquetReadPlan;
+use delta_kernel::scan::state::transform_to_logical_with_handler;
 use futures::{StreamExt, TryStreamExt};
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::arrow::push_decoder::ParquetPushDecoderBuilder;
 use parquet::arrow::ProjectionMask;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataPushDecoder};
@@ -31,15 +31,14 @@ use roaring::RoaringTreemap;
 use crate::agg::{Aggregator, Semantics};
 use crate::clock::{Clock, Deadline};
 use crate::dictionary;
-use crate::dv::{self, DvBounds, DvSource, VERSION_BYTE_COALESCE};
+use crate::dv::{self, DvPlan, DvRead};
 use crate::error::{LeafError, Result, TaskRejected};
 use crate::export::encoder::{slice_cost, Encoder, EncoderLimits, PartFormat, ReadyPart};
 use crate::export::probe::RowConsumer;
 use crate::export::{moved_columns, schema_fingerprint, ExportMetrics, ExportOptions, PartWriter};
 use crate::filter::keep_mask;
 use crate::io::{coalesce, RangeReader};
-use crate::plan::{self, FilePlan, Output, Plan, Source};
-use crate::schema::{arrow_type, conform, find_field, scalar_array, struct_array};
+use crate::plan::{self, FilePlan, Output, Plan};
 
 /// Merge requested ranges separated by at most this many bytes into one GET.
 pub const COALESCE_MAX_GAP: u64 = 32 * 1024;
@@ -472,28 +471,13 @@ async fn read_metadata(ctx: &mut Ctx<'_>, location: &str, size: u64) -> Result<P
     }
 }
 
-/// Loads and decodes a DV. Before any fetch or parse it reserves the input bytes plus
-/// [`dv::decoded_bound`] (they coexist while the bitmap is built) against `max_buffered_bytes`,
-/// on top of anything already retained, and records that reservation in the peak.
-async fn load_dv(
-    ctx: &mut Ctx<'_>,
-    src: &DvSource,
-    inline: Option<&[u8]>,
-    bounds: DvBounds,
-) -> Result<RoaringTreemap> {
-    let input = match src {
-        // Already decoded (see `decode_inline_before_footer`) and counted in `retained`.
-        DvSource::Inline { .. } => 0,
-        DvSource::File { start, size, .. } => {
-            let framed = 8 + u64::from(*size);
-            if *start < VERSION_BYTE_COALESCE {
-                start + framed
-            } else {
-                1 + framed
-            }
-        }
-    };
-    let decoded = dv::decoded_bound(bounds.cardinality, bounds.rows);
+/// Reserves a deletion vector's input bytes plus [`dv::decoded_bound`] (they coexist while the
+/// bitmap is built) against `max_buffered_bytes`, on top of anything already held, records that
+/// reservation in the peak, and returns the decode limits for what is left. Nothing is fetched or
+/// decoded when it does not fit.
+fn reserve_dv(ctx: &mut Ctx<'_>, plan: &DvPlan, rows: u64) -> Result<DvDecodeLimits> {
+    let input = plan.input_bytes();
+    let decoded = dv::decoded_bound(plan.cardinality(), rows);
     let reserve = ctx.held().saturating_add(input).saturating_add(decoded);
     if reserve > ctx.limits.max_buffered_bytes {
         return Err(LeafError::limit(format!(
@@ -504,41 +488,73 @@ async fn load_dv(
         )));
     }
     ctx.note_buffered(reserve);
-    match src {
-        DvSource::Inline { .. } => {
-            let bytes =
-                inline.ok_or_else(|| LeafError::internal("inline deletion vector not decoded"))?;
+    let remaining = ctx.limits.max_buffered_bytes - ctx.held().saturating_add(input);
+    Ok(dv::limits(ctx.limits.max_buffered_bytes, remaining, rows))
+}
+
+/// Loads and decodes a deletion vector with kernel's bounded decoder: `rows` is the file's
+/// physical row count (the exclusive bound on a deleted position). A stored vector's header and
+/// frame are fetched through the range scheduler first (one read when the frame starts near the
+/// file start). The decoded bitmap is then retained for the whole file scan, charged at its
+/// serialized size (the documented proxy).
+async fn load_dv(
+    ctx: &mut Ctx<'_>,
+    plan: &DvPlan,
+    rows: u64,
+    path: &str,
+) -> Result<RoaringTreemap> {
+    let limits = reserve_dv(ctx, plan, rows)?;
+    let bitmap = match &plan.read {
+        DvRead::Inline { .. } => {
             let (deadline, clock) = (&ctx.deadline, ctx.clock);
-            dv::decode_bitmap(bytes, bounds, &mut || deadline.check(clock))
+            dv::decode_inline(plan, &limits, path, &mut || deadline.check(clock))?
         }
-        DvSource::File {
+        DvRead::Stored {
             location,
-            start,
-            size,
+            header,
+            frame,
         } => {
-            let end = start + 8 + u64::from(*size);
-            let (version, stored) = if *start < VERSION_BYTE_COALESCE {
-                let all = ctx
-                    .fetch(location, std::slice::from_ref(&(0..end)), 0)
-                    .await?
-                    .remove(0);
-                (all[0], all.slice(*start as usize..))
-            } else {
-                let parts = ctx.fetch(location, &[0..1, *start..end], 0).await?;
-                match parts.as_slice() {
-                    [version, stored] if !version.is_empty() => (version[0], stored.clone()),
-                    _ => return Err(LeafError::internal("deletion vector read shape")),
+            let (head, body) = match plan.single_read() {
+                Some(all) => {
+                    let bytes = ctx
+                        .fetch(location, std::slice::from_ref(&all), 0)
+                        .await?
+                        .remove(0);
+                    let at = |r: &Range<u64>| {
+                        (r.start - all.start) as usize..(r.end - all.start) as usize
+                    };
+                    (bytes.slice(at(header)), bytes.slice(at(frame)))
+                }
+                None => {
+                    let mut parts = ctx
+                        .fetch(location, &[header.clone(), frame.clone()], 0)
+                        .await?
+                        .into_iter();
+                    match (parts.next(), parts.next()) {
+                        (Some(head), Some(body)) => (head, body),
+                        _ => return Err(LeafError::internal("deletion vector read shape")),
+                    }
                 }
             };
-            if version != 1 {
-                return Err(LeafError::corrupt(format!(
-                    "{location}: unsupported deletion vector file version {version}"
-                )));
-            }
             let (deadline, clock) = (&ctx.deadline, ctx.clock);
-            dv::decode_stored(&stored, *size, bounds, &mut || deadline.check(clock))
+            dv::decode_stored(plan, &head, &body, &limits, location, &mut || {
+                deadline.check(clock)
+            })?
         }
+    };
+    // The decoded DV lives for the whole file scan: from here on its actual retained size
+    // (serialized size, the documented proxy) replaces the reservation.
+    ctx.retained = bitmap.serialized_size() as u64;
+    ctx.note_buffered(ctx.held());
+    if ctx.held() > ctx.limits.max_buffered_bytes {
+        return Err(LeafError::limit(format!(
+            "decoded deletion vector takes {} bytes (holding {} total), max_buffered_bytes {}",
+            ctx.retained,
+            ctx.held(),
+            ctx.limits.max_buffered_bytes
+        )));
     }
+    Ok(bitmap)
 }
 
 /// Row-group start offsets of the file, checked against the task.
@@ -586,43 +602,24 @@ fn check_row_groups(file: &FileTaskV1, metadata: &ParquetMetaData) -> Result<u64
     Ok(total)
 }
 
-/// How a needed physical field is produced from a decoded batch.
-#[derive(Debug, Clone, Copy)]
-enum Root {
-    /// Column position in the decoded (projected) batch.
-    Column(usize),
-    /// Absent from this file (added later): all nulls.
-    Missing,
-    /// `_metadata.row_index`-style column: file-relative row positions.
-    RowIndex,
+/// A failure of kernel's read plan or fixup for one file: kernel's `Unsupported` stays
+/// `UnsupportedFeature`; anything else means the file contradicts the task's physical schema
+/// (a required column missing, duplicate names or field ids, a required value that is null).
+fn read_error(path: &str, e: delta_kernel::KernelError) -> LeafError {
+    match e.without_backtrace() {
+        delta_kernel::KernelError::Unsupported(reason) => {
+            LeafError::unsupported(format!("{path}: {reason}"))
+        }
+        _ => LeafError::corrupt(format!("{path}: {e}")),
+    }
 }
 
-/// Reserves, validates and decodes an inline DV's Z85 text (chunked, under the deadline),
-/// before any read of its data file. The decoded payload is added to `ctx.retained`.
-fn decode_inline_before_footer(
-    ctx: &mut Ctx<'_>,
-    fp: &FilePlan,
-    file: &FileTaskV1,
-) -> Result<Option<Vec<u8>>> {
-    let (Some(DvSource::Inline { size }), Some(desc)) = (&fp.dv, &file.deletion_vector) else {
-        return Ok(None);
-    };
-    // The decoder allocates the padded Z85 output (at most 3 bytes over `sizeInBytes`).
-    let input = (desc.path_or_inline_dv.len() / 5 * 4) as u64;
-    let reserve = ctx.held().saturating_add(input);
-    if reserve > ctx.limits.max_buffered_bytes {
-        return Err(LeafError::limit(format!(
-            "deletion vector needs {input} input bytes, exceeding max_buffered_bytes {}",
-            ctx.limits.max_buffered_bytes
-        )));
-    }
-    ctx.note_buffered(reserve);
-    let (deadline, clock) = (&ctx.deadline, ctx.clock);
-    let bytes = dv::decode_inline(&desc.path_or_inline_dv, *size, &mut || {
-        deadline.check(clock)
-    })?;
-    ctx.retained = ctx.retained.saturating_add(input);
-    Ok(Some(bytes))
+/// How one file's decoded batches become logical rows.
+struct FileRead<'a> {
+    plan: &'a Plan,
+    fp: &'a FilePlan,
+    /// Kernel's read plan for the batches being decoded; `None` when no physical column is read.
+    read: Option<Arc<ParquetReadPlan>>,
 }
 
 async fn scan_file(
@@ -632,159 +629,117 @@ async fn scan_file(
     fp: &FilePlan,
     sink: &mut Sink<'_>,
 ) -> Result<()> {
-    // An inline DV's text is validated and decoded before the file is touched, so a malformed
-    // payload fails without reading it. Its bytes stay charged as retained while the footer is
-    // read.
+    // An inline DV is decoded before the file is touched, so a malformed payload fails without
+    // reading it. Its position bound is the logged physical row count, which the footer must
+    // match (checked next, by the rule the coordinator applies); when the log's count could not
+    // be right (absent, or below the cardinality) the footer check speaks first.
     ctx.deadline.check(ctx.clock)?;
-    let inline = decode_inline_before_footer(ctx, fp, file)?;
-    // The footer comes next so the file's row count can bound the bitmap while it is parsed.
+    let inline_rows = match (&fp.dv, file.num_records) {
+        (
+            Some(
+                p @ DvPlan {
+                    read: DvRead::Inline { .. },
+                    ..
+                },
+            ),
+            Some(rows),
+        ) if p.cardinality() <= rows => Some((p, rows)),
+        _ => None,
+    };
+    let mut dv = match inline_rows {
+        Some((p, rows)) => Some(load_dv(ctx, p, rows, &file.path).await?),
+        None => None,
+    };
+    // The footer comes next so the file's row count can bound a stored bitmap while it is parsed.
     ctx.deadline.check(ctx.clock)?;
     let metadata = Arc::new(read_metadata(ctx, &fp.location, file.size).await?);
     let total_rows = check_row_groups(file, &metadata)?;
     ctx.deadline.check(ctx.clock)?;
-    let dv = match (&fp.dv, &file.deletion_vector) {
-        (Some(src), Some(desc)) => {
-            let bounds = DvBounds {
-                cardinality: u64::try_from(desc.cardinality).unwrap_or(0),
-                rows: total_rows,
-            };
-            let bitmap = load_dv(ctx, src, inline.as_deref(), bounds).await?;
-            drop(inline);
-            // The decoded DV lives for the whole file scan: from here on its actual retained
-            // size (serialized size, the documented proxy) replaces the reservation.
-            ctx.retained = bitmap.serialized_size() as u64;
-            ctx.note_buffered(ctx.held());
-            if ctx.held() > ctx.limits.max_buffered_bytes {
-                return Err(LeafError::limit(format!(
-                    "decoded deletion vector takes {} bytes (holding {} total), \
-                     max_buffered_bytes {}",
-                    ctx.retained,
-                    ctx.held(),
-                    ctx.limits.max_buffered_bytes
-                )));
-            }
-            Some(bitmap)
-        }
-        _ => None,
-    };
-    if let (Some(bitmap), Some(desc)) = (&dv, &file.deletion_vector) {
-        if bitmap.len() != desc.cardinality as u64 {
+    if let (None, Some(p)) = (&dv, &fp.dv) {
+        dv = Some(load_dv(ctx, p, total_rows, &file.path).await?);
+    }
+    if let Some(m) = dv.as_ref().and_then(RoaringTreemap::max) {
+        if m >= total_rows {
             return Err(LeafError::corrupt(format!(
-                "{}: deletion vector holds {} rows, cardinality is {}",
-                file.path,
-                bitmap.len(),
-                desc.cardinality
-            )));
-        }
-        if bitmap.max().is_some_and(|m| m >= total_rows) {
-            return Err(LeafError::corrupt(format!(
-                "{}: deletion vector deletes row {} of a {total_rows}-row file",
-                file.path,
-                bitmap.max().unwrap_or_default()
+                "{}: deletion vector deletes row {m} of a {total_rows}-row file",
+                file.path
             )));
         }
     }
 
-    let reader_md = ArrowReaderMetadata::try_new(metadata.clone(), ArrowReaderOptions::new())?;
+    // Kernel's reader options: the file's Parquet schema, not an embedded Arrow schema, decides
+    // the decoded types, as in kernel's default engine.
+    let reader_md =
+        ArrowReaderMetadata::try_new(metadata.clone(), ParquetReadPlan::arrow_reader_options())?;
     let file_fields = reader_md.schema().fields().clone();
     if plan.mode == ColumnMappingModeV1::Id {
         // Every file, whatever the projection (COUNT(*) included).
         crate::schema::check_file_field_ids(&file_fields)?;
     }
-    let mut wanted: Vec<(usize, Option<usize>)> = Vec::new(); // (physical idx, arrow root)
-    let mut roots_needed = Vec::new();
-    for pi in &fp.physical {
-        let pf = plan.physical.field_at_index(*pi).expect("physical index");
-        if pf.get_metadata_column_spec() == Some(MetadataColumnSpec::RowIndex) {
-            wanted.push((*pi, None));
-            continue;
-        }
-        let root = find_field(&file_fields, pf, &plan.mode)?;
-        if let Some(r) = root {
-            roots_needed.push(r);
-        } else if !pf.is_nullable() {
-            return Err(LeafError::corrupt(format!(
-                "{}: non-nullable column {} missing from file",
-                file.path,
-                pf.name()
-            )));
-        }
-        wanted.push((*pi, root));
-    }
-    roots_needed.sort_unstable();
-    roots_needed.dedup();
-    let layout: Vec<(usize, Root)> = wanted
-        .iter()
-        .map(|(pi, root)| {
-            let pf = plan.physical.field_at_index(*pi).expect("physical index");
-            let r = if pf.get_metadata_column_spec() == Some(MetadataColumnSpec::RowIndex) {
-                Root::RowIndex
-            } else {
-                match root {
-                    Some(r) => Root::Column(roots_needed.binary_search(r).expect("root")),
-                    None => Root::Missing,
-                }
-            };
-            (*pi, r)
-        })
-        .collect();
-    let mask = ProjectionMask::roots(
-        metadata.file_metadata().schema_descr(),
-        roots_needed.iter().copied(),
+    // Axon's restricted casts before kernel plans the read (kernel would widen).
+    crate::schema::check_read_types(&file_fields, &plan.read, &plan.mode)?;
+    let descr = metadata.file_metadata().schema_descr();
+    let base = if plan.work.is_empty() || plan.read.num_fields() == 0 {
+        None
+    } else {
+        Some(Arc::new(
+            ParquetReadPlan::try_new(plan.read.clone(), &reader_md, plan.matching)
+                .map_err(|e| read_error(&file.path, e))?,
+        ))
+    };
+    let mask = base.as_ref().map_or_else(
+        || ProjectionMask::leaves(descr, []),
+        |p| p.projection_mask(),
     );
+    let leaves: Vec<usize> = (0..descr.num_columns())
+        .filter(|c| mask.leaf_included(*c))
+        .collect();
+    let mut roots: Vec<usize> = leaves
+        .iter()
+        .map(|c| descr.get_column_root_idx(*c))
+        .collect();
+    roots.dedup();
 
     let covers_file = file.row_groups.len() == metadata.num_row_groups();
     // A fused probe scan (`Sink::Stream`) decodes exactly as an export does: the same
     // admissions, so the same memory contract.
     let export = matches!(&*sink, Sink::Export(_) | Sink::Stream(_));
     // An export admits what rebuilding a row allocates beyond its decoded columns (literals,
-    // missing columns, the row index) and decodes dictionary-encoded byte arrays as
-    // dictionaries, expanding them itself once their exact size is admitted.
-    let row_bytes = if export {
-        let missing = layout
-            .iter()
-            .filter(|(_, r)| matches!(r, Root::Missing))
-            .map(|(pi, _)| {
-                let pf = plan.physical.field_at_index(*pi).expect("physical index");
-                arrow_type(pf.data_type())
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let row_index = layout.iter().any(|(_, r)| matches!(r, Root::RowIndex));
-        dictionary::reconstruction_row_bytes(&fp.sources, &missing, row_index)
+    // physical columns not read, the row index) and decodes dictionary-encoded byte arrays as
+    // dictionaries, which kernel's fixup expands once their exact size is admitted.
+    let row_bytes = if export && !plan.work.is_empty() {
+        fp.literal_row_bytes.saturating_add(plan.unread_row_bytes())
     } else {
         0
     };
-    // Nested fields missing from this file (schema evolution), null-filled per range.
-    let evolution = |range: &RecordBatch| evolution_bytes(range, plan, fp, &layout);
-    let logical = |range: &RecordBatch| {
-        dictionary::logical_bytes(range, row_bytes).saturating_add(evolution(range))
+    // Requested fields missing from this file (schema evolution), null-filled per range.
+    let missing = |range: &RecordBatch| {
+        if base.is_some() {
+            crate::schema::missing_bytes(range, &plan.read, &plan.mode)
+        } else {
+            0
+        }
     };
-    let plain: Vec<arrow_schema::DataType> = roots_needed
-        .iter()
-        .map(|r| file_fields[*r].data_type().clone())
-        .collect();
+    let logical = |range: &RecordBatch| {
+        dictionary::logical_bytes(range, row_bytes).saturating_add(missing(range))
+    };
     let mut deleted_in_file = 0u64;
     for rg in &file.row_groups {
         ctx.deadline.check(ctx.clock)?;
         let group = metadata.row_group(rg.index as usize);
-        let descr = metadata.file_metadata().schema_descr();
-        let (hint, hinted_leaves) = match if export {
-            dictionary::dictionary_hint(
-                reader_md.schema(),
-                &roots_needed,
-                descr.num_columns(),
-                &|leaf| {
-                    let chunk = group.column(leaf);
-                    chunk.dictionary_page_offset().is_some()
+        let (hint, hinted_leaves) = match if export && base.is_some() {
+            dictionary::dictionary_hint(reader_md.schema(), &roots, descr.num_columns(), &|leaf| {
+                let chunk = group.column(leaf);
+                mask.leaf_included(leaf)
+                    && (chunk.dictionary_page_offset().is_some()
                         || chunk.encodings().any(|e| {
                             matches!(
                                 e,
                                 parquet::basic::Encoding::PLAIN_DICTIONARY
                                     | parquet::basic::Encoding::RLE_DICTIONARY
                             )
-                        })
-                },
-            )
+                        }))
+            })
         } else {
             None
         } {
@@ -794,11 +749,20 @@ async fn scan_file(
         let hinted = hint.as_ref().and_then(|hint| {
             ArrowReaderMetadata::try_new(
                 metadata.clone(),
-                ArrowReaderOptions::new().with_schema(hint.clone()),
+                ParquetReadPlan::arrow_reader_options().with_schema(hint.clone()),
             )
             .ok()
         });
+        // Kernel plans the dictionary-typed read too: it decodes each dictionary to its values.
+        let read = match (&hinted, &base) {
+            (Some(hinted), Some(_)) => Some(Arc::new(
+                ParquetReadPlan::try_new(plan.read.clone(), hinted, plan.matching)
+                    .map_err(|e| read_error(&file.path, e))?,
+            )),
+            _ => base.clone(),
+        };
         let dictionaries = hinted.is_some();
+        let reader = FileRead { plan, fp, read };
         // A dictionary chunk whose pages are not all dictionary-encoded may fall back to plain
         // pages: the Parquet reader then expands the batch's dictionary rows itself (parquet 60's
         // spill) before anything is admitted. Bound each batch by the longest dictionary value,
@@ -849,9 +813,9 @@ async fn scan_file(
         .with_batch_size(if export {
             // The projected columns' decoded bytes (dictionary keys for dictionary
             // columns), plus what rebuilding each row adds.
-            let projected: u64 = (0..descr.num_columns())
-                .filter(|c| roots_needed.contains(&descr.get_column_root_idx(*c)))
-                .map(|c| u64::try_from(group.column(c).uncompressed_size()).unwrap_or(0))
+            let projected: u64 = leaves
+                .iter()
+                .map(|c| u64::try_from(group.column(*c).uncompressed_size()).unwrap_or(0))
                 .sum();
             let rows = u64::try_from(group.num_rows()).unwrap_or(0);
             let rows_per_batch = ExportSink::batch_rows(
@@ -902,22 +866,13 @@ async fn scan_file(
                     offset += n;
                     ctx.metrics.rows_read += n;
                     if !export {
-                        let (removed, _) = process_batch(
-                            ctx,
-                            plan,
-                            fp,
-                            &layout,
-                            batch,
-                            start,
-                            dv.as_ref(),
-                            sink,
-                            None,
-                        )?;
+                        let (removed, _) =
+                            process_batch(ctx, &reader, batch, start, dv.as_ref(), sink)?;
                         deleted += removed;
                         continue;
                     }
-                    // Each row range is admitted (its dictionaries expanded and its literals
-                    // rebuilt, exactly) before it is reconstructed; a batch whose
+                    // Each row range is admitted (its dictionaries expanded, its literals and
+                    // missing fields rebuilt, exactly) before it is reconstructed; a batch whose
                     // reconstruction exceeds the per-batch allowance goes in smaller ranges.
                     let batch_bytes = slice_cost(&batch);
                     // Expanded dictionaries do not share the decoded batch's buffers: it stays
@@ -934,19 +889,16 @@ async fn scan_file(
                             ctx,
                             &range,
                             row_bytes,
-                            evolution(&range),
+                            missing(&range),
                             decoder.buffered_bytes().saturating_add(batch_bytes),
                         )?;
                         let (removed, rows) = process_batch(
                             ctx,
-                            plan,
-                            fp,
-                            &layout,
+                            &reader,
                             range,
                             start + at as u64,
                             dv.as_ref(),
                             sink,
-                            dictionaries.then_some(plain.as_slice()),
                         )?;
                         deleted += removed;
                         match (rows, &mut *sink) {
@@ -995,17 +947,17 @@ async fn scan_file(
 }
 
 /// Admits reconstructing `range` (an export's decoded rows): its dictionaries expanded, its
-/// literals rebuilt ([`dictionary::reconstruction_bytes`], exact) and its missing nested fields
-/// null-filled (`evolution`), next to what the task holds and `held` (the decoder's buffers and
+/// literals rebuilt ([`dictionary::reconstruction_bytes`], exact) and its missing fields
+/// null-filled (`missing`), next to what the task holds and `held` (the decoder's buffers and
 /// the decoded batch). Refused with `LimitExceeded` before anything is allocated.
 fn admit_reconstruction(
     ctx: &mut Ctx<'_>,
     range: &RecordBatch,
     row_bytes: u64,
-    evolution: u64,
+    missing: u64,
     held: u64,
 ) -> Result<()> {
-    let extra = dictionary::reconstruction_bytes(range, row_bytes).saturating_add(evolution);
+    let extra = dictionary::reconstruction_bytes(range, row_bytes).saturating_add(missing);
     let besides = ctx.held().saturating_add(held);
     let total = besides.saturating_add(extra);
     if total > ctx.limits.max_buffered_bytes {
@@ -1018,56 +970,6 @@ fn admit_reconstruction(
     }
     ctx.note_buffered(total);
     Ok(())
-}
-
-/// What null-filling the nested fields missing from this file allocates for `range`: every
-/// decoded column, matched to its logical type through the file plan's sources, as `conform`
-/// will rebuild it ([`crate::schema::missing_nested_bytes`]).
-fn evolution_bytes(
-    range: &RecordBatch,
-    plan: &Plan,
-    fp: &FilePlan,
-    layout: &[(usize, Root)],
-) -> u64 {
-    fn walk(
-        source: &Source,
-        logical: &DataType,
-        range: &RecordBatch,
-        plan: &Plan,
-        layout: &[(usize, Root)],
-    ) -> u64 {
-        match source {
-            Source::Physical(pi) => match layout.iter().find(|(p, _)| p == pi) {
-                Some((_, Root::Column(c))) => {
-                    let pf = plan.physical.field_at_index(*pi).expect("physical index");
-                    crate::schema::missing_nested_bytes(
-                        range.column(*c).as_ref(),
-                        pf.data_type(),
-                        logical,
-                        &plan.mode,
-                    )
-                }
-                _ => 0,
-            },
-            Source::Struct(children) => match logical {
-                DataType::Struct(st) => children
-                    .iter()
-                    .zip(st.fields())
-                    .map(|(c, f)| walk(c, f.data_type(), range, plan, layout))
-                    .sum(),
-                _ => 0,
-            },
-            Source::Literal(_) => 0,
-        }
-    }
-    fp.sources
-        .iter()
-        .zip(&plan.work)
-        .map(|(source, li)| {
-            let lf = plan.logical.field_at_index(*li).expect("logical index");
-            walk(source, lf.data_type(), range, plan, layout)
-        })
-        .sum()
 }
 
 /// The longest value in a byte-array column chunk's dictionary page: that page alone is read,
@@ -1187,63 +1089,46 @@ fn dv_mask(bitmap: &RoaringTreemap, start: u64, n: u64) -> Option<(BooleanArray,
 /// Applies the DV, builds the logical working batch, filters it and feeds the sink. Returns the
 /// number of rows the DV removed, and for an export sink the filtered rows, which the caller
 /// encodes and writes asynchronously.
-#[allow(clippy::too_many_arguments)]
 fn process_batch(
     ctx: &mut Ctx<'_>,
-    plan: &Plan,
-    fp: &FilePlan,
-    layout: &[(usize, Root)],
+    reader: &FileRead<'_>,
     batch: RecordBatch,
     start: u64,
     dv: Option<&RoaringTreemap>,
     sink: &mut Sink<'_>,
-    plain: Option<&[arrow_schema::DataType]>,
 ) -> Result<(u64, Option<RecordBatch>)> {
+    let plan = reader.plan;
     let n = batch.num_rows();
     let keep = dv.and_then(|b| dv_mask(b, start, n as u64));
     let deleted = keep.as_ref().map_or(0, |(_, d)| *d);
     let rows = n - deleted as usize;
-
-    // Physical columns, DV applied before anything else looks at the rows.
-    let mut physical: HashMap<usize, ArrayRef> = HashMap::with_capacity(layout.len());
-    for (pi, root) in layout {
-        let pf = plan.physical.field_at_index(*pi).expect("physical index");
-        let col: ArrayRef = match root {
-            Root::Column(c) => batch.column(*c).clone(),
-            Root::Missing => new_null_array(&arrow_type(pf.data_type())?, n),
-            Root::RowIndex => Arc::new(Int64Array::from_iter_values(
-                (start..start + n as u64).map(|p| p as i64),
-            )),
-        };
-        let col = match &keep {
-            Some((mask, _)) => filter_array(col.as_ref(), mask)?,
-            None => col,
-        };
-        // Dictionaries (an export's hint) are expanded after the deletion vector, once the
-        // caller admitted their size.
-        let col = match (plain, root) {
-            (Some(plain), Root::Column(c)) => dictionary::expand(col, &plain[*c])?,
-            _ => col,
-        };
-        physical.insert(*pi, col);
-    }
+    // The DV is applied to the decoded file columns before anything else looks at the rows; the
+    // surviving rows' file positions feed kernel's row index column.
+    let decoded = match &keep {
+        Some((mask, _)) => arrow_select::filter::filter_record_batch(&batch, mask)?,
+        None => batch,
+    };
     ctx.metrics.rows_after_dv += rows as u64;
-
-    let columns = fp
-        .sources
-        .iter()
-        .zip(&plan.work)
-        .map(|(src, li)| {
-            let lf = plan.logical.field_at_index(*li).expect("logical index");
-            materialize(src, lf.data_type(), plan, &physical, rows)
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let work = RecordBatch::try_new_with_options(
-        plan.work_schema.clone(),
-        columns,
-        &RecordBatchOptions::new().with_row_count(Some(rows)),
-    )
-    .map_err(|e| LeafError::internal(format!("logical batch: {e}")))?;
+    let work = if plan.work.is_empty() {
+        RecordBatch::try_new_with_options(
+            plan.work_schema.clone(),
+            Vec::new(),
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )?
+    } else {
+        let mut positions: Box<dyn Iterator<Item = i64>> = match &keep {
+            Some((mask, _)) => {
+                let mask = mask.clone();
+                Box::new(
+                    (0..n)
+                        .filter(move |i| mask.value(*i))
+                        .map(move |i| (start + i as u64) as i64),
+                )
+            }
+            None => Box::new((start..start + n as u64).map(|p| p as i64)),
+        };
+        reader.logical(decoded, &mut positions)?
+    };
 
     let work = match &plan.filter {
         Some(pred) => {
@@ -1278,51 +1163,71 @@ fn process_batch(
     Ok((deleted, None))
 }
 
-fn materialize(
-    src: &Source,
-    logical: &DataType,
-    plan: &Plan,
-    physical: &HashMap<usize, ArrayRef>,
-    rows: usize,
-) -> Result<ArrayRef> {
-    match src {
-        Source::Physical(pi) => {
-            let pf = plan.physical.field_at_index(*pi).expect("physical index");
-            let col = physical
-                .get(pi)
-                .ok_or_else(|| LeafError::internal("physical column not read"))?;
-            conform(col.clone(), pf.data_type(), logical, &plan.mode)
+impl FileRead<'_> {
+    /// The working columns of `decoded` (the file columns of the rows the DV keeps, whose file
+    /// positions `positions` yields): Axon checks timestamps convert exactly and narrows sliced
+    /// lists; kernel's `ParquetReadPlan::fixup` aligns the batch to the read schema (reorder,
+    /// dictionary decode, casts, null-filled missing fields, row index); the physical fields not
+    /// read are null; kernel's evaluator applies the file's transform; the working columns are
+    /// returned with the leaf's own Arrow types.
+    fn logical(
+        &self,
+        decoded: RecordBatch,
+        positions: &mut dyn Iterator<Item = i64>,
+    ) -> Result<RecordBatch> {
+        let (plan, fp) = (self.plan, self.fp);
+        let rows = decoded.num_rows();
+        for column in decoded.columns() {
+            crate::schema::check_exact_timestamps(column.as_ref())?;
         }
-        Source::Literal(s) => {
-            let a = scalar_array(s, rows)?;
-            let expected = arrow_type(logical)?;
-            if a.data_type() == &expected {
-                Ok(a)
-            } else if a.null_count() == a.len() {
-                Ok(new_null_array(&expected, rows))
-            } else {
-                Err(LeafError::invalid(format!(
-                    "literal of type {} for a {expected} column",
-                    a.data_type()
-                )))
+        let read = match &self.read {
+            Some(read) => {
+                let decoded = crate::schema::visible(decoded)?;
+                let row_indexes = read.needs_row_indexes().then_some(positions);
+                let fixed = read
+                    .fixup(decoded, row_indexes, Some(&fp.location))
+                    .map_err(|e| read_error(&fp.location, e))?;
+                RecordBatch::from(fixed)
             }
-        }
-        Source::Struct(children) => {
-            let DataType::Struct(st) = logical else {
-                return Err(LeafError::invalid(
-                    "struct transform for a non-struct column",
-                ));
-            };
-            if st.num_fields() != children.len() {
-                return Err(LeafError::invalid("struct transform field count mismatch"));
-            }
-            let cols = children
-                .iter()
-                .zip(st.fields())
-                .map(|(c, f)| materialize(c, f.data_type(), plan, physical, rows))
-                .collect::<Result<Vec<_>>>()?;
-            struct_array(st, cols, rows)
-        }
+            None => RecordBatch::try_new_with_options(
+                Arc::new(arrow_schema::Schema::empty()),
+                Vec::new(),
+                &RecordBatchOptions::new().with_row_count(Some(rows)),
+            )?,
+        };
+        let physical = plan.physical_batch(&read)?;
+        let logical = transform_to_logical_with_handler(
+            &ArrowEvaluationHandler,
+            Box::new(ArrowEngineData::new(physical)),
+            &plan.physical,
+            &plan.logical,
+            Some(fp.transform.clone()),
+        )
+        .and_then(ArrowEngineData::try_from_engine_data)
+        .map_err(|e| LeafError::corrupt(format!("{}: transform: {e}", fp.location)))?;
+        let logical = logical.record_batch();
+        let columns = plan
+            .work
+            .iter()
+            .zip(plan.work_schema.fields())
+            .map(|(li, field)| {
+                let column = logical.column(*li);
+                if column.data_type() == field.data_type() {
+                    Ok(column.clone())
+                } else {
+                    // Kernel's Arrow fields carry its metadata (field ids); the leaf's carry none.
+                    arrow_cast::cast(column, field.data_type()).map_err(|e| {
+                        LeafError::internal(format!("logical column {}: {e}", field.name()))
+                    })
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        RecordBatch::try_new_with_options(
+            plan.work_schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )
+        .map_err(|e| LeafError::internal(format!("logical batch: {e}")))
     }
 }
 

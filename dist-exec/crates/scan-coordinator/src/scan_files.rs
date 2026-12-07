@@ -354,10 +354,17 @@ mod tests {
                 }),
                 "{storage_type:?}"
             );
-            assert_eq!(file.kernel_deletion_vector, Some(kernel), "{storage_type:?}");
+            assert_eq!(
+                file.kernel_deletion_vector,
+                Some(kernel),
+                "{storage_type:?}"
+            );
         }
         let none = log_file(None).unwrap();
-        assert_eq!((none.deletion_vector, none.kernel_deletion_vector), (None, None));
+        assert_eq!(
+            (none.deletion_vector, none.kernel_deletion_vector),
+            (None, None)
+        );
     }
 
     #[test]
@@ -365,11 +372,26 @@ mod tests {
         use DeletionVectorStorageType::*;
         for (what, bad) in [
             ("inline with an offset", raw(Inline, "abcde", Some(1), 4, 0)),
-            ("negative offset", raw(PersistedRelative, UUID_Z85, Some(-1), 40, 1)),
-            ("negative cardinality", raw(PersistedRelative, UUID_Z85, Some(1), 40, -1)),
-            ("negative size", raw(PersistedRelative, UUID_Z85, Some(1), -1, 1)),
-            ("short u path", raw(PersistedRelative, "abc", Some(1), 40, 1)),
-            ("relative p path", raw(PersistedAbsolute, "dv.bin", Some(1), 40, 1)),
+            (
+                "negative offset",
+                raw(PersistedRelative, UUID_Z85, Some(-1), 40, 1),
+            ),
+            (
+                "negative cardinality",
+                raw(PersistedRelative, UUID_Z85, Some(1), 40, -1),
+            ),
+            (
+                "negative size",
+                raw(PersistedRelative, UUID_Z85, Some(1), -1, 1),
+            ),
+            (
+                "short u path",
+                raw(PersistedRelative, "abc", Some(1), 40, 1),
+            ),
+            (
+                "relative p path",
+                raw(PersistedAbsolute, "dv.bin", Some(1), 40, 1),
+            ),
         ] {
             match log_file(Some(bad)) {
                 Err(PlanError::InvalidLog(m)) => assert!(m.contains("f.parquet"), "{what}: {m}"),
