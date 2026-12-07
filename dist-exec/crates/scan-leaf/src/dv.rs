@@ -12,8 +12,7 @@
 //!   its object from the original spelling and requires it below the table root; kernel's
 //!   `absolute_path` is used only for the byte range;
 //! - the read: the header and frame are fetched through the executor's range scheduler as one
-//!   read when the frame starts within [`VERSION_BYTE_COALESCE`] bytes of the file start (always,
-//!   for the default offset 1, where the two ranges are adjacent), otherwise as two exact ranges;
+//!   read when the two ranges are adjacent (the default offset), otherwise as two exact ranges;
 //! - the budget: the input bytes and [`decoded_bound`] are reserved against
 //!   `max_buffered_bytes` before anything is fetched or decoded;
 //! - the version byte: Axon admits only Delta's format version 1 (see [`decode_stored`]);
@@ -33,8 +32,6 @@ use roaring::RoaringTreemap;
 
 use crate::error::{LeafError, Result};
 
-/// Read the version byte together with the frame when the frame starts within this many bytes.
-pub(crate) const VERSION_BYTE_COALESCE: u64 = 64 * 1024;
 /// Delta's only deletion vector file format version.
 const DELTA_DV_FILE_VERSION: u8 = 1;
 
@@ -64,17 +61,16 @@ impl DvPlan {
     pub(crate) fn input_bytes(&self) -> u64 {
         match &self.read {
             DvRead::Inline { padded } => *padded,
-            DvRead::Stored { header, frame, .. } => match self.single_read() {
-                Some(all) => all.end - all.start,
-                None => (header.end - header.start) + (frame.end - frame.start),
-            },
+            DvRead::Stored { header, frame, .. } => {
+                (header.end - header.start) + (frame.end - frame.start)
+            }
         }
     }
 
     /// The one range covering the header and the frame, when they are read together.
     pub(crate) fn single_read(&self) -> Option<Range<u64>> {
         match &self.read {
-            DvRead::Stored { header, frame, .. } if frame.start < VERSION_BYTE_COALESCE => {
+            DvRead::Stored { header, frame, .. } if header.end == frame.start => {
                 Some(header.start..frame.end)
             }
             _ => None,
@@ -339,8 +335,8 @@ mod tests {
         // Adjacent: one read of the header and the frame.
         assert_eq!(p.single_read(), Some(0..49));
         assert_eq!(p.input_bytes(), 49);
-        // A packed offset past the coalescing window: two exact reads.
-        let far = plan(&uuid_dv(Some(1 << 20), 40), &root(), u64::MAX).unwrap();
+        // Even a one-byte gap uses two exact reads.
+        let far = plan(&uuid_dv(Some(2), 40), &root(), u64::MAX).unwrap();
         assert_eq!(far.single_read(), None);
         assert_eq!(far.input_bytes(), 1 + 48);
     }

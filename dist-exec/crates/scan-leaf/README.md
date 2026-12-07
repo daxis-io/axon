@@ -36,7 +36,7 @@ All location rules come from the shared contract, `axon_scan_task::location`, wh
 
 - `TableRoot::parse(root_uri)` validates the root.
 - `resolve_file(path)` resolves each data file, given either as a relative encoded path or as an absolute URL inside the root.
-- `resolve_deletion_vector(dv)` resolves each `'u'` and `'p'` deletion vector. `'i'` deletion vectors have no location; the leaf Z85-decodes them.
+- `resolve_deletion_vector(dv)` resolves each `'u'` and `'p'` deletion vector. `'i'` deletion vectors have no location; kernel decodes the inline text.
 - `RangeReader::get_range` receives the canonical absolute URL, `ResolvedLocation.url`. Canonical means a lowercase scheme and every segment decoded once, then re-encoded with the RFC 3986 `pchar` set.
 - The object key is the URL path decoded once. `ObjectStoreRangeReader` derives it from the URL. For example, `letter=a%253Ab/x.parquet` has the key `letter=a%3Ab/x.parquet`, and `letter=c%20d/x.parquet` has the key `letter=c d/x.parquet`.
 - `ScanTaskV1::validate()` applies the contract to every file and deletion vector before compilation. So a location the contract rejects is `InvalidTask`, raised before any I/O. That covers an invalid root, cross-store, outside-root, a dot or empty segment, a bad escape, and an unsafe `'u'` prefix such as `a%2Fb`, `x:` or `ab/`.
@@ -57,7 +57,7 @@ A `RangeReader` must return exactly the requested bytes with one ranged GET. It 
 
 1. The deadline clock starts at entry, before anything else. Then the task is validated with `ScanTaskV1::validate`, its reader features are checked, and its schemas, predicate, transforms, literals and locations are compiled. All of this happens before any I/O, so a bad task fails with `InvalidTask` or `UnsupportedFeature` without reading anything. Malformed input is reported as a typed error, never a panic. Empty column paths, invalid decimal literals and schemas, and bad percent-escapes are all `InvalidTask`.
 2. Each file goes through these steps:
-   - The Parquet footer is read. One speculative suffix is requested, sized to the smaller of 64 KiB, the file size, and the budget left after anything already retained (a file's inline DV payload). It is never smaller than the 8-byte trailer. If that suffix does not hold the whole footer, it is released and the exact footer is read instead; its length comes from the trailer. Only if the exact footer and what is retained cannot fit together is the result `LimitExceeded`. The page index is skipped.
+   - The Parquet footer is read. One speculative suffix is requested, sized to the smaller of 64 KiB, the file size, and the budget left after anything already retained (including an early-decoded inline bitmap). It is never smaller than the 8-byte trailer. If that suffix does not hold the whole footer, it is released and the exact footer is read instead; its length comes from the trailer. Only if the exact footer and what is retained cannot fit together is the result `LimitExceeded`. The page index is skipped.
    - The deletion vector is read, if the file has one. This comes after the footer, so the file's row count can bound the parse.
    - The task's row groups are checked against the footer. Each `first_row_index` must equal the row group's real file-relative start, and its `num_rows` must match. The footer's declared row count must equal its row groups' rows (`axon_scan_task::delta::footer_rows`), and the file's `num_records` and DV `cardinality` are checked with `axon_scan_task::delta::check_file_rows`. Both are the rules the coordinator applies at planning: a present `num_records` equals the footer's rows (deleted rows included), an absent one falls back to them, and `cardinality` is at most the footer's rows (`Corrupt`).
    - Each task row group is decoded with `ParquetPushDecoder`. Only the projected root columns are read. Requested ranges are coalesced: ranges up to 32 KiB apart are merged into one GET, merged GETs are at most 8 MiB, and up to 4 run concurrently.
@@ -76,91 +76,22 @@ A `RangeReader` must return exactly the requested bytes with one ranged GET. It 
 
 ## Deletion vectors
 
-Deletion vectors are implemented here rather than through `DeletionVectorDescriptor::read`. The kernel version reads the whole DV file through a synchronous `StorageHandler` and needs `url`.
+Kernel decodes inline and stored DVs with `decode_inline_deletion_vector_with_check` and `decode_stored_deletion_vector_with_check`. Axon resolves the `u` or `p` location under the table root and schedules exactly `stored_header_range(Delta)` and `stored_range`. Adjacent ranges take one GET. Packed frames separated from the header take two GETs.
 
-| Storage type | How it is read |
+Before fetching or decoding, the executor reserves the padded inline bytes or stored header and frame plus a conservative bitmap bound against `max_buffered_bytes`. Kernel receives byte, cardinality and exclusive file-row limits and calls the task clock during decode. A valid logged physical count allows early inline decoding. Otherwise the footer supplies the bound. The footer and its row groups must agree, as must any logged count. The decoded bitmap is charged at its serialized size and released after the file.
+
+| Kernel condition | Leaf outcome |
 |---|---|
-| `'i'` | Z85 decode, then truncate to `sizeInBytes`. Z85 pads the payload. |
-| `'u'` | The path is decoded from a z85 UUID with an optional prefix directory, then resolved against the table root. |
-| `'p'` | The absolute URI is used as given, but it must lie inside the table root. |
-
-A stored DV takes one ranged read:
-
-- Offset under 64 KiB: one read of `[0, offset + 4 + sizeInBytes + 4)`, which includes the version byte.
-- Otherwise: two ranges, the version byte and the DV itself.
-
-Before the bitmap is parsed, these are checked:
-
-- the version byte is 1
-- the big-endian size equals `sizeInBytes`
-- the little-endian magic is 1681511377 (portable format)
-- the big-endian CRC-32 over the magic and bitmap matches
-
-The bitmap is then parsed by hand, following Delta's "Deletion Vector Format" and RoaringFormatSpec. roaring's deserializers are not used. `RoaringTreemap::deserialize_from` lets a repeated key replace an earlier bucket. `RoaringBitmap::deserialize_from` ignores container offsets and never checks a run container's declared cardinality. Either could let a CRC-valid DV with a matching descriptor cardinality resurrect deleted rows. Every rule below is enforced, and any violation is `Corrupt`.
-
-**64-bit `RoaringBitmapArray`**
-
-- The layout is a u64 LE bucket count, then for each bucket a u32 LE high key followed by a portable 32-bit bitmap.
-- Keys are strictly ascending, so distinct, and at most `0x7FFF_FFFF`: the most significant bit must be clear.
-- The bucket count fits the payload, at 12 or more bytes per bucket.
-- Empty buckets are allowed; Delta writes them.
-- The payload is consumed exactly, with no trailing bytes.
-
-**Portable 32-bit bitmap (RoaringFormatSpec)**
-
-- **Cookie.** Either:
-  - `12346` (no run containers), followed by a u32 container count of at most 65,536; or
-  - `12347 | (count - 1) << 16`, followed by a run-container bitset of `ceil(count / 8)` bytes. The padding bits past the last container must be zero.
-  - Any other cookie is rejected.
-- **Descriptive header.** Each container has a u16 key and a u16 `cardinality - 1`. Keys must be strictly ascending.
-- **Offset header.** It is present for cookie `12346`, or for `12347` with at least 4 containers. Each u32 offset, measured from the start of the bitmap, must equal the container's actual byte position. So a missing or wrong offset header is rejected.
-- **Containers.** Each is read in order, and its decoded cardinality must equal its header.
-  - Run (bit set): a u16 run count, then `(start, length - 1)` u16 pairs. Runs must be sorted and non-overlapping, meaning each start is greater than the previous end, and none may extend past 65,535. Adjacent runs are accepted and denote one merged range. An empty run container fails the cardinality check.
-  - Array (no run bit, cardinality ≤ 4,096): strictly increasing u16 values, so sorted and unique.
-  - Bitmap (no run bit, cardinality > 4,096): 1,024 u64 words whose popcount equals the cardinality.
-  - Without a run bit, a container's kind is set by its cardinality. A body of the wrong kind is therefore misread, and the bitmap no longer lines up: the offsets, cardinalities or trailing-byte check fail.
-  - Every container's bytes are accounted for: the next container's offset, or the next bucket and the final exactness check.
-- **Bounds.** These are checked before a container is materialised, so a small DV cannot expand without limit:
-  - every position must be below the file's row count, which is why the footer is read first;
-  - the running number of positions may not exceed the descriptor's `cardinality`.
-- Afterwards, the decoded set's size must equal `cardinality` exactly, and the per-row-group checks above apply.
-- Inline DVs go through the same parse.
-- **Time.** The task deadline is checked at each of these points, so no step does more than about 64 KiB of work between checks:
-  - before each 64 KiB chunk of an inline DV's Z85 text as it is validated and decoded;
-  - before each 64 KiB chunk of the incrementally computed CRC, which includes the first one;
-  - before every bucket;
-  - every 2,048 header entries and every 2,048 offsets (8 KiB each);
-  - before every container, whose largest array or bitmap body is 8 KiB;
-  - every 2,048 runs (8 KiB), both while a run container is parsed and while it is materialised.
-
-  Containers are materialised in bulk: a bitmap container straight from its little-endian words (`RoaringBitmap::from_lsb0_bytes`), arrays with `append` and runs with `insert_range`. Nothing is built one set bit at a time.
-- **Memory.** DV memory is charged against `max_buffered_bytes` before it is allocated, and only one file's DV is decoded at a time:
-  - **Inline DVs stay encoded in the plan.** Compilation runs only O(1) checks:
-    - the length is a multiple of 5;
-    - the padded length fits `sizeInBytes`;
-    - `sizeInBytes` fits the budget.
-
-    A payload larger than the whole budget is `LimitExceeded` with no I/O. At scan time, each file's text is decoded before that file is read at all, after its padded decoded size (the allocated output, at most 3 bytes over `sizeInBytes`) is reserved. Decoding runs in 64 KiB chunks with a deadline check per chunk, validates the alphabet through a 256-entry lookup table, and writes into one preallocated buffer. So an invalid character is `Corrupt` with no read of the data file. The payload stays charged as retained while the footer is read, and is released with the file, so many individually admissible inline DVs never accumulate.
-  - **Reservation.** Before a stored DV is fetched, or any DV's bitmap is built, the executor reserves the input bytes plus a bound on the decoded bitmap, which coexist while the bitmap is built. The input bytes are the single read from the version byte through the CRC, or, for an inline DV, the decoded payload that is already held. If the reservation does not fit, the result is `LimitExceeded` before the fetch or decode. The reservation is recorded in `peak_buffered_bytes`.
-  - **Bound formula.** With `n = min(cardinality, rows)` positions in `K = min(n, ceil(rows / 2^16))` containers and `B = min(K, ceil(rows / 2^32))` non-empty buckets, the bound is `8 + 12*B + 11*K + 4*n`. That is:
-    - 8 bytes for the bucket count;
-    - 12 per bucket;
-    - 11 per container: header, offset, at most one run-bitset bit, and a run count;
-    - container data of at most 4 bytes per position.
-
-    The data figure must cover every container kind roaring 0.11.5 can be left with by this decoder's materialisation:
-    - arrays take 2 bytes per value;
-    - a bitmap holds over 4,096 values in 8 KiB;
-    - run stores take 4 bytes per run. `insert_range` makes a fresh container a run store when its first range spans more than 2 values, and later ranges stay separate runs, so a fragmented run container approaches 4 bytes per value.
-
-    Empty buckets, which Delta writes, are dropped so they do not count.
-  - **After decoding.** The reservation is replaced by the bitmap's actual retained size, measured as roaring's serialized size. The bitmap stays charged, as retained bytes added to every later fetch and push check, until its file is done. It is then released.
-  - **Proxies, not exact measurement.** Heap use is bounded through documented proxies, not measured byte-for-byte. Roaring's serialized size tracks its heap within a small constant factor. The parser's own temporaries are also not separately charged: at most 65,536 headers, 65,536 offsets and one container's array or run list, under 1 MiB.
-- **Interoperability.** The two Java-written files from RoaringFormatSpec's `testdata` are vendored in `tests/data/roaring-format-spec/` (Apache-2.0; see the README there). One uses run containers and offsets, the other does not. Both decode exactly to their documented 200,100 values, consuming every byte.
+| Byte or cardinality limit | `LimitExceeded` |
+| Position at or beyond the physical row count, malformed frame, invalid padding or bitmap | `Corrupt` |
+| Unsupported encoding | `UnsupportedFeature` |
+| Stored Delta version byte other than 1 | `Corrupt` for this reader's admitted Delta format |
+| Cooperative interruption by the clock | The original `LimitExceeded` with `deadline exceeded`, elapsed time and `deadline_ms`. This is the deadline outcome in the existing wire enum. |
+| Unrecognized decoder error | `Corrupt` |
 
 ## Logical reconstruction (transforms)
 
-The kernel emits a top-level `Expression::StructPatch` over the physical schema. Its output, matched by position, gives the logical schema. The leaf evaluates exactly that shape, and `Expression::Struct`, with these field expressions:
+The kernel emits a top-level `Expression::StructPatch` over the physical schema. Its output, matched by position, gives the logical schema. The leaf admits this shape and `Expression::Struct`. Kernel evaluates them through `transform_to_logical_with_handler` and `ArrowEvaluationHandler`. Admitted field expressions include
 
 - literals
 - top-level physical column references
@@ -170,11 +101,11 @@ Anything else is `UnsupportedFeature`. A struct-patch entry that is not `optiona
 
 Transforms are decoded with `axon_scan_task::kernel_json`, which accepts a decimal literal's `bits` as a string of digits when it does not fit 64 bits. Kernel's JSON writes a NaN or infinite `float`/`double` literal as `null`, and the coordinator lists those partition columns in `FileTaskV1::non_finite_partitions`. Provenance is never taken from JSON content: the leaf walks the positions the transform actually emits for the file's physical schema (a field patch for a column the file lacks emits nothing), and every lost literal there must belong to a listed column of its type, which is restored from **its own** raw partition value (kernel parsed the literal with the same `parse_scalar`); every listed column must be restored exactly once. Anything else is `InvalidTask`: an unlisted or nested loss, a listed column that loses nothing, a raw value that does not parse or is not NaN or ±infinity, or a null literal of a non-primitive type (such as a forged marker).
 
-With no transform, logical columns are matched to physical columns by physical name. A logical column missing from the physical schema is parsed from `partition_values` using the kernel's `PrimitiveType::parse_scalar`. An empty string becomes `""` or `b""` for string and binary columns, and null otherwise.
+With no transform and an empty provenance list, logical columns are matched to physical columns by physical name. A logical column missing from the physical schema is parsed from `partition_values` using the kernel's `PrimitiveType::parse_scalar`. An empty string becomes `""` or `b""` for string and binary columns, and null otherwise.
 
 Column mapping:
 
-Columns are matched strictly by the table's mode, with no fallback:
+Kernel’s `ParquetReadPlan` matches columns according to the table mode. The leaf removes deleted rows before `fixup` and passes the surviving file-relative positions for row index metadata.
 
 | Mode | Matches on |
 |---|---|
@@ -212,7 +143,7 @@ Supported reader features: `deletionVectors`, `columnMapping`, `timestampNtz`, `
 
 ## Residual filter
 
-The residual filter is kernel `Predicate` JSON. Column references are logical names. It is evaluated with Arrow kernels under SQL three-valued logic, and a row is kept only where the result is TRUE.
+The residual filter is kernel `Predicate` JSON over logical columns. `ArrowEvaluationHandler` evaluates supported subtrees. Axon evaluates literal-list `IN`, mixed numeric comparisons and their enclosing Boolean operations. Only TRUE keeps a row.
 
 | Predicate | Notes |
 |---|---|

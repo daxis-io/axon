@@ -494,8 +494,7 @@ fn reserve_dv(ctx: &mut Ctx<'_>, plan: &DvPlan, rows: u64) -> Result<DvDecodeLim
 
 /// Loads and decodes a deletion vector with kernel's bounded decoder: `rows` is the file's
 /// physical row count (the exclusive bound on a deleted position). A stored vector's header and
-/// frame are fetched through the range scheduler first (one read when the frame starts near the
-/// file start). The decoded bitmap is then retained for the whole file scan, charged at its
+/// frame are fetched through the range scheduler first (one read when the ranges are adjacent). The decoded bitmap is then retained for the whole file scan, charged at its
 /// serialized size (the documented proxy).
 async fn load_dv(
     ctx: &mut Ctx<'_>,
@@ -526,14 +525,16 @@ async fn load_dv(
                     (bytes.slice(at(header)), bytes.slice(at(frame)))
                 }
                 None => {
-                    let mut parts = ctx
-                        .fetch(location, &[header.clone(), frame.clone()], 0)
+                    // Separate fetches keep the Parquet scheduler from coalescing a packed DV's gap.
+                    let head = ctx
+                        .fetch(location, std::slice::from_ref(header), 0)
                         .await?
-                        .into_iter();
-                    match (parts.next(), parts.next()) {
-                        (Some(head), Some(body)) => (head, body),
-                        _ => return Err(LeafError::internal("deletion vector read shape")),
-                    }
+                        .remove(0);
+                    let body = ctx
+                        .fetch(location, std::slice::from_ref(frame), head.len() as u64)
+                        .await?
+                        .remove(0);
+                    (head, body)
                 }
             };
             let (deadline, clock) = (&ctx.deadline, ctx.clock);
@@ -1130,6 +1131,7 @@ fn process_batch(
         reader.logical(decoded, &mut positions)?
     };
 
+    ctx.deadline.check(ctx.clock)?;
     let work = match &plan.filter {
         Some(pred) => {
             let mask = keep_mask(&pred.evaluate(&work)?);
@@ -1139,6 +1141,7 @@ fn process_batch(
     };
     ctx.metrics.rows_after_filter += work.num_rows() as u64;
     if let Sink::Export(_) | Sink::Stream(_) = sink {
+        ctx.deadline.check(ctx.clock)?;
         return Ok((deleted, Some(work)));
     }
     // New groups (version 2) and distinct values are checked against what the buffer budget
