@@ -17,6 +17,8 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
       WRANGLER_SEND_METRICS: 'false'
+      CC_wasm32_unknown_unknown: clang
+      AR_wasm32_unknown_unknown: llvm-ar
     defaults:
       run:
         working-directory: dist-exec
@@ -36,6 +38,8 @@ jobs:
       - run: |
           git rev-parse HEAD
           df -h .
+          sudo apt-get update
+          sudo apt-get install -y clang llvm
           clang --version
           llvm-ar --version
           rustc -Vv
