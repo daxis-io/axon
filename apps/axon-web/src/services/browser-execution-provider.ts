@@ -1,3 +1,4 @@
+import { brokeredBinding } from './brokered-delta.ts';
 import { equals } from '@bufbuild/protobuf';
 import { timestampMs } from '@bufbuild/protobuf/wkt';
 import {
@@ -104,6 +105,25 @@ export function validateBrowserExecuteInput(
   }
   if (!read.provenance?.resolverId.trim() || !read.provenance.resolutionId.trim()) {
     invalid('browser-read resolution provenance is required');
+  }
+  if (read.accessClass === BrowserAccessClass.SESSION_PROXY) {
+    const binding = brokeredBinding(read);
+    if (
+      !binding ||
+      read.descriptor ||
+      binding.requestId !== request.executionId ||
+      read.resource.connectionId !==
+        'axon-connection://brokered-delta/' + binding.identity.fullName.split('.')[0] ||
+      read.resource.providerNamespace !== 'axon.brokered-delta/v1' ||
+      read.resource.identity.case !== 'providerObjectId' ||
+      read.resource.identity.value !== binding.identity.tableId ||
+      table.name !== binding.identity.fullName.split('.')[2] ||
+      requiredTimestampMs(read.notAfter, 'private grant expiry') !==
+        binding.identity.expiresAtEpochMs ||
+      binding.identity.expiresAtEpochMs <= now
+    )
+      reject(ExecutionRejectionReason.ACCESS_DENIED, 'Private read binding is invalid or expired.');
+    return read;
   }
   if (read.descriptor?.descriptor.case !== 'snapshot') {
     reject(

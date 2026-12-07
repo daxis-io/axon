@@ -26,7 +26,7 @@ import {
   type ObjectStoreProvider,
   type SourceId,
 } from './data.ts';
-import { IconCheck, IconFolder, IconLock, IconWarn } from './icons.tsx';
+import { IconCheck, IconFolder, IconWarn } from './icons.tsx';
 import { DEFAULT_AXON_CATALOG_ALIAS, discoveryPayloadFromCatalogDiscovery } from './store.ts';
 import type { ConnectForm, ConnectResult, SchemaSelection, TestState } from './types.ts';
 import { PageRequestSchema } from '../../generated/contracts/protobuf/axon/common/v1/common_pb.ts';
@@ -65,12 +65,8 @@ const DEFAULT_FORM: ConnectForm = {
   region: '',
   endpoint: '',
   objectStorage: null,
-  uc_mode: 'databricks',
-  uc_host: '',
-  uc_bff_url: '',
-  uc_session_label: '',
-  uc_catalog: '',
-  uc_schema_filter: '',
+  uc_full_name: '',
+  uc_version: '',
   ds_mode: 'profile',
   ds_profile_name: '',
   ds_endpoint: '',
@@ -116,8 +112,10 @@ export function ConnectModal({
     if (source === 'object_store' && form.objectStorage) {
       return discoveryPayloadFromCatalogDiscovery(form.objectStorage.catalogDiscovery);
     }
+    if (source === 'unity_catalog' && form.ucDiscovery)
+      return discoveryPayloadFromCatalogDiscovery(form.ucDiscovery);
     return source ? discoveryForSource(source) : null;
-  }, [form.localCatalogDiscovery, form.objectStorage, source]);
+  }, [form.localCatalogDiscovery, form.objectStorage, form.ucDiscovery, source]);
 
   // ─── ESC closes the modal ─────────────────────────
   useEffect(() => {
@@ -145,15 +143,7 @@ export function ConnectModal({
         endpoint: 'browser-local',
       }));
     }
-    if (step === 2 && source === 'unity_catalog' && !form.uc_host) {
-      setForm((f) => ({
-        ...f,
-        uc_host: 'https://acme-prod.cloud.databricks.com',
-        uc_bff_url: '/api/uc/read-access-plan',
-        uc_session_label: 'Signed in through Axon BFF',
-      }));
-    }
-  }, [step, source, form.uri, form.uc_host]);
+  }, [step, source, form.uri]);
 
   // ─── Seed alias + selection when entering step 3 ───
   // Intentionally only fires on step transition; alias is read but not a dep
@@ -180,6 +170,28 @@ export function ConnectModal({
     setObjectStorageError(null);
     if (source === 'local' && form.localDelta && form.localCatalogDiscovery) {
       setTestState('ok');
+      return;
+    }
+    if (source === 'unity_catalog') {
+      try {
+        const { discoverBrokeredTable } = await import('../../services/brokered-delta.ts');
+        const ucDiscovery = await discoverBrokeredTable(
+          form.uc_full_name,
+          Number(form.uc_version),
+          controller.signal,
+        );
+        if (!controller.signal.aborted) {
+          setForm({ ...form, ucDiscovery });
+          setTestState('ok');
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          setObjectStorageError(
+            error instanceof Error ? error.message : 'Private Delta discovery failed.',
+          );
+          setTestState('err');
+        }
+      }
       return;
     }
     if (source === 'object_store') {
@@ -302,7 +314,9 @@ export function ConnectModal({
             ? (form.localCatalogDiscovery ?? undefined)
             : source === 'object_store'
               ? form.objectStorage?.catalogDiscovery
-              : undefined,
+              : source === 'unity_catalog'
+                ? form.ucDiscovery
+                : undefined,
       });
     }
   };
@@ -320,7 +334,7 @@ export function ConnectModal({
           : source === 'object_store'
             ? form.uri.length > 8 && (form.provider !== 'r2' || form.endpoint.trim().length > 0)
             : source === 'unity_catalog'
-              ? form.uc_host.length > 8 && form.uc_bff_url.length > 0
+              ? form.uc_full_name.length > 0 && /^\d+$/.test(form.uc_version)
               : source === 'delta_share'
                 ? form.ds_mode === 'profile'
                   ? !!form.ds_profile_name
@@ -390,7 +404,17 @@ export function ConnectModal({
             />
           )}
           {step === 2 && source === 'unity_catalog' && (
-            <ConfigUnityCatalog form={form} setForm={setForm} testState={testState} />
+            <ConfigUnityCatalog
+              form={form}
+              setForm={(next) => {
+                connectionTestController.current?.abort();
+                setTestState(null);
+                setObjectStorageError(null);
+                setForm({ ...next, ucDiscovery: undefined });
+              }}
+              testState={testState}
+              error={objectStorageError}
+            />
           )}
           {step === 2 && source === 'delta_share' && (
             <ConfigDeltaShare form={form} setForm={setForm} testState={testState} />
@@ -1156,168 +1180,41 @@ function ConfigUnityCatalog({
   form,
   setForm,
   testState,
+  error,
 }: {
   form: ConnectForm;
-  setForm: (f: ConnectForm) => void;
+  setForm: (form: ConnectForm) => void;
   testState: TestState;
+  error: string | null;
 }) {
   return (
-    <div className="cc-config-grid">
-      <div>
-        <div className="cc-field">
-          <label className="cc-label">Deployment</label>
-          <div className="cc-seg">
-            <button
-              className={form.uc_mode === 'databricks' ? 'active' : ''}
-              onClick={() => setForm({ ...form, uc_mode: 'databricks' })}
-            >
-              <span className="g" style={{ background: '#7A3CD7' }}>
-                UC
-              </span>
-              Databricks-hosted
-            </button>
-            <button
-              className={form.uc_mode === 'oss' ? 'active' : ''}
-              onClick={() => setForm({ ...form, uc_mode: 'oss' })}
-            >
-              <span className="g" style={{ background: 'var(--ink-2)' }}>
-                OSS
-              </span>
-              Open-source UC server
-            </button>
-          </div>
-        </div>
-
-        <div className="cc-field">
-          <label className="cc-label">
-            {form.uc_mode === 'databricks' ? 'Workspace URL' : 'UC server endpoint'}
-          </label>
-          <input
-            className="cc-input mono"
-            placeholder={
-              form.uc_mode === 'databricks'
-                ? 'https://acme-prod.cloud.databricks.com'
-                : 'https://uc.acme.internal/api/2.1/unity-catalog'
-            }
-            value={form.uc_host}
-            onChange={(e: ChangeEvent<HTMLInputElement>) =>
-              setForm({ ...form, uc_host: e.target.value })
-            }
-          />
-          <div className="cc-help">
-            The browser sends this as table-planning context only. UC credentials stay in the
-            authenticated service session.
-          </div>
-        </div>
-
-        <div className="cc-row-2">
-          <div className="cc-field">
-            <label className="cc-label">Read-access broker</label>
-            <input
-              className="cc-input mono"
-              placeholder="/api/uc/read-access-plan"
-              value={form.uc_bff_url}
-              onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                setForm({ ...form, uc_bff_url: e.target.value })
-              }
-            />
-            <div className="cc-help">
-              Same-origin BFF route that returns <code>ReadAccessPlan</code> responses.
-            </div>
-          </div>
-          <div className="cc-field">
-            <label className="cc-label">
-              Session
-              <span className="opt">
-                <IconLock size={9} /> · service-owned
-              </span>
-            </label>
-            <input
-              className="cc-input mono"
-              placeholder="Signed in through Axon BFF"
-              value={form.uc_session_label}
-              onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                setForm({ ...form, uc_session_label: e.target.value })
-              }
-            />
-            <div className="cc-help">No browser-owned tokens or cloud keys are accepted here.</div>
-          </div>
-        </div>
-
-        <div className="cc-row-2">
-          <div className="cc-field">
-            <label className="cc-label">
-              Scope to catalog <span className="opt">· optional</span>
-            </label>
-            <input
-              className="cc-input mono"
-              placeholder="main"
-              value={form.uc_catalog}
-              onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                setForm({ ...form, uc_catalog: e.target.value })
-              }
-            />
-            <div className="cc-help">Leave blank to list all reachable catalogs.</div>
-          </div>
-          <div className="cc-field">
-            <label className="cc-label">
-              Schema filter <span className="opt">· optional</span>
-            </label>
-            <input
-              className="cc-input mono"
-              placeholder="analytics, raw, ml_*"
-              value={form.uc_schema_filter}
-              onChange={(e: ChangeEvent<HTMLInputElement>) =>
-                setForm({ ...form, uc_schema_filter: e.target.value })
-              }
-            />
-            <div className="cc-help">Comma-separated. Glob patterns OK.</div>
-          </div>
-        </div>
-
-        <TestResult
-          state={testState}
-          okText="Read-access broker reachable · 3 schemas, 12 tables"
-          okDetail={
-            <>
-              Session-backed broker returned contract-first plans for <code>main.analytics</code>,{' '}
-              <code>main.raw</code>, and blocked <code>main.ml_models</code> before descriptor
-              handoff.
-            </>
-          }
+    <div>
+      <label className="cc-field">
+        Table name
+        <input
+          className="cc-input mono"
+          placeholder="catalog.schema.table"
+          value={form.uc_full_name}
+          onChange={(e) => setForm({ ...form, uc_full_name: e.target.value })}
         />
-      </div>
-
-      <aside className="cc-helper">
-        <h5>Governed reads</h5>
-        <p>
-          Axon consumes UC <code>ReadAccessPlan</code> responses. The service evaluates grants,
-          policy, object grants, and SQL fallback before the browser reconstructs or materializes a
-          descriptor.
-        </p>
-        <hr />
-        <h5>Permissions used</h5>
-        <ul>
-          <li>
-            <code>USE CATALOG</code> on the target catalog
-          </li>
-          <li>
-            <code>USE SCHEMA</code> on each schema
-          </li>
-          <li>
-            <code>SELECT</code> on each table you want to query
-          </li>
-          <li>
-            <code>EXTERNAL USE SCHEMA</code> for direct cloud reads
-          </li>
-        </ul>
-        <hr />
-        <h5>Storage credentials</h5>
-        <p>
-          The browser receives brokered descriptors, Delta Sharing files, structured fallback
-          states, or blocked states. It never owns UC tokens or cloud credential material.
-        </p>
-      </aside>
+      </label>
+      <label className="cc-field">
+        Snapshot version
+        <input
+          className="cc-input mono"
+          type="number"
+          min="0"
+          step="1"
+          value={form.uc_version}
+          onChange={(e) => setForm({ ...form, uc_version: e.target.value })}
+        />
+      </label>
+      <TestResult
+        state={testState}
+        okText="Opened private Delta snapshot"
+        okDetail={form.uc_full_name}
+        errDetail={error ?? 'Check the table name, version, and broker session.'}
+      />
     </div>
   );
 }

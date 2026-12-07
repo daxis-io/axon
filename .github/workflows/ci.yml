@@ -330,9 +330,9 @@ jobs:
         working-directory: apps/axon-web
         run: npm run test:page-index-v2-fixture
 
-      - name: Install Chromium for the bundle smoke and external-memory qualification
+      - name: Install browsers for the production bundle and external-memory qualification
         working-directory: apps/axon-web
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps chromium firefox webkit
 
       - name: Verify the installed preview package against this commit's browser build
         if: github.event_name == 'workflow_dispatch'

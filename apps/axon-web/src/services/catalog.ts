@@ -1,6 +1,9 @@
-import { create, fromJson, type JsonValue } from '@bufbuild/protobuf';
+import { create, equals, fromJson, type JsonValue } from '@bufbuild/protobuf';
 import { PageRequestSchema } from '../generated/contracts/protobuf/axon/common/v1/common_pb.ts';
 import {
+  CatalogNodeSchema,
+  SchemaNodeSchema,
+  TableNodeSchema,
   TableMetadataSchema,
   type TableMetadata,
 } from '../generated/contracts/protobuf/axon/catalog/v1/catalog_pb.ts';
@@ -9,6 +12,7 @@ import {
   createLocalDeltaCatalogProvider,
   createPublicObjectStorageCatalogProvider,
   discoverFlatCatalog,
+  flatCatalogProvider,
   type CatalogDiscoveryContext,
   type CatalogDiscoverySnapshot,
 } from './catalog-provider.ts';
@@ -18,6 +22,7 @@ import {
 } from './object-storage.ts';
 import type { Catalog, CatalogTable } from './types.ts';
 import { getQueryRuntimeState } from './query-runtime-state.ts';
+import { brokeredCanonicalTable } from './canonical-table-identity.ts';
 import { SAMPLE_QUERY_SOURCE, type QueryTableSource } from './query-source.ts';
 
 export async function loadCatalog(
@@ -83,7 +88,7 @@ function legacySummaryMetadataProjection(
     minReaderVersion: protocolFromLabel(source.protocol).minReaderVersion || undefined,
     minWriterVersion: protocolFromLabel(source.protocol).minWriterVersion || undefined,
     storageLocation:
-      source.kind === 'object_store_table_root'
+      source.kind !== 'local_delta'
         ? source.tableUri
         : `browser-local://delta-table/${encodeURIComponent(source.localRegistryId)}`,
   });
@@ -111,6 +116,30 @@ function providerForCatalogSource(
       tableName: source.tableName,
       metadata,
     });
+  }
+  if (source.kind === 'brokered_delta') {
+    const table = brokeredCanonicalTable(source);
+    if (
+      !metadata.table ||
+      !equals(TableNodeSchema, metadata.table, table) ||
+      metadata.storageLocation !== source.tableUri
+    )
+      throw new CatalogProviderError(
+        'invalid_request',
+        'Brokered metadata identity mismatch.',
+        correlationId,
+      );
+    const connectionId = table.resource!.connectionId;
+    const catalog = create(CatalogNodeSchema, {
+      connectionId,
+      name: source.fullName.split('.')[0],
+    });
+    const schema = create(SchemaNodeSchema, {
+      connectionId,
+      catalog: catalog.name,
+      name: source.schemaName,
+    });
+    return flatCatalogProvider({ catalog, schema, table, metadata });
   }
   return createPublicProvider(source, metadata, correlationId);
 }
