@@ -153,18 +153,32 @@ say "before: state=$before_state type=$before_type shutdown_behavior=$behavior"
 # 4. The stop-on-exit path, armed for an ATTEMPTED start (before start-instances is called).
 start_attempted=0 start_ts= stop_ts= final_state=unknown timer_armed=no alarm_created=no
 schedule_created=no bench_status=not-run
-state_now() {
-    ec2 describe-instances --instance-ids "$instance" --query 'Reservations[0].Instances[0].State.Name' 2>/dev/null || echo unknown
+# The state and its transition reason (EC2 records "User initiated (YYYY-MM-DD HH:MM:SS GMT)"
+# when an API call stops it); "unknown" when the describe fails.
+state_and_reason() {
+    ec2 describe-instances --instance-ids "$instance" \
+        --query 'Reservations[0].Instances[0].[State.Name,StateTransitionReason]' 2>/dev/null || echo unknown
+}
+# True when the transition reason's time is not older than the start attempt (30 s tolerance
+# for clock skew): the stopped state then belongs to this attempt, not to an earlier stop.
+transition_after() {
+    python3 -c '
+import calendar, re, sys, time
+m = re.search(r"\((\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) GMT\)", sys.argv[1])
+sys.exit(0 if m and calendar.timegm(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")) >= int(sys.argv[2]) - 30 else 1)
+' "$1" "$2"
 }
 write_receipt() {
     python3 - "$1" "$2" "$(mask "$instance")" "$region" "$before_type" "$owner_clean" "$cap" \
         "$before_state" "$behavior" "$timer" "$timer_armed" "$alarm_created" "$schedule_created" \
-        "$bench_status" "${start_ts:-0}" "${stop_ts:-0}" "$rate" "$final_state" "$3" <<'PY'
+        "$bench_status" "${start_ts:-0}" "${stop_ts:-}" "$rate" "$final_state" "$3" "${observed_ts:-0}" <<'PY'
 import json, sys
 (path, status, instance, region, itype, owner, cap, before_state, behavior, timer, armed, alarm,
- schedule, bench, start, stop, rate, final, rc) = sys.argv[1:]
-start, stop, rate = int(start), int(stop), float(rate)
-billed = max(60, max(0, stop - start)) / 3600
+ schedule, bench, start, stop, rate, final, rc, observed) = sys.argv[1:]
+start, rate, observed = int(start), float(rate), int(observed)
+# Unconfirmed: the stop time and the cost stay open (null), never estimated.
+stop = int(stop) if stop else None
+billed = max(60, max(0, stop - start)) / 3600 if stop is not None else None
 json.dump({
     "schema": "axon-aws-baseline-receipt-v1",
     "status": status,
@@ -180,8 +194,9 @@ json.dump({
     "benchmark": bench,
     "start_unix": start,
     "stop_unix": stop,
-    "billed_hours_estimate": round(billed, 4),
-    "cost_estimate_usd": round(billed * rate, 4),
+    "observed_unix": observed,
+    "billed_hours_estimate": round(billed, 4) if billed is not None else None,
+    "cost_estimate_usd": round(billed * rate, 4) if billed is not None else None,
     "hourly_usd": rate,
     "final_state": final,
     "exit_code": int(rc),
@@ -191,23 +206,41 @@ PY
 }
 stop_now() {
     local rc=$?
-    trap - EXIT INT TERM
+    # Reconciliation is never interrupted: repeated INT/TERM are ignored from here on.
+    trap '' INT TERM
+    trap - EXIT
     exec 1>&8 2>&9
     set +e
     [[ $bench_status == running ]] && bench_status=interrupted
     if [[ $start_attempted == 1 ]]; then
         say "stopping the instance (exit code $rc)"
         # The start's response may have been lost: reconcile and stop whatever state it is in.
+        # A stop is confirmed only when attributable to this attempt: a SUCCESSFUL stop request,
+        # a successful wait, then a describe reading `stopped` whose transition time is not
+        # older than the start attempt. Every exit status is checked; anything else is ambiguous.
+        confirmed=no observed_ts=
         for attempt in 1 2 3; do
-            ec2 stop-instances --instance-ids "$instance" >/dev/null
-            ec2 wait instance-stopped --instance-ids "$instance"
-            final_state=$(state_now)
-            [[ "$final_state" == stopped ]] && break
-            say "not stopped yet (state $final_state, attempt $attempt)"
+            if ! ec2 stop-instances --instance-ids "$instance" \
+                --query 'StoppingInstances[0].[PreviousState.Name,CurrentState.Name]' >/dev/null; then
+                say "stop request failed (attempt $attempt)"
+                sleep 2
+                continue
+            fi
+            if ! ec2 wait instance-stopped --instance-ids "$instance"; then
+                say "waiting for stopped failed (attempt $attempt)"
+            fi
+            observed_ts=$(date -u +%s)
+            read -r final_state reason <<<"$(state_and_reason)"
+            if [[ "$final_state" == stopped ]] && transition_after "$reason" "$start_ts"; then
+                confirmed=yes
+                break
+            fi
+            say "not confirmed stopped (state $final_state, attempt $attempt)"
         done
-        stop_ts=$(date -u +%s)
-        say "instance state: $final_state"
-        if [[ "$final_state" == stopped ]]; then
+        [[ -n "$observed_ts" ]] || observed_ts=$(date -u +%s)
+        say "instance state: $final_state (confirmed: $confirmed)"
+        if [[ $confirmed == yes ]]; then
+            stop_ts=$observed_ts
             # 5. Cleanup and the completion receipt, only after the confirmed stop.
             if [[ $alarm_created != no ]]; then
                 aws --region "$region" cloudwatch delete-alarms --alarm-names "$alarm" && alarm_created=deleted
@@ -222,7 +255,8 @@ stop_now() {
             fi
         else
             rc=6
-            echo "!!!!!!!! FAILURE: instance $(mask "$instance") NOT confirmed stopped (state $final_state)." >&2
+            stop_ts=
+            echo "!!!!!!!! FAILURE: instance $(mask "$instance") NOT confirmed stopped by this run (state $final_state)." >&2
             echo "!!!!!!!! The alarm${role:+ and schedule} stay in place as the backstop; stop it by hand." >&2
             write_receipt "${receipt%.json}.FAILURE.json" "FAILURE: not confirmed stopped" "$rc" >&2
         fi

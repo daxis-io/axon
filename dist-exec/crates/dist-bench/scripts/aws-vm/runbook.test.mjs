@@ -18,6 +18,10 @@ const ACCOUNT = "123456789012";
 //   STUB_START=lost   start-instances starts the instance, then the CLI fails (lost response)
 //   STUB_TIMER=ok|empty|far|missing   the timer read-back (a real deadline, `USEC=`, +5 h, none)
 //   STUB_FINAL=stopped|stopping       what the instance reaches after stop-instances
+//   STUB_STOP=fail                    every stop-instances request fails
+//   STUB_DESCRIBE=stopped             describe-instances always reads stopped (a stale view)
+//   STUB_STALE=1                      the stopped state's transition time predates the run
+//   STUB_WAIT_SLEEP=N                 wait instance-stopped takes N seconds
 const STUB = `#!/usr/bin/env bash
 echo "$*" >> "$STUB_LOG"
 args="$*"
@@ -26,14 +30,27 @@ case "$args" in
   *"ec2 describe-instances"*)
     if [[ "$args" == *InstanceType* ]]; then
       printf '%s\t%s\t%s\n' "\${STUB_STATE:-stopped}" m7i.2xlarge "\${STUB_PROFILE:-arn:aws:iam::123456789012:instance-profile/baseline}"
-    elif [[ -f "$STUB_LOG.stopped" ]]; then echo "\${STUB_FINAL:-stopped}"
-    elif [[ -f "$STUB_LOG.started" ]]; then echo running
-    else echo "\${STUB_STATE:-stopped}"; fi ;;
+    else
+      if [[ -n "\${STUB_DESCRIBE:-}" ]]; then state=$STUB_DESCRIBE
+      elif [[ -f "$STUB_LOG.stopped" ]]; then state=\${STUB_FINAL:-stopped}
+      elif [[ -f "$STUB_LOG.started" ]]; then state=running
+      else state=\${STUB_STATE:-stopped}; fi
+      if [[ "$args" == *StateTransitionReason* ]]; then
+        when=$(date -u '+%Y-%m-%d %H:%M:%S')
+        [[ -n "\${STUB_STALE:-}" || -n "\${STUB_DESCRIBE:-}" ]] && when="2020-01-01 00:00:00"
+        printf '%s\tUser initiated (%s GMT)\n' "$state" "$when"
+      else echo "$state"; fi
+    fi ;;
   *start-instances*)
     touch "$STUB_LOG.started"
     if [[ "\${STUB_START:-ok}" == lost ]]; then echo "Connection reset by peer" >&2; exit 255; fi ;;
-  *stop-instances*) [[ -f "$STUB_LOG.started" ]] && touch "$STUB_LOG.stopped" ;;
-  *"wait instance-stopped"*) [[ "\${STUB_FINAL:-stopped}" == stopped ]] || exit 255 ;;
+  *stop-instances*)
+    [[ "\${STUB_STOP:-ok}" == fail ]] && { echo "An error occurred (RequestLimitExceeded)" >&2; exit 255; }
+    [[ -f "$STUB_LOG.started" ]] && touch "$STUB_LOG.stopped"
+    printf 'running\tstopping\n' ;;
+  *"wait instance-stopped"*)
+    [[ -n "\${STUB_WAIT_SLEEP:-}" ]] && sleep "$STUB_WAIT_SLEEP"
+    [[ "\${STUB_FINAL:-stopped}" == stopped ]] || exit 255 ;;
   *"wait instance-"*) ;;
   *describe-instance-information*) echo Online ;;
   *send-command*)
@@ -268,4 +285,45 @@ test("Ctrl-C (SIGINT to the script alone) during the benchmark stops the instanc
   const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
   assert.equal(receipt.final_state, "stopped");
   assert.equal(receipt.benchmark, "interrupted");
+});
+
+test("a failed stop request with a stale stopped view is a FAILURE, never a stopped receipt", () => {
+  for (const extra of [{ STUB_STOP: "fail", STUB_DESCRIBE: "stopped" }, { STUB_STALE: "1" }]) {
+    const box = sandbox();
+    const r = run(box, GUARDED(box), { STUB_TIMER: "missing", ...extra });
+    assert.equal(r.code, 6, `${JSON.stringify(extra)}: ${r.text}`);
+    assert.ok(!existsSync(box.receipt), "no completion receipt");
+    const failure = JSON.parse(readFileSync(box.receipt.replace(/\.json$/, ".FAILURE.json"), "utf8"));
+    assert.match(failure.status, /^FAILURE/);
+    // The observation is recorded; the stop time and the cost stay open.
+    assert.ok(failure.observed_unix > 0);
+    assert.equal(failure.stop_unix, null);
+    assert.equal(failure.cost_estimate_usd, null);
+    assert.equal(failure.billed_hours_estimate, null);
+    assert.match(r.text, /NOT confirmed stopped by this run/);
+  }
+});
+
+test("a second TERM during reconciliation never interrupts it", async () => {
+  const box = sandbox();
+  const child = spawn("bash", [script, ...GUARDED(box)], {
+    env: env(box, { STUB_BENCH: "InProgress", STUB_WAIT_SLEEP: "3" }),
+  });
+  let text = "";
+  child.stdout.on("data", (d) => { text += d; });
+  child.stderr.on("data", (d) => { text += d; });
+  for (let i = 0; i < 300 && !existsSync(`${box.log}.bench`); i++) await new Promise((r) => setTimeout(r, 50));
+  child.kill("SIGTERM");
+  // While the stop is being reconciled (the wait takes 3 s), TERM again, twice.
+  for (let i = 0; i < 100 && !text.includes("stopping the instance"); i++) await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 300));
+  child.kill("SIGTERM");
+  await new Promise((r) => setTimeout(r, 300));
+  child.kill("SIGINT");
+  const code = await new Promise((resolve) => child.on("exit", (c) => resolve(c)));
+  assert.equal(code, 143, text);
+  const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
+  assert.equal(receipt.final_state, "stopped");
+  assert.match(receipt.status, /stopped after a failure \(exit 143\)/);
+  assert.ok(receipt.stop_unix > 0 && receipt.observed_unix > 0);
 });
