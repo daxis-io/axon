@@ -249,7 +249,9 @@ fn to_log_file(
     let lost = transform
         .as_ref()
         .is_some_and(axon_scan_task::kernel_json::has_non_finite_floats);
-    if lost != !non_finite_partitions.is_empty() {
+    // A lost literal without a listed column, or a listed column without a lost literal.
+    let listed = !non_finite_partitions.is_empty();
+    if lost != listed {
         return Err(PlanError::UnsupportedFeature {
             feature: "non-finite float literal".to_string(),
             reason: format!(
