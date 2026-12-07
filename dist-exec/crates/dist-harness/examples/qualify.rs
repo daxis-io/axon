@@ -67,7 +67,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let batches: Vec<RecordBatch> = scan
         .execute(engine)?
         .map(|data| {
-            ArrowEngineData::try_from_engine_data(data?).map(|data| RecordBatch::from(*data))
+            Ok::<_, delta_kernel::Error>(RecordBatch::from(
+                *ArrowEngineData::try_from_engine_data(data?)?,
+            ))
         })
         .collect::<Result<_, _>>()?;
     let context = SessionContext::new();

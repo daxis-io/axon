@@ -80,6 +80,9 @@ fn compile(p: &Predicate) -> Result<Pred> {
             BinaryPredicateOp::Distinct => {
                 Pred::Cmp(CmpOp::Distinct, operand(left)?, operand(right)?)
             }
+            BinaryPredicateOp::MapHasKey => {
+                return Err(LeafError::unsupported(format!("residual predicate {p}")))
+            }
             BinaryPredicateOp::In => match right.as_ref() {
                 Expression::Literal(Scalar::Array(list)) => {
                     let elems = list.array_elements().to_vec();
@@ -110,7 +113,13 @@ fn compile(p: &Predicate) -> Result<Pred> {
                 JunctionPredicateOp::Or => Pred::Or(preds),
             }
         }
-        Predicate::Opaque(_) | Predicate::Unknown(_) => {
+        Predicate::Opaque(_)
+        | Predicate::Unknown(_)
+        | Predicate::MumblingBitmapContains(_)
+        | Predicate::Unary(UnaryPredicate {
+            op: UnaryPredicateOp::HasUriScheme,
+            ..
+        }) => {
             return Err(LeafError::unsupported(format!("residual predicate {p}")))
         }
     })
