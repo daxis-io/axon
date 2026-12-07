@@ -245,6 +245,11 @@ fn logical_sources(
     // Per transform output column: the type of a literal kernel's JSON lost to NaN or infinity.
     let mut lost = Vec::new();
     let mut sources = match &file.transform {
+        None | Some(serde_json::Value::Null) if !file.non_finite_partitions.is_empty() => {
+            return Err(LeafError::invalid(
+                "non_finite_partitions requires a transform with lost partition literals",
+            ));
+        }
         None | Some(serde_json::Value::Null) => logical
             .fields()
             .map(|lf| {
@@ -293,7 +298,6 @@ fn logical_sources(
             logical.num_fields()
         )));
     }
-    // Always, so a task that lists a column with no lost literal (or has no transform) fails.
     restore_non_finite_partitions(&mut sources, &lost, file, logical, mode)?;
     for (src, lf) in sources.iter().zip(logical.fields()) {
         if let Source::Literal(s) = src {
@@ -342,28 +346,31 @@ fn surviving_lost_literals(
         }
         Ok(())
     }
+    // Serde decodes kernel patch structs from objects or sequences in declaration order.
+    fn patch_field<'a>(body: &'a Value, name: &str, index: usize) -> Option<&'a Value> {
+        body.get(name).or_else(|| body.get(index))
+    }
     let list = |v: Option<&Value>| -> Vec<Value> {
         v.and_then(Value::as_array).cloned().unwrap_or_default()
     };
     let mut out = Vec::new();
     if let Some(patch) = json.get("StructPatch") {
-        for expr in list(patch.get("prepended_fields")) {
+        for expr in list(patch_field(patch, "prepended_fields", 2)) {
             visit(&expr, &mut out)?;
         }
         for pf in physical.fields() {
-            let fp = patch
-                .get("field_patches")
+            let fp = patch_field(patch, "field_patches", 1)
                 .and_then(|patches| patches.get(pf.name().as_str()));
-            if fp.is_none_or(|fp| fp.get("keep_input") == Some(&Value::Bool(true))) {
+            if fp.is_none_or(|fp| patch_field(fp, "keep_input", 0) == Some(&Value::Bool(true))) {
                 out.push(None);
             }
             if let Some(fp) = fp {
-                for expr in list(fp.get("insertions")) {
+                for expr in list(patch_field(fp, "insertions", 1)) {
                     visit(&expr, &mut out)?;
                 }
             }
         }
-        for expr in list(patch.get("appended_fields")) {
+        for expr in list(patch_field(patch, "appended_fields", 3)) {
             visit(&expr, &mut out)?;
         }
     } else if let Some(fields) = json.get("Struct").and_then(|s| s.get(0)) {
