@@ -47,7 +47,8 @@ case "$args" in
       elif [[ -f "$STUB_LOG.started" ]]; then state=running
       else state=\${STUB_STATE:-stopped}; fi
       if [[ "$args" == *StateTransitionReason* ]]; then
-        when=$(date -u '+%Y-%m-%d %H:%M:%S')
+        when="2020-01-01 00:00:00"
+        [[ -f "$STUB_LOG.stopped" ]] && when=$(cat "$STUB_LOG.stopped")
         [[ -n "\${STUB_RECENT_STALE:-}" ]] && when=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(seconds=10)).strftime("%Y-%m-%d %H:%M:%S"))')
         [[ -n "\${STUB_STALE:-}" || -n "\${STUB_DESCRIBE:-}" ]] && when="2020-01-01 00:00:00"
         printf '%s\tUser initiated (%s GMT)\n' "$state" "$when"
@@ -58,8 +59,9 @@ case "$args" in
     if [[ "\${STUB_START:-ok}" == lost ]]; then echo "Connection reset by peer" >&2; exit 255; fi ;;
   *stop-instances*)
     [[ "\${STUB_STOP:-ok}" == fail ]] && { echo "An error occurred (RequestLimitExceeded)" >&2; exit 255; }
-    [[ -f "$STUB_LOG.started" ]] && touch "$STUB_LOG.stopped"
+    # EC2 records the transition when it happens. Later describe calls return that same time.
     sleep 1
+    [[ -f "$STUB_LOG.started" ]] && date -u '+%Y-%m-%d %H:%M:%S' > "$STUB_LOG.stopped"
     printf '%s\n' "\${STUB_STOP_STATES:-running stopping}" ;;
   *"wait instance-stopped"*)
     [[ -n "\${STUB_WAIT_SLEEP:-}" ]] && sleep "$STUB_WAIT_SLEEP"
