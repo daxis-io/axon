@@ -123,16 +123,18 @@ order, each confirmed or the script refuses to go on:
    `AXON_BASELINE_INSTANCE_IDS` holding the pre-existing baseline instance ids (masked in all
    output and the receipt) and `--bucket-allowlist` covering the config's `fixtures_bucket`;
    region us-east-2 only; a real `benchmark_command`.
-2. **Before start**: `InstanceInitiatedShutdownBehavior` is `stop` (never `terminate`); the
-   instance is `stopped`, of the configured type, with an instance profile (SSM); the
-   before-state is recorded.
+2. **Before start**, STS must return the exact account in `AWS_ACCOUNT_ID`. EC2 must find the
+   allowlisted instance with the tag `Purpose=temporary-native-baseline`. The runbook checks
+   that shutdown behavior is `stop`, state is `stopped`, the type matches configuration and an
+   instance profile is attached for SSM. It records the before-state.
 3. **Stop on any exit**: the trap is armed for an *attempted* start, before `start-instances` is
    called; any exit after it (success, error, `SIGINT`/`SIGTERM` to the script, a start whose
    response the CLI lost) stops the instance (up to three times), waits for `stopped`, reconciles
    the state with `describe-instances` and prints it. A stop is **confirmed only when attributable
-   to this attempt**: a successful stop request, then a describe reading `stopped` whose
-   transition time (`StateTransitionReason`) is not older than the start attempt (30 s skew
-   tolerance); every stop and wait exit status is checked. Reconciliation ignores further
+   to this attempt**. The stop request must report `running` to `stopping` or `stopped`,
+   the stopped waiter must succeed, and a final describe must report `stopped`. Its transition
+   time must be later than both the before-state transition and the start attempt, and at or
+   before the final observation. Reconciliation ignores further
    `SIGINT`/`SIGTERM`. Every wait runs in the script's own shell, so a signal is handled within
    one 2-second poll.
 4. **On-instance hard timer**, immediately after start: `sudo shutdown -h +N` through SSM Run
@@ -148,11 +150,13 @@ order, each confirmed or the script refuses to go on:
 6. **Cleanup and receipt**, only after the confirmed stop: the alarm (and schedule) are deleted
    and a receipt (`axon-aws-baseline-receipt-v1`, `status` `completed` or `stopped after a
    failure`) records the before-state, start/stop timestamps, the billed hours estimate and its
-   cost at $0.4032/h, the safeties, the final state and when it was observed (`observed_unix`). If
-   `stopped` is never confirmed (a failed stop request, a stale `stopped` view) there is **no**
-   completion receipt: the alarm and schedule stay in place, a loud message and a
-   `<receipt>.FAILURE.json` name the unconfirmed state with the stop time and the cost left open
-   (`null`), and the exit code is 6.
+   cost at $0.4032/h, the safeties, the final state and when it was observed (`observed_unix`).
+   The runbook syncs the receipt, atomically replaces the destination, and syncs its directory
+   before reporting success. A receipt-write failure after an otherwise successful run exits 8.
+   An unconfirmed stop exits 6 and requires a manual stop. The warning and `<receipt>.FAILURE.json`
+   report which timer, alarm and schedule this run installed. `no` means installation was never
+   attempted, and `unconfirmed` means it was attempted without confirmation. Any installed
+   switches remain in place. Stop time and cost stay open (`null`).
 
 The benchmark itself runs on the VM (`benchmark_command`), which sources read-only R2 S3
 credentials scoped to `axon-dist-bench-fixtures` from a root-only env file on the VM

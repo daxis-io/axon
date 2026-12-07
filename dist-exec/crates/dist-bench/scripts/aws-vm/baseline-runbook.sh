@@ -8,7 +8,8 @@
 #      the timer's worst case fits, a named stop owner, AWS_ACCOUNT_ID from the environment, an
 #      explicit instance-id allowlist (AXON_BASELINE_INSTANCE_IDS, pre-existing baseline instances
 #      only) and a bucket allowlist (--bucket-allowlist) covering the fixtures bucket the VM reads.
-#   1. Before start: the instance's InstanceInitiatedShutdownBehavior is `stop` (never
+#   1. Before start: STS confirms AWS_ACCOUNT_ID, EC2 confirms Purpose=temporary-native-baseline,
+#      and the instance's InstanceInitiatedShutdownBehavior is `stop` (never
 #      `terminate`), it is `stopped`, of the configured type, with an instance profile (for SSM);
 #      the before-state is recorded.
 #   4. The stop-on-exit trap is armed for an ATTEMPTED start before `start-instances` is called:
@@ -24,8 +25,8 @@
 #      EventBridge Scheduler one-time stop at start + N + 15 minutes. Both are verified.
 #   5. Only after the CONFIRMED stop: the alarm (and schedule) are deleted and a completion
 #      receipt is written (start/stop timestamps, billed-hours estimate at the configured $/h, the
-#      stopped state). An unconfirmed stop writes no completion receipt: it leaves the alarm and
-#      schedule in place, writes a FAILURE receipt (<receipt>.FAILURE.json), and exits 6.
+#      stopped state). Success requires a durable receipt. On an unconfirmed stop, report which
+#      backstops this run installed, retain them, write <receipt>.FAILURE.json and exit 6.
 #
 # The VM reads the fixtures with read-only R2 S3 credentials scoped to axon-dist-bench-fixtures,
 # kept on the VM in a root-only env file (`r2_env_file` in the config); this script never sees
@@ -148,14 +149,21 @@ ec2() { ec2_value "$@" | mask_provider; }
 say "hosted guard passed: account=<AWS_ACCOUNT_ID> instance=$instance spend_cap_usd=$cap stop_owner=$owner_clean timer=${timer}m"
 
 # 1. Before start.
+if ! caller_account=$(aws_value --region "$region" --output text sts get-caller-identity --query Account) ||
+    [[ "$caller_account" != "$account" ]]; then
+    say "refusing: could not verify the caller account against AWS_ACCOUNT_ID"
+    exit 4
+fi
 behavior=$(ec2_value describe-instance-attribute --instance-id "$instance" --attribute instanceInitiatedShutdownBehavior --query 'InstanceInitiatedShutdownBehavior.Value')
 if [[ "$behavior" != stop ]]; then
     say "refusing: InstanceInitiatedShutdownBehavior is '$behavior', not 'stop' (an on-instance shutdown could terminate it)"
     exit 4
 fi
 before=$(ec2_value describe-instances --instance-ids "$instance" \
+    --filters 'Name=tag:Purpose,Values=temporary-native-baseline' \
     --query 'Reservations[0].Instances[0].[State.Name,InstanceType,IamInstanceProfile.Arn,StateTransitionReason]')
 [[ "$before" != *$'\n'* ]] || { say "refusing: ambiguous pre-start observation"; exit 4; }
+[[ -n "$before" && "$before" != None ]] || { say "refusing: no allowlisted instance with Purpose=temporary-native-baseline"; exit 4; }
 read -r before_state before_type before_profile before_reason <<<"$before"
 say "before: state=$before_state type=$before_type shutdown_behavior=$behavior"
 [[ "$before_state" == stopped ]] || { say "refusing: the instance is '$before_state', not 'stopped' (in use?)"; exit 4; }
@@ -185,14 +193,15 @@ write_receipt() {
         "$before_state" "$behavior" "$timer" "$timer_armed" "$alarm_created" "$schedule_created" \
         "$bench_status" "${start_ts:-0}" "${stop_ts:-}" "$rate" "$final_state" "$3" "${observed_ts:-0}" \
         "$before_transition" "${previous:-}" "${current:-}" "${waiter_ok:-}" "${transition:-}" <<'PY'
-import json, sys
+import json, os, sys, tempfile
+from pathlib import Path
 (path, status, instance, region, itype, owner, cap, before_state, behavior, timer, armed, alarm,
  schedule, bench, start, stop, rate, final, rc, observed, before_at, previous, current, waiter, transition) = sys.argv[1:]
 start, rate, observed = int(start), float(rate), int(observed)
 # Unconfirmed: the stop time and the cost stay open (null), never estimated.
 stop = int(stop) if stop else None
 billed = max(60, max(0, stop - start)) / 3600 if stop is not None else None
-json.dump({
+record = {
     "schema": "axon-aws-baseline-receipt-v1",
     "status": status,
     "instance": instance,
@@ -216,7 +225,25 @@ json.dump({
     "hourly_usd": rate,
     "final_state": final,
     "exit_code": int(rc),
-}, open(path, "w"), indent=2)
+}
+target = Path(path).resolve()
+if target.exists() and not target.is_file():
+    sys.exit("receipt destination must be a regular file")
+staged = tempfile.NamedTemporaryFile(mode="w", dir=target.parent, delete=False)
+try:
+    with staged:
+        json.dump(record, staged, indent=2)
+        staged.flush()
+        os.fsync(staged.fileno())
+    os.replace(staged.name, target)
+except BaseException:
+    os.unlink(staged.name)
+    raise
+directory = os.open(target.parent, os.O_RDONLY)
+try:
+    os.fsync(directory)
+finally:
+    os.close(directory)
 print("receipt:", path)
 PY
 }
@@ -279,17 +306,19 @@ stop_now() {
             if [[ $schedule_created != no ]]; then
                 aws --region "$region" scheduler delete-schedule --name "$schedule" && schedule_created=deleted
             fi
-            if [[ $rc == 0 ]]; then
-                write_receipt "$receipt" completed "$rc"
-            else
-                write_receipt "$receipt" "stopped after a failure (exit $rc)" "$rc"
+            local status=completed
+            [[ $rc == 0 ]] || status="stopped after a failure (exit $rc)"
+            if ! write_receipt "$receipt" "$status" "$rc"; then
+                say "FAILURE: stop confirmed, but completion receipt could not be persisted" >&2
+                [[ $rc != 0 ]] || rc=8
             fi
         else
             rc=6
             stop_ts=
             echo "!!!!!!!! FAILURE: instance $(mask "$instance") NOT confirmed stopped by this run (state $final_state)." | mask_provider >&2
-            echo "!!!!!!!! The alarm${role:+ and schedule} stay in place as the backstop; stop it by hand." >&2
-            write_receipt "${receipt%.json}.FAILURE.json" "FAILURE: not confirmed stopped" "$rc" >&2
+            echo "!!!!!!!! Backstops installed by this run: timer=$timer_armed, alarm=$alarm_created, schedule=$schedule_created. Stop it by hand." >&2
+            write_receipt "${receipt%.json}.FAILURE.json" "FAILURE: not confirmed stopped" "$rc" >&2 ||
+                say "FAILURE: failure receipt could not be persisted" >&2
         fi
     fi
     exit "$rc"
@@ -331,6 +360,7 @@ wait_command() {
         --instance-id "$instance" --query 'StandardOutputContent' || true)
 }
 armed_at=$(date -u +%s)
+timer_armed=unconfirmed
 cmd=$(run_on_instance "sudo shutdown -h +$timer && cat /run/systemd/shutdown/scheduled")
 wait_command "$cmd" 60
 # The read-back must name a power-off and a deadline (USEC=, microseconds since the epoch) within
@@ -355,21 +385,21 @@ say "on-instance timer armed: shutdown -h +$timer"
 # 3. The off-instance switch: a CloudWatch alarm with the EC2 stop action (and, with an
 #    execution role, a one-time EventBridge Scheduler stop).
 stop_arn="arn:aws:automate:$region:ec2:stop"
-alarm_created=attempted
+alarm_created=unconfirmed
 aws --region "$region" cloudwatch put-metric-alarm --alarm-name "$alarm" \
     --alarm-description "axon baseline: stop the instance when idle (owner: $owner_clean)" \
     --namespace AWS/EC2 --metric-name CPUUtilization --dimensions "Name=InstanceId,Value=$instance" \
     --statistic Average --period "$period" --evaluation-periods "$periods" --threshold "$threshold" \
     --comparison-operator LessThanThreshold --treat-missing-data notBreaching \
     --alarm-actions "$stop_arn"
-alarm_created=yes
 actions=$(aws_value --region "$region" --output text cloudwatch describe-alarms --alarm-names "$alarm" \
     --query 'MetricAlarms[0].[ActionsEnabled,AlarmActions[0]]')
-[[ "$actions" == "True"*"$stop_arn"* ]] || { say "refusing: the idle-stop alarm could not be confirmed"; exit 5; }
+[[ "$actions" == "True"$'\t'"$stop_arn" ]] || { say "refusing: the idle-stop alarm could not be confirmed"; exit 5; }
+alarm_created=yes
 say "off-instance switch: CloudWatch alarm (EC2 stop action, CPU < $threshold% for $periods × ${period}s)"
 if [[ -n "$role" && "$role" != *"<"* ]]; then
-    schedule_created=attempted
     at=$(python3 -c 'import datetime,sys; t=datetime.datetime.fromtimestamp(int(sys.argv[1])+60*(int(sys.argv[2])+15), datetime.timezone.utc); print(t.strftime("%Y-%m-%dT%H:%M:%S"))' "$start_ts" "$timer")
+    schedule_created=unconfirmed
     aws --region "$region" scheduler create-schedule --name "$schedule" --schedule-expression "at($at)" \
         --schedule-expression-timezone UTC --flexible-time-window Mode=OFF --action-after-completion DELETE \
         --target "{\"Arn\":\"arn:aws:scheduler:::aws-sdk:ec2:stopInstances\",\"RoleArn\":\"$role\",\"Input\":\"{\\\"InstanceIds\\\":[\\\"$instance\\\"]}\"}" >/dev/null
