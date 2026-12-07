@@ -979,73 +979,107 @@ async fn stats_or_dv_contradicting_the_footer_fail_closed() {
 }
 
 /// `stats.numRecords` is read from the logged stats: kernel 0.30.1 parses it as `u64` and turns a
-/// failure into "no stats", so a present but invalid count used to plan as if absent. A negative,
-/// fractional or non-numeric count, or stats that are not a JSON object, are a corrupt log; a
-/// file with a deletion vector must carry the count (Delta protocol); without a DV an absent count
-/// is still accepted.
+/// failure into "no stats", so a present but invalid count used to plan as if absent. A present
+/// count that is negative, fractional or not a number, or stats that are not a well-formed JSON
+/// object, are a corrupt log. An absent count is accepted with or without a deletion vector (a
+/// checkpoint written without stats drops it), and only `numRecords` is read: unknown statistics
+/// are skipped unconverted, so an extension field such as `1e400` does not fail the plan.
 #[tokio::test(flavor = "multi_thread")]
-async fn num_records_must_be_a_count_and_present_with_a_deletion_vector() {
+async fn num_records_is_validated_when_present_and_optional_when_absent() {
     // SMALL_FILE holds 10 rows; an inline DV that the planner does not decode.
     let dv = || {
         json!({"storageType": "i", "pathOrInlineDv": "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
             "sizeInBytes": 40, "cardinality": 2})
     };
-    let cases: [(&str, Option<&str>, bool, Option<&str>); 13] = [
-        ("count-ok", Some(r#"{"numRecords":10}"#), false, None),
-        ("count-ok-dv", Some(r#"{"numRecords":10}"#), true, None),
-        ("absent-no-dv", None, false, None),
-        ("no-count-no-dv", Some(r#"{"minValues":{}}"#), false, None),
+    /// `(name, stats, with a DV, the planned count or the InvalidLog reason)`.
+    type Case<'a> = (&'a str, Option<&'a str>, bool, Result<Option<u64>, &'a str>);
+    let cases: Vec<Case> = vec![
+        (
+            "count-ok",
+            Some(r#"{"numRecords":10}"#),
+            false,
+            Ok(Some(10)),
+        ),
+        (
+            "count-ok-dv",
+            Some(r#"{"numRecords":10}"#),
+            true,
+            Ok(Some(10)),
+        ),
+        ("absent-no-dv", None, false, Ok(None)),
+        (
+            "no-count-no-dv",
+            Some(r#"{"minValues":{}}"#),
+            false,
+            Ok(None),
+        ),
         (
             "null-count-no-dv",
             Some(r#"{"numRecords":null}"#),
             false,
-            None,
+            Ok(None),
+        ),
+        // An absent count with a deletion vector falls back to the footer's rows.
+        ("absent-dv", None, true, Ok(None)),
+        ("no-count-dv", Some(r#"{"minValues":{}}"#), true, Ok(None)),
+        (
+            "null-count-dv",
+            Some(r#"{"numRecords":null}"#),
+            true,
+            Ok(None),
+        ),
+        // Unknown statistics are never interpreted (kernel skips them the same way).
+        (
+            "extension-1e400",
+            Some(r#"{"numRecords":10,"futureStat":1e400}"#),
+            true,
+            Ok(Some(10)),
+        ),
+        (
+            "extension-nested",
+            Some(r#"{"numRecords":10,"minValues":{"a":{"b":[1,{"c":-1e400}]}},"x":[2e-400]}"#),
+            false,
+            Ok(Some(10)),
+        ),
+        (
+            "extension-huge-integer",
+            Some(r#"{"maxValues":{"id":123456789012345678901234567890},"numRecords":10}"#),
+            true,
+            Ok(Some(10)),
         ),
         (
             "negative",
             Some(r#"{"numRecords":-1}"#),
             false,
-            Some("not a non-negative integer"),
+            Err("not a non-negative integer"),
         ),
         (
             "negative-dv",
             Some(r#"{"numRecords":-1}"#),
             true,
-            Some("not a non-negative integer"),
+            Err("not a non-negative integer"),
         ),
         (
             "fraction",
             Some(r#"{"numRecords":10.5}"#),
             false,
-            Some("not a non-negative integer"),
+            Err("not a non-negative integer"),
         ),
         (
             "string",
             Some(r#"{"numRecords":"10"}"#),
             false,
-            Some("is not a number"),
+            Err("is not a number"),
         ),
         (
             "not-json",
             Some("{numRecords"),
             false,
-            Some("not a JSON object"),
+            Err("not a well-formed stats object"),
         ),
-        ("absent-dv", None, true, Some("must carry stats.numRecords")),
-        (
-            "no-count-dv",
-            Some(r#"{"minValues":{}}"#),
-            true,
-            Some("must carry stats.numRecords"),
-        ),
-        (
-            "null-count-dv",
-            Some(r#"{"numRecords":null}"#),
-            true,
-            Some("must carry stats.numRecords"),
-        ),
+        ("array", Some("[10]"), true, Err("not a JSON object")),
     ];
-    for (name, stats, with_dv, refused) in cases {
+    for (name, stats, with_dv, expected) in cases {
         let table = format!("num-records-{name}");
         let mut actions = protocol_and_metadata(&table);
         actions.push(add_action(
@@ -1056,21 +1090,16 @@ async fn num_records_must_be_a_count_and_present_with_a_deletion_vector() {
         ));
         let dir = temp_table(&table, &[SMALL_FILE], &actions);
         let result = plan_scan(dir.to_str().unwrap(), request(&["id"])).await;
-        match (refused, &result) {
-            (None, Ok(plan)) => {
+        match (expected, &result) {
+            (Ok(count), Ok(plan)) => {
                 let task = plan.tasks[0].task.v1();
-                assert_eq!(
-                    task.files[0].num_records,
-                    stats.and_then(
-                        |s| serde_json::from_str::<Value>(s).unwrap()["numRecords"].as_u64()
-                    ),
-                    "{name}"
-                );
+                assert_eq!(task.files[0].num_records, count, "{name}");
+                assert_eq!(task.files[0].deletion_vector.is_some(), with_dv, "{name}");
             }
-            (Some(why), Err(PlanError::InvalidLog(message))) => {
+            (Err(why), Err(PlanError::InvalidLog(message))) => {
                 assert!(message.contains(why), "{name}: {message}")
             }
-            _ => panic!("{name}: expected {refused:?}, got {result:?}"),
+            (expected, _) => panic!("{name}: expected {expected:?}, got {result:?}"),
         }
     }
 }

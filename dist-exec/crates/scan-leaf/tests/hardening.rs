@@ -87,6 +87,7 @@ fn hand_task(
             deletion_vector: None,
             transform: None,
             row_groups,
+            non_finite_partitions: Vec::new(),
         }],
         projection: projection.iter().map(|s| s.to_string()).collect(),
         residual_filter: None,

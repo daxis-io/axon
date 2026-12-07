@@ -694,6 +694,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-orders-revenue"
+version = "0.1.0"
+dependencies = [
+ "arrow-array",
+ "axon-dist-harness",
+ "axon-front-door",
+ "axon-leaf-client",
+ "axon-native-executor",
+ "axon-object-commit",
+ "axon-scan-leaf",
+ "axon-scan-task",
+ "axum",
+ "chrono",
+ "delta_kernel",
+ "delta_kernel_default_engine",
+ "object_store",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "axon-reduce-task"
 version = "0.1.0"
 dependencies = [

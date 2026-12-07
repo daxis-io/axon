@@ -29,7 +29,7 @@ use delta_kernel::expressions::{
 };
 use delta_kernel::scan::state::transform_to_logical_with_handler;
 use delta_kernel::schema::{
-    DataType, MetadataColumnSpec, PrimitiveType, SchemaRef as KernelSchemaRef, StructType,
+    DataType, MetadataColumnSpec, SchemaRef as KernelSchemaRef, StructType,
 };
 
 use crate::agg::{AggPlan, Semantics};
@@ -348,26 +348,20 @@ fn transform(
     logical: &StructType,
     mode: &ColumnMappingModeV1,
 ) -> Result<Expression> {
-    match &file.transform {
-        None | Some(serde_json::Value::Null) => fallback_transform(file, physical, logical, mode),
-        Some(json) => {
-            let mut json = json.clone();
-            // Non-finite literals arrive as `{"Float": null}`; each becomes a marker literal at its
-            // own position (see `kernel_json`), restored below from its own column's raw value.
-            let non_finite = axon_scan_task::kernel_json::mark_non_finite_floats(&mut json);
-            let expr: Expression = axon_scan_task::kernel_json::from_value(&json).map_err(|e| {
-                LeafError::invalid(format!("transform is not a kernel expression: {e}"))
-            })?;
-            // Kernel's scan transforms build the logical struct; any other top-level shape is not
-            // a transform this leaf has qualified.
-            if !matches!(expr, Expression::StructPatch(_) | Expression::Struct(..)) {
-                return Err(LeafError::unsupported(format!("transform {expr}")));
-            }
-            check_literals(&expr)?;
-            // Always: a marker the leaf did not create (one sent in the task) must fail too.
-            restore_non_finite_partition_literals(expr, non_finite, file, physical, logical, mode)
+    let Some(json) = file.transform.as_ref().filter(|json| !json.is_null()) else {
+        if !file.non_finite_partitions.is_empty() {
+            return Err(LeafError::invalid(
+                "non_finite_partitions requires a transform",
+            ));
         }
-    }
+        return fallback_transform(file, physical, logical, mode);
+    };
+    let mut decodable = json.clone();
+    axon_scan_task::kernel_json::null_non_finite_floats(&mut decodable);
+    let mut expr: Expression = axon_scan_task::kernel_json::from_value(&decodable)
+        .map_err(|e| LeafError::invalid(format!("transform is not a kernel expression: {e}")))?;
+    restore_non_finite_partition_literals(&mut expr, json, file, physical, logical, mode)?;
+    Ok(expr)
 }
 
 /// For tasks without a transform: every logical field is the physical column of its physical
@@ -442,141 +436,135 @@ fn fallback_transform(
     Ok(Expression::StructPatch(patch))
 }
 
-/// The float type of a non-finite marker literal (`axon_scan_task::kernel_json::NON_FINITE_MARKER`).
-fn non_finite_marker(scalar: &Scalar) -> Option<PrimitiveType> {
-    let Scalar::Null(DataType::Struct(marker)) = scalar else {
-        return None;
-    };
-    let mut fields = marker.fields();
-    let field = fields.next()?;
-    if fields.next().is_some() || field.name() != axon_scan_task::kernel_json::NON_FINITE_MARKER {
-        return None;
-    }
-    match field.data_type() {
-        DataType::Primitive(p @ (PrimitiveType::Float | PrimitiveType::Double)) => Some(p.clone()),
-        _ => None,
-    }
-}
-
-/// Restores the `count` non-finite literals that kernel's serde JSON wrote as `null`, each at the
-/// position `mark_non_finite_floats` marked. Kernel builds a partition column's literal by parsing
-/// that column's raw partition value (`parse_scalar`, which [`parse_partition_value`] also uses),
-/// so each marker must be one of the transform's top-level outputs, in the position of a float or
-/// double logical column of the marker's type, and that column's **own** raw value must parse as
-/// NaN or ±infinity; the marker then becomes that value. Anything else (a marker nested in another
-/// expression, another type, a finite or null raw value, a marker the leaf did not create) is
-/// `InvalidTask`. Genuine null literals are never touched.
-///
-/// The output position of a top-level `StructPatch` entry is where kernel's evaluator emits it:
-/// prepended fields, then each physical field in order (the field itself unless its patch drops
-/// it, then the patch's insertions), then appended fields. A top-level `Struct` emits its fields
-/// in order. This walk only locates markers; kernel evaluates the transform.
+/// Pair each emitted kernel expression with its original wire literal before kernel evaluates
+/// it. A genuine typed null and a lost float become indistinguishable after deserialization.
+/// Serde accepts struct fields by name or by position, including in old task envelopes.
 fn restore_non_finite_partition_literals(
-    expr: Expression,
-    count: usize,
+    expr: &mut Expression,
+    json: &serde_json::Value,
     file: &FileTaskV1,
     physical: &StructType,
     logical: &StructType,
     mode: &ColumnMappingModeV1,
-) -> Result<Expression> {
-    let mut resolved = 0;
-    let mut restore = |e: &ExpressionRef, position: usize| -> Result<ExpressionRef> {
-        let Expression::Literal(scalar) = e.as_ref() else {
-            return Ok(e.clone());
-        };
-        let Some(marker_type) = non_finite_marker(scalar) else {
-            return Ok(e.clone());
-        };
-        let lf = logical.field_at_index(position).ok_or_else(|| {
-            LeafError::invalid(format!(
-                "transform carries a non-finite literal at output {position}, past the logical \
-                 schema"
-            ))
-        })?;
-        let lost = |why: &str| {
-            LeafError::invalid(format!(
-                "transform carries a non-finite literal for column {}, but {why}",
-                lf.name()
-            ))
-        };
-        if *lf.data_type() != DataType::Primitive(marker_type) {
-            return Err(lost("the column's type differs"));
-        }
-        let Some(raw) = file.partition_values.get(&physical_name(lf, mode)) else {
-            return Err(lost("it is not a partition column"));
-        };
-        let parsed = parse_partition_value(raw.as_deref(), lf.data_type())?;
-        if !(matches!(parsed, Scalar::Float(v) if !v.is_finite())
-            || matches!(parsed, Scalar::Double(v) if !v.is_finite()))
-        {
-            return Err(lost(&format!(
-                "its raw partition value {raw:?} is not NaN or infinite"
-            )));
-        }
-        resolved += 1;
-        Ok(Arc::new(Expression::Literal(parsed)))
-    };
-    let expr = match expr {
-        Expression::StructPatch(mut patch) if patch.input_path.is_none() => {
-            let mut position = 0;
-            let mut each = |list: &mut Vec<ExpressionRef>, position: &mut usize| -> Result<()> {
-                for e in list.iter_mut() {
-                    *e = restore(e, *position)?;
-                    *position += 1;
+) -> Result<()> {
+    use axon_scan_task::kernel_json::{has_non_finite_floats, lost_float};
+    use serde_json::Value;
+    fn member<'a>(value: &'a Value, name: &str, index: usize) -> &'a Value {
+        value.get(name).unwrap_or(&value[index])
+    }
+    let mut restored = BTreeSet::new();
+    let mut visit = |fields: &mut [ExpressionRef], raw: &Value, pos: &mut usize| -> Result<()> {
+        for (index, field) in fields.iter_mut().enumerate() {
+            let wire = raw
+                .get(index)
+                .ok_or_else(|| LeafError::invalid("missing transform expression"))?;
+            let lf = logical
+                .field_at_index(*pos)
+                .ok_or_else(|| LeafError::invalid("transform exceeds logical schema"))?;
+            *pos += 1;
+            if let Some(ty) = wire.get("Literal").and_then(lost_float) {
+                let name = physical_name(lf, mode);
+                let lost_type = if ty == "float" {
+                    DataType::FLOAT
+                } else {
+                    DataType::DOUBLE
+                };
+                if !file.non_finite_partitions.contains(&name) || *lf.data_type() != lost_type {
+                    return Err(LeafError::invalid(format!("lost {ty} literal for column {name} disagrees with non_finite_partitions or logical schema")));
                 }
-                Ok(())
-            };
-            each(&mut patch.prepended_fields, &mut position)?;
+                let value = file.partition_values.get(&name).and_then(Option::as_deref);
+                let scalar = parse_partition_value(value, lf.data_type()).map_err(|e| {
+                    LeafError::invalid(format!("partition {name} does not parse: {}", e.message))
+                })?;
+                if !(matches!(scalar, Scalar::Float(v) if !v.is_finite())
+                    || matches!(scalar, Scalar::Double(v) if !v.is_finite()))
+                    || !restored.insert(name.clone())
+                {
+                    return Err(LeafError::invalid(format!("lost literal for column {name} requires its own non-finite partition value")));
+                }
+                *field = Arc::new(Expression::Literal(scalar));
+            } else if has_non_finite_floats(wire) {
+                return Err(LeafError::invalid(
+                    "non-finite literal inside a nested transform expression",
+                ));
+            }
+            check_field(field, lf.data_type())?;
+        }
+        Ok(())
+    };
+    let mut pos = 0;
+    match expr {
+        Expression::Struct(fields, None) => visit(fields, &json["Struct"][0], &mut pos)?,
+        Expression::StructPatch(patch) if patch.input_path.is_none() => {
+            let raw = &json["StructPatch"];
+            visit(
+                &mut patch.prepended_fields,
+                member(raw, "prepended_fields", 2),
+                &mut pos,
+            )?;
             for pf in physical.fields() {
-                match patch.field_patches.get_mut(pf.name().as_str()) {
-                    None => position += 1,
-                    Some(fp) => {
-                        if fp.keep_input {
-                            position += 1;
-                        }
-                        each(&mut fp.insertions, &mut position)?;
-                    }
+                if let Some(fp) = patch.field_patches.get_mut(pf.name()) {
+                    pos += usize::from(fp.keep_input);
+                    let raw_field = &member(raw, "field_patches", 1)[pf.name().as_str()];
+                    visit(
+                        &mut fp.insertions,
+                        member(raw_field, "insertions", 1),
+                        &mut pos,
+                    )?;
+                } else {
+                    pos += 1;
                 }
             }
-            each(&mut patch.appended_fields, &mut position)?;
-            Expression::StructPatch(patch)
+            visit(
+                &mut patch.appended_fields,
+                member(raw, "appended_fields", 3),
+                &mut pos,
+            )?;
         }
-        Expression::Struct(fields, None) => Expression::Struct(
-            fields
-                .iter()
-                .enumerate()
-                .map(|(i, e)| restore(e, i))
-                .collect::<Result<_>>()?,
-            None,
-        ),
-        other => other,
-    };
-    if resolved != count {
-        return Err(LeafError::invalid(format!(
-            "transform carries {resolved} non-finite markers at top-level partition positions, \
-             {count} non-finite literals"
-        )));
+        other => return Err(LeafError::unsupported(format!("transform {other}"))),
     }
-    Ok(expr)
+    if pos != logical.num_fields() || restored.len() != file.non_finite_partitions.len() {
+        return Err(LeafError::invalid(
+            "transform outputs disagree with logical schema or non_finite_partitions",
+        ));
+    }
+    Ok(())
 }
 
-/// Checks every literal of a transform's struct shapes ([`crate::schema::check_literal`]).
-fn check_literals(e: &Expression) -> Result<()> {
-    match e {
+/// Admit the scan transform subset for which reconstruction charges allocations. Kernel checks
+/// the column references and evaluates the expression on a zero-row batch before any I/O.
+fn check_field(expr: &Expression, expected: &DataType) -> Result<()> {
+    match expr {
+        Expression::Literal(s) if s.data_type() != *expected => Err(LeafError::invalid(format!(
+            "transform literal has type {:?}, expected {expected:?}",
+            s.data_type()
+        ))),
+        Expression::Literal(Scalar::Null(t)) if !matches!(t, DataType::Primitive(_)) => Err(
+            LeafError::invalid("non-primitive null literal in transform"),
+        ),
+        Expression::Literal(Scalar::Struct(_) | Scalar::Array(_) | Scalar::Map(_)) => {
+            Err(LeafError::unsupported("nested literal in transform"))
+        }
         Expression::Literal(s) => crate::schema::check_literal(s),
-        Expression::Struct(fields, _) => fields.iter().try_for_each(|f| check_literals(f)),
-        Expression::StructPatch(patch) => patch
-            .prepended_fields
-            .iter()
-            .chain(patch.appended_fields.iter())
-            .chain(
-                patch
-                    .field_patches
-                    .values()
-                    .flat_map(|fp| fp.insertions.iter()),
-            )
-            .try_for_each(|f| check_literals(f)),
-        _ => Ok(()),
+        Expression::Column(c) if c.path().is_empty() => {
+            Err(LeafError::invalid("empty transform column"))
+        }
+        Expression::Column(c) if c.path().len() == 1 => Ok(()),
+        Expression::Struct(fields, None) => {
+            let DataType::Struct(s) = expected else {
+                return Err(LeafError::invalid("expected a struct transform output"));
+            };
+            if fields.len() != s.num_fields() {
+                return Err(LeafError::invalid("struct transform field count"));
+            }
+            fields
+                .iter()
+                .zip(s.fields())
+                .try_for_each(|(e, f)| check_field(e, f.data_type()))
+        }
+        other => Err(LeafError::unsupported(format!(
+            "transform expression {other}"
+        ))),
     }
 }
 
@@ -654,65 +642,20 @@ mod tests {
                 "appended_fields": [{"Literal": literal}],
             }})),
             row_groups: vec![],
+            non_finite_partitions: vec![],
         };
         (file, logical)
     }
 
-    /// The literal at the transform's last appended position.
-    fn appended(expr: &Expression) -> Scalar {
-        let Expression::StructPatch(patch) = expr else {
-            panic!("{expr:?}")
-        };
-        match patch.appended_fields.last().map(|e| e.as_ref()) {
-            Some(Expression::Literal(s)) => s.clone(),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    fn partition_literal(literal: serde_json::Value, raw: Option<&str>) -> Result<Scalar> {
-        let (file, logical) = partitioned_file(literal, raw);
-        transform(&file, &physical(), &logical, &ColumnMappingModeV1::None).map(|e| appended(&e))
-    }
-
-    /// Kernel's serde JSON writes a NaN or infinite partition literal as `{"Double": null}`; the
-    /// leaf restores it from the raw partition value kernel parsed it from.
-    #[test]
-    fn non_finite_partition_literals_are_restored_from_the_raw_value() {
-        for (raw, expected) in [
-            ("NaN", f64::NAN),
-            ("Infinity", f64::INFINITY),
-            ("-Infinity", f64::NEG_INFINITY),
-        ] {
-            match partition_literal(json!({"Double": null}), Some(raw)).unwrap() {
-                Scalar::Double(v) => assert_eq!(v.to_bits(), expected.to_bits(), "{raw}"),
-                other => panic!("{raw}: {other:?}"),
-            }
-        }
-        // A genuine null partition stays null; a finite literal is untouched.
-        assert_eq!(
-            partition_literal(json!({"Null": "double"}), None).unwrap(),
-            Scalar::Null(DataType::DOUBLE)
-        );
-        assert_eq!(
-            partition_literal(json!({"Double": 1.5}), Some("1.5")).unwrap(),
-            Scalar::Double(1.5)
-        );
-        // A lost literal whose raw value is finite, or null, disagrees with kernel: fail closed.
-        for raw in [Some("1.5"), None] {
-            let e = partition_literal(json!({"Double": null}), raw).unwrap_err();
-            assert_eq!(
-                e.kind,
-                axon_scan_task::LeafErrorKindV1::InvalidTask,
-                "{raw:?}"
-            );
-        }
-    }
-
-    /// Two double partition columns `pa` and `pb`, whose literals kernel's transform appends.
-    fn two_partitions(
-        literals: [serde_json::Value; 2],
+    /// A file of `physical()` (`a`, `b`) partitioned by doubles `pa` and `pb`, whose transform
+    /// is a StructPatch with `field_patches` and `appended_fields`, raw partition values `raw`, and
+    /// `listed` as its `non_finite_partitions`.
+    fn partitioned(
+        field_patches: serde_json::Value,
+        appended: Vec<serde_json::Value>,
         raw: [Option<&str>; 2],
-    ) -> Result<(Scalar, Scalar)> {
+        listed: &[&str],
+    ) -> Result<Vec<ExpressionRef>> {
         let logical: StructType = serde_json::from_value(json!({"type": "struct", "fields": [
             {"name": "a", "type": "long", "nullable": true, "metadata": {}},
             {"name": "b", "type": "long", "nullable": true, "metadata": {}},
@@ -720,97 +663,212 @@ mod tests {
             {"name": "pb", "type": "double", "nullable": true, "metadata": {}},
         ]}))
         .unwrap();
-        let (mut file, _) = partitioned_file(json!({"Double": 0.0}), None);
-        file.partition_values = [
-            ("pa".to_string(), raw[0].map(str::to_string)),
-            ("pb".to_string(), raw[1].map(str::to_string)),
-        ]
-        .into();
-        let [la, lb] = literals;
-        file.transform = Some(json!({"StructPatch": {
-            "input_path": null,
-            "field_patches": {},
-            "prepended_fields": [],
-            "appended_fields": [{"Literal": la}, {"Literal": lb}],
-        }}));
-        let expr = transform(&file, &physical(), &logical, &ColumnMappingModeV1::None)?;
-        let Expression::StructPatch(patch) = &expr else {
-            panic!("{expr:?}")
+        let file = FileTaskV1 {
+            path: "f.parquet".into(),
+            size: 1,
+            modification_time: 0,
+            num_records: None,
+            partition_values: [
+                ("pa".to_string(), raw[0].map(str::to_string)),
+                ("pb".to_string(), raw[1].map(str::to_string)),
+            ]
+            .into(),
+            deletion_vector: None,
+            transform: Some(json!({"StructPatch": {
+                "input_path": null,
+                "field_patches": field_patches,
+                "prepended_fields": [],
+                "appended_fields": appended,
+            }})),
+            row_groups: vec![],
+            non_finite_partitions: listed.iter().map(|s| s.to_string()).collect(),
         };
-        let lit = |i: usize| match patch.appended_fields[i].as_ref() {
-            Expression::Literal(s) => s.clone(),
-            other => panic!("{other:?}"),
-        };
-        Ok((lit(0), lit(1)))
+        match super::transform(&file, &physical(), &logical, &ColumnMappingModeV1::None)? {
+            Expression::StructPatch(p) => Ok(p.appended_fields),
+            _ => unreachable!(),
+        }
     }
 
-    /// A lost non-finite literal is restored only from its own column's raw value: `pa` lost its
-    /// literal but its raw value is 1.5, while `pb` is a genuine null whose raw value is NaN.
-    /// Matching by count alone restored `pb` instead and accepted the task.
+    fn lit(scalar: serde_json::Value) -> serde_json::Value {
+        json!({ "Literal": scalar })
+    }
+
+    fn invalid(result: Result<Vec<ExpressionRef>>) -> String {
+        let e = result.unwrap_err();
+        assert_eq!(
+            e.kind,
+            axon_scan_task::LeafErrorKindV1::InvalidTask,
+            "{}",
+            e.message
+        );
+        e.message
+    }
+
+    /// Kernel's JSON writes a NaN or infinite partition literal as `{"Double": null}`; the leaf
+    /// restores exactly the columns the task lists, each from its own raw value.
+    #[test]
+    fn listed_non_finite_partition_literals_are_restored_from_their_raw_values() {
+        for (raw, expected) in [
+            ("NaN", f64::NAN),
+            ("Infinity", f64::INFINITY),
+            ("-Infinity", f64::NEG_INFINITY),
+        ] {
+            let sources = partitioned(
+                json!({}),
+                vec![lit(json!({"Double": null})), lit(json!({"Null": "double"}))],
+                [Some(raw), None],
+                &["pa"],
+            )
+            .unwrap();
+            match sources[0].as_ref() {
+                Expression::Literal(Scalar::Double(v)) => {
+                    assert_eq!(v.to_bits(), expected.to_bits(), "{raw}")
+                }
+                other => panic!("{raw}: {other:?}"),
+            }
+            assert_eq!(
+                *sources[1],
+                Expression::Literal(Scalar::Null(DataType::DOUBLE))
+            );
+        }
+        // Nothing lost, nothing listed: finite literals and genuine nulls pass through.
+        let sources = partitioned(
+            json!({}),
+            vec![lit(json!({"Double": 1.5})), lit(json!({"Null": "double"}))],
+            [Some("1.5"), None],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(*sources[0], Expression::Literal(Scalar::Double(1.5)));
+    }
+
+    /// A lost literal is restored only from its own column: `pa` lost its literal but its raw
+    /// value is 1.5, while `pb` is a genuine null whose raw value is NaN.
     #[test]
     fn a_non_finite_literal_is_restored_only_from_its_own_column() {
-        let e = two_partitions(
-            [json!({"Double": null}), json!({"Null": "double"})],
-            [Some("1.5"), Some("NaN")],
-        )
-        .unwrap_err();
-        assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::InvalidTask);
-        assert!(e.message.contains("column pa"), "{}", e.message);
-
-        // The consistent pair: pa's lost NaN from its raw NaN, pb's genuine null.
-        let (pa, pb) = two_partitions(
-            [json!({"Double": null}), json!({"Null": "double"})],
-            [Some("NaN"), None],
-        )
-        .unwrap();
-        assert!(matches!(pa, Scalar::Double(v) if v.is_nan()));
-        assert_eq!(pb, Scalar::Null(DataType::DOUBLE));
-
-        // A marker sent in the task (not created by the leaf), or on a non-partition column.
-        let marker = json!({"Null": {"type": "struct", "fields": [{
-            "name": axon_scan_task::kernel_json::NON_FINITE_MARKER,
-            "type": "double", "nullable": true, "metadata": {}}]}});
-        let e =
-            two_partitions([marker, json!({"Null": "double"})], [Some("NaN"), None]).unwrap_err();
-        assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::InvalidTask);
-        let (mut file, logical) = partitioned_file(json!({"Double": null}), Some("NaN"));
-        file.partition_values.clear();
-        let e = transform(&file, &physical(), &logical, &ColumnMappingModeV1::None).unwrap_err();
-        assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::InvalidTask);
+        let appended = || vec![lit(json!({"Double": null})), lit(json!({"Null": "double"}))];
+        for listed in [&["pa"][..], &["pb"], &["pa", "pb"], &[]] {
+            let message = invalid(partitioned(
+                json!({}),
+                appended(),
+                [Some("1.5"), Some("NaN")],
+                listed,
+            ));
+            assert!(
+                message.contains("pa") || message.contains("pb"),
+                "{listed:?}: {message}"
+            );
+        }
     }
 
-    /// Markers are located where kernel's evaluator emits them: after a kept field's own
-    /// position, in the position of a dropped field, and nowhere nested.
+    /// Provenance is the task's explicit list and the transform's emitted positions, never JSON
+    /// content: a literal lost inside an optional patch for a column the file lacks is not
+    /// emitted, so it grants no allowance, and a caller-supplied marker-shaped literal on
+    /// another NaN column is refused, listed or not.
     #[test]
-    fn markers_are_located_at_kernels_output_positions() {
+    fn forged_markers_and_absent_optional_patches_grant_no_allowance() {
+        let ghost_loss = json!({"ghost": {
+            "keep_input": true, "insertions": [lit(json!({"Double": null}))], "optional": true
+        }});
+        let marker = lit(json!({"Null": {"type": "struct", "fields": [{
+            "name": "__axon_non_finite_float_literal__", "type": "double",
+            "nullable": true, "metadata": {}}]}}));
+        for listed in [&[][..], &["pa"]] {
+            invalid(partitioned(
+                ghost_loss.clone(),
+                vec![marker.clone(), lit(json!({"Null": "double"}))],
+                [Some("NaN"), None],
+                listed,
+            ));
+        }
+        // The absent optional patch's loss alone grants nothing: a listed column whose emitted
+        // literal is a genuine null is refused.
+        invalid(partitioned(
+            ghost_loss.clone(),
+            vec![
+                lit(json!({"Null": "double"})),
+                lit(json!({"Null": "double"})),
+            ],
+            [Some("NaN"), None],
+            &["pa"],
+        ));
+        // And it requires nothing: the same transform with an emitted, listed loss reads.
+        let sources = partitioned(
+            ghost_loss,
+            vec![lit(json!({"Double": null})), lit(json!({"Null": "double"}))],
+            [Some("NaN"), None],
+            &["pa"],
+        )
+        .unwrap();
+        assert!(matches!(*sources[0], Expression::Literal(Scalar::Double(v)) if v.is_nan()));
+        // A loss nested inside an emitted expression is refused.
+        invalid(partitioned(
+            json!({}),
+            vec![
+                json!({"Struct": [[lit(json!({"Double": null}))], null]}),
+                lit(json!({"Null": "double"})),
+            ],
+            [Some("NaN"), None],
+            &["pa"],
+        ));
+    }
+
+    /// A top-level `Expression::Struct` transform, serialized by kernel itself, is walked in the
+    /// same positions as `transform_sources`, lost literal included.
+    #[test]
+    fn struct_transforms_are_walked_like_their_sources() {
+        let transform = Expression::struct_from([
+            Expression::column(["a"]),
+            Expression::column(["b"]),
+            Expression::literal(Scalar::Double(f64::NAN)),
+            Expression::literal(Scalar::Null(DataType::DOUBLE)),
+        ]);
+        let json = serde_json::to_value(&transform).unwrap();
+        assert_eq!(
+            json["Struct"][0][2],
+            json!({"Literal": {"Double": null}}),
+            "{json}"
+        );
         let logical: StructType = serde_json::from_value(json!({"type": "struct", "fields": [
             {"name": "a", "type": "long", "nullable": true, "metadata": {}},
-            {"name": "p", "type": "double", "nullable": true, "metadata": {}},
             {"name": "b", "type": "long", "nullable": true, "metadata": {}},
+            {"name": "pa", "type": "double", "nullable": true, "metadata": {}},
+            {"name": "pb", "type": "double", "nullable": true, "metadata": {}},
         ]}))
         .unwrap();
-        let (mut file, _) = partitioned_file(json!({"Double": 0.0}), Some("NaN"));
-        file.transform = Some(json!({"StructPatch": {
-            "input_path": null,
-            "field_patches": {"a": {"keep_input": true, "insertions": [{"Literal": {"Double": null}}],
-                "optional": false}},
-            "prepended_fields": [],
-            "appended_fields": [],
-        }}));
-        let expr = transform(&file, &physical(), &logical, &ColumnMappingModeV1::None).unwrap();
-        let Expression::StructPatch(patch) = &expr else {
+        let file = FileTaskV1 {
+            path: "f.parquet".into(),
+            size: 1,
+            modification_time: 0,
+            num_records: None,
+            partition_values: [
+                ("pa".to_string(), Some("NaN".to_string())),
+                ("pb".to_string(), None),
+            ]
+            .into(),
+            deletion_vector: None,
+            transform: Some(json),
+            row_groups: vec![],
+            non_finite_partitions: vec!["pa".into()],
+        };
+        let Expression::Struct(sources, None) =
+            super::transform(&file, &physical(), &logical, &ColumnMappingModeV1::None).unwrap()
+        else {
             panic!()
         };
-        assert!(matches!(
-            patch.field_patches["a"].insertions[0].as_ref(),
-            Expression::Literal(Scalar::Double(v)) if v.is_nan()
+        assert!(matches!(*sources[2], Expression::Literal(Scalar::Double(v)) if v.is_nan()));
+    }
+
+    /// A listed column whose raw value does not parse is an invalid task, not a corrupt file.
+    #[test]
+    fn an_unparseable_raw_value_for_a_lost_literal_is_an_invalid_task() {
+        let message = invalid(partitioned(
+            json!({}),
+            vec![lit(json!({"Double": null})), lit(json!({"Null": "double"}))],
+            [Some("abc"), None],
+            &["pa"],
         ));
-        // The same literal nested in a struct is refused.
-        file.transform = Some(json!({"Struct": [[{"Column": {"path": ["a"]}},
-            {"Struct": [[{"Literal": {"Double": null}}], null]}, {"Column": {"path": ["b"]}}],
-            null]}));
-        let e = transform(&file, &physical(), &logical, &ColumnMappingModeV1::None).unwrap_err();
-        assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::InvalidTask);
+        assert!(message.contains("does not parse"), "{message}");
     }
 
     #[test]

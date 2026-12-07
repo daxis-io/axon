@@ -1,0 +1,28 @@
+[package]
+name = "axon-orders-revenue"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+axon-front-door = { path = "../front-door" }
+axon-native-executor = { path = "../native-executor" }
+axon-scan-task = { path = "../scan-task" }
+axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
+axon-object-commit = { path = "../object-commit" }
+axon-dist-harness = { path = "../dist-harness" }
+axon-leaf-client = { path = "../leaf-client" }
+arrow-array.workspace = true
+object_store.workspace = true
+delta_kernel.workspace = true
+delta_kernel_default_engine.workspace = true
+tokio = { workspace = true, features = ["full"] }
+serde.workspace = true
+serde_json.workspace = true
+uuid = { workspace = true, features = ["v4"] }
+chrono = "0.4"
+axum = "0.8"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"

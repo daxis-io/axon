@@ -153,6 +153,7 @@ fn exchange_task() -> TaskEnvelopeV3 {
                 first_row_index: 0,
                 num_rows: 10,
             }],
+            non_finite_partitions: Vec::new(),
         }],
         projection: vec!["customer".into(), "region".into(), "amount".into()],
         residual_filter: None,

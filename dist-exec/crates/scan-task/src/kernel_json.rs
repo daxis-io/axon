@@ -17,10 +17,11 @@
 //!
 //! Non-finite floats are lossy in kernel's serde JSON itself: serde_json writes NaN and ±infinity
 //! as `null`, so a `Float` or `Double` literal becomes `{"Float": null}`, which kernel cannot read
-//! back. [`has_non_finite_floats`] detects that shape and [`mark_non_finite_floats`] replaces each
-//! such literal with a typed null of a reserved marker type ([`NON_FINITE_MARKER`]) that kernel
-//! reads back, so a consumer can find every lost value at its own position and restore it from
-//! another source (a leaf restores partition values from that column's raw partition value).
+//! back. [`has_non_finite_floats`] and [`lost_float`] detect that shape, and
+//! [`null_non_finite_floats`] turns it into a typed null kernel can decode. The shape says nothing
+//! about which column a lost value belongs to: the coordinator lists those columns explicitly in
+//! `FileTaskV1::non_finite_partitions`, and a leaf restores only them, each from its own raw
+//! partition value.
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{Map, Value};
 
@@ -51,8 +52,10 @@ pub fn from_value<T: DeserializeOwned>(value: &Value) -> Result<T, serde_json::E
 /// The `(variant, null type)` of kernel's floating-point scalars.
 const FLOAT_SCALARS: [(&str, &str); 2] = [("Float", "float"), ("Double", "double")];
 
-/// The null type of a `{"Float": null}` / `{"Double": null}` object (a non-finite literal).
-fn lost_float(map: &Map<String, Value>) -> Option<&'static str> {
+/// The type (`"float"` or `"double"`) of a `{"Float": null}` / `{"Double": null}` scalar: a
+/// literal kernel's JSON lost to NaN or infinity.
+pub fn lost_float(value: &Value) -> Option<&'static str> {
+    let map = value.as_object()?;
     FLOAT_SCALARS
         .into_iter()
         .find(|(key, _)| map.len() == 1 && map.get(*key) == Some(&Value::Null))
@@ -62,31 +65,25 @@ fn lost_float(map: &Map<String, Value>) -> Option<&'static str> {
 /// Whether `value` holds a non-finite `Float` / `Double` literal (serialized as `null`).
 pub fn has_non_finite_floats(value: &Value) -> bool {
     match value {
-        Value::Object(map) => lost_float(map).is_some() || map.values().any(has_non_finite_floats),
+        Value::Object(map) => {
+            lost_float(value).is_some() || map.values().any(has_non_finite_floats)
+        }
         Value::Array(items) => items.iter().any(has_non_finite_floats),
         _ => false,
     }
 }
 
-/// The only field name of the struct type that marks a lost non-finite literal; the field's type
-/// (`float` or `double`) is the literal's type. Kernel never emits a null literal of this type.
-pub const NON_FINITE_MARKER: &str = "__axon_non_finite_float_literal__";
-
-/// Replaces every non-finite `Float` / `Double` literal (`{"Float": null}`) with a null literal
-/// of the marker type `struct<NON_FINITE_MARKER: float>` (or `double`), and returns how many it
-/// replaced. Unlike a plain typed null, the marker cannot be confused with a genuine null literal.
-pub fn mark_non_finite_floats(value: &mut Value) -> usize {
+/// Replaces every lost non-finite literal (`{"Float": null}`) with a typed null
+/// (`{"Null": "float"}`) so kernel can decode the expression, and returns how many it replaced.
+/// Provenance is the caller's: the replacement is indistinguishable from a genuine null.
+pub fn null_non_finite_floats(value: &mut Value) -> usize {
+    if let Some(ty) = lost_float(value) {
+        *value = serde_json::json!({ "Null": ty });
+        return 1;
+    }
     match value {
-        Value::Object(map) => {
-            if let Some(ty) = lost_float(map) {
-                *value = serde_json::json!({"Null": {"type": "struct", "fields": [
-                    {"name": NON_FINITE_MARKER, "type": ty, "nullable": true, "metadata": {}}
-                ]}});
-                return 1;
-            }
-            map.values_mut().map(mark_non_finite_floats).sum()
-        }
-        Value::Array(items) => items.iter_mut().map(mark_non_finite_floats).sum(),
+        Value::Object(map) => map.values_mut().map(null_non_finite_floats).sum(),
+        Value::Array(items) => items.iter_mut().map(null_non_finite_floats).sum(),
         _ => 0,
     }
 }
@@ -276,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_floats_are_detected_and_marked() {
+    fn non_finite_floats_are_detected_and_nulled() {
         #[derive(Serialize)]
         enum Float {
             Float(f32),
@@ -293,15 +290,10 @@ mod tests {
             json!([{"Float": null}, {"Double": null}, {"Double": 1.5}])
         );
         assert!(has_non_finite_floats(&value));
-        assert_eq!(mark_non_finite_floats(&mut value), 2);
-        let marker = |ty: &str| {
-            json!({"Null": {"type": "struct", "fields": [
-                {"name": NON_FINITE_MARKER, "type": ty, "nullable": true, "metadata": {}}
-            ]}})
-        };
+        assert_eq!(null_non_finite_floats(&mut value), 2);
         assert_eq!(
             value,
-            json!([marker("float"), marker("double"), {"Double": 1.5}])
+            json!([{"Null": "float"}, {"Null": "double"}, {"Double": 1.5}])
         );
         assert!(!has_non_finite_floats(&value));
         // A struct field or map key named "Float" holding a null is not a literal.
