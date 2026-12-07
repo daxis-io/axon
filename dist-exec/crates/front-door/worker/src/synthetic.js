@@ -4,15 +4,20 @@ import { authorized, COORDINATOR_HEADER, MAX_QUERY_BYTES, readLimited, refuse } 
 export function syntheticDoor(door, gate) {
   return {async fetch(request, env) {
     const url = new URL(request.url);
-    if (url.pathname.startsWith("/native/") || url.pathname === "/healthz") return door.fetch(request, env);
+    if (url.pathname === "/healthz" || url.pathname === "/native/healthz") return door.fetch(request, env);
+    const expiry = Number(env.SYNTHETIC_EXPIRES_AT_MS);
+    if (!Number.isSafeInteger(expiry) || expiry <= Date.now() || expiry - Date.now() > 86400000)
+      return refuse(503, "hosted_not_authorized");
+    if (url.pathname.startsWith("/native/")) return gate(env) || door.fetch(request, env);
     if (!authorized(request, env.COORDINATOR_SECRET, COORDINATOR_HEADER)) return refuse(401, "unauthorized");
     const refused = gate(env);
     if (refused) return refused;
     const route = /^\/synthetic\/v1\/([a-f0-9]{64})\/([a-f0-9]{64})\/queries$/.exec(url.pathname);
     if (!route || request.method !== "POST") return refuse(404, "not_found");
     const [, snapshot, manifest] = route;
-    const expected = snapshot + "=" + env.TABLE_URI_PREFIX + "synthetic-orders-v1/" + manifest + "/" + snapshot + "/";
-    if (!/^[a-f0-9]{64}$/.test(env.SYNTHETIC_PROFILE_SHA256 ?? "") ||
+    const expected = snapshot + "=" + env.TABLE_URI_PREFIX + manifest + "/" + snapshot + "/";
+    if (!/^r2:\/\/[a-z0-9-]+\/synthetic-orders-v1\/$/.test(env.TABLE_URI_PREFIX) ||
+        !/^[a-f0-9]{64}$/.test(env.SYNTHETIC_PROFILE_SHA256 ?? "") ||
         request.headers.get("x-axon-synthetic-profile") !== env.SYNTHETIC_PROFILE_SHA256 ||
         !env.TABLES_CATALOG?.split(",").includes(expected) ||
         Number(request.headers.get("x-axon-spend-cap")) !== Number(env.SYNTHETIC_SPEND_CAP_USD) ||
@@ -21,9 +26,7 @@ export function syntheticDoor(door, gate) {
     if (body === null) return refuse(413, "body_too_large");
     let query;
     try {query = JSON.parse(body);} catch {return refuse(400, "invalid_request");}
-    const expiry = Number(env.SYNTHETIC_EXPIRES_AT_MS);
-    if (!Number.isSafeInteger(expiry) || expiry <= Date.now() || expiry - Date.now() > 86400000 ||
-        !Number.isSafeInteger(query.deadline_at_ms) || query.deadline_at_ms > expiry ||
+    if (!Number.isSafeInteger(query.deadline_at_ms) || query.deadline_at_ms > expiry ||
         query.deadline_at_ms <= Date.now()) return refuse(504, "deadline_exceeded");
     if (query.query?.kind !== "aggregate" || query.query.spec?.input?.table !== snapshot) return refuse(400, "invalid_request");
     url.pathname = "/v1/queries";
