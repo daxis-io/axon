@@ -67,13 +67,13 @@ mod sort;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use axon_scan_task::delta::FileRowsError;
 use axon_scan_task::{
     ColumnMappingModeV1, DvStorageTypeV1, FileTaskV1, KeyHashV2, OutputPartitioningV2,
     PartialAggSpecV1, PartialAggSpecV2, RowGroupRefV1, ScanTask, ScanTaskV1, ScanTaskV2,
     TableRefV1, TaskLimitsV1, TaskLimitsV2, ValidationError, CONTRACT_VERSION, CONTRACT_VERSION_V2,
     MAX_OUTPUT_PARTITIONS,
 };
+use delta_kernel::schema::{DataType, PrimitiveType};
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{Engine, KernelError, Predicate, Snapshot};
 use delta_kernel_default_engine::storage::store_from_url;
@@ -596,21 +596,34 @@ fn resolve(
     let read_schema = table_schema.project(&read_columns)?;
 
     // Partition keys exactly as add.partitionValues spells them.
-    let partition_keys = PartitionKeys(
-        config
-            .metadata()
-            .partition_columns()
-            .iter()
-            .map(|logical| {
-                table_schema
-                    .field(logical)
-                    .map(|field| field.physical_name(mode).to_string())
-                    .ok_or_else(|| {
-                        PlanError::InvalidLog(format!("partition column {logical} not in schema"))
-                    })
+    let partition_fields = config
+        .metadata()
+        .partition_columns()
+        .iter()
+        .map(|logical| {
+            table_schema.field(logical).ok_or_else(|| {
+                PlanError::InvalidLog(format!("partition column {logical} not in schema"))
             })
-            .collect::<Result<_, _>>()?,
-    );
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let partition_keys = PartitionKeys {
+        keys: partition_fields
+            .iter()
+            .map(|field| field.physical_name(mode).to_string())
+            .collect(),
+        // Float and double partition columns the read schema holds: kernel's transform carries
+        // their literals, and a NaN or infinite one is lost in its JSON.
+        floats: partition_fields
+            .iter()
+            .filter(|field| read_columns.contains(&field.name()))
+            .filter_map(|field| match field.data_type() {
+                DataType::Primitive(p @ (PrimitiveType::Float | PrimitiveType::Double)) => {
+                    Some((field.physical_name(mode).to_string(), p.clone()))
+                }
+                _ => None,
+            })
+            .collect(),
+    };
 
     let scan = snapshot
         .clone()
@@ -1048,6 +1061,7 @@ fn build_plan(
                     partition_values: file.partition_values.clone(),
                     deletion_vector: file.deletion_vector.clone(),
                     transform: file.transform.clone(),
+                    non_finite_partitions: file.non_finite_partitions.clone(),
                     row_groups: slice
                         .row_groups
                         .iter()
@@ -1144,15 +1158,9 @@ fn check_footer(file: &LogFile, footer: &FooterInfo) -> Result<(), PlanError> {
         file.deletion_vector.as_ref().map(|dv| dv.cardinality),
         footer.total_rows,
     )
-    .map_err(|error| match error {
-        // A protocol violation in the log itself, whatever the file holds.
-        FileRowsError::MissingNumRecords => {
-            PlanError::InvalidLog(format!("{}: {error}", file.path))
-        }
-        _ => PlanError::FileMismatch {
-            path: file.path.clone(),
-            message: error.to_string(),
-        },
+    .map_err(|error| PlanError::FileMismatch {
+        path: file.path.clone(),
+        message: error.to_string(),
     })
 }
 
@@ -1291,6 +1299,7 @@ mod tests {
             kernel_deletion_vector: Some(scan_files::kernel_descriptor("f", &kernel).unwrap()),
             deletion_vector: Some(dv),
             transform: None,
+            non_finite_partitions: Vec::new(),
         }
     }
 

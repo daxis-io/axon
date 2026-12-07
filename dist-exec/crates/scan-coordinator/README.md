@@ -87,19 +87,24 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    from a file (a column added later) is not an error: leaves null-fill it and it is sized as
    0 bytes.
    `stats.numRecords` is read from the logged stats (kernel 0.30.1 turns a count it cannot
-   parse as `u64` into "no stats"). Absent stats, or stats without a count, become
-   `num_records: null` and sizing comes from the footer, but only for a file without a DV: a
-   file with a deletion vector must carry the count (Delta protocol; `PlanError::InvalidLog`).
-   Stats that are not a JSON object, or a count that is negative, fractional or not a number,
-   are a corrupt log (`PlanError::InvalidLog`). A present `numRecords` must equal the footer's
+   parse as `u64` into "no stats"), and only that field: other statistics are skipped without
+   being converted, so an unknown field such as `"futureStat": 1e400` is harmless. Absent stats,
+   or stats without a count, become `num_records: null` and sizing comes from the footer, with or
+   without a DV: a valid checkpoint written with `delta.checkpoint.writeStatsAsJson=false` and
+   `writeStatsAsStruct=false` drops the stats of DV-bearing adds too. Stats that are not a
+   well-formed JSON object, or a count that is negative, fractional or not a number, are a
+   corrupt log (`PlanError::InvalidLog`). A present `numRecords` must equal the footer's
    rows **with or without a DV** (the Delta protocol counts the records in the data file, deleted rows
    included), and a DV's cardinality may never exceed them (`PlanError::FileMismatch`). Leaves
    apply the same rule, `axon_scan_task::delta::check_file_rows`, to the same footer.
    Transforms and predicates are kernel serde JSON written through `axon_scan_task::kernel_json`:
    a decimal literal whose unscaled value does not fit 64 bits (for example a `decimal(38,18)`
    value of magnitude 9.23 or more) carries its `bits` as a string of digits, because
-   `serde_json::Value` cannot hold it. A residual filter with a NaN or infinite literal, which
-   kernel's JSON writes as `null`, is `PlanError::UnsupportedFeature`.
+   `serde_json::Value` cannot hold it. A NaN or infinite partition literal, which kernel's JSON
+   writes as `null`, is announced in `FileTaskV1::non_finite_partitions`: the float and double
+   partition columns of the read schema whose raw value kernel's `parse_scalar` reads as NaN or
+   ±infinity (omitted when empty, so other tasks are unchanged). A residual filter with a NaN or
+   infinite literal is `PlanError::UnsupportedFeature`.
 6. Files sorted by URL, row groups in file order, are packed until the next row group would push
    a task past `target_task_bytes`. A row group whose projected uncompressed bytes exceed
    `limits.max_buffered_bytes` is isolated in a `Placement::Native` task.

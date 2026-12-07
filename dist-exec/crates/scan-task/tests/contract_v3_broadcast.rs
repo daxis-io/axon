@@ -122,6 +122,7 @@ fn scan(table: &str, task: &str, projection: &[&str]) -> ScanTaskV2 {
                 first_row_index: 0,
                 num_rows: 10,
             }],
+            non_finite_partitions: Vec::new(),
         }],
         projection: projection.iter().map(|s| s.to_string()).collect(),
         residual_filter: None,

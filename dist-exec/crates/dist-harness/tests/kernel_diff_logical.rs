@@ -33,7 +33,11 @@ async fn assert_reconstruction(what: &str, dir: &std::path::Path, columns: &[&st
         let mut fallback = Vec::new();
         for task in v1_tasks(&plan) {
             let mut task = task.clone();
-            task.files.iter_mut().for_each(|f| f.transform = None);
+            // Without a transform nothing is lost: the fallback parses NaN and infinity itself.
+            task.files.iter_mut().for_each(|f| {
+                f.transform = None;
+                f.non_finite_partitions.clear();
+            });
             match run_leaf(&task).await {
                 Ok(rows) => fallback.extend(rows),
                 Err(e) => panic!("{what} target {target} without transform: {e:?}"),
@@ -300,6 +304,31 @@ async fn partition_values_of_every_primitive_type_match_kernel() {
         let dir = partitioned_table(mode);
         let all = table_columns(&dir);
         let all: Vec<&str> = all.iter().map(String::as_str).collect();
+        // The coordinator lists exactly the float/double partitions whose raw value is NaN or
+        // infinite: p_float in the NaN tuple, both in the infinity tuple.
+        let physical = |name: &str| {
+            if mode == "none" {
+                name.to_string()
+            } else {
+                format!("col-{name}-phys")
+            }
+        };
+        let planned = plan(&dir, request("listing", &all, None, u64::MAX))
+            .await
+            .unwrap();
+        let mut listed: Vec<Vec<String>> = v1_tasks(&planned)
+            .iter()
+            .flat_map(|t| t.files.iter().map(|f| f.non_finite_partitions.clone()))
+            .filter(|l| !l.is_empty())
+            .collect();
+        listed.sort();
+        let mut expected = vec![
+            vec![physical("p_float")],
+            vec![physical("p_double"), physical("p_float")],
+        ];
+        expected.iter_mut().for_each(|l| l.sort());
+        expected.sort();
+        assert_eq!(listed, expected, "{mode}");
         assert_reconstruction(&format!("partitions {mode}"), &dir, &all).await;
         // Partition columns next to the data column, one at a time.
         for (name, _) in PARTITION_COLUMNS {

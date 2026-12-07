@@ -24,10 +24,12 @@ use axon_scan_task::{DeletionVectorDescriptorV1, DvStorageTypeV1};
 use delta_kernel::actions::deletion_vector::{DeletionVectorDescriptor, DeletionVectorStorageType};
 use delta_kernel::engine_data::{FilteredRowVisitor, GetData, RowIndexIterator, TypedGetData};
 use delta_kernel::expressions::ColumnName;
+use delta_kernel::expressions::Scalar;
 use delta_kernel::scan::state::{DvInfo, ScanFile};
 use delta_kernel::scan::ScanMetadata;
-use delta_kernel::schema::DataType;
+use delta_kernel::schema::{DataType, PrimitiveType};
 use delta_kernel::KernelResult;
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::PlanError;
@@ -47,6 +49,8 @@ pub(crate) struct LogFile {
     /// for this file (always the descriptor as logged, before any root rebasing).
     pub kernel_deletion_vector: Option<DeletionVectorDescriptor>,
     pub transform: Option<Value>,
+    /// Partition columns whose transform literal was lost to NaN or infinity (`FileTaskV1`).
+    pub non_finite_partitions: Vec<String>,
 }
 
 /// The `stats` and `deletionVector.*` values of one selected scan row.
@@ -141,7 +145,12 @@ fn push_scan_file(files: &mut Vec<ScanFile>, file: ScanFile) {
 }
 
 /// Partition columns of the table, as `(physical name used as the add.partitionValues key)`.
-pub(crate) struct PartitionKeys(pub Vec<String>);
+pub(crate) struct PartitionKeys {
+    /// Every partition column's physical name (the `add.partitionValues` key).
+    pub keys: Vec<String>,
+    /// Float and double partition columns of the read schema, by physical name.
+    pub floats: Vec<(String, PrimitiveType)>,
+}
 
 /// Extracts the selected files of one `ScanMetadata` batch.
 pub(crate) fn collect_batch(
@@ -217,8 +226,41 @@ fn to_log_file(
             source,
         })?;
     // The kernel map omits null values; make every partition column explicit.
+    // Partition columns whose kernel literal is NaN or infinite, which kernel's JSON writes as
+    // `null`: kernel parsed each literal from the raw value with `parse_scalar`, so the same parse
+    // identifies them. The leaf restores exactly these, each from its own raw value.
+    let mut non_finite_partitions: Vec<String> = partition_keys
+        .floats
+        .iter()
+        .filter(|(key, ty)| {
+            let raw = file.partition_values.get(key);
+            match raw
+                .filter(|raw| !raw.is_empty())
+                .map(|raw| ty.parse_scalar(raw))
+            {
+                Some(Ok(Scalar::Float(v))) => !v.is_finite(),
+                Some(Ok(Scalar::Double(v))) => !v.is_finite(),
+                _ => false,
+            }
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+    non_finite_partitions.sort();
+    let lost = transform
+        .as_ref()
+        .is_some_and(axon_scan_task::kernel_json::has_non_finite_floats);
+    if lost != !non_finite_partitions.is_empty() {
+        return Err(PlanError::UnsupportedFeature {
+            feature: "non-finite float literal".to_string(),
+            reason: format!(
+                "the transform of {} loses a non-finite literal ({lost}) but its partition values \
+                 list {non_finite_partitions:?}",
+                file.path
+            ),
+        });
+    }
     let partition_values = partition_keys
-        .0
+        .keys
         .iter()
         .map(|key| (key.clone(), file.partition_values.get(key).cloned()))
         .collect();
@@ -231,21 +273,37 @@ fn to_log_file(
         deletion_vector: raw.deletion_vector,
         kernel_deletion_vector,
         transform,
+        non_finite_partitions,
     })
+}
+
+/// Only `numRecords` of an `add`'s stats. Every other field is skipped with serde's `IgnoredAny`:
+/// serde_json scans a skipped value without converting it (no number is parsed or range-checked),
+/// so statistics this reader does not know, such as `"futureStat": 1e400`, a huge integer or a
+/// nested object, cannot fail the parse.
+#[derive(Deserialize)]
+struct RawStats {
+    #[serde(rename = "numRecords", default)]
+    num_records: Option<Value>,
 }
 
 /// `stats.numRecords` of one `add`: `None` when the action has no stats or its stats carry no
 /// `numRecords` (or a JSON `null`), the count when it is a non-negative integer. A present count
-/// that is negative, fractional or not a number, or stats that are not a JSON object, are a
-/// corrupt log ([`PlanError::InvalidLog`]).
+/// that is negative, fractional, out of range or not a number, or stats that are not a
+/// well-formed JSON object, are a corrupt log ([`PlanError::InvalidLog`]). Other fields are never
+/// interpreted ([`RawStats`]).
 pub(crate) fn raw_num_records(path: &str, stats: Option<&str>) -> Result<Option<u64>, PlanError> {
     let Some(stats) = stats else {
         return Ok(None);
     };
     let invalid = |what: String| PlanError::InvalidLog(format!("stats of {path}: {what}"));
-    let stats: serde_json::Map<String, Value> =
-        serde_json::from_str(stats).map_err(|e| invalid(format!("not a JSON object ({e})")))?;
-    match stats.get("numRecords") {
+    // A derived struct would also accept a JSON array (`[10]`); stats are an object.
+    if !stats.trim_start().starts_with('{') {
+        return Err(invalid("not a JSON object".to_string()));
+    }
+    let stats: RawStats = serde_json::from_str(stats)
+        .map_err(|e| invalid(format!("not a well-formed stats object ({e})")))?;
+    match stats.num_records.as_ref() {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Number(n)) => n
             .as_u64()
@@ -316,7 +374,11 @@ mod tests {
             stats: None,
             deletion_vector: ours,
         };
-        to_log_file(scan_file(kernel), raw, &PartitionKeys(Vec::new()))
+        let keys = PartitionKeys {
+            keys: Vec::new(),
+            floats: Vec::new(),
+        };
+        to_log_file(scan_file(kernel), raw, &keys)
     }
 
     #[test]
@@ -346,6 +408,51 @@ mod tests {
                 Err(PlanError::InvalidLog(m)) => assert!(m.contains("DvInfo"), "{what}: {m}"),
                 other => panic!("{what}: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn only_num_records_is_read_from_the_stats() {
+        let read = |stats: &str| raw_num_records("f", Some(stats));
+        // Unknown fields are skipped without converting them: out-of-range floats, huge integers,
+        // nested objects and arrays, before or after the count.
+        for stats in [
+            r#"{"numRecords":10,"futureStat":1e400}"#,
+            r#"{"futureStat":-1e400,"numRecords":10}"#,
+            r#"{"numRecords":10,"maxValues":{"id":123456789012345678901234567890}}"#,
+            r#"{"numRecords":10,"minValues":{"a":{"b":[1,{"c":1e400},[2e-400]]}},"x":[]}"#,
+            r#"{"numRecords":10,"tightBounds":true,"nullCount":{"s":{"t":null}}}"#,
+            r#" {"numRecords": 10} "#,
+        ] {
+            assert_eq!(read(stats).unwrap(), Some(10), "{stats}");
+        }
+        for stats in [
+            r#"{}"#,
+            r#"{"numRecords":null}"#,
+            r#"{"minValues":{"x":1e400}}"#,
+        ] {
+            assert_eq!(read(stats).unwrap(), None, "{stats}");
+        }
+        assert_eq!(raw_num_records("f", None).unwrap(), None);
+        // A present count must be a non-negative integer; stats must be a well-formed object.
+        for stats in [
+            r#"{"numRecords":-1}"#,
+            r#"{"numRecords":10.5}"#,
+            r#"{"numRecords":1e400}"#,
+            r#"{"numRecords":123456789012345678901234567890}"#,
+            r#"{"numRecords":"10"}"#,
+            r#"{"numRecords":10,"numRecords":10}"#,
+            r#"[10]"#,
+            r#""10""#,
+            "10",
+            "{numRecords",
+            r#"{"numRecords":10,"x":}"#,
+        ] {
+            assert!(
+                matches!(read(stats), Err(PlanError::InvalidLog(_))),
+                "{stats}: {:?}",
+                read(stats)
+            );
         }
     }
 

@@ -92,11 +92,6 @@ pub fn check_reader_features<S: AsRef<str>>(
 /// footer contradicts itself.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum FileRowsError {
-    #[error(
-        "a file with a deletion vector must carry stats.numRecords (Delta protocol, \
-         Per-file Statistics)"
-    )]
-    MissingNumRecords,
     #[error("the footer declares {declared} rows but its row groups hold {row_groups}")]
     FooterRows { declared: i64, row_groups: u64 },
     #[error("footer row group {index} has a negative row count {num_rows}")]
@@ -131,13 +126,14 @@ pub enum FileRowsError {
 ///   this rule was shared, the coordinator skipped this check for DV-bearing files while leaves
 ///   applied it, so a file whose `numRecords` counted only surviving rows planned cleanly and
 ///   then failed every leaf as corrupt.)
-/// * A file with a deletion vector must carry `numRecords` ("For any logical file where
-///   `deletionVector` is not `null`, the `numRecords` statistic *must* be present and
-///   accurate"): an absent count is [`FileRowsError::MissingNumRecords`].
-/// * Without a deletion vector an absent `numRecords` is accepted: the protocol does not require
-///   it, and Axon never relies on it (task sizing and row positions come from the footer). A
-///   *present but invalid* count (negative, fractional, not a number) is refused by the
-///   coordinator when it reads the log, because kernel 0.30.1 turns it into "no stats".
+/// * An absent `numRecords` is accepted, with or without a deletion vector, and the footer's rows
+///   are used: Axon never relies on the count (task sizing and row positions come from the
+///   footer). The protocol makes the count mandatory on a commit's DV-bearing `add`, but a valid
+///   checkpoint written with `delta.checkpoint.writeStatsAsJson=false` and
+///   `writeStatsAsStruct=false` drops every `stats`, and kernel exposes no signal for where a scan
+///   row came from, so an absent count cannot be refused without refusing such tables.
+/// * A *present* count must be a valid non-negative integer (the coordinator refuses anything
+///   else when it reads the log, because kernel 0.30.1 turns an invalid count into "no stats").
 /// * A DV's `cardinality` must lie in `0..=physical_rows`.
 ///
 /// `physical_rows` comes from [`footer_rows`], which the coordinator and leaves both apply to the
@@ -150,9 +146,6 @@ pub fn check_file_rows(
     dv_cardinality: Option<i64>,
     physical_rows: u64,
 ) -> Result<(), FileRowsError> {
-    if num_records.is_none() && dv_cardinality.is_some() {
-        return Err(FileRowsError::MissingNumRecords);
-    }
     if let Some(num_records) = num_records {
         if num_records != physical_rows {
             return Err(FileRowsError::NumRecords {
@@ -271,8 +264,14 @@ mod tests {
 
     #[test]
     fn num_records_counts_physical_rows_with_or_without_a_deletion_vector() {
-        // Exact, absent, with and without a DV.
-        for (num_records, dv) in [(Some(10), None), (None, None), (Some(10), Some(3))] {
+        // Exact or absent, with and without a DV (a checkpoint written without stats keeps the
+        // DV and drops the count).
+        for (num_records, dv) in [
+            (Some(10), None),
+            (None, None),
+            (Some(10), Some(3)),
+            (None, Some(3)),
+        ] {
             assert_eq!(
                 check_file_rows(num_records, dv, 10),
                 Ok(()),
@@ -302,15 +301,21 @@ mod tests {
     }
 
     #[test]
-    fn a_deletion_vector_requires_num_records() {
-        for cardinality in [0, 3, -1, 11] {
-            assert_eq!(
-                check_file_rows(None, Some(cardinality), 10),
-                Err(FileRowsError::MissingNumRecords),
-                "{cardinality}"
-            );
-        }
-        assert_eq!(check_file_rows(None, None, 10), Ok(()));
+    fn an_absent_count_falls_back_to_the_footer_with_a_deletion_vector() {
+        // The cardinality bound still applies against the footer's rows.
+        assert_eq!(check_file_rows(None, Some(0), 10), Ok(()));
+        assert_eq!(check_file_rows(None, Some(10), 10), Ok(()));
+        assert_eq!(
+            check_file_rows(None, Some(11), 10),
+            Err(FileRowsError::CardinalityExceedsRows {
+                cardinality: 11,
+                physical_rows: 10
+            })
+        );
+        assert_eq!(
+            check_file_rows(None, Some(-1), 10),
+            Err(FileRowsError::NegativeCardinality { cardinality: -1 })
+        );
     }
 
     #[test]

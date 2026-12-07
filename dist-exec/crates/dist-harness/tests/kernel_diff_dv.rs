@@ -365,8 +365,9 @@ async fn dv_file_row_count_rule_is_the_same_at_planning_and_in_the_leaf() {
     for (name, num_records, valid) in [
         // numRecords counts physical rows, DV deletes included (Delta protocol).
         ("rows-physical", Some(300), true),
-        // A file with a DV must carry numRecords (Delta protocol): absent is refused by both.
-        ("rows-absent", None, false),
+        // An absent count falls back to the footer's rows at both ends (a checkpoint written
+        // without stats drops it; see `a_checkpoint_without_stats_plans_and_reads_like_its_commits`).
+        ("rows-absent", None, true),
         // numRecords counting only the rows the DV keeps: the coordinator used to accept this
         // and every leaf then failed it as corrupt.
         ("rows-logical", Some(270), false),
@@ -413,14 +414,10 @@ async fn dv_file_row_count_rule_is_the_same_at_planning_and_in_the_leaf() {
         } else {
             let message = rule.unwrap_err().to_string();
             match planned {
-                // A missing count is a log protocol violation; a wrong one contradicts the file.
-                Err(PlanError::InvalidLog(m)) if num_records.is_none() => {
-                    assert!(m.ends_with(&message), "{name}: {m}")
-                }
-                Err(PlanError::FileMismatch { message: m, .. }) if num_records.is_some() => {
+                Err(PlanError::FileMismatch { message: m, .. }) => {
                     assert_eq!(m, message, "{name}")
                 }
-                other => panic!("{name}: planning should fail: {other:?}"),
+                other => panic!("{name}: planning should fail with FileMismatch: {other:?}"),
             }
             assert_eq!(leaf_errors.len(), 3, "{name}: every split task fails");
             for e in leaf_errors {
@@ -503,4 +500,128 @@ async fn a_footer_contradicting_itself_is_refused_at_planning_and_in_the_leaf() 
         assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{}", e.message);
         assert!(e.message.ends_with(&rule), "{}", e.message);
     }
+}
+
+/// Two identical tables: version 0 adds a 300-row file with `numRecords`, version 1 re-adds it
+/// with a kernel-written DV and the same count, under `delta.checkpoint.writeStatsAsJson=false`
+/// and `writeStatsAsStruct=false`.
+fn stats_free_checkpoint_table(name: &str) -> std::path::PathBuf {
+    let dir = scratch(name);
+    let file = id_file(&dir, 0, 300, 100);
+    let uuid = [3u8; 16];
+    let deleted: Vec<u64> = (0..300).step_by(7).collect();
+    let written = write_dv_file(
+        &dir.join(uuid_file(uuid)),
+        vec![raw_dv(&deleted, DvEncoding::Kernel)],
+    );
+    let config = json!({
+        "delta.enableDeletionVectors": "true",
+        "delta.checkpoint.writeStatsAsJson": "false",
+        "delta.checkpoint.writeStatsAsStruct": "false",
+    });
+    commit(
+        &dir,
+        0,
+        &[
+            commit_info(),
+            protocol(&["deletionVectors"]),
+            metadata(name, &id_schema(), &[], config),
+            add(&dir, &file, json!({}), Some(300), None),
+        ],
+    );
+    commit(
+        &dir,
+        1,
+        &[
+            commit_info(),
+            remove(&file),
+            add(
+                &dir,
+                &file,
+                json!({}),
+                Some(300),
+                Some(uuid_dv("", uuid, &written[0])),
+            ),
+        ],
+    );
+    dir
+}
+
+/// A valid checkpoint written with both stats flags false drops every add's stats, the DV-bearing
+/// add's `numRecords` included, and kernel gives no signal that a scan row came from such a
+/// checkpoint. The snapshot read through it must plan and read exactly like the same snapshot read
+/// from its commits: the same tasks (only `num_records` is absent, so the footer's rows are used),
+/// the same DV, and the same rows as kernel.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_checkpoint_without_stats_plans_and_reads_like_its_commits() {
+    let commits = stats_free_checkpoint_table("ckpt-commits");
+    let checkpointed = stats_free_checkpoint_table("ckpt-checkpoint");
+    // Kernel writes the checkpoint itself (`Snapshot::checkpoint`, which honours both flags). It
+    // needs the default engine on the multi-threaded executor.
+    let url = delta_kernel::try_parse_uri(checkpointed.to_str().unwrap()).unwrap();
+    let handle = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        use delta_kernel_default_engine::executor::tokio::TokioMultiThreadExecutor;
+        let engine = delta_kernel_default_engine::DefaultEngineBuilder::new(
+            delta_kernel_default_engine::storage::store_from_url(&url).unwrap(),
+        )
+        .with_task_executor(Arc::new(TokioMultiThreadExecutor::new(handle)))
+        .build();
+        let snapshot = delta_kernel::Snapshot::builder_for(url.as_str())
+            .build(&engine)
+            .unwrap();
+        snapshot.checkpoint(&engine, None).map(|_| ())
+    })
+    .await
+    .unwrap()
+    .expect("kernel writes the checkpoint");
+    // Only the checkpoint describes the table now.
+    for version in [0, 1] {
+        std::fs::remove_file(checkpointed.join(format!("_delta_log/{version:020}.json"))).unwrap();
+    }
+    assert!(checkpointed
+        .join("_delta_log/00000000000000000001.checkpoint.parquet")
+        .exists());
+    let (from_commits, from_checkpoint) =
+        (kernel_selection(&commits), kernel_selection(&checkpointed));
+    let (commit_file, _) = from_commits.values().next().unwrap();
+    let (checkpoint_file, _) = from_checkpoint.values().next().unwrap();
+    assert_eq!(commit_file.stats.as_ref().map(|s| s.num_records), Some(300));
+    assert_eq!(
+        checkpoint_file.stats, None,
+        "the checkpoint dropped the stats"
+    );
+    assert_eq!(
+        checkpoint_file.dv_info, commit_file.dv_info,
+        "but kept the DV"
+    );
+
+    let (plan_c, rows_c) = plan_and_run(&commits, request("ckpt", &["id"], None, 1)).await;
+    let (plan_k, rows_k) = plan_and_run(&checkpointed, request("ckpt", &["id"], None, 1)).await;
+    assert_eq!((plan_c.snapshot_version, plan_k.snapshot_version), (1, 1));
+    let (tasks_c, tasks_k) = (v1_tasks(&plan_c), v1_tasks(&plan_k));
+    assert_eq!(tasks_c.len(), 3);
+    assert_eq!(tasks_c.len(), tasks_k.len());
+    let relative = |task: &axon_scan_task::ScanTaskV1| {
+        let mut files = task.files.clone();
+        for file in &mut files {
+            file.path = file.path.rsplit('/').next().unwrap().to_string();
+        }
+        files
+    };
+    for (c, k) in tasks_c.iter().zip(&tasks_k) {
+        let (mut fc, fk) = (relative(c), relative(k));
+        assert!(fc.iter().all(|f| f.num_records == Some(300)));
+        assert!(fk.iter().all(|f| f.num_records.is_none()));
+        fc.iter_mut().for_each(|f| f.num_records = None);
+        assert_eq!(fc, fk, "same files, row groups, DV and transform");
+    }
+    let expected = kernel_rows(&commits, None, None);
+    let (rows_c, rows_k): (Vec<RecordBatch>, Vec<RecordBatch>) = (
+        rows_c.into_iter().flatten().collect(),
+        rows_k.into_iter().flatten().collect(),
+    );
+    assert_same_typed_rows("commits", &rows_c, &expected);
+    assert_same_typed_rows("checkpoint", &rows_k, &expected);
+    assert_eq!(ids(&rows_k).len(), 300 - 43);
 }

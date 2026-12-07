@@ -111,6 +111,15 @@ pub struct FileTaskV1 {
     #[serde(deserialize_with = "Option::deserialize")]
     pub transform: Option<Value>,
     pub row_groups: Vec<RowGroupRefV1>,
+    /// Partition columns (keys of `partition_values`, so physical names under column mapping)
+    /// whose literal in `transform` was lost because it is NaN or ±infinity: kernel's serde JSON
+    /// writes such a `Float`/`Double` literal as `null`. The coordinator lists exactly the float
+    /// and double partition columns of the read schema whose raw value parses as non-finite; a
+    /// leaf restores only these columns, each from its own raw partition value, and refuses a
+    /// task whose surviving transform loses any other literal. Sorted, unique; each must have a
+    /// non-null raw value. Omitted from the JSON when empty, so every other task is unchanged.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub non_finite_partitions: Vec<String>,
 }
 /// `first_row_index` is relative to the original file, including rows deleted by its DV.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -310,6 +319,11 @@ pub enum ValidationError {
     EmptyFiles,
     #[error("file {0} has no row groups")]
     EmptyRowGroups(String),
+    #[error(
+        "file {file}: non_finite_partitions entry {column} is unsorted, repeated, or not a \
+         partition column with a raw value"
+    )]
+    InvalidNonFinitePartition { file: String, column: String },
     #[error("unsupported contract version {0}")]
     UnsupportedVersion(u32),
     #[error("query and task ids must be non-empty")]
@@ -418,6 +432,17 @@ pub(crate) fn validate_files(
         }
         if file.row_groups.is_empty() {
             return Err(ValidationError::EmptyRowGroups(file.path.clone()));
+        }
+        let mut previous: Option<&String> = None;
+        for column in &file.non_finite_partitions {
+            let has_raw = matches!(file.partition_values.get(column), Some(Some(_)));
+            if !has_raw || previous.is_some_and(|p| p >= column) {
+                return Err(ValidationError::InvalidNonFinitePartition {
+                    file: file.path.clone(),
+                    column: column.clone(),
+                });
+            }
+            previous = Some(column);
         }
         for row in &file.row_groups {
             if row.first_row_index.checked_add(row.num_rows).is_none() {
