@@ -187,10 +187,17 @@ fn durable_objects_containers_and_migrations_are_consistent() {
     for class in &classes {
         assert!(migrated.contains(class), "{class} has no migration");
     }
-    let module = read(&crates().join("front-door/worker/src/index.js"));
+    let entry = read(&crates().join("front-door/worker/src/index.js"));
+    // The hosted bundle: the hosted entry and what it imports (never src/local.js).
+    let module = [
+        entry.clone(),
+        read(&crates().join("front-door/worker/src/shared.js")),
+        read(&crates().join("front-door/worker/src/lib.js")),
+    ]
+    .join("\n");
     for class in &classes {
         assert!(
-            module.contains(&format!("export class {class} ")),
+            entry.contains(&format!("export class {class} ")),
             "the Worker exports {class}"
         );
     }
@@ -284,9 +291,26 @@ fn durable_objects_containers_and_migrations_are_consistent() {
         module.contains("\"--allow-hosted\""),
         "the coordinator starts with every hosted guard"
     );
-    // The local stubs exist only behind an explicit flag and loopback targets.
-    assert!(module.contains("LOCAL_CONTAINER_STUBS !== \"1\""));
-    assert!(module.contains("isLoopback(this.stubUrl)"));
+    // The hosted bundle cannot contain a stand-in path: no local flag, no loopback targets, no
+    // import of the local entry. Only src/local.js (wrangler dev) holds them.
+    assert_eq!(config["main"].as_str(), Some("src/index.js"));
+    for forbidden in [
+        "LOCAL_CONTAINER_STUBS",
+        "COORDINATOR_URL",
+        "NATIVE_EXECUTOR_URL",
+        "isLoopback",
+        "local.js",
+    ] {
+        assert!(
+            !module.contains(forbidden),
+            "the hosted bundle names {forbidden}"
+        );
+    }
+    assert!(entry.contains("gate: hostedRefusal"));
+    let local = read(&crates().join("front-door/worker/src/local.js"));
+    assert!(
+        local.contains("LOCAL_CONTAINER_STUBS !== \"1\"") && local.contains("isLoopback(target)")
+    );
 }
 
 /// The Dockerfiles of both images.

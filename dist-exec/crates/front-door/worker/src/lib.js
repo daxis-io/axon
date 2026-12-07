@@ -61,14 +61,6 @@ export function validExecutionId(id) {
   return typeof id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(id) && !id.startsWith("_");
 }
 
-export function isLoopback(url) {
-  try {
-    const host = new URL(url).hostname;
-    return host === "localhost" || host === "[::1]" || /^127\.\d+\.\d+\.\d+$/.test(host);
-  } catch {
-    return false;
-  }
-}
 
 
 // The bucket of an s3:// or r2:// URI (null otherwise).
@@ -81,10 +73,9 @@ export function bucketOf(uri) {
 // container call, an R2 read): the CLI's hosted guard, from the deployment's vars and secrets.
 // ALLOW_HOSTED = "1", an explicit positive SPEND_CAP_USD (no default), a STOP_OWNER, the
 // CLOUDFLARE_ACCOUNT_ID secret (32 hex) and a BUCKET_ALLOWLIST covering every bucket configured.
-// Locally (LOCAL_CONTAINER_STUBS = "1", wrangler dev) nothing is billable and nothing is needed.
-// Returns the names of what is missing (never their values).
+// Returns the names of what is missing (never their values). There is no local exception here:
+// the local entry (src/local.js) uses its own gate, and the hosted entry always uses this one.
 export function hostedMissing(env) {
-  if (env.LOCAL_CONTAINER_STUBS === "1") return [];
   const missing = [];
   if (env.ALLOW_HOSTED !== "1") missing.push("ALLOW_HOSTED");
   const cap = Number(env.SPEND_CAP_USD);

@@ -159,18 +159,21 @@ pub enum StopSource {
     ScanOnly,
     /// The record under this root, through the CONTROL (else OUTPUT) binding.
     Record(OutputRootV3),
+    /// An output prefix is configured but no OUTPUT binding holds the output: `503
+    /// output_not_configured` on every task route (a CONTROL binding alone never stands in).
+    OutputUnbound,
     /// A configuration that should hold a STOP record but cannot be read: every task is refused
     /// (`503 stop_unknown`). Never mistaken for scan-only.
     Unusable(&'static str),
 }
 
-/// Classifies the STOP settings: `OUTPUT_URI_PREFIX`, `SCAN_ONLY`, and whether a CONTROL or
-/// OUTPUT bucket is bound.
+/// Classifies the STOP settings: `OUTPUT_URI_PREFIX`, `SCAN_ONLY`, and whether the OUTPUT
+/// binding (validated on its own, independently of CONTROL) is bound.
 pub fn stop_source(
     output: Option<&str>,
     scan_only: Option<&str>,
     table: &Prefix,
-    bucket_bound: bool,
+    output_bound: bool,
 ) -> StopSource {
     let scan_only = scan_only == Some("1");
     match output {
@@ -181,9 +184,7 @@ pub fn stop_source(
         }
         Some(output) => match output_root(output, table) {
             None => StopSource::Unusable("OUTPUT_URI_PREFIX is not a usable output root"),
-            Some(_) if !bucket_bound => {
-                StopSource::Unusable("no CONTROL or OUTPUT bucket binding holds the record")
-            }
+            Some(_) if !output_bound => StopSource::OutputUnbound,
             Some(root) => StopSource::Record(root),
         },
     }
@@ -333,11 +334,12 @@ mod review_tests {
             stop_source(None, None, &tables, true),
             StopSource::Unusable(_)
         ));
-        // An output root but no bucket bound to read the record from.
-        assert!(matches!(
+        // An output root but no OUTPUT binding (a CONTROL binding alone never stands in for
+        // it): output_not_configured.
+        assert_eq!(
             stop_source(Some("s3://exports/e2e/"), None, &tables, false),
-            StopSource::Unusable(_)
-        ));
+            StopSource::OutputUnbound
+        );
         // An invalid (table-overlapping) output root.
         assert!(matches!(
             stop_source(Some("r2://tables/x/"), None, &tables, true),

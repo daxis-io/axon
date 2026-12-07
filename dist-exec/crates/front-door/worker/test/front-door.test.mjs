@@ -2,9 +2,16 @@
 // bindings (no Cloudflare account, no network): `node --test test/`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import worker, { CoordinatorContainer, Execution, NativeExecutor } from "../src/index.js";
+// The local entry (wrangler dev) for the local-mode tests; the hosted entry for the hosted ones.
+import worker, { CoordinatorContainer, Execution, NativeExecutor } from "../src/local.js";
+import hostedWorker, {
+  CoordinatorContainer as HostedCoordinator,
+  Execution as HostedExecution,
+  NativeExecutor as HostedNative,
+} from "../src/index.js";
 import { COORDINATOR_HEADER, LEAF_HEADER, hostedMissing, secretEquals, stopRecordKey, validExecutionId } from "../src/lib.js";
 import * as entry from "../src/index.js";
+import * as localEntry from "../src/local.js";
 import { hostedNativeStartEnv } from "../tools/hosted-native-env.mjs";
 
 const COORDINATOR_SECRET = "coordinator-secret";
@@ -52,7 +59,9 @@ function query(id = "q-1", secret = COORDINATOR_SECRET) {
 
 test("the entry module exports only the handler and the Durable Object classes", () => {
   // workerd treats every export of the entry module as an entrypoint.
-  assert.deepEqual(Object.keys(entry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "default"]);
+  for (const module of [entry, localEntry]) {
+    assert.deepEqual(Object.keys(module).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "default"]);
+  }
 });
 
 test("secrets compare exactly and never match when empty", () => {
@@ -152,7 +161,7 @@ test("nothing billable runs before the hosted authorization", async () => {
     const e = hosted({ [name]: value, CONTROL: { head: async () => { headCalls++; return null; } } });
     assert.deepEqual(hostedMissing(e), [name], `${name}=${value}`);
     // An authenticated query: refused before the STOP read (R2) and before any Durable Object.
-    const response = await worker.fetch(query(), e);
+    const response = await hostedWorker.fetch(query(), e);
     assert.equal(response.status, 503, name);
     const body = await response.json();
     assert.equal(body.error, "hosted_not_authorized");
@@ -160,24 +169,24 @@ test("nothing billable runs before the hosted authorization", async () => {
     assert.ok(!JSON.stringify(body).includes(ACCOUNT));
     for (const path of ["/v1/metrics", "/v1/estimates", "/v1/queries/q-1"]) {
       const headers = { [COORDINATOR_HEADER]: COORDINATOR_SECRET };
-      assert.equal((await worker.fetch(new Request(`https://door${path}`, { headers }), e)).status, 503, path);
+      assert.equal((await hostedWorker.fetch(new Request(`https://door${path}`, { headers }), e)).status, 503, path);
     }
     const task = new Request("https://door/native/v3/tasks", { method: "POST", headers: { [LEAF_HEADER]: LEAF_SECRET }, body: "{}" });
-    assert.equal((await worker.fetch(task, e)).status, 503);
+    assert.equal((await hostedWorker.fetch(task, e)).status, 503);
     assert.equal(headCalls, 0, "no R2 read");
     assert.equal(e.EXECUTION.calls.length + e.COORDINATOR.calls.length + e.NATIVE_EXECUTOR.calls.length, 0);
     // A container is never started without it either (the Durable Object checks again).
     let started = 0;
     const ctx = { container: { running: false, start: () => { started++; } }, storage: { setAlarm: async () => {} } };
     const request = new Request("https://coordinator/v1/queries", { method: "POST", headers: { [COORDINATOR_HEADER]: COORDINATOR_SECRET }, body: "{}" });
-    assert.equal((await new CoordinatorContainer(ctx, e).fetch(request)).status, 503);
+    assert.equal((await new HostedCoordinator(ctx, e).fetch(request)).status, 503);
     const native = new Request("https://native/v3/tasks", { method: "POST", headers: { [LEAF_HEADER]: LEAF_SECRET }, body: "{}" });
-    assert.equal((await new NativeExecutor(ctx, e).fetch(native)).status, 503);
+    assert.equal((await new HostedNative(ctx, e).fetch(native)).status, 503);
     assert.equal(started, 0);
   }
   // Authorized: the query proceeds.
   const e = hosted();
-  assert.equal((await worker.fetch(query(), e)).status, 200);
+  assert.equal((await hostedWorker.fetch(query(), e)).status, 200);
   assert.equal(e.EXECUTION.calls.length, 1);
 });
 
@@ -319,7 +328,7 @@ test("a hosted container starts with every guard and stops when idle", async () 
     CONTROL_READ_ACCESS_KEY_ID: "control-ro-key",
     CONTROL_READ_SECRET_ACCESS_KEY: "control-ro-secret",
   });
-  const coordinatorDo = new CoordinatorContainer(ctx, e);
+  const coordinatorDo = new HostedCoordinator(ctx, e);
   const request = new Request("https://coordinator/v1/queries", { method: "POST", headers: { [COORDINATOR_HEADER]: COORDINATOR_SECRET }, body: "{}" });
   assert.equal((await coordinatorDo.fetch(request)).status, 200);
   const [, options] = calls[0];
@@ -356,4 +365,53 @@ test("the hosted native executor starts with read-only control keys and an accep
   assert.equal(env.TABLE_URI_PREFIX, "r2://axon-dist-bench-fixtures/1g/");
   assert.equal(env.ALLOW_ROOT_PREFIX, undefined);
   for (const entry of e.TABLES_CATALOG.split(",")) assert.ok(entry.split("=")[1].startsWith(env.TABLE_URI_PREFIX), entry);
+});
+
+test("the hosted entry has no stand-in and no local exception", async (t) => {
+  let fetched = 0;
+  t.mock.method(globalThis, "fetch", async () => { fetched++; return new Response("ok"); });
+  // LOCAL_CONTAINER_STUBS never stands in for the hosted authorization.
+  const stubbed = env({ LOCAL_CONTAINER_STUBS: "1", COORDINATOR_URL: "http://127.0.0.1:8090", NATIVE_EXECUTOR_URL: "http://127.0.0.1:8080" });
+  assert.ok(hostedMissing(stubbed).length > 0, "no local exception");
+  assert.equal((await hostedWorker.fetch(query(), stubbed)).status, 503);
+  assert.equal(stubbed.EXECUTION.calls.length, 0);
+  // Authorized but without a container: 503, never a loopback stand-in.
+  const ask = new Request("https://coordinator/v1/queries", { method: "POST", headers: { [COORDINATOR_HEADER]: COORDINATOR_SECRET }, body: "{}" });
+  const authorizedStubbed = hosted({ LOCAL_CONTAINER_STUBS: "1", COORDINATOR_URL: "http://127.0.0.1:8090" });
+  const response = await new HostedCoordinator({}, authorizedStubbed).fetch(ask);
+  assert.equal(response.status, 503);
+  assert.deepEqual(await response.json(), { error: "container_unavailable" });
+  assert.equal(fetched, 0);
+});
+
+test("the local entry refuses a real container and any hosted setting", async () => {
+  let started = 0;
+  const ctx = { container: { running: false, start: () => { started++; } }, storage: { setAlarm: async () => {} } };
+  const ask = () => new Request("https://coordinator/v1/queries", { method: "POST", headers: { [COORDINATOR_HEADER]: COORDINATOR_SECRET }, body: "{}" });
+  const local = env({ COORDINATOR_URL: "http://127.0.0.1:8090" });
+  const real = await new CoordinatorContainer(ctx, local).fetch(ask());
+  assert.equal(real.status, 503);
+  assert.deepEqual(await real.json(), { error: "container_in_local_entry" });
+  assert.equal(started, 0);
+  for (const name of ["ALLOW_HOSTED", "CLOUDFLARE_ACCOUNT_ID", "SPEND_CAP_USD", "BUCKET_ALLOWLIST"]) {
+    const e = env({ [name]: "x" });
+    const response = await worker.fetch(query(), e);
+    assert.equal(response.status, 503, name);
+    assert.deepEqual(await response.json(), { error: "hosted_settings_in_local_entry" });
+    assert.equal(e.EXECUTION.calls.length, 0);
+  }
+  const notLocal = env({ LOCAL_CONTAINER_STUBS: undefined });
+  assert.deepEqual(await (await worker.fetch(query(), notLocal)).json(), { error: "not_a_local_deployment" });
+});
+
+test("the execution alarm passes the hosted authorization before the backstop cancel", async () => {
+  const stored = new Map([["execution_id", "q-9"]]);
+  const ctx = { storage: { get: async (k) => stored.get(k), put: async (k, v) => stored.set(k, v), setAlarm: async () => {} } };
+  const unauthorized = hosted({ ALLOW_HOSTED: undefined });
+  await new HostedExecution(ctx, unauthorized).alarm();
+  assert.equal(unauthorized.COORDINATOR.calls.length, 0, "no coordinator call without authorization");
+  const authorized = hosted();
+  await new HostedExecution(ctx, authorized).alarm();
+  assert.equal(authorized.COORDINATOR.calls.length, 1);
+  assert.match(authorized.COORDINATOR.calls[0].url, /\/v1\/queries\/q-9\/cancel$/);
 });
