@@ -25,6 +25,9 @@ pub struct QueryRequestV1 {
     /// Relative deadline in milliseconds. It becomes an absolute instant when the query is
     /// received (queueing and planning count against it) and is propagated to every task.
     pub deadline_ms: u64,
+    /// Optional caller deadline in Unix milliseconds, including transit to the coordinator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at_ms: Option<u64>,
     /// Lower per-execution caps (never above the deployment's).
     #[serde(default)]
     pub budget: Option<RequestBudgetV1>,

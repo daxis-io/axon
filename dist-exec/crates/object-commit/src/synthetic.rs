@@ -78,3 +78,28 @@ impl Entry {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_logs_and_data_match_the_same_bounded_manifest() {
+        let raw = serde_json::to_vec(&serde_json::json!([
+            {"byte_size":3,"path":"_delta_log/00000000000000000000.json","sha256":sha256_hex(b"log")},
+            {"byte_size":4,"path":"orders.parquet","sha256":sha256_hex(b"data")}
+        ])).unwrap();
+        let pin = sha256_hex(&raw);
+        let objects = entries(&raw, &pin).unwrap();
+        assert!(objects[0].verify(b"log").is_ok());
+        assert!(objects[0].verify(b"LOG").is_err());
+        assert!(objects[1].verify(b"DATA").is_err());
+        assert!(entries(&raw, &"0".repeat(64)).is_err());
+        for path in ["../data.parquet", "_delta_log/../0.json"] {
+            let raw =
+                serde_json::to_vec(&serde_json::json!([{"byte_size":1,"path":path,"sha256":pin}]))
+                    .unwrap();
+            assert!(entries(&raw, &sha256_hex(&raw)).is_err());
+        }
+    }
+}

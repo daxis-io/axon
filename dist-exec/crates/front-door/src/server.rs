@@ -337,7 +337,12 @@ impl FrontDoor {
                 None,
             );
         }
-        let deadline_at_ms = received_ms.saturating_add(query.deadline_ms);
+        let deadline_at_ms = received_ms
+            .saturating_add(query.deadline_ms)
+            .min(query.deadline_at_ms.unwrap_or(u64::MAX));
+        if deadline_at_ms <= now_ms() {
+            return error(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", None);
+        }
         let id = query.execution_id.clone();
         {
             let mut executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());

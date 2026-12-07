@@ -57,6 +57,7 @@ mod worker_impl {
     thread_local! { static COUNTERS: Rc<Counters> = Rc::new(Counters::default()); }
     struct R2Reader {
         bucket: Bucket,
+        verified: std::cell::RefCell<Option<(String, Bytes)>>,
         prefix: Prefix,
         counts: Arc<OpCounts>,
     }
@@ -94,18 +95,30 @@ mod worker_impl {
                 })?;
                 use axon_object_commit::synthetic::{entries, split, MANIFEST, MAX_MANIFEST};
                 if let Some((digest, _, path)) = split(&key).map_err(IoError::new)? {
-                    let prefix = &key[..key.len() - path.len()];
-                    let manifest = self
-                        .bounded_object(&format!("{prefix}{MANIFEST}"), MAX_MANIFEST)
-                        .await?;
-                    let entry = entries(&manifest, digest)
-                        .map_err(IoError::new)?
-                        .into_iter()
-                        .find(|e| e.path == path)
-                        .ok_or_else(|| IoError::new("unlisted synthetic object"))?;
-                    let bytes = self.bounded_object(&key, entry.byte_size).await?;
-                    entry.verify(&bytes).map_err(IoError::new)?;
-                    let bytes = Bytes::from(bytes);
+                    let cached = self
+                        .verified
+                        .borrow()
+                        .as_ref()
+                        .filter(|(name, _)| name == &key)
+                        .map(|(_, bytes)| bytes.clone());
+                    let bytes = if let Some(bytes) = cached {
+                        bytes
+                    } else {
+                        let prefix = &key[..key.len() - path.len()];
+                        let manifest = self
+                            .bounded_object(&format!("{prefix}{MANIFEST}"), MAX_MANIFEST)
+                            .await?;
+                        let entry = entries(&manifest, digest)
+                            .map_err(IoError::new)?
+                            .into_iter()
+                            .find(|e| e.path == path)
+                            .ok_or_else(|| IoError::new("unlisted synthetic object"))?;
+                        let bytes = self.bounded_object(&key, entry.byte_size).await?;
+                        entry.verify(&bytes).map_err(IoError::new)?;
+                        let bytes = Bytes::from(bytes);
+                        self.verified.replace(Some((key.clone(), bytes.clone())));
+                        bytes
+                    };
                     if range.start >= range.end || range.end > bytes.len() as u64 {
                         return Err(IoError::new("invalid synthetic range"));
                     }
@@ -323,6 +336,7 @@ mod worker_impl {
         };
         let reader = R2Reader {
             bucket,
+            verified: Default::default(),
             prefix: config.prefix,
             counts: counters.table.clone(),
         };
@@ -392,6 +406,7 @@ mod worker_impl {
         };
         let reader = R2Reader {
             bucket: tables,
+            verified: Default::default(),
             prefix: config.prefix,
             counts: counters.table.clone(),
         };

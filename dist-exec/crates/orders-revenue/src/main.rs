@@ -321,6 +321,13 @@ enum Route {
     Hosted(Box<HostedWorker>),
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -> Result<Value> {
     let started = std::time::Instant::now();
     let start = date32(&req.start_date)?;
@@ -377,6 +384,11 @@ async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -
     let query = axon_front_door::QueryRequestV1 {
         execution_id: execution_id.clone(),
         deadline_ms: remaining,
+        deadline_at_ms: hosted.as_ref().map(|r| {
+            now_ms()
+                .saturating_add(remaining)
+                .min(r.profile.expires_at_ms)
+        }),
         budget: Some(RequestBudgetV1 {
             max_scan_bytes: Some(8 << 20),
             max_tasks: Some(128),
@@ -501,6 +513,22 @@ async fn main() -> Result<()> {
     if let [mode, file, sha] = args.as_slice() {
         if mode == "--fixture-coordinator" {
             return LocalWorker::load(file, sha)?.serve().await;
+        }
+    }
+    if let [mode, file, sha, flags @ ..] = args.as_slice() {
+        if mode == "--check-hosted-worker" {
+            let allow = match flags {
+                [] => false,
+                [flag] if flag == "--allow-hosted" => true,
+                _ => return Err("invalid profile check arguments".into()),
+            };
+            let route = HostedWorker::load(file, sha, allow)?;
+            println!(
+                "{}",
+                json!({"profile_sha256":sha, "hosted":route.reach == hosted_worker::Reach::Hosted,
+                "fixtures":route.profile.fixtures.keys().collect::<Vec<_>>() })
+            );
+            return Ok(());
         }
     }
     let mut input = Vec::new();

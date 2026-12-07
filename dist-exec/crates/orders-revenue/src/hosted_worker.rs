@@ -33,6 +33,7 @@ pub(super) struct Profile {
     pub control_read_key: String,
     pub control_read_secret: String,
     pub cleanup_ttl_hours: u32,
+    pub expires_at_ms: u64,
     pub safeguards_revision: String,
     pub bucket_allowlist: Vec<String>,
     pub spend_cap_usd: f64,
@@ -128,6 +129,8 @@ impl Profile {
         }
         if self.safeguards_revision != "9a55ba5e8723fff2979837a4a79af7c3a3404362"
             || !(1..=24).contains(&self.cleanup_ttl_hours)
+            || !(1..=u64::from(self.cleanup_ttl_hours) * 3_600_000)
+                .contains(&self.expires_at_ms.saturating_sub(now_ms()))
             || self.coordinator_secret.len() < 32
             || [
                 &self.exchange_read_key,
@@ -277,7 +280,7 @@ mod tests {
             "account_id":account,"s3_endpoint":format!("https://{account}.r2.cloudflarestorage.com"),
             "output_uri_prefix":format!("r2://exchange/synthetic-orders-v1/{snapshot}/"),"control_bucket":"control",
             "coordinator_secret":"x".repeat(32),"exchange_read_key":"exchange-r","exchange_read_secret":"test",
-            "control_read_key":"control-r","control_read_secret":"test","cleanup_ttl_hours":1,
+            "control_read_key":"control-r","control_read_secret":"test","cleanup_ttl_hours":1,"expires_at_ms":now_ms()+60_000,
             "safeguards_revision":"9a55ba5e8723fff2979837a4a79af7c3a3404362","bucket_allowlist":["tables","exchange","control"],
             "spend_cap_usd":1,"stop_owner":"test owner","fixtures":{snapshot.clone():{
                 "delta_version":0,"active_snapshot_sha256":"d".repeat(64),"manifest_sha256":manifest,
@@ -302,6 +305,7 @@ mod tests {
             ("control_read_key", json!("")),
             ("exchange_read_secret", json!("")),
             ("cleanup_ttl_hours", json!(0)),
+            ("expires_at_ms", json!(0)),
             ("safeguards_revision", json!("unverified")),
             ("fixtures", json!({})),
             ("front_door", json!("http://127.0.0.1:2")),

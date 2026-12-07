@@ -21,6 +21,10 @@ export function syntheticDoor(door, gate) {
     if (body === null) return refuse(413, "body_too_large");
     let query;
     try {query = JSON.parse(body);} catch {return refuse(400, "invalid_request");}
+    const expiry = Number(env.SYNTHETIC_EXPIRES_AT_MS);
+    if (!Number.isSafeInteger(expiry) || expiry <= Date.now() || expiry - Date.now() > 86400000 ||
+        !Number.isSafeInteger(query.deadline_at_ms) || query.deadline_at_ms > expiry ||
+        query.deadline_at_ms <= Date.now()) return refuse(504, "deadline_exceeded");
     if (query.query?.kind !== "aggregate" || query.query.spec?.input?.table !== snapshot) return refuse(400, "invalid_request");
     url.pathname = "/v1/queries";
     return door.fetch(new Request(url, {method:"POST",headers:request.headers,body}), env);
