@@ -223,13 +223,15 @@ pub(crate) fn compile(task: &ScanTaskV2, semantics: Semantics) -> Result<Plan> {
         }
     };
 
-    // The physical fields the working columns read: a logical field reads the physical field of
-    // its physical name (kernel's physical schema names every field that way); the others
-    // (partition columns) are the transform's literals.
-    let needed: BTreeSet<String> = work_fields
+    let transforms = task
+        .files
         .iter()
-        .map(|lf| physical_name(lf, &mode))
-        .collect();
+        .map(|file| transform(file, &physical, &logical, &mode))
+        .collect::<Result<Vec<_>>>()?;
+    let mut needed = BTreeSet::new();
+    for expr in &transforms {
+        read_columns(expr, &physical, &work, &mut needed);
+    }
     let mut read_fields = Vec::new();
     let mut layout = Vec::with_capacity(physical.num_fields());
     let mut row_index = false;
@@ -283,9 +285,68 @@ pub(crate) fn compile(task: &ScanTaskV2, semantics: Semantics) -> Result<Plan> {
     plan.files = task
         .files
         .iter()
-        .map(|f| compile_file(&root, task.limits.max_buffered_bytes, f, &plan, &empty))
+        .zip(transforms)
+        .map(|(f, expr)| {
+            compile_file(
+                &root,
+                task.limits.max_buffered_bytes,
+                f,
+                &plan,
+                &empty,
+                expr,
+            )
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(plan)
+}
+
+/// Collect the physical inputs of the selected logical outputs, including references whose
+/// names differ from the logical output. Kernel evaluates the transform after projection.
+fn read_columns(
+    expr: &Expression,
+    physical: &StructType,
+    work: &[usize],
+    needed: &mut BTreeSet<String>,
+) {
+    let mut position = 0;
+    let mut emit = |field: Option<&Expression>, passthrough: Option<&String>| {
+        if work.binary_search(&position).is_ok() {
+            if let Some(field) = field {
+                needed.extend(
+                    field
+                        .references()
+                        .iter()
+                        .filter_map(|c| c.path().first().cloned()),
+                );
+            } else if let Some(name) = passthrough {
+                needed.insert(name.clone());
+            }
+        }
+        position += 1;
+    };
+    match expr {
+        Expression::Struct(fields, None) => fields.iter().for_each(|e| emit(Some(e), None)),
+        Expression::StructPatch(patch) => {
+            for e in &patch.prepended_fields {
+                emit(Some(e), None);
+            }
+            for pf in physical.fields() {
+                let fp = patch.field_patches.get(pf.name());
+                if fp.is_none_or(|fp| fp.keep_input) {
+                    emit(None, Some(pf.name()));
+                }
+                if let Some(fp) = fp {
+                    for e in &fp.insertions {
+                        emit(Some(e), None);
+                    }
+                }
+            }
+            for e in &patch.appended_fields {
+                emit(Some(e), None);
+            }
+        }
+        _ => unreachable!("validated scan transform"),
+    }
 }
 
 /// A zero-row batch of `schema`'s Arrow types.
@@ -311,6 +372,7 @@ fn compile_file(
     file: &FileTaskV1,
     plan: &Plan,
     empty: &RecordBatch,
+    expr: Expression,
 ) -> Result<FilePlan> {
     // The canonical absolute URL is what the RangeReader receives.
     let location = root
@@ -322,7 +384,7 @@ fn compile_file(
         .as_ref()
         .map(|d| dv::plan(d, root, max_buffered))
         .transpose()?;
-    let transform = Arc::new(transform(file, &plan.physical, &plan.logical, &plan.mode)?);
+    let transform = Arc::new(expr);
     // Kernel's evaluator checks the transform against the schemas; on zero rows, before I/O.
     transform_to_logical_with_handler(
         &ArrowEvaluationHandler,
@@ -368,71 +430,39 @@ fn transform(
 /// name, else a partition value parsed from the file's raw partition map (Delta's partition value
 /// serialization, kernel's `parse_scalar`).
 ///
-/// It is built in kernel's own transform shape, a top-level `StructPatch`, so kernel's evaluator
-/// renames nested fields to the logical schema by position exactly as for kernel's transforms:
-/// physical fields are kept in order, a literal is inserted after the physical field before it
-/// (or prepended), and physical fields no logical field reads are dropped. Logical columns must
-/// therefore read physical columns in physical-schema order, as kernel's physical schema has them.
+/// A StructPatch applies the kernel's nested physical-to-logical renames. Its explicit output
+/// expressions also support old tasks whose logical schema reorders the physical columns.
 fn fallback_transform(
     file: &FileTaskV1,
     physical: &StructType,
     logical: &StructType,
     mode: &ColumnMappingModeV1,
 ) -> Result<Expression> {
-    let names: Vec<&String> = physical.fields().map(|f| f.name()).collect();
     let mut patch = ExpressionStructPatch::default();
-    let drop = |patch: &mut ExpressionStructPatch, range: std::ops::Range<usize>| {
-        for name in &names[range] {
-            patch.field_patches.insert(
-                (*name).clone(),
-                ExpressionFieldPatch {
-                    keep_input: false,
-                    insertions: Vec::new(),
-                    optional: false,
-                },
-            );
-        }
-    };
-    // The last physical field kept so far.
-    let mut last: Option<usize> = None;
+    for pf in physical.fields() {
+        patch.field_patches.insert(
+            pf.name().clone(),
+            ExpressionFieldPatch {
+                keep_input: false,
+                insertions: Vec::new(),
+                optional: false,
+            },
+        );
+    }
     for lf in logical.fields() {
         let name = physical_name(lf, mode);
-        if let Some(i) = names.iter().position(|n| **n == name) {
-            let next = last.map_or(0, |l| l + 1);
-            if i < next {
-                return Err(LeafError::invalid(format!(
-                    "logical column {} reads physical column {name} out of physical order",
-                    lf.name()
-                )));
-            }
-            drop(&mut patch, next..i);
-            last = Some(i);
+        let expr = if physical.field(&name).is_some() {
+            Expression::column([name])
         } else if let Some(raw) = file.partition_values.get(&name) {
-            let literal = Arc::new(Expression::literal(parse_partition_value(
-                raw.as_deref(),
-                lf.data_type(),
-            )?));
-            match last {
-                None => patch.prepended_fields.push(literal),
-                Some(l) => patch
-                    .field_patches
-                    .entry(names[l].clone())
-                    .or_insert_with(|| ExpressionFieldPatch {
-                        keep_input: true,
-                        insertions: Vec::new(),
-                        optional: false,
-                    })
-                    .insertions
-                    .push(literal),
-            }
+            Expression::literal(parse_partition_value(raw.as_deref(), lf.data_type())?)
         } else {
             return Err(LeafError::invalid(format!(
                 "logical column {} has no physical column or partition value",
                 lf.name()
             )));
-        }
+        };
+        patch.appended_fields.push(Arc::new(expr));
     }
-    drop(&mut patch, last.map_or(0, |l| l + 1)..names.len());
     Ok(Expression::StructPatch(patch))
 }
 
@@ -888,15 +918,17 @@ mod tests {
             panic!("{expr:?}")
         };
         assert!(!patch.field_patches["a"].keep_input);
-        assert!(patch.field_patches["b"].keep_input);
-        // Out of physical order, or with no source, the task is invalid.
+        assert!(!patch.field_patches["b"].keep_input);
+        // Legacy logical schemas can reorder the physical inputs.
         let reversed: StructType = serde_json::from_value(json!({"type": "struct", "fields": [
             {"name": "b", "type": "long", "nullable": true, "metadata": {}},
             {"name": "a", "type": "long", "nullable": true, "metadata": {}},
         ]}))
         .unwrap();
-        let e = transform(&file, &physical(), &reversed, &ColumnMappingModeV1::None).unwrap_err();
-        assert!(e.message.contains("out of physical order"), "{}", e.message);
+        let expr = transform(&file, &physical(), &reversed, &ColumnMappingModeV1::None).unwrap();
+        let mut needed = BTreeSet::new();
+        read_columns(&expr, &physical(), &[0], &mut needed);
+        assert_eq!(needed, BTreeSet::from(["b".to_string()]));
         file.partition_values.clear();
         let e = transform(&file, &physical(), &logical, &ColumnMappingModeV1::None).unwrap_err();
         assert!(e.message.contains("no physical column"), "{}", e.message);
@@ -907,7 +939,7 @@ mod tests {
         let Expression::StructPatch(patch) = expr else {
             panic!("{expr:?}")
         };
-        match patch.field_patches["b"].insertions[0].as_ref() {
+        match patch.appended_fields.last().unwrap().as_ref() {
             Expression::Literal(s) => s.clone(),
             other => panic!("{other:?}"),
         }
