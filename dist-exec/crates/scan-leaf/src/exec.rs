@@ -619,6 +619,7 @@ fn read_error(path: &str, e: delta_kernel::KernelError) -> LeafError {
 struct FileRead<'a> {
     plan: &'a Plan,
     fp: &'a FilePlan,
+    cast_storage: bool,
     /// Kernel's read plan for the batches being decoded; `None` when no physical column is read.
     read: Option<Arc<ParquetReadPlan>>,
 }
@@ -678,14 +679,20 @@ async fn scan_file(
         crate::schema::check_file_field_ids(&file_fields)?;
     }
     // Axon's restricted casts before kernel plans the read (kernel would widen).
-    crate::schema::check_read_types(&file_fields, &plan.read, &plan.mode)?;
+    let storage = crate::schema::read_schema(reader_md.schema(), &plan.read, &plan.mode)?;
+    let cast_storage = !Arc::ptr_eq(&storage, reader_md.schema());
     let descr = metadata.file_metadata().schema_descr();
     let base = if plan.work.is_empty() || plan.read.num_fields() == 0 {
         None
     } else {
         Some(Arc::new(
-            ParquetReadPlan::try_new(plan.read.clone(), &reader_md, plan.matching)
-                .map_err(|e| read_error(&file.path, e))?,
+            ParquetReadPlan::try_new_from_schemas(
+                plan.read.clone(),
+                &storage,
+                descr,
+                plan.matching,
+            )
+            .map_err(|e| read_error(&file.path, e))?,
         ))
     };
     let mask = base.as_ref().map_or_else(
@@ -716,7 +723,14 @@ async fn scan_file(
     // Requested fields missing from this file (schema evolution), null-filled per range.
     let missing = |range: &RecordBatch| {
         if base.is_some() {
-            crate::schema::missing_bytes(range, &plan.read, &plan.mode)
+            crate::schema::missing_bytes(range, &plan.read, &plan.mode).saturating_add(
+                if cast_storage {
+                    // A Decimal32 can become Decimal128. Keep its input beside the checked output.
+                    dictionary::logical_bytes(range, 0).saturating_mul(4)
+                } else {
+                    0
+                },
+            )
         } else {
             0
         }
@@ -757,13 +771,23 @@ async fn scan_file(
         // Kernel plans the dictionary-typed read too: it decodes each dictionary to its values.
         let read = match (&hinted, &base) {
             (Some(hinted), Some(_)) => Some(Arc::new(
-                ParquetReadPlan::try_new(plan.read.clone(), hinted, plan.matching)
-                    .map_err(|e| read_error(&file.path, e))?,
+                ParquetReadPlan::try_new_from_schemas(
+                    plan.read.clone(),
+                    crate::schema::read_schema(hinted.schema(), &plan.read, &plan.mode)?.as_ref(),
+                    descr,
+                    plan.matching,
+                )
+                .map_err(|e| read_error(&file.path, e))?,
             )),
             _ => base.clone(),
         };
         let dictionaries = hinted.is_some();
-        let reader = FileRead { plan, fp, read };
+        let reader = FileRead {
+            plan,
+            fp,
+            read,
+            cast_storage,
+        };
         // A dictionary chunk whose pages are not all dictionary-encoded may fall back to plain
         // pages: the Parquet reader then expands the batch's dictionary rows itself (parquet 60's
         // spill) before anything is admitted. Bound each batch by the longest dictionary value,
@@ -1186,6 +1210,11 @@ impl FileRead<'_> {
         let read = match &self.read {
             Some(read) => {
                 let decoded = crate::schema::visible(decoded)?;
+                let decoded = if self.cast_storage {
+                    crate::schema::cast_storage(decoded, &plan.read, &plan.mode)?
+                } else {
+                    decoded
+                };
                 let row_indexes = read.needs_row_indexes().then_some(positions);
                 let fixed = read
                     .fixup(decoded, row_indexes, Some(&fp.location))

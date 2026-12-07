@@ -8,7 +8,7 @@
 //! - id mode: refusing files and tasks without field ids ([`check_file_field_ids`],
 //!   [`check_physical_field_ids`]). Kernel's strict `Id` matching would read an id-less file's
 //!   nullable columns as nulls;
-//! - restricted casts ([`check_read_types`]): kernel's reader widens integers, floats, decimals
+//! - restricted casts ([`read_schema`]): kernel's reader widens integers, floats, decimals
 //!   and dates. Delta tables without `typeWidening` never hold such files and the leaf does not
 //!   admit that feature, so a narrower file type is refused rather than widened;
 //! - exact timestamps ([`check_exact_timestamps`]): kernel converts timestamp units with Arrow's
@@ -210,59 +210,133 @@ fn file_child(
     }
 }
 
-/// Restricted casts: every requested leaf the file holds must already have the leaf's Arrow type
-/// (a dictionary of it counts), or be a timestamp of another unit ([`check_exact_timestamps`]
-/// checks those values). Anything kernel would widen (integer, float, decimal or date to a wider
-/// type) is `UnsupportedFeature`, as is a container of another shape.
-pub(crate) fn check_read_types(
+/// The Arrow fields kernel will see after Axon's checked storage casts. Keep the file's names,
+/// IDs and shape so projection, reordering and schema evolution remain kernel's responsibility.
+/// Kernel widens numbers, whereas these tables allow only their original storage conversions.
+fn read_fields(
     file: &Fields,
     requested: &StructType,
     mode: &ColumnMappingModeV1,
-) -> Result<()> {
-    for rf in requested.fields() {
-        if rf.is_metadata_column() {
-            continue;
-        }
+) -> Result<Fields> {
+    let mut fields = file.to_vec();
+    for rf in requested.fields().filter(|rf| !rf.is_metadata_column()) {
         if let Some(i) = file_child(file, rf, mode) {
-            check_type(file[i].data_type(), rf.data_type(), mode)?;
+            fields[i] = read_field(&file[i], rf.data_type(), mode)?;
         }
     }
-    Ok(())
+    Ok(fields.into())
 }
 
-fn check_type(file: &ArrowType, requested: &DataType, mode: &ColumnMappingModeV1) -> Result<()> {
-    let refuse = |want: &ArrowType| {
-        LeafError::unsupported(format!("cannot read parquet type {file} as {want}"))
+fn read_field(
+    field: &Arc<Field>,
+    requested: &DataType,
+    mode: &ColumnMappingModeV1,
+) -> Result<Arc<Field>> {
+    use ArrowType::{
+        Binary, BinaryView, Decimal128, Decimal32, Decimal64, Dictionary, FixedSizeList,
+        LargeBinary, LargeList, LargeUtf8, List, Map, Struct, Timestamp, Utf8, Utf8View,
     };
-    match (requested, file) {
-        (DataType::Struct(rs), ArrowType::Struct(ff)) => check_read_types(ff, rs, mode),
-        (
-            DataType::Array(ra),
-            ArrowType::List(f) | ArrowType::LargeList(f) | ArrowType::FixedSizeList(f, _),
-        ) => check_type(f.data_type(), ra.element_type(), mode),
-        (DataType::Map(rm), ArrowType::Map(entries, _)) => match entries.data_type() {
-            ArrowType::Struct(kv) if kv.len() == 2 => {
-                check_type(kv[0].data_type(), rm.key_type(), mode)?;
-                check_type(kv[1].data_type(), rm.value_type(), mode)
+    let file = field.data_type();
+    let want = arrow_type(requested)?;
+    let refuse = || LeafError::unsupported(format!("cannot read parquet type {file} as {want}"));
+    let ty = match (requested, file) {
+        (DataType::Struct(rs), Struct(ff)) => Struct(read_fields(ff, rs, mode)?),
+        (DataType::Array(ra), List(f)) => List(read_field(f, ra.element_type(), mode)?),
+        (DataType::Array(ra), LargeList(f)) => LargeList(read_field(f, ra.element_type(), mode)?),
+        (DataType::Array(ra), FixedSizeList(f, n)) => {
+            FixedSizeList(read_field(f, ra.element_type(), mode)?, *n)
+        }
+        (DataType::Map(rm), Map(entries, sorted)) => {
+            let Struct(kv) = entries.data_type() else {
+                return Err(refuse());
+            };
+            if kv.len() != 2 {
+                return Err(refuse());
             }
-            _ => Err(refuse(&arrow_type(requested)?)),
-        },
+            let kv = vec![
+                read_field(&kv[0], rm.key_type(), mode)?,
+                read_field(&kv[1], rm.value_type(), mode)?,
+            ];
+            Map(
+                Arc::new(entries.as_ref().clone().with_data_type(Struct(kv.into()))),
+                *sorted,
+            )
+        }
         (DataType::Primitive(_), _) => {
-            let want = arrow_type(requested)?;
             let plain = match file {
-                ArrowType::Dictionary(_, value) => value.as_ref(),
-                other => other,
+                Dictionary(_, v) => v.as_ref(),
+                f => f,
             };
             match (plain, &want) {
-                (have, want) if have == want => Ok(()),
-                (ArrowType::Timestamp(_, _), ArrowType::Timestamp(TimeUnit::Microsecond, _)) => {
-                    Ok(())
+                (f, t) if f == t => return Ok(field.clone()),
+                (Timestamp(_, _), Timestamp(_, _)) => return Ok(field.clone()),
+                (f, t)
+                    if f.is_integer()
+                        && t.is_integer()
+                        && f.primitive_width() >= t.primitive_width() =>
+                {
+                    want
                 }
-                _ => Err(refuse(&want)),
+                (Decimal32(p, s) | Decimal64(p, s), Decimal128(r, t)) if p == r && s == t => want,
+                (LargeUtf8 | Utf8View, Utf8) | (LargeBinary | BinaryView, Binary) => want,
+                _ => return Err(refuse()),
             }
         }
-        _ => Err(refuse(&arrow_type(requested)?)),
-    }
+        _ => return Err(refuse()),
+    };
+    Ok(if &ty == file {
+        field.clone()
+    } else {
+        Arc::new(field.as_ref().clone().with_data_type(ty))
+    })
+}
+
+pub(crate) fn read_schema(
+    file: &arrow_schema::SchemaRef,
+    requested: &StructType,
+    mode: &ColumnMappingModeV1,
+) -> Result<arrow_schema::SchemaRef> {
+    let fields = read_fields(file.fields(), requested, mode)?;
+    Ok(if &fields == file.fields() {
+        file.clone()
+    } else {
+        Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            file.metadata().clone(),
+        ))
+    })
+}
+
+/// Apply only the conversions admitted for this projected schema, after DV masking. Overflow is
+/// corrupt file data. Arrow's default safe cast would silently replace it with SQL NULL.
+pub(crate) fn cast_storage(
+    batch: RecordBatch,
+    requested: &StructType,
+    mode: &ColumnMappingModeV1,
+) -> Result<RecordBatch> {
+    let schema = read_schema(batch.schema_ref(), requested, mode)?;
+    let strict = arrow_cast::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(array, field)| {
+            if array.data_type() == field.data_type() {
+                Ok(array.clone())
+            } else {
+                arrow_cast::cast_with_options(array, field.data_type(), &strict)
+                    .map_err(|e| LeafError::corrupt(format!("column {}: {e}", field.name())))
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
 }
 
 /// Timestamps of another unit than microseconds must convert to microseconds exactly before
@@ -620,7 +694,7 @@ mod tests {
         use ArrowType::*;
         let none = ColumnMappingModeV1::None;
         let file = |t: ArrowType| Fields::from(vec![Field::new("x", t, true)]);
-        let ok = |t: ArrowType, dt: &str| check_read_types(&file(t), &requested(dt), &none);
+        let ok = |t: ArrowType, dt: &str| read_fields(&file(t), &requested(dt), &none);
         ok(Int64, "long").unwrap();
         ok(Dictionary(Box::new(Int32), Box::new(Utf8)), "string").unwrap();
         ok(
@@ -632,7 +706,6 @@ mod tests {
         for (t, dt) in [
             (Int32, "long"),
             (Float32, "double"),
-            (Int32, "byte"),
             (Decimal128(5, 2), "decimal(10,2)"),
             (Date32, "timestamp_ntz"),
             (Int64, "timestamp"),
@@ -645,8 +718,26 @@ mod tests {
                 "{t} {dt}"
             );
         }
+        // Physical INT32 carrying a Delta byte is a checked narrowing, including in old tasks.
+        for (value, valid) in [(127, true), (128, false)] {
+            let schema = Arc::new(arrow_schema::Schema::new(file(Int32)));
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![Arc::new(arrow_array::Int32Array::from(vec![value]))],
+            )
+            .unwrap();
+            let result = cast_storage(batch, &requested("byte"), &none);
+            if valid {
+                assert_eq!(result.unwrap().column(0).data_type(), &Int8);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().kind,
+                    axon_scan_task::LeafErrorKindV1::Corrupt
+                );
+            }
+        }
         // A column the file lacks is not a cast: kernel null-fills it.
-        check_read_types(&Fields::empty(), &requested("long"), &none).unwrap();
+        read_fields(&Fields::empty(), &requested("long"), &none).unwrap();
     }
 
     #[test]
