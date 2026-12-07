@@ -133,12 +133,42 @@ pub fn unapplied_aws_settings(vars: impl Iterator<Item = (String, String)>) -> V
         .collect()
 }
 
+/// Settings that make a store's credentials come from a provider that reaches beyond the
+/// process (web identity / STS, assumed roles, container or instance metadata, SSO and profile
+/// discovery): any of them classifies the store as hosted.
+pub const CREDENTIAL_DISCOVERY: &[&str] = &[
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_ENDPOINT_URL_STS",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_METADATA_ENDPOINT",
+    "AWS_IMDSV1_FALLBACK",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_SSO_SESSION",
+    "AWS_SSO_START_URL",
+];
+
+/// The instance-metadata endpoint every store is pinned to unless one is configured (which is
+/// itself hosted): a closed loopback port, so no credential lookup can reach a metadata service.
+pub const NO_METADATA_ENDPOINT: &str = "http://127.0.0.1:9";
+
 /// An S3 store's effective settings: the builder that does the I/O and the endpoint it will use.
 pub struct S3Settings {
     builder: AmazonS3Builder,
     /// `AWS_ENDPOINT_URL_S3` takes precedence over the other endpoint settings at build time;
     /// this is that resolved value (`None`: AWS S3 itself).
     pub endpoint: Option<String>,
+    /// Static credentials (an access key id and a secret) are configured: no provider chain.
+    pub static_credentials: bool,
+    /// The credential-discovery settings present ([`CREDENTIAL_DISCOVERY`]).
+    pub discovery: Vec<&'static str>,
 }
 
 impl S3Settings {
@@ -174,20 +204,51 @@ impl S3Settings {
                 builder = builder.with_allow_http(true);
             }
         }
-        let builder = builder.with_bucket_name(bucket);
+        let mut builder = builder.with_bucket_name(bucket);
+        let discovery: Vec<&'static str> = CREDENTIAL_DISCOVERY
+            .iter()
+            .copied()
+            .filter(|name| var(env, name).is_some())
+            .collect();
+        if var(env, "AWS_METADATA_ENDPOINT").is_none() {
+            builder =
+                builder.with_config(AmazonS3ConfigKey::MetadataEndpoint, NO_METADATA_ENDPOINT);
+        }
         let endpoint = builder
             .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
             .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint))
             .filter(|e| !e.is_empty());
-        Self { builder, endpoint }
+        let present = |key| {
+            builder
+                .get_config_value(&key)
+                .is_some_and(|v| !v.is_empty())
+        };
+        let static_credentials =
+            present(AmazonS3ConfigKey::AccessKeyId) && present(AmazonS3ConfigKey::SecretAccessKey);
+        Self {
+            builder,
+            endpoint,
+            static_credentials,
+            discovery,
+        }
     }
 
-    /// Records a non-loopback endpoint as hosted.
+    /// Records the store as hosted unless it is provably local: a loopback endpoint **and**
+    /// static credentials **and** no credential-discovery setting (anything else could reach a
+    /// remote service: the endpoint, or a credential provider).
     fn classify(&self, what: &str, reach: &mut Reach) {
+        let at = self.endpoint.as_deref().unwrap_or("AWS S3");
         if !self.endpoint.as_deref().is_some_and(is_loopback_url) {
+            reach.hosted.push(redact(&format!("{what} at {at}")));
+        } else if !self.static_credentials {
             reach.hosted.push(redact(&format!(
-                "{what} at {}",
-                self.endpoint.as_deref().unwrap_or("AWS S3")
+                "{what} at {at} without static credentials (a provider chain could reach \
+                 a metadata or STS service)"
+            )));
+        } else if !self.discovery.is_empty() {
+            reach.hosted.push(redact(&format!(
+                "{what} at {at} with credential discovery configured ({})",
+                self.discovery.join(", ")
             )));
         }
     }
@@ -564,6 +625,44 @@ mod tests {
     }
 
     #[test]
+    fn credential_discovery_or_missing_static_credentials_is_hosted() {
+        let (_, reach) = from_env(&env(&local())).unwrap();
+        assert!(!reach.is_hosted(), "{reach:?}");
+        for name in CREDENTIAL_DISCOVERY {
+            let mut pairs = local();
+            pairs.push((name, "x"));
+            let mut reach = Reach::default();
+            output_reach(&env(&pairs), &mut reach).unwrap();
+            assert!(
+                reach.hosted.iter().any(|h| h.contains(name)),
+                "{name}: {reach:?}"
+            );
+        }
+        // No static credentials at a loopback endpoint: the provider chain could reach
+        // instance metadata or STS.
+        let mut pairs = local();
+        pairs.retain(|(k, _)| *k != "OUTPUT_AWS_SECRET_ACCESS_KEY");
+        let mut reach = Reach::default();
+        output_reach(&env(&pairs), &mut reach).unwrap();
+        assert!(
+            reach
+                .hosted
+                .iter()
+                .any(|h| h.contains("without static credentials")),
+            "{reach:?}"
+        );
+        // Every store's metadata endpoint is pinned to a closed loopback port.
+        let settings = S3Settings::resolve(&env(&local()), "exports", &["OUTPUT"]);
+        assert_eq!(
+            settings
+                .builder
+                .get_config_value(&AmazonS3ConfigKey::MetadataEndpoint)
+                .as_deref(),
+            Some(NO_METADATA_ENDPOINT)
+        );
+    }
+
+    #[test]
     fn a_file_output_with_a_real_control_bucket_is_hosted() {
         let base = [
             ("OUTPUT_URI_PREFIX", "file:///tmp/axon-out/"),
@@ -578,7 +677,11 @@ mod tests {
         assert_eq!(reach.buckets, vec!["axon-dist-bench-control".to_string()]);
         // Locally (a loopback endpoint, or the test-mode directory) it is not.
         let mut pairs = base.to_vec();
-        pairs.push(("CONTROL_AWS_ENDPOINT", "http://127.0.0.1:9/s3"));
+        pairs.extend([
+            ("CONTROL_AWS_ENDPOINT", "http://127.0.0.1:9/s3"),
+            ("CONTROL_AWS_ACCESS_KEY_ID", "local-key"),
+            ("CONTROL_AWS_SECRET_ACCESS_KEY", "local-secret"),
+        ]);
         let mut reach = Reach::default();
         output_reach(&env(&pairs), &mut reach).unwrap();
         assert!(!reach.is_hosted(), "{reach:?}");

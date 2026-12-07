@@ -3,8 +3,9 @@ use std::sync::Arc;
 
 use axon_object_commit::{
     clear_stop, fence_running, is_control_key, mark_running, read_stop, running_marker_key,
-    set_stop, stop_record_key, CommitStore, Coordinator, CoordinatorOptions, CountingStore,
-    ManualClock, MemoryCommitStore, OpCounts, RunningMarkerV1, SplitStore, StopRecordV1,
+    set_stop, stop_record_key, unmark_running, CommitStore, Coordinator, CoordinatorOptions,
+    CountingStore, ManualClock, MarkerError, MemoryCommitStore, OpCounts, RunningMarkerV1,
+    SplitStore, StopFencedStore, StopRecordV1,
 };
 use axon_scan_task::v3::OutputRootV3;
 use bytes::Bytes;
@@ -158,10 +159,15 @@ async fn a_refused_conditional_write_is_an_attempt_but_never_stored_bytes() {
 }
 
 fn marker(root: &OutputRootV3, id: &str) -> RunningMarkerV1 {
+    owned_marker(root, id, &format!("owner-of-{id}"))
+}
+
+fn owned_marker(root: &OutputRootV3, id: &str, owner: &str) -> RunningMarkerV1 {
     RunningMarkerV1 {
         version: 1,
         execution_id: id.into(),
         execution_root: format!("{}x/{id}/", root.url()),
+        owner: owner.into(),
         at_ms: 1,
     }
 }
@@ -242,15 +248,162 @@ async fn the_stop_fence_cancels_every_marked_running_execution_by_cas() {
         ),
         "{record:?}"
     );
-    // The settled execution's marker is gone; the others stay for the next fence.
-    assert!(store
-        .get(&running_marker_key(&root, "q2"), 4096)
+    // The fence never removes a marker (only its owner does): every one stays listed.
+    for id in ["q1", "q2", "q3", "q4"] {
+        assert!(store
+            .get(&running_marker_key(&root, id), 4096)
+            .await
+            .unwrap()
+            .is_some());
+    }
+    // A second fence reports the same executions again (q1 is now terminal).
+    let again = fence_running(&store, &root, &clock, "stopped: spend spike")
         .await
-        .unwrap()
-        .is_none());
-    assert!(store
-        .get(&running_marker_key(&root, "q1"), 4096)
+        .unwrap();
+    assert_eq!(again.terminal, vec!["q1".to_string(), "q2".to_string()]);
+    assert_eq!(again.not_started, vec!["q3".to_string()]);
+}
+
+#[tokio::test]
+async fn a_marker_belongs_to_one_owner_and_only_its_owner_removes_it() {
+    let store = store();
+    let root = OutputRootV3::parse("s3://exports/bench/").unwrap();
+    let winner = owned_marker(&root, "q1", "token-a");
+    mark_running(&store, &root, &winner).await.unwrap();
+    // The same owner again (a retried, ambiguous attempt): success.
+    mark_running(&store, &root, &winner).await.unwrap();
+    // Another owner for the same execution id: a conflict, never success.
+    let loser = owned_marker(&root, "q1", "token-b");
+    assert!(matches!(
+        mark_running(&store, &root, &loser).await,
+        Err(MarkerError::Conflict(id)) if id == "q1"
+    ));
+    // The loser can never remove the winner's marker.
+    assert!(!unmark_running(&store, &root, "q1", "token-b")
         .await
-        .unwrap()
-        .is_some());
+        .unwrap());
+    let key = running_marker_key(&root, "q1");
+    assert!(store.get(&key, 4096).await.unwrap().is_some());
+    // The owner can.
+    assert!(unmark_running(&store, &root, "q1", "token-a")
+        .await
+        .unwrap());
+    assert!(store.get(&key, 4096).await.unwrap().is_none());
+    assert!(!unmark_running(&store, &root, "q1", "token-a")
+        .await
+        .unwrap());
+}
+
+/// A store whose writes never complete.
+struct Hanging;
+
+impl CommitStore for Hanging {
+    fn put_if_absent<'a>(
+        &'a self,
+        _key: &'a str,
+        _bytes: Bytes,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfAbsent> {
+        Box::pin(std::future::pending())
+    }
+    fn get<'a>(
+        &'a self,
+        _key: &'a str,
+        _max: u64,
+    ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+        Box::pin(std::future::pending())
+    }
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        _bytes: Bytes,
+        _etag: &'a axon_object_commit::ETag,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfMatch> {
+        Box::pin(async move {
+            Err(axon_object_commit::StoreError::Ambiguous {
+                op: "put_if_match",
+                key: key.into(),
+                message: "the acknowledgement was lost".into(),
+            })
+        })
+    }
+    fn delete<'a>(&'a self, _key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn list<'a>(
+        &'a self,
+        _prefix: &'a str,
+    ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn backend(&self) -> String {
+        "hanging".into()
+    }
+}
+
+#[tokio::test]
+async fn attempts_count_at_dispatch_and_unknown_outcomes_count_as_possibly_stored() {
+    let counts = Arc::new(OpCounts::default());
+    let store = CountingStore::new(Hanging, counts.clone());
+    // A write dropped in flight (its caller gave up): an attempt, outcome unknown.
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_millis(20),
+        store.put_if_absent("a", Bytes::from_static(b"hello")),
+    )
+    .await;
+    assert!(dropped.is_err());
+    let got = tokio::time::timeout(std::time::Duration::from_millis(20), store.get("a", 8)).await;
+    assert!(got.is_err());
+    // An ambiguous error (sent, ack lost): unknown too, not a rejection.
+    let etag = axon_object_commit::ETag::new("e");
+    assert!(store
+        .put_if_match("a", Bytes::from_static(b"hey"), &etag)
+        .await
+        .unwrap_err()
+        .is_ambiguous());
+    let snapshot = counts.snapshot();
+    assert_eq!((snapshot.put, snapshot.get), (2, 1), "counted at dispatch");
+    assert_eq!(snapshot.put_ambiguous, 2);
+    assert_eq!(snapshot.bytes_ambiguous, 5 + 3);
+    assert_eq!((snapshot.put_rejected, snapshot.bytes_written), (0, 0));
+}
+
+#[tokio::test]
+async fn a_stop_fenced_store_reads_stop_before_every_write_and_lets_cleanup_pass() {
+    let data = store();
+    let control = store();
+    let root = OutputRootV3::parse("s3://exports/bench/").unwrap();
+    let fenced = StopFencedStore {
+        data: &data,
+        control: &control,
+        root: root.clone(),
+    };
+    fenced
+        .put_if_absent("bench/x/q/part-0", Bytes::from_static(b"a"))
+        .await
+        .unwrap();
+    set_stop(&control, &root, &StopRecordV1::new("ops", "now", 2))
+        .await
+        .unwrap();
+    let refused = fenced
+        .put_if_absent("bench/x/q/part-1", Bytes::from_static(b"b"))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("stopped"), "{refused}");
+    let got = data.get("bench/x/q/part-0", 8).await.unwrap().unwrap();
+    assert!(fenced
+        .put_if_match("bench/x/q/part-0", Bytes::from_static(b"c"), &got.etag)
+        .await
+        .is_err());
+    assert!(data.get("bench/x/q/part-1", 8).await.unwrap().is_none());
+    fenced.delete("bench/x/q/part-0").await.unwrap();
+    // An unreadable record refuses too.
+    clear_stop(&control, &root).await.unwrap();
+    control
+        .put_if_absent(&stop_record_key(&root), Bytes::from_static(b"not json"))
+        .await
+        .unwrap();
+    assert!(fenced
+        .put_if_absent("bench/x/q/part-2", Bytes::from_static(b"d"))
+        .await
+        .is_err());
 }

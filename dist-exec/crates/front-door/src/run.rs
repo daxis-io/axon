@@ -406,11 +406,34 @@ fn sort_metrics(ctx: &RunContext, m: &mut RunMetricsV1, s: &axon_dist_harness::S
     }
 }
 
-/// The commit root of front door execution `execution_id`: `<authorized>x/<execution_id>/`.
+/// The canonical commit root of front door execution `execution_id`:
+/// `<authorized>x/<execution_id>/`, for a valid execution id only (one path segment, never
+/// reserved), so a root is never another execution's parent or descendant. Readback and cleanup
+/// compare roots for **equality** with it.
 pub fn execution_root(
     authorized: &OutputRootV3,
     execution_id: &str,
 ) -> Result<OutputRootV3, String> {
+    if !crate::api::valid_execution_id(execution_id) {
+        return Err(format!("invalid execution id {execution_id:?}"));
+    }
     OutputRootV3::parse(&format!("{}x/{execution_id}/", authorized.url()))
         .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_execution_root_is_one_segment_below_the_authorized_root() {
+        let authorized = OutputRootV3::parse("s3://exchange/bench/").unwrap();
+        assert_eq!(
+            execution_root(&authorized, "q-1").unwrap().url(),
+            "s3://exchange/bench/x/q-1/"
+        );
+        for bad in ["", "q-1/sub", "../q", "_control", "q 1"] {
+            assert!(execution_root(&authorized, bad).is_err(), "{bad:?}");
+        }
+    }
 }

@@ -2345,3 +2345,159 @@ async fn an_absolute_deadline_is_carried_unchanged() {
     assert!(matches!(&error, ExportError::Execution(_)), "{error}");
     assert!(out.0.list("").await.unwrap().is_empty(), "nothing started");
 }
+
+/// Another closer wins the execution record first: on this run's first compare-and-swap of the
+/// record (its closure), a racer expires the deadline or cancels, then the stale CAS goes on.
+struct ClosureRace {
+    inner: Arc<dyn CommitStore>,
+    root: OutputRootV3,
+    expire: bool,
+    raced: std::sync::atomic::AtomicBool,
+}
+
+impl CommitStore for ClosureRace {
+    fn put_if_absent<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfAbsent> {
+        self.inner.put_if_absent(key, bytes)
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        max: u64,
+    ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+        self.inner.get(key, max)
+    }
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+        etag: &'a axon_object_commit::ETag,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfMatch> {
+        Box::pin(async move {
+            if key.ends_with("_execution.json")
+                && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let clock = axon_object_commit::clock::SystemClock;
+                let inspector = axon_scan_leaf::export::ParquetPartInspector;
+                let racer = axon_object_commit::Coordinator::new(
+                    self.inner.as_ref(),
+                    self.root.clone(),
+                    &clock,
+                    &inspector,
+                    axon_object_commit::CoordinatorOptions::new("racer"),
+                );
+                let id = self.root.url();
+                let id = id
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_string();
+                if self.expire {
+                    racer.expire_deadline(&id).await.unwrap();
+                } else {
+                    racer
+                        .cancel(&id, "stopped: fenced by the STOP")
+                        .await
+                        .unwrap();
+                }
+            }
+            self.inner.put_if_match(key, bytes, etag).await
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+        self.inner.delete(key)
+    }
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+        self.inner.list(prefix)
+    }
+    fn backend(&self) -> String {
+        "closure-race".into()
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// A cancelled run whose record the deadline closed first reports what the record says:
+/// `DeadlineExceeded`, not the cancellation it attempted.
+#[tokio::test]
+async fn an_interrupt_reports_the_deadline_that_closed_the_record_first() {
+    let (_dir, uri) = generated(200);
+    let (base, authorized) = output();
+    let store: Arc<dyn CommitStore> = Arc::new(ClosureRace {
+        inner: base.clone(),
+        root: OutputRootV3::parse(&format!("{AUTHORIZED}expired/")).unwrap(),
+        expire: true,
+        raced: Default::default(),
+    });
+    let control = axon_dist_harness::RunControl::new();
+    control.cancel("client cancel");
+    let at = now_ms().saturating_sub(10);
+    let error = export(
+        &uri,
+        request("expired", &["id"], None),
+        spec("expired", PartitioningSpecV3::single()),
+        ExportOptions {
+            control,
+            deadline_at_ms: Some(at),
+            ..ExportOptions::default()
+        },
+        &(store, authorized),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, ExportError::DeadlineExceeded { deadline_at_ms } if *deadline_at_ms == at),
+        "{error}"
+    );
+    let record = record_state(&base, "expired", "expired").await;
+    assert!(
+        record["state"].get("DeadlineExceeded").is_some(),
+        "{record}"
+    );
+}
+
+/// A deadline interrupt whose record a concurrent cancellation (the STOP fence) closed first
+/// stays `Cancelled`, with the record's reason.
+#[tokio::test]
+async fn an_interrupt_reports_the_cancellation_that_closed_the_record_first() {
+    let (_dir, uri) = generated(200);
+    let (base, authorized) = output();
+    let store: Arc<dyn CommitStore> = Arc::new(ClosureRace {
+        inner: base.clone(),
+        root: OutputRootV3::parse(&format!("{AUTHORIZED}fenced/")).unwrap(),
+        expire: false,
+        raced: Default::default(),
+    });
+    let error = export(
+        &uri,
+        request("fenced", &["id"], None),
+        spec("fenced", PartitioningSpecV3::single()),
+        ExportOptions {
+            deadline_at_ms: Some(now_ms() + 50),
+            ..ExportOptions::default()
+        },
+        &(store, authorized),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, ExportError::Cancelled(reason) if reason.contains("stopped: fenced by the STOP")),
+        "{error}"
+    );
+    let record = record_state(&base, "fenced", "fenced").await;
+    assert!(record["state"].get("Cancelled").is_some(), "{record}");
+}

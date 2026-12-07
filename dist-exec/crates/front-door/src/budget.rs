@@ -94,6 +94,14 @@ pub struct EstimateModelV1 {
     /// deployment's `CONTAINER_IDLE_TIMEOUT_MS`): billed once per container a query wakes.
     #[serde(default = "default_idle_tail_seconds")]
     pub container_idle_tail_seconds: f64,
+    /// The native executor containers a query can wake at most (`max_instances`): one idle tail
+    /// each, up to this many.
+    #[serde(default = "default_native_instances")]
+    pub native_instances_max: f64,
+}
+
+fn default_native_instances() -> f64 {
+    2.0
 }
 
 fn default_idle_tail_seconds() -> f64 {
@@ -134,6 +142,7 @@ impl PricingV1 {
             self.model.control_ops_per_task,
             self.model.control_ops_per_stage,
             self.model.container_idle_tail_seconds,
+            self.model.native_instances_max,
         ];
         if rates.iter().any(|r| !r.is_finite() || *r < 0.0) {
             return Err("every rate must be a finite, non-negative number".into());
@@ -448,11 +457,13 @@ pub fn estimate(
     e
 }
 
-/// The idle tails a query pays for: the coordinator's, and a native executor's when it has
-/// native tasks.
+/// The idle tails a query pays for: the coordinator's, and one per native executor instance it
+/// wakes (one per native task, up to `native_instances_max`).
 fn idle_tails(model: &EstimateModelV1, native_tasks: f64) -> f64 {
-    let containers = 1.0 + if native_tasks > 0.0 { 1.0 } else { 0.0 };
-    containers * model.container_idle_tail_seconds
+    let natives = native_tasks
+        .max(0.0)
+        .min(model.native_instances_max.max(0.0));
+    (1.0 + natives) * model.container_idle_tail_seconds
 }
 
 /// A refused budget: which dimension, the estimate and the cap.
@@ -540,6 +551,14 @@ pub const LEDGER_RECORD: &str = "_ops/ledger.json";
 const MAX_LEDGER_BYTES: u64 = 256 << 10;
 /// At most this many reservations may be open (unsettled) at once; beyond it, refused.
 pub const MAX_OPEN_RESERVATIONS: usize = 1024;
+
+/// A new reservation's operation id: 128 random bits (never derived from an execution id, a
+/// clock or a counter), so no two reservation attempts, on any coordinator, share one.
+pub fn new_reservation_id() -> Result<String, String> {
+    axon_leaf_client::fresh_invocation_id()
+        .map(|token| format!("res-{token}"))
+        .map_err(|e| format!("no randomness for a reservation id: {e}"))
+}
 
 /// Why the ledger refused.
 #[derive(Debug, Clone, PartialEq)]
@@ -808,7 +827,23 @@ mod tests {
         let e = estimate(&shape(), &p, 2, 600.0);
         let native_cpu_s = (shape().scans[0].uncompressed_bytes as f64 + shape().run_bytes as f64)
             / p.model.native_bytes_per_cpu_second;
-        let tails = 2.0 * p.model.container_idle_tail_seconds;
+        // Two native tasks or more wake both native instances (max_instances 2): three tails.
+        let tails = 3.0 * p.model.container_idle_tail_seconds;
+        assert_eq!(
+            idle_tails(&p.model, 0.0),
+            p.model.container_idle_tail_seconds
+        );
+        assert_eq!(
+            idle_tails(&p.model, 1.0),
+            2.0 * p.model.container_idle_tail_seconds
+        );
+        assert_eq!(idle_tails(&p.model, 40.0), tails);
+        let mut wide = p.model.clone();
+        wide.native_instances_max = 8.0;
+        assert_eq!(
+            idle_tails(&wide, 40.0),
+            9.0 * p.model.container_idle_tail_seconds
+        );
         // At least the coordinator (awake for the run) and two idle tails beyond native work.
         assert!(
             e.usage.container_seconds >= e.cpu_seconds.max(1.0) + tails,
@@ -1120,5 +1155,36 @@ mod tests {
             "{error:?}"
         );
         assert_eq!(store.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn two_coordinators_with_one_execution_id_in_one_millisecond_never_share_a_charge() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let caps = GlobalCapsV1 {
+            window_ms: 86_400_000,
+            max_usd: 1e9,
+            max_scan_bytes: u64::MAX,
+            max_executions: 100,
+        };
+        let store = memory();
+        let (a, b) = (ledger(caps.clone(), store.clone()), ledger(caps, store));
+        // Each coordinator draws its own random id for the same execution at the same instant.
+        let (id_a, id_b) = (new_reservation_id().unwrap(), new_reservation_id().unwrap());
+        assert_ne!(id_a, id_b);
+        assert!(
+            id_a.starts_with("res-r") && id_a.len() == "res-".len() + 33,
+            "{id_a}"
+        );
+        a.reserve(&id_a, &e, 10).await.unwrap();
+        b.reserve(&id_b, &e, 10).await.unwrap();
+        let state = a.state(10).await.unwrap();
+        assert_eq!(
+            state.executions, 2,
+            "two charges, not one shared: {state:?}"
+        );
+        assert_eq!(state.open.len(), 2);
+        // The id is kept across that attempt's retries: re-reserving it is the same charge.
+        a.reserve(&id_a, &e, 11).await.unwrap();
+        assert_eq!(a.state(11).await.unwrap().executions, 2);
     }
 }

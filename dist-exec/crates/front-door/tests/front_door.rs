@@ -705,3 +705,122 @@ async fn the_credential_is_checked_before_the_method() {
         );
     }
 }
+
+async fn marker(stack: &Stack, execution_id: &str) -> Option<axon_object_commit::RunningMarkerV1> {
+    let key = axon_object_commit::running_marker_key(&stack.authorized, execution_id);
+    let stored = stack.output.get(&key, 4096).await.unwrap()?;
+    Some(serde_json::from_slice(&stored.bytes).unwrap())
+}
+
+/// The running marker stays until the durable record reads terminal: after an unknown outcome
+/// it is kept, so a STOP still lists the execution and drives it to closure. A published run
+/// removes its own marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_outcome_keeps_the_running_marker_until_stop_closes_it() {
+    let mut stack = Stack::new(4).await;
+    let (url, _door, _hook) = hooked(&mut stack, |op, key, bytes| {
+        if publishing(op, key, bytes) {
+            Act::StopThenLoseTheAck
+        } else {
+            Act::Pass
+        }
+    })
+    .await;
+    let (status, _, body) = post_query(
+        &url,
+        Some(COORDINATOR_SECRET),
+        &export_query("unsettled", 60_000),
+    )
+    .await;
+    assert_eq!(
+        body["error"].as_str(),
+        Some("outcome_unknown"),
+        "{status} {body}"
+    );
+    assert!(
+        marker(&stack, "unsettled").await.is_some(),
+        "kept while unsettled"
+    );
+    // The STOP's fence lists it and closes it.
+    let report = axon_object_commit::fence_running(
+        stack.output.as_ref(),
+        &stack.authorized,
+        &axon_object_commit::clock::SystemClock,
+        "stopped: rehearsal",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        report.cancelled,
+        vec!["unsettled".to_string()],
+        "{report:?}"
+    );
+    assert_eq!(
+        stack.execution_state("unsettled").await.as_deref(),
+        Some("Cancelled")
+    );
+    // A published run removes its own marker.
+    let mut plain = Stack::new(4).await;
+    let pool = plain.executor_url.clone();
+    let (url, _door) = plain.front_door(&pool, LEAF_SECRET, 2, 2, None).await;
+    let (status, _, body) = post_query(
+        &url,
+        Some(COORDINATOR_SECRET),
+        &export_query("settled", 60_000),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(marker(&plain, "settled").await.is_none());
+}
+
+/// A second coordinator sending the same execution id while the first runs gets a conflict
+/// from the marker, and can never remove the first run's marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_marker_held_by_another_run_is_a_conflict_and_never_removed() {
+    let mut stack = Stack::new(4).await;
+    let slow = stack.slow_proxy(Duration::from_millis(1_500)).await;
+    let (first, _a) = stack.front_door(&slow, LEAF_SECRET, 2, 2, None).await;
+    let (second, _b) = stack.front_door(&slow, LEAF_SECRET, 2, 2, None).await;
+    let running = {
+        let first = first.clone();
+        tokio::spawn(async move {
+            post_query(
+                &first,
+                Some(COORDINATOR_SECRET),
+                &export_query("shared", 60_000),
+            )
+            .await
+        })
+    };
+    let mut owner = None;
+    for _ in 0..200 {
+        if let Some(m) = marker(&stack, "shared").await {
+            owner = Some(m.owner);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let owner = owner.expect("the first run's marker");
+    let (status, _, body) = post_query(
+        &second,
+        Some(COORDINATOR_SECRET),
+        &export_query("shared", 60_000),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("execution_conflict")),
+        "{body}"
+    );
+    assert_eq!(
+        marker(&stack, "shared").await.map(|m| m.owner),
+        Some(owner),
+        "the winner's marker is untouched"
+    );
+    let (status, _, body) = running.await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        marker(&stack, "shared").await.is_none(),
+        "removed by its owner"
+    );
+}

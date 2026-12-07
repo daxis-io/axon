@@ -36,6 +36,8 @@ impl TableOps {
             bytes_read: self.bytes_read.load(Ordering::Relaxed),
             bytes_written: 0,
             put_rejected: 0,
+            put_ambiguous: 0,
+            bytes_ambiguous: 0,
         }
     }
 }

@@ -90,7 +90,7 @@ service = "axon-e2e-front-door"
 CONFIG
 cat >"$tmp/front-door.toml" <<CONFIG
 name = "axon-e2e-front-door"
-main = "$PWD/crates/front-door/worker/src/index.js"
+main = "$PWD/crates/front-door/worker/src/local.js"
 compatibility_date = "2026-11-01"
 [vars]
 COORDINATOR_SECRET = "$COORDINATOR_SECRET"

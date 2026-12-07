@@ -73,7 +73,11 @@ pub struct Config {
     pub stop_check: Duration,
     gate: Arc<Semaphore>,
     queued: AtomicUsize,
+    /// The last STOP read: when that read **started**, and what it found.
     stop_cache: Mutex<Option<(Instant, StopState)>>,
+    /// Held while one STOP read is in flight: refreshes are serialized, so a slow, older read
+    /// can never overwrite a newer one.
+    stop_refresh: tokio::sync::Mutex<()>,
     counters: Arc<ExecutorCounters>,
 }
 
@@ -129,6 +133,7 @@ impl Config {
             gate: Arc::new(Semaphore::new(concurrency)),
             queued: AtomicUsize::new(0),
             stop_cache: Mutex::new(None),
+            stop_refresh: tokio::sync::Mutex::new(()),
             counters: Arc::new(ExecutorCounters::default()),
         }
     }
@@ -199,22 +204,34 @@ async fn stop_state(config: &Config) -> Option<StopState> {
         (None, None) => return None,
     };
     let reuse = config.stop_check.min(MAX_STOP_CHECK);
-    let cached = {
+    let requested = Instant::now();
+    // A read that started at most `reuse` ago (or, after waiting for the refresh in flight, one
+    // that started after this request did) is fresh enough.
+    let cached = |since: Option<Instant>| {
         let cache = config.stop_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache
             .as_ref()
-            .filter(|(at, _)| !reuse.is_zero() && at.elapsed() < reuse)
+            .filter(|(started, _)| match since {
+                None => !reuse.is_zero() && started.elapsed() < reuse,
+                Some(since) => *started >= since,
+            })
             .map(|(_, state)| state.clone())
     };
-    if let Some(state) = cached {
+    if let Some(state) = cached(None) {
         return Some(state);
     }
+    // One refresh at a time: completions are stored in the order the reads started, never an
+    // older read over a newer one, and a request that waited gets a result no older than itself.
+    let _refresh = config.stop_refresh.lock().await;
+    if let Some(state) = cached(Some(requested)) {
+        return Some(state);
+    }
+    let started = Instant::now();
     let counted = CountingStore::new(output.store.as_ref(), config.counters.output.clone());
     let state = axon_object_commit::read_stop(&counted, &output.root)
         .await
         .map_err(|e| e.to_string());
-    *config.stop_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-        Some((Instant::now(), state.clone()));
+    *config.stop_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((started, state.clone()));
     Some(state)
 }
 
@@ -970,6 +987,76 @@ mod tests {
         }
         assert!(matches!(stop_state(&config).await, Some(Ok(Some(_)))));
         assert_eq!(config.counters.output.snapshot().get, 2);
+    }
+
+    /// The first STOP read is slow: it reads the record at once but answers 300 ms later.
+    struct SlowFirstStopRead {
+        inner: Arc<MemoryCommitStore>,
+        first: std::sync::atomic::AtomicBool,
+    }
+
+    impl CommitStore for SlowFirstStopRead {
+        fn put_if_absent<'a>(&'a self, key: &'a str, bytes: Bytes) -> StoreFuture<'a, PutIfAbsent> {
+            self.inner.put_if_absent(key, bytes)
+        }
+        fn get<'a>(&'a self, key: &'a str, max: u64) -> StoreFuture<'a, Option<StoredObject>> {
+            Box::pin(async move {
+                let got = self.inner.get(key, max).await;
+                if key.ends_with("stop.json") && self.first.swap(false, Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                got
+            })
+        }
+        fn put_if_match<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: Bytes,
+            etag: &'a ETag,
+        ) -> StoreFuture<'a, PutIfMatch> {
+            self.inner.put_if_match(key, bytes, etag)
+        }
+        fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+            self.inner.delete(key)
+        }
+        fn list<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Vec<ListedObject>> {
+            self.inner.list(prefix)
+        }
+        fn backend(&self) -> String {
+            "slow-first-stop-read".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_stop_read_never_overwrites_a_newer_one() {
+        let (mut config, inner, root) = config_with_output();
+        config.output = Some(OutputConfig {
+            root: root.clone(),
+            store: Arc::new(SlowFirstStopRead {
+                inner: inner.clone(),
+                first: std::sync::atomic::AtomicBool::new(true),
+            }),
+        });
+        config.stop_check = Duration::from_secs(60);
+        let config = Arc::new(config);
+        // A: a slow read that saw no STOP.
+        let slow = {
+            let config = config.clone();
+            tokio::spawn(async move { stop_state(&config).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // STOP is set; B asks after it (and after A's read started).
+        axon_object_commit::set_stop(inner.as_ref(), &root, &StopRecordV1::new("ops", "now", 2))
+            .await
+            .unwrap();
+        let newer = stop_state(&config).await;
+        assert!(
+            matches!(newer, Some(Ok(Some(_)))),
+            "B sees the STOP: {newer:?}"
+        );
+        assert!(matches!(slow.await.unwrap(), Some(Ok(None))));
+        // A's older answer never replaced B's: the cached state is the STOP.
+        assert!(matches!(stop_state(&config).await, Some(Ok(Some(_)))));
     }
 
     #[tokio::test]

@@ -9,8 +9,8 @@ use sha2::{Digest, Sha256};
 
 use super::ExportError;
 use axon_scan_task::v3::{
-    CompletionReceiptRefV3, ExecutionStateV3, ObjectRefV3, OutputRootV3, SealTotalsV3, SinkSpecV3,
-    StagePlanV3, StageSealV3, TaskIdentityV3, MAX_STAGE_OUTCOME_BYTES_V3,
+    CompletionReceiptRefV3, ExecutionRecordV3, ExecutionStateV3, ObjectRefV3, OutputRootV3,
+    SealTotalsV3, SinkSpecV3, StagePlanV3, StageSealV3, TaskIdentityV3, MAX_STAGE_OUTCOME_BYTES_V3,
 };
 
 /// Wall-clock milliseconds since the Unix epoch, for leases and the execution deadline.
@@ -261,97 +261,126 @@ impl<'a> Commit<'a> {
         }
     }
 
-    /// Cancels the execution so nothing of it can be published.
-    pub(crate) async fn cancel(&self, execution_id: &str, reason: &str) -> Result<(), String> {
-        match self.inner.cancel(execution_id, reason).await {
-            Ok(_) | Err(CoordError::ExecutionTerminal(ExecutionStateV3::Cancelled { .. })) => {
-                Ok(())
+    /// The closed state an execution's record establishes, as an [`Interrupt`]: `Cancelled`
+    /// (keeping `cancel_reason` when this run's own cancellation is what closed it) or
+    /// `DeadlineExceeded` (at `deadline_at_ms`, this run's deadline). Any other state is not a
+    /// closure this run can report.
+    ///
+    /// [`Interrupt`]: crate::control::Interrupt
+    fn closed_state(
+        state: &ExecutionStateV3,
+        cancel_reason: Option<&str>,
+        deadline_at_ms: u64,
+    ) -> Result<crate::control::Interrupt, String> {
+        use crate::control::Interrupt;
+        match state {
+            ExecutionStateV3::Cancelled { reason, .. } => Ok(Interrupt::Cancelled(
+                cancel_reason.map_or_else(|| reason.clone(), str::to_string),
+            )),
+            ExecutionStateV3::DeadlineExceeded { .. } => {
+                Ok(Interrupt::DeadlineExceeded { deadline_at_ms })
             }
+            other => Err(format!("the execution is {other:?}")),
+        }
+    }
+
+    /// The state a closure call established or observed (`Err` when the call failed).
+    fn settled(result: Result<ExecutionRecordV3, CoordError>) -> Result<ExecutionStateV3, String> {
+        match result {
+            Ok(record) => Ok(record.state),
+            Err(CoordError::ExecutionTerminal(state)) => Ok(state),
             Err(e) => Err(message(e)),
         }
     }
 
-    /// After a failed closure: `Ok` only when the record itself shows the execution closed
-    /// (`Cancelled` or `DeadlineExceeded`: nothing of it can be published), else the failure.
-    async fn confirm_closed(&self, execution_id: &str, failure: String) -> Result<(), String> {
-        match self.inner.execution(execution_id).await {
-            Ok(record)
-                if matches!(
-                    record.state,
-                    ExecutionStateV3::Cancelled { .. } | ExecutionStateV3::DeadlineExceeded { .. }
-                ) =>
-            {
-                Ok(())
-            }
-            Ok(record) => Err(format!("{failure}; the execution is {:?}", record.state)),
-            Err(e) => Err(format!(
-                "{failure}; the execution record cannot be read: {}",
-                message(e)
-            )),
-        }
+    /// Maps a closure attempt to the durable closed state: the state the call returned, or, when
+    /// the call failed, the record read back. `Err` only when no closed state is established
+    /// (the closure is genuinely unresolved).
+    async fn durable_closure(
+        &self,
+        execution_id: &str,
+        attempt: Result<ExecutionStateV3, String>,
+        cancel_reason: Option<&str>,
+        deadline_at_ms: u64,
+    ) -> Result<crate::control::Interrupt, String> {
+        let state = match attempt {
+            Ok(state) => state,
+            Err(failure) => match self.inner.execution(execution_id).await {
+                Ok(record) => {
+                    return Self::closed_state(&record.state, cancel_reason, deadline_at_ms)
+                        .map_err(|state| format!("{failure}; {state}"))
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "{failure}; the execution record cannot be read: {}",
+                        message(e)
+                    ))
+                }
+            },
+        };
+        Self::closed_state(&state, cancel_reason, deadline_at_ms)
     }
 
-    /// Cancels an execution this run created and confirms it closed: `Err` when the cancellation
-    /// failed and the record does not show it closed (the caller must not claim `Cancelled`).
+    /// Cancels an execution this run created and returns the closed state its record
+    /// establishes (`Cancelled`, or `DeadlineExceeded` when the deadline closed it first); `Err`
+    /// when no closure is established (the caller must not claim one).
     pub(crate) async fn cancel_confirmed(
         &self,
         execution_id: &str,
         reason: &str,
-    ) -> Result<(), String> {
-        match self.cancel(execution_id, reason).await {
-            Ok(()) => Ok(()),
-            Err(failure) => self.confirm_closed(execution_id, failure).await,
-        }
+        deadline_at_ms: u64,
+    ) -> Result<crate::control::Interrupt, String> {
+        let attempt = Self::settled(self.inner.cancel(execution_id, reason).await);
+        self.durable_closure(execution_id, attempt, None, deadline_at_ms)
+            .await
     }
 
     /// Closes an execution this run created whose work was interrupted
     /// ([`crate::control::RunControl`] or the deadline), so nothing of it can be published: a
     /// cancellation is `Cancelled` with its reason; the deadline is the protocol's
     /// `DeadlineExceeded` (`expire_deadline`), or a cancellation when the store's record says the
-    /// deadline is not reached yet (clock skew) or the expiry cannot be recorded. `Err` only when
-    /// the closure failed **and** the record does not show the execution closed: the driver then
-    /// returns that failure instead of a terminal state it could not confirm.
+    /// deadline is not reached yet (clock skew) or the expiry cannot be recorded.
+    ///
+    /// Returns the terminal state the **durable record** establishes, whatever the interrupt was:
+    /// a run cancelled while its deadline fired concurrently stays `Cancelled` if the record says
+    /// so, and the other way round. `Err` only when the closure is genuinely unresolved (the
+    /// record is neither cancelled nor expired, or cannot be read).
     pub(crate) async fn close_interrupted(
         &self,
         execution_id: &str,
         interrupt: &crate::control::Interrupt,
-    ) -> Result<(), String> {
-        match self.close_interrupted_once(execution_id, interrupt).await {
-            Ok(()) => Ok(()),
-            Err(failure) => self.confirm_closed(execution_id, failure).await,
-        }
-    }
-
-    async fn close_interrupted_once(
-        &self,
-        execution_id: &str,
-        interrupt: &crate::control::Interrupt,
-    ) -> Result<(), String> {
+        deadline_at_ms: u64,
+    ) -> Result<crate::control::Interrupt, String> {
         use crate::control::Interrupt;
-        match interrupt {
-            Interrupt::Cancelled(reason) => {
-                self.cancel(execution_id, &format!("cancelled: {reason}"))
-                    .await
-            }
+        let (attempt, cancel_reason) = match interrupt {
+            Interrupt::Cancelled(reason) => (
+                Self::settled(
+                    self.inner
+                        .cancel(execution_id, &format!("cancelled: {reason}"))
+                        .await,
+                ),
+                Some(reason.as_str()),
+            ),
             Interrupt::DeadlineExceeded { deadline_at_ms } => {
                 // `DeadlineExceeded` is recorded only once the deadline itself has passed.
                 crate::control::deadline_reached(*deadline_at_ms).await;
-                match self.inner.expire_deadline(execution_id).await {
-                    Ok(_)
-                    | Err(CoordError::ExecutionTerminal(ExecutionStateV3::DeadlineExceeded {
-                        ..
-                    })) => Ok(()),
-                    Err(e) => {
-                        let first = message(e);
-                        self.cancel(
-                            execution_id,
-                            &format!("deadline exceeded (expiry not recorded: {first})"),
-                        )
-                        .await
-                    }
-                }
+                let expired = Self::settled(self.inner.expire_deadline(execution_id).await);
+                let attempt = match expired {
+                    Ok(state) => Ok(state),
+                    Err(first) => Self::settled(
+                        self.inner
+                            .cancel(
+                                execution_id,
+                                &format!("deadline exceeded (expiry not recorded: {first})"),
+                            )
+                            .await,
+                    ),
+                };
+                (attempt, None)
             }
-        }
+        };
+        self.durable_closure(execution_id, attempt, cancel_reason, deadline_at_ms)
+            .await
     }
 
     /// Completes a known-empty task as its executor would: an empty receipt (no parts, no
@@ -493,7 +522,10 @@ mod tests {
         // The creator's repeated start (an ambiguous create read back) is still its own, and
         // only it settles the execution.
         creator.start_owned(&theirs, deadline).await.unwrap();
-        creator.cancel("twins", "creator failed").await.unwrap();
+        creator
+            .cancel_confirmed("twins", "creator failed", deadline)
+            .await
+            .unwrap();
         assert!(matches!(
             creator.inner.execution("twins").await.unwrap().state,
             ExecutionStateV3::Cancelled { .. }

@@ -176,26 +176,37 @@ impl FrontDoor {
         ok
     }
 
+    /// The execution's durable state, when its record can be read.
+    async fn record(&self, execution_id: &str) -> Option<axon_scan_task::v3::ExecutionStateV3> {
+        let root = crate::run::execution_root(&self.config.run.authorized, execution_id).ok()?;
+        let key = root.execution_record(execution_id).ok()?;
+        let stored = self
+            .config
+            .run
+            .output
+            .get(&key.object_key, 1 << 20)
+            .await
+            .ok()??;
+        serde_json::from_slice::<axon_scan_task::v3::ExecutionRecordV3>(&stored.bytes)
+            .ok()
+            .map(|record| record.state)
+    }
+
+    /// True once the execution's record reads terminal (published, cancelled or expired).
+    async fn record_terminal(&self, execution_id: &str) -> bool {
+        self.record(execution_id)
+            .await
+            .is_some_and(|state| state.is_terminal())
+    }
+
     /// True once the execution's record is confirmed closed (`Cancelled` or `DeadlineExceeded`).
     async fn confirmed_closed(&self, execution_id: &str) -> bool {
-        let Ok(root) = crate::run::execution_root(&self.config.run.authorized, execution_id) else {
-            return false;
-        };
-        let Ok(key) = root.execution_record(execution_id) else {
-            return false;
-        };
-        let Ok(Some(stored)) = self.config.run.output.get(&key.object_key, 1 << 20).await else {
-            return false;
-        };
-        let Ok(record) =
-            serde_json::from_slice::<axon_scan_task::v3::ExecutionRecordV3>(&stored.bytes)
-        else {
-            return false;
-        };
         matches!(
-            record.state,
-            axon_scan_task::v3::ExecutionStateV3::Cancelled { .. }
-                | axon_scan_task::v3::ExecutionStateV3::DeadlineExceeded { .. }
+            self.record(execution_id).await,
+            Some(
+                axon_scan_task::v3::ExecutionStateV3::Cancelled { .. }
+                    | axon_scan_task::v3::ExecutionStateV3::DeadlineExceeded { .. }
+            )
         )
     }
 
@@ -503,13 +514,19 @@ impl FrontDoor {
                 None,
             ));
         }
-        // Every reservation has its own operation id (idempotent ledger changes).
-        static RESERVATIONS: AtomicU64 = AtomicU64::new(0);
-        let op_id = format!(
-            "{id}@{}-{}",
-            now_ms(),
-            RESERVATIONS.fetch_add(1, Ordering::Relaxed)
-        );
+        // Every reservation attempt has its own random 128-bit operation id, kept across that
+        // attempt's compare-and-swap retries (idempotent ledger changes); never derived from
+        // the execution id or the clock, so two coordinators can never share a charge.
+        let op_id = match crate::budget::new_reservation_id() {
+            Ok(op_id) => op_id,
+            Err(e) => {
+                return refuse(reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    body("ledger_unavailable", Some(e), None),
+                    Some(self.config.retry_after_secs),
+                ))
+            }
+        };
         let reservation = match self.ledger.reserve(&op_id, &estimate, now_ms()).await {
             Ok(r) => r,
             Err(crate::budget::LedgerError::Unavailable(message)) => {
@@ -589,7 +606,19 @@ impl FrontDoor {
             ));
         }
         // The running marker, durable before the execution record exists: a STOP's fence then
-        // finds this execution (or this execution's publication gate finds the STOP).
+        // finds this execution (or this execution's publication gate finds the STOP). It is this
+        // run's alone (a random owner token): another run's marker for the id is a conflict.
+        let owner = match axon_leaf_client::fresh_invocation_id() {
+            Ok(token) => token,
+            Err(e) => {
+                let _ = self.ledger.refund(&reservation, now_ms()).await;
+                return refuse(reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    body("control_unavailable", Some(e.to_string()), None),
+                    Some(self.config.retry_after_secs),
+                ));
+            }
+        };
         let marker = axon_object_commit::RunningMarkerV1 {
             version: 1,
             execution_id: id.clone(),
@@ -603,6 +632,7 @@ impl FrontDoor {
                     ))
                 }
             },
+            owner: owner.clone(),
             at_ms: now_ms(),
         };
         if let Err(e) = axon_object_commit::mark_running(
@@ -613,6 +643,13 @@ impl FrontDoor {
         .await
         {
             let _ = self.ledger.refund(&reservation, now_ms()).await;
+            if let axon_object_commit::MarkerError::Conflict(_) = e {
+                return refuse(error(
+                    StatusCode::CONFLICT,
+                    "execution_conflict",
+                    Some(format!("{e}")),
+                ));
+            }
             return refuse(reply(
                 StatusCode::SERVICE_UNAVAILABLE,
                 body(
@@ -702,14 +739,18 @@ impl FrontDoor {
                     },
                 },
             };
-            // Settled: the marker is no longer needed (a leftover one only makes a later fence
-            // re-check a terminal record).
-            let _ = axon_object_commit::unmark_running(
-                door.config.run.output.as_ref(),
-                &door.config.run.authorized,
-                &id,
-            )
-            .await;
+            // The marker goes only once the durable record reads terminal (published, cancelled,
+            // expired): after an unknown outcome it stays, so a STOP keeps listing the execution
+            // and drives it to closure. Only this run's own marker is ever removed.
+            if door.record_terminal(&id).await {
+                let _ = axon_object_commit::unmark_running(
+                    door.config.run.output.as_ref(),
+                    &door.config.run.authorized,
+                    &id,
+                    &owner,
+                )
+                .await;
+            }
             door.finish(&id, status, value.clone());
             (status, value)
         }

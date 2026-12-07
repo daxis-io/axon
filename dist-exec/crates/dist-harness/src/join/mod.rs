@@ -1320,10 +1320,17 @@ pub async fn run_join(
             // Interrupted (a cancellation or the deadline): close the execution through the
             // adapter so nothing of it can be published. The terminal state is claimed only once
             // the closure (or the record) confirms it.
-            if let Err(reason) = stages.close_interrupted(&execution_id, &interrupt).await {
-                return Err(JoinRunError::CloseFailed(format!("{interrupt}: {reason}")));
-            }
-            return Err(interrupt.into());
+            // The terminal state the durable record establishes (not the interrupt's own
+            // view); `CloseFailed` only when no closure is established.
+            return Err(
+                match stages
+                    .close_interrupted(&execution_id, &interrupt, deadline_at_ms)
+                    .await
+                {
+                    Ok(closed) => closed.into(),
+                    Err(reason) => JoinRunError::CloseFailed(format!("{interrupt}: {reason}")),
+                },
+            );
         }
     };
     // A cancellation that arrived after sealing, or a refusal of the publication gate (the
@@ -1341,10 +1348,16 @@ pub async fn run_join(
             // This run created the execution and nothing of it was published: cancel it so
             // nothing of it can become visible.
             let closed = stages
-                .cancel_confirmed(&execution_id, &format!("join failed: {e}"))
+                .cancel_confirmed(&execution_id, &format!("join failed: {e}"), deadline_at_ms)
                 .await;
-            // A cancellation is claimed only once the closure is confirmed.
+            // A cancellation is reported as the durable record establishes it: `Cancelled`
+            // (with its own reason), the deadline's `DeadlineExceeded` if that closed it first,
+            // or `CloseFailed` when no closure is established.
             return Err(match (e, closed) {
+                (JoinRunError::Cancelled(reason), Ok(crate::control::Interrupt::Cancelled(_))) => {
+                    JoinRunError::Cancelled(reason)
+                }
+                (JoinRunError::Cancelled(_), Ok(closed)) => closed.into(),
                 (JoinRunError::Cancelled(reason), Err(why)) => {
                     JoinRunError::CloseFailed(format!("cancelled ({reason}): {why}"))
                 }

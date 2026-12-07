@@ -51,8 +51,9 @@ pub use gc::{sweep_stage, GcError, GcOptions, GcReport};
 pub use memory::MemoryCommitStore;
 pub use ops::{
     clear_stop, fence_running, is_control_key, mark_running, read_stop, running_marker_key,
-    set_stop, stop_record_key, unmark_running, CountingStore, FenceReport, OpCounts, OpSnapshot,
-    RunningMarkerV1, SplitStore, StopRecordV1, RUNNING_DIR, STOP_RECORD,
+    set_stop, stop_record_key, unmark_running, CountingStore, FenceReport, MarkerError, OpCounts,
+    OpSnapshot, RunningMarkerV1, SplitStore, StopFencedStore, StopRecordV1, RUNNING_DIR,
+    STOP_RECORD,
 };
 pub use store::{
     CommitStore, ETag, ListedObject, MaybeSendSync, PutIfAbsent, PutIfMatch, StoreError,

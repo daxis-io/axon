@@ -39,11 +39,15 @@ build for wasm32. The per-execution Durable Object owns what must be per executi
 must be global (admission, STOP polling). One coordinator instance (`max_instances = 1`) makes
 its admission global; the spend ledger is a durable record in the control bucket either way.
 
-**Locally** (`crates/dist-bench/scripts/bench-local.sh`, `e2e-fanout.sh`) there is no container
-runtime: with `LOCAL_CONTAINER_STUBS = "1"` the two Containers classes forward to loopback
-processes (`COORDINATOR_URL`, `NATIVE_EXECUTOR_URL`) through the same `fetch` interface a
-container port offers; a stub refuses any non-loopback target. Everything else (the Worker, the
-Durable Objects, the scan Workers, local R2) is the same code under `wrangler dev --local`.
+**Two entries.** `worker/src/index.js` is the **hosted** entry (`wrangler.hosted.toml`'s
+`main`): it has no container stand-in at all and always requires the hosted authorization.
+`worker/src/local.js` is the **local** entry (`wrangler dev --local` only: `bench-local.sh`,
+`e2e-fanout.sh`): with `LOCAL_CONTAINER_STUBS = "1"` the two Containers classes forward to
+loopback processes (`COORDINATOR_URL`, `NATIVE_EXECUTOR_URL`) through the same `fetch` interface a
+container port offers; it refuses outright any real container, any hosted setting
+(`ALLOW_HOSTED`, `CLOUDFLARE_ACCOUNT_ID`, `SPEND_CAP_USD`, `BUCKET_ALLOWLIST`) and any non-loopback
+target. Both build on `worker/src/shared.js`; the hosted bundle (index, shared, lib) never names
+the local settings (`tests/hosted_config.rs`).
 
 ## Authentication at every hop
 
@@ -64,9 +68,10 @@ its secret, then the hosted authorization (`worker/src/lib.js` `hostedMissing`: 
 `CLOUDFLARE_ACCOUNT_ID` secret and a `BUCKET_ALLOWLIST` covering every configured bucket), and
 only then reads R2 (the STOP record) or calls a Durable Object; the container classes check the
 same authorization again before they start a container. Without it the answer is `503
-hosted_not_authorized` naming what is missing (never a value). Locally (`LOCAL_CONTAINER_STUBS =
-"1"`, `wrangler dev`) nothing is billable. The Worker's query body limit (64 KiB) counts UTF-8
-bytes as the body streams.
+hosted_not_authorized` naming what is missing (never a value). The Execution alarm's backstop
+cancel passes the same check. The local flag is no exception in the hosted entry: only the
+separate local entry skips the hosted authorization (and refuses anything hosted). The Worker's
+query body limit (64 KiB) counts UTF-8 bytes as the body streams.
 
 `COORDINATOR_SECRET` must differ from `LEAF_SHARED_SECRET` (startup refuses equal ones), so an
 executor credential can never submit queries. Comparisons are constant time. Secrets come only
@@ -136,7 +141,9 @@ global ledger (USD, scan bytes, executions per window). The ledger is **durable*
 `<authorized root>_ops/ledger.json` (in the control bucket), updated by compare-and-swap like
 the commit protocol's records, so a restarted (or second) coordinator continues the same window;
 an invalid or unreadable record refuses everything (`503 ledger_unavailable`). Every change is
-**idempotent by operation id**: a reservation is recorded under its own id in the record's
+**idempotent by operation id** (128 random bits per reservation attempt, kept across that
+attempt's retries: never derived from the execution id or the clock, so two coordinators never
+share a charge): a reservation is recorded under its own id in the record's
 `open` map, a refund releases only an entry that is still open, and a started execution settles
 its entry (the spend stays). The compare-and-swap is retried only on a confirmed precondition
 conflict or an ambiguous write (re-read; an applied operation re-applies as a no-op); any other
@@ -160,13 +167,16 @@ reserved segment no sink can write, so executors can read but never clear it.
   applies to a hosted store, classified from the store the command would use: a `file:///` output
   with a real control bucket is hosted).
 - **An acknowledged STOP is never followed by a publication.** The coordinator writes each
-  execution's running marker (`_ops/running/<id>`) before it creates the execution record, and
+  execution's running marker (`_ops/running/<id>`, create-only and exclusive: it carries a random
+  per-run owner token; another run's marker for the id is `409 execution_conflict`, and only the
+  owner removes its marker, once the record reads terminal: after an unknown outcome it stays
+  listed for the next STOP) before it creates the execution record, and
   the driver re-reads STOP through its publication gate immediately before the publication CAS
   (a refusal cancels through the adapter). The STOP command's fence cancels, by CAS, the record of
   every marked execution before it acknowledges: an execution that existed when the STOP was
   written is closed (its record can never become `Published`), and one created later reads the
-  STOP at its gate (`axon_object_commit::fence_running`; `tests/front_door.rs` injects the STOP
-  after the seal and at the publication CAS).
+  STOP at its gate (`axon_object_commit::fence_running`, which never removes a marker;
+  `tests/front_door.rs` injects the STOP after the seal and at the publication CAS).
 - The front door Worker refuses new queries (`503 stopped`; no `CONTROL` binding is `503
   stop_unknown`). The coordinator refuses new queries and polls the record every `STOP_POLL_MS`
   (at most 2 s), **cancelling every running execution** through the commit adapter. A run that
@@ -206,7 +216,10 @@ bucket in use, and the account id in the environment (`CLOUDFLARE_ACCOUNT_ID` /
 missing guard and prints no secret or account id (`tests/hosted_refusal.rs`). The hosted path is
 not exercised in this PR.
 
-The classification reads the **effective** store configuration: every S3 store is built from the
+A store is local only when its endpoint is loopback **and** it has static credentials **and** no
+credential-discovery setting is present (`deploy::CREDENTIAL_DISCOVERY`: web identity, role ARN,
+STS, container or instance metadata, profiles, SSO); every store's instance-metadata endpoint is
+pinned to a closed loopback port. The classification reads the **effective** store configuration: every S3 store is built from the
 same `AWS_*` settings the classification reads (object_store's own precedence: an
 `AWS_ENDPOINT_URL_S3` wins over `AWS_ENDPOINT`; an `OUTPUT_AWS_ENDPOINT` / `CONTROL_AWS_ENDPOINT`
 override replaces both), so what is classified local is what does the I/O; a process environment
