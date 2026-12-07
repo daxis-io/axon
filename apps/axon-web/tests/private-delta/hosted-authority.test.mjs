@@ -11,6 +11,8 @@ import {
   targetOrigin,
 } from './hosted-origin.mjs';
 
+import { BUILD_SOURCE, MANIFEST_SHA256 } from './build-pin.mjs';
+
 const staging = 'https://axon-private-editor-staging-abcdef123-daxis-tech.vercel.app';
 const other = 'https://another-preview.example';
 const loopback = 'https://private-editor.test:4242';
@@ -24,7 +26,7 @@ function verifiedReceipt(origin) {
     target: 'preview',
     readyState: 'READY',
     public: false,
-    meta: { stagingCommit },
+    meta: { stagingCommit, buildSource: BUILD_SOURCE },
   };
   return {
     schema: 'axon.private-editor-staging-verification.v1',
@@ -58,7 +60,7 @@ function verifiedReceipt(origin) {
       liveInventoryIsPinnedFixture: true,
       brokerInventoryIsPinnedFixture: true,
     },
-    build: { manifestSha256: 'ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a' },
+    build: { manifestSha256: MANIFEST_SHA256, sourceCommit: BUILD_SOURCE },
   };
 }
 const receipt = verifiedReceipt(staging);
@@ -78,6 +80,21 @@ test('the operator pin binds the exact verified preview, table, and test authori
       deploymentId: receipt.deployment.id,
     },
   });
+  for (const stale of [
+    { ...receipt, build: { ...receipt.build, sourceCommit: '1'.repeat(40) } },
+    { ...receipt, build: { ...receipt.build, manifestSha256: '0'.repeat(64) } },
+    {
+      ...receipt,
+      provider: {
+        ...receipt.provider,
+        atEnd: {
+          ...receipt.provider.atEnd,
+          meta: { ...receipt.provider.atEnd.meta, buildSource: '2'.repeat(40) },
+        },
+      },
+    },
+  ])
+    assert.throws(() => qualificationTarget(staging, bind(stale)));
   const next = staging.replace('abcdef123', 'abcdef124');
   assert.throws(() => qualificationTarget(next, pin));
   assert.equal(

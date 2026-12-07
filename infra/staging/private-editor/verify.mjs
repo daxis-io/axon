@@ -103,6 +103,9 @@ const providerAtStart = providerView(
   checkDeployment(api('/v13/deployments/' + binding.deployment.id), expectations),
 );
 assert.equal(providerAtStart.origin, requestedOrigin);
+assert.equal(providerAtStart.meta.buildSource, BUILD_SOURCE);
+assert.equal(providerAtStart.meta.fixture, FIXTURE_REVISION);
+const manifest = expectedManifest();
 const operator = readOperator(dir);
 const origin = binding.origin;
 const bypass = { 'x-vercel-protection-bypass': operator.bypassSecret };
@@ -207,6 +210,8 @@ try {
   assert.equal(h.stack, binding.meta.stack);
   assert.equal(h.stagingCommit, expectedCommit);
   assert.equal(h.authority, 'mock_broker');
+  assert.equal(h.buildSourceCommit, BUILD_SOURCE);
+  assert.equal(h.manifestSha256, MANIFEST_SHA256);
   receipt.health = {
     deploymentId: h.deploymentId,
     projectId: h.projectId,
@@ -234,8 +239,7 @@ try {
     roleArn: stack.RoleArn,
   };
 
-  // 3. Served bytes are the #175 enabled build.
-  const manifest = expectedManifest();
+  // 3. Compare every served file with the selected clean build.
   let checked = 0;
   for (const path of ['connect', '', ...Object.keys(manifest)]) {
     const res = await http('/' + path, { headers: bypass });

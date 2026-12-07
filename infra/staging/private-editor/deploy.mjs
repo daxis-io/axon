@@ -12,13 +12,21 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
-import { cpSync, mkdirSync, readFileSync, readdirSync, writeFileSync, existsSync } from 'node:fs';
+import {
+  cpSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+  existsSync,
+  realpathSync,
+} from 'node:fs';
 import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import assert from 'node:assert/strict';
 import { loadFixture, FIXTURE_REVISION } from './fixture.mjs';
-import { readOperator } from './operator-files.mjs';
+import { DEFAULT_OPERATOR_DIR, readOperator } from './operator-files.mjs';
 import { describeOwnedStack } from './aws-operator.mjs';
 import { inventorySha256 } from './broker/lib/inventory.mjs';
 import {
@@ -28,6 +36,7 @@ import {
   executeReconcile,
   providerState,
   boundDeployment,
+  readBinding,
   bindingRecordId,
   readJournal,
   reconcilePlan,
@@ -35,27 +44,22 @@ import {
   vercelApi,
 } from './binding.mjs';
 
+import {
+  BUILD_SOURCE,
+  MANIFEST_SHA256,
+  combined,
+  expectedManifest,
+} from '../../../apps/axon-web/tests/private-delta/build-pin.mjs';
+
 export const PROJECT = PINNED.projectName;
 export const TEAM = PINNED.teamSlug;
 export const FULL_NAME = 'axon_staging.analytics.orders';
-export const BUILD_SOURCE = 'f4b6516a33259a9b1806e24607df16cfaac8fbd6';
-export const MANIFEST_SHA256 = 'ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a';
+export { BUILD_SOURCE, MANIFEST_SHA256, expectedManifest };
 export const WASM_SHA256 = '26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a';
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../../..');
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
-export function expectedManifest() {
-  const bytes = execFileSync('tar', [
-    '-xOzf',
-    join(repo, 'docs/program/editor-private-delta/receipts.tar.gz'),
-    'bundle-manifest.json',
-  ]);
-  assert.equal(sha256(bytes), MANIFEST_SHA256);
-  return JSON.parse(bytes);
-}
-
-// Byte-identical to the recorded #175 enabled build, with its decoded facade module.
 export function verifyDist(dist) {
   const manifest = expectedManifest();
   const files = readdirSync(dist, { recursive: true, withFileTypes: true })
@@ -63,7 +67,7 @@ export function verifyDist(dist) {
     .map((f) => resolve(f.parentPath, f.name).slice(resolve(dist).length + 1))
     .sort();
   const actual = Object.fromEntries(files.map((p) => [p, sha256(readFileSync(join(dist, p)))]));
-  assert.deepEqual(actual, manifest, 'dist differs from the #175 manifest');
+  assert.deepEqual(actual, manifest, 'dist differs from the selected manifest');
   assert.equal(sha256(JSON.stringify(actual) + '\n'), MANIFEST_SHA256);
   const build = JSON.parse(readFileSync(join(dist, 'axon-runtime-build.json'), 'utf8'));
   assert.equal(build.source_commit, BUILD_SOURCE);
@@ -100,6 +104,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const out = resolve(values.out);
   assert(!existsSync(out) || readdirSync(out).length === 0, '--out must be empty');
 
+  const dist = verifyDist(values.dist);
+  if (combined) assert.notEqual(realpathSync(dir), realpathSync(DEFAULT_OPERATOR_DIR));
+
   // The deployed broker must be exactly the committed infra code.
   const stagingCommit = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], {
     encoding: 'utf8',
@@ -107,7 +114,13 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   assert.equal(
     execFileSync(
       'git',
-      ['-C', repo, 'status', '--porcelain', '--', 'infra/staging/private-editor'],
+      [
+        '-C',
+        repo,
+        'status',
+        '--porcelain',
+        ...(combined ? [] : ['--', 'infra/staging/private-editor']),
+      ],
       {
         encoding: 'utf8',
       },
@@ -133,7 +146,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   // Recover any interrupted run before creating anything new. Never touches the bound preview or
   // deployments this tool did not create; refuses on any alias.
   // An inconclusive binding lookup throws here and stops the deploy before anything changes.
-  const boundId = boundDeployment(dir);
+  const prior = combined ? readBinding(dir) : null;
+  const boundId = prior?.deployment.id ?? boundDeployment(dir);
+  if (prior) assert.equal(prior.meta.stack, values.stack);
   const protect = [bindingRecordId(dir)].filter(Boolean);
   {
     const { deployments, aliases } = providerState();
@@ -144,11 +159,12 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       boundId,
       protect,
     });
-    if (plan.remove.length || plan.settle.length || plan.refusals.length)
+    if (combined) {
+      assert.equal(plan.remove.length + plan.settle.length + plan.refusals.length, 0);
+    } else if (plan.remove.length || plan.settle.length || plan.refusals.length)
       executeReconcile(dir, plan);
   }
 
-  const dist = verifyDist(values.dist);
   const stack = describeOwnedStack(values.stack);
   const operator = readOperator(dir);
   const { objects, removedKey } = loadFixture();
@@ -213,11 +229,20 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   writeFileSync(join(out, 'vercel.json'), JSON.stringify(vercelJson, null, 2) + '\n');
 
   vercel(out, 'link', '--yes', '--project', PROJECT);
+  const link = JSON.parse(readFileSync(join(out, '.vercel/project.json'), 'utf8'));
+  assert.equal(link.projectId, PINNED.projectId);
+  assert.equal(link.orgId, PINNED.teamId);
   vercel(out, 'pull', '--yes', '--environment=preview');
   vercel(out, 'build', '--yes');
   verifyDist(join(out, '.vercel/output/static'));
 
   // Journal the run before Vercel creates anything, with the deployments that already exist.
+  const { deployments: before, aliases } = providerState();
+  if (combined) {
+    assert(before.some((d) => d.id === prior.deployment.id && d.state === 'READY'));
+    assert(before.every((d) => d.target === null && d.meta?.purpose === PINNED.purpose));
+    assert.equal(aliases.length, 0);
+  }
   const runId = randomUUID();
   updateJournal(dir, (j) => {
     j.runs.push({
@@ -226,7 +251,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       stagingCommit,
       stack: stack.name,
       status: 'started',
-      before: providerState().deployments.map((d) => d.id),
+      before: before.map((d) => d.id),
       deployments: [],
     });
   });
@@ -241,6 +266,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       'deploy',
       '--prebuilt',
       '--target=preview',
+      ...(combined ? ['--skip-domain'] : []),
       '--yes',
       '--meta',
       'purpose=' + PINNED.purpose,
@@ -270,10 +296,17 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     return d;
   };
   let deployed = deploy();
-  if ((deployed.target ?? null) === 'production') deployed = deploy();
+  if (!combined && (deployed.target ?? null) === 'production') deployed = deploy();
   assert.equal(deployed.target ?? null, null, 'deployment is not a preview');
+  if (combined) {
+    assert(!before.some((d) => d.id === deployed.id));
+    assert.equal(deployed.meta.buildSource, BUILD_SOURCE);
+    assert.equal(deployed.meta.stagingCommit, stagingCommit);
+    assert.equal(deployed.meta.stack, stack.name);
+    assert.equal(deployed.meta.fixture, FIXTURE_REVISION);
+  }
   run((r) => (r.status = 'deployed'));
-  {
+  if (!combined) {
     const { deployments, aliases } = providerState();
     const plan = reconcilePlan({
       journal: readJournal(dir),
