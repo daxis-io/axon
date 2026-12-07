@@ -1,0 +1,12 @@
+{
+  "region": "us-east-2",
+  "instance_type": "m7i.2xlarge",
+  "hourly_usd": 0.4032,
+  "timer_minutes": 90,
+  "alarm_period_seconds": 600,
+  "alarm_evaluation_periods": 3,
+  "alarm_cpu_threshold": 5,
+  "scheduler_role_arn": "<OPTIONAL_SCHEDULER_EXECUTION_ROLE_ARN>",
+  "r2_env_file": "/etc/axon/r2-fixtures-readonly.env",
+  "benchmark_command": "<BENCHMARK_COMMAND>"
+}
