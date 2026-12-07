@@ -26,8 +26,13 @@ case "$args" in
   *start-instances*|*stop-instances*|*"wait instance-"*) ;;
   *describe-instance-information*) echo Online ;;
   *send-command*)
-    if [[ "$args" == *shutdown* ]]; then echo cmd-timer; else echo cmd-bench; touch "$STUB_LOG.bench"; fi ;;
+    if [[ "$args" == *shutdown* ]]; then echo cmd-timer; else echo cmd-bench; fi ;;
   *get-command-invocation*)
+    if [[ "$args" == *"--query Status" ]]; then
+      if [[ "$args" == *cmd-timer* ]]; then poll=timer; else poll=bench; fi
+      touch "$STUB_LOG.$poll"
+      if [[ "$poll" == "$STUB_HOLD_POLL" ]]; then echo InProgress; exit 0; fi
+    fi
     if [[ "$args" == *cmd-timer* ]]; then
       if [[ "$args" == *StandardOutputContent* ]]; then
         [[ "\${STUB_TIMER:-ok}" == ok ]] && printf 'USEC=1796590000000000\\nWARN_WALL=1\\nMODE=poweroff\\n'
@@ -207,21 +212,38 @@ test("an instance that is not confirmed stopped keeps the alarm as the backstop"
   assert.match(r.text, /leaving the alarm/);
 });
 
-test("Ctrl-C (SIGINT to the script alone) during the benchmark stops the instance", async () => {
+async function interruptDuringPoll(t, poll, expected) {
   const box = sandbox();
-  const child = spawn("bash", [script, ...GUARDED(box)], { env: env(box, { STUB_BENCH: "InProgress" }) });
+  const child = spawn("bash", [script, ...GUARDED(box)], { env: env(box, { STUB_HOLD_POLL: poll }) });
   let text = "";
   child.stdout.on("data", (d) => (text += d));
   child.stderr.on("data", (d) => (text += d));
-  for (let i = 0; i < 200 && !existsSync(`${box.log}.bench`); i++) await new Promise((r) => setTimeout(r, 50));
-  assert.ok(existsSync(`${box.log}.bench`), text);
-  child.kill("SIGINT");
-  const code = await new Promise((resolve) => child.on("exit", (c) => resolve(c)));
-  assert.equal(code, 130, text);
+  const exited = new Promise((resolve) => child.once("exit", resolve));
+  try {
+    await t.waitFor(() => assert.ok(existsSync(`${box.log}.${poll}`), text), { timeout: 10_000 });
+  } finally {
+    child.kill("SIGINT");
+    assert.equal(await exited, 130, text);
+  }
   const calls = readFileSync(box.log, "utf8").trim().split("\n");
-  assert.ok(index(calls, "stop-instances") > index(calls, "/opt/axon/run-baseline.sh"), calls.join("\n"));
-  assert.ok(index(calls, "delete-alarms") > index(calls, "wait instance-stopped"));
+  const bench = index(calls, "/opt/axon/run-baseline.sh");
+  const stop = index(calls, "stop-instances");
+  const stopped = index(calls, "wait instance-stopped");
+  const polled = index(calls, `--command-id cmd-${poll}`);
+  assert.ok(polled >= 0 && stop > polled && stopped > stop, text);
+  if (poll === "timer") {
+    assert.equal(bench, -1);
+    assert.equal(index(calls, "put-metric-alarm"), -1);
+  } else {
+    assert.ok(bench >= 0 && bench < stop, text);
+    assert.ok(index(calls, "delete-alarms") > stopped, text);
+  }
   const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
   assert.equal(receipt.final_state, "stopped");
-  assert.equal(receipt.benchmark, "interrupted");
+  assert.equal(receipt.benchmark, expected);
+}
+
+test("SIGINT while arming the timer leaves the benchmark not-run", (t) => interruptDuringPoll(t, "timer", "not-run"));
+test("SIGINT during the running benchmark records interrupted", async (t) => {
+  await interruptDuringPoll(t, "bench", "interrupted");
 });
