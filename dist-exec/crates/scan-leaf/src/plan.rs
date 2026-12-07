@@ -582,7 +582,25 @@ mod tests {
             {"name": "pb", "type": "double", "nullable": true, "metadata": {}},
         ]}))
         .unwrap();
-        let file = FileTaskV1 {
+        let file = partition_file(
+            Some(json!({"StructPatch": {
+                "input_path": null,
+                "field_patches": field_patches,
+                "prepended_fields": [],
+                "appended_fields": appended,
+            }})),
+            raw,
+            listed,
+        );
+        logical_sources(&file, &physical(), &logical, &ColumnMappingModeV1::None)
+    }
+
+    fn partition_file(
+        transform: Option<serde_json::Value>,
+        raw: [Option<&str>; 2],
+        listed: &[&str],
+    ) -> FileTaskV1 {
+        FileTaskV1 {
             path: "f.parquet".into(),
             size: 1,
             modification_time: 0,
@@ -593,16 +611,10 @@ mod tests {
             ]
             .into(),
             deletion_vector: None,
-            transform: Some(json!({"StructPatch": {
-                "input_path": null,
-                "field_patches": field_patches,
-                "prepended_fields": [],
-                "appended_fields": appended,
-            }})),
+            transform,
             row_groups: vec![],
             non_finite_partitions: listed.iter().map(|s| s.to_string()).collect(),
-        };
-        logical_sources(&file, &physical(), &logical, &ColumnMappingModeV1::None)
+        }
     }
 
     fn lit(scalar: serde_json::Value) -> serde_json::Value {
@@ -751,24 +763,68 @@ mod tests {
             {"name": "pb", "type": "double", "nullable": true, "metadata": {}},
         ]}))
         .unwrap();
-        let file = FileTaskV1 {
-            path: "f.parquet".into(),
-            size: 1,
-            modification_time: 0,
-            num_records: None,
-            partition_values: [
-                ("pa".to_string(), Some("NaN".to_string())),
-                ("pb".to_string(), None),
-            ]
-            .into(),
-            deletion_vector: None,
-            transform: Some(json),
-            row_groups: vec![],
-            non_finite_partitions: vec!["pa".into()],
-        };
+        let file = partition_file(Some(json), [Some("NaN"), None], &["pa"]);
         let sources =
             logical_sources(&file, &physical(), &logical, &ColumnMappingModeV1::None).unwrap();
         assert!(matches!(sources[2], Source::Literal(Scalar::Double(v)) if v.is_nan()));
+    }
+
+    fn replaced_column_sources(file: &FileTaskV1) -> Result<Vec<Source>> {
+        use delta_kernel::schema::StructField;
+        let logical = StructType::try_new([
+            StructField::nullable("pa", DataType::DOUBLE),
+            StructField::nullable("b", DataType::LONG),
+        ])
+        .unwrap();
+        logical_sources(file, &physical(), &logical, &ColumnMappingModeV1::None)
+    }
+
+    #[test]
+    fn same_width_patch_replacements_preserve_non_finite_provenance() {
+        // Replace physical a with partition pa. The two output columns still match the input width.
+        let insertions = [lit(json!({"Double": null}))];
+        for field in [
+            json!({"keep_input": false, "insertions": insertions, "optional": false}),
+            json!([false, insertions, false]),
+        ] {
+            let fields = json!({"a": field});
+            for patch in [
+                json!({"input_path": null, "field_patches": fields,
+                    "prepended_fields": [], "appended_fields": []}),
+                json!([null, fields, [], []]),
+            ] {
+                let mut file = partition_file(
+                    Some(json!({"StructPatch": patch})),
+                    [Some("NaN"), None],
+                    &[],
+                );
+                invalid(replaced_column_sources(&file));
+                file.non_finite_partitions.push("pa".into());
+                let sources = replaced_column_sources(&file).unwrap();
+                assert!(
+                    matches!(&sources[..], [Source::Literal(Scalar::Double(v)), Source::Physical(1)] if v.is_nan())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn non_finite_provenance_requires_a_transform_before_parsing_raw_values() {
+        for transform in [None, Some(serde_json::Value::Null)] {
+            let mut file = partition_file(transform, [Some("abc"), None], &["pa"]);
+            invalid(replaced_column_sources(&file));
+            file.non_finite_partitions.clear();
+            assert_eq!(
+                replaced_column_sources(&file).unwrap_err().kind,
+                axon_scan_task::LeafErrorKindV1::Corrupt
+            );
+            file.partition_values
+                .insert("pa".into(), Some("1.5".into()));
+            assert_eq!(
+                replaced_column_sources(&file).unwrap(),
+                [Source::Literal(Scalar::Double(1.5)), Source::Physical(1)]
+            );
+        }
     }
 
     /// A listed column whose raw value does not parse is an invalid task, not a corrupt file.
