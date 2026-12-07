@@ -29,11 +29,18 @@ pub struct RunRecord {
     pub native_invocations: u64,
     /// This query's share of the batch's measured counters (the batch total / concurrency).
     pub usage: Snapshot,
+    /// `measured`, or `unavailable: <why>` when the metrics sample after the batch failed (the
+    /// answer is still recorded; its cost is then its worst-case estimate).
+    pub usage_status: String,
     pub estimate_usd: f64,
     pub estimate_worst_case_usd: f64,
     /// Priced from measured counters (see `UsageNote`).
     pub measured_usd: f64,
     pub error: Option<String>,
+    /// The run's objects were kept (not deleted): anything but a verified publication of this
+    /// run's own execution (a transport error, `409` in progress, a failure, a mismatch) is
+    /// preserved for reconciliation, as is everything under `--keep-results`.
+    pub retained: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -247,10 +254,12 @@ mod tests {
             leaf_invocations: 1,
             native_invocations: 1,
             usage: Snapshot::default(),
+            usage_status: "measured".into(),
             estimate_usd: 0.001,
             estimate_worst_case_usd: 0.003,
             measured_usd: 0.002,
             error: None,
+            retained: false,
         };
         let mut bad = ok.clone();
         bad.oracle = "mismatch".into();

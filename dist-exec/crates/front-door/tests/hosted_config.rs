@@ -187,10 +187,11 @@ fn durable_objects_containers_and_migrations_are_consistent() {
     for class in &classes {
         assert!(migrated.contains(class), "{class} has no migration");
     }
-    let module = read(&crates().join("front-door/worker/src/index.js"));
+    let entry = read(&crates().join("front-door/worker/src/index.js"));
+    let shared = read(&crates().join("front-door/worker/src/shared.js"));
     for class in &classes {
         assert!(
-            module.contains(&format!("export class {class} ")),
+            entry.contains(&format!("export class {class} ")),
             "the Worker exports {class}"
         );
     }
@@ -244,7 +245,7 @@ fn durable_objects_containers_and_migrations_are_consistent() {
         .unwrap();
     assert!((1..=600_000).contains(&idle), "idle timeout {idle} ms");
     assert!(
-        module.contains("setInactivityTimeout"),
+        shared.contains("setInactivityTimeout"),
         "the documented inactivity timeout"
     );
     assert_eq!(
@@ -252,22 +253,47 @@ fn durable_objects_containers_and_migrations_are_consistent() {
         Some("2"),
         "NATIVE_INSTANCES equals the native max_instances"
     );
+    // The approved spend cap is passed explicitly (the coordinator has no default); nothing
+    // billable runs until ALLOW_HOSTED is flipped to "1" in the hosted phase.
     assert_eq!(vars["SPEND_CAP_USD"].as_str(), Some("50"));
+    assert!(
+        vars["ALLOW_HOSTED"].as_str().unwrap().starts_with('<'),
+        "ALLOW_HOSTED is a placeholder until the hosted phase"
+    );
+    assert_eq!(
+        vars["BUCKET_ALLOWLIST"].as_str(),
+        Some("axon-dist-bench-fixtures,axon-dist-bench-exchange,axon-dist-bench-control")
+    );
+    assert!(!shared.contains("?? \"50\""), "no silent spend cap default");
+    // The native executors read their tables under the tier prefix, never the bucket root.
+    let table_prefix = vars["TABLE_URI_PREFIX"].as_str().unwrap();
+    assert!(
+        table_prefix.starts_with("r2://axon-dist-bench-fixtures/")
+            && table_prefix.len() > "r2://axon-dist-bench-fixtures/".len(),
+        "{table_prefix}"
+    );
+    assert!(!vars.contains_key("ALLOW_ROOT_PREFIX"));
     assert_eq!(
         vars["CONTROL_BUCKET"].as_str(),
         Some("axon-dist-bench-control")
     );
     assert!(
-        module.contains("container.destroy()"),
+        shared.contains("container.destroy()"),
         "the idle alarm stops the container"
     );
     assert!(
-        module.contains("\"--allow-hosted\""),
+        shared.contains("\"--allow-hosted\""),
         "the coordinator starts with every hosted guard"
     );
-    // The local stubs exist only behind an explicit flag and loopback targets.
-    assert!(module.contains("LOCAL_CONTAINER_STUBS !== \"1\""));
-    assert!(module.contains("isLoopback(this.stubUrl)"));
+    // The hosted bundle cannot contain a stand-in path: no local flag, no loopback targets, no
+    // import of the local entry. Only src/local.js (wrangler dev) holds them.
+    assert_eq!(config["main"].as_str(), Some("src/index.js"));
+    // The Node suite resolves and inspects the complete hosted module graph with esbuild.
+    assert!(entry.contains("gate: hostedRefusal"));
+    let local = read(&crates().join("front-door/worker/src/local.js"));
+    assert!(
+        local.contains("LOCAL_CONTAINER_STUBS !== \"1\"") && local.contains("isLoopback(target)")
+    );
 }
 
 /// The Dockerfiles of both images.

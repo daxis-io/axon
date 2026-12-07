@@ -226,6 +226,20 @@ impl Stack {
         max_queued: usize,
         guard: Option<SpendGuardV1>,
     ) -> (String, Arc<FrontDoor>) {
+        self.front_door_with(pool, leaf_secret, max_running, max_queued, guard, |_| {})
+            .await
+    }
+
+    /// [`Self::front_door`] with `tweak` applied to its configuration before it starts.
+    pub async fn front_door_with(
+        &mut self,
+        pool: &str,
+        leaf_secret: &str,
+        max_running: usize,
+        max_queued: usize,
+        guard: Option<SpendGuardV1>,
+        tweak: impl FnOnce(&mut FrontDoorConfig),
+    ) -> (String, Arc<FrontDoor>) {
         let pricing = PricingV1::from_json(include_str!("../../config/pricing.json")).unwrap();
         let guard = guard.unwrap_or_else(|| {
             SpendGuardV1::from_json(include_str!("../../config/spend-guard.local.json")).unwrap()
@@ -271,6 +285,8 @@ impl Stack {
             output_ops,
             stop_owner: Some("test-owner".into()),
         };
+        let mut config = config;
+        tweak(&mut config);
         let door = FrontDoor::new(config);
         let watcher = tokio::spawn(door.clone().watch_stop());
         let (url, server) = serve(app(door.clone())).await;
@@ -373,4 +389,252 @@ pub fn guard_with_global(max_executions: u64) -> SpendGuardV1 {
         max_executions,
     };
     guard
+}
+
+/// A table store that delays requests: once `calls` reaches `after`, the next request sleeps
+/// `first` (once), and every request sleeps `each`.
+#[derive(Debug)]
+pub struct SlowStore {
+    pub inner: Arc<dyn object_store::ObjectStore>,
+    pub calls: std::sync::atomic::AtomicU64,
+    pub after: std::sync::atomic::AtomicU64,
+    pub first_ms: std::sync::atomic::AtomicU64,
+    pub each_ms: std::sync::atomic::AtomicU64,
+}
+
+impl SlowStore {
+    pub fn new(inner: Arc<dyn object_store::ObjectStore>) -> Self {
+        Self {
+            inner,
+            calls: Default::default(),
+            after: std::sync::atomic::AtomicU64::new(u64::MAX),
+            first_ms: Default::default(),
+            each_ms: Default::default(),
+        }
+    }
+
+    async fn delay(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let n = self.calls.fetch_add(1, SeqCst);
+        let mut ms = self.each_ms.load(SeqCst);
+        if n >= self.after.load(SeqCst) {
+            ms += self.first_ms.swap(0, SeqCst);
+        }
+        if ms > 0 {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
+}
+
+impl std::fmt::Display for SlowStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Slow({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl object_store::ObjectStore for SlowStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: object_store::PutPayload,
+        opts: object_store::PutOptions,
+    ) -> object_store::Result<object_store::PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        opts: object_store::PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: object_store::GetOptions,
+    ) -> object_store::Result<object_store::GetResult> {
+        self.delay().await;
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures::stream::BoxStream<
+            'static,
+            object_store::Result<object_store::path::Path>,
+        >,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<object_store::ListResult> {
+        self.delay().await;
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+/// What a [`HookStore`] does when its trigger first matches a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Act {
+    Pass,
+    /// Set the STOP record (as `axon-front-door stop` writes it), then let the write through.
+    Stop,
+    /// Set the STOP record **and** run the STOP's fence, then let the write through.
+    StopAndFence,
+    /// Set the STOP record, drop the write as if its acknowledgement were lost (ambiguous), and
+    /// make the execution records unreadable from then on.
+    StopThenLoseTheAck,
+}
+
+/// Chooses what a [`HookStore`] does for a write (`op`, `key`, `bytes`).
+pub type Trigger = Box<dyn Fn(&str, &str, &[u8]) -> Act + Send + Sync>;
+
+/// The coordinator's view of the output, with a one-shot hook on writes.
+pub struct HookStore {
+    pub inner: Arc<dyn CommitStore>,
+    pub authorized: OutputRootV3,
+    pub trigger: Trigger,
+    pub fired: std::sync::atomic::AtomicBool,
+    pub unreadable_records: std::sync::atomic::AtomicBool,
+}
+
+impl HookStore {
+    async fn hook(
+        &self,
+        op: &str,
+        key: &str,
+        bytes: &[u8],
+    ) -> Result<bool, axon_object_commit::StoreError> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let act = (self.trigger)(op, key, bytes);
+        if act == Act::Pass || self.fired.swap(true, SeqCst) {
+            return Ok(true);
+        }
+        let record = axon_object_commit::StopRecordV1::new("ops-oncall", "hooked", 1);
+        axon_object_commit::set_stop(self.inner.as_ref(), &self.authorized, &record).await?;
+        match act {
+            Act::StopAndFence => {
+                let report = axon_object_commit::fence_running(
+                    self.inner.as_ref(),
+                    &self.authorized,
+                    &axon_object_commit::clock::SystemClock,
+                    "stopped: hooked",
+                )
+                .await?;
+                assert!(report.is_complete(), "{report:?}");
+                assert_eq!(report.cancelled.len(), 1, "{report:?}");
+                Ok(true)
+            }
+            Act::StopThenLoseTheAck => {
+                self.unreadable_records.store(true, SeqCst);
+                Ok(false)
+            }
+            _ => Ok(true),
+        }
+    }
+}
+
+fn lost(op: &'static str, key: &str) -> axon_object_commit::StoreError {
+    axon_object_commit::StoreError::Ambiguous {
+        op,
+        key: key.into(),
+        message: "the acknowledgement was lost".into(),
+    }
+}
+
+impl CommitStore for HookStore {
+    fn put_if_absent<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfAbsent> {
+        Box::pin(async move {
+            if !self.hook("put_if_absent", key, &bytes).await? {
+                return Err(lost("put_if_absent", key));
+            }
+            self.inner.put_if_absent(key, bytes).await
+        })
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        max: u64,
+    ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+        Box::pin(async move {
+            if key.ends_with("_execution.json")
+                && self
+                    .unreadable_records
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(axon_object_commit::StoreError::Failed {
+                    op: "get",
+                    key: key.into(),
+                    message: "storage unavailable".into(),
+                });
+            }
+            self.inner.get(key, max).await
+        })
+    }
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+        etag: &'a axon_object_commit::ETag,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfMatch> {
+        Box::pin(async move {
+            if !self.hook("put_if_match", key, &bytes).await? {
+                return Err(lost("put_if_match", key));
+            }
+            if key.ends_with("_execution.json")
+                && self
+                    .unreadable_records
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(lost("put_if_match", key));
+            }
+            self.inner.put_if_match(key, bytes, etag).await
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+        self.inner.delete(key)
+    }
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+        self.inner.list(prefix)
+    }
+    fn backend(&self) -> String {
+        "hooked".into()
+    }
+}
+
+/// True for the publication CAS of an execution record.
+pub fn publishing(op: &str, key: &str, bytes: &[u8]) -> bool {
+    op == "put_if_match"
+        && key.ends_with("_execution.json")
+        && std::str::from_utf8(bytes).is_ok_and(|b| b.contains("\"Published\""))
 }

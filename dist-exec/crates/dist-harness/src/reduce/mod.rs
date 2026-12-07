@@ -48,7 +48,7 @@ use crate::export::readback::ReadbackTotals;
 use crate::export::SealedExport;
 use crate::{Executor, PlacementCounts};
 // The export's commit adapter (#162): run-owned digest, creator-only start, settled publication.
-use crate::export::commit::{now_ms, Commit as Stages, Offer};
+use crate::export::commit::{Commit as Stages, Offer};
 use crate::export::{ExportError, MAX_EXPORT_DEADLINE_MS};
 
 /// Injected faults. Stage 1 by scan task id; stage 2 by partition.
@@ -85,6 +85,9 @@ pub struct ReduceOptions {
     /// The execution deadline, from the start of the run: 1 ms through
     /// [`MAX_EXPORT_DEADLINE_MS`] (seven days), as for an export.
     pub deadline_ms: u64,
+    /// The execution's absolute deadline (Unix ms), used unchanged when given (the front door
+    /// passes the instant it fixed at admission); `deadline_ms` is then ignored.
+    pub deadline_at_ms: Option<u64>,
     pub lease_ms: u64,
     pub faults: ReduceFaults,
     /// Test-only placement override for stage 1: every `n`-th task in plan order (1-based)
@@ -104,6 +107,7 @@ impl Default for ReduceOptions {
             max_retries: 2,
             native_max_buffered_bytes: 256 << 20,
             deadline_ms: 600_000,
+            deadline_at_ms: None,
             lease_ms: 120_000,
             faults: ReduceFaults::default(),
             native_every: None,
@@ -248,6 +252,10 @@ pub enum ReduceRunError {
     /// (`DeadlineExceeded`) and nothing of it is published.
     #[error("deadline exceeded at {deadline_at_ms} ms")]
     DeadlineExceeded { deadline_at_ms: u64 },
+    /// Interrupted (or cancelled after sealing), but the closure failed and the record does not
+    /// show the execution closed: its state is not established (never claimed `Cancelled`).
+    #[error("the execution could not be closed: {0}")]
+    CloseFailed(String),
 }
 
 impl From<crate::control::Interrupt> for ReduceRunError {
@@ -722,11 +730,13 @@ pub async fn run_reduce(
         .plan_reduce(request, spec)
         .await
         .map_err(|e| ReduceRunError::Plan(e.to_string()))?;
-    if options.deadline_ms == 0 || options.deadline_ms > MAX_EXPORT_DEADLINE_MS {
-        return Err(ReduceRunError::Execution(format!(
-            "deadline_ms must be in 1..={MAX_EXPORT_DEADLINE_MS}"
-        )));
-    }
+    // The deadline: the caller's absolute instant, or one derived from `deadline_ms`.
+    crate::control::absolute_deadline(
+        options.deadline_at_ms,
+        options.deadline_ms,
+        MAX_EXPORT_DEADLINE_MS,
+    )
+    .map_err(ReduceRunError::Execution)?;
     let root = OutputRootV3::parse(&plan.output_root)
         .map_err(|e| ReduceRunError::Plan(format!("output root: {e}")))?;
     // Before anything is registered: every sink root is authorized, has no reserved segment
@@ -761,9 +771,14 @@ pub async fn run_reduce(
     // export does: the execution record it creates is provably this run's, so only this run
     // grants fences, cancels or publishes; every stage plan, envelope and seal carries it.
     plan.plan_digest = stages.run_digest(&plan.plan_digest);
-    let deadline_at_ms = now_ms()
-        .checked_add(options.deadline_ms)
-        .ok_or_else(|| ReduceRunError::Execution("the deadline overflows".into()))?;
+    // The caller's absolute instant unchanged (the front door's, fixed at admission), else
+    // now + `deadline_ms`.
+    let deadline_at_ms = crate::control::absolute_deadline(
+        options.deadline_at_ms,
+        options.deadline_ms,
+        MAX_EXPORT_DEADLINE_MS,
+    )
+    .map_err(ReduceRunError::Execution)?;
     let run = Run {
         plan: &plan,
         options: &options,
@@ -884,27 +899,55 @@ pub async fn run_reduce(
         Ok(outcome) => outcome,
         Err(interrupt) => {
             // Interrupted (a cancellation or the deadline): close the execution through the
-            // adapter so nothing of it can be published.
-            let _ = stages
-                .close_interrupted(&plan.execution_id, &interrupt)
-                .await;
-            return Err(interrupt.into());
+            // adapter so nothing of it can be published. The terminal state is claimed only once
+            // the closure (or the record) confirms it.
+            // The terminal state the durable record establishes (not the interrupt's own
+            // view); `CloseFailed` only when no closure is established.
+            return Err(
+                match stages
+                    .close_interrupted(&plan.execution_id, &interrupt, deadline_at_ms)
+                    .await
+                {
+                    Ok(closed) => closed.into(),
+                    Err(reason) => ReduceRunError::CloseFailed(format!("{interrupt}: {reason}")),
+                },
+            );
         }
     };
-    // A cancellation that arrived after sealing still wins over publication.
-    let outcome = match (outcome, options.control.reason()) {
-        (Ok(_), Some(reason)) => Err(ReduceRunError::Cancelled(reason)),
-        (outcome, _) => outcome,
+    // A cancellation that arrived after sealing, or a refusal of the publication gate (the
+    // front door's durable STOP read), still wins over publication.
+    let outcome = match outcome {
+        Ok(sealed) => match options.control.admit_publication().await {
+            Ok(()) => Ok(sealed),
+            Err(reason) => Err(ReduceRunError::Cancelled(reason)),
+        },
+        failed => failed,
     };
     let (partial_seal, seal) = match outcome {
         Ok(seals) => seals,
         Err(e) => {
             // This run created the execution and nothing of it was published: cancel it so
             // nothing of it can become visible.
-            let _ = stages
-                .cancel(&plan.execution_id, &format!("reduce failed: {e}"))
+            let reason = match &e {
+                ReduceRunError::Cancelled(reason) => reason.clone(),
+                _ => format!("reduce failed: {e}"),
+            };
+            let closed = stages
+                .cancel_confirmed(&plan.execution_id, &reason, deadline_at_ms)
                 .await;
-            return Err(e);
+            // A cancellation is reported as the durable record establishes it: `Cancelled`
+            // (with its own reason), the deadline's `DeadlineExceeded` if that closed it first,
+            // or `CloseFailed` when no closure is established.
+            return Err(match (e, closed) {
+                (_, Ok(crate::control::Interrupt::Cancelled(durable))) if durable != reason => {
+                    ReduceRunError::Cancelled(durable)
+                }
+                (ReduceRunError::Cancelled(_), Ok(closed)) => closed.into(),
+                (ReduceRunError::Cancelled(reason), Err(why)) => {
+                    ReduceRunError::CloseFailed(format!("cancelled ({reason}): {why}"))
+                }
+                (e, _) => e,
+            });
         }
     };
     // Publication settles its own outcome, as an export's does: a failed or unacknowledged

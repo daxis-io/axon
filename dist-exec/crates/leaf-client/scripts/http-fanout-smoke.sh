@@ -46,6 +46,8 @@ main = "$worker/build/index.js"
 compatibility_date = "2026-11-01"
 [vars]
 TABLE_URI_PREFIX = "s3://tables/"
+# A scan-only leaf: no OUTPUT_URI_PREFIX, so no STOP record to read (explicit).
+SCAN_ONLY = "1"
 [[r2_buckets]]
 binding = "TABLES"
 bucket_name = "tables"
@@ -53,7 +55,7 @@ CONFIG
 (cd "$tmp" && exec "$wrangler" dev --config "$tmp/wrangler-$i.toml" --local --ip 127.0.0.1 --port "${ports[$i]}" --inspector-port "${ports[$((i+3))]}" --persist-to "$tmp/state-$i" --var LEAF_SHARED_SECRET:smoke-secret) >"$tmp/worker-$i.log" 2>&1 &
 pids+=("$!")
 done
-LEAF_LOG_LEVEL=debug LEAF_SHARED_SECRET=smoke-secret TABLE_URI_PREFIX=s3://tables/ ALLOW_ROOT_PREFIX=1 ENABLE_TEST_LOCAL_STORE=1 LOCAL_STORE_ROOT="$tmp/store" LISTEN_ADDR="127.0.0.1:${ports[2]}" "$CARGO_TARGET_DIR/debug/axon-native-executor" >"$tmp/native.log" 2>&1 &
+SCAN_ONLY=1 LEAF_LOG_LEVEL=debug LEAF_SHARED_SECRET=smoke-secret TABLE_URI_PREFIX=s3://tables/ ALLOW_ROOT_PREFIX=1 ENABLE_TEST_LOCAL_STORE=1 LOCAL_STORE_ROOT="$tmp/store" LISTEN_ADDR="127.0.0.1:${ports[2]}" "$CARGO_TARGET_DIR/debug/axon-native-executor" >"$tmp/native.log" 2>&1 &
 pids+=("$!")
 for i in 0 1 2; do
     for _ in {1..120}; do

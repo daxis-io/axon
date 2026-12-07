@@ -51,6 +51,7 @@ fn startup_reclaims_dead_owners_scratch_and_keeps_live_ones() {
         .env("SCRATCH_DIR", &scratch)
         .env("LISTEN_ADDR", "127.0.0.1:0")
         .env_remove("OUTPUT_URI_PREFIX")
+        .env("SCAN_ONLY", "1")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -84,6 +85,7 @@ fn executor(work: &std::path::Path, scratch: Option<&std::path::Path>) -> std::p
         .env("LOCAL_STORE_ROOT", &tables)
         .env("LISTEN_ADDR", "127.0.0.1:0")
         .env_remove("OUTPUT_URI_PREFIX")
+        .env("SCAN_ONLY", "1")
         .env_remove("SCRATCH_DIR")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped());

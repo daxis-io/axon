@@ -7,7 +7,8 @@ mod r2_store;
 mod worker_impl {
     use super::pure::{
         body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, output_setting,
-        read_header, secret_eq, stop_root, Config, Gate, Prefix, Rejection, SECRET_HEADER,
+        read_header, secret_eq, stop_source, Config, Gate, Prefix, Rejection, StopSource,
+        SECRET_HEADER,
     };
     use super::r2_store::R2CommitStore;
     use axon_object_commit::{CountingStore, OpCounts};
@@ -15,7 +16,7 @@ mod worker_impl {
         Bytes, Clock, ExportOptions, IoError, RangeFuture, RangeReader, TaskRejected,
         TaskRejectedV3,
     };
-    use axon_scan_task::v3::{OutputKindV3, TaskEnvelopeV3, TaskKindV3};
+    use axon_scan_task::v3::{OutputKindV3, OutputRootV3, TaskEnvelopeV3, TaskKindV3};
     use axon_scan_task::{DecodeError, ScanTask};
     use futures::StreamExt;
     use std::cell::Cell;
@@ -71,24 +72,28 @@ mod worker_impl {
                     .checked_sub(range.start)
                     .filter(|n| *n > 0)
                     .ok_or_else(|| IoError::new("invalid range"))?;
-                let object = self
-                    .bucket
-                    .get(&key)
-                    .range(worker::Range::OffsetWithLength {
-                        offset: range.start,
-                        length,
+                let bytes = self
+                    .counts
+                    .count_range_get(async {
+                        let object = self
+                            .bucket
+                            .get(&key)
+                            .range(worker::Range::OffsetWithLength {
+                                offset: range.start,
+                                length,
+                            })
+                            .execute()
+                            .await
+                            .map_err(|e| IoError::new(e.to_string()))?
+                            .ok_or_else(|| IoError::new("object missing"))?;
+                        object
+                            .body()
+                            .ok_or_else(|| IoError::new("object body missing"))?
+                            .bytes()
+                            .await
+                            .map_err(|e| IoError::new(e.to_string()))
                     })
-                    .execute()
-                    .await
-                    .map_err(|e| IoError::new(e.to_string()))?
-                    .ok_or_else(|| IoError::new("object missing"))?;
-                let bytes = object
-                    .body()
-                    .ok_or_else(|| IoError::new("object body missing"))?
-                    .bytes()
-                    .await
-                    .map_err(|e| IoError::new(e.to_string()))?;
-                self.counts.note_get(bytes.len() as u64);
+                    .await?;
                 if bytes.len() as u64 != length {
                     return Err(IoError::new("short R2 range"));
                 }
@@ -171,6 +176,9 @@ mod worker_impl {
                     ("output_delete", output.delete),
                     ("output_bytes_read", output.bytes_read),
                     ("output_bytes_written", output.bytes_written),
+                    ("output_put_rejected", output.put_rejected),
+                    ("output_put_ambiguous", output.put_ambiguous),
+                    ("output_bytes_ambiguous", output.bytes_ambiguous),
                     ("wasm_memory_bytes", wasm_memory_bytes()),
                 ])
                 .into_bytes(),
@@ -193,27 +201,32 @@ mod worker_impl {
             Some(c) => c,
             None => return error(503, "invalid_config"),
         };
-        // The STOP record (after credentials and configuration, before admission): while
-        // `<OUTPUT_URI_PREFIX>_ops/stop.json` exists no new task is admitted; an unreadable record
-        // fails closed. In-flight tasks drain.
+        // The STOP record (after credentials and configuration, before admission, and again once
+        // admitted): while `<OUTPUT_URI_PREFIX>_ops/stop.json` exists no new task is admitted; an
+        // unreadable record fails closed. In-flight tasks drain, and every write they make reads
+        // it again (StopFencedStore). It lives in the CONTROL bucket when one is bound (control
+        // records apart from data), else in OUTPUT, under the same key. An output prefix needs
+        // the OUTPUT binding itself (`output_not_configured` otherwise); only an explicit
+        // SCAN_ONLY leaf has no record.
         let output_prefix = env.var("OUTPUT_URI_PREFIX").ok().map(|v| v.to_string());
-        // The record lives in the CONTROL bucket when one is bound (control records apart from
-        // data), else in OUTPUT, under the same key.
-        if let (Some(root), Ok(bucket)) = (
-            stop_root(output_prefix.as_deref(), &config.prefix),
-            env.bucket("CONTROL").or_else(|_| env.bucket("OUTPUT")),
+        let scan_only = env.var("SCAN_ONLY").ok().map(|v| v.to_string());
+        let stop_root = match stop_source(
+            output_prefix.as_deref(),
+            scan_only.as_deref(),
+            &config.prefix,
+            env.bucket("OUTPUT").is_ok(),
         ) {
-            let store = CountingStore::new(R2CommitStore { bucket }, counters.output.clone());
-            match axon_object_commit::read_stop(&store, &root).await {
-                Ok(None) => {}
-                Ok(Some(_)) => {
-                    bump(&counters.refused_stopped);
-                    return error(503, "stopped");
-                }
-                Err(_) => {
-                    bump(&counters.refused_stopped);
-                    return error(503, "stop_unknown");
-                }
+            StopSource::ScanOnly => None,
+            StopSource::OutputUnbound => return error(503, "output_not_configured"),
+            StopSource::Unusable(_) => {
+                bump(&counters.refused_stopped);
+                return error(503, "stop_unknown");
+            }
+            StopSource::Record(root) => Some(root),
+        };
+        if let Some(root) = &stop_root {
+            if let Some(refused) = stop_refusal(&env, root, &counters).await {
+                return refused;
             }
         }
         let gate = GATE.with(Rc::clone);
@@ -226,6 +239,12 @@ mod worker_impl {
             }
         };
         bump(&counters.admitted);
+        // Admitted: a STOP set while this request waited still refuses it.
+        if let Some(root) = &stop_root {
+            if let Some(refused) = stop_refusal(&env, root, &counters).await {
+                return refused;
+            }
+        }
         let length = match read_header("content-length", req.headers().get("content-length")) {
             Ok(v) => v,
             Err(rejection) => return reject(rejection),
@@ -295,6 +314,37 @@ mod worker_impl {
     /// `OUTPUT` binding under `OUTPUT_URI_PREFIX` (which must not overlap the tables). The answer
     /// is a `TaskResultV3` holding only the receipt reference; `x-axon-export-metrics` reports
     /// the sink and WASM memory out of band.
+    /// The STOP store: the CONTROL binding when bound, else OUTPUT (counted).
+    fn stop_store(env: &Env, counters: &Counters) -> Option<CountingStore<R2CommitStore>> {
+        env.bucket("CONTROL")
+            .or_else(|_| env.bucket("OUTPUT"))
+            .ok()
+            .map(|bucket| CountingStore::new(R2CommitStore { bucket }, counters.output.clone()))
+    }
+
+    /// `Some(503)` while STOP is set (`stopped`) or cannot be read (`stop_unknown`).
+    async fn stop_refusal(
+        env: &Env,
+        root: &OutputRootV3,
+        counters: &Counters,
+    ) -> Option<Result<Response>> {
+        let Some(store) = stop_store(env, counters) else {
+            bump(&counters.refused_stopped);
+            return Some(error(503, "stop_unknown"));
+        };
+        match axon_object_commit::read_stop(&store, root).await {
+            Ok(None) => None,
+            Ok(Some(_)) => {
+                bump(&counters.refused_stopped);
+                Some(error(503, "stopped"))
+            }
+            Err(_) => {
+                bump(&counters.refused_stopped);
+                Some(error(503, "stop_unknown"))
+            }
+        }
+    }
+
     async fn v3_task(
         json: &str,
         env: &Env,
@@ -318,9 +368,18 @@ mod worker_impl {
             Ok(root) => root,
             Err(rejection) => return reject(rejection),
         };
-        let store = match env.bucket("OUTPUT") {
+        let output_store = match env.bucket("OUTPUT") {
             Ok(bucket) => CountingStore::new(R2CommitStore { bucket }, counters.output.clone()),
             Err(_) => return error(503, "output_not_configured"),
+        };
+        let Some(control_store) = stop_store(env, counters) else {
+            return error(503, "stop_unknown");
+        };
+        // Every write of the task (parts, pages, receipt) reads STOP first; none once it is set.
+        let store = axon_object_commit::StopFencedStore {
+            data: &output_store,
+            control: &control_store,
+            root: root.clone(),
         };
         let remaining = match lease_remaining(expires_at, WallClock.now_ms()) {
             Ok(remaining) => remaining,

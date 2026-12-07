@@ -3,12 +3,17 @@
 //! The oracle reads `fact` and `dim` with Delta Kernel `Scan::execute` at their pinned
 //! versions (deletion vectors applied) and runs each workload's SQL in DataFusion 56. A result,
 //! read back from its published manifest (every receipt, page and part verified by the
-//! `axon-dist-harness` readers), is compared with it through a digest of its rows rendered as
-//! Arrow display strings: a multiset digest (row count plus order-free sums of each row's
-//! SHA-256) or, for a total order, a sequence digest (SHA-256 over the rows in order).
+//! `axon-dist-harness` readers), is compared with it through a digest of its **typed** rows:
+//! each row in Arrow's row format (a type-aware, length-delimited encoding with explicit null
+//! markers, so no value of one type or a null can collide with another), hashed with SHA-256, and
+//! combined as a multiset (row count plus order-free sums) or, for a total order, as a sequence.
+//! Column types are compared too: only representation-only differences are normalized (string,
+//! binary, view and dictionary encodings of the same values); a numeric type differs.
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_row::{RowConverter, SortField};
+use arrow_schema::DataType;
 use axon_front_door::ManifestRefV1;
 use axon_object_commit::CommitStore;
 use axon_scan_task::v3::OutputRootV3;
@@ -23,11 +28,67 @@ use sha2::{Digest as _, Sha256};
 use crate::fixtures::Error;
 use crate::workloads::Compare;
 
-/// An order-free (multiset) or ordered (sequence) digest of a result.
+/// An order-free (multiset) or ordered (sequence) digest of a result, with its column types.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Digest {
     pub rows: u64,
     pub value: String,
+    /// The (normalized) column types; empty when no batch was seen.
+    pub types: Vec<String>,
+}
+
+/// How a result compares with the oracle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The same typed rows and the same column types.
+    Identical,
+    Mismatch,
+    /// The rows agree but the result's column types could not be verified (an empty export
+    /// with no part to read them from): never certified identical.
+    Unverified,
+}
+
+impl Verdict {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Verdict::Identical => "identical",
+            Verdict::Mismatch => "mismatch",
+            Verdict::Unverified => "unverified",
+        }
+    }
+}
+
+/// Compares a result's digest with the oracle's (whose types always come from its schema).
+pub fn compare(actual: &Digest, expected: &Digest) -> Verdict {
+    if actual.rows != expected.rows || actual.value != expected.value {
+        return Verdict::Mismatch;
+    }
+    if actual.types.is_empty() {
+        return Verdict::Unverified;
+    }
+    if actual.types == expected.types {
+        Verdict::Identical
+    } else {
+        Verdict::Mismatch
+    }
+}
+
+/// A type with representation-only variants folded together (the same values, another layout).
+fn canonical(data_type: &DataType) -> DataType {
+    match data_type {
+        DataType::Utf8View | DataType::LargeUtf8 => DataType::Utf8,
+        DataType::BinaryView | DataType::LargeBinary => DataType::Binary,
+        DataType::Dictionary(_, value) => canonical(value),
+        other => other.clone(),
+    }
+}
+
+fn normalized(column: &ArrayRef) -> Result<ArrayRef, Error> {
+    let target = canonical(column.data_type());
+    if &target == column.data_type() {
+        return Ok(column.clone());
+    }
+    Ok(arrow_cast::cast(column.as_ref(), &target)?)
 }
 
 #[derive(Default)]
@@ -37,26 +98,33 @@ struct Accumulator {
     b: u64,
     x: u64,
     sequence: Sha256,
+    types: Option<Vec<DataType>>,
 }
 
 impl Accumulator {
     fn add(&mut self, batch: &RecordBatch) -> Result<(), Error> {
-        let options = arrow_cast::display::FormatOptions::default().with_null("\u{0}NULL");
-        let formatters = batch
+        let columns = batch
             .columns()
             .iter()
-            .map(|c| arrow_cast::display::ArrayFormatter::try_new(c.as_ref(), &options))
+            .map(normalized)
             .collect::<Result<Vec<_>, _>>()?;
-        let mut line = String::new();
-        for row in 0..batch.num_rows() {
-            line.clear();
-            for (i, f) in formatters.iter().enumerate() {
-                if i > 0 {
-                    line.push('\u{1f}');
-                }
-                line.push_str(&f.value(row).to_string());
+        let types: Vec<DataType> = columns.iter().map(|c| c.data_type().clone()).collect();
+        match &self.types {
+            None => self.types = Some(types.clone()),
+            Some(seen) if seen != &types => {
+                return Err(
+                    format!("result batches disagree on types: {seen:?} vs {types:?}").into(),
+                )
             }
-            let hash = Sha256::digest(line.as_bytes());
+            Some(_) => {}
+        }
+        if batch.num_rows() == 0 {
+            return Ok(());
+        }
+        let converter = RowConverter::new(types.into_iter().map(SortField::new).collect())?;
+        let rows = converter.convert_columns(&columns)?;
+        for row in rows.iter() {
+            let hash = Sha256::digest(row.as_ref());
             let word = |i: usize| u64::from_le_bytes(hash[i..i + 8].try_into().unwrap());
             self.a = self.a.wrapping_add(word(0));
             self.b = self.b.wrapping_add(word(8));
@@ -82,6 +150,12 @@ impl Accumulator {
         Digest {
             rows: self.rows,
             value,
+            types: self
+                .types
+                .unwrap_or_default()
+                .iter()
+                .map(|t| t.to_string())
+                .collect(),
         }
     }
 }
@@ -136,7 +210,13 @@ impl Oracle {
     }
 
     pub async fn expected(&self, sql: &str, compare: Compare) -> Result<Digest, Error> {
-        let batches = self.context.sql(sql).await?.collect().await?;
+        let frame = self.context.sql(sql).await?;
+        let schema = frame.schema().as_arrow().clone();
+        let mut batches = frame.collect().await?;
+        if batches.is_empty() {
+            // No rows: the result's types still come from its schema.
+            batches.push(RecordBatch::new_empty(Arc::new(schema)));
+        }
         digest(&batches, compare)
     }
 }
@@ -250,5 +330,94 @@ mod tests {
             )])
         );
         assert_eq!(m(&[]).rows, 0);
+    }
+
+    fn one_column(column: ArrayRef) -> RecordBatch {
+        RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "c",
+                column.data_type().clone(),
+                true,
+            )])),
+            vec![column],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn values_of_other_types_or_nulls_never_collide() {
+        use arrow_array::{DictionaryArray, StringArray, StringViewArray};
+        for how in [Compare::Multiset, Compare::Sequence] {
+            let d = |b: RecordBatch| digest(&[b], how).unwrap();
+            // An integer and the string of its digits.
+            let int = d(one_column(Arc::new(Int64Array::from(vec![1, 22]))));
+            let text = d(one_column(Arc::new(StringArray::from(vec!["1", "22"]))));
+            assert_eq!(compare(&int, &text), Verdict::Mismatch, "{int:?} {text:?}");
+            // A null and a string that reads like a null marker.
+            let null = d(one_column(Arc::new(StringArray::from(vec![None::<&str>]))));
+            for marker in ["\u{0}NULL", "NULL", ""] {
+                let value = d(one_column(Arc::new(StringArray::from(vec![Some(marker)]))));
+                assert_eq!(compare(&null, &value), Verdict::Mismatch, "{marker:?}");
+            }
+            // A field separator inside a value cannot shift a column boundary.
+            let two = |a: &str, b: &str| {
+                d(RecordBatch::try_new(
+                    Arc::new(Schema::new(vec![
+                        Field::new("a", DataType::Utf8, false),
+                        Field::new("b", DataType::Utf8, false),
+                    ])),
+                    vec![
+                        Arc::new(StringArray::from(vec![a])),
+                        Arc::new(StringArray::from(vec![b])),
+                    ],
+                )
+                .unwrap())
+            };
+            assert_eq!(
+                compare(&two("a\u{1f}b", "c"), &two("a", "b\u{1f}c")),
+                Verdict::Mismatch
+            );
+            // Representation-only differences are the same values.
+            let view = d(one_column(Arc::new(StringViewArray::from(vec!["1", "22"]))));
+            let dict = d(one_column(Arc::new(
+                vec!["1", "22"]
+                    .into_iter()
+                    .collect::<DictionaryArray<arrow_array::types::Int32Type>>(),
+            )));
+            assert_eq!(compare(&view, &text), Verdict::Identical);
+            assert_eq!(compare(&dict, &text), Verdict::Identical);
+            // A numeric type is a type: Int64 and UInt64 holding the same numbers differ.
+            let unsigned = d(one_column(Arc::new(arrow_array::UInt64Array::from(vec![
+                1, 22,
+            ]))));
+            assert_eq!(compare(&unsigned, &int), Verdict::Mismatch);
+        }
+    }
+
+    #[test]
+    fn an_empty_result_without_types_is_unverified_never_identical() {
+        // The oracle's empty result still has its schema's types.
+        let expected = digest(
+            &[RecordBatch::new_empty(Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+            ])))],
+            Compare::Multiset,
+        )
+        .unwrap();
+        assert_eq!(expected.types, vec!["Int64".to_string()]);
+        // An empty export: no part, so no batch and no types to check.
+        let empty_export = digest(&[], Compare::Multiset).unwrap();
+        assert_eq!(compare(&empty_export, &expected), Verdict::Unverified);
+        assert_eq!(Verdict::Unverified.as_str(), "unverified");
+        // An empty result whose types were read and agree is identical; other types are not.
+        assert_eq!(compare(&expected, &expected), Verdict::Identical);
+        let other = digest(
+            &[RecordBatch::new_empty(Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Utf8, false),
+            ])))],
+            Compare::Multiset,
+        )
+        .unwrap();
+        assert_eq!(compare(&other, &expected), Verdict::Mismatch);
     }
 }

@@ -1,6 +1,7 @@
 {
   "region": "us-east-2",
   "instance_type": "m7i.2xlarge",
+  "fixtures_bucket": "axon-dist-bench-fixtures",
   "hourly_usd": 0.4032,
   "timer_minutes": 90,
   "alarm_period_seconds": 600,

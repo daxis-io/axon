@@ -13,11 +13,14 @@
 #
 # Usage: crates/dist-bench/scripts/bench-local.sh   (from dist-exec/ or anywhere)
 # Settings (environment):
-#   BENCH_WORK_DIR   work directory (fixtures, local R2 state, logs; deleted by the teardown)
+#   BENCH_WORK_DIR   parent directory: this run creates its OWN new subdirectory in it
+#                    (fixtures, local R2 state, logs; only that subdirectory is deleted by the
+#                    teardown, nothing that was in BENCH_WORK_DIR before)
 #   BENCH_ROWS / BENCH_FILES   fact rows and files (default 750000 / 24)
 #   BENCH_REPS / BENCH_CONCURRENCY / BENCH_WORKLOADS   matrix (default 3 / 1,8 / all)
 #   BENCH_PROFILE    cargo profile of the binaries (default release)
-#   BENCH_OUT        where the scorecard JSON and markdown go (default $BENCH_WORK_DIR/out)
+#   BENCH_OUT        where the scorecard JSON and markdown go (default <run directory>-out, a
+#                    sibling of the run directory; never inside it)
 #   BENCH_KEEP=1     leave the stack running (teardown-local.sh stops it later)
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -31,11 +34,27 @@ done
 wrangler="$worker/node_modules/.bin/wrangler"
 [[ -x "$wrangler" ]] || { echo "error: run npm ci in crates/scan-leaf-worker first" >&2; exit 1; }
 profile=${BENCH_PROFILE:-release}
-work=${BENCH_WORK_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/axon-bench.XXXXXX")}
-mkdir -p "$work"
-touch "$work/.axon-bench-work"
-out=${BENCH_OUT:-$work/out}
-mkdir -p "$out" "$work/store" "$work/state" "$work/scratch-native" "$work/logs"
+# shellcheck source=work-dir.sh
+. "$root/crates/dist-bench/scripts/work-dir.sh"
+bench_work_dir
+work=$BENCH_RUN_DIR
+out=$BENCH_RUN_OUT
+qualified=0
+teardown() {
+    if [[ $qualified == 0 ]]; then
+        export BENCH_KEEP_WORK=1
+        bench_record_failure "$work" "$out" || echo "could not update scorecard; evidence retained at $work" >&2
+    fi
+    if [[ "${BENCH_KEEP:-0}" != 1 ]]; then
+        "$root/crates/dist-bench/scripts/teardown-local.sh" "$work"
+    fi
+}
+trap teardown EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo "run directory: $work; report: $out"
+mkdir -p "$work/store" "$work/state" "$work/scratch-native" "$work/logs"
 chmod 700 "$work/scratch-native"
 : >"$work/pids"
 : >"$work/ports"
@@ -45,15 +64,6 @@ export WRANGLER_SEND_METRICS=false
 export LEAF_SHARED_SECRET="leaf-$$-$RANDOM-$RANDOM"
 export COORDINATOR_SECRET="coordinator-$$-$RANDOM-$RANDOM"
 export E2E_S3_ACCESS_KEY_ID="bench-$$-$RANDOM" E2E_S3_SECRET_ACCESS_KEY="bench-secret-$$-$RANDOM-$RANDOM"
-teardown() {
-    if [[ "${BENCH_KEEP:-0}" != 1 ]]; then
-        "$root/crates/dist-bench/scripts/teardown-local.sh" "$work"
-    fi
-}
-trap teardown EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
 dir_profile=$profile
 [[ "$profile" == dev ]] && dir_profile=debug
 cargo build --profile "$profile" --locked -p axon-native-executor -p axon-front-door -p axon-dist-bench
@@ -121,7 +131,7 @@ done
 # The front door Worker with its Containers classes stubbed to the loopback processes.
 cat >"$work/front-door.toml" <<CONFIG
 name = "axon-bench-front-door"
-main = "$door/worker/src/index.js"
+main = "$door/worker/src/local.js"
 compatibility_date = "2026-11-01"
 [vars]
 COORDINATOR_SECRET = "$COORDINATOR_SECRET"
@@ -198,8 +208,9 @@ set +e
     --workloads "${BENCH_WORKLOADS:-W1,W2,W3,W4,J,B,S,O,K,R}" --reps "${BENCH_REPS:-3}" \
     --concurrency "${BENCH_CONCURRENCY:-1,8}" --pricing "$door/config/pricing.json" \
     --dataset "$work/store/bench-dataset.json" --json "$out/scorecard.json" --markdown "$out/scorecard.md" \
+    --evidence-dir "$work" \
     | tee "$out/bench.log"
-bench=${PIPESTATUS[0]}
+bench=$?
 set -e
 
 # STOP rehearsal: a long multi-stage query (a hash join of every column) runs, STOP is set, it is
@@ -213,7 +224,7 @@ for _ in {1..400}; do
     if curl -fsS -H "x-axon-coordinator-secret: $COORDINATOR_SECRET" "$coordinator/v1/queries/stop-rehearsal-1" 2>/dev/null | grep -q '"running"'; then break; fi
     sleep 0.02
 done
-"${stop_env[@]}" "$bin/axon-front-door" stop --owner dry-run-operator --reason "STOP rehearsal" | tee "$out/stop.log"
+"${stop_env[@]}" "$bin/axon-front-door" stop --owner dry-run-operator --reason "STOP rehearsal" --json | tee "$out/stop-ack.json"
 wait "$running" || true
 next='{"execution_id":"stop-rehearsal-2","deadline_ms":60000,"query":{"kind":"aggregate","spec":{"input":{"table":"fact","projection":["key","id"]},"group_by":["key"],"aggregates":[{"func":"count_star","alias":"n"}],"partitions":2}}}'
 refused=$(curl -s -o "$out/stop-refused.json" -w '%{http_code}' -H "x-axon-coordinator-secret: $COORDINATOR_SECRET" -H 'content-type: application/json' -d "$next" "$base/front-door/v1/queries")
@@ -235,7 +246,9 @@ running, refused, leaf, native, drained, resumed, record = sys.argv[2:9]
 running_body = json.loads((out / 'stop-running.json').read_text() or '{}')
 refused_body = json.loads((out / 'stop-refused.json').read_text() or '{}')
 record = json.loads(record)
+ack = json.loads((out / "stop-ack.json").read_text())
 checks = {
+    'publication fenced, provider quiescence unknown': ack.get('publication_fenced') is True and 'quiesced_by' in ack and ack['quiesced_by'] is None,
     'running query cancelled (503 stopped)': running == '503' and running_body.get('error') == 'stopped',
     'execution finished as stopped, nothing published': record.get('state') == 'finished' and record.get('answer', {}).get('error') == 'stopped',
     'new query refused at the front door (503 stopped)': refused == '503' and refused_body.get('error') == 'stopped',
@@ -249,7 +262,10 @@ for name, ok in checks.items():
 print(f"stop-rehearsal running answer: {running_body.get('error')}: {running_body.get('message', '')[:160]}")
 sys.exit(0 if all(checks.values()) else 1)
 PY
-stop_ok=${PIPESTATUS[0]}
+# Any failed pipeline above exits through the trap with the run still retained.
+if [[ $bench != 0 ]] || ! bench_matrix_passed "$out/scorecard.json"; then
+    exit 1
+fi
 du -sh "$work/state" "$work/store" | tee "$out/disk.txt"
-echo "bench exit=$bench stop_rehearsal_exit=$stop_ok scorecard=$out/scorecard.md"
-[[ $bench == 0 && $stop_ok == 0 ]]
+echo "matrix and STOP rehearsal passed; scorecard=$out/scorecard.md"
+qualified=1
