@@ -137,8 +137,14 @@ fn literal(value: &serde_json::Value) -> Result<Expression, PlanFailure> {
             .map(|v| Expression::Literal(Scalar::Long(v)))
             .ok_or_else(|| PlanFailure::Invalid(format!("{n} is not a 64-bit integer"))),
         serde_json::Value::String(s) => Ok(Expression::Literal(Scalar::String(s.clone()))),
+        serde_json::Value::Object(obj) if obj.len() == 1 && obj.contains_key("date32") => obj
+            ["date32"]
+            .as_i64()
+            .and_then(|days| i32::try_from(days).ok())
+            .map(|days| Expression::Literal(Scalar::Date(days)))
+            .ok_or_else(|| PlanFailure::Invalid("date32 requires a signed 32-bit day".into())),
         other => Err(PlanFailure::Invalid(format!(
-            "comparison value {other} must be an integer or a string"
+            "comparison value {other} must be an integer, string or date32"
         ))),
     }
 }

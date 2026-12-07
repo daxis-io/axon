@@ -824,3 +824,18 @@ async fn a_marker_held_by_another_run_is_a_conflict_and_never_removed() {
         "removed by its owner"
     );
 }
+
+#[test]
+fn date32_comparisons_preserve_the_kernel_literal_type() {
+    use axon_front_door::{api::ComparisonV1, plan::predicate};
+    use delta_kernel::expressions::{Expression, Scalar};
+    let comparison = serde_json::from_value::<ComparisonV1>(serde_json::json!({
+        "column":"day", "op":"ge", "value":{"date32":20454}
+    }))
+    .unwrap();
+    let expected = delta_kernel::Predicate::ge(
+        Expression::column(["day"]),
+        Expression::Literal(Scalar::Date(20454)),
+    );
+    assert_eq!(predicate(&[comparison]).unwrap(), Some(expected));
+}
