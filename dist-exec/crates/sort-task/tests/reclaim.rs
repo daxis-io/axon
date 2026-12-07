@@ -675,6 +675,125 @@ fn an_unidentified_leftover_blocks_the_scratch_root() {
     assert!(!remaining[0].exists());
 }
 
+/// S3: a directory its own attempt is removing never refuses another attempt its quota. A
+/// scanner that opened it under its final name, then inspects it after its marker is gone and
+/// while its lock is still held (between the two identity unlinks), finds the name no longer
+/// binds what it opened (the attempt moved it to a reclaim name first), lists the root again and
+/// skips it there (a held reclaim directory): no refusal.
+#[cfg(unix)]
+#[test]
+fn a_directory_being_removed_never_refuses_a_scanner_its_quota() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Barrier;
+    let _no_spawns = SPAWNS.read().unwrap_or_else(PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("scratch");
+    let leaving = axon_sort_task::scratch::create(&root, &identity("a", 1))
+        .unwrap()
+        .dir;
+    let leaving_at = leaving.path().to_path_buf();
+    let (opened, inspect) = (Barrier::new(2), Barrier::new(2));
+    let (between, finish) = (Barrier::new(2), Barrier::new(2));
+    let first = AtomicBool::new(true);
+    let (scanned, closed) = std::thread::scope(|s| {
+        let scanner = s.spawn(|| {
+            axon_sort_task::scratch::create_scan_pausing(
+                &root,
+                &identity("b", 5),
+                axon_sort_task::scratch::DEFAULT_LISTING_BYTES,
+                &|at| {
+                    if at == leaving_at && first.swap(false, Ordering::SeqCst) {
+                        opened.wait();
+                        inspect.wait();
+                    }
+                },
+            )
+        });
+        // The scanner holds the directory open under its final name.
+        opened.wait();
+        let (between, finish) = (&between, &finish);
+        let cleanup = s.spawn(move || {
+            leaving.close_pausing(&|_| {
+                between.wait();
+                finish.wait();
+            })
+        });
+        // Its marker is gone; its lock is still held. The scanner inspects it now.
+        between.wait();
+        inspect.wait();
+        let scanned = scanner.join().unwrap();
+        finish.wait();
+        (scanned, cleanup.join().unwrap())
+    });
+    closed.unwrap();
+    let scanned = scanned.unwrap();
+    assert_eq!(scanned.leftover_unknown, None, "refused: {scanned:?}");
+    assert_eq!(scanned.leftover_bytes, 0);
+    let ours = scanned.dir.path().to_path_buf();
+    let left: Vec<PathBuf> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(left, vec![ours], "only the scanner's own directory remains");
+}
+
+/// S3, Q3: the scanner's second look never lets a genuine unidentified leftover through. A
+/// scanner opens the leftover under its final name; meanwhile another attempt reclaims it (moving
+/// it to a reclaim name), cannot remove it, and is refused. The first scanner, finding the name
+/// moved, lists the root again and still refuses its quota for the leftover where it is now.
+#[cfg(unix)]
+#[test]
+fn a_genuine_leftover_moved_while_a_scanner_looks_still_refuses_its_quota() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Barrier;
+    let _no_spawns = SPAWNS.read().unwrap_or_else(PoisonError::into_inner);
+    let work = tempfile::tempdir().unwrap();
+    let root = work.path().join("scratch");
+    let nameless = root.join(format!("{SCRATCH_PREFIX}nameless"));
+    let hidden = nameless.join("datafusion-a");
+    std::fs::create_dir_all(&hidden).unwrap();
+    std::fs::write(hidden.join("spill"), vec![1u8; 4096]).unwrap();
+    std::fs::write(nameless.join(LOCK_FILE), "").unwrap();
+    std::fs::set_permissions(&hidden, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (opened, inspect) = (Barrier::new(2), Barrier::new(2));
+    let first = AtomicBool::new(true);
+    let (scanned, other) = std::thread::scope(|s| {
+        let scanner = s.spawn(|| {
+            axon_sort_task::scratch::create_scan_pausing(
+                &root,
+                &identity("a", 1),
+                axon_sort_task::scratch::DEFAULT_LISTING_BYTES,
+                &|at| {
+                    if at == nameless && first.swap(false, Ordering::SeqCst) {
+                        opened.wait();
+                        inspect.wait();
+                    }
+                },
+            )
+        });
+        opened.wait();
+        let other = axon_sort_task::scratch::create(&root, &identity("b", 5)).unwrap();
+        inspect.wait();
+        (scanner.join().unwrap(), other)
+    });
+    let scanned = scanned.unwrap();
+    assert!(!nameless.exists(), "the other attempt moved it");
+    assert!(other.leftover_unknown.is_some(), "{other:?}");
+    assert!(
+        scanned.leftover_unknown.is_some(),
+        "refused while it remains, wherever it moved: {scanned:?}"
+    );
+    assert_eq!(scanned.leftover_bytes, u64::MAX);
+    // Readable again (for the temporary directory's removal).
+    for dir in std::fs::read_dir(&root).unwrap() {
+        let below = dir.unwrap().path().join("datafusion-a");
+        if below.exists() {
+            std::fs::set_permissions(&below, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+}
+
 /// P3, Q3: a lower-fence leftover whose size cannot be established (an unreadable spill
 /// subtree) is not counted as empty, and its identity survives the failed cleanup (its marker
 /// and lock are removed last, after the rest of its tree): **two retries in a row** (fences 2
