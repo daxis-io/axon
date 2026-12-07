@@ -991,7 +991,9 @@ async fn num_records_is_validated_when_present_and_optional_when_absent() {
         json!({"storageType": "i", "pathOrInlineDv": "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
             "sizeInBytes": 40, "cardinality": 2})
     };
-    let cases: Vec<(&str, Option<&str>, bool, Result<Option<u64>, &str>)> = vec![
+    /// `(name, stats, with a DV, the planned count or the InvalidLog reason)`.
+    type Case<'a> = (&'a str, Option<&'a str>, bool, Result<Option<u64>, &'a str>);
+    let cases: Vec<Case> = vec![
         (
             "count-ok",
             Some(r#"{"numRecords":10}"#),
