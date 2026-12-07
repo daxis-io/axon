@@ -43,7 +43,7 @@ qualified=0
 teardown() {
     if [[ $qualified == 0 ]]; then
         export BENCH_KEEP_WORK=1
-        bench_record_failure "$work" "$out"
+        bench_record_failure "$work" "$out" || echo "could not update scorecard; evidence retained at $work" >&2
     fi
     if [[ "${BENCH_KEEP:-0}" != 1 ]]; then
         "$root/crates/dist-bench/scripts/teardown-local.sh" "$work"
@@ -263,7 +263,7 @@ print(f"stop-rehearsal running answer: {running_body.get('error')}: {running_bod
 sys.exit(0 if all(checks.values()) else 1)
 PY
 # Any failed pipeline above exits through the trap with the run still retained.
-if [[ $bench != 0 ]] || bench_keep_evidence "$out/scorecard.json"; then
+if [[ $bench != 0 ]] || ! bench_matrix_passed "$out/scorecard.json"; then
     exit 1
 fi
 du -sh "$work/state" "$work/store" | tee "$out/disk.txt"

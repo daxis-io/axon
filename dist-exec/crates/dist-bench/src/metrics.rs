@@ -62,22 +62,20 @@ pub struct Sample {
 }
 
 impl Sample {
-    pub fn since(&self, before: &Sample) -> Sample {
-        Sample {
-            get: self.get.saturating_sub(before.get),
-            put: self.put.saturating_sub(before.put),
-            list: self.list.saturating_sub(before.list),
-            delete: self.delete.saturating_sub(before.delete),
-            table_bytes_read: self
-                .table_bytes_read
-                .saturating_sub(before.table_bytes_read),
+    pub fn since(&self, before: &Sample) -> Option<Sample> {
+        Some(Sample {
+            get: self.get.checked_sub(before.get)?,
+            put: self.put.checked_sub(before.put)?,
+            list: self.list.checked_sub(before.list)?,
+            delete: self.delete.checked_sub(before.delete)?,
+            table_bytes_read: self.table_bytes_read.checked_sub(before.table_bytes_read)?,
             output_bytes_read: self
                 .output_bytes_read
-                .saturating_sub(before.output_bytes_read),
-            bytes_written: self.bytes_written.saturating_sub(before.bytes_written),
-            bytes_ambiguous: self.bytes_ambiguous.saturating_sub(before.bytes_ambiguous),
-            busy_ms: self.busy_ms.saturating_sub(before.busy_ms),
-        }
+                .checked_sub(before.output_bytes_read)?,
+            bytes_written: self.bytes_written.checked_sub(before.bytes_written)?,
+            bytes_ambiguous: self.bytes_ambiguous.checked_sub(before.bytes_ambiguous)?,
+            busy_ms: self.busy_ms.checked_sub(before.busy_ms)?,
+        })
     }
 
     pub fn plus(&self, other: &Sample) -> Sample {
@@ -111,51 +109,52 @@ impl Sample {
     }
 }
 
-fn u(v: &serde_json::Value, path: &[&str]) -> u64 {
+fn u(v: &serde_json::Value, path: &[&str]) -> Result<u64, Error> {
     let mut v = v;
     for p in path {
         v = &v[*p];
     }
-    v.as_u64().unwrap_or(0)
+    v.as_u64()
+        .ok_or_else(|| format!("missing or invalid metric {}", path.join(".")).into())
 }
 
 /// Normalizes one component's `/v1/metrics` document.
-pub fn normalize(kind: Kind, m: &serde_json::Value) -> Sample {
-    match kind {
+pub fn normalize(kind: Kind, m: &serde_json::Value) -> Result<Sample, Error> {
+    Ok(match kind {
         Kind::FrontDoor => Sample {
-            get: u(m, &["table_ops", "get"]) + u(m, &["output_ops", "get"]),
-            put: u(m, &["table_ops", "put"]) + u(m, &["output_ops", "put"]),
-            list: u(m, &["table_ops", "list"]) + u(m, &["output_ops", "list"]),
-            delete: u(m, &["table_ops", "delete"]) + u(m, &["output_ops", "delete"]),
-            table_bytes_read: u(m, &["table_ops", "bytes_read"]),
-            output_bytes_read: u(m, &["output_ops", "bytes_read"]),
-            bytes_written: u(m, &["output_ops", "bytes_written"]),
-            bytes_ambiguous: u(m, &["output_ops", "bytes_ambiguous"]),
+            get: u(m, &["table_ops", "get"])? + u(m, &["output_ops", "get"])?,
+            put: u(m, &["table_ops", "put"])? + u(m, &["output_ops", "put"])?,
+            list: u(m, &["table_ops", "list"])? + u(m, &["output_ops", "list"])?,
+            delete: u(m, &["table_ops", "delete"])? + u(m, &["output_ops", "delete"])?,
+            table_bytes_read: u(m, &["table_ops", "bytes_read"])?,
+            output_bytes_read: u(m, &["output_ops", "bytes_read"])?,
+            bytes_written: u(m, &["output_ops", "bytes_written"])?,
+            bytes_ambiguous: u(m, &["output_ops", "bytes_ambiguous"])?,
             busy_ms: 0,
         },
         Kind::Worker => Sample {
-            get: u(m, &["table_get"]) + u(m, &["output_get"]),
-            put: u(m, &["output_put"]),
-            list: u(m, &["output_list"]),
-            delete: u(m, &["output_delete"]),
-            table_bytes_read: u(m, &["table_bytes_read"]),
-            output_bytes_read: u(m, &["output_bytes_read"]),
-            bytes_written: u(m, &["output_bytes_written"]),
-            bytes_ambiguous: u(m, &["output_bytes_ambiguous"]),
+            get: u(m, &["table_get"])? + u(m, &["output_get"])?,
+            put: u(m, &["output_put"])?,
+            list: u(m, &["output_list"])?,
+            delete: u(m, &["output_delete"])?,
+            table_bytes_read: u(m, &["table_bytes_read"])?,
+            output_bytes_read: u(m, &["output_bytes_read"])?,
+            bytes_written: u(m, &["output_bytes_written"])?,
+            bytes_ambiguous: u(m, &["output_bytes_ambiguous"])?,
             busy_ms: 0,
         },
         Kind::Native => Sample {
-            get: u(m, &["table", "get"]) + u(m, &["output", "get"]),
-            put: u(m, &["output", "put"]),
-            list: u(m, &["output", "list"]),
-            delete: u(m, &["output", "delete"]),
-            table_bytes_read: u(m, &["table", "bytes_read"]),
-            output_bytes_read: u(m, &["output", "bytes_read"]),
-            bytes_written: u(m, &["output", "bytes_written"]),
-            bytes_ambiguous: u(m, &["output", "bytes_ambiguous"]),
-            busy_ms: u(m, &["busy_ms"]),
+            get: u(m, &["table", "get"])? + u(m, &["output", "get"])?,
+            put: u(m, &["output", "put"])?,
+            list: u(m, &["output", "list"])?,
+            delete: u(m, &["output", "delete"])?,
+            table_bytes_read: u(m, &["table", "bytes_read"])?,
+            output_bytes_read: u(m, &["output", "bytes_read"])?,
+            bytes_written: u(m, &["output", "bytes_written"])?,
+            bytes_ambiguous: u(m, &["output", "bytes_ambiguous"])?,
+            busy_ms: u(m, &["busy_ms"])?,
         },
-    }
+    })
 }
 
 /// Samples of every source, by kind.
@@ -167,12 +166,24 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn since(&self, before: &Snapshot) -> Snapshot {
-        Snapshot {
-            front_door: self.front_door.since(&before.front_door),
-            workers: self.workers.since(&before.workers),
-            native: self.native.since(&before.native),
+    /// Difference each source separately so another component cannot hide a counter reset.
+    pub fn delta(sources: &[Source], before: &[Sample], after: &[Sample]) -> Result<Self, Error> {
+        if sources.is_empty() || before.len() != sources.len() || after.len() != sources.len() {
+            return Err("incomplete metrics samples".into());
         }
+        let mut delta = Self::default();
+        for ((source, before), after) in sources.iter().zip(before).zip(after) {
+            let sample = after
+                .since(before)
+                .ok_or_else(|| format!("{}: metrics counters reset", source.label))?;
+            let group = match source.kind {
+                Kind::FrontDoor => &mut delta.front_door,
+                Kind::Worker => &mut delta.workers,
+                Kind::Native => &mut delta.native,
+            };
+            *group = group.plus(&sample);
+        }
+        Ok(delta)
     }
 
     pub fn total(&self) -> Sample {
@@ -194,11 +205,11 @@ pub async fn snapshot(
     sources: &[Source],
     coordinator_secret: &str,
     leaf_secret: &str,
-) -> Result<Snapshot, Error> {
+) -> Result<Vec<Sample>, Error> {
     if sources.is_empty() {
         return Err("no metrics sources configured".into());
     }
-    let mut out = Snapshot::default();
+    let mut out = Vec::with_capacity(sources.len());
     for source in sources {
         let (header, secret) = match source.kind {
             Kind::FrontDoor => ("x-axon-coordinator-secret", coordinator_secret),
@@ -218,12 +229,7 @@ pub async fn snapshot(
             .into());
         }
         let doc: serde_json::Value = response.json().await?;
-        let sample = normalize(source.kind, &doc);
-        match source.kind {
-            Kind::FrontDoor => out.front_door = out.front_door.plus(&sample),
-            Kind::Worker => out.workers = out.workers.plus(&sample),
-            Kind::Native => out.native = out.native.plus(&sample),
-        }
+        out.push(normalize(source.kind, &doc)?);
     }
     Ok(out)
 }
@@ -236,8 +242,8 @@ mod tests {
     fn every_component_normalizes_to_the_same_counters() {
         let native = serde_json::json!({"busy_ms": 7,
             "table": {"get": 3, "put": 0, "list": 0, "delete": 0, "bytes_read": 300, "bytes_written": 0},
-            "output": {"get": 2, "put": 5, "list": 1, "delete": 0, "bytes_read": 20, "bytes_written": 500}});
-        let s = normalize(Kind::Native, &native);
+            "output": {"get": 2, "put": 5, "list": 1, "delete": 0, "bytes_read": 20, "bytes_written": 500, "bytes_ambiguous": 0}});
+        let s = normalize(Kind::Native, &native).unwrap();
         assert_eq!((s.get, s.put, s.list, s.busy_ms), (5, 5, 1, 7));
         assert_eq!(
             (s.table_bytes_read, s.output_bytes_read, s.bytes_written),
@@ -245,14 +251,16 @@ mod tests {
         );
         let worker = serde_json::json!({"table_get": 4, "table_bytes_read": 40, "output_get": 1,
             "output_put": 3, "output_list": 0, "output_delete": 0, "output_bytes_read": 9,
-            "output_bytes_written": 90});
-        let w = normalize(Kind::Worker, &worker);
+            "output_bytes_written": 90, "output_bytes_ambiguous": 0});
+        let w = normalize(Kind::Worker, &worker).unwrap();
         assert_eq!((w.get, w.put, w.bytes_written), (5, 3, 90));
-        let door = serde_json::json!({"table_ops": {"get": 6, "bytes_read": 60},
-            "output_ops": {"get": 2, "put": 9, "list": 0, "delete": 0, "bytes_written": 99}});
-        let d = normalize(Kind::FrontDoor, &door);
+        let door = serde_json::json!({"table_ops": {"get": 6, "put": 0, "list": 0, "delete": 0, "bytes_read": 60},
+            "output_ops": {"get": 2, "put": 9, "list": 0, "delete": 0, "bytes_read": 0, "bytes_written": 99, "bytes_ambiguous": 0}});
+        let d = normalize(Kind::FrontDoor, &door).unwrap();
         assert_eq!((d.get, d.put, d.table_bytes_read), (8, 9, 60));
-        assert_eq!(s.plus(&w).since(&w), s);
+        assert_eq!(s.plus(&w).since(&w), Some(s));
+        assert!(s.since(&s.plus(&w)).is_none());
+        assert!(normalize(Kind::Native, &serde_json::json!({})).is_err());
         let combined = (0..8).fold(Sample::default(), |sum, i| sum.plus(&s.share(8, i)));
         assert_eq!(combined, s);
         assert!(Source::parse("leaf-0=worker=http://127.0.0.1:1/leaf-0").is_ok());

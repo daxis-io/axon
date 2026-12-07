@@ -204,15 +204,13 @@ async fn stop_state(config: &Config) -> Option<StopState> {
     };
     let reuse = config.stop_check.min(MAX_STOP_CHECK);
     let requested = Instant::now();
-    // A read that started at most `reuse` ago (or, after waiting for the refresh in flight, one
-    // that started after this request did) is fresh enough.
+    // Waiters may share a refresh started since arrival, within the same cache lifetime.
     let cached = |since: Option<Instant>| {
         let cache = config.stop_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache
             .as_ref()
-            .filter(|(started, _)| match since {
-                None => !reuse.is_zero() && started.elapsed() < reuse,
-                Some(since) => *started >= since,
+            .filter(|(started, _)| {
+                started.elapsed() < reuse && since.is_none_or(|since| *started >= since)
             })
             .map(|(_, state)| state.clone())
     };

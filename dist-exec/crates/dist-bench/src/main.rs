@@ -534,7 +534,7 @@ async fn run_batch(
             &ctx.leaf_secret,
         )
         .await
-        .map(|after| after.since(&before)),
+        .and_then(|after| metrics::Snapshot::delta(&ctx.sources, &before, &after)),
     };
     let mut records = Vec::new();
     for (index, ((answer, wall_ms), id)) in answers.into_iter().zip(&ids).enumerate() {
@@ -809,7 +809,7 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         "usage_notes": [
             "Object operations and bytes are sampled from every component's /v1/metrics before and after each batch; a query's share is the batch total divided by the concurrency.",
             "Worker CPU is modelled from measured Worker table bytes (pricing.model.leaf_bytes_per_cpu_ms); Container seconds are the native executors' measured busy time plus the coordinator awake for the run.",
-            "Measured USD prices those counters with the pricing file; it is an estimate of a hosted bill, not a bill.",
+            "Measured runs price their share of counters. When usage is unavailable the charge is the preflight worst-case USD, including requests whose response was lost.",
         ],
         "summaries": summaries,
         "runs": all_runs,
@@ -1172,8 +1172,11 @@ mod tests {
                 let text = String::from_utf8_lossy(&request).to_string();
                 let (status, body) = if text.starts_with("GET /v1/metrics") {
                     samples += 1;
-                    if samples == 1 {
-                        ("200 OK", "{}")
+                    if samples != 2 {
+                        (
+                            "200 OK",
+                            r#"{"table_ops":{"get":0,"put":0,"list":0,"delete":0,"bytes_read":0},"output_ops":{"get":0,"put":0,"list":0,"delete":0,"bytes_read":0,"bytes_written":0,"bytes_ambiguous":0}}"#,
+                        )
                     } else {
                         ("500 Internal Server Error", "{}")
                     }
@@ -1182,6 +1185,8 @@ mod tests {
                         "200 OK",
                         r#"{"estimate":{"usd":0.25,"worst_case_usd":1.25}}"#,
                     )
+                } else if text.contains("-lost") {
+                    continue;
                 } else {
                     ("503 Service Unavailable", "{\"error\":\"busy\"}")
                 };
@@ -1233,6 +1238,21 @@ mod tests {
         }
         assert_eq!(*ctx.spent_usd.lock().unwrap(), 2.5);
         let mut ctx = ctx;
+        let lost = run_batch(
+            &ctx,
+            &workload,
+            &workload.query,
+            &expected,
+            1,
+            0,
+            false,
+            "lost",
+        )
+        .await
+        .unwrap();
+        assert_eq!(lost[0].status, 0);
+        assert_eq!(lost[0].measured_usd, 1.25);
+        assert!(lost[0].usage_status.starts_with("unavailable"));
         ctx.sources.clear();
         let records = run_batch(
             &ctx,

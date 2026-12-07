@@ -138,7 +138,8 @@ receipt=${receipt:-$(cd "$(dirname "$0")/../../../.." && pwd)/docs/qualification
 mask_provider() {
     python3 -u -c 'import re,sys
 for line in sys.stdin:
-    sys.stdout.write(re.sub(r"(?<![0-9])[0-9]{12}(?![0-9])", "<AWS_ACCOUNT_ID>", line))'
+    line = re.sub(r"(?<![0-9])[0-9]{12}(?![0-9])", "<AWS_ACCOUNT_ID>", line)
+    sys.stdout.write(line.replace(sys.argv[1], "<INSTANCE_ID>"))' "$instance"
 }
 aws_value() { command aws "$@" 2> >(mask_provider >&2); }
 aws() { aws_value "$@" | mask_provider; }
@@ -182,10 +183,11 @@ before_transition=$(transition_epoch "$before_reason") || { say "refusing: missi
 write_receipt() {
     python3 - "$1" "$2" "$(mask "$instance")" "$region" "$before_type" "$owner_clean" "$cap" \
         "$before_state" "$behavior" "$timer" "$timer_armed" "$alarm_created" "$schedule_created" \
-        "$bench_status" "${start_ts:-0}" "${stop_ts:-}" "$rate" "$final_state" "$3" "${observed_ts:-0}" <<'PY'
+        "$bench_status" "${start_ts:-0}" "${stop_ts:-}" "$rate" "$final_state" "$3" "${observed_ts:-0}" \
+        "$before_transition" "${previous:-}" "${current:-}" "${waiter_ok:-}" "${transition:-}" <<'PY'
 import json, sys
 (path, status, instance, region, itype, owner, cap, before_state, behavior, timer, armed, alarm,
- schedule, bench, start, stop, rate, final, rc, observed) = sys.argv[1:]
+ schedule, bench, start, stop, rate, final, rc, observed, before_at, previous, current, waiter, transition) = sys.argv[1:]
 start, rate, observed = int(start), float(rate), int(observed)
 # Unconfirmed: the stop time and the cost stay open (null), never estimated.
 stop = int(stop) if stop else None
@@ -198,7 +200,10 @@ json.dump({
     "instance_type": itype,
     "stop_owner": owner,
     "spend_cap_usd": float(cap),
-    "before": {"state": before_state, "shutdown_behavior": behavior},
+    "before": {"state": before_state, "shutdown_behavior": behavior, "transition_unix": int(before_at)},
+    "stop_request": {"previous": previous or None, "current": current or None},
+    "waiter_succeeded": None if not waiter else waiter == "yes",
+    "observed_transition_unix": int(transition) if transition else None,
     "timer_minutes": int(timer),
     "on_instance_timer": armed,
     "off_instance_switch": {"cloudwatch_alarm": alarm, "scheduler": schedule},
@@ -376,8 +381,8 @@ fi
 
 # The benchmark: the VM sources its read-only fixtures credentials itself.
 say "benchmark: starting"
-bench_cmd=$(run_on_instance "set -a; . $r2_env; set +a; $bench")
 bench_status=running
+bench_cmd=$(run_on_instance "set -a; . $r2_env; set +a; $bench")
 wait_command "$bench_cmd" $(( (timer - 5) * 30 ))
 bench_status=$CMD_STATUS
 say "benchmark: $bench_status"

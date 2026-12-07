@@ -104,7 +104,7 @@ fn keep_evidence(scorecard: &Path) -> bool {
     Command::new("bash")
         .arg("-c")
         .arg(format!(
-            ". '{}' && bench_keep_evidence '{}'",
+            ". '{}' && ! bench_matrix_passed '{}'",
             scripts().join("work-dir.sh").display(),
             scorecard.display()
         ))
@@ -182,6 +182,7 @@ fn rehearsal_failure_marks_a_clean_matrix_scorecard_for_retention() {
         .status()
         .unwrap();
     assert!(status.success());
+    assert!(keep_evidence(&card));
     let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(card).unwrap()).unwrap();
     assert_eq!(doc["evidence_dir"], run);
     assert_eq!(doc["qualification_passed"], false);

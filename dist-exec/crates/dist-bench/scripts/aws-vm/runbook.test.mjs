@@ -202,6 +202,10 @@ test("the safeties run in order and the instance is stopped, the alarm deleted, 
   assert.equal(index(r.calls, "terminate"), -1);
   const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
   assert.equal(receipt.final_state, "stopped");
+  assert.equal(receipt.waiter_succeeded, true);
+  assert.deepEqual(receipt.stop_request, {previous: "running", current: "stopping"});
+  assert.ok(receipt.observed_transition_unix > receipt.before.transition_unix);
+  assert.ok(receipt.observed_transition_unix > receipt.start_unix);
   assert.equal(receipt.off_instance_switch.cloudwatch_alarm, "deleted");
   assert.equal(receipt.hourly_usd, 0.4032);
   assert.ok(receipt.billed_hours_estimate > 0 && receipt.cost_estimate_usd > 0);

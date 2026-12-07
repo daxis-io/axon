@@ -21,25 +21,23 @@ bench_work_dir() {
     mkdir -p "$BENCH_RUN_OUT"
 }
 
-# bench_keep_evidence SCORECARD: succeeds (keep the run's state) unless the scorecard proves a
-# clean run: present and readable, every run identical, nothing retained for reconciliation.
-# bench-local.sh then keeps the run directory (local R2 state, logs) for the teardown, which
-# stops the processes but removes nothing.
-bench_keep_evidence() {
+# Only a successfully parsed, clean matrix may authorize teardown after the rehearsal.
+bench_matrix_passed() {
     python3 - "$1" <<'PY'
 import json, sys
 try:
     card = json.load(open(sys.argv[1]))
-except Exception:
-    sys.exit(0)
+except (OSError, ValueError):
+    sys.exit(1)
 verdict = card.get("verdict") or {}
 clean = (
     verdict.get("all_identical") is True
     and verdict.get("failures", 1) == 0
+    and card.get("qualification_passed") is not False
     and not card.get("retained_for_reconciliation")
     and not card.get("stopped")
 )
-sys.exit(1 if clean else 0)
+sys.exit(0 if clean else 1)
 PY
 }
 

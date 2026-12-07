@@ -2474,33 +2474,40 @@ async fn an_interrupt_reports_the_deadline_that_closed_the_record_first() {
 #[tokio::test]
 async fn an_interrupt_reports_the_cancellation_that_closed_the_record_first() {
     let (_dir, uri) = generated(200);
-    let (base, authorized) = output();
-    let store: Arc<dyn CommitStore> = Arc::new(ClosureRace {
-        inner: base.clone(),
-        root: OutputRootV3::parse(&format!("{AUTHORIZED}fenced/")).unwrap(),
-        expire: false,
-        raced: Default::default(),
-    });
-    let control = axon_dist_harness::RunControl::new();
-    control.cancel("local cancellation");
-    let error = export(
-        &uri,
-        request("fenced", &["id"], None),
-        spec("fenced", PartitioningSpecV3::single()),
-        ExportOptions {
-            control,
-            deadline_at_ms: Some(now_ms() + 60_000),
-            ..ExportOptions::default()
-        },
-        &(store, authorized),
-    )
-    .await
-    .err()
-    .unwrap();
-    assert!(
-        matches!(&error, ExportError::Cancelled(reason) if reason.contains("stopped: fenced by the STOP")),
-        "{error}"
-    );
-    let record = record_state(&base, "fenced", "fenced").await;
-    assert!(record["state"].get("Cancelled").is_some(), "{record}");
+    for client_cancel in [false, true] {
+        let (base, authorized) = output();
+        let store: Arc<dyn CommitStore> = Arc::new(ClosureRace {
+            inner: base.clone(),
+            root: OutputRootV3::parse(&format!("{AUTHORIZED}fenced/")).unwrap(),
+            expire: false,
+            raced: Default::default(),
+        });
+        let control = axon_dist_harness::RunControl::new();
+        let deadline_ms = if client_cancel {
+            control.cancel("local cancellation");
+            60_000
+        } else {
+            50
+        };
+        let error = export(
+            &uri,
+            request("fenced", &["id"], None),
+            spec("fenced", PartitioningSpecV3::single()),
+            ExportOptions {
+                control,
+                deadline_at_ms: Some(now_ms() + deadline_ms),
+                ..ExportOptions::default()
+            },
+            &(store, authorized),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(&error, ExportError::Cancelled(reason) if reason.contains("stopped: fenced by the STOP")),
+            "{error}"
+        );
+        let record = record_state(&base, "fenced", "fenced").await;
+        assert!(record["state"].get("Cancelled").is_some(), "{record}");
+    }
 }

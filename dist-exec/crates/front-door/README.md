@@ -280,5 +280,5 @@ query's `target_task_bytes` may only lower it and is refused at zero),
   (billable GETs) even for a query the budget then refuses.
 - The estimate model is linear and its throughput inputs are assumptions; the scorecard measures
   the same lines so the model can be recalibrated.
-- STOP cancels running work at the next poll (`STOP_POLL_MS`, at most 2 s); publication is
-  fenced (above), so the poll interval bounds wasted work, not correctness.
+- The STOP poll interval (at most 2 s) controls the delay between reads. Scheduling and
+  storage latency also affect observation time. Publication is fenced independently.
