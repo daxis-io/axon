@@ -2,7 +2,7 @@
 use super::*;
 use axon_scan_task::v3::{ObjectRefV3, SealedInputRefV3};
 
-fn private_file(meta: &std::fs::Metadata) -> bool {
+pub(super) fn private_file(meta: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -74,22 +74,16 @@ impl LocalWorker {
         invocation: &str,
     ) -> Result<String> {
         let fixture = self.fixtures.get(snapshot).ok_or(MISMATCH)?;
-        if invocation.is_empty()
-            || invocation.len() > 256
-            || req.delta_version != fixture.delta_version
-            || req.active_snapshot_sha256 != fixture.active_snapshot_sha256
-            || req.manifest_sha256 != fixture.manifest_sha256
-        {
-            return Err(MISMATCH.into());
-        }
-        Ok(sha256_hex(&serde_json::to_vec(&(
-            req.contract.as_str(),
-            invocation,
+        bound_execution_id(
+            req,
             snapshot,
-            &req.start_date,
-            &req.end_date,
-            &req.status,
-        ))?))
+            invocation,
+            (
+                fixture.delta_version,
+                &fixture.active_snapshot_sha256,
+                &fixture.manifest_sha256,
+            ),
+        )
     }
 
     pub fn output(&self) -> Result<(OutputRootV3, Arc<dyn CommitStore>)> {
@@ -140,6 +134,32 @@ impl LocalWorker {
         axum::serve(listener, app(door)).await?;
         Ok(())
     }
+}
+
+/// The execution ID binds the contract, invocation, admitted snapshot and typed inputs, once the
+/// request's version and both source digests equal the preprovisioned snapshot's.
+pub(super) fn bound_execution_id(
+    req: &OrdersRevenueV1,
+    snapshot: &str,
+    invocation: &str,
+    (version, active, manifest): (u64, &str, &str),
+) -> Result<String> {
+    if invocation.is_empty()
+        || invocation.len() > 256
+        || req.delta_version != version
+        || req.active_snapshot_sha256 != active
+        || req.manifest_sha256 != manifest
+    {
+        return Err(MISMATCH.into());
+    }
+    Ok(sha256_hex(&serde_json::to_vec(&(
+        req.contract.as_str(),
+        invocation,
+        snapshot,
+        &req.start_date,
+        &req.end_date,
+        &req.status,
+    ))?))
 }
 
 fn check_result_size(rows: u64, bytes: u64, parts: u64) -> Result<()> {

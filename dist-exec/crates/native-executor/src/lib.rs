@@ -158,6 +158,14 @@ impl RangeReader for ScopedReader<'_> {
                 .root
                 .resolve_file(location)
                 .map_err(|_| IoError::new("location outside TABLE_URI_PREFIX or invalid"))?;
+            if resolved
+                .object_key
+                .starts_with(axon_object_commit::synthetic::NAMESPACE)
+            {
+                return Err(IoError::new(
+                    "synthetic fixture scans require the verified R2 leaf",
+                ));
+            }
             let got = self.reader.get_range(&resolved.url, range).await;
             self.counts
                 .note_get(got.as_ref().map_or(0, |b| b.len() as u64));
