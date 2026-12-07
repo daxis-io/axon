@@ -266,7 +266,6 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       'deploy',
       '--prebuilt',
       '--target=preview',
-      ...(combined ? ['--skip-domain'] : []),
       '--yes',
       '--meta',
       'purpose=' + PINNED.purpose,
