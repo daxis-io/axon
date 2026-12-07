@@ -61,7 +61,7 @@ pub enum CmpOpV1 {
     Ge,
 }
 
-/// `column op value`; `value` is a JSON integer (a long literal) or string.
+/// `column op value`; `value` is a JSON integer (long), string, or `{"date32": days_since_epoch}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ComparisonV1 {
