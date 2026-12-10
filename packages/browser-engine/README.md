@@ -20,7 +20,7 @@ async function querySnapshot(snapshot: BrowserHttpSnapshotDescriptor, workerUrl:
 
 Pass `new URL(manifest.assets.coordinator.path, manifestUrl)` as `workerUrl`, where `manifestUrl` is the served URL of the asset manifest. The coordinator loads the sibling child, whose embedded wasm-bindgen glue loads the sibling WASM. The separate matched glue is also included. The manifest's WASM entry is for deployment and identity checks. A client bundle's `wasmUrl` metadata does not change initialization.
 
-The host supplies the pinned snapshot descriptor and authorization for browser-readable object URLs. The SDK does not discover this snapshot from its raw table URI. It executes in the browser and does not provision native fallback. The preview is not a registry release or a production deployment.
+The host supplies the pinned snapshot descriptor and authorization for browser-readable object URLs. The SDK does not discover this snapshot from its raw table URI. It executes in the browser and does not provision native fallback. The preview is not a production deployment.
 
 ## Positional SQL parameters
 
@@ -51,3 +51,15 @@ node packages/browser-engine/verify.mjs "$NEW_OUTPUT_DIR/axon-browser-engine-0.1
 ```
 
 The verifier needs public npm and S3 access and the selected Playwright 1.57.0 browsers (install with `npx --yes playwright@1.57.0 install chromium firefox webkit` if needed). A missing browser or failed assertion fails the run. The verifier prints the path to its fresh consumer directory outside the checkout. It installs without lifecycle scripts, typechecks and builds the consumer, and serves it under `/preview/` on loopback. Each passing browser writes a receipt with the tarball SHA-256, asset hashes, browser identity, range responses, query results, and refusals. Chromium writes `browser-receipt.json`, Firefox writes `browser-receipt-firefox.json`, and WebKit writes `browser-receipt-webkit.json`.
+
+## Publishing
+
+Publish only the exact tarball that `pack.mjs` produced and `verify.mjs` qualified. Do not run `npm publish` from this source directory: it would pack the source `package.json` without the generated SDK, manifest and assets. First record the tarball SHA-256 and check that it matches the `sha256` in `$NEW_OUTPUT_DIR/pack-receipt.json` and the verifier's install receipts.
+
+```sh
+TGZ="$NEW_OUTPUT_DIR/axon-browser-engine-0.1.0-preview.1.tgz"
+shasum -a 256 "$TGZ"
+npm publish "$TGZ" --access public
+```
+
+The package is scoped, so `publishConfig.access` is `public`, and `--access public` repeats it. The package defines no lifecycle scripts, so publishing the tarball uploads its bytes without rebuilding.

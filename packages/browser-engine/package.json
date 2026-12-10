@@ -1,9 +1,11 @@
 {
   "name": "@axon/browser-engine",
   "version": "0.1.0-preview.1",
-  "private": true,
   "description": "Descriptor-first Axon browser engine preview",
   "license": "Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "exports": {
     ".": {
