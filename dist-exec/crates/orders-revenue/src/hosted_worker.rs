@@ -371,6 +371,28 @@ mod tests {
     }
 
     #[test]
+    fn synthetic_id_matches_turntable_golden_vector() {
+        let mut p: Profile = serde_json::from_value(profile()).unwrap();
+        p.expires_at_ms = 4_000_000_000_000;
+        let route = HostedWorker {
+            profile: p,
+            profile_sha256: "e".repeat(64),
+            reach: Reach::Hosted,
+        };
+        let req: OrdersRevenueV1 = serde_json::from_value(json!({
+            "contract":"orders_revenue_v1","delta_directory":"/tmp","delta_version":0,
+            "active_snapshot_sha256":"d".repeat(64),"manifest_sha256":"b".repeat(64),
+            "start_date":"2026-01-01","end_date":"2026-02-01","status":"paid","deadline_ms":10000,
+            "deadline_at_ms":4_000_000_001_000u64,
+            "caller_scope_sha256":"839ca0790a1d9cb5f1fec9accbcc14f30b73c578390430bb8ca558f0732b3e6b",
+        })).unwrap();
+        assert_eq!(
+            route.execution_id(&req, &"a".repeat(64), "inv").unwrap(),
+            "47d544b021426e92e34ddbec895635b23c0240e2545b86d66fb10eb8b229854b"
+        );
+    }
+
+    #[test]
     fn prerequisites_are_checked_without_contacting_any_endpoint() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let load = |p: Value, allow| {
