@@ -135,7 +135,14 @@ run('npm', [
   '--outDir',
   stage,
 ]);
-for (const file of ['package.json', 'README.md']) copyFileSync(join(here, file), join(stage, file));
+const packageManifest = JSON.parse(readFileSync(join(here, 'package.json'), 'utf8'));
+assert.equal(packageManifest.private, true, 'the source package must not be publishable');
+if (!ciBuild) {
+  delete packageManifest.private;
+  packageManifest.publishConfig = { access: 'public' };
+}
+writeFileSync(join(stage, 'package.json'), JSON.stringify(packageManifest, null, 2) + '\n');
+copyFileSync(join(here, 'README.md'), join(stage, 'README.md'));
 writeFileSync(join(stage, 'LICENSE'), source('LICENSE'));
 const manifest = {
   schema: 'axon.browser-engine-assets.v1',

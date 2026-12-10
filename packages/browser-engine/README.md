@@ -54,7 +54,7 @@ The verifier needs public npm and S3 access and the selected Playwright 1.57.0 b
 
 ## Publishing
 
-Publish only the exact tarball that `pack.mjs` produced and `verify.mjs` qualified. Do not run `npm publish` from this source directory: it would pack the source `package.json` without the generated SDK, manifest and assets. First record the tarball SHA-256.
+Publish only the exact tarball that `pack.mjs` produced and `verify.mjs` qualified. The source directory and CI-only packages remain private. Only the tarball built from the qualified archives is publishable. First record the tarball SHA-256.
 
 ```sh
 TGZ="$NEW_OUTPUT_DIR/axon-browser-engine-0.1.0-preview.1.tgz"
@@ -67,4 +67,4 @@ Compare that digest with the `sha256` in `$NEW_OUTPUT_DIR/pack-receipt.json` and
 npm publish "$TGZ" --access public --tag preview
 ```
 
-The `preview` dist-tag keeps this prerelease off `latest`. Recent npm versions reject an untagged prerelease publish. The tag is passed on the command line rather than in `publishConfig`, so the packed manifest is unchanged. The package is scoped, so `publishConfig.access` is `public`, and `--access public` repeats it. The package defines no lifecycle scripts, so publishing the tarball uploads its bytes without rebuilding.
+The `preview` dist-tag keeps this prerelease off `latest`. Recent npm versions reject an untagged prerelease publish. The tag is passed on the command line rather than in `publishConfig`, so the packed manifest is unchanged. The qualified package is scoped, so its staged `publishConfig.access` is `public`, and `--access public` repeats it. The package defines no lifecycle scripts, so publishing the tarball uploads its bytes without rebuilding.
