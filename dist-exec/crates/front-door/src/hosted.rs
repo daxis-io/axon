@@ -3,8 +3,9 @@
 //! these is present:
 //!
 //! 1. the explicit `--allow-hosted` flag;
-//! 2. a spend cap in USD (`--spend-cap-usd`, positive and finite; the commands default it to
-//!    [`DEFAULT_SPEND_CAP_USD`], $50);
+//! 2. an explicit spend cap in USD (`--spend-cap-usd`, positive and finite; there is no default:
+//!    [`APPROVED_SPEND_CAP_USD`], $50, is the figure approved for the first hosted phase and what
+//!    the hosted configurations pass explicitly);
 //! 3. a named stop owner (`--stop-owner`, free text: who may set and clear the STOP record; it
 //!    is recorded in the coordinator's metrics and the scorecard);
 //! 4. the account id, read from the environment (`CLOUDFLARE_ACCOUNT_ID` or `AWS_ACCOUNT_ID`),
@@ -15,9 +16,9 @@
 //! masked ([`mask`]).
 use serde::Serialize;
 
-/// The spend cap a hosted run gets when `--spend-cap-usd` is not given (override it with the
-/// flag; it must be positive and finite).
-pub const DEFAULT_SPEND_CAP_USD: f64 = 50.0;
+/// The spend cap approved for the first hosted phase. Nothing applies it silently: every hosted
+/// command requires `--spend-cap-usd` explicitly.
+pub const APPROVED_SPEND_CAP_USD: f64 = 50.0;
 
 /// Which hosted account a run would use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -79,7 +80,7 @@ pub fn check_hosted(
     }
     let cap = input.spend_cap_usd.filter(|c| c.is_finite() && *c > 0.0);
     if cap.is_none() {
-        missing.push("a positive spend cap in USD (--spend-cap-usd)".into());
+        missing.push("an explicit positive spend cap in USD (--spend-cap-usd; no default)".into());
     }
     let owner = input
         .stop_owner

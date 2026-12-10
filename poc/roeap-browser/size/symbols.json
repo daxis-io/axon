@@ -1,0 +1,188 @@
+{
+  "baseline": {
+    "text_symbol_bytes": 102381679,
+    "text_symbols": 163955,
+    "largest_prefixes": [
+      {
+        "prefix": "sqlparser",
+        "bytes": 31506163,
+        "symbols": 26819
+      },
+      {
+        "prefix": "core",
+        "bytes": 18803095,
+        "symbols": 43626
+      },
+      {
+        "prefix": "arrow_array",
+        "bytes": 7625195,
+        "symbols": 23437
+      },
+      {
+        "prefix": "alloc",
+        "bytes": 5343478,
+        "symbols": 12553
+      },
+      {
+        "prefix": "datafusion_expr",
+        "bytes": 5335524,
+        "symbols": 4870
+      },
+      {
+        "prefix": "(other)",
+        "bytes": 4329866,
+        "symbols": 21043
+      },
+      {
+        "prefix": "datafusion_common",
+        "bytes": 3063852,
+        "symbols": 2885
+      },
+      {
+        "prefix": "datafusion_physical_plan",
+        "bytes": 2163005,
+        "symbols": 3656
+      },
+      {
+        "prefix": "parquet",
+        "bytes": 2079673,
+        "symbols": 1494
+      },
+      {
+        "prefix": "datafusion_functions",
+        "bytes": 1401843,
+        "symbols": 1051
+      },
+      {
+        "prefix": "arrow_cast",
+        "bytes": 1228514,
+        "symbols": 691
+      },
+      {
+        "prefix": "datafusion_sql",
+        "bytes": 1154896,
+        "symbols": 398
+      },
+      {
+        "prefix": "datafusion_functions_aggregate",
+        "bytes": 1107701,
+        "symbols": 1537
+      },
+      {
+        "prefix": "delta_kernel",
+        "bytes": 1105331,
+        "symbols": 1006
+      },
+      {
+        "prefix": "datafusion_functions_nested",
+        "bytes": 1104870,
+        "symbols": 505
+      }
+    ],
+    "largest_names_combining_hash_suffixes": {
+      "<sqlparser::ast::Statement as core::hash::Hash>::hash": 2317053,
+      "<&T as core::fmt::Debug>::fmt": 1631807,
+      "<sqlparser::ast::ddl::CreateTable as core::hash::Hash>::hash": 1383725,
+      "<sqlparser::ast::Statement as core::cmp::PartialEq>::eq": 1275340,
+      "<alloc::vec::Vec<T> as alloc::vec::spec_from_iter::SpecFromIter<T,I>>::from_iter": 1133860,
+      "<sqlparser::ast::query::TableFactor as core::hash::Hash>::hash": 986305,
+      "<sqlparser::ast::Expr as core::hash::Hash>::hash": 957214,
+      "core::ptr::drop_in_place<sqlparser::ast::query::TableFactor>": 939011,
+      "<T as alloc::slice::<impl [T]>::to_vec_in::ConvertVec>::to_vec": 933650,
+      "<core::iter::adapters::map::Map<I,F> as core::iter::traits::iterator::Iterator>::try_fold": 929716
+    }
+  },
+  "z": {
+    "text_symbol_bytes": 34491505,
+    "text_symbols": 154081,
+    "largest_prefixes": [
+      {
+        "prefix": "core",
+        "bytes": 6658485,
+        "symbols": 53313
+      },
+      {
+        "prefix": "alloc",
+        "bytes": 3411809,
+        "symbols": 26375
+      },
+      {
+        "prefix": "sqlparser",
+        "bytes": 3041025,
+        "symbols": 4931
+      },
+      {
+        "prefix": "datafusion_expr",
+        "bytes": 1945494,
+        "symbols": 3232
+      },
+      {
+        "prefix": "datafusion_common",
+        "bytes": 1635059,
+        "symbols": 3490
+      },
+      {
+        "prefix": "arrow_array",
+        "bytes": 1575644,
+        "symbols": 11437
+      },
+      {
+        "prefix": "parquet",
+        "bytes": 1387559,
+        "symbols": 2568
+      },
+      {
+        "prefix": "(other)",
+        "bytes": 1120580,
+        "symbols": 10207
+      },
+      {
+        "prefix": "datafusion_physical_plan",
+        "bytes": 1090170,
+        "symbols": 4109
+      },
+      {
+        "prefix": "datafusion_functions",
+        "bytes": 698635,
+        "symbols": 1270
+      },
+      {
+        "prefix": "hashbrown",
+        "bytes": 686016,
+        "symbols": 3943
+      },
+      {
+        "prefix": "datafusion_functions_aggregate_common",
+        "bytes": 672654,
+        "symbols": 1261
+      },
+      {
+        "prefix": "arrow_cast",
+        "bytes": 663984,
+        "symbols": 467
+      },
+      {
+        "prefix": "delta_kernel",
+        "bytes": 644669,
+        "symbols": 1496
+      },
+      {
+        "prefix": "stacker",
+        "bytes": 607318,
+        "symbols": 3036
+      }
+    ],
+    "largest_names_combining_hash_suffixes": {
+      "<alloc::vec::Vec<T> as alloc::vec::spec_from_iter_nested::SpecFromIterNested<T,I>>::from_iter": 745844,
+      "<core::iter::adapters::map::Map<I,F> as core::iter::traits::iterator::Iterator>::try_fold": 581783,
+      "<core::iter::adapters::map::Map<I,F> as core::iter::traits::iterator::Iterator>::fold": 464990,
+      "<sqlparser::ast::Statement as core::clone::Clone>::clone": 430858,
+      "<alloc::vec::into_iter::IntoIter<T,A> as core::iter::traits::iterator::Iterator>::try_fold": 402648,
+      "stacker::grow::{{closure}}": 389085,
+      "core::iter::adapters::try_process": 375831,
+      "datafusion_expr::tree_node::<impl datafusion_common::tree_node::TreeNode for datafusion_expr::expr::Expr>::map_children": 373414,
+      "datafusion_functions_aggregate_common::aggregate::groups_accumulator::accumulate::accumulate": 332373,
+      "arrow_array::array::primitive_array::PrimitiveArray<T>::try_unary": 308507
+    }
+  }
+}

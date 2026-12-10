@@ -176,12 +176,7 @@ export function buildCatalogFromResult(result: ConnectResult): ConnectedCatalog 
     : undefined;
   const catalogAlias = displayCatalogAlias(alias) || DEFAULT_AXON_CATALOG_ALIAS;
   const storage = storageForResult(result);
-  const host =
-    source === 'unity_catalog'
-      ? form.uc_host
-      : source === 'delta_share'
-        ? form.ds_endpoint
-        : undefined;
+  const host = source === 'delta_share' ? form.ds_endpoint : undefined;
   const path = source === 'local' ? form.path : undefined;
   const endpoint =
     source === 'object_store' && form.provider === 'r2' ? form.endpoint.trim() : undefined;
@@ -210,7 +205,12 @@ export function buildCatalogFromResult(result: ConnectResult): ConnectedCatalog 
           size: t.size,
           protocol: t.protocol,
           features: t.features,
-          uri: source === 'object_store' ? (t.uri ?? form.uri) : t.name,
+          uri:
+            source === 'object_store'
+              ? (t.uri ?? form.uri)
+              : source === 'unity_catalog'
+                ? form.uc_full_name
+                : t.name,
           manifestUrl: t.manifestUrl,
           descriptorResolutionMetrics:
             t.descriptorResolutionMetrics ??
@@ -940,7 +940,7 @@ function storageForResult(result: ConnectResult): string {
   if (source === 'delta_share') {
     return form.ds_mode === 'profile' ? form.ds_profile_name : form.ds_endpoint;
   }
-  return form.uc_bff_url || form.uc_host;
+  return form.ucDiscovery?.metadata.storageLocation ?? '';
 }
 
 function regionForResult(result: ConnectResult): string {

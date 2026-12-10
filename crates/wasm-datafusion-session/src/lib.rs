@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::size_of;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 
 use arrow_schema::TimeUnit;
 use query_contract::{
@@ -26,6 +27,7 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
+use tokio::sync::Notify;
 pub use wasm_datafusion_poc::{
     ArrowIpcPhase, BrowserDataFusionMemoryMetrics, IpcCursorMetrics, IpcPreview, IpcStreamLimits,
     IpcTransportChunk, QueryTerminalStatus,
@@ -159,6 +161,7 @@ pub struct BrowserDataFusionSession {
     runtime: BrowserRuntimeSession,
     query_budget: BrowserDataFusionQueryBudget,
     datafusion: WasmDataFusionEngine,
+    cancellation: BrowserDataFusionCancellation,
     tables: BTreeMap<String, CachedDataFusionTable>,
     max_cached_bytes: u64,
     next_access_millis: u64,
@@ -167,11 +170,13 @@ pub struct BrowserDataFusionSession {
 #[derive(Clone, Debug)]
 pub struct BrowserDataFusionCancellation {
     cancellation: BrowserQueryCancellation,
+    bootstrap_cancelled: Arc<Notify>,
 }
 
 impl BrowserDataFusionCancellation {
     pub fn cancel_running_queries(&self) {
         self.cancellation.cancel();
+        self.bootstrap_cancelled.notify_waiters();
     }
 }
 
@@ -389,6 +394,10 @@ impl BrowserDataFusionSession {
         Ok(Self {
             runtime,
             query_budget,
+            cancellation: BrowserDataFusionCancellation {
+                cancellation: datafusion.cancellation_token(),
+                bootstrap_cancelled: Arc::new(Notify::new()),
+            },
             datafusion,
             tables: BTreeMap::new(),
             max_cached_bytes,
@@ -414,9 +423,7 @@ impl BrowserDataFusionSession {
     }
 
     pub fn cancellation_handle(&self) -> BrowserDataFusionCancellation {
-        BrowserDataFusionCancellation {
-            cancellation: self.datafusion.cancellation_token(),
-        }
+        self.cancellation.clone()
     }
 
     pub fn max_cached_bytes(&self) -> u64 {
@@ -743,10 +750,14 @@ impl BrowserDataFusionSession {
         let PrebootstrappedBrowserSnapshot {
             bootstrapped_snapshot,
             pruning,
-        } = self
-            .runtime
-            .bootstrap_datafusion_sql_candidates(&materialized, name, sql)
-            .await?;
+        } = tokio::select! {
+            biased;
+            // Dropping bootstrap drops all buffered footer reads and their browser abort guards.
+            _ = self.cancellation.bootstrap_cancelled.notified() => {
+                return Err(session_execution_error("query cancelled during Parquet footer bootstrap"));
+            }
+            result = self.runtime.bootstrap_datafusion_sql_candidates(&materialized, name, sql) => result?,
+        };
         let filtered_descriptor =
             datafusion_descriptor_for_bootstrapped_snapshot(&descriptor, &bootstrapped_snapshot);
         let cached_bytes = cached_table_bytes(&materialized, Some(&bootstrapped_snapshot))?;

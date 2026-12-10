@@ -1,4 +1,8 @@
-import init, { SandboxQuerySession, SandboxSqlStream } from './wasm/axon_web_wasm';
+import init, {
+  type SandboxQueryCancellation,
+  SandboxQuerySession,
+  SandboxSqlStream,
+} from './wasm/axon_web_wasm';
 import * as axonWasm from './wasm/axon_web_wasm';
 import {
   BROWSER_SAFE_ARROW_IPC_BYTES,
@@ -84,6 +88,7 @@ type ActiveQuery = {
   queryId: string;
   gate: QueryCreditGate;
   stream?: SandboxSqlStream;
+  startupCancellation?: SandboxQueryCancellation;
   session?: SandboxQuerySession;
   spill?: OpfsSpillExecution;
   // Why this query runs without spill storage, when it does.
@@ -270,6 +275,9 @@ async function handleSql(
     const session = await ensureSession(context);
     active.session = session;
     await configureExternalMemory(active, session);
+    if (active.gate.cancelReason) throw queryError('execution_failed', active.gate.cancelReason);
+    // start_sql_stream borrows the session until bootstrap finishes.
+    active.startupCancellation = session.cancellation();
     const stream = await session.start_sql_stream(
       command.name,
       JSON.stringify(query),
@@ -289,6 +297,8 @@ async function handleSql(
       error: normalizeQueryError(error),
     };
   } finally {
+    active.startupCancellation?.free();
+    active.startupCancellation = undefined;
     const pendingOutcome =
       outcome ??
       ({
@@ -523,8 +533,9 @@ function refundReservations(
 
 function cancelActiveQuery(active: ActiveQuery, reason: 'cancelled' | 'deadline_exceeded'): void {
   active.gate.cancel(reason);
-  if (reason === 'deadline_exceeded') active.stream?.cancel_for_deadline();
-  else active.stream?.cancel();
+  if (!active.stream) active.startupCancellation?.cancel();
+  else if (reason === 'deadline_exceeded') active.stream.cancel_for_deadline();
+  else active.stream.cancel();
 }
 
 function requireWasmChunk(chunk: WasmStreamChunk, queryId: string): PrivateStreamChunk {

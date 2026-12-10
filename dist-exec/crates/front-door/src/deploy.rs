@@ -10,7 +10,7 @@ use axon_leaf_client::LeafClient;
 use axon_object_commit::native::ObjectStoreCommitStore;
 use axon_object_commit::{CommitStore, CountingStore, OpCounts};
 use axon_scan_task::v3::OutputRootV3;
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::ObjectStore;
 
 use crate::budget::{PricingV1, SpendGuardV1};
@@ -19,6 +19,10 @@ use crate::ops::{CountingObjectStore, TableOps};
 use crate::plan::{Catalog, PlanDefaults};
 use crate::run::RunContext;
 use crate::server::FrontDoorConfig;
+
+/// The longest interval between the coordinator's STOP reads (`STOP_POLL_MS` above it is
+/// refused).
+pub const MAX_STOP_POLL: Duration = Duration::from_secs(2);
 
 /// An environment lookup (the process environment in production, a map in tests).
 pub type Lookup<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -60,33 +64,252 @@ impl Reach {
     }
 }
 
-/// The output store's settings (`OUTPUT_URI_PREFIX`, `OUTPUT_AWS_*`, `OUTPUT_LOCAL_STORE_ROOT`).
+/// Every `AWS_*` setting `AmazonS3Builder::from_env` applies (object_store 0.14: each alias its
+/// `AmazonS3ConfigKey` parser accepts, client settings included). Stores are built from these
+/// through the same [`Lookup`] the classification reads, so what is classified is what does the
+/// I/O; [`unapplied_aws_settings`] refuses a process environment holding any other one.
+pub const AWS_SETTINGS: &[&str] = &[
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_DEFAULT_REGION",
+    "AWS_REGION",
+    "AWS_ENDPOINT_URL",
+    "AWS_ENDPOINT",
+    "AWS_ENDPOINT_URL_S3",
+    "AWS_SESSION_TOKEN",
+    "AWS_TOKEN",
+    "AWS_VIRTUAL_HOSTED_STYLE_REQUEST",
+    "AWS_S3_EXPRESS",
+    "AWS_IMDSV1_FALLBACK",
+    "AWS_METADATA_ENDPOINT",
+    "AWS_UNSIGNED_PAYLOAD",
+    "AWS_CHECKSUM_ALGORITHM",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_ENDPOINT_URL_STS",
+    "AWS_SKIP_SIGNATURE",
+    "AWS_COPY_IF_NOT_EXISTS",
+    "AWS_CONDITIONAL_PUT",
+    "AWS_DISABLE_TAGGING",
+    "AWS_DISABLE_BULK_DELETE",
+    "AWS_REQUEST_PAYER",
+    "AWS_SERVER_SIDE_ENCRYPTION",
+    "AWS_SSE_KMS_KEY_ID",
+    "AWS_SSE_BUCKET_KEY_ENABLED",
+    "AWS_SSE_CUSTOMER_KEY_BASE64",
+    "AWS_ALLOW_HTTP",
+    "AWS_ALLOW_INVALID_CERTIFICATES",
+    "AWS_DISABLE_SYSTEM_CERTIFICATES",
+    "AWS_CONNECT_TIMEOUT",
+    "AWS_DEFAULT_CONTENT_TYPE",
+    "AWS_HTTP1_ONLY",
+    "AWS_HTTP2_ONLY",
+    "AWS_HTTP2_KEEP_ALIVE_INTERVAL",
+    "AWS_HTTP2_KEEP_ALIVE_TIMEOUT",
+    "AWS_HTTP2_KEEP_ALIVE_WHILE_IDLE",
+    "AWS_HTTP2_MAX_FRAME_SIZE",
+    "AWS_POOL_IDLE_TIMEOUT",
+    "AWS_POOL_MAX_IDLE_PER_HOST",
+    "AWS_PROXY_URL",
+    "AWS_PROXY_CA_CERTIFICATE",
+    "AWS_PROXY_EXCLUDES",
+    "AWS_RANDOMIZE_ADDRESSES",
+    "AWS_READ_TIMEOUT",
+    "AWS_TIMEOUT",
+    "AWS_USER_AGENT",
+];
+
+/// The `AWS_*` variables in `vars` that object_store would apply but [`AWS_SETTINGS`] does not
+/// (a newer object_store): the coordinator refuses to start with any, rather than classify a
+/// store it does not fully see.
+pub fn unapplied_aws_settings(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
+    vars.filter(|(k, _)| k.starts_with("AWS_") && !AWS_SETTINGS.contains(&k.as_str()))
+        .filter(|(k, _)| k.to_ascii_lowercase().parse::<AmazonS3ConfigKey>().is_ok())
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// Settings that make a store's credentials come from a provider that reaches beyond the
+/// process (web identity / STS, assumed roles, container or instance metadata, SSO and profile
+/// discovery): any of them classifies the store as hosted.
+pub const CREDENTIAL_DISCOVERY: &[&str] = &[
+    "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN",
+    "AWS_ROLE_SESSION_NAME",
+    "AWS_ENDPOINT_URL_STS",
+    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+    "AWS_METADATA_ENDPOINT",
+    "AWS_IMDSV1_FALLBACK",
+    "AWS_EC2_METADATA_SERVICE_ENDPOINT",
+    "AWS_PROFILE",
+    "AWS_DEFAULT_PROFILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AWS_CONFIG_FILE",
+    "AWS_SSO_SESSION",
+    "AWS_SSO_START_URL",
+];
+
+/// The instance-metadata endpoint every store is pinned to unless one is configured (which is
+/// itself hosted): a closed loopback port, so no credential lookup can reach a metadata service.
+pub const NO_METADATA_ENDPOINT: &str = "http://127.0.0.1:9";
+
+/// Be conservative about bypass rules: a configured non-loopback proxy requires the hosted guard.
+pub fn remote_proxy(env: Lookup<'_>) -> bool {
+    [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| var(env, name).is_some_and(|v| !is_loopback_url(&v)))
+}
+
+/// An S3 store's effective settings: the builder that does the I/O and the endpoint it will use.
+pub struct S3Settings {
+    remote_egress: bool,
+    builder: AmazonS3Builder,
+    /// `AWS_ENDPOINT_URL_S3` takes precedence over the other endpoint settings at build time;
+    /// this is that resolved value (`None`: AWS S3 itself).
+    pub endpoint: Option<String>,
+    /// Static credentials (an access key id and a secret) are configured: no provider chain.
+    pub static_credentials: bool,
+    /// The credential-discovery settings present ([`CREDENTIAL_DISCOVERY`]).
+    pub discovery: Vec<&'static str>,
+}
+
+impl S3Settings {
+    /// `AWS_*` from `env`, then each override prefix in order (`<P>_AWS_ENDPOINT`, `_REGION`,
+    /// `_ACCESS_KEY_ID`, `_SECRET_ACCESS_KEY`, `_ALLOW_HTTP`; an endpoint override replaces both
+    /// endpoint settings so it wins).
+    pub fn resolve(env: Lookup<'_>, bucket: &str, overrides: &[&str]) -> Self {
+        let mut builder = AmazonS3Builder::new();
+        for name in AWS_SETTINGS {
+            if let (Some(value), Ok(key)) = (
+                var(env, name),
+                name.to_ascii_lowercase().parse::<AmazonS3ConfigKey>(),
+            ) {
+                builder = builder.with_config(key, value);
+            }
+        }
+        for prefix in overrides {
+            if let Some(v) = var(env, &format!("{prefix}_AWS_ENDPOINT")) {
+                builder = builder
+                    .with_config(AmazonS3ConfigKey::Endpoint, &v)
+                    .with_config(AmazonS3ConfigKey::S3Endpoint, v);
+            }
+            if let Some(v) = var(env, &format!("{prefix}_AWS_REGION")) {
+                builder = builder.with_region(v);
+            }
+            if let Some(v) = var(env, &format!("{prefix}_AWS_ACCESS_KEY_ID")) {
+                builder = builder.with_access_key_id(v);
+            }
+            if let Some(v) = var(env, &format!("{prefix}_AWS_SECRET_ACCESS_KEY")) {
+                builder = builder.with_secret_access_key(v);
+            }
+            if var(env, &format!("{prefix}_AWS_ALLOW_HTTP")).as_deref() == Some("true") {
+                builder = builder.with_allow_http(true);
+            }
+        }
+        let mut builder = builder.with_bucket_name(bucket);
+        let discovery: Vec<&'static str> = CREDENTIAL_DISCOVERY
+            .iter()
+            .copied()
+            .filter(|name| var(env, name).is_some())
+            .collect();
+        if var(env, "AWS_METADATA_ENDPOINT").is_none() {
+            builder =
+                builder.with_config(AmazonS3ConfigKey::MetadataEndpoint, NO_METADATA_ENDPOINT);
+        }
+        let endpoint = builder
+            .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+            .or_else(|| builder.get_config_value(&AmazonS3ConfigKey::Endpoint))
+            .filter(|e| !e.is_empty());
+        let present = |key| {
+            builder
+                .get_config_value(&key)
+                .is_some_and(|v| !v.is_empty())
+        };
+        let static_credentials =
+            present(AmazonS3ConfigKey::AccessKeyId) && present(AmazonS3ConfigKey::SecretAccessKey);
+        Self {
+            remote_egress: bucket.ends_with("--x-s3")
+                || var(env, "AWS_S3_EXPRESS").is_some_and(|v| !v.eq_ignore_ascii_case("false"))
+                || var(env, "AWS_PROXY_URL").is_some_and(|v| !is_loopback_url(&v))
+                || remote_proxy(env),
+            builder,
+            endpoint,
+            static_credentials,
+            discovery,
+        }
+    }
+
+    /// Records the store as hosted unless it is provably local: a loopback endpoint **and**
+    /// static credentials **and** no credential-discovery setting (anything else could reach a
+    /// remote service: the endpoint, or a credential provider).
+    fn classify(&self, what: &str, reach: &mut Reach) {
+        let at = self.endpoint.as_deref().unwrap_or("AWS S3");
+        if !self.endpoint.as_deref().is_some_and(is_loopback_url) {
+            reach.hosted.push(redact(&format!("{what} at {at}")));
+        } else if self.remote_egress {
+            reach
+                .hosted
+                .push(format!("{what}: S3 Express or proxy egress configured"));
+        } else if !self.static_credentials {
+            reach.hosted.push(redact(&format!(
+                "{what} at {at} without static credentials (a provider chain could reach \
+                 a metadata or STS service)"
+            )));
+        } else if !self.discovery.is_empty() {
+            reach.hosted.push(redact(&format!(
+                "{what} at {at} with credential discovery configured ({})",
+                self.discovery.join(", ")
+            )));
+        }
+    }
+
+    fn build(self, what: &str) -> Result<Arc<dyn ObjectStore>, String> {
+        Ok(Arc::new(
+            self.builder
+                .build()
+                .map_err(|_| format!("invalid {what} S3 configuration"))?,
+        ))
+    }
+}
+
+fn test_local(env: Lookup<'_>, root: &str) -> Option<String> {
+    (var(env, "ENABLE_TEST_LOCAL_STORE").as_deref() == Some("1"))
+        .then(|| var(env, root))
+        .flatten()
+}
+
+/// The output store's settings (`OUTPUT_URI_PREFIX`, `OUTPUT_AWS_*`, `OUTPUT_LOCAL_STORE_ROOT`)
+/// and the control store's (`CONTROL_BUCKET`, `CONTROL_AWS_*`, `CONTROL_LOCAL_STORE_ROOT`),
+/// classified exactly as [`output_only`] builds them: a `file:///` output with a real control
+/// bucket is hosted.
 pub fn output_reach(env: Lookup<'_>, reach: &mut Reach) -> Result<OutputRootV3, String> {
     let uri = var(env, "OUTPUT_URI_PREFIX").ok_or("OUTPUT_URI_PREFIX is required")?;
     let root = OutputRootV3::parse(&uri).map_err(|e| format!("invalid OUTPUT_URI_PREFIX: {e}"))?;
-    if uri.starts_with("file:///") {
-        return Ok(root);
-    }
-    let bucket = bucket_of(&uri).ok_or("OUTPUT_URI_PREFIX must be file:///, s3:// or r2://")?;
-    reach.buckets.push(bucket);
-    let local = var(env, "ENABLE_TEST_LOCAL_STORE").as_deref() == Some("1")
-        && var(env, "OUTPUT_LOCAL_STORE_ROOT").is_some();
-    let endpoint = var(env, "OUTPUT_AWS_ENDPOINT").or_else(|| var(env, "AWS_ENDPOINT"));
-    if !local && !endpoint.as_deref().is_some_and(is_loopback_url) {
-        reach.hosted.push(redact(&format!(
-            "output store {uri} at {}",
-            endpoint.as_deref().unwrap_or("AWS S3")
-        )));
+    if !uri.starts_with("file:///") {
+        let bucket = bucket_of(&uri).ok_or("OUTPUT_URI_PREFIX must be file:///, s3:// or r2://")?;
+        if test_local(env, "OUTPUT_LOCAL_STORE_ROOT").is_none() {
+            S3Settings::resolve(env, &bucket, &["OUTPUT"])
+                .classify(&format!("output store {uri}"), reach);
+        }
+        reach.buckets.push(bucket);
     }
     if let Some(control) = var(env, "CONTROL_BUCKET") {
-        let local = var(env, "ENABLE_TEST_LOCAL_STORE").as_deref() == Some("1")
-            && var(env, "CONTROL_LOCAL_STORE_ROOT").is_some();
-        let endpoint = var(env, "CONTROL_AWS_ENDPOINT").or(endpoint);
-        if !local && !endpoint.as_deref().is_some_and(is_loopback_url) {
-            reach.hosted.push(redact(&format!(
-                "control store {control} at {}",
-                endpoint.as_deref().unwrap_or("AWS S3")
-            )));
+        if test_local(env, "CONTROL_LOCAL_STORE_ROOT").is_none() {
+            S3Settings::resolve(env, &control, &["OUTPUT", "CONTROL"])
+                .classify(&format!("control store {control}"), reach);
         }
         if !reach.buckets.contains(&control) {
             reach.buckets.push(control);
@@ -101,36 +324,16 @@ fn output_store(env: Lookup<'_>, root: &OutputRootV3) -> Result<Arc<dyn CommitSt
         Arc::new(object_store::local::LocalFileSystem::new())
     } else {
         let bucket = bucket_of(&uri).ok_or("missing output bucket")?;
-        if var(env, "ENABLE_TEST_LOCAL_STORE").as_deref() == Some("1") {
-            if let Some(dir) = var(env, "OUTPUT_LOCAL_STORE_ROOT") {
-                let dir = std::path::Path::new(&dir).join(&bucket);
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                let local = object_store::local::LocalFileSystem::new_with_prefix(dir)
-                    .map_err(|e| e.to_string())?;
-                return with_control(env, Arc::new(ObjectStoreCommitStore::new(Arc::new(local))));
-            }
+        if let Some(dir) = test_local(env, "OUTPUT_LOCAL_STORE_ROOT") {
+            let dir = std::path::Path::new(&dir).join(&bucket);
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir)
+                    .map_err(|e| e.to_string())?,
+            )
+        } else {
+            S3Settings::resolve(env, &bucket, &["OUTPUT"]).build("output")?
         }
-        let mut builder = AmazonS3Builder::from_env().with_bucket_name(&bucket);
-        if let Some(v) = var(env, "OUTPUT_AWS_ENDPOINT") {
-            builder = builder.with_endpoint(v);
-        }
-        if let Some(v) = var(env, "OUTPUT_AWS_REGION") {
-            builder = builder.with_region(v);
-        }
-        if let Some(v) = var(env, "OUTPUT_AWS_ACCESS_KEY_ID") {
-            builder = builder.with_access_key_id(v);
-        }
-        if let Some(v) = var(env, "OUTPUT_AWS_SECRET_ACCESS_KEY") {
-            builder = builder.with_secret_access_key(v);
-        }
-        if var(env, "OUTPUT_AWS_ALLOW_HTTP").as_deref() == Some("true") {
-            builder = builder.with_allow_http(true);
-        }
-        Arc::new(
-            builder
-                .build()
-                .map_err(|_| "invalid output S3 configuration")?,
-        )
     };
     with_control(env, Arc::new(ObjectStoreCommitStore::new(store)))
 }
@@ -145,11 +348,8 @@ fn with_control(
     let Some(bucket) = var(env, "CONTROL_BUCKET") else {
         return Ok(data);
     };
-    let control: Arc<dyn ObjectStore> = match (
-        var(env, "ENABLE_TEST_LOCAL_STORE").as_deref(),
-        var(env, "CONTROL_LOCAL_STORE_ROOT"),
-    ) {
-        (Some("1"), Some(dir)) => {
+    let control: Arc<dyn ObjectStore> = match test_local(env, "CONTROL_LOCAL_STORE_ROOT") {
+        Some(dir) => {
             let dir = std::path::Path::new(&dir).join(&bucket);
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             Arc::new(
@@ -157,33 +357,7 @@ fn with_control(
                     .map_err(|e| e.to_string())?,
             )
         }
-        _ => {
-            let setting = |name: &str| {
-                var(env, &format!("CONTROL_AWS_{name}"))
-                    .or_else(|| var(env, &format!("OUTPUT_AWS_{name}")))
-            };
-            let mut builder = AmazonS3Builder::from_env().with_bucket_name(&bucket);
-            if let Some(v) = setting("ENDPOINT") {
-                builder = builder.with_endpoint(v);
-            }
-            if let Some(v) = setting("REGION") {
-                builder = builder.with_region(v);
-            }
-            if let Some(v) = setting("ACCESS_KEY_ID") {
-                builder = builder.with_access_key_id(v);
-            }
-            if let Some(v) = setting("SECRET_ACCESS_KEY") {
-                builder = builder.with_secret_access_key(v);
-            }
-            if setting("ALLOW_HTTP").as_deref() == Some("true") {
-                builder = builder.with_allow_http(true);
-            }
-            Arc::new(
-                builder
-                    .build()
-                    .map_err(|_| "invalid control S3 configuration")?,
-            )
-        }
+        None => S3Settings::resolve(env, &bucket, &["OUTPUT", "CONTROL"]).build("control")?,
     };
     Ok(Arc::new(axon_object_commit::SplitStore::new(
         data,
@@ -231,19 +405,9 @@ pub fn from_env(env: Lookup<'_>) -> Result<(FrontDoorConfig, Reach), String> {
             if buckets.iter().any(|b| b != &bucket) {
                 return Err("every catalog table must be in one bucket".into());
             }
-            let endpoint = var(env, "AWS_ENDPOINT");
-            if !endpoint.as_deref().is_some_and(is_loopback_url) {
-                reach.hosted.push(redact(&format!(
-                    "table store {bucket} at {}",
-                    endpoint.as_deref().unwrap_or("AWS S3")
-                )));
-            }
-            Arc::new(
-                AmazonS3Builder::from_env()
-                    .with_bucket_name(&bucket)
-                    .build()
-                    .map_err(|_| "invalid table S3 configuration")?,
-            )
+            let settings = S3Settings::resolve(env, &bucket, &[]);
+            settings.classify(&format!("table store {bucket}"), &mut reach);
+            settings.build("table")?
         }
     };
     for uri in catalog.uris() {
@@ -252,6 +416,9 @@ pub fn from_env(env: Lookup<'_>) -> Result<(FrontDoorConfig, Reach), String> {
                 reach.buckets.push(bucket);
             }
         }
+    }
+    if remote_proxy(env) {
+        reach.hosted.push("executor HTTP proxy".into());
     }
     let leaf_endpoints = list(env, "LEAF_ENDPOINTS");
     let native_endpoints = list(env, "NATIVE_ENDPOINTS");
@@ -333,6 +500,15 @@ pub fn from_env(env: Lookup<'_>) -> Result<(FrontDoorConfig, Reach), String> {
         || config.run.task_concurrency == 0
     {
         return Err("concurrency settings must be positive".into());
+    }
+    if config.stop_poll > MAX_STOP_POLL || config.stop_poll.is_zero() {
+        return Err(format!(
+            "STOP_POLL_MS must be in 1..={} (a STOP takes effect within it)",
+            MAX_STOP_POLL.as_millis()
+        ));
+    }
+    if config.defaults.target_task_bytes == 0 || config.defaults.leaf_max_buffered_bytes == 0 {
+        return Err("TARGET_TASK_BYTES and LEAF_MAX_BUFFERED_BYTES must be positive".into());
     }
     Ok((config, reach))
 }
@@ -427,6 +603,178 @@ mod tests {
             reach.hosted.iter().any(|h| h.contains("table store")),
             "{reach:?}"
         );
+    }
+
+    #[test]
+    fn the_effective_store_configuration_is_classified() {
+        let r2 = "https://0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com";
+        // AWS_ENDPOINT_URL_S3 wins over AWS_ENDPOINT at build time: a loopback AWS_ENDPOINT
+        // with a real AWS_ENDPOINT_URL_S3 reaches the real one, for the output and the tables.
+        let mut pairs = local();
+        pairs.retain(|(k, _)| *k != "OUTPUT_AWS_ENDPOINT" && *k != "TABLE_LOCAL_STORE_ROOT");
+        pairs.push(("AWS_ENDPOINT", "http://127.0.0.1:9/cdn-cgi/local/r2/s3"));
+        pairs.push(("AWS_ENDPOINT_URL_S3", r2));
+        let (_, reach) = from_env(&env(&pairs)).unwrap();
+        assert!(
+            reach.hosted.iter().any(|h| h.starts_with("output store")),
+            "{reach:?}"
+        );
+        assert!(
+            reach.hosted.iter().any(|h| h.starts_with("table store")),
+            "{reach:?}"
+        );
+        assert!(reach
+            .hosted
+            .iter()
+            .all(|h| !h.contains("0123456789abcdef0")));
+        let settings = S3Settings::resolve(&env(&pairs), "exports", &["OUTPUT"]);
+        assert_eq!(settings.endpoint.as_deref(), Some(r2));
+        // An explicit OUTPUT_AWS_ENDPOINT overrides both endpoint settings, so the loopback
+        // endpoint is the one the store uses (and it is classified local).
+        let mut pairs = local();
+        pairs.push(("AWS_ENDPOINT_URL_S3", r2));
+        let settings = S3Settings::resolve(&env(&pairs), "exports", &["OUTPUT"]);
+        assert_eq!(
+            settings.endpoint.as_deref(),
+            Some("http://127.0.0.1:9/cdn-cgi/local/r2/s3")
+        );
+        let mut reach = Reach::default();
+        output_reach(&env(&pairs), &mut reach).unwrap();
+        assert!(!reach.is_hosted(), "{reach:?}");
+        // The AWS_ENDPOINT_URL alias counts like AWS_ENDPOINT.
+        let mut pairs = local();
+        pairs.retain(|(k, _)| *k != "OUTPUT_AWS_ENDPOINT");
+        pairs.push(("AWS_ENDPOINT_URL", r2));
+        let mut reach = Reach::default();
+        output_reach(&env(&pairs), &mut reach).unwrap();
+        assert!(reach.is_hosted(), "{reach:?}");
+    }
+
+    #[test]
+    fn express_and_proxy_egress_require_the_hosted_guard() {
+        for (bucket, name, value, hosted) in [
+            ("exports", "AWS_S3_EXPRESS", "true", true),
+            ("exports--zone--x-s3", "AWS_S3_EXPRESS", "false", true),
+            ("exports", "AWS_PROXY_URL", "https://example.invalid", true),
+            ("exports", "HTTP_PROXY", "https://example.invalid", true),
+            ("exports", "https_proxy", "https://example.invalid", true),
+            ("exports", "ALL_PROXY", "https://example.invalid", true),
+            ("exports", "all_proxy", "http://127.0.0.1:8080", false),
+        ] {
+            let mut pairs = local();
+            pairs.push((name, value));
+            let mut reach = Reach::default();
+            S3Settings::resolve(&env(&pairs), bucket, &["OUTPUT"]).classify("output", &mut reach);
+            assert_eq!(reach.is_hosted(), hosted, "{bucket} {name}");
+        }
+    }
+
+    #[test]
+    fn credential_discovery_or_missing_static_credentials_is_hosted() {
+        let (_, reach) = from_env(&env(&local())).unwrap();
+        assert!(!reach.is_hosted(), "{reach:?}");
+        for name in CREDENTIAL_DISCOVERY {
+            let mut pairs = local();
+            pairs.push((name, "x"));
+            let mut reach = Reach::default();
+            output_reach(&env(&pairs), &mut reach).unwrap();
+            assert!(
+                reach.hosted.iter().any(|h| h.contains(name)),
+                "{name}: {reach:?}"
+            );
+        }
+        // No static credentials at a loopback endpoint: the provider chain could reach
+        // instance metadata or STS.
+        let mut pairs = local();
+        pairs.retain(|(k, _)| *k != "OUTPUT_AWS_SECRET_ACCESS_KEY");
+        let mut reach = Reach::default();
+        output_reach(&env(&pairs), &mut reach).unwrap();
+        assert!(
+            reach
+                .hosted
+                .iter()
+                .any(|h| h.contains("without static credentials")),
+            "{reach:?}"
+        );
+        // Every store's metadata endpoint is pinned to a closed loopback port.
+        let settings = S3Settings::resolve(&env(&local()), "exports", &["OUTPUT"]);
+        assert_eq!(
+            settings
+                .builder
+                .get_config_value(&AmazonS3ConfigKey::MetadataEndpoint)
+                .as_deref(),
+            Some(NO_METADATA_ENDPOINT)
+        );
+    }
+
+    #[test]
+    fn a_file_output_with_a_real_control_bucket_is_hosted() {
+        let base = [
+            ("OUTPUT_URI_PREFIX", "file:///tmp/axon-out/"),
+            ("CONTROL_BUCKET", "axon-dist-bench-control"),
+        ];
+        let mut reach = Reach::default();
+        output_reach(&env(&base), &mut reach).unwrap();
+        assert!(
+            reach.hosted.iter().any(|h| h.starts_with("control store")),
+            "{reach:?}"
+        );
+        assert_eq!(reach.buckets, vec!["axon-dist-bench-control".to_string()]);
+        // Locally (a loopback endpoint, or the test-mode directory) it is not.
+        let mut pairs = base.to_vec();
+        pairs.extend([
+            ("CONTROL_AWS_ENDPOINT", "http://127.0.0.1:9/s3"),
+            ("CONTROL_AWS_ACCESS_KEY_ID", "local-key"),
+            ("CONTROL_AWS_SECRET_ACCESS_KEY", "local-secret"),
+        ]);
+        let mut reach = Reach::default();
+        output_reach(&env(&pairs), &mut reach).unwrap();
+        assert!(!reach.is_hosted(), "{reach:?}");
+        let mut pairs = base.to_vec();
+        pairs.extend([
+            ("ENABLE_TEST_LOCAL_STORE", "1"),
+            ("CONTROL_LOCAL_STORE_ROOT", "/tmp"),
+        ]);
+        let mut reach = Reach::default();
+        output_reach(&env(&pairs), &mut reach).unwrap();
+        assert!(!reach.is_hosted(), "{reach:?}");
+    }
+
+    #[test]
+    fn the_aws_settings_list_matches_object_store() {
+        let vars = [
+            ("AWS_REGION", "auto"),
+            ("AWS_ENDPOINT_URL_S3", "x"),
+            ("AWS_PROFILE", "default"),
+            ("HOME", "/root"),
+        ];
+        let owned = || vars.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+        assert!(unapplied_aws_settings(owned()).is_empty());
+        for name in AWS_SETTINGS {
+            assert!(
+                name.to_ascii_lowercase()
+                    .parse::<AmazonS3ConfigKey>()
+                    .is_ok(),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_stop_poll_is_capped_and_task_sizes_are_positive() {
+        for (name, value) in [
+            ("STOP_POLL_MS", "5000"),
+            ("STOP_POLL_MS", "0"),
+            ("TARGET_TASK_BYTES", "0"),
+        ] {
+            let mut pairs = local();
+            pairs.push((name, value));
+            let error = from_env(&env(&pairs)).err().unwrap();
+            assert!(error.contains(name), "{name}={value}: {error}");
+        }
+        let mut pairs = local();
+        pairs.push(("STOP_POLL_MS", "2000"));
+        assert!(from_env(&env(&pairs)).is_ok());
     }
 
     #[test]

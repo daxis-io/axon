@@ -281,7 +281,10 @@ async fn ambiguous_resends_use_fresh_bounded_invocation_ids() {
 }
 
 #[tokio::test]
-async fn an_unusable_output_disables_only_the_v3_route() {
+async fn an_unusable_output_fails_every_task_route_closed() {
+    // A configured but unusable output holds a STOP record that cannot be read: every task
+    // route fails closed (503 stop_unknown) after authentication, before admission or the body
+    // (review round 1, B8; it used to disable only /v3/tasks and keep /scan serving).
     let mut config = config(None);
     config.output_error = Some("OUTPUT_URI_PREFIX overlaps TABLE_URI_PREFIX".into());
     let (url, server) = serve(config).await;
@@ -289,34 +292,28 @@ async fn an_unusable_output_disables_only_the_v3_route() {
     let (status, _, body) = post(&url, "/v3/tasks", v3).await;
     assert_eq!(
         (status, body["error"].as_str()),
-        (503, Some("invalid_output_config"))
+        (503, Some("stop_unknown"))
     );
-    // /scan keeps serving.
-    let client = axon_leaf_client::LeafClient::new(vec![url.clone()], SECRET.into(), 1).unwrap();
     let mut scan_task: axon_scan_task::ScanTaskV1 =
         serde_json::from_str(include_str!("data/table-with-dv-small.json")).unwrap();
     let v2 = scan();
     scan_task.table = v2.table;
     scan_task.files = v2.files;
-    assert!(client.execute(&scan_task).await.unwrap().outcome.is_ok());
-    // Version and identity are checked before the output, as on the Worker.
-    let (status, _, body) = post(
-        &url,
-        "/v3/tasks",
-        include_str!("data/table-with-dv-small.json").into(),
-    )
-    .await;
+    let (status, _, body) = post(&url, "/scan", serde_json::to_string(&scan_task).unwrap()).await;
     assert_eq!(
         (status, body["error"].as_str()),
-        (400, Some("unsupported_contract_version"))
+        (503, Some("stop_unknown"))
     );
-    let mut bad = envelope("s3://exports/out/q/", "inv-1");
-    bad.identity.invocation_id = "_reserved".into();
-    let (status, _, body) = post(&url, "/v3/tasks", serde_json::to_string(&bad).unwrap()).await;
-    assert_eq!(
-        (status, body["error"].as_str()),
-        (400, Some("invalid_task_identity"))
-    );
+    for task in [
+        include_str!("data/table-with-dv-small.json").to_string(),
+        "{}".to_string(),
+    ] {
+        let (status, _, body) = post(&url, "/v3/tasks", task).await;
+        assert_eq!(
+            (status, body["error"].as_str()),
+            (503, Some("stop_unknown"))
+        );
+    }
     // An unreadable credential is a failed authentication, as on the Worker.
     let response = reqwest::Client::new()
         .post(format!("{url}/v3/tasks"))

@@ -18,6 +18,7 @@ serde_json.workspace = true
 object_store = { workspace = true, features = ["aws"] }
 subtle = "2.6"
 futures.workspace = true
+bytes.workspace = true
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service", "server-graceful"] }
 
@@ -26,7 +27,6 @@ hyper-util = { version = "0.1", features = ["tokio", "service", "server-graceful
 libc = "0.2"
 
 [dev-dependencies]
-bytes.workspace = true
 tempfile = "3"
 axon-leaf-client = { path = "../leaf-client" }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }

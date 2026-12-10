@@ -1,7 +1,10 @@
 //! `axon-front-door`: the coordinator service and its STOP control.
 //!
 //! - `serve`: the coordinator (`POST /v1/queries`), configured from the environment.
-//! - `stop --owner NAME --reason TEXT`: sets `<OUTPUT_URI_PREFIX>_ops/stop.json`.
+//! - `stop --owner NAME --reason TEXT`: sets `<OUTPUT_URI_PREFIX>_ops/stop.json`, then cancels
+//!   (by CAS) the record of every execution with a running marker, and only then acknowledges:
+//!   an acknowledged STOP is never followed by a publication. It exits non-zero (the STOP stays
+//!   set) when an execution could not be confirmed closed.
 //! - `resume`: clears it. `status`: prints it.
 //!
 //! A configuration that reaches anything but loopback endpoints and local stores is **hosted**:
@@ -36,9 +39,10 @@ struct Hosted {
     allow_hosted: bool,
     #[arg(long, value_enum)]
     hosted_target: Option<Target>,
-    /// The hosted spend cap in USD (default $50); it also caps the coordinator's global ledger.
-    #[arg(long, default_value_t = axon_front_door::hosted::DEFAULT_SPEND_CAP_USD)]
-    spend_cap_usd: f64,
+    /// The hosted spend cap in USD: required for a hosted configuration (no default; $50 is the
+    /// approved figure for the first hosted phase). It also caps the coordinator's global ledger.
+    #[arg(long)]
+    spend_cap_usd: Option<f64>,
     /// Who may set and clear STOP (free text, recorded).
     #[arg(long)]
     stop_owner: Option<String>,
@@ -53,8 +57,13 @@ enum Command {
         #[command(flatten)]
         hosted: Hosted,
     },
-    /// Set the STOP record: new queries are refused and running ones cancelled.
+    /// Refuse new queries and fence publication until resume. Executors refuse writes
+    /// once they observe STOP. A dispatched write may still land after acknowledgement.
+    /// Provider completion has no enforced deadline (quiesced_by is null).
     Stop {
+        /// Emit one JSON acknowledgement on stdout.
+        #[arg(long)]
+        json: bool,
         #[arg(long)]
         owner: String,
         #[arg(long, default_value = "operator stop")]
@@ -96,7 +105,7 @@ fn guard(reach: &Reach, hosted: &Hosted) -> Result<Option<axon_front_door::Hoste
     };
     let input = HostedGuardInput {
         allow_hosted: hosted.allow_hosted,
-        spend_cap_usd: Some(hosted.spend_cap_usd),
+        spend_cap_usd: hosted.spend_cap_usd,
         stop_owner: hosted.stop_owner.clone(),
         account_id: env(target.account_env()),
         bucket_allowlist: hosted.bucket_allowlist.clone(),
@@ -132,6 +141,16 @@ fn now_ms() -> u64 {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    // Stores are built from the AWS_* settings the classification reads; refuse any other.
+    let unapplied = deploy::unapplied_aws_settings(std::env::vars());
+    if !unapplied.is_empty() {
+        return Err(format!(
+            "refusing: unsupported AWS_* settings (they would change the store's effective \
+             configuration unclassified): {}",
+            unapplied.join(", ")
+        )
+        .into());
+    }
     match cli.command {
         Command::Serve { hosted } => {
             let (mut config, reach) = deploy::from_env(&env)?;
@@ -179,6 +198,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Command::Stop {
+            json,
             owner,
             reason,
             hosted,
@@ -187,7 +207,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             guard(&reach, &hosted)?;
             let record = StopRecordV1::new(owner, reason, now_ms());
             axon_object_commit::set_stop(store.as_ref(), &root, &record).await?;
-            println!("STOP set: {}", record.describe());
+            eprintln!("STOP set: {}", record.describe());
+            // The fence: every execution marked running is closed before the acknowledgement.
+            let report = axon_object_commit::fence_running(
+                store.as_ref(),
+                &root,
+                &axon_object_commit::clock::SystemClock,
+                &format!("stopped: {}", record.describe()),
+            )
+            .await?;
+            eprintln!(
+                "fenced: {} cancelled, {} already terminal, {} not started",
+                report.cancelled.len(),
+                report.terminal.len(),
+                report.not_started.len()
+            );
+            if !report.is_complete() {
+                for (id, why) in &report.failed {
+                    eprintln!("not confirmed closed: {id}: {why}");
+                }
+                return Err(format!(
+                    "STOP is set but {} executions could not be confirmed closed; run stop again",
+                    report.failed.len()
+                )
+                .into());
+            }
+            let ack = serde_json::json!({
+                "acknowledged_at_ms": now_ms(), "quiesced_by": null, "publication_fenced": true,
+                "fence": report,
+            });
+            if json {
+                println!("{ack}");
+            } else {
+                println!("STOP acknowledged: {ack}");
+            }
             Ok(())
         }
         Command::Resume { hosted } => {

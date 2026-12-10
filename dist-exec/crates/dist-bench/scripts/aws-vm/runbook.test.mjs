@@ -15,28 +15,79 @@ const INSTANCE = "i-0123456789abcdef0";
 const ACCOUNT = "123456789012";
 
 // The stub: logs each call's arguments, answers by subcommand; behaviour via STUB_* variables.
+//   STUB_START=lost   start-instances starts the instance, then the CLI fails (lost response)
+//   STUB_TIMER=ok|empty|far|missing   the timer read-back (a real deadline, `USEC=`, +5 h, none)
+//   STUB_FINAL=stopped|stopping       what the instance reaches after stop-instances
+//   STUB_STOP=fail                    every stop-instances request fails
+//   STUB_DESCRIBE=stopped             describe-instances always reads stopped (a stale view)
+//   STUB_STALE=1                      the stopped state's transition time predates the run
+//   STUB_WAIT_SLEEP=N                 wait instance-stopped takes N seconds
 const STUB = `#!/usr/bin/env bash
 echo "$*" >> "$STUB_LOG"
 args="$*"
 case "$args" in
-  *describe-instance-attribute*) echo "\${STUB_BEHAVIOR:-stop}" ;;
+  *"sts get-caller-identity"*)
+    [[ "$args" == *"--query Account"* && "$args" == *"--output text"* ]] || exit 1
+    echo "\${STUB_CALLER-$AWS_ACCOUNT_ID}"
+    exit "\${STUB_STS_RC:-0}" ;;
+  *describe-instance-attribute*)
+    if [[ -n "\${STUB_DIAGNOSTIC:-}" ]]; then echo "caller account $AWS_ACCOUNT_ID" >&2; echo "$AWS_ACCOUNT_ID"; exit 42; fi
+    echo "\${STUB_BEHAVIOR:-stop}" ;;
   *"ec2 describe-instances"*)
-    if grep -q "ec2 stop-instances" "$STUB_LOG"; then echo "\${STUB_FINAL:-stopped}";
-    else printf '%s\\t%s\\t%s\\n' "\${STUB_STATE:-stopped}" m7i.2xlarge "\${STUB_PROFILE:-arn:aws:iam::123456789012:instance-profile/baseline}"; fi ;;
-  *start-instances*|*stop-instances*|*"wait instance-"*) ;;
+    if [[ "$args" == *InstanceType* ]]; then
+      if [[ "$args" == *"--filters Name=tag:Purpose,Values=temporary-native-baseline"* &&
+            "\${STUB_PURPOSE-temporary-native-baseline}" != temporary-native-baseline ]]; then
+        echo None
+        exit 0
+      fi
+      printf '%s\t%s\t%s\tUser initiated (2020-01-01 00:00:00 GMT)\n' "\${STUB_STATE:-stopped}" m7i.2xlarge "\${STUB_PROFILE:-arn:aws:iam::123456789012:instance-profile/baseline}"
+    else
+      if [[ -n "\${STUB_DESCRIBE:-}" ]]; then state=$STUB_DESCRIBE
+      elif [[ -f "$STUB_LOG.stopped" ]]; then state=\${STUB_FINAL:-stopped}
+      elif [[ -f "$STUB_LOG.started" ]]; then state=running
+      else state=\${STUB_STATE:-stopped}; fi
+      if [[ "$args" == *StateTransitionReason* ]]; then
+        when="2020-01-01 00:00:00"
+        [[ -f "$STUB_LOG.stopped" ]] && when=$(cat "$STUB_LOG.stopped")
+        [[ -n "\${STUB_RECENT_STALE:-}" ]] && when=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(seconds=10)).strftime("%Y-%m-%d %H:%M:%S"))')
+        [[ -n "\${STUB_STALE:-}" || -n "\${STUB_DESCRIBE:-}" ]] && when="2020-01-01 00:00:00"
+        printf '%s\tUser initiated (%s GMT)\n' "$state" "$when"
+      else echo "$state"; fi
+    fi ;;
+  *start-instances*)
+    touch "$STUB_LOG.started"
+    if [[ "\${STUB_START:-ok}" == lost ]]; then echo "Connection reset by peer" >&2; exit 255; fi ;;
+  *stop-instances*)
+    [[ "\${STUB_STOP:-ok}" == fail ]] && { echo "An error occurred (RequestLimitExceeded)" >&2; exit 255; }
+    # EC2 records the transition when it happens. Later describe calls return that same time.
+    sleep 1
+    [[ -f "$STUB_LOG.started" ]] && date -u '+%Y-%m-%d %H:%M:%S' > "$STUB_LOG.stopped"
+    printf '%s\n' "\${STUB_STOP_STATES:-running stopping}" ;;
+  *"wait instance-stopped"*)
+    [[ -n "\${STUB_WAIT_SLEEP:-}" ]] && sleep "$STUB_WAIT_SLEEP"
+    [[ "\${STUB_WAITER:-ok}" == ok && "\${STUB_FINAL:-stopped}" == stopped ]] || exit 255 ;;
+  *"wait instance-"*) ;;
   *describe-instance-information*) echo Online ;;
   *send-command*)
     if [[ "$args" == *shutdown* ]]; then echo cmd-timer; else echo cmd-bench; touch "$STUB_LOG.bench"; fi ;;
   *get-command-invocation*)
     if [[ "$args" == *cmd-timer* ]]; then
       if [[ "$args" == *StandardOutputContent* ]]; then
-        [[ "\${STUB_TIMER:-ok}" == ok ]] && printf 'USEC=1796590000000000\\nWARN_WALL=1\\nMODE=poweroff\\n'
+        minutes=$(grep -o 'shutdown -h +[0-9]*' "$STUB_LOG" | head -1 | grep -o '[0-9]*$')
+        case "\${STUB_TIMER:-ok}" in
+          ok) printf 'USEC=%s000000\\nWARN_WALL=1\\nMODE=poweroff\\n' "$(( $(date +%s) + 60 * minutes ))" ;;
+          empty) printf 'USEC=\\nWARN_WALL=1\\nMODE=poweroff\\n' ;;
+          far) printf 'USEC=%s000000\\nMODE=poweroff\\n' "$(( $(date +%s) + 60 * minutes + 5 * 3600 ))" ;;
+          *) ;;
+        esac
       else echo Success; fi
     else
       if [[ "$args" == *StandardOutputContent* ]]; then echo "bench output"; else echo "\${STUB_BENCH:-Success}"; fi
     fi ;;
-  *put-metric-alarm*|*delete-alarms*|*create-schedule*|*delete-schedule*) ;;
-  *describe-alarms*) printf 'True\\tarn:aws:automate:us-east-2:ec2:stop\\n' ;;
+  *create-schedule*) [[ -z "\${STUB_SCHEDULE_UNCONFIRMED:-}" ]] || exit 1 ;;
+  *put-metric-alarm*|*delete-alarms*|*delete-schedule*) ;;
+  *describe-alarms*) [[ -z "\${STUB_ALARM_UNCONFIRMED:-}" ]] || exit 1
+    printf 'True\\tarn:aws:automate:us-east-2:ec2:stop\\n' ;;
   *) echo "stub: unexpected call: $args" >&2; exit 1 ;;
 esac
 `;
@@ -58,6 +109,7 @@ function sandbox(config = {}) {
     alarm_period_seconds: 600, alarm_evaluation_periods: 3, alarm_cpu_threshold: 5,
     scheduler_role_arn: "<OPTIONAL_SCHEDULER_EXECUTION_ROLE_ARN>",
     r2_env_file: "/etc/axon/r2-fixtures-readonly.env", benchmark_command: "/opt/axon/run-baseline.sh",
+    fixtures_bucket: "axon-dist-bench-fixtures",
     ...config,
   };
   writeFileSync(join(dir, "aws-vm.json"), JSON.stringify(cfg));
@@ -65,8 +117,9 @@ function sandbox(config = {}) {
 }
 
 const GUARDED = (box) => [
-  "--config", box.config, "--instance-id", INSTANCE, "--allow-hosted",
-  "--stop-owner", "ops on-call", "--receipt", box.receipt,
+  "--config", box.config, "--instance-id", INSTANCE, "--allow-hosted", "--spend-cap-usd", "50",
+  "--stop-owner", "ops on-call", "--bucket-allowlist", "axon-dist-bench-fixtures",
+  "--receipt", box.receipt,
 ];
 
 function env(box, extra = {}) {
@@ -98,9 +151,12 @@ test("the hosted guard refuses without each piece, before any AWS call", () => {
     [full, { AWS_ACCOUNT_ID: "" }, "AWS_ACCOUNT_ID"],
     [full, { AXON_BASELINE_INSTANCE_IDS: "" }, "allowlist"],
     [full, { AXON_BASELINE_INSTANCE_IDS: "i-0aaaaaaaaaaaaaaaa" }, "on the allowlist"],
-    [[...full, "--spend-cap-usd", "0"], {}, "spend cap"],
+    [without("--spend-cap-usd"), {}, "explicit positive spend cap"],
+    [without("--bucket-allowlist"), {}, "bucket allowlist"],
+    [[...without("--bucket-allowlist"), "--bucket-allowlist", "someone-elses-bucket"], {}, "bucket allowlist"],
+    [[...without("--spend-cap-usd"), "--spend-cap-usd", "0"], {}, "spend cap"],
     [[...full, "--timer-minutes", "181"], {}, "--timer-minutes"],
-    [[...full, "--timer-minutes", "180", "--spend-cap-usd", "1"], {}, "covers the timer"],
+    [[...without("--spend-cap-usd"), "--timer-minutes", "180", "--spend-cap-usd", "1"], {}, "covers the timer"],
   ];
   for (const [args, extra, needle] of cases) {
     const r = run(box, args, extra);
@@ -129,11 +185,29 @@ test("a terminate shutdown behaviour, a running or unprofiled instance is never 
   }
 });
 
+for (const [scenario, extra, diagnostic] of [
+  ["incorrect caller account", { STUB_CALLER: "210987654321" }, "caller account"],
+  ["missing caller account", { STUB_CALLER: "" }, "caller account"],
+  ["failed STS lookup", { STUB_STS_RC: "42" }, "caller account"],
+  ["missing instance Purpose", { STUB_PURPOSE: "" }, "Purpose=temporary-native-baseline"],
+  ["incorrect instance Purpose", { STUB_PURPOSE: "production" }, "Purpose=temporary-native-baseline"],
+]) {
+  test(`${scenario} refuses before start`, () => {
+    const box = sandbox();
+    const r = run(box, GUARDED(box), extra);
+    assert.equal(r.code, 4, r.text);
+    assert.ok(r.text.includes(diagnostic), r.text);
+    assert.doesNotMatch(r.text, /[0-9]{12}/);
+    assert.equal(index(r.calls, "start-instances"), -1);
+  });
+}
+
 test("the safeties run in order and the instance is stopped, the alarm deleted, a receipt written", () => {
   const box = sandbox();
   const r = run(box, GUARDED(box));
   assert.equal(r.code, 0, r.text);
   const order = [
+    "sts get-caller-identity",
     "describe-instance-attribute",
     "ec2 describe-instances",
     "start-instances",
@@ -149,6 +223,9 @@ test("the safeties run in order and the instance is stopped, the alarm deleted, 
   const positions = order.map((step) => index(r.calls, step));
   for (const [i, p] of positions.entries()) assert.ok(p >= 0, `${order[i]} missing: ${r.calls.join("\n")}`);
   for (let i = 1; i < positions.length; i++) assert.ok(positions[i - 1] < positions[i], `${order[i - 1]} before ${order[i]}`);
+  const before = r.calls[index(r.calls, "ec2 describe-instances")];
+  assert.ok(before.includes(`--instance-ids ${INSTANCE}`));
+  assert.ok(before.includes("--filters Name=tag:Purpose,Values=temporary-native-baseline"));
   const alarm = r.calls[index(r.calls, "put-metric-alarm")];
   for (const part of ["arn:aws:automate:us-east-2:ec2:stop", "--period 600", "--evaluation-periods 3", "LessThanThreshold"]) {
     assert.ok(alarm.includes(part), part);
@@ -159,6 +236,10 @@ test("the safeties run in order and the instance is stopped, the alarm deleted, 
   assert.equal(index(r.calls, "terminate"), -1);
   const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
   assert.equal(receipt.final_state, "stopped");
+  assert.equal(receipt.waiter_succeeded, true);
+  assert.deepEqual(receipt.stop_request, {previous: "running", current: "stopping"});
+  assert.ok(receipt.observed_transition_unix > receipt.before.transition_unix);
+  assert.ok(receipt.observed_transition_unix > receipt.start_unix);
   assert.equal(receipt.off_instance_switch.cloudwatch_alarm, "deleted");
   assert.equal(receipt.hourly_usd, 0.4032);
   assert.ok(receipt.billed_hours_estimate > 0 && receipt.cost_estimate_usd > 0);
@@ -178,16 +259,80 @@ test("with an execution role the one-time scheduler stop is added and removed", 
   assert.ok(r.calls[index(r.calls, "create-schedule")].includes("ec2:stopInstances"));
 });
 
-test("an unconfirmed timer stops the instance before any benchmark work", () => {
+test("an unconfirmed timer (none, an empty USEC=, a wrong deadline) stops the instance before any benchmark work", () => {
+  for (const timer of ["missing", "empty", "far"]) {
+    const box = sandbox();
+    const r = run(box, GUARDED(box), { STUB_TIMER: timer });
+    assert.equal(r.code, 5, `${timer}: ${r.text}`);
+    assert.match(r.text, /timer could not be confirmed/);
+    assert.equal(index(r.calls, "/opt/axon/run-baseline.sh"), -1, "no benchmark");
+    assert.equal(index(r.calls, "put-metric-alarm"), -1);
+    assert.ok(index(r.calls, "start-instances") < index(r.calls, "stop-instances"));
+    const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
+    assert.equal(receipt.final_state, "stopped");
+    assert.equal(receipt.benchmark, "not-run");
+    assert.match(receipt.status, /stopped after a failure \(exit 5\)/);
+  }
+});
+
+test("a start whose response was lost is still stopped and reconciled", () => {
   const box = sandbox();
-  const r = run(box, GUARDED(box), { STUB_TIMER: "missing" });
-  assert.equal(r.code, 5, r.text);
-  assert.equal(index(r.calls, "/opt/axon/run-baseline.sh"), -1, "no benchmark");
-  assert.equal(index(r.calls, "put-metric-alarm"), -1);
-  assert.ok(index(r.calls, "start-instances") < index(r.calls, "stop-instances"));
+  const r = run(box, GUARDED(box), { STUB_START: "lost" });
+  assert.notEqual(r.code, 0, r.text);
+  assert.ok(index(r.calls, "start-instances") >= 0);
+  assert.ok(index(r.calls, "stop-instances") > index(r.calls, "start-instances"), r.calls.join("\n"));
+  assert.equal(index(r.calls, "send-command"), -1, "nothing ran on the instance");
   const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
   assert.equal(receipt.final_state, "stopped");
-  assert.equal(receipt.benchmark, "not-run");
+  assert.match(r.text, /instance state: stopped/);
+});
+
+test("a confirmed stop with an unwritable completion receipt fails", () => {
+  const box = sandbox();
+  box.receipt = join(box.dir, "missing-directory", "receipt.json");
+  const r = run(box, GUARDED(box));
+  assert.notEqual(r.code, 0, r.text);
+  assert.match(r.text, /instance state: stopped \(confirmed: yes\)/);
+  assert.match(r.text, /completion receipt could not be persisted/i);
+  assert.ok(!existsSync(box.receipt));
+});
+
+test("a receipt sync failure preserves the previous receipt and exits nonzero", () => {
+  const box = sandbox();
+  writeFileSync(box.receipt, "previous receipt");
+  writeFileSync(join(box.dir, "sitecustomize.py"), [
+    "import os",
+    "def fail_sync(fd):",
+    "    raise OSError('simulated receipt sync failure')",
+    "os.fsync = fail_sync",
+  ].join("\n"));
+  const r = run(box, GUARDED(box), { PYTHONPATH: box.dir });
+  assert.notEqual(r.code, 0, r.text);
+  assert.match(r.text, /completion receipt could not be persisted/i);
+  assert.equal(readFileSync(box.receipt, "utf8"), "previous receipt");
+});
+
+test("failed-stop diagnostics report only backstops established by this run", () => {
+  for (const [extra, timer, alarm, schedule] of [
+    [{ STUB_START: "lost" }, "no", "no", "no"],
+    [{ STUB_TIMER: "empty" }, "unconfirmed", "no", "no"],
+    [{ STUB_ALARM_UNCONFIRMED: "1" }, "shutdown -h +90 (read back)", "unconfirmed", "no"],
+    [{ STUB_SCHEDULE_UNCONFIRMED: "1" }, "shutdown -h +90 (read back)", "yes", "unconfirmed"],
+    [{}, "shutdown -h +90 (read back)", "yes", "yes"],
+  ]) {
+    const box = sandbox({ scheduler_role_arn: `arn:aws:iam::${ACCOUNT}:role/scheduler-stop` });
+    const r = run(box, GUARDED(box), { STUB_STOP_STATES: "stopped stopped", ...extra });
+    assert.equal(r.code, 6, r.text);
+    const failure = JSON.parse(readFileSync(box.receipt.replace(".json", ".FAILURE.json")));
+    assert.equal(failure.on_instance_timer, timer);
+    assert.deepEqual(failure.off_instance_switch, { cloudwatch_alarm: alarm, scheduler: schedule });
+    assert.ok(r.text.includes(`timer=${timer}, alarm=${alarm}, schedule=${schedule}`), r.text);
+    assert.match(r.text, /stop it by hand/i);
+    assert.doesNotMatch(r.text, /stay in place/);
+    assert.equal(index(r.calls, "delete-alarms"), -1);
+    assert.equal(index(r.calls, "delete-schedule"), -1);
+    if (Object.keys(extra).length) assert.equal(index(r.calls, "/opt/axon/run-baseline.sh"), -1);
+  }
 });
 
 test("a failed benchmark still stops the instance and deletes the alarm", () => {
@@ -199,12 +344,18 @@ test("a failed benchmark still stops the instance and deletes the alarm", () => 
   assert.equal(JSON.parse(readFileSync(box.receipt, "utf8")).benchmark, "Failed");
 });
 
-test("an instance that is not confirmed stopped keeps the alarm as the backstop", () => {
+test("an instance that never reaches stopped: no completion receipt, a loud FAILURE receipt, the alarm kept", () => {
   const box = sandbox();
   const r = run(box, GUARDED(box), { STUB_FINAL: "stopping" });
   assert.equal(r.code, 6, r.text);
   assert.equal(index(r.calls, "delete-alarms"), -1);
-  assert.match(r.text, /leaving the alarm/);
+  assert.ok(index(r.calls, "wait instance-stopped") >= 0);
+  assert.match(r.text, /FAILURE: instance .* NOT confirmed stopped/);
+  assert.ok(!existsSync(box.receipt), "no completion receipt");
+  const failure = JSON.parse(readFileSync(box.receipt.replace(/\.json$/, ".FAILURE.json"), "utf8"));
+  assert.match(failure.status, /^FAILURE/);
+  assert.equal(failure.final_state, "stopping");
+  assert.ok(!r.text.includes(INSTANCE));
 });
 
 test("Ctrl-C (SIGINT to the script alone) during the benchmark stops the instance", async () => {
@@ -224,4 +375,65 @@ test("Ctrl-C (SIGINT to the script alone) during the benchmark stops the instanc
   const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
   assert.equal(receipt.final_state, "stopped");
   assert.equal(receipt.benchmark, "interrupted");
+});
+
+test("a failed stop request with a stale stopped view is a FAILURE, never a stopped receipt", () => {
+  for (const extra of [{ STUB_STOP: "fail", STUB_DESCRIBE: "stopped" }, { STUB_STALE: "1" }]) {
+    const box = sandbox();
+    const r = run(box, GUARDED(box), { STUB_TIMER: "missing", ...extra });
+    assert.equal(r.code, 6, `${JSON.stringify(extra)}: ${r.text}`);
+    assert.ok(!existsSync(box.receipt), "no completion receipt");
+    const failure = JSON.parse(readFileSync(box.receipt.replace(/\.json$/, ".FAILURE.json"), "utf8"));
+    assert.match(failure.status, /^FAILURE/);
+    // The observation is recorded; the stop time and the cost stay open.
+    assert.ok(failure.observed_unix > 0);
+    assert.equal(failure.stop_unix, null);
+    assert.equal(failure.cost_estimate_usd, null);
+    assert.equal(failure.billed_hours_estimate, null);
+    assert.match(r.text, /NOT confirmed stopped by this run/);
+  }
+});
+
+test("a second TERM during reconciliation never interrupts it", async () => {
+  const box = sandbox();
+  const child = spawn("bash", [script, ...GUARDED(box)], {
+    env: env(box, { STUB_BENCH: "InProgress", STUB_WAIT_SLEEP: "3" }),
+  });
+  let text = "";
+  child.stdout.on("data", (d) => { text += d; });
+  child.stderr.on("data", (d) => { text += d; });
+  for (let i = 0; i < 300 && !existsSync(`${box.log}.bench`); i++) await new Promise((r) => setTimeout(r, 50));
+  child.kill("SIGTERM");
+  // While the stop is being reconciled (the wait takes 3 s), TERM again, twice.
+  for (let i = 0; i < 100 && !text.includes("stopping the instance"); i++) await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 300));
+  child.kill("SIGTERM");
+  await new Promise((r) => setTimeout(r, 300));
+  child.kill("SIGINT");
+  const code = await new Promise((resolve) => child.on("exit", (c) => resolve(c)));
+  assert.equal(code, 143, text);
+  const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
+  assert.equal(receipt.final_state, "stopped");
+  assert.match(receipt.status, /stopped after a failure \(exit 143\)/);
+  assert.ok(receipt.stop_unix > 0 && receipt.observed_unix > 0);
+});
+
+test("stop requires an attributable transition and a successful waiter", () => {
+  for (const extra of [{ STUB_WAITER: "fail" }, { STUB_WAITER: "fail", STUB_RECENT_STALE: "1" },
+                       { STUB_RECENT_STALE: "1" }, { STUB_STOP_STATES: "stopped stopped" }]) {
+    const box = sandbox();
+    const r = run(box, GUARDED(box), extra);
+    assert.equal(r.code, 6);
+    assert.ok(!existsSync(box.receipt));
+    assert.equal(index(r.calls, "delete-alarms"), -1);
+    assert.equal(JSON.parse(readFileSync(box.receipt.replace(".json", ".FAILURE.json"))).stop_unix, null);
+  }
+});
+
+test("provider diagnostics are masked and CLI failure status survives", () => {
+  const box = sandbox();
+  const r = run(box, GUARDED(box), { STUB_DIAGNOSTIC: "1" });
+  assert.equal(r.code, 42);
+  assert.ok(r.text.includes("caller account <AWS_ACCOUNT_ID>"));
+  assert.equal(r.text.includes(ACCOUNT), false);
 });

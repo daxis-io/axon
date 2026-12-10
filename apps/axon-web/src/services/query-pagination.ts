@@ -1,3 +1,4 @@
+import { brokeredBinding } from './brokered-delta.ts';
 import { clone, create, equals } from '@bufbuild/protobuf';
 import {
   BROWSER_SAFE_ARROW_IPC_BYTES,
@@ -127,6 +128,8 @@ function endsResolution(error: unknown): boolean {
 /** The snapshot version a resolved browser read was planned against, if it names one exactly. */
 export function browserReadSnapshotVersion(request: ExecuteRequest): number | undefined {
   if (request.binding.case !== 'browserRead') return undefined;
+  const proxy = brokeredBinding(request.binding.value);
+  if (proxy) return proxy.version;
   const descriptor = request.binding.value.descriptor?.descriptor;
   if (descriptor?.case !== 'snapshot') return undefined;
   const version = descriptor.value.snapshotVersion;

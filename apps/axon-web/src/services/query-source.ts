@@ -66,18 +66,32 @@ export type ObjectStoreTableRootQueryTableSource = {
   descriptorResolutionMetrics?: PublicObjectStorageDescriptorResolutionMetrics;
 };
 
+export type BrokeredDeltaSource = Omit<
+  ObjectStoreTableRootQueryTableSource,
+  'kind' | 'provider'
+> & {
+  kind: 'brokered_delta';
+  fullName: string;
+  tableId: string;
+  snapshot: number;
+};
+
 export type QueryTableSource =
+  | BrokeredDeltaSource
   | ManifestQueryTableSource
   | LocalDeltaQueryTableSource
   | ObjectStoreTableRootQueryTableSource;
 
 export type QuerySourceIdentity =
+  | readonly ['brokered_delta', string, string, string, number]
   | readonly ['manifest', string, string, string, string, string, string, number | null]
   | readonly ['local_delta', string, number | null]
   | readonly ['object_store_table_root', 'gcs' | 's3', string, string, number | null]
   | readonly ['object_store_table_root', 'r2', string, string, number | null];
 
 export function querySourceIdentity(source: QueryTableSource): QuerySourceIdentity {
+  if (source.kind === 'brokered_delta')
+    return [source.kind, source.fullName, source.tableId, source.tableUri, source.snapshot];
   if (source.kind === 'manifest') {
     return [
       'manifest',
@@ -225,6 +239,7 @@ export function resolveQuerySourceSelection(
 
 function isGeneratedQuerySourceNamespace(namespace: string | undefined): boolean {
   return (
+    namespace === 'axon.brokered-delta/v1' ||
     namespace === 'axon.local-delta/v1' ||
     namespace === 'axon.public-gcs/v1' ||
     namespace === 'axon.public-s3/v1' ||
@@ -357,6 +372,27 @@ function querySourceForTable(
   if (table.logicalTable && table.logicalTable.tableType !== TableType.TABLE) {
     return undefined;
   }
+  if (
+    catalog.kind === 'unity_catalog' &&
+    table.logicalTable?.resource?.providerNamespace === 'axon.brokered-delta/v1'
+  ) {
+    const identity = table.logicalTable.resource.identity;
+    if (identity.case !== 'providerObjectId' || !table.uri || table.snapshot === undefined)
+      return undefined;
+    return {
+      kind: 'brokered_delta',
+      fullName: table.uri,
+      tableId: identity.value,
+      tableName: table.name,
+      tableUri: table.source?.storage ?? catalog.storage,
+      storage: table.source?.storage ?? catalog.storage,
+      region: 'brokered',
+      snapshot: table.snapshot,
+      catalogName: catalog.alias,
+      schemaName,
+      catalogMetadataJson: table.catalogMetadataJson,
+    };
+  }
   if (table.localRegistryId) {
     return {
       kind: 'local_delta',
@@ -422,7 +458,11 @@ function isQueryableTable(
   table: QueryCatalogCandidate['schemas'][number]['tables'][number],
 ): boolean {
   return (
-    !!table.manifestUrl || !!table.localRegistryId || !!publicObjectStoreTableRoot(catalog, table)
+    (catalog.kind === 'unity_catalog' &&
+      table.logicalTable?.resource?.providerNamespace === 'axon.brokered-delta/v1') ||
+    !!table.manifestUrl ||
+    !!table.localRegistryId ||
+    !!publicObjectStoreTableRoot(catalog, table)
   );
 }
 

@@ -9,6 +9,17 @@
 //! executions and cancels running ones through the commit adapter, and executors refuse new
 //! tasks (`503 stopped`) while their in-flight tasks drain. Readers fail closed: an object that
 //! is present but unreadable, oversized or invalid counts as a stop.
+//!
+//! **Fencing publication.** A coordinator writes a **running marker**
+//! (`<root>/_ops/running/<execution id>`, naming the execution's commit root) *before* it creates
+//! the execution record, and reads STOP again immediately before its publication CAS.
+//! [`fence_running`] (run by `axon-front-door stop` after the STOP record is written, before the
+//! STOP is acknowledged) cancels the record of every marked execution by CAS; it never removes a
+//! marker (only the marker's owner does, once its record is terminal), so an execution it cannot
+//! close stays listed and reported. So an acknowledged
+//! STOP is never followed by a publication: an execution marked before the STOP was written is
+//! closed by the fence (its record can then never become `Published`), and one marked later reads
+//! the STOP at its publication gate.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -116,6 +127,276 @@ pub async fn read_stop<S: CommitStore + ?Sized>(
     }
 }
 
+/// Running markers' directory below the authorized root.
+pub const RUNNING_DIR: &str = "_ops/running/";
+/// Readers bound a running marker's read by this many bytes.
+pub const MAX_RUNNING_MARKER_BYTES: u64 = 4096;
+
+/// Legacy marker key and prefix for owner-specific keys under `root`.
+pub fn running_marker_key(root: &OutputRootV3, execution_id: &str) -> String {
+    format!("{}{RUNNING_DIR}{execution_id}", root.object_prefix())
+}
+
+/// A running marker: an execution a coordinator is about to create (or runs), and the commit
+/// root its execution record lives under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunningMarkerV1 {
+    pub version: u32,
+    pub execution_id: String,
+    /// The execution's commit root (an `OutputRootV3` URL inside the authorized root).
+    pub execution_root: String,
+    /// The run that owns this marker (a random per-run token): only it may remove the marker.
+    pub owner: String,
+    pub at_ms: u64,
+}
+
+/// Why a marker could not be written.
+#[derive(Debug, thiserror::Error)]
+pub enum MarkerError {
+    /// Another run's marker holds the execution id.
+    #[error("execution {0} is marked running by another run")]
+    Conflict(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+}
+
+// One permanent CAS slot per execution, outside STOP's live-marker listing. A released slot
+// retains its generation so a stale CAS cannot match a later release. Every active generation has a fresh, never reused owner token.
+fn owner_slot(root: &OutputRootV3, execution_id: &str) -> String {
+    format!("{}_ops/owners/{execution_id}", root.object_prefix())
+}
+
+fn checked_marker_key(root: &OutputRootV3, id: &str, owner: &str) -> Result<String, StoreError> {
+    let key = running_marker_key(root, id);
+    for segment in [id, owner] {
+        if segment.is_empty()
+            || !segment
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        {
+            return Err(StoreError::Failed {
+                op: "running_marker",
+                key,
+                message: "invalid marker identity".into(),
+            });
+        }
+    }
+    Ok(format!("{key}~{owner}"))
+}
+
+/// Acquire the execution's slot before installing its owner-specific, listable marker.
+/// The caller may create its execution only after both writes succeed.
+pub async fn mark_running<S: CommitStore + ?Sized>(
+    store: &S,
+    root: &OutputRootV3,
+    marker: &RunningMarkerV1,
+) -> Result<(), MarkerError> {
+    let id = &marker.execution_id;
+    let key = checked_marker_key(root, id, &marker.owner)?;
+    // A pre-upgrade live marker still owns the execution.
+    if store
+        .get(&running_marker_key(root, id), MAX_RUNNING_MARKER_BYTES)
+        .await?
+        .is_some()
+    {
+        return Err(MarkerError::Conflict(id.clone()));
+    }
+    let slot = owner_slot(root, id);
+    let token = Bytes::copy_from_slice(marker.owner.as_bytes());
+    match store.put_if_absent(&slot, token.clone()).await {
+        Ok(PutIfAbsent::Created) => {}
+        Err(e) if !e.is_ambiguous() => return Err(e.into()),
+        _ => {
+            let current = store.get(&slot, MAX_RUNNING_MARKER_BYTES).await?;
+            match current {
+                Some(s) if s.bytes == token => {}
+                Some(s)
+                    if s.bytes
+                        .strip_prefix(b"released:")
+                        .is_some_and(|previous| previous != token.as_ref()) =>
+                {
+                    match store.put_if_match(&slot, token, &s.etag).await? {
+                        PutIfMatch::Updated(_) => {}
+                        PutIfMatch::PreconditionFailed => {
+                            return Err(MarkerError::Conflict(id.clone()))
+                        }
+                    }
+                }
+                _ => return Err(MarkerError::Conflict(id.clone())),
+            }
+        }
+    }
+    let body = Bytes::from(serde_json::to_vec(marker).map_err(|e| StoreError::Failed {
+        op: "mark_running",
+        key: key.clone(),
+        message: e.to_string(),
+    })?);
+    match store.put_if_absent(&key, body.clone()).await {
+        Ok(PutIfAbsent::Created) => Ok(()),
+        Err(e) if !e.is_ambiguous() => Err(e.into()),
+        _ => {
+            if store
+                .get(&key, MAX_RUNNING_MARKER_BYTES)
+                .await?
+                .is_some_and(|m| m.bytes == body)
+            {
+                Ok(())
+            } else {
+                Err(StoreError::Ambiguous {
+                    op: "mark_running",
+                    key,
+                    message: "owner marker unconfirmed".into(),
+                }
+                .into())
+            }
+        }
+    }
+}
+
+/// Release only this generation, after its execution reads terminal. Replaying either
+/// operation after a successor acquires the slot cannot affect the successor.
+pub async fn unmark_running<S: CommitStore + ?Sized>(
+    store: &S,
+    root: &OutputRootV3,
+    execution_id: &str,
+    owner: &str,
+) -> Result<bool, StoreError> {
+    let key = checked_marker_key(root, execution_id, owner)?;
+    let slot = owner_slot(root, execution_id);
+    let Some(current) = store.get(&slot, MAX_RUNNING_MARKER_BYTES).await? else {
+        return Ok(false);
+    };
+    if current.bytes.as_ref() != owner.as_bytes() {
+        return Ok(false);
+    }
+    store.delete(&key).await?;
+    Ok(matches!(
+        store
+            .put_if_match(
+                &slot,
+                Bytes::from(format!("released:{owner}")),
+                &current.etag
+            )
+            .await?,
+        PutIfMatch::Updated(_)
+    ))
+}
+
+/// What [`fence_running`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct FenceReport {
+    /// Executions whose record this fence closed (`Cancelled`).
+    pub cancelled: Vec<String>,
+    /// Executions already terminal (published, cancelled, expired). Their markers stay (only
+    /// their owner removes them).
+    pub terminal: Vec<String>,
+    /// Markers without a record yet: their coordinator reads the STOP before it can publish.
+    pub not_started: Vec<String>,
+    /// Markers that could not be fenced (unreadable, or the cancellation failed), with why.
+    pub failed: Vec<(String, String)>,
+}
+
+impl FenceReport {
+    pub fn is_complete(&self) -> bool {
+        self.failed.is_empty()
+    }
+}
+
+/// An inspector for fencing: cancellation never inspects parts.
+struct NoInspection;
+
+impl crate::verify::PartInspector for NoInspection {
+    fn schema_fingerprint(
+        &self,
+        _codec: axon_scan_task::v3::PartCodecV3,
+        _bytes: &[u8],
+    ) -> Result<String, String> {
+        Err("fencing never inspects parts".into())
+    }
+}
+
+/// Cancels (by CAS, through the commit protocol) the execution record of every execution with a
+/// running marker under `root`. Run after the STOP record is written and before the STOP is
+/// acknowledged. Only the marker owner releases a terminal execution.
+pub async fn fence_running<S: CommitStore + ?Sized>(
+    store: &S,
+    root: &OutputRootV3,
+    clock: &dyn crate::Clock,
+    reason: &str,
+) -> Result<FenceReport, StoreError> {
+    let prefix = format!("{}{RUNNING_DIR}", root.object_prefix());
+    let mut report = FenceReport::default();
+    for listed in store.list(&prefix).await? {
+        let relative = &listed.key[prefix.len()..];
+        let (id, owner) = relative
+            .split_once('~')
+            .map_or((relative, None), |(id, owner)| (id, Some(owner)));
+        let id = id.to_string();
+        let marker = match store.get(&listed.key, MAX_RUNNING_MARKER_BYTES).await {
+            Ok(Some(stored)) => {
+                serde_json::from_slice::<RunningMarkerV1>(&stored.bytes).map_err(|e| e.to_string())
+            }
+            Ok(None) => continue,
+            Err(e) => Err(e.to_string()),
+        };
+        let execution_root = marker.and_then(|m| {
+            if m.execution_id != id || owner.is_some_and(|owner| owner != m.owner) {
+                return Err(format!("the marker names {}", m.execution_id));
+            }
+            let execution_root =
+                OutputRootV3::parse(&m.execution_root).map_err(|e| e.to_string())?;
+            if !root.contains(&execution_root) {
+                return Err("the marker's root is outside the authorized root".into());
+            }
+            Ok(execution_root)
+        });
+        let execution_root = match execution_root {
+            Ok(r) => r,
+            Err(why) => {
+                report.failed.push((id, why));
+                continue;
+            }
+        };
+        let coordinator = crate::Coordinator::new(
+            store,
+            execution_root,
+            clock,
+            &NoInspection,
+            crate::CoordinatorOptions::new("stop-fence"),
+        );
+        match coordinator.execution(&id).await {
+            Err(crate::CoordError::Missing { .. }) => {
+                report.not_started.push(id);
+                continue;
+            }
+            Ok(record) if record.state.is_terminal() => {
+                report.terminal.push(id);
+                continue;
+            }
+            _ => {}
+        }
+        // Running (or unreadable): close it. Phase 1 of the cancellation is the CAS that makes
+        // publication impossible; a record read back terminal after a failed call is closed too.
+        match coordinator.cancel(&id, reason).await {
+            Ok(_) => report.cancelled.push(id),
+            Err(e) => match coordinator.execution(&id).await {
+                Ok(record)
+                    if matches!(
+                        record.state,
+                        axon_scan_task::v3::ExecutionStateV3::Cancelled { .. }
+                    ) =>
+                {
+                    report.cancelled.push(id)
+                }
+                Ok(record) if record.state.is_terminal() => report.terminal.push(id),
+                _ => report.failed.push((id, e.to_string())),
+            },
+        }
+    }
+    Ok(report)
+}
+
 /// Sets (or replaces) the STOP record under `root`.
 pub async fn set_stop<S: CommitStore + ?Sized>(
     store: &S,
@@ -169,6 +450,9 @@ pub struct OpCounts {
     delete: AtomicU64,
     bytes_read: AtomicU64,
     bytes_written: AtomicU64,
+    put_rejected: AtomicU64,
+    put_ambiguous: AtomicU64,
+    bytes_ambiguous: AtomicU64,
 }
 
 /// A point-in-time copy of [`OpCounts`].
@@ -179,7 +463,19 @@ pub struct OpSnapshot {
     pub list: u64,
     pub delete: u64,
     pub bytes_read: u64,
+    /// Bytes actually stored (successful writes only).
     pub bytes_written: u64,
+    /// Attempted writes that stored nothing (a refused conditional write or a failure; an
+    /// ambiguous one counts here too). `put` counts every attempt.
+    #[serde(default)]
+    pub put_rejected: u64,
+    /// Attempted writes whose outcome is unknown (an ambiguous error, or dropped in flight): they
+    /// may have stored their bytes.
+    #[serde(default)]
+    pub put_ambiguous: u64,
+    /// The bytes of those writes (possibly stored: cost estimates count them).
+    #[serde(default)]
+    pub bytes_ambiguous: u64,
 }
 
 impl OpSnapshot {
@@ -192,6 +488,9 @@ impl OpSnapshot {
             delete: self.delete.saturating_sub(earlier.delete),
             bytes_read: self.bytes_read.saturating_sub(earlier.bytes_read),
             bytes_written: self.bytes_written.saturating_sub(earlier.bytes_written),
+            put_rejected: self.put_rejected.saturating_sub(earlier.put_rejected),
+            put_ambiguous: self.put_ambiguous.saturating_sub(earlier.put_ambiguous),
+            bytes_ambiguous: self.bytes_ambiguous.saturating_sub(earlier.bytes_ambiguous),
         }
     }
 
@@ -204,6 +503,9 @@ impl OpSnapshot {
             delete: self.delete.saturating_add(other.delete),
             bytes_read: self.bytes_read.saturating_add(other.bytes_read),
             bytes_written: self.bytes_written.saturating_add(other.bytes_written),
+            put_rejected: self.put_rejected.saturating_add(other.put_rejected),
+            put_ambiguous: self.put_ambiguous.saturating_add(other.put_ambiguous),
+            bytes_ambiguous: self.bytes_ambiguous.saturating_add(other.bytes_ambiguous),
         }
     }
 }
@@ -217,7 +519,22 @@ impl OpCounts {
             delete: self.delete.load(Ordering::Relaxed),
             bytes_read: self.bytes_read.load(Ordering::Relaxed),
             bytes_written: self.bytes_written.load(Ordering::Relaxed),
+            put_rejected: self.put_rejected.load(Ordering::Relaxed),
+            put_ambiguous: self.put_ambiguous.load(Ordering::Relaxed),
+            bytes_ambiguous: self.bytes_ambiguous.load(Ordering::Relaxed),
         }
+    }
+
+    /// Count the attempt on first poll, even when the caller drops the pending read.
+    pub async fn count_range_get<B: AsRef<[u8]>, E>(
+        &self,
+        read: impl std::future::Future<Output = Result<B, E>>,
+    ) -> Result<B, E> {
+        self.get.fetch_add(1, Ordering::Relaxed);
+        let bytes = read.await?;
+        self.bytes_read
+            .fetch_add(bytes.as_ref().len() as u64, Ordering::Relaxed);
+        Ok(bytes)
     }
 
     /// Records one read (a GET or ranged GET) of `bytes` bytes.
@@ -226,12 +543,63 @@ impl OpCounts {
         self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// Records one write (a PUT, conditional or not) of `bytes` bytes.
+    /// Records one write (a PUT, conditional or not) that stored `bytes` bytes.
     pub fn note_put(&self, bytes: u64) {
         self.put.fetch_add(1, Ordering::Relaxed);
         self.bytes_written.fetch_add(bytes, Ordering::Relaxed);
     }
 
+    /// Records one attempted write that stored nothing (refused or failed).
+    pub fn note_put_rejected(&self) {
+        self.put.fetch_add(1, Ordering::Relaxed);
+        self.put_rejected.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// One write in flight, counted as an attempt when it is dispatched; its settlement is recorded
+/// when it completes, and a write dropped before completing counts as ambiguous (it may have
+/// been stored).
+struct PutInFlight<'a> {
+    counts: &'a OpCounts,
+    bytes: u64,
+    settled: bool,
+}
+
+impl<'a> PutInFlight<'a> {
+    fn dispatch(counts: &'a OpCounts, bytes: u64) -> Self {
+        counts.put.fetch_add(1, Ordering::Relaxed);
+        Self {
+            counts,
+            bytes,
+            settled: false,
+        }
+    }
+
+    fn stored(mut self) {
+        self.counts
+            .bytes_written
+            .fetch_add(self.bytes, Ordering::Relaxed);
+        self.settled = true;
+    }
+
+    fn rejected(mut self) {
+        self.counts.put_rejected.fetch_add(1, Ordering::Relaxed);
+        self.settled = true;
+    }
+}
+
+impl Drop for PutInFlight<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.counts.put_ambiguous.fetch_add(1, Ordering::Relaxed);
+            self.counts
+                .bytes_ambiguous
+                .fetch_add(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+impl OpCounts {
     pub fn note_list(&self) {
         self.list.fetch_add(1, Ordering::Relaxed);
     }
@@ -241,8 +609,11 @@ impl OpCounts {
     }
 }
 
-/// A [`CommitStore`] that counts every operation (attempted, whether or not it succeeds) into
-/// shared [`OpCounts`].
+/// A [`CommitStore`] that counts every operation **when it is dispatched** (whether or not it
+/// completes) into shared [`OpCounts`]. Written bytes count only what a write actually stored; a
+/// refused conditional write is an attempt in `put` and `put_rejected`; a write whose outcome is
+/// unknown (an ambiguous error, or dropped in flight) is in `put_ambiguous` and
+/// `bytes_ambiguous` (possibly stored).
 pub struct CountingStore<S> {
     inner: S,
     counts: Arc<OpCounts>,
@@ -260,18 +631,27 @@ impl<S> CountingStore<S> {
 
 impl<S: CommitStore> CommitStore for CountingStore<S> {
     fn put_if_absent<'a>(&'a self, key: &'a str, bytes: Bytes) -> StoreFuture<'a, PutIfAbsent> {
-        self.counts.note_put(bytes.len() as u64);
-        self.inner.put_if_absent(key, bytes)
+        Box::pin(async move {
+            let flight = PutInFlight::dispatch(&self.counts, bytes.len() as u64);
+            let put = self.inner.put_if_absent(key, bytes).await;
+            match &put {
+                Ok(PutIfAbsent::Created) => flight.stored(),
+                Err(e) if e.is_ambiguous() => drop(flight),
+                _ => flight.rejected(),
+            }
+            put
+        })
     }
 
     fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>> {
         Box::pin(async move {
+            self.counts.get.fetch_add(1, Ordering::Relaxed);
             let got = self.inner.get(key, max_bytes).await;
-            let bytes = match &got {
-                Ok(Some(stored)) => stored.bytes.len() as u64,
-                _ => 0,
-            };
-            self.counts.note_get(bytes);
+            if let Ok(Some(stored)) = &got {
+                self.counts
+                    .bytes_read
+                    .fetch_add(stored.bytes.len() as u64, Ordering::Relaxed);
+            }
             got
         })
     }
@@ -282,8 +662,16 @@ impl<S: CommitStore> CommitStore for CountingStore<S> {
         bytes: Bytes,
         etag: &'a ETag,
     ) -> StoreFuture<'a, PutIfMatch> {
-        self.counts.note_put(bytes.len() as u64);
-        self.inner.put_if_match(key, bytes, etag)
+        Box::pin(async move {
+            let flight = PutInFlight::dispatch(&self.counts, bytes.len() as u64);
+            let put = self.inner.put_if_match(key, bytes, etag).await;
+            match &put {
+                Ok(PutIfMatch::Updated(_)) => flight.stored(),
+                Err(e) if e.is_ambiguous() => drop(flight),
+                _ => flight.rejected(),
+            }
+            put
+        })
     }
 
     fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
@@ -383,5 +771,72 @@ impl<D: CommitStore, C: CommitStore> CommitStore for SplitStore<D, C> {
             self.data.backend(),
             self.control.backend()
         )
+    }
+}
+
+/// A task's output store that reads the STOP record **afresh before every new write** (through
+/// `control`, under `root`): while STOP is set, or cannot be read, the write is refused and
+/// nothing is stored. Reads and deletes (cleanup) pass. The scan Worker wraps every task's
+/// writes (parts, pages, receipts) in it; it keeps no cache, so it needs no clock.
+pub struct StopFencedStore<'a, D: ?Sized, C: ?Sized> {
+    pub data: &'a D,
+    pub control: &'a C,
+    pub root: OutputRootV3,
+}
+
+impl<D: CommitStore + ?Sized, C: CommitStore + ?Sized> StopFencedStore<'_, D, C> {
+    async fn admit(&self, op: &'static str, key: &str) -> Result<(), StoreError> {
+        let refused = |message: String| StoreError::Failed {
+            op,
+            key: key.into(),
+            message,
+        };
+        match read_stop(self.control, &self.root).await {
+            Ok(None) => Ok(()),
+            Ok(Some(record)) => Err(refused(format!(
+                "stopped: no new writes ({})",
+                record.describe()
+            ))),
+            Err(e) => Err(refused(format!(
+                "the STOP record cannot be read: no new writes ({e})"
+            ))),
+        }
+    }
+}
+
+impl<D: CommitStore + ?Sized, C: CommitStore + ?Sized> CommitStore for StopFencedStore<'_, D, C> {
+    fn put_if_absent<'a>(&'a self, key: &'a str, bytes: Bytes) -> StoreFuture<'a, PutIfAbsent> {
+        Box::pin(async move {
+            self.admit("put_if_absent", key).await?;
+            self.data.put_if_absent(key, bytes).await
+        })
+    }
+
+    fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>> {
+        self.data.get(key, max_bytes)
+    }
+
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Bytes,
+        etag: &'a ETag,
+    ) -> StoreFuture<'a, PutIfMatch> {
+        Box::pin(async move {
+            self.admit("put_if_match", key).await?;
+            self.data.put_if_match(key, bytes, etag).await
+        })
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+        self.data.delete(key)
+    }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Vec<ListedObject>> {
+        self.data.list(prefix)
+    }
+
+    fn backend(&self) -> String {
+        format!("stop-fenced({})", self.data.backend())
     }
 }

@@ -1,0 +1,90 @@
+{
+  "baseAndHead": {
+    "174": {
+      "base": {
+        "commit": "0f96271f6cab1981dfdb41a1013d925fe7465791",
+        "tree": "339c516892c8c8d6a63d000ccf3094e5f517fb8f"
+      },
+      "head": {
+        "commit": "80e37070d5ddecd011a083714bfcadd90b9dbc46",
+        "tree": "bb38aee97c37246424a704587cfc1ccadfd11302"
+      }
+    },
+    "175": {
+      "base": {
+        "commit": "80e37070d5ddecd011a083714bfcadd90b9dbc46",
+        "tree": "bb38aee97c37246424a704587cfc1ccadfd11302"
+      },
+      "head": {
+        "commit": "0aa3812b0b2de252665e666a369714616044e88b",
+        "tree": "4f7a3718ffdb90ea174a9ccb24da981749223994"
+      }
+    },
+    "178": {
+      "base": {
+        "commit": "0aa3812b0b2de252665e666a369714616044e88b",
+        "tree": "4f7a3718ffdb90ea174a9ccb24da981749223994"
+      },
+      "head": {
+        "commit": "ed80fa1bf11c378095f9ba5be4dfb819c4b2c20a",
+        "tree": "8003c5595865d4fa88f4b49efe4cb0bb972c00c3"
+      }
+    },
+    "179": {
+      "base": {
+        "commit": "0aa3812b0b2de252665e666a369714616044e88b",
+        "tree": "4f7a3718ffdb90ea174a9ccb24da981749223994"
+      },
+      "head": {
+        "commit": "c361766a560bb93c04436a5bcf319d97097ca71a",
+        "tree": "76971c244d1e1e6144f79fc52bdd1f0d35867deb"
+      }
+    },
+    "183": {
+      "base": {
+        "commit": "ed80fa1bf11c378095f9ba5be4dfb819c4b2c20a",
+        "tree": "8003c5595865d4fa88f4b49efe4cb0bb972c00c3"
+      },
+      "head": {
+        "commit": "51992f6d8a8e683f9893254b83addad61646d629",
+        "tree": "09e302d92776b6fb0ea831942d16bc62c6ace60c"
+      }
+    }
+  },
+  "mergeBase": {
+    "commit": "0aa3812b0b2de252665e666a369714616044e88b",
+    "tree": "4f7a3718ffdb90ea174a9ccb24da981749223994"
+  },
+  "candidate": {
+    "commit": "cdaefab1ea2a36c5450761193e3dafd47b1d8b85",
+    "tree": "2bad871da4833d32febabb0e2a9df0f2f62ad552",
+    "parents": [
+      "51992f6d8a8e683f9893254b83addad61646d629",
+      "c361766a560bb93c04436a5bcf319d97097ca71a"
+    ],
+    "recomputedTree": "2bad871da4833d32febabb0e2a9df0f2f62ad552"
+  },
+  "operatorAndRunner": {
+    "commit": "882063d52744837c16571e862345bdf520a67d64",
+    "tree": "c99bf00ba79428e895eab0b04a77f1e67d069140"
+  },
+  "mainAtTrial": {
+    "commit": "ce014604fcdd717f2a8bc001ec568478e17ad0c8",
+    "tree": "2065547e504160d593d3fcda4e22dc34f60f23eb"
+  },
+  "fixture": {
+    "commit": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+    "tree": "6dc44397dc294c62a38d705274d9c6602fe10031"
+  },
+  "dist": {
+    "historicalManifestSha256": "ddfbc42a360b753f1ca1b08a7ff07074852248226d8f75326a98e2998f5ada1a",
+    "candidateManifestSha256": "be949298aed73f1cbdfeb7aeb21e25d0188d505db14c9b48201f2d218d86b796",
+    "files": 56,
+    "changedFromHistorical": {
+      "axon-runtime-build.json": {
+        "historical": "81b094300e07d527fe391cc492874f3ed5d046c101ca14c82d9c5aa726cb3b79",
+        "candidate": "19f4e92fd757169ff6ed46ca72e42d0bdc5852fcb1a228b68e34511c0e7ef78f"
+      }
+    }
+  }
+}
