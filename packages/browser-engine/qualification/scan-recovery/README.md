@@ -64,19 +64,21 @@ After the four-second release, the server completed the held eight-byte response
 
 ## Reproduce
 
-Run from this PR checkout. If you already have the retained tarball, set `TGZ` to its absolute path and skip packaging. To reproduce it from CI, use an authenticated GitHub CLI with Actions read access, unzip, fnm and npm registry access for TypeScript 5.9.3. Both ZIPs come from Axon run 47704807133, attempt 1. Retained copies with these same digests also work if the Actions artifacts have expired. The packer verifies the ZIPs and uses the prebuilt WASM. The following packaging procedure reproduced the exact compressed tarball with the official Node 22.17.0 distribution and npm 11.4.2.
+Run the browser harness from a current checkout. If you already have the retained tarball, set `TGZ` to its absolute path and skip packaging. The tarball must come from the packer at the recorded package source `1a48a19fe25a09236d1c79864ad0b7370b837e61`, not from the current `pack.mjs`. Later packers rewrite the staged `package.json` and copy a newer README into the tarball, so they produce different bytes, and `run.py` rejects any tarball other than `e9e85384...`. Package from a detached worktree of that commit instead. Its `packages/browser-engine/pack.mjs`, `package.json` and `README.md` are the ones that produced the tarball. To reproduce it from CI, use an authenticated GitHub CLI with Actions read access, unzip, fnm and npm registry access for TypeScript 5.9.3. Both ZIPs come from Axon run 47704807133, attempt 1. Retained copies with these same digests also work if the Actions artifacts have expired. The packer verifies the ZIPs and uses the prebuilt WASM. The following packaging procedure reproduced the exact compressed tarball with the official Node 22.17.0 distribution and npm 11.4.2.
 
 ```sh
 PKG=$(mktemp -d)
 git fetch origin 1a48a19fe25a09236d1c79864ad0b7370b837e61
+git worktree add --detach "$PKG/src" 1a48a19fe25a09236d1c79864ad0b7370b837e61
 gh api repos/daxis-io/axon/actions/artifacts/16015152705/zip > "$PKG/prebuilt.zip"
 gh api repos/daxis-io/axon/actions/artifacts/16016175197/zip > "$PKG/evidence.zip"
 fnm install 22.17.0
-fnm exec --using 22.17.0 npm exec --yes --package=npm@11.4.2 -- \
+(cd "$PKG/src" && fnm exec --using 22.17.0 npm exec --yes --package=npm@11.4.2 -- \
   node packages/browser-engine/pack.mjs \
   "$PKG/prebuilt.zip" 871bc1b7210b371fb177496d40d18df644d99c0d276181e2c54aca0d64182a87 \
   "$PKG/evidence.zip" 05cd5c8f421415b599ba920aa3c175cc37014b09c1e0d206a7305233d5af7aa9 \
-  "$PKG/qualified"
+  "$PKG/qualified")
+git worktree remove "$PKG/src"
 TGZ="$PKG/qualified/axon-browser-engine-0.1.0-preview.1.tgz"
 ```
 

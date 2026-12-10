@@ -54,14 +54,19 @@ The verifier needs public npm and S3 access and the selected Playwright 1.57.0 b
 
 ## Publishing
 
-Publish only the exact tarball that `pack.mjs` produced and `verify.mjs` qualified. The source directory and CI-only packages remain private. Only the tarball built from the qualified archives is publishable. First record the tarball SHA-256.
+Publish only the exact tarball that `pack.mjs` built from the qualified archives and that `verify.mjs` then qualified. The source directory's `package.json` is `private: true`, and so is every tarball built with `--ci-dist`. npm refuses to publish either. Only the qualified-archive path removes `private` from the staged manifest.
+
+Publish only when both conditions hold:
+
+1. `node packages/browser-engine/verify.mjs "$TGZ" chromium firefox webkit` exited 0 for this tarball. `verify.mjs` writes `install-receipt.json` before it runs the browser checks, so a matching receipt digest does not by itself mean verification passed.
+2. The tarball SHA-256 equals the `sha256` in `$NEW_OUTPUT_DIR/pack-receipt.json` and the `sha256` in the `install-receipt.json` that `verify.mjs` wrote in the consumer directory it printed.
 
 ```sh
 TGZ="$NEW_OUTPUT_DIR/axon-browser-engine-0.1.0-preview.1.tgz"
 shasum -a 256 "$TGZ"
 ```
 
-Compare that digest with the `sha256` in `$NEW_OUTPUT_DIR/pack-receipt.json` and with the `sha256` in the `install-receipt.json` that `verify.mjs` wrote in the consumer directory it printed. If it differs from either, stop and do not publish. Only when both match, publish:
+If the verifier exited nonzero or either digest differs, stop and do not publish. Otherwise publish:
 
 ```sh
 npm publish "$TGZ" --access public --tag preview
