@@ -100,6 +100,7 @@ type ActiveCoordinatorQuery = {
 
 type PendingForwardedCommand = {
   context: BrowserWorkerEventContext;
+  cancellableCheckpointOpen: boolean;
 };
 
 type ChildPhase = 'boot' | 'runtime';
@@ -210,7 +211,11 @@ function forwardCommand(command: BrowserWorkerCommand): void {
     );
     return;
   }
-  pendingForwardedCommands.set(requestId, { context });
+  pendingForwardedCommands.set(requestId, {
+    context,
+    cancellableCheckpointOpen:
+      'open_delta_table' in command && 'snapshot_selection' in command.open_delta_table.snapshot,
+  });
   postToChild({
     kind: 'command',
     version: PRIVATE_STREAM_PROTOCOL_VERSION,
@@ -487,7 +492,17 @@ function startCoordinatedQuery(command: BrowserWorkerSqlCommand): void {
 function handleCancel(command: BrowserWorkerCancelCommand): void {
   const queryId = command.query_id ?? command.request_id;
   const active = activeQueries.get(queryId);
-  if (!active) return;
+  if (!active) {
+    if (pendingForwardedCommands.get(queryId)?.cancellableCheckpointOpen) {
+      postToChild({
+        kind: 'cancel',
+        version: PRIVATE_STREAM_PROTOCOL_VERSION,
+        query_id: queryId,
+        reason: 'cancelled',
+      });
+    }
+    return;
+  }
   beginAuthoritativeDrain(
     active,
     'cancelled',

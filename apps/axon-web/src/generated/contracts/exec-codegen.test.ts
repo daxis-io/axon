@@ -1736,7 +1736,9 @@ function normalizeWorkerCommand(command: LegacyWorkerCommand): JsonObject {
       open_delta_table: compact({
         request_id: command.open_delta_table.request_id,
         name: command.open_delta_table.name,
-        snapshot: normalizeSnapshotDescriptor(command.open_delta_table.snapshot),
+        snapshot: 'snapshot_selection' in command.open_delta_table.snapshot
+          ? command.open_delta_table.snapshot
+          : normalizeSnapshotDescriptor(command.open_delta_table.snapshot),
       }),
     };
   }

@@ -163,8 +163,15 @@ pub struct BrowserDataFusionSession {
     datafusion: WasmDataFusionEngine,
     cancellation: BrowserDataFusionCancellation,
     tables: BTreeMap<String, CachedDataFusionTable>,
+    canonical_tables: BTreeMap<String, CanonicalCheckpointTable>,
     max_cached_bytes: u64,
     next_access_millis: u64,
+}
+
+#[derive(Clone, Debug)]
+struct CanonicalCheckpointTable {
+    table_uri: String,
+    version: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -400,6 +407,7 @@ impl BrowserDataFusionSession {
             },
             datafusion,
             tables: BTreeMap::new(),
+            canonical_tables: BTreeMap::new(),
             max_cached_bytes,
             next_access_millis: 0,
         })
@@ -437,11 +445,11 @@ impl BrowserDataFusionSession {
     }
 
     pub fn table_count(&self) -> usize {
-        self.tables.len()
+        self.tables.len() + self.canonical_tables.len()
     }
 
     pub fn contains_table(&self, name: &str) -> bool {
-        self.tables.contains_key(name)
+        self.tables.contains_key(name) || self.canonical_tables.contains_key(name)
     }
 
     pub fn table(&self, name: &str) -> Option<&CachedDataFusionTable> {
@@ -453,9 +461,70 @@ impl BrowserDataFusionSession {
         name: impl Into<String>,
         descriptor: BrowserHttpSnapshotDescriptor,
     ) -> Result<(), QueryError> {
+        let name = name.into();
+        if self.canonical_tables.remove(&name).is_some() {
+            let _ = self.datafusion.deregister_table(&name)?;
+        }
         let materialized = self.runtime.materialize_snapshot(&descriptor)?;
-        self.open_materialized_table(name.into(), descriptor, materialized)
+        self.open_materialized_table(name, descriptor, materialized)
             .await
+    }
+
+    pub async fn open_canonical_checkpoint_table(
+        &mut self,
+        name: String,
+        table_uri: String,
+        version: Option<u64>,
+        staged_json: &str,
+    ) -> Result<u64, QueryError> {
+        self.open_canonical_checkpoint_table_with_cancellation(
+            name,
+            table_uri,
+            version,
+            staged_json,
+            || false,
+        )
+        .await
+    }
+
+    /// Keeps the previous provider and metadata until admission succeeds and cancellation is
+    /// checked. A successful return commits the canonical replacement.
+    pub async fn open_canonical_checkpoint_table_with_cancellation(
+        &mut self,
+        name: String,
+        table_uri: String,
+        version: Option<u64>,
+        staged_json: &str,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<u64, QueryError> {
+        if self
+            .canonical_tables
+            .keys()
+            .any(|existing| existing != &name)
+        {
+            return Err(session_execution_error(
+                "this browser session already has a checkpoint table",
+            ));
+        }
+        let selected = self
+            .datafusion
+            .open_canonical_checkpoint_table_with_cancellation(
+                name.clone(),
+                &table_uri,
+                version,
+                staged_json,
+                cancelled,
+            )
+            .await?;
+        self.tables.remove(&name);
+        self.canonical_tables.insert(
+            name,
+            CanonicalCheckpointTable {
+                table_uri,
+                version: selected,
+            },
+        );
+        Ok(selected)
     }
 
     pub async fn open_parquet_dataset(
@@ -463,9 +532,13 @@ impl BrowserDataFusionSession {
         name: impl Into<String>,
         dataset: BrowserHttpParquetDatasetDescriptor,
     ) -> Result<(), QueryError> {
+        let name = name.into();
+        if self.canonical_tables.remove(&name).is_some() {
+            let _ = self.datafusion.deregister_table(&name)?;
+        }
         let materialized = self.runtime.materialize_parquet_dataset(&dataset)?;
         let descriptor = snapshot_descriptor_from_parquet_dataset(dataset);
-        self.open_materialized_table(name.into(), descriptor, materialized)
+        self.open_materialized_table(name, descriptor, materialized)
             .await
     }
 
@@ -633,6 +706,50 @@ impl BrowserDataFusionSession {
         request: &QueryRequest,
         limits: IpcStreamLimits,
     ) -> Result<BrowserDataFusionIpcCursor, QueryError> {
+        if let Some(table) = self.canonical_tables.get(name) {
+            if request.table_uri != table.table_uri
+                || request
+                    .snapshot_version
+                    .is_some_and(|version| version < 0 || version as u64 != table.version)
+            {
+                return Err(session_execution_error(
+                    "checkpoint query does not match the opened table",
+                ));
+            }
+            validate_datafusion_sql_scope(name, &request.sql)?;
+            let started_at = BrowserRuntimeInstant::now();
+            let paged_sql =
+                datafusion_sql_with_result_page(&request.sql, request.options.result_page)?;
+            let query_budget = datafusion_query_budget_for_request(
+                self.query_budget,
+                request.options.runtime_limits,
+            );
+            self.datafusion.set_query_budget(query_budget.into());
+            let result = self
+                .datafusion
+                .start_arrow_ipc_cursor(
+                    paged_sql.sql.as_ref(),
+                    limits,
+                    request.options.include_explain,
+                )
+                .await;
+            self.datafusion.set_query_budget(self.query_budget.into());
+            return Ok(BrowserDataFusionIpcCursor {
+                cursor: result?,
+                completion: Some(BrowserDataFusionCursorCompletion {
+                    capabilities: CapabilityReport::default(),
+                    fallback_file_count: 0,
+                    footer_reads: None,
+                    bootstrap_range_read_metrics: Default::default(),
+                    snapshot_bootstrap_duration_ms: None,
+                    access_mode: None,
+                    prebootstrap_pruning: Default::default(),
+                    reuse_metrics: DataFusionSessionReuseMetrics::default(),
+                    started_at,
+                }),
+                result_page_order: paged_sql.order,
+            });
+        }
         let execution_budget = self.runtime.config().execution_budget;
         let capabilities = {
             let table = self.touch_table(name)?;
@@ -841,14 +958,17 @@ impl BrowserDataFusionSession {
 
     pub fn remove_table(&mut self, name: &str) -> Option<CachedDataFusionTable> {
         let removed = self.tables.remove(name);
-        if removed.is_some() {
+        let canonical = self.canonical_tables.remove(name).is_some();
+        if removed.is_some() || canonical {
             let _ = self.datafusion.deregister_table(name);
         }
         removed
     }
 
     pub fn dispose_table(&mut self, name: &str) -> bool {
-        self.remove_table(name).is_some()
+        let existed = self.contains_table(name);
+        self.remove_table(name);
+        existed
     }
 
     fn insert_table(
@@ -2212,6 +2332,43 @@ mod tests {
     use super::*;
 
     use query_contract::{BrowserHttpFileDescriptor, CapabilityReport};
+
+    #[test]
+    fn failed_canonical_replacement_preserves_an_ordinary_table() {
+        let mut session =
+            BrowserDataFusionSession::new(BrowserRuntimeConfig::default(), u64::MAX).unwrap();
+        let descriptor = empty_delta_descriptor();
+        let request = QueryRequest::new(
+            descriptor.table_uri.clone(),
+            "SELECT COUNT(*) FROM events",
+            ExecutionTarget::BrowserWasm,
+        );
+        test_runtime().block_on(async {
+            session
+                .open_delta_table("events", descriptor)
+                .await
+                .unwrap();
+            session
+                .open_canonical_checkpoint_table(
+                    "events".to_owned(),
+                    "https://example.test/replacement/".to_owned(),
+                    None,
+                    "[]",
+                )
+                .await
+                .unwrap_err();
+            assert!(session.contains_table("events"));
+            assert_eq!(
+                session
+                    .sql("events", &request)
+                    .await
+                    .unwrap()
+                    .runtime_result
+                    .row_count,
+                1
+            );
+        });
+    }
     #[test]
     fn open_delta_table_registers_descriptor_and_sql_returns_arrow_ipc() {
         let mut session = BrowserDataFusionSession::new(BrowserRuntimeConfig::default(), u64::MAX)

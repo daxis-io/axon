@@ -1,0 +1,9 @@
+{
+  "provenance": "PyArrow 22.0.0 changes one add struct to parent-valid with all null children alongside a sidecar. The source checkpoint fixture remains unchanged.",
+  "cases": [
+    {
+      "selection": "Latest",
+      "expected_terminal": "execution_failed"
+    }
+  ]
+}

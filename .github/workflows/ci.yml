@@ -31,7 +31,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install wasm bindgen test runner
-        run: cargo install wasm-bindgen-cli --version 0.2.114 --locked
+        run: cargo install wasm-bindgen-cli --version 0.2.118 --locked
 
       - name: Verify the pinned Rust toolchain
         run: |
@@ -292,7 +292,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Install wasm-bindgen CLI
-        run: cargo install wasm-bindgen-cli --version 0.2.114 --locked
+        run: cargo install wasm-bindgen-cli --version 0.2.118 --locked
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -398,7 +398,7 @@ jobs:
 
       - name: Install Rust WASM reporting tools
         run: |
-          cargo install wasm-bindgen-cli --version 0.2.114 --locked
+          cargo install wasm-bindgen-cli --version 0.2.118 --locked
           cargo install twiggy --locked
 
       - name: Test the browser DataFusion engine size report contract
@@ -523,7 +523,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends brotli ripgrep
-          cargo install wasm-bindgen-cli --version 0.2.114 --locked
+          cargo install wasm-bindgen-cli --version 0.2.118 --locked
           npm install --global vercel@latest
 
       - name: Verify final stack, tags, DCO, and locked WASM closure

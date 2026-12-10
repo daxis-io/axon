@@ -106,6 +106,7 @@ where
                 meta: metadata,
                 range: 0..0,
                 attributes: Attributes::default(),
+                extensions: Default::default(),
             });
         }
 
@@ -143,6 +144,7 @@ where
             meta: metadata,
             range,
             attributes: Attributes::default(),
+            extensions: Default::default(),
         })
     }
 

@@ -137,6 +137,12 @@ export type BrowserHttpSnapshotDescriptor = {
   active_files: BrowserHttpFileDescriptor[];
 };
 
+export type BrowserDeltaTableDescriptor = {
+  table_uri: string;
+  snapshot_selection: 'latest' | { version: number };
+  public_storage?: { provider: 'gcs' | 's3'; table_uri: string; region?: string };
+};
+
 export type BrowserHttpParquetDatasetDescriptor = {
   table_uri: string;
   partition_column_types?: Partial<Record<string, PartitionColumnType>>;
@@ -768,7 +774,7 @@ export type BrowserWorkerOpenTableCommand = {
 export type BrowserWorkerOpenDeltaTableCommand = {
   request_id: string;
   name: string;
-  snapshot: BrowserHttpSnapshotDescriptor;
+  snapshot: BrowserHttpSnapshotDescriptor | BrowserDeltaTableDescriptor;
 };
 
 export type BrowserWorkerOpenParquetDatasetCommand = {
@@ -1282,7 +1288,7 @@ export type BrowserWorkerEventHandler = (event: BrowserWorkerEventEnvelope) => v
 export interface AxonBrowserClient {
   openDeltaTable(
     name: string,
-    snapshot: BrowserHttpSnapshotDescriptor,
+    snapshot: BrowserHttpSnapshotDescriptor | BrowserDeltaTableDescriptor,
     options?: AxonRequestOptions,
   ): Promise<BrowserWorkerOpenedEnvelope>;
   openDeltaLocation(
@@ -1471,7 +1477,7 @@ function bundleStatus(bundle: BrowserWorkerBundle): BrowserBundleStatus {
 export function openDeltaTableCommand(
   requestId: string,
   name: string,
-  snapshot: BrowserHttpSnapshotDescriptor,
+  snapshot: BrowserHttpSnapshotDescriptor | BrowserDeltaTableDescriptor,
 ): BrowserWorkerCommand {
   return {
     open_delta_table: {
@@ -4021,7 +4027,7 @@ class LazyAxonBrowserClient implements AxonBrowserClient {
 
   async openDeltaTable(
     name: string,
-    snapshot: BrowserHttpSnapshotDescriptor,
+    snapshot: BrowserHttpSnapshotDescriptor | BrowserDeltaTableDescriptor,
     options?: AxonRequestOptions,
   ): Promise<BrowserWorkerOpenedEnvelope> {
     return this.workerClient().openDeltaTable(name, snapshot, options);
@@ -4231,7 +4237,7 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
 
   async openDeltaTable(
     name: string,
-    snapshot: BrowserHttpSnapshotDescriptor,
+    snapshot: BrowserHttpSnapshotDescriptor | BrowserDeltaTableDescriptor,
     options: AxonRequestOptions = {},
   ): Promise<BrowserWorkerOpenedEnvelope> {
     const requestId = options.requestId ?? this.requestId();
@@ -4249,7 +4255,12 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
     }
     this.tables.set(name, {
       table_uri: snapshot.table_uri,
-      snapshot_version: snapshot.snapshot_version,
+      snapshot_version:
+        'snapshot_version' in snapshot
+          ? snapshot.snapshot_version
+          : typeof snapshot.snapshot_selection === 'object'
+            ? snapshot.snapshot_selection.version
+            : undefined,
     });
     return opened;
   }
