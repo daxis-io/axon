@@ -1,5 +1,27 @@
 use crate::{ops::CountingObjectStore, FrontDoorConfig};
 use std::sync::Arc;
+/// A reserved fixture is identified from the resolved catalog URI, never a request-supplied URI.
+pub(crate) fn is_fixture(uri: &str) -> bool {
+    axon_scan_task::location::TableRoot::parse(uri).is_ok_and(|root| {
+        root.object_prefix()
+            .starts_with(axon_object_commit::synthetic::NAMESPACE)
+    })
+}
+
+/// The tiny fixture groups two fixed-width keys and a count. Allow at most 10,000 groups
+/// and reserve 1 KiB per group against the tighter existing task byte ceiling.
+pub(crate) fn group_limit(uri: &str, defaults: &crate::PlanDefaults) -> u64 {
+    if !is_fixture(uri) {
+        return defaults.max_groups;
+    }
+    defaults.max_groups.min(10_000).min(
+        defaults
+            .leaf_max_buffered_bytes
+            .min(defaults.max_output_bytes)
+            / 1024,
+    )
+}
+
 /// Freeze a synthetic-only catalog after the hosted guard and before opening the listener.
 /// Planning, including Delta log listing and Parquet footers, then sees only verified bytes.
 pub async fn freeze(cfg: &mut FrontDoorConfig) -> Result<(), String> {
@@ -48,10 +70,46 @@ pub async fn freeze(cfg: &mut FrontDoorConfig) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
         }
     }
-    cfg.defaults.max_groups = 1_000_000;
     cfg.run.table_store = Arc::new(CountingObjectStore::new(
         Arc::new(frozen),
         cfg.table_ops.clone(),
     ));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::PlanDefaults;
+
+    #[test]
+    fn only_the_reserved_fixture_gets_the_task_group_cap() {
+        let uri = "r2://tables/synthetic-orders-v1/digest/snapshot/";
+        let defaults = PlanDefaults::default();
+        assert_eq!(group_limit(uri, &defaults), 10_000);
+        assert_eq!(
+            group_limit("r2://tables/ordinary/", &defaults),
+            defaults.max_groups
+        );
+        assert_eq!(
+            group_limit(
+                uri,
+                &PlanDefaults {
+                    max_output_bytes: 2048,
+                    ..defaults.clone()
+                }
+            ),
+            2
+        );
+        assert_eq!(
+            group_limit(
+                uri,
+                &PlanDefaults {
+                    max_groups: 3,
+                    ..defaults
+                }
+            ),
+            3
+        );
+    }
 }

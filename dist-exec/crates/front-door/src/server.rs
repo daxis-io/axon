@@ -399,6 +399,16 @@ impl FrontDoor {
         if deadline_at_ms <= now_ms() {
             return error(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", None);
         }
+        if self.synthetic_query(&query)
+            && (query.deadline_at_ms != Some(deadline_at_ms)
+                || query.budget.as_ref() != Some(&crate::budget::RequestBudgetV1::from(&limits)))
+        {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "synthetic_binding_mismatch",
+                None,
+            );
+        }
         let id = query.execution_id.clone();
         {
             let mut executions = self.executions.lock().unwrap_or_else(|e| e.into_inner());
@@ -458,6 +468,11 @@ impl FrontDoor {
                 )
             }
         }
+    }
+
+    fn synthetic_query(&self, query: &QueryRequestV1) -> bool {
+        matches!(&query.query, crate::api::QuerySpecV1::Aggregate(q) if self.config.catalog
+            .uri(&q.input.table).is_some_and(crate::synthetic::is_fixture))
     }
 
     async fn admit_and_run(
@@ -726,10 +741,18 @@ impl FrontDoor {
             let (status, value) = match outcome {
                 Ok((manifest, metrics)) => {
                     door.counters.published.fetch_add(1, Ordering::Relaxed);
+                    let synthetic = door.synthetic_query(&query);
                     let response = QueryResponseV1 {
                         execution_id: id.clone(),
                         state: "published".into(),
                         deadline_at_ms,
+                        applied_budget: synthetic.then(|| SpendGuardV1 {
+                            per_execution: limits,
+                            ..door.config.guard.clone()
+                        }),
+                        applied_stop_owner: synthetic
+                            .then(|| door.config.stop_owner.clone())
+                            .flatten(),
                         estimate,
                         manifest,
                         metrics,

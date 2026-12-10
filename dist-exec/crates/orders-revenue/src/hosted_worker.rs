@@ -4,6 +4,7 @@
 //! never from a query or the environment. Nothing is sent before the profile, the credentials
 //! and (for a non-loopback profile) the hosted guard all pass.
 use super::*;
+use axon_front_door::budget::SpendGuardV1;
 use axon_front_door::hosted::{check_hosted, HostedGuardInput, HostedTarget};
 
 pub(super) const PROFILE_TAG: &str = "orders_revenue_v1/hosted-worker/1";
@@ -38,6 +39,7 @@ pub(super) struct Profile {
     pub bucket_allowlist: Vec<String>,
     pub spend_cap_usd: f64,
     pub stop_owner: String,
+    pub budget: SpendGuardV1,
     pub fixtures: BTreeMap<String, SealedFixture>,
 }
 
@@ -131,6 +133,21 @@ impl Profile {
             || !(1..=24).contains(&self.cleanup_ttl_hours)
             || !(1..=u64::from(self.cleanup_ttl_hours) * 3_600_000)
                 .contains(&self.expires_at_ms.saturating_sub(now_ms()))
+            || !(1..=8 << 20).contains(&self.budget.per_execution.max_scan_bytes)
+            || !(1..=128).contains(&self.budget.per_execution.max_tasks)
+            || self.budget.per_execution.max_parts == 0
+            || self.budget.per_execution.max_object_ops == 0
+            || self.budget.per_execution.max_retries != 0
+            || self.budget.per_execution.max_cpu_seconds <= 0.0
+            || self.budget.per_execution.max_wall_seconds < 0.001
+            || self.budget.per_execution.max_usd <= 0.0
+            || self.budget.version != 1
+            || self.budget.global.window_ms == 0
+            || self.budget.global.max_executions == 0
+            || self.budget.global.max_scan_bytes == 0
+            || self.budget.global.max_usd <= 0.0
+            || self.budget.global.max_usd > self.spend_cap_usd
+            || self.budget.per_execution.max_usd > self.budget.global.max_usd
             || self.coordinator_secret.len() < 32
             || [
                 &self.exchange_read_key,
@@ -179,7 +196,14 @@ fn r2_account(endpoint: &str) -> Option<String> {
 impl HostedWorker {
     pub fn load(path: &str, expected_sha: &str, allow_hosted: bool) -> Result<Self> {
         let meta = std::fs::symlink_metadata(path)?;
-        if !local_worker::private_file(&meta) || meta.len() > 65536 {
+        #[cfg(unix)]
+        let exact_mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o7777 == 0o600
+        };
+        #[cfg(not(unix))]
+        let exact_mode = false;
+        if !local_worker::private_file(&meta) || !exact_mode || meta.len() > 65536 {
             return Err("expected a private hosted profile".into());
         }
         let mut bytes = Vec::new();
@@ -231,7 +255,7 @@ impl HostedWorker {
         invocation: &str,
     ) -> Result<String> {
         let fixture = self.profile.fixtures.get(snapshot).ok_or(MISMATCH)?;
-        local_worker::bound_execution_id(
+        let input_id = local_worker::bound_execution_id(
             req,
             snapshot,
             invocation,
@@ -240,7 +264,31 @@ impl HostedWorker {
                 &fixture.active_snapshot_sha256,
                 &fixture.manifest_sha256,
             ),
-        )
+        )?;
+        let caller = req
+            .caller_scope_sha256
+            .as_deref()
+            .filter(|caller| axon_object_commit::synthetic::digest(caller))
+            .ok_or(MISMATCH)?;
+        let deadline = self.deadline(req)?;
+        Ok(sha256_hex(&serde_json::to_vec(&(
+            "synthetic-orders-v1",
+            input_id,
+            caller,
+            deadline,
+            &self.profile_sha256,
+        ))?))
+    }
+
+    pub fn deadline(&self, req: &OrdersRevenueV1) -> Result<u64> {
+        let deadline = req
+            .deadline_at_ms
+            .ok_or(MISMATCH)?
+            .min(self.profile.expires_at_ms);
+        if deadline <= now_ms() {
+            return Err(Refusal("DEADLINE_EXCEEDED").into());
+        }
+        Ok(deadline)
     }
 
     /// The exchange and control stores, read-only credentials, classified as the profile is.
@@ -282,9 +330,44 @@ mod tests {
             "coordinator_secret":"x".repeat(32),"exchange_read_key":"exchange-r","exchange_read_secret":"test",
             "control_read_key":"control-r","control_read_secret":"test","cleanup_ttl_hours":1,"expires_at_ms":now_ms()+60_000,
             "safeguards_revision":"9a55ba5e8723fff2979837a4a79af7c3a3404362","bucket_allowlist":["tables","exchange","control"],
-            "spend_cap_usd":1,"stop_owner":"test owner","fixtures":{snapshot.clone():{
+            "spend_cap_usd":1,"stop_owner":"test owner",
+            "budget":{"version":1,"per_execution":{
+                "max_scan_bytes":8388608,"max_tasks":128,"max_parts":128,"max_object_ops":2048,"max_retries":0,
+                "max_cpu_seconds":10.0,"max_wall_seconds":10.0,"max_usd":0.01},
+                "global":{"window_ms":86400000,"max_usd":1,"max_scan_bytes":100000000,"max_executions":100}},"fixtures":{snapshot.clone():{
                 "delta_version":0,"active_snapshot_sha256":"d".repeat(64),"manifest_sha256":manifest,
                 "table_uri":format!("r2://tables/synthetic-orders-v1/{manifest}/{snapshot}/")}}})
+    }
+
+    #[test]
+    fn synthetic_id_requires_and_binds_scope_deadline_and_profile() {
+        let p: Profile = serde_json::from_value(profile()).unwrap();
+        let mut route = HostedWorker {
+            profile: p,
+            profile_sha256: "e".repeat(64),
+            reach: Reach::Hosted,
+        };
+        let mut req: OrdersRevenueV1 = serde_json::from_value(json!({
+            "contract":"orders_revenue_v1","delta_directory":"/tmp","delta_version":0,
+            "active_snapshot_sha256":"d".repeat(64),"manifest_sha256":"b".repeat(64),
+            "start_date":"2026-01-01","end_date":"2026-02-01","status":"paid","deadline_ms":10000,
+        }))
+        .unwrap();
+        let snapshot = "a".repeat(64);
+        assert!(route.execution_id(&req, &snapshot, "inv").is_err());
+        req.caller_scope_sha256 = Some("f".repeat(64));
+        assert!(route.execution_id(&req, &snapshot, "inv").is_err());
+        let deadline = now_ms() + 10_000;
+        req.deadline_at_ms = Some(deadline);
+        let id = route.execution_id(&req, &snapshot, "inv").unwrap();
+        req.deadline_at_ms = Some(deadline - 1);
+        assert_ne!(route.execution_id(&req, &snapshot, "inv").unwrap(), id);
+        req.deadline_at_ms = Some(deadline);
+        req.caller_scope_sha256 = Some("1".repeat(64));
+        assert_ne!(route.execution_id(&req, &snapshot, "inv").unwrap(), id);
+        req.caller_scope_sha256 = Some("f".repeat(64));
+        route.profile_sha256 = "a".repeat(64);
+        assert_ne!(route.execution_id(&req, &snapshot, "inv").unwrap(), id);
     }
 
     #[test]

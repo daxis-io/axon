@@ -11,7 +11,7 @@ mod worker_impl {
         SECRET_HEADER,
     };
     use super::r2_store::R2CommitStore;
-    use axon_object_commit::{CountingStore, OpCounts};
+    use axon_object_commit::{synthetic, CountingStore, OpCounts};
     use axon_scan_leaf::{
         Bytes, Clock, ExportOptions, IoError, RangeFuture, RangeReader, TaskRejected,
         TaskRejectedV3,
@@ -58,72 +58,57 @@ mod worker_impl {
     thread_local! { static COUNTERS: Rc<Counters> = Rc::new(Counters::default()); }
     struct R2Reader {
         bucket: Bucket,
-        verified: std::cell::RefCell<Option<(String, Bytes)>>,
+        verified: synthetic::VerifiedObjects,
         prefix: Prefix,
         counts: Arc<OpCounts>,
     }
     impl R2Reader {
         async fn bounded_object(
             &self,
-            key: &str,
+            key: String,
             limit: usize,
-        ) -> std::result::Result<Vec<u8>, IoError> {
+        ) -> std::result::Result<Vec<u8>, String> {
+            self.counts.note_get(0);
             let object = self
                 .bucket
-                .get(key)
+                .get(&key)
                 .execute()
                 .await
-                .map_err(|e| IoError::new(e.to_string()))?
-                .ok_or_else(|| IoError::new("missing synthetic object"))?;
+                .map_err(|e| e.to_string())?
+                .ok_or("missing synthetic object")?;
             if object.size() > limit as u64 {
-                return Err(IoError::new("synthetic object too large"));
+                return Err("synthetic object too large".into());
             }
-            let bytes = object
+            let mut stream = object
                 .body()
-                .ok_or_else(|| IoError::new("missing synthetic body"))?
-                .bytes()
-                .await
-                .map_err(|e| IoError::new(e.to_string()))?;
-            self.counts.note_get(bytes.len() as u64);
+                .ok_or("missing synthetic body")?
+                .stream()
+                .map_err(|e| e.to_string())?;
+            let mut bytes = Vec::with_capacity(limit);
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| e.to_string())?;
+                self.counts.note_read_bytes(chunk.len() as u64);
+                if chunk.len() > limit - bytes.len() {
+                    return Err("synthetic object too large".into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
             Ok(bytes)
         }
     }
+
     impl RangeReader for R2Reader {
         fn get_range<'a>(&'a self, location: &'a str, range: Range<u64>) -> RangeFuture<'a> {
             Box::pin(async move {
                 let key = self.prefix.key(location).map_err(|e| {
                     IoError::new(format!("location refused by TABLE_URI_PREFIX: {e}"))
                 })?;
-                use axon_object_commit::synthetic::{entries, split, MANIFEST, MAX_MANIFEST};
-                if let Some((digest, _, path)) = split(&key).map_err(IoError::new)? {
-                    let cached = self
+                if key.starts_with(synthetic::NAMESPACE) {
+                    return self
                         .verified
-                        .borrow()
-                        .as_ref()
-                        .filter(|(name, _)| name == &key)
-                        .map(|(_, bytes)| bytes.clone());
-                    let bytes = if let Some(bytes) = cached {
-                        bytes
-                    } else {
-                        let prefix = &key[..key.len() - path.len()];
-                        let manifest = self
-                            .bounded_object(&format!("{prefix}{MANIFEST}"), MAX_MANIFEST)
-                            .await?;
-                        let entry = entries(&manifest, digest)
-                            .map_err(IoError::new)?
-                            .into_iter()
-                            .find(|e| e.path == path)
-                            .ok_or_else(|| IoError::new("unlisted synthetic object"))?;
-                        let bytes = self.bounded_object(&key, entry.byte_size).await?;
-                        entry.verify(&bytes).map_err(IoError::new)?;
-                        let bytes = Bytes::from(bytes);
-                        self.verified.replace(Some((key.clone(), bytes.clone())));
-                        bytes
-                    };
-                    if range.start >= range.end || range.end > bytes.len() as u64 {
-                        return Err(IoError::new("invalid synthetic range"));
-                    }
-                    return Ok(bytes.slice(range.start as usize..range.end as usize));
+                        .range(&key, range, |key, limit| self.bounded_object(key, limit))
+                        .await
+                        .map_err(IoError::new);
                 }
                 let length = range
                     .end

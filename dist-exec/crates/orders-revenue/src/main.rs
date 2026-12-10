@@ -58,6 +58,10 @@ struct OrdersRevenueV1 {
     end_date: String,
     status: String,
     deadline_ms: u64,
+    #[serde(default)]
+    deadline_at_ms: Option<u64>,
+    #[serde(default)]
+    caller_scope_sha256: Option<String>,
 }
 
 fn date32(text: &str) -> Result<i32> {
@@ -236,6 +240,7 @@ async fn freeze(
 fn front_door_refusal(code: &str, detail: Option<&Value>) -> Option<Refusal> {
     match (code, detail.and_then(|v| v["kind"].as_str())) {
         ("deadline_exceeded", _) => Some(Refusal("DEADLINE_EXCEEDED")),
+        ("synthetic_binding_mismatch", _) => Some(MISMATCH),
         ("budget_exceeded" | "global_budget_exhausted", _) => Some(Refusal("LIMIT_EXCEEDED")),
         ("task_failed", Some("UnsupportedFeature")) => Some(Refusal("UNSUPPORTED_ENFORCEMENT")),
         ("task_failed", Some("ArithmeticOverflow")) => Some(TOO_LARGE),
@@ -381,20 +386,24 @@ async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -
         op,
         value,
     };
+    let deadline_at_ms = hosted.as_ref().map(|r| r.deadline(&req)).transpose()?;
     let query = axon_front_door::QueryRequestV1 {
         execution_id: execution_id.clone(),
-        deadline_ms: remaining,
-        deadline_at_ms: hosted.as_ref().map(|r| {
-            now_ms()
-                .saturating_add(remaining)
-                .min(r.profile.expires_at_ms)
-        }),
-        budget: Some(RequestBudgetV1 {
-            max_scan_bytes: Some(8 << 20),
-            max_tasks: Some(128),
-            max_retries: Some(0),
-            ..Default::default()
-        }),
+        deadline_ms: if hosted.is_some() {
+            req.deadline_ms
+        } else {
+            remaining
+        },
+        deadline_at_ms,
+        budget: Some(hosted.as_ref().map_or_else(
+            || RequestBudgetV1 {
+                max_scan_bytes: Some(8 << 20),
+                max_tasks: Some(128),
+                max_retries: Some(0),
+                ..Default::default()
+            },
+            |r| RequestBudgetV1::from(&r.profile.budget.per_execution),
+        )),
         query: QuerySpecV1::Aggregate(AggregateQueryV1 {
             input: InputV1 {
                 table: table.clone(),
@@ -433,6 +442,10 @@ async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -
     if let Some(route) = &hosted {
         post = post
             .header("x-axon-synthetic-profile", &route.profile_sha256)
+            .header(
+                "x-axon-synthetic-expiry",
+                route.profile.expires_at_ms.to_string(),
+            )
             .header("x-axon-spend-cap", route.profile.spend_cap_usd.to_string())
             .header("x-axon-stop-owner", &route.profile.stop_owner);
     }
@@ -456,6 +469,11 @@ async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -
     if answer.execution_id != execution_id
         || answer.state != "published"
         || answer.estimate.snapshot_versions != [req.delta_version]
+        || hosted.as_ref().is_some_and(|r| {
+            answer.applied_budget.as_ref() != Some(&r.profile.budget)
+                || answer.applied_stop_owner.as_deref() != Some(r.profile.stop_owner.as_str())
+                || Some(answer.deadline_at_ms) != deadline_at_ms
+        })
     {
         return Err(MISMATCH.into());
     }
@@ -498,11 +516,20 @@ async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -
                 hosted_worker::Reach::LoopbackDryRun => "loopback_dry_run",
             },
             "profile_sha256": route.profile_sha256,
+            "caller_scope_sha256": req.caller_scope_sha256,
+            "deadline_at_ms": answer.deadline_at_ms,
+            "profile_expires_at_ms": route.profile.expires_at_ms,
+            "stop_owner": answer.applied_stop_owner,
+            "applied_budget": answer.applied_budget,
             "manifest_sha256": route.profile.fixtures[&table].manifest_sha256,
         });
     }
+    let rows = daily(&batch)?;
+    if deadline_at_ms.is_some_and(|deadline| deadline <= now_ms()) {
+        return Err(Refusal("DEADLINE_EXCEEDED").into());
+    }
     Ok(
-        json!({"contract":req.contract,"rows":daily(&batch)?,"delta_version":req.delta_version,
+        json!({"contract":req.contract,"rows":rows,"delta_version":req.delta_version,
               "resolved_source":resolved_source,"execution_config":config}),
     )
 }
@@ -680,6 +707,8 @@ mod tests {
             start_date: "2026-01-01".into(),
             end_date: "2026-02-01".into(),
             status: "paid".into(),
+            deadline_at_ms: None,
+            caller_scope_sha256: None,
             deadline_ms: 10000,
         };
         (root, req)

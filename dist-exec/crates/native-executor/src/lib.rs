@@ -915,6 +915,43 @@ mod tests {
     use super::*;
     use axon_object_commit::{ManualClock, MemoryCommitStore};
 
+    #[tokio::test]
+    async fn reserved_namespace_refuses_before_any_metered_read() {
+        use object_store::{memory::InMemory, ObjectStoreExt};
+        let prefix = "r2://tables/";
+        let store = Arc::new(InMemory::new());
+        for (key, bytes) in [
+            (
+                "synthetic-orders-v1/orders.parquet",
+                Bytes::from_static(b"refuse"),
+            ),
+            ("orders.parquet", Bytes::from_static(b"okay")),
+        ] {
+            store.put(&key.into(), bytes.into()).await.unwrap();
+        }
+        let counts = OpCounts::default();
+        let reader = ScopedReader {
+            reader: &ObjectStoreRangeReader::new(store, prefix),
+            root: TableRoot::parse(prefix).unwrap(),
+            counts: &counts,
+        };
+        let denied = reader
+            .get_range(&format!("{prefix}synthetic-orders-v1/orders.parquet"), 0..4)
+            .await;
+        assert!(denied.unwrap_err().to_string().contains("verified R2 leaf"));
+        assert_eq!(counts.snapshot().get, 0);
+        assert_eq!(counts.snapshot().bytes_read, 0);
+        assert_eq!(
+            &reader
+                .get_range(&format!("{prefix}orders.parquet"), 0..4)
+                .await
+                .unwrap()[..],
+            b"okay"
+        );
+        assert_eq!(counts.snapshot().get, 1);
+        assert_eq!(counts.snapshot().bytes_read, 4);
+    }
+
     fn config_with_output() -> (Config, Arc<MemoryCommitStore>, OutputRootV3) {
         let store = Arc::new(MemoryCommitStore::new(Arc::new(ManualClock::new(1))));
         let root = OutputRootV3::parse("s3://exports/out/").unwrap();

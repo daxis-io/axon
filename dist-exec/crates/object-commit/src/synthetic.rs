@@ -1,6 +1,9 @@
 //! Owner-manifest-bound input for the small synthetic revenue qualification.
 use crate::checksum::sha256_hex;
+use bytes::Bytes;
+use futures::lock::Mutex;
 use serde::Deserialize;
+use std::{collections::BTreeMap, future::Future, ops::Range};
 
 pub const NAMESPACE: &str = "synthetic-orders-v1/";
 pub const MANIFEST: &str = "_fixture.json";
@@ -79,6 +82,60 @@ impl Entry {
     }
 }
 
+/// One authenticated manifest and at most MAX_BYTES of object bodies per task.
+#[derive(Default)]
+pub struct VerifiedObjects(Mutex<Option<VerifiedFixture>>);
+
+struct VerifiedFixture {
+    prefix: String,
+    entries: Vec<Entry>,
+    objects: BTreeMap<String, Bytes>,
+}
+
+impl VerifiedObjects {
+    /// Serialize misses so parallel ranges cannot fetch the same object twice.
+    pub async fn range<F, Fut>(
+        &self,
+        key: &str,
+        range: Range<u64>,
+        fetch: F,
+    ) -> Result<Bytes, String>
+    where
+        F: Fn(String, usize) -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, String>>,
+    {
+        let (pin, _, path) = split(key)?.ok_or("not a synthetic object")?;
+        let prefix = &key[..key.len() - path.len()];
+        let mut slot = self.0.lock().await;
+        if slot.is_none() {
+            let raw = fetch(format!("{prefix}{MANIFEST}"), MAX_MANIFEST).await?;
+            *slot = Some(VerifiedFixture {
+                prefix: prefix.into(),
+                entries: entries(&raw, pin)?,
+                objects: BTreeMap::new(),
+            });
+        }
+        let fixture = slot.as_mut().expect("initialized");
+        if fixture.prefix != prefix {
+            return Err("mixed synthetic task roots".into());
+        }
+        let entry = fixture
+            .entries
+            .iter()
+            .find(|e| e.path == path)
+            .ok_or("unlisted synthetic object")?;
+        if range.start >= range.end || range.end > entry.byte_size as u64 {
+            return Err("invalid synthetic range".into());
+        }
+        if !fixture.objects.contains_key(path) {
+            let raw = fetch(key.into(), entry.byte_size).await?;
+            entry.verify(&raw)?;
+            fixture.objects.insert(path.into(), Bytes::from(raw));
+        }
+        Ok(fixture.objects[path].slice(range.start as usize..range.end as usize))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -100,6 +157,59 @@ mod tests {
                 serde_json::to_vec(&serde_json::json!([{"byte_size":1,"path":path,"sha256":pin}]))
                     .unwrap();
             assert!(entries(&raw, &sha256_hex(&raw)).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn interleaved_ranges_meter_only_actual_fetches_and_reject_oversized_manifest() {
+        use crate::OpCounts;
+        use std::cell::RefCell;
+        let manifest = |size: usize| {
+            serde_json::to_vec(&serde_json::json!([
+                {"byte_size":size,"path":"a.parquet","sha256":sha256_hex(b"ab")},
+                {"byte_size":3,"path":"b.parquet","sha256":sha256_hex(b"cde")}
+            ]))
+            .unwrap()
+        };
+        for (raw, allowed) in [(manifest(2), true), (manifest(MAX_BYTES - 2), false)] {
+            let prefix = format!("{NAMESPACE}{}/{}/", sha256_hex(&raw), "0".repeat(64));
+            let counts = OpCounts::default();
+            let fetched = RefCell::new(Vec::new());
+            let get = |key: String, _: usize| {
+                let (raw, fetched, counts) = (&raw, &fetched, &counts);
+                async move {
+                    counts
+                        .count_range_get(async {
+                            let path = key.rsplit('/').next().unwrap();
+                            fetched.borrow_mut().push(path.to_string());
+                            Ok(match path {
+                                MANIFEST => raw.clone(),
+                                "a.parquet" => b"ab".to_vec(),
+                                "b.parquet" => b"cde".to_vec(),
+                                _ => panic!("unexpected GET"),
+                            })
+                        })
+                        .await
+                }
+            };
+            let cache = VerifiedObjects::default();
+            let a = format!("{prefix}a.parquet");
+            let b = format!("{prefix}b.parquet");
+            let first = cache.range(&a, 0..1, get).await;
+            if allowed {
+                assert_eq!(&first.unwrap()[..], b"a");
+                assert_eq!(&cache.range(&b, 0..3, get).await.unwrap()[..], b"cde");
+                assert_eq!(&cache.range(&a, 1..2, get).await.unwrap()[..], b"b");
+                assert_eq!(*fetched.borrow(), [MANIFEST, "a.parquet", "b.parquet"]);
+            } else {
+                assert!(first.is_err());
+                assert_eq!(*fetched.borrow(), [MANIFEST]);
+            }
+            assert_eq!(counts.snapshot().get, if allowed { 3 } else { 1 });
+            assert_eq!(
+                counts.snapshot().bytes_read,
+                raw.len() as u64 + if allowed { 5 } else { 0 }
+            );
         }
     }
 }
