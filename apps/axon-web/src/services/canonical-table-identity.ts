@@ -38,7 +38,36 @@ export type PublicObjectStorageCanonicalTableInput =
   | (PublicObjectStorageCanonicalTableBase &
       Readonly<{ provider: 'r2'; endpoint: string; region?: never }>);
 
+export type BrokeredTableIdentity = {
+  kind: 'brokered_delta';
+  fullName: string;
+  tableName: string;
+  tableId: string;
+};
+
+export function brokeredCanonicalTable(source: BrokeredTableIdentity): TableNode {
+  const names = source.fullName.split('.');
+  if (
+    names.length !== 3 ||
+    !names.every((n) => /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(n)) ||
+    names[2] !== source.tableName ||
+    !/^[\w.-]+$/.test(source.tableId)
+  )
+    throw new Error('Invalid brokered table identity.');
+  return create(TableNodeSchema, {
+    name: source.tableName,
+    tableType: TableType.TABLE,
+    resource: {
+      kind: ResourceKind.TABLE,
+      providerNamespace: 'axon.brokered-delta/v1',
+      connectionId: 'axon-connection://brokered-delta/' + names[0],
+      identity: { case: 'providerObjectId', value: source.tableId },
+    },
+  });
+}
+
 export type CanonicalQueryTableSource =
+  | BrokeredTableIdentity
   | Readonly<{
       kind: 'local_delta';
       localRegistryId: string;
@@ -135,6 +164,7 @@ export function createSampleFixtureCanonicalTable(tableName: string): TableNode 
 }
 
 export function canonicalTableForQuerySource(source: CanonicalQueryTableSource): TableNode {
+  if (source.kind === 'brokered_delta') return brokeredCanonicalTable(source);
   if (source.kind === 'local_delta') {
     return createLocalDeltaCanonicalTable({
       registryId: source.localRegistryId,

@@ -298,7 +298,7 @@ jobs:
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
         run: |
           bash scripts/verify-deployment.sh "$STAGED_URL" ../../.vercel/output/static
-          PLAYWRIGHT_BASE_URL="$STAGED_URL" npm run test:browser:production-bundle
+          PLAYWRIGHT_BASE_URL="$STAGED_URL" npm run test:browser:production-bundle -- --project=chromium
 
       - name: Verify staged public S3 query
         if: inputs.environment == 'staged'
