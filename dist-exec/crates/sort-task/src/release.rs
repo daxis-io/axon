@@ -14,14 +14,14 @@
 //!   (typed, before any receipt).
 //! - **Not released** by the deadline ([`Release::TimedOut`]): nothing is removed (an open spill
 //!   file would keep its disk after its name is gone) and the invocation fails typed. The
-//!   directory stays locked and owned by a drainer thread until DataFusion lets go, then is
+//!   directory stays locked and owned by the shared drainer until DataFusion lets go, then is
 //!   removed; a removal that fails leaves it, unlocked and still marked, to a reclaimer.
 //!
 //! An invocation cancelled before its directory is settled hands it to the drainer the same way.
 use std::any::Any;
 use std::path::PathBuf;
 use std::sync::atomic::{fence, AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{mpsc, Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use axon_scan_leaf::Clock;
@@ -51,6 +51,56 @@ fn holders(disks: &[Arc<DiskManager>]) -> usize {
         .iter()
         .map(|disk| Arc::strong_count(disk).saturating_sub(1))
         .sum()
+}
+
+struct Deferred {
+    dir: ScratchDir,
+    disks: Vec<Arc<DiskManager>>,
+    probe: Option<SpillProbe>,
+}
+
+impl Deferred {
+    fn settle(self) {
+        fence(Ordering::Acquire);
+        drop(self.disks);
+        if let Some(probe) = &self.probe {
+            probe.removing();
+        }
+        let _ = self.dir.close();
+    }
+}
+
+static DRAINER: OnceLock<Option<mpsc::Sender<Deferred>>> = OnceLock::new();
+
+fn drain_pending(receiver: mpsc::Receiver<Deferred>) {
+    let mut pending: Vec<Deferred> = Vec::new();
+    loop {
+        if pending.is_empty() {
+            match receiver.recv() {
+                Ok(next) => pending.push(next),
+                Err(_) => return,
+            }
+        } else {
+            match receiver.recv_timeout(DRAIN_POLL) {
+                Ok(next) => pending.push(next),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    // The process-wide sender normally outlives the drainer.
+                    std::mem::forget(pending);
+                    return;
+                }
+            }
+        }
+        pending.extend(receiver.try_iter().take(63));
+        let mut i = 0;
+        while i < pending.len() {
+            if holders(&pending[i].disks) == 0 {
+                pending.swap_remove(i).settle();
+            } else {
+                i += 1;
+            }
+        }
+    }
 }
 
 /// Waits until nothing of DataFusion's holds `disks`, or the task's deadline.
@@ -156,45 +206,38 @@ impl Cleanup {
     }
 
     /// Keeps the directory locked until nothing of DataFusion's holds it, then removes it (at
-    /// once when nothing does; else on a drainer thread). A removal that fails leaves the
+    /// once when nothing does; otherwise on the shared drainer). A removal that fails leaves the
     /// directory, unlocked and still marked, to a reclaimer.
     fn drain(&mut self) {
         let Some(dir) = self.dir.take() else {
             return;
         };
-        let disks = std::mem::take(&mut self.disks);
-        let probe = self.probe.clone();
-        let settle = move |dir: ScratchDir, disks: Vec<Arc<DiskManager>>| {
-            while holders(&disks) > 0 {
-                std::thread::sleep(DRAIN_POLL);
-            }
-            fence(Ordering::Acquire);
-            drop(disks);
-            if let Some(probe) = &probe {
-                probe.removing();
-            }
-            let _ = dir.close();
+        let deferred = Deferred {
+            dir,
+            disks: std::mem::take(&mut self.disks),
+            probe: self.probe.clone(),
         };
-        if holders(&disks) == 0 {
-            settle(dir, disks);
+        if holders(&deferred.disks) == 0 {
+            deferred.settle();
             return;
         }
-        let slot = Arc::new(Mutex::new(Some((dir, disks))));
-        let theirs = Arc::clone(&slot);
-        let spawned = std::thread::Builder::new()
-            .name("axon-scratch-drain".into())
-            .spawn(move || {
-                let taken = theirs.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some((dir, disks)) = taken {
-                    settle(dir, disks);
+        let sender = DRAINER.get_or_init(|| {
+            let (sender, receiver) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("axon-scratch-drain".into())
+                .spawn(move || drain_pending(receiver))
+                .ok()
+                .map(|_| sender)
+        });
+        // If the drainer is unavailable, retain the lock for the process's lifetime.
+        // The startup sweep can reclaim the directory after restarting.
+        match sender {
+            Some(sender) => {
+                if let Err(mpsc::SendError(unsent)) = sender.send(deferred) {
+                    std::mem::forget(unsent);
                 }
-            });
-        if spawned.is_err() {
-            // No thread to wait on: the directory stays locked (and nothing DataFusion holds is
-            // removed) for the process's lifetime; the startup sweep reclaims it.
-            if let Some(kept) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() {
-                std::mem::forget(kept);
             }
+            None => std::mem::forget(deferred),
         }
     }
 }
@@ -352,5 +395,43 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_held_directory_does_not_block_other_deferred_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let defer = |task_id: &str| {
+            let identity = TaskIdentityV3 {
+                execution_id: "e".into(),
+                plan_digest: "0".repeat(64),
+                stage_id: "sort".into(),
+                task_id: task_id.into(),
+                fence: 1,
+                invocation_id: "i".into(),
+            };
+            let dir = crate::scratch::create(root.path(), &identity).unwrap().dir;
+            let path = dir.path().to_owned();
+            let holder = Arc::new(DiskManagerBuilder::default().build().unwrap());
+            let mut cleanup = Cleanup::new(dir, None);
+            cleanup.track(&holder);
+            drop(cleanup);
+            (path, holder)
+        };
+        let (held_path, held) = defer("held");
+        let (released_path, released) = defer("released");
+        drop(released);
+        let wait_removed = |path: PathBuf| async move {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while path.exists() {
+                    tokio::time::sleep(DRAIN_POLL).await;
+                }
+            })
+            .await
+            .unwrap();
+        };
+        wait_removed(released_path).await;
+        assert!(held_path.exists());
+        drop(held);
+        wait_removed(held_path).await;
     }
 }
