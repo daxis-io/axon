@@ -105,6 +105,13 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    partition columns of the read schema whose raw value kernel's `parse_scalar` reads as NaN or
    ±infinity (omitted when empty, so other tasks are unchanged). A residual filter with a NaN or
    infinite literal is `PlanError::UnsupportedFeature`.
+
+   Mixed or unknown worker pools use legacy wire compatibility by default. Plans that require
+   wide decimal expression literals or `non_finite_partitions` fail before footer reads and no
+   task is dispatched. Enable `ScanCoordinator::with_extended_leaf_json()` only for a pool in
+   which every eligible native and Worker leaf has the new decoder. Ordinary payloads keep
+   the same wire bytes. The in-process differential tests opt in because their leaf and
+   coordinator come from the same build.
 6. Files sorted by URL, row groups in file order, are packed until the next row group would push
    a task past `target_task_bytes`. A row group whose projected uncompressed bytes exceed
    `limits.max_buffered_bytes` is isolated in a `Placement::Native` task.

@@ -337,6 +337,7 @@ pub struct ScanCoordinator {
     store: Arc<dyn ObjectStore>,
     footer_prefetch_bytes: u64,
     footer_concurrency: usize,
+    extended_leaf_json: bool,
 }
 
 impl std::fmt::Debug for ScanCoordinator {
@@ -345,6 +346,7 @@ impl std::fmt::Debug for ScanCoordinator {
             .field("table_uri", &self.table_uri)
             .field("footer_prefetch_bytes", &self.footer_prefetch_bytes)
             .field("footer_concurrency", &self.footer_concurrency)
+            .field("extended_leaf_json", &self.extended_leaf_json)
             .finish_non_exhaustive()
     }
 }
@@ -378,6 +380,7 @@ impl ScanCoordinator {
             store,
             footer_prefetch_bytes: DEFAULT_FOOTER_PREFETCH_BYTES,
             footer_concurrency: DEFAULT_FOOTER_CONCURRENCY,
+            extended_leaf_json: false,
         }
     }
 
@@ -390,6 +393,16 @@ impl ScanCoordinator {
     /// Number of footers read concurrently (at least 1).
     pub fn with_footer_concurrency(mut self, concurrency: usize) -> Self {
         self.footer_concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Enable the extended kernel JSON wire format only when every eligible leaf decodes it.
+    ///
+    /// Leave this disabled for mixed or unknown leaf versions. Existing representable requests
+    /// have the same task bytes either way. A request requiring the extension fails at planning
+    /// when disabled instead of reaching a worker that cannot decode it.
+    pub fn with_extended_leaf_json(mut self) -> Self {
+        self.extended_leaf_json = true;
         self
     }
 
@@ -411,6 +424,14 @@ impl ScanCoordinator {
         })
         .await
         .map_err(|e| PlanError::Internal(format!("snapshot resolution task failed: {e}")))??;
+
+        if !self.extended_leaf_json {
+            require_legacy_leaf_wire(
+                resolved.physical_predicate.as_ref(),
+                resolved.residual_filter.as_ref(),
+                &resolved.files,
+            )?;
+        }
 
         let projected = Arc::new(resolved.projected.clone());
         let local_root = resolved.local_root.as_deref();
@@ -520,6 +541,43 @@ struct Resolved {
     local_keys: Vec<Vec<(String, String)>>,
     /// The canonical directory of a local (`file:///`) root; `None` for object stores.
     local_root: Option<std::path::PathBuf>,
+}
+
+/// Prevent a newer coordinator from sending unsupported fields or literal shapes to old leaves.
+fn require_legacy_leaf_wire(
+    physical_predicate: Option<&Value>,
+    residual_filter: Option<&Value>,
+    files: &[(LogFile, Path)],
+) -> Result<(), PlanError> {
+    use axon_scan_task::kernel_json::has_wide_bits;
+
+    let extension = if physical_predicate
+        .into_iter()
+        .chain(residual_filter)
+        .any(has_wide_bits)
+    {
+        Some("a predicate contains a wide decimal literal".to_string())
+    } else {
+        files.iter().find_map(|(file, _)| {
+            if !file.non_finite_partitions.is_empty() {
+                Some(format!("{} has non-finite partition literals", file.path))
+            } else if file.transform.as_ref().is_some_and(has_wide_bits) {
+                Some(format!(
+                    "{} has a wide decimal literal in its transform",
+                    file.path
+                ))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(reason) = extension {
+        return Err(PlanError::UnsupportedFeature {
+            feature: "extended_leaf_json".into(),
+            reason: format!("{reason}; the target leaf pool must support extended kernel JSON"),
+        });
+    }
+    Ok(())
 }
 
 /// Kernel JSON for a task field, with decimals wider than 64 bits carried as digit strings
@@ -1311,6 +1369,29 @@ mod tests {
             size_in_bytes: 40,
             cardinality: 1,
         }
+    }
+
+    #[test]
+    fn legacy_leaf_wire_admits_ordinary_payloads_only() {
+        let small = serde_json::json!({"Decimal": {"bits": 42}});
+        let wide = serde_json::json!({"Decimal": {"bits": "12345678901234567890123456789"}});
+        let file = log_file(
+            uuid_dv("vBn[lx{q8@P<9BNH/isA"),
+            uuid_dv("vBn[lx{q8@P<9BNH/isA"),
+        );
+        let mut files = [(file, Path::from("f.parquet"))];
+        assert!(require_legacy_leaf_wire(Some(&small), Some(&small), &files).is_ok());
+        for predicates in [(Some(&wide), None), (None, Some(&wide))] {
+            assert!(matches!(
+                require_legacy_leaf_wire(predicates.0, predicates.1, &files),
+                Err(PlanError::UnsupportedFeature { feature, .. }) if feature == "extended_leaf_json"
+            ));
+        }
+        files[0].0.transform = Some(wide);
+        assert!(require_legacy_leaf_wire(None, None, &files).is_err());
+        files[0].0.transform = None;
+        files[0].0.non_finite_partitions.push("part".into());
+        assert!(require_legacy_leaf_wire(None, None, &files).is_err());
     }
 
     /// Kernel's `absolute_path` must name the location Axon resolves for the same descriptor.

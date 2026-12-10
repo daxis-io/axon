@@ -313,6 +313,14 @@ async fn partition_values_of_every_primitive_type_match_kernel() {
                 format!("col-{name}-phys")
             }
         };
+        let legacy = axon_scan_coordinator::ScanCoordinator::try_new(dir.to_str().unwrap())
+            .unwrap()
+            .plan_scan(request("legacy-listing", &all, None, u64::MAX))
+            .await;
+        assert!(
+            matches!(legacy, Err(axon_scan_coordinator::PlanError::UnsupportedFeature { feature, .. })
+            if feature == "extended_leaf_json")
+        );
         let planned = plan(&dir, request("listing", &all, None, u64::MAX))
             .await
             .unwrap();
