@@ -17,7 +17,20 @@ export default defineConfig({
     baseURL,
     ignoreHTTPSErrors: !deployed,
   },
-  projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
+  projects: [
+    { name: 'chromium', use: { ...devices['Desktop Chrome'] } },
+    // The deployment-bypass helper exercises Chromium-specific redirect interception.
+    {
+      name: 'firefox',
+      testIgnore: /deployment-access\.spec\.ts/,
+      use: { ...devices['Desktop Firefox'] },
+    },
+    {
+      name: 'webkit',
+      testIgnore: /deployment-access\.spec\.ts/,
+      use: { ...devices['Desktop Safari'] },
+    },
+  ],
   webServer: deployed
     ? undefined
     : {

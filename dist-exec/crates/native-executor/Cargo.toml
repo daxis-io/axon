@@ -1,0 +1,32 @@
+[package]
+name = "axon-native-executor"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+axon-scan-task = { path = "../scan-task" }
+axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
+axon-object-commit = { path = "../object-commit", features = ["native"] }
+# RunPartition FinalAggregate reducers (native placement only).
+axon-reduce-task = { path = "../reduce-task" }
+axon-join-task = { path = "../join-task" }
+axon-sort-task = { path = "../sort-task" }
+axum = "0.8"
+tokio = { workspace = true, features = ["full"] }
+serde_json.workspace = true
+object_store = { workspace = true, features = ["aws"] }
+subtle = "2.6"
+futures.workspace = true
+bytes.workspace = true
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service", "server-graceful"] }
+
+[target.'cfg(unix)'.dependencies]
+# getrlimit(RLIMIT_NOFILE), to keep MAX_CONNECTIONS within the open-file limit.
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+axon-leaf-client = { path = "../leaf-client" }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }

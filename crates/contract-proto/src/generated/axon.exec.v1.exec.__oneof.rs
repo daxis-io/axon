@@ -475,3 +475,13 @@ pub mod preview_response {
         }
     }
 }
+pub mod query_parameter {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, PartialEq, Debug)]
+    pub enum Value {
+        Date32(::buffa::alloc::string::String),
+        Utf8(::buffa::alloc::string::String),
+    }
+    impl ::buffa::Oneof for Value {}
+}

@@ -1,0 +1,1231 @@
+//! Spend guards, evaluated **before admission**.
+//!
+//! A query is planned (metadata only: the Delta log and Parquet footers), its plan becomes an
+//! [`EstimateV1`] (bytes to scan, planned tasks, parts, object operations, worst-case retries,
+//! CPU and wall seconds, and USD from a [`PricingV1`] file), and the estimate is checked against
+//! the per-execution [`BudgetLimitsV1`] (lowered, never raised, by the request) and reserved
+//! against the global caps of a [`Ledger`] window. Only then does the query wait for an
+//! admission slot. Every refusal is typed (`budget_exceeded` / `global_budget_exhausted`, with
+//! the dimension, the estimate and the cap).
+//!
+//! **Rates are inputs, not truths.** [`PricingV1`] is read from an editable JSON file
+//! (`crates/front-door/config/pricing.json`); the estimate model's throughput constants live in
+//! the same file. The scorecard prices measured usage with the same file.
+use std::sync::Arc;
+
+use axon_object_commit::{CommitStore, ETag, PutIfAbsent, PutIfMatch};
+use axon_scan_task::v3::OutputRootV3;
+use bytes::Bytes;
+
+use serde::{Deserialize, Serialize};
+
+/// Rates (USD) and the estimate model's throughput inputs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PricingV1 {
+    pub version: u32,
+    pub currency: String,
+    /// Where the rates came from and when; free text, reviewed by a human.
+    pub source: String,
+    pub as_of: String,
+    pub workers: WorkersRatesV1,
+    pub durable_objects: DurableObjectRatesV1,
+    pub r2: R2RatesV1,
+    pub containers: ContainerRatesV1,
+    pub model: EstimateModelV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkersRatesV1 {
+    pub per_million_requests: f64,
+    pub per_million_cpu_ms: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DurableObjectRatesV1 {
+    pub per_million_requests: f64,
+    pub per_million_gb_seconds: f64,
+    /// Memory billed per active object (GB) while it is awake.
+    pub gb_per_object: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct R2RatesV1 {
+    /// Class A: PUT, LIST, multipart and similar writes.
+    pub class_a_per_million: f64,
+    /// Class B: GET, HEAD.
+    pub class_b_per_million: f64,
+    pub storage_gb_month: f64,
+    /// How long written objects are kept before deletion, for the storage line.
+    pub retention_days: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerRatesV1 {
+    pub vcpu_per_second: f64,
+    pub memory_gib_per_second: f64,
+    pub disk_gb_per_second: f64,
+    /// One native executor instance's shape (billed while awake).
+    pub vcpu_per_instance: f64,
+    pub memory_gib_per_instance: f64,
+    pub disk_gb_per_instance: f64,
+}
+
+/// The estimate model's inputs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EstimateModelV1 {
+    /// Bytes a Worker leaf scans per CPU millisecond.
+    pub leaf_bytes_per_cpu_ms: f64,
+    /// Bytes a native task processes per CPU second (scan, reduce, join, sort).
+    pub native_bytes_per_cpu_second: f64,
+    /// Output bytes as a fraction of projected uncompressed input for an aggregate stage.
+    pub aggregate_output_fraction: f64,
+    /// Expected part size (bytes) for the part count estimate.
+    pub part_bytes: f64,
+    /// Coordinator object operations per task (fence grant, acceptance, reads) and per stage.
+    pub control_ops_per_task: f64,
+    pub control_ops_per_stage: f64,
+    /// How long an idle container stays awake after its last request before it sleeps (the
+    /// deployment's `CONTAINER_IDLE_TIMEOUT_MS`): billed once per container a query wakes.
+    #[serde(default = "default_idle_tail_seconds")]
+    pub container_idle_tail_seconds: f64,
+    /// The native executor containers a query can wake at most (`max_instances`): one idle tail
+    /// each, up to this many.
+    #[serde(default = "default_native_instances")]
+    pub native_instances_max: f64,
+}
+
+fn default_native_instances() -> f64 {
+    2.0
+}
+
+fn default_idle_tail_seconds() -> f64 {
+    60.0
+}
+
+impl PricingV1 {
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let pricing: PricingV1 = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        pricing.validate()?;
+        Ok(pricing)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != 1 {
+            return Err(format!("unsupported pricing version {}", self.version));
+        }
+        if self.currency != "USD" {
+            return Err("pricing currency must be USD".into());
+        }
+        let rates = [
+            self.workers.per_million_requests,
+            self.workers.per_million_cpu_ms,
+            self.durable_objects.per_million_requests,
+            self.durable_objects.per_million_gb_seconds,
+            self.durable_objects.gb_per_object,
+            self.r2.class_a_per_million,
+            self.r2.class_b_per_million,
+            self.r2.storage_gb_month,
+            self.r2.retention_days,
+            self.containers.vcpu_per_second,
+            self.containers.memory_gib_per_second,
+            self.containers.disk_gb_per_second,
+            self.containers.vcpu_per_instance,
+            self.containers.memory_gib_per_instance,
+            self.containers.disk_gb_per_instance,
+            self.model.aggregate_output_fraction,
+            self.model.control_ops_per_task,
+            self.model.control_ops_per_stage,
+            self.model.container_idle_tail_seconds,
+            self.model.native_instances_max,
+        ];
+        if rates.iter().any(|r| !r.is_finite() || *r < 0.0) {
+            return Err("every rate must be a finite, non-negative number".into());
+        }
+        let positive = [
+            self.model.leaf_bytes_per_cpu_ms,
+            self.model.native_bytes_per_cpu_second,
+            self.model.part_bytes,
+        ];
+        if positive.iter().any(|r| !r.is_finite() || *r <= 0.0) {
+            return Err("throughput and part size inputs must be positive".into());
+        }
+        Ok(())
+    }
+
+    /// Prices `usage` line by line.
+    pub fn cost(&self, usage: &UsageV1) -> CostV1 {
+        let m = 1_000_000.0;
+        let workers = usage.worker_requests / m * self.workers.per_million_requests
+            + usage.worker_cpu_ms / m * self.workers.per_million_cpu_ms;
+        let durable_objects = usage.do_requests / m * self.durable_objects.per_million_requests
+            + usage.do_seconds * self.durable_objects.gb_per_object / m
+                * self.durable_objects.per_million_gb_seconds;
+        let gb = 1e9;
+        let r2 = usage.r2_class_a / m * self.r2.class_a_per_million
+            + usage.r2_class_b / m * self.r2.class_b_per_million
+            + usage.r2_bytes_stored / gb * self.r2.storage_gb_month * self.r2.retention_days / 30.0;
+        let c = &self.containers;
+        let containers = usage.container_seconds
+            * (c.vcpu_per_instance * c.vcpu_per_second
+                + c.memory_gib_per_instance * c.memory_gib_per_second
+                + c.disk_gb_per_instance * c.disk_gb_per_second);
+        CostV1 {
+            workers,
+            durable_objects,
+            r2,
+            containers,
+            total: workers + durable_objects + r2 + containers,
+        }
+    }
+}
+
+/// Billable usage of one execution (estimated or measured).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageV1 {
+    pub worker_requests: f64,
+    pub worker_cpu_ms: f64,
+    pub do_requests: f64,
+    /// Seconds the execution's Durable Object (and the coordinator) is awake.
+    pub do_seconds: f64,
+    pub r2_class_a: f64,
+    pub r2_class_b: f64,
+    /// Bytes written and kept for `retention_days`.
+    pub r2_bytes_stored: f64,
+    /// Native executor (Container) instance-seconds.
+    pub container_seconds: f64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CostV1 {
+    pub workers: f64,
+    pub durable_objects: f64,
+    pub r2: f64,
+    pub containers: f64,
+    pub total: f64,
+}
+
+/// Per-execution caps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetLimitsV1 {
+    pub max_scan_bytes: u64,
+    pub max_tasks: u64,
+    pub max_parts: u64,
+    pub max_object_ops: u64,
+    /// New attempts per task after a retryable failure (passed to the drivers).
+    pub max_retries: u32,
+    pub max_cpu_seconds: f64,
+    /// The longest deadline a query may ask for.
+    pub max_wall_seconds: f64,
+    /// Worst case (every retry used).
+    pub max_usd: f64,
+}
+
+/// A request's own caps: each one only lowers the deployment's.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestBudgetV1 {
+    pub max_scan_bytes: Option<u64>,
+    pub max_tasks: Option<u64>,
+    pub max_parts: Option<u64>,
+    pub max_object_ops: Option<u64>,
+    pub max_retries: Option<u32>,
+    pub max_cpu_seconds: Option<f64>,
+    pub max_wall_seconds: Option<f64>,
+    pub max_usd: Option<f64>,
+}
+
+impl BudgetLimitsV1 {
+    /// The effective caps: the deployment's, lowered by the request's.
+    pub fn lowered_by(&self, request: Option<&RequestBudgetV1>) -> BudgetLimitsV1 {
+        let Some(r) = request else {
+            return self.clone();
+        };
+        let min_f = |a: f64, b: Option<f64>| b.filter(|b| b.is_finite()).map_or(a, |b| a.min(b));
+        BudgetLimitsV1 {
+            max_scan_bytes: r
+                .max_scan_bytes
+                .map_or(self.max_scan_bytes, |v| v.min(self.max_scan_bytes)),
+            max_tasks: r
+                .max_tasks
+                .map_or(self.max_tasks, |v| v.min(self.max_tasks)),
+            max_parts: r
+                .max_parts
+                .map_or(self.max_parts, |v| v.min(self.max_parts)),
+            max_object_ops: r
+                .max_object_ops
+                .map_or(self.max_object_ops, |v| v.min(self.max_object_ops)),
+            max_retries: r
+                .max_retries
+                .map_or(self.max_retries, |v| v.min(self.max_retries)),
+            max_cpu_seconds: min_f(self.max_cpu_seconds, r.max_cpu_seconds),
+            max_wall_seconds: min_f(self.max_wall_seconds, r.max_wall_seconds),
+            max_usd: min_f(self.max_usd, r.max_usd),
+        }
+    }
+}
+
+/// Global caps over a ledger window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalCapsV1 {
+    pub window_ms: u64,
+    pub max_usd: f64,
+    pub max_scan_bytes: u64,
+    pub max_executions: u64,
+}
+
+/// The deployment's spend-guard file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendGuardV1 {
+    pub version: u32,
+    pub per_execution: BudgetLimitsV1,
+    pub global: GlobalCapsV1,
+}
+
+impl SpendGuardV1 {
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let guard: SpendGuardV1 = serde_json::from_str(text).map_err(|e| e.to_string())?;
+        if guard.version != 1 {
+            return Err(format!("unsupported spend guard version {}", guard.version));
+        }
+        let p = &guard.per_execution;
+        let g = &guard.global;
+        let finite = [p.max_cpu_seconds, p.max_wall_seconds, p.max_usd, g.max_usd];
+        if finite.iter().any(|v| !v.is_finite() || *v <= 0.0)
+            || g.window_ms == 0
+            || g.max_executions == 0
+        {
+            return Err("every cap must be positive and finite".into());
+        }
+        Ok(guard)
+    }
+}
+
+/// What a plan is expected to cost, before anything runs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct EstimateV1 {
+    pub snapshot_versions: Vec<u64>,
+    pub scan_bytes: u64,
+    pub scan_uncompressed_bytes: u64,
+    pub leaf_tasks: u64,
+    pub native_scan_tasks: u64,
+    /// Reducers, joins, sorts, merges and windows (native).
+    pub native_run_tasks: u64,
+    pub tasks: u64,
+    pub stages: u64,
+    pub parts: u64,
+    pub object_ops: u64,
+    pub get_ops: u64,
+    pub put_ops: u64,
+    /// Worst-case attempts beyond the first (every task retried `max_retries` times).
+    pub max_retries: u32,
+    pub worst_case_attempts: u64,
+    pub cpu_seconds: f64,
+    pub wall_seconds: f64,
+    pub usage: UsageV1,
+    /// Every retry used.
+    pub worst_case_usage: UsageV1,
+    pub usd: f64,
+    pub worst_case_usd: f64,
+}
+
+/// The shape of a planned query, as the estimate needs it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlanShape {
+    pub snapshot_versions: Vec<u64>,
+    /// Per scan stage: (compressed bytes, uncompressed bytes, leaf tasks, native tasks, row
+    /// groups, projected columns, aggregate?).
+    pub scans: Vec<ScanShape>,
+    /// Native run tasks after the scans (reducers, joins, sorts, merges, windows), and the
+    /// stages they form.
+    pub run_tasks: u64,
+    pub run_stages: u64,
+    /// Bytes the run tasks read and write (an upper bound: their input).
+    pub run_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScanShape {
+    pub compressed_bytes: u64,
+    pub uncompressed_bytes: u64,
+    pub leaf_tasks: u64,
+    pub native_tasks: u64,
+    pub row_groups: u64,
+    pub files: u64,
+    pub columns: u64,
+    pub aggregate: bool,
+}
+
+/// The estimate of `shape` under `pricing`, with `max_retries` attempts beyond the first per
+/// task in the worst case and `wall_seconds` the deadline.
+pub fn estimate(
+    shape: &PlanShape,
+    pricing: &PricingV1,
+    max_retries: u32,
+    wall_seconds: f64,
+) -> EstimateV1 {
+    estimate_with_native_resends(shape, pricing, max_retries, wall_seconds, 0)
+}
+
+pub(crate) fn estimate_with_native_resends(
+    shape: &PlanShape,
+    pricing: &PricingV1,
+    max_retries: u32,
+    wall_seconds: f64,
+    max_native_resends: u32,
+) -> EstimateV1 {
+    let model = &pricing.model;
+    let mut e = EstimateV1 {
+        snapshot_versions: shape.snapshot_versions.clone(),
+        max_retries,
+        wall_seconds,
+        ..EstimateV1::default()
+    };
+    let mut leaf_bytes = 0u64;
+    let mut native_bytes = shape.run_bytes;
+    let mut written = 0f64;
+    let mut gets = 0f64;
+    for scan in &shape.scans {
+        e.scan_bytes += scan.compressed_bytes;
+        e.scan_uncompressed_bytes += scan.uncompressed_bytes;
+        e.leaf_tasks += scan.leaf_tasks;
+        e.native_scan_tasks += scan.native_tasks;
+        let tasks = (scan.leaf_tasks + scan.native_tasks).max(1);
+        let leaf_share = scan.leaf_tasks as f64 / tasks as f64;
+        leaf_bytes += (scan.compressed_bytes as f64 * leaf_share) as u64;
+        native_bytes += (scan.compressed_bytes as f64 * (1.0 - leaf_share)) as u64;
+        let out = if scan.aggregate {
+            scan.uncompressed_bytes as f64 * model.aggregate_output_fraction
+        } else {
+            scan.uncompressed_bytes as f64
+        };
+        written += out;
+        // One footer read per file, one ranged GET per projected column chunk per row group.
+        gets += scan.files as f64 + (scan.row_groups * scan.columns.max(1)) as f64;
+        e.parts += ((out / model.part_bytes).ceil() as u64).max(tasks);
+    }
+    written += shape.run_bytes as f64;
+    e.native_run_tasks = shape.run_tasks;
+    e.parts += ((shape.run_bytes as f64 / model.part_bytes).ceil() as u64).max(shape.run_tasks);
+    e.tasks = e.leaf_tasks + e.native_scan_tasks + e.native_run_tasks;
+    e.stages = shape.scans.len() as u64 + shape.run_stages;
+    // Run tasks read every input part, its manifest pages and receipts.
+    gets += 2.0 * e.parts as f64;
+    let control =
+        model.control_ops_per_task * e.tasks as f64 + model.control_ops_per_stage * e.stages as f64;
+    // Parts, one manifest page and one receipt per task, half the control operations writes.
+    let puts = e.parts as f64 + 2.0 * e.tasks as f64 + control / 2.0;
+    gets += control / 2.0;
+    e.get_ops = gets.ceil() as u64;
+    e.put_ops = puts.ceil() as u64;
+    e.object_ops = e.get_ops + e.put_ops;
+    let leaf_cpu_ms = leaf_bytes as f64 / model.leaf_bytes_per_cpu_ms;
+    let native_cpu_s = native_bytes as f64 / model.native_bytes_per_cpu_second;
+    e.cpu_seconds = leaf_cpu_ms / 1000.0 + native_cpu_s;
+    let native_tasks = (e.native_scan_tasks + e.native_run_tasks) as f64;
+    e.usage = UsageV1 {
+        worker_requests: e.leaf_tasks as f64,
+        worker_cpu_ms: leaf_cpu_ms,
+        // The execution's object: the query, its cancel/status calls; awake for the run.
+        do_requests: 2.0 + native_tasks,
+        do_seconds: (e.cpu_seconds).max(1.0),
+        r2_class_a: e.put_ops as f64,
+        r2_class_b: e.get_ops as f64,
+        r2_bytes_stored: written,
+        // The native executors' work, the coordinator container awake for the run, and the
+        // idle tail of each container the query wakes (the coordinator; a native executor when
+        // the plan has native tasks).
+        container_seconds: native_cpu_s.max(if native_tasks > 0.0 { 1.0 } else { 0.0 })
+            + e.cpu_seconds.max(1.0)
+            + idle_tails(model, native_tasks),
+    };
+    let factor = 1.0 + f64::from(max_retries);
+    e.worst_case_attempts = e.tasks * (1 + u64::from(max_retries));
+    e.worst_case_usage = UsageV1 {
+        worker_requests: e.usage.worker_requests * factor,
+        worker_cpu_ms: e.usage.worker_cpu_ms * factor,
+        do_requests: e.usage.do_requests * factor,
+        do_seconds: wall_seconds.max(e.usage.do_seconds),
+        r2_class_a: e.usage.r2_class_a * factor,
+        r2_class_b: e.usage.r2_class_b * factor,
+        r2_bytes_stored: e.usage.r2_bytes_stored * factor,
+        // Every retry's native work, the coordinator awake until the deadline, and the tails.
+        container_seconds: native_cpu_s.max(if native_tasks > 0.0 { 1.0 } else { 0.0 }) * factor
+            + wall_seconds.max(e.cpu_seconds.max(1.0))
+            + idle_tails(
+                model,
+                native_tasks * factor * (1.0 + f64::from(max_native_resends)),
+            ),
+    };
+    e.usd = pricing.cost(&e.usage).total;
+    e.worst_case_usd = pricing.cost(&e.worst_case_usage).total;
+    e
+}
+
+/// The idle tails a query pays for: the coordinator's, and one per native executor instance it
+/// wakes (one per native task, up to `native_instances_max`).
+fn idle_tails(model: &EstimateModelV1, native_tasks: f64) -> f64 {
+    let natives = native_tasks
+        .max(0.0)
+        .min(model.native_instances_max.max(0.0));
+    (1.0 + natives) * model.container_idle_tail_seconds
+}
+
+/// A refused budget: which dimension, the estimate and the cap.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BudgetRefusalV1 {
+    pub dimension: String,
+    pub estimated: f64,
+    pub cap: f64,
+}
+
+/// Checks `estimate` against the per-execution `limits`.
+pub fn check(estimate: &EstimateV1, limits: &BudgetLimitsV1) -> Result<(), BudgetRefusalV1> {
+    let checks: [(&str, f64, f64); 7] = [
+        (
+            "scan_bytes",
+            estimate.scan_bytes as f64,
+            limits.max_scan_bytes as f64,
+        ),
+        ("tasks", estimate.tasks as f64, limits.max_tasks as f64),
+        ("parts", estimate.parts as f64, limits.max_parts as f64),
+        (
+            "object_ops",
+            estimate.object_ops as f64,
+            limits.max_object_ops as f64,
+        ),
+        ("cpu_seconds", estimate.cpu_seconds, limits.max_cpu_seconds),
+        (
+            "wall_seconds",
+            estimate.wall_seconds,
+            limits.max_wall_seconds,
+        ),
+        ("usd", estimate.worst_case_usd, limits.max_usd),
+    ];
+    for (dimension, estimated, cap) in checks {
+        if estimated > cap {
+            return Err(BudgetRefusalV1 {
+                dimension: dimension.into(),
+                estimated,
+                cap,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// The global ledger's record: the current window, what it holds, and its open reservations.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LedgerStateV1 {
+    pub version: u32,
+    pub window_start_ms: u64,
+    pub usd: f64,
+    pub scan_bytes: u64,
+    pub executions: u64,
+    /// Reservations whose execution has not started yet, by operation id: a refund releases only
+    /// an entry that is here (so it applies at most once), a reservation whose id is here is
+    /// already applied, and settling (the execution started) removes the entry and keeps the
+    /// spend.
+    #[serde(default)]
+    pub open: std::collections::BTreeMap<String, OpenReservationV1>,
+}
+
+/// One open reservation.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenReservationV1 {
+    pub usd: f64,
+    pub scan_bytes: u64,
+}
+
+/// A reservation against the ledger: refunded if the execution never starts, settled (its spend
+/// kept) once it does.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reservation {
+    /// The operation id recorded in the ledger (unique per reservation).
+    pub op_id: String,
+    pub window_start_ms: u64,
+    pub usd: f64,
+    pub scan_bytes: u64,
+}
+
+/// The ledger record's path below the authorized root (a reserved `_ops` segment: in the
+/// control bucket when control records are split from data).
+pub const LEDGER_RECORD: &str = "_ops/ledger.json";
+const MAX_LEDGER_BYTES: u64 = 256 << 10;
+/// At most this many reservations may be open (unsettled) at once; beyond it, refused.
+pub const MAX_OPEN_RESERVATIONS: usize = 1024;
+
+/// A new reservation's operation id: 128 random bits (never derived from an execution id, a
+/// clock or a counter), so no two reservation attempts, on any coordinator, share one.
+pub fn new_reservation_id() -> Result<String, String> {
+    axon_leaf_client::fresh_invocation_id()
+        .map(|token| format!("res-{token}"))
+        .map_err(|e| format!("no randomness for a reservation id: {e}"))
+}
+
+/// Why the ledger refused.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LedgerError {
+    /// A global cap would be passed.
+    Refused(BudgetRefusalV1),
+    /// The record cannot be read or written (fail closed: nothing is admitted).
+    Unavailable(String),
+}
+
+/// The global caps' ledger, **durable**: one record (`<authorized root>_ops/ledger.json`)
+/// updated by compare-and-swap like the commit protocol's records, so a restarted coordinator
+/// (or a second one) continues the same window instead of resetting the budget. Reservations
+/// are the worst-case estimate; an execution that never started is refunded, one that ran keeps
+/// its reservation (spent, conservatively). An unreadable or invalid record fails closed.
+///
+/// Every reservation carries an operation id recorded in the record, so each change applies at
+/// most once: the compare-and-swap is retried only on a confirmed precondition conflict or an
+/// ambiguous write (re-read, and re-applying an already applied operation changes nothing), and
+/// any other write failure is returned. A refund whose acknowledgement was lost can therefore
+/// never release another execution's spend.
+pub struct Ledger {
+    caps: GlobalCapsV1,
+    store: Arc<dyn CommitStore>,
+    key: String,
+}
+
+impl Ledger {
+    pub fn new(caps: GlobalCapsV1, store: Arc<dyn CommitStore>, root: &OutputRootV3) -> Self {
+        Self {
+            caps,
+            store,
+            key: format!("{}{LEDGER_RECORD}", root.object_prefix()),
+        }
+    }
+
+    pub fn caps(&self) -> &GlobalCapsV1 {
+        &self.caps
+    }
+
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    fn rolled(&self, mut state: LedgerStateV1, now_ms: u64) -> LedgerStateV1 {
+        if state.window_start_ms == 0
+            || now_ms >= state.window_start_ms.saturating_add(self.caps.window_ms)
+        {
+            state = LedgerStateV1 {
+                version: 1,
+                window_start_ms: now_ms,
+                ..LedgerStateV1::default()
+            };
+        }
+        state
+    }
+
+    async fn read(&self) -> Result<(Option<ETag>, LedgerStateV1), String> {
+        match self.store.get(&self.key, MAX_LEDGER_BYTES).await {
+            Ok(None) => Ok((None, LedgerStateV1::default())),
+            Ok(Some(stored)) => {
+                let state: LedgerStateV1 = serde_json::from_slice(&stored.bytes)
+                    .map_err(|e| format!("the ledger record is invalid: {e}"))?;
+                let valid = |usd: f64| usd.is_finite() && usd >= 0.0;
+                if state.version != 1
+                    || !valid(state.usd)
+                    || state.open.values().any(|r| !valid(r.usd))
+                {
+                    return Err("the ledger record is invalid".into());
+                }
+                Ok((Some(stored.etag), state))
+            }
+            Err(e) => Err(format!("reading the ledger: {e}")),
+        }
+    }
+
+    /// Applies `change` (idempotent by operation id) to the current window by compare-and-swap.
+    /// Retried only on a confirmed precondition conflict or an ambiguous write; nothing is
+    /// written when the change finds its operation already applied.
+    async fn update<R>(
+        &self,
+        now_ms: u64,
+        change: impl Fn(&mut LedgerStateV1) -> Result<R, BudgetRefusalV1>,
+    ) -> Result<R, LedgerError> {
+        for _ in 0..32 {
+            let (etag, state) = self.read().await.map_err(LedgerError::Unavailable)?;
+            let before = state.clone();
+            let mut next = self.rolled(state, now_ms);
+            let out = change(&mut next).map_err(LedgerError::Refused)?;
+            if etag.is_some() && next == before {
+                return Ok(out);
+            }
+            let body = Bytes::from(
+                serde_json::to_vec(&next).map_err(|e| LedgerError::Unavailable(e.to_string()))?,
+            );
+            let written = match &etag {
+                None => self
+                    .store
+                    .put_if_absent(&self.key, body)
+                    .await
+                    .map(|r| matches!(r, PutIfAbsent::Created)),
+                Some(etag) => self
+                    .store
+                    .put_if_match(&self.key, body, etag)
+                    .await
+                    .map(|r| matches!(r, PutIfMatch::Updated(_))),
+            };
+            match written {
+                Ok(true) => return Ok(out),
+                // A confirmed conflict: another writer changed the record; read it again.
+                Ok(false) => continue,
+                // It may have been applied with its acknowledgement lost: read it again (the
+                // operation id makes re-applying it a no-op if it was).
+                Err(e) if e.is_ambiguous() => continue,
+                Err(e) => return Err(LedgerError::Unavailable(format!("writing the ledger: {e}"))),
+            }
+        }
+        Err(LedgerError::Unavailable(
+            "the ledger record kept changing concurrently".into(),
+        ))
+    }
+
+    /// The current window (read only).
+    pub async fn state(&self, now_ms: u64) -> Result<LedgerStateV1, String> {
+        Ok(self.rolled(self.read().await?.1, now_ms))
+    }
+
+    /// Reserves `estimate` (worst case) under operation id `op_id`, or refuses with the
+    /// exhausted dimension. Re-reserving an id that is already open returns that reservation.
+    pub async fn reserve(
+        &self,
+        op_id: &str,
+        estimate: &EstimateV1,
+        now_ms: u64,
+    ) -> Result<Reservation, LedgerError> {
+        let caps = &self.caps;
+        self.update(now_ms, |state| {
+            if let Some(open) = state.open.get(op_id) {
+                return Ok(Reservation {
+                    op_id: op_id.into(),
+                    window_start_ms: state.window_start_ms,
+                    usd: open.usd,
+                    scan_bytes: open.scan_bytes,
+                });
+            }
+            let checks = [
+                (
+                    "global_usd",
+                    state.usd + estimate.worst_case_usd,
+                    caps.max_usd,
+                ),
+                (
+                    "global_scan_bytes",
+                    (state.scan_bytes + estimate.scan_bytes) as f64,
+                    caps.max_scan_bytes as f64,
+                ),
+                (
+                    "global_executions",
+                    (state.executions + 1) as f64,
+                    caps.max_executions as f64,
+                ),
+                (
+                    "open_reservations",
+                    (state.open.len() + 1) as f64,
+                    MAX_OPEN_RESERVATIONS as f64,
+                ),
+            ];
+            for (dimension, estimated, cap) in checks {
+                if estimated > cap {
+                    return Err(BudgetRefusalV1 {
+                        dimension: dimension.into(),
+                        estimated,
+                        cap,
+                    });
+                }
+            }
+            state.usd += estimate.worst_case_usd;
+            state.scan_bytes += estimate.scan_bytes;
+            state.executions += 1;
+            state.open.insert(
+                op_id.into(),
+                OpenReservationV1 {
+                    usd: estimate.worst_case_usd,
+                    scan_bytes: estimate.scan_bytes,
+                },
+            );
+            Ok(Reservation {
+                op_id: op_id.into(),
+                window_start_ms: state.window_start_ms,
+                usd: estimate.worst_case_usd,
+                scan_bytes: estimate.scan_bytes,
+            })
+        })
+        .await
+    }
+
+    /// Refunds a reservation whose execution never started (refused at admission): releases its
+    /// open entry, at most once. A refund of an id no longer open (already refunded or settled,
+    /// or from an older window) changes nothing.
+    pub async fn refund(&self, reservation: &Reservation, now_ms: u64) -> Result<(), LedgerError> {
+        self.update(now_ms, |state| {
+            if let Some(open) = state.open.remove(&reservation.op_id) {
+                state.usd = (state.usd - open.usd).max(0.0);
+                state.scan_bytes = state.scan_bytes.saturating_sub(open.scan_bytes);
+                state.executions = state.executions.saturating_sub(1);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Settles a reservation whose execution started: its spend stays, its open entry goes (a
+    /// later refund of it changes nothing).
+    pub async fn settle(&self, reservation: &Reservation, now_ms: u64) -> Result<(), LedgerError> {
+        self.update(now_ms, |state| {
+            state.open.remove(&reservation.op_id);
+            Ok(())
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub(crate) fn pricing() -> PricingV1 {
+        PricingV1::from_json(include_str!("../config/pricing.json")).unwrap()
+    }
+
+    fn shape() -> PlanShape {
+        PlanShape {
+            snapshot_versions: vec![0],
+            scans: vec![ScanShape {
+                compressed_bytes: 1 << 30,
+                uncompressed_bytes: 2 << 30,
+                leaf_tasks: 30,
+                native_tasks: 2,
+                row_groups: 64,
+                files: 32,
+                columns: 4,
+                aggregate: false,
+            }],
+            run_tasks: 8,
+            run_stages: 1,
+            run_bytes: 2 << 30,
+        }
+    }
+
+    #[test]
+    fn the_shipped_pricing_and_spend_guard_files_parse() {
+        let p = pricing();
+        assert!(p.workers.per_million_requests > 0.0);
+        SpendGuardV1::from_json(include_str!("../config/spend-guard.local.json")).unwrap();
+        let mut bad = p.clone();
+        bad.r2.class_a_per_million = f64::NAN;
+        assert!(bad.validate().is_err());
+        bad = p;
+        bad.model.part_bytes = 0.0;
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn one_native_task_can_wake_another_instance_on_retry() {
+        let mut p = pricing();
+        let mut shape = shape();
+        shape.scans.clear();
+        shape.run_tasks = 1;
+        let with_tails = estimate(&shape, &p, 4, 600.0);
+        let resent = estimate_with_native_resends(&shape, &p, 0, 600.0, 1);
+        let no_resend = estimate(&shape, &p, 0, 600.0);
+        assert!(
+            (resent.worst_case_usage.container_seconds
+                - no_resend.worst_case_usage.container_seconds
+                - p.model.container_idle_tail_seconds)
+                .abs()
+                < 1e-8
+        );
+        let tail = p.model.container_idle_tail_seconds;
+        p.model.container_idle_tail_seconds = 0.0;
+        let baseline = estimate(&shape, &p, 4, 600.0);
+        assert!(
+            (with_tails.worst_case_usage.container_seconds
+                - baseline.worst_case_usage.container_seconds
+                - 3.0 * tail)
+                .abs()
+                < 1e-8
+        );
+    }
+
+    #[test]
+    fn container_time_includes_the_coordinator_and_the_idle_tails() {
+        let p = pricing();
+        let e = estimate(&shape(), &p, 2, 600.0);
+        let native_cpu_s = (shape().scans[0].uncompressed_bytes as f64 + shape().run_bytes as f64)
+            / p.model.native_bytes_per_cpu_second;
+        // Two native tasks or more wake both native instances (max_instances 2): three tails.
+        let tails = 3.0 * p.model.container_idle_tail_seconds;
+        assert_eq!(
+            idle_tails(&p.model, 0.0),
+            p.model.container_idle_tail_seconds
+        );
+        assert_eq!(
+            idle_tails(&p.model, 1.0),
+            2.0 * p.model.container_idle_tail_seconds
+        );
+        assert_eq!(idle_tails(&p.model, 40.0), tails);
+        let mut wide = p.model.clone();
+        wide.native_instances_max = 8.0;
+        assert_eq!(
+            idle_tails(&wide, 40.0),
+            9.0 * p.model.container_idle_tail_seconds
+        );
+        // At least the coordinator (awake for the run) and two idle tails beyond native work.
+        assert!(
+            e.usage.container_seconds >= e.cpu_seconds.max(1.0) + tails,
+            "{:?}",
+            e.usage
+        );
+        // The worst case keeps the coordinator awake until the deadline.
+        assert!(e.worst_case_usage.container_seconds >= 600.0 + tails);
+        assert!(native_cpu_s > 0.0);
+        assert_eq!(p.model.container_idle_tail_seconds, 60.0);
+    }
+
+    #[test]
+    fn the_estimate_counts_tasks_bytes_retries_and_prices_them() {
+        let e = estimate(&shape(), &pricing(), 2, 600.0);
+        assert_eq!(e.scan_bytes, 1 << 30);
+        assert_eq!(
+            (e.leaf_tasks, e.native_scan_tasks, e.native_run_tasks),
+            (30, 2, 8)
+        );
+        assert_eq!(e.tasks, 40);
+        assert_eq!(e.worst_case_attempts, 120);
+        assert!(e.parts >= 40 && e.object_ops > e.parts);
+        assert!(e.usd > 0.0 && e.worst_case_usd > e.usd);
+        let cost = pricing().cost(&e.usage);
+        assert!((cost.total - e.usd).abs() < 1e-12);
+        assert!(cost.workers > 0.0 && cost.r2 > 0.0 && cost.containers > 0.0);
+    }
+
+    #[test]
+    fn caps_refuse_by_dimension_and_requests_only_lower_them() {
+        let e = estimate(&shape(), &pricing(), 2, 600.0);
+        let deployment = SpendGuardV1::from_json(include_str!("../config/spend-guard.local.json"))
+            .unwrap()
+            .per_execution;
+        check(&e, &deployment).unwrap();
+        let lowered = deployment.lowered_by(Some(&RequestBudgetV1 {
+            max_scan_bytes: Some(1 << 20),
+            max_usd: Some(1e9),
+            ..RequestBudgetV1::default()
+        }));
+        assert_eq!(lowered.max_scan_bytes, 1 << 20);
+        assert_eq!(lowered.max_usd, deployment.max_usd, "never raised");
+        let refusal = check(&e, &lowered).unwrap_err();
+        assert_eq!(refusal.dimension, "scan_bytes");
+        let mut tight = deployment.clone();
+        tight.max_usd = e.worst_case_usd / 2.0;
+        assert_eq!(check(&e, &tight).unwrap_err().dimension, "usd");
+        tight = deployment;
+        tight.max_wall_seconds = 10.0;
+        assert_eq!(check(&e, &tight).unwrap_err().dimension, "wall_seconds");
+    }
+
+    fn ledger(caps: GlobalCapsV1, store: Arc<dyn CommitStore>) -> Ledger {
+        Ledger::new(
+            caps,
+            store,
+            &OutputRootV3::parse("s3://control/bench/").unwrap(),
+        )
+    }
+
+    fn memory() -> Arc<dyn CommitStore> {
+        Arc::new(axon_object_commit::MemoryCommitStore::new(Arc::new(
+            axon_object_commit::ManualClock::new(1),
+        )))
+    }
+
+    #[tokio::test]
+    async fn the_ledger_reserves_refunds_and_rolls_its_window() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let caps = GlobalCapsV1 {
+            window_ms: 1_000,
+            max_usd: e.worst_case_usd * 2.5,
+            max_scan_bytes: u64::MAX,
+            max_executions: 10,
+        };
+        let ledger = ledger(caps, memory());
+        assert_eq!(ledger.key(), "bench/_ops/ledger.json");
+        let first = ledger.reserve("a", &e, 10).await.unwrap();
+        ledger.reserve("b", &e, 20).await.unwrap();
+        let refusal = ledger.reserve("c", &e, 30).await.unwrap_err();
+        assert!(matches!(&refusal, LedgerError::Refused(r) if r.dimension == "global_usd"));
+        ledger.refund(&first, 35).await.unwrap();
+        // Refunding it again changes nothing.
+        ledger.refund(&first, 36).await.unwrap();
+        ledger.reserve("d", &e, 40).await.unwrap();
+        assert_eq!(ledger.state(50).await.unwrap().executions, 2);
+        // A new window starts empty.
+        assert_eq!(ledger.state(2_000).await.unwrap().executions, 0);
+        ledger.reserve("e", &e, 2_001).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restart_continues_the_durable_window_and_a_bad_record_fails_closed() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let caps = GlobalCapsV1 {
+            window_ms: 86_400_000,
+            max_usd: e.worst_case_usd * 1.5,
+            max_scan_bytes: u64::MAX,
+            max_executions: 100,
+        };
+        let store = memory();
+        ledger(caps.clone(), store.clone())
+            .reserve("a", &e, 10)
+            .await
+            .unwrap();
+        // A restarted coordinator (a new ledger over the same record) cannot spend it again.
+        let restarted = ledger(caps.clone(), store.clone());
+        assert_eq!(restarted.state(20).await.unwrap().executions, 1);
+        assert!(matches!(
+            restarted.reserve("b", &e, 20).await,
+            Err(LedgerError::Refused(_))
+        ));
+        // Concurrent coordinators: compare-and-swap keeps every reservation.
+        let wide = GlobalCapsV1 {
+            max_usd: 1e9,
+            ..caps.clone()
+        };
+        let (a, b) = (
+            ledger(wide.clone(), store.clone()),
+            ledger(wide.clone(), store.clone()),
+        );
+        let (x, y) = futures::join!(a.reserve("c", &e, 30), b.reserve("d", &e, 30));
+        x.unwrap();
+        y.unwrap();
+        assert_eq!(a.state(40).await.unwrap().executions, 3);
+        // An invalid record refuses everything (fail closed).
+        store.delete("bench/_ops/ledger.json").await.unwrap();
+        store
+            .put_if_absent("bench/_ops/ledger.json", Bytes::from_static(b"{}"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            a.reserve("e", &e, 50).await,
+            Err(LedgerError::Unavailable(_))
+        ));
+    }
+
+    /// A store whose next write of the ledger is applied, then answered ambiguously (the
+    /// acknowledgement lost) after another coordinator reserved concurrently.
+    struct LostAck {
+        inner: Arc<dyn CommitStore>,
+        armed: std::sync::atomic::AtomicBool,
+        concurrent: Ledger,
+        estimate: EstimateV1,
+    }
+
+    impl CommitStore for LostAck {
+        fn put_if_absent<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: Bytes,
+        ) -> axon_object_commit::StoreFuture<'a, PutIfAbsent> {
+            self.inner.put_if_absent(key, bytes)
+        }
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+            max: u64,
+        ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+            self.inner.get(key, max)
+        }
+        fn put_if_match<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: Bytes,
+            etag: &'a ETag,
+        ) -> axon_object_commit::StoreFuture<'a, PutIfMatch> {
+            Box::pin(async move {
+                let applied = self.inner.put_if_match(key, bytes, etag).await?;
+                if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    // Applied; meanwhile another execution reserves; the ack is lost.
+                    self.concurrent
+                        .reserve("other", &self.estimate, 12)
+                        .await
+                        .unwrap();
+                    return Err(axon_object_commit::StoreError::Ambiguous {
+                        op: "put_if_match",
+                        key: key.into(),
+                        message: "connection reset after the write".into(),
+                    });
+                }
+                Ok(applied)
+            })
+        }
+        fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+            self.inner.delete(key)
+        }
+        fn list<'a>(
+            &'a self,
+            prefix: &'a str,
+        ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+            self.inner.list(prefix)
+        }
+        fn backend(&self) -> String {
+            "lost-ack".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refund_whose_ack_was_lost_never_releases_another_executions_spend() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let caps = GlobalCapsV1 {
+            window_ms: 86_400_000,
+            max_usd: 1e9,
+            max_scan_bytes: u64::MAX,
+            max_executions: 100,
+        };
+        let inner = memory();
+        let store = Arc::new(LostAck {
+            inner: inner.clone(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            concurrent: ledger(caps.clone(), inner.clone()),
+            estimate: e.clone(),
+        });
+        let ours = ledger(caps.clone(), store.clone());
+        let mine = ours.reserve("mine", &e, 10).await.unwrap();
+        store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        ours.refund(&mine, 11).await.unwrap();
+        let state = ours.state(20).await.unwrap();
+        // Exactly the other execution's reservation remains: the refund applied once.
+        assert_eq!(state.executions, 1, "{state:?}");
+        assert!((state.usd - e.worst_case_usd).abs() < 1e-9, "{state:?}");
+        assert_eq!(state.scan_bytes, e.scan_bytes);
+        assert_eq!(state.open.keys().collect::<Vec<_>>(), vec!["other"]);
+        // A reservation retried after an ambiguous write is not applied twice either.
+        store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        // (the armed write is the reservation's own; "other" is already open, so the concurrent
+        // re-reservation is a no-op)
+        ours.reserve("again", &e, 13).await.unwrap();
+        let state = ours.state(20).await.unwrap();
+        assert_eq!(state.executions, 2, "{state:?}");
+        // Settling keeps the spend and closes the entry; a refund after it changes nothing.
+        let again = Reservation {
+            op_id: "again".into(),
+            window_start_ms: state.window_start_ms,
+            usd: e.worst_case_usd,
+            scan_bytes: e.scan_bytes,
+        };
+        ours.settle(&again, 14).await.unwrap();
+        ours.refund(&again, 15).await.unwrap();
+        let state = ours.state(20).await.unwrap();
+        assert_eq!(state.executions, 2);
+        assert!(!state.open.contains_key("again"));
+    }
+
+    #[tokio::test]
+    async fn a_definite_write_failure_is_not_retried() {
+        struct Refusing(Arc<dyn CommitStore>, std::sync::atomic::AtomicU32);
+        impl CommitStore for Refusing {
+            fn put_if_absent<'a>(
+                &'a self,
+                key: &'a str,
+                _bytes: Bytes,
+            ) -> axon_object_commit::StoreFuture<'a, PutIfAbsent> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    Err(axon_object_commit::StoreError::Failed {
+                        op: "put_if_absent",
+                        key: key.into(),
+                        message: "access denied".into(),
+                    })
+                })
+            }
+            fn get<'a>(
+                &'a self,
+                key: &'a str,
+                max: u64,
+            ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>>
+            {
+                self.0.get(key, max)
+            }
+            fn put_if_match<'a>(
+                &'a self,
+                key: &'a str,
+                bytes: Bytes,
+                etag: &'a ETag,
+            ) -> axon_object_commit::StoreFuture<'a, PutIfMatch> {
+                self.0.put_if_match(key, bytes, etag)
+            }
+            fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+                self.0.delete(key)
+            }
+            fn list<'a>(
+                &'a self,
+                prefix: &'a str,
+            ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>>
+            {
+                self.0.list(prefix)
+            }
+            fn backend(&self) -> String {
+                "refusing".into()
+            }
+        }
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let store = Arc::new(Refusing(memory(), std::sync::atomic::AtomicU32::new(0)));
+        let caps = GlobalCapsV1 {
+            window_ms: 1_000,
+            max_usd: 1e9,
+            max_scan_bytes: u64::MAX,
+            max_executions: 10,
+        };
+        let error = ledger(caps, store.clone())
+            .reserve("a", &e, 10)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, LedgerError::Unavailable(m) if m.contains("access denied")),
+            "{error:?}"
+        );
+        assert_eq!(store.1.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn two_coordinators_with_one_execution_id_in_one_millisecond_never_share_a_charge() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let caps = GlobalCapsV1 {
+            window_ms: 86_400_000,
+            max_usd: 1e9,
+            max_scan_bytes: u64::MAX,
+            max_executions: 100,
+        };
+        let store = memory();
+        let (a, b) = (ledger(caps.clone(), store.clone()), ledger(caps, store));
+        // Each coordinator draws its own random id for the same execution at the same instant.
+        let (id_a, id_b) = (new_reservation_id().unwrap(), new_reservation_id().unwrap());
+        assert_ne!(id_a, id_b);
+        assert!(
+            id_a.starts_with("res-r") && id_a.len() == "res-".len() + 33,
+            "{id_a}"
+        );
+        a.reserve(&id_a, &e, 10).await.unwrap();
+        b.reserve(&id_b, &e, 10).await.unwrap();
+        let state = a.state(10).await.unwrap();
+        assert_eq!(
+            state.executions, 2,
+            "two charges, not one shared: {state:?}"
+        );
+        assert_eq!(state.open.len(), 2);
+        // The id is kept across that attempt's retries: re-reserving it is the same charge.
+        a.reserve(&id_a, &e, 11).await.unwrap();
+        assert_eq!(a.state(11).await.unwrap().executions, 2);
+    }
+}

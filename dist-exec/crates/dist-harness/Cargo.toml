@@ -1,0 +1,42 @@
+[package]
+name = "axon-dist-harness"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[dependencies]
+axon-leaf-client = { path = "../leaf-client" }
+axon-scan-coordinator = { path = "../scan-coordinator" }
+axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
+axon-scan-reducer = { path = "../scan-reducer" }
+axon-scan-task = { path = "../scan-task" }
+# Workload 4 (export): the commit protocol's coordinator over the output store.
+axon-object-commit = { path = "../object-commit", features = ["native"] }
+# Remote partitioned reducers: the FinalAggregate task, in process.
+axon-reduce-task = { path = "../reduce-task" }
+axon-join-task = { path = "../join-task" }
+axon-sort-task = { path = "../sort-task" }
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11"
+arrow-array.workspace = true
+arrow-schema.workspace = true
+delta_kernel.workspace = true
+delta_kernel_default_engine.workspace = true
+object_store = { workspace = true, features = ["cloud-base"] }
+futures.workspace = true
+# Async backpressure for the bounded partition exchange.
+tokio = { workspace = true, features = ["sync", "time", "macros"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+axon-native-executor = { path = "../native-executor" }
+axum = "0.8"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "io-util"] }
+datafusion.workspace = true
+arrow-cast.workspace = true
+parquet.workspace = true
+tempfile = "3"
+# The e2e example reaches the shared local output bucket through its S3 endpoint.
+object_store = { workspace = true, features = ["aws"] }

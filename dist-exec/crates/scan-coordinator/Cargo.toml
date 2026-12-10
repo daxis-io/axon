@@ -1,0 +1,33 @@
+[package]
+name = "axon-scan-coordinator"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Native coordinator: resolves one Delta snapshot with delta_kernel and emits ScanTaskV1 tasks."
+
+[dependencies]
+axon-scan-task = { path = "../scan-task" }
+# Export planning: the leaf's output schema fingerprint (no I/O, no `native` feature).
+axon-scan-leaf = { path = "../scan-leaf" }
+# Two-stage aggregation planning: the finalized schema a FinalAggregate reducer writes.
+axon-reduce-task = { path = "../reduce-task" }
+sha2 = "0.11"
+# `internal-api` is already enabled by delta_kernel_default_engine; it is declared here because
+# the protocol check reads `Snapshot::table_configuration()` and `Protocol` accessors, which are
+# `#[internal_api]` in kernel 0.30.1.
+delta_kernel = { workspace = true, features = ["internal-api"] }
+delta_kernel_default_engine.workspace = true
+# `cloud-base` (already enabled through the kernel's object_store features) exports
+# `object_store::signer::Url`, used to resolve `add.path` against the table root.
+object_store = { workspace = true, features = ["cloud-base"] }
+parquet.workspace = true
+arrow-schema.workspace = true
+futures.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+arrow-array.workspace = true

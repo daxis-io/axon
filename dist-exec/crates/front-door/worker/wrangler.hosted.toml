@@ -1,0 +1,102 @@
+# HOSTED SHAPE - PLACEHOLDERS ONLY. NOT DEPLOYED IN THIS PR.
+#
+# The coordinator front door: this Worker, one `Execution` Durable Object per execution, the
+# coordinator container (`CoordinatorContainer`) and the native executor service
+# (`NativeExecutor` containers). The hosted phase is a configuration flip: fill every `<...>`
+# (see dist-exec/docs/qualification/dry-run-2026-12-06.md, "Hosted phase"). The account id is
+# never in this file: wrangler reads CLOUDFLARE_ACCOUNT_ID from the logged-in deploy identity, and
+# the Worker gets it as a secret (the coordinator's hosted guard needs it).
+# Secrets are never in this file: they are set with `wrangler secret put` in the hosted phase
+# (COORDINATOR_SECRET, LEAF_SHARED_SECRET, CLOUDFLARE_ACCOUNT_ID, the fixtures read-only keys
+# TABLES_READ_ACCESS_KEY_ID / TABLES_READ_SECRET_ACCESS_KEY, the exchange keys
+# OUTPUT_ACCESS_KEY_ID / OUTPUT_SECRET_ACCESS_KEY, the control read-write keys
+# CONTROL_ACCESS_KEY_ID / CONTROL_SECRET_ACCESS_KEY (the coordinator alone: control records and
+# the spend ledger) and the control READ-ONLY keys CONTROL_READ_ACCESS_KEY_ID /
+# CONTROL_READ_SECRET_ACCESS_KEY (the native executors: the STOP record)). No route, zone or DNS
+# record: `workers_dev = false` until a human decides how the front door is reached.
+# crates/front-door/tests/hosted_config.rs lints this file; native-executor/tests/hosted_env.rs
+# starts the native executor with the exact environment this file produces.
+#
+# Nothing billable runs until ALLOW_HOSTED = "1", SPEND_CAP_USD, STOP_OWNER, BUCKET_ALLOWLIST and
+# the CLOUDFLARE_ACCOUNT_ID secret are all set: until then every authenticated request is
+# answered 503 hosted_not_authorized by the Worker itself (no Durable Object, container or R2
+# call), and /healthz, /native/healthz are answered by the Worker.
+#
+# Buckets: axon-dist-bench-fixtures (tables; read-only for executors), axon-dist-bench-exchange
+# (exchange and results; a lifecycle rule expires abandoned attempts), axon-dist-bench-control
+# (execution, stage, seal and fence records and the STOP record, apart from data).
+name = "axon-front-door"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+
+[vars]
+OUTPUT_URI_PREFIX = "r2://axon-dist-bench-exchange/bench/"
+CONTROL_BUCKET = "axon-dist-bench-control"
+# The native executors' table prefix: the tier's prefix inside the fixtures bucket, never the
+# bucket root, so ALLOW_ROOT_PREFIX stays unset (every catalog table lives under it).
+TABLE_URI_PREFIX = "r2://axon-dist-bench-fixtures/<TIER>/"
+TABLES_CATALOG = "fact=r2://axon-dist-bench-fixtures/<TIER>/fact/,dim=r2://axon-dist-bench-fixtures/<TIER>/dim/"
+TABLES_S3_ENDPOINT = "https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+OUTPUT_S3_ENDPOINT = "https://<ACCOUNT_ID>.r2.cloudflarestorage.com"
+LEAF_ENDPOINTS = "https://<SCAN_WORKER_HOST>"
+NATIVE_ENDPOINTS = "https://<FRONT_DOOR_HOST>/native"
+NATIVE_INSTANCES = "2"
+NATIVE_MAX_CONCURRENT_SCANS = "2"
+NATIVE_MAX_QUEUED_TASKS = "4"
+# A container with nothing in flight for this long sleeps (setInactivityTimeout, with an alarm
+# that destroys it as a backstop): scale to zero.
+CONTAINER_IDLE_TIMEOUT_MS = "60000"
+# The hosted authorization (lib.js hostedMissing): set ALLOW_HOSTED to "1" only in the hosted
+# phase. The spend cap (USD; explicit, there is no default: $50 is the approved figure), the
+# free-text stop owner and the bucket allowlist are passed to the coordinator's hosted guard.
+ALLOW_HOSTED = "<SET_TO_1_IN_THE_HOSTED_PHASE>"
+SPEND_CAP_USD = "50"
+STOP_OWNER = "<STOP_OWNER>"
+BUCKET_ALLOWLIST = "axon-dist-bench-fixtures,axon-dist-bench-exchange,axon-dist-bench-control"
+
+# The STOP record (<OUTPUT_URI_PREFIX>_ops/stop.json) is read from the control bucket.
+[[r2_buckets]]
+binding = "CONTROL"
+bucket_name = "axon-dist-bench-control"
+
+# Images: never a Dockerfile path for hosted (that would build on the deploying machine). Each
+# `image` is the Cloudflare managed registry reference printed in the publish receipt of
+# crates/front-door/scripts/publish-images-to-cloudflare.sh (copied by digest from GHCR, built by
+# .github/workflows/dist-exec-images.yml); check the receipt's digest before deploying.
+# scheduling_policy is fixed to "default" (the application-managed policy: it honours
+# max_instances, which "durable_object" does not) and kept for the whole comparison.
+#
+# The coordinator: one instance, so its admission is global (its spend ledger is durable in the
+# control bucket either way). standard-1 = 1/2 vCPU, 4 GiB RAM, 8 GB disk.
+[[containers]]
+class_name = "CoordinatorContainer"
+image = "registry.cloudflare.com/<ACCOUNT_ID>/axon-front-door:<IMAGE_TAG>"
+instance_type = "standard-1"
+scheduling_policy = "default"
+max_instances = 1
+
+# The native executors: standard-2 = 1 vCPU, 6 GiB RAM, 12 GB disk (spill under SCRATCH_DIR on
+# that ephemeral disk). Keep NATIVE_INSTANCES equal to max_instances.
+[[containers]]
+class_name = "NativeExecutor"
+image = "registry.cloudflare.com/<ACCOUNT_ID>/axon-native-executor:<IMAGE_TAG>"
+instance_type = "standard-2"
+scheduling_policy = "default"
+max_instances = 2
+
+[[durable_objects.bindings]]
+name = "EXECUTION"
+class_name = "Execution"
+
+[[durable_objects.bindings]]
+name = "COORDINATOR"
+class_name = "CoordinatorContainer"
+
+[[durable_objects.bindings]]
+name = "NATIVE_EXECUTOR"
+class_name = "NativeExecutor"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Execution", "CoordinatorContainer", "NativeExecutor"]

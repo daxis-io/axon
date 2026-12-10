@@ -1,0 +1,22 @@
+[package]
+name = "axon-reduce-task"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Native FinalAggregate reducer: one RunPartition task per hash partition over sealed aggregate-state inputs"
+
+[dependencies]
+axon-scan-task = { path = "../scan-task" }
+axon-scan-leaf = { path = "../scan-leaf" }
+axon-scan-reducer = { path = "../scan-reducer" }
+axon-object-commit = { path = "../object-commit" }
+arrow-array.workspace = true
+arrow-schema.workspace = true
+bytes.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+axon-object-commit = { path = "../object-commit", features = ["native"] }
+axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
+futures.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

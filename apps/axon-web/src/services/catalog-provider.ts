@@ -260,7 +260,7 @@ type FlatCatalog = Readonly<{
   metadata: TableMetadata;
 }>;
 
-function flatCatalogProvider(values: FlatCatalog): CatalogProvider {
+export function flatCatalogProvider(values: FlatCatalog): CatalogProvider {
   return {
     async listCatalogs(page, context) {
       validateRequest(page, context);

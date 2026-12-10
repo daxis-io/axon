@@ -1,7 +1,7 @@
 # Upstream Patch Inventory
 
 Axon's shipping workspace uses revision-pinned public Daxis forks through the root
-`[patch.crates-io]` table. No private or vendored source is checked into the repository. The
+`[patch.crates-io]` table. The independent `dist-exec` workspace vendors its own patched Kernel, as recorded below. The
 excluded upstream-WASM POC workspace also uses public forks and immutable revisions until
 compatible canonical releases are available.
 
@@ -20,6 +20,14 @@ All rows are owned by the runtime / engine team and tracked by
 The shipping revisions are published on protected `axon-wasm/v1` branches. Release verification
 requires annotated `axon-wasm-v1.0.1-rc.1` and `axon-wasm-v1.0.1` tags. Source provenance is recorded in
 [`main-release-qualification.md`](../release-gates/main-release-qualification.md).
+
+## Active dist-exec Patch
+
+| Patch | Local Path | Owner | Upstream Disposition | Removal Condition | Tracking Issue |
+| --- | --- | --- | --- | --- | --- |
+| Delta Kernel 0.30.1 wasm local-file URL guards | [`dist-exec/vendor`](../../dist-exec/vendor) | Runtime / engine team | `temporary` | Adopt a compatible upstream Kernel release with target-safe local paths and pass native and wasm checks. | none yet |
+
+This small 0.30.1 patch is separate from the older POC target-safety fork below; it does not replace or incorporate that fork's broader changes.
 
 ## Active POC Patches
 

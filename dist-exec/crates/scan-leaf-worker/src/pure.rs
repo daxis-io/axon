@@ -1,0 +1,591 @@
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn key(prefix: &str, location: &str) -> Option<String> {
+        Prefix::parse(prefix)?.key(location).ok()
+    }
+    #[test]
+    fn locations_are_scoped_and_decoded() {
+        assert_eq!(
+            key("s3://bucket/", "s3://bucket/table/a%20b.parquet"),
+            Some("table/a b.parquet".into())
+        );
+        assert_eq!(key("s3://bucket/", "s3://bucket2/file"), None);
+        assert_eq!(
+            key("s3://bucket/table/", "s3://bucket/table/%2e%2e/secret"),
+            None
+        );
+        assert_eq!(key("s3://bucket/", "s3://bucket/bad%zz"), None);
+    }
+    #[test]
+    fn canonical_partition_paths_decode_once_and_stay_under_prefix() {
+        assert_eq!(
+            key(
+                "s3://bucket/table%3A2026/",
+                "s3://bucket/table:2026/part%20one/data.parquet"
+            ),
+            Some("table:2026/part one/data.parquet".into())
+        );
+        assert_eq!(
+            key(
+                "s3://bucket/table%3A2026/",
+                "s3://bucket/table:2026-evil/file"
+            ),
+            None
+        );
+        assert_eq!(
+            key("s3://bucket/", "s3://bucket/part%2520one/file"),
+            Some("part%20one/file".into())
+        );
+    }
+    #[test]
+    fn secrets_body_limits_and_gate() {
+        assert!(secret_eq(b"secret", b"secret"));
+        assert!(!secret_eq(b"secret", b"secreT"));
+        assert!(!secret_eq(b"secret", b"secret!"));
+        assert!(body_chunk_ok(2, 3, 5));
+        assert!(!body_chunk_ok(3, 3, 5));
+        assert_eq!(clamp(10, 5), 5);
+        assert_eq!(clamp(3, 5), 3);
+        let gate = Gate::default();
+        let permit = gate.acquire(1, 0, 100).unwrap();
+        assert!(gate.acquire(1, 0, 100).is_none());
+        drop(permit);
+        assert!(gate.acquire(1, 0, 100).is_some());
+    }
+}
+
+use std::cell::{Cell, RefCell};
+
+use axon_scan_task::location::{LocationError, TableRoot};
+use axon_scan_task::v3::OutputRootV3;
+
+/// The request header carrying `LEAF_SHARED_SECRET`.
+pub const SECRET_HEADER: &str = "x-leaf-shared-secret";
+
+/// `TABLE_URI_PREFIX`, validated and parsed once: an absolute lower-case `s3://bucket/...` or
+/// `r2://bucket/...` URL ending in `/`, whose authority is a bare bucket (no userinfo, port or
+/// escapes).
+pub struct Prefix {
+    root: TableRoot,
+}
+impl Prefix {
+    pub fn parse(prefix: &str) -> Option<Self> {
+        let rest = prefix
+            .strip_prefix("s3://")
+            .or_else(|| prefix.strip_prefix("r2://"))?;
+        let authority = rest.split('/').next().unwrap_or_default();
+        if !prefix.ends_with('/') || authority.is_empty() || authority.contains(['@', ':', '%']) {
+            return None;
+        }
+        TableRoot::parse(prefix).ok().map(|root| Self { root })
+    }
+
+    /// The once-decoded R2 key of `location`, a canonical `s3://` or `r2://` URL strictly below
+    /// the prefix (the leaf passes `ResolvedLocation::url`s). Another scheme or bucket is
+    /// `CrossStore`; anything not below the prefix is `OutsideRoot` or `Invalid`.
+    pub fn key(&self, location: &str) -> Result<String, LocationError> {
+        if !(location.starts_with("s3://") || location.starts_with("r2://")) {
+            return Err(LocationError::Invalid(
+                "expected an absolute lower-case s3:// or r2:// URL".into(),
+            ));
+        }
+        self.root
+            .resolve_file(location)
+            .map(|location| location.object_key)
+    }
+}
+
+/// `OUTPUT_URI_PREFIX`, the authorized output root of `POST /v3/tasks`: the same syntax as
+/// `TABLE_URI_PREFIX` (a lower-case `s3://` or `r2://` bucket prefix ending in `/`), and neither
+/// prefix may contain the other, so an export can never write into the tables it reads. Every
+/// task's sink root must lie inside it, and object keys (once-decoded paths below the bucket)
+/// address the `OUTPUT` R2 binding.
+pub fn output_root(output: &str, table: &Prefix) -> Option<OutputRootV3> {
+    let prefix = Prefix::parse(output)?;
+    // `s3://` and `r2://` can name the same bucket: compare physical stores, not spellings.
+    if prefix.root.physically_overlaps(&table.root) {
+        return None;
+    }
+    OutputRootV3::parse(output).ok()
+}
+
+/// The output of `POST /v3/tasks`, checked after the task decodes (as on the native executor):
+/// no `OUTPUT_URI_PREFIX` (or no `OUTPUT` binding) is 503 `output_not_configured`; a prefix that
+/// is invalid or overlaps the tables is 503 `invalid_output_config`.
+pub fn output_setting(output: Option<&str>, table: &Prefix) -> Result<OutputRootV3, Rejection> {
+    match output {
+        None | Some("") => Err(Rejection::new(503, "output_not_configured")),
+        Some(output) => {
+            output_root(output, table).ok_or(Rejection::new(503, "invalid_output_config"))
+        }
+    }
+}
+
+/// A refused request exactly as the Worker answers it: the HTTP status, the
+/// `{"error": code}` JSON body and any headers beyond `Content-Type: application/json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rejection {
+    pub status: u16,
+    pub code: &'static str,
+}
+impl Rejection {
+    pub const fn new(status: u16, code: &'static str) -> Self {
+        Self { status, code }
+    }
+
+    /// The JSON body. Codes are fixed snake_case identifiers, so nothing needs escaping.
+    pub fn body(&self) -> String {
+        format!("{{\"error\":\"{}\"}}", self.code)
+    }
+
+    /// `Retry-After: 1` when the client should retry later: the admission gate is full
+    /// (`busy`), or the request's lease ran out before execution began (`lease_expired`).
+    pub fn headers(&self) -> &'static [(&'static str, &'static str)] {
+        match self.code {
+            "busy" | "lease_expired" => &[("Retry-After", "1")],
+            // The STOP record is set (or cannot be read): an operator decision, so retry later.
+            "stopped" | "stop_unknown" => &[("Retry-After", "5")],
+            _ => &[],
+        }
+    }
+}
+
+/// Where this Worker reads the STOP record, from its settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopSource {
+    /// `SCAN_ONLY = "1"` and no `OUTPUT_URI_PREFIX`: an intentionally scan-only leaf (no record
+    /// to read; the coordinator's own STOP check and cancellation still apply).
+    ScanOnly,
+    /// The record under this root, through the CONTROL (else OUTPUT) binding.
+    Record(OutputRootV3),
+    /// An output prefix is configured but no OUTPUT binding holds the output: `503
+    /// output_not_configured` on every task route (a CONTROL binding alone never stands in).
+    OutputUnbound,
+    /// A configuration that should hold a STOP record but cannot be read: every task is refused
+    /// (`503 stop_unknown`). Never mistaken for scan-only.
+    Unusable(&'static str),
+}
+
+/// Classifies the STOP settings: `OUTPUT_URI_PREFIX`, `SCAN_ONLY`, and whether the OUTPUT
+/// binding (validated on its own, independently of CONTROL) is bound.
+pub fn stop_source(
+    output: Option<&str>,
+    scan_only: Option<&str>,
+    table: &Prefix,
+    output_bound: bool,
+) -> StopSource {
+    let scan_only = scan_only == Some("1");
+    match output {
+        None | Some("") if scan_only => StopSource::ScanOnly,
+        None | Some("") => StopSource::Unusable("no OUTPUT_URI_PREFIX, and SCAN_ONLY is not \"1\""),
+        Some(_) if scan_only => {
+            StopSource::Unusable("SCAN_ONLY and OUTPUT_URI_PREFIX are mutually exclusive")
+        }
+        Some(output) => match output_root(output, table) {
+            None => StopSource::Unusable("OUTPUT_URI_PREFIX is not a usable output root"),
+            Some(_) if !output_bound => StopSource::OutputUnbound,
+            Some(root) => StopSource::Record(root),
+        },
+    }
+}
+
+/// `GET /v1/metrics`'s body: a flat JSON object of counters (names are fixed identifiers).
+pub fn metrics_json(fields: &[(&str, u64)]) -> String {
+    let body: Vec<String> = fields.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
+    format!("{{{}}}", body.join(","))
+}
+
+/// A request header's value, or the rejection when it cannot be read: the credential header is
+/// an authentication failure like a missing one (401); any other header is a bad request (400).
+pub fn read_header<E>(
+    name: &str,
+    read: Result<Option<String>, E>,
+) -> Result<Option<String>, Rejection> {
+    read.map_err(|_| {
+        if name.eq_ignore_ascii_case(SECRET_HEADER) {
+            Rejection::new(401, "unauthorized")
+        } else {
+            Rejection::new(400, "invalid_task_json")
+        }
+    })
+}
+
+/// The scan budget left at `now` in an admission lease that ends at `expires_at`, or
+/// `lease_expired` (503, retry later) once it has run out.
+pub fn lease_remaining(expires_at: u64, now: u64) -> Result<u64, Rejection> {
+    match expires_at.saturating_sub(now) {
+        0 => Err(Rejection::new(503, "lease_expired")),
+        remaining => Ok(remaining),
+    }
+}
+
+pub fn secret_eq(expected: &[u8], actual: &[u8]) -> bool {
+    use subtle::ConstantTimeEq;
+    expected.ct_eq(actual).into()
+}
+pub fn clamp(requested: u64, ceiling: u64) -> u64 {
+    requested.min(ceiling)
+}
+
+pub fn body_length_ok(length: Option<&str>, max: usize) -> bool {
+    length.is_none_or(|s| s.parse::<usize>().is_ok_and(|n| n <= max))
+}
+pub fn body_chunk_ok(current: usize, added: usize, max: usize) -> bool {
+    current.checked_add(added).is_some_and(|n| n <= max)
+}
+pub struct Config {
+    pub prefix: Prefix,
+    pub concurrency: usize,
+    pub ceiling: u64,
+    pub lease_ms: u64,
+}
+impl Config {
+    pub fn parse(
+        prefix: Option<&str>,
+        concurrency: Option<&str>,
+        ceiling: Option<&str>,
+        lease: Option<&str>,
+    ) -> Option<Self> {
+        fn positive<T: std::str::FromStr + PartialOrd + Default>(
+            s: Option<&str>,
+            default: T,
+        ) -> Option<T> {
+            match s {
+                Some(s) => s.parse::<T>().ok().filter(|v| *v > T::default()),
+                None => Some(default),
+            }
+        }
+        let prefix = Prefix::parse(prefix?)?;
+        let concurrency = positive(concurrency, 1usize)?;
+        let ceiling = positive(ceiling, 16 * 1024 * 1024u64)?;
+        let lease_ms = positive(lease, 120_000u64)?;
+        if ceiling < concurrency as u64 || lease_ms < 1000 {
+            return None;
+        }
+        Some(Self {
+            prefix,
+            concurrency,
+            ceiling,
+            lease_ms,
+        })
+    }
+}
+#[derive(Default)]
+pub struct Gate {
+    leases: RefCell<Vec<(u64, u64)>>,
+    next_id: Cell<u64>,
+}
+pub struct Permit<'a> {
+    gate: &'a Gate,
+    id: u64,
+}
+impl Gate {
+    pub fn acquire(&self, max: usize, now: u64, ttl: u64) -> Option<Permit<'_>> {
+        let mut leases = self.leases.borrow_mut();
+        leases.retain(|(_, expires)| *expires > now);
+        if leases.len() >= max {
+            return None;
+        }
+        let id = self.next_id.get();
+        self.next_id.set(id.checked_add(1)?);
+        leases.push((id, now.saturating_add(ttl)));
+        Some(Permit { gate: self, id })
+    }
+}
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.gate
+            .leases
+            .borrow_mut()
+            .retain(|(id, _)| *id != self.id);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+    #[test]
+    fn stop_refusals_ask_to_retry_later_and_need_an_output_root() {
+        for code in ["stopped", "stop_unknown"] {
+            assert_eq!(Rejection::new(503, code).headers(), &[("Retry-After", "5")]);
+        }
+    }
+
+    #[test]
+    fn a_configured_but_unreadable_stop_record_is_never_scan_only() {
+        let tables = Prefix::parse("s3://tables/").unwrap();
+        assert_eq!(
+            stop_source(None, Some("1"), &tables, false),
+            StopSource::ScanOnly
+        );
+        assert_eq!(
+            stop_source(Some(""), Some("1"), &tables, true),
+            StopSource::ScanOnly
+        );
+        // No output and no explicit scan-only: refused, not silently unchecked.
+        assert!(matches!(
+            stop_source(None, None, &tables, true),
+            StopSource::Unusable(_)
+        ));
+        // An output root but no OUTPUT binding (a CONTROL binding alone never stands in for
+        // it): output_not_configured.
+        assert_eq!(
+            stop_source(Some("s3://exports/e2e/"), None, &tables, false),
+            StopSource::OutputUnbound
+        );
+        // An invalid (table-overlapping) output root.
+        assert!(matches!(
+            stop_source(Some("r2://tables/x/"), None, &tables, true),
+            StopSource::Unusable(_)
+        ));
+        assert!(matches!(
+            stop_source(Some("s3://exports/e2e/"), Some("1"), &tables, true),
+            StopSource::Unusable(_)
+        ));
+        match stop_source(Some("s3://exports/e2e/"), None, &tables, true) {
+            StopSource::Record(root) => assert_eq!(root.object_prefix(), "e2e/"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn metrics_document_reports_counters() {
+        assert_eq!(
+            metrics_json(&[("admitted", 2), ("refused_stopped", 0)]),
+            "{\"admitted\":2,\"refused_stopped\":0}"
+        );
+    }
+    #[test]
+    fn lease_expiry_and_late_drop_do_not_release_new_permits() {
+        let gate = Gate::default();
+        let old = gate.acquire(1, 100, 10).unwrap();
+        assert!(gate.acquire(1, 109, 10).is_none());
+        let new = gate.acquire(1, 110, 10).unwrap();
+        drop(old);
+        assert!(gate.acquire(1, 111, 10).is_none());
+        drop(new);
+        assert!(gate.acquire(1, 111, 10).is_some());
+    }
+    #[test]
+    fn request_limits_and_config_are_checked() {
+        assert!(body_length_ok(Some("5"), 5));
+        assert!(!body_length_ok(Some("6"), 5));
+        assert!(!body_length_ok(Some("x"), 5));
+        assert!(!body_chunk_ok(usize::MAX, 1, 5));
+        assert!(Config::parse(Some("s3://tables/"), Some("2"), Some("10"), Some("1000")).is_some());
+        assert!(Config::parse(Some("s3://tables"), None, None, None).is_none());
+        assert!(Config::parse(Some("s3://tables/"), Some("0"), None, None).is_none());
+    }
+    fn key(prefix: &str, location: &str) -> Option<String> {
+        Prefix::parse(prefix)?.key(location).ok()
+    }
+    #[test]
+    fn unsafe_locations_are_rejected() {
+        for path in [
+            "../x",
+            "%2E/x",
+            "..%2F../x",
+            "a//b",
+            "%00",
+            "%ff",
+            "a?x",
+            "a#x",
+        ] {
+            assert_eq!(
+                key("s3://tables/", &format!("s3://tables/{path}")),
+                None,
+                "{path}"
+            );
+        }
+        assert_eq!(key("s3://tables/", "s3://tables/%252e"), Some("%2e".into()));
+        assert_eq!(key("s3://tables/", "s3://tables-evil/x"), None);
+        assert!(key("s3:///", "s3:///x").is_none());
+    }
+    #[test]
+    fn encoded_separators_are_rejected_in_locations_and_prefixes() {
+        let prefix = Prefix::parse("s3://tables/t/").unwrap();
+        for path in ["a%2Fb", "a%2fb", "%2F", "t%2F..%2Fu/x"] {
+            assert!(
+                matches!(
+                    prefix.key(&format!("s3://tables/t/{path}")),
+                    Err(LocationError::Invalid(_))
+                ),
+                "{path}"
+            );
+        }
+        // `t%2Fu` is one segment: never the directory `t/u`.
+        assert!(prefix.key("s3://tables/t%2Fu/x").is_err());
+        assert!(Prefix::parse("s3://tables/t%2F/").is_none());
+        assert!(Prefix::parse("s3://tables/a%2Fb/").is_none());
+    }
+    #[test]
+    fn schemes_userinfo_ports_and_case_are_checked() {
+        let s3 = Prefix::parse("s3://tables/").unwrap();
+        let r2 = Prefix::parse("r2://tables/").unwrap();
+        assert_eq!(s3.key("s3://tables/x").unwrap(), "x");
+        assert_eq!(r2.key("r2://tables/x").unwrap(), "x");
+        // The same bucket under the other scheme is another store.
+        assert_eq!(s3.key("r2://tables/x"), Err(LocationError::CrossStore));
+        assert_eq!(r2.key("s3://tables/x"), Err(LocationError::CrossStore));
+        for location in [
+            "s3://user@tables/x",
+            "s3://user:secret@tables/x",
+            "s3://tables:443/x",
+            "s3://TABLES/x",
+        ] {
+            assert_eq!(
+                s3.key(location),
+                Err(LocationError::CrossStore),
+                "{location}"
+            );
+        }
+        // Locations are the leaf's canonical URLs: a non-canonical upper-case scheme, a relative
+        // path or another scheme is refused before resolution.
+        for location in [
+            "S3://tables/x",
+            "x",
+            "tables/x",
+            "gs://tables/x",
+            "file:///x",
+        ] {
+            assert!(
+                matches!(s3.key(location), Err(LocationError::Invalid(_))),
+                "{location}"
+            );
+        }
+        for prefix in [
+            "S3://tables/",
+            "R2://tables/",
+            "gs://tables/",
+            "s3://user@tables/",
+            "s3://user:pw@tables/",
+            "s3://tables:443/",
+            "s3://tab%6Ces/",
+            "s3://tables",
+            "s3://tables/t",
+            "s3://tables//",
+        ] {
+            assert!(Prefix::parse(prefix).is_none(), "{prefix}");
+        }
+    }
+    #[test]
+    fn location_errors_keep_their_kind_in_the_message() {
+        let s3 = Prefix::parse("s3://tables/t/").unwrap();
+        assert_eq!(s3.key("s3://other/t/x"), Err(LocationError::CrossStore));
+        assert_eq!(s3.key("s3://tables/u/x"), Err(LocationError::OutsideRoot));
+        let message = s3.key("s3://tables/t/%zz").unwrap_err().to_string();
+        assert!(message.contains("invalid percent escape"), "{message}");
+    }
+    /// The same cases as the native executor's `output_settings_match_the_worker`.
+    #[test]
+    fn output_settings_match_the_native_executor() {
+        let tables = Prefix::parse("s3://tables/t/").unwrap();
+        let cases: &[(Option<&str>, Option<&str>)] = &[
+            (None, Some("output_not_configured")),
+            (Some(""), Some("output_not_configured")),
+            (Some("s3://exports/e2e/"), None),
+            (Some("r2://exports/e2e/"), None),
+            (Some("s3://exports"), Some("invalid_output_config")),
+            (Some("s3://tables/t/out/"), Some("invalid_output_config")),
+            (Some("r2://tables/t/out/"), Some("invalid_output_config")),
+            (Some("r2://tables/"), Some("invalid_output_config")),
+            (Some("gs://exports/"), Some("invalid_output_config")),
+        ];
+        for (output, expected) in cases {
+            let code = output_setting(*output, &tables).err().map(|r| r.code);
+            assert_eq!(code, *expected, "{output:?}");
+        }
+    }
+    #[test]
+    fn output_settings_distinguish_absent_from_invalid() {
+        let tables = Prefix::parse("s3://tables/").unwrap();
+        assert_eq!(
+            output_setting(None, &tables).unwrap_err(),
+            Rejection::new(503, "output_not_configured")
+        );
+        assert_eq!(
+            output_setting(Some(""), &tables).unwrap_err(),
+            Rejection::new(503, "output_not_configured")
+        );
+        for invalid in ["s3://exports", "r2://tables/out/", "s3://tables/x/"] {
+            assert_eq!(
+                output_setting(Some(invalid), &tables).unwrap_err(),
+                Rejection::new(503, "invalid_output_config"),
+                "{invalid}"
+            );
+        }
+        assert!(output_setting(Some("r2://exports/e2e/"), &tables).is_ok());
+    }
+    #[test]
+    fn output_roots_are_bucket_prefixes_outside_the_tables() {
+        let tables = Prefix::parse("s3://tables/qualify/").unwrap();
+        let out = output_root("s3://exports/e2e/", &tables).unwrap();
+        assert_eq!(out.url(), "s3://exports/e2e/");
+        assert!(output_root("s3://tables/out/", &tables).is_some());
+        for bad in [
+            "s3://tables/",
+            "s3://tables/qualify/",
+            "s3://tables/qualify/out/",
+            // The same bucket under the other spelling is the same physical store.
+            "r2://tables/",
+            "r2://tables/qualify/out/",
+            "s3://exports/e2e",
+            "S3://exports/",
+            "s3://user@exports/",
+            "gs://exports/",
+        ] {
+            assert!(output_root(bad, &tables).is_none(), "{bad}");
+        }
+    }
+    #[test]
+    fn lease_expiry_answers_503_lease_expired_with_retry_after() {
+        // Admitted at t = 1000 with a 1000 ms lease, as the handler admits a request.
+        let gate = Gate::default();
+        let (admitted, lease_ms) = (1_000, 1_000);
+        let _permit = gate.acquire(1, admitted, lease_ms).unwrap();
+        let expires_at = admitted + lease_ms;
+        assert_eq!(lease_remaining(expires_at, admitted), Ok(1_000));
+        assert_eq!(lease_remaining(expires_at, 1_999), Ok(1));
+        for now in [2_000, 2_001, u64::MAX] {
+            let rejection = lease_remaining(expires_at, now).unwrap_err();
+            assert_eq!(rejection.status, 503);
+            assert_eq!(rejection.body(), r#"{"error":"lease_expired"}"#);
+            assert_eq!(rejection.headers(), [("Retry-After", "1")]);
+        }
+    }
+    #[test]
+    fn unreadable_headers_answer_401_for_the_secret_and_400_otherwise() {
+        for name in [SECRET_HEADER, "X-Leaf-Shared-Secret"] {
+            let rejection = read_header(name, Err("injected header-read failure")).unwrap_err();
+            assert_eq!(rejection.status, 401, "{name}");
+            assert_eq!(rejection.body(), r#"{"error":"unauthorized"}"#);
+            assert!(rejection.headers().is_empty());
+        }
+        let rejection =
+            read_header("content-length", Err("injected header-read failure")).unwrap_err();
+        assert_eq!(rejection.status, 400);
+        assert_eq!(rejection.body(), r#"{"error":"invalid_task_json"}"#);
+        assert!(rejection.headers().is_empty());
+        // Readable headers, present or absent, pass through.
+        assert_eq!(
+            read_header::<()>("content-length", Ok(Some("5".into()))),
+            Ok(Some("5".into()))
+        );
+        assert_eq!(read_header::<()>(SECRET_HEADER, Ok(None)), Ok(None));
+    }
+    #[test]
+    fn only_busy_and_lease_expired_ask_for_a_retry() {
+        let busy = Rejection::new(503, "busy");
+        assert_eq!(busy.body(), r#"{"error":"busy"}"#);
+        assert_eq!(busy.headers(), [("Retry-After", "1")]);
+        for (status, code) in [
+            (503, "secret_not_configured"),
+            (503, "invalid_config"),
+            (401, "unauthorized"),
+            (413, "body_too_large"),
+        ] {
+            assert!(Rejection::new(status, code).headers().is_empty(), "{code}");
+        }
+    }
+}

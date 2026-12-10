@@ -21,6 +21,7 @@ members = [
   "apps/axon-web",
 ]
 exclude = [
+  "dist-exec",
   "poc/upstream-wasm-fork-stack",
   "poc/upstream-wasm-fork-stack/fixture-generator",
 ]

@@ -13,13 +13,13 @@ test('queries the bundled sample table through the built app under production he
   baseURL,
 }) => {
   const bypass = process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
-  if (bypass) {
-    await authorizeDeploymentRequests(page.context(), baseURL!, bypass);
-  }
+  const assertAuthorizedRequests = bypass
+    ? await authorizeDeploymentRequests(page.context(), baseURL!, bypass)
+    : undefined;
   const pageErrors: string[] = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));
   const requests: Request[] = [];
-  page.on('request', (request) => requests.push(request));
+  page.context().on('request', (request) => requests.push(request));
 
   // A canonical table route must load the app on a cold visit, as a reload or shared link does.
   const response = await page.goto(catalogTableSqlPath(SAMPLE_QUERY_SOURCE_REF));
@@ -38,6 +38,13 @@ test('queries the bundled sample table through the built app under production he
   await expect(rows.nth(1).locator('td')).toContainText(['D', '2', '190']);
 
   const urls = requests.map((request) => new URL(request.url()).pathname);
+  for (const worker of page.workers()) {
+    urls.push(new URL(worker.url()).pathname);
+    const loads = await worker.evaluate(() =>
+      performance.getEntriesByType('resource').map((e) => new URL(e.name).pathname),
+    );
+    urls.push(...loads);
+  }
   expect(urls.some((path) => /^\/assets\/axon_web_wasm_bg-[\w-]+\.wasm$/.test(path))).toBe(true);
   expect(urls.some((path) => /^\/assets\/sandbox-query-child-worker-[\w-]+\.js$/.test(path))).toBe(
     true,
@@ -50,4 +57,5 @@ test('queries the bundled sample table through the built app under production he
     return (await fetch('/assets/sandbox-query-child-worker-missing.js')).status;
   });
   expect(missingStatus).toBe(404);
+  assertAuthorizedRequests?.();
 });

@@ -34,12 +34,9 @@ export type ConnectForm = {
   endpoint: string;
   objectStorage: ObjectStorageRuntime | null;
   // unity catalog
-  uc_mode: 'databricks' | 'oss';
-  uc_host: string;
-  uc_bff_url: string;
-  uc_session_label: string;
-  uc_catalog: string;
-  uc_schema_filter: string;
+  uc_full_name: string;
+  uc_version: string;
+  ucDiscovery?: CatalogDiscoverySnapshot;
   // delta sharing
   ds_mode: 'profile' | 'manual';
   ds_profile_name: string;

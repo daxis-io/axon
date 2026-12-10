@@ -1,0 +1,336 @@
+{
+  "environment": "loopback HTTPS, private MinIO, synthetic S3-compatible fixture",
+  "engines": {
+    "chromium": {
+      "version": "143.0.7499.4",
+      "sourceReceiptSha256": "4becd71d7a5a1e38e2e5c95aa7b7850d93956cd3cadac7ec372ec77d7a0d3bdd",
+      "moduleDownloadPhases": [
+        "connect",
+        "approved",
+        "denied",
+        "recovery",
+        "before-connect",
+        "before"
+      ],
+      "schema": [
+        {
+          "name": "id",
+          "type": "long",
+          "nullable": true
+        },
+        {
+          "name": "value",
+          "type": "string",
+          "nullable": true
+        }
+      ],
+      "anonymousStorageStatus": [
+        403,
+        403
+      ],
+      "anonymousBrokerStatus": 401,
+      "deniedHistoryFailures": 1,
+      "observations": {
+        "approved": {
+          "ipc": {
+            "sha256": "2073e059014c218f174984fb593d103bd8010c12338927192a932fa054a6291e",
+            "bytes": 712,
+            "rows": 2,
+            "fields": [
+              {
+                "name": "id",
+                "physical": "int64",
+                "logical": "long",
+                "nullable": true
+              },
+              {
+                "name": "value",
+                "physical": "string_view",
+                "logical": "string",
+                "nullable": true
+              }
+            ],
+            "rejectedControls": [
+              "id_as_text",
+              "renamed_id",
+              "field_order",
+              "required_id"
+            ]
+          },
+          "gridRowsMatched": 2
+        },
+        "denied": {
+          "publishedRows": 0,
+          "ipcMessages": 0
+        },
+        "recovery": {
+          "ipc": {
+            "sha256": "2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12",
+            "bytes": 456,
+            "rows": 1,
+            "fields": [
+              {
+                "name": "value",
+                "physical": "string_view",
+                "logical": "string",
+                "nullable": true
+              }
+            ],
+            "rejectedControls": []
+          },
+          "gridRowsMatched": 1
+        },
+        "reconnect": {
+          "staleRows": 0
+        },
+        "before": {
+          "ipc": {
+            "sha256": "2a5ee489b5ea297931c49f439c95e385c01819126d6f1e497b7b4ffbe71c3de9",
+            "bytes": 712,
+            "rows": 1,
+            "fields": [
+              {
+                "name": "id",
+                "physical": "int64",
+                "logical": "long",
+                "nullable": true
+              },
+              {
+                "name": "value",
+                "physical": "string_view",
+                "logical": "string",
+                "nullable": true
+              }
+            ],
+            "rejectedControls": [
+              "id_as_text",
+              "renamed_id",
+              "field_order",
+              "required_id"
+            ]
+          },
+          "gridRowsMatched": 1
+        }
+      }
+    },
+    "firefox": {
+      "version": "144.0.2",
+      "sourceReceiptSha256": "1434763c0d91b6ce8256ad8b86e91e7185ce9811f901808cd700d83c64041ce9",
+      "moduleDownloadPhases": [
+        "connect"
+      ],
+      "schema": [
+        {
+          "name": "id",
+          "type": "long",
+          "nullable": true
+        },
+        {
+          "name": "value",
+          "type": "string",
+          "nullable": true
+        }
+      ],
+      "anonymousStorageStatus": [
+        403,
+        403
+      ],
+      "anonymousBrokerStatus": 401,
+      "deniedHistoryFailures": 1,
+      "observations": {
+        "approved": {
+          "ipc": {
+            "sha256": "2073e059014c218f174984fb593d103bd8010c12338927192a932fa054a6291e",
+            "bytes": 712,
+            "rows": 2,
+            "fields": [
+              {
+                "name": "id",
+                "physical": "int64",
+                "logical": "long",
+                "nullable": true
+              },
+              {
+                "name": "value",
+                "physical": "string_view",
+                "logical": "string",
+                "nullable": true
+              }
+            ],
+            "rejectedControls": [
+              "id_as_text",
+              "renamed_id",
+              "field_order",
+              "required_id"
+            ]
+          },
+          "gridRowsMatched": 2
+        },
+        "denied": {
+          "publishedRows": 0,
+          "ipcMessages": 0
+        },
+        "recovery": {
+          "ipc": {
+            "sha256": "2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12",
+            "bytes": 456,
+            "rows": 1,
+            "fields": [
+              {
+                "name": "value",
+                "physical": "string_view",
+                "logical": "string",
+                "nullable": true
+              }
+            ],
+            "rejectedControls": []
+          },
+          "gridRowsMatched": 1
+        },
+        "reconnect": {
+          "staleRows": 0
+        },
+        "before": {
+          "ipc": {
+            "sha256": "2a5ee489b5ea297931c49f439c95e385c01819126d6f1e497b7b4ffbe71c3de9",
+            "bytes": 712,
+            "rows": 1,
+            "fields": [
+              {
+                "name": "id",
+                "physical": "int64",
+                "logical": "long",
+                "nullable": true
+              },
+              {
+                "name": "value",
+                "physical": "string_view",
+                "logical": "string",
+                "nullable": true
+              }
+            ],
+            "rejectedControls": [
+              "id_as_text",
+              "renamed_id",
+              "field_order",
+              "required_id"
+            ]
+          },
+          "gridRowsMatched": 1
+        }
+      }
+    },
+    "webkit": {
+      "version": "26.0",
+      "sourceReceiptSha256": "1ce219bed40d230adeb4ea29c503af81d12c4c750819c960e37cffb417b5e274",
+      "moduleDownloadPhases": [
+        "connect",
+        "approved",
+        "denied",
+        "recovery",
+        "before-connect",
+        "before"
+      ],
+      "schema": [
+        {
+          "name": "id",
+          "type": "long",
+          "nullable": true
+        },
+        {
+          "name": "value",
+          "type": "string",
+          "nullable": true
+        }
+      ],
+      "anonymousStorageStatus": [
+        403,
+        403
+      ],
+      "anonymousBrokerStatus": 401,
+      "deniedHistoryFailures": 1,
+      "observations": {
+        "approved": {
+          "ipc": {
+            "sha256": "2073e059014c218f174984fb593d103bd8010c12338927192a932fa054a6291e",
+            "bytes": 712,
+            "rows": 2,
+            "fields": [
+              {
+                "name": "id",
+                "physical": "int64",
+                "logical": "long",
+                "nullable": true
+              },
+              {
+                "name": "value",
+                "physical": "string_view",
+                "logical": "string",
+                "nullable": true
+              }
+            ],
+            "rejectedControls": [
+              "id_as_text",
+              "renamed_id",
+              "field_order",
+              "required_id"
+            ]
+          },
+          "gridRowsMatched": 2
+        },
+        "denied": {
+          "publishedRows": 0,
+          "ipcMessages": 0
+        },
+        "recovery": {
+          "ipc": {
+            "sha256": "2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12",
+            "bytes": 456,
+            "rows": 1,
+            "fields": [
+              {
+                "name": "value",
+                "physical": "string_view",
+                "logical": "string",
+                "nullable": true
+              }
+            ],
+            "rejectedControls": []
+          },
+          "gridRowsMatched": 1
+        },
+        "reconnect": {
+          "staleRows": 0
+        },
+        "before": {
+          "ipc": {
+            "sha256": "2a5ee489b5ea297931c49f439c95e385c01819126d6f1e497b7b4ffbe71c3de9",
+            "bytes": 712,
+            "rows": 1,
+            "fields": [
+              {
+                "name": "id",
+                "physical": "int64",
+                "logical": "long",
+                "nullable": true
+              },
+              {
+                "name": "value",
+                "physical": "string_view",
+                "logical": "string",
+                "nullable": true
+              }
+            ],
+            "rejectedControls": [
+              "id_as_text",
+              "renamed_id",
+              "field_order",
+              "required_id"
+            ]
+          },
+          "gridRowsMatched": 1
+        }
+      }
+    }
+  }
+}

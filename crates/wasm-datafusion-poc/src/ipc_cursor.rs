@@ -17,12 +17,18 @@ use arrow_array::{Array, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use bytes::{Bytes, BytesMut};
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
+use datafusion::common::ScalarValue;
+use datafusion::dataframe::DataFrame;
+use datafusion::error::DataFusionError;
+use datafusion::logical_expr::Expr;
 use datafusion::physical_plan::{execute_stream, ExecutionPlan, SendableRecordBatchStream};
 use futures_util::future::{select, Either};
 use futures_util::task::AtomicWaker;
 use futures_util::{pin_mut, StreamExt};
 use query_contract::{
-    QueryError, QueryErrorCode, QueryResource, QueryResourceDetails, QueryResourceReason,
+    QueryError, QueryErrorCode, QueryParameter, QueryResource, QueryResourceDetails,
+    QueryResourceReason,
 };
 use serde_json::{json, Value};
 use wasm_parquet_engine::merge_parquet_range_read_metrics;
@@ -30,10 +36,11 @@ use wasm_parquet_engine::merge_parquet_range_read_metrics;
 use super::{
     datafusion_metric_from_usize, datafusion_scan_metrics_from_plan, is_query_cancelled_error,
     map_arrow_ipc_error, map_datafusion_error, query_budget_exceeded_error_at,
-    validate_query_budget_for_plan, validate_query_budget_value_option_at,
-    validate_scan_overfetch_budget, BrowserDataFusionMemoryMetrics, BrowserDataFusionMemoryPool,
-    BrowserQueryBudget, BrowserQueryCancellation, DataFusionScanMetricsSummary,
-    ParquetRangeQueryContext, WasmDataFusionEngine,
+    validate_plan_partition_merges, validate_query_budget_for_plan,
+    validate_query_budget_value_option_at, validate_scan_overfetch_budget,
+    BrowserDataFusionMemoryMetrics, BrowserDataFusionMemoryPool, BrowserQueryBudget,
+    BrowserQueryCancellation, DataFusionScanMetricsSummary, ParquetRangeQueryContext,
+    WasmDataFusionEngine,
 };
 
 pub const DEFAULT_IPC_TRANSPORT_CHUNK_BYTES: usize = 1024 * 1024;
@@ -822,10 +829,116 @@ enum NextBatch {
     Failed(QueryError),
 }
 
+fn invalid_parameter(message: &str) -> QueryError {
+    QueryError::new(
+        QueryErrorCode::InvalidRequest,
+        message,
+        super::runtime_target(),
+    )
+}
+
+fn bind_parameters(
+    frame: DataFrame,
+    parameters: &[QueryParameter],
+) -> Result<DataFrame, QueryError> {
+    let mut seen = vec![false; parameters.len()];
+    // Check each use: a repeated slot can meet different column representations.
+    frame
+        .logical_plan()
+        .apply_with_subqueries(|plan| {
+            plan.apply_expressions(|expr| {
+                expr.apply(|expr| {
+                    if let Expr::Placeholder(slot) = expr {
+                        let index = slot
+                            .id
+                            .strip_prefix('$')
+                            .and_then(|n| n.parse::<usize>().ok())
+                            .and_then(|n| n.checked_sub(1));
+                        let Some((i, param)) =
+                            index.and_then(|i| parameters.get(i).map(|p| (i, p)))
+                        else {
+                            return Err(DataFusionError::Plan("missing SQL parameter".into()));
+                        };
+                        let expected = slot.field.as_ref().map(|f| f.data_type());
+                        let compatible = match (param, expected) {
+                            (QueryParameter::Date32(_), Some(DataType::Date32)) => true,
+                            (QueryParameter::Utf8(_), Some(dt)) => is_string_parameter_type(dt),
+                            _ => false,
+                        };
+                        if !compatible || slot.id != format!("${}", i + 1) {
+                            return Err(DataFusionError::Plan("incompatible SQL parameter".into()));
+                        }
+                        seen[i] = true;
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })
+            })
+        })
+        .map_err(|_| invalid_parameter("missing, untyped or incompatible SQL parameter"))?;
+    if seen.contains(&false) {
+        return Err(invalid_parameter("unused SQL parameter"));
+    }
+    if parameters.is_empty() {
+        return Ok(frame);
+    }
+    let mut values = Vec::with_capacity(parameters.len());
+    for parameter in parameters {
+        let value = match parameter {
+            QueryParameter::Date32(text) => {
+                let bytes = text.as_bytes();
+                if bytes.len() != 10
+                    || !bytes.iter().enumerate().all(|(i, b)| {
+                        if i == 4 || i == 7 {
+                            *b == b'-'
+                        } else {
+                            b.is_ascii_digit()
+                        }
+                    })
+                {
+                    return Err(invalid_parameter(
+                        "date32 requires a calendar date in YYYY-MM-DD form",
+                    ));
+                }
+                let date = text
+                    .parse()
+                    .map_err(|_| invalid_parameter("invalid date32 calendar day"))?;
+                ScalarValue::Date32(Some(Date32Type::from_naive_date(date)))
+            }
+            QueryParameter::Utf8(text) => ScalarValue::Utf8(Some(text.clone())),
+        };
+        values.push(value);
+    }
+    frame
+        .with_param_values(values)
+        .map_err(|_| invalid_parameter("could not bind SQL parameters"))
+}
+
+fn is_string_parameter_type(data_type: &DataType) -> bool {
+    let value_type = match data_type {
+        DataType::Dictionary(_, value) => value.as_ref(),
+        other => other,
+    };
+    matches!(
+        value_type,
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+    )
+}
+
 impl WasmDataFusionEngine {
     pub async fn start_arrow_ipc_cursor(
         &self,
         sql: &str,
+        limits: IpcStreamLimits,
+        include_physical_plan: bool,
+    ) -> Result<DataFusionIpcCursor, QueryError> {
+        self.start_arrow_ipc_cursor_with_parameters(sql, &[], limits, include_physical_plan)
+            .await
+    }
+
+    pub async fn start_arrow_ipc_cursor_with_parameters(
+        &self,
+        sql: &str,
+        parameters: &[QueryParameter],
         mut limits: IpcStreamLimits,
         include_physical_plan: bool,
     ) -> Result<DataFusionIpcCursor, QueryError> {
@@ -860,7 +973,20 @@ impl WasmDataFusionEngine {
         query_cancellation.check_cancelled_at("SQL planning")?;
         self.memory_pool.reset_peak_for_query();
         let (query_ctx, query_context) = self.begin_query_session(&query_cancellation);
-        let frame = query_ctx.sql(sql).await.map_err(map_datafusion_error)?;
+        let frame = query_ctx.sql(sql).await.map_err(|error| {
+            if !parameters.is_empty()
+                && matches!(
+                    error.find_root(),
+                    datafusion::error::DataFusionError::Plan(_)
+                        | datafusion::error::DataFusionError::SchemaError(_, _)
+                )
+            {
+                invalid_parameter("could not plan parameterized SQL")
+            } else {
+                map_datafusion_error(error)
+            }
+        })?;
+        let frame = bind_parameters(frame, parameters)?;
         query_cancellation.check_cancelled_at("SQL planning")?;
         let output_schema = frame.schema().inner().clone();
         reject_dictionary_schema(&output_schema)?;
@@ -869,6 +995,7 @@ impl WasmDataFusionEngine {
             .create_physical_plan()
             .await
             .map_err(map_datafusion_error)?;
+        validate_plan_partition_merges(&plan)?;
         validate_query_budget_for_plan(&plan, self.query_budget())?;
         let physical_plan = include_physical_plan.then(|| {
             format!(
@@ -1145,6 +1272,84 @@ mod tests {
     use arrow_schema::{DataType, Field, Fields};
 
     use super::{contains_dictionary, preview_prefix_len};
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn positional_bindings_check_each_inferred_type_before_execution() {
+        use arrow_array::{
+            ArrayRef, Date32Array, LargeStringArray, RecordBatch, StringArray, StringViewArray,
+        };
+        use datafusion::prelude::SessionContext;
+        use query_contract::{
+            QueryErrorCode,
+            QueryParameter::{Date32, Utf8},
+        };
+
+        let ctx = SessionContext::new();
+        let batch = RecordBatch::try_from_iter([
+            ("day", Arc::new(Date32Array::from(vec![0, -1])) as ArrayRef),
+            (
+                "name",
+                Arc::new(StringArray::from(vec!["x' OR true --", ""])) as ArrayRef,
+            ),
+            (
+                "large",
+                Arc::new(LargeStringArray::from(vec!["x' OR true --", ""])) as ArrayRef,
+            ),
+            (
+                "view",
+                Arc::new(StringViewArray::from(vec!["x' OR true --", ""])) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        ctx.register_batch("events", batch).unwrap();
+        let sql = "SELECT day FROM events WHERE view = $2 AND day = $1 AND name = $2 AND large = $2 AND '$3' = '$3' /* $8 */";
+        for (day, name, expected_day) in
+            [("1970-01-01", "x' OR true --", 0), ("1969-12-31", "", -1)]
+        {
+            let frame = super::bind_parameters(
+                ctx.sql(sql).await.unwrap(),
+                &[Date32(day.into()), Utf8(name.into())],
+            )
+            .unwrap();
+            let rows = frame.collect().await.unwrap();
+            assert_eq!(
+                rows[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Date32Array>()
+                    .unwrap()
+                    .values()
+                    .as_ref(),
+                &[expected_day]
+            );
+        }
+        for params in [
+            vec![],
+            vec![Date32("2024-02-29".into())],
+            vec![Utf8("1970-01-01".into()), Utf8("".into())],
+            vec![Date32("2023-02-29".into()), Utf8("".into())],
+            vec![Date32("2024-2-29".into()), Utf8("".into())],
+            vec![
+                Date32("2024-02-29".into()),
+                Utf8("".into()),
+                Utf8("extra".into()),
+            ],
+        ] {
+            let error = super::bind_parameters(ctx.sql(sql).await.unwrap(), &params).unwrap_err();
+            assert_eq!(error.code, QueryErrorCode::InvalidRequest);
+            assert!(!error.requires_fallback());
+        }
+        for sql in [
+            "SELECT * FROM events WHERE day = $2",
+            "SELECT * FROM events WHERE 1 = $1",
+            "SELECT * FROM events WHERE name = $1 AND day = $1",
+        ] {
+            assert!(
+                super::bind_parameters(ctx.sql(sql).await.unwrap(), &[Utf8("x".into())]).is_err()
+            );
+        }
+    }
 
     #[test]
     fn preview_prefix_covers_only_rows_remaining_under_the_limit() {

@@ -11,6 +11,7 @@ export type DaxisObjectGrantAdapterOptions = {
 };
 
 export type DaxisObjectGrantClientOptions = {
+  fetch?: typeof fetch;
   objectGrantBaseUrl?: string | URL;
   requestId?: string;
 };
@@ -104,6 +105,7 @@ export function createDaxisObjectGrantClient(
         objectGrantRoute(options.objectGrantBaseUrl, plan.grantId, 'list'),
         'Daxis object grant list response',
         normalizeDaxisObjectGrantListResponse,
+        options.fetch,
         {
           method: 'POST',
           headers: daxisJsonHeaders(options.requestId),
@@ -123,6 +125,7 @@ export function createDaxisObjectGrantClient(
         objectGrantRoute(options.objectGrantBaseUrl, plan.grantId, 'head'),
         'Daxis object grant head response',
         normalizeDaxisObjectGrantObject,
+        options.fetch,
         {
           method: 'POST',
           headers: daxisJsonHeaders(options.requestId),
@@ -142,6 +145,7 @@ export function createDaxisObjectGrantClient(
         objectGrantRoute(options.objectGrantBaseUrl, plan.grantId, 'batch-sign'),
         'Daxis object grant batch-sign response',
         normalizeDaxisObjectGrantBatchSignResponse,
+        options.fetch,
         {
           method: 'POST',
           headers: daxisJsonHeaders(options.requestId),
@@ -158,6 +162,7 @@ export function createDaxisObjectGrantClient(
         objectGrantRangeRoute(options.objectGrantBaseUrl, plan.grantId, request),
         options.requestId,
         request,
+        options.fetch,
       );
     },
   };
@@ -193,9 +198,11 @@ async function requestDaxisObjectGrantJson<T>(
   url: string,
   path: string,
   normalize: (body: unknown, path: string, status: number) => T,
+  send: typeof fetch | undefined,
   init: RequestInit,
 ): Promise<T> {
-  if (typeof fetch !== 'function') {
+  const transport = send ?? globalThis.fetch;
+  if (typeof transport !== 'function') {
     throw new DaxisObjectGrantError(
       'object_grant_unavailable',
       'global fetch is not available for Daxis object grant requests',
@@ -203,7 +210,7 @@ async function requestDaxisObjectGrantJson<T>(
     );
   }
 
-  const response = await fetch(url, init);
+  const response = await transport(url, init);
   const body = await readDaxisObjectGrantJson(response);
   if (!response.ok) {
     throw daxisObjectGrantErrorFromResponse(body, response.status);
@@ -215,8 +222,10 @@ async function requestDaxisObjectGrantRange(
   url: string,
   requestId: string | undefined,
   request: DaxisObjectGrantRangeRequest,
+  send: typeof fetch | undefined,
 ): Promise<Uint8Array> {
-  if (typeof fetch !== 'function') {
+  const transport = send ?? globalThis.fetch;
+  if (typeof transport !== 'function') {
     throw new DaxisObjectGrantError(
       'object_grant_unavailable',
       'global fetch is not available for Daxis object grant requests',
@@ -224,7 +233,7 @@ async function requestDaxisObjectGrantRange(
     );
   }
 
-  const response = await fetch(url, {
+  const response = await transport(url, {
     method: 'GET',
     headers: daxisRangeHeaders(requestId),
     credentials: 'same-origin',

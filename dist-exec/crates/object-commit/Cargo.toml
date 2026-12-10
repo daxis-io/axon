@@ -1,0 +1,34 @@
+[package]
+name = "axon-object-commit"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Exactly-once object commit protocol for contract version 3 over conditional-write object stores (R2, S3)."
+
+[features]
+default = []
+# Native-only: an object_store-backed CommitStore, a wall clock and OS-random instance ids.
+# Never enable on wasm32.
+native = ["dep:object_store", "dep:getrandom"]
+# The backend-agnostic protocol scenario suite, shared by the in-memory, object_store and
+# local R2 tests.
+conformance = []
+
+[dependencies]
+axon-scan-task = { path = "../scan-task" }
+bytes.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2 = "0.11"
+object_store = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Self-dependency so integration tests exercise `native` and `conformance` under plain `cargo test`.
+axon-object-commit = { path = ".", features = ["native", "conformance"] }
+object_store.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+tempfile = "3"
+reqwest = { version = "0.13", default-features = false }

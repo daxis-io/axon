@@ -244,3 +244,12 @@ pub mod preview_response {
         ),
     }
 }
+pub mod query_parameter {
+    #[allow(unused_imports)]
+    use super::*;
+    #[derive(Clone, Debug)]
+    pub enum Value<'a> {
+        Date32(&'a str),
+        Utf8(&'a str),
+    }
+}

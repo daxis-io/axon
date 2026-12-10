@@ -198,6 +198,7 @@ message QueryRequest {
   string sql = 3;
   ExecutionTarget preferred_target = 4 [json_name = "preferred_target"];
   QueryExecutionOptions options = 5;
+  repeated QueryParameter parameters = 6;
 }
 
 // Carries safe, authority-neutral details for a bounded resource failure.
@@ -776,4 +777,12 @@ service QueryEngine {
   rpc Preview(PreviewRequest) returns (PreviewResponse);
   // Requests cancellation and returns the recorded lifecycle state.
   rpc Cancel(CancelRequest) returns (CancelResponse);
+}
+
+// A non-null positional browser SQL binding. Dates use the YYYY-MM-DD calendar form.
+message QueryParameter {
+  oneof value {
+    string date32 = 1;
+    string utf8 = 2;
+  }
 }
