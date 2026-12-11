@@ -322,21 +322,12 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.private_reader_candidate
         working-directory: apps/axon-web
         env:
+          AXON_RUNTIME_BUILD_SOURCE_COMMIT: ${{ github.sha }}
+          AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"
           VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS: enabled
         run: |
-          candidate="$RUNNER_TEMP/axon-web-private-reader-candidate"
-          npm exec -- vite build --outDir "$candidate"
-          bash scripts/verify-build-output.sh "$candidate"
-          node --experimental-strip-types scripts/browser-runtime-build.ts verify "$candidate" "$GITHUB_SHA"
-          node --input-type=module - "$candidate" <<'JS'
-          import { existsSync } from 'node:fs';
-          import { FACADE_GLUE, FACADE_MODULE } from './src/services/facade-assets.ts';
-          for (const asset of [FACADE_GLUE, FACADE_MODULE]) {
-            if (!existsSync(process.argv[2] + asset) || existsSync('dist' + asset)) {
-              throw new Error(`Expected ${asset} only in the opt-in candidate`);
-            }
-          }
-          JS
+          node --experimental-strip-types scripts/browser-runtime-build.ts build-candidate \
+            "$RUNNER_TEMP/axon-web-private-reader-candidate"
 
       - name: Upload the opt-in private-reader staging candidate
         if: github.event_name == 'workflow_dispatch' && inputs.private_reader_candidate
