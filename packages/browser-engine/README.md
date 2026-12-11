@@ -22,6 +22,12 @@ Pass `new URL(manifest.assets.coordinator.path, manifestUrl)` as `workerUrl`, wh
 
 The host supplies the pinned snapshot descriptor and authorization for browser-readable object URLs. The SDK does not discover this snapshot from its raw table URI. It executes in the browser and does not provision native fallback. The preview is not a production deployment.
 
+## Delta scan admission and footer reads
+
+`openDeltaTable` accepts optional file statistics in the descriptor, but the SDK does not use them to exclude active files. A query can make additional Parquet footer range reads for files that descriptor statistics previously let it skip. Partition pruning is unchanged.
+
+Admission is a separate effect. An otherwise over-budget scan can narrow the planned file set for a simple, unqualified signed-integer comparison against one table reference when validated footer bounds and strong object identity prove a file cannot match. If the evidence cannot narrow the scan enough, the SDK can reject a query that previously fit only because unchecked statistics excluded files. That includes unsupported query shapes, missing usable bounds, and weak or conflicting object identity. The existing budgets, including `max_scan_bytes`, still apply. A planned scan that exceeds `max_scan_bytes` returns `fallback_required` with a browser runtime constraint. The SDK does not automatically run it elsewhere.
+
 ## Positional SQL parameters
 
 Both SDK overloads accept the same JSON array. Pass it as `client.query(name, sql, { parameters })` or as the top-level `parameters` field of `client.query(name, request, options)`. The JSON tags and values are case-sensitive.

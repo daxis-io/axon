@@ -980,6 +980,100 @@ fn open_delta_recovers_single_bound_admission_only_from_strong_footer_evidence()
 }
 
 #[test]
+fn open_delta_max_scan_bytes_requires_matching_strong_footer_identity_to_narrow() {
+    let _guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
+    runtime().block_on(async {
+        for (case, descriptor_etag, footer_etag, admitted) in [
+            ("strong footer only", None, "\"low-v1\"", true),
+            (
+                "descriptor and footer disagree",
+                Some("\"low-v2\""),
+                "\"low-v1\"",
+                false,
+            ),
+            ("weak footer", None, "W/\"low-v1\"", false),
+        ] {
+            let low_bytes = parquet_bytes_with_i64_columns(&[(1, 5), (2, 7)]);
+            let high_bytes = parquet_bytes_with_i64_columns(&[(3, 25), (4, 30)]);
+            let low_size = low_bytes.len() as u64;
+            let high_size = high_bytes.len() as u64;
+            let low = RequestCapturingServer::new_with_etag(low_bytes, Some(footer_etag.into()));
+            let high =
+                RequestCapturingServer::new_with_etag(high_bytes, Some("\"high-v1\"".into()));
+            let descriptor = BrowserHttpSnapshotDescriptor {
+                table_uri: "s3://test/events".into(),
+                snapshot_version: 2,
+                partition_column_types: BTreeMap::new(),
+                browser_compatibility: CapabilityReport::default(),
+                required_capabilities: CapabilityReport::default(),
+                active_files: vec![
+                    BrowserHttpFileDescriptor {
+                        path: "low.parquet".into(),
+                        url: low.url(),
+                        size_bytes: low_size,
+                        partition_values: BTreeMap::new(),
+                        stats: Some(delta_i64_stats_json("value", 5, 7)),
+                        object_etag: descriptor_etag.map(str::to_owned),
+                    },
+                    BrowserHttpFileDescriptor {
+                        path: "high.parquet".into(),
+                        url: high.url(),
+                        size_bytes: high_size,
+                        partition_values: BTreeMap::new(),
+                        stats: Some(delta_i64_stats_json("value", 25, 30)),
+                        object_etag: None,
+                    },
+                ],
+            };
+            let config = browser_safe_http_config();
+            assert!(config.execution_budget.is_none());
+            let mut session = BrowserDataFusionSession::new(config, u64::MAX).unwrap();
+            let request = QueryRequest::new(
+                &descriptor.table_uri,
+                "SELECT id FROM events WHERE value > 10 ORDER BY id",
+                ExecutionTarget::BrowserWasm,
+            )
+            .with_options(QueryExecutionOptions {
+                runtime_limits: Some(QueryRuntimeLimits {
+                    max_scan_bytes: Some(high_size),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            session
+                .open_delta_table("events", descriptor)
+                .await
+                .unwrap();
+            let result = session.sql("events", &request).await;
+            assert_eq!(
+                low.recorded_requests().len(),
+                2,
+                "{case}: trailer and footer"
+            );
+            if admitted {
+                let result = result.expect("strong footer alone should admit the scan");
+                assert_eq!(result.runtime_result.row_count, 2);
+                assert_eq!(result.response.metrics.files_skipped, 1);
+                assert_eq!(result.response.metrics.files_touched, 1);
+            } else {
+                let error = result
+                    .err()
+                    .expect("both files must count toward admission");
+                assert_eq!(error.code, QueryErrorCode::FallbackRequired, "{case}");
+                assert!(
+                    error.message.contains(&format!(
+                        "max_scan_bytes budget during planned scan ({} > {high_size})",
+                        low_size + high_size
+                    )),
+                    "{case}: {error:?}"
+                );
+                assert_eq!(high.recorded_requests().len(), 2, "{case}: no data reads");
+            }
+        }
+    });
+}
+
+#[test]
 fn session_prunes_delta_integer_stats_before_footer_bootstrap() {
     let _guard = PARQUET_DATASET_TEST_LOCK
         .lock()
