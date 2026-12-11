@@ -71,7 +71,7 @@ export async function exerciseEditor({
     return metadata;
   }
   const metadata = await connect(7);
-  await afterConnect?.();
+  if (afterConnect) await afterConnect();
   const query = `SELECT id, value FROM ${table} WHERE id >= 4 ORDER BY id`;
   const rows = page.locator('table.grid tbody tr');
   const tabs = (text) => page.locator('.res-tab', { hasText: text });
