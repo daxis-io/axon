@@ -1,0 +1,315 @@
+{
+  "schema": "axon.private-editor-staging-verification.v1",
+  "status": "verified",
+  "coverage": "http-only (no browser)",
+  "origin": "https://axon-private-editor-staging-bjuup63ua-daxis-tech.vercel.app",
+  "fullName": "axon_staging.analytics.orders",
+  "fixtureRevision": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+  "expected": {
+    "origin": "https://axon-private-editor-staging-bjuup63ua-daxis-tech.vercel.app",
+    "stagingCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+    "teamId": "team_6IZpCCCwp6s0gWM5gVGSCQOo",
+    "teamSlug": "daxis-tech",
+    "projectId": "prj_gRVB3XOA2cm3WxMtl9v6Op9slfin",
+    "projectName": "axon-private-editor-staging",
+    "target": "preview",
+    "oidcSubject": "owner:daxis-tech:project:axon-private-editor-staging:environment:preview"
+  },
+  "provider": {
+    "atStart": {
+      "api": "/v13/deployments/dpl_9TXGT7fwDiht4GMXuE5iiS4D4CWF",
+      "ownerId": "team_6IZpCCCwp6s0gWM5gVGSCQOo",
+      "team": {
+        "id": "team_6IZpCCCwp6s0gWM5gVGSCQOo",
+        "slug": "daxis-tech"
+      },
+      "projectId": "prj_gRVB3XOA2cm3WxMtl9v6Op9slfin",
+      "projectName": "axon-private-editor-staging",
+      "deploymentId": "dpl_9TXGT7fwDiht4GMXuE5iiS4D4CWF",
+      "url": "axon-private-editor-staging-bjuup63ua-daxis-tech.vercel.app",
+      "origin": "https://axon-private-editor-staging-bjuup63ua-daxis-tech.vercel.app",
+      "target": "preview",
+      "readyState": "READY",
+      "public": false,
+      "createdAt": 1796959911498,
+      "oidcSubject": "owner:daxis-tech:project:axon-private-editor-staging:environment:preview",
+      "meta": {
+        "purpose": "axon-175-private-editor-staging",
+        "stagingCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+        "stack": "axon-private-editor-stg-20261206t2024z",
+        "buildSource": "0ba49d420c6c4c2ddd0643caffd21a3626fb9d10",
+        "fixture": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2"
+      },
+      "fetchedAt": "2026-12-11T03:33:05.198Z"
+    },
+    "atEnd": {
+      "api": "/v13/deployments/dpl_9TXGT7fwDiht4GMXuE5iiS4D4CWF",
+      "ownerId": "team_6IZpCCCwp6s0gWM5gVGSCQOo",
+      "team": {
+        "id": "team_6IZpCCCwp6s0gWM5gVGSCQOo",
+        "slug": "daxis-tech"
+      },
+      "projectId": "prj_gRVB3XOA2cm3WxMtl9v6Op9slfin",
+      "projectName": "axon-private-editor-staging",
+      "deploymentId": "dpl_9TXGT7fwDiht4GMXuE5iiS4D4CWF",
+      "url": "axon-private-editor-staging-bjuup63ua-daxis-tech.vercel.app",
+      "origin": "https://axon-private-editor-staging-bjuup63ua-daxis-tech.vercel.app",
+      "target": "preview",
+      "readyState": "READY",
+      "public": false,
+      "createdAt": 1796959911498,
+      "oidcSubject": "owner:daxis-tech:project:axon-private-editor-staging:environment:preview",
+      "meta": {
+        "purpose": "axon-175-private-editor-staging",
+        "stagingCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+        "stack": "axon-private-editor-stg-20261206t2024z",
+        "buildSource": "0ba49d420c6c4c2ddd0643caffd21a3626fb9d10",
+        "fixture": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2"
+      },
+      "fetchedAt": "2026-12-11T03:33:58.974Z"
+    }
+  },
+  "checks": {
+    "scope": {
+      "snapshotV6ListedCommits": [
+        6
+      ],
+      "tableV6ListedCommits": [
+        6,
+        7,
+        8
+      ],
+      "checkpointAndSidecarListed": true,
+      "laterCommitBodies": [
+        {
+          "version": 7,
+          "bytes": 532,
+          "sha256": "d37f36419c4fe4ea41d1eeb5c563856694cdec476dbdf32fc1cfbbed64747cc5"
+        },
+        {
+          "version": 8,
+          "bytes": 163,
+          "sha256": "d3589581bb6fb75ec68bba7967e870596bcaa40fbc53590549088a986f6049ba"
+        }
+      ],
+      "literalPercentDataRange": 206
+    },
+    "renewal": {
+      "approved": {
+        "firstGrant": {
+          "issuedAtMs": 1796960013653,
+          "expiresAtMs": 1796960021653,
+          "lifetimeMs": 8000
+        },
+        "renewalStatus": 200,
+        "exactRetryStatus": 206,
+        "completeness": {
+          "started": 5,
+          "recorded": 5,
+          "unknownOutcome": 0,
+          "failed": 0,
+          "storageUnknown": 0
+        },
+        "operations": [
+          {
+            "action": "plan",
+            "status": 200,
+            "generation": 1
+          },
+          {
+            "action": "range",
+            "status": 206,
+            "generation": 1,
+            "start": 0,
+            "end": 761
+          },
+          {
+            "action": "range",
+            "status": 403,
+            "generation": 1,
+            "code": "grant_expired",
+            "start": 0,
+            "end": 760
+          },
+          {
+            "action": "plan",
+            "status": 200,
+            "generation": 2
+          },
+          {
+            "action": "range",
+            "status": 206,
+            "generation": 2,
+            "start": 0,
+            "end": 760
+          }
+        ],
+        "layers": {
+          "broker": {
+            "requests": 5,
+            "requestBodyBytes": 128,
+            "responseBodyBytes": 2529
+          },
+          "storage": {
+            "requests": 2,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 1521
+          },
+          "cdn": null
+        }
+      },
+      "denied": {
+        "firstGrant": {
+          "issuedAtMs": 1796960027835,
+          "expiresAtMs": 1796960035835,
+          "lifetimeMs": 8000
+        },
+        "renewalStatus": 403,
+        "exactRetryStatus": null,
+        "completeness": {
+          "started": 4,
+          "recorded": 4,
+          "unknownOutcome": 0,
+          "failed": 0,
+          "storageUnknown": 0
+        },
+        "operations": [
+          {
+            "action": "plan",
+            "status": 200,
+            "generation": 1
+          },
+          {
+            "action": "range",
+            "status": 206,
+            "generation": 1,
+            "start": 0,
+            "end": 761
+          },
+          {
+            "action": "range",
+            "status": 403,
+            "generation": 1,
+            "code": "grant_expired",
+            "start": 0,
+            "end": 760
+          },
+          {
+            "action": "plan",
+            "status": 403,
+            "generation": 2
+          }
+        ],
+        "layers": {
+          "broker": {
+            "requests": 4,
+            "requestBodyBytes": 128,
+            "responseBodyBytes": 1295
+          },
+          "storage": {
+            "requests": 1,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 761
+          },
+          "cdn": null
+        }
+      }
+    },
+    "armOneShot": true,
+    "verifierSessionsRevoked": 2
+  },
+  "health": {
+    "deploymentId": "dpl_9TXGT7fwDiht4GMXuE5iiS4D4CWF",
+    "projectId": "prj_gRVB3XOA2cm3WxMtl9v6Op9slfin",
+    "vercelEnv": "preview",
+    "stagingCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+    "stack": "axon-private-editor-stg-20261206t2024z",
+    "bucket": "axon-private-editor-stg-452456948477-20261206t2024z",
+    "table": "axon-private-editor-stg-20261206t2024z",
+    "tableRoot": "s3://axon-private-editor-stg-452456948477-20261206t2024z/orders",
+    "inventorySha256": "208a423f890e513687974f148738770bb0522799335a23fffb5f6656ea726f6a",
+    "configSha256": "1369491d38a32ab0c66c5e0ba519ee2db854d1e70dcb6414f7bdf0bc45366986",
+    "authority": "mock_broker",
+    "oidcRoleStorageHead": 200
+  },
+  "stack": {
+    "name": "axon-private-editor-stg-20261206t2024z",
+    "id": "arn:aws:cloudformation:us-east-2:452456948477:stack/axon-private-editor-stg-20261206t2024z/154af530-f1b3-11f1-a2d0-0212436d6675",
+    "bucket": "axon-private-editor-stg-452456948477-20261206t2024z",
+    "table": "axon-private-editor-stg-20261206t2024z",
+    "roleArn": "arn:aws:iam::452456948477:role/axon-private-editor-stg-broker-20261206t2024z"
+  },
+  "module": {
+    "path": "assets/delta-facade-26909a99f44e0a05.wasm.br",
+    "wireBytes": 5198389,
+    "wireSha256": "28ace3d8e80daa22d52897d9c0c4a94606ac1005039eff704ab3e58c3f4c19a1",
+    "decodedSha256": "26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a",
+    "cdnCache": "MISS"
+  },
+  "build": {
+    "sourceCommit": "0ba49d420c6c4c2ddd0643caffd21a3626fb9d10",
+    "manifestSha256": "f97c061fe6f8a819be34b7c5c8033f9e746e78810a8b05e62bb2616747022103",
+    "verifiedPaths": 58
+  },
+  "privacy": {
+    "tableRoot": "s3://axon-private-editor-stg-452456948477-20261206t2024z/orders",
+    "bucket": "axon-private-editor-stg-452456948477-20261206t2024z",
+    "prefix": "orders/",
+    "inventory": {
+      "objects": 10,
+      "fixtureRevision": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+      "pinnedFixture": "208a423f890e513687974f148738770bb0522799335a23fffb5f6656ea726f6a",
+      "liveBucket": "208a423f890e513687974f148738770bb0522799335a23fffb5f6656ea726f6a",
+      "brokerConfig": "208a423f890e513687974f148738770bb0522799335a23fffb5f6656ea726f6a"
+    },
+    "storage": {
+      "blockPublicAcls": true,
+      "ignorePublicAcls": true,
+      "blockPublicPolicy": true,
+      "restrictPublicBuckets": true,
+      "policyIsPublic": false,
+      "objectOwnership": "BucketOwnerEnforced",
+      "anonymous": {
+        "list": 403,
+        "get": 403
+      }
+    },
+    "broker": {
+      "withoutDeploymentAccess": {
+        "index": 302,
+        "module": 302,
+        "plan": 401,
+        "stagingHealth": 302
+      },
+      "noSession": 401,
+      "noOperatorKey": 401
+    }
+  },
+  "comparisons": {
+    "providerTeamIsExpected": true,
+    "providerProjectIsExpected": true,
+    "providerTargetIsPreview": true,
+    "providerOriginIsRequested": true,
+    "providerCommitIsExpected": true,
+    "providerUnchangedDuringVerification": true,
+    "healthDeploymentIsProvider": true,
+    "healthProjectIsProvider": true,
+    "healthCommitIsProvider": true,
+    "healthStackIsProvider": true,
+    "grantRootIsStackBucket": true,
+    "grantRootIsHealth": true,
+    "liveInventoryIsPinnedFixture": true,
+    "brokerInventoryIsPinnedFixture": true
+  },
+  "deployment": {
+    "authority": "mock_broker",
+    "stagingCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+    "id": "dpl_9TXGT7fwDiht4GMXuE5iiS4D4CWF",
+    "url": "axon-private-editor-staging-bjuup63ua-daxis-tech.vercel.app",
+    "target": "preview",
+    "teamId": "team_6IZpCCCwp6s0gWM5gVGSCQOo",
+    "projectId": "prj_gRVB3XOA2cm3WxMtl9v6Op9slfin",
+    "stack": "axon-private-editor-stg-20261206t2024z"
+  },
+  "verifiedAt": "2026-12-11T03:33:58.974Z"
+}

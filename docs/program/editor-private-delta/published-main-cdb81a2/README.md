@@ -14,7 +14,7 @@
 | Default WASM / SHA-256 | 29,960,563 bytes / `95a7b7028f4c374dfeaefad01e1715fd55033da5504f76e200a1b1f885f3eae0` |
 | Default WASM CI Brotli / SHA-256 | 4,015,416 bytes / `f38e4be953ec8984495beaa8b647a29ba09ceac908bd5955307871407d714809` |
 
-The runtime manifest names the pinned commit with `source_dirty: false`. The release attestation ties the extracted WASM and Brotli evidence to the same commit, Cargo lock and stack lock. The Brotli count describes the release-evidence file, not an HTTP response. Private-reader network and cache measurements are inapplicable to the default artifact.
+The runtime manifest names the pinned commit with `source_dirty: false`. The [release manifest](receipts/main-release-manifest.json) identifies the CI run, and the [release attestation](receipts/main-wasm-attestation.json) ties the extracted WASM and Brotli evidence to the same commit, Cargo lock and stack lock. The Brotli count describes the release-evidence file, not an HTTP response. Private-reader network and cache measurements are inapplicable to the default artifact.
 
 ## Reproduce the default-artifact result
 
@@ -58,3 +58,35 @@ echo "9b99fddf7a8e6f6c044fb17702dc56a243d52b8de2b1f9e4d9c433a089852bcb  $proof/m
 ## Opt-in CI candidate
 
 Dispatch `CI` with `private_reader_candidate=true` on the candidate ref. It reuses the ordinary browser job's generated WASM and builds a separate enabled static directory, verifies the clean source commit, and asserts that the facade exists only in the opt-in directory. It uploads `axon-web-private-reader-staging-candidate`. The main release job and production promotion never consume it. The first dispatch is [48705699388](https://github.com/daxis-io/axon/actions/runs/48705699388) at `0ba49d420c6c4c2ddd0643caffd21a3626fb9d10`. It is a different artifact from the published default.
+
+The candidate source differs from pinned main only in `.github/workflows/ci.yml`. The application source, pinned facade and production promotion workflow are unchanged. No local application build was deployed.
+
+| Identity | Value |
+| --- | --- |
+| Candidate Git tree | `a24be5ca1bb78ffaa1467d9368e4f9343d5f09fa` |
+| Candidate source tar SHA-256 | `3466305cd1fd2d9c02e01b3a1ec05219dd9d7f5fdb76bdb9d4852834a9eded5a` |
+| Browser job / attempt | `149716180814` / `1` |
+| Candidate ZIP / SHA-256 | `16483812162` / `15a6bd4f6003df4d7f0f8758af2af36b9c6233b697b535d598932a30e53288be` (12,080,054 bytes) |
+| [Candidate bundle manifest](bundle-manifest.json) SHA-256 | `f97c061fe6f8a819be34b7c5c8033f9e746e78810a8b05e62bb2616747022103` (56 files) |
+| Reviewed broker / broker tree | `48e09d9bd5f820b47ffe900643503d5dfa83239c` / `a8d76fb7689d2a11f76a3c1537d7f079731a432a` |
+| Protected preview | `dpl_9TXGT7fwDiht4GMXuE5iiS4D4CWF` at `https://axon-private-editor-staging-bjuup63ua-daxis-tech.vercel.app` |
+| HTTP verification SHA-256 | `86f1c316aa4d6e44daba56118687eb0906766d300203aa00b37fc31f83d0c8d3` (58 paths) |
+
+The protected project is `daxis-tech/axon-private-editor-staging`. The reported authority is `mock_broker` over the private S3 copy of the ten-object synthetic #148 fixture, not Unity Catalog or Delta Sharing. The verdict also does not cover browser writes or production. The protected candidate did not replace [#191's preview](../main-ce01460/README.md), which used a different editor build and manifest. The runner rejected the candidate receipt at #191's origin, and rejected #191's receipt even at its own origin.
+
+The [HTTP verifier](receipts/verification.json) matched the live S3 inventory, confirmed preview protection, and revoked its two disposable sessions. The facade's Brotli response was 5,198,389 bytes (SHA-256 `28ace3d8e80daa22d52897d9c0c4a94606ac1005039eff704ab3e58c3f4c19a1`, decoded SHA-256 `26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a`) with HTTP `Content-Encoding: br`, `Content-Type: application/wasm` and `x-vercel-cache: MISS` on that request. The companion JS is 33,335 bytes (SHA-256 `5249bb0160596b07ac57103466f879167b3b96f62e0d3ef6befaf87ecf39a651`). The candidate's separate 29,960,563-byte default WASM hashes to `88a5502e8e8d2c431a149a2da7667c7f737510916a17c9a2c48fb5f7384da9f2`.
+
+## Signed-in browser result
+
+**Passed on the opt-in CI candidate.** The committed runner at `b8d1984ee6c1f7eb9bafdfa73394c38c41a9838e` ran `--staging-test-broker` in [Chromium 143](receipts/chromium.json), [Firefox 144](receipts/firefox.json), and [WebKit 26](receipts/webkit.json). It reverified 58 served paths before loading the project session. The browser and independent PyArrow 22.0.0 check both matched v6 `(4, value_4)` and v7 `(4, value_4), (5, value_5)`. PyArrow verified nullable `id: int64` and `value: string_view`, and rejected altered type, name, field order and nullability. The two snapshots produced the same snapshot-specific IPC digest in all three engines.
+
+Every engine correlated the approved renewal to the original v7 range and verified the same path and byte bounds were served after refresh. Denied renewal published zero grid rows and zero Arrow messages. The next authorized query in the same editor returned the expected `value_5` projection. Reconnecting to v6 cleared stale rows. The browser trial session [was revoked](receipts/revocation.json), and the [provider readback](receipts/provider-after.json) shows the candidate and the three prior previews READY, with no production deployment or aliases in the isolated project.
+
+| Phase (each engine) | Broker requests / request body / response body | S3 requests / response body |
+| --- | --- | --- |
+| Approved renewal | 18 / 342 B / 41,479 B | 17 / 43,105 B |
+| Denied renewal | 10 / 247 B / 39,420 B | 9 / 41,677 B |
+
+The [summary](receipts/hosted.json) records the remaining phases and raw-receipt digests. Counters are broker-observed body bytes, not complete on-wire totals or CDN logs. All browser facade responses reported CDN `HIT` after preflight. Chromium and Firefox reported 5,198,689 worker transfer bytes on first connect, then zero on subsequent phases. Only Chromium explicitly labeled those subsequent deliveries `cache`. WebKit reported zero even on first connect, so its timing does not establish a cold transfer or a browser cache hit. No per-query CDN byte counts or isolated WASM compilation times were available.
+
+See the [rerun commands](rerun.md) for the exact download, origin verification, signed-in gate and focused offline tests.
