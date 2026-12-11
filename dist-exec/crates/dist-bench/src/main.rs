@@ -135,7 +135,7 @@ enum Command {
     /// Run the scorecard.
     Run(Box<RunArgs>),
     /// Run the matched DataFusion SQL matrix on one machine.
-    NativeBaseline(native::Args),
+    NativeBaseline(Box<native::Args>),
 }
 
 fn env(name: &str) -> Result<String, Error> {
@@ -942,7 +942,7 @@ async fn main() {
             .await
         }
         Command::Run(args) => run(*args).await,
-        Command::NativeBaseline(args) => native::run(args).await,
+        Command::NativeBaseline(args) => native::run(*args).await,
     };
     match outcome {
         Ok(true) => {}
