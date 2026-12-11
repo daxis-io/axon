@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Intentionally empty until the reviewed Kernel #13 head is supplied.
-kernel_rev=
+# Independently reviewed head of daxis-io/delta-kernel-rs #13.
+kernel_rev=830cf001f807d5a9fc6a687061efc0319e7ab899
 core_rev=fb524abf2c71227186560ea022fff78cc297c618
 reference=80e37070d5ddecd011a083714bfcadd90b9dbc46
 reference_kernel=19267ad648d8b58f3afed256120d8c058a3ec8b3
@@ -135,8 +135,9 @@ fi
 test "$mode" = hosted
 exec > >(tee "$out/commands.log") 2>&1
 set -x
-printf 'axon=%s\nreference_axon=%s\nreference_kernel=%s\nkernel=%s\ncore=%s\nrun=%s/%s\nimage=%s %s\n' \
+printf 'axon=%s\nreference_axon=%s\nreference_kernel=%s\nkernel=%s\ncore=%s\nworker=%s\nwire=%s\nfixtures=%s\nrun=%s/%s\nimage=%s %s\n' \
     "$(git rev-parse HEAD)" "$reference" "$reference_kernel" "${kernel_rev:-not-built}" "$core_rev" \
+    "$worker" "$size" "$fixtures" \
     "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" > "$out/source.txt"
 uname -a
 df -h "$work"

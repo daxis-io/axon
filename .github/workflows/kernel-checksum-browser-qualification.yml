@@ -32,5 +32,5 @@ jobs:
         with:
           name: kernel-checksum-browser-${{ github.sha }}-${{ github.run_attempt }}
           path: poc/roeap-browser/conformance/.run/checksum/evidence
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 30
