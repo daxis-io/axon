@@ -2,6 +2,9 @@
   "region": "us-east-2",
   "instance_type": "m7i.2xlarge",
   "fixtures_bucket": "axon-dist-bench-fixtures",
+  "fixture_prefix": "tiny/",
+  "fact_snapshot_version": "<PINNED_FACT_SNAPSHOT_VERSION_AS_JSON_INTEGER>",
+  "dim_snapshot_version": "<PINNED_DIM_SNAPSHOT_VERSION_AS_JSON_INTEGER>",
   "hourly_usd": 0.4032,
   "timer_minutes": 90,
   "alarm_period_seconds": 600,
@@ -12,5 +15,5 @@
   "fixture_sha256": "<PINNED_FIXTURE_MANIFEST_SHA256>",
   "source_revision": "<PINNED_AXON_GIT_SHA>",
   "binary_sha256": "<PINNED_NATIVE_BINARY_SHA256>",
-  "benchmark_command": "/opt/axon/axon-dist-bench native-baseline --allow-remote --tables-s3-endpoint \"$R2_ENDPOINT\" --dataset /opt/axon/bench-dataset.json --scratch /mnt/axon-baseline-scratch --concurrency 1,8 --reps 3"
+  "benchmark_command": "/opt/axon/axon-dist-bench native-baseline --allow-remote --tables-s3-endpoint \"$AWS_ENDPOINT_URL_S3\" --dataset /opt/axon/bench-dataset.json --scratch /mnt/axon-baseline-scratch --concurrency 1,8 --reps 3"
 }

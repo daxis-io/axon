@@ -25,6 +25,7 @@ use axon_object_commit::native::ObjectStoreCommitStore;
 use axon_object_commit::CommitStore;
 use axon_scan_task::v3::OutputRootV3;
 use clap::{Parser, Subcommand, ValueEnum};
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::ObjectStore;
 
 use fixtures::Error;
@@ -92,6 +93,9 @@ struct RunArgs {
     /// Independently retained SHA-256 of the fixture manifest.
     #[arg(long)]
     fixture_sha256: String,
+    /// Trusted tier prefix within the fixture bucket (e.g. `tiny/`); required when hosted.
+    #[arg(long)]
+    fixture_prefix: Option<String>,
     #[arg(long, default_value = "LOCAL/DRY-RUN")]
     label: String,
     #[arg(long)]
@@ -132,7 +136,7 @@ enum Command {
     /// Run the scorecard.
     Run(Box<RunArgs>),
     /// Run the matched DataFusion SQL matrix on one machine.
-    NativeBaseline(native::Args),
+    NativeBaseline(Box<native::Args>),
 }
 
 fn env(name: &str) -> Result<String, Error> {
@@ -260,11 +264,20 @@ fn table_store(
         .uris()
         .find_map(bucket_of)
         .ok_or("the catalog names no s3:// or r2:// table")?;
-    let mut builder = object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket);
-    if let Some(endpoint) = tables_s3_endpoint {
-        builder = builder.with_endpoint(endpoint);
+    Ok(Arc::new(
+        table_s3_builder(bucket, tables_s3_endpoint).build()?,
+    ))
+}
+
+fn table_s3_builder(bucket: String, endpoint: Option<&str>) -> AmazonS3Builder {
+    let builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+    match endpoint {
+        // object_store prefers the service-specific slot over the generic endpoint.
+        Some(endpoint) => builder
+            .with_endpoint(endpoint)
+            .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint),
+        None => builder,
     }
-    Ok(Arc::new(builder.build()?))
 }
 
 /// `query` with every input pinned to the snapshot version resolved at the start of the run (an
@@ -401,6 +414,7 @@ struct Ctx {
     client: reqwest::Client,
     sources: Vec<Source>,
     coordinator_secret: String,
+    fixture_root: Option<String>,
     leaf_secret: String,
     output: Arc<dyn CommitStore>,
     authorized: OutputRootV3,
@@ -428,6 +442,18 @@ impl Ctx {
             .send()
             .await?;
         let status = response.status().as_u16();
+        if path == "/v1/estimates" && status == 200 {
+            if let Some(root) = &self.fixture_root {
+                if response
+                    .headers()
+                    .get("x-axon-benchmark-worker-root")
+                    .and_then(|v| v.to_str().ok())
+                    != Some(root.as_str())
+                {
+                    return Err("hosted Worker did not confirm the selected fixture tier".into());
+                }
+            }
+        }
         Ok((
             status,
             response.json().await.unwrap_or(serde_json::Value::Null),
@@ -444,6 +470,11 @@ impl Ctx {
         let (status, estimate) = self.post("/v1/estimates", request).await?;
         if status != 200 {
             return Err(format!("estimate refused ({status}): {estimate}").into());
+        }
+        if let Some(root) = &self.fixture_root {
+            if estimate["fixture_root"].as_str() != Some(root.as_str()) {
+                return Err("coordinator did not confirm the selected fixture catalog".into());
+            }
         }
         check_versions(&estimate, versions)?;
         if estimate["within_limits"] != true {
@@ -522,8 +553,12 @@ async fn run_batch(
     let requests: Vec<serde_json::Value> = ids
         .iter()
         .map(|id| {
-            serde_json::json!({"execution_id": id, "deadline_ms": ctx.args.deadline_ms,
-                "query": query})
+            let mut request = serde_json::json!({"execution_id": id,
+                "deadline_ms": ctx.args.deadline_ms, "query": query});
+            if let Some(root) = &ctx.fixture_root {
+                request["expected_fixture_root"] = root.as_str().into();
+            }
+            request
         })
         .collect();
     let spec: axon_front_door::api::QuerySpecV1 = serde_json::from_value(query.clone())?;
@@ -579,6 +614,7 @@ async fn run_batch(
     let batch = serde_json::json!({
         "workload": workload.id, "phase": native::phase(rep), "rep": rep,
         "cache_state": "unverified", "concurrency": concurrency,
+        "verified_front_door_fixture_root": ctx.fixture_root,
         "query_sha256": query_sha256, "sql_sha256": sql_sha256, "estimate_ms": estimate_ms,
         "estimate_through_last_response_ms": query_batch_ms,
         "admission": metrics::admission_evidence(&ctx.sources, before.as_deref().ok(), after.as_deref().ok()),
@@ -743,6 +779,13 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
     let catalog = axon_front_door::Catalog::parse(&args.catalog)?;
     validate_matrix(&args)?;
     check_target(&args, &catalog)?;
+    if args.target == Target::Cloudflare
+        && (args.tables_dir.is_some() || args.tables_s3_endpoint.is_none())
+    {
+        return Err("Cloudflare fixture verification requires an explicit --tables-s3-endpoint, not --tables-dir".into());
+    }
+    let fixture_prefix =
+        fixtures::fixture_prefix(args.fixture_prefix.as_deref(), args.target != Target::Local)?;
     let pricing = PricingV1::from_json(&std::fs::read_to_string(&args.pricing)?)?;
     let sources = args
         .metrics
@@ -764,6 +807,7 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         &args.fixture_sha256,
         tables.as_ref(),
         &catalog,
+        fixture_prefix,
     )
     .await?;
     let fixture_verification_ms = fixture_started.elapsed().as_millis() as u64;
@@ -780,6 +824,17 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         client: client()?,
         sources,
         coordinator_secret: env("COORDINATOR_SECRET")?,
+        fixture_root: if args.target == Target::Cloudflare {
+            Some(
+                pinned[0]
+                    .1
+                    .strip_suffix("fact/")
+                    .ok_or("verified fact URI has no fact/ suffix")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        },
         leaf_secret: env("LEAF_SHARED_SECRET")?,
         output: output_store(&args)?,
         authorized: OutputRootV3::parse(&args.output_root)?,
@@ -872,7 +927,7 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         "settings": {
             "workloads": ctx.args.workloads, "reps": ctx.args.reps,
             "concurrency": ctx.args.concurrency, "deadline_ms": ctx.args.deadline_ms,
-            "catalog": ctx.args.catalog, "control_bucket": ctx.args.control_bucket, "spend_cap_usd": ctx.args.spend_cap_usd, "stop_owner": ctx.args.stop_owner, "pinned_versions": pinned.iter().map(|(n, _, v)| serde_json::json!({"table": n, "version": v})).collect::<Vec<_>>(),
+            "catalog": ctx.args.catalog, "fixture_prefix": ctx.args.fixture_prefix, "control_bucket": ctx.args.control_bucket, "spend_cap_usd": ctx.args.spend_cap_usd, "stop_owner": ctx.args.stop_owner, "pinned_versions": pinned.iter().map(|(n, _, v)| serde_json::json!({"table": n, "version": v})).collect::<Vec<_>>(),
         },
         "dataset": dataset,
         "fixture_sha256": ctx.args.fixture_sha256, "source": source,
@@ -936,7 +991,7 @@ async fn main() {
             .await
         }
         Command::Run(args) => run(*args).await,
-        Command::NativeBaseline(args) => native::run(args).await,
+        Command::NativeBaseline(args) => native::run(*args).await,
     };
     match outcome {
         Ok(true) => {}
@@ -951,6 +1006,54 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_table_endpoint_controls_both_builder_slots() {
+        const CHILD: &str = "AXON_DIST_BENCH_ENDPOINT_TEST_CHILD";
+        const GENERIC: &str = "https://generic.invalid";
+        const S3_SPECIFIC: &str = "https://s3-specific.invalid";
+        const EXPLICIT: &str = "https://explicit.invalid";
+        if std::env::var_os(CHILD).is_some() {
+            let ambient = table_s3_builder("fixtures".into(), None);
+            assert_eq!(
+                ambient
+                    .get_config_value(&AmazonS3ConfigKey::Endpoint)
+                    .as_deref(),
+                Some(GENERIC)
+            );
+            assert_eq!(
+                ambient
+                    .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+                    .as_deref(),
+                Some(S3_SPECIFIC)
+            );
+            let explicit = table_s3_builder("fixtures".into(), Some(EXPLICIT));
+            for key in [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint] {
+                assert_eq!(explicit.get_config_value(&key).as_deref(), Some(EXPLICIT));
+            }
+            // The parent checks this so an empty test filter cannot pass.
+            println!("{CHILD}");
+            return;
+        }
+        for alias in ["AWS_ENDPOINT", "AWS_ENDPOINT_URL"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::explicit_table_endpoint_controls_both_builder_slots",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env(alias, GENERIC)
+                .env("AWS_ENDPOINT_URL_S3", S3_SPECIFIC)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(CHILD),
+                "{alias}: {output:?}"
+            );
+        }
+    }
 
     fn args(target: Target, front_door: &str) -> RunArgs {
         RunArgs {
@@ -970,6 +1073,7 @@ mod tests {
             pricing: PathBuf::new(),
             dataset: PathBuf::new(),
             fixture_sha256: String::new(),
+            fixture_prefix: None,
             label: String::new(),
             json: PathBuf::new(),
             markdown: PathBuf::new(),
@@ -1211,9 +1315,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_metrics_sample_after_the_batch_keeps_the_answers() {
+    async fn batch_preflight_fails_closed_and_a_failed_metrics_sample_keeps_the_answers() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // A fake front door: the first /v1/metrics answers, later ones fail; queries are busy.
+        // A fake front door: one metrics sample fails and queries are busy.
+        const ROOT: &str = "r2://fixtures/10g/";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -1247,28 +1352,41 @@ mod tests {
                     }
                 }
                 let text = String::from_utf8_lossy(&request).to_string();
+                let mut worker_root_header = String::new();
                 let (status, body) = if text.starts_with("GET /v1/metrics") {
                     samples += 1;
                     if samples != 2 {
                         (
                             "200 OK",
-                            r#"{"table_ops":{"get":0,"put":0,"list":0,"delete":0,"bytes_read":0},"output_ops":{"get":0,"put":0,"list":0,"delete":0,"bytes_read":0,"bytes_written":0,"bytes_ambiguous":0}}"#,
+                            r#"{"table_ops":{"get":0,"put":0,"list":0,"delete":0,"bytes_read":0},"output_ops":{"get":0,"put":0,"list":0,"delete":0,"bytes_read":0,"bytes_written":0,"bytes_ambiguous":0}}"#.to_owned(),
                         )
                     } else {
-                        ("500 Internal Server Error", "{}")
+                        ("500 Internal Server Error", "{}".to_owned())
                     }
                 } else if text.starts_with("POST /v1/estimates") {
-                    (
-                        "200 OK",
-                        r#"{"within_limits":true,"estimate":{"usd":0.25,"worst_case_usd":1.25,"snapshot_versions":[0]}}"#,
-                    )
+                    let mut body = serde_json::json!({
+                        "within_limits": true,
+                        "estimate": {"usd": 0.25, "worst_case_usd": 1.25, "snapshot_versions": [0]},
+                    });
+                    if text.contains("expected_fixture_root") {
+                        assert!(text.contains(ROOT));
+                        if !text.contains("-old-worker") {
+                            worker_root_header =
+                                format!("x-axon-benchmark-worker-root: {ROOT}\r\n");
+                        }
+                        if !text.contains("-stale-coordinator") {
+                            body["fixture_root"] = ROOT.into();
+                        }
+                    }
+                    ("200 OK", body.to_string())
                 } else if text.contains("-lost") {
                     continue;
                 } else {
-                    ("503 Service Unavailable", "{\"error\":\"busy\"}")
+                    assert!(!text.contains("-old-worker") && !text.contains("-stale-coordinator"));
+                    ("503 Service Unavailable", "{\"error\":\"busy\"}".into())
                 };
                 let answer = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\n{worker_root_header}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = socket.write_all(answer.as_bytes()).await;
@@ -1281,6 +1399,7 @@ mod tests {
             client: client().unwrap(),
             sources: vec![Source::parse(&format!("door=front-door={url}")).unwrap()],
             coordinator_secret: "coordinator".into(),
+            fixture_root: None,
             leaf_secret: "leaf".into(),
             output: Arc::new(axon_object_commit::MemoryCommitStore::new(Arc::new(
                 axon_object_commit::ManualClock::new(1),
@@ -1338,6 +1457,21 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("spend cap"));
         assert_eq!(*ctx.spent_usd.lock().unwrap(), spent);
+        ctx.fixture_root = Some(ROOT.into());
+        for (nonce, reason) in [
+            ("old-worker", "Worker did not confirm"),
+            ("stale-coordinator", "coordinator did not confirm"),
+        ] {
+            let error = run_batch(&ctx, &workload, &query, &expected, 1, 1, nonce)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+        assert_eq!(*ctx.spent_usd.lock().unwrap(), spent);
+        let (_, batch) = run_batch(&ctx, &workload, &query, &expected, 1, 1, "both")
+            .await
+            .unwrap();
+        assert_eq!(batch["verified_front_door_fixture_root"], ROOT);
         let wrong = pinned_query(&workload.query, &[("fact", String::new(), 9)]).unwrap();
         let error = run_batch(&ctx, &workload, &wrong, &expected, 8, 1, "unpinned")
             .await
@@ -1345,6 +1479,6 @@ mod tests {
         assert!(error
             .to_string()
             .contains("requested Delta snapshot versions"));
-        assert_eq!(*ctx.spent_usd.lock().unwrap(), spent);
+        assert_eq!(*ctx.spent_usd.lock().unwrap(), spent + 1.25);
     }
 }

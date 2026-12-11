@@ -15,6 +15,49 @@ fn sha(bytes: &[u8]) -> String {
         .collect()
 }
 
+#[test]
+fn environment_endpoint_cannot_select_native_remote_mode_or_bypass_its_tier() {
+    let work = tempfile::tempdir().unwrap();
+    let native = |flags: &[&str]| {
+        Command::new(BIN)
+            .env("AWS_ENDPOINT", "https://inherited.invalid")
+            .env("AWS_ENDPOINT_URL_S3", "https://inherited.invalid")
+            .arg("native-baseline")
+            .args([
+                "--fixture-sha256",
+                &"a".repeat(64),
+                "--dataset",
+                "unused.json",
+                "--scratch",
+            ])
+            .arg(work.path())
+            .arg("--receipt")
+            .arg(work.path().join("attempts.json"))
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    let inherited = native(&["--allow-remote"]);
+    assert_eq!(inherited.status.code(), Some(2));
+    assert!(str::from_utf8(&inherited.stderr)
+        .unwrap()
+        .contains("--tables-dir"));
+    let not_authorized = native(&["--tables-s3-endpoint", "https://explicit.invalid"]);
+    assert_eq!(not_authorized.status.code(), Some(2));
+    assert!(str::from_utf8(&not_authorized.stderr)
+        .unwrap()
+        .contains("--allow-remote"));
+    let missing_tier = native(&[
+        "--allow-remote",
+        "--tables-s3-endpoint",
+        "https://explicit.invalid",
+    ]);
+    assert_eq!(missing_tier.status.code(), Some(1));
+    assert!(str::from_utf8(&missing_tier.stderr)
+        .unwrap()
+        .contains("--fixture-prefix"));
+}
+
 fn rejected(
     dir: &Path,
     dataset: &Path,
@@ -80,6 +123,15 @@ fn wrong_identity_and_resource_caps_leave_failed_receipts() {
         "manifest SHA-256 mismatch",
     );
     assert_eq!(misidentified["attempts"], serde_json::json!([]));
+    let wrong_tier = rejected(
+        dir,
+        &dataset,
+        &fixture,
+        "wrong-tier",
+        &["--fixture-prefix", "tiny/"],
+        "exact fact/ and dim/",
+    );
+    assert_eq!(wrong_tier["attempts"], serde_json::json!([]));
     let mut altered: Value = serde_json::from_slice(&bytes).unwrap();
     altered["fact"]["snapshot_version"] = 999.into();
     let wrong_pin = dir.join("wrong-dataset.json");

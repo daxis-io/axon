@@ -23,12 +23,26 @@ Data: `fixtures` writes `fact` with `axon-dist-datagen` (#161: seed 42, Zipf `ke
 values, 1% deletion vectors, 16,384-row groups under the 16 MiB leaf floor, uncompressed) and a
 256-row `dim` (one row per `key`, so joins on `key` keep every live `fact` row). Each table is
 pinned by the generated `bench-dataset.json` inventory. Both paths require its independently
-retained `--fixture-sha256`. They verify its exact object set and stream-check each object
+retained `--fixture-sha256`. For hosted or remote reads, also pass the operator-pinned
+`--fixture-prefix` (one lowercase tier segment ending in `/`, such as `tiny/` or `10g/`).
+Both catalog URIs must name the exact `<tier>/fact/` and `<tier>/dim/` roots in the same fixture
+bucket. Inventory keys stay relative to the tier (`fact/…` and `dim/…`); do not rewrite the
+manifest to add the prefix. Omit `--fixture-prefix` for the existing bucket-root local layout.
+For local tier testing, `--tables-dir` points to the bucket directory, not the tier directory.
+Both paths verify the exact object set under the selected tables and stream-check each object
 size and SHA-256 (Delta log, Parquet, and deletion vectors) before opening the named snapshot.
-The front-door client additionally checks the snapshot versions in both the preflight
-and the query response. Use immutable fixture prefixes and an identical catalog mapping on
-the front door. The client cannot attest to a provider's internal storage mapping or to
-objects rewritten after verification. The inventory is scoped to the generated fact and dim
+The front-door client checks the snapshot versions in both the preflight and the query
+response. For Cloudflare, both requests also assert the verified tier root. On the existing
+authenticated routes, the front-door Worker compares it to its `TABLE_URI_PREFIX` setting for
+native container startup. The running coordinator checks the exact `fact` and `dim` aliases in
+its own catalog. The client sends a batch only after the estimate confirms both checks and
+its pinned versions. The catalog selects read locations. Set the same tier in the front-door
+and scan Worker configs. The coordinator resolves planned file URLs under the catalog table
+roots. Each executor validates those URLs against its own configured prefix before range
+reads, retaining the tier in the object key.
+Use immutable fixture prefixes. This does not attest to provider-side bucket bindings,
+artifact identity, executor warm state, or objects rewritten after verification.
+The inventory is scoped to the generated fact and dim
 prefixes, not proof that an arbitrary Delta log cannot reference objects outside them.
 Only use trusted generated manifests on immutable prefixes. Fixture verification reads the inputs and is not
 in either query timing window.
@@ -161,8 +175,10 @@ order, each confirmed or the script refuses to go on:
    `--stop-owner`, `AWS_ACCOUNT_ID` (12 digits), an explicit allowlist
    `AXON_BASELINE_INSTANCE_IDS` holding the pre-existing baseline instance ids (masked in all
    output and the receipt) and `--bucket-allowlist` covering the config's `fixtures_bucket`;
-   region us-east-2 only; a real `benchmark_command`, plus pinned fixture, source revision
-   and native executable SHA-256.
+   region us-east-2 only; a real `benchmark_command`, plus a trusted `fixture_prefix`,
+   pinned fixture SHA-256, source revision and native executable SHA-256. Set
+   `fact_snapshot_version` and `dim_snapshot_version` to the exact JSON integers from that
+   fixture manifest, not to the latest versions observed on the VM.
 2. **Before start**, STS must return the exact account in `AWS_ACCOUNT_ID`. EC2 must find the
    allowlisted instance with the tag `Purpose=temporary-native-baseline`. The runbook checks
    that shutdown behavior is `stop`, state is `stopped`, the type matches configuration and an
@@ -212,8 +228,12 @@ and `SIGINT` mid-benchmark (stopped, alarm deleted). **Not run against AWS in th
 PR.**
 
 The example command calls `native-baseline` and expects an existing binary, fixture manifest,
-fixture endpoint configuration, and a dedicated scratch mount. The runbook adds the pinned
-fixture SHA and a unique root-owned /var/tmp attempt receipt path. It retains the bounded
+fixture endpoint configuration, and a dedicated scratch mount. The runbook supplies
+`--catalog` from `fixtures_bucket` and `fixture_prefix`, plus `--fixture-prefix`,
+`--fixture-sha256` and a unique root-owned /var/tmp attempt receipt path. Leave those flags
+out of `benchmark_command`; a wrapper must forward them. Use the same tier, manifest hash
+and pins as the hosted scorecard. The AWS receipt retains these expectations and only
+accepts a native summary with the exact fixture prefix, catalog paths and snapshot versions. It retains the bounded
 terminal summary from SSM stdout in `benchmark_result`, together with the VM receipt path
 and content SHA-256 (including on handled partial failure). It never downloads the full file
 through stdout. SSM success without a valid, identity-matched completed summary is exit 7.

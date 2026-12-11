@@ -16,6 +16,66 @@ fn manifest(answer: &serde_json::Value) -> ManifestRefV1 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fixture_assertion_matches_the_running_catalog_before_planning() {
+    use axon_front_door::plan::Catalog;
+
+    let mut stack = Stack::new(4).await;
+    let executor = stack.executor_url.clone();
+    let root = "r2://fixtures/10g/";
+    write_table(&stack.tables.join("10g/fact"));
+    write_table(&stack.tables.join("10g/dim"));
+    let tables = stack.tables.clone();
+    let (url, _) = stack
+        .front_door_with(&executor, LEAF_SECRET, 2, 2, None, |config| {
+            config.catalog = Catalog::parse(&format!("fact={root}fact/,dim={root}dim/")).unwrap();
+            config.run.table_store =
+                Arc::new(object_store::local::LocalFileSystem::new_with_prefix(tables).unwrap());
+        })
+        .await;
+    let request = |fixture: &str, version: Option<u64>| {
+        let mut request = aggregate_query("fixture-assertion", 60_000);
+        request["expected_fixture_root"] = fixture.into();
+        if let Some(version) = version {
+            request["query"]["spec"]["input"]["snapshot_version"] = version.into();
+        }
+        request
+    };
+    let client = reqwest::Client::new();
+    let post = |path: &str, request: serde_json::Value| {
+        client
+            .post(format!("{url}{path}"))
+            .header("x-axon-coordinator-secret", COORDINATOR_SECRET)
+            .json(&request)
+            .send()
+    };
+    for path in ["/v1/estimates", "/v1/queries"] {
+        for request in [request("r2://fixtures/tiny/", Some(0)), request(root, None)] {
+            let response = post(path, request).await.unwrap();
+            assert_eq!(response.status(), 409);
+            let answer: serde_json::Value = response.json().await.unwrap();
+            assert_eq!(answer["error"], "fixture_binding_mismatch");
+        }
+    }
+    assert_eq!(stack.execution_state("fixture-assertion").await, None);
+    let response = post("/v1/estimates", request(root, Some(0))).await.unwrap();
+    assert_eq!(response.status(), 200);
+    let estimate: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(estimate["fixture_root"], root);
+    assert_eq!(
+        estimate["estimate"]["snapshot_versions"],
+        serde_json::json!([0])
+    );
+    assert_eq!(
+        post("/v1/estimates", request(root, Some(1)))
+            .await
+            .unwrap()
+            .status(),
+        422
+    );
+    assert_eq!(stack.execution_state("fixture-assertion").await, None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_hop_needs_its_own_secret() {
     let mut stack = Stack::new(4).await;
     let executor = stack.executor_url.clone();

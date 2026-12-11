@@ -360,6 +360,7 @@ async fn execute(
     let query = axon_front_door::QueryRequestV1 {
         execution_id: execution_id.clone(),
         deadline_ms: remaining,
+        expected_fixture_root: None,
         budget: Some(RequestBudgetV1 {
             max_scan_bytes: Some(8 << 20),
             max_tasks: Some(128),

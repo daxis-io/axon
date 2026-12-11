@@ -28,6 +28,9 @@ pub struct QueryRequestV1 {
     /// Lower per-execution caps (never above the deployment's).
     #[serde(default)]
     pub budget: Option<RequestBudgetV1>,
+    /// Optional benchmark assertion against the deployment's existing catalog, never a read URI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_fixture_root: Option<String>,
     pub query: QuerySpecV1,
 }
 

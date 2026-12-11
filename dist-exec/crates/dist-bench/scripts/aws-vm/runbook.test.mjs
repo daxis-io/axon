@@ -17,8 +17,10 @@ const FIXTURE_SHA = "a".repeat(64);
 const REVISION = "b".repeat(40);
 const BINARY_SHA = "e".repeat(64);
 const ATTEMPTS_HASH = "c".repeat(64);
+const BUCKET = "axon-dist-bench-fixtures";
+const PINS = { fact: 1, dim: 0 };
 
-function summary(status, levels = [1, 8]) {
+function summary(status, levels = [1, 8], tier = "tiny/") {
   const widths = { W1: 3, W2: 10, W3: 3, W4: 4, J: 6, B: 4, S: 4, O: 3, K: 3, R: 4 };
   const workloads = Object.entries(widths).map(([workload, width]) => ({
     workload, sql_sha256: "d".repeat(64),
@@ -31,10 +33,10 @@ function summary(status, levels = [1, 8]) {
   });
   return {
     schema: "axon-native-baseline-summary-v1", source: { revision: REVISION, tracked_tree: "clean", binary_sha256: BINARY_SHA },
-    fixture_sha256: FIXTURE_SHA, status, attempt_count: workloads.reduce((n, w) => n + w.attempted, 0),
+    fixture_sha256: FIXTURE_SHA, fixture_prefix: tier, status, attempt_count: workloads.reduce((n, w) => n + w.attempted, 0),
     attempts_sha256: ATTEMPTS_HASH, attempts_path: "/var/tmp/axon-native-baseline.A1b2C3d4/attempts.json",
     concurrency: levels, warm_reps: 1, deadline_ms: 600000,
-    pins: ["fact", "dim"].map((name) => [name, `s3://axon-dist-bench-fixtures/${name}/`, 0]),
+    pins: Object.entries(PINS).map(([name, version]) => [name, `s3://${BUCKET}/${tier}${name}/`, version]),
     workloads,
   };
 }
@@ -148,7 +150,8 @@ fi
     alarm_period_seconds: 600, alarm_evaluation_periods: 3, alarm_cpu_threshold: 5,
     scheduler_role_arn: "<OPTIONAL_SCHEDULER_EXECUTION_ROLE_ARN>",
     r2_env_file: "/etc/axon/r2-fixtures-readonly.env", benchmark_command: "/opt/axon/run-baseline.sh",
-    fixtures_bucket: "axon-dist-bench-fixtures", fixture_sha256: FIXTURE_SHA, source_revision: REVISION, binary_sha256: BINARY_SHA,
+    fixtures_bucket: BUCKET, fixture_prefix: "tiny/", fact_snapshot_version: PINS.fact, dim_snapshot_version: PINS.dim,
+    fixture_sha256: FIXTURE_SHA, source_revision: REVISION, binary_sha256: BINARY_SHA,
     ...config,
   };
   writeFileSync(join(dir, "aws-vm.json"), JSON.stringify(cfg));
@@ -209,6 +212,19 @@ test("the hosted guard refuses without each piece, before any AWS call", () => {
   assert.equal(run(placeholder, GUARDED(placeholder)).code, 2);
   const region = sandbox({ region: "us-west-2" });
   assert.ok(run(region, GUARDED(region)).text.includes("us-east-2"));
+  for (const cfg of [
+    { fixture_prefix: null }, { fixture_prefix: "" }, { fixture_prefix: "/" },
+    { fixture_prefix: "tiny" }, { fixture_prefix: "tiny//" }, { fixture_prefix: "../tiny/" },
+    { fixture_prefix: "%74iny/" }, { fixture_prefix: "tiny/\n" },
+    { fact_snapshot_version: "1" }, { fact_snapshot_version: null },
+    { dim_snapshot_version: -1 }, { dim_snapshot_version: false },
+  ]) {
+    const bad = sandbox(cfg);
+    const r = run(bad, GUARDED(bad));
+    assert.equal(r.code, 2, r.text);
+    assert.match(r.text, /fixture_prefix.*snapshot_version/);
+    assert.deepEqual(r.calls, []);
+  }
 });
 
 test("a terminate shutdown behaviour, a running or unprofiled instance is never started", () => {
@@ -281,7 +297,13 @@ test("the safeties run in order and the instance is stopped, the alarm deleted, 
   assert.deepEqual(receipt.stop_request, {previous: "running", current: "stopping"});
   assert.equal(receipt.benchmark_result.attempt_count, 180);
   assert.equal(receipt.benchmark_result.attempts_sha256, ATTEMPTS_HASH);
+  assert.deepEqual(receipt.benchmark_expected, {
+    fixture_sha256: FIXTURE_SHA, source_revision: REVISION, binary_sha256: BINARY_SHA,
+    fixtures_bucket: BUCKET, fixture_prefix: "tiny/", snapshot_versions: PINS,
+  });
+  assert.deepEqual(receipt.benchmark_result.pins, summary("completed").pins);
   const ssm = r.calls[index(r.calls, "/opt/axon/run-baseline.sh")];
+  assert.ok(ssm.includes(`--catalog 'fact=s3://${BUCKET}/tiny/fact/,dim=s3://${BUCKET}/tiny/dim/' --fixture-prefix 'tiny/'`));
   assert.match(ssm, /--fixture-sha256 '[a-f0-9]{64}'/);
   assert.ok(ssm.includes('/var/tmp/axon-native-baseline.XXXXXXXX') && ssm.includes('/attempts.json'));
   assert.ok(receipt.observed_transition_unix > receipt.before.transition_unix);
@@ -396,9 +418,9 @@ test("a failed benchmark still stops the instance and deletes the alarm", () => 
 });
 
 test("bounded decoder accepts native schedules and rejects invalid result evidence", () => {
-  const parse = (result, ssmStatus) => spawnSync("python3", [
+  const parse = (result, ssmStatus, tier = "tiny/") => spawnSync("python3", [
     join(here, "result-summary.py"), FIXTURE_SHA, REVISION, BINARY_SHA,
-    "axon-dist-bench-fixtures", ssmStatus,
+    `s3://${BUCKET}/${tier}`, tier, String(PINS.fact), String(PINS.dim), ssmStatus,
   ], { input: "AXON_NATIVE_RECEIPT " + JSON.stringify(result), encoding: "utf8" });
   for (const levels of [[1], [8], [1, 8], [8, 1]]) {
     for (const status of ["completed", "failed"]) {
@@ -415,6 +437,48 @@ test("bounded decoder accepts native schedules and rejects invalid result eviden
   badCount.workloads[1].attempted--;
   badCount.attempt_count--;
   assert.equal(parse(badCount, "Failed").status, 1);
+  const larger = summary("completed", [1], "10g/");
+  assert.equal(parse(larger, "Success", "10g/").status, 0);
+  assert.equal(parse(larger, "Success").status, 1);
+  assert.equal(parse({ ...larger, fixture_prefix: "tiny/" }, "Success", "10g/").status, 1);
+  for (const uri of [
+    `s3://${BUCKET}/fact/`, `s3://${BUCKET}/tiny-extra/fact/`, `s3://${BUCKET}/tiny/nested/fact/`,
+    `s3://${BUCKET}/tiny/%66act/`, `s3://${BUCKET}/tiny/dim/`, "s3://other-bucket/tiny/fact/",
+    `r2://${BUCKET}/tiny/fact/`, `s3://${BUCKET}/tiny/fact`, `s3://${BUCKET}/tiny/fact//`,
+  ]) {
+    const wrong = summary("completed");
+    wrong.pins[0][1] = uri;
+    assert.equal(parse(wrong, "Success").status, 1, uri);
+  }
+  for (const version of [0, "1", true]) {
+    const wrong = summary("completed");
+    wrong.pins[0][2] = version;
+    assert.equal(parse(wrong, "Success").status, 1);
+  }
+});
+
+test("the shipped VM command uses the sourced canonical endpoint and parses in /bin/bash", () => {
+  const cfg = JSON.parse(readFileSync(join(here, "aws-vm.example.json"), "utf8"));
+  const box = sandbox();
+  const envFile = join(box.dir, "fixtures readonly.env");
+  writeFileSync(envFile, "AWS_ENDPOINT_URL_S3=https://fixtures.invalid\n");
+  const command = cfg.benchmark_command.replace(/^\/opt\/axon\/axon-dist-bench /, "printf '%s\\n' ");
+  const r = spawnSync("/bin/bash", [
+    "-c", `set -e; set -a; . "$1"; set +a; ${command}`, "--", envFile,
+  ], { env: { AWS_ENDPOINT_URL_S3: "https://inherited.invalid", R2_ENDPOINT: "https://legacy.invalid" }, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^native-baseline\n--allow-remote\n--tables-s3-endpoint\nhttps:\/\/fixtures\.invalid\n/);
+});
+
+test("the runbook sends and retains the selected larger-tier binding", () => {
+  const box = sandbox({ fixture_prefix: "10g/" });
+  const result = summary("completed", [1, 8], "10g/");
+  const r = run(box, GUARDED(box), { STUB_RESULT: "AXON_NATIVE_RECEIPT " + JSON.stringify(result) });
+  assert.equal(r.code, 0, r.text);
+  assert.ok(r.calls.some((call) => call.includes(`--catalog 'fact=s3://${BUCKET}/10g/fact/,dim=s3://${BUCKET}/10g/dim/' --fixture-prefix '10g/'`)));
+  const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
+  assert.equal(receipt.benchmark_expected.fixture_prefix, "10g/");
+  assert.deepEqual(receipt.benchmark_result, result);
 });
 
 test("SSM success must carry a bounded completed result from the pinned source and fixture", () => {
@@ -424,6 +488,7 @@ test("SSM success must carry a bounded completed result from the pinned source a
     "AXON_NATIVE_RECEIPT " + JSON.stringify({ ...summary("completed"), source: { ...summary("completed").source, revision: "0".repeat(40) } }),
     "AXON_NATIVE_RECEIPT " + JSON.stringify({ ...summary("completed"), source: { ...summary("completed").source, binary_sha256: "0".repeat(64) } }),
     "AXON_NATIVE_RECEIPT " + JSON.stringify({ ...summary("completed"), source: { ...summary("completed").source, tracked_tree: "dirty" } }),
+    "AXON_NATIVE_RECEIPT " + JSON.stringify(summary("completed", [1, 8], "10g/")),
     "AXON_NATIVE_RECEIPT " + JSON.stringify(summary("failed")),
     "X".repeat(24_001),
   ]) {

@@ -17,7 +17,8 @@ workers_dev = false
 command = "worker-build --profile release-worker --no-opt -- --locked"
 
 [vars]
-TABLE_URI_PREFIX = "r2://axon-dist-bench-fixtures/"
+# Match the front door's selected tier, never an unrelated prefix.
+TABLE_URI_PREFIX = "r2://axon-dist-bench-fixtures/<TIER>/"
 OUTPUT_URI_PREFIX = "r2://axon-dist-bench-exchange/bench/"
 MAX_CONCURRENT_SCANS = "1"
 MAX_BUFFERED_BYTES = "16777216"

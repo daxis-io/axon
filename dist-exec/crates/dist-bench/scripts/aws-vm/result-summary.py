@@ -3,7 +3,7 @@ import json
 import re
 import sys
 
-fixture, revision, binary_sha, bucket, ssm_status = sys.argv[1:]
+fixture, revision, binary_sha, fixture_root, fixture_prefix, fact_version, dim_version, ssm_status = sys.argv[1:]
 widths = {"W1": 3, "W2": 10, "W3": 3, "W4": 4, "J": 6, "B": 4, "S": 4, "O": 3, "K": 3, "R": 4}
 expected_ids = list(widths)
 prefix = b"AXON_NATIVE_RECEIPT "
@@ -28,14 +28,14 @@ try:
     require(len(stdout) <= 24_000 and len(lines) == 1 and len(lines[0]) <= 16_384)
     doc = json.loads(lines[0])
     require(set(doc) == {
-        "schema", "source", "fixture_sha256", "status", "attempt_count",
+        "schema", "source", "fixture_sha256", "fixture_prefix", "status", "attempt_count",
         "attempts_sha256", "attempts_path", "concurrency", "warm_reps", "deadline_ms", "pins", "workloads",
     })
     require(doc["schema"] == "axon-native-baseline-summary-v1")
     source = doc["source"]
     require(set(source) == {"revision", "tracked_tree", "binary_sha256"})
     require(source["revision"] == revision and source["binary_sha256"] == binary_sha and source["tracked_tree"] == "clean")
-    require(doc["fixture_sha256"] == fixture and hex64(doc["attempts_sha256"]))
+    require(doc["fixture_sha256"] == fixture and doc["fixture_prefix"] == fixture_prefix and hex64(doc["attempts_sha256"]))
     require(re.fullmatch(r"/var/tmp/axon-native-baseline\.[A-Za-z0-9]{8}/attempts\.json", doc["attempts_path"]))
     require(doc["status"] in {"completed", "failed"})
     require(doc["status"] == ("completed" if ssm_status == "Success" else "failed"))
@@ -52,8 +52,8 @@ try:
     require(doc["pins"] is not None or doc["attempt_count"] == 0)
     if doc["pins"] is not None:
         require(len(doc["pins"]) == 2)
-        for (name, uri, pin), expected in zip(doc["pins"], ["fact", "dim"]):
-            require(name == expected and uri == f"s3://{bucket}/{name}/" and integer(pin))
+        for (name, uri, pin), (table, version) in zip(doc["pins"], (("fact", fact_version), ("dim", dim_version))):
+            require(name == table and uri == f"{fixture_root}{table}/" and integer(pin) and pin == int(version))
     results = doc["workloads"]
     require(isinstance(results, list) and 0 <= len(results) <= len(expected_ids))
     if doc["status"] == "completed":
