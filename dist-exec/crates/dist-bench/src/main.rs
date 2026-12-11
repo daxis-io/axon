@@ -25,6 +25,7 @@ use axon_object_commit::native::ObjectStoreCommitStore;
 use axon_object_commit::CommitStore;
 use axon_scan_task::v3::OutputRootV3;
 use clap::{Parser, Subcommand, ValueEnum};
+use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey};
 use object_store::ObjectStore;
 
 use fixtures::Error;
@@ -263,11 +264,20 @@ fn table_store(
         .uris()
         .find_map(bucket_of)
         .ok_or("the catalog names no s3:// or r2:// table")?;
-    let mut builder = object_store::aws::AmazonS3Builder::from_env().with_bucket_name(bucket);
-    if let Some(endpoint) = tables_s3_endpoint {
-        builder = builder.with_endpoint(endpoint);
+    let builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+    Ok(Arc::new(
+        with_table_endpoint(builder, tables_s3_endpoint).build()?,
+    ))
+}
+
+fn with_table_endpoint(builder: AmazonS3Builder, endpoint: Option<&str>) -> AmazonS3Builder {
+    match endpoint {
+        // object_store prefers the service-specific slot over the generic endpoint.
+        Some(endpoint) => builder
+            .with_endpoint(endpoint)
+            .with_config(AmazonS3ConfigKey::S3Endpoint, endpoint),
+        None => builder,
     }
-    Ok(Arc::new(builder.build()?))
 }
 
 /// `query` with every input pinned to the snapshot version resolved at the start of the run (an
@@ -996,6 +1006,36 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_table_endpoint_controls_both_builder_slots() {
+        let generic = "https://generic.invalid";
+        let s3_specific = "https://s3-specific.invalid";
+        let explicit = "https://explicit.invalid";
+        let configured = || {
+            AmazonS3Builder::new()
+                .with_config(AmazonS3ConfigKey::Endpoint, generic)
+                .with_config(AmazonS3ConfigKey::S3Endpoint, s3_specific)
+        };
+        for (endpoint, expected_generic, expected_s3) in [
+            (Some(explicit), explicit, explicit),
+            (None, generic, s3_specific),
+        ] {
+            let builder = with_table_endpoint(configured(), endpoint);
+            assert_eq!(
+                builder
+                    .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+                    .as_deref(),
+                Some(expected_s3)
+            );
+            assert_eq!(
+                builder
+                    .get_config_value(&AmazonS3ConfigKey::Endpoint)
+                    .as_deref(),
+                Some(expected_generic)
+            );
+        }
+    }
 
     fn args(target: Target, front_door: &str) -> RunArgs {
         RunArgs {
