@@ -1,0 +1,20 @@
+# PRIVATE SUPPLIED-BYTES RECIPIENT. Local proof configuration only; not deployed.
+#
+# The trusted private adapter reaches this Worker through a service binding it owns, and
+# authenticates with PRIVATE_ADAPTER_SECRET (set with `wrangler secret put` in a later phase).
+# There is no route, zone, custom domain or workers.dev host, no TABLES or OUTPUT R2 binding, no
+# STOP_STATUS service and no CONTROL binding. Bytes arrive in the request and are dropped with it.
+# crates/scan-leaf-worker/tests/private_config.rs lints this file.
+name = "axon-scan-leaf-private"
+main = "build/index.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+
+[build]
+command = "worker-build --profile release-worker --no-opt -- --locked"
+
+[vars]
+RECIPIENT_MODE = "private_supplied"
+MAX_CONCURRENT_SCANS = "1"
+MAX_BUFFERED_BYTES = "16777216"
+MAX_SCAN_LEASE_MS = "120000"

@@ -2,20 +2,23 @@
 mod pure;
 #[cfg(target_arch = "wasm32")]
 mod r2_store;
+mod supplied;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
     use super::pure::{
         body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, read_header,
-        secret_eq, stop_source, Config, Gate, Prefix, Rejection, StopSource, SECRET_HEADER,
+        secret_eq, stop_source, Budget, Config, Gate, Prefix, Rejection, StopSource, SECRET_HEADER,
     };
     use super::r2_store::R2CommitStore;
+    use super::supplied;
     #[cfg(not(feature = "local-stop"))]
     use axon_object_commit::StoreError;
     use axon_object_commit::{CountingStore, OpCounts, StoreFuture};
     use axon_scan_leaf::{
-        Bytes, Clock, ExportOptions, IoError, RangeFuture, RangeReader, TaskRejected,
-        TaskRejectedV3,
+        execute_supplied_task_v1, Bytes, Clock, ExportOptions, IoError, RangeFuture, RangeReader,
+        SuppliedError, SuppliedLimits, TaskRejected, TaskRejectedV3, MAX_SUPPLIED_BYTES,
+        MAX_SUPPLIED_FILES,
     };
     use axon_scan_task::v3::{OutputKindV3, OutputRootV3, TaskEnvelopeV3, TaskKindV3};
     use axon_scan_task::{DecodeError, ScanTask};
@@ -33,6 +36,10 @@ mod worker_impl {
     /// `GET /v1/metrics`: this isolate's counters (authenticated). Each isolate counts only
     /// what it served; hosted totals come from R2's own analytics.
     const METRICS: &str = "/v1/metrics";
+    /// `POST` of one private supplied-bytes envelope (`RECIPIENT_MODE = "private_supplied"` only).
+    const PRIVATE_SCAN: &str = "/private/v1/supplied-scan";
+    /// `GET` of the private route's counters (adapter secret required).
+    const PRIVATE_METRICS: &str = "/private/v1/metrics";
 
     /// This isolate's counters since it started.
     #[derive(Default)]
@@ -41,6 +48,8 @@ mod worker_impl {
         refused_busy: Cell<u64>,
         refused_stopped: Cell<u64>,
         refused_unauthorized: Cell<u64>,
+        /// Private route refusals before admission (envelope, snapshot, binding, limit).
+        refused_pre_admission: Cell<u64>,
         /// `TABLES` ranged GETs.
         table: Arc<OpCounts>,
         /// `OUTPUT` operations (parts, pages, receipts, STOP record reads).
@@ -129,6 +138,18 @@ mod worker_impl {
     }
     #[event(fetch)]
     async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
+        // `RECIPIENT_MODE` absent or "public" is the existing ingress, unchanged. The private
+        // recipient is a separate configuration with no TABLES, OUTPUT or STOP binding.
+        match env
+            .var("RECIPIENT_MODE")
+            .ok()
+            .map(|v| v.to_string())
+            .as_deref()
+        {
+            None | Some("public") => {}
+            Some("private_supplied") => return private_fetch(req, &env).await,
+            Some(_) => return error(503, "invalid_config"),
+        }
         let path = req.path();
         let v3 = path == V3_TASKS;
         if path != "/healthz" && path != "/scan" && path != METRICS && !v3 {
@@ -303,6 +324,173 @@ mod worker_impl {
             Err(TaskRejected::EmptyQueryId | TaskRejected::EmptyTaskId) => {
                 error(400, "invalid_task_identity")
             }
+        }
+    }
+
+    /// The private recipient: `GET /healthz`, `POST /private/v1/supplied-scan` and
+    /// `GET /private/v1/metrics`. Every other path is 404, including `/scan` and `/v3/tasks`.
+    ///
+    /// Order: the adapter secret, then the request bounds, then every pre-admission check
+    /// (`supplied::check`). Only a request that passes them takes the scan slot. The binding and
+    /// the scan itself run in the public `execute_supplied_task_v1`.
+    async fn private_fetch(mut req: Request, env: &Env) -> Result<Response> {
+        let path = req.path();
+        let method = req.method();
+        if path == "/healthz" {
+            return if method == Method::Get {
+                Response::ok("ok")
+            } else {
+                method_not_allowed("GET")
+            };
+        }
+        if path != PRIVATE_SCAN && path != PRIVATE_METRICS {
+            return error(404, "not_found");
+        }
+        let (metrics, allow) = (
+            path == PRIVATE_METRICS,
+            if path == PRIVATE_METRICS {
+                "GET"
+            } else {
+                "POST"
+            },
+        );
+        if (metrics && method != Method::Get) || (!metrics && method != Method::Post) {
+            return method_not_allowed(allow);
+        }
+        let counters = COUNTERS.with(Rc::clone);
+        let secret = match env.secret("PRIVATE_ADAPTER_SECRET") {
+            Ok(s) if !s.to_string().is_empty() => s.to_string(),
+            _ => return error(503, "secret_not_configured"),
+        };
+        // The header is read as a plain string: an unreadable value is simply a wrong secret.
+        let presented = req
+            .headers()
+            .get(supplied::ADAPTER_SECRET_HEADER)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if !secret_eq(secret.as_bytes(), presented.as_bytes()) {
+            bump(&counters.refused_unauthorized);
+            return error(401, "unauthorized");
+        }
+        let budget = match Budget::parse(
+            env.var("MAX_CONCURRENT_SCANS")
+                .ok()
+                .map(|v| v.to_string())
+                .as_deref(),
+            env.var("MAX_BUFFERED_BYTES")
+                .ok()
+                .map(|v| v.to_string())
+                .as_deref(),
+            env.var("MAX_SCAN_LEASE_MS")
+                .ok()
+                .map(|v| v.to_string())
+                .as_deref(),
+        ) {
+            Some(budget) => budget,
+            None => return error(503, "invalid_config"),
+        };
+        if metrics {
+            let mut response = Response::from_bytes(
+                metrics_json(&[
+                    ("admitted", counters.admitted.get()),
+                    ("refused_busy", counters.refused_busy.get()),
+                    ("refused_unauthorized", counters.refused_unauthorized.get()),
+                    (
+                        "refused_pre_admission",
+                        counters.refused_pre_admission.get(),
+                    ),
+                    ("wasm_memory_bytes", wasm_memory_bytes()),
+                ])
+                .into_bytes(),
+            )?;
+            response
+                .headers_mut()
+                .set("Content-Type", "application/json")?;
+            return Ok(response);
+        }
+        let expires_at = WallClock.now_ms().saturating_add(budget.lease_ms);
+        let limits = SuppliedLimits {
+            max_files: MAX_SUPPLIED_FILES,
+            max_total_bytes: MAX_SUPPLIED_BYTES.min(budget.ceiling),
+        };
+        let max_body = supplied::max_body_bytes(limits.max_total_bytes);
+        let length = match read_header("content-length", req.headers().get("content-length")) {
+            Ok(v) => v,
+            Err(rejection) => {
+                bump(&counters.refused_pre_admission);
+                return reject(rejection);
+            }
+        };
+        // The declared length is checked before any byte is buffered.
+        if !body_length_ok(length.as_deref(), max_body) {
+            bump(&counters.refused_pre_admission);
+            return error(413, "body_too_large");
+        }
+        let mut stream = match req.stream() {
+            Ok(stream) => stream,
+            Err(_) => {
+                bump(&counters.refused_pre_admission);
+                return error(400, "invalid_supplied_envelope");
+            }
+        };
+        let mut body = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let refusal = match chunk {
+                Ok(chunk) if body_chunk_ok(body.len(), chunk.len(), max_body) => {
+                    body.extend_from_slice(&chunk);
+                    continue;
+                }
+                Ok(_) => error(413, "body_too_large"),
+                Err(_) => error(400, "invalid_supplied_envelope"),
+            };
+            bump(&counters.refused_pre_admission);
+            return refusal;
+        }
+        let json = match std::str::from_utf8(&body) {
+            Ok(json) => json,
+            Err(_) => {
+                bump(&counters.refused_pre_admission);
+                return error(400, "invalid_supplied_envelope");
+            }
+        };
+        let admitted = match supplied::check(json, limits) {
+            Ok(admitted) => admitted,
+            Err(rejection) => {
+                bump(&counters.refused_pre_admission);
+                return reject(rejection);
+            }
+        };
+        drop(body);
+        let gate = GATE.with(Rc::clone);
+        let _permit = match gate.acquire(budget.concurrency, WallClock.now_ms(), budget.lease_ms) {
+            Some(permit) => permit,
+            None => {
+                bump(&counters.refused_busy);
+                return error(503, "busy");
+            }
+        };
+        bump(&counters.admitted);
+        let remaining = match lease_remaining(expires_at, WallClock.now_ms()) {
+            Ok(remaining) => remaining,
+            Err(rejection) => return reject(rejection),
+        };
+        let supplied::Admitted { mut task, files } = admitted;
+        task.limits.deadline_ms = clamp(task.limits.deadline_ms, remaining);
+        task.limits.max_buffered_bytes = clamp(
+            task.limits.max_buffered_bytes,
+            budget.ceiling / budget.concurrency as u64,
+        );
+        match execute_supplied_task_v1(&task, files, limits, &WallClock).await {
+            Ok(result) => Response::from_json(&result),
+            Err(SuppliedError::Task(TaskRejected::UnsupportedVersion(_))) => {
+                error(400, "unsupported_contract_version")
+            }
+            Err(SuppliedError::Task(TaskRejected::EmptyQueryId | TaskRejected::EmptyTaskId)) => {
+                error(400, "invalid_task_identity")
+            }
+            Err(SuppliedError::Limit(_)) => error(413, "supplied_limit_exceeded"),
+            Err(_) => error(422, "supplied_binding_mismatch"),
         }
     }
 
