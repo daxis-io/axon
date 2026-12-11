@@ -141,16 +141,23 @@ them) — **USD is checked at its worst case** (every retry used) — and then r
 global ledger (USD, scan bytes, executions per window). The ledger is **durable**: one record,
 `<authorized root>_ops/ledger.json` (in the control bucket), updated by compare-and-swap like
 the commit protocol's records, so a restarted (or second) coordinator continues the same window;
-an invalid or unreadable record refuses everything (`503 ledger_unavailable`). Every change is
-**idempotent by operation id** (128 random bits per reservation attempt, kept across that
-attempt's retries: never derived from the execution id or the clock, so two coordinators never
-share a charge): a reservation is recorded under its own id in the record's
-`open` map, a refund releases only an entry that is still open, and a started execution settles
-its entry (the spend stays). The compare-and-swap is retried only on a confirmed precondition
-conflict or an ambiguous write (re-read; an applied operation re-applies as a no-op); any other
-write failure is returned. So a refund whose acknowledgement was lost can never release another
-execution's spend (`budget.rs` tests). Only then does the query wait for admission; a query
-refused at admission is refunded. The USD estimate prices the native executors' work, the
+an invalid or unreadable record refuses everything (`503 ledger_unavailable`). Before queuing,
+each attempt reserves under a random operation id in the record's `open` map. Reserve and refund
+retry confirmed conflicts and ambiguous writes by rereading that id. A refund only releases the
+exact reservation if it is still open in its own window.
+
+After taking a running slot, claiming its marker and rechecking STOP, the coordinator must get
+a positive compare-and-swap acknowledgement that it consumed the open reservation in the current
+fixed window. Consumption removes the entry but keeps the estimated USD, scan bytes and execution
+charge. The ledger read and write share the earlier of the original start cutoff and the fixed
+window end. Confirmed conflicts may retry without extending that cutoff, and the coordinator
+rechecks time before handing off to the driver. A stale, missing or ambiguous reservation does
+not start (`503 ledger_unavailable` with `Retry-After`), nor is it carried into the next window.
+A timed-out or ambiguous write may have committed. It is not refunded even if the write did not
+land. On refusal the local slots are released before owner-scoped marker cleanup, which remains
+best effort if storage is unavailable. Retire older coordinators before relying on this gate.
+
+The USD estimate prices the native executors' work, the
 coordinator container awake for the run (until the deadline in the worst case) and each woken
 container's idle tail (`model.container_idle_tail_seconds`, the 60 s inactivity timeout). `POST /v1/estimates` answers the estimate
 and the check without admitting anything (the scorecard's client-side spend cap uses it).
