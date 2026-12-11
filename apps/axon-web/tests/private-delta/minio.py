@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["boto3==1.43.110"]
+# dependencies = ["boto3==1.43.110", "pyarrow==22.0.0"]
 # ///
 """Disposable loopback MinIO fixture. Its credentials never leave this process and MinIO."""
 import base64
@@ -51,14 +51,26 @@ def serve(endpoint, user, password):
     root = BASE + "table/"
     paths = git("ls-tree", "--full-tree", "-r", "--name-only", REV, "--", ":(top)" + root).decode().splitlines()
     keys = [p.removeprefix(root) for p in paths]
-    for path, key in zip(paths, keys, strict=True):
-        store.put_object(Bucket=BUCKET, Key=PREFIX + key, Body=git("show", REV + ":" + path))
-    tail = "_delta_log/00000000000000000008.json"
-    store.copy_object(Bucket=BUCKET, Key=PREFIX + tail,
-                      CopySource={"Bucket": BUCKET, "Key": PREFIX + "_delta_log/00000000000000000006.json"})
-    keys.append(tail)
-    removal = git("show", REV + ":" + root + "_delta_log/00000000000000000006.json")
-    removed_key = urllib.parse.unquote(json.loads(removal)["remove"]["path"])
+    scale = None
+    if sys.argv[1:] == ["--scale"]:
+        from scale_fixture import build, oracle as scale_oracle
+        objects, removed_key, scale = build(keys, root, lambda path: git("show", REV + ":" + path))
+        oracle = scale_oracle()
+        keys = list(objects)
+        for key, contents in objects.items():
+            store.put_object(Bucket=BUCKET, Key=PREFIX + key, Body=contents)
+        del objects
+    else:
+        assert not sys.argv[1:]
+        for path, key in zip(paths, keys, strict=True):
+            store.put_object(Bucket=BUCKET, Key=PREFIX + key, Body=git("show", REV + ":" + path))
+        tail = "_delta_log/00000000000000000008.json"
+        store.copy_object(Bucket=BUCKET, Key=PREFIX + tail,
+                          CopySource={"Bucket": BUCKET, "Key": PREFIX + "_delta_log/00000000000000000006.json"})
+        keys.append(tail)
+        removal = git("show", REV + ":" + root + "_delta_log/00000000000000000006.json")
+        removed_key = urllib.parse.unquote(json.loads(removal)["remove"]["path"])
+        oracle = json.loads(git("show", REV + ":" + BASE + "independent-oracle.json"))
 
     def visible(key, version, scope):
         if key not in keys:
@@ -69,6 +81,8 @@ def serve(endpoint, user, password):
             return False
         if key.startswith("_delta_log/"):
             return int(key.rsplit("/", 1)[-1][:20]) <= version
+        if scale:
+            return key in scale["activeData"][str(version)]
         return version == 7 or key != removed_key
 
     denied = []
@@ -80,7 +94,6 @@ def serve(endpoint, user, password):
             denied.append(exc.code)
         else:
             raise ValueError("Anonymous access succeeded")
-    oracle = json.loads(git("show", REV + ":" + BASE + "independent-oracle.json"))
     # Botocore records the URL as sent (with percent encoded keys). Keep only its path.
     storage_requests = []
     def record_request(request, **_):
@@ -91,7 +104,7 @@ def serve(endpoint, user, password):
         ))
     store.meta.events.register("before-send.s3.*", record_request)
     store.meta.events.register("after-call.s3.*", record_response)
-    print(json.dumps({"minio": subprocess.check_output(["minio","--version"],text=True).splitlines()[0], "anonymousStatus": denied, "fixtureRevision": REV, "oracle": oracle}), flush=True)
+    print(json.dumps({"minio": subprocess.check_output(["minio","--version"],text=True).splitlines()[0], "anonymousStatus": denied, "fixtureRevision": REV, "oracle": oracle, "scale": scale}), flush=True)
     for line in sys.stdin:
         try:
             req = json.loads(line)
@@ -118,7 +131,9 @@ def serve(endpoint, user, password):
             elif op == "range":
                 o = store.get_object(Bucket=BUCKET, Key=PREFIX + path, Range=f"bytes={req['start']}-{req['end']-1}")
                 with o["Body"] as body:
-                    result = {"bytes": base64.b64encode(body.read()).decode(),
+                    contents = body.read()
+                    assert len(contents) == req["end"] - req["start"] == storage_requests[-1]["bodyBytes"]
+                    result = {"bytes": base64.b64encode(contents).decode(),
                               "range": o["ContentRange"], "etag": o["ETag"]}
             else:
                 raise ValueError("Unknown storage operation")

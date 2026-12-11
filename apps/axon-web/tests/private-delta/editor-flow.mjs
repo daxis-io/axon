@@ -16,6 +16,7 @@ export async function exerciseEditor({
   afterConnect,
 }) {
   const [, schema, table] = fullName.split('.');
+  const scaleCases = fixtureOracle.queries;
   const errors = [];
   page.on('pageerror', (e) => errors.push(e.name));
   const oracle = (version) =>
@@ -70,7 +71,9 @@ export async function exerciseEditor({
     await expect(page.locator('.snap-pill')).toHaveText('pinned v' + version);
     return metadata;
   }
+  const connectStarted = performance.now();
   const metadata = await connect(7);
+  if (scaleCases) observations.connect = { readyMs: performance.now() - connectStarted };
   if (afterConnect) await afterConnect();
   const query = `SELECT id, value FROM ${table} WHERE id >= 4 ORDER BY id`;
   const rows = page.locator('table.grid tbody tr');
@@ -79,6 +82,7 @@ export async function exerciseEditor({
     const version = phase === 'before' ? 6 : 7;
     if (phase === 'before') {
       await setPhase('before-connect');
+      const reconnectStarted = performance.now();
       const stale = await page.evaluateHandle(() => {
         let staleRows = 0;
         const observer = new MutationObserver(() => {
@@ -97,14 +101,20 @@ export async function exerciseEditor({
       );
       observations.reconnect = { staleRows: await stale.evaluate((finish) => finish()) };
       assert.equal(observations.reconnect.staleRows, 0);
+      if (scaleCases)
+        observations['before-connect'] = { readyMs: performance.now() - reconnectStarted };
       await stale.dispose();
     }
     await setPhase(phase);
-    const sql = phase === 'recovery' ? `SELECT value FROM ${table} WHERE id = 5` : query;
-    const expectedRows = oracle(version)
-      .expected_rows.filter(([id]) => Number(id) >= 4)
-      .filter(([id]) => phase !== 'recovery' || Number(id) === 5)
-      .map((row) => (phase === 'recovery' ? [row[1]] : row));
+    const scaleCase = scaleCases?.[phase];
+    const sql =
+      scaleCase?.sql ?? (phase === 'recovery' ? `SELECT value FROM ${table} WHERE id = 5` : query);
+    const expectedRows =
+      scaleCase?.rows ??
+      oracle(version)
+        .expected_rows.filter(([id]) => Number(id) >= 4)
+        .filter(([id]) => phase !== 'recovery' || Number(id) === 5)
+        .map((row) => (phase === 'recovery' ? [row[1]] : row));
     await page.locator('.code-input').fill(sql);
     if (phase === 'denied')
       await page.evaluate(() => {
@@ -122,7 +132,15 @@ export async function exerciseEditor({
     // One Playwright handle observes only the next private Run worker. No app hook,
     // extra query, or global containing the result bytes is needed.
     const capture = await page.evaluateHandle((path) => {
-      const messages = [];
+      const run = { messages: [] };
+      const button = document.querySelector('.run-group .btn.primary');
+      button.addEventListener(
+        'click',
+        (event) => {
+          if (event.isTrusted) run.clickAt = performance.now();
+        },
+        { once: true, capture: true },
+      );
       const NativeWorker = window.Worker;
       window.Worker = class extends NativeWorker {
         constructor(url, options) {
@@ -130,12 +148,15 @@ export async function exerciseEditor({
           if (new URL(url, location.href).href !== new URL(path, location.origin).href) return;
           window.Worker = NativeWorker;
           this.addEventListener('message', ({ data }) => {
-            if (data.bytes instanceof Uint8Array)
-              messages.push(data.bytes.length <= 65536 ? Array.from(data.bytes) : null);
+            if (data.bytes instanceof Uint8Array) {
+              run.ipcAt ??= performance.now();
+              run.messages.push(data.bytes.length <= 65536 ? Array.from(data.bytes) : null);
+              run.snapshot = data.version;
+            }
           });
         }
       };
-      return messages;
+      return run;
     }, workerPath);
     await page.locator('.btn.primary', { hasText: 'Run' }).click();
     if (phase === 'denied') {
@@ -146,8 +167,17 @@ export async function exerciseEditor({
         return window.publishedRows;
       });
       assert.equal(published, 0);
-      assert.equal((await capture.jsonValue()).length, 0);
-      observations.denied = { publishedRows: published, ipcMessages: 0 };
+      const terminal = await capture.evaluate((run) => ({
+        messages: run.messages.length,
+        elapsed: performance.now() - run.clickAt,
+      }));
+      assert.equal(terminal.messages, 0);
+      assert(terminal.elapsed >= 0);
+      observations.denied = {
+        publishedRows: published,
+        ipcMessages: 0,
+        ...(scaleCase && { timing: { failedUiObservedMs: terminal.elapsed } }),
+      };
       await tabs('History').click();
       await expect(page.locator('.history-row.error')).toHaveCount(1);
       await tabs('Results').click();
@@ -158,9 +188,13 @@ export async function exerciseEditor({
       if (!/browser · wasm/i.test(await page.locator('.res-meta').innerText()))
         throw new Error('Private Run did not complete in the browser');
       await expect.poll(() => rows.count()).toBe(expectedRows.length);
-      const expectedColumns = oracle(version).expected_columns.filter(
-        (_, i) => phase !== 'recovery' || i === 1,
-      );
+      const result = await capture.evaluate((run) => ({
+        ...run,
+        gridObservedMs: performance.now() - run.clickAt,
+      }));
+      const expectedColumns = scaleCase
+        ? null
+        : oracle(version).expected_columns.filter((_, i) => phase !== 'recovery' || i === 1);
       const gridHeaders = await page.locator('table.grid thead th').evaluateAll((cells) =>
         cells.slice(1).map((cell) => ({
           name: cell.firstChild.textContent,
@@ -169,45 +203,72 @@ export async function exerciseEditor({
       );
       assert.deepEqual(
         gridHeaders,
-        expectedColumns.map((name) => {
-          const [, logical] = oracle(version).logical_schema.find(([n]) => n === name);
-          return { name, type: { long: 'integer', string: 'string' }[logical] };
-        }),
+        scaleCase?.headers ??
+          expectedColumns.map((name) => {
+            const [, logical] = oracle(version).logical_schema.find(([n]) => n === name);
+            return { name, type: { long: 'integer', string: 'string' }[logical] };
+          }),
       );
       const actualRows = await rows.evaluateAll((nodes) =>
         nodes.map((node) =>
-          [...node.querySelectorAll('td')].slice(1).map((cell) => cell.textContent),
+          [...node.querySelectorAll('td')]
+            .slice(1)
+            .map((cell) =>
+              cell.classList.contains('numeric')
+                ? cell.textContent.replaceAll(',', '')
+                : cell.textContent,
+            ),
         ),
       );
       assert(
         JSON.stringify(actualRows) === JSON.stringify(expectedRows),
         'Grid differs from pinned oracle',
       );
-      const captured = await capture.jsonValue();
+      const captured = result.messages;
+      assert.equal(result.snapshot, version);
+      const workerResultMs = result.ipcAt - result.clickAt;
+      assert(workerResultMs >= 0 && result.gridObservedMs >= workerResultMs);
       assert(
         captured.length === 1 && Array.isArray(captured[0]),
         'Expected one bounded Run IPC message',
       );
       const bytes = Buffer.from(captured[0]);
       const ipc = JSON.parse(
-        execFileSync('uv', ['run', '--python', '3.11', 'tests/private-delta/check_ipc.py'], {
-          input: JSON.stringify({
-            version,
-            phase,
-            ipc: bytes.toString('base64'),
-          }),
-          env: oracleEnv,
-          encoding: 'utf8',
-          stdio: ['pipe', 'pipe', 'pipe'],
-        }),
+        execFileSync(
+          'uv',
+          scaleCase
+            ? [
+                'run',
+                '--python',
+                '3.11',
+                '--with',
+                'pyarrow==22.0.0',
+                'python',
+                '-B',
+                'tests/private-delta/scale_fixture.py',
+              ]
+            : ['run', '--python', '3.11', 'tests/private-delta/check_ipc.py'],
+          {
+            input: JSON.stringify({
+              version,
+              phase,
+              ipc: bytes.toString('base64'),
+            }),
+            env: oracleEnv,
+            encoding: 'utf8',
+            stdio: ['pipe', 'pipe', 'pipe'],
+          },
+        ),
       );
-      if (phase === 'approved' || phase === 'before') retainIpc?.(version, bytes, ipc.sha256);
+      if (scaleCase || phase === 'approved' || phase === 'before')
+        retainIpc?.(version, bytes, ipc.sha256, phase);
       await tabs('Plan').click();
       await expect(page.locator('.plan-tree')).toHaveText(
         'deltalake_core::delta_datafusion::table_provider::next::DeltaScan · snapshot v' + version,
       );
       observations[phase] = {
         sql,
+        ...(scaleCase && { timing: { workerResultMs, gridObservedMs: result.gridObservedMs } }),
         gridHeaders,
         ipc,
         gridRowsMatched: actualRows.length,
