@@ -6,6 +6,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      private_reader_candidate:
+        description: Retain an opt-in editor bundle for protected private-reader staging
+        type: boolean
+        default: false
 
 jobs:
   rust:
@@ -312,6 +317,35 @@ jobs:
           AXON_RUNTIME_BUILD_SOURCE_COMMIT: ${{ github.sha }}
           AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"
         run: npm run build
+
+      - name: Package the opt-in private-reader staging candidate
+        if: github.event_name == 'workflow_dispatch' && inputs.private_reader_candidate
+        working-directory: apps/axon-web
+        env:
+          VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS: enabled
+        run: |
+          candidate="$RUNNER_TEMP/axon-web-private-reader-candidate"
+          npm exec -- vite build --outDir "$candidate"
+          bash scripts/verify-build-output.sh "$candidate"
+          node --experimental-strip-types scripts/browser-runtime-build.ts verify "$candidate" "$GITHUB_SHA"
+          node --input-type=module - "$candidate" <<'JS'
+          import { existsSync } from 'node:fs';
+          import { FACADE_GLUE, FACADE_MODULE } from './src/services/facade-assets.ts';
+          for (const asset of [FACADE_GLUE, FACADE_MODULE]) {
+            if (!existsSync(process.argv[2] + asset) || existsSync('dist' + asset)) {
+              throw new Error(`Expected ${asset} only in the opt-in candidate`);
+            }
+          }
+          JS
+
+      - name: Upload the opt-in private-reader staging candidate
+        if: github.event_name == 'workflow_dispatch' && inputs.private_reader_candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: axon-web-private-reader-staging-candidate
+          path: ${{ runner.temp }}/axon-web-private-reader-candidate
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Enforce the shipped WASM name-section and Brotli budget gate
         run: |
