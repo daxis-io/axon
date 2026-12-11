@@ -37,16 +37,19 @@
 //!   directories (the protocol never accepts a lower fence again) and any unlocked directory
 //!   whose identity cannot be read. A lower-fence directory that remains (alive, or not
 //!   removable) counts its size against the retry's scratch quota; one whose size cannot be
-//!   established, or a non-empty directory whose identity cannot be read, refuses the quota
-//!   (fail closed, until it is removed).
+//!   established refuses the quota (fail closed, until it is removed). A directory whose identity
+//!   cannot be read counts its measured bytes only when it holds nothing but validated, bounded
+//!   metadata (see `metadata_usage`); anything else in it refuses the quota.
 //! - **At executor startup** ([`sweep_abandoned`]) every unlocked directory is reclaimed.
 //!
 //! **The root is dedicated to Axon** (an executor's `SCRATCH_DIR`; by default [`default_root`],
 //! `<OS temporary directory>/axon-scratch-<uid>`, mode 0700, owned by this user). Listing it
 //! streams its entries and retains only scratch candidates' names, within a budget (a task's:
-//! [`create_within`]); the root is never modified while it is read. A candidate that exists but
-//! cannot be opened (permission denied) or is not a directory (a file, a symbolic link) blocks the
-//! quota like an unreadable one; only a name gone meanwhile is skipped. Where the
+//! [`create_within`]); the root is never modified while it is read. A candidate name that is a
+//! symbolic link is never followed and is not a candidate: it holds no payload under the root,
+//! and removal unlinks it, so it neither counts nor blocks the quota. A candidate that exists but
+//! cannot be opened (permission denied) or is not a directory (a regular file, a FIFO, a device)
+//! blocks the quota like an unreadable one; only a name gone meanwhile is skipped. Where the
 //! filesystem has no atomic no-replace rename, each rename falls back to check-then-rename (a
 //! directory created at the target name in between could be replaced or fail the rename).
 //!
@@ -407,28 +410,46 @@ fn tree_bytes(dir: &OwnedFd) -> std::io::Result<u64> {
     Ok(bytes)
 }
 
-/// Whether `dir` holds nothing but this scratch's own metadata: each entry is a regular file
-/// named as an owner marker or a lock file (or it holds nothing at all). Only this positively
-/// identified state proves that no payload remains; any other entry makes it `false`.
-fn holds_only_metadata(dir: &OwnedFd) -> std::io::Result<bool> {
+/// The names this scratch writes for its own metadata: its owner markers and its lock files.
+const METADATA_NAMES: [&str; 4] = [OWNER_FILE, OWNER_PARTIAL, LOCK_FILE, LOCK_STAGING];
+
+/// The largest metadata file accepted as ordinary residue (a marker is read up to this bound
+/// too). With [`METADATA_NAMES`] at most four entries, a directory's residue is bounded by four
+/// times this.
+const METADATA_LIMIT: u64 = MARKER_LIMIT;
+
+/// The measured bytes of `dir` when it holds nothing but this scratch's own bounded metadata:
+/// every entry is a regular file named in [`METADATA_NAMES`] and no larger than
+/// [`METADATA_LIMIT`]. `None` for anything else (an unknown name, a link, a FIFO, an oversized
+/// file): the caller refuses the quota. Only this validated state is exempt from refusal, and
+/// its bytes are still counted, so the exemption never turns measured usage into zero.
+fn metadata_usage(dir: &OwnedFd) -> std::io::Result<Option<u64>> {
+    let mut total = 0u64;
     let mut only = true;
     for_each_entry(dir, |name| {
-        let metadata = [OWNER_FILE, OWNER_PARTIAL, LOCK_FILE, LOCK_STAGING]
+        if !METADATA_NAMES
             .iter()
-            .any(|known| known.as_bytes() == name.to_bytes());
-        let regular = match stat_at(dir, name) {
-            Ok(stat) => FileType::from_raw_mode(stat.st_mode).is_file(),
-            Err(e) if not_found(&e) => true,
-            Err(e) => return Err(e),
-        };
-        if metadata && regular {
-            Ok(true)
-        } else {
+            .any(|known| known.as_bytes() == name.to_bytes())
+        {
             only = false;
-            Ok(false)
+            return Ok(false);
         }
+        match stat_at(dir, name) {
+            Ok(stat) => {
+                let regular = FileType::from_raw_mode(stat.st_mode).is_file();
+                if !regular || size(&stat) > METADATA_LIMIT {
+                    only = false;
+                    return Ok(false);
+                }
+                total = total.saturating_add(size(&stat));
+            }
+            // Gone meanwhile: nothing held.
+            Err(e) if not_found(&e) => {}
+            Err(e) => return Err(e),
+        }
+        Ok(true)
     })?;
-    Ok(only)
+    Ok(only.then_some(total))
 }
 
 /// Who owns a scratch directory (informational: liveness is the lock).
@@ -584,7 +605,8 @@ impl Candidate {
 /// What opening a candidate name found.
 enum Opened {
     Dir(Candidate),
-    /// A symbolic link, another kind of entry, or gone meanwhile: not a candidate.
+    /// A symbolic link (never followed) or a name gone meanwhile: not a candidate. Any other
+    /// kind of entry is [`Opened::Inaccessible`].
     NotCandidate,
     /// It exists but cannot be opened (permissions, or another error): neither its owner nor
     /// its size can be established.
@@ -1040,11 +1062,17 @@ fn leftovers(
                     bytes = bytes.saturating_add(held);
                     None
                 }
-                // Positively identified as metadata only (or empty): no payload remains.
-                Ok(_) if holds_only_metadata(&candidate.dir).unwrap_or(false) => None,
-                Ok(held) => Some(format!(
-                    "its owner cannot be read and it holds {held} bytes"
-                )),
+                Ok(held) => match metadata_usage(&candidate.dir) {
+                    // Validated bounded residue (or nothing): counted at its measured size.
+                    Ok(Some(residue)) => {
+                        bytes = bytes.saturating_add(residue);
+                        None
+                    }
+                    Ok(None) => Some(format!(
+                        "its owner cannot be read and it holds {held} bytes"
+                    )),
+                    Err(e) => Some(e.to_string()),
+                },
                 Err(e) => Some(e.to_string()),
             };
             if let Some(why) = refused {
@@ -1213,27 +1241,56 @@ mod tests {
         assert!(status.success(), "mkfifo {}: {status}", path.display());
     }
 
-    /// The positive case: an owner-less directory whose only entries are this scratch's own
-    /// metadata (an unreadable owner marker, no spill) holds no payload: it is not refused and
-    /// counts nothing. Its spill-holding twin (the control) is refused.
+    /// Owner-less directories, by their files: ordinary small metadata residue is counted at
+    /// its measured size (never zero, never refused); metadata at the bound is still accepted;
+    /// anything over the bound, or any name that is not this scratch's metadata, refuses the
+    /// quota (`leftover_unknown`, the consumer's typed refusal).
     #[cfg(unix)]
     #[test]
-    fn positively_identified_metadata_only_is_not_refused() {
-        let root = tempfile::tempdir().unwrap();
-        let metadata = root.path().join(format!("{SCRATCH_PREFIX}metadata"));
-        std::fs::create_dir(&metadata).unwrap();
-        std::fs::write(metadata.join(OWNER_FILE), b"not a marker").unwrap();
-        let granted = create(root.path(), &quota_identity(2)).unwrap();
-        assert_eq!(granted.leftover_unknown, None, "refused: {granted:?}");
-        assert_eq!(granted.leftover_bytes, 0);
-        drop(granted);
-
-        let spilled = root.path().join(format!("{SCRATCH_PREFIX}spilled"));
-        std::fs::create_dir_all(spilled.join("datafusion-a")).unwrap();
-        std::fs::write(spilled.join(OWNER_FILE), b"not a marker").unwrap();
-        std::fs::write(spilled.join("datafusion-a").join("spill"), vec![1u8; 512]).unwrap();
-        let refused = create(root.path(), &quota_identity(2)).unwrap();
-        assert!(refused.leftover_unknown.is_some(), "granted {refused:?}");
-        assert_eq!(refused.leftover_bytes, u64::MAX);
+    fn metadata_residue_is_bounded_and_counted() {
+        // (case, the directory's files as (name, length), the counted bytes or `None`: refused)
+        /// A directory's files, as (name, length).
+        type Files = &'static [(&'static str, u64)];
+        let cases: [(&str, Files, Option<u64>); 5] = [
+            (
+                "small-residue",
+                &[(OWNER_FILE, 12), (OWNER_PARTIAL, 5)],
+                Some(17),
+            ),
+            (
+                "at-the-limit",
+                &[(OWNER_FILE, METADATA_LIMIT)],
+                Some(METADATA_LIMIT),
+            ),
+            ("over-the-limit", &[(OWNER_FILE, METADATA_LIMIT + 1)], None),
+            ("unknown-name", &[("notes", 10)], None),
+            (
+                "unknown-name-with-residue",
+                &[(OWNER_FILE, 12), ("notes", 10)],
+                None,
+            ),
+        ];
+        for (case, files, expected) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join(format!("{SCRATCH_PREFIX}{case}"));
+            std::fs::create_dir(&dir).unwrap();
+            for (name, len) in files {
+                std::fs::write(dir.join(name), vec![7u8; *len as usize]).unwrap();
+            }
+            let attempt = create(root.path(), &quota_identity(2)).unwrap();
+            match expected {
+                Some(bytes) => {
+                    assert_eq!(attempt.leftover_unknown, None, "{case}: refused");
+                    assert_eq!(attempt.leftover_bytes, bytes, "{case}: counted");
+                }
+                None => {
+                    assert!(
+                        attempt.leftover_unknown.is_some(),
+                        "{case}: granted {attempt:?}"
+                    );
+                    assert_eq!(attempt.leftover_bytes, u64::MAX, "{case}");
+                }
+            }
+        }
     }
 }
