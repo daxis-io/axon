@@ -56,7 +56,7 @@ describe('prebootstrap pruning on the shipping wasm session', () => {
     }
   }, 60_000);
 
-  test('single-reference filters still prune before bootstrap', async () => {
+  test('partition filters prune before bootstrap, but descriptor stats do not', async () => {
     const partition = await runSqlStream(
       session,
       events,
@@ -71,6 +71,6 @@ describe('prebootstrap pruning on the shipping wasm session', () => {
       'SELECT id FROM events WHERE id > 8 ORDER BY id',
     );
     expect(previewRows(stats)).toEqual([[9], [10]]);
-    expect(filesPruned(stats)).toBeGreaterThan(0);
+    expect(filesPruned(stats)).toBe(0);
   }, 60_000);
 });

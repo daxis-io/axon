@@ -696,12 +696,12 @@ fn parquet_row_group_prune_keeps_row_predicate_as_residual() {
     test_runtime().block_on(async {
         let object = parquet_bytes_with_i64_row_groups(&[&[1_i64, 2, 3], &[10_i64, 11, 12]]);
         let object_size = u64::try_from(object.len()).expect("object size should fit in u64");
-        let server = RequestCapturingServer::new(object);
+        let server = RequestCapturingServer::new_with_etag(object, Some("\"pinned\"".to_string()));
         let ctx = SessionContext::new();
 
         ctx.register_table(
             "events",
-            Arc::new(AxonDeltaTableProvider::new(parquet_delta_descriptor(
+            Arc::new(AxonDeltaTableProvider::new(pinned_parquet_descriptor(
                 server.url(),
                 object_size,
             ))),
@@ -735,37 +735,98 @@ fn parquet_row_group_pruning_updates_scan_trace_and_keeps_residual_correctness()
     test_runtime().block_on(async {
         let object = parquet_bytes_with_i64_row_groups(&[&[1_i64, 2, 3], &[10_i64, 11, 12]]);
         let object_size = u64::try_from(object.len()).expect("object size should fit in u64");
-        let server = RequestCapturingServer::new(object);
+        let server = RequestCapturingServer::new_with_etag(object, Some("\"pinned\"".to_string()));
         let ctx = SessionContext::new();
 
         ctx.register_table(
             "events",
-            Arc::new(AxonDeltaTableProvider::new(parquet_delta_descriptor(
+            Arc::new(AxonDeltaTableProvider::new(pinned_parquet_descriptor(
                 server.url(),
                 object_size,
             ))),
         )
         .expect("table should register");
 
-        let plan = physical_plan(&ctx, "SELECT id FROM events WHERE id >= 10 ORDER BY id").await;
-        let scan = axon_scan(&plan);
-        let batches = collect(Arc::clone(&plan), ctx.task_ctx())
-            .await
-            .expect("query should execute");
-        let trace = scan.pushdown_trace();
+        for (condition, expected, touched) in [
+            ("id >= 2 AND 9 < id", vec![10, 11, 12], 1),
+            ("9 < id AND id >= 2", vec![10, 11, 12], 1),
+            ("id >= 2 AND 10 > id", vec![2, 3], 1),
+            ("id > 2 AND 3 >= id", vec![3], 1),
+            ("id < 3 OR id > 11", vec![1, 2, 12], 2),
+            ("NOT (id = 1 OR id = 10)", vec![2, 3, 11, 12], 2),
+            ("id = 10", vec![10], 1),
+        ] {
+            let plan = physical_plan(
+                &ctx,
+                &format!("SELECT id FROM events WHERE {condition} ORDER BY id"),
+            )
+            .await;
+            let scan = axon_scan(&plan);
+            let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+            assert_eq!(int64_column_values(&batches, 0), expected, "{condition}");
+            let trace = scan.pushdown_trace();
+            assert_eq!(trace.row_groups_touched, touched, "{condition}");
+            assert_eq!(trace.row_groups_skipped, 2 - touched, "{condition}");
+        }
+    });
+}
 
-        assert_eq!(int64_column_values(&batches, 0), vec![10, 11, 12]);
-        assert_eq!(trace.row_groups_skipped, 1);
-        assert!(trace.bytes_fetched > 0);
-        assert_eq!(trace.rows_emitted, 3);
-        assert!(
-            server
+#[test]
+fn parquet_pruning_preserves_nulls_for_the_residual_filter() {
+    test_runtime().block_on(async {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let mut object = Vec::new();
+        let mut writer =
+            parquet::arrow::ArrowWriter::try_new(&mut object, Arc::clone(&schema), None).unwrap();
+        for group in [
+            vec![Some(1), None, Some(3)],
+            vec![Some(10), None, Some(12)],
+            vec![None, None, None],
+        ] {
+            let batch =
+                RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Int64Array::from(group))])
+                    .unwrap();
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        let object_size = object.len() as u64;
+        let pinned =
+            RequestCapturingServer::new_with_etag(object.clone(), Some("\"pinned\"".to_string()));
+        let unpinned = RequestCapturingServer::new(object);
+        for (server, strong_identity, expected_touched) in
+            [(&pinned, true, 2), (&unpinned, false, 3)]
+        {
+            let mut descriptor = pinned_parquet_descriptor(server.url(), object_size);
+            if !strong_identity {
+                descriptor.active_files[0].object_etag = None;
+            }
+            descriptor.schema = Arc::clone(&schema);
+            let ctx = SessionContext::new();
+            ctx.register_table("events", Arc::new(AxonDeltaTableProvider::new(descriptor)))
+                .unwrap();
+            let plan = physical_plan(
+                &ctx,
+                "SELECT id FROM events WHERE id > 3 AND 11 >= id ORDER BY id",
+            )
+            .await;
+            let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await.unwrap();
+            assert_eq!(int64_column_values(&batches, 0), vec![10]);
+            let trace = axon_scan(&plan).pushdown_trace();
+            assert_eq!(trace.row_groups_skipped, 3 - expected_touched);
+            assert_eq!(trace.row_groups_touched, expected_touched);
+            assert!(server
                 .recorded_requests()
                 .iter()
-                .all(|request| request.headers.contains_key("range")),
-            "Parquet scan should use browser range I/O"
-        );
+                .all(|request| request.headers.contains_key("range")));
+        }
     });
+}
+
+fn pinned_parquet_descriptor(url: String, size_bytes: u64) -> DeltaTableDescriptor {
+    let mut descriptor = parquet_delta_descriptor(url, size_bytes);
+    descriptor.active_files[0].object_etag = Some("\"pinned\"".to_string());
+    descriptor
 }
 
 async fn physical_plan(ctx: &SessionContext, sql: &str) -> Arc<dyn ExecutionPlan> {

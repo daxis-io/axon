@@ -69,7 +69,7 @@ use wasm_bindgen::prelude::*;
 use wasm_http_object_store::HttpRangeReader;
 use wasm_parquet_engine::{
     merge_page_index_decision_summaries, merge_parquet_range_read_metrics,
-    stream_scan_target_batches_with_adaptive_page_index_policy, AdaptivePageIndexState,
+    stream_scan_target_batches_with_conjunctive_row_group_pruning, AdaptivePageIndexState,
     ObjectSource, ParquetIntegerComparison, ParquetMetadataCache, ParquetPageIndexPolicy,
     ParquetRangeCache, ParquetRangeQueryContext, ParquetRangeReadMetrics,
     ParquetRowGroupPruningPredicate, ScanTarget, ScanTargetMetricsHandle,
@@ -716,7 +716,7 @@ pub struct AxonParquetScanExec {
     limit: Option<usize>,
     planned_file_indices: Vec<usize>,
     planned_partition_indices: Vec<usize>,
-    row_group_predicate: Option<ParquetRowGroupPruningPredicate>,
+    row_group_predicates: Vec<ParquetRowGroupPruningPredicate>,
     partitions: Vec<Vec<RecordBatch>>,
     properties: Arc<PlanProperties>,
     debug: AxonParquetScanDebug,
@@ -771,7 +771,7 @@ impl AxonParquetScanExec {
             limit: plan.limit,
             planned_file_indices: plan.planned_file_indices,
             planned_partition_indices: plan.planned_partition_indices,
-            row_group_predicate: plan.row_group_predicate,
+            row_group_predicates: plan.row_group_predicates,
             partitions,
             properties,
             debug: plan.debug,
@@ -873,7 +873,7 @@ impl AxonParquetScanExec {
         let planned_file_indices = self.planned_file_indices.clone();
         let required_columns = self.required_columns();
         let partition_column_types = self.descriptor.partition_column_types.clone();
-        let row_group_predicate = self.row_group_predicate.clone();
+        let row_group_predicates = self.row_group_predicates.clone();
         let metrics = Arc::clone(&self.metrics);
         let limit_remaining = Arc::clone(&self.limit_remaining);
         let query_budget = self.query_budget;
@@ -893,7 +893,7 @@ impl AxonParquetScanExec {
                 planned_file_indices,
                 required_columns,
                 partition_column_types,
-                row_group_predicate,
+                row_group_predicates,
                 metrics,
                 limit_remaining,
                 query_budget,
@@ -930,7 +930,7 @@ struct AxonScanPlan {
     limit: Option<usize>,
     planned_file_indices: Vec<usize>,
     planned_partition_indices: Vec<usize>,
-    row_group_predicate: Option<ParquetRowGroupPruningPredicate>,
+    row_group_predicates: Vec<ParquetRowGroupPruningPredicate>,
     debug: AxonParquetScanDebug,
 }
 
@@ -1003,20 +1003,34 @@ impl AxonScanPlan {
             files_skipped,
         };
 
-        let mut row_group_predicate = filters
+        let row_group_predicates = conjuncts
             .iter()
-            .find_map(|filter| row_group_pruning_predicate(filter, descriptor));
-        if conjuncts.len() != 1 {
-            if let Some(predicate) = &mut row_group_predicate {
-                predicate.page_index_supported = false;
-            }
-        }
+            .filter_map(|filter| {
+                let mut predicate = row_group_pruning_predicate(filter, descriptor)?;
+                let mut fields = descriptor
+                    .schema
+                    .fields()
+                    .iter()
+                    .filter(|field| field.name().eq_ignore_ascii_case(&predicate.column));
+                let field = fields.next()?;
+                if fields.next().is_some()
+                    || !matches!(
+                        field.data_type(),
+                        DataType::Int8 | DataType::Int16 | DataType::Int32 | DataType::Int64
+                    )
+                {
+                    return None;
+                }
+                predicate.page_index_supported = conjuncts.len() == 1;
+                Some(predicate)
+            })
+            .collect();
 
         Self {
             limit,
             planned_file_indices,
             planned_partition_indices,
-            row_group_predicate,
+            row_group_predicates,
             debug,
         }
     }
@@ -1556,7 +1570,7 @@ fn integer_comparison_predicate(
     if descriptor
         .partition_columns
         .iter()
-        .any(|partition_column| partition_column == &column.name)
+        .any(|partition_column| partition_column.eq_ignore_ascii_case(&column.name))
     {
         return None;
     }
@@ -1709,7 +1723,7 @@ struct PlannedScanTargetsState {
     completed_metrics: ScanTargetMetricsSnapshot,
     required_columns: Vec<String>,
     partition_column_types: BTreeMap<String, PartitionColumnType>,
-    row_group_predicate: Option<ParquetRowGroupPruningPredicate>,
+    row_group_predicates: Vec<ParquetRowGroupPruningPredicate>,
     metrics: Arc<Mutex<AxonParquetScanMetrics>>,
     limit_remaining: Arc<Mutex<Option<usize>>>,
     query_budget: BrowserQueryBudget,
@@ -1728,7 +1742,7 @@ async fn stream_planned_scan_targets(
     planned_file_indices: Vec<usize>,
     required_columns: Vec<String>,
     partition_column_types: BTreeMap<String, PartitionColumnType>,
-    row_group_predicate: Option<ParquetRowGroupPruningPredicate>,
+    row_group_predicates: Vec<ParquetRowGroupPruningPredicate>,
     metrics: Arc<Mutex<AxonParquetScanMetrics>>,
     limit_remaining: Arc<Mutex<Option<usize>>>,
     query_budget: BrowserQueryBudget,
@@ -1750,7 +1764,7 @@ async fn stream_planned_scan_targets(
         completed_metrics: ScanTargetMetricsSnapshot::default(),
         required_columns,
         partition_column_types,
-        row_group_predicate,
+        row_group_predicates,
         metrics,
         limit_remaining,
         query_budget,
@@ -1820,13 +1834,14 @@ async fn stream_planned_scan_targets(
             state.cancellation.check_cancelled_at("scan stream")?;
             let target = scan_target_for_planned_index(state.descriptor.as_ref(), file_index)?;
 
-            let scan = stream_scan_target_batches_with_adaptive_page_index_policy(
+            let scan = stream_scan_target_batches_with_conjunctive_row_group_pruning(
                 &state.reader,
                 &target,
                 &state.required_columns,
                 &state.partition_column_types,
                 None,
-                state.row_group_predicate.as_ref(),
+                &state.row_group_predicates,
+                Some(&state.descriptor.schema),
                 Some(&state.metadata_cache),
                 Some(&state.range_cache),
                 state.query_context.as_ref(),
@@ -3376,8 +3391,8 @@ mod tests {
             &[],
         );
         assert!(simple
-            .row_group_predicate
-            .as_ref()
+            .row_group_predicates
+            .first()
             .is_some_and(|predicate| predicate.page_index_supported));
 
         let compound = AxonScanPlan::new(
@@ -3387,11 +3402,11 @@ mod tests {
             None,
             &[],
         );
-        assert!(compound.row_group_predicate.is_some());
-        assert!(!compound
-            .row_group_predicate
-            .as_ref()
-            .is_some_and(|predicate| predicate.page_index_supported));
+        assert_eq!(compound.row_group_predicates.len(), 2);
+        assert!(compound
+            .row_group_predicates
+            .iter()
+            .all(|predicate| !predicate.page_index_supported));
     }
 
     #[test]
@@ -3644,7 +3659,7 @@ mod tests {
                 vec![0],
                 vec!["id".to_string(), "value".to_string()],
                 BTreeMap::new(),
-                None,
+                Vec::new(),
                 Arc::new(Mutex::new(AxonParquetScanMetrics::default())),
                 Arc::new(Mutex::new(None)),
                 BrowserQueryBudget {
@@ -3799,7 +3814,7 @@ mod tests {
                 vec![0, 1],
                 vec!["id".to_string(), "value".to_string()],
                 BTreeMap::new(),
-                None,
+                Vec::new(),
                 Arc::new(Mutex::new(AxonParquetScanMetrics::default())),
                 Arc::new(Mutex::new(None)),
                 BrowserQueryBudget::default(),

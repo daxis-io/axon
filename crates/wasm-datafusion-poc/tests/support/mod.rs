@@ -110,7 +110,7 @@ fn full_or_ranged_response(
     }
 }
 
-fn resolve_range(range_header: &str, object_len: usize) -> (usize, usize) {
+pub(super) fn resolve_range(range_header: &str, object_len: usize) -> (usize, usize) {
     let range = range_header
         .strip_prefix("bytes=")
         .expect("test server expects byte ranges");
