@@ -321,7 +321,9 @@ fn durable_objects_containers_and_migrations_are_consistent() {
     // import of the local entry. Only src/local.js (wrangler dev) holds them.
     assert_eq!(config["main"].as_str(), Some("src/index.js"));
     // The Node suite resolves and inspects the complete hosted module graph with esbuild.
-    assert!(entry.contains("gate: hostedRefusal"));
+    let hosted = read(&crates().join("front-door/worker/src/hosted.js"));
+    assert!(entry.contains(r#"import { hosted } from "./hosted.js""#));
+    assert!(hosted.contains("gate: hostedRefusal") && hosted.contains("local: false"));
     let local = read(&crates().join("front-door/worker/src/local.js"));
     assert!(
         local.contains("LOCAL_CONTAINER_STUBS !== \"1\"") && local.contains("isLoopback(target)")
