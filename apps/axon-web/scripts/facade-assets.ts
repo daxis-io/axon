@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
+import { brotliDecompressSync } from 'node:zlib';
 import { connectorFeaturesFromEnv } from '../src/services/connector-features.ts';
 import type { Plugin } from 'vite';
-import { FACADE_GLUE, FACADE_MODULE } from '../src/services/facade-assets.ts';
+import { FACADE_GLUE, FACADE_MODULE, FACADE_MODULE_SHA256 } from '../src/services/facade-assets.ts';
 
 // Keep the reviewed bindgen pair byte-identical, including the on-wire Brotli body.
 export function facadeAssets(): Plugin {
@@ -12,22 +13,28 @@ export function facadeAssets(): Plugin {
     [
       'pkg/proof.js',
       FACADE_GLUE,
-      '5249bb0160596b07ac57103466f879167b3b96f62e0d3ef6befaf87ecf39a651',
+      '7e31a4608d7b8f934e39937a16c167c711986ea6c2eb099f1a09f20d2a74540f',
     ],
     [
       'pkg/proof_bg.wasm.br',
       FACADE_MODULE,
-      '28ace3d8e80daa22d52897d9c0c4a94606ac1005039eff704ab3e58c3f4c19a1',
+      '0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e',
     ],
   ] as const;
   function asset(member: string, digest: string) {
     const archive = resolve(
       import.meta.dirname,
-      '../../../poc/roeap-browser/kernel-candidate/package.tar.gz',
+      '../../../poc/roeap-browser/kernel-candidate/checksum-package.tar.gz',
     );
     const source = execFileSync('tar', ['-xOzf', archive, member], { maxBuffer: 7 * 1024 * 1024 });
     if (createHash('sha256').update(source).digest('hex') !== digest)
       throw new Error('Delta facade package digest mismatch');
+    if (
+      member === 'pkg/proof_bg.wasm.br' &&
+      createHash('sha256').update(brotliDecompressSync(source)).digest('hex') !==
+        FACADE_MODULE_SHA256
+    )
+      throw new Error('Decoded Delta facade digest mismatch');
     return source;
   }
   return {

@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const COMBINED_SOURCE = 'cdaefab1ea2a36c5450761193e3dafd47b1d8b85';
+export const CHECKSUM_SOURCE = '93e6740f629ffc741b51283db1b25cdc9b019d79';
 const historicalSource = 'f4b6516a33259a9b1806e24607df16cfaac8fbd6';
 const builds = new Map([
   [
@@ -41,6 +42,15 @@ const builds = new Map([
       brokerCommit: '48e09d9bd5f820b47ffe900643503d5dfa83239c',
     },
   ],
+  [
+    CHECKSUM_SOURCE,
+    {
+      directory: 'checksum-package-93e6740',
+      sha256: 'e447d4f6ec2a7d92ff346df48b2dd6cde4f37768eb54368258f09c2686f43fba',
+      wasmSha256: '3f2b59c1959ec53c6e4cf83fd6c76f95e61fbf86e6125696f14c4c691f261019',
+      brokerCommit: '48e09d9bd5f820b47ffe900643503d5dfa83239c',
+    },
+  ],
 ]);
 export const BUILD_SOURCE = process.env.AXON_STAGING_BUILD_SOURCE ?? historicalSource;
 const selected = builds.get(BUILD_SOURCE);
@@ -48,6 +58,8 @@ assert(selected, 'unknown staging build pin');
 export const combined = BUILD_SOURCE !== historicalSource;
 export const MANIFEST_SHA256 = selected.sha256;
 export const BROKER_COMMIT = selected.brokerCommit;
+export const WASM_SHA256 =
+  selected.wasmSha256 ?? '26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a';
 
 export function staticRoutes(manifest) {
   assert(Object.hasOwn(manifest, 'index.html'), 'missing index.html in the static manifest');
@@ -62,15 +74,17 @@ export function staticRoutes(manifest) {
   return routes;
 }
 
-export function expectedManifest() {
+export function expectedManifest(source = BUILD_SOURCE) {
+  const build = builds.get(source);
+  assert(build, 'unknown staging build pin');
   const directory = new URL('../../../../docs/program/editor-private-delta/', import.meta.url);
-  const bytes = combined
-    ? readFileSync(new URL(selected.directory + '/bundle-manifest.json', directory))
+  const bytes = build.directory
+    ? readFileSync(new URL(build.directory + '/bundle-manifest.json', directory))
     : execFileSync(
         'tar',
         ['-xOzf', fileURLToPath(new URL('receipts.tar.gz', directory)), 'bundle-manifest.json'],
         { env: { PATH: process.env.PATH } },
       );
-  assert.equal(createHash('sha256').update(bytes).digest('hex'), MANIFEST_SHA256);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), build.sha256);
   return JSON.parse(bytes);
 }

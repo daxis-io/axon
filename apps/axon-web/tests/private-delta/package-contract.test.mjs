@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { brotliDecompressSync } from 'node:zlib';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -6,12 +8,38 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BROKER_COMMIT, expectedManifest, staticRoutes } from './build-pin.mjs';
+import { facadeAssets } from '../../scripts/facade-assets.ts';
 import { verifyDist } from '../../../../infra/staging/private-editor/deploy.mjs';
 
 const buildScript = fileURLToPath(
   new URL('../../scripts/browser-runtime-build.ts', import.meta.url),
 );
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+
+test('only the opt-in build emits the exact hosted checksum package', () => {
+  const plugin = facadeAssets();
+  const emitted = new Map();
+  const ctx = { emitFile: ({ fileName, source }) => emitted.set(fileName, source) };
+  const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+  plugin.configResolved({ env: {} });
+  plugin.generateBundle.call(ctx);
+  assert.equal(emitted.size, 0);
+
+  plugin.configResolved({ env: { VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS: 'enabled' } });
+  plugin.generateBundle.call(ctx);
+  assert.deepEqual(
+    [...emitted.keys()],
+    ['assets/delta-facade-7e31a4608d7b8f93.js', 'assets/delta-facade-3f2b59c1959ec53c.wasm.br'],
+  );
+  const [glue, wire] = emitted.values();
+  assert.equal(sha256(glue), '7e31a4608d7b8f934e39937a16c167c711986ea6c2eb099f1a09f20d2a74540f');
+  assert.equal(sha256(wire), '0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e');
+  assert.equal(
+    sha256(brotliDecompressSync(wire)),
+    '3f2b59c1959ec53c6e4cf83fd6c76f95e61fbf86e6125696f14c4c691f261019',
+  );
+});
 
 test('candidate packaging rejects unpinned, dirty, wrong-source and missing default builds', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'axon-package-test-'));
