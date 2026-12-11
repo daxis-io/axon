@@ -5,6 +5,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export const COMBINED_SOURCE = 'cdaefab1ea2a36c5450761193e3dafd47b1d8b85';
+export const CHECKSUM_SOURCE = '93e6740f629ffc741b51283db1b25cdc9b019d79';
 const historicalSource = 'f4b6516a33259a9b1806e24607df16cfaac8fbd6';
 const builds = new Map([
   [
@@ -42,7 +43,7 @@ const builds = new Map([
     },
   ],
   [
-    '93e6740f629ffc741b51283db1b25cdc9b019d79',
+    CHECKSUM_SOURCE,
     {
       directory: 'checksum-package-93e6740',
       sha256: 'e447d4f6ec2a7d92ff346df48b2dd6cde4f37768eb54368258f09c2686f43fba',
@@ -73,15 +74,17 @@ export function staticRoutes(manifest) {
   return routes;
 }
 
-export function expectedManifest() {
+export function expectedManifest(source = BUILD_SOURCE) {
+  const build = builds.get(source);
+  assert(build, 'unknown staging build pin');
   const directory = new URL('../../../../docs/program/editor-private-delta/', import.meta.url);
-  const bytes = combined
-    ? readFileSync(new URL(selected.directory + '/bundle-manifest.json', directory))
+  const bytes = build.directory
+    ? readFileSync(new URL(build.directory + '/bundle-manifest.json', directory))
     : execFileSync(
         'tar',
         ['-xOzf', fileURLToPath(new URL('receipts.tar.gz', directory)), 'bundle-manifest.json'],
         { env: { PATH: process.env.PATH } },
       );
-  assert.equal(createHash('sha256').update(bytes).digest('hex'), MANIFEST_SHA256);
+  assert.equal(createHash('sha256').update(bytes).digest('hex'), build.sha256);
   return JSON.parse(bytes);
 }

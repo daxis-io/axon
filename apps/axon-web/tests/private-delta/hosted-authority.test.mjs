@@ -198,8 +198,12 @@ test('staging cookies belong to the verified deployment', (t) => {
 });
 
 test('normal hosted qualification rejects mock_broker even on the staging deployment', () => {
+  assert.deepEqual(qualificationTarget(targetOrigin(loopback)), {
+    mode: 'loopback-runner-validation',
+    authorities: ['unity_catalog', 'delta_sharing', 'mock_broker'],
+  });
   if (combined) {
-    for (const origin of [staging, other, loopback])
+    for (const origin of [staging, other])
       assert.throws(
         () => qualificationTarget(targetOrigin(origin)),
         /requires the verified staging/,
@@ -211,5 +215,4 @@ test('normal hosted qualification rejects mock_broker even on the staging deploy
       mode: 'hosted-origin',
       authorities: ['unity_catalog', 'delta_sharing'],
     });
-  assert.equal(qualificationTarget(targetOrigin(loopback)).mode, 'loopback-runner-validation');
 });

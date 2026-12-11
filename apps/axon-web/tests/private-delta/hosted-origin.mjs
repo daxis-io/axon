@@ -107,10 +107,10 @@ export function qualificationTarget(origin, staging) {
       },
     };
   }
-  assert(!combined, 'combined build requires the verified staging-test-broker deployment');
   const authorities = ['unity_catalog', 'delta_sharing'];
   if (new URL(origin).hostname === validationHost)
     return { mode: 'loopback-runner-validation', authorities: [...authorities, 'mock_broker'] };
+  assert(!combined, 'combined build requires the verified staging-test-broker deployment');
   return { mode: 'hosted-origin', authorities };
 }
 

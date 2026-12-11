@@ -14,9 +14,14 @@ import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { preview } from 'vite';
 import { privateFixture, fullName } from './broker.mjs';
-import { expectedManifest } from './build-pin.mjs';
+import { CHECKSUM_SOURCE, expectedManifest } from './build-pin.mjs';
 
-const modules = Object.keys(expectedManifest()).filter((asset) =>
+const buildSource = process.env.AXON_STAGING_BUILD_SOURCE ?? CHECKSUM_SOURCE;
+const manifest = expectedManifest(buildSource);
+const runtime = JSON.parse(readFileSync(resolve('dist', 'axon-runtime-build.json'), 'utf8'));
+assert.equal(runtime.source_commit, buildSource, 'dist source does not match the selected build');
+assert.equal(runtime.source_dirty, false, 'loopback validation requires a clean dist');
+const modules = Object.keys(manifest).filter((asset) =>
   /^assets\/delta-facade-[a-f0-9]{16}\.wasm\.br$/.test(asset),
 );
 assert.equal(modules.length, 1);
@@ -104,6 +109,7 @@ try {
   );
   const env = {
     ...process.env,
+    AXON_STAGING_BUILD_SOURCE: buildSource,
     PLAYWRIGHT_BASE_URL: origin,
     AXON_PRIVATE_TABLE: fullName,
     AXON_PRIVATE_SESSION_FILE: session,
