@@ -1,16 +1,22 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use delta_kernel::actions::deletion_vector_writer::StreamingDeletionVectorWriter;
+use delta_kernel::{
+    actions::deletion_vector_writer::StreamingDeletionVectorWriter,
+    checkpoint::LastCheckpointHintStats,
+};
+use delta_kernel_default_engine::DefaultEngineBuilder;
 use futures::TryStreamExt;
-use object_store::{path::Path, DynObjectStore, ObjectStoreScheme, PutMode};
+use object_store::{
+    memory::InMemory, path::Path, DynObjectStore, ObjectStoreExt, ObjectStoreScheme, PutMode,
+};
 use parquet::arrow::ArrowWriter;
 use serde_json::{json, Value};
 use url::Url;
 
 use crate::{
     config::{GIB, MAX_FILE_BYTES},
-    delta,
+    delta::{self, Checkpoint, LAST_CHECKPOINT},
     oracle::{DataFile, Manifest, Oracle, MANIFEST_NAME},
     rows::{parquet_properties, Layout, Rows},
     Config, Result,
@@ -23,6 +29,23 @@ struct Destination {
 }
 
 impl Destination {
+    async fn ensure_empty(&self) -> Result<()> {
+        if self
+            .store
+            .list(Some(&self.prefix))
+            .try_next()
+            .await?
+            .is_some()
+        {
+            return Err("destination prefix is not empty; use a new table prefix".into());
+        }
+        Ok(())
+    }
+
+    fn key(&self, path: &str) -> Result<Path> {
+        Ok(Path::parse(format!("{}/{path}", self.prefix))?)
+    }
+
     async fn put(&mut self, path: &str, bytes: impl Into<Bytes>) -> Result<()> {
         let bytes = bytes.into();
         if let Some(remaining) = self.remaining.as_mut() {
@@ -30,11 +53,38 @@ impl Destination {
                 .checked_sub(bytes.len() as u64)
                 .ok_or("file:// output would exceed the 1 GiB limit")?;
         }
-        let key = Path::parse(format!("{}/{path}", self.prefix))?;
         self.store
-            .put_opts(&key, bytes.into(), PutMode::Create.into())
+            .put_opts(&self.key(path)?, bytes.into(), PutMode::Create.into())
             .await?;
         Ok(())
+    }
+
+    async fn publish(&mut self, checkpoint: Option<Checkpoint>, manifest: &Manifest) -> Result<()> {
+        if let Some(Checkpoint {
+            path,
+            staged_hint_key,
+            bytes,
+            writer,
+            state,
+        }) = checkpoint
+        {
+            let size = bytes.len() as u64;
+            self.put(path.as_ref(), bytes).await?;
+
+            // Kernel overwrites the hint, so stage it privately and publish through create-only PUT.
+            let staged = Arc::new(InMemory::new());
+            let store = staged.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let stats = LastCheckpointHintStats::from_reconciliation_state(state, size, 0)?;
+                writer.finalize(&DefaultEngineBuilder::new(store).build(), &stats)?;
+                Ok(())
+            })
+            .await??;
+            let hint = staged.get(&staged_hint_key).await?.bytes().await?;
+            self.put(LAST_CHECKPOINT, hint).await?;
+        }
+        self.put(MANIFEST_NAME, serde_json::to_vec_pretty(manifest)?)
+            .await
     }
 }
 
@@ -83,15 +133,7 @@ pub async fn generate(url: &Url, config: &Config) -> Result<Manifest> {
         prefix,
         remaining: local.then_some(GIB),
     };
-    if dest
-        .store
-        .list(Some(&dest.prefix))
-        .try_next()
-        .await?
-        .is_some()
-    {
-        return Err("destination prefix is not empty; use a new table prefix".into());
-    }
+    dest.ensure_empty().await?;
 
     let layout = Layout::new(config)?;
     let generator = Rows::new(config, &layout);
@@ -240,28 +282,135 @@ pub async fn generate(url: &Url, config: &Config) -> Result<Manifest> {
         dest.put("_delta_log/00000000000000000001.json", ndjson([remove])?)
             .await?;
     }
-    if config.checkpoint {
+    let checkpoint = if config.checkpoint {
         let version = manifest.snapshot_version;
         let prefix = dest.prefix.clone();
         let store = dest.store.clone();
-        let (bytes, hint) =
+        Some(
             tokio::task::spawn_blocking(move || delta::checkpoint(url, &prefix, store, version))
-                .await??;
-        dest.put(
-            &format!("_delta_log/{version:020}.checkpoint.parquet"),
-            bytes,
+                .await??,
         )
-        .await?;
-        dest.put("_delta_log/_last_checkpoint", hint).await?;
-    }
-    dest.put(MANIFEST_NAME, serde_json::to_vec_pretty(&manifest)?)
-        .await?;
+    } else {
+        None
+    };
+    dest.publish(checkpoint, &manifest).await?;
     Ok(manifest)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn checkpoint_publication_fails_closed_after_preflight() {
+        const COMMIT: &str = "_delta_log/00000000000000000000.json";
+        let source = tempfile::tempdir().unwrap();
+        let url = Url::from_directory_path(source.path()).unwrap();
+        let manifest = generate(
+            &url,
+            &Config {
+                rows: Some(8),
+                target_bytes: None,
+                files: Some(2),
+                ..Config::default()
+            },
+        )
+        .await
+        .unwrap();
+        let commit = Bytes::from(std::fs::read(source.path().join(COMMIT)).unwrap());
+
+        for scenario in [
+            "checkpoint collision",
+            "hint collision",
+            "missing hint",
+            "local cap",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (url, prefix) =
+                destination_path(&Url::from_directory_path(dir.path()).unwrap()).unwrap();
+            let (store, _) = object_store::parse_url(&url).unwrap();
+            let mut dest = Destination {
+                store: Arc::from(store),
+                prefix: prefix.clone(),
+                remaining: Some(GIB),
+            };
+            dest.ensure_empty().await.unwrap();
+            dest.put(COMMIT, commit.clone()).await.unwrap();
+            let hint_key = dest.key(LAST_CHECKPOINT).unwrap();
+            let newer = Bytes::from_static(b"{\"version\":1,\"size\":0}\n");
+            if scenario == "missing hint" {
+                // A newer hint seen by the snapshot makes Kernel skip its staged write.
+                dest.store
+                    .put(&hint_key, newer.clone().into())
+                    .await
+                    .unwrap();
+            }
+
+            let store = dest.store.clone();
+            let checkpoint =
+                tokio::task::spawn_blocking(move || delta::checkpoint(url, &prefix, store, 0))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let checkpoint_key = dest.key(checkpoint.path.as_ref()).unwrap();
+            let competitor = Bytes::from_static(b"competing bytes");
+            let collision = match scenario {
+                "checkpoint collision" => Some(&checkpoint_key),
+                "hint collision" => Some(&hint_key),
+                _ => None,
+            };
+            if let Some(key) = collision {
+                dest.store
+                    .put(key, competitor.clone().into())
+                    .await
+                    .unwrap();
+            } else if scenario == "local cap" {
+                dest.remaining = Some(checkpoint.bytes.len() as u64);
+            }
+            let expected_checkpoint = Bytes::copy_from_slice(&checkpoint.bytes);
+            let error = dest.publish(Some(checkpoint), &manifest).await.unwrap_err();
+            let checkpoint_bytes = dest
+                .store
+                .get(&checkpoint_key)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let store_error = error.downcast_ref::<object_store::Error>();
+            assert_eq!(
+                checkpoint_bytes,
+                if scenario == "checkpoint collision" {
+                    competitor.clone()
+                } else {
+                    expected_checkpoint
+                }
+            );
+            let hint_path = dir.path().join(LAST_CHECKPOINT);
+            if collision.is_some() {
+                assert!(
+                    matches!(store_error, Some(object_store::Error::AlreadyExists { .. })),
+                    "{scenario}: {error}"
+                );
+            }
+            match scenario {
+                "hint collision" => assert_eq!(std::fs::read(hint_path).unwrap(), competitor),
+                "missing hint" => {
+                    assert!(
+                        matches!(store_error, Some(object_store::Error::NotFound { .. })),
+                        "{error}"
+                    );
+                    assert_eq!(std::fs::read(hint_path).unwrap(), newer);
+                }
+                "local cap" => {
+                    assert!(error.to_string().contains("1 GiB"), "{error}");
+                    assert!(!hint_path.exists());
+                }
+                _ => assert!(!hint_path.exists()),
+            }
+            assert!(!dir.path().join(MANIFEST_NAME).exists(), "{scenario}");
+        }
+    }
 
     #[test]
     fn abfss_container_is_part_of_the_store_authority() {

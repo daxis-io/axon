@@ -3,8 +3,9 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use delta_kernel::{
     actions::deletion_vector_writer::{KernelDeletionVector, StreamingDeletionVectorWriter},
+    checkpoint::CheckpointWriter,
     engine::arrow_data::ArrowEngineData,
-    Snapshot,
+    ActionReconciliationIteratorState, Snapshot,
 };
 use delta_kernel_default_engine::DefaultEngineBuilder;
 use object_store::{path::Path, DynObjectStore};
@@ -15,6 +16,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::{
+    config::MAX_FILE_BYTES,
     rows::{mix, Layout},
     Config, Mapping, Result,
 };
@@ -133,12 +135,22 @@ pub(crate) fn encode_dv(
     )))
 }
 
+pub(crate) const LAST_CHECKPOINT: &str = "_delta_log/_last_checkpoint";
+
+pub(crate) struct Checkpoint {
+    pub(crate) path: Path,
+    pub(crate) staged_hint_key: Path,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) writer: CheckpointWriter,
+    pub(crate) state: ActionReconciliationIteratorState,
+}
+
 pub(crate) fn checkpoint(
     mut url: Url,
     prefix: &Path,
     store: Arc<DynObjectStore>,
     version: u64,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+) -> Result<Checkpoint> {
     // The engine is already bound to the store. Use its key prefix, which may
     // differ from the URL path for path-style cloud URLs.
     url.path_segments_mut()
@@ -150,24 +162,38 @@ pub(crate) fn checkpoint(
     let snapshot = Snapshot::builder_for(url.as_str())
         .at_version(version)
         .build(&engine)?;
-    let writer = snapshot.create_checkpoint_writer(&engine)?;
-    let mut batches = writer.checkpoint_data(&engine)?.map(|data| -> Result<_> {
+    let writer = Arc::clone(&snapshot).create_checkpoint_writer(&engine)?;
+    let location = writer.checkpoint_path()?;
+    // The snapshot can canonicalize local aliases, so resolve the staged key from its own root.
+    let root = snapshot.table_root();
+    let path = Path::from_url_path(
+        location
+            .path()
+            .strip_prefix(root.path())
+            .ok_or("checkpoint path is outside the table prefix")?,
+    )?;
+    let staged_hint_key = Path::from_url_path(root.join(LAST_CHECKPOINT)?.path())?;
+    let data = writer.checkpoint_data(&engine)?;
+    let state = data.state();
+    let mut batches = data.map(|data| -> Result<_> {
         let batch = ArrowEngineData::try_from_engine_data(data?.apply_selection_vector()?)?;
         Ok(RecordBatch::from(*batch))
     });
     let first = batches.next().ok_or("checkpoint has no actions")??;
-    let mut actions = first.num_rows();
     let mut parquet = ArrowWriter::try_new(Vec::new(), first.schema(), None)?;
     parquet.write(&first)?;
     for batch in batches {
-        let batch = batch?;
-        actions += batch.num_rows();
-        parquet.write(&batch)?;
+        parquet.write(&batch?)?;
     }
     let bytes = parquet.into_inner()?;
-    let mut hint = serde_json::to_vec(
-        &json!({"version": version, "size": actions, "sizeInBytes": bytes.len()}),
-    )?;
-    hint.push(b'\n');
-    Ok((bytes, hint))
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err("checkpoint Parquet file exceeds 256 MiB".into());
+    }
+    Ok(Checkpoint {
+        path,
+        staged_hint_key,
+        bytes,
+        writer,
+        state: Arc::into_inner(state).ok_or("checkpoint reconciliation state is still shared")?,
+    })
 }
