@@ -1,6 +1,6 @@
 # Kernel #13 qualification record
 
-[Run 48846212903, attempt 1, job 150199192807](https://github.com/daxis-io/axon/actions/runs/48846212903/job/150199192807) passed on Axon `dcd43600a1b6320860b3ab5a3866daee14077711` (tree `8e9578397098c9339e0f919aa9c7900688c06693`). The [artifact ZIP](https://github.com/daxis-io/axon/actions/runs/48846212903/artifacts/16556843376) is 14,063,441 bytes with independently verified SHA-256 `8340924ebaab13e7e5570cf0439f0305f5a8398728f92e73ff6e069e17d2c347`. The repository retains this record independently of the 30-day ZIP retention. The runbook gives the commands and Git retention prerequisites for source replay. [Runbook](README.md)
+[Run 48846212903, attempt 1, job 150199192807](https://github.com/daxis-io/axon/actions/runs/48846212903/job/150199192807) passed on Axon `dcd43600a1b6320860b3ab5a3866daee14077711` (tree `8e9578397098c9339e0f919aa9c7900688c06693`). The [artifact ZIP](https://github.com/daxis-io/axon/actions/runs/48846212903/artifacts/16556843376) is 14,063,441 bytes with independently verified SHA-256 `8340924ebaab13e7e5570cf0439f0305f5a8398728f92e73ff6e069e17d2c347`. This is the pre-snapshot run. The ZIP is subject to 30-day Actions retention. Recovery of the exact package after expiration requires an independently retained copy. [Runbook](README.md)
 
 | Input | Commit or SHA-256 |
 | --- | --- |
