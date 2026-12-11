@@ -1,5 +1,7 @@
 # Published main private-reader gate
 
+[Corrected head `77d5c5f` passed protected staging on its own GitHub artifact.](guarded-77d5c5f/README.md) The evidence below preserves the separate published-default and original opt-in results.
+
 **Not qualified.** The default editor in main CI run [48667404260](https://github.com/daxis-io/axon/actions/runs/48667404260) does not package the opt-in Delta facade. The editor chunk initializes the connector feature parser with an empty environment. The [54-file inventory](main-static-manifest.json) contains a brokered worker and query chunk but neither facade glue nor facade WASM. This is a packaging result, not a browser runtime regression. No protected deployment or scoped session was needed for this result.
 
 | Identity | Value |

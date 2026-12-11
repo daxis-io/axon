@@ -1,6 +1,6 @@
 # Rerun the protected opt-in candidate gate
 
-Run from this checkout. These commands use Node 25.4.0, Playwright 1.57.0, `uv`, Python 3.11 and PyArrow 22.0.0. Use the staging operator's existing Vercel login and `axon-dev` AWS profile. This replay reuses the retained preview without creating another deployment. Use an owner-only scratch directory outside the checkout and do not enable request logging.
+Run from this checkout. The defaults replay the retained original preview. For the guarded candidate, first set the [guarded replay pins](guarded-77d5c5f/README.md#rerun-the-guarded-preview). These commands use Node 25.4.0, Playwright 1.57.0, `uv`, Python 3.11 and PyArrow 22.0.0. Use the staging operator's existing Vercel login and `axon-dev` AWS profile. This replay reuses a retained preview without creating another deployment. Use an owner-only scratch directory outside the checkout and do not enable request logging.
 
 ```bash
 set -euo pipefail
@@ -10,12 +10,21 @@ proof="$(mktemp -d /tmp/axon-private-reader-rerun.XXXXXXXX)"
 proof="$(cd "$proof" && pwd -P)"
 case "$proof/" in "$root/"*) exit 1 ;; esac
 infra="$root/infra/staging/private-editor"
-export AXON_STAGING_BUILD_SOURCE=0ba49d420c6c4c2ddd0643caffd21a3626fb9d10
+export AXON_STAGING_BUILD_SOURCE="${AXON_STAGING_BUILD_SOURCE:-0ba49d420c6c4c2ddd0643caffd21a3626fb9d10}"
 export AWS_PROFILE=axon-dev
+ci_run="${AXON_STAGING_CI_RUN:-48705699388}"
+artifact="${AXON_STAGING_ARTIFACT_ID:-16483812162}"
+zip_sha256="${AXON_STAGING_ZIP_SHA256:-15a6bd4f6003df4d7f0f8758af2af36b9c6233b697b535d598932a30e53288be}"
+deployment="${AXON_STAGING_DEPLOYMENT_ID:-dpl_9TXGT7fwDiht4GMXuE5iiS4D4CWF}"
+export PLAYWRIGHT_BASE_URL="${PLAYWRIGHT_BASE_URL:-https://axon-private-editor-staging-bjuup63ua-daxis-tech.vercel.app}"
 
-gh api repos/daxis-io/axon/actions/runs/48705699388 --jq .head_sha | rg -Fx "$AXON_STAGING_BUILD_SOURCE"
-gh api repos/daxis-io/axon/actions/artifacts/16483812162/zip > "$proof/candidate.zip"
-echo "15a6bd4f6003df4d7f0f8758af2af36b9c6233b697b535d598932a30e53288be  $proof/candidate.zip" | shasum -a 256 -c -
+gh api "repos/daxis-io/axon/actions/runs/$ci_run" --jq .head_sha | rg -Fx "$AXON_STAGING_BUILD_SOURCE"
+gh api "repos/daxis-io/axon/actions/artifacts/$artifact" | jq -e \
+  --argjson run "$ci_run" --arg source "$AXON_STAGING_BUILD_SOURCE" --arg digest "sha256:$zip_sha256" \
+  '.name == "axon-web-private-reader-staging-candidate" and .expired == false and
+   .workflow_run.id == $run and .workflow_run.head_sha == $source and .digest == $digest'
+gh api "repos/daxis-io/axon/actions/artifacts/$artifact/zip" > "$proof/candidate.zip"
+printf '%s  %s\n' "$zip_sha256" "$proof/candidate.zip" | shasum -a 256 -c -
 unzip -q "$proof/candidate.zip" -d "$proof/static"
 node --experimental-strip-types --input-type=module -e 'import {verifyDist} from "./infra/staging/private-editor/deploy.mjs"; console.log(verifyDist(process.argv[1]));' "$proof/static"
 
@@ -29,9 +38,8 @@ export AXON_STAGING_OPERATOR_DIR="$proof/operator"
 mkdir -m 700 "$AXON_STAGING_OPERATOR_DIR"
 install -m 600 "$HOME/.config/axon/private-editor-staging/operator.json" "$AXON_STAGING_OPERATOR_DIR/operator.json"
 node "$infra/operator.mjs" tools --operator-dir "$AXON_STAGING_OPERATOR_DIR"
-node "$infra/operator.mjs" bind --deployment dpl_9TXGT7fwDiht4GMXuE5iiS4D4CWF \
+node "$infra/operator.mjs" bind --deployment "$deployment" \
   --operator-dir "$AXON_STAGING_OPERATOR_DIR"
-export PLAYWRIGHT_BASE_URL=https://axon-private-editor-staging-bjuup63ua-daxis-tech.vercel.app
 test "$(node "$infra/operator.mjs" origin --operator-dir "$AXON_STAGING_OPERATOR_DIR")" = "$PLAYWRIGHT_BASE_URL"
 
 export AXON_STAGING_VERIFICATION_FILE="$proof/verification.json"
