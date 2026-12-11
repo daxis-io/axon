@@ -86,7 +86,7 @@ The front-door scorecard (`axon-dist-scorecard-v2`) records:
 From `dist-exec/`, with an existing scratch directory and a new receipt path:
 
 ```sh
-cargo shared run --locked -p axon-dist-bench -- native-baseline \
+cargo run --locked -p axon-dist-bench -- native-baseline \
   --tables-dir /path/to/fixture-bucket --dataset /path/to/fixture-bucket/bench-dataset.json \
   --fixture-sha256 "$FIXTURE_SHA256" --scratch /path/to/dedicated-scratch \
   --concurrency 1,8 --reps 1 --receipt /path/to/native-attempts.json
@@ -103,6 +103,12 @@ or handled failure, preserving completed cells and all results from the failing 
 process or VM loss can leave the receipt missing.
 
 ## Targets
+
+`bench-local.sh` uses `cargo shared` for metadata and builds when `cargo-shared` is on
+PATH, and plain Cargo otherwise. It honors `CARGO_TARGET_DIR`. The local script generates
+its own fixture and hashes the manifest it just wrote. This checks local integrity and
+binds the two routes to the same fixture, but is not independent pin evidence.
+
 
 - `--target local` (default): loopback endpoints and a local table directory only (anything
   else is refused). `scripts/bench-local.sh` brings up the topology (`wrangler dev --local`:
