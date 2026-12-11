@@ -69,6 +69,17 @@ def main():
     ]
     ipc = base64.b64decode(case["ipc"], validate=True)
     table = pa.ipc.open_stream(ipc).read_all()
+    if case["phase"] == "control":
+        count = case["workRows"]
+        fixture_id = int(next(row[0] for row in oracle["expected_rows"] if row[0] == "5"))
+        assert table.column_names == ["row_total", "checksum"]
+        assert all(pa.types.is_int64(field.type) for field in table.schema)
+        assert list(zip(*[col.to_pylist() for col in table.columns])) == [
+            (count, sum(range(count)) + count * fixture_id * 36),
+        ]
+        print(json.dumps({"sha256": hashlib.sha256(ipc).hexdigest(), "rows": table.num_rows,
+                          "columns": table.column_names}))
+        return
     check(table, fields, expected_rows)
 
     negatives = []
