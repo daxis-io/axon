@@ -13,17 +13,30 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_row::{RowConverter, SortField};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, SchemaRef};
 use axon_front_door::ManifestRefV1;
 use axon_object_commit::CommitStore;
 use axon_scan_task::v3::OutputRootV3;
-use datafusion::datasource::MemTable;
-use datafusion::prelude::SessionContext;
+use datafusion::catalog::streaming::StreamingTable;
+use datafusion::error::DataFusionError;
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::execution::TaskContext;
+use datafusion::physical_plan::stream::RecordBatchReceiverStreamBuilder;
+use datafusion::physical_plan::streaming::PartitionStream;
+use datafusion::physical_plan::SendableRecordBatchStream;
+use datafusion::prelude::{SessionConfig, SessionContext};
+use delta_kernel::engine::arrow_conversion::TryIntoArrow;
 use delta_kernel::engine::arrow_data::ArrowEngineData;
+use delta_kernel::Engine;
 use delta_kernel::Snapshot;
 use delta_kernel_default_engine::DefaultEngineBuilder;
+use futures::TryStreamExt;
 use object_store::ObjectStore;
 use sha2::{Digest as _, Sha256};
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 use crate::fixtures::Error;
 use crate::workloads::Compare;
@@ -168,56 +181,161 @@ pub fn digest(batches: &[RecordBatch], compare: Compare) -> Result<Digest, Error
     Ok(acc.finish(compare))
 }
 
-/// `fact` and `dim` registered for the oracle's SQL.
+/// A bounded, replayable Delta scan. No MemTable, eager collect or unbounded bridge.
+struct DeltaPartition {
+    schema: SchemaRef,
+    snapshot: delta_kernel::SnapshotRef,
+    engine: Arc<dyn Engine>,
+}
+
+impl std::fmt::Debug for DeltaPartition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("DeltaPartition")
+            .field(&self.snapshot.version())
+            .finish()
+    }
+}
+
+impl PartitionStream for DeltaPartition {
+    fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let snapshot = self.snapshot.clone();
+        let engine = self.engine.clone();
+        let mut stream = RecordBatchReceiverStreamBuilder::new(self.schema.clone(), 1);
+        let tx = stream.tx();
+        stream.spawn_blocking(move || {
+            let external = |e: delta_kernel::KernelError| DataFusionError::External(Box::new(e));
+            let scan = snapshot.scan_builder().build().map_err(external)?;
+            for data in scan.execute(engine).map_err(external)? {
+                let batch = RecordBatch::from(
+                    *ArrowEngineData::try_from_engine_data(data.map_err(external)?)
+                        .map_err(external)?,
+                );
+                if batch.get_array_memory_size() > 16 << 20 {
+                    return Err(DataFusionError::ResourcesExhausted(
+                        "Delta scan batch exceeds 16 MiB".into(),
+                    ));
+                }
+                if tx.blocking_send(Ok(batch)).is_err() {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        stream.build()
+    }
+}
+
+pub const DEFAULT_MEMORY_BYTES: usize = 512 << 20;
+pub const DEFAULT_SPILL_BYTES: u64 = 4 << 30;
+
 pub struct Oracle {
     context: SessionContext,
 }
 
-async fn scan(
-    store: Arc<dyn ObjectStore>,
-    uri: &str,
-    version: u64,
-) -> Result<Vec<RecordBatch>, Error> {
-    let engine = Arc::new(DefaultEngineBuilder::new(store).build());
-    let snapshot = Snapshot::builder_for(uri)
-        .at_version(version)
-        .build(engine.as_ref())?;
-    let batches = snapshot
-        .scan_builder()
-        .build()?
-        .execute(engine)?
-        .map(|d| -> Result<RecordBatch, Error> {
-            Ok(RecordBatch::from(*ArrowEngineData::try_from_engine_data(
-                d?,
-            )?))
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(batches)
+pub struct SqlResult {
+    pub digest: Digest,
+    pub query_time: Duration,
+    pub digest_time: Duration,
+    pub stream_wall: Duration,
 }
 
 impl Oracle {
     pub async fn new(
         store: Arc<dyn ObjectStore>,
-        tables: &[(&str, &str, u64)],
+        tables: &crate::fixtures::Pins,
+        scratch: &Path,
+        memory_bytes: usize,
+        spill_bytes: u64,
     ) -> Result<Self, Error> {
-        let context = SessionContext::new();
-        for (name, uri, version) in tables {
-            let batches = scan(store.clone(), uri, *version).await?;
-            let schema = batches.first().ok_or("an empty table")?.schema();
-            context.register_table(*name, Arc::new(MemTable::try_new(schema, vec![batches])?))?;
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(Arc::new(FairSpillPool::new(memory_bytes)))
+            .with_disk_manager_builder(
+                DiskManagerBuilder::default()
+                    .with_mode(DiskManagerMode::Directories(vec![scratch.to_owned()]))
+                    .with_max_temp_directory_size(spill_bytes)
+                    .with_max_spill_merge_fan_in(4),
+            )
+            .build_arc()?;
+        let config = SessionConfig::new()
+            .with_target_partitions(1)
+            .with_batch_size(1024)
+            .with_sort_spill_reservation_bytes((memory_bytes / 32).min(8 << 20));
+        let context = SessionContext::new_with_config_rt(config, runtime);
+        let tables = tables.clone();
+        let partitions = tokio::task::spawn_blocking(move || -> Result<_, Error> {
+            let engine = Arc::new(
+                DefaultEngineBuilder::new(store)
+                    .with_buffer_size(1.try_into().unwrap())
+                    .with_batch_size(1024.try_into().unwrap())
+                    .build(),
+            );
+            tables
+                .into_iter()
+                .map(|(name, uri, version)| {
+                    let snapshot = Snapshot::builder_for(&uri)
+                        .at_version(version)
+                        .build(engine.as_ref())?;
+                    if snapshot.version() != version || snapshot.table_root().as_str() != uri {
+                        return Err(format!("wrong snapshot or table root for {name}").into());
+                    }
+                    let schema = Arc::new(snapshot.schema().as_ref().try_into_arrow()?);
+                    Ok((
+                        name,
+                        Arc::new(DeltaPartition {
+                            schema,
+                            snapshot,
+                            engine: engine.clone(),
+                        }),
+                    ))
+                })
+                .collect::<Result<Vec<_>, Error>>()
+        })
+        .await??;
+        for (name, partition) in partitions {
+            context.register_table(
+                name,
+                Arc::new(StreamingTable::try_new(
+                    partition.schema.clone(),
+                    vec![partition],
+                )?),
+            )?;
         }
         Ok(Self { context })
     }
 
-    pub async fn expected(&self, sql: &str, compare: Compare) -> Result<Digest, Error> {
-        let frame = self.context.sql(sql).await?;
-        let schema = frame.schema().as_arrow().clone();
-        let mut batches = frame.collect().await?;
-        if batches.is_empty() {
-            // No rows: the result's types still come from its schema.
-            batches.push(RecordBatch::new_empty(Arc::new(schema)));
+    pub async fn execute(&self, sql: &str, compare: Compare) -> Result<SqlResult, Error> {
+        let started = Instant::now();
+        let mut stream = self.context.sql(sql).await?.execute_stream().await?;
+        let mut query_time = started.elapsed();
+        let digest_started = Instant::now();
+        let mut acc = Accumulator::default();
+        acc.add(&RecordBatch::new_empty(stream.schema()))?;
+        let mut digest_time = digest_started.elapsed();
+        loop {
+            let pulling = Instant::now();
+            let batch = stream.try_next().await?;
+            query_time += pulling.elapsed();
+            let Some(batch) = batch else { break };
+            let digest_started = Instant::now();
+            if batch.get_array_memory_size() > 16 << 20 {
+                return Err("SQL result batch exceeds 16 MiB".into());
+            }
+            acc.add(&batch)?;
+            digest_time += digest_started.elapsed();
         }
-        digest(&batches, compare)
+        let digest_started = Instant::now();
+        let digest = acc.finish(compare);
+        digest_time += digest_started.elapsed();
+        Ok(SqlResult {
+            digest,
+            query_time,
+            digest_time,
+            stream_wall: started.elapsed(),
+        })
     }
 }
 

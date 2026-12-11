@@ -22,7 +22,8 @@
 #   3. An OFF-INSTANCE switch that does not depend on this session: a CloudWatch alarm with the
 #      built-in EC2 stop action (arn:aws:automate:us-east-2:ec2:stop) on CPU below a threshold
 #      for 3 × 10-minute periods; plus, only when an execution role is configured, an
-#      EventBridge Scheduler one-time stop at start + N + 15 minutes. Both are verified.
+#      EventBridge Scheduler one-time stop at start + N + 15 minutes. The alarm is read back;
+#      the optional schedule requires a successful create response.
 #   5. Only after the CONFIRMED stop: the alarm (and schedule) are deleted and a completion
 #      receipt is written (start/stop timestamps, billed-hours estimate at the configured $/h, the
 #      stopped state). Success requires a durable receipt. On an unconfirmed stop, report which
@@ -113,6 +114,13 @@ if [[ ${#missing[@]} -eq 0 ]]; then
     fi
     rate=$(cfg hourly_usd)
     bench=$(cfg benchmark_command)
+    fixture_sha=$(cfg fixture_sha256)
+    revision=$(cfg source_revision)
+    binary_sha=$(cfg binary_sha256)
+    [[ "$fixture_sha" =~ ^[0-9a-f]{64}$ ]] || missing+=("a pinned fixture_sha256 in the config")
+    [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || missing+=("a pinned source_revision in the config")
+    [[ "$binary_sha" =~ ^[0-9a-f]{64}$ ]] || missing+=("a pinned binary_sha256 in the config")
+    [[ -r "$(dirname "$0")/result-summary.py" ]] || missing+=("the bounded native result decoder")
     [[ -n "$bench" && "$bench" != *"<"* ]] || missing+=("a benchmark_command in the config (no placeholder)")
     if [[ ${#missing[@]} -eq 0 ]] &&
         ! python3 -c 'import sys; t,r,c=map(float,sys.argv[1:]); sys.exit(0 if t/60*r <= c else 1)' "$timer" "$rate" "$cap"; then
@@ -172,7 +180,7 @@ say "before: state=$before_state type=$before_type shutdown_behavior=$behavior"
 
 # 4. The stop-on-exit path, armed for an ATTEMPTED start (before start-instances is called).
 start_attempted=0 start_ts= stop_ts= final_state=unknown timer_armed=no alarm_created=no
-schedule_created=no bench_status=not-run
+schedule_created=no bench_status=not-run bench_result=null
 # The state and its transition reason (EC2 records "User initiated (YYYY-MM-DD HH:MM:SS GMT)"
 # when an API call stops it); "unknown" when the describe fails.
 state_and_reason() {
@@ -192,11 +200,11 @@ write_receipt() {
     python3 - "$1" "$2" "$(mask "$instance")" "$region" "$before_type" "$owner_clean" "$cap" \
         "$before_state" "$behavior" "$timer" "$timer_armed" "$alarm_created" "$schedule_created" \
         "$bench_status" "${start_ts:-0}" "${stop_ts:-}" "$rate" "$final_state" "$3" "${observed_ts:-0}" \
-        "$before_transition" "${previous:-}" "${current:-}" "${waiter_ok:-}" "${transition:-}" <<'PY'
+        "$before_transition" "${previous:-}" "${current:-}" "${waiter_ok:-}" "${transition:-}" "$bench_result" "$fixture_sha" "$revision" "$binary_sha" <<'PY'
 import json, os, sys, tempfile
 from pathlib import Path
 (path, status, instance, region, itype, owner, cap, before_state, behavior, timer, armed, alarm,
- schedule, bench, start, stop, rate, final, rc, observed, before_at, previous, current, waiter, transition) = sys.argv[1:]
+ schedule, bench, start, stop, rate, final, rc, observed, before_at, previous, current, waiter, transition, result, fixture_sha, revision, binary_sha) = sys.argv[1:]
 start, rate, observed = int(start), float(rate), int(observed)
 # Unconfirmed: the stop time and the cost stay open (null), never estimated.
 stop = int(stop) if stop else None
@@ -217,6 +225,8 @@ record = {
     "on_instance_timer": armed,
     "off_instance_switch": {"cloudwatch_alarm": alarm, "scheduler": schedule},
     "benchmark": bench,
+    "benchmark_result": json.loads(result),
+    "benchmark_expected": {"fixture_sha256": fixture_sha, "source_revision": revision, "binary_sha256": binary_sha},
     "start_unix": start,
     "stop_unix": stop,
     "observed_unix": observed,
@@ -341,8 +351,10 @@ for _ in $(seq 1 60); do
 done
 [[ "$ping" == Online ]] || { say "refusing: SSM is not online on the instance; cannot arm the timer"; exit 5; }
 run_on_instance() {
+    local parameters
+    parameters=$(python3 -c 'import json,sys; print(json.dumps({"commands":[sys.argv[1]]}))' "$1")
     aws_value --region "$region" --output text ssm send-command --instance-ids "$instance" \
-        --document-name AWS-RunShellScript --parameters "commands=[\"$1\"]" --query 'Command.CommandId'
+        --document-name AWS-RunShellScript --parameters "$parameters" --query 'Command.CommandId'
 }
 # Waits for an SSM command in THIS shell (never a `$(…)` subshell, so a signal to the script is
 # handled within one poll) and sets CMD_STATUS and CMD_OUTPUT.
@@ -412,9 +424,16 @@ fi
 # The benchmark: the VM sources its read-only fixtures credentials itself.
 say "benchmark: starting"
 bench_status=running
-bench_cmd=$(run_on_instance "set -a; . $r2_env; set +a; $bench")
+env_path=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$r2_env")
+bench_cmd=$(run_on_instance "set -e; set -a; . $env_path; set +a; umask 077; run_dir=\$(mktemp -d /var/tmp/axon-native-baseline.XXXXXXXX); $bench --fixture-sha256 '$fixture_sha' --receipt \"\$run_dir/attempts.json\"")
 wait_command "$bench_cmd" $(( (timer - 5) * 30 ))
 bench_status=$CMD_STATUS
+if result=$(printf '%s\n' "$CMD_OUTPUT" | python3 "$(dirname "$0")/result-summary.py" "$fixture_sha" "$revision" "$binary_sha" "$fixtures" "$bench_status"); then
+    bench_result=$result
+else
+    say "benchmark: bounded result receipt missing or invalid"
+    if [[ "$bench_status" == Success ]]; then bench_status=invalid-result-receipt; fi
+fi
 say "benchmark: $bench_status"
 [[ "$bench_status" == Success ]] || exit 7
 exit 0
