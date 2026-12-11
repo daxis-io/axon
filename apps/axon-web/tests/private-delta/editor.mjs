@@ -9,6 +9,7 @@ import { brotliDecompressSync } from 'node:zlib';
 import { readFileSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
+import { FACADE_MODULE_SHA256 } from '../../src/services/facade-assets.ts';
 import { privateFixture, fullName } from './broker.mjs';
 import { exerciseCpuCancellation, cpuProbeModule, LATE_IPC } from './cpu-cancellation.mjs';
 
@@ -42,7 +43,9 @@ const moduleAsset = assets.find((a) => a.endsWith('.wasm.br'));
 const compressed = readFileSync(dist + '/assets/' + moduleAsset);
 assert.equal(
   digest(brotliDecompressSync(compressed)),
-  '26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a',
+  cpuMode
+    ? '26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a'
+    : FACADE_MODULE_SHA256,
 );
 assert(compressed.length <= 6 * 1024 * 1024);
 const manifestBytes = JSON.stringify(hashes) + '\n';

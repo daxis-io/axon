@@ -4,7 +4,6 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import assert from 'node:assert/strict';
-import { FACADE_MODULE } from '../../src/services/facade-assets.ts';
 import { phaseEvidence, stagingCommand } from './staging-evidence.mjs';
 import { browserRead, hash } from './uc-read.mjs';
 import { exerciseEditor } from './editor-flow.mjs';
@@ -49,11 +48,11 @@ async function deploymentCookies(base, bypass) {
   });
 }
 
-function observeModules(page, base, workerPath, currentPhase) {
+function observeModules(page, base, { workerPath, modulePath }, currentPhase) {
   const timings = [];
   const responses = [];
   page.context().on('response', (response) => {
-    if (response.url() !== base + FACADE_MODULE) return;
+    if (response.url() !== base + modulePath) return;
     const headers = response.headers();
     responses.push({
       phase: currentPhase(),
@@ -88,7 +87,7 @@ function observeModules(page, base, workerPath, currentPhase) {
               });
               observer.observe({ type: 'resource', buffered: true });
             }),
-          base + FACADE_MODULE,
+          base + modulePath,
         )
         .then(
           (timing) => ({ phase, timing }),
@@ -336,7 +335,7 @@ async function main() {
           };
         }
         stage = name + ' ' + phase;
-        const moduleEvidence = observeModules(page, base, identity.workerPath, () => phase);
+        const moduleEvidence = observeModules(page, base, identity, () => phase);
         await exerciseEditor({
           observations,
           page,

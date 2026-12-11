@@ -13,11 +13,11 @@ import { request } from 'node:https';
 import { createServer, validateHeaderName } from 'node:http';
 import { connect } from 'node:net';
 import { once } from 'node:events';
-import { FACADE_MODULE } from '../../src/services/facade-assets.ts';
 
 export const fixtureRevision = '8d52f15dfd303e1dec500afc5fd4d3cc29d414e2';
 export const validationHost = 'private-editor.test';
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const facadeModulePath = /^\/assets\/delta-facade-[a-f0-9]{16}\.wasm\.br$/;
 
 export function targetOrigin(input) {
   const url = new URL(input);
@@ -118,7 +118,7 @@ export function qualificationTarget(origin, staging) {
 export async function originRequest(origin, path, { bypass, cookie, body, setBypassCookie } = {}) {
   const url = new URL(path, origin);
   assert.equal(url.origin, origin);
-  const headers = { 'accept-encoding': url.pathname === FACADE_MODULE ? 'br' : 'identity' };
+  const headers = { 'accept-encoding': facadeModulePath.test(url.pathname) ? 'br' : 'identity' };
   if (bypass) headers['x-vercel-protection-bypass'] = bypass;
   if (setBypassCookie) headers['x-vercel-set-bypass-cookie'] = 'true';
   if (body)
@@ -159,6 +159,9 @@ export async function verifyBuild(origin, protection, onPath) {
         ['/connect', 'index.html'],
         ...['axon-runtime-build.json', ...assets].map((p) => ['/' + p, p]),
       ]);
+  const modules = assets.filter((key) => facadeModulePath.test('/' + key));
+  assert.equal(modules.length, 1);
+  const modulePath = '/' + modules[0];
   let build;
   for (const [path, file] of routes) {
     onPath(path);
@@ -169,7 +172,7 @@ export async function verifyBuild(origin, protection, onPath) {
       assert.equal(build.source_commit, BUILD_SOURCE);
       assert.equal(build.source_dirty, false);
     }
-    if (path === FACADE_MODULE)
+    if (path === modulePath)
       assert(
         headers['content-encoding'] === 'br' &&
           headers['content-type']?.split(';')[0] === 'application/wasm',
@@ -182,7 +185,8 @@ export async function verifyBuild(origin, protection, onPath) {
     sourceCommit: build.source_commit,
     manifestSha256,
     verifiedPaths: routes.size,
-    moduleWireSha256: hashes[FACADE_MODULE.slice(1)],
+    modulePath,
+    moduleWireSha256: hashes[modules[0]],
     workerPath: '/' + workers[0],
   };
 }
