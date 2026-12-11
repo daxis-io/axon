@@ -1,0 +1,11 @@
+{
+  "files": 56,
+  "verifiedRoutePlan": 58,
+  "supplementalRoutes": {
+    "/": "index.html",
+    "/connect": "index.html"
+  },
+  "manifestSha256": "222bc500f1912f0e0abab4284769426f3d4898a9fa9ee560d87b456729d2d56d",
+  "sourceCommit": "77d5c5fdac6ded0b2edd170047a36458b5166368",
+  "module": "assets/delta-facade-26909a99f44e0a05.wasm.br"
+}

@@ -45,10 +45,12 @@ import {
 } from './binding.mjs';
 
 import {
+  BROKER_COMMIT,
   BUILD_SOURCE,
   MANIFEST_SHA256,
   combined,
   expectedManifest,
+  staticRoutes,
 } from '../../../apps/axon-web/tests/private-delta/build-pin.mjs';
 
 export const PROJECT = PINNED.projectName;
@@ -62,10 +64,17 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
 export function verifyDist(dist) {
   const manifest = expectedManifest();
-  const files = readdirSync(dist, { recursive: true, withFileTypes: true })
+  const routes = staticRoutes(manifest);
+  const entries = readdirSync(dist, { recursive: true, withFileTypes: true });
+  assert(
+    entries.every((entry) => entry.isFile() || entry.isDirectory()),
+    'unexpected non-file entry',
+  );
+  const files = entries
     .filter((f) => f.isFile())
     .map((f) => resolve(f.parentPath, f.name).slice(resolve(dist).length + 1))
     .sort();
+  assert.deepEqual(files, Object.keys(manifest).sort(), 'static paths differ from the manifest');
   const actual = Object.fromEntries(files.map((p) => [p, sha256(readFileSync(join(dist, p)))]));
   assert.deepEqual(actual, manifest, 'dist differs from the selected manifest');
   assert.equal(sha256(JSON.stringify(actual) + '\n'), MANIFEST_SHA256);
@@ -77,6 +86,8 @@ export function verifyDist(dist) {
   assert.equal(sha256(brotliDecompressSync(readFileSync(join(dist, module[0])))), WASM_SHA256);
   return {
     files: files.length,
+    verifiedRoutePlan: routes.size,
+    supplementalRoutes: { '/': 'index.html', '/connect': 'index.html' },
     manifestSha256: MANIFEST_SHA256,
     sourceCommit: BUILD_SOURCE,
     module: module[0],
@@ -108,7 +119,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (combined) assert.notEqual(realpathSync(dir), realpathSync(DEFAULT_OPERATOR_DIR));
 
   // The deployed broker must be exactly the committed infra code.
-  const stagingCommit = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], {
+  const head = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], {
     encoding: 'utf8',
   }).trim();
   assert.equal(
@@ -128,6 +139,16 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     '',
     'commit infra/staging/private-editor before deploying',
   );
+  const stagingCommit = BROKER_COMMIT ?? head;
+  if (BROKER_COMMIT) {
+    const broker = 'infra/staging/private-editor/broker';
+    execFileSync('git', ['-C', repo, 'diff', '--exit-code', stagingCommit, '--', broker]);
+    assert.equal(
+      execFileSync('git', ['-C', repo, 'ls-files', '--others', '--', broker], { encoding: 'utf8' }),
+      '',
+      'unexpected files in the reviewed broker tree',
+    );
+  }
 
   // Project by pinned ID. Served bytes must equal the recorded build, so preview feedback (which
   // injects a script into HTML at deploy time) must be off.

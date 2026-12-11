@@ -1,0 +1,7 @@
+{
+  "axon_commit": "cdb81a24e458572a853b6d41bac34419f67e73ff",
+  "ci_run_attempt": "1",
+  "ci_run_id": "48667404260",
+  "schema": "axon.qualified-wasm-release.v1",
+  "wasm_path": "static/assets/axon_web_wasm_bg-DS5b3OBU.wasm"
+}

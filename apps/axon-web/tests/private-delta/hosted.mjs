@@ -108,6 +108,8 @@ async function main() {
   );
   const base = targetOrigin(process.env.PLAYWRIGHT_BASE_URL);
   const stagingTestBroker = process.argv[2] === '--staging-test-broker';
+  const retainFixtureIpc = process.env.AXON_RETAIN_STAGING_FIXTURE_IPC === '1';
+  assert(!retainFixtureIpc || (stagingTestBroker && process.env.AXON_RECEIPTS));
   const fullName = process.env.AXON_PRIVATE_TABLE;
   const { mode, authorities, stagingVerification } = qualificationTarget(
     base,
@@ -342,6 +344,26 @@ async function main() {
           fullName,
           fixtureOracle,
           workerPath: identity.workerPath,
+          ...(retainFixtureIpc && {
+            retainIpc(version, bytes, decodedHash) {
+              // Publish no novel payload. Only the two exact synthetic streams attested
+              // by the original cdb81a2 staging rehearsal may leave the browser process.
+              const pinned = {
+                6: '2a5ee489b5ea297931c49f439c95e385c01819126d6f1e497b7b4ffbe71c3de9',
+                7: '2073e059014c218f174984fb593d103bd8010c12338927192a932fa054a6291e',
+              }[version];
+              assert(
+                pinned &&
+                  createHash('sha256').update(bytes).digest('hex') === pinned &&
+                  decodedHash === pinned,
+                'refusing to retain unrecognized IPC bytes',
+              );
+              writeFileSync(join(directory, `${name}-v${version}.arrow`), bytes, {
+                mode: 0o600,
+                flag: 'wx',
+              });
+            },
+          }),
           oracleEnv:
             stagingTestBroker || ucRead
               ? { ...childEnv, UV_OFFLINE: process.env.UV_OFFLINE }
