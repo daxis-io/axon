@@ -229,6 +229,21 @@ pub struct BudgetLimitsV1 {
     pub max_usd: f64,
 }
 
+impl From<&BudgetLimitsV1> for RequestBudgetV1 {
+    fn from(l: &BudgetLimitsV1) -> Self {
+        Self {
+            max_scan_bytes: Some(l.max_scan_bytes),
+            max_tasks: Some(l.max_tasks),
+            max_parts: Some(l.max_parts),
+            max_object_ops: Some(l.max_object_ops),
+            max_retries: Some(l.max_retries),
+            max_cpu_seconds: Some(l.max_cpu_seconds),
+            max_wall_seconds: Some(l.max_wall_seconds),
+            max_usd: Some(l.max_usd),
+        }
+    }
+}
+
 /// A request's own caps: each one only lowers the deployment's.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

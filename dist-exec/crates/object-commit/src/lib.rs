@@ -33,6 +33,7 @@ pub mod memory;
 pub mod ops;
 pub mod probe;
 pub mod store;
+pub mod synthetic;
 pub mod verify;
 pub mod writer;
 

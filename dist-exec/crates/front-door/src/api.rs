@@ -25,6 +25,9 @@ pub struct QueryRequestV1 {
     /// Relative deadline in milliseconds. It becomes an absolute instant when the query is
     /// received (queueing and planning count against it) and is propagated to every task.
     pub deadline_ms: u64,
+    /// Optional caller deadline in Unix milliseconds, including transit to the coordinator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_at_ms: Option<u64>,
     /// Lower per-execution caps (never above the deployment's).
     #[serde(default)]
     pub budget: Option<RequestBudgetV1>,
@@ -310,6 +313,11 @@ pub struct QueryResponseV1 {
     pub execution_id: String,
     pub state: String,
     pub deadline_at_ms: u64,
+    /// Actual coordinator admission limits, reported only for the reserved synthetic fixture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_budget: Option<crate::budget::SpendGuardV1>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_stop_owner: Option<String>,
     pub estimate: EstimateV1,
     pub manifest: ManifestRefV1,
     pub metrics: RunMetricsV1,

@@ -564,6 +564,11 @@ impl OpCounts {
     /// Records one read (a GET or ranged GET) of `bytes` bytes.
     pub fn note_get(&self, bytes: u64) {
         self.get.fetch_add(1, Ordering::Relaxed);
+        self.note_read_bytes(bytes);
+    }
+
+    /// Count bytes delivered by an already-counted streaming GET, including partial reads.
+    pub fn note_read_bytes(&self, bytes: u64) {
         self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
     }
 

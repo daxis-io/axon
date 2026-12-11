@@ -66,10 +66,12 @@ function query(id = "q-1", secret = COORDINATOR_SECRET) {
   });
 }
 
-test("only the hosted module exports the named STOP entrypoint", () => {
+test("both hosted entries share the named STOP entrypoint", async () => {
   assert.deepEqual(Object.keys(localEntry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "default"]);
   assert.deepEqual(Object.keys(entry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "StopStatus", "default"]);
   assert.deepEqual(Object.getOwnPropertyNames(StopStatus.prototype).sort(), ["constructor", "fetch"]);
+  const syntheticEntry = await import("../src/synthetic-hosted.js");
+  assert.equal(syntheticEntry.StopStatus, StopStatus);
 });
 
 test("secrets compare exactly and never match when empty", () => {
@@ -548,4 +550,48 @@ test("the local stand-in rejects redirects at the first hop", async (t) => {
   assert.deepEqual(calls, [[target + "/v1/metrics", "manual"]]);
   assert.equal(response.status, 502);
   assert.equal(response.headers.get("location"), null);
+});
+
+test("synthetic expiry is bound to the route and /native still uses #186 authentication", async () => {
+  const {default: synthetic} = await import("../src/synthetic-hosted.js");
+  const sha = "a".repeat(64);
+  const prefix = "r2://axon-dist-bench-fixtures/synthetic-orders-v1/";
+  const expiry = Date.now() + 60_000;
+  const e = hosted({
+    SYNTHETIC_EXPIRES_AT_MS: String(expiry),
+    SYNTHETIC_PROFILE_SHA256: sha,
+    SYNTHETIC_STOP_OWNER: "ops on-call",
+    SYNTHETIC_SPEND_CAP_USD: "50",
+    TABLE_URI_PREFIX: prefix,
+    TABLES_CATALOG: `${sha}=${prefix}${sha}/${sha}/`,
+  });
+  const native = secret => new Request("https://door/native/v3/tasks", {
+    method: "POST",
+    headers: secret ? {[LEAF_HEADER]: secret} : {},
+  });
+  for (const secret of [undefined, "incorrect", COORDINATOR_SECRET]) {
+    assert.equal((await synthetic.fetch(native(secret), e)).status, 401);
+  }
+  assert.equal(e.NATIVE_EXECUTOR.calls.length, 0);
+  assert.equal((await synthetic.fetch(native(LEAF_SECRET), {...e, ALLOW_HOSTED: undefined})).status, 503);
+  assert.equal(e.NATIVE_EXECUTOR.calls.length, 0);
+  assert.equal((await synthetic.fetch(native(LEAF_SECRET), e)).status, 200);
+  assert.equal(e.NATIVE_EXECUTOR.calls.length, 1);
+  assert.equal(new URL(e.NATIVE_EXECUTOR.calls[0].url).pathname, "/v3/tasks");
+
+  const syntheticQuery = (pin, deadline = expiry - 1) => new Request(
+    `https://door/synthetic/v1/${sha}/${sha}/queries`, {
+      method: "POST",
+      headers: {[COORDINATOR_HEADER]: COORDINATOR_SECRET, "x-axon-synthetic-profile": sha,
+        "x-axon-synthetic-expiry": pin, "x-axon-spend-cap": "50", "x-axon-stop-owner": "ops on-call"},
+      body: JSON.stringify({execution_id: sha, deadline_at_ms: deadline,
+        query: {kind: "aggregate", spec: {input: {table: sha}}}}),
+    });
+  assert.equal((await synthetic.fetch(syntheticQuery(undefined), e)).status, 503);
+  assert.equal((await synthetic.fetch(syntheticQuery(String(expiry + 1)), e)).status, 503);
+  assert.equal((await synthetic.fetch(syntheticQuery(String(expiry), expiry + 1), e)).status, 504);
+  assert.equal((await synthetic.fetch(syntheticQuery(String(expiry), Date.now() - 1), e)).status, 504);
+  assert.equal(e.EXECUTION.calls.length, 0);
+  assert.equal((await synthetic.fetch(syntheticQuery(String(expiry)), e)).status, 200);
+  assert.equal(e.EXECUTION.calls.length, 1);
 });

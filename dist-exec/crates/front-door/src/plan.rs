@@ -292,6 +292,7 @@ pub async fn plan(
         QuerySpecV1::Aggregate(q) => {
             let uri = uri(&q.input)?;
             let mut req = request(execution_id, &q.input, defaults, deadline_ms)?;
+            req.limits.max_groups = crate::synthetic::group_limit(&uri, defaults);
             if q.aggregates.is_empty() {
                 return Err(PlanFailure::Invalid(
                     "an aggregate needs an aggregate".into(),

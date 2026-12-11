@@ -161,6 +161,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 config.stop_owner = hosted.stop_owner.clone();
             }
+            axon_front_door::synthetic::freeze(&mut config).await?;
             let listen = env("LISTEN_ADDR").unwrap_or_else(|| "127.0.0.1:8090".into());
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             eprintln!(

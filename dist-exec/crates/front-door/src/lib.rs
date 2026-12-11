@@ -25,6 +25,7 @@ pub mod ops;
 pub mod plan;
 pub mod run;
 pub mod server;
+pub mod synthetic;
 
 pub use api::{ManifestRefV1, QueryRequestV1, QueryResponseV1, COORDINATOR_SECRET_HEADER};
 pub use budget::{EstimateV1, PricingV1, SpendGuardV1, UsageV1};

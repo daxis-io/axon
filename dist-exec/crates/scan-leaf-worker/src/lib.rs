@@ -12,7 +12,7 @@ mod worker_impl {
     use super::r2_store::R2CommitStore;
     #[cfg(not(feature = "local-stop"))]
     use axon_object_commit::StoreError;
-    use axon_object_commit::{CountingStore, OpCounts, StoreFuture};
+    use axon_object_commit::{synthetic, CountingStore, OpCounts, StoreFuture};
     use axon_scan_leaf::{
         Bytes, Clock, ExportOptions, IoError, RangeFuture, RangeReader, TaskRejected,
         TaskRejectedV3,
@@ -59,15 +59,58 @@ mod worker_impl {
     thread_local! { static COUNTERS: Rc<Counters> = Rc::new(Counters::default()); }
     struct R2Reader {
         bucket: Bucket,
+        verified: synthetic::VerifiedObjects,
         prefix: Prefix,
         counts: Arc<OpCounts>,
     }
+    impl R2Reader {
+        async fn bounded_object(
+            &self,
+            key: String,
+            limit: usize,
+        ) -> std::result::Result<Vec<u8>, String> {
+            self.counts.note_get(0);
+            let object = self
+                .bucket
+                .get(&key)
+                .execute()
+                .await
+                .map_err(|e| e.to_string())?
+                .ok_or("missing synthetic object")?;
+            if object.size() > limit as u64 {
+                return Err("synthetic object too large".into());
+            }
+            let mut stream = object
+                .body()
+                .ok_or("missing synthetic body")?
+                .stream()
+                .map_err(|e| e.to_string())?;
+            let mut bytes = Vec::with_capacity(limit);
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| e.to_string())?;
+                self.counts.note_read_bytes(chunk.len() as u64);
+                if chunk.len() > limit - bytes.len() {
+                    return Err("synthetic object too large".into());
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(bytes)
+        }
+    }
+
     impl RangeReader for R2Reader {
         fn get_range<'a>(&'a self, location: &'a str, range: Range<u64>) -> RangeFuture<'a> {
             Box::pin(async move {
                 let key = self.prefix.key(location).map_err(|e| {
                     IoError::new(format!("location refused by TABLE_URI_PREFIX: {e}"))
                 })?;
+                if key.starts_with(synthetic::NAMESPACE) {
+                    return self
+                        .verified
+                        .range(&key, range, |key, limit| self.bounded_object(key, limit))
+                        .await
+                        .map_err(IoError::new);
+                }
                 let length = range
                     .end
                     .checked_sub(range.start)
@@ -294,6 +337,7 @@ mod worker_impl {
         };
         let reader = R2Reader {
             bucket,
+            verified: Default::default(),
             prefix: config.prefix,
             counts: counters.table.clone(),
         };
@@ -446,6 +490,7 @@ mod worker_impl {
         };
         let reader = R2Reader {
             bucket: tables,
+            verified: Default::default(),
             prefix: config.prefix,
             counts: counters.table.clone(),
         };

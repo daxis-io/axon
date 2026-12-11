@@ -1,4 +1,5 @@
 //! Private single-request local process. The caller supplies a verified, immutable Delta directory.
+mod hosted_worker;
 mod local_worker;
 use arrow_array::{Array, Date32Array, Int64Array, RecordBatch};
 use axon_front_door::api::{
@@ -16,6 +17,7 @@ use axon_scan_task::v3::OutputRootV3;
 use chrono::{Datelike, NaiveDate};
 use delta_kernel::Snapshot;
 use delta_kernel_default_engine::DefaultEngineBuilder;
+use hosted_worker::HostedWorker;
 use local_worker::LocalWorker;
 use object_store::{memory::InMemory, ObjectStoreExt};
 use serde::Deserialize;
@@ -56,6 +58,10 @@ struct OrdersRevenueV1 {
     end_date: String,
     status: String,
     deadline_ms: u64,
+    #[serde(default)]
+    deadline_at_ms: Option<u64>,
+    #[serde(default)]
+    caller_scope_sha256: Option<String>,
 }
 
 fn date32(text: &str) -> Result<i32> {
@@ -234,10 +240,14 @@ async fn freeze(
 fn front_door_refusal(code: &str, detail: Option<&Value>) -> Option<Refusal> {
     match (code, detail.and_then(|v| v["kind"].as_str())) {
         ("deadline_exceeded", _) => Some(Refusal("DEADLINE_EXCEEDED")),
+        ("synthetic_binding_mismatch", _) => Some(MISMATCH),
         ("budget_exceeded" | "global_budget_exhausted", _) => Some(Refusal("LIMIT_EXCEEDED")),
         ("task_failed", Some("UnsupportedFeature")) => Some(Refusal("UNSUPPORTED_ENFORCEMENT")),
         ("task_failed", Some("ArithmeticOverflow")) => Some(TOO_LARGE),
         ("task_failed", Some("LimitExceeded")) => Some(Refusal("LIMIT_EXCEEDED")),
+        // The front door's STOP record is set or unreadable: nothing new is admitted.
+        ("stopped" | "stop_unknown", _) => Some(Refusal("STOPPED")),
+        ("hosted_not_authorized", _) => Some(hosted_worker::NOT_AUTHORIZED),
         _ => None,
     }
 }
@@ -310,10 +320,20 @@ async fn loopback(
     Ok((door, coordinator_secret, root, output))
 }
 
-async fn execute(
-    req: OrdersRevenueV1,
-    route: Option<(LocalWorker, String, String)>,
-) -> Result<Value> {
+/// A preprovisioned route: the snapshot and invocation are bound into the execution ID.
+enum Route {
+    Local(LocalWorker),
+    Hosted(Box<HostedWorker>),
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -> Result<Value> {
     let started = std::time::Instant::now();
     let start = date32(&req.start_date)?;
     let end = date32(&req.end_date)?;
@@ -328,8 +348,9 @@ async fn execute(
     }
     let (store, resolved_source) = frozen_source(&req).await?;
     let worker = route.is_some();
+    let mut hosted = None;
     let (door, coordinator_secret, root, output, execution_id, table) = match route {
-        Some((route, snapshot, invocation)) => {
+        Some((Route::Local(route), snapshot, invocation)) => {
             let id = route.execution_id(&req, &snapshot, &invocation)?;
             let (root, store) = route.output()?;
             (
@@ -340,6 +361,14 @@ async fn execute(
                 id,
                 snapshot,
             )
+        }
+        Some((Route::Hosted(route), snapshot, invocation)) => {
+            let id = route.execution_id(&req, &snapshot, &invocation)?;
+            let (root, store) = route.output()?;
+            let door = route.front_door();
+            let secret = route.profile.coordinator_secret.clone();
+            hosted = Some(route);
+            (door, secret, root, store, id, snapshot)
         }
         None => {
             let (door, secret, root, store) = loopback(store).await?;
@@ -357,16 +386,25 @@ async fn execute(
         op,
         value,
     };
+    let deadline_at_ms = hosted.as_ref().map(|r| r.deadline(&req)).transpose()?;
     let query = axon_front_door::QueryRequestV1 {
         execution_id: execution_id.clone(),
-        deadline_ms: remaining,
+        deadline_ms: if hosted.is_some() {
+            req.deadline_ms
+        } else {
+            remaining
+        },
+        deadline_at_ms,
         expected_fixture_root: None,
-        budget: Some(RequestBudgetV1 {
-            max_scan_bytes: Some(8 << 20),
-            max_tasks: Some(128),
-            max_retries: Some(0),
-            ..Default::default()
-        }),
+        budget: Some(hosted.as_ref().map_or_else(
+            || RequestBudgetV1 {
+                max_scan_bytes: Some(8 << 20),
+                max_tasks: Some(128),
+                max_retries: Some(0),
+                ..Default::default()
+            },
+            |r| RequestBudgetV1::from(&r.profile.budget.per_execution),
+        )),
         query: QuerySpecV1::Aggregate(AggregateQueryV1 {
             input: InputV1 {
                 table: table.clone(),
@@ -388,15 +426,31 @@ async fn execute(
             partitions: 1,
         }),
     };
-    let mut response = reqwest::Client::builder()
+    let path = if let Some(route) = &hosted {
+        let fixture = &route.profile.fixtures[&table];
+        format!("/synthetic/v1/{table}/{}/queries", fixture.manifest_sha256)
+    } else {
+        "/v1/queries".into()
+    };
+    let mut post = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .https_only(matches!(&hosted, Some(r) if r.reach == hosted_worker::Reach::Hosted))
         .build()?
-        .post(format!("{door}/v1/queries"))
+        .post(format!("{door}{path}"))
         .header(COORDINATOR_SECRET_HEADER, coordinator_secret)
-        .json(&query)
-        .send()
-        .await?;
+        .json(&query);
+    if let Some(route) = &hosted {
+        post = post
+            .header("x-axon-synthetic-profile", &route.profile_sha256)
+            .header(
+                "x-axon-synthetic-expiry",
+                route.profile.expires_at_ms.to_string(),
+            )
+            .header("x-axon-spend-cap", route.profile.spend_cap_usd.to_string())
+            .header("x-axon-stop-owner", &route.profile.stop_owner);
+    }
+    let mut response = post.send().await?;
     let status = response.status();
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
@@ -416,6 +470,11 @@ async fn execute(
     if answer.execution_id != execution_id
         || answer.state != "published"
         || answer.estimate.snapshot_versions != [req.delta_version]
+        || hosted.as_ref().is_some_and(|r| {
+            answer.applied_budget.as_ref() != Some(&r.profile.budget)
+                || answer.applied_stop_owner.as_deref() != Some(r.profile.stop_owner.as_str())
+                || Some(answer.deadline_at_ms) != deadline_at_ms
+        })
     {
         return Err(MISMATCH.into());
     }
@@ -451,8 +510,27 @@ async fn execute(
             "verified_rows":totals.rows,"verified_bytes":totals.bytes,
             "coordinator_ops":answer.coordinator_ops});
     }
+    if let Some(route) = hosted {
+        config["hosted_route"] = json!({
+            "reach": match route.reach {
+                hosted_worker::Reach::Hosted => "hosted",
+                hosted_worker::Reach::LoopbackDryRun => "loopback_dry_run",
+            },
+            "profile_sha256": route.profile_sha256,
+            "caller_scope_sha256": req.caller_scope_sha256,
+            "deadline_at_ms": answer.deadline_at_ms,
+            "profile_expires_at_ms": route.profile.expires_at_ms,
+            "stop_owner": answer.applied_stop_owner,
+            "applied_budget": answer.applied_budget,
+            "manifest_sha256": route.profile.fixtures[&table].manifest_sha256,
+        });
+    }
+    let rows = daily(&batch)?;
+    if deadline_at_ms.is_some_and(|deadline| deadline <= now_ms()) {
+        return Err(Refusal("DEADLINE_EXCEEDED").into());
+    }
     Ok(
-        json!({"contract":req.contract,"rows":daily(&batch)?,"delta_version":req.delta_version,
+        json!({"contract":req.contract,"rows":rows,"delta_version":req.delta_version,
               "resolved_source":resolved_source,"execution_config":config}),
     )
 }
@@ -463,6 +541,22 @@ async fn main() -> Result<()> {
     if let [mode, file, sha] = args.as_slice() {
         if mode == "--fixture-coordinator" {
             return LocalWorker::load(file, sha)?.serve().await;
+        }
+    }
+    if let [mode, file, sha, flags @ ..] = args.as_slice() {
+        if mode == "--check-hosted-worker" {
+            let allow = match flags {
+                [] => false,
+                [flag] if flag == "--allow-hosted" => true,
+                _ => return Err("invalid profile check arguments".into()),
+            };
+            let route = HostedWorker::load(file, sha, allow)?;
+            println!(
+                "{}",
+                json!({"profile_sha256":sha, "hosted":route.reach == hosted_worker::Reach::Hosted,
+                "fixtures":route.profile.fixtures.keys().collect::<Vec<_>>() })
+            );
+            return Ok(());
         }
     }
     let mut input = Vec::new();
@@ -498,10 +592,29 @@ async fn main() -> Result<()> {
         let route = match args.as_slice() {
             [] => None,
             [mode, file, sha, snapshot, invocation] if mode == "--local-worker" => Some((
-                LocalWorker::load(file, sha)?,
+                Route::Local(LocalWorker::load(file, sha)?),
                 snapshot.clone(),
                 invocation.clone(),
             )),
+            [mode, file, sha, snapshot, invocation, rest @ ..]
+                if mode == "--hosted-worker" && rest.len() <= 1 =>
+            {
+                let allow = match rest {
+                    [] => false,
+                    [flag] if flag == "--allow-hosted" => true,
+                    _ => return Err("invalid hosted adapter arguments".into()),
+                };
+                // The base front door builds S3 stores from ambient AWS_* settings; the hosted
+                // route's stores come from its profile alone.
+                if std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("AWS_")) {
+                    return Err(hosted_worker::NOT_AUTHORIZED.into());
+                }
+                Some((
+                    Route::Hosted(Box::new(HostedWorker::load(file, sha, allow)?)),
+                    snapshot.clone(),
+                    invocation.clone(),
+                ))
+            }
             _ => return Err("invalid local adapter arguments".into()),
         };
         execute(req, route).await
@@ -595,6 +708,8 @@ mod tests {
             start_date: "2026-01-01".into(),
             end_date: "2026-02-01".into(),
             status: "paid".into(),
+            deadline_at_ms: None,
+            caller_scope_sha256: None,
             deadline_ms: 10000,
         };
         (root, req)
@@ -671,6 +786,9 @@ mod tests {
             ),
             ("task_failed", "Io", None),
             ("execution_failed", "", None),
+            ("stopped", "", Some("STOPPED")),
+            ("stop_unknown", "", Some("STOPPED")),
+            ("hosted_not_authorized", "", Some("HOSTED_NOT_AUTHORIZED")),
         ] {
             assert_eq!(
                 front_door_refusal(code, Some(&json!({"kind":kind}))).map(|e| e.0),
