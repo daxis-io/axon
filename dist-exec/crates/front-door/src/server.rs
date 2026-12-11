@@ -573,6 +573,7 @@ impl FrontDoor {
         let permit = match self.admission.admit(wait).await {
             Ok(permit) => permit,
             Err(_) => {
+                drop(ticket);
                 let _ = self.ledger.refund(&reservation, now_ms()).await;
                 return refuse(reply(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -592,13 +593,15 @@ impl FrontDoor {
         let queued_ms = received.elapsed().as_millis() as u64;
         // A STOP set while it waited still refuses it.
         if let Some(stopped) = self.stopped_response(self.stop_state().await) {
+            drop(permit);
+            drop(ticket);
             let _ = self.ledger.refund(&reservation, now_ms()).await;
             return refuse(stopped);
         }
         // The commit protocol refuses commits within its clock-skew allowance of the deadline:
         // an execution started that late could never publish.
-        let start_before_ms =
-            deadline_at_ms.saturating_sub(axon_dist_harness::control::commit_skew_ms() + 250);
+        let start_margin_ms = axon_dist_harness::control::commit_skew_ms() + 250;
+        let start_before_ms = deadline_at_ms.saturating_sub(start_margin_ms);
         let deadline_response = || {
             self.counters
                 .deadline_exceeded
@@ -617,16 +620,25 @@ impl FrontDoor {
                 None,
             )
         };
-        if now_ms() >= start_before_ms {
+        let Some(start_before) = received
+            .checked_add(Duration::from_millis(
+                query.deadline_ms.saturating_sub(start_margin_ms),
+            ))
+            .filter(|at| Instant::now() < *at && now_ms() < start_before_ms)
+        else {
+            drop(permit);
+            drop(ticket);
             let _ = self.ledger.refund(&reservation, now_ms()).await;
             return refuse(deadline_response());
-        }
+        };
         // The running marker, durable before the execution record exists: a STOP's fence then
         // finds this execution (or this execution's publication gate finds the STOP). It is this
         // run's alone (a random owner token): another run's marker for the id is a conflict.
         let owner = match axon_leaf_client::fresh_invocation_id() {
             Ok(token) => token,
             Err(e) => {
+                drop(permit);
+                drop(ticket);
                 let _ = self.ledger.refund(&reservation, now_ms()).await;
                 return refuse(reply(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -658,6 +670,8 @@ impl FrontDoor {
         )
         .await
         {
+            drop(permit);
+            drop(ticket);
             let _ = self.ledger.refund(&reservation, now_ms()).await;
             if let axon_object_commit::MarkerError::Conflict(_) = e {
                 return refuse(error(
@@ -677,37 +691,58 @@ impl FrontDoor {
             ));
         }
         // Recheck STOP once the owned marker is listable, before consuming the reservation.
+        let ledger_unavailable = |message| {
+            reply(
+                StatusCode::SERVICE_UNAVAILABLE,
+                body("ledger_unavailable", Some(message), None),
+                Some(self.config.retry_after_secs),
+            )
+        };
         let refusal = match self.stopped_response(self.stop_state().await) {
-            Some(stopped) => Some(stopped),
+            Some(stopped) => Some((stopped, true)),
             None => match self
                 .ledger
                 .consume_start(
                     &reservation,
                     start_before_ms,
+                    start_before.into(),
                     &axon_object_commit::clock::SystemClock,
                 )
                 .await
             {
                 Ok(()) => None,
-                Err(StartError::Deadline) => Some(deadline_response()),
-                Err(StartError::Unavailable(message)) => Some(reply(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    body("ledger_unavailable", Some(message), None),
-                    Some(self.config.retry_after_secs),
+                Err(StartError::Deadline) => Some((deadline_response(), true)),
+                Err(StartError::Window) => Some((
+                    ledger_unavailable("the spend reservation is outside its ledger window".into()),
+                    true,
+                )),
+                Err(StartError::Unavailable(message)) => Some((ledger_unavailable(message), true)),
+                Err(StartError::Ambiguous(message)) => Some((
+                    ledger_unavailable(format!(
+                        "{message}; the write may have committed and the charge was not refunded"
+                    )),
+                    false,
                 )),
             },
         };
-        if let Some(response) = refusal {
+        if let Some((response, refund)) = refusal {
             drop(permit);
             drop(ticket);
-            let _ = axon_object_commit::unmark_running(
+            let unmarked = axon_object_commit::unmark_running(
                 self.config.run.output.as_ref(),
                 &self.config.run.authorized,
                 &id,
                 &owner,
             )
             .await;
-            let _ = self.ledger.refund(&reservation, now_ms()).await;
+            if !matches!(unmarked, Ok(true)) {
+                eprintln!(
+                    "start refused for {id}; running marker release unconfirmed: {unmarked:?}"
+                );
+            }
+            if refund {
+                let _ = self.ledger.refund(&reservation, now_ms()).await;
+            }
             return refuse(response);
         }
         // The publication gate: STOP re-read durably immediately before the publication CAS.

@@ -12,12 +12,14 @@
 //! (`crates/front-door/config/pricing.json`); the estimate model's throughput constants live in
 //! the same file. The scorecard prices measured usage with the same file.
 use std::sync::Arc;
+use std::time::Duration;
 
 use axon_object_commit::{Clock, CommitStore, ETag, PutIfAbsent, PutIfMatch};
 use axon_scan_task::v3::OutputRootV3;
 use bytes::Bytes;
 
 use serde::{Deserialize, Serialize};
+use tokio::time::{sleep_until, Instant};
 
 /// Rates (USD) and the estimate model's throughput inputs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -592,10 +594,23 @@ pub enum LedgerError {
     Unavailable(String),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StartError {
     Deadline,
+    Window,
     Unavailable(String),
+    Ambiguous(String),
+}
+
+async fn start_io<T>(until: Instant, io: impl std::future::Future<Output = T>) -> Option<T> {
+    if Instant::now() >= until {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = sleep_until(until) => None,
+        result = io => (Instant::now() < until).then_some(result),
+    }
 }
 
 /// The global caps' ledger, **durable**: one record (`<authorized root>_ops/ledger.json`)
@@ -803,28 +818,42 @@ impl Ledger {
         &self,
         reservation: &Reservation,
         start_before_ms: u64,
+        start_before: Instant,
         clock: &dyn Clock,
     ) -> Result<(), StartError> {
-        let check_time = || {
+        let window_end_ms = reservation
+            .window_start_ms
+            .saturating_add(self.caps.window_ms);
+        let wall_cutoff_ms = start_before_ms.min(window_end_ms);
+        let mut cutoff = (start_before, StartError::Deadline);
+        let mut check_time = || {
+            let instant = Instant::now();
             let now = clock.now_ms();
             if now >= start_before_ms {
                 return Err(StartError::Deadline);
             }
-            if now < reservation.window_start_ms
-                || now
-                    >= reservation
-                        .window_start_ms
-                        .saturating_add(self.caps.window_ms)
-            {
-                return Err(StartError::Unavailable(
-                    "the spend reservation is outside its ledger window".into(),
-                ));
+            if now < reservation.window_start_ms || now >= window_end_ms {
+                return Err(StartError::Window);
             }
-            Ok(())
+            // Wall-clock readings can shorten the monotonic budget, but cannot give it back.
+            if let Some(at) = instant.checked_add(Duration::from_millis(wall_cutoff_ms - now)) {
+                if at < cutoff.0 {
+                    let reason = if start_before_ms <= window_end_ms {
+                        StartError::Deadline
+                    } else {
+                        StartError::Window
+                    };
+                    cutoff = (at, reason);
+                }
+            }
+            if instant >= cutoff.0 {
+                return Err(cutoff.1.clone());
+            }
+            Ok(cutoff.clone())
         };
         for _ in 0..LEDGER_CAS_ROUNDS {
-            check_time()?;
-            let read = self.read().await;
+            let (until, reason) = check_time()?;
+            let read = start_io(until, self.read()).await.ok_or(reason)?;
             check_time()?;
             let (etag, mut state) = read.map_err(StartError::Unavailable)?;
             let Some(etag) = etag.filter(|_| reservation.is_open_in(&state)) else {
@@ -836,13 +865,23 @@ impl Ledger {
             let body = Bytes::from(
                 serde_json::to_vec(&state).map_err(|e| StartError::Unavailable(e.to_string()))?,
             );
-            check_time()?;
-            let written = self.store.put_if_match(&self.key, body, &etag).await;
+            let (until, _) = check_time()?;
+            let written = start_io(until, async {
+                self.store.put_if_match(&self.key, body, &etag).await
+            })
+            .await
+            .ok_or_else(|| StartError::Ambiguous("the ledger start write timed out".into()))?;
+            if let Err(e) = &written {
+                if e.is_ambiguous() {
+                    return Err(StartError::Ambiguous(format!(
+                        "consuming the reservation: {e}"
+                    )));
+                }
+            }
             check_time()?;
             match written {
                 Ok(PutIfMatch::Updated(_)) => return Ok(()),
                 Ok(PutIfMatch::PreconditionFailed) => continue,
-                // A missing entry after a lost ack does not prove that this caller consumed it.
                 Err(e) => {
                     return Err(StartError::Unavailable(format!(
                         "consuming the reservation: {e}"
@@ -1041,15 +1080,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn consume_start_does_not_poll_the_store_after_its_monotonic_deadline() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let store = Arc::new(FaultyStore::new(memory()));
+        let ledger = ledger(
+            GlobalCapsV1 {
+                window_ms: 1_000,
+                max_usd: 1e9,
+                max_scan_bytes: u64::MAX,
+                max_executions: 2,
+            },
+            store.clone(),
+        );
+        let mine = ledger.reserve("mine", &e, 10).await.unwrap();
+        let ops = store.log();
+        assert_eq!(
+            ledger
+                .consume_start(&mine, 1_000, Instant::now(), &ManualClock::new(11))
+                .await,
+            Err(StartError::Deadline)
+        );
+        assert_eq!(store.log(), ops);
+    }
+
+    #[tokio::test]
     async fn consume_start_rechecks_time_on_conflict_and_charges_exactly_once() {
         let e = estimate(&shape(), &pricing(), 0, 60.0);
         let caps = GlobalCapsV1 {
-            window_ms: 1_000,
+            window_ms: 100_000,
             max_usd: 1e9,
             max_scan_bytes: u64::MAX,
             max_executions: 2,
         };
-        for (after_conflict, start_before) in [(12, 50), (50, 50), (1_010, 2_000)] {
+        for (after_conflict, start_before) in [(12, 5_000), (5_000, 5_000), (100_010, 200_000)] {
             let inner = memory();
             let racing = ledger(caps.clone(), inner.clone());
             let store = Arc::new(FaultyStore::new(inner).with_rule(FaultRule::new(
@@ -1060,28 +1123,33 @@ mod tests {
             let ledger = ledger(caps.clone(), store.clone());
             let mine = ledger.reserve("mine", &e, 10).await.unwrap();
             let clock = ManualClock::new(11);
-            let (started, other) =
-                futures::join!(ledger.consume_start(&mine, start_before, &clock), async {
+            let monotonic = Instant::now() + Duration::from_secs(10);
+            let (started, other) = futures::join!(
+                ledger.consume_start(&mine, start_before, monotonic, &clock),
+                async {
                     let other = racing.reserve("other", &e, 11).await.unwrap();
                     clock.set(after_conflict);
                     other
-                },);
+                },
+            );
             let expected_writes = match after_conflict {
                 12 => {
                     assert_eq!(started, Ok(()));
                     assert!(matches!(
-                        ledger.consume_start(&mine, start_before, &clock).await,
+                        ledger
+                            .consume_start(&mine, start_before, monotonic, &clock)
+                            .await,
                         Err(StartError::Unavailable(_))
                     ));
                     ledger.refund(&mine, 12).await.unwrap();
                     2
                 }
-                50 => {
+                5_000 => {
                     assert_eq!(started, Err(StartError::Deadline));
                     1
                 }
                 _ => {
-                    assert!(matches!(started, Err(StartError::Unavailable(_))));
+                    assert_eq!(started, Err(StartError::Window));
                     1
                 }
             };
@@ -1110,12 +1178,12 @@ mod tests {
     async fn consume_start_rejects_a_late_ack_even_when_the_write_committed() {
         let e = estimate(&shape(), &pricing(), 0, 60.0);
         let caps = GlobalCapsV1 {
-            window_ms: 1_000,
+            window_ms: 100_000,
             max_usd: 1e9,
             max_scan_bytes: u64::MAX,
             max_executions: 2,
         };
-        for (ack_at, start_before) in [(50, 50), (1_010, 2_000)] {
+        for (ack_at, start_before) in [(5_000, 5_000), (100_010, 200_000)] {
             let clock = Arc::new(ManualClock::new(11));
             let store = FaultyStore::new(memory()).with_injector(Box::new({
                 let clock = clock.clone();
@@ -1129,12 +1197,17 @@ mod tests {
             let ledger = ledger(caps.clone(), Arc::new(store));
             let mine = ledger.reserve("mine", &e, 10).await.unwrap();
             let start = ledger
-                .consume_start(&mine, start_before, clock.as_ref())
+                .consume_start(
+                    &mine,
+                    start_before,
+                    Instant::now() + Duration::from_secs(10),
+                    clock.as_ref(),
+                )
                 .await;
             if ack_at == start_before {
                 assert_eq!(start, Err(StartError::Deadline));
             } else {
-                assert!(matches!(start, Err(StartError::Unavailable(_))));
+                assert_eq!(start, Err(StartError::Window));
             }
             ledger.refund(&mine, ack_at).await.unwrap();
             let state = ledger.state(12).await.unwrap();
@@ -1165,9 +1238,14 @@ mod tests {
         for reservation in [&stale, &wrong_amount] {
             assert!(matches!(
                 ledger
-                    .consume_start(reservation, 2_000, &ManualClock::new(1_010))
+                    .consume_start(
+                        reservation,
+                        2_000,
+                        Instant::now() + Duration::from_secs(1),
+                        &ManualClock::new(1_010),
+                    )
                     .await,
-                Err(StartError::Unavailable(_))
+                Err(StartError::Window | StartError::Unavailable(_))
             ));
             ledger.refund(reservation, 1_010).await.unwrap();
             assert_eq!(ledger.state(1_010).await.unwrap(), before);
@@ -1321,9 +1399,14 @@ mod tests {
             usd: e.worst_case_usd,
             scan_bytes: e.scan_bytes,
         };
-        ours.consume_start(&again, 30, &ManualClock::new(14))
-            .await
-            .unwrap();
+        ours.consume_start(
+            &again,
+            1_000,
+            Instant::now() + Duration::from_secs(1),
+            &ManualClock::new(14),
+        )
+        .await
+        .unwrap();
         ours.refund(&again, 15).await.unwrap();
         let state = ours.state(20).await.unwrap();
         assert_eq!(state.executions, 2);

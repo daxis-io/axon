@@ -148,11 +148,13 @@ exact reservation if it is still open in its own window.
 After taking a running slot, claiming its marker and rechecking STOP, the coordinator must get
 a positive compare-and-swap acknowledgement that it consumed the open reservation in the current
 fixed window. Consumption removes the entry but keeps the estimated USD, scan bytes and execution
-charge. It retries only confirmed conflicts and rechecks the window and the original deadline
-before handing off to the driver. An expired, missing or ambiguous reservation does not start
-(`503 ledger_unavailable` with `Retry-After`), nor is it carried into the next window. A consumption
-that committed but was acknowledged too late or not acknowledged can leave its charge in place
-without starting a run. Retire older coordinators before relying on this gate.
+charge. The ledger read and write share the earlier of the original start cutoff and the fixed
+window end. Confirmed conflicts may retry without extending that cutoff, and the coordinator
+rechecks time before handing off to the driver. A stale, missing or ambiguous reservation does
+not start (`503 ledger_unavailable` with `Retry-After`), nor is it carried into the next window.
+A timed-out or ambiguous write may have committed. It is not refunded even if the write did not
+land. On refusal the local slots are released before owner-scoped marker cleanup, which remains
+best effort if storage is unavailable. Retire older coordinators before relying on this gate.
 
 The USD estimate prices the native executors' work, the
 coordinator container awake for the run (until the deadline in the worst case) and each woken
