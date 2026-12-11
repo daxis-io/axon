@@ -15,10 +15,16 @@ local-stop = []
 subtle = "2.6"
 axon-scan-task = { path = "../scan-task" }
 axon-object-commit = { path = "../object-commit" }
+# The private supplied-bytes route runs the shared public executor on native targets too, so its
+# pure envelope rules are unit-tested natively.
+axon-scan-leaf = { path = "../scan-leaf" }
+base64.workspace = true
+bytes.workspace = true
 futures.workspace = true
+sha2 = "0.11"
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-axon-scan-leaf = { path = "../scan-leaf" }
-bytes.workspace = true
 worker.workspace = true
 js-sys = "0.3"

@@ -311,6 +311,99 @@ pub async fn execute_supplied_task_v1(
         .map_err(SuppliedError::Task)
 }
 
+/// One object the caller holds for a task, named by the path the task uses for it. The path is
+/// resolved to its canonical location inside [`PreparedSuppliedTaskV1::prepare`], so callers never
+/// compute locations or check digests themselves.
+#[derive(Debug, Clone)]
+pub struct SuppliedObject {
+    /// The table-relative path (or canonical URL) of the object, as `files[].path` spells it.
+    pub path: String,
+    /// The exact object length from the frozen binding.
+    pub size: u64,
+    /// SHA-256 of the whole object, from the frozen binding.
+    pub sha256: [u8; 32],
+    /// The object's bytes, moved into the prepared execution.
+    pub bytes: Bytes,
+}
+
+/// Recipient-owned ceilings applied to a prepared task. A cap only ever lowers a task's own limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitCaps {
+    pub deadline_ms: u64,
+    pub max_buffered_bytes: u64,
+    pub max_groups: u64,
+    pub max_output_bytes: u64,
+}
+
+/// A supplied execution whose binding has already passed the one shared validation,
+/// [`SuppliedBytesReader::bind`] (exact object set, lengths, SHA-256, limits).
+///
+/// The reader is not returned and cannot be rebound: the only way to use it is [`Self::execute`],
+/// which consumes the value. Callers may read the task and lower its limits, but the bytes and the
+/// binding are fixed at `prepare`. The bind runs once, and the execution it authorizes is the one
+/// that runs.
+pub struct PreparedSuppliedTaskV1 {
+    task: ScanTaskV1,
+    reader: SuppliedBytesReader,
+}
+
+impl PreparedSuppliedTaskV1 {
+    /// Resolves each object's path to its canonical location, then binds the set to `task`. Any
+    /// refusal happens before a range is served.
+    pub fn prepare(
+        task: ScanTaskV1,
+        objects: Vec<SuppliedObject>,
+        limits: SuppliedLimits,
+    ) -> Result<Self, SuppliedError> {
+        let root = TableRoot::parse(&task.table.root_uri)
+            .map_err(|e| SuppliedError::Unsupported(format!("table root: {e}")))?;
+        let mut files = Vec::with_capacity(objects.len());
+        for object in objects {
+            let location = root
+                .resolve_file(&object.path)
+                .map_err(|e| {
+                    SuppliedError::Mismatch(format!("object path {:?}: {e}", object.path))
+                })?
+                .url;
+            files.push(SuppliedFile {
+                location,
+                size: object.size,
+                sha256: object.sha256,
+                bytes: object.bytes,
+            });
+        }
+        let reader = SuppliedBytesReader::bind(&task, files, limits)?;
+        Ok(Self { task, reader })
+    }
+
+    /// The task as bound. Read-only: the binding does not depend on the limits that
+    /// [`Self::cap_limits`] may lower.
+    pub fn task(&self) -> &ScanTaskV1 {
+        &self.task
+    }
+
+    /// Lowers the task's own limits to the recipient's ceilings. Each field becomes the smaller of
+    /// the task's value and the cap.
+    pub fn cap_limits(&mut self, caps: LimitCaps) {
+        let limits = &mut self.task.limits;
+        limits.deadline_ms = limits.deadline_ms.min(caps.deadline_ms);
+        limits.max_buffered_bytes = limits.max_buffered_bytes.min(caps.max_buffered_bytes);
+        limits.max_groups = limits.max_groups.min(caps.max_groups);
+        limits.max_output_bytes = limits.max_output_bytes.min(caps.max_output_bytes);
+    }
+
+    /// Runs the bound task through the shared [`execute_task`] path. Consumes the value, so the
+    /// bytes are dropped with the execution.
+    pub async fn execute(self, clock: &dyn Clock) -> Result<LeafResultV1, SuppliedError> {
+        let Self { task, reader } = self;
+        let result = execute_task(&task, &reader, clock)
+            .await
+            .map_err(SuppliedError::Task);
+        drop(reader);
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
