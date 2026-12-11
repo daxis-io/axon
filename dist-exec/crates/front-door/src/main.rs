@@ -217,10 +217,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?;
             eprintln!(
-                "fenced: {} cancelled, {} already terminal, {} not started",
+                "fenced: {} cancelled, {} already terminal, {} tombstoned before start",
                 report.cancelled.len(),
                 report.terminal.len(),
-                report.not_started.len()
+                report.tombstoned.len()
             );
             if !report.is_complete() {
                 for (id, why) in &report.failed {
@@ -231,6 +231,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     report.failed.len()
                 )
                 .into());
+            }
+            if axon_object_commit::read_stop(store.as_ref(), &root)
+                .await?
+                .as_ref()
+                != Some(&record)
+            {
+                return Err(
+                    "STOP changed during the fence; run stop again to acknowledge it".into(),
+                );
             }
             let ack = serde_json::json!({
                 "acknowledged_at_ms": now_ms(), "quiesced_by": null, "publication_fenced": true,

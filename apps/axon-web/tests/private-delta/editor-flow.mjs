@@ -12,6 +12,8 @@ export async function exerciseEditor({
   observations = {},
   phases,
   setPhase,
+  retainIpc,
+  afterConnect,
 }) {
   const [, schema, table] = fullName.split('.');
   const errors = [];
@@ -69,6 +71,7 @@ export async function exerciseEditor({
     return metadata;
   }
   const metadata = await connect(7);
+  if (afterConnect) await afterConnect();
   const query = `SELECT id, value FROM ${table} WHERE id >= 4 ORDER BY id`;
   const rows = page.locator('table.grid tbody tr');
   const tabs = (text) => page.locator('.res-tab', { hasText: text });
@@ -185,18 +188,20 @@ export async function exerciseEditor({
         captured.length === 1 && Array.isArray(captured[0]),
         'Expected one bounded Run IPC message',
       );
+      const bytes = Buffer.from(captured[0]);
       const ipc = JSON.parse(
         execFileSync('uv', ['run', '--python', '3.11', 'tests/private-delta/check_ipc.py'], {
           input: JSON.stringify({
             version,
             phase,
-            ipc: Buffer.from(captured[0]).toString('base64'),
+            ipc: bytes.toString('base64'),
           }),
           env: oracleEnv,
           encoding: 'utf8',
           stdio: ['pipe', 'pipe', 'pipe'],
         }),
       );
+      if (phase === 'approved' || phase === 'before') retainIpc?.(version, bytes, ipc.sha256);
       await tabs('Plan').click();
       await expect(page.locator('.plan-tree')).toHaveText(
         'deltalake_core::delta_datafusion::table_provider::next::DeltaScan · snapshot v' + version,

@@ -4,36 +4,79 @@ import { preview } from 'vite';
 import { verifyRenewal } from './staging-evidence.mjs';
 import { exerciseEditor } from './editor-flow.mjs';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { brotliDecompressSync } from 'node:zlib';
 import { readFileSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
+import { FACADE_MODULE_SHA256 } from '../../src/services/facade-assets.ts';
 import { privateFixture, fullName } from './broker.mjs';
+import { exerciseCpuCancellation, cpuProbeModule, LATE_IPC } from './cpu-cancellation.mjs';
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const dist = resolve('dist');
 const assets = readdirSync(dist + '/assets').sort();
-const files = readdirSync(dist, { recursive: true, withFileTypes: true })
+const entries = readdirSync(dist, { recursive: true, withFileTypes: true });
+const files = entries
   .filter((f) => f.isFile())
   .map((f) => resolve(f.parentPath, f.name).slice(dist.length + 1))
   .sort();
 const hashes = Object.fromEntries(files.map((p) => [p, digest(readFileSync(resolve(dist, p)))]));
 const workerAsset = assets.filter((a) => /^brokered-delta-worker-.*\.js$/.test(a));
 assert.equal(workerAsset.length, 1);
+const workerPath = '/assets/' + workerAsset[0];
+const cpuMode = process.argv.includes('--cpu-cancellation');
+const withoutTermination = process.argv.includes('--without-worker-termination');
+const [selectedBrowser, ...extraArgs] = process.argv
+  .slice(2)
+  .filter((a) => !['--cpu-cancellation', '--without-worker-termination'].includes(a));
+assert(
+  !extraArgs.length &&
+    (!selectedBrowser || ['chromium', 'firefox', 'webkit'].includes(selectedBrowser)),
+  'Unknown browser or extra argument.',
+);
+assert(
+  !withoutTermination || (cpuMode && selectedBrowser === 'chromium'),
+  '--without-worker-termination requires --cpu-cancellation chromium',
+);
 const moduleAsset = assets.find((a) => a.endsWith('.wasm.br'));
 const compressed = readFileSync(dist + '/assets/' + moduleAsset);
 assert.equal(
   digest(brotliDecompressSync(compressed)),
-  '26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a',
+  cpuMode
+    ? '26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a'
+    : FACADE_MODULE_SHA256,
 );
 assert(compressed.length <= 6 * 1024 * 1024);
-const output = resolve(process.env.AXON_RECEIPTS ?? '../../.proof/editor-private');
+const manifestBytes = JSON.stringify(hashes) + '\n';
+let harnessCommit, runtimeBuild;
+if (cpuMode) {
+  const { BUILD_SOURCE, MANIFEST_SHA256, expectedManifest } = await import('./build-pin.mjs');
+  assert.equal(BUILD_SOURCE, '77d5c5fdac6ded0b2edd170047a36458b5166368');
+  assert(entries.every((entry) => entry.isFile() || entry.isDirectory()));
+  assert.equal(files.length, 56);
+  assert.deepEqual(hashes, expectedManifest());
+  assert.equal(digest(manifestBytes), MANIFEST_SHA256);
+  runtimeBuild = JSON.parse(readFileSync(dist + '/axon-runtime-build.json', 'utf8'));
+  assert.equal(runtimeBuild.source_commit, BUILD_SOURCE);
+  assert.equal(runtimeBuild.source_dirty, false);
+  for (const pattern of [/^brokered-query-.*\.js$/, /^delta-facade-.*\.js$/, /\.wasm\.br$/]) {
+    assert.equal(assets.filter((name) => pattern.test(name)).length, 1, String(pattern));
+  }
+  assert.equal(
+    execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' }),
+    '',
+    'CPU qualification requires a clean committed harness',
+  );
+  harnessCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+}
+const output = resolve(
+  process.env.AXON_RECEIPTS ?? '../../.proof/editor-private' + (cpuMode ? '/cpu-cancellation' : ''),
+);
 mkdirSync(output, { recursive: true });
-writeFileSync(resolve(output, 'bundle-manifest.json'), JSON.stringify(hashes) + '\n');
+writeFileSync(resolve(output, 'bundle-manifest.json'), manifestBytes);
 for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
-  if (process.argv[2] && !['chromium', 'firefox', 'webkit'].includes(process.argv[2]))
-    throw new Error('Unknown browser.');
-  if (process.argv[2] && process.argv[2] !== name) continue;
+  if (selectedBrowser && selectedBrowser !== name) continue;
   const { control, handle, storage, close } = await privateFixture();
   const resources = [];
   const server = await preview({
@@ -45,6 +88,14 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
         enforce: 'pre',
         configurePreviewServer(vite) {
           vite.middlewares.use((req, res, next) => {
+            if (
+              cpuMode &&
+              new URL(req.url, 'https://127.0.0.1').pathname === '/__private_cpu_probe.mjs'
+            ) {
+              res.setHeader('Content-Type', 'text/javascript');
+              res.setHeader('Cache-Control', 'no-store');
+              return res.end(cpuProbeModule(workerPath));
+            }
             if (!req.url.startsWith('/object-grants/') && !req.url.startsWith('/v1/catalog/')) {
               const phase = control.phase;
               const asset = req.url.slice(1).split('?')[0];
@@ -88,6 +139,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
   try {
     const ctx = await browser.newContext({
       ignoreHTTPSErrors: true,
+      ...(cpuMode && { locale: 'en-US' }),
       viewport: { width: 1600, height: 1000 },
     });
     const denied = await ctx.request.post(base + '/v1/catalog/read-access-plan', {
@@ -105,6 +157,44 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
         sameSite: 'Strict',
       },
     ]);
+    if (cpuMode) {
+      const receipt = {
+        schema: 1,
+        harnessCommit,
+        mode: withoutTermination ? 'without-worker-termination' : 'normal',
+        browser: name,
+        version: browser.version(),
+        runtimeBuild,
+        bundleFiles: files.length,
+        bundleSha256: digest(manifestBytes),
+        wasmSha256: digest(brotliDecompressSync(compressed)),
+        fixtureRevision: storage.fixtureRevision,
+        minio: storage.minio,
+        anonymousStorageStatus: storage.anonymousStatus,
+        anonymousBrokerStatus: denied.status(),
+      };
+      await exerciseCpuCancellation({
+        page: await ctx.newPage(),
+        base,
+        fullName,
+        storage,
+        workerPath,
+        control,
+        assets,
+        receipt,
+        withoutTermination,
+      });
+      const wire = resources.find((r) => r.asset.endsWith(moduleAsset) && r.encoding === 'br');
+      assert(wire?.sha256 === digest(compressed) && wire.bytes === compressed.length);
+      receipt.wire = wire;
+      const filename = withoutTermination ? 'chromium-without-terminate.json' : name + '.json';
+      const data = JSON.stringify(receipt, null, 2) + '\n';
+      control.assertRedacted(data);
+      writeFileSync(resolve(output, filename), data, { flag: 'wx' });
+      assert.equal(receipt.attempts.cancel.ipc.length, 0, LATE_IPC);
+      console.log(name, browser.version(), 'CPU cancellation passed');
+      continue;
+    }
     // Negative controls use a separate execution before the measured Connect.
     const requestId = 'scope-control';
     const headers = { 'x-daxis-request-id': requestId };
@@ -188,7 +278,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
       base,
       fullName,
       fixtureOracle: storage.oracle,
-      workerPath: '/assets/' + workerAsset[0],
+      workerPath,
       phases: ['approved', 'denied', 'recovery', 'before'],
       setPhase: (phase) => {
         control.phase = phase;

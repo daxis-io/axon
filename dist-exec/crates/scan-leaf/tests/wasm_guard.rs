@@ -73,7 +73,9 @@ fn every_source_file_is_guarded() {
                 walk(&entry.path(), &format!("{name}/"));
                 continue;
             }
-            if name == "native.rs" {
+            // Never built for wasm32: `native.rs` (feature `native`) and the kernel differential
+            // tests (`cfg(all(test, not(target_arch = "wasm32")))`).
+            if name == "native.rs" || name == "dv_kernel_diff.rs" {
                 continue;
             }
             assert!(

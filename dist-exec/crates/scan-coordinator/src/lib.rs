@@ -3,7 +3,8 @@
 //! partitioning or `COUNT(DISTINCT)`).
 //!
 //! The coordinator replays the log **once**, at a pinned version (or the latest version, which is
-//! then recorded), checks the reader protocol against [`SUPPORTED_READER_FEATURES`], builds a
+//! then recorded), checks the reader protocol with kernel's own read-support check and then
+//! against [`SUPPORTED_READER_FEATURES`] (shared with leaves in `axon_scan_task::delta`), builds a
 //! kernel scan with the requested projection and predicate, and turns every selected file into
 //! row-group-granular work using the file's Parquet footer. Every task of a plan, and every retry
 //! of a task, carries the same snapshot version, schemas, predicate and per-file deletion vector,
@@ -72,6 +73,7 @@ use axon_scan_task::{
     TableRefV1, TaskLimitsV1, TaskLimitsV2, ValidationError, CONTRACT_VERSION, CONTRACT_VERSION_V2,
     MAX_OUTPUT_PARTITIONS,
 };
+use delta_kernel::schema::{DataType, PrimitiveType};
 use delta_kernel::table_features::ColumnMappingMode;
 use delta_kernel::{Engine, KernelError, Predicate, Snapshot};
 use delta_kernel_default_engine::storage::store_from_url;
@@ -88,6 +90,7 @@ use crate::scan_files::{LogFile, PartitionKeys};
 use axon_scan_task::location::{LocationError, ResolvedLocation, TableRoot};
 
 pub use axon_scan_task;
+pub use axon_scan_task::delta::SUPPORTED_READER_FEATURES;
 pub use broadcast::{
     plan_equijoin, BroadcastJoinPlan, BroadcastSpec, EquiJoinPlan, JoinRoute, RouteChoice,
     RoutedPlan, BROADCAST_STAGE_ID, DEFAULT_BROADCAST_BUILD_BYTES,
@@ -103,7 +106,6 @@ pub use join::{
     DEFAULT_JOIN_OUTPUT_BYTES, DEFAULT_JOIN_OUTPUT_ROWS, DEFAULT_JOIN_PART_BYTES,
     DEFAULT_JOIN_POOL_BYTES, JOIN_STAGE_ID, LEFT_STAGE_ID, RIGHT_STAGE_ID,
 };
-pub use protocol::SUPPORTED_READER_FEATURES;
 pub use reduce::{
     PartialTask, ReducePlan, ReduceSpec, ReducerTask, DEFAULT_REDUCER_BUFFERED_BYTES,
     DEFAULT_REDUCER_PART_BYTES, FINAL_STAGE_ID, PARTIAL_STAGE_ID,
@@ -335,6 +337,7 @@ pub struct ScanCoordinator {
     store: Arc<dyn ObjectStore>,
     footer_prefetch_bytes: u64,
     footer_concurrency: usize,
+    extended_leaf_json: bool,
 }
 
 impl std::fmt::Debug for ScanCoordinator {
@@ -343,6 +346,7 @@ impl std::fmt::Debug for ScanCoordinator {
             .field("table_uri", &self.table_uri)
             .field("footer_prefetch_bytes", &self.footer_prefetch_bytes)
             .field("footer_concurrency", &self.footer_concurrency)
+            .field("extended_leaf_json", &self.extended_leaf_json)
             .finish_non_exhaustive()
     }
 }
@@ -376,6 +380,7 @@ impl ScanCoordinator {
             store,
             footer_prefetch_bytes: DEFAULT_FOOTER_PREFETCH_BYTES,
             footer_concurrency: DEFAULT_FOOTER_CONCURRENCY,
+            extended_leaf_json: false,
         }
     }
 
@@ -388,6 +393,16 @@ impl ScanCoordinator {
     /// Number of footers read concurrently (at least 1).
     pub fn with_footer_concurrency(mut self, concurrency: usize) -> Self {
         self.footer_concurrency = concurrency.max(1);
+        self
+    }
+
+    /// Enable the extended kernel JSON wire format only when every eligible leaf decodes it.
+    ///
+    /// Leave this disabled for mixed or unknown leaf versions. Existing representable requests
+    /// have the same task bytes either way. A request requiring the extension fails at planning
+    /// when disabled instead of reaching a worker that cannot decode it.
+    pub fn with_extended_leaf_json(mut self) -> Self {
+        self.extended_leaf_json = true;
         self
     }
 
@@ -409,6 +424,14 @@ impl ScanCoordinator {
         })
         .await
         .map_err(|e| PlanError::Internal(format!("snapshot resolution task failed: {e}")))??;
+
+        if !self.extended_leaf_json {
+            require_legacy_leaf_wire(
+                resolved.physical_predicate.as_ref(),
+                resolved.residual_filter.as_ref(),
+                &resolved.files,
+            )?;
+        }
 
         let projected = Arc::new(resolved.projected.clone());
         let local_root = resolved.local_root.as_deref();
@@ -520,15 +543,54 @@ struct Resolved {
     local_root: Option<std::path::PathBuf>,
 }
 
+/// Prevent a newer coordinator from sending unsupported fields or literal shapes to old leaves.
+fn require_legacy_leaf_wire(
+    physical_predicate: Option<&Value>,
+    residual_filter: Option<&Value>,
+    files: &[(LogFile, Path)],
+) -> Result<(), PlanError> {
+    use axon_scan_task::kernel_json::has_wide_bits;
+
+    let extension = if physical_predicate
+        .into_iter()
+        .chain(residual_filter)
+        .any(has_wide_bits)
+    {
+        Some("a predicate contains a wide decimal literal".to_string())
+    } else {
+        files.iter().find_map(|(file, _)| {
+            if !file.non_finite_partitions.is_empty() {
+                Some(format!("{} has non-finite partition literals", file.path))
+            } else if file.transform.as_ref().is_some_and(has_wide_bits) {
+                Some(format!(
+                    "{} has a wide decimal literal in its transform",
+                    file.path
+                ))
+            } else {
+                None
+            }
+        })
+    };
+    if let Some(reason) = extension {
+        return Err(PlanError::UnsupportedFeature {
+            feature: "extended_leaf_json".into(),
+            reason: format!("{reason}; the target leaf pool must support extended kernel JSON"),
+        });
+    }
+    Ok(())
+}
+
+/// Kernel JSON for a task field, with decimals wider than 64 bits carried as digit strings
+/// ([`axon_scan_task::kernel_json`]).
 fn to_json<T: Serialize + ?Sized>(what: &str, value: &T) -> Result<Value, PlanError> {
-    serde_json::to_value(value).map_err(|source| PlanError::Serialize {
+    axon_scan_task::kernel_json::to_value(value).map_err(|source| PlanError::Serialize {
         what: what.to_string(),
         source,
     })
 }
 
 /// Unsupported-table errors raised by the kernel itself are also feature rejections.
-fn snapshot_error(error: KernelError) -> PlanError {
+pub(crate) fn snapshot_error(error: KernelError) -> PlanError {
     match error {
         KernelError::Unsupported(reason) => PlanError::UnsupportedFeature {
             feature: "kernel".to_string(),
@@ -560,12 +622,8 @@ fn resolve(
     }
 
     let config = snapshot.table_configuration();
-    let protocol = config.protocol();
-    let listed: Option<Vec<String>> = protocol
-        .reader_features()
-        .map(|features| features.iter().map(|f| f.to_string()).collect());
-    let reader_features =
-        protocol::effective_reader_features(protocol.min_reader_version(), listed.as_deref())?;
+    // Kernel's read-support check first, then Axon's allowlist as a further restriction.
+    let reader_features = protocol::check_reader_protocol(config)?;
     let mode = config.column_mapping_mode();
     let column_mapping_mode = match mode {
         ColumnMappingMode::None => ColumnMappingModeV1::None,
@@ -596,21 +654,34 @@ fn resolve(
     let read_schema = table_schema.project(&read_columns)?;
 
     // Partition keys exactly as add.partitionValues spells them.
-    let partition_keys = PartitionKeys(
-        config
-            .metadata()
-            .partition_columns()
-            .iter()
-            .map(|logical| {
-                table_schema
-                    .field(logical)
-                    .map(|field| field.physical_name(mode).to_string())
-                    .ok_or_else(|| {
-                        PlanError::InvalidLog(format!("partition column {logical} not in schema"))
-                    })
+    let partition_fields = config
+        .metadata()
+        .partition_columns()
+        .iter()
+        .map(|logical| {
+            table_schema.field(logical).ok_or_else(|| {
+                PlanError::InvalidLog(format!("partition column {logical} not in schema"))
             })
-            .collect::<Result<_, _>>()?,
-    );
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let partition_keys = PartitionKeys {
+        keys: partition_fields
+            .iter()
+            .map(|field| field.physical_name(mode).to_string())
+            .collect(),
+        // Float and double partition columns the read schema holds: kernel's transform carries
+        // their literals, and a NaN or infinite one is lost in its JSON.
+        floats: partition_fields
+            .iter()
+            .filter(|field| read_columns.contains(&field.name()))
+            .filter_map(|field| match field.data_type() {
+                DataType::Primitive(p @ (PrimitiveType::Float | PrimitiveType::Double)) => {
+                    Some((field.physical_name(mode).to_string(), p.clone()))
+                }
+                _ => None,
+            })
+            .collect(),
+    };
 
     let scan = snapshot
         .clone()
@@ -639,7 +710,15 @@ fn resolve(
         })?;
     let mut files = files
         .into_iter()
-        .map(|file| resolve_file(table_uri, &root, alias.as_ref(), file))
+        .map(|file| {
+            resolve_file(
+                table_uri,
+                &root,
+                alias.as_ref(),
+                snapshot.table_root(),
+                file,
+            )
+        })
         .collect::<Result<Vec<_>, PlanError>>()?;
     files.sort_by(|a, b| a.0 .0.path.cmp(&b.0 .0.path));
     if let Some(pair) = files.windows(2).find(|w| w[0].0 .0.path == w[1].0 .0.path) {
@@ -653,6 +732,24 @@ fn resolve(
         .map_err(|e| PlanError::InvalidRequest(format!("table root {table_uri:?}: {e}")))?
         .map(std::path::PathBuf::from);
 
+    // Kernel's serde JSON writes NaN and infinity as null, so a predicate literal of that kind
+    // cannot reach a leaf (partition values in transforms are restored by the leaf from the raw
+    // partition values; a predicate has no such source). Refuse it here, before any footer read.
+    let residual_filter = request
+        .predicate
+        .as_ref()
+        .map(|p| to_json("residual filter", p))
+        .transpose()?;
+    if residual_filter
+        .as_ref()
+        .is_some_and(axon_scan_task::kernel_json::has_non_finite_floats)
+    {
+        return Err(PlanError::UnsupportedFeature {
+            feature: "non-finite float literal".to_string(),
+            reason: "kernel's predicate JSON cannot carry NaN or infinity".to_string(),
+        });
+    }
+
     Ok(Resolved {
         snapshot_version: snapshot.version(),
         table_root: table_uri.to_string(),
@@ -664,11 +761,7 @@ fn resolve(
             .physical_predicate()
             .map(|p| to_json("physical predicate", p.as_ref()))
             .transpose()?,
-        residual_filter: request
-            .predicate
-            .as_ref()
-            .map(|p| to_json("residual filter", p))
-            .transpose()?,
+        residual_filter,
         projected,
         files,
         local_keys,
@@ -845,11 +938,18 @@ fn parse_root(root_uri: &str) -> Result<TableRoot, PlanError> {
 /// Resolves `add.path` and its deletion vector with the shared contract rules
 /// (`axon_scan_task::location`), before any footer read, and returns the file's canonical URL
 /// (emitted as `FileTaskV1.path`) and its object-store location.
+///
+/// A deletion vector's location must also agree with kernel: the URL kernel's
+/// `DeletionVectorDescriptor::absolute_path` derives from the snapshot's table root
+/// (`kernel_root`) must resolve, under the same containment policy, to exactly the location Axon
+/// derived (its own UUID/Z85 decoding for `u`, the logged URL for `p`). Axon's policy stays on
+/// top: a location kernel accepts but Axon's contract refuses is still refused.
 #[allow(clippy::type_complexity)]
 fn resolve_file(
     root_uri: &str,
     root: &TableRoot,
     alias: Option<&RootAlias>,
+    kernel_root: &Url,
     mut file: LogFile,
 ) -> Result<((LogFile, Path), Vec<(String, String)>), PlanError> {
     let refused = |path: &str, error: LocationError| match error {
@@ -889,6 +989,34 @@ fn resolve_file(
             }
             Err(error) => return Err(refused(&dv.path_or_inline_dv, error)),
         };
+        // Kernel's path for the logged descriptor (before any rebasing), resolved the same way.
+        let kernel = file
+            .kernel_deletion_vector
+            .as_ref()
+            .ok_or_else(|| PlanError::Internal(format!("no kernel descriptor for {}", file.path)))?
+            .absolute_path(kernel_root)
+            .map_err(|e| PlanError::InvalidLog(format!("deletion vector of {}: {e}", file.path)))?;
+        let kernel_location = kernel.as_ref().map(|url| {
+            root.resolve_file(url.as_str())
+                .or_else(|error| rebased(url.as_str(), error))
+                .ok()
+                .map(|location| location.url)
+        });
+        let axon_location = location.as_ref().map(|location| location.url.clone());
+        let agrees = match (&kernel_location, &axon_location) {
+            (None, None) => true,
+            (Some(Some(kernel)), Some(axon)) => kernel == axon,
+            _ => false,
+        };
+        if !agrees {
+            return Err(PlanError::InvalidLog(format!(
+                "deletion vector {:?} of {}: kernel derives {:?}, Axon resolves {:?}",
+                dv.path_or_inline_dv,
+                file.path,
+                kernel.map(|url| url.to_string()),
+                axon_location
+            )));
+        }
         if let Some(location) = location {
             keys.push((dv.path_or_inline_dv.clone(), location.object_key));
         }
@@ -991,6 +1119,7 @@ fn build_plan(
                     partition_values: file.partition_values.clone(),
                     deletion_vector: file.deletion_vector.clone(),
                     transform: file.transform.clone(),
+                    non_finite_partitions: file.non_finite_partitions.clone(),
                     row_groups: slice
                         .row_groups
                         .iter()
@@ -1079,32 +1208,18 @@ fn build_plan(
     })
 }
 
-/// Rejects files whose footer contradicts the add action.
+/// Rejects files whose footer contradicts the add action, by the row-count rule leaves apply
+/// to the same file ([`axon_scan_task::delta::check_file_rows`]).
 fn check_footer(file: &LogFile, footer: &FooterInfo) -> Result<(), PlanError> {
-    let mismatch = |message: String| {
-        Err(PlanError::FileMismatch {
-            path: file.path.clone(),
-            message,
-        })
-    };
-    match (&file.deletion_vector, file.num_records) {
-        // Without a DV, numRecords must be exact.
-        (None, Some(n)) if n != footer.total_rows => {
-            return mismatch(format!(
-                "stats.numRecords is {n} but the footer holds {} rows",
-                footer.total_rows
-            ));
-        }
-        // A DV cannot delete more rows than the file has.
-        (Some(dv), _) if dv.cardinality < 0 || dv.cardinality as u64 > footer.total_rows => {
-            return mismatch(format!(
-                "deletion vector cardinality {} exceeds the footer's {} rows",
-                dv.cardinality, footer.total_rows
-            ));
-        }
-        _ => {}
-    }
-    Ok(())
+    axon_scan_task::delta::check_file_rows(
+        file.num_records,
+        file.deletion_vector.as_ref().map(|dv| dv.cardinality),
+        footer.total_rows,
+    )
+    .map_err(|error| PlanError::FileMismatch {
+        path: file.path.clone(),
+        message: error.to_string(),
+    })
 }
 
 /// The contract version a request needs: 2 for output partitioning or `COUNT(DISTINCT)`.
@@ -1225,4 +1340,94 @@ fn task_id(seq: usize, plan_identity: &[u8], files: &[FileTaskV1]) -> String {
         }
     }
     format!("{seq:05}-{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axon_scan_task::DeletionVectorDescriptorV1;
+
+    fn log_file(dv: DeletionVectorDescriptorV1, kernel: DeletionVectorDescriptorV1) -> LogFile {
+        LogFile {
+            path: "f.parquet".into(),
+            size: 1,
+            modification_time: 0,
+            num_records: None,
+            partition_values: Default::default(),
+            kernel_deletion_vector: Some(scan_files::kernel_descriptor("f", &kernel).unwrap()),
+            deletion_vector: Some(dv),
+            transform: None,
+            non_finite_partitions: Vec::new(),
+        }
+    }
+
+    fn uuid_dv(path: &str) -> DeletionVectorDescriptorV1 {
+        DeletionVectorDescriptorV1 {
+            storage_type: DvStorageTypeV1::Uuid,
+            path_or_inline_dv: path.into(),
+            offset: Some(1),
+            size_in_bytes: 40,
+            cardinality: 1,
+        }
+    }
+
+    #[test]
+    fn legacy_leaf_wire_admits_ordinary_payloads_only() {
+        let small = serde_json::json!({"Decimal": {"bits": 42}});
+        let wide = serde_json::json!({"Decimal": {"bits": "12345678901234567890123456789"}});
+        let file = log_file(
+            uuid_dv("vBn[lx{q8@P<9BNH/isA"),
+            uuid_dv("vBn[lx{q8@P<9BNH/isA"),
+        );
+        let mut files = [(file, Path::from("f.parquet"))];
+        assert!(require_legacy_leaf_wire(Some(&small), Some(&small), &files).is_ok());
+        for predicates in [(Some(&wide), None), (None, Some(&wide))] {
+            assert!(matches!(
+                require_legacy_leaf_wire(predicates.0, predicates.1, &files),
+                Err(PlanError::UnsupportedFeature { feature, .. }) if feature == "extended_leaf_json"
+            ));
+        }
+        files[0].0.transform = Some(wide);
+        assert!(require_legacy_leaf_wire(None, None, &files).is_err());
+        files[0].0.transform = None;
+        files[0].0.non_finite_partitions.push("part".into());
+        assert!(require_legacy_leaf_wire(None, None, &files).is_err());
+    }
+
+    /// Kernel's `absolute_path` must name the location Axon resolves for the same descriptor.
+    #[test]
+    fn deletion_vector_paths_must_agree_with_kernel() {
+        let root_uri = "s3://bucket/table/";
+        let root = TableRoot::parse(root_uri).unwrap();
+        let kernel_root = Url::parse(root_uri).unwrap();
+        let resolve = |file| resolve_file(root_uri, &root, None, &kernel_root, file);
+
+        // Agreement, with and without a random prefix.
+        for path in [
+            "vBn[lx{q8@P<9BNH/isA",
+            "abvBn[lx{q8@P<9BNH/isA",
+            "a bvBn[lx{q8@P<9BNH/isA",
+        ] {
+            let ((file, _), keys) = resolve(log_file(uuid_dv(path), uuid_dv(path))).unwrap();
+            assert_eq!(keys.len(), 2, "{path}");
+            assert!(keys[1]
+                .1
+                .ends_with("deletion_vector_61d16c75-6994-46b7-a15b-8b538852e50e.bin"));
+            assert_eq!(file.deletion_vector, Some(uuid_dv(path)));
+        }
+        // Kernel derives another object than Axon (a descriptor pair that disagrees).
+        let e = resolve(log_file(
+            uuid_dv("vBn[lx{q8@P<9BNH/isA"),
+            uuid_dv("xxvBn[lx{q8@P<9BNH/isA"),
+        ))
+        .unwrap_err();
+        assert!(
+            matches!(&e, PlanError::InvalidLog(m) if m.contains("kernel derives")),
+            "{e:?}"
+        );
+        // A `p` vector: kernel's URL and Axon's resolution of the same URL agree.
+        let mut p = uuid_dv("s3://bucket/table/dv/x.bin");
+        p.storage_type = DvStorageTypeV1::AbsolutePath;
+        assert!(resolve(log_file(p.clone(), p)).is_ok());
+    }
 }

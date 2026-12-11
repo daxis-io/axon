@@ -59,7 +59,7 @@ A `RangeReader` must return exactly the requested bytes with one ranged GET. It 
 2. Each file goes through these steps:
    - The Parquet footer is read. One speculative suffix is requested, sized to the smaller of 64 KiB, the file size, and the budget left after anything already retained (a file's inline DV payload). It is never smaller than the 8-byte trailer. If that suffix does not hold the whole footer, it is released and the exact footer is read instead; its length comes from the trailer. Only if the exact footer and what is retained cannot fit together is the result `LimitExceeded`. The page index is skipped.
    - The deletion vector is read, if the file has one. This comes after the footer, so the file's row count can bound the parse.
-   - The task's row groups are checked against the footer. Each `first_row_index` must equal the row group's real file-relative start, and its `num_rows` must match.
+   - The task's row groups are checked against the footer. Each `first_row_index` must equal the row group's real file-relative start, and its `num_rows` must match. The footer's declared row count must equal its row groups' rows (`axon_scan_task::delta::footer_rows`), and the file's `num_records` and DV `cardinality` are checked with `axon_scan_task::delta::check_file_rows`. Both are the rules the coordinator applies at planning: a present `num_records` equals the footer's rows (deleted rows included), an absent one falls back to them, and `cardinality` is at most the footer's rows (`Corrupt`).
    - Each task row group is decoded with `ParquetPushDecoder`. Only the projected root columns are read. Requested ranges are coalesced: ranges up to 32 KiB apart are merged into one GET, merged GETs are at most 8 MiB, and up to 4 run concurrently.
    - `max_buffered_bytes` is enforced before each fetch, on the transient footprint: what is already buffered, plus every byte about to be read (coalescing gaps included), plus every requested range that is only part of a fetched buffer. Such a range is copied out, so no slice keeps a coalesced allocation alive once the fetch returns. That footprint is what `peak_buffered_bytes` reports. The limit is checked again on `buffered_bytes()` after each push.
    - The deadline is checked before the DV read, before the footer read, before each row group, before each fetch and after each batch.
@@ -166,7 +166,9 @@ The kernel emits a top-level `Expression::StructPatch` over the physical schema.
 - top-level physical column references
 - nested `Struct` without a nullability predicate
 
-Anything else is `UnsupportedFeature`.
+Anything else is `UnsupportedFeature`. A struct-patch entry that is not `optional` must name a physical column, whatever other entries match (`InvalidTask`); an optional entry for an absent column is ignored, as kernel's contract for `ExpressionFieldPatch::optional` states.
+
+Transforms are decoded with `axon_scan_task::kernel_json`, which accepts a decimal literal's `bits` as a string of digits when it does not fit 64 bits. Kernel's JSON writes a NaN or infinite `float`/`double` literal as `null`, and the coordinator lists those partition columns in `FileTaskV1::non_finite_partitions`. Provenance is never taken from JSON content: the leaf walks the positions the transform actually emits for the file's physical schema (a field patch for a column the file lacks emits nothing), and every lost literal there must belong to a listed column of its type, which is restored from **its own** raw partition value (kernel parsed the literal with the same `parse_scalar`); every listed column must be restored exactly once. Anything else is `InvalidTask`: an unlisted or nested loss, a listed column that loses nothing, a raw value that does not parse or is not NaN or ±infinity, or a null literal of a non-primitive type (such as a forged marker).
 
 With no transform, logical columns are matched to physical columns by physical name. A logical column missing from the physical schema is parsed from `partition_values` using the kernel's `PrimitiveType::parse_scalar`. An empty string becomes `""` or `b""` for string and binary columns, and null otherwise.
 
@@ -206,7 +208,7 @@ Arrow types:
 | arrays | `List<element>` |
 | maps | `Map<key_value{key, value}>` |
 
-Supported reader features: `deletionVectors`, `columnMapping`, `timestampNtz`, `v2Checkpoint`, `vacuumProtocolCheck`. Any other is `UnsupportedFeature`, including `typeWidening` and `typeWidening-preview`, as on the coordinator.
+Supported reader features: `deletionVectors`, `columnMapping`, `timestampNtz`, `v2Checkpoint`, `vacuumProtocolCheck`. The list is `axon_scan_task::delta::SUPPORTED_READER_FEATURES`, the one the coordinator plans with. Any other is `UnsupportedFeature`, including `typeWidening` and `typeWidening-preview`. (Kernel's own read-support check needs the snapshot's protocol and metadata, which a leaf never receives; the coordinator runs it before planning.)
 
 ## Residual filter
 
@@ -416,6 +418,8 @@ The cases cover:
 - row-group splits, whose union must equal the single-task result
 - every limit, the deadline and overflow
 - fail-closed rejections
+
+Differential tests make kernel the oracle for Axon's own Delta code. `src/dv_kernel_diff.rs` (native only) decodes DVs written by kernel's `StreamingDeletionVectorWriter` and compares every position with `DeletionVectorDescriptor::row_indexes`. The `kernel_diff_*` tests in `dist-harness` run coordinator plans through this leaf and compare against kernel's selection vectors and `Scan::execute` rows. See "Delta semantics: what kernel owns vs what Axon owns and why" in the workspace README.
 
 Fixture provenance is listed in `tests/data/README.md`.
 

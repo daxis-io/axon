@@ -1,0 +1,40 @@
+# Configured prefix, decoded STOP key, canonical status root (tab-separated). One column = refused.
+r2://exports/	_ops/stop.json	r2://exports/
+r2://a-9/	_ops/stop.json	r2://a-9/
+s3://a9-b.v2/bench/	bench/_ops/stop.json	s3://a9-b.v2/bench/
+r2://exports/a%20b/caf%c3%a9/	a b/café/_ops/stop.json	r2://exports/a%20b/caf%C3%A9/
+r2://exports/café/%41/	café/A/_ops/stop.json	r2://exports/caf%C3%A9/A/
+s3://exports/x%3a%40%24%26%2B%2c%3b%3d/	x:@$&+,;=/_ops/stop.json	s3://exports/x:@$&+,;=/
+s3://exports/x%21%27%28%29%2a%5f%7e%2d%2e/	x!'()*_~-./_ops/stop.json	s3://exports/x!'()*_~-./
+s3://exports/a%252fb/	a%2fb/_ops/stop.json	s3://exports/a%252fb/
+r2://exports/raw%/
+r2://exports/%a/
+r2://exports/%zz/
+r2://exports/%FF/
+r2://exports/%ED%A0%80/
+r2://exports/a%2Fb/
+r2://exports/%5c/
+r2://exports/%3f/
+r2://exports/%23/
+r2://exports/%00/
+r2://exports/%2e%2E/
+r2://exports
+r2://exports/bench
+r2://exports//
+r2://exports/a//
+R2://exports/bench/
+s3:///bench/
+r2://Exports/bench/
+r2://-exports/bench/
+r2://.exports/bench/
+r2://ex_ports/bench/
+s3://user@exports/bench/
+s3://exports:443/bench/
+s3://ex%70orts/bench/
+r2://ex ports/bench/
+r2://ab/
+r2://exports-/
+s3://exports./
+s3://ex..ports/
+r2://ex.ports/
+s3://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/

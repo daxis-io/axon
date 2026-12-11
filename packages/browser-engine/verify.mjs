@@ -78,6 +78,7 @@ run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', '--no-save
 const installed = join(work, 'node_modules/@axon/browser-engine');
 assert.equal(realpathSync(installed), installed, 'tarball install must not be linked');
 const manifest = JSON.parse(readFileSync(join(installed, 'asset-manifest.json')));
+const packageManifest = JSON.parse(readFileSync(join(installed, 'package.json')));
 assert.equal(manifest.schema, 'axon.browser-engine-assets.v1');
 assert.deepEqual(Object.keys(manifest.assets).sort(), ['child', 'coordinator', 'glue', 'wasm']);
 const payload = [
@@ -96,11 +97,14 @@ for (const { path, sha256: digest } of Object.values(manifest.assets)) {
   payload.push(path);
 }
 if (process.env.AXON_CI_BUILD_COMMIT) {
+  assert.equal(packageManifest.private, true, 'CI build must not be publishable');
   assert.equal(manifest.source.ciBuild.source_commit, process.env.AXON_CI_BUILD_COMMIT);
   assert.equal(manifest.source.commit, process.env.AXON_CI_BUILD_COMMIT);
   assert.equal(manifest.source.ciBuild.source_dirty, false);
   assert.equal(manifest.assets.wasm.sha256, manifest.assets.wasm.buildSha256);
 } else {
+  assert.equal(packageManifest.private, undefined, 'qualified preview must be publishable');
+  assert.equal(packageManifest.publishConfig?.access, 'public');
   assert.equal(manifest.assets.wasm.sha256, manifest.source.qualification.attestation.wasm_sha256);
 }
 const files = execFileSync('tar', ['-tzf', join(work, 'engine.tgz')])

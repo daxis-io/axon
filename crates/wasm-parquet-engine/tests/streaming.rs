@@ -184,7 +184,7 @@ async fn row_group_stats_pruning_skips_ranges_after_footer_read() {
         &HttpRangeReader::new(),
         &ScanTarget {
             object_source: ObjectSource::new(server.url()),
-            object_etag: None,
+            object_etag: Some("\"fixture\"".to_string()),
             path: "part-000.parquet".to_string(),
             size_bytes: object_size,
             partition_values: BTreeMap::new(),
@@ -632,6 +632,7 @@ fn write_response(stream: &mut std::net::TcpStream, response: TestResponse) {
         response.status_line
     )
     .expect("status line should write");
+    write!(stream, "ETag: \"fixture\"\r\n").expect("ETag should write");
     for (header, value) in response.headers {
         write!(stream, "{header}: {value}\r\n").expect("header should write");
     }

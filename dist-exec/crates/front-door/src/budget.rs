@@ -12,12 +12,14 @@
 //! (`crates/front-door/config/pricing.json`); the estimate model's throughput constants live in
 //! the same file. The scorecard prices measured usage with the same file.
 use std::sync::Arc;
+use std::time::Duration;
 
-use axon_object_commit::{CommitStore, ETag, PutIfAbsent, PutIfMatch};
+use axon_object_commit::{Clock, CommitStore, ETag, PutIfAbsent, PutIfMatch};
 use axon_scan_task::v3::OutputRootV3;
 use bytes::Bytes;
 
 use serde::{Deserialize, Serialize};
+use tokio::time::{sleep_until, Instant};
 
 /// Rates (USD) and the estimate model's throughput inputs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -548,7 +550,7 @@ pub struct LedgerStateV1 {
     pub executions: u64,
     /// Reservations whose execution has not started yet, by operation id: a refund releases only
     /// an entry that is here (so it applies at most once), a reservation whose id is here is
-    /// already applied, and settling (the execution started) removes the entry and keeps the
+    /// already applied, and consuming a reservation to start removes the entry and keeps the
     /// spend.
     #[serde(default)]
     pub open: std::collections::BTreeMap<String, OpenReservationV1>,
@@ -562,8 +564,7 @@ pub struct OpenReservationV1 {
     pub scan_bytes: u64,
 }
 
-/// A reservation against the ledger: refunded if the execution never starts, settled (its spend
-/// kept) once it does.
+/// A reservation against the ledger: refunded while open, consumed (its spend kept) to start.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reservation {
     /// The operation id recorded in the ledger (unique per reservation).
@@ -573,10 +574,21 @@ pub struct Reservation {
     pub scan_bytes: u64,
 }
 
+impl Reservation {
+    fn is_open_in(&self, state: &LedgerStateV1) -> bool {
+        self.window_start_ms == state.window_start_ms
+            && state
+                .open
+                .get(&self.op_id)
+                .is_some_and(|open| open.usd == self.usd && open.scan_bytes == self.scan_bytes)
+    }
+}
+
 /// The ledger record's path below the authorized root (a reserved `_ops` segment: in the
 /// control bucket when control records are split from data).
 pub const LEDGER_RECORD: &str = "_ops/ledger.json";
 const MAX_LEDGER_BYTES: u64 = 256 << 10;
+const LEDGER_CAS_ROUNDS: usize = 32;
 /// At most this many reservations may be open (unsettled) at once; beyond it, refused.
 pub const MAX_OPEN_RESERVATIONS: usize = 1024;
 
@@ -597,17 +609,34 @@ pub enum LedgerError {
     Unavailable(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StartError {
+    Deadline,
+    Window,
+    Unavailable(String),
+    Ambiguous(String),
+}
+
+async fn start_io<T>(until: Instant, io: impl std::future::Future<Output = T>) -> Option<T> {
+    if Instant::now() >= until {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        _ = sleep_until(until) => None,
+        result = io => (Instant::now() < until).then_some(result),
+    }
+}
+
 /// The global caps' ledger, **durable**: one record (`<authorized root>_ops/ledger.json`)
 /// updated by compare-and-swap like the commit protocol's records, so a restarted coordinator
 /// (or a second one) continues the same window instead of resetting the budget. Reservations
-/// are the worst-case estimate; an execution that never started is refunded, one that ran keeps
-/// its reservation (spent, conservatively). An unreadable or invalid record fails closed.
+/// are the worst-case estimate. The charge stays once its reservation is consumed, even if the
+/// acknowledgement was lost and the execution never starts. An invalid record fails closed.
 ///
-/// Every reservation carries an operation id recorded in the record, so each change applies at
-/// most once: the compare-and-swap is retried only on a confirmed precondition conflict or an
-/// ambiguous write (re-read, and re-applying an already applied operation changes nothing), and
-/// any other write failure is returned. A refund whose acknowledgement was lost can therefore
-/// never release another execution's spend.
+/// Reserve and refund retry confirmed conflicts and ambiguous writes by re-reading the operation
+/// id. A refund whose acknowledgement was lost cannot release another execution's spend. Start
+/// consumption requires positive acknowledgement and retries only confirmed conflicts.
 pub struct Ledger {
     caps: GlobalCapsV1,
     store: Arc<dyn CommitStore>,
@@ -671,12 +700,12 @@ impl Ledger {
         now_ms: u64,
         change: impl Fn(&mut LedgerStateV1) -> Result<R, BudgetRefusalV1>,
     ) -> Result<R, LedgerError> {
-        for _ in 0..32 {
+        for _ in 0..LEDGER_CAS_ROUNDS {
             let (etag, state) = self.read().await.map_err(LedgerError::Unavailable)?;
-            let before = state.clone();
             let mut next = self.rolled(state, now_ms);
+            let before = next.clone();
             let out = change(&mut next).map_err(LedgerError::Refused)?;
-            if etag.is_some() && next == before {
+            if next == before {
                 return Ok(out);
             }
             let body = Bytes::from(
@@ -784,13 +813,14 @@ impl Ledger {
     }
 
     /// Refunds a reservation whose execution never started (refused at admission): releases its
-    /// open entry, at most once. A refund of an id no longer open (already refunded or settled,
+    /// open entry, at most once. A refund of an id no longer open (already refunded or consumed,
     /// or from an older window) changes nothing.
     pub async fn refund(&self, reservation: &Reservation, now_ms: u64) -> Result<(), LedgerError> {
         self.update(now_ms, |state| {
-            if let Some(open) = state.open.remove(&reservation.op_id) {
-                state.usd = (state.usd - open.usd).max(0.0);
-                state.scan_bytes = state.scan_bytes.saturating_sub(open.scan_bytes);
+            if reservation.is_open_in(state) {
+                state.open.remove(&reservation.op_id);
+                state.usd = (state.usd - reservation.usd).max(0.0);
+                state.scan_bytes = state.scan_bytes.saturating_sub(reservation.scan_bytes);
                 state.executions = state.executions.saturating_sub(1);
             }
             Ok(())
@@ -798,20 +828,92 @@ impl Ledger {
         .await
     }
 
-    /// Settles a reservation whose execution started: its spend stays, its open entry goes (a
-    /// later refund of it changes nothing).
-    pub async fn settle(&self, reservation: &Reservation, now_ms: u64) -> Result<(), LedgerError> {
-        self.update(now_ms, |state| {
+    /// Consumes the exact open reservation before handoff. Only the open entry is removed.
+    pub(crate) async fn consume_start(
+        &self,
+        reservation: &Reservation,
+        start_before_ms: u64,
+        start_before: Instant,
+        clock: &dyn Clock,
+    ) -> Result<(), StartError> {
+        let window_end_ms = reservation
+            .window_start_ms
+            .saturating_add(self.caps.window_ms);
+        let wall_cutoff_ms = start_before_ms.min(window_end_ms);
+        let mut cutoff = (start_before, StartError::Deadline);
+        let mut check_time = || {
+            let instant = Instant::now();
+            let now = clock.now_ms();
+            if now >= start_before_ms {
+                return Err(StartError::Deadline);
+            }
+            if now < reservation.window_start_ms || now >= window_end_ms {
+                return Err(StartError::Window);
+            }
+            // Wall-clock readings can shorten the monotonic budget, but cannot give it back.
+            if let Some(at) = instant.checked_add(Duration::from_millis(wall_cutoff_ms - now)) {
+                if at < cutoff.0 {
+                    let reason = if start_before_ms <= window_end_ms {
+                        StartError::Deadline
+                    } else {
+                        StartError::Window
+                    };
+                    cutoff = (at, reason);
+                }
+            }
+            if instant >= cutoff.0 {
+                return Err(cutoff.1.clone());
+            }
+            Ok(cutoff.clone())
+        };
+        for _ in 0..LEDGER_CAS_ROUNDS {
+            let (until, reason) = check_time()?;
+            let read = start_io(until, self.read()).await.ok_or(reason)?;
+            check_time()?;
+            let (etag, mut state) = read.map_err(StartError::Unavailable)?;
+            let Some(etag) = etag.filter(|_| reservation.is_open_in(&state)) else {
+                return Err(StartError::Unavailable(
+                    "the spend reservation is not open in the current ledger window".into(),
+                ));
+            };
             state.open.remove(&reservation.op_id);
-            Ok(())
-        })
-        .await
+            let body = Bytes::from(
+                serde_json::to_vec(&state).map_err(|e| StartError::Unavailable(e.to_string()))?,
+            );
+            let (until, _) = check_time()?;
+            let written = start_io(until, async {
+                self.store.put_if_match(&self.key, body, &etag).await
+            })
+            .await
+            .ok_or_else(|| StartError::Ambiguous("the ledger start write timed out".into()))?;
+            if let Err(e) = &written {
+                if e.is_ambiguous() {
+                    return Err(StartError::Ambiguous(format!(
+                        "consuming the reservation: {e}"
+                    )));
+                }
+            }
+            check_time()?;
+            match written {
+                Ok(PutIfMatch::Updated(_)) => return Ok(()),
+                Ok(PutIfMatch::PreconditionFailed) => continue,
+                Err(e) => {
+                    return Err(StartError::Unavailable(format!(
+                        "consuming the reservation: {e}"
+                    )))
+                }
+            }
+        }
+        Err(StartError::Unavailable(
+            "the ledger record kept changing concurrently".into(),
+        ))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axon_object_commit::{Fault, FaultRule, FaultyStore, ManualClock, Op};
 
     pub(crate) fn pricing() -> PricingV1 {
         PricingV1::from_json(include_str!("../config/pricing.json")).unwrap()
@@ -993,6 +1095,179 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn consume_start_does_not_poll_the_store_after_its_monotonic_deadline() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let store = Arc::new(FaultyStore::new(memory()));
+        let ledger = ledger(
+            GlobalCapsV1 {
+                window_ms: 1_000,
+                max_usd: 1e9,
+                max_scan_bytes: u64::MAX,
+                max_executions: 2,
+            },
+            store.clone(),
+        );
+        let mine = ledger.reserve("mine", &e, 10).await.unwrap();
+        let ops = store.log();
+        assert_eq!(
+            ledger
+                .consume_start(&mine, 1_000, Instant::now(), &ManualClock::new(11))
+                .await,
+            Err(StartError::Deadline)
+        );
+        assert_eq!(store.log(), ops);
+    }
+
+    #[tokio::test]
+    async fn consume_start_rechecks_time_on_conflict_and_charges_exactly_once() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let caps = GlobalCapsV1 {
+            window_ms: 100_000,
+            max_usd: 1e9,
+            max_scan_bytes: u64::MAX,
+            max_executions: 2,
+        };
+        for (after_conflict, start_before) in [(12, 5_000), (5_000, 5_000), (100_010, 200_000)] {
+            let inner = memory();
+            let racing = ledger(caps.clone(), inner.clone());
+            let store = Arc::new(FaultyStore::new(inner).with_rule(FaultRule::new(
+                Op::PutIfMatch,
+                LEDGER_RECORD,
+                Fault::Delay(1),
+            )));
+            let ledger = ledger(caps.clone(), store.clone());
+            let mine = ledger.reserve("mine", &e, 10).await.unwrap();
+            let clock = ManualClock::new(11);
+            let monotonic = Instant::now() + Duration::from_secs(10);
+            let (started, other) = futures::join!(
+                ledger.consume_start(&mine, start_before, monotonic, &clock),
+                async {
+                    let other = racing.reserve("other", &e, 11).await.unwrap();
+                    clock.set(after_conflict);
+                    other
+                },
+            );
+            let expected_writes = match after_conflict {
+                12 => {
+                    assert_eq!(started, Ok(()));
+                    assert!(matches!(
+                        ledger
+                            .consume_start(&mine, start_before, monotonic, &clock)
+                            .await,
+                        Err(StartError::Unavailable(_))
+                    ));
+                    ledger.refund(&mine, 12).await.unwrap();
+                    2
+                }
+                5_000 => {
+                    assert_eq!(started, Err(StartError::Deadline));
+                    1
+                }
+                _ => {
+                    assert_eq!(started, Err(StartError::Window));
+                    1
+                }
+            };
+            assert_eq!(
+                store
+                    .log()
+                    .iter()
+                    .filter(|r| r.op == Op::PutIfMatch)
+                    .count(),
+                expected_writes
+            );
+            let state = ledger.state(12).await.unwrap();
+            assert_eq!(state.executions, 2);
+            assert_eq!(state.usd, 2.0 * e.worst_case_usd);
+            assert_eq!(state.scan_bytes, 2 * e.scan_bytes);
+            assert!(other.is_open_in(&state));
+            assert_eq!(mine.is_open_in(&state), expected_writes == 1);
+            assert!(matches!(
+                ledger.reserve("too-many", &e, 13).await,
+                Err(LedgerError::Refused(r)) if r.dimension == "global_executions"
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn consume_start_rejects_a_late_ack_even_when_the_write_committed() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let caps = GlobalCapsV1 {
+            window_ms: 100_000,
+            max_usd: 1e9,
+            max_scan_bytes: u64::MAX,
+            max_executions: 2,
+        };
+        for (ack_at, start_before) in [(5_000, 5_000), (100_010, 200_000)] {
+            let clock = Arc::new(ManualClock::new(11));
+            let store = FaultyStore::new(memory()).with_injector(Box::new({
+                let clock = clock.clone();
+                move |op, _| {
+                    if op == Op::PutIfMatch {
+                        clock.set(ack_at);
+                    }
+                    None
+                }
+            }));
+            let ledger = ledger(caps.clone(), Arc::new(store));
+            let mine = ledger.reserve("mine", &e, 10).await.unwrap();
+            let start = ledger
+                .consume_start(
+                    &mine,
+                    start_before,
+                    Instant::now() + Duration::from_secs(10),
+                    clock.as_ref(),
+                )
+                .await;
+            if ack_at == start_before {
+                assert_eq!(start, Err(StartError::Deadline));
+            } else {
+                assert_eq!(start, Err(StartError::Window));
+            }
+            ledger.refund(&mine, ack_at).await.unwrap();
+            let state = ledger.state(12).await.unwrap();
+            assert_eq!(state.executions, 1);
+            assert!(state.open.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_or_non_matching_reservations_cannot_consume_or_refund_a_charge() {
+        let e = estimate(&shape(), &pricing(), 0, 60.0);
+        let ledger = ledger(
+            GlobalCapsV1 {
+                window_ms: 1_000,
+                max_usd: 1e9,
+                max_scan_bytes: u64::MAX,
+                max_executions: 2,
+            },
+            memory(),
+        );
+        let stale = ledger.reserve("same-id", &e, 10).await.unwrap();
+        let fresh = ledger.reserve("same-id", &e, 1_010).await.unwrap();
+        let wrong_amount = Reservation {
+            scan_bytes: fresh.scan_bytes + 1,
+            ..fresh.clone()
+        };
+        let before = ledger.state(1_010).await.unwrap();
+        for reservation in [&stale, &wrong_amount] {
+            assert!(matches!(
+                ledger
+                    .consume_start(
+                        reservation,
+                        2_000,
+                        Instant::now() + Duration::from_secs(1),
+                        &ManualClock::new(1_010),
+                    )
+                    .await,
+                Err(StartError::Window | StartError::Unavailable(_))
+            ));
+            ledger.refund(reservation, 1_010).await.unwrap();
+            assert_eq!(ledger.state(1_010).await.unwrap(), before);
+        }
+    }
+
+    #[tokio::test]
     async fn a_restart_continues_the_durable_window_and_a_bad_record_fails_closed() {
         let e = estimate(&shape(), &pricing(), 0, 60.0);
         let caps = GlobalCapsV1 {
@@ -1132,14 +1407,21 @@ mod tests {
         ours.reserve("again", &e, 13).await.unwrap();
         let state = ours.state(20).await.unwrap();
         assert_eq!(state.executions, 2, "{state:?}");
-        // Settling keeps the spend and closes the entry; a refund after it changes nothing.
+        // Consuming keeps the spend and closes the entry; a refund after it changes nothing.
         let again = Reservation {
             op_id: "again".into(),
             window_start_ms: state.window_start_ms,
             usd: e.worst_case_usd,
             scan_bytes: e.scan_bytes,
         };
-        ours.settle(&again, 14).await.unwrap();
+        ours.consume_start(
+            &again,
+            1_000,
+            Instant::now() + Duration::from_secs(1),
+            &ManualClock::new(14),
+        )
+        .await
+        .unwrap();
         ours.refund(&again, 15).await.unwrap();
         let state = ours.state(20).await.unwrap();
         assert_eq!(state.executions, 2);

@@ -11,14 +11,42 @@ import {
   targetOrigin,
 } from './hosted-origin.mjs';
 
-import { BUILD_SOURCE, MANIFEST_SHA256 } from './build-pin.mjs';
+import { BROKER_COMMIT, BUILD_SOURCE, MANIFEST_SHA256, combined } from './build-pin.mjs';
+import { verifyRenewal } from './staging-evidence.mjs';
 
 const staging = 'https://axon-private-editor-staging-abcdef123-daxis-tech.vercel.app';
 const other = 'https://another-preview.example';
 const loopback = 'https://private-editor.test:4242';
 const fullName = 'axon_staging.analytics.orders';
-function verifiedReceipt(origin) {
-  const stagingCommit = 'a'.repeat(40);
+
+test('approval must repeat the rejected half-open range rather than an earlier success', () => {
+  const path = 'orders.parquet';
+  const rejected = {
+    action: 'range',
+    generation: 1,
+    status: 403,
+    code: 'grant_expired',
+    path,
+    start: 16,
+    end: 32,
+  };
+  const prefix = [
+    { action: 'plan', generation: 1, status: 200 },
+    { action: 'range', generation: 1, status: 206, path, start: 0, end: 16 },
+    rejected,
+    { action: 'plan', generation: 2, status: 200 },
+  ];
+  const retry = { action: 'range', generation: 2, status: 206, path, start: 16, end: 32 };
+  verifyRenewal([...prefix, retry], 'approved');
+  for (const wrong of [{ start: 0, end: 16 }, { end: 31 }, { path: 'other.parquet' }]) {
+    assert.throws(
+      () => verifyRenewal([...prefix, { ...retry, ...wrong }], 'approved'),
+      /same rejected expired range/,
+    );
+  }
+});
+
+function verifiedReceipt(origin, stagingCommit = BROKER_COMMIT ?? 'a'.repeat(40)) {
   const id = 'dpl_Example';
   const provider = {
     deploymentId: id,
@@ -126,6 +154,19 @@ test('the operator pin binds the exact verified preview, table, and test authori
     assert.throws(() => qualificationTarget(targetOrigin(origin), bind(verifiedReceipt(origin))));
 });
 
+test(
+  'the CI staging pin rejects a separately verified but different broker',
+  {
+    skip: !BROKER_COMMIT,
+  },
+  () => {
+    assert.throws(
+      () => qualificationTarget(staging, bind(verifiedReceipt(staging, 'b'.repeat(40)))),
+      /reviewed broker pin/,
+    );
+  },
+);
+
 test('even a pinned receipt needs completed comparisons and matching provider identity', () => {
   for (const change of [
     (r) => delete r.status,
@@ -157,10 +198,21 @@ test('staging cookies belong to the verified deployment', (t) => {
 });
 
 test('normal hosted qualification rejects mock_broker even on the staging deployment', () => {
+  assert.deepEqual(qualificationTarget(targetOrigin(loopback)), {
+    mode: 'loopback-runner-validation',
+    authorities: ['unity_catalog', 'delta_sharing', 'mock_broker'],
+  });
+  if (combined) {
+    for (const origin of [staging, other])
+      assert.throws(
+        () => qualificationTarget(targetOrigin(origin)),
+        /requires the verified staging/,
+      );
+    return;
+  }
   for (const origin of [staging, other])
     assert.deepEqual(qualificationTarget(targetOrigin(origin)), {
       mode: 'hosted-origin',
       authorities: ['unity_catalog', 'delta_sharing'],
     });
-  assert.equal(qualificationTarget(targetOrigin(loopback)).mode, 'loopback-runner-validation');
 });

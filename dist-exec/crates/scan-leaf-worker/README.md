@@ -12,20 +12,33 @@ The gate relies on worker-build's default panic recovery to replace a trapped WA
 
 `POST /v3/tasks` (contract version 3, internal) runs one `ScanToObjects` task with a Parquet export sink, an aggregate-state exchange sink (stage 1 of remote partitioned reducers) or a row exchange sink (the hash exchange of a distributed join: `axon-row-exchange-v1` Arrow IPC parts). A `RunPartition` task (a `FinalAggregate` reducer, a `HashJoin`, a `HashJoinProbeSplit` or a `BroadcastJoin`) needs native placement and is answered with a typed `UnsupportedFeature` result; the Worker never links DataFusion. A broadcast exchange sink (a broadcast join's build) runs like a row exchange. A row (or broadcast) exchange task is never clamped to the Worker's share (its parts depend only on the task): one over it is refused with a typed `LimitExceeded`. Secret, admission, body limit, lease and buffer clamping are those of `/scan`. Version 1 and 2 bodies are `unsupported_contract_version` there, and version 3 bodies stay `unsupported_contract_version` on `/scan`.
 
-**STOP and metrics (Milestone 3 PR 7).** With `OUTPUT_URI_PREFIX` set, the Worker reads the STOP record `<OUTPUT_URI_PREFIX>_ops/stop.json` after credentials and configuration and before admission, through the `CONTROL` binding when one is bound (control records apart from data) and otherwise through `OUTPUT`: `503 stopped` while it exists, `503 stop_unknown` when it cannot be read (both `Retry-After: 5`). A configuration that should hold the record but cannot read it fails closed (`503 stop_unknown`): an unusable `OUTPUT_URI_PREFIX`, or no output at all without `SCAN_ONLY = "1"`; an output prefix without its own `OUTPUT` binding (a `CONTROL` binding never stands in) is `503 output_not_configured`, on `/scan` and `/v3/tasks` alike, before admission. STOP is read again once a task is admitted, and **every write a task makes** (parts, pages, receipt) reads it first (`axon_object_commit::StopFencedStore`): none once STOP is set. A scan-only leaf sets `SCAN_ONLY = "1"` explicitly (no output, no record; `wrangler.toml` and the smoke configurations do). Every table GET is counted, a failed one included. `GET /v1/metrics` (the shared secret) reports this isolate's admissions, refusals and R2 operation counts (TABLES ranged GETs; OUTPUT/CONTROL operations through a counting store) and its WASM memory. `wrangler.hosted.toml` is the hosted shape (placeholders only, never deployed here).
+**STOP.** The hosted Worker checks `STOP_STATUS`, a same-account Service binding targeting only
+the front door's named `StopStatus` entrypoint. That entrypoint checks one fixed key derived from
+the front door's configured `OUTPUT_URI_PREFIX`. Both sides decode path segments once and require a trailing slash. The
+bucket token is 3–63 lowercase ASCII letters, digits or hyphens, beginning and ending with a
+letter or digit. The S3 URI form also permits nonadjacent periods. The scan Worker sends no key
+and accepts only a timely status that names its own canonical configured root. Missing or revoked access, timeouts,
+invalid status, or a mismatched root fail closed (`503 stop_unknown` at admission). Confirmed
+presence gives `503 stopped`; both refusals set `Retry-After: 5`. The check runs before admission,
+again after acquiring a slot, and afresh before each task write (parts, pages, receipt). There is
+no hosted `CONTROL` binding, `OUTPUT` fallback or cached running decision. Writes already
+dispatched may still land; a status check does not prove provider quiescence.
+
+**Local compatibility and metrics.** Only the `local-stop` build used for loopback Wrangler tests
+allows a direct STOP read through local `CONTROL` (or local `OUTPUT` when unsplit) or an explicit
+no-output `SCAN_ONLY = "1"`. Do not use this build for hosting. `GET /v1/metrics` (shared secret)
+reports isolate admissions, refusals, table ranged GETs, data-store operations, and WASM memory.
+The hosted front door's STOP reads are not counted as the scan Worker's R2 operations.
 
 Configure the output separately:
 - `OUTPUT_URI_PREFIX`: an `s3://` or `r2://` bucket prefix with the same syntax rules as `TABLE_URI_PREFIX`. It may not share objects with `TABLE_URI_PREFIX`: `s3://` and `r2://` with the same bucket are one store, and decoded segments are compared.
 - an R2 binding `OUTPUT` for that bucket. Object keys are the once-decoded paths below the bucket.
 
-Errors are checked in this order, the same as the native executor's:
-1. credentials;
-2. configuration;
-3. admission;
-4. body;
-5. JSON and contract version;
-6. identity (`invalid_task_identity`);
-7. the output: 503 `output_not_configured` without `OUTPUT_URI_PREFIX` or the binding, 503 `invalid_output_config` for an unusable prefix.
+After credentials and configuration, the Worker checks STOP, admits the task, checks STOP
+again, then reads and validates the body, version and task identity. Both task routes refuse an
+unusable configured root (`503 stop_unknown`) or a configured root without its own `OUTPUT`
+binding (`503 output_not_configured`) before admission. The local scan-only build refuses valid
+version 3 tasks (`503 output_not_configured`) because it has no output.
 
 Every sink root must lie inside `OUTPUT_URI_PREFIX`, with no `_`-prefixed (reserved) segment below it; otherwise the result is `InvalidTask` and nothing is written. `R2CommitStore`:
 - maps create-only writes to `put(…, { onlyIf: { etagDoesNotMatch: "*" } })` and compare-and-swap to `onlyIf: { etagMatches }`;

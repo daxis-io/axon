@@ -13,6 +13,33 @@ const here = dirname(fileURLToPath(import.meta.url));
 const script = join(here, "baseline-runbook.sh");
 const INSTANCE = "i-0123456789abcdef0";
 const ACCOUNT = "123456789012";
+const FIXTURE_SHA = "a".repeat(64);
+const REVISION = "b".repeat(40);
+const BINARY_SHA = "e".repeat(64);
+const ATTEMPTS_HASH = "c".repeat(64);
+const BUCKET = "axon-dist-bench-fixtures";
+const PINS = { fact: 1, dim: 0 };
+
+function summary(status, levels = [1, 8], tier = "tiny/") {
+  const widths = { W1: 3, W2: 10, W3: 3, W4: 4, J: 6, B: 4, S: 4, O: 3, K: 3, R: 4 };
+  const workloads = Object.entries(widths).map(([workload, width]) => ({
+    workload, sql_sha256: "d".repeat(64),
+    digest: { rows: 3, types: Array(width).fill(workload === "W2" ? 'Timestamp(µs, "UTC")' : "Int64"),
+      value: ["O", "K"].includes(workload) ? "sequence:" + "5".repeat(64) : "multiset:" + "5".repeat(48) },
+    attempted: 2 * levels.reduce((n, c) => n + c, 0), complete: true,
+  }));
+  if (status === "failed") workloads.splice(1, 9, {
+    ...workloads[1], attempted: levels[0], complete: false, digest: null,
+  });
+  return {
+    schema: "axon-native-baseline-summary-v1", source: { revision: REVISION, tracked_tree: "clean", binary_sha256: BINARY_SHA },
+    fixture_sha256: FIXTURE_SHA, fixture_prefix: tier, status, attempt_count: workloads.reduce((n, w) => n + w.attempted, 0),
+    attempts_sha256: ATTEMPTS_HASH, attempts_path: "/var/tmp/axon-native-baseline.A1b2C3d4/attempts.json",
+    concurrency: levels, warm_reps: 1, deadline_ms: 600000,
+    pins: Object.entries(PINS).map(([name, version]) => [name, `s3://${BUCKET}/${tier}${name}/`, version]),
+    workloads,
+  };
+}
 
 // The stub: logs each call's arguments, answers by subcommand; behaviour via STUB_* variables.
 //   STUB_START=lost   start-instances starts the instance, then the CLI fails (lost response)
@@ -49,18 +76,21 @@ case "$args" in
       if [[ "$args" == *StateTransitionReason* ]]; then
         when="2020-01-01 00:00:00"
         [[ -f "$STUB_LOG.stopped" ]] && when=$(cat "$STUB_LOG.stopped")
-        [[ -n "\${STUB_RECENT_STALE:-}" ]] && when=$(python3 -c 'import datetime; print((datetime.datetime.now(datetime.timezone.utc)-datetime.timedelta(seconds=10)).strftime("%Y-%m-%d %H:%M:%S"))')
+        [[ -n "\${STUB_RECENT_STALE:-}" && -f "$STUB_LOG.recent-stale" ]] && when=$(cat "$STUB_LOG.recent-stale")
         [[ -n "\${STUB_STALE:-}" || -n "\${STUB_DESCRIBE:-}" ]] && when="2020-01-01 00:00:00"
         printf '%s\tUser initiated (%s GMT)\n' "$state" "$when"
       else echo "$state"; fi
     fi ;;
   *start-instances*)
+    if [[ -n "\${STUB_RECENT_STALE:-}" ]]; then
+      python3 -c 'import datetime,sys; print(datetime.datetime.fromtimestamp(int(sys.argv[1])-10, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))' "$STUB_EPOCH" > "$STUB_LOG.recent-stale"
+    fi
     touch "$STUB_LOG.started"
     if [[ "\${STUB_START:-ok}" == lost ]]; then echo "Connection reset by peer" >&2; exit 255; fi ;;
   *stop-instances*)
     [[ "\${STUB_STOP:-ok}" == fail ]] && { echo "An error occurred (RequestLimitExceeded)" >&2; exit 255; }
     # EC2 records the transition when it happens. Later describe calls return that same time.
-    sleep 1
+    [[ -n "\${STUB_RECENT_STALE:-}" ]] || sleep 1
     [[ -f "$STUB_LOG.started" ]] && date -u '+%Y-%m-%d %H:%M:%S' > "$STUB_LOG.stopped"
     printf '%s\n' "\${STUB_STOP_STATES:-running stopping}" ;;
   *"wait instance-stopped"*)
@@ -82,7 +112,9 @@ case "$args" in
         esac
       else echo Success; fi
     else
-      if [[ "$args" == *StandardOutputContent* ]]; then echo "bench output"; else echo "\${STUB_BENCH:-Success}"; fi
+      if [[ "$args" == *StandardOutputContent* ]]; then
+        printf '%s\\n' "$STUB_RESULT"
+      else echo "\${STUB_BENCH:-Success}"; fi
     fi ;;
   *create-schedule*) [[ -z "\${STUB_SCHEDULE_UNCONFIRMED:-}" ]] || exit 1 ;;
   *put-metric-alarm*|*delete-alarms*|*delete-schedule*) ;;
@@ -104,12 +136,22 @@ function sandbox(config = {}) {
   spawnSync("mkdir", ["-p", bin]);
   writeFileSync(join(bin, "aws"), STUB);
   chmodSync(join(bin, "aws"), 0o755);
+  // Only the runbook's observation advances. The EC2 event is captured once at start.
+  writeFileSync(join(bin, "date"), `#!/usr/bin/env bash
+if [[ -n "\${STUB_RECENT_STALE:-}" && "$*" == "-u +%s" ]]; then
+  [[ -f "$STUB_LOG.stopped" ]] && echo "$(( STUB_EPOCH + 120 ))" || echo "$STUB_EPOCH"
+else
+  exec /bin/date "$@"
+fi
+`);
+  chmodSync(join(bin, "date"), 0o755);
   const cfg = {
     region: "us-east-2", instance_type: "m7i.2xlarge", hourly_usd: 0.4032, timer_minutes: 90,
     alarm_period_seconds: 600, alarm_evaluation_periods: 3, alarm_cpu_threshold: 5,
     scheduler_role_arn: "<OPTIONAL_SCHEDULER_EXECUTION_ROLE_ARN>",
     r2_env_file: "/etc/axon/r2-fixtures-readonly.env", benchmark_command: "/opt/axon/run-baseline.sh",
-    fixtures_bucket: "axon-dist-bench-fixtures",
+    fixtures_bucket: BUCKET, fixture_prefix: "tiny/", fact_snapshot_version: PINS.fact, dim_snapshot_version: PINS.dim,
+    fixture_sha256: FIXTURE_SHA, source_revision: REVISION, binary_sha256: BINARY_SHA,
     ...config,
   };
   writeFileSync(join(dir, "aws-vm.json"), JSON.stringify(cfg));
@@ -125,6 +167,8 @@ const GUARDED = (box) => [
 function env(box, extra = {}) {
   return {
     PATH: `${box.bin}:/usr/bin:/bin`, STUB_LOG: box.log, AWS_ACCOUNT_ID: ACCOUNT,
+    STUB_EPOCH: String(Math.floor(Date.now() / 1000)),
+    STUB_RESULT: "AXON_NATIVE_RECEIPT " + JSON.stringify(summary(extra.STUB_BENCH === "Failed" ? "failed" : "completed")),
     AXON_BASELINE_INSTANCE_IDS: `i-0aaaaaaaaaaaaaaaa, ${INSTANCE}`, ...extra,
   };
 }
@@ -168,6 +212,19 @@ test("the hosted guard refuses without each piece, before any AWS call", () => {
   assert.equal(run(placeholder, GUARDED(placeholder)).code, 2);
   const region = sandbox({ region: "us-west-2" });
   assert.ok(run(region, GUARDED(region)).text.includes("us-east-2"));
+  for (const cfg of [
+    { fixture_prefix: null }, { fixture_prefix: "" }, { fixture_prefix: "/" },
+    { fixture_prefix: "tiny" }, { fixture_prefix: "tiny//" }, { fixture_prefix: "../tiny/" },
+    { fixture_prefix: "%74iny/" }, { fixture_prefix: "tiny/\n" },
+    { fact_snapshot_version: "1" }, { fact_snapshot_version: null },
+    { dim_snapshot_version: -1 }, { dim_snapshot_version: false },
+  ]) {
+    const bad = sandbox(cfg);
+    const r = run(bad, GUARDED(bad));
+    assert.equal(r.code, 2, r.text);
+    assert.match(r.text, /fixture_prefix.*snapshot_version/);
+    assert.deepEqual(r.calls, []);
+  }
 });
 
 test("a terminate shutdown behaviour, a running or unprofiled instance is never started", () => {
@@ -238,6 +295,17 @@ test("the safeties run in order and the instance is stopped, the alarm deleted, 
   assert.equal(receipt.final_state, "stopped");
   assert.equal(receipt.waiter_succeeded, true);
   assert.deepEqual(receipt.stop_request, {previous: "running", current: "stopping"});
+  assert.equal(receipt.benchmark_result.attempt_count, 180);
+  assert.equal(receipt.benchmark_result.attempts_sha256, ATTEMPTS_HASH);
+  assert.deepEqual(receipt.benchmark_expected, {
+    fixture_sha256: FIXTURE_SHA, source_revision: REVISION, binary_sha256: BINARY_SHA,
+    fixtures_bucket: BUCKET, fixture_prefix: "tiny/", snapshot_versions: PINS,
+  });
+  assert.deepEqual(receipt.benchmark_result.pins, summary("completed").pins);
+  const ssm = r.calls[index(r.calls, "/opt/axon/run-baseline.sh")];
+  assert.ok(ssm.includes(`--catalog 'fact=s3://${BUCKET}/tiny/fact/,dim=s3://${BUCKET}/tiny/dim/' --fixture-prefix 'tiny/'`));
+  assert.match(ssm, /--fixture-sha256 '[a-f0-9]{64}'/);
+  assert.ok(ssm.includes('/var/tmp/axon-native-baseline.XXXXXXXX') && ssm.includes('/attempts.json'));
   assert.ok(receipt.observed_transition_unix > receipt.before.transition_unix);
   assert.ok(receipt.observed_transition_unix > receipt.start_unix);
   assert.equal(receipt.off_instance_switch.cloudwatch_alarm, "deleted");
@@ -341,7 +409,99 @@ test("a failed benchmark still stops the instance and deletes the alarm", () => 
   assert.equal(r.code, 7, r.text);
   assert.ok(index(r.calls, "stop-instances") > index(r.calls, "/opt/axon/run-baseline.sh"));
   assert.ok(index(r.calls, "delete-alarms") > index(r.calls, "wait instance-stopped"));
-  assert.equal(JSON.parse(readFileSync(box.receipt, "utf8")).benchmark, "Failed");
+  const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
+  assert.equal(receipt.benchmark, "Failed");
+  assert.equal(receipt.benchmark_result.status, "failed");
+  assert.equal(receipt.benchmark_result.attempt_count, 19);
+  assert.equal(receipt.benchmark_result.attempts_sha256, ATTEMPTS_HASH);
+  assert.equal(receipt.benchmark_result.workloads[1].complete, false);
+});
+
+test("bounded decoder accepts native schedules and rejects invalid result evidence", () => {
+  const parse = (result, ssmStatus, tier = "tiny/") => spawnSync("python3", [
+    join(here, "result-summary.py"), FIXTURE_SHA, REVISION, BINARY_SHA,
+    `s3://${BUCKET}/${tier}`, tier, String(PINS.fact), String(PINS.dim), ssmStatus,
+  ], { input: "AXON_NATIVE_RECEIPT " + JSON.stringify(result), encoding: "utf8" });
+  for (const levels of [[1], [8], [1, 8], [8, 1]]) {
+    for (const status of ["completed", "failed"]) {
+      const result = summary(status, levels);
+      const output = parse(result, status === "completed" ? "Success" : "Failed");
+      assert.equal(output.status, 0, output.stderr);
+      assert.deepEqual(JSON.parse(output.stdout), result);
+    }
+  }
+  const badWidth = summary("completed");
+  badWidth.workloads[0].digest.types.pop();
+  assert.equal(parse(badWidth, "Success").status, 1);
+  const badCount = summary("failed", [8]);
+  badCount.workloads[1].attempted--;
+  badCount.attempt_count--;
+  assert.equal(parse(badCount, "Failed").status, 1);
+  const larger = summary("completed", [1], "10g/");
+  assert.equal(parse(larger, "Success", "10g/").status, 0);
+  assert.equal(parse(larger, "Success").status, 1);
+  assert.equal(parse({ ...larger, fixture_prefix: "tiny/" }, "Success", "10g/").status, 1);
+  for (const uri of [
+    `s3://${BUCKET}/fact/`, `s3://${BUCKET}/tiny-extra/fact/`, `s3://${BUCKET}/tiny/nested/fact/`,
+    `s3://${BUCKET}/tiny/%66act/`, `s3://${BUCKET}/tiny/dim/`, "s3://other-bucket/tiny/fact/",
+    `r2://${BUCKET}/tiny/fact/`, `s3://${BUCKET}/tiny/fact`, `s3://${BUCKET}/tiny/fact//`,
+  ]) {
+    const wrong = summary("completed");
+    wrong.pins[0][1] = uri;
+    assert.equal(parse(wrong, "Success").status, 1, uri);
+  }
+  for (const version of [0, "1", true]) {
+    const wrong = summary("completed");
+    wrong.pins[0][2] = version;
+    assert.equal(parse(wrong, "Success").status, 1);
+  }
+});
+
+test("the shipped VM command uses the sourced canonical endpoint and parses in /bin/bash", () => {
+  const cfg = JSON.parse(readFileSync(join(here, "aws-vm.example.json"), "utf8"));
+  const box = sandbox();
+  const envFile = join(box.dir, "fixtures readonly.env");
+  writeFileSync(envFile, "AWS_ENDPOINT_URL_S3=https://fixtures.invalid\n");
+  const command = cfg.benchmark_command.replace(/^\/opt\/axon\/axon-dist-bench /, "printf '%s\\n' ");
+  const r = spawnSync("/bin/bash", [
+    "-c", `set -e; set -a; . "$1"; set +a; ${command}`, "--", envFile,
+  ], { env: { AWS_ENDPOINT_URL_S3: "https://inherited.invalid", R2_ENDPOINT: "https://legacy.invalid" }, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^native-baseline\n--allow-remote\n--tables-s3-endpoint\nhttps:\/\/fixtures\.invalid\n/);
+});
+
+test("the runbook sends and retains the selected larger-tier binding", () => {
+  const box = sandbox({ fixture_prefix: "10g/" });
+  const result = summary("completed", [1, 8], "10g/");
+  const r = run(box, GUARDED(box), { STUB_RESULT: "AXON_NATIVE_RECEIPT " + JSON.stringify(result) });
+  assert.equal(r.code, 0, r.text);
+  assert.ok(r.calls.some((call) => call.includes(`--catalog 'fact=s3://${BUCKET}/10g/fact/,dim=s3://${BUCKET}/10g/dim/' --fixture-prefix '10g/'`)));
+  const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
+  assert.equal(receipt.benchmark_expected.fixture_prefix, "10g/");
+  assert.deepEqual(receipt.benchmark_result, result);
+});
+
+test("SSM success must carry a bounded completed result from the pinned source and fixture", () => {
+  for (const output of [
+    "bench output",
+    "AXON_NATIVE_RECEIPT " + JSON.stringify({ ...summary("completed"), fixture_sha256: "0".repeat(64) }),
+    "AXON_NATIVE_RECEIPT " + JSON.stringify({ ...summary("completed"), source: { ...summary("completed").source, revision: "0".repeat(40) } }),
+    "AXON_NATIVE_RECEIPT " + JSON.stringify({ ...summary("completed"), source: { ...summary("completed").source, binary_sha256: "0".repeat(64) } }),
+    "AXON_NATIVE_RECEIPT " + JSON.stringify({ ...summary("completed"), source: { ...summary("completed").source, tracked_tree: "dirty" } }),
+    "AXON_NATIVE_RECEIPT " + JSON.stringify(summary("completed", [1, 8], "10g/")),
+    "AXON_NATIVE_RECEIPT " + JSON.stringify(summary("failed")),
+    "X".repeat(24_001),
+  ]) {
+    const box = sandbox();
+    const r = run(box, GUARDED(box), { STUB_RESULT: output });
+    assert.equal(r.code, 7, r.text);
+    const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
+    assert.equal(receipt.benchmark, "invalid-result-receipt");
+    assert.equal(receipt.benchmark_result, null);
+    assert.equal(receipt.final_state, "stopped");
+    assert.ok(index(r.calls, "delete-alarms") > index(r.calls, "wait instance-stopped"));
+    assert.match(r.text, /bounded result receipt missing or invalid/);
+  }
 });
 
 test("an instance that never reaches stopped: no completion receipt, a loud FAILURE receipt, the alarm kept", () => {
@@ -428,6 +588,28 @@ test("stop requires an attributable transition and a successful waiter", () => {
     assert.equal(index(r.calls, "delete-alarms"), -1);
     assert.equal(JSON.parse(readFileSync(box.receipt.replace(".json", ".FAILURE.json"))).stop_unix, null);
   }
+});
+
+test("a fixed recent pre-start transition stays stale after delayed observation", () => {
+  const box = sandbox({ scheduler_role_arn: `arn:aws:iam::${ACCOUNT}:role/scheduler-stop` });
+  const r = run(box, GUARDED(box), { STUB_RECENT_STALE: "1" });
+  assert.equal(r.code, 6, r.text);
+  assert.equal(index(r.calls, "delete-alarms"), -1);
+  assert.equal(index(r.calls, "delete-schedule"), -1);
+  assert.ok(!existsSync(box.receipt), "no completion receipt");
+  const failure = JSON.parse(readFileSync(box.receipt.replace(".json", ".FAILURE.json")));
+  const captured = Date.parse(readFileSync(`${box.log}.recent-stale`, "utf8").trim().replace(" ", "T") + "Z") / 1000;
+  assert.equal(captured, failure.start_unix - 10);
+  assert.equal(failure.observed_transition_unix, captured);
+  assert.ok(failure.before.transition_unix < captured);
+  assert.equal(failure.observed_unix, failure.start_unix + 120);
+  assert.equal(failure.waiter_succeeded, true);
+  assert.equal(failure.final_state, "stopped");
+  assert.deepEqual(failure.stop_request, { previous: "running", current: "stopping" });
+  assert.equal(failure.on_instance_timer, "shutdown -h +90 (read back)");
+  assert.deepEqual(failure.off_instance_switch, { cloudwatch_alarm: "yes", scheduler: "yes" });
+  assert.equal(failure.stop_unix, null);
+  assert.equal(failure.cost_estimate_usd, null);
 });
 
 test("provider diagnostics are masked and CLI failure status survives", () => {

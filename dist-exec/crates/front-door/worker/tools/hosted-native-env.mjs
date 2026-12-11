@@ -6,7 +6,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { NativeExecutor } from "../src/index.js";
+import { hosted } from "../src/hosted.js";
 import { LEAF_HEADER } from "../src/lib.js";
 
 export const ACCOUNT = "0123456789abcdef0123456789abcdef";
@@ -49,7 +49,7 @@ export function hostedNativeStartEnv() {
   };
   return { e, ctx, start: async () => {
     const task = new Request("https://native/v3/tasks", { method: "POST", headers: { [LEAF_HEADER]: LEAF_SECRET }, body: "{}" });
-    const response = await new NativeExecutor(ctx, e).fetch(task);
+    const response = await new hosted.NativeExecutor(ctx, e).fetch(task);
     return { response, options };
   } };
 }

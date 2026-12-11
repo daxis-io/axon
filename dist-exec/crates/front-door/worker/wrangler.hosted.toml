@@ -55,7 +55,8 @@ SPEND_CAP_USD = "50"
 STOP_OWNER = "<STOP_OWNER>"
 BUCKET_ALLOWLIST = "axon-dist-bench-fixtures,axon-dist-bench-exchange,axon-dist-bench-control"
 
-# The STOP record (<OUTPUT_URI_PREFIX>_ops/stop.json) is read from the control bucket.
+# Trusted front door has raw control-bucket authority. Its named StopStatus service exposes
+# only presence of the STOP record (<OUTPUT_URI_PREFIX>_ops/stop.json), not the bucket.
 [[r2_buckets]]
 binding = "CONTROL"
 bucket_name = "axon-dist-bench-control"

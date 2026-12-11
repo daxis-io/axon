@@ -40,6 +40,7 @@ import { loadFixture, FIXTURE_REVISION } from './fixture.mjs';
 import { readBinding, providerApi, checkDeployment, PINNED } from './binding.mjs';
 import { bucketObjects, bucketPrivacy, describeOwnedStack } from './aws-operator.mjs';
 import { inventorySha256 } from './broker/lib/inventory.mjs';
+import { staticRoutes } from '../../../apps/axon-web/tests/private-delta/build-pin.mjs';
 
 const RUNNER = '8bd7b122c06b6465a3d6d5563cefb107aeb72426';
 const here = dirname(fileURLToPath(import.meta.url));
@@ -162,6 +163,16 @@ async function http(path, { method = 'GET', headers = {}, body, cookie } = {}) {
 }
 
 const sessions = [];
+async function revokeSessions() {
+  const results = await Promise.allSettled(
+    sessions.map((file) => revokeSession(binding, operator, file)),
+  );
+  for (let i = results.length - 1; i >= 0; i--) {
+    if (results[i].status === 'fulfilled' && results[i].value === 200) sessions.splice(i, 1);
+  }
+  assert.equal(sessions.length, 0, 'Unconfirmed revocations. Owner-only files retained at ' + temp);
+}
+
 async function session(scope) {
   const s = await projectSession(binding, operator, { scope, ttlSeconds: 1800 });
   secrets.push(s.cookies[0].value);
@@ -240,20 +251,16 @@ try {
   };
 
   // 3. Compare every served file with the selected clean build.
-  let checked = 0;
-  for (const path of ['connect', '', ...Object.keys(manifest)]) {
-    const res = await http('/' + path, { headers: bypass });
+  const routes = staticRoutes(manifest);
+  for (const [path, file] of routes) {
+    const res = await http(path, { headers: bypass });
     assert.equal(res.status, 200, path);
-    assert.equal(
-      sha256(res.bytes),
-      manifest[path === 'connect' || path === '' ? 'index.html' : path],
-      path,
-    );
+    assert.equal(sha256(res.bytes), manifest[file], path);
     if (path.endsWith('.wasm.br')) {
       assert.equal(res.headers.get('content-encoding'), 'br');
       assert.equal(res.headers.get('content-type').split(';')[0], 'application/wasm');
       receipt.module = {
-        path,
+        path: file,
         wireBytes: res.bytes.length,
         wireSha256: sha256(res.bytes),
         decodedSha256: sha256(brotliDecompressSync(res.bytes)),
@@ -261,12 +268,11 @@ try {
       };
       assert.equal(receipt.module.decodedSha256, WASM_SHA256);
     }
-    checked++;
   }
   receipt.build = {
     sourceCommit: BUILD_SOURCE,
     manifestSha256: MANIFEST_SHA256,
-    verifiedPaths: checked,
+    verifiedPaths: routes.size,
   };
 
   // 4. Broker end: nothing without deployment access; no broker or operator plane without
@@ -496,8 +502,8 @@ try {
   receipt.checks.armOneShot = true;
 
   // Cleanup only: the verifier's own sessions are revoked; no request is made with them afterwards.
-  for (const file of sessions) assert.equal(await revokeSession(binding, operator, file), 200);
   receipt.checks.verifierSessionsRevoked = sessions.length;
+  await revokeSessions();
   // The deployment must be unchanged at the provider after all checks.
   receipt.provider.atEnd = providerView(
     checkDeployment(api('/v13/deployments/' + binding.deployment.id), expectations),
@@ -551,5 +557,6 @@ try {
     }),
   );
 } finally {
+  await revokeSessions();
   rmSync(temp, { recursive: true, force: true });
 }

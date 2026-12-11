@@ -18,6 +18,8 @@
 #                    teardown, nothing that was in BENCH_WORK_DIR before)
 #   BENCH_ROWS / BENCH_FILES   fact rows and files (default 750000 / 24)
 #   BENCH_REPS / BENCH_CONCURRENCY / BENCH_WORKLOADS   matrix (default 3 / 1,8 / all)
+#   BENCH_MATCH_NATIVE=1   also run and compare the full native SQL matrix on the same fixtures
+#   BENCH_DEADLINE_MS    query deadline shared by the two routes (default 600000)
 #   BENCH_PROFILE    cargo profile of the binaries (default release)
 #   BENCH_OUT        where the scorecard JSON and markdown go (default <run directory>-out, a
 #                    sibling of the run directory; never inside it)
@@ -58,7 +60,8 @@ mkdir -p "$work/store" "$work/state" "$work/scratch-native" "$work/logs"
 chmod 700 "$work/scratch-native"
 : >"$work/pids"
 : >"$work/ports"
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$(cargo metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')}
+if command -v cargo-shared >/dev/null; then cargo_cmd=(cargo shared); else cargo_cmd=(cargo); fi
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$("${cargo_cmd[@]}" metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')}
 export WRANGLER_SEND_METRICS=false
 # Per-run secrets for the loopback stack only (never printed, never reused).
 export LEAF_SHARED_SECRET="leaf-$$-$RANDOM-$RANDOM"
@@ -66,15 +69,16 @@ export COORDINATOR_SECRET="coordinator-$$-$RANDOM-$RANDOM"
 export E2E_S3_ACCESS_KEY_ID="bench-$$-$RANDOM" E2E_S3_SECRET_ACCESS_KEY="bench-secret-$$-$RANDOM-$RANDOM"
 dir_profile=$profile
 [[ "$profile" == dev ]] && dir_profile=debug
-cargo build --profile "$profile" --locked -p axon-native-executor -p axon-front-door -p axon-dist-bench
+"${cargo_cmd[@]}" build --profile "$profile" --locked -p axon-native-executor -p axon-front-door -p axon-dist-bench
 bin="$CARGO_TARGET_DIR/$dir_profile"
-(cd "$worker" && worker-build --profile release-worker --no-opt -- --locked)
+(cd "$worker" && worker-build --profile release-worker --no-opt -- --locked --features local-stop)
 
 # Fixtures: datagen `fact` (Zipf key, 1% DVs) and the 256-row `dim`.
 rows=${BENCH_ROWS:-750000}
 files=${BENCH_FILES:-24}
 "$bin/axon-dist-bench" fixtures --dir "$work/store" --rows "$rows" --files "$files" >"$work/logs/fixtures.json"
 du -sh "$work/store"
+fixture_sha=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$work/store/bench-dataset.json")
 # The Workers read the tables through local R2 (`tables`); the native executor and the
 # coordinator read the same files from $work/store (LOCAL_STORE_ROOT maps the bucket to it).
 (cd "$work/store" && find fact dim -type f ! -name 'datagen-manifest.json' | sort) >"$work/logs/objects.txt"
@@ -197,6 +201,8 @@ for url in "$base/front-door/native/v3/tasks" "$base/leaf-0/v3/tasks" "$native/v
 done
 echo "auth: 401 at the front door Worker, its native route, a scan Worker, the native executor and the coordinator"
 
+retain_results=()
+[[ "${BENCH_KEEP_WORK:-0}" == 1 ]] && retain_results=(--keep-results)
 export BENCH_OUTPUT_ACCESS_KEY_ID="$E2E_S3_ACCESS_KEY_ID" BENCH_OUTPUT_SECRET_ACCESS_KEY="$E2E_S3_SECRET_ACCESS_KEY"
 set +e
 "$bin/axon-dist-bench" run --target local --front-door "$base/front-door" \
@@ -206,12 +212,22 @@ set +e
     --tables-dir "$work/store" --output-root s3://axon-dist-bench-exchange/bench/ \
     --control-bucket axon-dist-bench-control --output-s3-endpoint "$s3" \
     --workloads "${BENCH_WORKLOADS:-W1,W2,W3,W4,J,B,S,O,K,R}" --reps "${BENCH_REPS:-3}" \
-    --concurrency "${BENCH_CONCURRENCY:-1,8}" --pricing "$door/config/pricing.json" \
-    --dataset "$work/store/bench-dataset.json" --json "$out/scorecard.json" --markdown "$out/scorecard.md" \
-    --evidence-dir "$work" \
+    --concurrency "${BENCH_CONCURRENCY:-1,8}" --deadline-ms "${BENCH_DEADLINE_MS:-600000}" --pricing "$door/config/pricing.json" \
+    --dataset "$work/store/bench-dataset.json" --fixture-sha256 "$fixture_sha" --json "$out/scorecard.json" --markdown "$out/scorecard.md" \
+    --evidence-dir "$work" ${retain_results[@]+"${retain_results[@]}"} \
     | tee "$out/bench.log"
 bench=$?
 set -e
+
+if [[ $bench == 0 && "${BENCH_MATCH_NATIVE:-0}" == 1 ]]; then
+    mkdir -p "$work/scratch-baseline"
+    "$bin/axon-dist-bench" native-baseline --tables-dir "$work/store" \
+        --dataset "$work/store/bench-dataset.json" --fixture-sha256 "$fixture_sha" \
+        --scratch "$work/scratch-baseline" --concurrency "${BENCH_CONCURRENCY:-1,8}" \
+        --reps "${BENCH_REPS:-3}" --deadline-ms "${BENCH_DEADLINE_MS:-600000}" --receipt "$out/native-attempts.json" | tee "$out/native.log"
+    python3 "$root/crates/dist-bench/scripts/compare-local.py" \
+        "$out/scorecard.json" "$out/native-attempts.json" | tee "$out/matched-parity.json"
+fi
 
 # STOP rehearsal: a long multi-stage query (a hash join of every column) runs, STOP is set, it is
 # cancelled with nothing published, new queries and executor tasks are refused, executors

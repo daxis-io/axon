@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import {
+  BROKER_COMMIT,
   BUILD_SOURCE,
   MANIFEST_SHA256 as manifestSha256,
   combined,
   expectedManifest,
+  staticRoutes,
 } from './build-pin.mjs';
 import { createHash } from 'node:crypto';
 import { constants, openSync, fstatSync, readFileSync, closeSync } from 'node:fs';
@@ -11,11 +13,11 @@ import { request } from 'node:https';
 import { createServer, validateHeaderName } from 'node:http';
 import { connect } from 'node:net';
 import { once } from 'node:events';
-import { FACADE_MODULE } from '../../src/services/facade-assets.ts';
 
 export const fixtureRevision = '8d52f15dfd303e1dec500afc5fd4d3cc29d414e2';
 export const validationHost = 'private-editor.test';
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const facadeModulePath = /^\/assets\/delta-facade-[a-f0-9]{16}\.wasm\.br$/;
 
 export function targetOrigin(input) {
   const url = new URL(input);
@@ -48,6 +50,11 @@ export function qualificationTarget(origin, staging) {
     assert.equal(receipt.origin, origin);
     assert.equal(receipt.expected.origin, origin);
     assert.equal(receipt.expected.stagingCommit, receipt.deployment.stagingCommit);
+    if (BROKER_COMMIT)
+      assert(
+        receipt.deployment.stagingCommit === BROKER_COMMIT,
+        'receipt broker differs from the reviewed broker pin',
+      );
     assert.equal(receipt.deployment.url, new URL(origin).host);
     assert.equal(receipt.deployment.target, 'preview');
     assert.match(receipt.deployment.id, /^dpl_[A-Za-z0-9]+$/);
@@ -100,10 +107,10 @@ export function qualificationTarget(origin, staging) {
       },
     };
   }
-  assert(!combined, 'combined build requires the verified staging-test-broker deployment');
   const authorities = ['unity_catalog', 'delta_sharing'];
   if (new URL(origin).hostname === validationHost)
     return { mode: 'loopback-runner-validation', authorities: [...authorities, 'mock_broker'] };
+  assert(!combined, 'combined build requires the verified staging-test-broker deployment');
   return { mode: 'hosted-origin', authorities };
 }
 
@@ -111,7 +118,7 @@ export function qualificationTarget(origin, staging) {
 export async function originRequest(origin, path, { bypass, cookie, body, setBypassCookie } = {}) {
   const url = new URL(path, origin);
   assert.equal(url.origin, origin);
-  const headers = { 'accept-encoding': url.pathname === FACADE_MODULE ? 'br' : 'identity' };
+  const headers = { 'accept-encoding': facadeModulePath.test(url.pathname) ? 'br' : 'identity' };
   if (bypass) headers['x-vercel-protection-bypass'] = bypass;
   if (setBypassCookie) headers['x-vercel-set-bypass-cookie'] = 'true';
   if (body)
@@ -145,27 +152,27 @@ export async function originRequest(origin, path, { bypass, cookie, body, setByp
 export async function verifyBuild(origin, protection, onPath) {
   const hashes = expectedManifest();
   const assets = Object.keys(hashes).filter((key) => key.startsWith('assets/'));
-  const paths = [
-    'axon-runtime-build.json',
-    'connect',
-    '',
-    ...(combined ? Object.keys(hashes).filter((p) => p !== 'axon-runtime-build.json') : assets),
-  ];
+  const routes = combined
+    ? staticRoutes(hashes)
+    : new Map([
+        ['/', 'index.html'],
+        ['/connect', 'index.html'],
+        ...['axon-runtime-build.json', ...assets].map((p) => ['/' + p, p]),
+      ]);
+  const modules = assets.filter((key) => facadeModulePath.test('/' + key));
+  assert.equal(modules.length, 1);
+  const modulePath = '/' + modules[0];
   let build;
-  for (const path of paths) {
-    onPath('/' + path);
-    const { status, bytes, headers } = await originRequest(origin, '/' + path, protection);
-    assert(
-      status === 200 &&
-        digest(bytes) === hashes[path === 'connect' || path === '' ? 'index.html' : path],
-      'Served build mismatch at /' + path,
-    );
-    if (path === 'axon-runtime-build.json') {
+  for (const [path, file] of routes) {
+    onPath(path);
+    const { status, bytes, headers } = await originRequest(origin, path, protection);
+    assert(status === 200 && digest(bytes) === hashes[file], 'Served build mismatch at ' + path);
+    if (path === '/axon-runtime-build.json') {
       build = JSON.parse(bytes);
       assert.equal(build.source_commit, BUILD_SOURCE);
       assert.equal(build.source_dirty, false);
     }
-    if ('/' + path === FACADE_MODULE)
+    if (path === modulePath)
       assert(
         headers['content-encoding'] === 'br' &&
           headers['content-type']?.split(';')[0] === 'application/wasm',
@@ -177,8 +184,9 @@ export async function verifyBuild(origin, protection, onPath) {
   return {
     sourceCommit: build.source_commit,
     manifestSha256,
-    verifiedPaths: paths.length,
-    moduleWireSha256: hashes[FACADE_MODULE.slice(1)],
+    verifiedPaths: routes.size,
+    modulePath,
+    moduleWireSha256: hashes[modules[0]],
     workerPath: '/' + workers[0],
   };
 }

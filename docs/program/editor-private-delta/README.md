@@ -216,6 +216,8 @@ Each engine entry carries its source receipt digest. The `browser` section prese
 
 ### Validate the runner using the retained dist
 
+Use Node 25.4.0 and extract [opt-in build 16557508256](https://github.com/daxis-io/axon/actions/runs/48851089074/artifacts/16557508256) into `apps/axon-web/dist`. The command selects this build with `AXON_STAGING_BUILD_SOURCE` unset. To validate another retained build, set that variable to its registered commit and use the corresponding dist. The runtime commit and served files must match the selected pin.
+
 ```sh
 cd apps/axon-web
 UV_OFFLINE=1 node tests/private-delta/hosted-validation.mjs chromium

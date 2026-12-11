@@ -150,6 +150,14 @@ The script prints placement, endpoint, bytes, buffer, sink, retry and wall metri
 
 The oracle tests load the kernel's native `Scan::execute` rows into DataFusion 56. `tests/partitioned_oracle.rs` covers version 2: a generated 131,072-row DV table with 109,911 groups (`GROUP BY k` with `COUNT(*)`, `COUNT(DISTINCT v)`, `SUM(v)`) at `P` = 1, 8 and 64, asserting every partition's peak groups are within 10% of `total / P` and that a 16,384-group per-reducer cap fails unpartitioned but succeeds at `P` = 8 and 64; 50 and 500 tasks that all repeat the same 32 groups through a 4-slice, 8 KiB exchange, asserting the queue never exceeds its bounds and every partition's merged state is identical for both task counts; global and grouped `COUNT(DISTINCT)` over the Delta fixtures (deletion vectors, split files, NULLs, every column type) with retries and duplicate deliveries; 40-digit decimal `AVG` sums (version 1 overflows, version 2 matches DataFusion); and DataFusion 56's decimal `SUM`/`AVG` state types for every precision. `tests/v1_golden.rs` pins version 1 tasks and results to the pre-v2 output. Floating sums and averages depend on reduction order; integer and decimal results are exact. The residual `IN` implementation uses SQL null semantics, while the kernel's own `IN` is null-tolerant; the oracle applies SQL filters to the kernel's unfiltered scan.
 
+The kernel differential tests (`tests/kernel_diff_dv.rs`, `tests/kernel_diff_logical.rs`, `tests/kernel_diff_filter.rs`, support in `tests/kernel_diff/`) check Axon's own Delta code against delta-kernel-rs on the same snapshot, plan the table with the coordinator, and run each task through the leaf. Rows are compared as typed `arrow-row` values. They cover:
+
+- each task's deletion-vector mask against kernel's `DvInfo` selection vector, with the masks reassembled per file;
+- logical reconstruction against `Scan::execute` (column mapping, every partition type, schema evolution);
+- residual filters against kernel's scan plus a DataFusion SQL post-filter.
+
+The workspace README's "Delta semantics: what kernel owns vs what Axon owns and why" maps each Axon-owned piece to its test.
+
 The local synthetic qualification creates Parquet files with row groups and deletion vectors, compares grouped and wide scans to that oracle, and reports task count, bytes fetched, peak leaf buffering, and wall time:
 
 ```sh

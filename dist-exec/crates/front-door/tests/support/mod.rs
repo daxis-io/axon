@@ -112,7 +112,7 @@ impl Drop for Stack {
     }
 }
 
-async fn serve(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
+pub(super) async fn serve(router: axum::Router) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let handle = tokio::spawn(async move {
@@ -504,6 +504,10 @@ pub enum Act {
     Stop,
     /// Set the STOP record **and** run the STOP's fence, then let the write through.
     StopAndFence,
+    /// Complete the STOP sweep and resume before the paused create becomes visible.
+    StopFenceAndResume {
+        tombstones: usize,
+    },
     /// Set the STOP record, drop the write as if its acknowledgement were lost (ambiguous), and
     /// make the execution records unreadable from then on.
     StopThenLoseTheAck,
@@ -511,17 +515,27 @@ pub enum Act {
 
 /// Chooses what a [`HookStore`] does for a write (`op`, `key`, `bytes`).
 pub type Trigger = Box<dyn Fn(&str, &str, &[u8]) -> Act + Send + Sync>;
+pub type BeforeIo = Box<
+    dyn Fn(axon_object_commit::Op, &str) -> futures::future::BoxFuture<'static, ()> + Send + Sync,
+>;
 
 /// The coordinator's view of the output, with a one-shot hook on writes.
 pub struct HookStore {
     pub inner: Arc<dyn CommitStore>,
     pub authorized: OutputRootV3,
     pub trigger: Trigger,
+    pub before_io: Option<BeforeIo>,
     pub fired: std::sync::atomic::AtomicBool,
     pub unreadable_records: std::sync::atomic::AtomicBool,
 }
 
 impl HookStore {
+    async fn before(&self, op: axon_object_commit::Op, key: &str) {
+        if let Some(hook) = &self.before_io {
+            hook(op, key).await;
+        }
+    }
+
     async fn hook(
         &self,
         op: &str,
@@ -536,7 +550,7 @@ impl HookStore {
         let record = axon_object_commit::StopRecordV1::new("ops-oncall", "hooked", 1);
         axon_object_commit::set_stop(self.inner.as_ref(), &self.authorized, &record).await?;
         match act {
-            Act::StopAndFence => {
+            Act::StopAndFence | Act::StopFenceAndResume { .. } => {
                 let report = axon_object_commit::fence_running(
                     self.inner.as_ref(),
                     &self.authorized,
@@ -545,7 +559,21 @@ impl HookStore {
                 )
                 .await?;
                 assert!(report.is_complete(), "{report:?}");
-                assert_eq!(report.cancelled.len(), 1, "{report:?}");
+                if let Act::StopFenceAndResume { tombstones } = act {
+                    assert_eq!(report.tombstoned.len(), tombstones, "{report:?}");
+                    assert!(
+                        report.cancelled.is_empty() && report.terminal.is_empty(),
+                        "{report:?}"
+                    );
+                    assert_eq!(
+                        axon_object_commit::read_stop(self.inner.as_ref(), &self.authorized)
+                            .await?,
+                        Some(record)
+                    );
+                    axon_object_commit::clear_stop(self.inner.as_ref(), &self.authorized).await?;
+                } else {
+                    assert_eq!(report.cancelled.len(), 1, "{report:?}");
+                }
                 Ok(true)
             }
             Act::StopThenLoseTheAck => {
@@ -584,6 +612,7 @@ impl CommitStore for HookStore {
         max: u64,
     ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
         Box::pin(async move {
+            self.before(axon_object_commit::Op::Get, key).await;
             if key.ends_with("_execution.json")
                 && self
                     .unreadable_records
@@ -605,6 +634,7 @@ impl CommitStore for HookStore {
         etag: &'a axon_object_commit::ETag,
     ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfMatch> {
         Box::pin(async move {
+            self.before(axon_object_commit::Op::PutIfMatch, key).await;
             if !self.hook("put_if_match", key, &bytes).await? {
                 return Err(lost("put_if_match", key));
             }
@@ -619,7 +649,10 @@ impl CommitStore for HookStore {
         })
     }
     fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
-        self.inner.delete(key)
+        Box::pin(async move {
+            self.before(axon_object_commit::Op::Delete, key).await;
+            self.inner.delete(key).await
+        })
     }
     fn list<'a>(
         &'a self,

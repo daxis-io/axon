@@ -8,13 +8,25 @@ import { chromium, firefox, webkit } from '@playwright/test';
 import { originProxy, browserProxyOptions, validationHost } from './hosted-origin.mjs';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, writeFileSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { preview } from 'vite';
 import { privateFixture, fullName } from './broker.mjs';
-import { FACADE_MODULE } from '../../src/services/facade-assets.ts';
+import { CHECKSUM_SOURCE, expectedManifest } from './build-pin.mjs';
+
+const buildSource = process.env.AXON_STAGING_BUILD_SOURCE ?? CHECKSUM_SOURCE;
+const manifest = expectedManifest(buildSource);
+const runtime = JSON.parse(readFileSync(resolve('dist', 'axon-runtime-build.json'), 'utf8'));
+assert.equal(runtime.source_commit, buildSource, 'dist source does not match the selected build');
+assert.equal(runtime.source_dirty, false, 'loopback validation requires a clean dist');
+const modules = Object.keys(manifest).filter((asset) =>
+  /^assets\/delta-facade-[a-f0-9]{16}\.wasm\.br$/.test(asset),
+);
+assert.equal(modules.length, 1);
+const facadePath = '/' + modules[0];
+const facadeBytes = statSync(resolve('dist', modules[0])).size;
 
 const run = promisify(execFile);
 const bypass = randomUUID(),
@@ -51,7 +63,7 @@ const server = await preview({
                 'set-cookie': 'deployment=' + deployment + '; Secure; HttpOnly; Path=/',
               })
               .end();
-          if (tamper && req.url === FACADE_MODULE) return res.end('wrong artifact');
+          if (tamper && req.url === facadePath) return res.end('wrong artifact');
           if (req.url.startsWith('/v1/catalog/') || req.url.startsWith('/object-grants/')) {
             brokerRequests++;
             fixture.control.phase = readFileSync(join(temp, 'phase'), 'utf8');
@@ -97,6 +109,7 @@ try {
   );
   const env = {
     ...process.env,
+    AXON_STAGING_BUILD_SOURCE: buildSource,
     PLAYWRIGHT_BASE_URL: origin,
     AXON_PRIVATE_TABLE: fullName,
     AXON_PRIVATE_SESSION_FILE: session,
@@ -117,7 +130,7 @@ try {
       err.code === 1 &&
       err.stderr.trim() ===
         'Private editor gate failed at served build identity (before project session) ' +
-          FACADE_MODULE,
+          facadePath,
   );
   assert.equal(brokerRequests, 0);
   assert.equal(sessionsBeforeIdentity, 0);
@@ -185,7 +198,7 @@ try {
     assert.equal(receipt.perLayerCosts.approved.cdn, null);
     assert(receipt.perLayerCosts.approved.storage.requests > 0);
     if (receipt.browser === 'chromium')
-      assert(receipt.module.workers.some((w) => w.timing?.encodedBodySize === 5198389));
+      assert(receipt.module.workers.some((w) => w.timing?.encodedBodySize === facadeBytes));
   }
   const ops = fixture.control.records.filter((r) => r.phase === 'approved');
   const id = ops[0].requestId;

@@ -72,7 +72,7 @@ done
 while IFS= read -r key; do
     (cd "$tmp" && "$wrangler" r2 object put "tables/$key" --file "$tmp/store/$key" --local --persist-to "$tmp/state" >/dev/null)
 done <"$tmp/fd-objects.txt"
-(cd "$worker" && worker-build --profile release-worker --no-opt -- --locked)
+(cd "$worker" && worker-build --profile release-worker --no-opt -- --locked --features local-stop)
 ports=($(python3 -c 'import socket; ss=[socket.socket() for _ in range(4)]; [s.bind(("127.0.0.1",0)) for s in ss]; print(*(s.getsockname()[1] for s in ss))'))
 cat >"$tmp/router.toml" <<CONFIG
 name = "axon-e2e-router"

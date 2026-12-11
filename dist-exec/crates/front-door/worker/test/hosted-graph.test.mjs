@@ -8,17 +8,19 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 
 const worker = dirname(dirname(fileURLToPath(import.meta.url)));
-const { build } = createRequire(join(worker, "../../scan-leaf-worker/package.json"))("esbuild");
+const require = createRequire(join(worker, "../../scan-leaf-worker/package.json"));
+const { build } = require("esbuild");
+const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
 
 async function checkGraph(dir, entry) {
   const { metafile } = await build({
     absWorkingDir: dir, entryPoints: [entry], bundle: true, write: false, metafile: true,
-    format: "esm", logLevel: "silent", logOverride: {
+    format: "esm", external: ["cloudflare:workers"], logLevel: "silent", logOverride: {
       "unsupported-dynamic-import": "error", "unsupported-require-call": "error",
     },
   });
   for (const [path, input] of Object.entries(metafile.inputs)) {
-    assert.ok(!input.imports.some(i => i.external), `unresolved hosted import in ${path}`);
+    assert.ok(!input.imports.some(i => i.external && i.path !== "cloudflare:workers"), `unresolved hosted import in ${path}`);
     assert.doesNotMatch(path, /(?:^|\/)local\.js$/);
     const source = await readFile(join(dir, path), "utf8");
     assert.doesNotMatch(source, /LOCAL_CONTAINER_STUBS|COORDINATOR_URL|NATIVE_EXECUTOR_URL|isLoopback/);
@@ -36,4 +38,41 @@ test("a transitive re-export is inspected even when tree-shaken", async (t) => {
   await writeFile(join(dir, "middle.js"), 'export * from "./nested.js";');
   await writeFile(join(dir, "nested.js"), 'export const target = "COORDINATOR_URL";');
   await assert.rejects(checkGraph(dir, "entry.js"), /COORDINATOR_URL/);
+});
+
+test("pinned workerd routes a bound status check to the named entrypoint", async () => {
+  const { outputFiles } = await build({
+    absWorkingDir: worker, entryPoints: ["src/index.js"], bundle: true,
+    format: "esm", write: false, external: ["cloudflare:workers"],
+  });
+  const root = "r2://exchange/bench/";
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    host: "127.0.0.1", cf: false, telemetry: { enabled: false },
+    workers: [
+      {
+        name: "scan", compatibilityDate: "2026-11-01", modules: true,
+        script: 'export default { fetch(req, env) { return env.STOP_STATUS.fetch("https://stop.internal/v1/status", { cache: "no-store", redirect: "manual" }); } }',
+        serviceBindings: { STOP_STATUS: { name: "front-door", entrypoint: "StopStatus" } },
+      },
+      {
+        name: "front-door", compatibilityDate: "2026-11-01", modules: true,
+        script: outputFiles[0].text, r2Buckets: ["CONTROL"],
+        bindings: {
+          ALLOW_HOSTED: "1", SPEND_CAP_USD: "1", STOP_OWNER: "test",
+          CLOUDFLARE_ACCOUNT_ID: "0".repeat(32), OUTPUT_URI_PREFIX: root,
+          CONTROL_BUCKET: "control", BUCKET_ALLOWLIST: "exchange,control",
+        },
+      },
+    ],
+  }));
+  try {
+    const absent = await mf.dispatchFetch("http://localhost/");
+    assert.equal(absent.status, 204);
+    assert.equal(absent.headers.get("x-axon-stop-root-v1"), root);
+    const control = await mf.getR2Bucket("CONTROL", "front-door");
+    await control.put("bench/_ops/stop.json", "{}");
+    assert.equal((await mf.dispatchFetch("http://localhost/")).status, 423);
+  } finally {
+    await mf.dispose();
+  }
 });

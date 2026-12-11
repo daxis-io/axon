@@ -140,7 +140,8 @@ pub trait CommitStore: MaybeSendSync {
     fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()>;
 
     /// Every object whose key starts with `prefix` (a directory prefix ending in `/`), in any
-    /// order. **Garbage collection only**: visibility never depends on a listing.
+    /// order. Result visibility never depends on a listing. Operational STOP coverage requires
+    /// an undeleted running marker to be listable after its create is confirmed.
     fn list<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Vec<ListedObject>>;
 
     /// A short backend name for errors and reports.

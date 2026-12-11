@@ -218,14 +218,20 @@ export function makeFrontDoor(mode) {
       const url = new URL(request.url);
       const storage = this.ctx.storage;
       if (request.method === "POST" && url.pathname === "/v1/queries") {
-        const finished = await storage.get("answer");
-        if (finished) return json(finished.body, finished.status);
         const body = await request.text();
         let parsed;
         try {
           parsed = JSON.parse(body);
         } catch {
           return refuse(400, "invalid_request");
+        }
+        const fixtureRoot = parsed?.expected_fixture_root;
+        const finished = await storage.get("answer");
+        if (finished) {
+          if (fixtureRoot != null && finished.fixtureRoot !== fixtureRoot) {
+            return refuse(409, "fixture_binding_mismatch");
+          }
+          return json(finished.body, finished.status);
         }
         await storage.put("execution_id", parsed.execution_id);
         if (Number.isSafeInteger(parsed.deadline_ms) && parsed.deadline_ms > 0 && storage.setAlarm) {
@@ -252,7 +258,7 @@ export function makeFrontDoor(mode) {
         // Finished answers (published or a typed failure) are kept; refusals before admission
         // (busy, stopped, budget) are not, so the id can be sent again.
         if (response.status === 200 || ![401, 404, 409, 413, 422, 429, 503].includes(response.status)) {
-          await storage.put("answer", { status: response.status, body: answer });
+          await storage.put("answer", { status: response.status, body: answer, fixtureRoot: fixtureRoot ?? null });
         }
         return json(answer, response.status, response.headers.get("retry-after") ? { "retry-after": response.headers.get("retry-after") } : {});
       }
@@ -305,22 +311,40 @@ export function makeFrontDoor(mode) {
       }
       const unauthorized = mode.gate(env);
       if (unauthorized) return unauthorized;
-      if (path === "/v1/metrics" || path === "/v1/estimates") {
+      if (path === "/v1/metrics") {
         return coordinator(env).fetch(new Request(`https://coordinator${path}`, request));
       }
-      if (path === "/v1/queries") {
+      if (path === "/v1/queries" || path === "/v1/estimates") {
+        const estimating = path === "/v1/estimates";
         if (request.method !== "POST") return refuse(405, "method_not_allowed", { allow: "POST" });
-        const stopped = await stopRefusal(env);
-        if (stopped) return stopped;
+        if (!estimating) {
+          const stopped = await stopRefusal(env);
+          if (stopped) return stopped;
+        }
         // The limit is in UTF-8 bytes and enforced while the body streams.
         const body = await readLimited(request, MAX_QUERY_BYTES);
         if (body === null) return refuse(413, "body_too_large");
-        let id;
+        let parsed;
         try {
-          id = JSON.parse(body).execution_id;
+          parsed = JSON.parse(body);
         } catch {
           return refuse(400, "invalid_request");
         }
+        const root = parsed?.expected_fixture_root;
+        // Do not let an assertion select where any container reads.
+        if (root != null && (mode.local || typeof root !== "string" || root.length === 0 || root !== env.TABLE_URI_PREFIX)) {
+          return refuse(409, "fixture_binding_mismatch");
+        }
+        if (estimating) {
+          const response = await coordinator(env).fetch(new Request("https://coordinator/v1/estimates", {
+            method: "POST", headers: request.headers, body,
+          }));
+          if (root == null || !response.ok) return response;
+          const headers = new Headers(response.headers);
+          headers.set("x-axon-benchmark-worker-root", env.TABLE_URI_PREFIX);
+          return new Response(response.body, { status: response.status, headers });
+        }
+        const id = parsed?.execution_id;
         if (!validExecutionId(id)) return refuse(400, "invalid_execution_id");
         const execution = env.EXECUTION.get(env.EXECUTION.idFromName(id));
         return execution.fetch(

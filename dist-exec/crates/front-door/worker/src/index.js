@@ -2,15 +2,21 @@
 // path but the Worker's own liveness needs its secret and then the full hosted authorization
 // (lib.js `hostedRefusal`: ALLOW_HOSTED, an explicit SPEND_CAP_USD, STOP_OWNER, the
 // CLOUDFLARE_ACCOUNT_ID secret, a BUCKET_ALLOWLIST covering every configured bucket) before any
-// R2 read, Durable Object call or container start; the Execution alarm checks it again. This
+// R2 read, Durable Object call or container start; the Execution alarm checks it again. The
+// private StopStatus entrypoint takes its authority from the named binding, not a secret. This
 // entry has no stand-in for a container (without one the answer is 503); the local entry
 // (src/local.js, wrangler dev only) is a separate module this entry never imports.
-import { hostedRefusal } from "./lib.js";
-import { makeFrontDoor } from "./shared.js";
-
-const hosted = makeFrontDoor({ gate: hostedRefusal, local: false });
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { stopStatus } from "./lib.js";
+import { hosted } from "./hosted.js";
 
 export class Execution extends hosted.Execution {}
 export class CoordinatorContainer extends hosted.CoordinatorContainer {}
 export class NativeExecutor extends hosted.NativeExecutor {}
+// Reachable only through a Service binding targeting this named entrypoint.
+export class StopStatus extends WorkerEntrypoint {
+  fetch(request) {
+    return stopStatus(request, this.env);
+  }
+}
 export default hosted.handler;

@@ -1,0 +1,35 @@
+{
+  "deployments": [
+    {
+      "id": "dpl_s8JUvGvM33ufgoEaWfZX8LPfqdbv",
+      "state": "READY",
+      "target": null,
+      "purpose": "axon-175-private-editor-staging"
+    },
+    {
+      "id": "dpl_9TXGT7fwDiht4GMXuE5iiS4D4CWF",
+      "state": "READY",
+      "target": null,
+      "purpose": "axon-175-private-editor-staging"
+    },
+    {
+      "id": "dpl_9vBUjYHVVVBJ5g5D6r7berNZQcoB",
+      "state": "READY",
+      "target": null,
+      "purpose": "axon-175-private-editor-staging"
+    },
+    {
+      "id": "dpl_XtRyrV4UtrxWMQ7g38Pe7dYnG2pv",
+      "state": "READY",
+      "target": null,
+      "purpose": "axon-175-private-editor-staging"
+    },
+    {
+      "id": "dpl_7kLMnYMoVroc1Zx8K5xBA3Yjaeve",
+      "state": "READY",
+      "target": null,
+      "purpose": "axon-175-private-editor-staging"
+    }
+  ],
+  "aliases": []
+}

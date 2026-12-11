@@ -395,6 +395,7 @@ async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -
             remaining
         },
         deadline_at_ms,
+        expected_fixture_root: None,
         budget: Some(hosted.as_ref().map_or_else(
             || RequestBudgetV1 {
                 max_scan_bytes: Some(8 << 20),

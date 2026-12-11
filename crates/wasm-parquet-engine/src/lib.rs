@@ -25,9 +25,9 @@ use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::ProjectionMask;
 use parquet::basic::{
-    Compression as RawParquetCompression, ConvertedType as RawParquetConvertedType,
+    ColumnOrder, Compression as RawParquetCompression, ConvertedType as RawParquetConvertedType,
     EdgeInterpolationAlgorithm as RawParquetEdgeInterpolationAlgorithm,
-    LogicalType as RawParquetLogicalType, Repetition as RawParquetRepetition,
+    LogicalType as RawParquetLogicalType, Repetition as RawParquetRepetition, SortOrder,
     TimeUnit as RawParquetTimeUnit, Type as RawParquetPhysicalType,
 };
 use parquet::errors::ParquetError;
@@ -3584,6 +3584,45 @@ pub async fn stream_scan_target_batches_with_adaptive_page_index_policy(
     memory_pressure: bool,
 ) -> Result<ScanTargetBatchStream<BoxStream<'static, Result<RecordBatch, QueryError>>>, QueryError>
 {
+    stream_scan_target_batches_with_conjunctive_row_group_pruning(
+        reader,
+        target,
+        required_columns,
+        partition_column_types,
+        request_timeout,
+        row_group_predicate
+            .map(std::slice::from_ref)
+            .unwrap_or_default(),
+        None,
+        metadata_cache,
+        range_cache,
+        query_context,
+        page_index_policy,
+        adaptive_page_index_state,
+        memory_pressure,
+    )
+    .await
+}
+
+/// Streams groups that could match every supported conjunct. Page selection still uses at most
+/// one predicate, and the caller owns residual filtering.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
+    reader: &HttpRangeReader,
+    target: &ScanTarget,
+    required_columns: &[String],
+    partition_column_types: &BTreeMap<String, PartitionColumnType>,
+    request_timeout: Option<Duration>,
+    row_group_predicates: &[ParquetRowGroupPruningPredicate],
+    expected_schema: Option<&ArrowSchema>,
+    metadata_cache: Option<&ParquetMetadataCache>,
+    range_cache: Option<&ParquetRangeCache>,
+    query_context: Option<&ParquetRangeQueryContext>,
+    page_index_policy: ParquetPageIndexPolicy,
+    adaptive_page_index_state: Option<&AdaptivePageIndexState>,
+    memory_pressure: bool,
+) -> Result<ScanTargetBatchStream<BoxStream<'static, Result<RecordBatch, QueryError>>>, QueryError>
+{
     let metrics_handle = SharedScanTargetMetricsHandle::new(ScanTargetMetricsSnapshot {
         files_touched: 1,
         files_skipped: 0,
@@ -3627,7 +3666,26 @@ pub async fn stream_scan_target_batches_with_adaptive_page_index_policy(
                 )
             })
         })?;
-    let row_group_plan = plan_parquet_row_groups(builder.metadata(), row_group_predicate)?;
+    let (row_group_predicate, row_group_plan) = {
+        let compatible = |predicate: &&ParquetRowGroupPruningPredicate| {
+            let name = &predicate.column;
+            let Some((_, width)) = signed_integer_stats_column(builder.metadata(), name) else {
+                return false;
+            };
+            signed_arrow_width(builder.schema(), name) == Some(width)
+                && expected_schema
+                    .is_none_or(|schema| signed_arrow_width(schema, name) == Some(width))
+        };
+        let row_group_predicate = row_group_predicates.iter().find(compatible);
+        let row_group_plan = plan_parquet_row_group_conjuncts(
+            builder.metadata(),
+            row_group_predicates
+                .iter()
+                .filter(compatible)
+                .filter(|_| target.object_identity().is_some()),
+        )?;
+        (row_group_predicate, row_group_plan)
+    };
     {
         let mut snapshot = metrics_handle.snapshot.lock().map_err(|_| {
             execution_runtime_error("scan target metrics handle was poisoned during planning")
@@ -4055,43 +4113,42 @@ pub fn plan_parquet_row_groups(
     metadata: &ParquetMetaData,
     predicate: Option<&ParquetRowGroupPruningPredicate>,
 ) -> Result<ParquetRowGroupPlan, QueryError> {
-    let row_group_count = metadata.num_row_groups();
-    let all_row_groups = (0..row_group_count).collect::<Vec<_>>();
-    let Some(predicate) = predicate else {
-        return Ok(ParquetRowGroupPlan {
-            row_groups_touched: u64::try_from(row_group_count)
-                .map_err(|_| execution_runtime_error("parquet row-group counts overflowed u64"))?,
-            row_groups_skipped: 0,
-            row_groups: all_row_groups,
-        });
-    };
-    let Some(column_index) = parquet_column_index_for_name(metadata, &predicate.column) else {
-        return Ok(ParquetRowGroupPlan {
-            row_groups_touched: u64::try_from(row_group_count)
-                .map_err(|_| execution_runtime_error("parquet row-group counts overflowed u64"))?,
-            row_groups_skipped: 0,
-            row_groups: all_row_groups,
-        });
-    };
+    plan_parquet_row_group_conjuncts(metadata, predicate)
+}
 
-    let mut retained = Vec::new();
-    let mut skipped = 0_u64;
-    for row_group_index in 0..row_group_count {
-        let row_group = metadata.row_group(row_group_index);
-        if row_group_integer_stats_match(row_group, column_index, &predicate.comparison) {
-            retained.push(row_group_index);
-        } else {
-            skipped = skipped.checked_add(1).ok_or_else(|| {
-                execution_runtime_error("parquet row-group skipped counts overflowed u64")
-            })?;
-        }
-    }
+fn plan_parquet_row_group_conjuncts<'a>(
+    metadata: &ParquetMetaData,
+    predicates: impl IntoIterator<Item = &'a ParquetRowGroupPruningPredicate>,
+) -> Result<ParquetRowGroupPlan, QueryError> {
+    let predicates = predicates
+        .into_iter()
+        .filter_map(|predicate| {
+            let (column, width) = signed_integer_stats_column(metadata, &predicate.column)?;
+            Some((column, width, &predicate.comparison))
+        })
+        .collect::<Vec<_>>();
+    let row_groups = metadata
+        .row_groups()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, group)| {
+            predicates
+                .iter()
+                .all(|&(column, width, comparison)| {
+                    ordered_integer_stats(group, column, width)
+                        .is_none_or(|(min, max)| integer_min_max_matches(min, max, comparison))
+                })
+                .then_some(index)
+        })
+        .collect::<Vec<_>>();
 
     Ok(ParquetRowGroupPlan {
-        row_groups_touched: u64::try_from(retained.len())
+        row_groups_touched: u64::try_from(row_groups.len())
             .map_err(|_| execution_runtime_error("parquet row-group counts overflowed u64"))?,
-        row_groups_skipped: skipped,
-        row_groups: retained,
+        row_groups_skipped: u64::try_from(metadata.num_row_groups() - row_groups.len()).map_err(
+            |_| execution_runtime_error("parquet row-group skipped counts overflowed u64"),
+        )?,
+        row_groups,
     })
 }
 
@@ -4967,6 +5024,45 @@ pub fn parse_parquet_metadata(
     parquet_file_metadata_from_decoded(target, footer, &metadata)
 }
 
+type FooterIntegerBounds = BTreeMap<String, (i64, i64)>;
+
+/// Returns complete signed-integer bounds from an identity-validated footer.
+pub fn parse_parquet_metadata_with_pruning_bounds(
+    target: &ScanTarget,
+    footer: &ParquetFooter,
+) -> Result<(ParquetFileMetadata, FooterIntegerBounds), QueryError> {
+    let metadata = decode_parquet_metadata(target, footer, "parquet metadata decode")?;
+    let metadata = Arc::new(metadata);
+    let summary = parquet_file_metadata_from_decoded(target, footer, &metadata)?;
+    if footer.object_etag().and_then(strong_object_etag).is_none() {
+        return Ok((summary, BTreeMap::new()));
+    }
+    let Ok(arrow) = ArrowReaderMetadata::try_new(Arc::clone(&metadata), ArrowReaderOptions::new())
+    else {
+        return Ok((summary, BTreeMap::new()));
+    };
+    let bounds = summary
+        .fields
+        .iter()
+        .filter_map(|field| {
+            let (index, width) = signed_integer_stats_column(&metadata, &field.name)?;
+            if signed_arrow_width(arrow.schema(), &field.name) != Some(width) {
+                return None;
+            }
+            let bounds = metadata
+                .row_groups()
+                .iter()
+                .map(|group| ordered_integer_stats(group, index, width))
+                .try_fold((i64::MAX, i64::MIN), |(min, max), bounds| {
+                    let (group_min, group_max) = bounds?;
+                    Some((min.min(group_min), max.max(group_max)))
+                })?;
+            (bounds.0 <= bounds.1).then(|| (field.name.clone(), bounds))
+        })
+        .collect();
+    Ok((summary, bounds))
+}
+
 fn decode_parquet_metadata(
     target: &ScanTarget,
     footer: &ParquetFooter,
@@ -5782,19 +5878,101 @@ fn parquet_column_index_for_name(metadata: &ParquetMetaData, column_name: &str) 
         .position(|column| normalize_name(&column.path().string()) == normalized_column)
 }
 
-fn row_group_integer_stats_match(
+fn signed_arrow_width(schema: &ArrowSchema, name: &str) -> Option<i8> {
+    let mut fields = schema
+        .fields()
+        .iter()
+        .filter(|field| field.name().eq_ignore_ascii_case(name));
+    let field = fields.next()?;
+    if fields.next().is_some() {
+        return None;
+    }
+    match field.data_type() {
+        ArrowDataType::Int8 => Some(8),
+        ArrowDataType::Int16 => Some(16),
+        ArrowDataType::Int32 => Some(32),
+        ArrowDataType::Int64 => Some(64),
+        _ => None,
+    }
+}
+
+fn signed_integer_stats_column(metadata: &ParquetMetaData, name: &str) -> Option<(usize, i8)> {
+    use RawParquetConvertedType as Converted;
+    use RawParquetPhysicalType as Physical;
+
+    let file = metadata.file_metadata();
+    let mut columns = file
+        .schema_descr()
+        .columns()
+        .iter()
+        .enumerate()
+        .filter(|(_, column)| {
+            column
+                .path()
+                .parts()
+                .first()
+                .is_some_and(|part| part.eq_ignore_ascii_case(name))
+                || column.path().string().eq_ignore_ascii_case(name)
+        });
+    let (index, column) = columns.next()?;
+    if columns.next().is_some()
+        || column.path().parts().len() != 1
+        || column.max_rep_level() != 0
+        || !matches!(
+            file.column_order(index),
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED) | ColumnOrder::UNDEFINED
+        )
+    {
+        return None;
+    }
+    let width = match (column.physical_type(), column.converted_type()) {
+        (Physical::INT32, Converted::INT_8) => 8,
+        (Physical::INT32, Converted::INT_16) => 16,
+        (Physical::INT32, Converted::INT_32) => 32,
+        (Physical::INT64, Converted::INT_64) => 64,
+        (Physical::INT32 | Physical::INT64, Converted::NONE) => match column.logical_type_ref() {
+            Some(RawParquetLogicalType::Integer {
+                bit_width,
+                is_signed: true,
+            }) if column.physical_type() == Physical::INT32 && matches!(bit_width, 8 | 16 | 32) => {
+                *bit_width
+            }
+            None if column.physical_type() == Physical::INT32 => 32,
+            _ => 64,
+        },
+        _ => return None,
+    };
+    if column.logical_type_ref().is_some()
+        && !matches!(column.logical_type_ref(),
+            Some(RawParquetLogicalType::Integer { bit_width, is_signed: true }) if *bit_width == width)
+    {
+        return None;
+    }
+    Some((index, width))
+}
+
+fn ordered_integer_stats(
     row_group: &parquet::file::metadata::RowGroupMetaData,
     column_index: usize,
-    comparison: &ParquetIntegerComparison,
-) -> bool {
-    let Some(stats) = row_group.column(column_index).statistics() else {
-        return true;
+    width: i8,
+) -> Option<(i64, i64)> {
+    let column = row_group.column(column_index);
+    if column.file_path().is_some() {
+        return None;
+    }
+    let rows = u64::try_from(row_group.num_rows()).ok()?;
+    let stats = column.statistics()?;
+    if !stats.min_is_exact()
+        || !stats.max_is_exact()
+        || stats.null_count_opt().is_some_and(|nulls| nulls >= rows)
+    {
+        return None;
+    }
+    let (Some(min), Some(max)) = parquet_integer_min_max(stats)? else {
+        return None;
     };
-    let Some((Some(min_i64), Some(max_i64))) = parquet_integer_min_max(stats) else {
-        return true;
-    };
-
-    integer_min_max_matches(min_i64, max_i64, comparison)
+    let max_value = i64::MAX >> (64 - width);
+    (min <= max && min >= !max_value && max <= max_value).then_some((min, max))
 }
 
 fn integer_min_max_matches(
@@ -6025,6 +6203,98 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use wasm_http_object_store::HttpRangeReader;
+
+    #[test]
+    fn row_group_pruning_keeps_uncertain_integer_statistics() {
+        use super::{
+            plan_parquet_row_groups, ColumnOrder, ParquetIntegerComparison, ParquetMetaData,
+            ParquetRowGroupPruningPredicate, ParquetStatistics, SortOrder,
+        };
+        use parquet::file::metadata::{ColumnChunkMetaData, FileMetaData, RowGroupMetaData};
+        use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
+
+        let schema = Arc::new(SchemaDescriptor::new(Arc::new(
+            parse_message_type("message fixture { OPTIONAL INT64 id; }").unwrap(),
+        )));
+        let stats =
+            |min, max, nulls| Some(ParquetStatistics::int64(min, max, None, Some(nulls), false));
+        let groups = [
+            None,
+            stats(Some(1), None, 0),
+            stats(None, Some(7), 0),
+            stats(Some(7), Some(1), 0),
+            stats(None, None, 3),
+            stats(Some(1), Some(7), 3),
+            stats(Some(1), Some(7), 1),
+            stats(Some(7), Some(10), 1),
+        ]
+        .into_iter()
+        .map(|stats| {
+            let column = ColumnChunkMetaData::builder(schema.column(0));
+            let column = match stats {
+                Some(stats) => column.set_statistics(stats),
+                None => column,
+            };
+            RowGroupMetaData::builder(Arc::clone(&schema))
+                .set_num_rows(3)
+                .add_column_metadata(column.build().unwrap())
+                .build()
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+
+        let predicate = ParquetRowGroupPruningPredicate {
+            column: "id".into(),
+            comparison: ParquetIntegerComparison::Gte(10),
+            page_index_supported: false,
+        };
+        for order in [
+            ColumnOrder::TYPE_DEFINED_ORDER(SortOrder::SIGNED),
+            ColumnOrder::UNKNOWN,
+        ] {
+            let metadata = ParquetMetaData::new(
+                FileMetaData::new(2, 24, None, None, Arc::clone(&schema), Some(vec![order])),
+                groups.clone(),
+            );
+            let plan = plan_parquet_row_groups(&metadata, Some(&predicate)).unwrap();
+            let expected = if order == ColumnOrder::UNKNOWN {
+                vec![0, 1, 2, 3, 4, 5, 6, 7]
+            } else {
+                vec![0, 1, 2, 3, 4, 5, 7]
+            };
+            assert_eq!(plan.row_groups, expected);
+        }
+    }
+
+    #[test]
+    fn signed_integer_statistics_require_an_unambiguous_flat_compatible_field() {
+        use super::{signed_integer_stats_column, ParquetMetaData};
+        use parquet::file::metadata::FileMetaData;
+        use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
+
+        for (declaration, accepted) in [
+            ("REQUIRED INT32 id;", true),
+            ("OPTIONAL INT64 id (INT_64);", true),
+            ("REQUIRED INT32 id (UINT_32);", false),
+            ("REQUIRED INT32 id (DATE);", false),
+            ("REQUIRED INT64 id (TIMESTAMP_MILLIS);", false),
+            ("OPTIONAL BINARY id (UTF8);", false),
+            ("OPTIONAL GROUP id { REQUIRED INT64 nested; }", false),
+            ("REPEATED INT64 id;", false),
+            ("REQUIRED INT64 id; REQUIRED INT64 ID;", false),
+        ] {
+            let schema = Arc::new(SchemaDescriptor::new(Arc::new(
+                parse_message_type(&format!("message fixture {{ {declaration} }}")).unwrap(),
+            )));
+            let metadata =
+                ParquetMetaData::new(FileMetaData::new(2, 0, None, None, schema, None), vec![]);
+            assert_eq!(
+                signed_integer_stats_column(&metadata, "id").is_some(),
+                accepted,
+                "{declaration}"
+            );
+        }
+    }
 
     fn eligible_adaptive_input() -> AdaptivePageIndexDecisionInput {
         AdaptivePageIndexDecisionInput {

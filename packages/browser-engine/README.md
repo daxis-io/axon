@@ -20,7 +20,13 @@ async function querySnapshot(snapshot: BrowserHttpSnapshotDescriptor, workerUrl:
 
 Pass `new URL(manifest.assets.coordinator.path, manifestUrl)` as `workerUrl`, where `manifestUrl` is the served URL of the asset manifest. The coordinator loads the sibling child, whose embedded wasm-bindgen glue loads the sibling WASM. The separate matched glue is also included. The manifest's WASM entry is for deployment and identity checks. A client bundle's `wasmUrl` metadata does not change initialization.
 
-The host supplies the pinned snapshot descriptor and authorization for browser-readable object URLs. The SDK does not discover this snapshot from its raw table URI. It executes in the browser and does not provision native fallback. The preview is not a registry release or a production deployment.
+The host supplies the pinned snapshot descriptor and authorization for browser-readable object URLs. The SDK does not discover this snapshot from its raw table URI. It executes in the browser and does not provision native fallback. The preview is not a production deployment.
+
+## Delta scan admission and footer reads
+
+`openDeltaTable` accepts optional file statistics in the descriptor, but the SDK does not use them to exclude active files. A query can make additional Parquet footer range reads for files that descriptor statistics previously let it skip. Partition pruning is unchanged.
+
+Admission is a separate effect. An otherwise over-budget scan can narrow the planned file set for a simple, unqualified signed-integer comparison against one table reference when validated footer bounds and strong object identity prove a file cannot match. If the evidence cannot narrow the scan enough, the SDK can reject a query that previously fit only because unchecked statistics excluded files. That includes unsupported query shapes, missing usable bounds, and weak or conflicting object identity. The admission check for `max_scan_bytes` compares the sum of planned file sizes with the configured limit, not the bytes spent reading footers. If the planned size exceeds that limit, the query returns `fallback_required` with a browser runtime constraint before requesting column payloads. Footer reads can already have happened. If neither the session nor the request sets a scan-byte limit, there is no rejection from this check. Other budgets still apply, and the SDK does not automatically run the query elsewhere.
 
 ## Positional SQL parameters
 
@@ -51,3 +57,25 @@ node packages/browser-engine/verify.mjs "$NEW_OUTPUT_DIR/axon-browser-engine-0.1
 ```
 
 The verifier needs public npm and S3 access and the selected Playwright 1.57.0 browsers (install with `npx --yes playwright@1.57.0 install chromium firefox webkit` if needed). A missing browser or failed assertion fails the run. The verifier prints the path to its fresh consumer directory outside the checkout. It installs without lifecycle scripts, typechecks and builds the consumer, and serves it under `/preview/` on loopback. Each passing browser writes a receipt with the tarball SHA-256, asset hashes, browser identity, range responses, query results, and refusals. Chromium writes `browser-receipt.json`, Firefox writes `browser-receipt-firefox.json`, and WebKit writes `browser-receipt-webkit.json`.
+
+## Publishing
+
+Publish only the exact tarball that `pack.mjs` built from the qualified archives and that `verify.mjs` then qualified. The source directory's `package.json` is `private: true`, and so is every tarball built with `--ci-dist`. npm refuses to publish either. Only the qualified-archive path removes `private` from the staged manifest.
+
+Publish only when both conditions hold:
+
+1. `node packages/browser-engine/verify.mjs "$TGZ" chromium firefox webkit` exited 0 for this tarball. `verify.mjs` writes `install-receipt.json` before it runs the browser checks, so a matching receipt digest does not by itself mean verification passed.
+2. The tarball SHA-256 equals the `sha256` in `$NEW_OUTPUT_DIR/pack-receipt.json` and the `sha256` in the `install-receipt.json` that `verify.mjs` wrote in the consumer directory it printed.
+
+```sh
+TGZ="$NEW_OUTPUT_DIR/axon-browser-engine-0.1.0-preview.1.tgz"
+shasum -a 256 "$TGZ"
+```
+
+If the verifier exited nonzero or either digest differs, stop and do not publish. Otherwise publish:
+
+```sh
+npm publish "$TGZ" --access public --tag preview
+```
+
+The `preview` dist-tag keeps this prerelease off `latest`. Recent npm versions reject an untagged prerelease publish. The tag is passed on the command line rather than in `publishConfig`, so the packed manifest is unchanged. The qualified package is scoped, so its staged `publishConfig.access` is `public`, and `--access public` repeats it. The package defines no lifecycle scripts, so publishing the tarball uploads its bytes without rebuilding.

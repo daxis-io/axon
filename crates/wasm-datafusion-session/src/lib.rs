@@ -152,6 +152,7 @@ struct BrowserDataFusionCursorCompletion {
     snapshot_bootstrap_duration_ms: Option<u64>,
     access_mode: Option<query_contract::BrowserAccessMode>,
     prebootstrap_pruning: BrowserPrebootstrapPruningSummary,
+    files_pruned_after_bootstrap: u64,
     reuse_metrics: DataFusionSessionReuseMetrics,
     started_at: BrowserRuntimeInstant,
 }
@@ -223,6 +224,7 @@ impl BrowserDataFusionIpcCursor {
                         completion.snapshot_bootstrap_duration_ms,
                         completion.access_mode,
                         completion.prebootstrap_pruning,
+                        completion.files_pruned_after_bootstrap,
                         completion.reuse_metrics,
                         completion.started_at,
                         terminal.encoded_bytes,
@@ -260,6 +262,7 @@ impl BrowserDataFusionIpcCursor {
 pub struct CachedDataFusionTable {
     descriptor: BrowserHttpSnapshotDescriptor,
     materialized: MaterializedBrowserSnapshot,
+    use_footer_admission: bool,
     last_prepared: Option<CachedPreparedDataFusionTable>,
     registered_table: Option<RegisteredDataFusionTable>,
     pending_reuse_metrics: DataFusionSessionReuseMetrics,
@@ -272,6 +275,7 @@ struct PreparedDataFusionTable {
     descriptor: BrowserHttpSnapshotDescriptor,
     bootstrapped: BootstrappedBrowserSnapshot,
     pruning: BrowserPrebootstrapPruningSummary,
+    files_pruned_after_bootstrap: u64,
     cache_key: Option<PreparedDataFusionTableCacheKey>,
     reuse_metrics: DataFusionSessionReuseMetrics,
 }
@@ -453,8 +457,11 @@ impl BrowserDataFusionSession {
         name: impl Into<String>,
         descriptor: BrowserHttpSnapshotDescriptor,
     ) -> Result<(), QueryError> {
-        let materialized = self.runtime.materialize_snapshot(&descriptor)?;
-        self.open_materialized_table(name.into(), descriptor, materialized)
+        // These hints are not tied to the HTTP object whose rows we execute.
+        let materialized = self
+            .runtime
+            .materialize_snapshot_without_descriptor_stats(&descriptor)?;
+        self.open_materialized_table(name.into(), descriptor, materialized, true)
             .await
     }
 
@@ -465,7 +472,7 @@ impl BrowserDataFusionSession {
     ) -> Result<(), QueryError> {
         let materialized = self.runtime.materialize_parquet_dataset(&dataset)?;
         let descriptor = snapshot_descriptor_from_parquet_dataset(dataset);
-        self.open_materialized_table(name.into(), descriptor, materialized)
+        self.open_materialized_table(name.into(), descriptor, materialized, false)
             .await
     }
 
@@ -474,10 +481,12 @@ impl BrowserDataFusionSession {
         name: String,
         descriptor: BrowserHttpSnapshotDescriptor,
         materialized: MaterializedBrowserSnapshot,
+        use_footer_admission: bool,
     ) -> Result<(), QueryError> {
         let carried_prepared = self
             .tables
             .get(&name)
+            .filter(|table| table.use_footer_admission == use_footer_admission)
             .and_then(|table| table.last_prepared.as_ref())
             .and_then(|prepared| {
                 let key = prepared_cache_key_for_descriptor_reopen(
@@ -524,6 +533,7 @@ impl BrowserDataFusionSession {
             name,
             descriptor,
             materialized,
+            use_footer_admission,
             carried_prepared,
             pending_reuse_metrics,
             cached_bytes,
@@ -646,7 +656,7 @@ impl BrowserDataFusionSession {
             datafusion_query_budget_for_request(self.query_budget, request.options.runtime_limits);
         let has_request_budget = query_budget != self.query_budget;
         let prepared = self
-            .bootstrap_datafusion_table_for_sql(name, &request.sql)
+            .bootstrap_datafusion_table_for_sql(name, &request.sql, query_budget.max_scan_bytes)
             .await?;
         validate_datafusion_bootstrapped_execution_budget(
             &prepared.bootstrapped,
@@ -696,6 +706,7 @@ impl BrowserDataFusionSession {
                     .snapshot_bootstrap_duration_ms(),
                 access_mode: prepared.bootstrapped.access_mode(),
                 prebootstrap_pruning: prepared.pruning,
+                files_pruned_after_bootstrap: prepared.files_pruned_after_bootstrap,
                 reuse_metrics,
                 started_at,
             }),
@@ -707,8 +718,15 @@ impl BrowserDataFusionSession {
         &mut self,
         name: &str,
         sql: &str,
+        max_scan_bytes: Option<u64>,
     ) -> Result<PreparedDataFusionTable, QueryError> {
-        let (descriptor, materialized, cached_prepared, pending_reuse_metrics) = {
+        let (
+            descriptor,
+            materialized,
+            cached_prepared,
+            pending_reuse_metrics,
+            use_footer_admission,
+        ) = {
             let table = self
                 .tables
                 .get(name)
@@ -718,18 +736,37 @@ impl BrowserDataFusionSession {
                 table.materialized.clone(),
                 table.last_prepared.clone(),
                 table.pending_reuse_metrics,
+                table.use_footer_admission,
             )
         };
 
-        if let Some(cached_prepared) = cached_prepared {
+        let execution_budget = self.runtime.config().execution_budget;
+        let needs_footer_admission = |snapshot: &BootstrappedBrowserSnapshot| {
+            use_footer_admission
+                && (validate_datafusion_bootstrapped_execution_budget(snapshot, execution_budget)
+                    .is_err()
+                    || max_scan_bytes.is_some_and(|max| {
+                        snapshot
+                            .active_files()
+                            .iter()
+                            .fold(0_u64, |total, file| total.saturating_add(file.size_bytes()))
+                            > max
+                    }))
+        };
+        if let Some(cached_prepared) =
+            cached_prepared.filter(|cached| !needs_footer_admission(&cached.bootstrapped))
+        {
             if let Some(cache_key) =
                 prepared_cache_key_for_bootstrapped(&descriptor, &cached_prepared.bootstrapped, sql)
             {
                 if cache_key == cached_prepared.key {
                     let bootstrapped =
                         bootstrapped_snapshot_for_prepared_reuse(&cached_prepared.bootstrapped)?;
-                    let filtered_descriptor =
-                        datafusion_descriptor_for_bootstrapped_snapshot(&descriptor, &bootstrapped);
+                    let filtered_descriptor = datafusion_descriptor_for_bootstrapped_snapshot(
+                        &descriptor,
+                        &bootstrapped,
+                        use_footer_admission,
+                    );
                     if let Some(table) = self.tables.get_mut(name) {
                         table.pending_reuse_metrics = DataFusionSessionReuseMetrics::default();
                     }
@@ -740,6 +777,7 @@ impl BrowserDataFusionSession {
                         descriptor: filtered_descriptor,
                         bootstrapped,
                         pruning: cached_prepared.pruning,
+                        files_pruned_after_bootstrap: 0,
                         cache_key: Some(cache_key),
                         reuse_metrics,
                     });
@@ -748,7 +786,7 @@ impl BrowserDataFusionSession {
         }
 
         let PrebootstrappedBrowserSnapshot {
-            bootstrapped_snapshot,
+            mut bootstrapped_snapshot,
             pruning,
         } = tokio::select! {
             biased;
@@ -756,13 +794,34 @@ impl BrowserDataFusionSession {
             _ = self.cancellation.bootstrap_cancelled.notified() => {
                 return Err(session_execution_error("query cancelled during Parquet footer bootstrap"));
             }
-            result = self.runtime.bootstrap_datafusion_sql_candidates(&materialized, name, sql) => result?,
+            result = self.runtime.bootstrap_datafusion_sql_candidates_with_footer_bounds(
+                &materialized, name, sql, use_footer_admission && (max_scan_bytes.is_some() || execution_budget.is_some()),
+            ) => result?,
         };
-        let filtered_descriptor =
-            datafusion_descriptor_for_bootstrapped_snapshot(&descriptor, &bootstrapped_snapshot);
+        let files_pruned_after_bootstrap = if needs_footer_admission(&bootstrapped_snapshot) {
+            let expected_etags = descriptor
+                .active_files
+                .iter()
+                .filter_map(|file| Some((file.path.as_str(), file.object_etag.as_deref()?)))
+                .collect::<BTreeMap<_, _>>();
+            bootstrapped_snapshot.retain_datafusion_footer_candidates(name, sql, |file| {
+                expected_etags
+                    .get(file.path())
+                    .is_none_or(|etag| file.object_etag() == Some(etag.trim()))
+            }) as u64
+        } else {
+            0
+        };
+        let filtered_descriptor = datafusion_descriptor_for_bootstrapped_snapshot(
+            &descriptor,
+            &bootstrapped_snapshot,
+            use_footer_admission,
+        );
         let cached_bytes = cached_table_bytes(&materialized, Some(&bootstrapped_snapshot))?;
-        let cache_key =
-            prepared_cache_key_for_bootstrapped(&descriptor, &bootstrapped_snapshot, sql);
+        // Excluded files would not be revalidated by the scan on a cache hit.
+        let cache_key = (files_pruned_after_bootstrap == 0)
+            .then(|| prepared_cache_key_for_bootstrapped(&descriptor, &bootstrapped_snapshot, sql))
+            .flatten();
 
         if let Some(table) = self.tables.get_mut(name) {
             table.last_prepared = cache_key.clone().map(|key| CachedPreparedDataFusionTable {
@@ -779,6 +838,7 @@ impl BrowserDataFusionSession {
             descriptor: filtered_descriptor,
             bootstrapped: bootstrapped_snapshot,
             pruning,
+            files_pruned_after_bootstrap,
             cache_key,
             reuse_metrics: pending_reuse_metrics,
         })
@@ -856,6 +916,7 @@ impl BrowserDataFusionSession {
         name: String,
         descriptor: BrowserHttpSnapshotDescriptor,
         materialized: MaterializedBrowserSnapshot,
+        use_footer_admission: bool,
         last_prepared: Option<CachedPreparedDataFusionTable>,
         pending_reuse_metrics: DataFusionSessionReuseMetrics,
         cached_bytes: u64,
@@ -866,6 +927,7 @@ impl BrowserDataFusionSession {
             CachedDataFusionTable {
                 descriptor,
                 materialized,
+                use_footer_admission,
                 last_prepared,
                 registered_table: None,
                 pending_reuse_metrics,
@@ -1008,6 +1070,7 @@ fn bootstrapped_object_etags_by_path(
 fn datafusion_descriptor_for_bootstrapped_snapshot(
     descriptor: &BrowserHttpSnapshotDescriptor,
     bootstrapped: &BootstrappedBrowserSnapshot,
+    ignore_descriptor_stats: bool,
 ) -> BrowserHttpSnapshotDescriptor {
     let candidate_paths = bootstrapped
         .active_files()
@@ -1018,6 +1081,11 @@ fn datafusion_descriptor_for_bootstrapped_snapshot(
     descriptor
         .active_files
         .retain(|file| candidate_paths.contains(&file.path));
+    if ignore_descriptor_stats {
+        for file in &mut descriptor.active_files {
+            file.stats = None;
+        }
+    }
     descriptor
 }
 
@@ -1420,6 +1488,7 @@ fn datafusion_query_metrics(
     snapshot_bootstrap_duration_ms: Option<u64>,
     access_mode: Option<query_contract::BrowserAccessMode>,
     prebootstrap_pruning: BrowserPrebootstrapPruningSummary,
+    files_pruned_after_bootstrap: u64,
     reuse_metrics: DataFusionSessionReuseMetrics,
     started_at: BrowserRuntimeInstant,
     encoded_bytes: u64,
@@ -1434,7 +1503,8 @@ fn datafusion_query_metrics(
         },
         files_skipped: scan_metrics
             .files_skipped
-            .saturating_add(prebootstrap_pruning.files_pruned),
+            .saturating_add(prebootstrap_pruning.files_pruned)
+            .saturating_add(files_pruned_after_bootstrap),
         prebootstrap_fail_open_count: Some(prebootstrap_pruning.fail_open_count),
         prebootstrap_files_pruned: Some(prebootstrap_pruning.files_pruned),
         footer_reads_avoided: Some(prebootstrap_pruning.footer_reads_avoided),

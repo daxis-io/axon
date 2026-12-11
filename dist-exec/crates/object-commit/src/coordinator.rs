@@ -193,6 +193,10 @@ struct Pending<'p, T> {
     unchanged: bool,
 }
 
+fn cancellation_reason(reason: &str) -> &str {
+    &reason[..reason.floor_char_boundary(MAX_REASON_BYTES_V3)]
+}
+
 /// The coordinator for executions under one output root.
 pub struct Coordinator<'a, S: CommitStore + ?Sized> {
     store: &'a S,
@@ -1142,6 +1146,34 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         }
     }
 
+    /// An empty terminal record competes with start at the very same create-only key.
+    pub(crate) async fn tombstone_unstarted(
+        &self,
+        execution_id: &str,
+        reason: &str,
+    ) -> Result<bool, CoordError> {
+        let record = ExecutionRecordV3 {
+            contract_version: CONTRACT_VERSION_V3,
+            execution_id: execution_id.into(),
+            // A cancelled admission has no plan or deadline. These are inert format placeholders.
+            plan_digest: "0".repeat(64),
+            deadline_at_ms: 1,
+            stages: Vec::new(),
+            state: ExecutionStateV3::Cancelled {
+                reason: cancellation_reason(reason).into(),
+                at_ms: self.clock.now_ms(),
+                fenced: true,
+            },
+        };
+        record.validate()?;
+        let key = self.root.execution_record(execution_id)?.object_key;
+        let bytes = doc::encode(&key, &record)?;
+        Ok(matches!(
+            self.store.put_if_absent(&key, bytes).await?,
+            PutIfAbsent::Created
+        ))
+    }
+
     /// Cancels the execution. Returns once every open task is closed and every unsealed stage
     /// tombstoned; repeating it completes an interrupted cancellation.
     pub async fn cancel(
@@ -1149,18 +1181,10 @@ impl<'a, S: CommitStore + ?Sized> Coordinator<'a, S> {
         execution_id: &str,
         reason: &str,
     ) -> Result<ExecutionRecordV3, CoordError> {
-        let reason: String = if reason.len() > MAX_REASON_BYTES_V3 {
-            let mut end = MAX_REASON_BYTES_V3;
-            while !reason.is_char_boundary(end) {
-                end -= 1;
-            }
-            reason[..end].into()
-        } else {
-            reason.into()
-        };
+        let reason = cancellation_reason(reason);
         self.close(execution_id, ClosureV3::Cancelled, |_, now| {
             Ok(ExecutionStateV3::Cancelled {
-                reason: reason.clone(),
+                reason: reason.into(),
                 at_ms: now,
                 fenced: false,
             })

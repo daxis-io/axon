@@ -3,7 +3,7 @@ main = "build/index.js"
 compatibility_date = "2026-11-01"
 
 [build]
-command = "worker-build --profile release-worker --no-opt -- --locked"
+command = "worker-build --profile release-worker --no-opt -- --locked --features local-stop"
 
 [vars]
 TABLE_URI_PREFIX = "s3://tables/"

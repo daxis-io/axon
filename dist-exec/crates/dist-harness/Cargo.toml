@@ -40,3 +40,12 @@ parquet.workspace = true
 tempfile = "3"
 # The e2e example reaches the shared local output bucket through its S3 endpoint.
 object_store = { workspace = true, features = ["aws"] }
+# Kernel differential tests (`tests/kernel_diff_*.rs`): decode leaf IPC output, compare rows as
+# typed values (arrow-row), build nested fixture rows from JSON and write run-optimized deletion
+# vectors.
+arrow-data.workspace = true
+arrow-ipc.workspace = true
+arrow-json.workspace = true
+arrow-row.workspace = true
+base64.workspace = true
+roaring.workspace = true
