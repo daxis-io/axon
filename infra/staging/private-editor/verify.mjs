@@ -162,6 +162,16 @@ async function http(path, { method = 'GET', headers = {}, body, cookie } = {}) {
 }
 
 const sessions = [];
+async function revokeSessions() {
+  const results = await Promise.allSettled(
+    sessions.map((file) => revokeSession(binding, operator, file)),
+  );
+  for (let i = results.length - 1; i >= 0; i--) {
+    if (results[i].status === 'fulfilled' && results[i].value === 200) sessions.splice(i, 1);
+  }
+  assert.equal(sessions.length, 0, 'Unconfirmed revocations. Owner-only files retained at ' + temp);
+}
+
 async function session(scope) {
   const s = await projectSession(binding, operator, { scope, ttlSeconds: 1800 });
   secrets.push(s.cookies[0].value);
@@ -496,8 +506,8 @@ try {
   receipt.checks.armOneShot = true;
 
   // Cleanup only: the verifier's own sessions are revoked; no request is made with them afterwards.
-  for (const file of sessions) assert.equal(await revokeSession(binding, operator, file), 200);
   receipt.checks.verifierSessionsRevoked = sessions.length;
+  await revokeSessions();
   // The deployment must be unchanged at the provider after all checks.
   receipt.provider.atEnd = providerView(
     checkDeployment(api('/v13/deployments/' + binding.deployment.id), expectations),
@@ -551,5 +561,6 @@ try {
     }),
   );
 } finally {
+  await revokeSessions();
   rmSync(temp, { recursive: true, force: true });
 }

@@ -45,6 +45,7 @@ import {
 } from './binding.mjs';
 
 import {
+  BROKER_COMMIT,
   BUILD_SOURCE,
   MANIFEST_SHA256,
   combined,
@@ -108,7 +109,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   if (combined) assert.notEqual(realpathSync(dir), realpathSync(DEFAULT_OPERATOR_DIR));
 
   // The deployed broker must be exactly the committed infra code.
-  const stagingCommit = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], {
+  const head = execFileSync('git', ['-C', repo, 'rev-parse', 'HEAD'], {
     encoding: 'utf8',
   }).trim();
   assert.equal(
@@ -128,6 +129,16 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     '',
     'commit infra/staging/private-editor before deploying',
   );
+  const stagingCommit = BROKER_COMMIT ?? head;
+  if (BROKER_COMMIT) {
+    const broker = 'infra/staging/private-editor/broker';
+    execFileSync('git', ['-C', repo, 'diff', '--exit-code', stagingCommit, '--', broker]);
+    assert.equal(
+      execFileSync('git', ['-C', repo, 'ls-files', '--others', '--', broker], { encoding: 'utf8' }),
+      '',
+      'unexpected files in the reviewed broker tree',
+    );
+  }
 
   // Project by pinned ID. Served bytes must equal the recorded build, so preview feedback (which
   // injects a script into HTML at deploy time) must be off.

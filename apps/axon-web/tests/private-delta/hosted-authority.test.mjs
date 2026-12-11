@@ -11,14 +11,13 @@ import {
   targetOrigin,
 } from './hosted-origin.mjs';
 
-import { BUILD_SOURCE, MANIFEST_SHA256 } from './build-pin.mjs';
+import { BROKER_COMMIT, BUILD_SOURCE, MANIFEST_SHA256, combined } from './build-pin.mjs';
 
 const staging = 'https://axon-private-editor-staging-abcdef123-daxis-tech.vercel.app';
 const other = 'https://another-preview.example';
 const loopback = 'https://private-editor.test:4242';
 const fullName = 'axon_staging.analytics.orders';
-function verifiedReceipt(origin) {
-  const stagingCommit = 'a'.repeat(40);
+function verifiedReceipt(origin, stagingCommit = BROKER_COMMIT ?? 'a'.repeat(40)) {
   const id = 'dpl_Example';
   const provider = {
     deploymentId: id,
@@ -126,6 +125,18 @@ test('the operator pin binds the exact verified preview, table, and test authori
     assert.throws(() => qualificationTarget(targetOrigin(origin), bind(verifiedReceipt(origin))));
 });
 
+test(
+  'the CI staging pin rejects a separately verified but different broker',
+  {
+    skip: !BROKER_COMMIT,
+  },
+  () => {
+    assert.throws(() =>
+      qualificationTarget(staging, bind(verifiedReceipt(staging, 'b'.repeat(40)))),
+    );
+  },
+);
+
 test('even a pinned receipt needs completed comparisons and matching provider identity', () => {
   for (const change of [
     (r) => delete r.status,
@@ -157,6 +168,14 @@ test('staging cookies belong to the verified deployment', (t) => {
 });
 
 test('normal hosted qualification rejects mock_broker even on the staging deployment', () => {
+  if (combined) {
+    for (const origin of [staging, other, loopback])
+      assert.throws(
+        () => qualificationTarget(targetOrigin(origin)),
+        /requires the verified staging/,
+      );
+    return;
+  }
   for (const origin of [staging, other])
     assert.deepEqual(qualificationTarget(targetOrigin(origin)), {
       mode: 'hosted-origin',

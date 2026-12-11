@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  BROKER_COMMIT,
   BUILD_SOURCE,
   MANIFEST_SHA256 as manifestSha256,
   combined,
@@ -48,6 +49,7 @@ export function qualificationTarget(origin, staging) {
     assert.equal(receipt.origin, origin);
     assert.equal(receipt.expected.origin, origin);
     assert.equal(receipt.expected.stagingCommit, receipt.deployment.stagingCommit);
+    if (BROKER_COMMIT) assert.equal(receipt.deployment.stagingCommit, BROKER_COMMIT);
     assert.equal(receipt.deployment.url, new URL(origin).host);
     assert.equal(receipt.deployment.target, 'preview');
     assert.match(receipt.deployment.id, /^dpl_[A-Za-z0-9]+$/);

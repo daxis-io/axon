@@ -25,12 +25,21 @@ const builds = new Map([
       sha256: '0dc1a6baa4a08171c58e92acc30f3c3afb49d507804da964edc988f1b54c2ece',
     },
   ],
+  [
+    '0ba49d420c6c4c2ddd0643caffd21a3626fb9d10',
+    {
+      directory: 'published-main-cdb81a2',
+      sha256: 'f97c061fe6f8a819be34b7c5c8033f9e746e78810a8b05e62bb2616747022103',
+      brokerCommit: '48e09d9bd5f820b47ffe900643503d5dfa83239c',
+    },
+  ],
 ]);
 export const BUILD_SOURCE = process.env.AXON_STAGING_BUILD_SOURCE ?? historicalSource;
 const selected = builds.get(BUILD_SOURCE);
 assert(selected, 'unknown staging build pin');
 export const combined = BUILD_SOURCE !== historicalSource;
 export const MANIFEST_SHA256 = selected.sha256;
+export const BROKER_COMMIT = selected.brokerCommit;
 
 export function expectedManifest() {
   const directory = new URL('../../../../docs/program/editor-private-delta/', import.meta.url);
