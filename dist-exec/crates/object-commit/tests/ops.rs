@@ -530,10 +530,12 @@ async fn task_writes_read_the_configured_stop_root_and_leave_output_task_scoped(
     let root = OutputRootV3::parse("s3://exports/bench/").unwrap();
     let task_root = OutputRootV3::parse("s3://exports/bench/x/q/").unwrap();
     assert_ne!(stop_record_key(&root), stop_record_key(&task_root));
+    let check_stop = || -> axon_object_commit::StoreFuture<'_, bool> {
+        Box::pin(async { Ok(read_stop(&control, &root).await?.is_some()) })
+    };
     let fenced = StopFencedStore {
         data: &data,
-        control: &control,
-        stop_root: &root,
+        check_stop,
     };
     fenced
         .put_if_absent("bench/x/q/part-0", Bytes::from_static(b"a"))
@@ -620,10 +622,12 @@ async fn a_dispatched_write_can_land_after_timeout_and_stop_acknowledgement() {
     let data = Hanging {
         dispatched: Some(tx),
     };
+    let check_stop = || -> axon_object_commit::StoreFuture<'_, bool> {
+        Box::pin(async { Ok(read_stop(&store, &root).await?.is_some()) })
+    };
     let fenced = StopFencedStore {
         data: &data,
-        control: &store,
-        stop_root: &root,
+        check_stop,
     };
     let part = "bench/x/late/part";
     assert!(tokio::time::timeout(

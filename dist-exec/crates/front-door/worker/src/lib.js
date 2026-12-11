@@ -33,27 +33,66 @@ export function authorized(request, secret, header) {
   return secretEquals(secret, request.headers.get(header) ?? "");
 }
 
-// `<OUTPUT_URI_PREFIX>_ops/stop.json` as a bucket key (the Rust `stop_record_key`).
+// Match the Rust object key: validate the URL prefix and decode each path segment once.
 export function stopRecordKey(outputPrefix) {
-  if (typeof outputPrefix !== "string" || !outputPrefix.endsWith("/")) return null;
-  const match = outputPrefix.match(/^(?:s3|r2):\/\/[^/]+\/(.*)$/);
-  if (!match) return null;
-  return `${match[1]}_ops/stop.json`;
+  const match = typeof outputPrefix === "string" && /^(?:s3|r2):\/\/[a-z0-9][a-z0-9.-]*\/((?:[^/]+\/)*)$/.exec(outputPrefix);
+  if (!match || match[0] !== outputPrefix) return null;
+  try {
+    const segments = match[1] ? match[1].slice(0, -1).split("/").map(decodeURIComponent) : [];
+    if (segments.some((s) => !s || s === "." || s === ".." || /[\/\\?#\u0000-\u001f\u007f]/.test(s))) return null;
+    const key = [...segments, "_ops", "stop.json"].join("/");
+    return new TextEncoder().encode(key).length <= 1024 ? key : null;
+  } catch {
+    return null;
+  }
 }
 
-// null when running; a refusal Response when stopped or unknown. Fails closed: without a CONTROL
-// binding the record cannot be read, so the answer is 503 stop_unknown.
-export async function stopRefusal(env) {
-  if (!env.CONTROL || typeof env.CONTROL.head !== "function") {
-    return refuse(503, "stop_unknown", { "retry-after": "5" });
-  }
+async function stopPresence(env) {
   const key = stopRecordKey(env.OUTPUT_URI_PREFIX);
-  if (key === null) return refuse(503, "stop_unknown", { "retry-after": "5" });
+  if (key === null || typeof env.CONTROL?.head !== "function") return "unknown";
   try {
     const head = await env.CONTROL.head(key);
-    return head ? refuse(503, "stopped", { "retry-after": "5" }) : null;
+    if (head === null) return "running"; // R2 returned definitive absence under this binding.
+    if (head && typeof head === "object") return "stopped";
   } catch {
-    return refuse(503, "stop_unknown", { "retry-after": "5" });
+    // An access error is not evidence of absence.
+  }
+  return "unknown";
+}
+
+export async function stopRefusal(env) {
+  const status = await stopPresence(env);
+  return status === "running" ? null : refuse(503, status === "stopped" ? "stopped" : "stop_unknown", { "retry-after": "5" });
+}
+
+const STOP_HEAD_WAIT_MS = 750;
+
+// The dedicated service binding sends no credentials or keys. This helper is not a public route.
+export async function stopStatus(request, env) {
+  const url = new URL(request.url);
+  const noStore = { "cache-control": "no-store" };
+  if (request.method !== "GET" || url.pathname !== "/v1/status" || url.search || request.body) {
+    return refuse(404, "not_found", noStore);
+  }
+  if (hostedRefusal(env) || !env.CONTROL_BUCKET) return refuse(503, "stop_unknown", noStore);
+
+  let timer;
+  const started = Date.now();
+  try {
+    const status = await Promise.race([
+      new Promise((resolve) => { timer = setTimeout(() => resolve("unknown"), STOP_HEAD_WAIT_MS); }),
+      stopPresence(env),
+    ]);
+    const elapsed = Date.now() - started;
+    if (status === "unknown" || elapsed < 0 || elapsed >= STOP_HEAD_WAIT_MS) {
+      return refuse(503, "stop_unknown", noStore);
+    }
+    return new Response(null, {
+      status: status === "running" ? 204 : 423,
+      headers: { ...noStore, "x-axon-stop-root-v1": env.OUTPUT_URI_PREFIX },
+    });
+  } finally {
+    clearTimeout(timer);
   }
 }
 

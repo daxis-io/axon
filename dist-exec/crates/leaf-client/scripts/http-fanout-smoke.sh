@@ -35,7 +35,7 @@ done
 done
 cp -R "$tmp/state" "$tmp/state-0"
 cp -R "$tmp/state" "$tmp/state-1"
-(cd "$worker" && worker-build --profile release-worker --no-opt -- --locked)
+(cd "$worker" && worker-build --profile release-worker --no-opt -- --locked --features local-stop)
 "${cargo_cmd[@]}" build -p axon-leaf-client --example fanout --locked
 "${cargo_cmd[@]}" build -p axon-native-executor --locked
 ports=($(python3 -c 'import socket; ss=[socket.socket() for _ in range(5)]; [s.bind(("127.0.0.1",0)) for s in ss]; print(*(s.getsockname()[1] for s in ss))'))

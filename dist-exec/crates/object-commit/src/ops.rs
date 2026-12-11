@@ -26,7 +26,8 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::store::{
-    CommitStore, ETag, ListedObject, PutIfAbsent, PutIfMatch, StoreError, StoreFuture, StoredObject,
+    CommitStore, ETag, ListedObject, MaybeSendSync, PutIfAbsent, PutIfMatch, StoreError,
+    StoreFuture, StoredObject,
 };
 
 /// The STOP record's path below the authorized root.
@@ -797,29 +798,27 @@ impl<D: CommitStore, C: CommitStore> CommitStore for SplitStore<D, C> {
     }
 }
 
-/// A task's output store that reads the STOP record **afresh before every new write** (through
-/// `control`, under the authorized `stop_root`, independently of task output keys). While STOP
-/// is set or cannot be read, writes are refused. Reads and deletes (cleanup) pass. The scan Worker wraps every task's
-/// writes (parts, pages, receipts) in it; it keeps no cache, so it needs no clock.
-pub struct StopFencedStore<'a, D: ?Sized, C: ?Sized> {
+/// A task's output store that checks the configured STOP authority afresh before every write.
+/// Reads and deletes (cleanup) pass. The check returns true if stopped, or an error if unknown.
+pub struct StopFencedStore<'a, D: ?Sized, F> {
     pub data: &'a D,
-    pub control: &'a C,
-    pub stop_root: &'a OutputRootV3,
+    pub check_stop: F,
 }
 
-impl<D: CommitStore + ?Sized, C: CommitStore + ?Sized> StopFencedStore<'_, D, C> {
+impl<'a, D, F> StopFencedStore<'a, D, F>
+where
+    D: CommitStore + ?Sized,
+    F: Fn() -> StoreFuture<'a, bool> + MaybeSendSync,
+{
     async fn admit(&self, op: &'static str, key: &str) -> Result<(), StoreError> {
         let refused = |message: String| StoreError::Failed {
             op,
             key: key.into(),
             message,
         };
-        match read_stop(self.control, self.stop_root).await {
-            Ok(None) => Ok(()),
-            Ok(Some(record)) => Err(refused(format!(
-                "stopped: no new writes ({})",
-                record.describe()
-            ))),
+        match (self.check_stop)().await {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(refused("stopped: no new writes".into())),
             Err(e) => Err(refused(format!(
                 "the STOP record cannot be read: no new writes ({e})"
             ))),
@@ -827,7 +826,11 @@ impl<D: CommitStore + ?Sized, C: CommitStore + ?Sized> StopFencedStore<'_, D, C>
     }
 }
 
-impl<D: CommitStore + ?Sized, C: CommitStore + ?Sized> CommitStore for StopFencedStore<'_, D, C> {
+impl<'check, D, F> CommitStore for StopFencedStore<'check, D, F>
+where
+    D: CommitStore + ?Sized,
+    F: Fn() -> StoreFuture<'check, bool> + MaybeSendSync,
+{
     fn put_if_absent<'a>(&'a self, key: &'a str, bytes: Bytes) -> StoreFuture<'a, PutIfAbsent> {
         Box::pin(async move {
             self.admit("put_if_absent", key).await?;

@@ -2,17 +2,25 @@
 // bindings (no Cloudflare account, no network): `node --test test/`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 // The local entry (wrangler dev) for the local-mode tests; the hosted entry for the hosted ones.
 import worker, { CoordinatorContainer, Execution, NativeExecutor } from "../src/local.js";
-import hostedWorker, {
-  CoordinatorContainer as HostedCoordinator,
-  Execution as HostedExecution,
-  NativeExecutor as HostedNative,
-} from "../src/index.js";
 import { COORDINATOR_HEADER, LEAF_HEADER, hostedMissing, secretEquals, stopRecordKey, validExecutionId } from "../src/lib.js";
-import * as entry from "../src/index.js";
 import * as localEntry from "../src/local.js";
 import { hostedNativeStartEnv } from "../tools/hosted-native-env.mjs";
+
+// Provide only the runtime entrypoint base class. All bindings below are ordinary mocks.
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workers") {
+      return { url: "data:text/javascript,export class WorkerEntrypoint { constructor(ctx, env) { this.env = env; } }", shortCircuit: true };
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const entry = await import("../src/index.js");
+hooks.deregister();
+const { default: hostedWorker, CoordinatorContainer: HostedCoordinator, Execution: HostedExecution, NativeExecutor: HostedNative, StopStatus } = entry;
 
 const COORDINATOR_SECRET = "coordinator-secret";
 const LEAF_SECRET = "leaf-secret";
@@ -57,11 +65,10 @@ function query(id = "q-1", secret = COORDINATOR_SECRET) {
   });
 }
 
-test("the entry module exports only the handler and the Durable Object classes", () => {
-  // workerd treats every export of the entry module as an entrypoint.
-  for (const module of [entry, localEntry]) {
-    assert.deepEqual(Object.keys(module).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "default"]);
-  }
+test("only the hosted module exports the named STOP entrypoint", () => {
+  assert.deepEqual(Object.keys(localEntry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "default"]);
+  assert.deepEqual(Object.keys(entry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "StopStatus", "default"]);
+  assert.deepEqual(Object.getOwnPropertyNames(StopStatus.prototype).sort(), ["constructor", "fetch"]);
 });
 
 test("secrets compare exactly and never match when empty", () => {
@@ -146,6 +153,63 @@ function hosted(overrides = {}) {
     ...overrides,
   });
 }
+
+test("the named status reports only confirmed presence or absence under the configured key", async () => {
+  const calls = [];
+  const root = "r2://axon-dist-bench-exchange/bench/a%20b/";
+  const req = new Request("https://stop.internal/v1/status");
+  function client(head, overrides = {}) {
+    return new StopStatus({}, hosted({
+      OUTPUT_URI_PREFIX: root,
+      CONTROL: { head: async (key) => { calls.push(key); return head(); } },
+      ...overrides,
+    }));
+  }
+  for (const [head, code] of [
+    [() => null, 204],
+    [() => ({ size: 1 }), 423],
+    [() => undefined, 503],
+    [() => { throw new Error("access denied"); }, 503],
+  ]) {
+    const response = await client(head).fetch(req);
+    assert.equal(response.status, code);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("x-axon-stop-root-v1"), code === 503 ? null : root);
+  }
+  assert.deepEqual(calls, Array(4).fill("bench/a b/_ops/stop.json"));
+  for (const overrides of [
+    { CONTROL: undefined, OUTPUT: { head: () => assert.fail("no fallback") } },
+    { ALLOW_HOSTED: undefined },
+    { OUTPUT_URI_PREFIX: "r2://axon-dist-bench-exchange/bench/%2f/" },
+  ]) {
+    assert.equal((await client(() => assert.fail("no read"), overrides).fetch(req)).status, 503);
+  }
+  for (const bad of [
+    new Request("https://stop.internal/v1/status?key=_ops/ledger.json"),
+    new Request("https://stop.internal/v1/queries"),
+    new Request("https://stop.internal/v1/status", { method: "POST" }),
+  ]) {
+    assert.equal((await client(() => assert.fail("no read")).fetch(bad)).status, 404);
+  }
+  assert.equal((await hostedWorker.fetch(new Request(req, {
+    headers: { [COORDINATOR_HEADER]: COORDINATOR_SECRET },
+  }), hosted())).status, 404);
+  assert.equal(calls.length, 4);
+});
+
+test("the named status deadline refuses a stalled HEAD", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1 });
+  let complete;
+  const caller = new StopStatus({}, hosted({
+    CONTROL: { head: () => new Promise((resolve) => { complete = resolve; }) },
+  }));
+  const pending = caller.fetch(new Request("https://stop.internal/v1/status"));
+  t.mock.timers.tick(1000);
+  const response = await pending;
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get("x-axon-stop-root-v1"), null);
+  complete(null);
+});
 
 test("nothing billable runs before the hosted authorization", async () => {
   assert.deepEqual(hostedMissing(hosted()), []);

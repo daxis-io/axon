@@ -26,7 +26,7 @@ for name in table-with-dv-small table-without-dv-small split; do
         "$wrangler" r2 object put "tables/$name/$(basename "$file")" --file "$file" --local --persist-to "$tmp/state" >/dev/null
     done
 done
-worker-build --profile release-worker --no-opt -- --locked
+worker-build --profile release-worker --no-opt -- --locked --features local-stop
 cat >"$tmp/wrangler.toml" <<CONFIG
 name = "axon-scan-leaf-worker-smoke"
 main = "$PWD/build/index.js"

@@ -123,11 +123,28 @@ fn hosted_wrangler_configs_hold_placeholders_only() {
                 b.to_string(),
             );
         }
-        assert_eq!(
-            bindings.get("CONTROL").map(String::as_str),
-            Some("axon-dist-bench-control"),
-            "{name}: control records apart from data"
-        );
+        if name == HOSTED_CONFIGS[0] {
+            assert_eq!(
+                bindings.get("CONTROL").map(String::as_str),
+                Some("axon-dist-bench-control"),
+                "{name}: only the trusted front door has a raw control binding"
+            );
+            assert_eq!(
+                config["vars"]["CONTROL_BUCKET"].as_str(),
+                Some("axon-dist-bench-control")
+            );
+        } else {
+            assert_eq!(bindings.len(), 2);
+            assert!(!bindings
+                .values()
+                .any(|bucket| bucket == "axon-dist-bench-control"));
+            assert!(!bindings.contains_key("CONTROL"));
+            assert!(!config["vars"].as_table().unwrap().contains_key("SCAN_ONLY"));
+            assert!(!config["build"]["command"]
+                .as_str()
+                .unwrap()
+                .contains("local-stop"));
+        }
         if let Some(tables) = bindings.get("TABLES") {
             assert_eq!(tables, "axon-dist-bench-fixtures", "{name}");
         }
@@ -147,6 +164,21 @@ fn hosted_wrangler_configs_hold_placeholders_only() {
             }
         }
     }
+}
+
+#[test]
+fn hosted_scan_can_call_only_the_named_stop_service_with_a_matching_root() {
+    let [door, scan] = HOSTED_CONFIGS
+        .map(|path| toml::from_str::<toml::Table>(&read(&crates().join(path))).unwrap());
+    let services = scan["services"].as_array().unwrap();
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0]["binding"].as_str(), Some("STOP_STATUS"));
+    assert_eq!(services[0]["service"], door["name"]);
+    assert_eq!(services[0]["entrypoint"].as_str(), Some("StopStatus"));
+    assert_eq!(
+        scan["vars"]["OUTPUT_URI_PREFIX"],
+        door["vars"]["OUTPUT_URI_PREFIX"]
+    );
 }
 
 /// The hosted phase's buckets (agreed names, not account-specific): fixtures (read-only for

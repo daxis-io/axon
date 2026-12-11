@@ -5,8 +5,8 @@
 # identity), no secret (LEAF_SHARED_SECRET is set with `wrangler secret put` in the hosted phase),
 # no route, zone or DNS record. TABLES is the fixtures bucket (the Worker only issues ranged
 # GETs on it; a binding cannot be made read-only, the native executors' bucket-scoped keys are),
-# OUTPUT the exchange bucket under the run's prefix, CONTROL the control bucket, where the Worker
-# reads the STOP record <OUTPUT_URI_PREFIX>_ops/stop.json before admitting a task.
+# OUTPUT is the exchange bucket. STOP_STATUS calls only the front door's named StopStatus
+# entrypoint in this account. The scan Worker has no direct control-bucket binding.
 # crates/front-door/tests/hosted_config.rs lints this file.
 name = "axon-scan-leaf-worker"
 main = "build/index.js"
@@ -31,6 +31,7 @@ bucket_name = "axon-dist-bench-fixtures"
 binding = "OUTPUT"
 bucket_name = "axon-dist-bench-exchange"
 
-[[r2_buckets]]
-binding = "CONTROL"
-bucket_name = "axon-dist-bench-control"
+[[services]]
+binding = "STOP_STATUS"
+service = "axon-front-door"
+entrypoint = "StopStatus"

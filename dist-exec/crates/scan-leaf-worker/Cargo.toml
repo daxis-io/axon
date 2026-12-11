@@ -7,14 +7,18 @@ license = "Apache-2.0"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Loopback Wrangler harnesses only. The hosted build has no direct STOP-store path.
+local-stop = []
+
 [dependencies]
 subtle = "2.6"
 axon-scan-task = { path = "../scan-task" }
+futures.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 axon-scan-leaf = { path = "../scan-leaf" }
 axon-object-commit = { path = "../object-commit" }
 bytes.workspace = true
 worker.workspace = true
-futures.workspace = true
 js-sys = "0.3"

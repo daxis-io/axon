@@ -82,8 +82,8 @@ account ids and id-like tokens in URLs are redacted (`hosted::redact`). Tests: `
 (curl against every hop of the running stack).
 
 **Executors keep separate credentials** (already supported): read-only table credentials
-(`AWS_*`) and separate output credentials (`OUTPUT_AWS_*`) on the native executor; separate
-`TABLES` (read) and `OUTPUT` R2 bindings on the Worker.
+(`AWS_*`) and separate output credentials (`OUTPUT_AWS_*`) on the native executor. The scan
+Worker has separate raw `TABLES` and `OUTPUT` R2 bindings, but it has no raw control binding.
 
 ### Token and permission matrix (hosted phase)
 
@@ -91,9 +91,10 @@ account ids and id-like tokens in URLs are redacted (`hosted::redact`). Tests: `
 |---|---|---|---|
 | CI deploy identity (Cloudflare API token) | `CLOUDFLARE_API_TOKEN` in CI | Account · Workers Scripts **Edit**; Account · Containers **Edit** (deploys the Workers, Durable Object classes and images); `wrangler secret put` for the Workers | R2 Storage Edit (cannot create, delete or reconfigure buckets) |
 | Setup identity (separate token, a human) | used once per environment | Account · Workers R2 Storage **Edit** (create the buckets, mint the bucket-scoped S3 keys below) | used by CI or at runtime |
-| Coordinator (container env) | `TABLES_READ_*`, `OUTPUT_*`, `CONTROL_*` S3 keys | fixtures: **object read** only; exchange: read + write; control: read + write (commit records, running markers, the STOP record, the spend ledger) — the **only** identity with control write | write to the tables |
+| Front door Worker | raw `CONTROL` R2 binding; container credentials | trusted control-plane code has raw control-bucket authority. The named `StopStatus` entrypoint exposes only presence of the configured STOP record | expose a control bucket operation through the scan binding |
+| Coordinator (container env) | `TABLES_READ_*`, `OUTPUT_*`, `CONTROL_*` S3 keys | fixtures: **object read** only; exchange: read + write; control: read + write (commit records, running markers, STOP, spend ledger) | write to the tables |
 | Native executors (container env) | `TABLES_READ_*`, `OUTPUT_*`, `CONTROL_READ_*` S3 keys | fixtures: read only; exchange: read + write (create-only parts, receipts); control: **read only** (seals, the STOP record) | write to the tables or anything in control (`_control/`, `_ops/`) |
-| Scan Workers | `TABLES`, `OUTPUT` bindings | TABLES read; OUTPUT read + write | — |
+| Hosted scan Workers | raw `TABLES` and `OUTPUT` R2 bindings; `STOP_STATUS` named Service binding | current scan code uses ranged GETs only on TABLES, but the raw binding is not read-only. OUTPUT is read + write. STOP_STATUS can only ask for STOP status | raw control bucket or default front-door entrypoint through these bindings |
 | Stop owner (a named human) | the setup/coordinator output key, or any R2 client | write/delete `<output root>_ops/stop.json` | — |
 
 R2 bucket-scoped API tokens give per-bucket Object Read / Object Read & Write; S3 uses IAM
@@ -186,8 +187,8 @@ reserved segment no sink can write, so executors can read but never clear it.
   driver's own settlement stands otherwise (`outcome_unknown` stays `outcome_unknown`).
 - The scan Worker and the native executor refuse new tasks (`503 stopped`, `Retry-After: 5`)
   after credentials, before admission and again once a request holds its slot; a configuration
-  that should hold a STOP record but cannot read it is `503 stop_unknown` (only an explicit
-  `SCAN_ONLY` executor has none). Their in-flight tasks **drain**, and a native task makes no new
+  that cannot verify STOP returns `503 stop_unknown` (only explicit scan-only configurations
+  without output are exempt, and the scan Worker's exemption is local-build-only). Their in-flight tasks **drain**, and a native task makes no new
   write once STOP is seen (cleanup deletes still pass). The native executor reuses a read for
   `STOP_CHECK_MS` (at most 2 s). The Worker checks STOP before each task write.
   A write already past its gate may still reach storage after acknowledgement, even after its
@@ -205,8 +206,12 @@ a `_control` or `_ops` segment — the commit protocol's execution, stage, seal 
 the STOP record and the ledger — lives in that bucket under the same key
 (`axon_object_commit::SplitStore`), and the executors' data (parts, manifest pages, receipts)
 in the exchange bucket. The native executor takes the same setting (it reads seals and STOP
-there; it never writes control records), and the Workers read STOP through a `CONTROL` binding.
-The hosted names are `axon-dist-bench-fixtures` (tables, read-only for executors),
+there; it never writes control records). The hosted front door Worker retains its raw
+`CONTROL` binding. The hosted scan Worker calls only the private `StopStatus` entrypoint
+through a same-account Service binding, with no fallback to the exchange bucket. Both templates
+must use the same canonical `OUTPUT_URI_PREFIX`; a missing service or mismatched root refuses
+work. The scan build used for loopback tests is separate from the hosted build.
+The hosted names are `axon-dist-bench-fixtures` (tables),
 `axon-dist-bench-exchange` (exchange and results; a lifecycle rule expires abandoned attempts)
 and `axon-dist-bench-control`; the local dry run uses the same three names on local R2.
 

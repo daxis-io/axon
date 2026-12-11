@@ -178,6 +178,33 @@ pub fn stop_source(
     }
 }
 
+#[cfg(any(test, not(feature = "local-stop")))]
+pub const STOP_STATUS_WAIT_MS: u64 = 1000;
+
+/// Only a timely reply from the named service for this configured root proves a status.
+#[cfg(any(test, not(feature = "local-stop")))]
+pub async fn stop_service_reply(
+    receive: impl std::future::Future<Output = Option<(u16, String)>>,
+    timeout: impl std::future::Future<Output = ()>,
+    root: &OutputRootV3,
+    elapsed_ms: impl FnOnce() -> Option<u64>,
+) -> Option<bool> {
+    use futures::future::{select, Either};
+    let Either::Right((Some((status, reported_root)), _)) =
+        select(std::pin::pin!(timeout), std::pin::pin!(receive)).await
+    else {
+        return None;
+    };
+    if elapsed_ms()? >= STOP_STATUS_WAIT_MS || reported_root != root.url() {
+        return None;
+    }
+    match status {
+        204 => Some(false),
+        423 => Some(true),
+        _ => None,
+    }
+}
+
 /// `GET /v1/metrics`'s body: a flat JSON object of counters (names are fixed identifiers).
 pub fn metrics_json(fields: &[(&str, u64)]) -> String {
     let body: Vec<String> = fields.iter().map(|(k, v)| format!("\"{k}\":{v}")).collect();
@@ -465,6 +492,44 @@ mod review_tests {
         let message = s3.key("s3://tables/t/%zz").unwrap_err().to_string();
         assert!(message.contains("invalid percent escape"), "{message}");
     }
+    #[test]
+    fn stop_service_requires_timely_typed_status_for_the_configured_root() {
+        use futures::{
+            executor::block_on,
+            future::{pending, ready},
+        };
+        let root = OutputRootV3::parse("r2://exchange/bench/").unwrap();
+        for (status, scope, elapsed, expected) in [
+            (204, root.url(), 1, Some(false)),
+            (423, root.url(), 1, Some(true)),
+            (503, root.url(), 1, None),
+            (404, root.url(), 1, None),
+            (200, root.url(), 1, None),
+            (204, "r2://exchange/bench/x/execution/".into(), 1, None),
+            (204, root.url(), STOP_STATUS_WAIT_MS, None),
+        ] {
+            assert_eq!(
+                block_on(stop_service_reply(
+                    ready(Some((status, scope))),
+                    pending(),
+                    &root,
+                    || Some(elapsed)
+                )),
+                expected
+            );
+        }
+        assert_eq!(
+            block_on(stop_service_reply(ready(None), pending(), &root, || Some(
+                1
+            ))),
+            None
+        );
+        assert_eq!(
+            block_on(stop_service_reply(pending(), ready(()), &root, || Some(1))),
+            None
+        );
+    }
+
     #[test]
     fn output_roots_are_bucket_prefixes_outside_the_tables() {
         let tables = Prefix::parse("s3://tables/qualify/").unwrap();
