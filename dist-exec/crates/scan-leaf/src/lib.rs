@@ -24,6 +24,7 @@ mod io;
 mod native;
 mod plan;
 mod schema;
+mod supplied;
 
 pub use agg::{DISTINCT_VALUE_BYTES, GROUP_BYTES, GROUP_SLOT_BYTES};
 pub use clock::{Clock, ManualClock};
@@ -39,3 +40,7 @@ pub use io::{Bytes, IoError, MaybeSendSync, MemoryRangeReader, RangeFuture, Rang
 #[cfg(feature = "native")]
 pub use native::{local_roots_overlap, EpochClock, ObjectStoreRangeReader, SystemClock};
 pub use plan::SUPPORTED_READER_FEATURES;
+pub use supplied::{
+    execute_supplied_task_v1, SuppliedError, SuppliedFile, SuppliedLimits, MAX_SUPPLIED_BYTES,
+    MAX_SUPPLIED_FILES,
+};
