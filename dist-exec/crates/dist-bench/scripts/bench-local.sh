@@ -59,7 +59,8 @@ mkdir -p "$work/store" "$work/state" "$work/scratch-native" "$work/logs"
 chmod 700 "$work/scratch-native"
 : >"$work/pids"
 : >"$work/ports"
-export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$(cargo shared metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')}
+if command -v cargo-shared >/dev/null; then cargo_cmd=(cargo shared); else cargo_cmd=(cargo); fi
+export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$("${cargo_cmd[@]}" metadata --format-version 1 --no-deps --locked | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')}
 export WRANGLER_SEND_METRICS=false
 # Per-run secrets for the loopback stack only (never printed, never reused).
 export LEAF_SHARED_SECRET="leaf-$$-$RANDOM-$RANDOM"
@@ -67,7 +68,7 @@ export COORDINATOR_SECRET="coordinator-$$-$RANDOM-$RANDOM"
 export E2E_S3_ACCESS_KEY_ID="bench-$$-$RANDOM" E2E_S3_SECRET_ACCESS_KEY="bench-secret-$$-$RANDOM-$RANDOM"
 dir_profile=$profile
 [[ "$profile" == dev ]] && dir_profile=debug
-cargo shared build --profile "$profile" --locked -p axon-native-executor -p axon-front-door -p axon-dist-bench
+"${cargo_cmd[@]}" build --profile "$profile" --locked -p axon-native-executor -p axon-front-door -p axon-dist-bench
 bin="$CARGO_TARGET_DIR/$dir_profile"
 (cd "$worker" && worker-build --profile release-worker --no-opt -- --locked)
 
