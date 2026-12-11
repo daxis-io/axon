@@ -22,7 +22,7 @@ use wasm_query_runtime::{BrowserExecutionBudget, BrowserObjectAccessMode, Browse
 #[path = "../../wasm-datafusion-poc/tests/support/mod.rs"]
 mod support;
 
-use support::RequestCapturingServer;
+use support::{CapturedRequest, RequestCapturingServer};
 
 static PARQUET_DATASET_TEST_LOCK: Mutex<()> = Mutex::new(());
 
@@ -1093,23 +1093,21 @@ fn open_delta_max_scan_bytes_requires_matching_strong_footer_identity_to_narrow(
                     ["25", "30"]
                 );
 
-                let requested = requested_payload_groups(&high, high_size, &high_payload);
                 let high_requests = high.recorded_requests();
-                eprintln!("{case}: payload extents {high_payload:?}, groups read {requested:?}, requests {high_requests:?}");
                 assert_eq!(
-                    requested,
+                    requested_payload_groups(&high_requests, high_size, &high_payload),
                     [1],
                     "{case}: high file payload requests: {high_requests:?}"
                 );
-                assert!(
-                    high_requests.iter().any(|request| {
-                        request
-                            .headers
-                            .get("if-range")
-                            .is_some_and(|etag| etag == "\"high-v1\"")
-                    }),
-                    "scan should use the strong footer ETag as its If-Range validator"
-                );
+                let mut matching_payload = payload_requests(&high_requests, high_size, high_payload[1]).peekable();
+                assert!(matching_payload.peek().is_some(), "{case}: no matching-group payload GET");
+                for request in matching_payload {
+                    assert_eq!(
+                        request.headers.get("if-range").map(String::as_str),
+                        Some("\"high-v1\""),
+                        "{case}: matching-group payload GET must use the strong If-Range validator: {request:?}"
+                    );
+                }
                 let metrics = terminal.response.unwrap().metrics;
                 assert_eq!(metrics.files_skipped, 1);
                 assert_eq!(metrics.files_touched, 1);
@@ -1133,7 +1131,7 @@ fn open_delta_max_scan_bytes_requires_matching_strong_footer_identity_to_narrow(
                     "{case}: trailer and footer"
                 );
                 assert!(
-                    requested_payload_groups(&high, high_size, &high_payload).is_empty(),
+                    requested_payload_groups(&high.recorded_requests(), high_size, &high_payload).is_empty(),
                     "{case}: high file payload was requested before refusal"
                 );
             }
@@ -1143,7 +1141,7 @@ fn open_delta_max_scan_bytes_requires_matching_strong_footer_identity_to_narrow(
                 "{case}: trailer and footer"
             );
             assert!(
-                requested_payload_groups(&low, low_size, &low_payload).is_empty(),
+                requested_payload_groups(&low.recorded_requests(), low_size, &low_payload).is_empty(),
                 "{case}: low file payload was requested"
             );
         }
@@ -1782,29 +1780,33 @@ fn row_group_payload_ranges(object: &[u8]) -> Vec<(u64, u64)> {
         .collect()
 }
 
+fn payload_requests(
+    requests: &[CapturedRequest],
+    object_size: u64,
+    (offset, length): (u64, u64),
+) -> impl Iterator<Item = &CapturedRequest> {
+    let size = object_size as usize;
+    requests.iter().filter(move |request| {
+        let (start, end) = request
+            .headers
+            .get("range")
+            .map_or((0, size - 1), |range| support::resolve_range(range, size));
+        (start as u64) < offset + length && offset <= end as u64
+    })
+}
+
 fn requested_payload_groups(
-    server: &RequestCapturingServer,
+    requests: &[CapturedRequest],
     object_size: u64,
     payload: &[(u64, u64)],
 ) -> Vec<usize> {
-    let reads = server
-        .recorded_requests()
-        .iter()
-        .map(|request| {
-            let size = object_size as usize;
-            request
-                .headers
-                .get("range")
-                .map_or((0, size - 1), |range| support::resolve_range(range, size))
-        })
-        .collect::<Vec<_>>();
     payload
         .iter()
         .enumerate()
-        .filter_map(|(index, &(offset, length))| {
-            reads
-                .iter()
-                .any(|&(start, end)| (start as u64) < offset + length && offset <= end as u64)
+        .filter_map(|(index, &extent)| {
+            payload_requests(requests, object_size, extent)
+                .next()
+                .is_some()
                 .then_some(index)
         })
         .collect()
