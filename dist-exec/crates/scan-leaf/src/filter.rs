@@ -59,7 +59,7 @@ pub(crate) enum Pred {
 /// Parses kernel `Predicate` JSON. Malformed JSON is an invalid task; well-formed predicates
 /// outside the subset are unsupported.
 pub(crate) fn parse(json: &serde_json::Value) -> Result<Pred> {
-    let pred: Predicate = serde_json::from_value(json.clone()).map_err(|e| {
+    let pred: Predicate = axon_scan_task::kernel_json::from_value(json).map_err(|e| {
         LeafError::invalid(format!("residual_filter is not a kernel predicate: {e}"))
     })?;
     compile(&pred)

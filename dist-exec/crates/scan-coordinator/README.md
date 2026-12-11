@@ -29,11 +29,18 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
 ## Pipeline
 
 1. `Snapshot::builder_for(uri).at_version(v)` resolves the snapshot once; the version is recorded.
-2. The reader protocol is checked against `SUPPORTED_READER_FEATURES` (fail closed, below).
+2. The reader protocol is checked by kernel first
+   (`TableConfiguration::ensure_operation_supported(Operation::Scan)`), then against
+   `SUPPORTED_READER_FEATURES` from `axon_scan_task::delta`, the list leaves also apply (fail
+   closed, below).
 3. The scan is built with the read schema (projection plus predicate columns, table order) and the
    predicate; `scan_metadata()` + `visit_scan_files()` give each file. The exact DV descriptor is
-   read from the `deletionVector.*` columns of `ScanMetadata::scan_files` and cross-checked
-   against the kernel's `DvInfo`, because `DvInfo::deletion_vector` is `pub(crate)`.
+   read from the `deletionVector.*` columns of `ScanMetadata::scan_files`, because
+   `DvInfo::deletion_vector` is `pub(crate)` with no accessor in kernel 0.30.1. The descriptor is
+   validated by kernel's `DeletionVectorDescriptor::try_new` and `DvInfo::from(descriptor)` must
+   equal the kernel's `DvInfo` for the same row, which compares all five descriptor fields
+   (`PlanError::InvalidLog` otherwise). The DV's location must also equal what kernel's
+   `absolute_path` derives, resolved under the same containment rules.
 4. Locations follow the shared contract, `axon_scan_task::location`; the coordinator has no
    rules of its own. The caller's table URI is validated on its **original spelling** with
    `TableRoot::parse` before the kernel or any `Url` parser sees it, so `t/../u`, `.`, empty
@@ -79,9 +86,32 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    fails with `PlanError::MissingFieldId`, as leaves report `Corrupt`. A projected id absent
    from a file (a column added later) is not an error: leaves null-fill it and it is sized as
    0 bytes.
-   `stats.numRecords` is advisory: absent or malformed stats become `num_records: null` and
-   sizing comes from the footer. Without a DV a present `numRecords` must equal the footer's
-   rows, and a DV's cardinality may never exceed them (`PlanError::FileMismatch`).
+   `stats.numRecords` is read from the logged stats (kernel 0.30.1 turns a count it cannot
+   parse as `u64` into "no stats"), and only that field: other statistics are skipped without
+   being converted, so an unknown field such as `"futureStat": 1e400` is harmless. Absent stats,
+   or stats without a count, become `num_records: null` and sizing comes from the footer, with or
+   without a DV: a valid checkpoint written with `delta.checkpoint.writeStatsAsJson=false` and
+   `writeStatsAsStruct=false` drops the stats of DV-bearing adds too. Stats that are not a
+   well-formed JSON object, or a count that is negative, fractional or not a number, are a
+   corrupt log (`PlanError::InvalidLog`). A present `numRecords` must equal the footer's
+   rows **with or without a DV** (the Delta protocol counts the records in the data file, deleted rows
+   included), and a DV's cardinality may never exceed them (`PlanError::FileMismatch`). Leaves
+   apply the same rule, `axon_scan_task::delta::check_file_rows`, to the same footer.
+   Transforms and predicates are kernel serde JSON written through `axon_scan_task::kernel_json`:
+   a decimal literal whose unscaled value does not fit 64 bits (for example a `decimal(38,18)`
+   value of magnitude 9.23 or more) carries its `bits` as a string of digits, because
+   `serde_json::Value` cannot hold it. A NaN or infinite partition literal, which kernel's JSON
+   writes as `null`, is announced in `FileTaskV1::non_finite_partitions`: the float and double
+   partition columns of the read schema whose raw value kernel's `parse_scalar` reads as NaN or
+   ±infinity (omitted when empty, so other tasks are unchanged). A residual filter with a NaN or
+   infinite literal is `PlanError::UnsupportedFeature`.
+
+   Mixed or unknown worker pools use legacy wire compatibility by default. Plans that require
+   wide decimal expression literals or `non_finite_partitions` fail before footer reads and no
+   task is dispatched. Enable `ScanCoordinator::with_extended_leaf_json()` only for a pool in
+   which every eligible native and Worker leaf has the new decoder. Ordinary payloads keep
+   the same wire bytes. The in-process differential tests opt in because their leaf and
+   coordinator come from the same build.
 6. Files sorted by URL, row groups in file order, are packed until the next row group would push
    a task past `target_task_bytes`. A row group whose projected uncompressed bytes exceed
    `limits.max_buffered_bytes` is isolated in a `Placement::Native` task.
@@ -103,8 +133,9 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
 | `v2Checkpoint` | Only the coordinator replays the log (through the kernel); tested on a v2 checkpoint with sidecars. |
 | `vacuumProtocolCheck` | VACUUM-only; no read semantics. |
 
-Reader version 1 has no features and version 2 implies `columnMapping`; versions above 3 are
-rejected. Anything else (for example `typeWidening`, `variantType`, `geospatial`,
+The list and the version rules live in `axon_scan_task::delta` and are shared with leaves.
+Kernel's read-support check runs first; the list is only a further restriction. Reader version 1
+has no features and version 2 implies `columnMapping`; versions above 3 are rejected. Anything else (for example `typeWidening`, `variantType`, `geospatial`,
 `catalogManaged`, unknown names) fails with `PlanError::UnsupportedFeature`. Features the kernel
 itself cannot read are rejected while the snapshot is built and are reported the same way with
 `feature: "kernel"`.

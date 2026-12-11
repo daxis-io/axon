@@ -889,10 +889,10 @@ async fn task_ids_are_scoped_to_table_root_and_request() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn absent_and_malformed_stats_fall_back_to_footer_sizing() {
+async fn absent_stats_fall_back_to_footer_sizing() {
+    // Malformed stats are a corrupt log (`num_records_must_be_a_count_and_present_with_a_deletion_vector`).
     let cases = [
         ("stats-absent", None),
-        ("stats-malformed", Some("{not json")),
         (
             "stats-without-num-records",
             Some(r#"{"minValues":{"id":100}}"#),
@@ -920,12 +920,18 @@ async fn absent_and_malformed_stats_fall_back_to_footer_sizing() {
         assert_contract_round_trip(&plan);
     }
 
-    // Without stats a DV is still bounded by the footer's rows.
-    let name = "stats-absent-dv";
+    // A file with a deletion vector must carry numRecords (Delta protocol), and then the DV is
+    // bounded by the footer's rows.
+    let name = "stats-dv";
     let dv = json!({"storageType": "i", "pathOrInlineDv": "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
         "sizeInBytes": 40, "cardinality": 3});
     let mut actions = protocol_and_metadata(name);
-    actions.push(add_action(SMALL_FILE, small_file_size(), None, Some(dv)));
+    actions.push(add_action(
+        SMALL_FILE,
+        small_file_size(),
+        Some(r#"{"numRecords":10}"#),
+        Some(dv),
+    ));
     let dir = temp_table(name, &[SMALL_FILE], &actions);
     let plan = plan_scan(dir.to_str().unwrap(), request(&["id"]))
         .await
@@ -955,7 +961,12 @@ async fn stats_or_dv_contradicting_the_footer_fail_closed() {
         let dv = json!({"storageType": "i", "pathOrInlineDv": "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
             "sizeInBytes": 40, "cardinality": 11});
         let mut actions = protocol_and_metadata("dv-too-large");
-        actions.push(add_action(SMALL_FILE, small_file_size(), None, Some(dv)));
+        actions.push(add_action(
+            SMALL_FILE,
+            small_file_size(),
+            Some(r#"{"numRecords":10}"#),
+            Some(dv),
+        ));
         temp_table("dv-too-large", &[SMALL_FILE], &actions)
     };
     for dir in [wrong_count, too_many_deleted] {
@@ -964,6 +975,132 @@ async fn stats_or_dv_contradicting_the_footer_fail_closed() {
             matches!(result, Err(PlanError::FileMismatch { .. })),
             "{dir:?}: {result:?}"
         );
+    }
+}
+
+/// `stats.numRecords` is read from the logged stats: kernel 0.30.1 parses it as `u64` and turns a
+/// failure into "no stats", so a present but invalid count used to plan as if absent. A present
+/// count that is negative, fractional or not a number, or stats that are not a well-formed JSON
+/// object, are a corrupt log. An absent count is accepted with or without a deletion vector (a
+/// checkpoint written without stats drops it), and only `numRecords` is read: unknown statistics
+/// are skipped unconverted, so an extension field such as `1e400` does not fail the plan.
+#[tokio::test(flavor = "multi_thread")]
+async fn num_records_is_validated_when_present_and_optional_when_absent() {
+    // SMALL_FILE holds 10 rows; an inline DV that the planner does not decode.
+    let dv = || {
+        json!({"storageType": "i", "pathOrInlineDv": "wi5b=000010000siXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
+            "sizeInBytes": 40, "cardinality": 2})
+    };
+    /// `(name, stats, with a DV, the planned count or the InvalidLog reason)`.
+    type Case<'a> = (&'a str, Option<&'a str>, bool, Result<Option<u64>, &'a str>);
+    let cases: Vec<Case> = vec![
+        (
+            "count-ok",
+            Some(r#"{"numRecords":10}"#),
+            false,
+            Ok(Some(10)),
+        ),
+        (
+            "count-ok-dv",
+            Some(r#"{"numRecords":10}"#),
+            true,
+            Ok(Some(10)),
+        ),
+        ("absent-no-dv", None, false, Ok(None)),
+        (
+            "no-count-no-dv",
+            Some(r#"{"minValues":{}}"#),
+            false,
+            Ok(None),
+        ),
+        (
+            "null-count-no-dv",
+            Some(r#"{"numRecords":null}"#),
+            false,
+            Ok(None),
+        ),
+        // An absent count with a deletion vector falls back to the footer's rows.
+        ("absent-dv", None, true, Ok(None)),
+        ("no-count-dv", Some(r#"{"minValues":{}}"#), true, Ok(None)),
+        (
+            "null-count-dv",
+            Some(r#"{"numRecords":null}"#),
+            true,
+            Ok(None),
+        ),
+        // Unknown statistics are never interpreted (kernel skips them the same way).
+        (
+            "extension-1e400",
+            Some(r#"{"numRecords":10,"futureStat":1e400}"#),
+            true,
+            Ok(Some(10)),
+        ),
+        (
+            "extension-nested",
+            Some(r#"{"numRecords":10,"minValues":{"a":{"b":[1,{"c":-1e400}]}},"x":[2e-400]}"#),
+            false,
+            Ok(Some(10)),
+        ),
+        (
+            "extension-huge-integer",
+            Some(r#"{"maxValues":{"id":123456789012345678901234567890},"numRecords":10}"#),
+            true,
+            Ok(Some(10)),
+        ),
+        (
+            "negative",
+            Some(r#"{"numRecords":-1}"#),
+            false,
+            Err("not a non-negative integer"),
+        ),
+        (
+            "negative-dv",
+            Some(r#"{"numRecords":-1}"#),
+            true,
+            Err("not a non-negative integer"),
+        ),
+        (
+            "fraction",
+            Some(r#"{"numRecords":10.5}"#),
+            false,
+            Err("not a non-negative integer"),
+        ),
+        (
+            "string",
+            Some(r#"{"numRecords":"10"}"#),
+            false,
+            Err("is not a number"),
+        ),
+        (
+            "not-json",
+            Some("{numRecords"),
+            false,
+            Err("not a well-formed stats object"),
+        ),
+        ("array", Some("[10]"), true, Err("not a JSON object")),
+    ];
+    for (name, stats, with_dv, expected) in cases {
+        let table = format!("num-records-{name}");
+        let mut actions = protocol_and_metadata(&table);
+        actions.push(add_action(
+            SMALL_FILE,
+            small_file_size(),
+            stats,
+            with_dv.then(dv),
+        ));
+        let dir = temp_table(&table, &[SMALL_FILE], &actions);
+        let result = plan_scan(dir.to_str().unwrap(), request(&["id"])).await;
+        match (expected, &result) {
+            (Ok(count), Ok(plan)) => {
+                let task = plan.tasks[0].task.v1();
+                assert_eq!(task.files[0].num_records, count, "{name}");
+                assert_eq!(task.files[0].deletion_vector.is_some(), with_dv, "{name}");
+            }
+            (Err(why), Err(PlanError::InvalidLog(message))) => {
+                assert!(message.contains(why), "{name}: {message}")
+            }
+            (expected, _) => panic!("{name}: expected {expected:?}, got {result:?}"),
+        }
     }
 }
 
@@ -1219,7 +1356,8 @@ async fn table_roots_are_validated_on_their_original_spelling_before_any_io() {
 #[tokio::test(flavor = "multi_thread")]
 async fn relative_p_dvs_and_decoded_query_or_fragment_paths_are_rejected_before_any_read() {
     let size = small_file_size();
-    // (b) A `p` deletion vector must be an absolute URL.
+    // (b) A `p` deletion vector must be an absolute URL. Kernel's own descriptor validation
+    // (`DeletionVectorDescriptor::try_new`) refuses it first, before Axon's location contract.
     let name = "relative-p-dv";
     let dv = json!({"storageType": "p", "pathOrInlineDv": "dv.bin",
         "offset": 1, "sizeInBytes": 34, "cardinality": 1});
@@ -1228,7 +1366,7 @@ async fn relative_p_dvs_and_decoded_query_or_fragment_paths_are_rejected_before_
     let dir = temp_table(name, &[SMALL_FILE], &actions);
     let (result, reads) = plan_dir_recorded(&dir, request(&["id"])).await;
     assert!(
-        matches!(&result, Err(PlanError::PathOutsideTableRoot { path, .. }) if path == "dv.bin"),
+        matches!(&result, Err(PlanError::InvalidLog(m)) if m.contains("must parse as a URL")),
         "{result:?}"
     );
     assert!(reads.iter().all(|r| !r.ends_with(SMALL_FILE)), "{reads:?}");
@@ -1582,7 +1720,7 @@ async fn local_root_through_a_symlinked_ancestor_rebases_absolute_log_paths() {
             add_action(
                 &url(spelled.clone(), MULTI_RG_FILE),
                 multi_size,
-                None,
+                Some(r#"{"numRecords":100}"#),
                 Some(p_dv(url(spelled.clone(), MULTI_RG_DV_FILE))),
             ),
             add_action(
@@ -1704,7 +1842,7 @@ async fn alias_rebasing_keeps_colons_in_first_segments() {
             add_action(
                 &format!("{spelled}a%3Ab.parquet"),
                 multi_size,
-                None,
+                Some(r#"{"numRecords":100}"#),
                 Some(dv),
             ),
             add_action(
@@ -1949,7 +2087,12 @@ async fn local_p_deletion_vector_symlinked_outside_the_root_is_rejected() {
     let dv_url = table_url(&base.join("table"));
     let dv = json!({"storageType": "p", "pathOrInlineDv": dv_url,
         "offset": 1, "sizeInBytes": 42, "cardinality": 5});
-    let add = add_action(SMALL_FILE, small_file_size(), None, Some(dv));
+    let add = add_action(
+        SMALL_FILE,
+        small_file_size(),
+        Some(r#"{"numRecords":10}"#),
+        Some(dv),
+    );
     let (table, outside) = local_symlink_layout("symlink-p-dv-escape", &[add]);
     std::fs::copy(outside.join(SMALL_FILE), table.join(SMALL_FILE)).unwrap();
     std::os::unix::fs::symlink(outside.join(MULTI_RG_DV_FILE), table.join(MULTI_RG_DV_FILE))

@@ -61,6 +61,9 @@ fn hand_task(
     projection: &[&str],
 ) -> ScanTaskV1 {
     let file = dir.join(PARQUET);
+    let row_groups = row_groups(&file);
+    // The file's physical rows: required when a test adds a deletion vector (Delta protocol).
+    let num_records = row_groups.iter().map(|rg| rg.num_rows).sum();
     ScanTaskV1 {
         contract_version: CONTRACT_VERSION,
         query_id: "q".into(),
@@ -79,11 +82,12 @@ fn hand_task(
             path: PARQUET.into(),
             size: fs::metadata(&file).unwrap().len(),
             modification_time: 0,
-            num_records: None,
+            num_records: Some(num_records),
             partition_values: Default::default(),
             deletion_vector: None,
             transform: None,
-            row_groups: row_groups(&file),
+            row_groups,
+            non_finite_partitions: Vec::new(),
         }],
         projection: projection.iter().map(|s| s.to_string()).collect(),
         residual_filter: None,
@@ -732,6 +736,22 @@ fn malformed_tasks_are_typed_errors() {
                 t.files[0].transform = Some(
                     json!({"StructPatch": {"input_path": null, "field_patches": {}, "prepended_fields": [{"Column": {"path": []}}], "appended_fields": []}}),
                 )
+            }),
+            LeafErrorKindV1::InvalidTask,
+        ),
+        (
+            // Kernel's own transform, plus an optional no-op patch on a present column and a
+            // required patch on an absent one: counting every matched patch masked the absent
+            // required patch and the task read 2 columns successfully.
+            "optional patch masks a missing required patch",
+            Box::new(|t| {
+                let transform = t.files[0].transform.as_mut().expect("kernel transform");
+                let patches = transform["StructPatch"]["field_patches"]
+                    .as_object_mut()
+                    .expect("a StructPatch transform");
+                let no_op = |optional: bool| json!({"keep_input": true, "insertions": [], "optional": optional});
+                assert!(patches.insert("number".into(), no_op(true)).is_none());
+                patches.insert("ghost".into(), no_op(false));
             }),
             LeafErrorKindV1::InvalidTask,
         ),

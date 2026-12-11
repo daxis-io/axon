@@ -580,3 +580,44 @@ fn task_validation_accepts_single_slash_file_uris() {
         ))
     );
 }
+
+/// `non_finite_partitions` is omitted when empty, so a task without non-finite partition values
+/// serializes byte for byte as before the field existed (the fixture predates it).
+#[test]
+fn tasks_without_non_finite_partitions_are_byte_identical() {
+    let task = task();
+    assert!(task.files[0].non_finite_partitions.is_empty());
+    assert_eq!(serde_json::to_string(&task).unwrap(), PLAIN.trim_end());
+    assert!(!PLAIN.contains("non_finite_partitions"));
+}
+
+#[test]
+fn non_finite_partitions_round_trip_and_are_validated() {
+    let mut task = task();
+    task.files[0].partition_values = [
+        ("p".to_string(), Some("NaN".to_string())),
+        ("q".to_string(), Some("-Infinity".to_string())),
+        ("r".to_string(), None),
+    ]
+    .into();
+    task.files[0].non_finite_partitions = vec!["p".into(), "q".into()];
+    task.validate().unwrap();
+    let json = serde_json::to_string(&task).unwrap();
+    assert!(
+        json.contains(r#""non_finite_partitions":["p","q"]"#),
+        "{json}"
+    );
+    assert_eq!(ScanTaskV1::from_json(&json).unwrap(), task);
+    // Sorted, unique, and each a partition column with a raw value.
+    for listed in [&["q", "p"][..], &["p", "p"], &["x"], &["r"]] {
+        let mut bad = task.clone();
+        bad.files[0].non_finite_partitions = listed.iter().map(|s| s.to_string()).collect();
+        assert!(
+            matches!(
+                bad.validate(),
+                Err(ValidationError::InvalidNonFinitePartition { .. })
+            ),
+            "{listed:?}"
+        );
+    }
+}

@@ -242,6 +242,7 @@ pub fn file_task(dir: &Path, add: &Value, transform: Option<Value>) -> FileTaskV
         deletion_vector: dv_descriptor(add),
         transform,
         row_groups: row_groups(&dir.join(percent_decode(&path))),
+        non_finite_partitions: Vec::new(),
         path,
     }
 }
