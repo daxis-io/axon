@@ -14,12 +14,10 @@
 //! (`<root>/_ops/running/<execution id>`, naming the execution's commit root) *before* it creates
 //! the execution record, and reads STOP again immediately before its publication CAS.
 //! [`fence_running`] (run by `axon-front-door stop` after the STOP record is written, before the
-//! STOP is acknowledged) cancels the record of every marked execution by CAS; it never removes a
-//! marker (only the marker's owner does, once its record is terminal), so an execution it cannot
-//! close stays listed and reported. So an acknowledged
-//! STOP is never followed by a publication: an execution marked before the STOP was written is
-//! closed by the fence (its record can then never become `Published`), and one marked later reads
-//! the STOP at its publication gate.
+//! STOP is acknowledged) cancels every marked execution by CAS or creates a terminal record if
+//! it has not started. That tombstone competes with start at the same key, keeping the execution
+//! fenced even after resume. The sweep never removes markers. Later admissions check STOP once
+//! the marker is listable, so a run that misses the sweep cannot be admitted while STOP is set.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -291,8 +289,8 @@ pub struct FenceReport {
     /// Executions already terminal (published, cancelled, expired). Their markers stay (only
     /// their owner removes them).
     pub terminal: Vec<String>,
-    /// Markers without a record yet: their coordinator reads the STOP before it can publish.
-    pub not_started: Vec<String>,
+    /// Executions fenced by creating a terminal record before they could start.
+    pub tombstoned: Vec<String>,
     /// Markers that could not be fenced (unreadable, or the cancellation failed), with why.
     pub failed: Vec<(String, String)>,
 }
@@ -316,9 +314,9 @@ impl crate::verify::PartInspector for NoInspection {
     }
 }
 
-/// Cancels (by CAS, through the commit protocol) the execution record of every execution with a
-/// running marker under `root`. Run after the STOP record is written and before the STOP is
-/// acknowledged. Only the marker owner releases a terminal execution.
+/// Fences publication for every execution with a running marker under `root`. Run after
+/// the STOP record is written and before acknowledgement. Only the marker owner releases
+/// a terminal execution.
 pub async fn fence_running<S: CommitStore + ?Sized>(
     store: &S,
     root: &OutputRootV3,
@@ -365,31 +363,56 @@ pub async fn fence_running<S: CommitStore + ?Sized>(
             &NoInspection,
             crate::CoordinatorOptions::new("stop-fence"),
         );
-        match coordinator.execution(&id).await {
+        let record = match coordinator.execution(&id).await {
             Err(crate::CoordError::Missing { .. }) => {
-                report.not_started.push(id);
+                match coordinator.tombstone_unstarted(&id, reason).await {
+                    Ok(true) => {
+                        report.tombstoned.push(id);
+                        continue;
+                    }
+                    // A concurrent start or a lost acknowledgement: classify the durable record.
+                    Ok(false) | Err(crate::CoordError::Store(StoreError::Ambiguous { .. })) => {
+                        coordinator.execution(&id).await
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            record => record,
+        };
+        match record {
+            Ok(record) if record.execution_id != id => {
+                report
+                    .failed
+                    .push((id, "execution record has a different identity".into()));
                 continue;
             }
             Ok(record) if record.state.is_terminal() => {
                 report.terminal.push(id);
                 continue;
             }
-            _ => {}
+            Ok(_) => {}
+            Err(e) => {
+                report.failed.push((id, e.to_string()));
+                continue;
+            }
         }
-        // Running (or unreadable): close it. Phase 1 of the cancellation is the CAS that makes
+        // Running: close it. Phase 1 of the cancellation is the CAS that makes
         // publication impossible; a record read back terminal after a failed call is closed too.
         match coordinator.cancel(&id, reason).await {
             Ok(_) => report.cancelled.push(id),
             Err(e) => match coordinator.execution(&id).await {
                 Ok(record)
-                    if matches!(
-                        record.state,
-                        axon_scan_task::v3::ExecutionStateV3::Cancelled { .. }
-                    ) =>
+                    if record.execution_id == id
+                        && matches!(
+                            record.state,
+                            axon_scan_task::v3::ExecutionStateV3::Cancelled { .. }
+                        ) =>
                 {
                     report.cancelled.push(id)
                 }
-                Ok(record) if record.state.is_terminal() => report.terminal.push(id),
+                Ok(record) if record.execution_id == id && record.state.is_terminal() => {
+                    report.terminal.push(id)
+                }
                 _ => report.failed.push((id, e.to_string())),
             },
         }
@@ -775,13 +798,13 @@ impl<D: CommitStore, C: CommitStore> CommitStore for SplitStore<D, C> {
 }
 
 /// A task's output store that reads the STOP record **afresh before every new write** (through
-/// `control`, under `root`): while STOP is set, or cannot be read, the write is refused and
-/// nothing is stored. Reads and deletes (cleanup) pass. The scan Worker wraps every task's
+/// `control`, under the authorized `stop_root`, independently of task output keys). While STOP
+/// is set or cannot be read, writes are refused. Reads and deletes (cleanup) pass. The scan Worker wraps every task's
 /// writes (parts, pages, receipts) in it; it keeps no cache, so it needs no clock.
 pub struct StopFencedStore<'a, D: ?Sized, C: ?Sized> {
     pub data: &'a D,
     pub control: &'a C,
-    pub root: OutputRootV3,
+    pub stop_root: &'a OutputRootV3,
 }
 
 impl<D: CommitStore + ?Sized, C: CommitStore + ?Sized> StopFencedStore<'_, D, C> {
@@ -791,7 +814,7 @@ impl<D: CommitStore + ?Sized, C: CommitStore + ?Sized> StopFencedStore<'_, D, C>
             key: key.into(),
             message,
         };
-        match read_stop(self.control, &self.root).await {
+        match read_stop(self.control, self.stop_root).await {
             Ok(None) => Ok(()),
             Ok(Some(record)) => Err(refused(format!(
                 "stopped: no new writes ({})",

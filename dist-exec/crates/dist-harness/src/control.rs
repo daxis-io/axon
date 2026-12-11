@@ -17,9 +17,8 @@
 //! **Publication gate.** A caller may attach a [`PublishGate`] (the front door's durable STOP
 //! read): every driver awaits it immediately before its publication CAS, after the last
 //! cancellation check. A refusal cancels the execution through the adapter instead of publishing.
-//! Together with a STOP that, once written, cancels every running execution record by CAS before
-//! it is acknowledged, an acknowledged STOP is never followed by a publication: a record that
-//! existed when the STOP swept is closed, and one created later reads the STOP at this gate.
+//! The STOP sweep cancels or tombstones marked executions at their execution record before
+//! acknowledgement, so those runs cannot publish even after resume.
 //!
 //! **Deadline.** Drivers take the caller's absolute instant (`deadline_at_ms` in their options:
 //! the front door passes the one fixed at admission, unchanged) and only derive one from the

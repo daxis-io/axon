@@ -110,18 +110,6 @@ pub fn output_root(output: &str, table: &Prefix) -> Option<OutputRootV3> {
     OutputRootV3::parse(output).ok()
 }
 
-/// The output of `POST /v3/tasks`, checked after the task decodes (as on the native executor):
-/// no `OUTPUT_URI_PREFIX` (or no `OUTPUT` binding) is 503 `output_not_configured`; a prefix that
-/// is invalid or overlaps the tables is 503 `invalid_output_config`.
-pub fn output_setting(output: Option<&str>, table: &Prefix) -> Result<OutputRootV3, Rejection> {
-    match output {
-        None | Some("") => Err(Rejection::new(503, "output_not_configured")),
-        Some(output) => {
-            output_root(output, table).ok_or(Rejection::new(503, "invalid_output_config"))
-        }
-    }
-}
-
 /// A refused request exactly as the Worker answers it: the HTTP status, the
 /// `{"error": code}` JSON body and any headers beyond `Content-Type: application/json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -476,46 +464,6 @@ mod review_tests {
         assert_eq!(s3.key("s3://tables/u/x"), Err(LocationError::OutsideRoot));
         let message = s3.key("s3://tables/t/%zz").unwrap_err().to_string();
         assert!(message.contains("invalid percent escape"), "{message}");
-    }
-    /// The same cases as the native executor's `output_settings_match_the_worker`.
-    #[test]
-    fn output_settings_match_the_native_executor() {
-        let tables = Prefix::parse("s3://tables/t/").unwrap();
-        let cases: &[(Option<&str>, Option<&str>)] = &[
-            (None, Some("output_not_configured")),
-            (Some(""), Some("output_not_configured")),
-            (Some("s3://exports/e2e/"), None),
-            (Some("r2://exports/e2e/"), None),
-            (Some("s3://exports"), Some("invalid_output_config")),
-            (Some("s3://tables/t/out/"), Some("invalid_output_config")),
-            (Some("r2://tables/t/out/"), Some("invalid_output_config")),
-            (Some("r2://tables/"), Some("invalid_output_config")),
-            (Some("gs://exports/"), Some("invalid_output_config")),
-        ];
-        for (output, expected) in cases {
-            let code = output_setting(*output, &tables).err().map(|r| r.code);
-            assert_eq!(code, *expected, "{output:?}");
-        }
-    }
-    #[test]
-    fn output_settings_distinguish_absent_from_invalid() {
-        let tables = Prefix::parse("s3://tables/").unwrap();
-        assert_eq!(
-            output_setting(None, &tables).unwrap_err(),
-            Rejection::new(503, "output_not_configured")
-        );
-        assert_eq!(
-            output_setting(Some(""), &tables).unwrap_err(),
-            Rejection::new(503, "output_not_configured")
-        );
-        for invalid in ["s3://exports", "r2://tables/out/", "s3://tables/x/"] {
-            assert_eq!(
-                output_setting(Some(invalid), &tables).unwrap_err(),
-                Rejection::new(503, "invalid_output_config"),
-                "{invalid}"
-            );
-        }
-        assert!(output_setting(Some("r2://exports/e2e/"), &tables).is_ok());
     }
     #[test]
     fn output_roots_are_bucket_prefixes_outside_the_tables() {

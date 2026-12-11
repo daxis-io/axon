@@ -6,9 +6,8 @@ mod r2_store;
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
     use super::pure::{
-        body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, output_setting,
-        read_header, secret_eq, stop_source, Config, Gate, Prefix, Rejection, StopSource,
-        SECRET_HEADER,
+        body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, read_header,
+        secret_eq, stop_source, Config, Gate, Prefix, Rejection, StopSource, SECRET_HEADER,
     };
     use super::r2_store::R2CommitStore;
     use axon_object_commit::{CountingStore, OpCounts};
@@ -272,7 +271,15 @@ mod worker_impl {
             Err(_) => return error(400, "invalid_task_json"),
         };
         if v3 {
-            return v3_task(json, &env, config, expires_at, &counters).await;
+            return v3_task(
+                json,
+                &env,
+                config,
+                expires_at,
+                &counters,
+                stop_root.as_ref(),
+            )
+            .await;
         }
         // Contract versions 1 and 2; the result answers in the task's version.
         let mut task = match ScanTask::from_json(json) {
@@ -351,6 +358,7 @@ mod worker_impl {
         config: Config,
         expires_at: u64,
         counters: &Counters,
+        stop_root: Option<&OutputRootV3>,
     ) -> Result<Response> {
         let mut task = match TaskEnvelopeV3::from_json(json) {
             Ok(task) => task,
@@ -363,10 +371,8 @@ mod worker_impl {
         if task.identity.validate().is_err() {
             return error(400, "invalid_task_identity");
         }
-        let output = env.var("OUTPUT_URI_PREFIX").ok().map(|v| v.to_string());
-        let root = match output_setting(output.as_deref(), &config.prefix) {
-            Ok(root) => root,
-            Err(rejection) => return reject(rejection),
+        let Some(stop_root) = stop_root else {
+            return error(503, "output_not_configured");
         };
         let output_store = match env.bucket("OUTPUT") {
             Ok(bucket) => CountingStore::new(R2CommitStore { bucket }, counters.output.clone()),
@@ -379,7 +385,7 @@ mod worker_impl {
         let store = axon_object_commit::StopFencedStore {
             data: &output_store,
             control: &control_store,
-            root: root.clone(),
+            stop_root,
         };
         let remaining = match lease_remaining(expires_at, WallClock.now_ms()) {
             Ok(remaining) => remaining,
@@ -414,7 +420,7 @@ mod worker_impl {
             &task,
             &reader,
             &store,
-            &root,
+            stop_root,
             &WallClock,
             ExportOptions {
                 // `bytes.to_vec()` for the binding, then the binding's JavaScript copy.

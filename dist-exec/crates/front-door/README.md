@@ -166,15 +166,19 @@ reserved segment no sink can write, so executors can read but never clear it.
   could not be confirmed closed). `resume` clears it, `status` prints it (the same hosted guard
   applies to a hosted store, classified from the store the command would use: a `file:///` output
   with a real control bucket is hosted).
-- **Publication is fenced from acknowledgement until resume.** Before creating an execution,
+- **Previously admitted executions stay fenced after resume.** Before creating an execution,
   the coordinator claims `_ops/owners/<id>` using create or a generation-conditional update,
   installs `_ops/running/<id>~<owner>`, and reads STOP again. A competing run gets
   `409 execution_conflict`. After a terminal record, the owner deletes its marker and releases
   its slot by CAS. A replayed delete can only reach that owner's key. An unresolved execution
   stays listed. A crash during acquisition or release can leave the slot held for reconciliation.
-- STOP lists both current and pre-upgrade markers. It closes existing execution records by CAS.
-  A later execution encounters STOP at the driver's publication gate. Retire older coordinator
-  binaries before enabling new admissions.
+- STOP lists both current and pre-upgrade markers. It closes existing running records by CAS
+  and creates a terminal cancellation at the execution record key if no record exists yet.
+  Start uses the same create-only key. If start wins the race, STOP cancels that record instead.
+  The acknowledgement distinguishes cancelled, already terminal, and tombstoned executions.
+  If coverage could not be confirmed, retry STOP before resuming. Resume clears the switch, not
+  terminal records. Use a new execution ID for a fresh query after resume and retain the terminal
+  records. Retire older coordinator binaries before enabling new admissions.
 - The front door Worker refuses new queries (`503 stopped`; no `CONTROL` binding is `503
   stop_unknown`). The coordinator refuses new queries and polls the record every `STOP_POLL_MS`
   (at most 2 s), **cancelling every running execution** through the commit adapter. A run that
