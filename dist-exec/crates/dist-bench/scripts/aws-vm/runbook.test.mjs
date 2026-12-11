@@ -18,20 +18,22 @@ const REVISION = "b".repeat(40);
 const BINARY_SHA = "e".repeat(64);
 const ATTEMPTS_HASH = "c".repeat(64);
 
-function summary(status) {
-  const workloads = "W1 W2 W3 W4 J B S O K R".split(" ").map((workload) => ({
+function summary(status, levels = [1, 8]) {
+  const widths = { W1: 3, W2: 10, W3: 3, W4: 4, J: 6, B: 4, S: 4, O: 3, K: 3, R: 4 };
+  const workloads = Object.entries(widths).map(([workload, width]) => ({
     workload, sql_sha256: "d".repeat(64),
-    digest: { rows: 3, types: workload === "W2" ? ['Timestamp(µs, "UTC")'] : ["Int64"], value: "multiset:" + "5".repeat(48) },
-    attempted: 18, complete: true,
+    digest: { rows: 3, types: Array(width).fill(workload === "W2" ? 'Timestamp(µs, "UTC")' : "Int64"),
+      value: ["O", "K"].includes(workload) ? "sequence:" + "5".repeat(64) : "multiset:" + "5".repeat(48) },
+    attempted: 2 * levels.reduce((n, c) => n + c, 0), complete: true,
   }));
   if (status === "failed") workloads.splice(1, 9, {
-    ...workloads[1], attempted: 1, complete: false, digest: null,
+    ...workloads[1], attempted: levels[0], complete: false, digest: null,
   });
   return {
-    schema: "axon-native-baseline-summary-v1", source: { revision: REVISION, binary_sha256: BINARY_SHA },
+    schema: "axon-native-baseline-summary-v1", source: { revision: REVISION, tracked_tree: "clean", binary_sha256: BINARY_SHA },
     fixture_sha256: FIXTURE_SHA, status, attempt_count: workloads.reduce((n, w) => n + w.attempted, 0),
     attempts_sha256: ATTEMPTS_HASH, attempts_path: "/var/tmp/axon-native-baseline.A1b2C3d4/attempts.json",
-    concurrency: [1, 8], warm_reps: 1,
+    concurrency: levels, warm_reps: 1, deadline_ms: 600000,
     pins: ["fact", "dim"].map((name) => [name, `s3://axon-dist-bench-fixtures/${name}/`, 0]),
     workloads,
   };
@@ -393,12 +395,35 @@ test("a failed benchmark still stops the instance and deletes the alarm", () => 
   assert.equal(receipt.benchmark_result.workloads[1].complete, false);
 });
 
+test("bounded decoder accepts native schedules and rejects invalid result evidence", () => {
+  const parse = (result, ssmStatus) => spawnSync("python3", [
+    join(here, "result-summary.py"), FIXTURE_SHA, REVISION, BINARY_SHA,
+    "axon-dist-bench-fixtures", ssmStatus,
+  ], { input: "AXON_NATIVE_RECEIPT " + JSON.stringify(result), encoding: "utf8" });
+  for (const levels of [[1], [8], [1, 8], [8, 1]]) {
+    for (const status of ["completed", "failed"]) {
+      const result = summary(status, levels);
+      const output = parse(result, status === "completed" ? "Success" : "Failed");
+      assert.equal(output.status, 0, output.stderr);
+      assert.deepEqual(JSON.parse(output.stdout), result);
+    }
+  }
+  const badWidth = summary("completed");
+  badWidth.workloads[0].digest.types.pop();
+  assert.equal(parse(badWidth, "Success").status, 1);
+  const badCount = summary("failed", [8]);
+  badCount.workloads[1].attempted--;
+  badCount.attempt_count--;
+  assert.equal(parse(badCount, "Failed").status, 1);
+});
+
 test("SSM success must carry a bounded completed result from the pinned source and fixture", () => {
   for (const output of [
     "bench output",
     "AXON_NATIVE_RECEIPT " + JSON.stringify({ ...summary("completed"), fixture_sha256: "0".repeat(64) }),
     "AXON_NATIVE_RECEIPT " + JSON.stringify({ ...summary("completed"), source: { ...summary("completed").source, revision: "0".repeat(40) } }),
     "AXON_NATIVE_RECEIPT " + JSON.stringify({ ...summary("completed"), source: { ...summary("completed").source, binary_sha256: "0".repeat(64) } }),
+    "AXON_NATIVE_RECEIPT " + JSON.stringify({ ...summary("completed"), source: { ...summary("completed").source, tracked_tree: "dirty" } }),
     "AXON_NATIVE_RECEIPT " + JSON.stringify(summary("failed")),
     "X".repeat(24_001),
   ]) {

@@ -28,7 +28,9 @@ size and SHA-256 (Delta log, Parquet, and deletion vectors) before opening the n
 The front-door client additionally checks the snapshot versions in both the preflight
 and the query response. Use immutable fixture prefixes and an identical catalog mapping on
 the front door. The client cannot attest to a provider's internal storage mapping or to
-objects rewritten after verification. Fixture verification itself reads the inputs and is not
+objects rewritten after verification. The inventory is scoped to the generated fact and dim
+prefixes, not proof that an arbitrary Delta log cannot reference objects outside them.
+Only use trusted generated manifests on immutable prefixes. Fixture verification reads the inputs and is not
 in either query timing window.
 
 **Oracle.** A result is read back through its manifest reference with the
@@ -68,16 +70,21 @@ The front-door scorecard (`axon-dist-scorecard-v2`) records:
   identity checks through verified publication readback and digest comparison. The native
   digest loop is timed separately from planning and stream pulls. These are different sinks,
   so native SQL stream timing is not a like-for-like durable publication timing.
-- Per-cell nearest-rank p50/p95/p99 and counts, with absent samples shown as missing. The
+- Per-cell nearest-rank p50/p95/p99 over the same verified attempts, with separate attempted
+  and verified counts. An absent measurement stays missing. The
   coordinator's response `queued_ms` is arrival-to-slot, **including planning**, not pure queue
   time. When exposed, per-component batch samples retain admitted, queued-admission and
   refused-busy counters before/after and their deltas. These are component-wide, not attributed
   to individual queries. An absent queue measurement is null, not zero.
-- Object counters and modeled USD when sampled, and the worst-case preflight cost when
-  usage is unavailable. The preflight uses the full requested concurrency, including c8,
+- Object counters cover the estimate plus query batch, divided among its attempts. Modeled
+  USD combines those counters with query response time and does not separately price estimate
+  CPU or wall time. Usage is labeled `estimate_and_query_batch_amortized`, not query-only.
+  When counters are unavailable the charge uses the worst-case preflight estimate. The preflight uses the full requested concurrency, including c8,
   before sending queries. Each record carries SQL and pinned request hashes, with source
-  revision, client binary SHA-256, catalog, and fixture SHA-256 in its envelope. This identifies
-  the local client build, not a hosted deployment.
+  revision, tracked-tree status, client binary SHA-256, catalog, and fixture SHA-256 in its
+  envelope. The tracked check covers `dist-exec/` and tracked toolchain/Cargo config at build
+  time. It is not hermetic provenance or deployment attestation. Hosted clients reject
+  dirty or unverified tracked source. The AWS decoder also requires a clean source and exact pins.
 - W2/W4 compare SQL rows and types. The front door verifies each durable Parquet publication,
   but the native path publishes nothing. **Cross-route durable export parity is unmeasured.**
 
@@ -98,9 +105,11 @@ per SQL query. Kernel `Scan::execute` applies deletion vectors, reading one file
 DataFusion runtime shares the configured memory pool (default 512 MiB) and spill-byte budget
 (default 4 GiB) across the concurrent queries. Input/output batch-size checks are additional
 bounds, not an OS RSS limit. Use a VM process memory limit and a dedicated volume/quota for a
-hosted memory/disk envelope. The CLI writes a new synced attempt receipt on normal completion
-or handled failure, preserving completed cells and all results from the failing cell. Abrupt
-process or VM loss can leave the receipt missing.
+hosted memory/disk envelope. The CLI checks the destination and stages the receipt before fixture access. Each setup and
+each query cell gets a `--deadline-ms` window (default 600,000 ms, including SQL and digest).
+Native deadlines are cooperative, not an OS kill deadline. A handled timeout stops scheduling
+and writes a synced failed receipt with all completed cells and outcomes from the failed cell.
+Abrupt process or VM loss can still leave the receipt missing.
 
 ## Targets
 
@@ -125,7 +134,8 @@ binds the two routes to the same fixture, but is not independent pin evidence.
   stops the processes but removes nothing. A failed metrics sample after a batch still records
   the batch's answers (`usage_status: unavailable`, priced at the worst-case estimate). The matrix (workload ids, concurrency, reps)
   is validated before anything runs. Set `BENCH_MATCH_NATIVE=1` for the full matrix to add
-  `native-attempts.json` and the strict comparison `matched-parity.json`. The tiny local command
+  `native-attempts.json` and the strict comparison `matched-parity.json`. The two routes share
+  the requested concurrency, repetitions and `BENCH_DEADLINE_MS`. The tiny local command
   is `BENCH_ROWS=4000 BENCH_FILES=2 BENCH_REPS=1 BENCH_PROFILE=dev BENCH_MATCH_NATIVE=1
   bash crates/dist-bench/scripts/bench-local.sh` with local Wrangler and Worker build tools.
 - `--target cloudflare` / `--target aws-vm`: the same matrix client against a hosted front door
@@ -215,10 +225,11 @@ lifecycle receipts and exit 6 take precedence regardless of benchmark outcome.
 The tiny loopback/native run is a correctness and measurement-wiring check, not hosted
 qualification. Larger tiers still need bounded streaming distributed readback for non-export
 results (the existing readers concatenate join/reduce/sort/window parts), controlled
-native RSS and spill/reclaim measurements, larger immutable fixture inventories, and
+native RSS, filesystem quota/reclaim and hard process deadline measurements, larger immutable fixture inventories, and
 measurement of startup and cache preconditions per route at c1/c8. An actual provider comparison
 also needs separately authorized provisioning/preflight, deployment and binary identity,
-read-only fixture and output policy, observed queue/cache state, billing and stop-owner evidence,
+read-only fixture and output policy and a proof tying actual object reads to the pinned catalog
+and manifest. Also needed are observed queue/cache state, billing and stop-owner evidence,
 and a native durable export path if comparing W2/W4 publication. Do not use tiny timings
 to infer provider price, throughput, spill headroom or cold-start behavior.
 

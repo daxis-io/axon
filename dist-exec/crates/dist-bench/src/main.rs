@@ -446,6 +446,9 @@ impl Ctx {
             return Err(format!("estimate refused ({status}): {estimate}").into());
         }
         check_versions(&estimate, versions)?;
+        if estimate["within_limits"] != true {
+            return Err("estimate did not authorize execution within per-query limits".into());
+        }
         let cost = |field: &str| {
             estimate["estimate"][field]
                 .as_f64()
@@ -496,20 +499,6 @@ impl Ctx {
     }
 }
 
-fn query_versions(query: &serde_json::Value) -> Result<Vec<u64>, Error> {
-    let spec = &query["spec"];
-    let input = |key: &str| {
-        spec[key]["snapshot_version"]
-            .as_u64()
-            .ok_or("missing pinned request version")
-    };
-    if query["kind"] == "join" {
-        Ok(vec![input("left")?, input("right")?])
-    } else {
-        Ok(vec![input("input")?])
-    }
-}
-
 fn check_versions(body: &serde_json::Value, versions: &[u64]) -> Result<(), Error> {
     if body["estimate"]["snapshot_versions"] != serde_json::json!(versions) {
         return Err("front door did not attest to the requested Delta snapshot versions".into());
@@ -537,7 +526,20 @@ async fn run_batch(
                 "query": query})
         })
         .collect();
-    let versions = query_versions(query)?;
+    let spec: axon_front_door::api::QuerySpecV1 = serde_json::from_value(query.clone())?;
+    let versions = spec
+        .inputs()
+        .iter()
+        .map(|input| {
+            input
+                .snapshot_version
+                .ok_or("missing pinned request version")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let manifest_kind = match spec.kind() {
+        "aggregate" => "reduce",
+        kind => kind,
+    };
     let sql_sha256 = fixtures::sha256(workload.sql.as_bytes());
     let query_sha256 = fixtures::sha256(&serde_json::to_vec(query)?);
     let before = metrics::snapshot(
@@ -661,6 +663,9 @@ async fn run_batch(
             record.verification_started_after_estimate_ms =
                 Some(verify_started.duration_since(estimate_started).as_millis() as u64);
             match check_versions(&body, &versions).and_then(|()| {
+                if body["state"] != "published" || body["manifest"]["kind"] != manifest_kind {
+                    return Err("response is not a publication of the requested kind".into());
+                }
                 serde_json::from_value::<ManifestRefV1>(body["manifest"].clone())
                     .map_err(Into::into)
             }) {
@@ -745,6 +750,9 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         .map(|m| Source::parse(m))
         .collect::<Result<Vec<_>, _>>()?;
     let source = fixtures::SourceIdentity::current()?;
+    if args.target != Target::Local {
+        source.require_clean()?;
+    }
     let tables = table_store(
         args.tables_dir.as_deref(),
         args.tables_s3_endpoint.as_deref(),
@@ -870,10 +878,11 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         "fixture_sha256": ctx.args.fixture_sha256, "source": source,
         "fixture_verification_ms": fixture_verification_ms,
         "pricing": {"source": ctx.pricing.source, "as_of": ctx.pricing.as_of, "path": ctx.args.pricing},
+        "usage_scope": "estimate_and_query_batch_amortized",
         "usage_notes": [
-            "Object operations and bytes are sampled from every component's /v1/metrics before and after each batch; a query's share is the batch total divided by the concurrency.",
+            "Object counters include the estimate and query batch, exclude verification, and are divided among its attempts. They are not query-only counters.",
             "Worker CPU is modelled from measured Worker table bytes (pricing.model.leaf_bytes_per_cpu_ms); Container seconds are the native executors' measured busy time plus the coordinator awake for the run.",
-            "Measured runs price their share of counters. When usage is unavailable the charge is the preflight worst-case USD, including requests whose response was lost.",
+            "Modeled charges combine amortized estimate+query counters with the query response duration. They do not separately price estimate wall or CPU time. If usage is unavailable, the charge uses the preflight worst case.",
         ],
         "summaries": summaries,
         "runs": all_runs,
@@ -1251,7 +1260,7 @@ mod tests {
                 } else if text.starts_with("POST /v1/estimates") {
                     (
                         "200 OK",
-                        r#"{"estimate":{"usd":0.25,"worst_case_usd":1.25,"snapshot_versions":[0]}}"#,
+                        r#"{"within_limits":true,"estimate":{"usd":0.25,"worst_case_usd":1.25,"snapshot_versions":[0]}}"#,
                     )
                 } else if text.contains("-lost") {
                     continue;
