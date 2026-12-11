@@ -1,4 +1,5 @@
 //! The STOP record (set, replace, read, clear, fail-closed reads) and the counting store.
+mod support;
 use std::sync::Arc;
 
 use axon_object_commit::{
@@ -7,7 +8,7 @@ use axon_object_commit::{
     CountingStore, ManualClock, MarkerError, MemoryCommitStore, OpCounts, RunningMarkerV1,
     SplitStore, StopFencedStore, StopRecordV1,
 };
-use axon_scan_task::v3::OutputRootV3;
+use axon_scan_task::v3::{ExecutionStateV3, OutputRootV3};
 use bytes::Bytes;
 
 fn store() -> MemoryCommitStore {
@@ -199,18 +200,28 @@ async fn the_stop_fence_cancels_every_marked_running_execution_by_cas() {
     };
     start("q1").await;
     start("q2").await;
-    // q2 already settled (cancelled by its own run).
+    // A published result must remain unchanged and must not count as newly fenced.
     let q2_root = OutputRootV3::parse(&format!("{}x/q2/", root.url())).unwrap();
     let q2 = Coordinator::new(
         &store,
-        q2_root,
+        q2_root.clone(),
         &clock,
         &axon_object_commit::conformance::LineInspector,
         CoordinatorOptions::new("coordinator"),
     );
-    q2.cancel("q2", "client cancel").await.unwrap();
-    // q3 is marked but its record does not exist yet: its coordinator reads the STOP at its
-    // publication gate.
+    q2.register_stage(&support::plan(&q2_root, "q2", "s", &[("t", None)]))
+        .await
+        .unwrap();
+    let id = q2
+        .begin_attempt("q2", "s", "t")
+        .await
+        .unwrap()
+        .identity("inv");
+    let receipt = support::write(&store, &q2_root, &id, &[(0, "a", "x")]).await;
+    q2.accept(&id, &receipt).await.unwrap();
+    let seal = q2.seal_stage("q2", "s").await.unwrap();
+    let published = q2.publish("q2", "s", &seal).await.unwrap();
+    // q3 is marked but its record does not exist yet.
     mark_running(&store, &root, &marker(&root, "q3"))
         .await
         .unwrap();
@@ -227,7 +238,8 @@ async fn the_stop_fence_cancels_every_marked_running_execution_by_cas() {
         .unwrap();
     assert_eq!(report.cancelled, vec!["q1".to_string()]);
     assert_eq!(report.terminal, vec!["q2".to_string()]);
-    assert_eq!(report.not_started, vec!["q3".to_string()]);
+    assert_eq!(q2.execution("q2").await.unwrap(), published);
+    assert_eq!(report.tombstoned, vec!["q3".to_string()]);
     assert_eq!(report.failed.len(), 1, "{report:?}");
     assert!(!report.is_complete());
     // q1's record is closed: its publication CAS (Running -> Published) can never succeed.
@@ -263,8 +275,113 @@ async fn the_stop_fence_cancels_every_marked_running_execution_by_cas() {
     let again = fence_running(&store, &root, &clock, "stopped: spend spike")
         .await
         .unwrap();
-    assert_eq!(again.terminal, vec!["q1".to_string(), "q2".to_string()]);
-    assert_eq!(again.not_started, vec!["q3".to_string()]);
+    assert_eq!(again.terminal, ["q1", "q2", "q3"]);
+    assert!(again.tombstoned.is_empty());
+}
+
+#[tokio::test]
+async fn stop_fences_an_admitted_start_on_either_side_of_the_create_race() {
+    use axon_object_commit::CoordError;
+    use support::{coord, mem, Pause, DEADLINE};
+    for stop_creates_first in [true, false] {
+        let (clock, store) = mem();
+        let root = OutputRootV3::parse("s3://exports/bench/").unwrap();
+        let marker = marker(&root, "q");
+        let exec_root = OutputRootV3::parse(&marker.execution_root).unwrap();
+        let key = exec_root.execution_record("q").unwrap().object_key;
+        let c = coord(&store, &exec_root, &clock, "query");
+        mark_running(&store, &root, &marker).await.unwrap();
+        assert_eq!(read_stop(&store, &root).await.unwrap(), None);
+        let paused = Pause::new(&store, "put_if_absent", &key, 0);
+        let p = coord(&paused, &exec_root, &clock, "query");
+        let plan = axon_object_commit::conformance::PLAN;
+        let stop = StopRecordV1::new("ops", "stop", 2);
+
+        if stop_creates_first {
+            let (start, report) = futures::join!(p.start_execution("q", plan, DEADLINE), async {
+                paused.gate.reached().await;
+                set_stop(&store, &root, &stop).await.unwrap();
+                let report = fence_running(&store, &root, clock.as_ref(), "stop")
+                    .await
+                    .unwrap();
+                clear_stop(&store, &root).await.unwrap();
+                paused.gate.release();
+                report
+            });
+            assert!(report.is_complete());
+            assert_eq!(report.tombstoned, ["q"]);
+            assert!(matches!(start, Err(CoordError::Conflict { .. })));
+        } else {
+            set_stop(&store, &root, &stop).await.unwrap();
+            let mut sweep = Box::pin(fence_running(&paused, &root, clock.as_ref(), "stop"));
+            assert!(futures::poll!(&mut sweep).is_pending());
+            assert!(paused.gate.is_reached());
+            assert_eq!(
+                c.start_execution("q", plan, DEADLINE).await.unwrap().state,
+                ExecutionStateV3::Running
+            );
+            paused.gate.release();
+            let report = sweep.await.unwrap();
+            assert!(report.is_complete());
+            assert_eq!(report.cancelled, ["q"]);
+            assert!(report.tombstoned.is_empty());
+            clear_stop(&store, &root).await.unwrap();
+        }
+        assert!(c.execution("q").await.unwrap().state.is_closed());
+        assert!(
+            !matches!(c.start_execution("q", plan, DEADLINE).await, Ok(r) if r.state == ExecutionStateV3::Running)
+        );
+        assert_eq!(read_stop(&store, &root).await.unwrap(), None);
+        // A new execution ID after resume, or the same ID in a different root, is independent.
+        assert_eq!(
+            c.start_execution("fresh", plan, DEADLINE)
+                .await
+                .unwrap()
+                .state,
+            ExecutionStateV3::Running
+        );
+        let other_root = OutputRootV3::parse("s3://exports/other/x/q/").unwrap();
+        let independent = coord(&store, &other_root, &clock, "independent");
+        assert_eq!(
+            independent
+                .start_execution("q", plan, DEADLINE)
+                .await
+                .unwrap()
+                .state,
+            ExecutionStateV3::Running
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_confirmed_tombstones_count_toward_stop_coverage() {
+    use axon_object_commit::faults::{Fault, FaultRule, FaultyStore, Op};
+    let clock = ManualClock::new(2);
+    let inner = store();
+    let root = OutputRootV3::parse("s3://exports/bench/").unwrap();
+    mark_running(&inner, &root, &marker(&root, "q"))
+        .await
+        .unwrap();
+    set_stop(&inner, &root, &StopRecordV1::new("ops", "now", 2))
+        .await
+        .unwrap();
+    let store = FaultyStore::new(&inner).with_rule(FaultRule::new(
+        Op::PutIfAbsent,
+        "_execution.json",
+        Fault::FailBefore,
+    ));
+    let report = fence_running(&store, &root, &clock, "stop").await.unwrap();
+    assert!(!report.is_complete());
+    assert_eq!(report.failed[0].0, "q");
+    assert!(read_stop(&inner, &root).await.unwrap().is_some());
+    store.add_rule(FaultRule::new(
+        Op::PutIfAbsent,
+        "_execution.json",
+        Fault::FailAfter,
+    ));
+    let retry = fence_running(&store, &root, &clock, "stop").await.unwrap();
+    assert!(retry.is_complete());
+    assert_eq!(retry.terminal, ["q"]);
 }
 
 #[tokio::test]
@@ -312,6 +429,9 @@ async fn a_marker_belongs_to_one_owner_and_only_its_owner_removes_it() {
         .await
         .unwrap()
         .is_some());
+    set_stop(&store, &root, &StopRecordV1::new("ops", "now", 2))
+        .await
+        .unwrap();
     let report = fence_running(
         &store,
         &root,
@@ -320,7 +440,7 @@ async fn a_marker_belongs_to_one_owner_and_only_its_owner_removes_it() {
     )
     .await
     .unwrap();
-    assert_eq!(report.not_started, ["q1"]);
+    assert_eq!(report.tombstoned, ["q1"]);
 }
 
 /// A store whose writes never complete.
@@ -403,14 +523,19 @@ async fn attempts_count_at_dispatch_and_unknown_outcomes_count_as_possibly_store
 }
 
 #[tokio::test]
-async fn a_stop_fenced_store_reads_stop_before_every_write_and_lets_cleanup_pass() {
+async fn task_writes_read_the_configured_stop_root_and_leave_output_task_scoped() {
     let data = store();
-    let control = store();
+    let control_data = store();
+    let control = axon_object_commit::faults::FaultyStore::new(&control_data);
     let root = OutputRootV3::parse("s3://exports/bench/").unwrap();
+    let task_root = OutputRootV3::parse("s3://exports/bench/x/q/").unwrap();
+    assert_ne!(stop_record_key(&root), stop_record_key(&task_root));
+    let check_stop = || -> axon_object_commit::StoreFuture<'_, bool> {
+        Box::pin(async { Ok(read_stop(&control, &root).await?.is_some()) })
+    };
     let fenced = StopFencedStore {
         data: &data,
-        control: &control,
-        root: root.clone(),
+        check_stop,
     };
     fenced
         .put_if_absent("bench/x/q/part-0", Bytes::from_static(b"a"))
@@ -431,6 +556,13 @@ async fn a_stop_fenced_store_reads_stop_before_every_write_and_lets_cleanup_pass
         .is_err());
     assert!(data.get("bench/x/q/part-1", 8).await.unwrap().is_none());
     fenced.delete("bench/x/q/part-0").await.unwrap();
+    let keys: Vec<_> = control
+        .log()
+        .into_iter()
+        .filter(|op| op.op == axon_object_commit::faults::Op::Get)
+        .map(|op| op.key)
+        .collect();
+    assert_eq!(keys, vec![stop_record_key(&root); 3]);
     // An unreadable record refuses too.
     clear_stop(&control, &root).await.unwrap();
     control
@@ -490,10 +622,12 @@ async fn a_dispatched_write_can_land_after_timeout_and_stop_acknowledgement() {
     let data = Hanging {
         dispatched: Some(tx),
     };
+    let check_stop = || -> axon_object_commit::StoreFuture<'_, bool> {
+        Box::pin(async { Ok(read_stop(&store, &root).await?.is_some()) })
+    };
     let fenced = StopFencedStore {
         data: &data,
-        control: &store,
-        root: root.clone(),
+        check_stop,
     };
     let part = "bench/x/late/part";
     assert!(tokio::time::timeout(

@@ -71,7 +71,7 @@ dir_profile=$profile
 [[ "$profile" == dev ]] && dir_profile=debug
 "${cargo_cmd[@]}" build --profile "$profile" --locked -p axon-native-executor -p axon-front-door -p axon-dist-bench
 bin="$CARGO_TARGET_DIR/$dir_profile"
-(cd "$worker" && worker-build --profile release-worker --no-opt -- --locked)
+(cd "$worker" && worker-build --profile release-worker --no-opt -- --locked --features local-stop)
 
 # Fixtures: datagen `fact` (Zipf key, 1% DVs) and the 256-row `dim`.
 rows=${BENCH_ROWS:-750000}

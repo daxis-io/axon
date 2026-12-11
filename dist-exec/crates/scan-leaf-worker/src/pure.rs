@@ -96,30 +96,32 @@ impl Prefix {
     }
 }
 
-/// `OUTPUT_URI_PREFIX`, the authorized output root of `POST /v3/tasks`: the same syntax as
-/// `TABLE_URI_PREFIX` (a lower-case `s3://` or `r2://` bucket prefix ending in `/`), and neither
-/// prefix may contain the other, so an export can never write into the tables it reads. Every
-/// task's sink root must lie inside it, and object keys (once-decoded paths below the bucket)
-/// address the `OUTPUT` R2 binding.
+/// `OUTPUT_URI_PREFIX`, the authorized output root of `POST /v3/tasks`. The STOP
+/// service uses the same bare bucket syntax and bounds the decoded STOP key.
 pub fn output_root(output: &str, table: &Prefix) -> Option<OutputRootV3> {
     let prefix = Prefix::parse(output)?;
-    // `s3://` and `r2://` can name the same bucket: compare physical stores, not spellings.
+    let (scheme, rest) = output.split_once("://")?;
+    let bucket = rest.split('/').next()?;
+    let alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let bytes = bucket.as_bytes();
+    if !(3..=63).contains(&bytes.len())
+        || !alphanumeric(bytes[0])
+        || !alphanumeric(bytes[bytes.len() - 1])
+        || !bytes
+            .iter()
+            .copied()
+            .all(|b| alphanumeric(b) || b == b'-' || (scheme == "s3" && b == b'.'))
+        || bucket.contains("..")
+    {
+        return None;
+    }
+    // s3:// and r2:// can name the same bucket: compare physical stores, not spellings.
     if prefix.root.physically_overlaps(&table.root) {
         return None;
     }
-    OutputRootV3::parse(output).ok()
-}
-
-/// The output of `POST /v3/tasks`, checked after the task decodes (as on the native executor):
-/// no `OUTPUT_URI_PREFIX` (or no `OUTPUT` binding) is 503 `output_not_configured`; a prefix that
-/// is invalid or overlaps the tables is 503 `invalid_output_config`.
-pub fn output_setting(output: Option<&str>, table: &Prefix) -> Result<OutputRootV3, Rejection> {
-    match output {
-        None | Some("") => Err(Rejection::new(503, "output_not_configured")),
-        Some(output) => {
-            output_root(output, table).ok_or(Rejection::new(503, "invalid_output_config"))
-        }
-    }
+    let root = OutputRootV3::parse(output).ok()?;
+    (axon_object_commit::stop_record_key(&root).len() <= axon_scan_task::v3::MAX_KEY_BYTES_V3)
+        .then_some(root)
 }
 
 /// A refused request exactly as the Worker answers it: the HTTP status, the
@@ -157,7 +159,7 @@ pub enum StopSource {
     /// `SCAN_ONLY = "1"` and no `OUTPUT_URI_PREFIX`: an intentionally scan-only leaf (no record
     /// to read; the coordinator's own STOP check and cancellation still apply).
     ScanOnly,
-    /// The record under this root, through the CONTROL (else OUTPUT) binding.
+    /// The record under this root, through the configured STOP authority.
     Record(OutputRootV3),
     /// An output prefix is configured but no OUTPUT binding holds the output: `503
     /// output_not_configured` on every task route (a CONTROL binding alone never stands in).
@@ -187,6 +189,33 @@ pub fn stop_source(
             Some(_) if !output_bound => StopSource::OutputUnbound,
             Some(root) => StopSource::Record(root),
         },
+    }
+}
+
+#[cfg(any(test, not(feature = "local-stop")))]
+pub const STOP_STATUS_WAIT_MS: u64 = 1000;
+
+/// Only a timely reply from the named service for this configured root proves a status.
+#[cfg(any(test, not(feature = "local-stop")))]
+pub async fn stop_service_reply(
+    receive: impl std::future::Future<Output = Option<(u16, String)>>,
+    timeout: impl std::future::Future<Output = ()>,
+    root: &OutputRootV3,
+    elapsed_ms: impl FnOnce() -> Option<u64>,
+) -> Option<bool> {
+    use futures::future::{select, Either};
+    let Either::Right((Some((status, reported_root)), _)) =
+        select(std::pin::pin!(timeout), std::pin::pin!(receive)).await
+    else {
+        return None;
+    };
+    if elapsed_ms()? >= STOP_STATUS_WAIT_MS || reported_root != root.url() {
+        return None;
+    }
+    match status {
+        204 => Some(false),
+        423 => Some(true),
+        _ => None,
     }
 }
 
@@ -477,46 +506,83 @@ mod review_tests {
         let message = s3.key("s3://tables/t/%zz").unwrap_err().to_string();
         assert!(message.contains("invalid percent escape"), "{message}");
     }
-    /// The same cases as the native executor's `output_settings_match_the_worker`.
     #[test]
-    fn output_settings_match_the_native_executor() {
-        let tables = Prefix::parse("s3://tables/t/").unwrap();
-        let cases: &[(Option<&str>, Option<&str>)] = &[
-            (None, Some("output_not_configured")),
-            (Some(""), Some("output_not_configured")),
-            (Some("s3://exports/e2e/"), None),
-            (Some("r2://exports/e2e/"), None),
-            (Some("s3://exports"), Some("invalid_output_config")),
-            (Some("s3://tables/t/out/"), Some("invalid_output_config")),
-            (Some("r2://tables/t/out/"), Some("invalid_output_config")),
-            (Some("r2://tables/"), Some("invalid_output_config")),
-            (Some("gs://exports/"), Some("invalid_output_config")),
-        ];
-        for (output, expected) in cases {
-            let code = output_setting(*output, &tables).err().map(|r| r.code);
-            assert_eq!(code, *expected, "{output:?}");
-        }
-    }
-    #[test]
-    fn output_settings_distinguish_absent_from_invalid() {
-        let tables = Prefix::parse("s3://tables/").unwrap();
-        assert_eq!(
-            output_setting(None, &tables).unwrap_err(),
-            Rejection::new(503, "output_not_configured")
-        );
-        assert_eq!(
-            output_setting(Some(""), &tables).unwrap_err(),
-            Rejection::new(503, "output_not_configured")
-        );
-        for invalid in ["s3://exports", "r2://tables/out/", "s3://tables/x/"] {
+    fn stop_service_requires_timely_typed_status_for_the_configured_root() {
+        use futures::{
+            executor::block_on,
+            future::{pending, ready},
+        };
+        let root = OutputRootV3::parse("r2://exchange/bench/").unwrap();
+        for (status, scope, elapsed, expected) in [
+            (204, root.url(), 1, Some(false)),
+            (423, root.url(), 1, Some(true)),
+            (503, root.url(), 1, None),
+            (404, root.url(), 1, None),
+            (200, root.url(), 1, None),
+            (204, "r2://exchange/bench/x/execution/".into(), 1, None),
+            (204, root.url(), STOP_STATUS_WAIT_MS, None),
+        ] {
             assert_eq!(
-                output_setting(Some(invalid), &tables).unwrap_err(),
-                Rejection::new(503, "invalid_output_config"),
-                "{invalid}"
+                block_on(stop_service_reply(
+                    ready(Some((status, scope))),
+                    pending(),
+                    &root,
+                    || Some(elapsed)
+                )),
+                expected
             );
         }
-        assert!(output_setting(Some("r2://exports/e2e/"), &tables).is_ok());
+        assert_eq!(
+            block_on(stop_service_reply(ready(None), pending(), &root, || Some(
+                1
+            ))),
+            None
+        );
+        assert_eq!(
+            block_on(stop_service_reply(pending(), ready(()), &root, || Some(1))),
+            None
+        );
     }
+
+    #[test]
+    fn stop_root_contract_matches_the_shared_golden() {
+        use futures::{
+            executor::block_on,
+            future::{pending, ready},
+        };
+        let tables = Prefix::parse("s3://tables/").unwrap();
+        for row in include_str!("../tests/stop-roots.tsv").lines() {
+            if row.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<_> = row.split('\t').collect();
+            let source = stop_source(Some(fields[0]), None, &tables, true);
+            match fields.as_slice() {
+                [input, key, canonical] => {
+                    let StopSource::Record(root) = source else {
+                        panic!("{input}: {source:?}");
+                    };
+                    assert_eq!(axon_object_commit::stop_record_key(&root), *key, "{input}");
+                    assert_eq!(root.url(), *canonical, "{input}");
+                    for (status, stopped) in [(204, false), (423, true)] {
+                        assert_eq!(
+                            block_on(stop_service_reply(
+                                ready(Some((status, canonical.to_string()))),
+                                pending(),
+                                &root,
+                                || Some(0)
+                            )),
+                            Some(stopped),
+                            "{input}"
+                        );
+                    }
+                }
+                [input] => assert!(matches!(source, StopSource::Unusable(_)), "{input}"),
+                _ => panic!("invalid fixture row {row:?}"),
+            }
+        }
+    }
+
     #[test]
     fn output_roots_are_bucket_prefixes_outside_the_tables() {
         let tables = Prefix::parse("s3://tables/qualify/").unwrap();

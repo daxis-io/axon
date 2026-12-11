@@ -6,12 +6,13 @@ mod r2_store;
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
     use super::pure::{
-        body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, output_setting,
-        read_header, secret_eq, stop_source, Config, Gate, Prefix, Rejection, StopSource,
-        SECRET_HEADER,
+        body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, read_header,
+        secret_eq, stop_source, Config, Gate, Prefix, Rejection, StopSource, SECRET_HEADER,
     };
     use super::r2_store::R2CommitStore;
-    use axon_object_commit::{CountingStore, OpCounts};
+    #[cfg(not(feature = "local-stop"))]
+    use axon_object_commit::StoreError;
+    use axon_object_commit::{CountingStore, OpCounts, StoreFuture};
     use axon_scan_leaf::{
         Bytes, Clock, ExportOptions, IoError, RangeFuture, RangeReader, TaskRejected,
         TaskRejectedV3,
@@ -201,16 +202,12 @@ mod worker_impl {
             Some(c) => c,
             None => return error(503, "invalid_config"),
         };
-        // The STOP record (after credentials and configuration, before admission, and again once
-        // admitted): while `<OUTPUT_URI_PREFIX>_ops/stop.json` exists no new task is admitted; an
-        // unreadable record fails closed. In-flight tasks drain, and every write they make reads
-        // it again (StopFencedStore). It lives in the CONTROL bucket when one is bound (control
-        // records apart from data), else in OUTPUT, under the same key. An output prefix needs
-        // the OUTPUT binding itself (`output_not_configured` otherwise); only an explicit
-        // SCAN_ONLY leaf has no record.
+        // Admission and writes share one STOP authority under the configured output root.
         let output_prefix = env.var("OUTPUT_URI_PREFIX").ok().map(|v| v.to_string());
-        let scan_only = env.var("SCAN_ONLY").ok().map(|v| v.to_string());
-        let stop_root = match stop_source(
+        let scan_only = cfg!(feature = "local-stop")
+            .then(|| env.var("SCAN_ONLY").ok().map(|v| v.to_string()))
+            .flatten();
+        let stop = match stop_source(
             output_prefix.as_deref(),
             scan_only.as_deref(),
             &config.prefix,
@@ -218,14 +215,14 @@ mod worker_impl {
         ) {
             StopSource::ScanOnly => None,
             StopSource::OutputUnbound => return error(503, "output_not_configured"),
-            StopSource::Unusable(_) => {
-                bump(&counters.refused_stopped);
-                return error(503, "stop_unknown");
-            }
-            StopSource::Record(root) => Some(root),
+            StopSource::Record(root) => match StopAuthority::bind(&env, root, &counters) {
+                Some(stop) => Some(stop),
+                None => return stop_unknown(&counters),
+            },
+            StopSource::Unusable(_) => return stop_unknown(&counters),
         };
-        if let Some(root) = &stop_root {
-            if let Some(refused) = stop_refusal(&env, root, &counters).await {
+        if let Some(stop) = &stop {
+            if let Some(refused) = stop_refusal(stop, &counters).await {
                 return refused;
             }
         }
@@ -240,8 +237,8 @@ mod worker_impl {
         };
         bump(&counters.admitted);
         // Admitted: a STOP set while this request waited still refuses it.
-        if let Some(root) = &stop_root {
-            if let Some(refused) = stop_refusal(&env, root, &counters).await {
+        if let Some(stop) = &stop {
+            if let Some(refused) = stop_refusal(stop, &counters).await {
                 return refused;
             }
         }
@@ -272,7 +269,7 @@ mod worker_impl {
             Err(_) => return error(400, "invalid_task_json"),
         };
         if v3 {
-            return v3_task(json, &env, config, expires_at, &counters).await;
+            return v3_task(json, &env, config, expires_at, &counters, stop.as_ref()).await;
         }
         // Contract versions 1 and 2; the result answers in the task's version.
         let mut task = match ScanTask::from_json(json) {
@@ -309,48 +306,98 @@ mod worker_impl {
         }
     }
 
-    /// `POST /v3/tasks`: one contract version 3 `ScanToObjects` task. It reads through `TABLES`
-    /// under `TABLE_URI_PREFIX` and writes parts, manifest pages and the receipt through the
-    /// `OUTPUT` binding under `OUTPUT_URI_PREFIX` (which must not overlap the tables). The answer
-    /// is a `TaskResultV3` holding only the receipt reference; `x-axon-export-metrics` reports
-    /// the sink and WASM memory out of band.
-    /// The STOP store: the CONTROL binding when bound, else OUTPUT (counted).
-    fn stop_store(env: &Env, counters: &Counters) -> Option<CountingStore<R2CommitStore>> {
-        env.bucket("CONTROL")
-            .or_else(|_| env.bucket("OUTPUT"))
-            .ok()
-            .map(|bucket| CountingStore::new(R2CommitStore { bucket }, counters.output.clone()))
+    struct StopAuthority {
+        root: OutputRootV3,
+        #[cfg(not(feature = "local-stop"))]
+        service: Fetcher,
+        #[cfg(feature = "local-stop")]
+        store: CountingStore<R2CommitStore>,
     }
 
-    /// `Some(503)` while STOP is set (`stopped`) or cannot be read (`stop_unknown`).
-    async fn stop_refusal(
-        env: &Env,
-        root: &OutputRootV3,
-        counters: &Counters,
-    ) -> Option<Result<Response>> {
-        let Some(store) = stop_store(env, counters) else {
-            bump(&counters.refused_stopped);
-            return Some(error(503, "stop_unknown"));
-        };
-        match axon_object_commit::read_stop(&store, root).await {
-            Ok(None) => None,
-            Ok(Some(_)) => {
-                bump(&counters.refused_stopped);
-                Some(error(503, "stopped"))
-            }
-            Err(_) => {
-                bump(&counters.refused_stopped);
-                Some(error(503, "stop_unknown"))
-            }
+    impl StopAuthority {
+        fn bind(env: &Env, root: OutputRootV3, _counters: &Counters) -> Option<Self> {
+            Some(Self {
+                root,
+                #[cfg(not(feature = "local-stop"))]
+                service: env.service("STOP_STATUS").ok()?,
+                #[cfg(feature = "local-stop")]
+                store: CountingStore::new(
+                    R2CommitStore {
+                        bucket: env
+                            .bucket("CONTROL")
+                            .or_else(|_| env.bucket("OUTPUT"))
+                            .ok()?,
+                    },
+                    _counters.output.clone(),
+                ),
+            })
+        }
+
+        #[cfg(feature = "local-stop")]
+        fn check(&self) -> StoreFuture<'_, bool> {
+            Box::pin(async {
+                Ok(axon_object_commit::read_stop(&self.store, &self.root)
+                    .await?
+                    .is_some())
+            })
+        }
+
+        #[cfg(not(feature = "local-stop"))]
+        fn check(&self) -> StoreFuture<'_, bool> {
+            Box::pin(async {
+                use super::pure::{stop_service_reply, STOP_STATUS_WAIT_MS};
+                let unknown = || StoreError::Failed {
+                    op: "stop_status",
+                    key: axon_object_commit::stop_record_key(&self.root),
+                    message: "STOP status service returned no timely authoritative status".into(),
+                };
+                let mut init = RequestInit::new();
+                init.with_redirect(RequestRedirect::Manual)
+                    .with_cache(CacheMode::NoStore);
+                let started = WallClock.now_ms();
+                let receive = async {
+                    let reply = self
+                        .service
+                        .fetch("https://stop.internal/v1/status", Some(init))
+                        .await
+                        .ok()?;
+                    let root = reply.headers().get("x-axon-stop-root-v1").ok().flatten()?;
+                    Some((reply.status_code(), root))
+                };
+                let timer = Delay::from(std::time::Duration::from_millis(STOP_STATUS_WAIT_MS));
+                stop_service_reply(receive, timer, &self.root, || {
+                    WallClock.now_ms().checked_sub(started)
+                })
+                .await
+                .ok_or_else(unknown)
+            })
         }
     }
 
+    fn stop_unknown(counters: &Counters) -> Result<Response> {
+        bump(&counters.refused_stopped);
+        error(503, "stop_unknown")
+    }
+
+    async fn stop_refusal(stop: &StopAuthority, counters: &Counters) -> Option<Result<Response>> {
+        match stop.check().await {
+            Ok(false) => None,
+            Ok(true) => {
+                bump(&counters.refused_stopped);
+                Some(error(503, "stopped"))
+            }
+            Err(_) => Some(stop_unknown(counters)),
+        }
+    }
+
+    /// `POST /v3/tasks`: write only under the task's authorized sink through OUTPUT.
     async fn v3_task(
         json: &str,
         env: &Env,
         config: Config,
         expires_at: u64,
         counters: &Counters,
+        stop: Option<&StopAuthority>,
     ) -> Result<Response> {
         let mut task = match TaskEnvelopeV3::from_json(json) {
             Ok(task) => task,
@@ -363,23 +410,16 @@ mod worker_impl {
         if task.identity.validate().is_err() {
             return error(400, "invalid_task_identity");
         }
-        let output = env.var("OUTPUT_URI_PREFIX").ok().map(|v| v.to_string());
-        let root = match output_setting(output.as_deref(), &config.prefix) {
-            Ok(root) => root,
-            Err(rejection) => return reject(rejection),
+        let Some(stop) = stop else {
+            return error(503, "output_not_configured");
         };
         let output_store = match env.bucket("OUTPUT") {
             Ok(bucket) => CountingStore::new(R2CommitStore { bucket }, counters.output.clone()),
             Err(_) => return error(503, "output_not_configured"),
         };
-        let Some(control_store) = stop_store(env, counters) else {
-            return error(503, "stop_unknown");
-        };
-        // Every write of the task (parts, pages, receipt) reads STOP first; none once it is set.
         let store = axon_object_commit::StopFencedStore {
             data: &output_store,
-            control: &control_store,
-            root: root.clone(),
+            check_stop: || stop.check(),
         };
         let remaining = match lease_remaining(expires_at, WallClock.now_ms()) {
             Ok(remaining) => remaining,
@@ -414,7 +454,7 @@ mod worker_impl {
             &task,
             &reader,
             &store,
-            &root,
+            &stop.root,
             &WallClock,
             ExportOptions {
                 // `bytes.to_vec()` for the binding, then the binding's JavaScript copy.

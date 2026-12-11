@@ -18,9 +18,9 @@
 //!
 //! **STOP and publication.** Before it creates the execution record the coordinator writes the
 //! execution's running marker (`_ops/running/<id>`), and the driver re-reads STOP through the
-//! publication gate immediately before its publication CAS; `axon-front-door stop` cancels every
-//! marked execution's record by CAS before it acknowledges. An acknowledged STOP is therefore
-//! never followed by a publication (see `axon_object_commit::fence_running`). A run that fails
+//! publication gate before its publication CAS. STOP cancels or tombstones every marked execution
+//! before acknowledgement, preventing those runs from publishing even after resume
+//! (see `axon_object_commit::fence_running`). A run that fails
 //! while STOP is set is reported `stopped` only once its record is confirmed closed; an
 //! `outcome_unknown` (or a publication) is reported as the driver settled it.
 use std::collections::{BTreeMap, VecDeque};
