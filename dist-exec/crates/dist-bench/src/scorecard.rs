@@ -116,6 +116,8 @@ pub struct WorkloadSummary {
 pub struct PhaseSummary {
     pub concurrency: u32,
     pub phase: &'static str,
+    pub attempted: usize,
+    pub verified: usize,
     pub query_only: Percentiles,
     pub estimate_through_publication: Percentiles,
     pub verification: Percentiles,
@@ -162,12 +164,15 @@ pub fn summarize(
                 if samples.is_empty() {
                     return None;
                 }
+                let verified: Vec<_> = samples.iter().filter(|r| r.oracle == "identical").collect();
                 let dist = |f: fn(&RunRecord) -> Option<u64>| {
-                    percentiles(samples.iter().filter_map(|r| f(r)).collect())
+                    percentiles(verified.iter().filter_map(|r| f(r)).collect())
                 };
                 Some(PhaseSummary {
                     concurrency,
                     phase,
+                    attempted: samples.len(),
+                    verified: verified.len(),
                     query_only: dist(|r| r.query_only_ms),
                     estimate_through_publication: dist(|r| r.estimate_through_publication_ms),
                     verification: dist(|r| r.verification_ms),
@@ -214,7 +219,7 @@ fn usd(v: f64) -> String {
 /// The human-readable table.
 pub fn markdown(label: &str, summaries: &[WorkloadSummary]) -> String {
     let mut out = format!(
-        "**{label}** — cold/warm are requested phases, not measured cache states. Times are nearest-rank p50/p95/p99 in ms.\n\n"
+        "**{label}** — cold/warm are requested phases, not measured cache states. Times are p50/p95/p99 in ms for verified results only (missing counters remain absent).\n\n"
     );
     out.push_str("| Workload | c | Phase | Query only | Estimate through publication | Verification | Arrival to slot |\n|---|---:|---|---|---|---|---|\n");
     let latency = |p: &Percentiles| {
@@ -331,6 +336,10 @@ mod tests {
         assert!(good.all_identical && good.phases[0].query_only.p99_ms == 10);
         let failed = summarize("W1", "n", "sql", 3, &[ok, bad]);
         assert_eq!(failed.failures, 1);
+        assert_eq!(failed.phases[0].attempted, 2);
+        assert_eq!(failed.phases[0].verified, 1);
+        assert_eq!(failed.phases[0].query_only.n, 1);
+        assert_eq!(failed.phases[0].verification.n, 1);
         assert!(markdown("LOCAL/DRY-RUN", &[good, failed]).contains("**FAIL** (1/2)"));
     }
 }
