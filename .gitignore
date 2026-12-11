@@ -14,3 +14,8 @@ apps/axon-web/test-results/
 
 # Vercel CLI link and prebuilt output
 .vercel/
+
+.proof/editor-private/
+
+# Playwright CLI page captures
+.playwright-cli/

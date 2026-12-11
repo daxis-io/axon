@@ -61,6 +61,7 @@ impl From<ExportError> for RunError {
             }
             ExportError::Conflict(m) => RunError::Conflict(m),
             ExportError::OutcomeUnknown(m) => RunError::OutcomeUnknown(m),
+            ExportError::CloseFailed(m) => RunError::OutcomeUnknown(m),
             ExportError::Plan(m) => RunError::Plan(m),
             ExportError::Task { kind, message, .. } => RunError::Task {
                 kind: format!("{kind:?}"),
@@ -80,6 +81,7 @@ impl From<ReduceRunError> for RunError {
             }
             ReduceRunError::Conflict(m) => RunError::Conflict(m),
             ReduceRunError::OutcomeUnknown { reason, .. } => RunError::OutcomeUnknown(reason),
+            ReduceRunError::CloseFailed(m) => RunError::OutcomeUnknown(m),
             ReduceRunError::Plan(m) => RunError::Plan(m),
             ReduceRunError::Task { kind, message, .. } => RunError::Task {
                 kind: format!("{kind:?}"),
@@ -99,6 +101,7 @@ impl From<JoinRunError> for RunError {
             }
             JoinRunError::Conflict(m) => RunError::Conflict(m),
             JoinRunError::OutcomeUnknown { reason, .. } => RunError::OutcomeUnknown(reason),
+            JoinRunError::CloseFailed(m) => RunError::OutcomeUnknown(m),
             JoinRunError::Plan(p) => RunError::Plan(p.to_string()),
             JoinRunError::Task { kind, message, .. } => RunError::Task {
                 kind: format!("{kind:?}"),
@@ -118,6 +121,7 @@ impl From<SortRunError> for RunError {
             }
             SortRunError::Conflict(m) => RunError::Conflict(m),
             SortRunError::OutcomeUnknown { reason, .. } => RunError::OutcomeUnknown(reason),
+            SortRunError::CloseFailed(m) => RunError::OutcomeUnknown(m),
             SortRunError::Plan(p) => RunError::Plan(p.to_string()),
             SortRunError::Task { kind, message, .. } => RunError::Task {
                 kind: format!("{kind:?}"),
@@ -184,12 +188,14 @@ fn finish(metrics: &mut RunMetricsV1, result_stage: &str) {
         .max(metrics.peak_accounted_bytes);
 }
 
-/// Runs `planned` to publication (or a typed failure; nothing is published on failure).
+/// Runs `planned` to publication (or a typed failure; nothing is published on failure) under
+/// the execution's absolute deadline `deadline_at_ms`, the instant fixed at admission, passed to
+/// the driver unchanged (planning, task envelopes and the commit closure all use it).
 pub async fn run(
     ctx: &RunContext,
     planned: Planned,
     control: RunControl,
-    deadline_ms: u64,
+    deadline_at_ms: u64,
     max_retries: u32,
 ) -> Result<(ManifestRefV1, RunMetricsV1), RunError> {
     let mut m = RunMetricsV1::default();
@@ -201,7 +207,7 @@ pub async fn run(
                 max_concurrency: ctx.max_concurrency,
                 max_retries,
                 native_max_buffered_bytes: ctx.native_max_buffered_bytes,
-                deadline_ms,
+                deadline_at_ms: Some(deadline_at_ms),
                 control,
                 ..ExportOptions::default()
             };
@@ -248,7 +254,7 @@ pub async fn run(
                 reducer_concurrency: ctx.task_concurrency,
                 max_retries,
                 native_max_buffered_bytes: ctx.native_max_buffered_bytes,
-                deadline_ms,
+                deadline_at_ms: Some(deadline_at_ms),
                 control,
                 ..ReduceOptions::default()
             };
@@ -281,7 +287,7 @@ pub async fn run(
                 max_concurrency: ctx.max_concurrency,
                 join_concurrency: ctx.task_concurrency,
                 max_retries,
-                deadline_ms,
+                deadline_at_ms: Some(deadline_at_ms),
                 control,
                 ..JoinOptions::default()
             };
@@ -327,7 +333,7 @@ pub async fn run(
             ManifestRefV1::Join(sealed)
         }
         Planned::OrderBy { uri, request, spec } => {
-            let options = sort_options(ctx, control, deadline_ms, max_retries);
+            let options = sort_options(ctx, control, deadline_at_ms, max_retries);
             let (sealed, s) = run_order_by(
                 JoinInput {
                     table_uri: uri,
@@ -345,7 +351,7 @@ pub async fn run(
             ManifestRefV1::OrderBy(sealed)
         }
         Planned::RowNumber { uri, request, spec } => {
-            let options = sort_options(ctx, control, deadline_ms, max_retries);
+            let options = sort_options(ctx, control, deadline_at_ms, max_retries);
             let (sealed, s) = run_row_number(
                 JoinInput {
                     table_uri: uri,
@@ -370,7 +376,7 @@ pub async fn run(
 fn sort_options(
     ctx: &RunContext,
     control: RunControl,
-    deadline_ms: u64,
+    deadline_at_ms: u64,
     max_retries: u32,
 ) -> SortRunOptions {
     SortRunOptions {
@@ -378,7 +384,7 @@ fn sort_options(
         max_concurrency: ctx.max_concurrency,
         task_concurrency: ctx.task_concurrency,
         max_retries,
-        deadline_ms,
+        deadline_at_ms: Some(deadline_at_ms),
         scratch_root: ctx.scratch_root.clone(),
         control,
         ..SortRunOptions::default()
@@ -397,5 +403,37 @@ fn sort_metrics(ctx: &RunContext, m: &mut RunMetricsV1, s: &axon_dist_harness::S
         m.peak_accounted_bytes = m.peak_accounted_bytes.max(t.metrics.peak_buffered_bytes);
         m.spill_count += t.metrics.spill_count;
         m.spilled_bytes += t.metrics.spilled_bytes;
+    }
+}
+
+/// The canonical commit root of front door execution `execution_id`:
+/// `<authorized>x/<execution_id>/`, for a valid execution id only (one path segment, never
+/// reserved), so a root is never another execution's parent or descendant. Readback and cleanup
+/// compare roots for **equality** with it.
+pub fn execution_root(
+    authorized: &OutputRootV3,
+    execution_id: &str,
+) -> Result<OutputRootV3, String> {
+    if !crate::api::valid_execution_id(execution_id) {
+        return Err(format!("invalid execution id {execution_id:?}"));
+    }
+    OutputRootV3::parse(&format!("{}x/{execution_id}/", authorized.url()))
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_execution_root_is_one_segment_below_the_authorized_root() {
+        let authorized = OutputRootV3::parse("s3://exchange/bench/").unwrap();
+        assert_eq!(
+            execution_root(&authorized, "q-1").unwrap().url(),
+            "s3://exchange/bench/x/q-1/"
+        );
+        for bad in ["", "q-1/sub", "../q", "_control", "q 1"] {
+            assert!(execution_root(&authorized, bad).is_err(), "{bad:?}");
+        }
     }
 }

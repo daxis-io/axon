@@ -1,0 +1,50 @@
+{
+  "projectId": "prj_gRVB3XOA2cm3WxMtl9v6Op9slfin",
+  "before": {
+    "deployments": [
+      {
+        "id": "dpl_XtRyrV4UtrxWMQ7g38Pe7dYnG2pv",
+        "target": null,
+        "state": "READY",
+        "url": "axon-private-editor-staging-cr80eyqss-daxis-tech.vercel.app",
+        "buildSource": "cdaefab1ea2a36c5450761193e3dafd47b1d8b85"
+      },
+      {
+        "id": "dpl_7kLMnYMoVroc1Zx8K5xBA3Yjaeve",
+        "target": null,
+        "state": "READY",
+        "url": "axon-private-editor-staging-alsd9zrin-daxis-tech.vercel.app",
+        "buildSource": "f4b6516a33259a9b1806e24607df16cfaac8fbd6"
+      }
+    ],
+    "aliasCount": 0
+  },
+  "after": {
+    "deployments": [
+      {
+        "id": "dpl_9vBUjYHVVVBJ5g5D6r7berNZQcoB",
+        "target": null,
+        "state": "READY",
+        "url": "axon-private-editor-staging-ke4b8y99m-daxis-tech.vercel.app",
+        "buildSource": "5f550a42dc8f20295c504dc3f38d81eaaf2fcc12"
+      },
+      {
+        "id": "dpl_XtRyrV4UtrxWMQ7g38Pe7dYnG2pv",
+        "target": null,
+        "state": "READY",
+        "url": "axon-private-editor-staging-cr80eyqss-daxis-tech.vercel.app",
+        "buildSource": "cdaefab1ea2a36c5450761193e3dafd47b1d8b85"
+      },
+      {
+        "id": "dpl_7kLMnYMoVroc1Zx8K5xBA3Yjaeve",
+        "target": null,
+        "state": "READY",
+        "url": "axon-private-editor-staging-alsd9zrin-daxis-tech.vercel.app",
+        "buildSource": "f4b6516a33259a9b1806e24607df16cfaac8fbd6"
+      }
+    ],
+    "aliasCount": 0
+  },
+  "checkedAt": "2026-12-07T03:46:41.736Z",
+  "browserSessionRevoked": true
+}

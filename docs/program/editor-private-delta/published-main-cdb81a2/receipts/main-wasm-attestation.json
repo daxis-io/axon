@@ -1,0 +1,8 @@
+{
+  "axon_commit": "cdb81a24e458572a853b6d41bac34419f67e73ff",
+  "cargo_lock_sha256": "d38c7a0a6dd0f3f128e6cf0a92f65e42a85afa316b29c7a2a9abf9fcaa05f712",
+  "compressed_asset_sha256": "f38e4be953ec8984495beaa8b647a29ba09ceac908bd5955307871407d714809",
+  "schema": "axon.wasm-stack-attestation.v1",
+  "stack_lock_sha256": "d314a0bbf7d490fec7bd3f7f23df32151e5a0f0776a8f8be5524e00791d6344d",
+  "wasm_sha256": "95a7b7028f4c374dfeaefad01e1715fd55033da5504f76e200a1b1f885f3eae0"
+}

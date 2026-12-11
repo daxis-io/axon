@@ -1,6 +1,7 @@
 {
   "region": "us-east-2",
   "instance_type": "m7i.2xlarge",
+  "fixtures_bucket": "axon-dist-bench-fixtures",
   "hourly_usd": 0.4032,
   "timer_minutes": 90,
   "alarm_period_seconds": 600,
@@ -8,5 +9,8 @@
   "alarm_cpu_threshold": 5,
   "scheduler_role_arn": "<OPTIONAL_SCHEDULER_EXECUTION_ROLE_ARN>",
   "r2_env_file": "/etc/axon/r2-fixtures-readonly.env",
-  "benchmark_command": "<BENCHMARK_COMMAND>"
+  "fixture_sha256": "<PINNED_FIXTURE_MANIFEST_SHA256>",
+  "source_revision": "<PINNED_AXON_GIT_SHA>",
+  "binary_sha256": "<PINNED_NATIVE_BINARY_SHA256>",
+  "benchmark_command": "/opt/axon/axon-dist-bench native-baseline --allow-remote --tables-s3-endpoint \"$R2_ENDPOINT\" --dataset /opt/axon/bench-dataset.json --scratch /mnt/axon-baseline-scratch --concurrency 1,8 --reps 3"
 }

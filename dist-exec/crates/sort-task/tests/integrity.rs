@@ -12,7 +12,7 @@ use arrow_array::{Float64Array, Int64Array, RecordBatch};
 use axon_scan_leaf::export::run_schema;
 use axon_scan_task::v3::*;
 use axon_scan_task::{partition_of, LeafErrorKindV1, ScalarV1};
-use axon_sort_task::{SortFault, SortOptions};
+use axon_sort_task::{sweep_abandoned_scratch, SortFault, SortMetrics, SortOptions, SpillProbe};
 use common::*;
 
 fn fields() -> Vec<RowFieldV3> {
@@ -51,6 +51,8 @@ fn scratch_options(dir: &tempfile::TempDir) -> SortOptions {
     }
 }
 
+/// The scratch root holds nothing (`track_caller`: a failure names the step that leaked).
+#[track_caller]
 fn assert_clean(dir: &tempfile::TempDir) {
     let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
     assert!(left.is_empty(), "scratch left behind: {left:?}");
@@ -394,6 +396,211 @@ async fn a_spilling_sort_cleans_its_scratch_after_success_and_after_a_kill() {
     assert_eq!(kind, LeafErrorKindV1::LimitExceeded, "{message}");
     assert!(message.contains("scratch quota"), "{message}");
     assert_clean(&scratch);
+}
+
+/// A sealed exchange of 20 000 rows and a `SortRun` of it whose pool (64 KiB) makes it spill.
+async fn spilling_sort(id: &str) -> (Env, TaskEnvelopeV3) {
+    let input = exchange(fields(), "id", 1);
+    let env = Env::new(id).await;
+    let parts: Vec<Part> = (0..20)
+        .map(|p| {
+            let ids: Vec<i64> = (p * 1000..(p + 1) * 1000).collect();
+            let values: Vec<f64> = ids.iter().map(|i| ((i * 7919) % 1000) as f64).collect();
+            exchange_part(&input, 0, rows(&ids, &values))
+        })
+        .collect();
+    let seal = env.seal_exchange(&input, vec![("t0".into(), parts)]).await;
+    let envelope = env
+        .sort_envelope(
+            &input,
+            &seal,
+            &["t0"],
+            &run(),
+            None,
+            limits(64 << 10, 8 << 20),
+        )
+        .await;
+    (env, envelope)
+}
+
+/// A sort killed mid-merge leaves no scratch behind, every time, and removes it only once
+/// DataFusion has released it. Dropping its plan only aborts DataFusion's spill readers (spawned
+/// tasks): they release their spill files and DataFusion's working directory later, on a
+/// runtime worker, so a removal that does not wait for them races their deletes (and a failed
+/// removal keeps the directory, marker and lock). Each kill must have spilled and written its
+/// first output part, answer the injected kill, and begin removing its directory with none of
+/// its disk managers alive. Repeated to catch the interleaving: `AXON_SORT_SCRATCH_STRESS=<n>`
+/// runs `n` kills (CI: a bounded default).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_killed_spilling_sort_never_leaves_its_scratch_behind() {
+    let kills: usize = std::env::var("AXON_SORT_SCRATCH_STRESS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(24);
+    let scratch = tempfile::tempdir().unwrap();
+    for kill in 0..kills {
+        let (env, envelope) = spilling_sort(&format!("killed-{kill}")).await;
+        let probe = SpillProbe::observe();
+        let (result, metrics) = run_with(
+            &env.store,
+            &envelope,
+            SortOptions {
+                fault: Some(SortFault::KillAfterOutputParts(1)),
+                probe: Some(probe.clone()),
+                ..scratch_options(&scratch)
+            },
+        )
+        .await;
+        let (kind, message) = result.unwrap_err();
+        assert_eq!(kind, LeafErrorKindV1::Internal, "kill {kill}: {message}");
+        assert!(
+            message.contains("killed after 1 output parts"),
+            "kill {kill}: not the injected kill: {message}"
+        );
+        assert!(
+            metrics.spill_count > 0 && metrics.spilled_bytes > 0,
+            "kill {kill} did not spill: {metrics:?}"
+        );
+        assert_eq!(metrics.output_parts, 1, "kill {kill}: {metrics:?}");
+        assert_eq!(
+            probe.alive_at_removal(),
+            vec![0],
+            "kill {kill}: the directory's removal began while DataFusion still held it"
+        );
+        let left: Vec<_> = std::fs::read_dir(scratch.path()).unwrap().collect();
+        assert!(
+            left.is_empty(),
+            "kill {kill} of {kills}: scratch left behind: {left:?}"
+        );
+    }
+}
+
+/// Runs `envelope` on `clock` with `probe`; once the invocation waits for a holder of its
+/// scratch directory, `meanwhile` runs (after checking the held spill file is still there).
+async fn run_holding(
+    env: &Env,
+    envelope: &TaskEnvelopeV3,
+    options: SortOptions,
+    clock: &axon_scan_leaf::ManualClock,
+    probe: &SpillProbe,
+    meanwhile: impl FnOnce(),
+) -> (Result<u64, (LeafErrorKindV1, String)>, SortMetrics) {
+    let receipt = OutputRootV3::parse(ROOT)
+        .unwrap()
+        .receipt(&envelope.identity)
+        .unwrap()
+        .object_key;
+    let (answer, ()) = tokio::join!(run_clocked(&env.store, envelope, options, clock), async {
+        probe.wait_requested().await;
+        // The cleanup comes before the commit point: no receipt while the holder is awaited.
+        let stored = env.store.get(&receipt, 1 << 20).await.unwrap();
+        assert!(stored.is_none(), "the receipt exists before the cleanup");
+        let held = probe.held_files();
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert!(held[0].exists(), "a held spill file was removed: {held:?}");
+        meanwhile();
+    });
+    answer
+}
+
+/// Waits (up to a minute) until `dir` is empty.
+async fn eventually_clean(dir: &tempfile::TempDir) {
+    for _ in 0..6000 {
+        if std::fs::read_dir(dir.path()).unwrap().next().is_none() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_clean(dir);
+}
+
+/// S1, S2: a spill holder that outlives the plan past the task's deadline (as an aborted
+/// DataFusion task could) fails the invocation before any receipt: on the success path, a typed
+/// deadline error with no receipt; on the failure path, the failure itself. Nothing it holds is
+/// removed meanwhile: its spill file stays, and the directory stays locked (a reclaimer leaves
+/// it alone). Once it is released, the directory is removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spill_holder_past_the_deadline_fails_the_task_and_keeps_its_scratch_locked() {
+    for fault in [None, Some(SortFault::KillAfterOutputParts(1))] {
+        let scratch = tempfile::tempdir().unwrap();
+        let (env, mut envelope) = spilling_sort(&format!("held-past-{}", fault.is_some())).await;
+        envelope.deadline_at_ms = 1_000;
+        let clock = axon_scan_leaf::ManualClock::new(1);
+        let probe = SpillProbe::hold();
+        let options = SortOptions {
+            fault,
+            probe: Some(probe.clone()),
+            ..scratch_options(&scratch)
+        };
+        let (result, metrics) = run_holding(&env, &envelope, options, &clock, &probe, || {
+            clock.advance(10_000)
+        })
+        .await;
+        // No receipt (run_clocked checks it for every failure).
+        let (kind, message) = result.unwrap_err();
+        match fault {
+            None => {
+                assert_eq!(kind, LeafErrorKindV1::LimitExceeded, "{message}");
+                assert!(message.contains("deadline exceeded"), "{message}");
+                assert!(
+                    message.contains("still hold the scratch directory"),
+                    "{message}"
+                );
+                assert!(
+                    metrics.output_parts > 1,
+                    "every part was written: {metrics:?}"
+                );
+            }
+            Some(_) => {
+                assert_eq!(kind, LeafErrorKindV1::Internal, "{message}");
+                assert!(message.contains("killed after 1 output parts"), "{message}");
+            }
+        }
+        // Nothing held was removed, and the directory is still owned: a sweep leaves it alone.
+        let held = probe.held_files();
+        assert!(held[0].exists(), "a held spill file was removed: {held:?}");
+        let swept = sweep_abandoned_scratch(scratch.path()).unwrap();
+        assert!(swept.removed.is_empty(), "{swept:?}");
+        assert_eq!(swept.live, 1, "{swept:?}");
+        assert!(probe.alive_at_removal().is_empty());
+        // Released: the directory goes, only then.
+        probe.release();
+        eventually_clean(&scratch).await;
+        assert_eq!(probe.alive_at_removal(), vec![0]);
+    }
+}
+
+/// S1: a spill holder released within the deadline delays the invocation, which then removes
+/// its directory before it answers: on the success path, before its receipt (committed, no
+/// scratch left); on the failure path, its failure, no scratch left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_spill_holder_released_in_time_is_waited_for_before_the_receipt() {
+    for fault in [None, Some(SortFault::KillAfterOutputParts(1))] {
+        let scratch = tempfile::tempdir().unwrap();
+        let (env, mut envelope) = spilling_sort(&format!("held-in-{}", fault.is_some())).await;
+        envelope.deadline_at_ms = 1_000;
+        let clock = axon_scan_leaf::ManualClock::new(1);
+        let probe = SpillProbe::hold();
+        let options = SortOptions {
+            fault,
+            probe: Some(probe.clone()),
+            ..scratch_options(&scratch)
+        };
+        let (result, _) =
+            run_holding(&env, &envelope, options, &clock, &probe, || probe.release()).await;
+        match fault {
+            // The receipt exists (run_clocked checks it).
+            None => assert_eq!(result.unwrap(), 20_000),
+            Some(_) => {
+                let (kind, message) = result.unwrap_err();
+                assert_eq!(kind, LeafErrorKindV1::Internal, "{message}");
+                assert!(message.contains("killed after 1 output parts"), "{message}");
+            }
+        }
+        assert!(probe.was_waited_for());
+        assert_eq!(probe.alive_at_removal(), vec![0]);
+        assert_clean(&scratch);
+    }
 }
 
 /// One row too wide for its share of the pool is refused before DataFusion runs: a merge cursor's

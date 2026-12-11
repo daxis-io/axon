@@ -21,7 +21,7 @@ import {
   type TableNode,
 } from '../generated/contracts/protobuf/axon/catalog/v1/catalog_pb.ts';
 import { ExecutionRejectionReason } from '../generated/contracts/protobuf/axon/exec/v1/exec_pb.ts';
-import type { Timestamp } from '@bufbuild/protobuf/wkt';
+import { timestampMs, type Timestamp } from '@bufbuild/protobuf/wkt';
 import {
   isExplicitSampleFixtureSelection,
   type AvailableQuerySourceSelection,
@@ -183,6 +183,23 @@ export function dataAccessResolverForSelection(
   switch (selection.source.kind) {
     case 'local_delta':
       return localDeltaResolver(selection, dependencies);
+    case 'brokered_delta': {
+      const source = selection.source;
+      return {
+        async resolve(resource, context) {
+          const { resolveBrokeredRead } = await import('./brokered-delta.ts');
+          const read = await resolveBrokeredRead(
+            source,
+            resource,
+            context.executionId,
+            context.snapshotVersion ?? source.snapshot,
+            context.signal,
+            timestampMs(context.deadline),
+          );
+          return create(ReadResolutionSchema, { outcome: { case: 'browserRead', value: read } });
+        },
+      };
+    }
     case 'object_store_table_root':
       return publicObjectStorageResolver(selection, dependencies);
   }

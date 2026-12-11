@@ -33,6 +33,8 @@ main = "$PWD/build/index.js"
 compatibility_date = "2026-11-01"
 [vars]
 TABLE_URI_PREFIX = "s3://tables/"
+# A scan-only leaf: no OUTPUT_URI_PREFIX, so no STOP record to read (explicit).
+SCAN_ONLY = "1"
 [[r2_buckets]]
 binding = "TABLES"
 bucket_name = "tables"

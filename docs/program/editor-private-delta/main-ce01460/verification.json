@@ -1,0 +1,225 @@
+{
+  "fullReceiptSha256": "4601ea5e58e6534ae19b6ca400a4b45745000b3f92fddbb10ec21bb7ce4ef026",
+  "status": "verified",
+  "verifiedAt": "2026-12-07T03:43:13.389Z",
+  "origin": "https://axon-private-editor-staging-ke4b8y99m-daxis-tech.vercel.app",
+  "deployment": {
+    "authority": "mock_broker",
+    "stagingCommit": "39752e8b3748fc4f1526d24ebed4a9379bc3ced7",
+    "id": "dpl_9vBUjYHVVVBJ5g5D6r7berNZQcoB",
+    "url": "axon-private-editor-staging-ke4b8y99m-daxis-tech.vercel.app",
+    "target": "preview",
+    "teamId": "team_6IZpCCCwp6s0gWM5gVGSCQOo",
+    "projectId": "prj_gRVB3XOA2cm3WxMtl9v6Op9slfin",
+    "stack": "axon-private-editor-stg-20261206t2024z"
+  },
+  "fixtureRevision": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+  "build": {
+    "sourceCommit": "5f550a42dc8f20295c504dc3f38d81eaaf2fcc12",
+    "manifestSha256": "0dc1a6baa4a08171c58e92acc30f3c3afb49d507804da964edc988f1b54c2ece",
+    "verifiedPaths": 58
+  },
+  "module": {
+    "path": "assets/delta-facade-26909a99f44e0a05.wasm.br",
+    "wireBytes": 5198389,
+    "wireSha256": "28ace3d8e80daa22d52897d9c0c4a94606ac1005039eff704ab3e58c3f4c19a1",
+    "decodedSha256": "26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a",
+    "cdnCache": "MISS"
+  },
+  "comparisons": {
+    "providerTeamIsExpected": true,
+    "providerProjectIsExpected": true,
+    "providerTargetIsPreview": true,
+    "providerOriginIsRequested": true,
+    "providerCommitIsExpected": true,
+    "providerUnchangedDuringVerification": true,
+    "healthDeploymentIsProvider": true,
+    "healthProjectIsProvider": true,
+    "healthCommitIsProvider": true,
+    "healthStackIsProvider": true,
+    "grantRootIsStackBucket": true,
+    "grantRootIsHealth": true,
+    "liveInventoryIsPinnedFixture": true,
+    "brokerInventoryIsPinnedFixture": true
+  },
+  "checks": {
+    "scope": {
+      "snapshotV6ListedCommits": [
+        6
+      ],
+      "tableV6ListedCommits": [
+        6,
+        7,
+        8
+      ],
+      "checkpointAndSidecarListed": true,
+      "laterCommitBodies": [
+        {
+          "version": 7,
+          "bytes": 532,
+          "sha256": "d37f36419c4fe4ea41d1eeb5c563856694cdec476dbdf32fc1cfbbed64747cc5"
+        },
+        {
+          "version": 8,
+          "bytes": 163,
+          "sha256": "d3589581bb6fb75ec68bba7967e870596bcaa40fbc53590549088a986f6049ba"
+        }
+      ],
+      "literalPercentDataRange": 206
+    },
+    "renewal": {
+      "approved": {
+        "firstGrant": {
+          "issuedAtMs": 1796614970807,
+          "expiresAtMs": 1796614978807,
+          "lifetimeMs": 8000
+        },
+        "renewalStatus": 200,
+        "exactRetryStatus": 206,
+        "completeness": {
+          "started": 5,
+          "recorded": 5,
+          "unknownOutcome": 0,
+          "failed": 0,
+          "storageUnknown": 0
+        },
+        "operations": [
+          {
+            "action": "plan",
+            "status": 200,
+            "generation": 1
+          },
+          {
+            "action": "range",
+            "status": 206,
+            "generation": 1,
+            "start": 0,
+            "end": 761
+          },
+          {
+            "action": "range",
+            "status": 403,
+            "generation": 1,
+            "code": "grant_expired",
+            "start": 0,
+            "end": 760
+          },
+          {
+            "action": "plan",
+            "status": 200,
+            "generation": 2
+          },
+          {
+            "action": "range",
+            "status": 206,
+            "generation": 2,
+            "start": 0,
+            "end": 760
+          }
+        ],
+        "layers": {
+          "broker": {
+            "requests": 5,
+            "requestBodyBytes": 128,
+            "responseBodyBytes": 2529
+          },
+          "storage": {
+            "requests": 2,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 1521
+          },
+          "cdn": null
+        }
+      },
+      "denied": {
+        "firstGrant": {
+          "issuedAtMs": 1796614982023,
+          "expiresAtMs": 1796614990023,
+          "lifetimeMs": 8000
+        },
+        "renewalStatus": 403,
+        "exactRetryStatus": null,
+        "completeness": {
+          "started": 4,
+          "recorded": 4,
+          "unknownOutcome": 0,
+          "failed": 0,
+          "storageUnknown": 0
+        },
+        "operations": [
+          {
+            "action": "plan",
+            "status": 200,
+            "generation": 1
+          },
+          {
+            "action": "range",
+            "status": 206,
+            "generation": 1,
+            "start": 0,
+            "end": 761
+          },
+          {
+            "action": "range",
+            "status": 403,
+            "generation": 1,
+            "code": "grant_expired",
+            "start": 0,
+            "end": 760
+          },
+          {
+            "action": "plan",
+            "status": 403,
+            "generation": 2
+          }
+        ],
+        "layers": {
+          "broker": {
+            "requests": 4,
+            "requestBodyBytes": 128,
+            "responseBodyBytes": 1295
+          },
+          "storage": {
+            "requests": 1,
+            "requestBodyBytes": 0,
+            "responseBodyBytes": 761
+          },
+          "cdn": null
+        }
+      }
+    },
+    "armOneShot": true,
+    "verifierSessionsRevoked": 2
+  },
+  "privacy": {
+    "inventory": {
+      "objects": 10,
+      "fixtureRevision": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+      "pinnedFixture": "208a423f890e513687974f148738770bb0522799335a23fffb5f6656ea726f6a",
+      "liveBucket": "208a423f890e513687974f148738770bb0522799335a23fffb5f6656ea726f6a",
+      "brokerConfig": "208a423f890e513687974f148738770bb0522799335a23fffb5f6656ea726f6a"
+    },
+    "broker": {
+      "withoutDeploymentAccess": {
+        "index": 302,
+        "module": 302,
+        "plan": 401,
+        "stagingHealth": 302
+      },
+      "noSession": 401,
+      "noOperatorKey": 401
+    },
+    "storage": {
+      "blockPublicAcls": true,
+      "ignorePublicAcls": true,
+      "blockPublicPolicy": true,
+      "restrictPublicBuckets": true,
+      "policyIsPublic": false,
+      "objectOwnership": "BucketOwnerEnforced",
+      "anonymous": {
+        "list": 403,
+        "get": 403
+      }
+    }
+  }
+}

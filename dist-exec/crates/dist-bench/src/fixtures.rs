@@ -7,6 +7,7 @@ use std::sync::Arc;
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use axon_dist_datagen::{Config, Encoding, Mapping, Shape, Skew};
+use object_store::ObjectStoreExt;
 use parquet::arrow::ArrowWriter;
 use serde_json::json;
 
@@ -120,5 +121,204 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again["parquet_bytes"], fact["parquet_bytes"]);
+    }
+}
+
+const MANIFEST_LIMIT: u64 = 4 << 20;
+const OBJECT_LIMIT: u64 = 256 << 20;
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct ObjectPin {
+    key: String,
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(serde::Deserialize)]
+struct TablePin {
+    snapshot_version: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct Dataset {
+    schema: String,
+    fact: TablePin,
+    dim: TablePin,
+    objects: Vec<ObjectPin>,
+}
+
+pub type Pins = Vec<(&'static str, String, u64)>;
+
+pub fn sha256(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    hex(&sha2::Sha256::digest(bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn file_sha256(path: &Path) -> Result<String, Error> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut hash = sha2::Sha256::new();
+    let mut file = std::fs::File::open(path)?;
+    let mut buf = [0; 64 << 10];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+    }
+    Ok(hex(&hash.finalize()))
+}
+
+pub fn inventory(dir: &Path) -> Result<Vec<ObjectPin>, Error> {
+    fn visit(dir: &Path, relative: &str, objects: &mut Vec<ObjectPin>) -> Result<(), Error> {
+        for entry in std::fs::read_dir(dir.join(relative))? {
+            let entry = entry?;
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "non-UTF-8 fixture path")?;
+            let key = format!("{relative}/{name}");
+            if entry.file_type()?.is_dir() {
+                visit(dir, &key, objects)?;
+            } else if name != "datagen-manifest.json" {
+                if !entry.file_type()?.is_file() {
+                    return Err(format!("not a regular fixture object: {key}").into());
+                }
+                objects.push(ObjectPin {
+                    key,
+                    bytes: entry.metadata()?.len(),
+                    sha256: file_sha256(&entry.path())?,
+                });
+            }
+        }
+        Ok(())
+    }
+    let mut objects = Vec::new();
+    for name in ["fact", "dim"] {
+        visit(dir, name, &mut objects)?;
+    }
+    objects.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    Ok(objects)
+}
+
+/// Check both the externally supplied manifest identity and every fixture object, one at a time.
+pub async fn verify(
+    path: &Path,
+    expected: &str,
+    store: &dyn object_store::ObjectStore,
+    catalog: &axon_front_door::Catalog,
+) -> Result<(serde_json::Value, Pins), Error> {
+    use futures::TryStreamExt;
+    use sha2::Digest;
+    use std::io::Read;
+
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(MANIFEST_LIMIT + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MANIFEST_LIMIT || sha256(&bytes) != expected {
+        return Err("fixture manifest SHA-256 mismatch or size limit exceeded".into());
+    }
+    let data: Dataset = serde_json::from_slice(&bytes)?;
+    if data.schema != "axon-bench-fixture-v1"
+        || data.objects.is_empty()
+        || !data.objects.windows(2).all(|w| w[0].key < w[1].key)
+    {
+        return Err("unsupported or empty fixture inventory".into());
+    }
+
+    let mut pins = Vec::new();
+    let mut bucket = None;
+    for (name, version) in [
+        ("fact", data.fact.snapshot_version),
+        ("dim", data.dim.snapshot_version),
+    ] {
+        let uri = catalog
+            .uri(name)
+            .ok_or_else(|| format!("no {name} table in catalog"))?;
+        let url = url::Url::parse(uri)?;
+        let table_bucket =
+            axon_front_door::hosted::bucket_of(uri).ok_or("expected an object-store catalog")?;
+        if url.path() != format!("/{name}/")
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || bucket.as_ref().is_some_and(|b| b != &table_bucket)
+        {
+            return Err("catalog must name fact/ and dim/ in one fixture bucket".into());
+        }
+        bucket = Some(table_bucket);
+        let log = format!("{name}/_delta_log/{version:020}.json");
+        if !data.objects.iter().any(|object| object.key == log) {
+            return Err(format!("fixture inventory does not contain pinned snapshot {log}").into());
+        }
+        pins.push((name, uri.to_string(), version));
+    }
+
+    // Generated fixtures have immutable object keys. Reject unlisted objects under either table:
+    // an alternative log/checkpoint could otherwise change replay at the very same version.
+    for name in ["fact", "dim"] {
+        let prefix = object_store::path::Path::parse(name)?;
+        let mut listing = store.list(Some(&prefix));
+        while let Some(meta) = listing.try_next().await? {
+            let key = meta.location.as_ref();
+            if key == format!("{name}/datagen-manifest.json") {
+                continue;
+            }
+            if data
+                .objects
+                .binary_search_by(|o| o.key.as_str().cmp(key))
+                .is_err()
+            {
+                return Err(format!("unlisted fixture object {key}").into());
+            }
+        }
+    }
+    for object in &data.objects {
+        let key = &object.key;
+        let location = object_store::path::Path::parse(key)?;
+        if location.as_ref() != key
+            || !(key.starts_with("fact/") || key.starts_with("dim/"))
+            || object.bytes > OBJECT_LIMIT
+        {
+            return Err(format!("invalid or oversized fixture object {key}").into());
+        }
+        let got = store.get(&location).await?;
+        if got.meta.size != object.bytes {
+            return Err(format!("fixture object size mismatch: {key}").into());
+        }
+        let mut stream = got.into_stream();
+        let mut hash = sha2::Sha256::new();
+        let mut count = 0;
+        while let Some(chunk) = stream.try_next().await? {
+            count += chunk.len() as u64;
+            if count > object.bytes {
+                return Err(format!("fixture object exceeded its pinned size: {key}").into());
+            }
+            hash.update(chunk);
+        }
+        if count != object.bytes || hex(&hash.finalize()) != object.sha256 {
+            return Err(format!("fixture object SHA-256 mismatch: {key}").into());
+        }
+    }
+    Ok((serde_json::from_slice(&bytes)?, pins))
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+pub struct SourceIdentity {
+    revision: &'static str,
+    binary_sha256: String,
+}
+
+impl SourceIdentity {
+    pub fn current() -> Result<Self, Error> {
+        Ok(Self {
+            revision: env!("AXON_BENCH_REVISION"),
+            binary_sha256: file_sha256(&std::env::current_exe()?)?,
+        })
     }
 }

@@ -11,8 +11,22 @@
 //! closure returns nothing of the execution can be published, and the driver returns a typed
 //! error (`Cancelled` or `DeadlineExceeded`). A cancellation observed after sealing but before
 //! publication cancels too; one that arrives after the publication decision cannot unpublish it.
+//! When the closure itself fails and the record does not show the execution closed, the driver
+//! returns that closure failure (`CloseFailed`), never a terminal state it could not confirm.
+//!
+//! **Publication gate.** A caller may attach a [`PublishGate`] (the front door's durable STOP
+//! read): every driver awaits it immediately before its publication CAS, after the last
+//! cancellation check. A refusal cancels the execution through the adapter instead of publishing.
+//! Together with a STOP that, once written, cancels every running execution record by CAS before
+//! it is acknowledged, an acknowledged STOP is never followed by a publication: a record that
+//! existed when the STOP swept is closed, and one created later reads the STOP at this gate.
+//!
+//! **Deadline.** Drivers take the caller's absolute instant (`deadline_at_ms` in their options:
+//! the front door passes the one fixed at admission, unchanged) and only derive one from the
+//! relative `deadline_ms` when none is given.
 use std::fmt;
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,10 +40,16 @@ pub struct RunControl {
     inner: Arc<Inner>,
 }
 
+/// An asynchronous check run immediately before publication: `Err(reason)` refuses it (the
+/// execution is cancelled with that reason instead).
+pub type PublishGate =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send + Sync>;
+
 #[derive(Default)]
 struct Inner {
     reason: Mutex<Option<String>>,
     notify: Notify,
+    gate: Mutex<Option<PublishGate>>,
 }
 
 impl fmt::Debug for RunControl {
@@ -69,6 +89,35 @@ impl RunControl {
         self.reason().is_some()
     }
 
+    /// Attaches the publication gate (replacing any earlier one).
+    pub fn with_publish_gate(self, gate: PublishGate) -> Self {
+        *self.inner.gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+        self
+    }
+
+    /// Immediately before publication: `Err(reason)` when cancelled, or when the gate refuses
+    /// (which cancels this handle with the gate's reason, so every later check agrees).
+    pub(crate) async fn admit_publication(&self) -> Result<(), String> {
+        if let Some(reason) = self.reason() {
+            return Err(reason);
+        }
+        let gate = self
+            .inner
+            .gate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(gate) = gate {
+            if let Err(reason) = gate().await {
+                self.cancel(reason);
+            }
+        }
+        match self.reason() {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+
     /// Resolves with the reason once cancelled (at once if it already is).
     pub async fn cancelled(&self) -> String {
         loop {
@@ -90,6 +139,37 @@ impl RunControl {
 pub(crate) enum Interrupt {
     Cancelled(String),
     DeadlineExceeded { deadline_at_ms: u64 },
+}
+
+impl fmt::Display for Interrupt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Interrupt::Cancelled(reason) => write!(f, "cancelled ({reason})"),
+            Interrupt::DeadlineExceeded { deadline_at_ms } => {
+                write!(f, "deadline exceeded at {deadline_at_ms} ms")
+            }
+        }
+    }
+}
+
+/// The execution's absolute deadline: the caller's instant when given (carried unchanged from
+/// admission; at most `max_ms` ahead), else now + the relative `deadline_ms` (1..=`max_ms`).
+pub(crate) fn absolute_deadline(
+    deadline_at_ms: Option<u64>,
+    deadline_ms: u64,
+    max_ms: u64,
+) -> Result<u64, String> {
+    let now = crate::export::commit::now_ms();
+    match deadline_at_ms {
+        Some(at) if at.saturating_sub(now) <= max_ms => Ok(at),
+        Some(_) => Err(format!("deadline_at_ms must be at most {max_ms} ms ahead")),
+        None if deadline_ms == 0 || deadline_ms > max_ms => {
+            Err(format!("deadline_ms must be in 1..={max_ms}"))
+        }
+        None => now
+            .checked_add(deadline_ms)
+            .ok_or_else(|| "the deadline overflows".to_string()),
+    }
 }
 
 /// Resolves once the wall clock (the commit protocol's clock) reaches `deadline_at_ms`.

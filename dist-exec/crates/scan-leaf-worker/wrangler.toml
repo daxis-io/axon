@@ -7,6 +7,8 @@ command = "worker-build --profile release-worker --no-opt -- --locked"
 
 [vars]
 TABLE_URI_PREFIX = "s3://tables/"
+# A scan-only leaf: no OUTPUT_URI_PREFIX, so no STOP record to read (explicit).
+SCAN_ONLY = "1"
 MAX_CONCURRENT_SCANS = "1"
 MAX_BUFFERED_BYTES = "16777216"
 MAX_SCAN_LEASE_MS = "120000"

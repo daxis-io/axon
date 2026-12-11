@@ -56,6 +56,9 @@ pub struct ExportOptions {
     pub native_max_buffered_bytes: u64,
     /// The execution deadline, from the start of the run: at most [`MAX_EXPORT_DEADLINE_MS`].
     pub deadline_ms: u64,
+    /// The execution's absolute deadline (Unix ms), used unchanged when given (the front door
+    /// passes the instant it fixed at admission); `deadline_ms` is then ignored.
+    pub deadline_at_ms: Option<u64>,
     /// Each attempt's lease.
     pub lease_ms: u64,
     pub faults: ExportFaults,
@@ -75,6 +78,7 @@ impl Default for ExportOptions {
             max_retries: 2,
             native_max_buffered_bytes: 256 << 20,
             deadline_ms: 600_000,
+            deadline_at_ms: None,
             lease_ms: 120_000,
             faults: ExportFaults::default(),
             native_every: None,
@@ -183,6 +187,10 @@ pub enum ExportError {
     /// (`DeadlineExceeded`) and nothing of it is published.
     #[error("deadline exceeded at {deadline_at_ms} ms")]
     DeadlineExceeded { deadline_at_ms: u64 },
+    /// Interrupted (or cancelled after sealing), but the closure failed and the record does not
+    /// show the execution closed: its state is not established (never claimed `Cancelled`).
+    #[error("the execution could not be closed: {0}")]
+    CloseFailed(String),
 }
 
 impl From<crate::control::Interrupt> for ExportError {
@@ -521,11 +529,13 @@ pub async fn run_export(
         .plan_export(request, spec)
         .await
         .map_err(|e| ExportError::Plan(e.to_string()))?;
-    if options.deadline_ms == 0 || options.deadline_ms > MAX_EXPORT_DEADLINE_MS {
-        return Err(ExportError::Execution(format!(
-            "deadline_ms must be in 1..={MAX_EXPORT_DEADLINE_MS}"
-        )));
-    }
+    // The deadline: the caller's absolute instant, or one derived from `deadline_ms`.
+    crate::control::absolute_deadline(
+        options.deadline_at_ms,
+        options.deadline_ms,
+        MAX_EXPORT_DEADLINE_MS,
+    )
+    .map_err(ExportError::Execution)?;
     let root = OutputRootV3::parse(&plan.output_root)
         .map_err(|e| ExportError::Plan(format!("output root: {e}")))?;
     if !authorized.contains(&root) {
@@ -558,9 +568,14 @@ pub async fn run_export(
     // The run commits under its own digest (the plan's, bound to this run's owner token): the
     // execution record it creates is provably this run's, so only this run ever cancels it.
     plan.plan_digest = commit.run_digest(&plan.plan_digest);
-    let deadline_at_ms = commit::now_ms()
-        .checked_add(options.deadline_ms)
-        .ok_or_else(|| ExportError::Execution("the deadline overflows".into()))?;
+    // The caller's absolute instant unchanged (the front door's, fixed at admission), else
+    // now + `deadline_ms`.
+    let deadline_at_ms = crate::control::absolute_deadline(
+        options.deadline_at_ms,
+        options.deadline_ms,
+        MAX_EXPORT_DEADLINE_MS,
+    )
+    .map_err(ExportError::Execution)?;
     let run = Run {
         plan: &plan,
         options: &options,
@@ -642,27 +657,55 @@ pub async fn run_export(
         Ok(sealed) => sealed,
         Err(interrupt) => {
             // Interrupted (a cancellation or the deadline): close the execution through the
-            // adapter so nothing of it can be published.
-            let _ = commit
-                .close_interrupted(&plan.execution_id, &interrupt)
-                .await;
-            return Err(interrupt.into());
+            // adapter so nothing of it can be published. The terminal state is claimed only once
+            // the closure (or the record) confirms it.
+            // The terminal state the durable record establishes (not the interrupt's own
+            // view); `CloseFailed` only when no closure is established.
+            return Err(
+                match commit
+                    .close_interrupted(&plan.execution_id, &interrupt, deadline_at_ms)
+                    .await
+                {
+                    Ok(closed) => closed.into(),
+                    Err(reason) => ExportError::CloseFailed(format!("{interrupt}: {reason}")),
+                },
+            );
         }
     };
-    // A cancellation that arrived after sealing still wins over publication.
-    let sealed = match (sealed, options.control.reason()) {
-        (Ok(_), Some(reason)) => Err(ExportError::Cancelled(reason)),
-        (sealed, _) => sealed,
+    // A cancellation that arrived after sealing, or a refusal of the publication gate (the
+    // front door's durable STOP read), still wins over publication.
+    let sealed = match sealed {
+        Ok(sealed) => match options.control.admit_publication().await {
+            Ok(()) => Ok(sealed),
+            Err(reason) => Err(ExportError::Cancelled(reason)),
+        },
+        failed => failed,
     };
     let (seal, totals, winners) = match sealed {
         Ok(sealed) => sealed,
         Err(e) => {
             // This run created the execution and nothing of it was published: cancel it so
             // nothing of it can become visible.
-            let _ = commit
-                .cancel(&plan.execution_id, &format!("export failed: {e}"))
+            let reason = match &e {
+                ExportError::Cancelled(reason) => reason.clone(),
+                _ => format!("export failed: {e}"),
+            };
+            let closed = commit
+                .cancel_confirmed(&plan.execution_id, &reason, deadline_at_ms)
                 .await;
-            return Err(e);
+            // A cancellation is reported as the durable record establishes it: `Cancelled`
+            // (with its own reason), the deadline's `DeadlineExceeded` if that closed it first,
+            // or `CloseFailed` when no closure is established.
+            return Err(match (e, closed) {
+                (_, Ok(crate::control::Interrupt::Cancelled(durable))) if durable != reason => {
+                    ExportError::Cancelled(durable)
+                }
+                (ExportError::Cancelled(_), Ok(closed)) => closed.into(),
+                (ExportError::Cancelled(reason), Err(why)) => {
+                    ExportError::CloseFailed(format!("cancelled ({reason}): {why}"))
+                }
+                (e, _) => e,
+            });
         }
     };
     // Publication settles its own outcome (reconciling, and cancelling only while the result is

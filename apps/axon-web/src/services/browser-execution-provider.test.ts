@@ -1,7 +1,10 @@
 import { create } from '@bufbuild/protobuf';
 import { timestampFromMs } from '@bufbuild/protobuf/wkt';
 import { describe, expect, it, vi } from 'vitest';
-import { BrowserHttpSnapshotDescriptorSchema } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
+import {
+  BrowserAccessClass,
+  BrowserHttpSnapshotDescriptorSchema,
+} from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 import {
   CancelRequestSchema,
   CancelResponseSchema,
@@ -131,6 +134,15 @@ describe('validated browser execution provider', () => {
   });
 
   it.each([
+    [
+      'unissued proxy binding',
+      (request: ExecuteRequest) => {
+        if (request.binding.case === 'browserRead') {
+          request.binding.value.accessClass = BrowserAccessClass.SESSION_PROXY;
+          request.binding.value.descriptor = undefined;
+        }
+      },
+    ],
     [
       'missing binding',
       (request: ExecuteRequest) => {

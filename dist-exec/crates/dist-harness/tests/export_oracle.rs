@@ -1554,8 +1554,10 @@ async fn structured_503s_are_not_retried_at_a_new_fence() {
     .await
     .err()
     .unwrap();
+    // An unusable output fails the executor closed (its STOP record cannot be read): a
+    // structured `503 stop_unknown`, which no new fence changes either.
     assert!(
-        matches!(&error, ExportError::Http(axon_leaf_client::ClientError::Http { status: 503, code }) if code == "invalid_output_config"),
+        matches!(&error, ExportError::Http(axon_leaf_client::ClientError::Http { status: 503, code }) if code == "stop_unknown"),
         "{error}"
     );
     let root = OutputRootV3::parse(&format!("{AUTHORIZED}misconfigured/")).unwrap();
@@ -2143,4 +2145,369 @@ async fn a_terminal_answer_from_publish_settles_it_without_rereading() {
         execution_state(&(base, authorized), "late", "late").await,
         ExecutionStateV3::Cancelled { .. }
     ));
+}
+
+/// Every write of an execution record fails after its creation (a closure's CAS among them).
+struct RecordWritesFail(Arc<dyn CommitStore>);
+
+impl CommitStore for RecordWritesFail {
+    fn put_if_absent<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfAbsent> {
+        self.0.put_if_absent(key, bytes)
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        max: u64,
+    ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+        self.0.get(key, max)
+    }
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+        etag: &'a axon_object_commit::ETag,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfMatch> {
+        if key.ends_with("_execution.json") {
+            return Box::pin(async move { Err(store_failure("put_if_match", key)) });
+        }
+        self.0.put_if_match(key, bytes, etag)
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+        self.0.delete(key)
+    }
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+        self.0.list(prefix)
+    }
+    fn backend(&self) -> String {
+        "record-writes-fail".into()
+    }
+}
+
+/// The state name of `execution_id`'s record under `<AUTHORIZED><case>/`.
+async fn record_state(
+    store: &Arc<dyn CommitStore>,
+    case: &str,
+    execution_id: &str,
+) -> serde_json::Value {
+    let root = OutputRootV3::parse(&format!("{AUTHORIZED}{case}/")).unwrap();
+    let key = root.execution_record(execution_id).unwrap().object_key;
+    let stored = store.get(&key, 1 << 20).await.unwrap().expect("a record");
+    serde_json::from_slice(&stored.bytes).unwrap()
+}
+
+/// An interrupted run whose closure fails (and whose record still reads `Running`) never claims
+/// `Cancelled`: it returns the closure failure.
+#[tokio::test]
+async fn an_interrupted_run_whose_closure_fails_never_claims_cancelled() {
+    let (_dir, uri) = generated(200);
+    let (base, authorized) = output();
+    let store: Arc<dyn CommitStore> = Arc::new(RecordWritesFail(base.clone()));
+    let control = axon_dist_harness::RunControl::new();
+    control.cancel("ops stop");
+    let error = export(
+        &uri,
+        request("closefail", &["id"], None),
+        spec("closefail", PartitioningSpecV3::single()),
+        ExportOptions {
+            control,
+            ..ExportOptions::default()
+        },
+        &(store, authorized.clone()),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, ExportError::CloseFailed(m) if m.contains("ops stop") && m.contains("Running")),
+        "{error}"
+    );
+    let record = record_state(&base, "closefail", "closefail").await;
+    assert_eq!(record["state"], "Running", "{record}");
+    // With a working store the same interruption is a confirmed `Cancelled`.
+    let out = output();
+    let control = axon_dist_harness::RunControl::new();
+    control.cancel("ops stop");
+    let error = export(
+        &uri,
+        request("closeok", &["id"], None),
+        spec("closeok", PartitioningSpecV3::single()),
+        ExportOptions {
+            control,
+            ..ExportOptions::default()
+        },
+        &out,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(&error, ExportError::Cancelled(_)), "{error}");
+    let record = record_state(&out.0, "closeok", "closeok").await;
+    assert!(record["state"].get("Cancelled").is_some(), "{record}");
+}
+
+/// The publication gate runs immediately before the publication CAS; its refusal cancels the
+/// execution through the adapter instead of publishing.
+#[tokio::test]
+async fn a_publication_gate_refusal_cancels_instead_of_publishing() {
+    let (_dir, uri) = generated(200);
+    let out = output();
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = calls.clone();
+    let control = axon_dist_harness::RunControl::new().with_publish_gate(Arc::new(move || {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { Err("stopped: read at the gate".to_string()) })
+    }));
+    let error = export(
+        &uri,
+        request("gate", &["id"], None),
+        spec("gate", PartitioningSpecV3::single()),
+        ExportOptions {
+            control,
+            ..ExportOptions::default()
+        },
+        &out,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, ExportError::Cancelled(r) if r.contains("read at the gate")),
+        "{error}"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let record = record_state(&out.0, "gate", "gate").await;
+    assert!(record["state"].get("Cancelled").is_some(), "{record}");
+    // A gate that admits lets it publish.
+    let out = output();
+    let control = axon_dist_harness::RunControl::new()
+        .with_publish_gate(Arc::new(|| Box::pin(async { Ok(()) })));
+    export(
+        &uri,
+        request("open-gate", &["id"], None),
+        spec("open-gate", PartitioningSpecV3::single()),
+        ExportOptions {
+            control,
+            ..ExportOptions::default()
+        },
+        &out,
+    )
+    .await
+    .unwrap();
+}
+
+/// The caller's absolute deadline is recorded unchanged (never recomputed from a relative one).
+#[tokio::test]
+async fn an_absolute_deadline_is_carried_unchanged() {
+    let (_dir, uri) = generated(200);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let at = now + 120_000;
+    let out = output();
+    export(
+        &uri,
+        request("absolute", &["id"], None),
+        spec("absolute", PartitioningSpecV3::single()),
+        ExportOptions {
+            deadline_at_ms: Some(at),
+            deadline_ms: 1,
+            ..ExportOptions::default()
+        },
+        &out,
+    )
+    .await
+    .unwrap();
+    let record = record_state(&out.0, "absolute", "absolute").await;
+    assert_eq!(record["deadline_at_ms"].as_u64(), Some(at), "{record}");
+    // Too far ahead is refused before anything starts.
+    let out = output();
+    let error = export(
+        &uri,
+        request("too-far", &["id"], None),
+        spec("too-far", PartitioningSpecV3::single()),
+        ExportOptions {
+            deadline_at_ms: Some(now + axon_dist_harness::export::MAX_EXPORT_DEADLINE_MS + 60_000),
+            ..ExportOptions::default()
+        },
+        &out,
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(&error, ExportError::Execution(_)), "{error}");
+    assert!(out.0.list("").await.unwrap().is_empty(), "nothing started");
+}
+
+/// Another closer wins the execution record first: on this run's first compare-and-swap of the
+/// record (its closure), a racer expires the deadline or cancels, then the stale CAS goes on.
+struct ClosureRace {
+    inner: Arc<dyn CommitStore>,
+    root: OutputRootV3,
+    expire: bool,
+    raced: std::sync::atomic::AtomicBool,
+}
+
+impl CommitStore for ClosureRace {
+    fn put_if_absent<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfAbsent> {
+        self.inner.put_if_absent(key, bytes)
+    }
+    fn get<'a>(
+        &'a self,
+        key: &'a str,
+        max: u64,
+    ) -> axon_object_commit::StoreFuture<'a, Option<axon_object_commit::StoredObject>> {
+        self.inner.get(key, max)
+    }
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: bytes::Bytes,
+        etag: &'a axon_object_commit::ETag,
+    ) -> axon_object_commit::StoreFuture<'a, axon_object_commit::PutIfMatch> {
+        Box::pin(async move {
+            if key.ends_with("_execution.json")
+                && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let clock = axon_object_commit::clock::SystemClock;
+                let inspector = axon_scan_leaf::export::ParquetPartInspector;
+                let racer = axon_object_commit::Coordinator::new(
+                    self.inner.as_ref(),
+                    self.root.clone(),
+                    &clock,
+                    &inspector,
+                    axon_object_commit::CoordinatorOptions::new("racer"),
+                );
+                let id = self.root.url();
+                let id = id
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .to_string();
+                if self.expire {
+                    racer.expire_deadline(&id).await.unwrap();
+                } else {
+                    racer
+                        .cancel(&id, "stopped: fenced by the STOP")
+                        .await
+                        .unwrap();
+                }
+            }
+            self.inner.put_if_match(key, bytes, etag).await
+        })
+    }
+    fn delete<'a>(&'a self, key: &'a str) -> axon_object_commit::StoreFuture<'a, ()> {
+        self.inner.delete(key)
+    }
+    fn list<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> axon_object_commit::StoreFuture<'a, Vec<axon_object_commit::ListedObject>> {
+        self.inner.list(prefix)
+    }
+    fn backend(&self) -> String {
+        "closure-race".into()
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// A cancelled run whose record the deadline closed first reports what the record says:
+/// `DeadlineExceeded`, not the cancellation it attempted.
+#[tokio::test]
+async fn an_interrupt_reports_the_deadline_that_closed_the_record_first() {
+    let (_dir, uri) = generated(200);
+    let (base, authorized) = output();
+    let store: Arc<dyn CommitStore> = Arc::new(ClosureRace {
+        inner: base.clone(),
+        root: OutputRootV3::parse(&format!("{AUTHORIZED}expired/")).unwrap(),
+        expire: true,
+        raced: Default::default(),
+    });
+    let control = axon_dist_harness::RunControl::new();
+    control.cancel("client cancel");
+    let at = now_ms().saturating_sub(10);
+    let error = export(
+        &uri,
+        request("expired", &["id"], None),
+        spec("expired", PartitioningSpecV3::single()),
+        ExportOptions {
+            control,
+            deadline_at_ms: Some(at),
+            ..ExportOptions::default()
+        },
+        &(store, authorized),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, ExportError::DeadlineExceeded { deadline_at_ms } if *deadline_at_ms == at),
+        "{error}"
+    );
+    let record = record_state(&base, "expired", "expired").await;
+    assert!(
+        record["state"].get("DeadlineExceeded").is_some(),
+        "{record}"
+    );
+}
+
+/// A deadline interrupt whose record a concurrent cancellation (the STOP fence) closed first
+/// stays `Cancelled`, with the record's reason.
+#[tokio::test]
+async fn an_interrupt_reports_the_cancellation_that_closed_the_record_first() {
+    let (_dir, uri) = generated(200);
+    for client_cancel in [false, true] {
+        let (base, authorized) = output();
+        let store: Arc<dyn CommitStore> = Arc::new(ClosureRace {
+            inner: base.clone(),
+            root: OutputRootV3::parse(&format!("{AUTHORIZED}fenced/")).unwrap(),
+            expire: false,
+            raced: Default::default(),
+        });
+        let control = axon_dist_harness::RunControl::new();
+        let deadline_ms = if client_cancel {
+            control.cancel("local cancellation");
+            60_000
+        } else {
+            50
+        };
+        let error = export(
+            &uri,
+            request("fenced", &["id"], None),
+            spec("fenced", PartitioningSpecV3::single()),
+            ExportOptions {
+                control,
+                deadline_at_ms: Some(now_ms() + deadline_ms),
+                ..ExportOptions::default()
+            },
+            &(store, authorized),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(
+            matches!(&error, ExportError::Cancelled(reason) if reason.contains("stopped: fenced by the STOP")),
+            "{error}"
+        );
+        let record = record_state(&base, "fenced", "fenced").await;
+        assert!(record["state"].get("Cancelled").is_some(), "{record}");
+    }
 }

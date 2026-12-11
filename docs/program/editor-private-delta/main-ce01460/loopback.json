@@ -1,0 +1,243 @@
+{
+  "fixture": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+  "app": "5f550a42dc8f20295c504dc3f38d81eaaf2fcc12",
+  "manifestSha256": "0dc1a6baa4a08171c58e92acc30f3c3afb49d507804da964edc988f1b54c2ece",
+  "authority": "mock_broker",
+  "storage": "MinIO",
+  "engines": {
+    "chromium": {
+      "version": "143.0.7499.4",
+      "receiptSha256": "bfa78126c5075a9fdbe1a1b4d93594383fe1593273ea27d826dd0db2bb5c4a23",
+      "deniedHistoryFailures": 1,
+      "denied": {
+        "publishedRows": 0,
+        "ipcMessages": 0
+      },
+      "reconnect": {
+        "staleRows": 0
+      },
+      "ipc": {
+        "approved": {
+          "sha256": "2073e059014c218f174984fb593d103bd8010c12338927192a932fa054a6291e",
+          "bytes": 712,
+          "rows": 2,
+          "fields": [
+            {
+              "name": "id",
+              "physical": "int64",
+              "logical": "long",
+              "nullable": true
+            },
+            {
+              "name": "value",
+              "physical": "string_view",
+              "logical": "string",
+              "nullable": true
+            }
+          ],
+          "rejectedControls": [
+            "id_as_text",
+            "renamed_id",
+            "field_order",
+            "required_id"
+          ]
+        },
+        "recovery": {
+          "sha256": "2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12",
+          "bytes": 456,
+          "rows": 1,
+          "fields": [
+            {
+              "name": "value",
+              "physical": "string_view",
+              "logical": "string",
+              "nullable": true
+            }
+          ],
+          "rejectedControls": []
+        },
+        "before": {
+          "sha256": "2a5ee489b5ea297931c49f439c95e385c01819126d6f1e497b7b4ffbe71c3de9",
+          "bytes": 712,
+          "rows": 1,
+          "fields": [
+            {
+              "name": "id",
+              "physical": "int64",
+              "logical": "long",
+              "nullable": true
+            },
+            {
+              "name": "value",
+              "physical": "string_view",
+              "logical": "string",
+              "nullable": true
+            }
+          ],
+          "rejectedControls": [
+            "id_as_text",
+            "renamed_id",
+            "field_order",
+            "required_id"
+          ]
+        }
+      }
+    },
+    "firefox": {
+      "version": "144.0.2",
+      "receiptSha256": "106607ce941150f20fb0e3afbe1924bb6c6e2df8aded2d7e2756c8a2bc40e072",
+      "deniedHistoryFailures": 1,
+      "denied": {
+        "publishedRows": 0,
+        "ipcMessages": 0
+      },
+      "reconnect": {
+        "staleRows": 0
+      },
+      "ipc": {
+        "approved": {
+          "sha256": "2073e059014c218f174984fb593d103bd8010c12338927192a932fa054a6291e",
+          "bytes": 712,
+          "rows": 2,
+          "fields": [
+            {
+              "name": "id",
+              "physical": "int64",
+              "logical": "long",
+              "nullable": true
+            },
+            {
+              "name": "value",
+              "physical": "string_view",
+              "logical": "string",
+              "nullable": true
+            }
+          ],
+          "rejectedControls": [
+            "id_as_text",
+            "renamed_id",
+            "field_order",
+            "required_id"
+          ]
+        },
+        "recovery": {
+          "sha256": "2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12",
+          "bytes": 456,
+          "rows": 1,
+          "fields": [
+            {
+              "name": "value",
+              "physical": "string_view",
+              "logical": "string",
+              "nullable": true
+            }
+          ],
+          "rejectedControls": []
+        },
+        "before": {
+          "sha256": "2a5ee489b5ea297931c49f439c95e385c01819126d6f1e497b7b4ffbe71c3de9",
+          "bytes": 712,
+          "rows": 1,
+          "fields": [
+            {
+              "name": "id",
+              "physical": "int64",
+              "logical": "long",
+              "nullable": true
+            },
+            {
+              "name": "value",
+              "physical": "string_view",
+              "logical": "string",
+              "nullable": true
+            }
+          ],
+          "rejectedControls": [
+            "id_as_text",
+            "renamed_id",
+            "field_order",
+            "required_id"
+          ]
+        }
+      }
+    },
+    "webkit": {
+      "version": "26.0",
+      "receiptSha256": "d30425e943936aab3451dde368d8cc32b14d6b7b60bec567e9d061aafbe469a8",
+      "deniedHistoryFailures": 1,
+      "denied": {
+        "publishedRows": 0,
+        "ipcMessages": 0
+      },
+      "reconnect": {
+        "staleRows": 0
+      },
+      "ipc": {
+        "approved": {
+          "sha256": "2073e059014c218f174984fb593d103bd8010c12338927192a932fa054a6291e",
+          "bytes": 712,
+          "rows": 2,
+          "fields": [
+            {
+              "name": "id",
+              "physical": "int64",
+              "logical": "long",
+              "nullable": true
+            },
+            {
+              "name": "value",
+              "physical": "string_view",
+              "logical": "string",
+              "nullable": true
+            }
+          ],
+          "rejectedControls": [
+            "id_as_text",
+            "renamed_id",
+            "field_order",
+            "required_id"
+          ]
+        },
+        "recovery": {
+          "sha256": "2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12",
+          "bytes": 456,
+          "rows": 1,
+          "fields": [
+            {
+              "name": "value",
+              "physical": "string_view",
+              "logical": "string",
+              "nullable": true
+            }
+          ],
+          "rejectedControls": []
+        },
+        "before": {
+          "sha256": "2a5ee489b5ea297931c49f439c95e385c01819126d6f1e497b7b4ffbe71c3de9",
+          "bytes": 712,
+          "rows": 1,
+          "fields": [
+            {
+              "name": "id",
+              "physical": "int64",
+              "logical": "long",
+              "nullable": true
+            },
+            {
+              "name": "value",
+              "physical": "string_view",
+              "logical": "string",
+              "nullable": true
+            }
+          ],
+          "rejectedControls": [
+            "id_as_text",
+            "renamed_id",
+            "field_order",
+            "required_id"
+          ]
+        }
+      }
+    }
+  }
+}

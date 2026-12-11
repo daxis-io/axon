@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { facadeAssets } from './scripts/facade-assets.ts';
 import basicSsl from '@vitejs/plugin-basic-ssl';
 import react from '@vitejs/plugin-react';
 import { defineConfig, type Plugin } from 'vite';
@@ -10,6 +11,7 @@ const browserMemoryEvidence = process.env.AXON_BROWSER_MEMORY_EVIDENCE === '1';
 
 export default defineConfig({
   plugins: [
+    facadeAssets(),
     emitBrowserRuntimeBuildManifest(),
     blockLegacySandboxRoute(),
     productionHostRouting(),
