@@ -1088,10 +1088,17 @@ fn malformed_deletion_vectors_fail_closed() {
             LeafErrorKindV1::Io,
         ),
         (
-            "cardinality mismatch",
+            "cardinality under descriptor",
             stored_dv(&payload, crc),
             size,
             3,
+            LeafErrorKindV1::Corrupt,
+        ),
+        (
+            "cardinality over descriptor",
+            stored_dv(&payload, crc),
+            size,
+            1,
             LeafErrorKindV1::Corrupt,
         ),
     ];

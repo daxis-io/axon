@@ -106,6 +106,27 @@ pub(crate) fn arrow_fields(s: &StructType) -> Result<Fields> {
         .map(Fields::from)
 }
 
+/// Match fixed-up Arrow arrays against Kernel's expected Arrow types before evaluation.
+/// Kernel recurses by position into structs and map entries, and retains the list wrapper,
+/// map ordering flag, and offsets. None of those annotations can require a leaf cast. But
+/// every primitive type (including timestamp unit/timezone and decimal precision/scale)
+/// must match exactly. The read plan and evaluator still enforce names/IDs and nullability.
+pub(crate) fn same_transform_values(expected: &ArrowType, actual: &ArrowType) -> bool {
+    match (expected, actual) {
+        (ArrowType::List(e), ArrowType::List(a) | ArrowType::LargeList(a))
+        | (ArrowType::Map(e, _), ArrowType::Map(a, _)) => {
+            same_transform_values(e.data_type(), a.data_type())
+        }
+        (ArrowType::Struct(e), ArrowType::Struct(a)) => {
+            e.len() == a.len()
+                && e.iter()
+                    .zip(a)
+                    .all(|(e, a)| same_transform_values(e.data_type(), a.data_type()))
+        }
+        _ => expected == actual,
+    }
+}
+
 /// Match Axon's IPC schema without converting values. Kernel retains list/map wrapper names
 /// and can attach nested field IDs. Arrow's structural equality ignores those annotations
 /// but requires identical value types, nullability, and offset layouts.
