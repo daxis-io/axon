@@ -182,13 +182,40 @@ assert after_stall['admitted'] == 3 and after_stall['refused_busy'] == 1, after_
 print(f'stalled upload: 408 upload_deadline_exceeded after {log[-2]["seconds"]}s; '
       f'busy-while-stalled 503; permit released (admitted={after_stall["admitted"]})')
 
-# A chunked upload with no Content-Length, over the body bound, is refused as it arrives.
+# A chunked upload with no Content-Length, over the body bound, is refused as it arrives. The
+# client stops sending at the chunk that crosses the bound and then reads the answer. Sending past
+# the server's answer would leave unread input on the server, which resets the connection and
+# discards the 413 on the client (the first trial's failure mode). The delivered bytes are recorded.
+max_body = -(-8 * 1024 * 1024 // 3) * 4 + 1024 * 1024
 chunk = b'x' * (1024 * 1024)
 head = (f'POST /private/v1/supplied-scan HTTP/1.1\r\nHost: {host}:{port}\r\n'
         f'x-axon-private-adapter-secret: {SECRET}\r\ncontent-type: application/json\r\n'
         f'Transfer-Encoding: chunked\r\n\r\n').encode()
-chunks = [b'%x\r\n' % len(chunk) + chunk + b'\r\n' for _ in range(14)] + [b'0\r\n\r\n']
-status, data = raw_request(head, chunks)
+sock = socket.create_connection((host, port), timeout=30)
+sock.sendall(head)
+body_delivered = 0
+frames = 0
+while body_delivered <= max_body:
+    frame = b'%x\r\n' % len(chunk) + chunk + b'\r\n'
+    sock.sendall(frame)
+    body_delivered += len(chunk)
+    frames += 1
+assert max_body < body_delivered <= max_body + len(chunk), (body_delivered, max_body)
+data = b''
+sock.settimeout(30)
+while True:
+    try:
+        piece = sock.recv(65536)
+    except socket.timeout:
+        break
+    if not piece:
+        break
+    data += piece
+sock.close()
+status = int(data.split(b' ', 2)[1]) if data.startswith(b'HTTP/') else None
+(proof / 'chunked-over-limit.manifest.json').write_text(json.dumps({
+    'max_body_bytes': max_body, 'frames_sent': frames, 'body_bytes_delivered': body_delivered,
+    'stopped_at_crossing_frame': True, 'status': status}, indent=2))
 assert status == 413 and b'body_too_large' in data, (status, data[:300])
 (proof / 'chunked-over-limit.response.txt').write_bytes(data)
 after_chunked = metrics()
