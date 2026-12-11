@@ -11,9 +11,9 @@
 //! - restricted casts ([`read_schema`]): kernel's reader widens integers, floats, decimals
 //!   and dates. Delta tables without `typeWidening` never hold such files and the leaf does not
 //!   admit that feature, so a narrower file type is refused rather than widened;
-//! - exact timestamps ([`check_exact_timestamps`]): kernel converts timestamp units with Arrow's
-//!   cast, which truncates nanoseconds and turns an overflow into a null. The leaf checks every
-//!   value converts exactly before kernel converts it;
+//! - exact timestamps ([`check_exact_timestamps`], [`cast_storage`]): the leaf checks and
+//!   normalizes decoded timestamps before kernel fixup. Arrow's cast can truncate nanoseconds
+//!   or null a value when converting units or assigning a timezone;
 //! - memory admission ([`missing_bytes`], [`visible`]): what kernel's null-filling of missing
 //!   nested fields will allocate, counted before it does, and sliced lists and maps narrowed to
 //!   their visible elements so kernel never rebuilds a whole parent batch for one slice.
@@ -335,7 +335,7 @@ fn read_field(
             };
             match (plain, &want) {
                 (f, t) if f == t => return Ok(field.clone()),
-                (Timestamp(_, _), Timestamp(_, _)) => return Ok(field.clone()),
+                (Timestamp(_, _), Timestamp(_, _)) => want,
                 (f, t)
                     if f.is_integer()
                         && t.is_integer()
@@ -390,12 +390,8 @@ pub(crate) fn cast_storage(
         .iter()
         .zip(schema.fields())
         .map(|(array, field)| {
-            if array.data_type() == field.data_type() {
-                Ok(array.clone())
-            } else {
-                arrow_cast::cast_with_options(array, field.data_type(), &strict)
-                    .map_err(|e| LeafError::corrupt(format!("column {}: {e}", field.name())))
-            }
+            cast_storage_array(array, field.data_type(), &strict)
+                .map_err(|e| LeafError::corrupt(format!("column {}: {e}", field.name())))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(RecordBatch::try_new_with_options(
@@ -405,8 +401,86 @@ pub(crate) fn cast_storage(
     )?)
 }
 
-/// Timestamps of another unit than microseconds must convert to microseconds exactly before
-/// kernel casts them: nanoseconds must be whole microseconds (`v % 1000 == 0`, negatives
+/// Rebuild the same storage containers with normalized children. An Arrow cast of the whole
+/// container would also use Arrow casts for its timestamps, even with strict options.
+fn cast_storage_array(
+    array: &ArrayRef,
+    expected: &ArrowType,
+    strict: &arrow_cast::CastOptions<'_>,
+) -> Result<ArrayRef, arrow_schema::ArrowError> {
+    use arrow_array::types::{
+        TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+        TimestampSecondType,
+    };
+    if array.data_type() == expected {
+        return Ok(array.clone());
+    }
+    if let (ArrowType::Timestamp(unit, _), ArrowType::Timestamp(TimeUnit::Microsecond, tz)) =
+        (array.data_type(), expected)
+    {
+        let convert = |v| {
+            exact_micros(v, unit).ok_or_else(|| {
+                arrow_schema::ArrowError::CastError(format!(
+                    "timestamp {v} {unit:?} is not a whole number of microseconds or overflows microseconds"
+                ))
+            })
+        };
+        let micros = match unit {
+            TimeUnit::Second => array
+                .as_primitive::<TimestampSecondType>()
+                .try_unary(convert)?,
+            TimeUnit::Millisecond => array
+                .as_primitive::<TimestampMillisecondType>()
+                .try_unary(convert)?,
+            TimeUnit::Microsecond => array.as_primitive::<TimestampMicrosecondType>().clone(),
+            TimeUnit::Nanosecond => array
+                .as_primitive::<TimestampNanosecondType>()
+                .try_unary(convert)?,
+        };
+        // No calendar conversion even for naive -> UTC, and no change to the null mask.
+        return Ok(Arc::new(micros.with_timezone_opt(tz.clone())));
+    }
+    let fields = match (array.data_type(), expected) {
+        (ArrowType::Struct(_), ArrowType::Struct(fields)) => fields.clone(),
+        (ArrowType::List(_), ArrowType::List(f))
+        | (ArrowType::LargeList(_), ArrowType::LargeList(f))
+        | (ArrowType::FixedSizeList(_, _), ArrowType::FixedSizeList(f, _))
+        | (ArrowType::Map(_, _), ArrowType::Map(f, _)) => vec![f.clone()].into(),
+        _ => return arrow_cast::cast_with_options(array, expected, strict),
+    };
+    let data = array.to_data();
+    let children = data
+        .child_data()
+        .iter()
+        .zip(&fields)
+        .map(|(child, field)| {
+            cast_storage_array(
+                &arrow_array::make_array(child.clone()),
+                field.data_type(),
+                strict,
+            )
+            .map(|child| child.to_data())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(arrow_array::make_array(
+        data.into_builder()
+            .data_type(expected.clone())
+            .child_data(children)
+            .build()?,
+    ))
+}
+
+fn exact_micros(value: i64, unit: &TimeUnit) -> Option<i64> {
+    match unit {
+        TimeUnit::Second => value.checked_mul(1_000_000),
+        TimeUnit::Millisecond => value.checked_mul(1_000),
+        TimeUnit::Microsecond => Some(value),
+        TimeUnit::Nanosecond => (value % 1_000 == 0).then_some(value / 1_000),
+    }
+}
+
+/// Timestamps of another unit than microseconds must convert to microseconds exactly:
+/// nanoseconds must be whole microseconds (`v % 1000 == 0`, negatives
 /// included) and milliseconds and seconds must scale without overflow. Anything else is
 /// `Corrupt`: the file holds values a Delta `timestamp`/`timestamp_ntz` cannot represent, and
 /// Arrow's cast would truncate them or turn them into nulls.
@@ -415,13 +489,13 @@ pub(crate) fn check_exact_timestamps(array: &dyn Array) -> Result<()> {
         TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
     };
     let check = |values: &mut dyn Iterator<Item = Option<i64>>,
-                 exact: &dyn Fn(i64) -> bool,
-                 unit: &str|
+                 unit: &TimeUnit,
+                 label: &str|
      -> Result<()> {
-        match values.flatten().find(|v| !exact(*v)) {
+        match values.flatten().find(|v| exact_micros(*v, unit).is_none()) {
             None => Ok(()),
             Some(v) => Err(LeafError::corrupt(format!(
-                "timestamp column: timestamp {v} {unit} is not a whole number of microseconds \
+                "timestamp column: timestamp {v} {label} is not a whole number of microseconds \
                  or overflows microseconds"
             ))),
         }
@@ -429,17 +503,17 @@ pub(crate) fn check_exact_timestamps(array: &dyn Array) -> Result<()> {
     match array.data_type() {
         ArrowType::Timestamp(TimeUnit::Nanosecond, _) => check(
             &mut array.as_primitive::<TimestampNanosecondType>().iter(),
-            &|v| v % 1_000 == 0,
+            &TimeUnit::Nanosecond,
             "ns",
         ),
         ArrowType::Timestamp(TimeUnit::Millisecond, _) => check(
             &mut array.as_primitive::<TimestampMillisecondType>().iter(),
-            &|v| v.checked_mul(1_000).is_some(),
+            &TimeUnit::Millisecond,
             "ms",
         ),
         ArrowType::Timestamp(TimeUnit::Second, _) => check(
             &mut array.as_primitive::<TimestampSecondType>().iter(),
-            &|v| v.checked_mul(1_000_000).is_some(),
+            &TimeUnit::Second,
             "s",
         ),
         ArrowType::Struct(_) => array

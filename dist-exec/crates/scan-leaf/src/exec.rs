@@ -1190,8 +1190,9 @@ fn process_batch(
 impl FileRead<'_> {
     /// The working columns of `decoded` (the file columns of the rows the DV keeps, whose file
     /// positions `positions` yields): Axon checks timestamps convert exactly and narrows sliced
-    /// lists; kernel's `ParquetReadPlan::fixup` aligns the batch to the read schema (reorder,
-    /// dictionary decode, casts, null-filled missing fields, row index); the physical fields not
+    /// lists and normalizes storage types before kernel's `ParquetReadPlan::fixup` aligns the
+    /// batch to the read schema (reorder, dictionary decode, null-filled missing fields, row index);
+    /// the physical fields not
     /// read are null; kernel's evaluator applies the file's transform; the working columns are
     /// returned with the leaf's own Arrow types.
     fn logical(

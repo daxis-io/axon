@@ -137,6 +137,8 @@ This is the same rule the coordinator uses.
   - **Encodings:** string and binary encodings are converted. Dictionaries are unpacked to their value type first.
 - Type widening (int to long, float to double, decimal precision, date to `timestamp_ntz`) is `UnsupportedFeature`, and so is Date64 to Date32, which would truncate.
 
+These checks apply to the Arrow arrays the Parquet decoder returns. They cannot recover a value already changed by the decoder, including overflow in Parquet's legacy INT96-to-nanoseconds conversion or narrowing an annotated INT32 to an 8- or 16-bit Arrow integer.
+
 Arrow types:
 
 | Delta type | Arrow type |
