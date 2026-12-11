@@ -9,6 +9,7 @@ import { readFileSync, readdirSync, mkdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import assert from 'node:assert/strict';
 import { privateFixture, fullName } from './broker.mjs';
+import { exerciseCpuCancellation, cpuProbeModule } from './cpu-cancellation.mjs';
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const dist = resolve('dist');
@@ -20,6 +21,15 @@ const files = readdirSync(dist, { recursive: true, withFileTypes: true })
 const hashes = Object.fromEntries(files.map((p) => [p, digest(readFileSync(resolve(dist, p)))]));
 const workerAsset = assets.filter((a) => /^brokered-delta-worker-.*\.js$/.test(a));
 assert.equal(workerAsset.length, 1);
+const workerPath = '/assets/' + workerAsset[0];
+const cpuMode = process.argv.includes('--cpu-cancellation');
+const [selectedBrowser, ...extraArgs] = process.argv
+  .slice(2)
+  .filter((a) => a !== '--cpu-cancellation');
+assert(
+  !extraArgs.length &&
+    (!selectedBrowser || ['chromium', 'firefox', 'webkit'].includes(selectedBrowser)),
+);
 const moduleAsset = assets.find((a) => a.endsWith('.wasm.br'));
 const compressed = readFileSync(dist + '/assets/' + moduleAsset);
 assert.equal(
@@ -27,13 +37,13 @@ assert.equal(
   '26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a',
 );
 assert(compressed.length <= 6 * 1024 * 1024);
-const output = resolve(process.env.AXON_RECEIPTS ?? '../../.proof/editor-private');
+const output = resolve(
+  process.env.AXON_RECEIPTS ?? '../../.proof/editor-private' + (cpuMode ? '/cpu-cancellation' : ''),
+);
 mkdirSync(output, { recursive: true });
 writeFileSync(resolve(output, 'bundle-manifest.json'), JSON.stringify(hashes) + '\n');
 for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
-  if (process.argv[2] && !['chromium', 'firefox', 'webkit'].includes(process.argv[2]))
-    throw new Error('Unknown browser.');
-  if (process.argv[2] && process.argv[2] !== name) continue;
+  if (selectedBrowser && selectedBrowser !== name) continue;
   const { control, handle, storage, close } = await privateFixture();
   const resources = [];
   const server = await preview({
@@ -45,6 +55,14 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
         enforce: 'pre',
         configurePreviewServer(vite) {
           vite.middlewares.use((req, res, next) => {
+            if (
+              cpuMode &&
+              new URL(req.url, 'https://127.0.0.1').pathname === '/__private_cpu_probe.mjs'
+            ) {
+              res.setHeader('Content-Type', 'text/javascript');
+              res.setHeader('Cache-Control', 'no-store');
+              return res.end(cpuProbeModule(workerPath));
+            }
             if (!req.url.startsWith('/object-grants/') && !req.url.startsWith('/v1/catalog/')) {
               const phase = control.phase;
               const asset = req.url.slice(1).split('?')[0];
@@ -88,6 +106,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
   try {
     const ctx = await browser.newContext({
       ignoreHTTPSErrors: true,
+      locale: 'en-US',
       viewport: { width: 1600, height: 1000 },
     });
     const denied = await ctx.request.post(base + '/v1/catalog/read-access-plan', {
@@ -105,6 +124,45 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
         sameSite: 'Strict',
       },
     ]);
+    if (cpuMode) {
+      const receipt = {
+        browser: name,
+        version: browser.version(),
+        runtimeBuild: JSON.parse(readFileSync(dist + '/axon-runtime-build.json', 'utf8')),
+        bundleSha256: digest(JSON.stringify(hashes) + '\n'),
+        wasmSha256: digest(brotliDecompressSync(compressed)),
+        fixtureRevision: storage.fixtureRevision,
+        minio: storage.minio,
+        anonymousStorageStatus: storage.anonymousStatus,
+        anonymousBrokerStatus: denied.status(),
+      };
+      try {
+        await exerciseCpuCancellation({
+          page: await ctx.newPage(),
+          base,
+          fullName,
+          storage,
+          workerPath,
+          control,
+          assets,
+          receipt,
+        });
+        const wire = resources.find((r) => r.asset.endsWith(moduleAsset) && r.encoding === 'br');
+        assert(wire && wire.sha256 === digest(compressed) && wire.bytes === compressed.length);
+        receipt.wire = wire;
+        receipt.passed = true;
+      } finally {
+        const data = JSON.stringify(
+          { ...receipt, operations: control.records, resources },
+          null,
+          2,
+        );
+        control.assertRedacted(data);
+        writeFileSync(resolve(output, name + '.json'), data + '\n');
+      }
+      console.log(name, browser.version(), 'CPU cancellation passed');
+      continue;
+    }
     // Negative controls use a separate execution before the measured Connect.
     const requestId = 'scope-control';
     const headers = { 'x-daxis-request-id': requestId };
@@ -188,7 +246,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
       base,
       fullName,
       fixtureOracle: storage.oracle,
-      workerPath: '/assets/' + workerAsset[0],
+      workerPath,
       phases: ['approved', 'denied', 'recovery', 'before'],
       setPhase: (phase) => {
         control.phase = phase;

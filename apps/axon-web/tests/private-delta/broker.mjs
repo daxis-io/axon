@@ -52,6 +52,7 @@ export async function privateFixture() {
       const bytes = Buffer.isBuffer(data) ? data : Buffer.from(JSON.stringify(data));
       records.push({
         phase,
+        at: Date.now(),
         action,
         status,
         requestId: id,
