@@ -1,4 +1,7 @@
 {
+  "schema": 1,
+  "harnessCommit": "78d2fc1fcbfaf25c2b9c427067d81ae2f18c3619",
+  "mode": "without-worker-termination",
   "browser": "chromium",
   "version": "143.0.7499.4",
   "runtimeBuild": {
@@ -8,6 +11,7 @@
     "source_commit": "77d5c5fdac6ded0b2edd170047a36458b5166368",
     "source_dirty": false
   },
+  "bundleFiles": 56,
   "bundleSha256": "222bc500f1912f0e0abab4284769426f3d4898a9fa9ee560d87b456729d2d56d",
   "wasmSha256": "26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a",
   "fixtureRevision": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
@@ -17,54 +21,346 @@
     403
   ],
   "anonymousBrokerStatus": 401,
-  "workload": {
-    "workRows": 1200000,
-    "cancelAt": 24,
-    "terminalBoundMs": 1000,
-    "shutdownBoundMs": 2000,
-    "expected": [
-      [
-        "1200000",
-        "720215400000"
-      ]
-    ]
-  },
-  "bundleRunnerCommit": "7de5e04e05b3b7088f90a3b1bfabffd21ea09cc7",
-  "passed": false,
-  "rawReceiptSha256": "de6b38fcc779aacd3e10b421aa864a7b9ffba5840280f985ee58f9465cf410f3",
   "attempts": {
     "control": {
+      "probe": [
+        {
+          "kind": "data-body",
+          "workerAt": 700.7999999523163,
+          "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "start": 753,
+          "end": 761,
+          "bodyBytes": 8,
+          "receivedAt": 2090.5
+        },
+        {
+          "kind": "data-body",
+          "workerAt": 703.1999999880791,
+          "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "start": 168,
+          "end": 753,
+          "bodyBytes": 585,
+          "receivedAt": 2092.899999976158
+        },
+        {
+          "kind": "data-body",
+          "workerAt": 705.3999999761581,
+          "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "start": 85,
+          "end": 168,
+          "bodyBytes": 83,
+          "receivedAt": 2095
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 729.3999999761581,
+          "count": 8,
+          "ranges": 3,
+          "receivedAt": 2119.100000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 731.7999999523163,
+          "count": 16,
+          "ranges": 3,
+          "receivedAt": 2121.5
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 734.3999999761581,
+          "count": 24,
+          "ranges": 3,
+          "frames": [
+            "wasm-function[87220]",
+            "wasm-function[11226]",
+            "wasm-function[67801]",
+            "wasm-function[54093]",
+            "wasm-function[101773]",
+            "wasm-function[46323]"
+          ],
+          "receivedAt": 2124.100000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 736.8999999761581,
+          "count": 32,
+          "ranges": 3,
+          "receivedAt": 2126.5
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 739.2999999523163,
+          "count": 40,
+          "ranges": 3,
+          "receivedAt": 2129
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 741.6999999880791,
+          "count": 48,
+          "ranges": 3,
+          "receivedAt": 2131.399999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 744.0999999642372,
+          "count": 56,
+          "ranges": 3,
+          "receivedAt": 2133.899999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 746.5999999642372,
+          "count": 64,
+          "ranges": 3,
+          "receivedAt": 2136.199999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 749.0999999642372,
+          "count": 72,
+          "ranges": 3,
+          "receivedAt": 2138.699999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 751.5,
+          "count": 80,
+          "ranges": 3,
+          "receivedAt": 2141.100000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 754,
+          "count": 88,
+          "ranges": 3,
+          "receivedAt": 2143.600000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 756.3999999761581,
+          "count": 96,
+          "ranges": 3,
+          "receivedAt": 2146.100000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 758.7999999523163,
+          "count": 104,
+          "ranges": 3,
+          "receivedAt": 2148.5
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 761.1999999880791,
+          "count": 112,
+          "ranges": 3,
+          "receivedAt": 2150.899999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 763.6999999880791,
+          "count": 120,
+          "ranges": 3,
+          "receivedAt": 2153.300000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 766.1999999880791,
+          "count": 128,
+          "ranges": 3,
+          "receivedAt": 2155.899999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 768.5999999642372,
+          "count": 136,
+          "ranges": 3,
+          "receivedAt": 2158.300000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 771,
+          "count": 144,
+          "ranges": 3,
+          "receivedAt": 2160.699999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 773.5,
+          "count": 152,
+          "ranges": 3,
+          "receivedAt": 2163.199999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 776,
+          "count": 160,
+          "ranges": 3,
+          "receivedAt": 2165.600000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 778.3999999761581,
+          "count": 168,
+          "ranges": 3,
+          "receivedAt": 2168.100000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 780.7999999523163,
+          "count": 176,
+          "ranges": 3,
+          "receivedAt": 2170.5
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 783.2999999523163,
+          "count": 184,
+          "ranges": 3,
+          "receivedAt": 2172.899999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 785.6999999880791,
+          "count": 192,
+          "ranges": 3,
+          "receivedAt": 2175.300000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 788.1999999880791,
+          "count": 200,
+          "ranges": 3,
+          "receivedAt": 2177.800000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 790.5999999642372,
+          "count": 208,
+          "ranges": 3,
+          "receivedAt": 2180.300000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 793,
+          "count": 216,
+          "ranges": 3,
+          "receivedAt": 2182.699999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 795.3999999761581,
+          "count": 224,
+          "ranges": 3,
+          "receivedAt": 2185.100000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 797.8999999761581,
+          "count": 232,
+          "ranges": 3,
+          "receivedAt": 2187.5
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 800.2999999523163,
+          "count": 240,
+          "ranges": 3,
+          "receivedAt": 2190
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 802.6999999880791,
+          "count": 248,
+          "ranges": 3,
+          "receivedAt": 2192.399999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 805.0999999642372,
+          "count": 256,
+          "ranges": 3,
+          "receivedAt": 2194.699999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 807.5999999642372,
+          "count": 264,
+          "ranges": 3,
+          "receivedAt": 2197.300000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 810.0999999642372,
+          "count": 272,
+          "ranges": 3,
+          "receivedAt": 2199.699999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 812.5,
+          "count": 280,
+          "ranges": 3,
+          "receivedAt": 2202.100000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 814.8999999761581,
+          "count": 288,
+          "ranges": 3,
+          "receivedAt": 2204.699999988079
+        },
+        {
+          "kind": "return",
+          "workerAt": 916.2999999523163,
+          "count": 293,
+          "receivedAt": 2313.399999976158
+        },
+        {
+          "kind": "worker-result",
+          "workerAt": 916.2999999523163,
+          "bytes": 712,
+          "receivedAt": 2313.399999976158
+        },
+        {
+          "kind": "next-task",
+          "workerAt": 916.3999999761581,
+          "receivedAt": 2313.399999976158
+        }
+      ],
       "terminal": [
         {
           "state": "completed",
           "sequence": 1,
-          "at": 1796972016365.5
+          "at": 2307.100000023842
         }
       ],
       "frames": [],
       "ipc": [
         {
-          "at": 1796972016361.5,
+          "at": 2306,
           "length": 712,
           "sha256": "01b471005762c7b5be198070a582cc0d0aaef2fe72280c744934a592ca769395"
         }
       ],
       "terminations": [
-        1796972016361.5
+        2306
       ],
       "workerErrors": [],
       "workers": 1,
       "rowsAfterClick": 0,
-      "requestId": "6cc34a3f-d432-4851-9f52-8436257e850e",
-      "queryAt": 1796972015446.9,
+      "requestId": "fa788abb-d267-4a07-910c-e005c5bd8e4f",
+      "queryAt": 1397.1000000238419,
+      "payloadSql": "WITH \"orders\" AS (SELECT * FROM fixture) (\nSELECT count(*) AS row_total, sum(i + id * length(uuid())) AS checksum\nFROM orders CROSS JOIN UNNEST(range(0, 1200000)) AS numbers(i) WHERE id = 5\n) LIMIT 501 OFFSET 0",
       "provider": "deltalake_core::delta_datafusion::table_provider::next::DeltaScan",
       "snapshot": 7,
+      "observedAt": 6063.100000023842,
       "admitted": true,
       "accessClass": 4,
       "invariantViolations": [],
-      "observedAt": 1796972020121,
       "workerClosed": [
-        1796972016362
+        5078.955792
       ],
       "arrowOracle": {
         "sha256": "01b471005762c7b5be198070a582cc0d0aaef2fe72280c744934a592ca769395",
@@ -73,33 +369,54 @@
           "row_total",
           "checksum"
         ]
-      },
-      "probeSampleCount": 36,
+      }
+    },
+    "cancel": {
       "probe": [
         {
           "kind": "data-body",
-          "at": 1796972016138.2998,
-          "ranges": 1
+          "workerAt": 695.3999999761581,
+          "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "start": 753,
+          "end": 761,
+          "bodyBytes": 8,
+          "receivedAt": 4012.5
         },
         {
           "kind": "data-body",
-          "at": 1796972016140.9,
-          "ranges": 2
+          "workerAt": 697.8000000119209,
+          "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "start": 168,
+          "end": 753,
+          "bodyBytes": 585,
+          "receivedAt": 4014.800000011921
         },
         {
           "kind": "data-body",
-          "at": 1796972016143.2,
-          "ranges": 3
+          "workerAt": 700,
+          "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "start": 85,
+          "end": 168,
+          "bodyBytes": 83,
+          "receivedAt": 4017.100000023842
         },
         {
           "kind": "cpu",
-          "at": 1796972016169.4,
+          "workerAt": 723.3999999761581,
           "count": 8,
-          "ranges": 3
+          "ranges": 3,
+          "receivedAt": 4040.5
         },
         {
           "kind": "cpu",
-          "at": 1796972016174.7,
+          "workerAt": 726,
+          "count": 16,
+          "ranges": 3,
+          "receivedAt": 4043
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 728.5,
           "count": 24,
           "ranges": 3,
           "frames": [
@@ -109,228 +426,370 @@
             "wasm-function[54093]",
             "wasm-function[101773]",
             "wasm-function[46323]"
-          ]
+          ],
+          "receivedAt": 4045.600000023842
         },
         {
           "kind": "cpu",
-          "at": 1796972016259.7,
+          "workerAt": 731.1999999880791,
+          "count": 32,
+          "ranges": 3,
+          "receivedAt": 4048.300000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 733.6000000238419,
+          "count": 40,
+          "ranges": 3,
+          "receivedAt": 4050.699999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 736.1000000238419,
+          "count": 48,
+          "ranges": 3,
+          "receivedAt": 4053.199999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 738.6000000238419,
+          "count": 56,
+          "ranges": 3,
+          "receivedAt": 4055.699999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 741.1000000238419,
+          "count": 64,
+          "ranges": 3,
+          "receivedAt": 4058.199999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 743.6999999880791,
+          "count": 72,
+          "ranges": 3,
+          "receivedAt": 4061.399999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 746.1999999880791,
+          "count": 80,
+          "ranges": 3,
+          "receivedAt": 4063.199999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 748.6999999880791,
+          "count": 88,
+          "ranges": 3,
+          "receivedAt": 4067.399999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 751.3000000119209,
+          "count": 96,
+          "ranges": 3,
+          "receivedAt": 4068.399999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 753.8000000119209,
+          "count": 104,
+          "ranges": 3,
+          "receivedAt": 4070.899999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 756.3999999761581,
+          "count": 112,
+          "ranges": 3,
+          "receivedAt": 4073.5
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 759,
+          "count": 120,
+          "ranges": 3,
+          "receivedAt": 4076.100000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 761.6000000238419,
+          "count": 128,
+          "ranges": 3,
+          "receivedAt": 4078.600000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 764.1000000238419,
+          "count": 136,
+          "ranges": 3,
+          "receivedAt": 4081.199999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 766.6999999880791,
+          "count": 144,
+          "ranges": 3,
+          "receivedAt": 4083.899999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 769.1999999880791,
+          "count": 152,
+          "ranges": 3,
+          "receivedAt": 4086.300000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 771.8000000119209,
+          "count": 160,
+          "ranges": 3,
+          "receivedAt": 4088.800000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 774.3000000119209,
+          "count": 168,
+          "ranges": 3,
+          "receivedAt": 4091.399999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 776.8999999761581,
+          "count": 176,
+          "ranges": 3,
+          "receivedAt": 4093.899999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 779.5,
+          "count": 184,
+          "ranges": 3,
+          "receivedAt": 4096.699999988079
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 782.1999999880791,
+          "count": 192,
+          "ranges": 3,
+          "receivedAt": 4099.600000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 784.6999999880791,
+          "count": 200,
+          "ranges": 3,
+          "receivedAt": 4101.800000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 787.3000000119209,
+          "count": 208,
+          "ranges": 3,
+          "receivedAt": 4104.300000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 789.8000000119209,
+          "count": 216,
+          "ranges": 3,
+          "receivedAt": 4106.899999976158
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 792.3999999761581,
+          "count": 224,
+          "ranges": 3,
+          "receivedAt": 4109.5
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 795,
+          "count": 232,
+          "ranges": 3,
+          "receivedAt": 4112.100000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 797.5,
+          "count": 240,
+          "ranges": 3,
+          "receivedAt": 4114.600000023842
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 800.1000000238419,
+          "count": 248,
+          "ranges": 3,
+          "receivedAt": 4117.300000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 802.6999999880791,
+          "count": 256,
+          "ranges": 3,
+          "receivedAt": 4119.800000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 805.3000000119209,
+          "count": 264,
+          "ranges": 3,
+          "receivedAt": 4122.300000011921
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 808,
+          "count": 272,
+          "ranges": 3,
+          "receivedAt": 4125
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 810.3999999761581,
+          "count": 280,
+          "ranges": 3,
+          "receivedAt": 4127.5
+        },
+        {
+          "kind": "cpu",
+          "workerAt": 813,
           "count": 288,
-          "ranges": 3
+          "ranges": 3,
+          "receivedAt": 4130.100000023842
         },
         {
           "kind": "return",
-          "at": 1796972016361.4,
-          "count": 293
+          "workerAt": 914.3000000119209,
+          "count": 293,
+          "receivedAt": 4231.399999976158
         },
         {
           "kind": "worker-result",
-          "at": 1796972016361.4,
-          "bytes": 712
+          "workerAt": 914.3000000119209,
+          "bytes": 712,
+          "receivedAt": 4231.5
         },
         {
           "kind": "next-task",
-          "at": 1796972016361.4
+          "workerAt": 914.3999999761581,
+          "receivedAt": 4231.5
         }
       ],
-      "broker": {
-        "requests": 10,
-        "lastReplyAt": 1796972016142,
-        "planStatuses": [
-          200
-        ],
-        "storageRequests": 11,
-        "dataRanges": [
-          {
-            "at": 1796972016137,
-            "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
-            "status": 206,
-            "start": 753,
-            "end": 761,
-            "bodyBytes": 8
-          },
-          {
-            "at": 1796972016140,
-            "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
-            "status": 206,
-            "start": 168,
-            "end": 753,
-            "bodyBytes": 585
-          },
-          {
-            "at": 1796972016142,
-            "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
-            "status": 206,
-            "start": 85,
-            "end": 168,
-            "bodyBytes": 83
-          }
-        ]
-      }
-    },
-    "cancel": {
       "terminal": [
         {
           "state": "cancelled",
           "sequence": 1,
-          "at": 1796972018103.2
+          "at": 4060.199999988079
         }
       ],
       "frames": [],
       "ipc": [
         {
-          "at": 1796972018269.6,
+          "at": 4231.5,
           "length": 712,
           "sha256": "01b471005762c7b5be198070a582cc0d0aaef2fe72280c744934a592ca769395"
         }
       ],
       "terminations": [
-        1796972018102.4
+        4059.5
       ],
       "workerErrors": [],
       "workers": 1,
       "rowsAfterClick": 0,
-      "requestId": "05f4c367-bb85-484f-8407-9354bb651adf",
-      "queryAt": 1796972017374.2,
-      "cancelAt": 1796972018102.3,
+      "requestId": "b9a56721-2a32-463c-8416-439d31c6ec39",
+      "queryAt": 3321.600000023842,
+      "payloadSql": "WITH \"orders\" AS (SELECT * FROM fixture) (\nSELECT count(*) AS row_total, sum(i + id * length(uuid())) AS checksum\nFROM orders CROSS JOIN UNNEST(range(0, 1200000)) AS numbers(i) WHERE id = 5\n) LIMIT 501 OFFSET 0",
+      "cancelAt": 4059.300000011921,
+      "probesAtClick": 11,
       "trustedClick": true,
       "provider": "deltalake_core::delta_datafusion::table_provider::next::DeltaScan",
       "snapshot": 7,
+      "observedAt": 6063.100000023842,
       "admitted": true,
       "accessClass": 4,
       "invariantViolations": [],
-      "observedAt": 1796972020337,
-      "workerClosed": [],
-      "probeSampleCount": 36,
+      "workerClosed": []
+    },
+    "recovery": {
       "probe": [
         {
           "kind": "data-body",
-          "at": 1796972018051,
-          "ranges": 1
+          "workerAt": 108.89999997615814,
+          "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "start": 753,
+          "end": 761,
+          "bodyBytes": 8,
+          "receivedAt": 4201.100000023842
         },
         {
           "kind": "data-body",
-          "at": 1796972018053.3,
-          "ranges": 2
+          "workerAt": 111.29999995231628,
+          "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "start": 168,
+          "end": 753,
+          "bodyBytes": 585,
+          "receivedAt": 4203.399999976158
         },
         {
           "kind": "data-body",
-          "at": 1796972018055.6,
-          "ranges": 3
+          "workerAt": 113.59999996423721,
+          "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "start": 85,
+          "end": 168,
+          "bodyBytes": 83,
+          "receivedAt": 4205.699999988079
         },
         {
-          "kind": "cpu",
-          "at": 1796972018079.7002,
-          "count": 8,
-          "ranges": 3
-        },
-        {
-          "kind": "cpu",
-          "at": 1796972018084.8,
-          "count": 24,
-          "ranges": 3,
-          "frames": [
-            "wasm-function[87220]",
-            "wasm-function[11226]",
-            "wasm-function[67801]",
-            "wasm-function[54093]",
-            "wasm-function[101773]",
-            "wasm-function[46323]"
-          ]
-        },
-        {
-          "kind": "cpu",
-          "at": 1796972018104.3,
-          "count": 88,
-          "ranges": 3
-        },
-        {
-          "kind": "cpu",
-          "at": 1796972018165.2002,
-          "count": 288,
-          "ranges": 3
-        },
-        {
-          "kind": "return",
-          "at": 1796972018269.5,
-          "count": 293
+          "kind": "data-body",
+          "workerAt": 116.5,
+          "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "start": 43,
+          "end": 85,
+          "bodyBytes": 42,
+          "receivedAt": 4208.600000023842
         },
         {
           "kind": "worker-result",
-          "at": 1796972018269.5,
-          "bytes": 712
-        },
-        {
-          "kind": "next-task",
-          "at": 1796972018269.5
+          "workerAt": 118.79999995231628,
+          "bytes": 456,
+          "receivedAt": 4212.300000011921
         }
       ],
-      "broker": {
-        "requests": 10,
-        "lastReplyAt": 1796972018055,
-        "planStatuses": [
-          200
-        ],
-        "storageRequests": 11,
-        "dataRanges": [
-          {
-            "at": 1796972018050,
-            "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
-            "status": 206,
-            "start": 753,
-            "end": 761,
-            "bodyBytes": 8
-          },
-          {
-            "at": 1796972018053,
-            "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
-            "status": 206,
-            "start": 168,
-            "end": 753,
-            "bodyBytes": 585
-          },
-          {
-            "at": 1796972018055,
-            "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
-            "status": 206,
-            "start": 85,
-            "end": 168,
-            "bodyBytes": 83
-          }
-        ]
-      }
-    },
-    "recovery": {
       "terminal": [
         {
           "state": "completed",
           "sequence": 1,
-          "at": 1796972018249.1
+          "at": 4211.199999988079
         }
       ],
       "frames": [],
       "ipc": [
         {
-          "at": 1796972018248.8,
+          "at": 4210.899999976158,
           "length": 456,
           "sha256": "2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12"
         }
       ],
       "terminations": [
-        1796972018248.8
+        4211
       ],
       "workerErrors": [],
       "workers": 1,
       "rowsAfterClick": 0,
-      "requestId": "02b15b76-6c25-46c3-835d-b6679d674673",
-      "queryAt": 1796972018140.2,
+      "requestId": "a899eb26-533e-4fd2-a035-002d816bd03f",
+      "queryAt": 4096.699999988079,
+      "payloadSql": "WITH \"orders\" AS (SELECT * FROM fixture) (\nSELECT value FROM orders WHERE id = 5\n) LIMIT 501 OFFSET 0",
       "provider": "deltalake_core::delta_datafusion::table_provider::next::DeltaScan",
       "snapshot": 7,
+      "observedAt": 6063.100000023842,
       "admitted": true,
       "accessClass": 4,
       "invariantViolations": [],
-      "observedAt": 1796972020337,
       "workerClosed": [
-        1796972018249
+        6983.702375
       ],
       "arrowOracle": {
         "sha256": "2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12",
@@ -345,80 +804,720 @@
           }
         ],
         "rejectedControls": []
-      },
-      "probeSampleCount": 0,
-      "probe": [
-        {
-          "kind": "data-body",
-          "at": 1796972018239.3,
-          "ranges": 1
-        },
-        {
-          "kind": "data-body",
-          "at": 1796972018241.7002,
-          "ranges": 2
-        },
-        {
-          "kind": "data-body",
-          "at": 1796972018244,
-          "ranges": 3
-        },
-        {
-          "kind": "data-body",
-          "at": 1796972018246.6,
-          "ranges": 4
-        },
-        {
-          "kind": "worker-result",
-          "at": 1796972018248.7002,
-          "bytes": 456
-        }
-      ],
-      "broker": {
-        "requests": 11,
-        "lastReplyAt": 1796972018246,
-        "planStatuses": [
-          200
-        ],
-        "storageRequests": 12,
-        "dataRanges": [
-          {
-            "at": 1796972018239,
-            "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
-            "status": 206,
-            "start": 753,
-            "end": 761,
-            "bodyBytes": 8
-          },
-          {
-            "at": 1796972018241,
-            "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
-            "status": 206,
-            "start": 168,
-            "end": 753,
-            "bodyBytes": 585
-          },
-          {
-            "at": 1796972018243,
-            "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
-            "status": 206,
-            "start": 85,
-            "end": 168,
-            "bodyBytes": 83
-          },
-          {
-            "at": 1796972018246,
-            "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
-            "status": 206,
-            "start": 43,
-            "end": 85,
-            "bodyBytes": 42
-          }
-        ]
       }
     }
   },
-  "matchedWorkerSql": "WITH \"orders\" AS (SELECT * FROM fixture) (\nSELECT count(*) AS row_total, sum(i + id * length(uuid())) AS checksum\nFROM orders CROSS JOIN UNNEST(range(0, 1200000)) AS numbers(i) WHERE id = 5\n) LIMIT 501 OFFSET 0",
-  "omitted": "native terminate call for cancelled worker only",
-  "expectedExit": 1
+  "workload": {
+    "workRows": 1200000,
+    "cancelAt": 24,
+    "reseeds": 293,
+    "terminalBoundMs": 1000,
+    "shutdownBoundMs": 2000,
+    "expected": [
+      [
+        "1200000",
+        "720215400000"
+      ]
+    ]
+  },
+  "clickCommandAt": 6818.5435,
+  "cancelOperationsBeforeClick": 10,
+  "operations": [
+    {
+      "phase": "control",
+      "action": "plan",
+      "status": 200,
+      "requestId": "fa788abb-d267-4a07-910c-e005c5bd8e4f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": null,
+      "snapshotVersion": 7,
+      "requestBytes": 59,
+      "bodyBytes": 439
+    },
+    {
+      "phase": "control",
+      "action": "list",
+      "status": 200,
+      "requestId": "fa788abb-d267-4a07-910c-e005c5bd8e4f",
+      "generation": 1,
+      "scope": "snapshot",
+      "listedCommits": [
+        6,
+        7
+      ],
+      "path": null,
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 961
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 1091
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 802
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 24,
+      "bodyBytes": 591
+    },
+    {
+      "phase": "control",
+      "action": "range",
+      "status": 206,
+      "requestId": "fa788abb-d267-4a07-910c-e005c5bd8e4f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+          "status": 206,
+          "bodyBytes": 24737
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 24737,
+      "start": 0,
+      "end": 24737
+    },
+    {
+      "phase": "control",
+      "action": "range",
+      "status": 206,
+      "requestId": "fa788abb-d267-4a07-910c-e005c5bd8e4f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "_delta_log/00000000000000000006.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000006.json",
+          "status": 206,
+          "bodyBytes": 163
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 163,
+      "start": 0,
+      "end": 163
+    },
+    {
+      "phase": "control",
+      "action": "range",
+      "status": 206,
+      "requestId": "fa788abb-d267-4a07-910c-e005c5bd8e4f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "_delta_log/00000000000000000007.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000007.json",
+          "status": 206,
+          "bodyBytes": 532
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 532,
+      "start": 0,
+      "end": 532
+    },
+    {
+      "phase": "control",
+      "action": "range",
+      "status": 206,
+      "requestId": "fa788abb-d267-4a07-910c-e005c5bd8e4f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+          "status": 206,
+          "bodyBytes": 12588
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 12588,
+      "start": 0,
+      "end": 12588
+    },
+    {
+      "phase": "control",
+      "action": "head",
+      "status": 200,
+      "requestId": "fa788abb-d267-4a07-910c-e005c5bd8e4f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 95,
+      "bodyBytes": 157
+    },
+    {
+      "phase": "control",
+      "action": "range",
+      "status": 206,
+      "requestId": "fa788abb-d267-4a07-910c-e005c5bd8e4f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 753,
+      "end": 761
+    },
+    {
+      "phase": "control",
+      "action": "range",
+      "status": 206,
+      "requestId": "fa788abb-d267-4a07-910c-e005c5bd8e4f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 206,
+          "bodyBytes": 585
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 585,
+      "start": 168,
+      "end": 753
+    },
+    {
+      "phase": "control",
+      "action": "range",
+      "status": 206,
+      "requestId": "fa788abb-d267-4a07-910c-e005c5bd8e4f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 206,
+          "bodyBytes": 83
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 83,
+      "start": 85,
+      "end": 168
+    },
+    {
+      "phase": "cancel",
+      "action": "plan",
+      "status": 200,
+      "requestId": "b9a56721-2a32-463c-8416-439d31c6ec39",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": null,
+      "snapshotVersion": 7,
+      "requestBytes": 59,
+      "bodyBytes": 439
+    },
+    {
+      "phase": "cancel",
+      "action": "list",
+      "status": 200,
+      "requestId": "b9a56721-2a32-463c-8416-439d31c6ec39",
+      "generation": 1,
+      "scope": "snapshot",
+      "listedCommits": [
+        6,
+        7
+      ],
+      "path": null,
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 961
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 1091
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 802
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 24,
+      "bodyBytes": 591
+    },
+    {
+      "phase": "cancel",
+      "action": "range",
+      "status": 206,
+      "requestId": "b9a56721-2a32-463c-8416-439d31c6ec39",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+          "status": 206,
+          "bodyBytes": 24737
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 24737,
+      "start": 0,
+      "end": 24737
+    },
+    {
+      "phase": "cancel",
+      "action": "range",
+      "status": 206,
+      "requestId": "b9a56721-2a32-463c-8416-439d31c6ec39",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "_delta_log/00000000000000000006.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000006.json",
+          "status": 206,
+          "bodyBytes": 163
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 163,
+      "start": 0,
+      "end": 163
+    },
+    {
+      "phase": "cancel",
+      "action": "range",
+      "status": 206,
+      "requestId": "b9a56721-2a32-463c-8416-439d31c6ec39",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "_delta_log/00000000000000000007.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000007.json",
+          "status": 206,
+          "bodyBytes": 532
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 532,
+      "start": 0,
+      "end": 532
+    },
+    {
+      "phase": "cancel",
+      "action": "range",
+      "status": 206,
+      "requestId": "b9a56721-2a32-463c-8416-439d31c6ec39",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+          "status": 206,
+          "bodyBytes": 12588
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 12588,
+      "start": 0,
+      "end": 12588
+    },
+    {
+      "phase": "cancel",
+      "action": "head",
+      "status": 200,
+      "requestId": "b9a56721-2a32-463c-8416-439d31c6ec39",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 95,
+      "bodyBytes": 157
+    },
+    {
+      "phase": "cancel",
+      "action": "range",
+      "status": 206,
+      "requestId": "b9a56721-2a32-463c-8416-439d31c6ec39",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 753,
+      "end": 761
+    },
+    {
+      "phase": "cancel",
+      "action": "range",
+      "status": 206,
+      "requestId": "b9a56721-2a32-463c-8416-439d31c6ec39",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 206,
+          "bodyBytes": 585
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 585,
+      "start": 168,
+      "end": 753
+    },
+    {
+      "phase": "cancel",
+      "action": "range",
+      "status": 206,
+      "requestId": "b9a56721-2a32-463c-8416-439d31c6ec39",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 206,
+          "bodyBytes": 83
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 83,
+      "start": 85,
+      "end": 168
+    },
+    {
+      "phase": "recovery",
+      "action": "plan",
+      "status": 200,
+      "requestId": "a899eb26-533e-4fd2-a035-002d816bd03f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": null,
+      "snapshotVersion": 7,
+      "requestBytes": 59,
+      "bodyBytes": 439
+    },
+    {
+      "phase": "recovery",
+      "action": "list",
+      "status": 200,
+      "requestId": "a899eb26-533e-4fd2-a035-002d816bd03f",
+      "generation": 1,
+      "scope": "snapshot",
+      "listedCommits": [
+        6,
+        7
+      ],
+      "path": null,
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 961
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 1091
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 802
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 24,
+      "bodyBytes": 591
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "a899eb26-533e-4fd2-a035-002d816bd03f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+          "status": 206,
+          "bodyBytes": 24737
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 24737,
+      "start": 0,
+      "end": 24737
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "a899eb26-533e-4fd2-a035-002d816bd03f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "_delta_log/00000000000000000006.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000006.json",
+          "status": 206,
+          "bodyBytes": 163
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 163,
+      "start": 0,
+      "end": 163
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "a899eb26-533e-4fd2-a035-002d816bd03f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "_delta_log/00000000000000000007.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000007.json",
+          "status": 206,
+          "bodyBytes": 532
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 532,
+      "start": 0,
+      "end": 532
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "a899eb26-533e-4fd2-a035-002d816bd03f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+          "status": 206,
+          "bodyBytes": 12588
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 12588,
+      "start": 0,
+      "end": 12588
+    },
+    {
+      "phase": "recovery",
+      "action": "head",
+      "status": 200,
+      "requestId": "a899eb26-533e-4fd2-a035-002d816bd03f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 95,
+      "bodyBytes": 157
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "a899eb26-533e-4fd2-a035-002d816bd03f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 753,
+      "end": 761
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "a899eb26-533e-4fd2-a035-002d816bd03f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 206,
+          "bodyBytes": 585
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 585,
+      "start": 168,
+      "end": 753
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "a899eb26-533e-4fd2-a035-002d816bd03f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 206,
+          "bodyBytes": 83
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 83,
+      "start": 85,
+      "end": 168
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "a899eb26-533e-4fd2-a035-002d816bd03f",
+      "generation": 1,
+      "scope": "snapshot",
+      "path": "test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/test%25file%25prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet",
+          "status": 206,
+          "bodyBytes": 42
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 42,
+      "start": 43,
+      "end": 85
+    }
+  ],
+  "wire": {
+    "phase": "connect",
+    "status": 200,
+    "asset": "assets/delta-facade-26909a99f44e0a05.wasm.br",
+    "bytes": 5198389,
+    "sha256": "28ace3d8e80daa22d52897d9c0c4a94606ac1005039eff704ab3e58c3f4c19a1",
+    "encoding": "br"
+  }
 }
