@@ -44,7 +44,9 @@ use crate::api::{
     valid_execution_id, ErrorBodyV1, QueryRequestV1, QueryResponseV1, COORDINATOR_SECRET_HEADER,
     MAX_REQUEST_BYTES,
 };
-use crate::budget::{check, estimate_with_native_resends, Ledger, PricingV1, SpendGuardV1};
+use crate::budget::{
+    check, estimate_with_native_resends, Ledger, PricingV1, SpendGuardV1, StartError,
+};
 use crate::ops::TableOps;
 use crate::plan::{plan, Catalog, PlanDefaults, PlanFailure};
 use crate::run::{run, RunContext, RunError};
@@ -595,14 +597,13 @@ impl FrontDoor {
         }
         // The commit protocol refuses commits within its clock-skew allowance of the deadline:
         // an execution started that late could never publish.
-        if deadline_at_ms.saturating_sub(now_ms())
-            <= axon_dist_harness::control::commit_skew_ms() + 250
-        {
-            let _ = self.ledger.refund(&reservation, now_ms()).await;
+        let start_before_ms =
+            deadline_at_ms.saturating_sub(axon_dist_harness::control::commit_skew_ms() + 250);
+        let deadline_response = || {
             self.counters
                 .deadline_exceeded
                 .fetch_add(1, Ordering::Relaxed);
-            return refuse(reply(
+            reply(
                 StatusCode::GATEWAY_TIMEOUT,
                 body(
                     "deadline_exceeded",
@@ -614,7 +615,11 @@ impl FrontDoor {
                     Some(serde_json::json!({"deadline_at_ms": deadline_at_ms})),
                 ),
                 None,
-            ));
+            )
+        };
+        if now_ms() >= start_before_ms {
+            let _ = self.ledger.refund(&reservation, now_ms()).await;
+            return refuse(deadline_response());
         }
         // The running marker, durable before the execution record exists: a STOP's fence then
         // finds this execution (or this execution's publication gate finds the STOP). It is this
@@ -671,9 +676,30 @@ impl FrontDoor {
                 Some(self.config.retry_after_secs),
             ));
         }
-        // Marker acquisition may have waited across STOP. This read linearizes admission:
-        // the marker is now listable and no execution record has been created by this run.
-        if let Some(stopped) = self.stopped_response(self.stop_state().await) {
+        // Recheck STOP once the owned marker is listable, before consuming the reservation.
+        let refusal = match self.stopped_response(self.stop_state().await) {
+            Some(stopped) => Some(stopped),
+            None => match self
+                .ledger
+                .consume_start(
+                    &reservation,
+                    start_before_ms,
+                    &axon_object_commit::clock::SystemClock,
+                )
+                .await
+            {
+                Ok(()) => None,
+                Err(StartError::Deadline) => Some(deadline_response()),
+                Err(StartError::Unavailable(message)) => Some(reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    body("ledger_unavailable", Some(message), None),
+                    Some(self.config.retry_after_secs),
+                )),
+            },
+        };
+        if let Some(response) = refusal {
+            drop(permit);
+            drop(ticket);
             let _ = axon_object_commit::unmark_running(
                 self.config.run.output.as_ref(),
                 &self.config.run.authorized,
@@ -682,11 +708,8 @@ impl FrontDoor {
             )
             .await;
             let _ = self.ledger.refund(&reservation, now_ms()).await;
-            return refuse(stopped);
+            return refuse(response);
         }
-        // The execution starts: its reservation is spent (settled; best effort, an unsettled one
-        // only stays open and counted).
-        let _ = self.ledger.settle(&reservation, now_ms()).await;
         // The publication gate: STOP re-read durably immediately before the publication CAS.
         let gate_door = self.clone();
         let control = RunControl::new().with_publish_gate(Arc::new(move || {
