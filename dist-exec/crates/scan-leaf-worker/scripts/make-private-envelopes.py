@@ -81,6 +81,10 @@ corrupt = bytearray(data)
 corrupt[len(corrupt) // 2] ^= 0x01
 mutate('corrupt-byte', lambda d: d['objects'][0].update(
     data_base64=base64.b64encode(bytes(corrupt)).decode()))
+late = bytearray(data)
+late[-1] ^= 0x01
+mutate('late-corruption', lambda d: d['objects'][0].update(
+    data_base64=base64.b64encode(bytes(late)).decode()))
 mutate('wrong-snapshot', lambda d: d['snapshot'].update(delta_version=1))
 mutate('missing-snapshot', lambda d: d.pop('snapshot'))
 mutate('flow-bearer-field', lambda d: d.update(flow_bearer='not-a-real-token'))

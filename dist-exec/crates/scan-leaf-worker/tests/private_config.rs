@@ -49,6 +49,7 @@ fn the_private_recipient_has_no_public_route() {
         "private recipient config must not declare a public route or domain"
     );
     assert!(settings.contains(&"workers_dev = false"));
+    assert!(settings.contains(&"preview_urls = false"));
 }
 
 #[test]

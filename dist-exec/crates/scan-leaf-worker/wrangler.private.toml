@@ -9,6 +9,8 @@ name = "axon-scan-leaf-private"
 main = "build/index.js"
 compatibility_date = "2026-11-01"
 workers_dev = false
+# No preview URLs either: a version preview is a public host for the same Worker.
+preview_urls = false
 
 [build]
 command = "worker-build --profile release-worker --no-opt -- --locked"

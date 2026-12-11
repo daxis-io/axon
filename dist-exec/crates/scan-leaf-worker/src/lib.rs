@@ -16,9 +16,8 @@ mod worker_impl {
     use axon_object_commit::StoreError;
     use axon_object_commit::{CountingStore, OpCounts, StoreFuture};
     use axon_scan_leaf::{
-        execute_supplied_task_v1, Bytes, Clock, ExportOptions, IoError, RangeFuture, RangeReader,
-        SuppliedError, SuppliedLimits, TaskRejected, TaskRejectedV3, MAX_SUPPLIED_BYTES,
-        MAX_SUPPLIED_FILES,
+        Bytes, Clock, ExportOptions, IoError, PreparedSuppliedTaskV1, RangeFuture, RangeReader,
+        SuppliedError, TaskRejected, TaskRejectedV3,
     };
     use axon_scan_task::v3::{OutputKindV3, OutputRootV3, TaskEnvelopeV3, TaskKindV3};
     use axon_scan_task::{DecodeError, ScanTask};
@@ -40,6 +39,8 @@ mod worker_impl {
     const PRIVATE_SCAN: &str = "/private/v1/supplied-scan";
     /// `GET` of the private route's counters (adapter secret required).
     const PRIVATE_METRICS: &str = "/private/v1/metrics";
+    /// The longest the private route waits for one request body, before the adapter may retry.
+    const UPLOAD_DEADLINE_MS: u64 = 10_000;
 
     /// This isolate's counters since it started.
     #[derive(Default)]
@@ -330,9 +331,17 @@ mod worker_impl {
     /// The private recipient: `GET /healthz`, `POST /private/v1/supplied-scan` and
     /// `GET /private/v1/metrics`. Every other path is 404, including `/scan` and `/v3/tasks`.
     ///
-    /// Order: the adapter secret, then the request bounds, then every pre-admission check
-    /// (`supplied::check`). Only a request that passes them takes the scan slot. The binding and
-    /// the scan itself run in the public `execute_supplied_task_v1`.
+    /// Order, and what each step guarantees:
+    /// 1. The adapter secret. An unauthenticated request never takes the permit or reads a byte.
+    /// 2. The per-instance permit, acquired before the body is read and held until this function
+    ///    returns. With the default `MAX_CONCURRENT_SCANS = 1`, one upload, verification or scan
+    ///    runs at a time.
+    /// 3. The declared length, then the body, read within `UPLOAD_DEADLINE_MS` (never past the
+    ///    lease) and within the source budget.
+    /// 4. The parse (declared sizes checked before any base64 is decoded), then the leaf's one
+    ///    shared validation, `PreparedSuppliedTaskV1::prepare`.
+    /// 5. The lease is checked again. Only then is `admitted` incremented, and the bound task runs
+    ///    under the remaining lease.
     async fn private_fetch(mut req: Request, env: &Env) -> Result<Response> {
         let path = req.path();
         let method = req.method();
@@ -346,14 +355,8 @@ mod worker_impl {
         if path != PRIVATE_SCAN && path != PRIVATE_METRICS {
             return error(404, "not_found");
         }
-        let (metrics, allow) = (
-            path == PRIVATE_METRICS,
-            if path == PRIVATE_METRICS {
-                "GET"
-            } else {
-                "POST"
-            },
-        );
+        let metrics = path == PRIVATE_METRICS;
+        let allow = if metrics { "GET" } else { "POST" };
         if (metrics && method != Method::Get) || (!metrics && method != Method::Post) {
             return method_not_allowed(allow);
         }
@@ -373,23 +376,6 @@ mod worker_impl {
             bump(&counters.refused_unauthorized);
             return error(401, "unauthorized");
         }
-        let budget = match Budget::parse(
-            env.var("MAX_CONCURRENT_SCANS")
-                .ok()
-                .map(|v| v.to_string())
-                .as_deref(),
-            env.var("MAX_BUFFERED_BYTES")
-                .ok()
-                .map(|v| v.to_string())
-                .as_deref(),
-            env.var("MAX_SCAN_LEASE_MS")
-                .ok()
-                .map(|v| v.to_string())
-                .as_deref(),
-        ) {
-            Some(budget) => budget,
-            None => return error(503, "invalid_config"),
-        };
         if metrics {
             let mut response = Response::from_bytes(
                 metrics_json(&[
@@ -409,12 +395,39 @@ mod worker_impl {
                 .set("Content-Type", "application/json")?;
             return Ok(response);
         }
-        let expires_at = WallClock.now_ms().saturating_add(budget.lease_ms);
-        let limits = SuppliedLimits {
-            max_files: MAX_SUPPLIED_FILES,
-            max_total_bytes: MAX_SUPPLIED_BYTES.min(budget.ceiling),
+        let budget = match Budget::parse(
+            env.var("MAX_CONCURRENT_SCANS")
+                .ok()
+                .map(|v| v.to_string())
+                .as_deref(),
+            env.var("MAX_BUFFERED_BYTES")
+                .ok()
+                .map(|v| v.to_string())
+                .as_deref(),
+            env.var("MAX_SCAN_LEASE_MS")
+                .ok()
+                .map(|v| v.to_string())
+                .as_deref(),
+        ) {
+            Some(budget) => budget,
+            None => return error(503, "invalid_config"),
         };
+        let limits = supplied::source_limits(budget.ceiling);
+        let per_scan_buffer = budget.ceiling / budget.concurrency as u64;
         let max_body = supplied::max_body_bytes(limits.max_total_bytes);
+        let now = WallClock.now_ms();
+        let expires_at = now.saturating_add(budget.lease_ms);
+
+        // The permit comes before any body byte is read, and is held until this function returns.
+        let gate = GATE.with(Rc::clone);
+        let _permit = match gate.acquire(budget.concurrency, now, budget.lease_ms) {
+            Some(permit) => permit,
+            None => {
+                bump(&counters.refused_busy);
+                return error(503, "busy");
+            }
+        };
+
         let length = match read_header("content-length", req.headers().get("content-length")) {
             Ok(v) => v,
             Err(rejection) => {
@@ -422,75 +435,116 @@ mod worker_impl {
                 return reject(rejection);
             }
         };
-        // The declared length is checked before any byte is buffered.
         if !body_length_ok(length.as_deref(), max_body) {
             bump(&counters.refused_pre_admission);
             return error(413, "body_too_large");
         }
-        let mut stream = match req.stream() {
-            Ok(stream) => stream,
-            Err(_) => {
+        let upload_ms = UPLOAD_DEADLINE_MS.min(budget.lease_ms);
+        let body = match read_upload(&mut req, max_body, upload_ms).await {
+            Ok(body) => body,
+            Err((status, code)) => {
                 bump(&counters.refused_pre_admission);
-                return error(400, "invalid_supplied_envelope");
+                return error(status, code);
             }
         };
-        let mut body = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let refusal = match chunk {
-                Ok(chunk) if body_chunk_ok(body.len(), chunk.len(), max_body) => {
-                    body.extend_from_slice(&chunk);
-                    continue;
-                }
-                Ok(_) => error(413, "body_too_large"),
-                Err(_) => error(400, "invalid_supplied_envelope"),
-            };
+
+        // Deadlines are checked after the async read, before any parsing or binding.
+        if let Err(rejection) = lease_remaining(expires_at, WallClock.now_ms()) {
             bump(&counters.refused_pre_admission);
-            return refusal;
+            return reject(rejection);
         }
-        let json = match std::str::from_utf8(&body) {
-            Ok(json) => json,
-            Err(_) => {
-                bump(&counters.refused_pre_admission);
-                return error(400, "invalid_supplied_envelope");
-            }
-        };
-        let admitted = match supplied::check(json, limits) {
-            Ok(admitted) => admitted,
+        let parsed = match supplied::parse(&body, limits) {
+            Ok(parsed) => parsed,
             Err(rejection) => {
                 bump(&counters.refused_pre_admission);
                 return reject(rejection);
             }
         };
         drop(body);
-        let gate = GATE.with(Rc::clone);
-        let _permit = match gate.acquire(budget.concurrency, WallClock.now_ms(), budget.lease_ms) {
-            Some(permit) => permit,
-            None => {
-                bump(&counters.refused_busy);
-                return error(503, "busy");
-            }
-        };
-        bump(&counters.admitted);
+        let mut prepared =
+            match PreparedSuppliedTaskV1::prepare(parsed.task, parsed.objects, limits) {
+                Ok(prepared) => prepared,
+                Err(e) => {
+                    bump(&counters.refused_pre_admission);
+                    let (status, code) = supplied_refusal(&e);
+                    return error(status, code);
+                }
+            };
+
+        // The binding has passed. Count the scan only if the lease still covers it, and count it
+        // immediately before the real execution under the remaining lease.
         let remaining = match lease_remaining(expires_at, WallClock.now_ms()) {
             Ok(remaining) => remaining,
-            Err(rejection) => return reject(rejection),
+            Err(rejection) => {
+                bump(&counters.refused_pre_admission);
+                return reject(rejection);
+            }
         };
-        let supplied::Admitted { mut task, files } = admitted;
-        task.limits.deadline_ms = clamp(task.limits.deadline_ms, remaining);
-        task.limits.max_buffered_bytes = clamp(
-            task.limits.max_buffered_bytes,
-            budget.ceiling / budget.concurrency as u64,
-        );
-        match execute_supplied_task_v1(&task, files, limits, &WallClock).await {
-            Ok(result) => Response::from_json(&result),
-            Err(SuppliedError::Task(TaskRejected::UnsupportedVersion(_))) => {
-                error(400, "unsupported_contract_version")
+        prepared.cap_limits(supplied::caps(remaining, per_scan_buffer));
+        bump(&counters.admitted);
+        match prepared.execute(&WallClock).await {
+            Ok(result) => {
+                let json = match serde_json::to_vec(&result) {
+                    Ok(json) => json,
+                    Err(_) => return error(500, "internal_error"),
+                };
+                if json.len() > supplied::MAX_RESPONSE_BYTES {
+                    return error(413, "response_too_large");
+                }
+                let mut response = Response::from_bytes(json)?;
+                response
+                    .headers_mut()
+                    .set("Content-Type", "application/json")?;
+                Ok(response)
             }
-            Err(SuppliedError::Task(TaskRejected::EmptyQueryId | TaskRejected::EmptyTaskId)) => {
-                error(400, "invalid_task_identity")
+            Err(e) => {
+                let (status, code) = supplied_refusal(&e);
+                error(status, code)
             }
-            Err(SuppliedError::Limit(_)) => error(413, "supplied_limit_exceeded"),
-            Err(_) => error(422, "supplied_binding_mismatch"),
+        }
+    }
+
+    /// One request body, read within `max_body` bytes and `deadline_ms` milliseconds. A stalled
+    /// client is cut off at the deadline, which releases the permit when the request returns.
+    async fn read_upload(
+        req: &mut Request,
+        max_body: usize,
+        deadline_ms: u64,
+    ) -> std::result::Result<Vec<u8>, (u16, &'static str)> {
+        let mut stream = req
+            .stream()
+            .map_err(|_| (400, "invalid_supplied_envelope"))?;
+        let read = async move {
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|_| (400, "invalid_supplied_envelope"))?;
+                if !body_chunk_ok(body.len(), chunk.len(), max_body) {
+                    return Err((413, "body_too_large"));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(body)
+        };
+        let timer = Delay::from(std::time::Duration::from_millis(deadline_ms));
+        match futures::future::select(std::pin::pin!(read), std::pin::pin!(timer)).await {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right(_) => Err((408, "upload_deadline_exceeded")),
+        }
+    }
+
+    /// The HTTP status and code for one refused binding or execution. Only `Task` can come from
+    /// the executor's identity check; the others are the leaf's shared validation.
+    fn supplied_refusal(error: &SuppliedError) -> (u16, &'static str) {
+        match error {
+            SuppliedError::Unsupported(_) => (400, "unsupported_task_shape"),
+            SuppliedError::Mismatch(_) => (422, "supplied_binding_mismatch"),
+            SuppliedError::Limit(_) => (413, "supplied_limit_exceeded"),
+            SuppliedError::Task(TaskRejected::UnsupportedVersion(_)) => {
+                (400, "unsupported_contract_version")
+            }
+            SuppliedError::Task(TaskRejected::EmptyQueryId | TaskRejected::EmptyTaskId) => {
+                (400, "invalid_task_identity")
+            }
         }
     }
 
