@@ -1,0 +1,320 @@
+{
+  "mode": "hosted-staging-test-broker",
+  "origin": "https://axon-private-editor-staging-omcqunmj0-daxis-tech.vercel.app",
+  "browser": "chromium",
+  "browserVersion": "143.0.7499.4",
+  "identity": {
+    "sourceCommit": "93e6740f629ffc741b51283db1b25cdc9b019d79",
+    "manifestSha256": "e447d4f6ec2a7d92ff346df48b2dd6cde4f37768eb54368258f09c2686f43fba",
+    "verifiedPaths": 58,
+    "modulePath": "/assets/delta-facade-3f2b59c1959ec53c.wasm.br",
+    "moduleWireSha256": "0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e",
+    "workerPath": "/assets/brokered-delta-worker-DorRyjQM.js"
+  },
+  "stagingVerification": {
+    "sha256": "76fbfb083ca3a5ca60d60b44519fca0e9c76f722636c0a910b3792d554672988",
+    "stagingCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+    "deploymentId": "dpl_6A3TBVPvvsxnt2dZRqKMFdV2sjZP"
+  },
+  "fixtureRevision": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+  "anonymousBrokerStatus": 401,
+  "authority": "mock_broker",
+  "exactReads": [
+    {
+      "version": 7,
+      "plan": "deltalake_core::delta_datafusion::table_provider::next::DeltaScan · snapshot v7",
+      "ipc": {
+        "sha256": "2073e059014c218f174984fb593d103bd8010c12338927192a932fa054a6291e",
+        "bytes": 712,
+        "rows": 2,
+        "fields": [
+          {
+            "name": "id",
+            "physical": "int64",
+            "logical": "long",
+            "nullable": true
+          },
+          {
+            "name": "value",
+            "physical": "string_view",
+            "logical": "string",
+            "nullable": true
+          }
+        ],
+        "rejectedControls": [
+          "id_as_text",
+          "renamed_id",
+          "field_order",
+          "required_id"
+        ]
+      },
+      "gridRowsMatched": 2
+    },
+    {
+      "version": 6,
+      "plan": "deltalake_core::delta_datafusion::table_provider::next::DeltaScan · snapshot v6",
+      "ipc": {
+        "sha256": "2a5ee489b5ea297931c49f439c95e385c01819126d6f1e497b7b4ffbe71c3de9",
+        "bytes": 712,
+        "rows": 1,
+        "fields": [
+          {
+            "name": "id",
+            "physical": "int64",
+            "logical": "long",
+            "nullable": true
+          },
+          {
+            "name": "value",
+            "physical": "string_view",
+            "logical": "string",
+            "nullable": true
+          }
+        ],
+        "rejectedControls": [
+          "id_as_text",
+          "renamed_id",
+          "field_order",
+          "required_id"
+        ]
+      },
+      "gridRowsMatched": 1
+    }
+  ],
+  "reconnect": {
+    "staleRows": 0
+  },
+  "module": {
+    "responses": [
+      {
+        "phase": "connect",
+        "status": 200,
+        "brotli": true,
+        "cdnCache": "HIT"
+      },
+      {
+        "phase": "approved",
+        "status": 200,
+        "brotli": true,
+        "cdnCache": "HIT"
+      },
+      {
+        "phase": "denied",
+        "status": 200,
+        "brotli": true,
+        "cdnCache": "HIT"
+      },
+      {
+        "phase": "recovery",
+        "status": 200,
+        "brotli": true,
+        "cdnCache": "HIT"
+      },
+      {
+        "phase": "before-connect",
+        "status": 200,
+        "brotli": true,
+        "cdnCache": "HIT"
+      },
+      {
+        "phase": "before",
+        "status": 200,
+        "brotli": true,
+        "cdnCache": "HIT"
+      }
+    ],
+    "workers": [
+      {
+        "phase": "connect",
+        "timing": {
+          "transferSize": 5200234,
+          "encodedBodySize": 5199934,
+          "decodedBodySize": 38772447,
+          "durationMs": 430.60000002384186,
+          "deliveryType": null
+        }
+      },
+      {
+        "phase": "approved",
+        "timing": {
+          "transferSize": 0,
+          "encodedBodySize": 5199934,
+          "decodedBodySize": 38772447,
+          "durationMs": 92.30000001192093,
+          "deliveryType": "cache"
+        }
+      },
+      {
+        "phase": "denied",
+        "timing": {
+          "transferSize": 0,
+          "encodedBodySize": 5199934,
+          "decodedBodySize": 38772447,
+          "durationMs": 91.79999995231628,
+          "deliveryType": "cache"
+        }
+      },
+      {
+        "phase": "recovery",
+        "timing": {
+          "transferSize": 0,
+          "encodedBodySize": 5199934,
+          "decodedBodySize": 38772447,
+          "durationMs": 91.19999998807907,
+          "deliveryType": "cache"
+        }
+      },
+      {
+        "phase": "before-connect",
+        "timing": {
+          "transferSize": 0,
+          "encodedBodySize": 5199934,
+          "decodedBodySize": 38772447,
+          "durationMs": 93.90000003576279,
+          "deliveryType": "cache"
+        }
+      },
+      {
+        "phase": "before",
+        "timing": {
+          "transferSize": 0,
+          "encodedBodySize": 5199934,
+          "decodedBodySize": 38772447,
+          "durationMs": 91.60000002384186,
+          "deliveryType": "cache"
+        }
+      }
+    ]
+  },
+  "compilationTiming": "unavailable: bindgen exposes no isolated compilation interval",
+  "renewalApproveDeny": {
+    "denialCase": "sequential renewal after typed grant expiry",
+    "browserResponseStatuses": {
+      "approved": {
+        "200": 2
+      },
+      "denied": {
+        "200": 1,
+        "403": 1
+      }
+    },
+    "approvedExactRetry": true,
+    "denied": {
+      "publishedRows": 0,
+      "ipcMessages": 0
+    },
+    "deniedHistoryFailures": 1,
+    "recoveryIpc": {
+      "sha256": "2c5aea2445de17e74969cafe87ab07b4cba846c1825fe61bd560b141fea4ff12",
+      "bytes": 456,
+      "rows": 1,
+      "fields": [
+        {
+          "name": "value",
+          "physical": "string_view",
+          "logical": "string",
+          "nullable": true
+        }
+      ],
+      "rejectedControls": []
+    }
+  },
+  "perLayerCosts": {
+    "connect": {
+      "broker": {
+        "requests": 6,
+        "requestBodyBytes": 88,
+        "responseBodyBytes": 39213
+      },
+      "storage": {
+        "requests": 7,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 41669
+      },
+      "cdn": null,
+      "correlationSha256": "b4dc68c6ee7945eae6cef3621760d72a16450905838952f81059ae341a3fa0ce",
+      "startedAtMs": 1797015118178,
+      "endedAtMs": 1797015121485
+    },
+    "approved": {
+      "broker": {
+        "requests": 18,
+        "requestBodyBytes": 342,
+        "responseBodyBytes": 41479
+      },
+      "storage": {
+        "requests": 17,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 43105
+      },
+      "cdn": null,
+      "correlationSha256": "c17391ffe9c5fd6a22b1f4c520a6d3a0b779ab36350f64ec7288bc1686d2f726",
+      "startedAtMs": 1797015124036,
+      "endedAtMs": 1797015138316
+    },
+    "denied": {
+      "broker": {
+        "requests": 10,
+        "requestBodyBytes": 247,
+        "responseBodyBytes": 39420
+      },
+      "storage": {
+        "requests": 9,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 41677
+      },
+      "cdn": null,
+      "correlationSha256": "e8b8785694fdb8a20e8df95375b54449591e50360f7e3938fc992903ca5e67a8",
+      "startedAtMs": 1797015141184,
+      "endedAtMs": 1797015150115
+    },
+    "recovery": {
+      "broker": {
+        "requests": 11,
+        "requestBodyBytes": 183,
+        "responseBodyBytes": 40088
+      },
+      "storage": {
+        "requests": 12,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 42387
+      },
+      "cdn": null,
+      "correlationSha256": "56e0e46417f3a2be0be7c01436399fcacdb88bca394fba12606f8d70d21c23fd",
+      "startedAtMs": 1797015151533,
+      "endedAtMs": 1797015153606
+    },
+    "before-connect": {
+      "broker": {
+        "requests": 5,
+        "requestBodyBytes": 88,
+        "responseBodyBytes": 38681
+      },
+      "storage": {
+        "requests": 6,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 41137
+      },
+      "cdn": null,
+      "correlationSha256": "9e1a58c7909f7f2e15753f64ccd4b4e7b637c87b41bb8320a0c525a2f803f7e0",
+      "startedAtMs": 1797015154853,
+      "endedAtMs": 1797015156519
+    },
+    "before": {
+      "broker": {
+        "requests": 10,
+        "requestBodyBytes": 183,
+        "responseBodyBytes": 39556
+      },
+      "storage": {
+        "requests": 11,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 41855
+      },
+      "cdn": null,
+      "correlationSha256": "2d2b90497829544b516a5071cbd2972e83f4902f80ae0ef32ce29506ce9e1405",
+      "startedAtMs": 1797015157794,
+      "endedAtMs": 1797015159849
+    }
+  }
+}

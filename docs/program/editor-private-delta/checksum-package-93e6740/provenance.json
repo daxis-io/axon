@@ -1,0 +1,36 @@
+{
+  "packageQualification": {
+    "axonEvidenceHead": "579301dcac86a29ae3233ba90b5ff5002b4f73af",
+    "runId": 48846212903,
+    "artifactId": 16556843376,
+    "artifactZipSha256": "8340924ebaab13e7e5570cf0439f0305f5a8398728f92e73ff6e069e17d2c347",
+    "kernelCommit": "830cf001f807d5a9fc6a687061efc0319e7ab899",
+    "coreCommit": "fb524abf2c71227186560ea022fff78cc297c618",
+    "packageTarGzSha256": "ed430d7c2647da27f72f37eaa32f7d37dc04a001d0553c2fe7f353ee3d6f9835",
+    "glueSha256": "7e31a4608d7b8f934e39937a16c167c711986ea6c2eb099f1a09f20d2a74540f",
+    "wireSha256": "0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e",
+    "decodedSha256": "3f2b59c1959ec53c6e4cf83fd6c76f95e61fbf86e6125696f14c4c691f261019"
+  },
+  "editorBuild": {
+    "commit": "93e6740f629ffc741b51283db1b25cdc9b019d79",
+    "tree": "3282f7cd7c3135affefa47fe5f9bdeb4d2258b2b",
+    "gitArchiveSha256": "6ea58dd4c1b586759ce6992a0c69b7e83cbe6351e8943a6cc78e9f106a4b50ec",
+    "runId": 48851089074,
+    "runAttempt": 1,
+    "jobId": 150216408290,
+    "artifactId": 16557508256,
+    "zipBytes": 12092567,
+    "zipSha256": "86df9069e255bf0826944dc99a39189653d934b789873491612d85e014da8256",
+    "manifestSha256": "e447d4f6ec2a7d92ff346df48b2dd6cde4f37768eb54368258f09c2686f43fba",
+    "files": 56
+  },
+  "hosted": {
+    "runnerCommit": "3d4fb85afaef27eb3c6a7662649eeab826f72218",
+    "reviewedBrokerCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+    "fixtureRevision": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+    "preview": "https://axon-private-editor-staging-omcqunmj0-daxis-tech.vercel.app",
+    "deploymentId": "dpl_6A3TBVPvvsxnt2dZRqKMFdV2sjZP",
+    "verificationSha256": "76fbfb083ca3a5ca60d60b44519fca0e9c76f722636c0a910b3792d554672988",
+    "priorPreviewCount": 5
+  }
+}

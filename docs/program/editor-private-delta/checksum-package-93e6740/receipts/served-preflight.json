@@ -1,0 +1,9 @@
+{
+  "deploymentId": "dpl_6A3TBVPvvsxnt2dZRqKMFdV2sjZP",
+  "sourceCommit": "93e6740f629ffc741b51283db1b25cdc9b019d79",
+  "manifestSha256": "e447d4f6ec2a7d92ff346df48b2dd6cde4f37768eb54368258f09c2686f43fba",
+  "verifiedPaths": 58,
+  "modulePath": "/assets/delta-facade-3f2b59c1959ec53c.wasm.br",
+  "moduleWireSha256": "0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e",
+  "workerPath": "/assets/brokered-delta-worker-DorRyjQM.js"
+}

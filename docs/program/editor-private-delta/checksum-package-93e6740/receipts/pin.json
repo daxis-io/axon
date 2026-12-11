@@ -1,0 +1,17 @@
+{
+  "artifactId": 16557508256,
+  "artifactZipSha256": "86df9069e255bf0826944dc99a39189653d934b789873491612d85e014da8256",
+  "brokerCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+  "browserReceipts": {
+    "chromium": "7bc8fdbf347eceef422a7d603d90ab4aedb883f119c5cc704c5dd056c1eb2d0d",
+    "firefox": "c6cb3d7788a6d2b35ac334fd27c97aa08a58eb30f88079e8b48fd74251be3b82",
+    "webkit": "3f06d11f31c1d8f1c121593b61991f8f415a6e7bbeaf0e0fd5b661cba8f9bb79"
+  },
+  "buildSource": "93e6740f629ffc741b51283db1b25cdc9b019d79",
+  "checkerSha256": "ae3c6fc1703530cce197fe29a6e2076498d0e4dcedc6a90c540d158d5ec2690b",
+  "deploymentId": "dpl_6A3TBVPvvsxnt2dZRqKMFdV2sjZP",
+  "manifestSha256": "e447d4f6ec2a7d92ff346df48b2dd6cde4f37768eb54368258f09c2686f43fba",
+  "origin": "https://axon-private-editor-staging-omcqunmj0-daxis-tech.vercel.app",
+  "runnerCommit": "3d4fb85afaef27eb3c6a7662649eeab826f72218",
+  "verificationSha256": "76fbfb083ca3a5ca60d60b44519fca0e9c76f722636c0a910b3792d554672988"
+}
