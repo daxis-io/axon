@@ -264,13 +264,13 @@ fn table_store(
         .uris()
         .find_map(bucket_of)
         .ok_or("the catalog names no s3:// or r2:// table")?;
-    let builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
     Ok(Arc::new(
-        with_table_endpoint(builder, tables_s3_endpoint).build()?,
+        table_s3_builder(bucket, tables_s3_endpoint).build()?,
     ))
 }
 
-fn with_table_endpoint(builder: AmazonS3Builder, endpoint: Option<&str>) -> AmazonS3Builder {
+fn table_s3_builder(bucket: String, endpoint: Option<&str>) -> AmazonS3Builder {
+    let builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
     match endpoint {
         // object_store prefers the service-specific slot over the generic endpoint.
         Some(endpoint) => builder
@@ -1009,30 +1009,48 @@ mod tests {
 
     #[test]
     fn explicit_table_endpoint_controls_both_builder_slots() {
-        let generic = "https://generic.invalid";
-        let s3_specific = "https://s3-specific.invalid";
-        let explicit = "https://explicit.invalid";
-        let configured = || {
-            AmazonS3Builder::new()
-                .with_config(AmazonS3ConfigKey::Endpoint, generic)
-                .with_config(AmazonS3ConfigKey::S3Endpoint, s3_specific)
-        };
-        for (endpoint, expected_generic, expected_s3) in [
-            (Some(explicit), explicit, explicit),
-            (None, generic, s3_specific),
-        ] {
-            let builder = with_table_endpoint(configured(), endpoint);
+        const CHILD: &str = "AXON_DIST_BENCH_ENDPOINT_TEST_CHILD";
+        const GENERIC: &str = "https://generic.invalid";
+        const S3_SPECIFIC: &str = "https://s3-specific.invalid";
+        const EXPLICIT: &str = "https://explicit.invalid";
+        if std::env::var_os(CHILD).is_some() {
+            let ambient = table_s3_builder("fixtures".into(), None);
             assert_eq!(
-                builder
-                    .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
-                    .as_deref(),
-                Some(expected_s3)
-            );
-            assert_eq!(
-                builder
+                ambient
                     .get_config_value(&AmazonS3ConfigKey::Endpoint)
                     .as_deref(),
-                Some(expected_generic)
+                Some(GENERIC)
+            );
+            assert_eq!(
+                ambient
+                    .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+                    .as_deref(),
+                Some(S3_SPECIFIC)
+            );
+            let explicit = table_s3_builder("fixtures".into(), Some(EXPLICIT));
+            for key in [AmazonS3ConfigKey::Endpoint, AmazonS3ConfigKey::S3Endpoint] {
+                assert_eq!(explicit.get_config_value(&key).as_deref(), Some(EXPLICIT));
+            }
+            // The parent checks this so an empty test filter cannot pass.
+            println!("{CHILD}");
+            return;
+        }
+        for alias in ["AWS_ENDPOINT", "AWS_ENDPOINT_URL"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::explicit_table_endpoint_controls_both_builder_slots",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, "1")
+                .env(alias, GENERIC)
+                .env("AWS_ENDPOINT_URL_S3", S3_SPECIFIC)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success() && String::from_utf8_lossy(&output.stdout).contains(CHILD),
+                "{alias}: {output:?}"
             );
         }
     }

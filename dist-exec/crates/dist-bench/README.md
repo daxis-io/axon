@@ -33,12 +33,13 @@ Both paths verify the exact object set under the selected tables and stream-chec
 size and SHA-256 (Delta log, Parquet, and deletion vectors) before opening the named snapshot.
 The front-door client checks the snapshot versions in both the preflight and the query
 response. For Cloudflare, both requests also assert the verified tier root. On the existing
-authenticated routes, the Worker compares it to the native executor's configured
-`TABLE_URI_PREFIX` and the running coordinator compares it to the exact `fact` and `dim`
-aliases in its own catalog. The client sends no batch unless the estimate confirms both
-checks and its pinned versions. The assertion never selects a read location. Set the same
-tier in the front-door and scan Worker configs. The coordinator's planned file URLs stay
-under that tier, and both executor readers resolve those URLs, with no bucket-root fallback.
+authenticated routes, the front-door Worker compares it to its `TABLE_URI_PREFIX` setting for
+native container startup. The running coordinator checks the exact `fact` and `dim` aliases in
+its own catalog. The client sends a batch only after the estimate confirms both checks and
+its pinned versions. The catalog selects read locations. Set the same tier in the front-door
+and scan Worker configs. The coordinator resolves planned file URLs under the catalog table
+roots. Each executor validates those URLs against its own configured prefix before range
+reads, retaining the tier in the object key.
 Use immutable fixture prefixes. This does not attest to provider-side bucket bindings,
 artifact identity, executor warm state, or objects rewritten after verification.
 The inventory is scoped to the generated fact and dim
