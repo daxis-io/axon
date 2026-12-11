@@ -7,6 +7,8 @@ on:
       - .github/workflows/kernel-checksum-browser-qualification.yml
       - .github/qualification/kernel-checksum/*.py
       - .github/qualification/kernel-checksum/run.sh
+      - .github/qualification/kernel-checksum/fixtures.tar.gz
+      - .github/qualification/kernel-checksum/fixtures.sha256
   workflow_dispatch:
 
 permissions:

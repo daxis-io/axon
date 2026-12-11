@@ -52,6 +52,19 @@ def package(root, reference):
                 budget_bytes=BUDGET)
 
 
+def recorded_package(root):
+    receipt = json.loads((root / "qualification.json").read_text())
+    result = receipt["gates"]["package"]
+    require(receipt["reference_only"] is False and result["status"] == "passed",
+            "expected hosted candidate package receipt")
+    pin = result["result"]
+    require(all(re.fullmatch(r"[a-f0-9]{64}", pin[key]) for key in ("sha256", "glue", "br_sha256")),
+            "invalid recorded package digest")
+    require(0 < pin["br_bytes"] <= BUDGET and pin["budget_bytes"] == BUDGET and pin["raw_bytes"] > 0,
+            "invalid recorded package size")
+    return pin
+
+
 def index(file):
     rows = {}
     for r in map(json.loads, file.read_text().splitlines()):
@@ -139,9 +152,9 @@ def dat(directory, baseline, pin, reference, check, deltas):
     return scores
 
 
-def corpus(root, baseline, pin, check, deltas, reference=False):
-    # Archived reference rows predate the worker digest field.
-    check.check_corpus(root, pin, "e27767fa" if reference else "f3c45829")
+def corpus(root, baseline, pin, check, deltas, archived=False):
+    # Only the old wire receipts lack the digest. Live runs always use the #171 final worker.
+    check.check_corpus(root, pin, "e27767fa" if archived else "f3c45829")
     old, actual = (index(d / "cases.jsonl") for d in (baseline, root))
     same_coverage(actual, old, 162, "Corpus")
     for (browser, case), row in actual.items():
@@ -180,7 +193,13 @@ def main():
     parser.add_argument("work", type=Path)
     parser.add_argument("evidence", type=Path)
     parser.add_argument("--reference", action="store_true")
+    parser.add_argument("--archived-corpus", action="store_true")
+    parser.add_argument("--receipts-only", action="store_true", help="recheck retained candidate receipts and Arrow files")
     args = parser.parse_args()
+    if args.archived_corpus and not args.reference:
+        parser.error("archived corpus is reference-only")
+    if args.receipts_only and args.reference:
+        parser.error("receipt replay is candidate-only")
     root, evidence = args.work.resolve(), args.evidence.resolve()
     sys.path.insert(0, str(root / "worker/poc/roeap-browser/size"))
     import check
@@ -188,29 +207,37 @@ def main():
     baseline = root / "baseline"
     report, deltas = {"reference_only": args.reference, "gates": {}}, []
 
-    def gate(name, verify):
+    def gate(name, verify, status="passed"):
         try:
             result = verify()
         except (ValueError, KeyError, TypeError, OSError, subprocess.CalledProcessError) as exc:
             report["gates"][name] = {"status": "failed", "detail": str(exc)}
             print(f"{name}: FAILED: {exc}", file=sys.stderr)
             return None
-        report["gates"][name] = {"status": "passed", "result": result}
-        print(f"{name}: passed")
+        report["gates"][name] = {"status": status, "result": result}
+        print(f"{name}: {status}")
         return result
 
-    pin = gate("package", lambda: package(evidence, args.reference))
+    if args.receipts_only:
+        pin = gate("package", lambda: recorded_package(evidence), status="recorded; package bytes unavailable")
+    else:
+        pin = gate("package", lambda: package(evidence, args.reference))
     if pin:
         gate("DAT", lambda: dat(evidence / "dat", baseline / "new-dat", pin, args.reference, check, deltas))
-        gate("corpus", lambda: corpus(evidence / "corpus", baseline / "corpus", pin, check, deltas, args.reference))
+        gate("corpus", lambda: corpus(evidence / "corpus", baseline / "corpus", pin, check, deltas, args.archived_corpus))
         gate("lifecycle-storage", lambda: recovery(evidence / "recovery.jsonl", baseline / "recovery.jsonl",
                                                  pin, check, deltas))
     else:
         report["gates"].update({name: {"status": "blocked by package"} for name in
                                 ("DAT", "corpus", "lifecycle-storage")})
-    (evidence / "qualification.json").write_text(json.dumps(report, indent=2) + "\n")
-    (evidence / "log-read-delta.json").write_text(json.dumps(deltas, indent=2) + "\n")
-    return any(gate["status"] != "passed" for gate in report["gates"].values())
+    if args.receipts_only:
+        (evidence / "replay-qualification.json").write_text(json.dumps(report, indent=2) + "\n")
+        (evidence / "replay-log-read-delta.json").write_text(json.dumps(deltas, indent=2) + "\n")
+    else:
+        (evidence / "qualification.json").write_text(json.dumps(report, indent=2) + "\n")
+        (evidence / "log-read-delta.json").write_text(json.dumps(deltas, indent=2) + "\n")
+    return not pin or any(result["status"] != "passed" for name, result in report["gates"].items()
+                          if name != "package")
 
 
 if __name__ == "__main__":

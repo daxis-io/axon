@@ -6,7 +6,9 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import fixtures
 import verify
 
 WORK = Path(sys.argv.pop(1)).resolve()
@@ -21,6 +23,19 @@ class QualificationControls(unittest.TestCase):
         cls.pin = verify.package(EVIDENCE, reference=True)
         cls.baseline = WORK / "baseline/new-dat"
         cls.records = verify.index(cls.baseline / "cases.jsonl")
+
+    def test_fixture_hash_is_checked_before_extraction(self):
+        with tempfile.TemporaryDirectory(dir=WORK) as temp:
+            damaged = Path(temp) / "fixtures.tar.gz"
+            damaged.write_bytes(fixtures.ARCHIVE.read_bytes() + b"tampered")
+            with patch.object(fixtures, "ARCHIVE", damaged):
+                with self.assertRaisesRegex(ValueError, "fixture snapshot SHA-256 mismatch"):
+                    fixtures.stage(Path(temp))
+            self.assertFalse((Path(temp) / ".proof").exists())
+
+    def test_receipt_replay_rejects_reference_package(self):
+        with self.assertRaisesRegex(ValueError, "expected hosted candidate"):
+            verify.recorded_package(EVIDENCE)
 
     def compare(self, records, reference):
         with tempfile.TemporaryDirectory(dir=WORK) as temp:

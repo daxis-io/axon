@@ -8,7 +8,7 @@ reference=80e37070d5ddecd011a083714bfcadd90b9dbc46
 reference_kernel=19267ad648d8b58f3afed256120d8c058a3ec8b3
 worker=f3c45829c5226b747fdc35c9144d3eb69a40a275
 size=2090d9980a70e237eb7ba2280d50dc891e2fa42d
-fixtures=8d52f15dfd303e1dec500afc5fd4d3cc29d414e2
+fixture_origin=8d52f15dfd303e1dec500afc5fd4d3cc29d414e2
 lock_hash=66cbc63e0aa77cced2aa4b64c0b369ed402ec6c31bc632d48d648086669973f3
 dat_hash=f063b2c9e30209d60cd406ae720017c62046f87b1edee34cf31b27278391b418
 poc=poc/roeap-browser
@@ -21,7 +21,7 @@ src=$work/reference/$poc
 mkdir "$out"
 
 stage() {
-    for rev in "$reference" "$worker" "$size" "$fixtures"; do
+    for rev in "$reference" "$worker" "$size"; do
         if [[ "$mode" == hosted ]] && ! git cat-file -e "$rev^{commit}"; then
             git fetch --depth 1 --no-tags "$ax" "$rev"
         fi
@@ -32,10 +32,11 @@ stage() {
         tar -x -C "$work/reference"
     git archive "$worker" "$poc"/{worker.js,qualify.py,qualification} apps/axon-web/public/fixtures/s3-perf |
         tar -x -C "$work/worker"
-    git archive "$fixtures" apps/axon-web/tests/fixtures | tar -x -C "$work/worker/.proof"
     git archive "$size" "$poc"/{size/check.py,evidence/kernel-semantic-browser.tar.gz} |
         tar -x -C "$work/worker"
     git show "$size:$poc/qualify.py" > "$work/worker/$poc/wire.py"
+    python3 -B "$here/fixtures.py" stage "$work/worker"
+    cp "$here/fixtures.sha256" "$out/"
     local receipts=$src/kernel-candidate/receipts.tar.gz
     tar -xzf "$receipts" -C "$work/baseline" new-dat corpus recovery.jsonl consumer/Cargo.lock
     printf '%s  %s\n' "$lock_hash" "$work/baseline/consumer/Cargo.lock" | shasum -a 256 -c -
@@ -129,7 +130,7 @@ if [[ "$mode" == archive ]]; then
     reference_package
     cp -R "$work/baseline/new-dat" "$out/dat"
     cp -R "$work/baseline/corpus" "$work/baseline/recovery.jsonl" "$out/"
-    python3 -B "$here/verify.py" "$work" "$out" --reference
+    python3 -B "$here/verify.py" "$work" "$out" --reference --archived-corpus
     exit
 fi
 
@@ -139,7 +140,7 @@ set -x
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 printf 'axon=%s\nreference_axon=%s\nreference_kernel=%s\nkernel=%s\ncore=%s\nworker=%s\nwire=%s\nfixtures=%s\nrun=%s/%s\nimage=%s %s\n' \
     "$(git rev-parse HEAD)" "$reference" "$reference_kernel" "${kernel_rev:-not-built}" "$core_rev" \
-    "$worker" "$size" "$fixtures" \
+    "$worker" "$size" "$fixture_origin" \
     "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "${ImageOS:-unknown}" "${ImageVersion:-unknown}" > "$out/source.txt"
 uname -a
 df -h "$work"
@@ -195,7 +196,7 @@ if [[ -n "$kernel_rev" ]]; then
             cargo +1.91.1 test --locked -p delta_kernel --features arrow-58 --lib log_segment::crc_tests -j 2 \
             2>&1 | tee "$out/native.log"
     ) || native=$?
-    if [[ "$native" == 0 ]] && ! grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$out/native.log"; then
+    if [[ "$native" == 0 ]] && ! grep -Eq '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$out/native.log"; then
         native=1
     fi
 else
