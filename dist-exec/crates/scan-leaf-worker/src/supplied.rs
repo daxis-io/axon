@@ -19,6 +19,7 @@ use axon_scan_leaf::{Bytes, SuppliedLimits, SuppliedObject};
 use axon_scan_task::ScanTaskV1;
 use base64::Engine as _;
 use serde::Deserialize;
+use std::borrow::Cow;
 
 use crate::pure::Rejection;
 
@@ -71,32 +72,89 @@ pub fn caps(remaining_ms: u64, per_scan_buffer_bytes: u64) -> axon_scan_leaf::Li
     }
 }
 
+/// The largest task metadata (the `task` object's JSON bytes) a request may carry. Real task
+/// schemas, file lists and aggregates are far below this. The bound applies before any typed or
+/// untyped task value is built.
+pub const MAX_TASK_METADATA_BYTES: usize = 256 * 1024;
+/// The longest accepted table-relative object path, in bytes.
+pub const MAX_OBJECT_PATH_BYTES: usize = 1024;
+/// The most objects one envelope may carry. Equals the leaf's `MAX_SUPPLIED_FILES`.
+const MAX_OBJECTS: usize = axon_scan_leaf::MAX_SUPPLIED_FILES;
+/// The serde error text for an object list over [`MAX_OBJECTS`], raised during parsing.
+const OBJECT_LIMIT_MARKER: &str = "supplied_object_limit_exceeded";
+
+/// The envelope, borrowing from the request body. The task stays raw JSON until its byte length
+/// has passed [`MAX_TASK_METADATA_BYTES`]. Object strings are borrowed unless they contain escapes.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Envelope {
-    task: serde_json::Value,
-    snapshot: SnapshotWire,
-    objects: Vec<ObjectWire>,
+struct Envelope<'a> {
+    #[serde(borrow)]
+    task: &'a serde_json::value::RawValue,
+    #[serde(borrow)]
+    snapshot: SnapshotWire<'a>,
+    #[serde(borrow)]
+    objects: Objects<'a>,
 }
 
 /// The accepted managed snapshot the adapter read, by its exact key.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SnapshotWire {
-    catalog_id: String,
-    table_id: String,
-    snapshot_id: String,
+struct SnapshotWire<'a> {
+    #[serde(borrow)]
+    catalog_id: Cow<'a, str>,
+    #[serde(borrow)]
+    table_id: Cow<'a, str>,
+    #[serde(borrow)]
+    snapshot_id: Cow<'a, str>,
     delta_version: u64,
 }
 
 /// One data object, in Arco's bundle shape.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ObjectWire {
-    path: String,
+struct ObjectWire<'a> {
+    #[serde(borrow)]
+    path: Cow<'a, str>,
     byte_size: u64,
-    sha256: String,
-    data_base64: String,
+    #[serde(borrow)]
+    sha256: Cow<'a, str>,
+    #[serde(borrow)]
+    data_base64: Cow<'a, str>,
+}
+
+/// The object list. It keeps at most [`MAX_OBJECTS`] entries. The next entry, if any, is skipped
+/// without being built, and the list is refused.
+struct Objects<'a>(Vec<ObjectWire<'a>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for Objects<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectList<'a>(std::marker::PhantomData<&'a ()>);
+        impl<'de: 'a, 'a> serde::de::Visitor<'de> for ObjectList<'a> {
+            type Value = Vec<ObjectWire<'a>>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a list of objects")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while out.len() < MAX_OBJECTS {
+                    match seq.next_element::<ObjectWire<'a>>()? {
+                        Some(object) => out.push(object),
+                        None => return Ok(out),
+                    }
+                }
+                if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                    return Err(serde::de::Error::custom(OBJECT_LIMIT_MARKER));
+                }
+                Ok(out)
+            }
+        }
+        deserializer
+            .deserialize_seq(ObjectList(std::marker::PhantomData))
+            .map(Objects)
+    }
 }
 
 /// A parsed envelope: the task and its decoded objects, ready for the leaf's one validation.
@@ -109,20 +167,50 @@ fn refuse(status: u16, code: &'static str) -> Rejection {
     Rejection::new(status, code)
 }
 
+/// Maps an envelope parse error. The object-count refusal is raised by [`Objects`] and carries
+/// its own marker. Every other shape error is an invalid envelope.
+fn envelope_error(error: &serde_json::Error) -> Rejection {
+    if error.to_string().contains(OBJECT_LIMIT_MARKER) {
+        refuse(413, "supplied_limit_exceeded")
+    } else {
+        refuse(400, "invalid_supplied_envelope")
+    }
+}
+
 /// Parses one request body. Refusals here happen before admission. Nothing is decoded until the
 /// declared sizes of every object have passed the budget.
+///
+/// Order, so that a hostile body never builds an unbounded value:
+/// 1. Envelope shape. Unknown keys are refused by name without their values being built. The
+///    object list is counted as it is read.
+/// 2. Task metadata byte length. Then the version probe, then the typed task. No untyped tree.
+/// 3. Snapshot key, then the object count, declared sizes and base64 lengths.
+/// 4. Decode of each object's payload.
 pub fn parse(body: &[u8], limits: SuppliedLimits) -> Result<Parsed, Rejection> {
     let Envelope {
         task,
         snapshot,
         objects,
-    } = serde_json::from_slice(body).map_err(|_| refuse(400, "invalid_supplied_envelope"))?;
+    } = serde_json::from_slice(body).map_err(|e| envelope_error(&e))?;
+    let objects = objects.0;
 
-    if task.get("contract_version").and_then(|v| v.as_u64()) != Some(1) {
+    let raw = task.get();
+    if raw.len() > MAX_TASK_METADATA_BYTES {
+        return Err(refuse(413, "task_metadata_too_large"));
+    }
+    #[derive(Deserialize)]
+    struct Probe {
+        contract_version: Option<u64>,
+    }
+    let probe: Probe = serde_json::from_str(raw).map_err(|_| refuse(400, "invalid_task_json"))?;
+    if probe.contract_version != Some(1) {
         return Err(refuse(400, "unsupported_contract_version"));
     }
     let task: ScanTaskV1 =
-        serde_json::from_value(task).map_err(|_| refuse(400, "invalid_task_json"))?;
+        serde_json::from_str(raw).map_err(|_| refuse(400, "invalid_task_json"))?;
+    if task.files.len() > limits.max_files {
+        return Err(refuse(413, "supplied_limit_exceeded"));
+    }
 
     if !is_id(&snapshot.catalog_id)
         || !is_id(&snapshot.table_id)
@@ -146,6 +234,9 @@ pub fn parse(body: &[u8], limits: SuppliedLimits) -> Result<Parsed, Rejection> {
         if object.data_base64.len() as u64 != base64_len(object.byte_size) {
             return Err(refuse(422, "supplied_binding_mismatch"));
         }
+        if object.path.len() > MAX_OBJECT_PATH_BYTES {
+            return Err(refuse(400, "invalid_supplied_envelope"));
+        }
     }
 
     let mut decoded = Vec::with_capacity(objects.len());
@@ -153,10 +244,10 @@ pub fn parse(body: &[u8], limits: SuppliedLimits) -> Result<Parsed, Rejection> {
         let sha256 =
             parse_digest(&object.sha256).ok_or_else(|| refuse(400, "invalid_supplied_envelope"))?;
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&object.data_base64)
+            .decode(object.data_base64.as_bytes())
             .map_err(|_| refuse(422, "supplied_binding_mismatch"))?;
         decoded.push(SuppliedObject {
-            path: object.path,
+            path: object.path.into_owned(),
             size: object.byte_size,
             sha256,
             bytes: Bytes::from(bytes),
@@ -392,6 +483,89 @@ mod tests {
         assert_eq!(base64_len(1), 4);
         assert_eq!(base64_len(3), 4);
         assert_eq!(base64_len(4), 8);
+    }
+
+    #[test]
+    fn oversized_task_metadata_is_refused_before_any_typed_parse() {
+        let mut t = task();
+        t["physical_schema"] = json!({"pad": "x".repeat(MAX_TASK_METADATA_BYTES)});
+        assert_refused(
+            &envelope(t, snapshot(4), vec![good_object()]),
+            413,
+            "task_metadata_too_large",
+        );
+    }
+
+    #[test]
+    fn malformed_task_metadata_within_the_byte_cap_is_an_invalid_task() {
+        let mut t = task();
+        t["files"] = json!({});
+        assert_refused(
+            &envelope(t, snapshot(4), vec![good_object()]),
+            400,
+            "invalid_task_json",
+        );
+    }
+
+    #[test]
+    fn deep_nesting_in_task_metadata_is_refused_by_the_parser_depth_bound() {
+        let mut t = task();
+        let mut deep = json!(1);
+        for _ in 0..200 {
+            deep = json!([deep]);
+        }
+        t["physical_schema"] = deep;
+        assert_refused(
+            &envelope(t, snapshot(4), vec![good_object()]),
+            400,
+            "invalid_task_json",
+        );
+    }
+
+    #[test]
+    fn an_object_list_over_the_count_bound_is_refused_during_parsing() {
+        let objects: Vec<Value> = (0..MAX_OBJECTS + 1).map(|_| good_object()).collect();
+        assert_refused(
+            &envelope(task(), snapshot(4), objects),
+            413,
+            "supplied_limit_exceeded",
+        );
+        let at_limit: Vec<Value> = (0..MAX_OBJECTS).map(|_| good_object()).collect();
+        assert!(parse(
+            envelope(task(), snapshot(4), at_limit).as_bytes(),
+            SuppliedLimits {
+                max_files: MAX_OBJECTS,
+                max_total_bytes: 1 << 20,
+            },
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn an_unknown_top_level_key_with_nested_content_is_refused_by_name() {
+        let mut nested = json!(0);
+        for _ in 0..100 {
+            nested = json!([nested]);
+        }
+        let with_padding = json!({
+            "task": task(),
+            "snapshot": snapshot(4),
+            "objects": [good_object()],
+            "padding": nested,
+        })
+        .to_string();
+        assert_refused(&with_padding, 400, "invalid_supplied_envelope");
+    }
+
+    #[test]
+    fn an_over_long_object_path_is_refused() {
+        let mut o = good_object();
+        o["path"] = json!("p".repeat(MAX_OBJECT_PATH_BYTES + 1));
+        assert_refused(
+            &envelope(task(), snapshot(4), vec![o]),
+            400,
+            "invalid_supplied_envelope",
+        );
     }
 
     #[test]

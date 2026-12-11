@@ -90,4 +90,10 @@ mutate('missing-snapshot', lambda d: d.pop('snapshot'))
 mutate('flow-bearer-field', lambda d: d.update(flow_bearer='not-a-real-token'))
 mutate('contract-v2', lambda d: d['task'].update(contract_version=2))
 mutate('declared-oversize', lambda d: d['objects'][0].update(byte_size=17 * 1024 * 1024, data_base64=''))
+# Hostile metadata inside the 12 MB wire cap (the parser's own bounds, not the body bound).
+mutate('oversized-task-metadata', lambda d: d['task'].update(
+    physical_schema={'pad': 'x' * (256 * 1024 + 1)}))
+mutate('malformed-task-metadata', lambda d: d['task'].update(files={}))
+mutate('oversized-object-list', lambda d: d.update(objects=[copy.deepcopy(d['objects'][0]) for _ in range(33)]))
+mutate('unknown-nested-key', lambda d: d.update(padding=json.loads('[' * 100 + ']' * 100)))
 print(f'wrote {len(list(out.glob("*.json")))} envelopes to {out}')

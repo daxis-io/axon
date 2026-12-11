@@ -222,6 +222,31 @@ after_chunked = metrics()
 assert after_chunked['admitted'] == 3, after_chunked
 print(f'chunked over-limit: 413 body_too_large; admitted={after_chunked["admitted"]}')
 
+# Hostile metadata inside the wire cap. Each is refused with its typed code, admission stays put,
+# and the next valid scan runs, which shows the permit was released.
+admitted_now = after_chunked['admitted']
+pre = after_chunked['refused_pre_admission']
+meta_refusals = [
+    ('oversized-task-metadata', 413, 'task_metadata_too_large'),
+    ('malformed-task-metadata', 400, 'invalid_task_json'),
+    ('oversized-object-list', 413, 'supplied_limit_exceeded'),
+    ('unknown-nested-key', 400, 'invalid_supplied_envelope'),
+]
+for name, want_status, want_code in meta_refusals:
+    status, body = call(name, 'POST', ROUTE, data=(proof / f'envelopes/{name}.json').read_text())
+    expect(name, status, body, want_status, want_code)
+    pre += 1
+    now = metrics()
+    assert now['admitted'] == admitted_now and now['refused_pre_admission'] == pre, (name, now)
+    print(f'{name}: {status} {want_code}; admitted={now["admitted"]}')
+status, body = call('next-valid-after-metadata', 'POST', ROUTE,
+                    data=(proof / 'envelopes/authorized.json').read_text())
+assert status == 200, (status, body[:300])
+admitted_now += 1
+now = metrics()
+assert now['admitted'] == admitted_now and now['refused_pre_admission'] == pre, now
+print(f'next valid scan after metadata refusals: 200; admitted={now["admitted"]}')
+
 # Denied and corrupt attempts. Each refusal must leave admitted unchanged.
 refusals = [
     ('missing-object', 422, 'supplied_binding_mismatch'),
@@ -235,18 +260,17 @@ refusals = [
     ('contract-v2', 400, 'unsupported_contract_version'),
     ('declared-oversize', 413, 'supplied_limit_exceeded'),
 ]
-pre = after_chunked['refused_pre_admission']
 for name, want_status, want_code in refusals:
     status, body = call(name, 'POST', ROUTE, data=(proof / f'envelopes/{name}.json').read_text())
     expect(name, status, body, want_status, want_code)
     pre += 1
     now = metrics()
-    assert now['admitted'] == 3, (name, now)
+    assert now['admitted'] == admitted_now, (name, now)
     assert now['refused_pre_admission'] == pre, (name, now)
     print(f'{name}: {status} {want_code}; admitted={now["admitted"]}')
 
 final = metrics()
-assert final['admitted'] == 3, final
+assert final['admitted'] == admitted_now, final
 assert final['refused_unauthorized'] == 3, final
 assert final['refused_busy'] == 1, final
 assert final['refused_pre_admission'] == pre, final
