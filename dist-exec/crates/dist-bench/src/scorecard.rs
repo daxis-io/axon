@@ -1,5 +1,4 @@
-//! The scorecard: per-run records, per-workload summaries (cold / warm percentiles at
-//! concurrency 1, percentiles at concurrency 8), the JSON document and the markdown table.
+//! The scorecard: per-attempt timings and per-workload phase distributions.
 use serde::Serialize;
 
 use crate::metrics::Snapshot;
@@ -10,14 +9,31 @@ pub struct RunRecord {
     pub workload: String,
     pub concurrency: u32,
     pub rep: u32,
-    /// The first execution of this workload since the stack started.
-    pub cold: bool,
+    pub phase: &'static str,
+    pub cache_state: &'static str,
+    pub sql_sha256: String,
+    pub query_sha256: String,
+    pub expected_digest: Option<crate::oracle::Digest>,
+    pub actual_digest: Option<crate::oracle::Digest>,
+    pub publication_seal: Option<axon_scan_task::v3::ObjectRefV3>,
+    pub durable_export_parity: &'static str,
     pub execution_id: String,
     pub status: u16,
     /// `identical`, `mismatch` or `failed: <why>`.
     pub oracle: String,
-    pub wall_ms: u64,
-    pub queued_ms: u64,
+    /// POST /v1/queries through response body, even for refusal or failure.
+    pub query_response_ms: u64,
+    pub estimate_ms: u64,
+    /// Batch estimate start through this attempt's published response. No value on failure.
+    pub estimate_through_publication_ms: Option<u64>,
+    /// Query endpoint only (includes server planning, admission and publication).
+    pub query_only_ms: Option<u64>,
+    pub verification_ms: Option<u64>,
+    pub verification_started_after_estimate_ms: Option<u64>,
+    pub estimate_through_verified_ms: Option<u64>,
+    /// The front door exposes arrival-to-slot time (including planning), not pure queue time.
+    pub arrival_to_slot_ms: Option<u64>,
+    pub server_error_code: Option<String>,
     pub result_rows: u64,
     pub retries: u64,
     pub http_resends: u64,
@@ -81,12 +97,7 @@ pub struct WorkloadSummary {
     pub succeeded: usize,
     pub failures: usize,
     pub all_identical: bool,
-    pub cold_ms: Option<u64>,
-    /// Concurrency 1, warm runs (every rep after the first).
-    pub warm: Percentiles,
-    /// Concurrency 8: every query of the batch.
-    pub concurrent: Percentiles,
-    pub concurrent_batch_wall_ms: Option<u64>,
+    pub phases: Vec<PhaseSummary>,
     /// Means per successful query at concurrency 1.
     pub table_bytes_read: u64,
     pub bytes_written: u64,
@@ -99,6 +110,16 @@ pub struct WorkloadSummary {
     pub spilled_bytes: u64,
     pub estimate_usd: f64,
     pub measured_usd_per_success: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PhaseSummary {
+    pub concurrency: u32,
+    pub phase: &'static str,
+    pub query_only: Percentiles,
+    pub estimate_through_publication: Percentiles,
+    pub verification: Percentiles,
+    pub arrival_to_slot: Percentiles,
 }
 
 pub fn summarize(
@@ -126,15 +147,34 @@ pub fn summarize(
         succeeded: ok.len(),
         failures: runs.len() - ok.len(),
         all_identical: !runs.is_empty() && ok.len() == runs.len(),
-        cold_ms: c1.iter().find(|r| r.cold).map(|r| r.wall_ms),
-        warm: percentiles(c1.iter().filter(|r| !r.cold).map(|r| r.wall_ms).collect()),
-        concurrent: percentiles(
-            ok.iter()
-                .filter(|r| r.concurrency > 1)
-                .map(|r| r.wall_ms)
-                .collect(),
-        ),
-        concurrent_batch_wall_ms: None,
+        phases: [1, 8]
+            .into_iter()
+            .flat_map(|concurrency| {
+                ["cold_requested", "warm_requested"]
+                    .into_iter()
+                    .map(move |phase| (concurrency, phase))
+            })
+            .filter_map(|(concurrency, phase)| {
+                let samples: Vec<_> = runs
+                    .iter()
+                    .filter(|r| r.concurrency == concurrency && r.phase == phase)
+                    .collect();
+                if samples.is_empty() {
+                    return None;
+                }
+                let dist = |f: fn(&RunRecord) -> Option<u64>| {
+                    percentiles(samples.iter().filter_map(|r| f(r)).collect())
+                };
+                Some(PhaseSummary {
+                    concurrency,
+                    phase,
+                    query_only: dist(|r| r.query_only_ms),
+                    estimate_through_publication: dist(|r| r.estimate_through_publication_ms),
+                    verification: dist(|r| r.verification_ms),
+                    arrival_to_slot: dist(|r| r.arrival_to_slot_ms),
+                })
+            })
+            .collect(),
         table_bytes_read: mean(&|r| r.usage.total().table_bytes_read),
         bytes_written: mean(&|r| r.usage.total().bytes_written),
         get_ops: mean(&|r| r.usage.total().get),
@@ -174,19 +214,36 @@ fn usd(v: f64) -> String {
 /// The human-readable table.
 pub fn markdown(label: &str, summaries: &[WorkloadSummary]) -> String {
     let mut out = format!(
-        "**{label}** — wall times in ms; c=1: cold = first run, warm = nearest-rank percentiles of \
-         the later runs; c=8: every query of one batch of 8. Bytes and operations are means per \
-         successful c=1 query (all components). USD from `crates/front-door/config/pricing.json` \
-         (editable inputs).\n\n"
+        "**{label}** — cold/warm are requested phases, not measured cache states. Times are nearest-rank p50/p95/p99 in ms.\n\n"
     );
+    out.push_str("| Workload | c | Phase | Query only | Estimate through publication | Verification | Arrival to slot |\n|---|---:|---|---|---|---|---|\n");
+    let latency = |p: &Percentiles| {
+        if p.n == 0 {
+            "—".into()
+        } else {
+            format!("{} / {} / {} (n={})", p.p50_ms, p.p95_ms, p.p99_ms, p.n)
+        }
+    };
+    for s in summaries {
+        for p in &s.phases {
+            out.push_str(&format!(
+                "| {} | {} | {} | {} | {} | {} | {} |\n",
+                s.id,
+                p.concurrency,
+                p.phase,
+                latency(&p.query_only),
+                latency(&p.estimate_through_publication),
+                latency(&p.verification),
+                latency(&p.arrival_to_slot)
+            ));
+        }
+    }
     out.push_str(
-        "| Workload | Rows | Oracle | Cold | Warm p50 / p95 / p99 | c=8 p50 / p95 / p99 | Read MB | \
-         Written MB | GET / PUT / LIST | Retries / failures | Peak acct MB | Pool MB | Spill MB | \
-         Est. $ | Measured $ |\n|---|---:|---|---:|---|---|---:|---:|---|---|---:|---:|---:|---:|---:|\n",
+        "\n| Workload | Rows | Oracle | Read MB | Written MB | GET / PUT / LIST | Retries / failures | Peak acct MB | Pool MB | Spill MB | Est. $ | Priced $ |\n|---|---:|---|---:|---:|---|---|---:|---:|---:|---:|---:|\n",
     );
     for s in summaries {
         out.push_str(&format!(
-            "| {} {} | {} | {} | {} | {} / {} / {} | {} / {} / {} | {} | {} | {} / {} / {} | {} / {} | {} | {} | {} | {} | {} |\n",
+            "| {} {} | {} | {} | {} | {} | {} / {} / {} | {} / {} | {} | {} | {} | {} | {} |\n",
             s.id,
             s.name,
             s.oracle_rows,
@@ -195,13 +252,6 @@ pub fn markdown(label: &str, summaries: &[WorkloadSummary]) -> String {
             } else {
                 format!("**FAIL** ({}/{})", s.succeeded, s.runs)
             },
-            s.cold_ms.map_or("-".into(), |v| v.to_string()),
-            s.warm.p50_ms,
-            s.warm.p95_ms,
-            s.warm.p99_ms,
-            s.concurrent.p50_ms,
-            s.concurrent.p95_ms,
-            s.concurrent.p99_ms,
             mb(s.table_bytes_read),
             mb(s.bytes_written),
             s.get_ops,
@@ -238,12 +288,26 @@ mod tests {
             workload: "W1".into(),
             concurrency: 1,
             rep: 0,
-            cold: true,
+            phase: "cold_requested",
+            cache_state: "unverified",
+            sql_sha256: String::new(),
+            query_sha256: String::new(),
+            expected_digest: None,
+            actual_digest: None,
+            publication_seal: None,
+            durable_export_parity: "not_measured",
             execution_id: "x".into(),
             status: 200,
             oracle: "identical".into(),
-            wall_ms: 10,
-            queued_ms: 0,
+            query_response_ms: 10,
+            estimate_ms: 2,
+            estimate_through_publication_ms: Some(12),
+            query_only_ms: Some(10),
+            verification_ms: Some(4),
+            verification_started_after_estimate_ms: Some(20),
+            estimate_through_verified_ms: Some(24),
+            arrival_to_slot_ms: None,
+            server_error_code: None,
             result_rows: 3,
             retries: 0,
             http_resends: 0,
@@ -264,7 +328,7 @@ mod tests {
         let mut bad = ok.clone();
         bad.oracle = "mismatch".into();
         let good = summarize("W1", "n", "sql", 3, std::slice::from_ref(&ok));
-        assert!(good.all_identical && good.cold_ms == Some(10));
+        assert!(good.all_identical && good.phases[0].query_only.p99_ms == 10);
         let failed = summarize("W1", "n", "sql", 3, &[ok, bad]);
         assert_eq!(failed.failures, 1);
         assert!(markdown("LOCAL/DRY-RUN", &[good, failed]).contains("**FAIL** (1/2)"));

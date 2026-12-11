@@ -199,13 +199,96 @@ impl Snapshot {
     }
 }
 
+#[derive(Debug, Serialize)]
+pub struct Observation {
+    #[serde(skip)]
+    usage: Result<Sample, String>,
+    admission: serde_json::Value,
+}
+
+fn admission(kind: Kind, doc: &serde_json::Value) -> serde_json::Value {
+    let fields: &[&str] = match kind {
+        Kind::FrontDoor => &[
+            "admitted",
+            "admitted_after_queueing",
+            "refused_busy",
+            "running",
+            "queued",
+            "max_running",
+            "max_queued",
+            "submitted",
+            "published",
+            "started",
+        ],
+        Kind::Native => &["admitted", "admitted_after_queueing", "refused_busy"],
+        Kind::Worker => &[],
+    };
+    let counters: serde_json::Map<_, _> = fields
+        .iter()
+        .filter_map(|key| doc[*key].as_u64().map(|v| (key.to_string(), v.into())))
+        .collect();
+    if counters.is_empty() {
+        serde_json::Value::Null
+    } else {
+        counters.into()
+    }
+}
+
+pub fn usage_delta(
+    sources: &[Source],
+    before: &[Observation],
+    after: &[Observation],
+) -> Result<Snapshot, Error> {
+    let counters = |sample: &[Observation]| {
+        sample
+            .iter()
+            .map(|v| v.usage.clone())
+            .collect::<Result<Vec<_>, _>>()
+    };
+    Snapshot::delta(sources, &counters(before)?, &counters(after)?)
+}
+
+pub fn admission_evidence(
+    sources: &[Source],
+    before: Option<&[Observation]>,
+    after: Option<&[Observation]>,
+) -> serde_json::Value {
+    let samples: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, src)| {
+            let observation = |sample: Option<&[Observation]>| {
+                sample
+                    .and_then(|s| s.get(i))
+                    .map(|x| x.admission.clone())
+                    .unwrap_or_default()
+            };
+            let before = observation(before);
+            let after = observation(after);
+            let deltas: serde_json::Map<_, _> =
+                ["admitted", "admitted_after_queueing", "refused_busy"]
+                    .into_iter()
+                    .filter_map(|k| {
+                        Some((
+                            k.to_owned(),
+                            after[k].as_u64()?.checked_sub(before[k].as_u64()?)?.into(),
+                        ))
+                    })
+                    .collect();
+            serde_json::json!({"component": src.label, "kind": src.kind, "before": before,
+            "after": after, "counter_deltas": deltas})
+        })
+        .collect();
+    serde_json::json!(samples)
+}
+
 /// Samples every source now.
 pub async fn snapshot(
     client: &reqwest::Client,
     sources: &[Source],
     coordinator_secret: &str,
     leaf_secret: &str,
-) -> Result<Vec<Sample>, Error> {
+) -> Result<Vec<Observation>, Error> {
     if sources.is_empty() {
         return Err("no metrics sources configured".into());
     }
@@ -215,21 +298,34 @@ pub async fn snapshot(
             Kind::FrontDoor => ("x-axon-coordinator-secret", coordinator_secret),
             _ => ("x-leaf-shared-secret", leaf_secret),
         };
-        let response = client
-            .get(format!("{}/v1/metrics", source.url))
-            .header(header, secret)
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "{}: /v1/metrics answered {}",
-                source.label,
-                response.status()
-            )
-            .into());
+        let doc = async {
+            let response = client
+                .get(format!("{}/v1/metrics", source.url))
+                .header(header, secret)
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                return Err(format!(
+                    "{}: /v1/metrics answered {}",
+                    source.label,
+                    response.status()
+                )
+                .into());
+            }
+            Ok::<serde_json::Value, Error>(response.json().await?)
         }
-        let doc: serde_json::Value = response.json().await?;
-        out.push(normalize(source.kind, &doc)?);
+        .await;
+        out.push(match doc {
+            Ok(doc) => Observation {
+                usage: normalize(source.kind, &doc).map_err(|e| e.to_string()),
+                admission: admission(source.kind, &doc),
+            },
+            Err(e) => Observation {
+                usage: Err(e.to_string()),
+                admission: serde_json::Value::Null,
+            },
+        });
     }
     Ok(out)
 }

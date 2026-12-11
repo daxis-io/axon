@@ -1,9 +1,8 @@
 # axon-dist-bench
 
-The scorecard harness: one workload matrix, run through the coordinator front door
-(`crates/front-door`), every run read back from its published manifest and checked against
-DataFusion, reported as JSON and markdown. The same binary runs the local dry run and, once a
-human approves, hosted Cloudflare or an AWS VM: only the target configuration changes.
+One workload matrix and two measurement paths: a coordinator front-door scorecard and a
+single-machine DataFusion SQL baseline. The loopback path can compare every typed result
+without a provider account. The AWS runbook owns the VM lifecycle, not the benchmark binary.
 
 ## Workloads
 
@@ -23,8 +22,14 @@ human approves, hosted Cloudflare or an AWS VM: only the target configuration ch
 Data: `fixtures` writes `fact` with `axon-dist-datagen` (#161: seed 42, Zipf `key` over 256
 values, 1% deletion vectors, 16,384-row groups under the 16 MiB leaf floor, uncompressed) and a
 256-row `dim` (one row per `key`, so joins on `key` keep every live `fact` row). Each table is
-pinned at its latest version when the run starts; the front door pins the same version at
-planning.
+pinned by the generated `bench-dataset.json` inventory. Both paths require its independently
+retained `--fixture-sha256`. They verify its exact object set and stream-check each object
+size and SHA-256 (Delta log, Parquet, and deletion vectors) before opening the named snapshot.
+The front-door client additionally checks the snapshot versions in both the preflight
+and the query response. Use immutable fixture prefixes and an identical catalog mapping on
+the front door. The client cannot attest to a provider's internal storage mapping or to
+objects rewritten after verification. Fixture verification itself reads the inputs and is not
+in either query timing window.
 
 **Oracle.** A result is read back through its manifest reference with the
 `axon-dist-harness` readers (execution record `Published` with this seal; seal, receipts, pages
@@ -45,42 +50,57 @@ afterwards; anything else (a transport error, `409`, a failure, a mismatch) is k
 (`retained`) and listed in `retained_for_reconciliation`. The client follows no redirect (every
 request carries a secret).
 
-## Measurements (per run)
+## Matched timings and results
 
-Cold (the first execution of a workload) and warm (later repetitions) wall time at concurrency 1,
-nearest-rank p50/p95/p99 (with few samples p95 and p99 are the maximum), the same over one batch
-at concurrency 8; result rows; retries and HTTP resends (from the stage counters); peak accounted
-buffer, DataFusion pool peak, spill count and bytes; object GET/PUT/LIST/DELETE and bytes read
-and written, sampled from every component's authenticated `/v1/metrics` before and after each
-batch (a query's share is the batch total over the concurrency); the front door's estimate
-(expected and worst case); and the **measured cost** of a successful query, pricing the measured
-counters with `crates/front-door/config/pricing.json` (Worker CPU modelled from measured Worker
-bytes; Container seconds = native busy time + the coordinator awake for the run).
+Each requested concurrency (1 and/or 8) has a **cold-requested** first batch, followed by
+`--reps` **warm-requested** batches. These are scheduling labels. All current measurements
+have `cache_state: unverified`. Neither the preflight and fixture reads nor a new workload,
+connection, process or VM boot prove a cold cache. Warm-requested means a scheduled repeat,
+not a measured cache hit.
 
-## Scorecard (`axon-dist-scorecard-v1`)
+The front-door scorecard (`axon-dist-scorecard-v2`) records:
 
-```text
-{ schema, label ("LOCAL/DRY-RUN"), target, generated_at_ms,
-  settings { workloads, reps, concurrency, deadline_ms, catalog, control_bucket, spend_cap_usd,
-             stop_owner, pinned_versions[] },
-  dataset (bench-dataset.json), pricing { source, as_of, path }, usage_notes[],
-  summaries[ { id, name, sql, oracle_rows, runs, succeeded, failures, all_identical, cold_ms,
-               warm { n, p50_ms, p95_ms, p99_ms, max_ms }, concurrent { … },
-               concurrent_batch_wall_ms, table_bytes_read, bytes_written, get_ops, put_ops,
-               list_ops, retries, peak_accounted_bytes, peak_pool_bytes, spilled_bytes,
-               estimate_usd, measured_usd_per_success } ],
-  runs[ { workload, concurrency, rep, cold, execution_id, status, oracle, wall_ms, queued_ms,
-          result_rows, retries, http_resends, peak_accounted_bytes, peak_pool_bytes, spill_count,
-          spilled_bytes, leaf_invocations, native_invocations,
-          usage { front_door, workers, native: { get, put, list, delete, table_bytes_read,
-                  output_bytes_read, bytes_written, busy_ms } },
-          estimate_usd, estimate_worst_case_usd, measured_usd, error, retained } ],
-  stopped, retained_for_reconciliation[], verdict { all_identical, failures, wall_s } }
+- Per-attempt query response time, and separate query-only and estimate-through-publication
+  times on published responses. Query-only spans the POST to `/v1/queries`, including server
+  planning, admission and publication. Estimate-through-publication begins at the batch budget
+  preflight, not at send time for each of its requests. Neither includes digest readback.
+- Manifest ownership, typed expected and actual digests, and verification time measured from
+  identity checks through verified publication readback and digest comparison. The native
+  digest loop is timed separately from planning and stream pulls. These are different sinks,
+  so native SQL stream timing is not a like-for-like durable publication timing.
+- Per-cell nearest-rank p50/p95/p99 and counts, with absent samples shown as missing. The
+  coordinator's response `queued_ms` is arrival-to-slot, **including planning**, not pure queue
+  time. When exposed, per-component batch samples retain admitted, queued-admission and
+  refused-busy counters before/after and their deltas. These are component-wide, not attributed
+  to individual queries. An absent queue measurement is null, not zero.
+- Object counters and modeled USD when sampled, and the worst-case preflight cost when
+  usage is unavailable. The preflight uses the full requested concurrency, including c8,
+  before sending queries. Each record carries SQL and pinned request hashes, with source
+  revision, client binary SHA-256, catalog, and fixture SHA-256 in its envelope. This identifies
+  the local client build, not a hosted deployment.
+- W2/W4 compare SQL rows and types. The front door verifies each durable Parquet publication,
+  but the native path publishes nothing. **Cross-route durable export parity is unmeasured.**
+
+### Native CLI
+
+From `dist-exec/`, with an existing scratch directory and a new receipt path:
+
+```sh
+cargo shared run --locked -p axon-dist-bench -- native-baseline \
+  --tables-dir /path/to/fixture-bucket --dataset /path/to/fixture-bucket/bench-dataset.json \
+  --fixture-sha256 "$FIXTURE_SHA256" --scratch /path/to/dedicated-scratch \
+  --concurrency 1,8 --reps 1 --receipt /path/to/native-attempts.json
 ```
 
-The markdown table has one row per workload (rows, oracle, cold, warm and c=8 percentiles, MB
-read and written, GET/PUT/LIST, retries/failures, peak accounted, pool and spill MB, estimated
-and measured USD).
+DataFusion runs the exact ten SQL strings from the matrix. There is one execution partition
+per SQL query. Kernel `Scan::execute` applies deletion vectors, reading one file at a time in
+1,024-row batches over a one-batch channel. The output is digested batch by batch. A single
+DataFusion runtime shares the configured memory pool (default 512 MiB) and spill-byte budget
+(default 4 GiB) across the concurrent queries. Input/output batch-size checks are additional
+bounds, not an OS RSS limit. Use a VM process memory limit and a dedicated volume/quota for a
+hosted memory/disk envelope. The CLI writes a new synced attempt receipt on normal completion
+or handled failure, preserving completed cells and all results from the failing cell. Abrupt
+process or VM loss can leave the receipt missing.
 
 ## Targets
 
@@ -98,7 +118,10 @@ and measured USD).
   it is named in the scorecard (`evidence_dir`) and `<report>/evidence-dir.txt`, and the teardown
   stops the processes but removes nothing. A failed metrics sample after a batch still records
   the batch's answers (`usage_status: unavailable`, priced at the worst-case estimate). The matrix (workload ids, concurrency, reps)
-  is validated before anything runs.
+  is validated before anything runs. Set `BENCH_MATCH_NATIVE=1` for the full matrix to add
+  `native-attempts.json` and the strict comparison `matched-parity.json`. The tiny local command
+  is `BENCH_ROWS=4000 BENCH_FILES=2 BENCH_REPS=1 BENCH_PROFILE=dev BENCH_MATCH_NATIVE=1
+  bash crates/dist-bench/scripts/bench-local.sh` with local Wrangler and Worker build tools.
 - `--target cloudflare` / `--target aws-vm`: the same matrix client against a hosted front door
   (the AWS VM baseline itself runs only through the runbook below). Refused
   unless every hosted guard is present (`--allow-hosted`, an explicit `--spend-cap-usd` (no
@@ -107,8 +130,8 @@ and measured USD).
   `CLOUDFLARE_ACCOUNT_ID` / `AWS_ACCOUNT_ID`), and refused while any URL still holds a
   `<placeholder>`. Before every batch the client-side spend cap prices it with
   `POST /v1/estimates` (worst case × concurrency) and stops the matrix rather than pass the cap.
-  Hosted object counts come from the provider's analytics (Workers isolates cannot be sampled):
-  pass no `--metrics` and the counters are zero. **Not run in this PR.**
+  Where hosted counters are not sampled, the client marks usage unavailable and uses the
+  worst-case estimate. Provider analytics are separate. **No provider was run in this PR.**
 
 ## AWS baseline runbook (`--target aws-vm`)
 
@@ -122,7 +145,8 @@ order, each confirmed or the script refuses to go on:
    `--stop-owner`, `AWS_ACCOUNT_ID` (12 digits), an explicit allowlist
    `AXON_BASELINE_INSTANCE_IDS` holding the pre-existing baseline instance ids (masked in all
    output and the receipt) and `--bucket-allowlist` covering the config's `fixtures_bucket`;
-   region us-east-2 only; a real `benchmark_command`.
+   region us-east-2 only; a real `benchmark_command`, plus pinned fixture, source revision
+   and native executable SHA-256.
 2. **Before start**, STS must return the exact account in `AWS_ACCOUNT_ID`. EC2 must find the
    allowlisted instance with the tag `Purpose=temporary-native-baseline`. The runbook checks
    that shutdown behavior is `stop`, state is `stopped`, the type matches configuration and an
@@ -170,6 +194,27 @@ work), a start whose CLI response was lost (still stopped and reconciled), a fai
 an instance that never reaches `stopped` (no completion receipt, a FAILURE receipt, alarm kept),
 and `SIGINT` mid-benchmark (stopped, alarm deleted). **Not run against AWS in this
 PR.**
+
+The example command calls `native-baseline` and expects an existing binary, fixture manifest,
+fixture endpoint configuration, and a dedicated scratch mount. The runbook adds the pinned
+fixture SHA and a unique root-owned /var/tmp attempt receipt path. It retains the bounded
+terminal summary from SSM stdout in `benchmark_result`, together with the VM receipt path
+and content SHA-256 (including on handled partial failure). It never downloads the full file
+through stdout. SSM success without a valid, identity-matched completed summary is exit 7.
+A missing/invalid summary is null even if shutdown succeeds. Stop attribution, durable
+lifecycle receipts and exit 6 take precedence regardless of benchmark outcome.
+
+### Remaining gates
+
+The tiny loopback/native run is a correctness and measurement-wiring check, not hosted
+qualification. Larger tiers still need bounded streaming distributed readback for non-export
+results (the existing readers concatenate join/reduce/sort/window parts), controlled
+native RSS and spill/reclaim measurements, larger immutable fixture inventories, and
+measurement of startup and cache preconditions per route at c1/c8. An actual provider comparison
+also needs separately authorized provisioning/preflight, deployment and binary identity,
+read-only fixture and output policy, observed queue/cache state, billing and stop-owner evidence,
+and a native durable export path if comparing W2/W4 publication. Do not use tiny timings
+to infer provider price, throughput, spill headroom or cold-start behavior.
 
 Credentials come from the environment only: `COORDINATOR_SECRET`, `LEAF_SHARED_SECRET` (for
 executor metrics), `BENCH_OUTPUT_ACCESS_KEY_ID` / `BENCH_OUTPUT_SECRET_ACCESS_KEY` (read the
