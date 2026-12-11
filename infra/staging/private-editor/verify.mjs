@@ -40,6 +40,7 @@ import { loadFixture, FIXTURE_REVISION } from './fixture.mjs';
 import { readBinding, providerApi, checkDeployment, PINNED } from './binding.mjs';
 import { bucketObjects, bucketPrivacy, describeOwnedStack } from './aws-operator.mjs';
 import { inventorySha256 } from './broker/lib/inventory.mjs';
+import { staticRoutes } from '../../../apps/axon-web/tests/private-delta/build-pin.mjs';
 
 const RUNNER = '8bd7b122c06b6465a3d6d5563cefb107aeb72426';
 const here = dirname(fileURLToPath(import.meta.url));
@@ -250,20 +251,20 @@ try {
   };
 
   // 3. Compare every served file with the selected clean build.
-  let checked = 0;
-  for (const path of ['connect', '', ...Object.keys(manifest)]) {
-    const res = await http('/' + path, { headers: bypass });
+  const routes = staticRoutes(manifest);
+  for (const [path, file] of routes) {
+    const res = await http(path, { headers: bypass });
     assert.equal(res.status, 200, path);
     assert.equal(
       sha256(res.bytes),
-      manifest[path === 'connect' || path === '' ? 'index.html' : path],
+      manifest[file],
       path,
     );
     if (path.endsWith('.wasm.br')) {
       assert.equal(res.headers.get('content-encoding'), 'br');
       assert.equal(res.headers.get('content-type').split(';')[0], 'application/wasm');
       receipt.module = {
-        path,
+        path: file,
         wireBytes: res.bytes.length,
         wireSha256: sha256(res.bytes),
         decodedSha256: sha256(brotliDecompressSync(res.bytes)),
@@ -271,12 +272,11 @@ try {
       };
       assert.equal(receipt.module.decodedSha256, WASM_SHA256);
     }
-    checked++;
   }
   receipt.build = {
     sourceCommit: BUILD_SOURCE,
     manifestSha256: MANIFEST_SHA256,
-    verifiedPaths: checked,
+    verifiedPaths: routes.size,
   };
 
   // 4. Broker end: nothing without deployment access; no broker or operator plane without

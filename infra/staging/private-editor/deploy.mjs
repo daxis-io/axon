@@ -50,6 +50,7 @@ import {
   MANIFEST_SHA256,
   combined,
   expectedManifest,
+  staticRoutes,
 } from '../../../apps/axon-web/tests/private-delta/build-pin.mjs';
 
 export const PROJECT = PINNED.projectName;
@@ -63,10 +64,14 @@ const sha256 = (b) => createHash('sha256').update(b).digest('hex');
 
 export function verifyDist(dist) {
   const manifest = expectedManifest();
-  const files = readdirSync(dist, { recursive: true, withFileTypes: true })
+  const routes = staticRoutes(manifest);
+  const entries = readdirSync(dist, { recursive: true, withFileTypes: true });
+  assert(entries.every((entry) => entry.isFile() || entry.isDirectory()), 'unexpected non-file entry');
+  const files = entries
     .filter((f) => f.isFile())
     .map((f) => resolve(f.parentPath, f.name).slice(resolve(dist).length + 1))
     .sort();
+  assert.deepEqual(files, Object.keys(manifest).sort(), 'static paths differ from the manifest');
   const actual = Object.fromEntries(files.map((p) => [p, sha256(readFileSync(join(dist, p)))]));
   assert.deepEqual(actual, manifest, 'dist differs from the selected manifest');
   assert.equal(sha256(JSON.stringify(actual) + '\n'), MANIFEST_SHA256);
@@ -78,6 +83,8 @@ export function verifyDist(dist) {
   assert.equal(sha256(brotliDecompressSync(readFileSync(join(dist, module[0])))), WASM_SHA256);
   return {
     files: files.length,
+    verifiedRoutePlan: routes.size,
+    supplementalRoutes: { '/': 'index.html', '/connect': 'index.html' },
     manifestSha256: MANIFEST_SHA256,
     sourceCommit: BUILD_SOURCE,
     module: module[0],

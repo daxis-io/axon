@@ -133,6 +133,7 @@ test(
   () => {
     assert.throws(() =>
       qualificationTarget(staging, bind(verifiedReceipt(staging, 'b'.repeat(40)))),
+      /reviewed broker pin/,
     );
   },
 );

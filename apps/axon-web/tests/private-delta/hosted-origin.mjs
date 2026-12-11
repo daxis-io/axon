@@ -5,6 +5,7 @@ import {
   MANIFEST_SHA256 as manifestSha256,
   combined,
   expectedManifest,
+  staticRoutes,
 } from './build-pin.mjs';
 import { createHash } from 'node:crypto';
 import { constants, openSync, fstatSync, readFileSync, closeSync } from 'node:fs';
@@ -49,7 +50,11 @@ export function qualificationTarget(origin, staging) {
     assert.equal(receipt.origin, origin);
     assert.equal(receipt.expected.origin, origin);
     assert.equal(receipt.expected.stagingCommit, receipt.deployment.stagingCommit);
-    if (BROKER_COMMIT) assert.equal(receipt.deployment.stagingCommit, BROKER_COMMIT);
+    if (BROKER_COMMIT)
+      assert(
+        receipt.deployment.stagingCommit === BROKER_COMMIT,
+        'receipt broker differs from the reviewed broker pin',
+      );
     assert.equal(receipt.deployment.url, new URL(origin).host);
     assert.equal(receipt.deployment.target, 'preview');
     assert.match(receipt.deployment.id, /^dpl_[A-Za-z0-9]+$/);
@@ -147,27 +152,27 @@ export async function originRequest(origin, path, { bypass, cookie, body, setByp
 export async function verifyBuild(origin, protection, onPath) {
   const hashes = expectedManifest();
   const assets = Object.keys(hashes).filter((key) => key.startsWith('assets/'));
-  const paths = [
-    'axon-runtime-build.json',
-    'connect',
-    '',
-    ...(combined ? Object.keys(hashes).filter((p) => p !== 'axon-runtime-build.json') : assets),
-  ];
+  const routes = combined
+    ? staticRoutes(hashes)
+    : new Map([
+        ['/', 'index.html'],
+        ['/connect', 'index.html'],
+        ...['axon-runtime-build.json', ...assets].map((p) => ['/' + p, p]),
+      ]);
   let build;
-  for (const path of paths) {
-    onPath('/' + path);
-    const { status, bytes, headers } = await originRequest(origin, '/' + path, protection);
+  for (const [path, file] of routes) {
+    onPath(path);
+    const { status, bytes, headers } = await originRequest(origin, path, protection);
     assert(
-      status === 200 &&
-        digest(bytes) === hashes[path === 'connect' || path === '' ? 'index.html' : path],
-      'Served build mismatch at /' + path,
+      status === 200 && digest(bytes) === hashes[file],
+      'Served build mismatch at ' + path,
     );
-    if (path === 'axon-runtime-build.json') {
+    if (path === '/axon-runtime-build.json') {
       build = JSON.parse(bytes);
       assert.equal(build.source_commit, BUILD_SOURCE);
       assert.equal(build.source_dirty, false);
     }
-    if ('/' + path === FACADE_MODULE)
+    if (path === FACADE_MODULE)
       assert(
         headers['content-encoding'] === 'br' &&
           headers['content-type']?.split(';')[0] === 'application/wasm',
@@ -179,7 +184,7 @@ export async function verifyBuild(origin, protection, onPath) {
   return {
     sourceCommit: build.source_commit,
     manifestSha256,
-    verifiedPaths: paths.length,
+    verifiedPaths: routes.size,
     moduleWireSha256: hashes[FACADE_MODULE.slice(1)],
     workerPath: '/' + workers[0],
   };

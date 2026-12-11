@@ -41,6 +41,19 @@ export const combined = BUILD_SOURCE !== historicalSource;
 export const MANIFEST_SHA256 = selected.sha256;
 export const BROKER_COMMIT = selected.brokerCommit;
 
+export function staticRoutes(manifest) {
+  assert(Object.hasOwn(manifest, 'index.html'), 'missing index.html in the static manifest');
+  const routes = new Map([
+    ['/', 'index.html'],
+    ['/connect', 'index.html'],
+  ]);
+  for (const file of Object.keys(manifest)) {
+    assert(!routes.has('/' + file), 'static path conflicts with a supplemental route');
+    routes.set('/' + file, file);
+  }
+  return routes;
+}
+
 export function expectedManifest() {
   const directory = new URL('../../../../docs/program/editor-private-delta/', import.meta.url);
   const bytes = combined
