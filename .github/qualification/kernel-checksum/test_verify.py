@@ -49,6 +49,26 @@ class QualificationControls(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing browser"):
             self.compare(records, True)
 
+    def test_missing_case_with_all_browsers_present(self):
+        records = self.records.copy()
+        del records["webkit", "multipart_v2_checkpoint"]
+        with self.assertRaisesRegex(ValueError, "case inventory changed"):
+            self.compare(records, True)
+
+    def test_missing_arrow_evidence(self):
+        with tempfile.TemporaryDirectory(dir=WORK) as temp:
+            out = Path(temp) / "dat"
+            shutil.copytree(self.baseline, out)
+            next(out.glob("*.arrow")).unlink()
+            with self.assertRaisesRegex(ValueError, "Arrow artifact inventory"):
+                verify.dat(out, self.baseline, self.pin, True, check, [])
+
+    def test_unapproved_verdict_change(self):
+        records = copy.deepcopy(self.records)
+        records["firefox", "multipart_v2_checkpoint"]["verdict"] = "fail"
+        with self.assertRaisesRegex(ValueError, "unexpected verdicts.*multipart_v2_checkpoint"):
+            self.compare(records, True)
+
     def test_wrong_compressed_artifact_hash(self):
         with tempfile.TemporaryDirectory(dir=WORK) as temp:
             out = Path(temp)
@@ -59,6 +79,19 @@ class QualificationControls(unittest.TestCase):
                 file.write(bytes([compressed.read_bytes()[0] ^ 1]))
             with self.assertRaisesRegex(ValueError, r"artifact hash mismatch: proof_bg.wasm.br"):
                 verify.package(out, reference=True)
+
+    def test_oversize_with_matching_hashes(self):
+        with tempfile.TemporaryDirectory(dir=WORK) as temp:
+            out = Path(temp)
+            shutil.copytree(EVIDENCE / "pkg", out / "pkg")
+            compressed = out / "pkg/proof_bg.wasm.br"
+            with compressed.open("r+b") as file:
+                file.truncate(verify.BUDGET + 1)
+            (out / "build-package.sha256").write_text("".join(
+                f"{verify.sha(out / 'pkg' / name)}  {name}\n" for name in verify.REFERENCE
+            ))
+            with self.assertRaisesRegex(ValueError, "exceeds budget"):
+                verify.package(out, reference=False)
 
     def test_expected_delta_requires_open_refusal_without_io(self):
         # Synthetic validator control only. Substitute the real CRC-omitted refusals

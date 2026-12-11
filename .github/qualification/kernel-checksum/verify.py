@@ -139,8 +139,9 @@ def dat(directory, baseline, pin, reference, check, deltas):
     return scores
 
 
-def corpus(root, baseline, pin, check, deltas):
-    check.check_corpus(root, pin)
+def corpus(root, baseline, pin, check, deltas, reference=False):
+    # Archived reference rows predate the worker digest field.
+    check.check_corpus(root, pin, "e27767fa" if reference else "f3c45829")
     old, actual = (index(d / "cases.jsonl") for d in (baseline, root))
     same_coverage(actual, old, 162, "Corpus")
     for (browser, case), row in actual.items():
@@ -201,7 +202,7 @@ def main():
     pin = gate("package", lambda: package(evidence, args.reference))
     if pin:
         gate("DAT", lambda: dat(evidence / "dat", baseline / "new-dat", pin, args.reference, check, deltas))
-        gate("corpus", lambda: corpus(evidence / "corpus", baseline / "corpus", pin, check, deltas))
+        gate("corpus", lambda: corpus(evidence / "corpus", baseline / "corpus", pin, check, deltas, args.reference))
         gate("lifecycle-storage", lambda: recovery(evidence / "recovery.jsonl", baseline / "recovery.jsonl",
                                                  pin, check, deltas))
     else:

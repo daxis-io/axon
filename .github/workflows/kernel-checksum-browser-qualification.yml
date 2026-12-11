@@ -1,19 +1,23 @@
 name: Kernel checksum browser qualification
 
-# Run the workflow from the trusted PR branch without changing main or fork CI.
 on:
   push:
     branches: [polly/wasm-checksum-browser-qualification]
     paths:
       - .github/workflows/kernel-checksum-browser-qualification.yml
-      - .github/qualification/kernel-checksum/**
+      - .github/qualification/kernel-checksum/*.py
+      - .github/qualification/kernel-checksum/run.sh
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   qualify:
-    if: github.repository == 'daxis-io/axon'
+    if: >-
+      github.repository == 'daxis-io/axon' &&
+      (github.ref == 'refs/heads/main' ||
+       github.ref == 'refs/heads/polly/wasm-checksum-browser-qualification')
     runs-on: ubuntu-24.04
     timeout-minutes: 100
     steps:
@@ -21,6 +25,7 @@ jobs:
         run: df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Qualify exact browser module
         run: |

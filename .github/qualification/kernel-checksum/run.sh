@@ -7,9 +7,10 @@ core_rev=fb524abf2c71227186560ea022fff78cc297c618
 reference=80e37070d5ddecd011a083714bfcadd90b9dbc46
 reference_kernel=19267ad648d8b58f3afed256120d8c058a3ec8b3
 worker=f3c45829c5226b747fdc35c9144d3eb69a40a275
-size=b82eb202270280558f122d06aa2b3a5f7b31cb21
+size=2090d9980a70e237eb7ba2280d50dc891e2fa42d
 fixtures=8d52f15dfd303e1dec500afc5fd4d3cc29d414e2
 lock_hash=66cbc63e0aa77cced2aa4b64c0b369ed402ec6c31bc632d48d648086669973f3
+dat_hash=f063b2c9e30209d60cd406ae720017c62046f87b1edee34cf31b27278391b418
 poc=poc/roeap-browser
 ax=https://github.com/daxis-io/axon.git
 here=$(cd "$(dirname "$0")" && pwd)
@@ -135,6 +136,7 @@ fi
 test "$mode" = hosted
 exec > >(tee "$out/commands.log") 2>&1
 set -x
+test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
 printf 'axon=%s\nreference_axon=%s\nreference_kernel=%s\nkernel=%s\ncore=%s\nworker=%s\nwire=%s\nfixtures=%s\nrun=%s/%s\nimage=%s %s\n' \
     "$(git rev-parse HEAD)" "$reference" "$reference_kernel" "${kernel_rev:-not-built}" "$core_rev" \
     "$worker" "$size" "$fixtures" \
@@ -144,6 +146,9 @@ df -h "$work"
 nproc
 free -h
 stage
+curl -fLsS --retry 3 https://github.com/delta-incubator/dat/releases/download/v0.0.8-preview/v0.0.8_dat_workloads.tar.gz \
+    -o "$work/dat.tar.gz"
+(cd "$work" && printf '%s  dat.tar.gz\n' "$dat_hash" | tee "$out/dat-archive.sha256" | shasum -a 256 -c -)
 checkout https://github.com/google/brotli.git "$work/brotli" 028fb5a23661f123017c060daa546b55cf4bde29
 cmake -S "$work/brotli" -B "$work/brotli-build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF
 cmake --build "$work/brotli-build" --target brotli -j 2
@@ -167,8 +172,6 @@ node --version
 "$python" -m playwright --version
 "$python" -m playwright install --with-deps chromium firefox webkit
 
-curl -fLsS --retry 3 https://github.com/delta-incubator/dat/releases/download/v0.0.8-preview/v0.0.8_dat_workloads.tar.gz \
-    -o "$work/dat.tar.gz"
 pkg=$out/pkg
 wasm=$(awk '$2=="proof_bg.wasm"{print $1}' "$out/build-package.sha256")
 glue=$(awk '$2=="proof.js"{print $1}' "$out/build-package.sha256")
@@ -178,12 +181,27 @@ gate() {
     "$python" -B "$src/kernel-candidate/gate.py" "$suite" --pkg "$pkg" --wasm "$wasm" --glue "$glue" \
         --worker-root "$work/worker" "$@"
 }
-dat=0 corpus=0 life=0 node=0 verify=0
+dat=0 corpus=0 life=0 node=0 verify=0 native=0
 gate dat --dat "$work/dat.tar.gz" --cache "$work/trino" --out "$out/dat" || dat=$?
 gate corpus --mode registered --brotli "$pkg/proof_bg.wasm.br" --out "$out/corpus" || corpus=$?
 gate recovery --hosted --out "$out/recovery.jsonl" || life=$?
 node --experimental-vm-modules --test "$work/worker/$poc/qualification/lifecycle.test.mjs" || node=$?
 "$python" -B "$here/verify.py" "$work" "$out" "${verify_args[@]}" || verify=$?
-printf 'dat=%s (known Spark difference requires 1)\ncorpus=%s\nlifecycle-storage=%s\nnode=%s\ncomparison=%s\n' \
-    "$dat" "$corpus" "$life" "$node" "$verify" | tee "$out/gate-exits.txt"
+if [[ -n "$kernel_rev" ]]; then
+    (
+        cd "$work/kernel" &&
+        shasum -a 256 Cargo.lock > "$out/native-lock.sha256" &&
+        CARGO_HOME="$work/cargo-home" CARGO_TARGET_DIR="$work/target" \
+            cargo +1.91.1 test --locked -p delta_kernel --features arrow-58 --lib log_segment::crc_tests -j 2 \
+            2>&1 | tee "$out/native.log"
+    ) || native=$?
+    if [[ "$native" == 0 ]] && ! grep -Eq '^test result: ok\. [1-9][0-9]* passed;' "$out/native.log"; then
+        native=1
+    fi
+else
+    native=skipped
+fi
+printf 'dat=%s (known Spark difference requires 1)\ncorpus=%s\nlifecycle-storage=%s\nnode=%s\ncomparison=%s\nnative=%s\n' \
+    "$dat" "$corpus" "$life" "$node" "$verify" "$native" | tee "$out/gate-exits.txt"
 test "$dat/$corpus/$life/$node/$verify" = 1/0/0/0/0
+[[ "$native" == 0 || "$native" == skipped ]]
