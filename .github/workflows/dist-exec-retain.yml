@@ -1,0 +1,237 @@
+name: Retain dist-exec artifacts
+run-name: Retain dist-exec artifacts for ${{ inputs.source_sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full lowercase commit SHA on the first-parent history of main
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUSTUP_TOOLCHAIN: '1.95.0'
+
+jobs:
+  source:
+    if: github.repository == 'daxis-io/axon' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      sha: ${{ steps.validate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Authorize the source against the dispatched main commit
+        id: validate
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          if [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::source_sha must be exactly 40 lowercase hex digits"
+            exit 1
+          fi
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
+            git fetch --no-tags --unshallow origin "$GITHUB_SHA"
+          fi
+          git rev-list --first-parent "$GITHUB_SHA" > "$RUNNER_TEMP/main-history"
+          if ! grep -Fxq "$SOURCE_SHA" "$RUNNER_TEMP/main-history"; then
+            echo "::error::source_sha is not on the first-parent history of the dispatch's main commit"
+            exit 1
+          fi
+          printf 'sha=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
+
+  native:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # Same Bookworm build image as the dist-exec Dockerfiles. Pull only.
+    container: &bookworm rust:1.95-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
+    env:
+      SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      BUILD_CONTAINER: *bookworm
+    steps:
+      - &checkout_source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.source.outputs.sha }}
+          persist-credentials: false
+      - &check_source
+        name: Verify clean x64 source and record input hashes
+        run: |
+          # Container steps may run as a different UID than the workspace owner.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          test "$(uname -sm)" = 'Linux x86_64'
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          df -h "$RUNNER_TEMP"
+          mkdir "$RUNNER_TEMP/payload"
+          sha256sum dist-exec/Cargo.lock dist-exec/Cargo.toml dist-exec/.cargo/config.toml \
+            rust-toolchain.toml .github/shipping-fork-pins.toml \
+            > "$RUNNER_TEMP/payload/INPUTS.sha256"
+      - name: Build and inspect the Linux/amd64 benchmark
+        working-directory: dist-exec
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target"
+          out="$RUNNER_TEMP/payload"
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.36'
+          cargo build --release --locked -p axon-dist-bench --bin axon-dist-bench
+          install -m 0755 "$CARGO_TARGET_DIR/release/axon-dist-bench" "$out/axon-dist-bench"
+          # The benchmark has no build-info subcommand. Keep the actual build.rs output.
+          build_output=("$CARGO_TARGET_DIR"/release/build/axon-dist-bench-*/output)
+          test "${#build_output[@]}" = 1
+          grep -Fx "cargo:rustc-env=AXON_BENCH_REVISION=$SOURCE_SHA" "${build_output[0]}" > "$out/build-identity.txt"
+          grep -Fx 'cargo:rustc-env=AXON_BENCH_TRACKED_TREE=clean' "${build_output[0]}" >> "$out/build-identity.txt"
+          cd "$out"
+          LC_ALL=C grep -aFq "$SOURCE_SHA" axon-dist-bench
+          ./axon-dist-bench --help > cli-help.txt
+          LC_ALL=C readelf -h -l -d -V axon-dist-bench > elf.txt
+          grep -Fq 'Advanced Micro Devices X86-64' elf.txt
+          ldd ./axon-dist-bench > ldd.txt
+          if grep -Fq 'not found' ldd.txt; then
+            cat ldd.txt
+            exit 1
+          fi
+          sha256sum "$(command -v cc)" > native-tools.sha256
+      - &seal
+        name: Verify source again and seal the payload
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          sha256sum -c "$RUNNER_TEMP/payload/INPUTS.sha256"
+          cd "$RUNNER_TEMP/payload"
+          {
+            printf 'source_sha=%s\ntracked_tree=clean\nmain_at_dispatch=%s\nworkflow_sha=%s\n' \
+              "$SOURCE_SHA" "$GITHUB_SHA" "$GITHUB_WORKFLOW_SHA"
+            printf 'run_id=%s\nrun_attempt=%s\njob=%s\nrunner=%s %s\nimage=%s %s\ncontainer=%s\n' \
+              "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" "$RUNNER_OS" "$RUNNER_ARCH" \
+              "${ImageOS:-see run log}" "${ImageVersion:-see run log}" "${BUILD_CONTAINER:-none}"
+            uname -smr
+            cat /etc/os-release
+            getconf GNU_LIBC_VERSION
+            rustc -vV
+            cargo -V
+          } > build.txt
+          grep -Fxq 'release: 1.95.0' build.txt
+          sha256sum /etc/os-release "$(command -v bash)" "$(command -v git)" \
+            "$(command -v tar)" "$(command -v sha256sum)" > runner-files.sha256
+          sha256sum "$(rustup which rustc)" "$(rustup which cargo)" > rust-tools.sha256
+          test -z "$(find . ! -type f ! -type d -print)"
+          find . -type f ! -path './SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          tar -czf "$RUNNER_TEMP/retained.tar.gz" .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: axon-dist-bench-linux-amd64-${{ needs.source.outputs.sha }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retained.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  workers:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SOURCE_SHA: ${{ needs.source.outputs.sha }}
+    steps:
+      - *checkout_source
+      - *check_source
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Install the CI Worker toolchain
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal --target wasm32-unknown-unknown
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang
+          cargo install worker-build --version 0.9.0 --locked
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - name: Build and check the hosted scan Worker
+        working-directory: dist-exec/crates/scan-leaf-worker
+        run: |
+          out="$RUNNER_TEMP/payload"
+          (
+            cd "$GITHUB_WORKSPACE"
+            sha256sum dist-exec/crates/scan-leaf-worker/{package.json,package-lock.json,wrangler.hosted.toml} \
+              dist-exec/crates/front-door/worker/wrangler.hosted.toml
+          ) >> "$out/INPUTS.sha256"
+          npm ci --ignore-scripts --no-audit --no-fund
+          export ESBUILD_BIN="$PWD/node_modules/@esbuild/linux-x64/bin/esbuild"
+          export WASM_BINDGEN_BIN
+          WASM_BINDGEN_BIN=$(command -v wasm-bindgen)
+          test -x "$ESBUILD_BIN"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-target"
+          worker-build --out-dir "$out/scan-leaf/build" --profile release-worker --no-opt -- --locked
+          cp wrangler.hosted.toml package.json package-lock.json "$out/scan-leaf/"
+          wasm="$out/scan-leaf/build/index_bg.wasm"
+          js="$out/scan-leaf/build/index.js"
+          test -s "$wasm"
+          test -s "$js"
+          node --check "$js"
+          grep -Fq './index_bg.wasm' "$js"
+          LC_ALL=C grep -a -q '__wbindgen_start' "$wasm"
+          LC_ALL=C grep -a -q 'peak_buffered_bytes' "$wasm"
+          # The hosted cfg calls STOP_STATUS instead of reading from CONTROL.
+          LC_ALL=C grep -aFq 'STOP_STATUS' "$wasm"
+          LC_ALL=C grep -aFq 'https://stop.internal/v1/status' "$wasm"
+          if LC_ALL=C grep -aFq 'CONTROL' "$wasm"; then
+            echo "::error::local CONTROL binding found in hosted scan WASM"
+            exit 1
+          fi
+          if LC_ALL=C grep -a -q 'time not implemented on this platform' "$wasm"; then
+            echo "::error::std::time reachable in worker wasm"
+            exit 1
+          fi
+          bytes=$(wc -c < "$wasm")
+          gzip_bytes=$(gzip -c "$wasm" | wc -c)
+          printf 'wasm_bytes=%s\nwasm_gzip_bytes=%s\n' "$bytes" "$gzip_bytes" > "$out/worker-sizes.txt"
+          test "$bytes" -le 67108864
+          {
+            node --version
+            npm --version
+            worker-build --version
+            wasm-bindgen --version
+            "$ESBUILD_BIN" --version
+            clang --version
+          } > "$out/worker-tools.txt"
+          sha256sum "$(command -v node)" "$(command -v worker-build)" "$WASM_BINDGEN_BIN" \
+            "$ESBUILD_BIN" "$(command -v clang)" > "$out/worker-tools.sha256"
+      - name: Bundle the hosted front door and verify its exports
+        working-directory: dist-exec/crates/front-door/worker
+        run: |
+          out="$RUNNER_TEMP/payload/front-door"
+          mkdir -p "$out/src"
+          cp wrangler.hosted.toml "$out/"
+          node --input-type=commonjs - "$out/src/index.js" <<'JS'
+          const assert = require('node:assert/strict');
+          const { buildSync } = require('../../scan-leaf-worker/node_modules/esbuild');
+          const { metafile } = buildSync({
+            entryPoints: ['src/index.js'], bundle: true, format: 'esm',
+            external: ['cloudflare:workers'], outfile: process.argv[2], metafile: true,
+            logOverride: { 'unsupported-dynamic-import': 'error', 'unsupported-require-call': 'error' },
+          });
+          assert.ok(Object.hasOwn(metafile.inputs, 'src/index.js'));
+          assert.ok(!Object.keys(metafile.inputs).some(path => /(^|\/)local\.js$/.test(path)));
+          const [output] = Object.values(metafile.outputs);
+          assert.deepEqual(output.exports.sort(),
+            ['CoordinatorContainer', 'Execution', 'NativeExecutor', 'StopStatus', 'default']);
+          JS
+          node --input-type=module --check < "$out/src/index.js"
+      - *seal
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: axon-dist-exec-hosted-workers-${{ needs.source.outputs.sha }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/retained.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
