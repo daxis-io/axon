@@ -45,7 +45,8 @@
 //! `<OS temporary directory>/axon-scratch-<uid>`, mode 0700, owned by this user). Listing it
 //! streams its entries and retains only scratch candidates' names, within a budget (a task's:
 //! [`create_within`]); the root is never modified while it is read. A candidate that exists but
-//! cannot be opened (permission denied) blocks the quota like an unreadable one. Where the
+//! cannot be opened (permission denied) or is not a directory (a file, a symbolic link) blocks the
+//! quota like an unreadable one; only a name gone meanwhile is skipped. Where the
 //! filesystem has no atomic no-replace rename, each rename falls back to check-then-rename (a
 //! directory created at the target name in between could be replaced or fail the rename).
 //!
@@ -272,16 +273,6 @@ fn for_each_entry(
     Ok(())
 }
 
-/// Whether the directory `dir` has no entry (it stops at the first).
-fn is_empty(dir: &OwnedFd) -> std::io::Result<bool> {
-    let mut empty = true;
-    for_each_entry(dir, |_| {
-        empty = false;
-        Ok(false)
-    })?;
-    Ok(empty)
-}
-
 /// At most this many names are held while a directory's entries are removed.
 const REMOVE_BATCH: usize = 256;
 
@@ -382,7 +373,9 @@ fn remove_tree_pausing(dir: &OwnedFd, between: &dyn Fn()) -> std::io::Result<()>
 
 /// The bytes of the regular files below the directory `dir` (symbolic links not followed, no
 /// name retained), or an error when any part of it cannot be read. An entry deleted while it is
-/// counted (DataFusion deleting a spill file or its working directory) holds nothing.
+/// counted (DataFusion deleting a spill file or its working directory) holds nothing. A symbolic
+/// link is not followed and holds nothing under the root. An entry of any other kind (a FIFO, a
+/// socket, a device) is unknown: it fails the count rather than adding zero bytes.
 fn tree_bytes(dir: &OwnedFd) -> std::io::Result<u64> {
     let mut bytes = 0u64;
     for_each_entry(dir, |name| {
@@ -401,10 +394,41 @@ fn tree_bytes(dir: &OwnedFd) -> std::io::Result<u64> {
             bytes = bytes.saturating_add(tree_bytes(&below)?);
         } else if kind.is_file() {
             bytes = bytes.saturating_add(size(&stat));
+        } else if kind.is_symlink() {
+            // Never followed, and removal unlinks it: positively identified as no payload.
+        } else {
+            return Err(std::io::Error::other(format!(
+                "entry {:?} is neither a file nor a directory",
+                name.to_string_lossy()
+            )));
         }
         Ok(true)
     })?;
     Ok(bytes)
+}
+
+/// Whether `dir` holds nothing but this scratch's own metadata: each entry is a regular file
+/// named as an owner marker or a lock file (or it holds nothing at all). Only this positively
+/// identified state proves that no payload remains; any other entry makes it `false`.
+fn holds_only_metadata(dir: &OwnedFd) -> std::io::Result<bool> {
+    let mut only = true;
+    for_each_entry(dir, |name| {
+        let metadata = [OWNER_FILE, OWNER_PARTIAL, LOCK_FILE, LOCK_STAGING]
+            .iter()
+            .any(|known| known.as_bytes() == name.to_bytes());
+        let regular = match stat_at(dir, name) {
+            Ok(stat) => FileType::from_raw_mode(stat.st_mode).is_file(),
+            Err(e) if not_found(&e) => true,
+            Err(e) => return Err(e),
+        };
+        if metadata && regular {
+            Ok(true)
+        } else {
+            only = false;
+            Ok(false)
+        }
+    })?;
+    Ok(only)
 }
 
 /// Who owns a scratch directory (informational: liveness is the lock).
@@ -575,7 +599,16 @@ fn open_candidate(root: &OwnedFd, kind: Kind, name: CString) -> Opened {
         Mode::empty(),
     ) {
         Ok(dir) => Opened::Dir(Candidate { name, kind, dir }),
-        Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => Opened::NotCandidate,
+        // Gone meanwhile (moved or removed by its own cleanup): nothing left to count.
+        Err(Errno::NOENT) => Opened::NotCandidate,
+        // A symbolic link is never followed and holds no payload under the root.
+        Err(e @ (Errno::LOOP | Errno::NOTDIR)) => match stat_at(root, name.as_c_str()) {
+            Ok(stat) if FileType::from_raw_mode(stat.st_mode).is_symlink() => Opened::NotCandidate,
+            Err(gone) if not_found(&gone) => Opened::NotCandidate,
+            // Anything else under a scratch name (a regular file, a device) is not a directory
+            // whose payload can be counted: it is unknown, never zero.
+            _ => Opened::Inaccessible(e.into()),
+        },
         Err(e) => Opened::Inaccessible(e.into()),
     }
 }
@@ -978,7 +1011,7 @@ fn leftovers(
             let mine = match &owner {
                 // Another task's, or a fence not below this one: not this attempt's to count.
                 Some(owner) if !owner.same_task(identity) || owner.fence >= identity.fence => {
-                    continue
+                    continue;
                 }
                 Some(_) => true,
                 None => false,
@@ -1001,13 +1034,14 @@ fn leftovers(
                 }
             }
             // Still there: a lower-fence directory of this task counts its size; a directory
-            // whose identity cannot be read blocks the quota unless it holds nothing.
+            // whose identity cannot be read blocks the quota unless it holds only its metadata.
             let refused = match tree_bytes(&candidate.dir) {
                 Ok(held) if mine => {
                     bytes = bytes.saturating_add(held);
                     None
                 }
-                Ok(0) if is_empty(&candidate.dir).unwrap_or(false) => None,
+                // Positively identified as metadata only (or empty): no payload remains.
+                Ok(_) if holds_only_metadata(&candidate.dir).unwrap_or(false) => None,
                 Ok(held) => Some(format!(
                     "its owner cannot be read and it holds {held} bytes"
                 )),
@@ -1089,5 +1123,117 @@ mod tests {
         closed.unwrap();
         let left: Vec<_> = std::fs::read_dir(root.path()).unwrap().collect();
         assert!(left.is_empty(), "scratch left behind: {left:?}");
+    }
+
+    fn quota_identity(fence: u64) -> TaskIdentityV3 {
+        TaskIdentityV3 {
+            execution_id: "e".into(),
+            plan_digest: "0".repeat(64),
+            stage_id: "sort".into(),
+            task_id: "t".into(),
+            fence,
+            invocation_id: "i".into(),
+        }
+    }
+
+    /// Entries the scanner cannot account for under a scratch name must refuse the quota (the
+    /// scratch grant fails closed, `leftover_unknown`, `leftover_bytes` unbounded), never count
+    /// as zero bytes.
+    #[cfg(unix)]
+    #[test]
+    fn unknown_entries_are_never_zero_usage() {
+        /// A case's setup: the scratch root, and a directory outside it.
+        type Setup = fn(&Path, &Path);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let cases: [(&str, Setup); 5] = [
+            // A regular file under a scratch name: not a directory, so its size is unknown.
+            // (A symbolic link under a scratch name is not payload: `symbolic_links_are_never_followed`.)
+            ("file-named-as-scratch", |root, _| {
+                std::fs::write(root.join(format!("{SCRATCH_PREFIX}file")), vec![1u8; 512]).unwrap();
+            }),
+            // A FIFO under a scratch name: not a directory and not a file, so unknown.
+            ("fifo-named-as-scratch", |root, _| {
+                mkfifo(&root.join(format!("{SCRATCH_PREFIX}fifo")));
+            }),
+            // An owner-less directory holding a FIFO: a non-metadata entry, its size unknown.
+            ("fifo-in-unowned-directory", |root, _| {
+                let dir = root.join(format!("{SCRATCH_PREFIX}unowned"));
+                std::fs::create_dir(&dir).unwrap();
+                mkfifo(&dir.join("pipe"));
+            }),
+            // An owner-less directory holding a symbolic link: not its metadata, so no payload is
+            // affirmed for it (its owner cannot be read: refused, as before).
+            ("link-in-unowned-directory", |root, elsewhere| {
+                let dir = root.join(format!("{SCRATCH_PREFIX}linked"));
+                std::fs::create_dir(&dir).unwrap();
+                std::os::unix::fs::symlink(elsewhere, dir.join("payload")).unwrap();
+            }),
+            // An owner-less directory holding a spill: its owner cannot be read.
+            ("spill-in-unowned-directory", |root, _| {
+                let dir = root.join(format!("{SCRATCH_PREFIX}spilled"));
+                std::fs::create_dir_all(dir.join("datafusion-a")).unwrap();
+                std::fs::write(dir.join("datafusion-a").join("spill"), vec![1u8; 512]).unwrap();
+            }),
+        ];
+        for (case, make) in cases {
+            let root = tempfile::tempdir().unwrap();
+            make(root.path(), elsewhere.path());
+            let attempt = create(root.path(), &quota_identity(2)).unwrap();
+            assert!(
+                attempt.leftover_unknown.is_some(),
+                "{case}: granted {attempt:?}"
+            );
+            assert_eq!(attempt.leftover_bytes, u64::MAX, "{case}");
+        }
+    }
+
+    /// A same-task, lower-fence directory (its owner positively identified, live) whose tree
+    /// holds a FIFO refuses the quota: its entry is unknown, not zero bytes. (Its spill is still
+    /// counted; the refusal is the whole grant, so no partial count is trusted.)
+    #[cfg(unix)]
+    #[test]
+    fn unknown_entry_in_an_owned_leftover_is_never_zero_usage() {
+        let root = tempfile::tempdir().unwrap();
+        let first = create(root.path(), &quota_identity(1)).unwrap();
+        std::fs::write(first.dir.path().join("spill"), vec![1u8; 512]).unwrap();
+        mkfifo(&first.dir.path().join("pipe"));
+        let retry = create(root.path(), &quota_identity(2)).unwrap();
+        assert!(retry.leftover_unknown.is_some(), "granted {retry:?}");
+        assert_eq!(retry.leftover_bytes, u64::MAX);
+    }
+
+    /// Creates a FIFO at `path` (an entry that is neither a file nor a directory), with the
+    /// system's `mkfifo` (rustix has no `mknodat` on macOS).
+    #[cfg(unix)]
+    fn mkfifo(path: &Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo {}: {status}", path.display());
+    }
+
+    /// The positive case: an owner-less directory whose only entries are this scratch's own
+    /// metadata (an unreadable owner marker, no spill) holds no payload: it is not refused and
+    /// counts nothing. Its spill-holding twin (the control) is refused.
+    #[cfg(unix)]
+    #[test]
+    fn positively_identified_metadata_only_is_not_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let metadata = root.path().join(format!("{SCRATCH_PREFIX}metadata"));
+        std::fs::create_dir(&metadata).unwrap();
+        std::fs::write(metadata.join(OWNER_FILE), b"not a marker").unwrap();
+        let granted = create(root.path(), &quota_identity(2)).unwrap();
+        assert_eq!(granted.leftover_unknown, None, "refused: {granted:?}");
+        assert_eq!(granted.leftover_bytes, 0);
+        drop(granted);
+
+        let spilled = root.path().join(format!("{SCRATCH_PREFIX}spilled"));
+        std::fs::create_dir_all(spilled.join("datafusion-a")).unwrap();
+        std::fs::write(spilled.join(OWNER_FILE), b"not a marker").unwrap();
+        std::fs::write(spilled.join("datafusion-a").join("spill"), vec![1u8; 512]).unwrap();
+        let refused = create(root.path(), &quota_identity(2)).unwrap();
+        assert!(refused.leftover_unknown.is_some(), "granted {refused:?}");
+        assert_eq!(refused.leftover_bytes, u64::MAX);
     }
 }
