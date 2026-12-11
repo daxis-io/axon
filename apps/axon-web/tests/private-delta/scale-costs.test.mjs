@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { phaseCosts, processTreeRss } from './scale-costs.mjs';
+import { phaseCosts, processTreeRss, verifyFullScanCoverage } from './scale-costs.mjs';
 
 test('phase costs bind the broker and MinIO range, and reject missing or drifted measurements', () => {
   const list = {
@@ -43,6 +43,34 @@ test('phase costs bind the broker and MinIO range, and reject missing or drifted
   assert.throws(() => phaseCosts([list, { ...range, storageRequests: [] }], app), /MinIO range/);
   assert.throws(() => phaseCosts([list, { ...range, bodyBytes: 51 }], app));
   assert.throws(() => phaseCosts([list, range], [{ method: 'GET' }]));
+});
+
+test('full scan checks exact coverage and rejects gaps even when totals agree', () => {
+  const fixture = {
+    activeData: { 7: ['a.parquet', 'b.parquet'] },
+    data: [
+      { path: 'a.parquet', footerStart: 100 },
+      { path: 'b.parquet', footerStart: 204 },
+    ],
+  };
+  const range = (path, start, end) => ({ path, start, end, action: 'range', status: 206 });
+  const a = range('a.parquet', 4, 100);
+  const bFirst = range('b.parquet', 4, 104);
+  const bLast = range('b.parquet', 104, 204);
+  // The receipt may record ranges in a different order and include a trailer read.
+  verifyFullScanCoverage([bLast, a, range('b.parquet', 204, 212), bFirst], fixture, 296);
+  assert.throws(
+    () => verifyFullScanCoverage([a, bFirst], fixture, 196),
+    /incomplete scan coverage/,
+  );
+  assert.throws(
+    () => verifyFullScanCoverage([a, bFirst, bFirst], fixture, 296),
+    /gap or overlap in scan coverage/,
+  );
+  assert.throws(
+    () => verifyFullScanCoverage([a, bFirst, bLast], fixture, 295),
+    /pre-footer bytes differ/,
+  );
 });
 
 test('RSS includes browser descendants and excludes unrelated processes', () => {

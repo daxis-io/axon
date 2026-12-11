@@ -72,6 +72,38 @@ export function phaseCosts(ops, app, observation, dataFiles) {
   };
 }
 
+export function verifyFullScanCoverage(ops, fixture, observedBytes) {
+  // The generated file starts with the four-byte PAR1 magic. Scan reads every byte
+  // between it and the footer. Check each interval so a duplicate cannot hide a gap.
+  const dataStart = 4;
+  let expectedBytes = 0;
+  for (const path of fixture.activeData['7']) {
+    const file = fixture.data.find((f) => f.path === path);
+    assert(file && file.footerStart > dataStart, 'missing generated Parquet layout for ' + path);
+    expectedBytes += file.footerStart - dataStart;
+    const ranges = ops
+      .filter(
+        (op) =>
+          op.action === 'range' &&
+          op.status === 206 &&
+          op.path === path &&
+          op.start < file.footerStart,
+      )
+      .sort((a, b) => a.start - b.start);
+    let coveredTo = dataStart;
+    for (const { start, end } of ranges) {
+      assert.equal(start, coveredTo, 'gap or overlap in scan coverage for ' + path);
+      coveredTo = Math.min(end, file.footerStart);
+    }
+    assert.equal(coveredTo, file.footerStart, 'incomplete scan coverage for ' + path);
+  }
+  assert.equal(
+    observedBytes,
+    expectedBytes,
+    'full scan pre-footer bytes differ from fixture layout',
+  );
+}
+
 export function processTreeRss(output, root) {
   const rows = output
     .trim()

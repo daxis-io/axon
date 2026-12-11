@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { FACADE_MODULE_SHA256 } from '../../src/services/facade-assets.ts';
 import { privateFixture, fullName } from './broker.mjs';
 import { exerciseCpuCancellation, cpuProbeModule, LATE_IPC } from './cpu-cancellation.mjs';
-import { phaseCosts, sampleChromiumRss } from './scale-costs.mjs';
+import { phaseCosts, sampleChromiumRss, verifyFullScanCoverage } from './scale-costs.mjs';
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const dist = resolve('dist');
@@ -457,7 +457,11 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
       const scan = totals.scan;
       const selective = totals.selective;
       assert.deepEqual(scan.preFooterPaths, [...storage.scale.activeData['7']].sort());
-      assert(scan.preFooterResponseBytes >= Number(storage.oracle.queries.scan.rows[0][2]));
+      verifyFullScanCoverage(
+        records.filter((op) => op.phase === 'scan'),
+        storage.scale,
+        scan.preFooterResponseBytes,
+      );
       assert(
         selective.preFooterPaths.length > 0 &&
           selective.preFooterPaths.length < scan.preFooterPaths.length,
