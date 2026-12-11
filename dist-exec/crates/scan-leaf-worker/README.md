@@ -14,8 +14,10 @@ The gate relies on worker-build's default panic recovery to replace a trapped WA
 
 **STOP.** The hosted Worker checks `STOP_STATUS`, a same-account Service binding targeting only
 the front door's named `StopStatus` entrypoint. That entrypoint checks one fixed key derived from
-the front door's configured `OUTPUT_URI_PREFIX`. The scan Worker sends no key and accepts only a
-timely status that names its own canonical configured root. Missing or revoked access, timeouts,
+the front door's configured `OUTPUT_URI_PREFIX`. Both sides decode path segments once and require a trailing slash. The
+bucket token is 3–63 lowercase ASCII letters, digits or hyphens, beginning and ending with a
+letter or digit. The S3 URI form also permits nonadjacent periods. The scan Worker sends no key
+and accepts only a timely status that names its own canonical configured root. Missing or revoked access, timeouts,
 invalid status, or a mismatched root fail closed (`503 stop_unknown` at admission). Confirmed
 presence gives `503 stopped`; both refusals set `Retry-After: 5`. The check runs before admission,
 again after acquiring a slot, and afresh before each task write (parts, pages, receipt). There is

@@ -169,7 +169,10 @@ reserved segment no sink can write, so executors can read but never clear it.
   with a real control bucket is hosted).
 - **Previously admitted executions stay fenced after resume.** Before creating an execution,
   the coordinator claims `_ops/owners/<id>` using create or a generation-conditional update,
-  installs `_ops/running/<id>~<owner>`, and reads STOP again. A competing run gets
+  installs `_ops/running/<id>~<owner>`, and reads STOP again. Admission is the final running
+  read after the marker is durable and listable, not receipt of the request or acquisition of
+  the owner slot. A request still waiting for its marker while STOP is swept is refused if that
+  check sees STOP, or admitted in the new running interval if it checks after resume. A competing run gets
   `409 execution_conflict`. After a terminal record, the owner deletes its marker and releases
   its slot by CAS. A replayed delete can only reach that owner's key. An unresolved execution
   stays listed. A crash during acquisition or release can leave the slot held for reconciliation.
@@ -194,6 +197,8 @@ reserved segment no sink can write, so executors can read but never clear it.
   A write already past its gate may still reach storage after acknowledgement, even after its
   client times out. Neither a cache interval nor a client deadline bounds provider completion.
   The acknowledgement (also available with `stop --json`) reports `quiesced_by: null`.
+  An outstanding task from a cancelled run may write unpublished objects after resume. Its
+  terminal execution record still prevents publication.
   Keep unpublished objects for reconciliation. An executor reporting zero in-flight tasks
   measures local activity only.
 - Rehearsed locally by `bench-local.sh` (see the dry-run report) and tested in

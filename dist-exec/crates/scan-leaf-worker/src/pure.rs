@@ -96,18 +96,32 @@ impl Prefix {
     }
 }
 
-/// `OUTPUT_URI_PREFIX`, the authorized output root of `POST /v3/tasks`: the same syntax as
-/// `TABLE_URI_PREFIX` (a lower-case `s3://` or `r2://` bucket prefix ending in `/`), and neither
-/// prefix may contain the other, so an export can never write into the tables it reads. Every
-/// task's sink root must lie inside it, and object keys (once-decoded paths below the bucket)
-/// address the `OUTPUT` R2 binding.
+/// `OUTPUT_URI_PREFIX`, the authorized output root of `POST /v3/tasks`. The STOP
+/// service uses the same bare bucket syntax and bounds the decoded STOP key.
 pub fn output_root(output: &str, table: &Prefix) -> Option<OutputRootV3> {
     let prefix = Prefix::parse(output)?;
-    // `s3://` and `r2://` can name the same bucket: compare physical stores, not spellings.
+    let (scheme, rest) = output.split_once("://")?;
+    let bucket = rest.split('/').next()?;
+    let alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let bytes = bucket.as_bytes();
+    if !(3..=63).contains(&bytes.len())
+        || !alphanumeric(bytes[0])
+        || !alphanumeric(bytes[bytes.len() - 1])
+        || !bytes
+            .iter()
+            .copied()
+            .all(|b| alphanumeric(b) || b == b'-' || (scheme == "s3" && b == b'.'))
+        || bucket.contains("..")
+    {
+        return None;
+    }
+    // s3:// and r2:// can name the same bucket: compare physical stores, not spellings.
     if prefix.root.physically_overlaps(&table.root) {
         return None;
     }
-    OutputRootV3::parse(output).ok()
+    let root = OutputRootV3::parse(output).ok()?;
+    (axon_object_commit::stop_record_key(&root).len() <= axon_scan_task::v3::MAX_KEY_BYTES_V3)
+        .then_some(root)
 }
 
 /// A refused request exactly as the Worker answers it: the HTTP status, the
@@ -145,7 +159,7 @@ pub enum StopSource {
     /// `SCAN_ONLY = "1"` and no `OUTPUT_URI_PREFIX`: an intentionally scan-only leaf (no record
     /// to read; the coordinator's own STOP check and cancellation still apply).
     ScanOnly,
-    /// The record under this root, through the CONTROL (else OUTPUT) binding.
+    /// The record under this root, through the configured STOP authority.
     Record(OutputRootV3),
     /// An output prefix is configured but no OUTPUT binding holds the output: `503
     /// output_not_configured` on every task route (a CONTROL binding alone never stands in).
@@ -528,6 +542,45 @@ mod review_tests {
             block_on(stop_service_reply(pending(), ready(()), &root, || Some(1))),
             None
         );
+    }
+
+    #[test]
+    fn stop_root_contract_matches_the_shared_golden() {
+        use futures::{
+            executor::block_on,
+            future::{pending, ready},
+        };
+        let tables = Prefix::parse("s3://tables/").unwrap();
+        for row in include_str!("../tests/stop-roots.tsv").lines() {
+            if row.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<_> = row.split('\t').collect();
+            let source = stop_source(Some(fields[0]), None, &tables, true);
+            match fields.as_slice() {
+                [input, key, canonical] => {
+                    let StopSource::Record(root) = source else {
+                        panic!("{input}: {source:?}");
+                    };
+                    assert_eq!(axon_object_commit::stop_record_key(&root), *key, "{input}");
+                    assert_eq!(root.url(), *canonical, "{input}");
+                    for (status, stopped) in [(204, false), (423, true)] {
+                        assert_eq!(
+                            block_on(stop_service_reply(
+                                ready(Some((status, canonical.to_string()))),
+                                pending(),
+                                &root,
+                                || Some(0)
+                            )),
+                            Some(stopped),
+                            "{input}"
+                        );
+                    }
+                }
+                [input] => assert!(matches!(source, StopSource::Unusable(_)), "{input}"),
+                _ => panic!("invalid fixture row {row:?}"),
+            }
+        }
     }
 
     #[test]

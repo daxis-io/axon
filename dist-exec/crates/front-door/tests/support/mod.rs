@@ -504,6 +504,10 @@ pub enum Act {
     Stop,
     /// Set the STOP record **and** run the STOP's fence, then let the write through.
     StopAndFence,
+    /// Complete the STOP sweep and resume before the paused create becomes visible.
+    StopFenceAndResume {
+        tombstones: usize,
+    },
     /// Set the STOP record, drop the write as if its acknowledgement were lost (ambiguous), and
     /// make the execution records unreadable from then on.
     StopThenLoseTheAck,
@@ -536,7 +540,7 @@ impl HookStore {
         let record = axon_object_commit::StopRecordV1::new("ops-oncall", "hooked", 1);
         axon_object_commit::set_stop(self.inner.as_ref(), &self.authorized, &record).await?;
         match act {
-            Act::StopAndFence => {
+            Act::StopAndFence | Act::StopFenceAndResume { .. } => {
                 let report = axon_object_commit::fence_running(
                     self.inner.as_ref(),
                     &self.authorized,
@@ -545,7 +549,21 @@ impl HookStore {
                 )
                 .await?;
                 assert!(report.is_complete(), "{report:?}");
-                assert_eq!(report.cancelled.len(), 1, "{report:?}");
+                if let Act::StopFenceAndResume { tombstones } = act {
+                    assert_eq!(report.tombstoned.len(), tombstones, "{report:?}");
+                    assert!(
+                        report.cancelled.is_empty() && report.terminal.is_empty(),
+                        "{report:?}"
+                    );
+                    assert_eq!(
+                        axon_object_commit::read_stop(self.inner.as_ref(), &self.authorized)
+                            .await?,
+                        Some(record)
+                    );
+                    axon_object_commit::clear_stop(self.inner.as_ref(), &self.authorized).await?;
+                } else {
+                    assert_eq!(report.cancelled.len(), 1, "{report:?}");
+                }
                 Ok(true)
             }
             Act::StopThenLoseTheAck => {

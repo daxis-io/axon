@@ -564,6 +564,64 @@ async fn stop_during_marker_acquisition_refuses_admission() {
     assert!(marker(&stack, "marked").await.is_none());
 }
 
+/// No admission has happened while the marker create is pending. If STOP is swept and resumed
+/// first, the actual post-marker STOP read admits the query in the resumed interval.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_marker_is_admitted_only_after_stop_has_resumed() {
+    let mut stack = Stack::new(4).await;
+    let (url, _, hook) = hooked(&mut stack, |op, key, _| {
+        if op == "put_if_absent" && key.contains("/_ops/running/") {
+            Act::StopFenceAndResume { tombstones: 0 }
+        } else {
+            Act::Pass
+        }
+    })
+    .await;
+    let (status, _, body) = post_query(
+        &url,
+        Some(COORDINATOR_SECRET),
+        &export_query("late-marker", 60_000),
+    )
+    .await;
+    assert!(hook.fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        stack.execution_state("late-marker").await.as_deref(),
+        Some("Published")
+    );
+}
+
+/// The same lifecycle after admission cannot restart the run. The STOP tombstone wins the
+/// create at the execution-record key, even though the delayed start resumes after STOP clears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_admitted_marker_stays_fenced_after_stop_has_resumed() {
+    let mut stack = Stack::new(4).await;
+    let (url, _, hook) = hooked(&mut stack, |op, key, _| {
+        if op == "put_if_absent" && key.ends_with("_execution.json") {
+            Act::StopFenceAndResume { tombstones: 1 }
+        } else {
+            Act::Pass
+        }
+    })
+    .await;
+    let (status, _, body) = post_query(
+        &url,
+        Some(COORDINATOR_SECRET),
+        &export_query("admitted-marker", 60_000),
+    )
+    .await;
+    assert!(hook.fired.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (409, Some("execution_conflict")),
+        "{body}"
+    );
+    assert_eq!(
+        stack.execution_state("admitted-marker").await.as_deref(),
+        Some("Cancelled")
+    );
+}
+
 /// The STOP command's fence: a STOP acknowledged after the publication gate passed (the record
 /// is set and every marked execution cancelled by CAS) is never followed by a publication.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

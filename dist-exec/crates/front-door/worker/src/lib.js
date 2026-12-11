@@ -34,24 +34,31 @@ export function authorized(request, secret, header) {
 }
 
 // Match the Rust object key: validate the URL prefix and decode each path segment once.
-export function stopRecordKey(outputPrefix) {
-  const match = typeof outputPrefix === "string" && /^(?:s3|r2):\/\/[a-z0-9][a-z0-9.-]*\/((?:[^/]+\/)*)$/.exec(outputPrefix);
-  if (!match || match[0] !== outputPrefix) return null;
+function stopRecordAddress(outputPrefix) {
+  const match = typeof outputPrefix === "string" && /^(s3|r2):\/\/([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])\/((?:[^/]+\/)*)$/.exec(outputPrefix);
+  if (!match) return null;
+  const [spelling, scheme, bucket, suffix] = match;
+  if (spelling !== outputPrefix || bucket.includes("..") || (scheme === "r2" && bucket.includes("."))) return null;
   try {
-    const segments = match[1] ? match[1].slice(0, -1).split("/").map(decodeURIComponent) : [];
+    const segments = suffix ? suffix.slice(0, -1).split("/").map(decodeURIComponent) : [];
     if (segments.some((s) => !s || s === "." || s === ".." || /[\/\\?#\u0000-\u001f\u007f]/.test(s))) return null;
     const key = [...segments, "_ops", "stop.json"].join("/");
-    return new TextEncoder().encode(key).length <= 1024 ? key : null;
+    if (new TextEncoder().encode(key).length > 1024) return null;
+    // encodeURIComponent leaves a smaller unescaped set than Rust's RFC 3986 pchar.
+    const path = segments.map((s) => encodeURIComponent(s).replace(
+      /%(?:24|26|2B|2C|3A|3B|3D|40)/g,
+      (escape) => String.fromCharCode(Number.parseInt(escape.slice(1), 16)),
+    ) + "/").join("");
+    return { key, root: `${scheme}://${bucket}/${path}` };
   } catch {
     return null;
   }
 }
 
-async function stopPresence(env) {
-  const key = stopRecordKey(env.OUTPUT_URI_PREFIX);
-  if (key === null || typeof env.CONTROL?.head !== "function") return "unknown";
+async function stopPresence(env, address) {
+  if (address === null || typeof env.CONTROL?.head !== "function") return "unknown";
   try {
-    const head = await env.CONTROL.head(key);
+    const head = await env.CONTROL.head(address.key);
     if (head === null) return "running"; // R2 returned definitive absence under this binding.
     if (head && typeof head === "object") return "stopped";
   } catch {
@@ -61,7 +68,7 @@ async function stopPresence(env) {
 }
 
 export async function stopRefusal(env) {
-  const status = await stopPresence(env);
+  const status = await stopPresence(env, stopRecordAddress(env.OUTPUT_URI_PREFIX));
   return status === "running" ? null : refuse(503, status === "stopped" ? "stopped" : "stop_unknown", { "retry-after": "5" });
 }
 
@@ -75,13 +82,15 @@ export async function stopStatus(request, env) {
     return refuse(404, "not_found", noStore);
   }
   if (hostedRefusal(env) || !env.CONTROL_BUCKET) return refuse(503, "stop_unknown", noStore);
+  const address = stopRecordAddress(env.OUTPUT_URI_PREFIX);
+  if (!address) return refuse(503, "stop_unknown", noStore);
 
   let timer;
   const started = Date.now();
   try {
     const status = await Promise.race([
       new Promise((resolve) => { timer = setTimeout(() => resolve("unknown"), STOP_HEAD_WAIT_MS); }),
-      stopPresence(env),
+      stopPresence(env, address),
     ]);
     const elapsed = Date.now() - started;
     if (status === "unknown" || elapsed < 0 || elapsed >= STOP_HEAD_WAIT_MS) {
@@ -89,7 +98,7 @@ export async function stopStatus(request, env) {
     }
     return new Response(null, {
       status: status === "running" ? 204 : 423,
-      headers: { ...noStore, "x-axon-stop-root-v1": env.OUTPUT_URI_PREFIX },
+      headers: { ...noStore, "x-axon-stop-root-v1": address.root },
     });
   } finally {
     clearTimeout(timer);
