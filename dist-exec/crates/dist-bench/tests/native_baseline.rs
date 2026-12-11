@@ -80,6 +80,15 @@ fn wrong_identity_and_resource_caps_leave_failed_receipts() {
         "manifest SHA-256 mismatch",
     );
     assert_eq!(misidentified["attempts"], serde_json::json!([]));
+    let wrong_tier = rejected(
+        dir,
+        &dataset,
+        &fixture,
+        "wrong-tier",
+        &["--fixture-prefix", "tiny/"],
+        "exact fact/ and dim/",
+    );
+    assert_eq!(wrong_tier["attempts"], serde_json::json!([]));
     let mut altered: Value = serde_json::from_slice(&bytes).unwrap();
     altered["fact"]["snapshot_version"] = 999.into();
     let wrong_pin = dir.join("wrong-dataset.json");

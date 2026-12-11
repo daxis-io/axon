@@ -139,6 +139,105 @@ mod tests {
             .unwrap();
         assert_eq!(again["parquet_bytes"], fact["parquet_bytes"]);
     }
+
+    #[tokio::test]
+    async fn tier_verification_binds_only_the_exact_tables_objects_and_snapshots() {
+        use axon_front_door::Catalog;
+        use object_store::local::LocalFileSystem;
+
+        let bucket = tempfile::tempdir().unwrap();
+        let store = Arc::new(LocalFileSystem::new_with_prefix(bucket.path()).unwrap());
+        for invalid in ["", "/", "tiny", "tiny//", "../tiny/", "%74iny/", "tiny/\n"] {
+            assert!(fixture_prefix(Some(invalid), false).is_err(), "{invalid:?}");
+        }
+        assert!(fixture_prefix(None, true).is_err());
+        assert_eq!(fixture_prefix(None, false).unwrap(), "");
+
+        // A sibling that would be visible to an over-broad listing.
+        let sibling = bucket.path().join("tiny-extra/fact");
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(sibling.join("unlisted"), b"outside the selected tier").unwrap();
+        for tier in ["tiny/", "10g/"] {
+            let prefix = fixture_prefix(Some(tier), true).unwrap();
+            let dir = bucket.path().join(prefix);
+            let fact = write_fact(&dir.join("fact"), 400, 2).await.unwrap();
+            let dim = write_dim(&dir.join("dim")).unwrap();
+            std::fs::create_dir_all(dir.join("fact-extra")).unwrap();
+            std::fs::write(dir.join("fact-extra/unlisted"), b"outside the fact table").unwrap();
+            let mut data = json!({
+                "schema": "axon-bench-fixture-v1", "fact": fact, "dim": dim,
+                "objects": inventory(&dir).unwrap(),
+            });
+            let manifest = dir.join("bench-dataset.json");
+            let bytes = serde_json::to_vec(&data).unwrap();
+            let hash = sha256(&bytes);
+            std::fs::write(&manifest, bytes).unwrap();
+            for scheme in ["r2", "s3"] {
+                let catalog = Catalog::parse(&format!(
+                    "fact={scheme}://fixtures/{tier}fact/,dim={scheme}://fixtures/{tier}dim/"
+                ))
+                .unwrap();
+                let (_, pins) = verify(&manifest, &hash, store.as_ref(), &catalog, prefix)
+                    .await
+                    .unwrap();
+                assert_eq!(pins[0].1, format!("{scheme}://fixtures/{tier}fact/"));
+                assert_eq!(
+                    pins[0].2,
+                    data["fact"]["snapshot_version"].as_u64().unwrap()
+                );
+                assert_eq!(pins[1].2, 0);
+                // The oracle must open the verified subtree at the pinned versions.
+                crate::oracle::Oracle::new(
+                    store.clone(),
+                    &pins,
+                    bucket.path(),
+                    crate::oracle::DEFAULT_MEMORY_BYTES,
+                    crate::oracle::DEFAULT_SPILL_BYTES,
+                )
+                .await
+                .unwrap();
+            }
+
+            let fact_uri = format!("r2://fixtures/{tier}fact/");
+            for bad_dim in [
+                "r2://fixtures/dim/".to_owned(),
+                "r2://fixtures/tiny-extra/dim/".to_owned(),
+                format!("r2://other/{tier}dim/"),
+                format!("r2://fixtures/{tier}nested/dim/"),
+                format!("r2://fixtures/{tier}%64im/"),
+            ] {
+                let catalog = Catalog::parse(&format!("fact={fact_uri},dim={bad_dim}")).unwrap();
+                assert!(verify(&manifest, &hash, store.as_ref(), &catalog, prefix)
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("exact fact/ and dim/"));
+            }
+
+            let catalog =
+                Catalog::parse(&format!("fact={fact_uri},dim=r2://fixtures/{tier}dim/")).unwrap();
+            std::fs::write(dir.join("dim/unlisted"), b"unexpected object").unwrap();
+            assert!(verify(&manifest, &hash, store.as_ref(), &catalog, prefix)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("unlisted fixture object dim/unlisted"));
+            data["fact"]["snapshot_version"] = 999.into();
+            let wrong_pin = serde_json::to_vec(&data).unwrap();
+            std::fs::write(&manifest, &wrong_pin).unwrap();
+            assert!(verify(
+                &manifest,
+                &sha256(&wrong_pin),
+                store.as_ref(),
+                &catalog,
+                prefix
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("does not contain pinned snapshot fact/_delta_log/"));
+        }
+    }
 }
 
 const MANIFEST_LIMIT: u64 = 4 << 20;
@@ -165,6 +264,25 @@ struct Dataset {
 }
 
 pub type Pins = Vec<(&'static str, String, u64)>;
+
+pub fn fixture_prefix(prefix: Option<&str>, required: bool) -> Result<&str, Error> {
+    match prefix {
+        None if !required => return Ok(""),
+        Some(prefix) => {
+            if let Some(tier) = prefix.strip_suffix('/') {
+                let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+                if tier.len() <= 63
+                    && tier.bytes().next().is_some_and(allowed)
+                    && tier.bytes().all(|b| allowed(b) || matches!(b, b'-' | b'_'))
+                {
+                    return Ok(prefix);
+                }
+            }
+        }
+        None => {}
+    }
+    Err("--fixture-prefix must be one lowercase tier segment ending in '/' (e.g. tiny/)".into())
+}
 
 pub fn sha256(bytes: &[u8]) -> String {
     use sha2::Digest;
@@ -229,6 +347,7 @@ pub async fn verify(
     expected: &str,
     store: &dyn object_store::ObjectStore,
     catalog: &axon_front_door::Catalog,
+    fixture_prefix: &str,
 ) -> Result<(serde_json::Value, Pins), Error> {
     use futures::TryStreamExt;
     use sha2::Digest;
@@ -266,12 +385,13 @@ pub async fn verify(
             axon_front_door::hosted::bucket_of(uri).ok_or("expected an object-store catalog")?;
         if !url.username().is_empty()
             || url.password().is_some()
-            || url.path() != format!("/{name}/")
+            || url.path() != format!("/{fixture_prefix}{name}/")
+            || url.host_str() != Some(table_bucket.as_str())
             || url.query().is_some()
             || url.fragment().is_some()
             || bucket.as_ref().is_some_and(|b| b != &table_bucket)
         {
-            return Err("catalog must name fact/ and dim/ in one fixture bucket".into());
+            return Err("catalog must name exact fact/ and dim/ roots under the selected fixture prefix in one bucket".into());
         }
         bucket = Some(table_bucket);
         let log = format!("{name}/_delta_log/{version:020}.json");
@@ -284,10 +404,16 @@ pub async fn verify(
     // Generated fixtures have immutable object keys. Reject unlisted objects under either table:
     // an alternative log/checkpoint could otherwise change replay at the very same version.
     for name in ["fact", "dim"] {
-        let prefix = object_store::path::Path::parse(name)?;
+        let table = format!("{fixture_prefix}{name}/");
+        // ObjectStore lists by path segment, including the delimiter in the S3 request.
+        let prefix = object_store::path::Path::parse(&table)?;
         let mut listing = store.list(Some(&prefix));
         while let Some(meta) = listing.try_next().await? {
-            let key = meta.location.as_ref();
+            let location = meta.location.as_ref();
+            if !location.starts_with(&table) {
+                return Err("listing returned an object outside the fixture table".into());
+            }
+            let key = &location[fixture_prefix.len()..];
             if key == format!("{name}/datagen-manifest.json") {
                 continue;
             }
@@ -309,6 +435,7 @@ pub async fn verify(
         {
             return Err(format!("invalid or oversized fixture object {key}").into());
         }
+        let location = object_store::path::Path::parse(format!("{fixture_prefix}{key}"))?;
         let got = store.get(&location).await?;
         if got.meta.size != object.bytes {
             return Err(format!("fixture object size mismatch: {key}").into());

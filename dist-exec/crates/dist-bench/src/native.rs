@@ -29,6 +29,9 @@ pub struct Args {
     dataset: PathBuf,
     #[arg(long)]
     fixture_sha256: String,
+    /// Trusted tier prefix within the fixture bucket (e.g. `tiny/`); required for remote reads.
+    #[arg(long)]
+    fixture_prefix: Option<String>,
     #[arg(long)]
     scratch: PathBuf,
     #[arg(long, default_value_t = oracle::DEFAULT_MEMORY_BYTES)]
@@ -133,6 +136,10 @@ async fn measure(
         }
     }
     let catalog = axon_front_door::Catalog::parse(&args.catalog)?;
+    let fixture_prefix = fixtures::fixture_prefix(
+        args.fixture_prefix.as_deref(),
+        args.tables_s3_endpoint.is_some(),
+    )?;
     let store = crate::table_store(
         args.tables_dir.as_deref(),
         args.tables_s3_endpoint.as_deref(),
@@ -148,6 +155,7 @@ async fn measure(
             &args.fixture_sha256,
             store.as_ref(),
             &catalog,
+            fixture_prefix,
         ),
     )
     .await?;
@@ -232,7 +240,8 @@ pub async fn run(args: Args) -> Result<bool, Error> {
     let source = fixtures::SourceIdentity::current()?;
     let mut receipt = json!({
         "schema": "axon-native-baseline-attempts-v1", "fixture_sha256": args.fixture_sha256,
-        "source": source, "catalog": args.catalog, "concurrency": args.concurrency,
+        "source": source, "catalog": args.catalog, "fixture_prefix": args.fixture_prefix,
+        "concurrency": args.concurrency,
         "warm_reps": args.reps, "memory_bytes": args.memory_bytes, "spill_bytes": args.spill_bytes,
         "deadline_ms": args.deadline_ms, "attempts": [],
     });

@@ -3,7 +3,7 @@ import json
 import re
 import sys
 
-fixture, revision, binary_sha, bucket, ssm_status = sys.argv[1:]
+fixture, revision, binary_sha, fixture_root, fact_version, dim_version, ssm_status = sys.argv[1:]
 widths = {"W1": 3, "W2": 10, "W3": 3, "W4": 4, "J": 6, "B": 4, "S": 4, "O": 3, "K": 3, "R": 4}
 expected_ids = list(widths)
 prefix = b"AXON_NATIVE_RECEIPT "
@@ -52,8 +52,8 @@ try:
     require(doc["pins"] is not None or doc["attempt_count"] == 0)
     if doc["pins"] is not None:
         require(len(doc["pins"]) == 2)
-        for (name, uri, pin), expected in zip(doc["pins"], ["fact", "dim"]):
-            require(name == expected and uri == f"s3://{bucket}/{name}/" and integer(pin))
+        for (name, uri, pin), (table, version) in zip(doc["pins"], (("fact", fact_version), ("dim", dim_version))):
+            require(name == table and uri == f"{fixture_root}{table}/" and integer(pin) and pin == int(version))
     results = doc["workloads"]
     require(isinstance(results, list) and 0 <= len(results) <= len(expected_ids))
     if doc["status"] == "completed":

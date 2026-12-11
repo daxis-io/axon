@@ -92,6 +92,9 @@ struct RunArgs {
     /// Independently retained SHA-256 of the fixture manifest.
     #[arg(long)]
     fixture_sha256: String,
+    /// Trusted tier prefix within the fixture bucket (e.g. `tiny/`); required when hosted.
+    #[arg(long)]
+    fixture_prefix: Option<String>,
     #[arg(long, default_value = "LOCAL/DRY-RUN")]
     label: String,
     #[arg(long)]
@@ -743,6 +746,8 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
     let catalog = axon_front_door::Catalog::parse(&args.catalog)?;
     validate_matrix(&args)?;
     check_target(&args, &catalog)?;
+    let fixture_prefix =
+        fixtures::fixture_prefix(args.fixture_prefix.as_deref(), args.target != Target::Local)?;
     let pricing = PricingV1::from_json(&std::fs::read_to_string(&args.pricing)?)?;
     let sources = args
         .metrics
@@ -764,6 +769,7 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         &args.fixture_sha256,
         tables.as_ref(),
         &catalog,
+        fixture_prefix,
     )
     .await?;
     let fixture_verification_ms = fixture_started.elapsed().as_millis() as u64;
@@ -872,7 +878,7 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         "settings": {
             "workloads": ctx.args.workloads, "reps": ctx.args.reps,
             "concurrency": ctx.args.concurrency, "deadline_ms": ctx.args.deadline_ms,
-            "catalog": ctx.args.catalog, "control_bucket": ctx.args.control_bucket, "spend_cap_usd": ctx.args.spend_cap_usd, "stop_owner": ctx.args.stop_owner, "pinned_versions": pinned.iter().map(|(n, _, v)| serde_json::json!({"table": n, "version": v})).collect::<Vec<_>>(),
+            "catalog": ctx.args.catalog, "fixture_prefix": ctx.args.fixture_prefix, "control_bucket": ctx.args.control_bucket, "spend_cap_usd": ctx.args.spend_cap_usd, "stop_owner": ctx.args.stop_owner, "pinned_versions": pinned.iter().map(|(n, _, v)| serde_json::json!({"table": n, "version": v})).collect::<Vec<_>>(),
         },
         "dataset": dataset,
         "fixture_sha256": ctx.args.fixture_sha256, "source": source,
@@ -970,6 +976,7 @@ mod tests {
             pricing: PathBuf::new(),
             dataset: PathBuf::new(),
             fixture_sha256: String::new(),
+            fixture_prefix: None,
             label: String::new(),
             json: PathBuf::new(),
             markdown: PathBuf::new(),
