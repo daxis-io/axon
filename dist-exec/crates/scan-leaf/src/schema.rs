@@ -1,14 +1,32 @@
-//! Delta schema handling without the kernel's `arrow` feature (which does not build on wasm32):
-//! Delta-to-Arrow types, column-mapping names and ids, physical-to-logical array conformance and
-//! kernel `Scalar` literals.
+//! What the leaf still decides about schemas once kernel reads the file and builds the logical
+//! rows (`ParquetReadPlan` and the transform evaluator, see `exec`):
+//!
+//! - the leaf's output types ([`arrow_type`]): the Arrow types of every result, export and
+//!   exchange, kept identical to what reducers and goldens expect;
+//! - column mapping names for tasks without a transform ([`physical_name`]) and the Delta
+//!   partition value parser for them ([`parse_partition_value`], kernel's `parse_scalar`);
+//! - id mode: refusing files and tasks without field ids ([`check_file_field_ids`],
+//!   [`check_physical_field_ids`]). Kernel's strict `Id` matching would read an id-less file's
+//!   nullable columns as nulls;
+//! - restricted casts ([`read_schema`]): kernel's reader widens integers, floats, decimals
+//!   and dates. Delta tables without `typeWidening` never hold such files and the leaf does not
+//!   admit that feature, so a narrower file type is refused rather than widened;
+//! - exact timestamps ([`check_exact_timestamps`], [`cast_storage`]): the leaf checks and
+//!   normalizes decoded timestamps before kernel fixup. Arrow's cast can truncate nanoseconds
+//!   or null a value when converting units or assigning a timezone;
+//! - memory admission ([`missing_bytes`], [`visible`]): what kernel's null-filling of missing
+//!   nested fields will allocate, counted before it does, and sliced lists and maps narrowed to
+//!   their visible elements so kernel never rebuilds a whole parent batch for one slice.
+//!
+//! The admission and cast checks follow the file field each requested field reads under the
+//! table's mode, exactly as kernel's strict matching does: by name (`name` and no column mapping)
+//! or by Parquet field id (`id`), at every struct level; list elements and map keys and values by
+//! position.
 use std::sync::Arc;
 
-use arrow_array::{
-    new_null_array, Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
-    Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, Int8Array, ListArray, MapArray,
-    StringArray, StructArray, TimestampMicrosecondArray,
-};
-use arrow_cast::cast::{cast_with_options, CastOptions};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, ListArray, MapArray, RecordBatch, StructArray};
+use arrow_data::ArrayData;
 use arrow_schema::{DataType as ArrowType, Field, Fields, TimeUnit};
 use axon_scan_task::ColumnMappingModeV1;
 use delta_kernel::expressions::Scalar;
@@ -23,8 +41,9 @@ pub(crate) const UTC: &str = "UTC";
 const LIST_ITEM: &str = "element";
 const MAP_ENTRIES: &str = "key_value";
 
-/// Arrow type for a Delta type: timestamps are microseconds (UTC for `timestamp`, naive for
-/// `timestamp_ntz`), lists use an `element` item, maps use `key_value{key, value}` entries.
+/// The leaf's Arrow type for a Delta type: timestamps are microseconds (UTC for `timestamp`,
+/// naive for `timestamp_ntz`), lists use an `element` item, maps use `key_value{key, value}`
+/// entries, and no field carries metadata.
 pub(crate) fn arrow_type(dt: &DataType) -> Result<ArrowType> {
     Ok(match dt {
         DataType::Primitive(p) => match p {
@@ -87,6 +106,71 @@ pub(crate) fn arrow_fields(s: &StructType) -> Result<Fields> {
         .map(Fields::from)
 }
 
+/// Match fixed-up Arrow arrays against Kernel's expected Arrow types before evaluation.
+/// Kernel recurses by position into structs and map entries, and retains the list wrapper,
+/// map ordering flag, and offsets. None of those annotations can require a leaf cast. But
+/// every primitive type (including timestamp unit/timezone and decimal precision/scale)
+/// must match exactly. The read plan and evaluator still enforce names/IDs and nullability.
+pub(crate) fn same_transform_values(expected: &ArrowType, actual: &ArrowType) -> bool {
+    match (expected, actual) {
+        (ArrowType::List(e), ArrowType::List(a) | ArrowType::LargeList(a))
+        | (ArrowType::Map(e, _), ArrowType::Map(a, _)) => {
+            same_transform_values(e.data_type(), a.data_type())
+        }
+        (ArrowType::Struct(e), ArrowType::Struct(a)) => {
+            e.len() == a.len()
+                && e.iter()
+                    .zip(a)
+                    .all(|(e, a)| same_transform_values(e.data_type(), a.data_type()))
+        }
+        _ => expected == actual,
+    }
+}
+
+/// Match Axon's IPC schema without converting values. Kernel retains list/map wrapper names
+/// and can attach nested field IDs. Arrow's structural equality ignores those annotations
+/// but requires identical value types, nullability, and offset layouts.
+pub(crate) fn logical_column(column: &ArrayRef, field: &Field) -> Result<ArrayRef> {
+    let expected = field.data_type();
+    if column.data_type() == expected {
+        return Ok(column.clone());
+    }
+    if !column.data_type().equals_datatype(expected) {
+        return Err(LeafError::corrupt(format!(
+            "logical column {} has type {}, expected {expected}",
+            field.name(),
+            column.data_type()
+        )));
+    }
+    Ok(arrow_array::make_array(relabel(
+        column.to_data(),
+        expected,
+    )?))
+}
+
+fn relabel(data: ArrayData, expected: &ArrowType) -> Result<ArrayData> {
+    if data.data_type() == expected {
+        return Ok(data);
+    }
+    let children = match expected {
+        ArrowType::List(field) | ArrowType::Map(field, _) => {
+            vec![relabel(data.child_data()[0].clone(), field.data_type())?]
+        }
+        ArrowType::Struct(fields) => data
+            .child_data()
+            .iter()
+            .zip(fields)
+            .map(|(child, field)| relabel(child.clone(), field.data_type()))
+            .collect::<Result<_>>()?,
+        _ => return Err(LeafError::internal("unexpected logical Arrow layout")),
+    };
+    Ok(data
+        .into_builder()
+        .data_type(expected.clone())
+        .child_data(children)
+        .build()?)
+}
+
 /// The parquet name of a logical field (`delta.columnMapping.physicalName` under id/name mode).
 pub(crate) fn physical_name(f: &StructField, mode: &ColumnMappingModeV1) -> String {
     if *mode != ColumnMappingModeV1::None {
@@ -99,18 +183,12 @@ pub(crate) fn physical_name(f: &StructField, mode: &ColumnMappingModeV1) -> Stri
     f.name().clone()
 }
 
-/// The parquet field id a physical-schema field carries (`parquet.field.id`, else
-/// `delta.columnMapping.id`).
-fn field_id(f: &StructField) -> Option<i64> {
-    [
-        ColumnMetadataKey::ParquetFieldId,
-        ColumnMetadataKey::ColumnMappingId,
-    ]
-    .iter()
-    .find_map(|k| match f.get_config_value(k) {
+/// The `parquet.field.id` of a requested field: what kernel's strict `Id` matching reads.
+fn parquet_field_id(f: &StructField) -> Option<i64> {
+    match f.get_config_value(&ColumnMetadataKey::ParquetFieldId) {
         Some(MetadataValue::Number(n)) => Some(*n),
         _ => None,
-    })
+    }
 }
 
 fn arrow_field_id(f: &Field) -> Option<i64> {
@@ -119,47 +197,12 @@ fn arrow_field_id(f: &Field) -> Option<i64> {
         .and_then(|v| v.parse().ok())
 }
 
-/// Finds the file column (among `fields`, one struct level) for a physical-schema field, by the
-/// table's column-mapping mode and nothing else:
-///
-/// - `None`: the field's (logical) name. `Name`: its physical name (the physical-schema name).
-/// - `Id`: its parquet field id only. Every file column at this level must carry a field id; a
-///   file without them is `Corrupt` (Delta's column-mapping reader requirements: refuse such a
-///   file rather than guess by name). A physical field without an id is `InvalidTask`.
-///
-/// `Ok(None)` means the file has no such column (it was added later): the caller null-fills it.
-pub(crate) fn find_field(
-    fields: &Fields,
-    physical: &StructField,
-    mode: &ColumnMappingModeV1,
-) -> Result<Option<usize>> {
-    match mode {
-        ColumnMappingModeV1::None | ColumnMappingModeV1::Name => {
-            Ok(fields.iter().position(|f| f.name() == physical.name()))
-        }
-        ColumnMappingModeV1::Id => {
-            let id = field_id(physical).ok_or_else(|| {
-                LeafError::invalid(format!(
-                    "column mapping mode id: physical field {} has no field id",
-                    physical.name()
-                ))
-            })?;
-            if let Some(f) = fields.iter().find(|f| arrow_field_id(f).is_none()) {
-                return Err(LeafError::corrupt(format!(
-                    "column mapping mode id: file column {} has no parquet field id",
-                    f.name()
-                )));
-            }
-            Ok(fields.iter().position(|f| arrow_field_id(f) == Some(id)))
-        }
-    }
-}
-
-/// Id mode, file side: every field that column matching can consult — each root and,
-/// recursively, every struct child (including structs inside lists and maps) — must carry a
-/// parquet field id, else the file is `Corrupt`. List element and map key/value wrapper fields
-/// are positional and exempt. Applied to every file regardless of projection, so `COUNT(*)`
-/// cannot read an id-less file either (the coordinator rejects such files at plan time).
+/// Id mode, file side: every field that column matching can consult, each root and,
+/// recursively, every struct child (including structs inside lists and maps), must carry a
+/// parquet field id, else the file is `Corrupt` (Delta forbids falling back to names). List
+/// element and map key/value wrapper fields are positional and exempt. Applied to every file
+/// regardless of projection, so `COUNT(*)` cannot read an id-less file either (the coordinator
+/// rejects such files at plan time).
 pub(crate) fn check_file_field_ids(fields: &Fields) -> Result<()> {
     for f in fields {
         if arrow_field_id(f).is_none() {
@@ -190,7 +233,8 @@ fn check_nested_file_ids(t: &ArrowType) -> Result<()> {
 }
 
 /// Id mode, task side: every physical-schema field (recursively, except metadata columns) must
-/// carry a field id, else the task is `InvalidTask`.
+/// carry a `parquet.field.id`, as kernel's strict matching requires, else the task is
+/// `InvalidTask` before any read.
 pub(crate) fn check_physical_field_ids(schema: &StructType) -> Result<()> {
     fn walk(t: &DataType) -> Result<()> {
         match t {
@@ -204,9 +248,9 @@ pub(crate) fn check_physical_field_ids(schema: &StructType) -> Result<()> {
         if f.is_metadata_column() {
             continue;
         }
-        if field_id(f).is_none() {
+        if parquet_field_id(f).is_none() {
             return Err(LeafError::invalid(format!(
-                "column mapping mode id: physical field {} has no field id",
+                "column mapping mode id: physical field {} has no parquet field id",
                 f.name()
             )));
         }
@@ -215,149 +259,355 @@ pub(crate) fn check_physical_field_ids(schema: &StructType) -> Result<()> {
     Ok(())
 }
 
-fn conform_error(from: &ArrowType, to: &ArrowType) -> LeafError {
-    LeafError::unsupported(format!("cannot read parquet type {from} as {to}"))
-}
-
-/// Physical encodings that Arrow's checked cast converts without changing any value (it errors
-/// instead): narrower-or-equal integer storage (e.g. a `byte` stored as unannotated INT32; never
-/// widening), decimal storage width at the same precision and scale, and string/binary
-/// encodings. Dictionaries are unpacked first, and timestamps go through
-/// [`timestamp_to_micros`]. Type widening (int to long, float to double, decimal precision,
-/// date to timestamp_ntz) is deliberately absent: `typeWidening` is not a supported reader
-/// feature in Milestone 1. Date64 is absent because its cast to Date32 truncates.
-fn castable(from: &ArrowType, to: &ArrowType) -> bool {
-    use ArrowType::*;
-    let width = |t: &ArrowType| t.primitive_width().unwrap_or(usize::MAX);
-    match (from, to) {
-        (f, t) if f.is_integer() && t.is_integer() => width(f) >= width(t),
-        (Decimal32(p1, s1) | Decimal64(p1, s1), Decimal128(p2, s2)) => p1 == p2 && s1 == s2,
-        (LargeUtf8 | Utf8View, Utf8) => true,
-        (LargeBinary | BinaryView, Binary) => true,
-        _ => false,
+/// The file field `requested` reads under `mode`, among one struct level's `fields`.
+fn file_child(
+    fields: &Fields,
+    requested: &StructField,
+    mode: &ColumnMappingModeV1,
+) -> Option<usize> {
+    match mode {
+        ColumnMappingModeV1::Id => {
+            let id = parquet_field_id(requested)?;
+            fields.iter().position(|f| arrow_field_id(f) == Some(id))
+        }
+        ColumnMappingModeV1::None | ColumnMappingModeV1::Name => {
+            fields.iter().position(|f| f.name() == requested.name())
+        }
     }
 }
 
-/// Converts any timestamp unit to microseconds exactly, tagging the target zone (the stored
-/// values are UTC instants or wall-clock values either way; only the unit changes). Seconds and
-/// milliseconds scale up with overflow checks; nanoseconds divide only when every value is a
-/// whole number of microseconds (`v % 1000 == 0`, negatives included). Anything else would
-/// silently truncate (Arrow's cast truncates even when not `safe`), so it is `Corrupt`: the file
-/// holds values a Delta `timestamp`/`timestamp_ntz` (microsecond precision) cannot represent.
-pub(crate) fn timestamp_to_micros(
+/// The Arrow fields kernel will see after Axon's checked storage casts. Keep the file's names,
+/// IDs and shape so projection, reordering and schema evolution remain kernel's responsibility.
+/// Kernel widens numbers, whereas these tables allow only their original storage conversions.
+fn read_fields(
+    file: &Fields,
+    requested: &StructType,
+    mode: &ColumnMappingModeV1,
+) -> Result<Fields> {
+    let mut fields = file.to_vec();
+    for rf in requested.fields().filter(|rf| !rf.is_metadata_column()) {
+        if let Some(i) = file_child(file, rf, mode) {
+            fields[i] = read_field(&file[i], rf.data_type(), mode)?;
+        }
+    }
+    Ok(fields.into())
+}
+
+fn read_field(
+    field: &Arc<Field>,
+    requested: &DataType,
+    mode: &ColumnMappingModeV1,
+) -> Result<Arc<Field>> {
+    use ArrowType::{
+        Binary, BinaryView, Decimal128, Decimal32, Decimal64, Dictionary, FixedSizeList,
+        LargeBinary, LargeList, LargeUtf8, List, Map, Struct, Timestamp, Utf8, Utf8View,
+    };
+    let file = field.data_type();
+    let want = arrow_type(requested)?;
+    let refuse = || LeafError::unsupported(format!("cannot read parquet type {file} as {want}"));
+    let ty = match (requested, file) {
+        (DataType::Struct(rs), Struct(ff)) => Struct(read_fields(ff, rs, mode)?),
+        (DataType::Array(ra), List(f)) => List(read_field(f, ra.element_type(), mode)?),
+        (DataType::Array(ra), LargeList(f)) => LargeList(read_field(f, ra.element_type(), mode)?),
+        (DataType::Array(ra), FixedSizeList(f, n)) => {
+            FixedSizeList(read_field(f, ra.element_type(), mode)?, *n)
+        }
+        (DataType::Map(rm), Map(entries, sorted)) => {
+            let Struct(kv) = entries.data_type() else {
+                return Err(refuse());
+            };
+            if kv.len() != 2 {
+                return Err(refuse());
+            }
+            let kv = vec![
+                read_field(&kv[0], rm.key_type(), mode)?,
+                read_field(&kv[1], rm.value_type(), mode)?,
+            ];
+            Map(
+                Arc::new(entries.as_ref().clone().with_data_type(Struct(kv.into()))),
+                *sorted,
+            )
+        }
+        (DataType::Primitive(_), _) => {
+            let plain = match file {
+                Dictionary(_, v) => v.as_ref(),
+                f => f,
+            };
+            match (plain, &want) {
+                (f, t) if f == t => return Ok(field.clone()),
+                (Timestamp(_, _), Timestamp(_, _)) => want,
+                (f, t)
+                    if f.is_integer()
+                        && t.is_integer()
+                        && f.primitive_width() >= t.primitive_width() =>
+                {
+                    want
+                }
+                (Decimal32(p, s) | Decimal64(p, s), Decimal128(r, t)) if p == r && s == t => want,
+                (LargeUtf8 | Utf8View, Utf8) | (LargeBinary | BinaryView, Binary) => want,
+                _ => return Err(refuse()),
+            }
+        }
+        _ => return Err(refuse()),
+    };
+    Ok(if &ty == file {
+        field.clone()
+    } else {
+        Arc::new(field.as_ref().clone().with_data_type(ty))
+    })
+}
+
+pub(crate) fn read_schema(
+    file: &arrow_schema::SchemaRef,
+    requested: &StructType,
+    mode: &ColumnMappingModeV1,
+) -> Result<arrow_schema::SchemaRef> {
+    let fields = read_fields(file.fields(), requested, mode)?;
+    Ok(if &fields == file.fields() {
+        file.clone()
+    } else {
+        Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            file.metadata().clone(),
+        ))
+    })
+}
+
+/// Apply only the conversions admitted for this projected schema, after DV masking. Overflow is
+/// corrupt file data. Arrow's default safe cast would silently replace it with SQL NULL.
+pub(crate) fn cast_storage(
+    batch: RecordBatch,
+    requested: &StructType,
+    mode: &ColumnMappingModeV1,
+) -> Result<RecordBatch> {
+    let schema = read_schema(batch.schema_ref(), requested, mode)?;
+    let strict = arrow_cast::CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(array, field)| {
+            cast_storage_array(array, field.data_type(), &strict)
+                .map_err(|e| LeafError::corrupt(format!("column {}: {e}", field.name())))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new_with_options(
+        schema,
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )?)
+}
+
+/// Rebuild the same storage containers with normalized children. An Arrow cast of the whole
+/// container would also use Arrow casts for its timestamps, even with strict options.
+fn cast_storage_array(
     array: &ArrayRef,
-    unit: &TimeUnit,
-    tz: Option<Arc<str>>,
-) -> Result<ArrayRef> {
-    use arrow_array::cast::AsArray;
+    expected: &ArrowType,
+    strict: &arrow_cast::CastOptions<'_>,
+) -> Result<ArrayRef, arrow_schema::ArrowError> {
+    use arrow_array::types::{
+        TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+        TimestampSecondType,
+    };
+    if array.data_type() == expected {
+        return Ok(array.clone());
+    }
+    if let (ArrowType::Timestamp(unit, _), ArrowType::Timestamp(TimeUnit::Microsecond, tz)) =
+        (array.data_type(), expected)
+    {
+        let convert = |v| {
+            exact_micros(v, unit).ok_or_else(|| {
+                arrow_schema::ArrowError::CastError(format!(
+                    "timestamp {v} {unit:?} is not a whole number of microseconds or overflows microseconds"
+                ))
+            })
+        };
+        let micros = match unit {
+            TimeUnit::Second => array
+                .as_primitive::<TimestampSecondType>()
+                .try_unary(convert)?,
+            TimeUnit::Millisecond => array
+                .as_primitive::<TimestampMillisecondType>()
+                .try_unary(convert)?,
+            TimeUnit::Microsecond => array.as_primitive::<TimestampMicrosecondType>().clone(),
+            TimeUnit::Nanosecond => array
+                .as_primitive::<TimestampNanosecondType>()
+                .try_unary(convert)?,
+        };
+        // No calendar conversion even for naive -> UTC, and no change to the null mask.
+        return Ok(Arc::new(micros.with_timezone_opt(tz.clone())));
+    }
+    let fields = match (array.data_type(), expected) {
+        (ArrowType::Struct(_), ArrowType::Struct(fields)) => fields.clone(),
+        (ArrowType::List(_), ArrowType::List(f))
+        | (ArrowType::LargeList(_), ArrowType::LargeList(f))
+        | (ArrowType::FixedSizeList(_, _), ArrowType::FixedSizeList(f, _))
+        | (ArrowType::Map(_, _), ArrowType::Map(f, _)) => vec![f.clone()].into(),
+        _ => return arrow_cast::cast_with_options(array, expected, strict),
+    };
+    let data = array.to_data();
+    let children = data
+        .child_data()
+        .iter()
+        .zip(&fields)
+        .map(|(child, field)| {
+            cast_storage_array(
+                &arrow_array::make_array(child.clone()),
+                field.data_type(),
+                strict,
+            )
+            .map(|child| child.to_data())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(arrow_array::make_array(
+        data.into_builder()
+            .data_type(expected.clone())
+            .child_data(children)
+            .build()?,
+    ))
+}
+
+fn exact_micros(value: i64, unit: &TimeUnit) -> Option<i64> {
+    match unit {
+        TimeUnit::Second => value.checked_mul(1_000_000),
+        TimeUnit::Millisecond => value.checked_mul(1_000),
+        TimeUnit::Microsecond => Some(value),
+        TimeUnit::Nanosecond => (value % 1_000 == 0).then_some(value / 1_000),
+    }
+}
+
+/// Timestamps of another unit than microseconds must convert to microseconds exactly:
+/// nanoseconds must be whole microseconds (`v % 1000 == 0`, negatives
+/// included) and milliseconds and seconds must scale without overflow. Anything else is
+/// `Corrupt`: the file holds values a Delta `timestamp`/`timestamp_ntz` cannot represent, and
+/// Arrow's cast would truncate them or turn them into nulls.
+pub(crate) fn check_exact_timestamps(array: &dyn Array) -> Result<()> {
     use arrow_array::types::{
         TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
     };
-    use arrow_schema::ArrowError;
-    let inexact = |what: String| ArrowError::ComputeError(what);
-    let out: std::result::Result<TimestampMicrosecondArray, ArrowError> = match unit {
-        TimeUnit::Microsecond => Ok(array
-            .as_primitive::<arrow_array::types::TimestampMicrosecondType>()
-            .clone()),
-        TimeUnit::Millisecond => array
-            .as_primitive::<TimestampMillisecondType>()
-            .try_unary(|v| {
-                v.checked_mul(1_000)
-                    .ok_or_else(|| inexact(format!("timestamp {v} ms overflows microseconds")))
-            }),
-        TimeUnit::Second => array.as_primitive::<TimestampSecondType>().try_unary(|v| {
-            v.checked_mul(1_000_000)
-                .ok_or_else(|| inexact(format!("timestamp {v} s overflows microseconds")))
-        }),
-        TimeUnit::Nanosecond => array
-            .as_primitive::<TimestampNanosecondType>()
-            .try_unary(|v| {
-                if v % 1_000 == 0 {
-                    Ok(v / 1_000)
-                } else {
-                    Err(inexact(format!(
-                        "timestamp {v} ns is not a whole number of microseconds"
-                    )))
-                }
-            }),
+    let check = |values: &mut dyn Iterator<Item = Option<i64>>,
+                 unit: &TimeUnit,
+                 label: &str|
+     -> Result<()> {
+        match values.flatten().find(|v| exact_micros(*v, unit).is_none()) {
+            None => Ok(()),
+            Some(v) => Err(LeafError::corrupt(format!(
+                "timestamp column: timestamp {v} {label} is not a whole number of microseconds \
+                 or overflows microseconds"
+            ))),
+        }
     };
-    let out = out.map_err(|e| LeafError::corrupt(format!("timestamp column: {e}")))?;
-    Ok(Arc::new(out.with_timezone_opt(tz)))
+    match array.data_type() {
+        ArrowType::Timestamp(TimeUnit::Nanosecond, _) => check(
+            &mut array.as_primitive::<TimestampNanosecondType>().iter(),
+            &TimeUnit::Nanosecond,
+            "ns",
+        ),
+        ArrowType::Timestamp(TimeUnit::Millisecond, _) => check(
+            &mut array.as_primitive::<TimestampMillisecondType>().iter(),
+            &TimeUnit::Millisecond,
+            "ms",
+        ),
+        ArrowType::Timestamp(TimeUnit::Second, _) => check(
+            &mut array.as_primitive::<TimestampSecondType>().iter(),
+            &TimeUnit::Second,
+            "s",
+        ),
+        ArrowType::Struct(_) => array
+            .as_struct()
+            .columns()
+            .iter()
+            .try_for_each(|c| check_exact_timestamps(c.as_ref())),
+        ArrowType::List(_) => {
+            let list = array.as_list::<i32>();
+            let o = list.value_offsets();
+            let (start, end) = (o[0] as usize, o[list.len()] as usize);
+            check_exact_timestamps(list.values().slice(start, end - start).as_ref())
+        }
+        ArrowType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            let o = list.value_offsets();
+            let (start, end) = (o[0] as usize, o[list.len()] as usize);
+            check_exact_timestamps(list.values().slice(start, end - start).as_ref())
+        }
+        ArrowType::Map(_, _) => {
+            let map = array.as_map();
+            let o = map.value_offsets();
+            let (start, end) = (o[0] as usize, o[map.len()] as usize);
+            let entries: &dyn Array = map.entries();
+            check_exact_timestamps(entries.slice(start, end - start).as_ref())
+        }
+        _ => Ok(()),
+    }
 }
 
-/// What [`conform`] allocates to null-fill the nested fields of `array` that are missing from
-/// its file (schema evolution), counted without allocating: the same field matching, through
-/// structs, list elements and map entries (each at its own element count).
-pub(crate) fn missing_nested_bytes(
-    array: &dyn Array,
-    physical: &DataType,
-    logical: &DataType,
+/// What kernel's fixup allocates to null-fill the requested fields missing from `batch` (a
+/// decoded range of the file): top-level fields the file lacks and nested fields of structs,
+/// list elements and map entries it lacks (schema evolution), counted without allocating.
+pub(crate) fn missing_bytes(
+    batch: &RecordBatch,
+    requested: &StructType,
     mode: &ColumnMappingModeV1,
 ) -> u64 {
-    match (physical, logical) {
-        (DataType::Struct(ps), DataType::Struct(ls)) => {
-            let Some(sa) = array.as_any().downcast_ref::<StructArray>() else {
-                return 0;
-            };
-            ps.fields()
-                .zip(ls.fields())
-                .map(|(pf, lf)| match find_field(sa.fields(), pf, mode) {
-                    Ok(Some(i)) => missing_nested_bytes(
-                        sa.column(i).as_ref(),
-                        pf.data_type(),
-                        lf.data_type(),
-                        mode,
-                    ),
-                    Ok(None) if lf.is_nullable() => arrow_type(lf.data_type())
+    let n = batch.num_rows() as u64;
+    let fields = batch.schema_ref().fields().clone();
+    requested
+        .fields()
+        .filter(|rf| !rf.is_metadata_column())
+        .map(|rf| match file_child(&fields, rf, mode) {
+            Some(i) => nested_missing_bytes(batch.column(i).as_ref(), rf.data_type(), mode),
+            None => arrow_type(rf.data_type()).map_or(0, |t| crate::dictionary::null_bytes(&t, n)),
+        })
+        .sum()
+}
+
+fn nested_missing_bytes(
+    array: &dyn Array,
+    requested: &DataType,
+    mode: &ColumnMappingModeV1,
+) -> u64 {
+    match (requested, array.data_type()) {
+        (DataType::Struct(rs), ArrowType::Struct(_)) => {
+            let sa = array.as_struct();
+            rs.fields()
+                .map(|rf| match file_child(sa.fields(), rf, mode) {
+                    Some(i) => nested_missing_bytes(sa.column(i).as_ref(), rf.data_type(), mode),
+                    None if rf.is_nullable() => arrow_type(rf.data_type())
                         .map_or(0, |t| crate::dictionary::null_bytes(&t, sa.len() as u64)),
-                    _ => 0,
+                    None => 0,
                 })
                 .sum()
         }
-        (DataType::Array(pa), DataType::Array(la)) => {
-            let values = match array.data_type() {
-                ArrowType::List(_) => {
-                    let list = arrow_array::cast::AsArray::as_list::<i32>(array);
-                    let o = list.value_offsets();
-                    let (start, end) = (o[0] as usize, o[list.len()] as usize);
-                    list.values().slice(start, end - start)
-                }
-                ArrowType::LargeList(_) => {
-                    let list = arrow_array::cast::AsArray::as_list::<i64>(array);
-                    let o = list.value_offsets();
-                    let (start, end) = (o[0] as usize, o[list.len()] as usize);
-                    list.values().slice(start, end - start)
-                }
-                _ => return 0,
-            };
+        (DataType::Array(ra), ArrowType::List(_)) => {
+            let list = array.as_list::<i32>();
+            let o = list.value_offsets();
+            let (start, end) = (o[0] as usize, o[list.len()] as usize);
+            let values = list.values().slice(start, end - start);
             rebased_offsets_bytes(array)
-                + missing_nested_bytes(values.as_ref(), pa.element_type(), la.element_type(), mode)
+                + nested_missing_bytes(values.as_ref(), ra.element_type(), mode)
         }
-        (DataType::Map(pm), DataType::Map(lm)) => {
-            let Some(map) = array.as_any().downcast_ref::<MapArray>() else {
-                return 0;
-            };
+        (DataType::Map(rm), ArrowType::Map(_, _)) => {
+            let map = array.as_map();
             let o = map.value_offsets();
             let (start, end) = (o[0] as usize, o[map.len()] as usize);
             let keys = map.keys().slice(start, end - start);
             let values = map.values().slice(start, end - start);
             rebased_offsets_bytes(array)
-                + missing_nested_bytes(keys.as_ref(), pm.key_type(), lm.key_type(), mode)
-                + missing_nested_bytes(values.as_ref(), pm.value_type(), lm.value_type(), mode)
+                + nested_missing_bytes(keys.as_ref(), rm.key_type(), mode)
+                + nested_missing_bytes(values.as_ref(), rm.value_type(), mode)
         }
         _ => 0,
     }
 }
 
-/// The offsets a sliced list or map gets rebased into when [`conform`] rebuilds only its
-/// visible elements (`LargeList` is first cast to `List`, which builds new offsets too).
+/// The offsets [`visible`] rebuilds for a sliced list or map.
 fn rebased_offsets_bytes(array: &dyn Array) -> u64 {
     let rebased = match array.data_type() {
-        ArrowType::List(_) => {
-            arrow_array::cast::AsArray::as_list::<i32>(array).value_offsets()[0] != 0
-        }
-        ArrowType::Map(_, _) => arrow_array::cast::AsArray::as_map(array).value_offsets()[0] != 0,
-        ArrowType::LargeList(_) => true,
+        ArrowType::List(_) => array.as_list::<i32>().value_offsets()[0] != 0,
+        ArrowType::Map(_, _) => array.as_map().value_offsets()[0] != 0,
         _ => false,
     };
     if rebased {
@@ -367,11 +617,103 @@ fn rebased_offsets_bytes(array: &dyn Array) -> u64 {
     }
 }
 
-/// The offsets and the visible elements of a list or map whose child (`values`) may extend
-/// beyond what its offsets reference (a slice keeps its parent's whole child): the child is
-/// sliced to the referenced range (no copy) and, when that range does not start at 0, the
-/// offsets are rebased onto it (`(len + 1) * 4` bytes, charged by
-/// [`missing_nested_bytes`]).
+/// `batch` with every list and map (at any depth) narrowed to the elements its rows reference.
+/// A slice of a decoded batch keeps its parent's whole child arrays, and kernel's fixup rebuilds
+/// a list's or map's whole child; narrowed first, it rebuilds only the slice's own elements.
+/// The children are sliced (no copy); only offsets that do not start at 0 are rebuilt
+/// (`(len + 1) * 4` bytes each, counted by [`missing_bytes`]). Unchanged when nothing is sliced.
+pub(crate) fn visible(batch: RecordBatch) -> Result<RecordBatch> {
+    if !batch.columns().iter().any(|c| sliced(c.as_ref())) {
+        return Ok(batch);
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|c| visible_array(c.clone()))
+        .collect::<Result<Vec<_>>>()?;
+    RecordBatch::try_new_with_options(
+        batch.schema(),
+        columns,
+        &arrow_array::RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
+    )
+    .map_err(|e| LeafError::internal(format!("narrowing a sliced batch: {e}")))
+}
+
+fn sliced(array: &dyn Array) -> bool {
+    match array.data_type() {
+        ArrowType::List(_) => {
+            let list = array.as_list::<i32>();
+            let o = list.value_offsets();
+            o[0] != 0
+                || o[list.len()] as usize != list.values().len()
+                || sliced(list.values().as_ref())
+        }
+        ArrowType::Map(_, _) => {
+            let map = array.as_map();
+            let o = map.value_offsets();
+            o[0] != 0 || o[map.len()] as usize != map.entries().len() || sliced(map.entries())
+        }
+        ArrowType::Struct(_) => array
+            .as_struct()
+            .columns()
+            .iter()
+            .any(|c| sliced(c.as_ref())),
+        _ => false,
+    }
+}
+
+fn visible_array(array: ArrayRef) -> Result<ArrayRef> {
+    let invalid = |what: &str, e: arrow_schema::ArrowError| {
+        LeafError::internal(format!("narrowing a sliced {what}: {e}"))
+    };
+    Ok(match array.data_type() {
+        ArrowType::List(field) => {
+            let list = array.as_list::<i32>();
+            let (offsets, values) = visible_elements(list.offsets(), list.values());
+            Arc::new(
+                ListArray::try_new(
+                    field.clone(),
+                    offsets,
+                    visible_array(values)?,
+                    list.nulls().cloned(),
+                )
+                .map_err(|e| invalid("list", e))?,
+            )
+        }
+        ArrowType::Map(field, sorted) => {
+            let map = array.as_map();
+            let entries: ArrayRef = Arc::new(map.entries().clone());
+            let (offsets, entries) = visible_elements(map.offsets(), &entries);
+            let entries = visible_array(entries)?;
+            Arc::new(
+                MapArray::try_new(
+                    field.clone(),
+                    offsets,
+                    entries.as_struct().clone(),
+                    map.nulls().cloned(),
+                    *sorted,
+                )
+                .map_err(|e| invalid("map", e))?,
+            )
+        }
+        ArrowType::Struct(fields) if sliced(array.as_ref()) => {
+            let sa = array.as_struct();
+            let columns = sa
+                .columns()
+                .iter()
+                .map(|c| visible_array(c.clone()))
+                .collect::<Result<Vec<_>>>()?;
+            Arc::new(
+                StructArray::try_new(fields.clone(), columns, sa.nulls().cloned())
+                    .map_err(|e| invalid("struct", e))?,
+            )
+        }
+        _ => array,
+    })
+}
+
+/// The offsets and the visible elements of a list or map: the child sliced to the referenced
+/// range (no copy) and, when that range does not start at 0, the offsets rebased onto it.
 fn visible_elements(
     offsets: &arrow_buffer::OffsetBuffer<i32>,
     values: &ArrayRef,
@@ -389,196 +731,28 @@ fn visible_elements(
     )
 }
 
-/// Converts a decoded physical array into the logical type: renames nested fields to logical
-/// names, null-fills nested fields missing from older files, and applies permitted casts.
-pub(crate) fn conform(
-    array: ArrayRef,
-    physical: &DataType,
-    logical: &DataType,
-    mode: &ColumnMappingModeV1,
-) -> Result<ArrayRef> {
-    match (physical, logical) {
-        (DataType::Struct(ps), DataType::Struct(ls)) => {
-            let sa = array
-                .as_any()
-                .downcast_ref::<StructArray>()
-                .ok_or_else(|| {
-                    conform_error(array.data_type(), &ArrowType::Struct(Fields::empty()))
-                })?;
-            if ps.num_fields() != ls.num_fields() {
-                return Err(LeafError::invalid(
-                    "physical and logical struct field counts differ",
-                ));
-            }
-            let mut fields = Vec::with_capacity(ls.num_fields());
-            let mut columns = Vec::with_capacity(ls.num_fields());
-            for (pf, lf) in ps.fields().zip(ls.fields()) {
-                let col = match find_field(sa.fields(), pf, mode)? {
-                    Some(i) => conform(sa.column(i).clone(), pf.data_type(), lf.data_type(), mode)?,
-                    None if lf.is_nullable() => {
-                        new_null_array(&arrow_type(lf.data_type())?, sa.len())
-                    }
-                    None => {
-                        return Err(LeafError::corrupt(format!(
-                            "non-nullable nested field {} missing from file",
-                            lf.name()
-                        )))
-                    }
-                };
-                fields.push(Field::new(
-                    lf.name(),
-                    col.data_type().clone(),
-                    lf.is_nullable(),
-                ));
-                columns.push(col);
-            }
-            let out = StructArray::try_new(Fields::from(fields), columns, sa.nulls().cloned())
-                .map_err(|e| LeafError::corrupt(format!("struct column: {e}")))?;
-            Ok(Arc::new(out))
-        }
-        (DataType::Array(pa), DataType::Array(la)) => {
-            let array = match array.data_type() {
-                ArrowType::LargeList(f) => {
-                    let target = ArrowType::List(Arc::new(Field::new(
-                        LIST_ITEM,
-                        f.data_type().clone(),
-                        true,
-                    )));
-                    cast_with_options(&array, &target, &strict())?
-                }
-                _ => array,
-            };
-            let list = array.as_any().downcast_ref::<ListArray>().ok_or_else(|| {
-                conform_error(
-                    array.data_type(),
-                    &arrow_type(logical).unwrap_or(ArrowType::Null),
-                )
-            })?;
-            // Only the visible elements are rebuilt: a sliced list keeps its parent's whole
-            // child array.
-            let (offsets, visible) = visible_elements(list.offsets(), list.values());
-            let values = conform(visible, pa.element_type(), la.element_type(), mode)?;
-            let field = Arc::new(Field::new(
-                LIST_ITEM,
-                values.data_type().clone(),
-                la.contains_null(),
-            ));
-            let out = ListArray::try_new(field, offsets, values, list.nulls().cloned())
-                .map_err(|e| LeafError::corrupt(format!("list column: {e}")))?;
-            Ok(Arc::new(out))
-        }
-        (DataType::Map(pm), DataType::Map(lm)) => {
-            let map = array.as_any().downcast_ref::<MapArray>().ok_or_else(|| {
-                conform_error(
-                    array.data_type(),
-                    &arrow_type(logical).unwrap_or(ArrowType::Null),
-                )
-            })?;
-            // Only the visible entries are rebuilt (see the list case).
-            let (offsets, keys) = visible_elements(map.offsets(), map.keys());
-            let (_, values) = visible_elements(map.offsets(), map.values());
-            let keys = conform(keys, pm.key_type(), lm.key_type(), mode)?;
-            let values = conform(values, pm.value_type(), lm.value_type(), mode)?;
-            let entry_fields = Fields::from(vec![
-                Field::new("key", keys.data_type().clone(), false),
-                Field::new(
-                    "value",
-                    values.data_type().clone(),
-                    lm.value_contains_null(),
-                ),
-            ]);
-            let entries = StructArray::try_new(entry_fields.clone(), vec![keys, values], None)
-                .map_err(|e| LeafError::corrupt(format!("map entries: {e}")))?;
-            let field = Arc::new(Field::new(
-                MAP_ENTRIES,
-                ArrowType::Struct(entry_fields),
-                false,
-            ));
-            let out = MapArray::try_new(field, offsets, entries, map.nulls().cloned(), false)
-                .map_err(|e| LeafError::corrupt(format!("map column: {e}")))?;
-            Ok(Arc::new(out))
-        }
-        (DataType::Primitive(_), DataType::Primitive(_)) => {
-            let expected = arrow_type(logical)?;
-            // Unpacking a dictionary to its value type is exact.
-            let array = match array.data_type() {
-                ArrowType::Dictionary(_, value) => {
-                    let value = value.as_ref().clone();
-                    cast_with_options(&array, &value, &strict())?
-                }
-                _ => array,
-            };
-            if array.data_type() == &expected {
-                Ok(array)
-            } else if let (
-                ArrowType::Timestamp(unit, _),
-                ArrowType::Timestamp(TimeUnit::Microsecond, tz),
-            ) = (array.data_type(), &expected)
-            {
-                let unit = *unit;
-                timestamp_to_micros(&array, &unit, tz.clone())
-            } else if castable(array.data_type(), &expected) {
-                cast_with_options(&array, &expected, &strict())
-                    .map_err(|e| LeafError::corrupt(format!("cannot convert column: {e}")))
-            } else {
-                Err(conform_error(array.data_type(), &expected))
-            }
-        }
-        (p, l) => Err(LeafError::unsupported(format!(
-            "physical type {p:?} cannot be read as logical type {l:?}"
-        ))),
+/// A literal the task carries (in a transform or a residual filter) must be a valid value of its
+/// own type: a decimal's precision 1..=38, its scale at most its precision and its value within
+/// its precision (kernel deserializes a decimal literal's type field by field, unchecked).
+pub(crate) fn check_literal(s: &Scalar) -> Result<()> {
+    let Scalar::Decimal(d) = s else {
+        return Ok(());
+    };
+    let (p, sc) = (d.precision(), d.scale());
+    if !(1..=38).contains(&p) || sc > p {
+        return Err(LeafError::invalid(format!(
+            "decimal literal type ({p}, {sc})"
+        )));
     }
-}
-
-fn strict() -> CastOptions<'static> {
-    CastOptions {
-        safe: false,
-        ..Default::default()
-    }
-}
-
-/// A column of `n` copies of a kernel literal, typed by the literal itself.
-pub(crate) fn scalar_array(s: &Scalar, n: usize) -> Result<ArrayRef> {
-    Ok(match s {
-        Scalar::Integer(v) => Arc::new(Int32Array::from_value(*v, n)),
-        Scalar::Long(v) => Arc::new(Int64Array::from_value(*v, n)),
-        Scalar::Short(v) => Arc::new(Int16Array::from_value(*v, n)),
-        Scalar::Byte(v) => Arc::new(Int8Array::from_value(*v, n)),
-        Scalar::Float(v) => Arc::new(Float32Array::from_value(*v, n)),
-        Scalar::Double(v) => Arc::new(Float64Array::from_value(*v, n)),
-        Scalar::String(v) => Arc::new(StringArray::from_iter_values(std::iter::repeat_n(v, n))),
-        Scalar::Boolean(v) => Arc::new(BooleanArray::from(vec![*v; n])),
-        Scalar::Timestamp(v) => {
-            Arc::new(TimestampMicrosecondArray::from_value(*v, n).with_timezone(UTC))
-        }
-        Scalar::TimestampNtz(v) => Arc::new(TimestampMicrosecondArray::from_value(*v, n)),
-        Scalar::Date(v) => Arc::new(Date32Array::from_value(*v, n)),
-        Scalar::Binary(v) => Arc::new(BinaryArray::from_iter_values(std::iter::repeat_n(v, n))),
-        Scalar::Decimal(d) => {
-            // A decimal literal's type deserializes field by field, unchecked: validate it.
-            let (p, sc) = (d.precision(), d.scale());
-            if !(1..=38).contains(&p) || sc > p {
-                return Err(LeafError::invalid(format!(
-                    "decimal literal type ({p}, {sc})"
-                )));
-            }
-            let a =
-                Decimal128Array::from_value(d.bits(), n).with_precision_and_scale(p, sc as i8)?;
-            a.validate_decimal_precision(p)
-                .map_err(|e| LeafError::invalid(format!("decimal literal: {e}")))?;
-            Arc::new(a)
-        }
-        Scalar::Null(dt) => new_null_array(&arrow_type(dt)?, n),
-        other => {
-            return Err(LeafError::unsupported(format!(
-                "literal {other:?} (only primitive literals are supported)"
-            )))
-        }
-    })
+    arrow_array::Decimal128Array::from_value(d.bits(), 1)
+        .with_precision_and_scale(p, sc as i8)
+        .and_then(|a| a.validate_decimal_precision(p))
+        .map_err(|e| LeafError::invalid(format!("decimal literal: {e}")))
 }
 
 /// Parses a Delta partition-value string (protocol "Partition Value Serialization") using the
 /// kernel's parser. `None` is null; an empty string is empty for string/binary, null otherwise.
+/// Used only for tasks without a kernel transform.
 pub(crate) fn parse_partition_value(raw: Option<&str>, dt: &DataType) -> Result<Scalar> {
     let DataType::Primitive(p) = dt else {
         return Err(LeafError::unsupported(format!(
@@ -598,29 +772,42 @@ pub(crate) fn parse_partition_value(raw: Option<&str>, dt: &DataType) -> Result<
     }
 }
 
-/// Builds `n` rows of a struct from per-field arrays, named by the logical struct.
-pub(crate) fn struct_array(
-    fields: &StructType,
-    columns: Vec<ArrayRef>,
-    n: usize,
-) -> Result<ArrayRef> {
-    let arrow: Vec<Field> = fields
-        .fields()
-        .zip(&columns)
-        .map(|(f, c)| Field::new(f.name(), c.data_type().clone(), f.is_nullable()))
-        .collect();
-    if columns.is_empty() {
-        return Ok(Arc::new(StructArray::new_empty_fields(n, None)));
-    }
-    Ok(Arc::new(
-        StructArray::try_new(Fields::from(arrow), columns, None)
-            .map_err(|e| LeafError::invalid(format!("struct transform: {e}")))?,
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::{Int64Array, TimestampNanosecondArray, TimestampSecondArray};
+
+    #[test]
+    fn logical_columns_relabel_nested_fields_without_casting() {
+        let child = Arc::new(
+            Field::new("writer_item", ArrowType::Int64, true).with_metadata(
+                std::collections::HashMap::from([(PARQUET_FIELD_ID_META_KEY.into(), "1".into())]),
+            ),
+        );
+        let values = Arc::new(Int64Array::from(vec![Some(9_007_199_254_740_993), None]));
+        let list: ArrayRef = Arc::new(ListArray::new(
+            child,
+            arrow_buffer::OffsetBuffer::new(vec![0, 2].into()),
+            values.clone(),
+            None,
+        ));
+        let output = |ty| {
+            Field::new(
+                "x",
+                ArrowType::List(Arc::new(Field::new(LIST_ITEM, ty, true))),
+                true,
+            )
+        };
+        let field = output(ArrowType::Int64);
+        let canonical = logical_column(&list, &field).unwrap();
+        assert_eq!(canonical.data_type(), field.data_type());
+        assert_eq!(
+            canonical.as_list::<i32>().values().as_ref(),
+            values.as_ref() as &dyn Array
+        );
+        let e = logical_column(&list, &output(ArrowType::Float64)).unwrap_err();
+        assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::Corrupt);
+    }
 
     #[test]
     fn partition_values_follow_delta_rules() {
@@ -648,96 +835,114 @@ mod tests {
         );
     }
 
-    fn micros(a: &ArrayRef) -> Vec<Option<i64>> {
-        use arrow_array::cast::AsArray;
-        a.as_primitive::<arrow_array::types::TimestampMicrosecondType>()
-            .iter()
-            .collect()
-    }
-
     #[test]
-    fn timestamps_convert_exactly_or_fail_closed() {
-        use arrow_array::{
-            TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray,
-        };
-        let ts = DataType::TIMESTAMP;
-        let mode = ColumnMappingModeV1::None;
-        // Exact nanosecond multiples, including negatives and nulls, divide exactly.
+    fn timestamps_must_convert_exactly() {
         let ns: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![
             Some(1_000),
             Some(-2_000),
-            Some(0),
             None,
-            Some(-1_000_000),
         ]));
-        let out = conform(ns, &ts, &ts, &mode).unwrap();
-        assert_eq!(
-            out.data_type(),
-            &ArrowType::Timestamp(TimeUnit::Microsecond, Some(UTC.into()))
-        );
-        assert_eq!(
-            micros(&out),
-            vec![Some(1), Some(-2), Some(0), None, Some(-1_000)]
-        );
-        // Sub-microsecond values would truncate: rejected, positive and negative.
+        check_exact_timestamps(ns.as_ref()).unwrap();
         for v in [1_001i64, 1, -1, -1_001, 999] {
-            let ns: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![Some(2_000), Some(v)]));
-            let e = conform(ns, &ts, &ts, &mode).unwrap_err();
+            let ns = TimestampNanosecondArray::from(vec![Some(2_000), Some(v)]);
+            let e = check_exact_timestamps(&ns).unwrap_err();
             assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::Corrupt, "{v}");
         }
-        // Arrow's own cast would have truncated 1_001 ns to 1 us even with safe: false.
-        let ns: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![1_001]));
-        let truncated = cast_with_options(&ns, &arrow_type(&ts).unwrap(), &strict()).unwrap();
-        assert_eq!(micros(&truncated), vec![Some(1)]);
-        // Coarser units scale up, with overflow checked.
-        let ms: ArrayRef = Arc::new(TimestampMillisecondArray::from(vec![
-            Some(1),
-            Some(-1),
-            None,
-        ]));
+        let s = TimestampSecondArray::from(vec![i64::MAX]);
         assert_eq!(
-            micros(&conform(ms, &ts, &ts, &mode).unwrap()),
-            vec![Some(1_000), Some(-1_000), None]
-        );
-        let s: ArrayRef = Arc::new(TimestampSecondArray::from(vec![2]));
-        assert_eq!(
-            micros(&conform(s, &ts, &ts, &mode).unwrap()),
-            vec![Some(2_000_000)]
-        );
-        let s: ArrayRef = Arc::new(TimestampSecondArray::from(vec![i64::MAX]));
-        assert_eq!(
-            conform(s, &ts, &ts, &mode).unwrap_err().kind,
+            check_exact_timestamps(&s).unwrap_err().kind,
             axon_scan_task::LeafErrorKindV1::Corrupt
         );
-        // timestamp_ntz keeps no zone.
-        let ntz = DataType::TIMESTAMP_NTZ;
-        let ns: ArrayRef = Arc::new(TimestampNanosecondArray::from(vec![3_000]));
-        let out = conform(ns, &ntz, &ntz, &mode).unwrap();
-        assert_eq!(
-            out.data_type(),
-            &ArrowType::Timestamp(TimeUnit::Microsecond, None)
-        );
-        assert_eq!(micros(&out), vec![Some(3)]);
+    }
+
+    fn requested(dt: &str) -> StructType {
+        serde_json::from_value(serde_json::json!({"type": "struct", "fields": [
+            {"name": "x", "type": dt, "nullable": true, "metadata": {}}]}))
+        .unwrap()
     }
 
     #[test]
-    fn casts_are_whitelisted() {
+    fn casts_kernel_would_widen_are_refused() {
         use ArrowType::*;
-        assert!(!castable(&Date64, &Date32));
-        // Narrower-or-equal integer storage only; widening is type widening (unsupported).
-        assert!(castable(&Int32, &Int8));
-        assert!(!castable(&Int32, &Int64));
-        assert!(!castable(&Float32, &Float64));
-        assert!(!castable(&Decimal128(5, 2), &Decimal128(10, 2)));
-        assert!(!castable(&Date32, &Timestamp(TimeUnit::Microsecond, None)));
-        assert!(castable(&Decimal64(10, 2), &Decimal128(10, 2)));
-        // Timestamps never use Arrow's (truncating) cast; see timestamp_to_micros.
-        assert!(!castable(
-            &Timestamp(TimeUnit::Nanosecond, None),
-            &Timestamp(TimeUnit::Microsecond, Some(UTC.into()))
-        ));
-        assert!(!castable(&Utf8, &Int64));
-        assert!(!castable(&Int64, &Utf8));
-        assert!(!castable(&Float64, &Int64));
+        let none = ColumnMappingModeV1::None;
+        let file = |t: ArrowType| Fields::from(vec![Field::new("x", t, true)]);
+        let ok = |t: ArrowType, dt: &str| read_fields(&file(t), &requested(dt), &none);
+        ok(Int64, "long").unwrap();
+        ok(Dictionary(Box::new(Int32), Box::new(Utf8)), "string").unwrap();
+        ok(
+            Timestamp(TimeUnit::Nanosecond, Some(UTC.into())),
+            "timestamp",
+        )
+        .unwrap();
+        ok(Timestamp(TimeUnit::Millisecond, None), "timestamp_ntz").unwrap();
+        for (t, dt) in [
+            (Int32, "long"),
+            (Float32, "double"),
+            (Decimal128(5, 2), "decimal(10,2)"),
+            (Date32, "timestamp_ntz"),
+            (Int64, "timestamp"),
+            (Utf8, "long"),
+        ] {
+            let e = ok(t.clone(), dt).unwrap_err();
+            assert_eq!(
+                e.kind,
+                axon_scan_task::LeafErrorKindV1::UnsupportedFeature,
+                "{t} {dt}"
+            );
+        }
+        // Physical INT32 carrying a Delta byte is a checked narrowing, including in old tasks.
+        for (value, valid) in [(127, true), (128, false)] {
+            let schema = Arc::new(arrow_schema::Schema::new(file(Int32)));
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![Arc::new(arrow_array::Int32Array::from(vec![value]))],
+            )
+            .unwrap();
+            let result = cast_storage(batch, &requested("byte"), &none);
+            if valid {
+                assert_eq!(result.unwrap().column(0).data_type(), &Int8);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().kind,
+                    axon_scan_task::LeafErrorKindV1::Corrupt
+                );
+            }
+        }
+        // A column the file lacks is not a cast: kernel null-fills it.
+        read_fields(&Fields::empty(), &requested("long"), &none).unwrap();
+    }
+
+    #[test]
+    fn sliced_lists_are_narrowed_to_their_visible_elements() {
+        let values = Int64Array::from_iter_values(0..10);
+        let field = Arc::new(Field::new("element", ArrowType::Int64, true));
+        let list = ListArray::new(
+            field,
+            arrow_buffer::OffsetBuffer::from_lengths([2, 3, 5]),
+            Arc::new(values),
+            None,
+        );
+        let batch = RecordBatch::try_from_iter([("l", Arc::new(list) as ArrayRef)]).unwrap();
+        let slice = batch.slice(1, 1);
+        let narrowed = visible(slice.clone()).unwrap();
+        let l = narrowed.column(0).as_list::<i32>();
+        assert_eq!(l.values().len(), 3);
+        assert_eq!(l.value_offsets(), &[0, 3]);
+        assert_eq!(
+            narrowed
+                .column(0)
+                .as_list::<i32>()
+                .value(0)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .values(),
+            slice
+                .column(0)
+                .as_list::<i32>()
+                .value(0)
+                .as_primitive::<arrow_array::types::Int64Type>()
+                .values()
+        );
+        // An unsliced batch is returned as is.
+        assert_eq!(visible(batch.clone()).unwrap(), batch);
     }
 }

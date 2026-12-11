@@ -67,8 +67,11 @@ for file in "$tmp/store/qualify"/*.parquet "$tmp/store/qualify"/*.bin "$tmp/stor
     (cd "$tmp" && "$wrangler" r2 object put "tables/${file#"$tmp/store/"}" --file "$file" --local --persist-to "$tmp/state" >/dev/null)
 done
 # The front door workloads' tables: datagen `fact` (Zipf key, DVs) and the 256-row `dim`.
-"$CARGO_TARGET_DIR/debug/axon-dist-bench" fixtures --dir "$tmp/store/fd" --rows 20000 --files 2 >/dev/null
-(cd "$tmp/store" && find fd/fact fd/dim -type f ! -name datagen-manifest.json) >"$tmp/fd-objects.txt"
+# The benchmark's fixture verifier expects both tables at the root of the fixture bucket.
+"$CARGO_TARGET_DIR/debug/axon-dist-bench" fixtures --dir "$tmp/store" --rows 20000 --files 2 >/dev/null
+fd_dataset="$tmp/store/bench-dataset.json"
+fd_sha=$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$fd_dataset")
+(cd "$tmp/store" && find fact dim -type f ! -name datagen-manifest.json) >"$tmp/fd-objects.txt"
 while IFS= read -r key; do
     (cd "$tmp" && "$wrangler" r2 object put "tables/$key" --file "$tmp/store/$key" --local --persist-to "$tmp/state" >/dev/null)
 done <"$tmp/fd-objects.txt"
@@ -142,7 +145,8 @@ TABLE_URI_PREFIX=s3://tables/ ALLOW_ROOT_PREFIX=1 ENABLE_TEST_LOCAL_STORE=1 LOCA
     OUTPUT_AWS_ACCESS_KEY_ID="$E2E_S3_ACCESS_KEY_ID" OUTPUT_AWS_SECRET_ACCESS_KEY="$E2E_S3_SECRET_ACCESS_KEY" OUTPUT_AWS_ALLOW_HTTP=true \
     MAX_CONCURRENT_SCANS=2 SCRATCH_DIR="$tmp/scratch" LISTEN_ADDR="127.0.0.1:${ports[2]}" "$CARGO_TARGET_DIR/debug/axon-native-executor" >"$tmp/native.log" 2>&1 &
 pids+=("$!")
-TABLES="fact=s3://tables/fd/fact/,dim=s3://tables/fd/dim/" ENABLE_TEST_LOCAL_STORE=1 TABLE_LOCAL_STORE_ROOT="$tmp/store" \
+fd_catalog="fact=s3://tables/fact/,dim=s3://tables/dim/"
+TABLES="$fd_catalog" ENABLE_TEST_LOCAL_STORE=1 TABLE_LOCAL_STORE_ROOT="$tmp/store" \
     OUTPUT_URI_PREFIX=s3://exports/e2e/ OUTPUT_AWS_ENDPOINT="$base/cdn-cgi/local/r2/s3" OUTPUT_AWS_REGION=auto \
     OUTPUT_AWS_ACCESS_KEY_ID="$E2E_S3_ACCESS_KEY_ID" OUTPUT_AWS_SECRET_ACCESS_KEY="$E2E_S3_SECRET_ACCESS_KEY" OUTPUT_AWS_ALLOW_HTTP=true \
     LEAF_ENDPOINTS="$base/leaf-0,$base/leaf-1" NATIVE_ENDPOINTS="$base/front-door/native" \
@@ -167,7 +171,7 @@ BENCH_OUTPUT_ACCESS_KEY_ID="$E2E_S3_ACCESS_KEY_ID" BENCH_OUTPUT_SECRET_ACCESS_KE
     "$CARGO_TARGET_DIR/debug/axon-dist-bench" run --target local --front-door "$base/front-door" \
     --metrics "front-door=front-door=$base/front-door" --metrics "leaf-0=worker=$base/leaf-0" \
     --metrics "leaf-1=worker=$base/leaf-1" --metrics "native=native=http://127.0.0.1:${ports[2]}" \
-    --catalog "fact=s3://tables/fd/fact/,dim=s3://tables/fd/dim/" --tables-dir "$tmp/store" \
+    --catalog "$fd_catalog" --tables-dir "$tmp/store" --dataset "$fd_dataset" --fixture-sha256 "$fd_sha" \
     --output-root s3://exports/e2e/ --output-s3-endpoint "$base/cdn-cgi/local/r2/s3" \
     --workloads W1,B,K --reps 1 --concurrency 1 --pricing "$PWD/crates/front-door/config/pricing.json" \
     --label "e2e FD" --json "$tmp/fd-scorecard.json" --markdown "$tmp/fd-scorecard.md" \

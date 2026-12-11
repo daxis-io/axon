@@ -1007,8 +1007,9 @@ fn deletion_vector_with_high_32_bit_positions() {
     );
     let e = err(&run(&t, &memory_reader(&dir))).clone();
     assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{}", e.message);
+    // Kernel's decoder stops at the first position past the file's 300 rows.
     assert!(
-        e.message.contains(&((1u64 << 32) + 5).to_string()),
+        e.message.contains("deletes row 300 or later"),
         "{}",
         e.message
     );
@@ -1087,10 +1088,17 @@ fn malformed_deletion_vectors_fail_closed() {
             LeafErrorKindV1::Io,
         ),
         (
-            "cardinality mismatch",
+            "cardinality under descriptor",
             stored_dv(&payload, crc),
             size,
             3,
+            LeafErrorKindV1::Corrupt,
+        ),
+        (
+            "cardinality over descriptor",
+            stored_dv(&payload, crc),
+            size,
+            1,
             LeafErrorKindV1::Corrupt,
         ),
     ];
@@ -1153,7 +1161,11 @@ fn crafted_bitmap_arrays_cannot_resurrect_deleted_rows() {
         );
         let e = err(&run(&t, &memory_reader(&dir))).clone();
         assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{name}: {}", e.message);
-        assert!(e.message.contains("bitmap"), "{name}: {}", e.message);
+        assert!(
+            e.message.to_lowercase().contains("deletion vector"),
+            "{name}: {}",
+            e.message
+        );
     }
     // The same layout with distinct ascending keys is accepted.
     let payload = raw_bitmap_array(&[(0, &[5, 7])], &[]);
@@ -1213,6 +1225,71 @@ fn nanosecond_parquet_timestamps_are_exact_or_rejected() {
         let (dir, t) = write(name, vec![2_000, v]);
         let e = err(&run(&t, &memory_reader(&dir))).clone();
         assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{v}: {}", e.message);
+    }
+}
+
+#[test]
+fn naive_timestamp_keeps_wide_values_and_nulls_in_mapped_structs() {
+    use arrow_array::types::TimestampMicrosecondType;
+    use arrow_array::{cast::AsArray, Array, StructArray, TimestampMicrosecondArray};
+    use arrow_buffer::NullBuffer;
+
+    let dir = scratch_dir("mapped-wide-timestamps");
+    let values = [Some(i64::MIN), None, Some(i64::MAX)];
+    let timestamp = DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, None);
+    let child = field("writer-ts", timestamp.clone(), Some(3));
+    let array = Arc::new(TimestampMicrosecondArray::from(values.to_vec()));
+    let validity = NullBuffer::from(vec![true, false, true]);
+    let nested = StructArray::new(
+        vec![child.clone()].into(),
+        vec![array.clone()],
+        Some(validity.clone()),
+    );
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            field("writer-top", timestamp, Some(1)),
+            field(
+                "writer-struct",
+                DataType::Struct(vec![child].into()),
+                Some(2),
+            ),
+        ])),
+        vec![array, Arc::new(nested)],
+    )
+    .unwrap();
+    write_batch(&dir.join(PARQUET), &batch, None);
+
+    let physical = schema(vec![
+        delta_field("col-top", "timestamp", json!({"parquet.field.id": 1})),
+        json!({"name": "col-struct", "nullable": true, "metadata": {"parquet.field.id": 2},
+               "type": schema(vec![delta_field("col-ts", "timestamp", json!({"parquet.field.id": 3}))])}),
+    ]);
+    let logical = schema(vec![
+        delta_field(
+            "top",
+            "timestamp",
+            json!({"delta.columnMapping.physicalName": "col-top"}),
+        ),
+        json!({"name": "nested", "nullable": true,
+               "metadata": {"delta.columnMapping.physicalName": "col-struct"},
+               "type": schema(vec![delta_field("ts", "timestamp", json!({"delta.columnMapping.physicalName": "col-ts"}))])}),
+    ]);
+    let task = hand_task(
+        &dir,
+        ColumnMappingModeV1::Id,
+        physical,
+        logical,
+        &["top", "nested"],
+    );
+    let batches = ipc_batches(ok(&run(&task, &memory_reader(&dir))));
+    let batch = &batches[0];
+    let nested = batch.column(1).as_struct();
+    assert_eq!(nested.fields()[0].name(), "ts");
+    assert_eq!(nested.nulls(), Some(&validity));
+    for output in [batch.column(0), nested.column(0)] {
+        let ts = output.as_primitive::<TimestampMicrosecondType>();
+        assert_eq!(ts.timezone(), Some("UTC"));
+        assert_eq!(ts.iter().collect::<Vec<_>>(), values);
     }
 }
 
@@ -1819,7 +1896,11 @@ fn invalid_inline_alphabet_is_corrupt_before_any_data_read() {
     let reader = memory_reader(&dir);
     let e = err(&run(&task, &reader)).clone();
     assert_eq!(e.kind, LeafErrorKindV1::Corrupt, "{}", e.message);
-    assert!(e.message.contains("invalid z85 character"), "{}", e.message);
+    assert!(
+        e.message.to_lowercase().contains("invalid inline z85"),
+        "{}",
+        e.message
+    );
     assert!(
         reader.requests().is_empty(),
         "read before validating: {:?}",
