@@ -891,8 +891,9 @@ async fn an_unreadable_leftover_fails_the_quota_closed() {
 /// FU1: a final or reclaim directory that exists but cannot be opened (permission denied) is
 /// neither a symbolic link nor gone: its owner and size cannot be established, so it blocks
 /// every attempt's quota (`leftover_unknown`, as Q3) and a sweep reports it as failed. An
-/// inaccessible staging directory (starting, no spill) does not block. Once it can be opened
-/// again (empty, no lock file) it no longer blocks. cccf2d7 skipped it like a symbolic link.
+/// inaccessible staging directory blocks as well: its contents cannot be checked, so there is no
+/// positive evidence that it is empty (a staging name alone is not evidence). Once it can be
+/// opened again and holds nothing (no lock file, no payload) it no longer blocks.
 #[cfg(unix)]
 #[test]
 fn an_inaccessible_scratch_dir_blocks_the_quota() {
@@ -903,10 +904,16 @@ fn an_inaccessible_scratch_dir_blocks_the_quota() {
     let staging = root.join(format!("{}closed", axon_sort_task::scratch::STAGING_PREFIX));
     std::fs::create_dir(&staging).unwrap();
     std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let refused = axon_sort_task::scratch::create(&root, &identity("a", 1)).unwrap();
+    let why = refused.leftover_unknown.clone().expect("blocked");
+    assert!(why.contains("cannot be opened"), "{why}");
+    assert_eq!(refused.leftover_bytes, u64::MAX);
+    drop(refused);
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o700)).unwrap();
     let granted = axon_sort_task::scratch::create(&root, &identity("a", 1)).unwrap();
     assert_eq!(
         granted.leftover_unknown, None,
-        "a closed staging directory does not block"
+        "an openable, empty staging directory does not block"
     );
     drop(granted);
     for prefix in [SCRATCH_PREFIX, axon_sort_task::scratch::RECLAIM_PREFIX] {

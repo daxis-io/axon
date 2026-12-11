@@ -53,9 +53,13 @@
 //! filesystem has no atomic no-replace rename, each rename falls back to check-then-rename (a
 //! directory created at the target name in between could be replaced or fail the rename).
 //!
-//! A staging directory is reclaimed only through its own lock: one without `axon.lock` (its
-//! attempt is starting, or died before taking its lock) is never removed, never counted and holds
-//! no spill (at most an empty lock file). Nothing is followed through a symbolic link: every
+//! A staging directory is reclaimed only through a free lock, as any directory is. Its
+//! protocol never publishes spill under a staging name (the attempt returns only after its
+//! final rename), but that is no evidence on its own: a staging, reclaiming or unowned directory
+//! whose lock is held or missing, or that has no readable marker, is measured like any unowned
+//! directory. It counts its bytes only when it holds nothing but validated, bounded metadata (a
+//! starting attempt's lock and marker files); anything else refuses the quota. Nothing is
+//! followed through a symbolic link: every
 //! directory and file below the root is opened relative to its parent's descriptor with
 //! `O_NOFOLLOW` and classified with `AT_SYMLINK_NOFOLLOW`, so no link can point a reclaimer, or a
 //! size count, outside the root.
@@ -988,8 +992,10 @@ fn stage(
 const MAX_RESCANS: usize = 8;
 
 /// Reclaims what a new attempt of `identity` may, and returns what remains against its quota:
-/// the bytes of its task's lower-fence directories that remain, and why the quota fails closed
-/// (a size that cannot be established, or a non-empty directory whose identity cannot be read).
+/// the bytes of its task's lower-fence directories that remain, and why the quota fails closed.
+/// Every directory is either reclaimed (free lock), judged out of scope by a validated marker
+/// (another task, or a fence not below this one), or measured: owned directories count their
+/// bytes, and unowned ones count only validated bounded metadata. Anything unmeasurable refuses.
 ///
 /// A refusal stands only for a directory still at the name it was inspected under: a directory
 /// being removed by its own attempt, or by a reclaimer, is first moved to a reclaim name (and
@@ -1020,9 +1026,8 @@ fn leftovers(
             let mut candidate = match open_candidate(root, kind, name) {
                 Opened::Dir(candidate) => candidate,
                 Opened::NotCandidate => continue,
-                // Starting (or died before its lock): a staging directory holds no spill.
-                Opened::Inaccessible(_) if kind == Kind::Staging => continue,
-                // Neither its owner nor its size can be established: the quota fails closed.
+                // Neither its owner nor its size can be established (a staging name too: its
+                // contents cannot be checked, so it is no positive evidence of an empty state).
                 Opened::Inaccessible(e) => {
                     unknown = Some(format!("{}: cannot be opened: {e}", path.display()));
                     break;
@@ -1038,17 +1043,10 @@ fn leftovers(
                 Some(_) => true,
                 None => false,
             };
+            // A held lock is not evidence that no payload remains: an unowned directory whose
+            // lock is held (a starting attempt's staging, another reclaimer's removal) is measured
+            // below like any other unowned directory. Only a free lock lets this scanner reclaim it.
             let lock = lock_of(&candidate.dir);
-            if owner.is_none() && candidate.kind == Kind::Staging && !matches!(lock, Lock::Free(_))
-            {
-                // Starting (or died before its lock): it holds no spill; never counted or
-                // removed.
-                continue;
-            }
-            if owner.is_none() && candidate.kind == Kind::Reclaiming && matches!(lock, Lock::Held) {
-                // Its attempt, or another reclaimer, is removing it.
-                continue;
-            }
             if let Lock::Free(lock) = lock {
                 match reclaim(root, root_path, &mut candidate, lock, &|_| {}) {
                     Reclaim::Removed => continue,
@@ -1291,6 +1289,59 @@ mod tests {
                     assert_eq!(attempt.leftover_bytes, u64::MAX, "{case}");
                 }
             }
+        }
+    }
+
+    /// A held lock is no evidence that a directory holds no payload. An unowned staging or
+    /// reclaiming directory whose lock is held (the test holds a real `flock` on it, as a live
+    /// attempt or reclaimer would) is measured: validated metadata residue is counted at its
+    /// size, and anything else under it refuses the quota.
+    #[cfg(unix)]
+    #[test]
+    fn held_unowned_directories_are_measured_not_skipped() {
+        /// A directory's files, as (path under it, length); parents are created.
+        type Files = &'static [(&'static str, u64)];
+        // (directory name, its files, the counted bytes or `None`: refused)
+        let cases: [(&str, Files, Option<u64>); 5] = [
+            ("axon-stage-held", &[], Some(0)),
+            ("axon-stage-held-residue", &[(OWNER_PARTIAL, 5)], Some(5)),
+            (
+                "axon-stage-held-spill",
+                &[("datafusion-a/spill", 512)],
+                None,
+            ),
+            (
+                "axon-reclaim-held-spill",
+                &[("datafusion-a/spill", 512)],
+                None,
+            ),
+            ("axon-reclaim-held-residue", &[(OWNER_PARTIAL, 5)], Some(5)),
+        ];
+        for (name, files, expected) in cases {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let held = std::fs::File::create(dir.join(LOCK_FILE)).unwrap();
+            assert!(try_lock(&held).unwrap(), "{name}: the test holds the lock");
+            for (path, len) in files {
+                std::fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
+                std::fs::write(dir.join(path), vec![7u8; *len as usize]).unwrap();
+            }
+            let attempt = create(root.path(), &quota_identity(2)).unwrap();
+            match expected {
+                Some(bytes) => {
+                    assert_eq!(attempt.leftover_unknown, None, "{name}: refused");
+                    assert_eq!(attempt.leftover_bytes, bytes, "{name}: counted");
+                }
+                None => {
+                    assert!(
+                        attempt.leftover_unknown.is_some(),
+                        "{name}: granted {attempt:?}"
+                    );
+                    assert_eq!(attempt.leftover_bytes, u64::MAX, "{name}");
+                }
+            }
+            drop(held);
         }
     }
 }
