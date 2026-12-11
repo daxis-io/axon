@@ -1,11 +1,21 @@
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Instant};
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
-use axon_dist_datagen::{generate, Config, Group, Manifest, Mapping, Preset, Shape, MANIFEST_NAME};
+use arrow_array::{
+    ArrayRef, BinaryArray, Decimal128Array, Float64Array, Int64Array, RecordBatch, StringArray,
+    TimestampMicrosecondArray,
+};
+use axon_dist_datagen::{
+    generate, Config, Group, Manifest, Mapping, Partition, Preset, Shape, Skew, MANIFEST_NAME,
+};
 use axon_dist_harness::{run_query, HarnessOptions, Metrics};
 use axon_scan_coordinator::ScanRequest;
 use axon_scan_task::{AggFuncV2, AggSpecV2, PartialAggSpecV2, TaskLimitsV2};
-use datafusion::{common::ScalarValue, datasource::MemTable, prelude::SessionContext};
+use datafusion::{
+    arrow::compute::{concat_batches, sort_to_indices, take},
+    common::ScalarValue,
+    datasource::MemTable,
+    prelude::SessionContext,
+};
 use delta_kernel::{engine::arrow_data::ArrowEngineData, Snapshot};
 use delta_kernel_default_engine::{storage::store_from_url, DefaultEngineBuilder};
 use url::Url;
@@ -40,6 +50,148 @@ fn tiny(preset: Preset) -> Config {
 
 fn make_url(path: &Path) -> Url {
     Url::from_directory_path(path.canonicalize().unwrap()).unwrap()
+}
+
+fn assert_checkpoint_hint(log: &Path, manifest: &Manifest) {
+    let version = manifest.snapshot_version;
+    let checkpoint = fs::File::open(log.join(format!("{version:020}.checkpoint.parquet"))).unwrap();
+    let bytes = checkpoint.metadata().unwrap().len();
+    let reader =
+        parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(checkpoint).unwrap();
+    let actions = reader.metadata().file_metadata().num_rows();
+    let mut counts = BTreeMap::new();
+    for batch in reader.build().unwrap() {
+        let batch = batch.unwrap();
+        for (field, col) in batch.schema().fields().iter().zip(batch.columns()) {
+            *counts.entry(field.name().clone()).or_insert(0) += col.len() - col.null_count();
+        }
+    }
+    counts.retain(|_, count| *count > 0);
+    let mut expected = BTreeMap::from([
+        ("metaData".to_string(), 1),
+        ("protocol".to_string(), 1),
+        ("add".to_string(), manifest.files.len()),
+    ]);
+    if version == 1 {
+        expected.insert("remove".to_string(), 1);
+    }
+    assert_eq!(counts, expected);
+    assert_eq!(actions as usize, counts.values().sum::<usize>());
+    let hint: serde_json::Value =
+        serde_json::from_slice(&fs::read(log.join("_last_checkpoint")).unwrap()).unwrap();
+    assert_eq!(
+        hint,
+        serde_json::json!({
+            "version": version, "size": actions, "sizeInBytes": bytes, "numOfAddFiles": counts["add"],
+        })
+    );
+    assert!(!log.join("_sidecars").exists());
+}
+
+fn checkpoint_replays(root: &Path, manifest: &Manifest) -> [Vec<RecordBatch>; 2] {
+    let version = manifest.snapshot_version;
+    let log = root.join("_delta_log");
+    let url = make_url(root);
+    assert_checkpoint_hint(&log, manifest);
+    let checkpoint = format!("{version:020}.checkpoint.parquet");
+    for name in [&checkpoint, "_last_checkpoint"] {
+        fs::rename(log.join(name), root.join(name)).unwrap();
+    }
+    let commits = scan(&url, version);
+    for name in [&checkpoint, "_last_checkpoint"] {
+        fs::rename(root.join(name), log.join(name)).unwrap();
+    }
+    for v in 0..=version {
+        let commit = format!("{v:020}.json");
+        fs::rename(log.join(&commit), root.join(commit)).unwrap();
+    }
+    [commits, scan(&url, version)]
+}
+
+fn ordered_batch(batches: &[RecordBatch]) -> RecordBatch {
+    let batch = concat_batches(&batches[0].schema(), batches).unwrap();
+    let order = sort_to_indices(batch.column_by_name("id").unwrap(), None, None).unwrap();
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|col| take(col.as_ref(), &order, None).unwrap())
+        .collect();
+    RecordBatch::try_new(batch.schema(), columns).unwrap()
+}
+
+#[tokio::test]
+async fn checkpoint_histories_match_typed_logical_rows() {
+    // Seed 42, with both ends of each four-row file deleted and an optional tombstone for id 8.
+    let expected: [ArrayRef; 10] = [
+        Arc::new(Int64Array::from(vec![1, 2, 5, 6])),
+        Arc::new(Int64Array::from(vec![9, 2, 7, 11])),
+        Arc::new(StringArray::from(vec!["north", "north", "south", "south"])),
+        Arc::new(Int64Array::from(vec![22, 214, 185, 183])),
+        Arc::new(Int64Array::from(vec![None, Some(66), None, None])),
+        Arc::new(
+            TimestampMicrosecondArray::from(vec![
+                Some(1_731_583_358_224_713),
+                Some(1_722_682_048_180_498),
+                None,
+                None,
+            ])
+            .with_timezone("UTC"),
+        ),
+        Arc::new(Float64Array::from(vec![23.0, -6.0, 61.0, -74.0])),
+        Arc::new(
+            Decimal128Array::from(vec![
+                None,
+                Some(10_000_000_000_000_000_000_030_498),
+                Some(10_000_000_000_000_000_000_015_287),
+                Some(9_999_999_999_999_999_999_984_171),
+            ])
+            .with_precision_and_scale(28, 4)
+            .unwrap(),
+        ),
+        Arc::new(StringArray::from(vec!["idle", "idle", "idle", "active"])),
+        Arc::new(BinaryArray::from_iter_values([[125], [41], [168], [139]])),
+    ];
+    for remove in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = generate(
+            &make_url(dir.path()),
+            &Config {
+                rows: Some(8),
+                files: Some(2),
+                row_group_rows: 2,
+                payload_bytes: 1,
+                partition_by: vec![Partition::Region],
+                skew: Skew::Uniform,
+                null_percent: 25,
+                delete_percent: 50,
+                remove,
+                ..tiny(Preset::Q1t)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(manifest.snapshot_version, u64::from(remove));
+        let single = |(key, sum_id)| (key, Group { count: 1, sum_id });
+        assert_eq!(
+            manifest.group_by_bucket,
+            BTreeMap::from([(9, 1), (2, 2), (7, 5), (11, 6)].map(single))
+        );
+        assert_eq!(
+            manifest.group_by_key,
+            BTreeMap::from([(22, 1), (214, 2), (185, 5), (183, 6)].map(single))
+        );
+        assert_eq!(
+            manifest.group_by_region,
+            BTreeMap::from(
+                [("north".into(), 3), ("south".into(), 11)]
+                    .map(|(key, sum_id)| (key, Group { count: 2, sum_id }))
+            )
+        );
+        for batches in checkpoint_replays(dir.path(), &manifest) {
+            assert_eq!(ordered_batch(&batches).columns(), expected);
+            assert_sql_oracle(batches, &manifest).await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -99,23 +251,13 @@ async fn kernel_reads_the_matrix() {
                 .values()
                 .any(|v| v.len() > 1 && v[0] == 1 && v.windows(2).all(|pair| pair[0] < pair[1])));
         }
-        if config.checkpoint {
-            let version = manifest.snapshot_version;
-            let log = dir.path().join("_delta_log");
-            let checkpoint = format!("{version:020}.checkpoint.parquet");
-            for name in [&checkpoint, "_last_checkpoint"] {
-                fs::rename(log.join(name), dir.path().join(name)).unwrap();
-            }
-            let count: usize = scan(&url, version).iter().map(RecordBatch::num_rows).sum();
-            assert_eq!(count as u64, manifest.live_rows);
-            for name in [&checkpoint, "_last_checkpoint"] {
-                fs::rename(dir.path().join(name), log.join(name)).unwrap();
-            }
-            for v in 0..=version {
-                fs::remove_file(dir.path().join(format!("_delta_log/{v:020}.json"))).unwrap();
-            }
-        }
-        let batches = scan(&url, manifest.snapshot_version);
+        let batches = if config.checkpoint {
+            let [commits, checkpoint] = checkpoint_replays(dir.path(), &manifest);
+            assert_eq!(ordered_batch(&commits), ordered_batch(&checkpoint));
+            checkpoint
+        } else {
+            scan(&url, manifest.snapshot_version)
+        };
         assert_eq!(
             batches
                 .iter()
@@ -335,10 +477,12 @@ fn tree(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
 async fn same_seed_is_byte_identical_across_paths() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
+    let escaped = b.path().join("table 100%");
+    fs::create_dir(&escaped).unwrap();
     let config = tiny(Preset::Q100g);
     generate(&make_url(a.path()), &config).await.unwrap();
     generate(
-        &make_url(b.path()),
+        &Url::from_directory_path(&escaped).unwrap(),
         &Config {
             allow_remote: true,
             ..config.clone()
@@ -353,7 +497,7 @@ async fn same_seed_is_byte_identical_across_paths() {
     let mut original = BTreeMap::new();
     let mut repeated = BTreeMap::new();
     tree(a.path(), a.path(), &mut original);
-    tree(b.path(), b.path(), &mut repeated);
+    tree(&escaped, &escaped, &mut repeated);
     assert_eq!(
         original.keys().collect::<Vec<_>>(),
         repeated.keys().collect::<Vec<_>>()

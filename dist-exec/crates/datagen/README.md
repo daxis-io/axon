@@ -73,8 +73,12 @@ bytes, and row and byte throughput per query. A disk-space skip exits nonzero un
   `--float-edges true|false` toggles NaN and negative zero.
 - `--remove true|false` adds one small file in version 0 and tombstones it in
   version 1. The tombstone's fixed deletion timestamp is 2099-01-01 UTC so
-  checkpoint reconciliation retains it reproducibly. `--checkpoint true|false` checkpoints the final version and creates
-  `_last_checkpoint`. Parquet files are limited to 256 MiB each. Generation
+  checkpoint reconciliation retains it reproducibly. `--checkpoint true|false`
+  writes a classic Parquet checkpoint of the final version and a Kernel-generated
+  `_last_checkpoint` hint, including its live Add count. Both objects use
+  create-only puts and count toward the local byte cap. If either write fails or
+  Kernel does not produce the hint, generation leaves the manifest unpublished.
+  Parquet files are limited to 256 MiB each. Generation
   reuses a single pre-sized Parquet buffer for create-only object-store PUTs.
   Log and manifest metadata scale with file count.
 
