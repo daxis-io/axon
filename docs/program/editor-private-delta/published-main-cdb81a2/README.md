@@ -57,9 +57,9 @@ echo "9b99fddf7a8e6f6c044fb17702dc56a243d52b8de2b1f9e4d9c433a089852bcb  $proof/m
 
 ## Opt-in CI candidate
 
-Dispatch `CI` with `private_reader_candidate=true` on the candidate ref. It reuses the ordinary browser job's generated WASM and builds a separate enabled static directory, verifies the clean source commit, and asserts that the facade exists only in the opt-in directory. It uploads `axon-web-private-reader-staging-candidate`. The main release job and production promotion never consume it. The first dispatch is [48705699388](https://github.com/daxis-io/axon/actions/runs/48705699388) at `0ba49d420c6c4c2ddd0643caffd21a3626fb9d10`. It is a different artifact from the published default.
+Dispatch `CI` with `private_reader_candidate=true` on the candidate ref. This publishes `axon-web-private-reader-staging-candidate` from a separate static output directory. The updated build command checks the real Git checkout against the requested clean commit before invoking Vite. It requires a source-matched default `dist` and its assets directory and rejects a private facade there. The release workflow accepts only successful main-branch `CI` push runs at the requested commit and downloads `axon-web-qualified-prebuilt`, never the dispatch candidate.
 
-The candidate source differs from pinned main only in `.github/workflows/ci.yml`. The application source, pinned facade and production promotion workflow are unchanged. No local application build was deployed.
+The **original tested opt-in candidate** is [48705699388](https://github.com/daxis-io/axon/actions/runs/48705699388) at `0ba49d420c6c4c2ddd0643caffd21a3626fb9d10`. Its direct parent is pinned main and its source diff is limited to `.github/workflows/ci.yml`. It reused the ordinary browser job's WASM inputs, not the separate Vercel release artifact's WASM bytes. The guarded-build dispatch [48708289451](https://github.com/daxis-io/axon/actions/runs/48708289451) is a different source commit and is not covered by the original hosted verdict. No local application build was deployed.
 
 | Identity | Value |
 | --- | --- |
@@ -70,7 +70,9 @@ The candidate source differs from pinned main only in `.github/workflows/ci.yml`
 | [Candidate bundle manifest](bundle-manifest.json) SHA-256 | `f97c061fe6f8a819be34b7c5c8033f9e746e78810a8b05e62bb2616747022103` (56 files) |
 | Reviewed broker / broker tree | `48e09d9bd5f820b47ffe900643503d5dfa83239c` / `a8d76fb7689d2a11f76a3c1537d7f079731a432a` |
 | Protected preview | `dpl_9TXGT7fwDiht4GMXuE5iiS4D4CWF` at `https://axon-private-editor-staging-bjuup63ua-daxis-tech.vercel.app` |
-| HTTP verification SHA-256 | `86f1c316aa4d6e44daba56118687eb0906766d300203aa00b37fc31f83d0c8d3` (58 paths) |
+| Original HTTP verification SHA-256 | `86f1c316aa4d6e44daba56118687eb0906766d300203aa00b37fc31f83d0c8d3` |
+
+The retained ZIP has **56 unique file members**. Their exact names and content hashes match the 56 static manifest entries. Both verifiers request **58 HTTP paths**: one for each file, including `/index.html`, plus `/` and `/connect`. Each supplemental route must return HTTP 200 and match the manifest hash for `index.html` byte-for-byte. The static checker rejects missing and extra file paths before checking file hashes. The HTTP checker verifies the expected routes, not every route the origin may expose.
 
 The protected project is `daxis-tech/axon-private-editor-staging`. The reported authority is `mock_broker` over the private S3 copy of the ten-object synthetic #148 fixture, not Unity Catalog or Delta Sharing. The verdict also does not cover browser writes or production. The protected candidate did not replace [#191's preview](../main-ce01460/README.md), which used a different editor build and manifest. The runner rejected the candidate receipt at #191's origin, and rejected #191's receipt even at its own origin.
 
@@ -80,7 +82,9 @@ The [HTTP verifier](receipts/verification.json) matched the live S3 inventory, c
 
 **Passed on the opt-in CI candidate.** The committed runner at `b8d1984ee6c1f7eb9bafdfa73394c38c41a9838e` ran `--staging-test-broker` in [Chromium 143](receipts/chromium.json), [Firefox 144](receipts/firefox.json), and [WebKit 26](receipts/webkit.json). It reverified 58 served paths before loading the project session. The browser and independent PyArrow 22.0.0 check both matched v6 `(4, value_4)` and v7 `(4, value_4), (5, value_5)`. PyArrow verified nullable `id: int64` and `value: string_view`, and rejected altered type, name, field order and nullability. The two snapshots produced the same snapshot-specific IPC digest in all three engines.
 
-Every engine correlated the approved renewal to the original v7 range and verified the same path and byte bounds were served after refresh. Denied renewal published zero grid rows and zero Arrow messages. The next authorized query in the same editor returned the expected `value_5` projection. Reconnecting to v6 cleared stale rows. The browser trial session [was revoked](receipts/revocation.json), and the [provider readback](receipts/provider-after.json) shows the candidate and the three prior previews READY, with no production deployment or aliases in the isolated project.
+Every engine correlated the approved renewal to the same rejected expired v7 range, not an earlier successful range. Generation one returned `403 grant_expired`. After refresh, generation two returned `206` for the same object and the same half-open `[start,end)` byte bounds, equivalent to HTTP `Range: bytes=start-(end-1)`. Denied renewal published zero grid rows and zero Arrow messages. The next authorized query in the same editor returned the expected `value_5` projection. Reconnecting to v6 cleared stale rows.
+
+The trial created an immutable protected preview in the existing staging project and used the existing S3 fixture and broker state store. It did not create an S3 bucket, DynamoDB table, IAM role or other authority infrastructure. The broker acknowledged browser-session revocation with HTTP 200 in the [receipt](receipts/revocation.json), and the verifier separately recorded two successful revocations. No post-revocation rejection was probed. The [provider readback](receipts/provider-after.json) records what was queried in the isolated project at that time, not account-wide state.
 
 | Phase (each engine) | Broker requests / request body / response body | S3 requests / response body |
 | --- | --- | --- |
@@ -88,5 +92,16 @@ Every engine correlated the approved renewal to the original v7 range and verifi
 | Denied renewal | 10 / 247 B / 39,420 B | 9 / 41,677 B |
 
 The [summary](receipts/hosted.json) records the remaining phases and raw-receipt digests. Counters are broker-observed body bytes, not complete on-wire totals or CDN logs. All browser facade responses reported CDN `HIT` after preflight. Chromium and Firefox reported 5,198,689 worker transfer bytes on first connect, then zero on subsequent phases. Only Chromium explicitly labeled those subsequent deliveries `cache`. WebKit reported zero even on first connect, so its timing does not establish a cold transfer or a browser cache hit. No per-query CDN byte counts or isolated WASM compilation times were available.
+
+## Re-review evidence replay
+
+A second signed-in trial ran on the **same retained original GitHub artifact and deployment** with the capture-capable runner files in `8554d12a6373a6ca9d304416ea07feca247b5099`. The streams from all three engines agreed byte-for-byte at each snapshot. The [replay directory](receipts/ipc-replay) retains one 712-byte stream per version and SHA-256 bindings to all six browser observations, the PyArrow checker and the HTTP receipt for the actual deployment. This is captured IPC, not regenerated fixture output. The replay compares the full PyArrow result with each hosted receipt, including field order, names, types, nullability and the four rejected schema controls. Substituting the other version is also rejected on values. The replay trial has its own [revocation acknowledgment](receipts/ipc-replay/revocation.json).
+
+```bash
+uv run --python 3.11 apps/axon-web/tests/private-delta/replay-staging-ipc.py \
+  docs/program/editor-private-delta/published-main-cdb81a2/receipts/ipc-replay
+```
+
+The [replay pin](receipts/ipc-replay/pin.json) binds the newly produced receipt by digest. That digest is not independent evidence of the origin. The HTTP verifier checked the provider-bound deployment and served files against the ZIP-derived static manifest, and the runner repeated the origin and byte checks before using the trial session. The same hash bind is used by the offline replay to detect substituted receipts.
 
 See the [rerun commands](rerun.md) for the exact download, origin verification, signed-in gate and focused offline tests.

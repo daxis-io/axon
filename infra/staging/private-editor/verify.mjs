@@ -255,11 +255,7 @@ try {
   for (const [path, file] of routes) {
     const res = await http(path, { headers: bypass });
     assert.equal(res.status, 200, path);
-    assert.equal(
-      sha256(res.bytes),
-      manifest[file],
-      path,
-    );
+    assert.equal(sha256(res.bytes), manifest[file], path);
     if (path.endsWith('.wasm.br')) {
       assert.equal(res.headers.get('content-encoding'), 'br');
       assert.equal(res.headers.get('content-type').split(';')[0], 'application/wasm');

@@ -66,7 +66,10 @@ export function verifyDist(dist) {
   const manifest = expectedManifest();
   const routes = staticRoutes(manifest);
   const entries = readdirSync(dist, { recursive: true, withFileTypes: true });
-  assert(entries.every((entry) => entry.isFile() || entry.isDirectory()), 'unexpected non-file entry');
+  assert(
+    entries.every((entry) => entry.isFile() || entry.isDirectory()),
+    'unexpected non-file entry',
+  );
   const files = entries
     .filter((f) => f.isFile())
     .map((f) => resolve(f.parentPath, f.name).slice(resolve(dist).length + 1))

@@ -101,7 +101,10 @@ function buildEnvironment(requireClean = false): NodeJS.ProcessEnv {
   if (expectedCommit && provenance.sourceCommit !== expectedCommit) {
     throw new Error('resolved Axon source commit did not match AXON_RUNTIME_BUILD_SOURCE_COMMIT');
   }
-  if ((requireClean || process.env.AXON_RUNTIME_BUILD_REQUIRE_CLEAN === '1') && provenance.sourceDirty) {
+  if (
+    (requireClean || process.env.AXON_RUNTIME_BUILD_REQUIRE_CLEAN === '1') &&
+    provenance.sourceDirty
+  ) {
     throw new Error('Axon qualification build requires a clean source checkout');
   }
   return {

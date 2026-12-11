@@ -64,6 +64,7 @@ export function verifyRenewal(ops, phase) {
           r.start === expired.start &&
           r.end === expired.end,
       ),
+      'approved renewal did not serve the same rejected expired range',
     );
   } else {
     assert(!after.some((r) => r.action === 'range' && r.status === 206));

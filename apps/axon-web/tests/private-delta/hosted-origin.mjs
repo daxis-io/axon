@@ -163,10 +163,7 @@ export async function verifyBuild(origin, protection, onPath) {
   for (const [path, file] of routes) {
     onPath(path);
     const { status, bytes, headers } = await originRequest(origin, path, protection);
-    assert(
-      status === 200 && digest(bytes) === hashes[file],
-      'Served build mismatch at ' + path,
-    );
+    assert(status === 200 && digest(bytes) === hashes[file], 'Served build mismatch at ' + path);
     if (path === '/axon-runtime-build.json') {
       build = JSON.parse(bytes);
       assert.equal(build.source_commit, BUILD_SOURCE);

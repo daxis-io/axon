@@ -353,7 +353,8 @@ async function main() {
                 7: '2073e059014c218f174984fb593d103bd8010c12338927192a932fa054a6291e',
               }[version];
               assert(
-                pinned && createHash('sha256').update(bytes).digest('hex') === pinned &&
+                pinned &&
+                  createHash('sha256').update(bytes).digest('hex') === pinned &&
                   decodedHash === pinned,
                 'refusing to retain unrecognized IPC bytes',
               );
