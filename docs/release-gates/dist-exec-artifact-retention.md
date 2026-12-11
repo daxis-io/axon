@@ -136,9 +136,17 @@ claim the same bytes.
   `dist-exec/Cargo.toml:43–48` defines the size-optimized profile and
   `dist-exec/Cargo.lock:4575–4577` pins wasm-bindgen 0.2.130. CI downloaded
   that CLI and esbuild 0.28.2 during smoke. Retention supplies the locked Cargo
-  CLI and npm esbuild binaries of those versions explicitly. Both JS entries
-  are checked with `node --input-type=module --check` on stdin, which parses
-  ESM without loading Cloudflare modules or evaluating the Worker.
+  CLI and npm esbuild binaries of those versions explicitly. At source
+  `df29a8d30f915193003c59aa3689b94c39a32260`, retention built and bundled the
+  scan Worker before Node 22.23.5 rejected the generated
+  `import source Y from "./index_bg.wasm"` syntax.
+  [Retention run 48852710913, Worker job 150230100667](https://github.com/daxis-io/axon/actions/runs/48852710913/job/150230100667).
+  Node added WASM source-phase imports in v24.0.0.
+  [Node ESM documentation](https://github.com/nodejs/node/blob/v24.0.0/doc/api/esm.md#wasm-source-phase-imports).
+  The scan check uses the same locked esbuild 0.28.2 binary as the bundler
+  to parse the staged JS on stdin and discards the transform output. The
+  front door still uses `node --input-type=module --check`. Both checks
+  parse without evaluating the Worker.
 - **Source paths and hosted bindings.** The pinned Git tree contains every
   `INPUTS.sha256` path: `rust-toolchain.toml`, `.github/shipping-fork-pins.toml`,
   `dist-exec/{Cargo.lock,Cargo.toml,.cargo/config.toml}`, and under

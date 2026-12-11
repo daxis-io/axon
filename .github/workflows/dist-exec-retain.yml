@@ -176,7 +176,8 @@ jobs:
           js="$out/scan-leaf/build/index.js"
           test -s "$wasm"
           test -s "$js"
-          node --input-type=module --check < "$js"
+          # Node 22 cannot parse wasm-bindgen's source-phase WASM import.
+          "$ESBUILD_BIN" --loader=js --format=esm < "$js" > /dev/null
           grep -Fq './index_bg.wasm' "$js"
           LC_ALL=C grep -a -q '__wbindgen_start' "$wasm"
           LC_ALL=C grep -a -q 'peak_buffered_bytes' "$wasm"
