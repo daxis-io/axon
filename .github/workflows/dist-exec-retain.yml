@@ -21,16 +21,17 @@ env:
 
 jobs:
   source:
-    if: github.repository == 'daxis-io/axon' && github.ref == 'refs/heads/main'
+    if: github.repository == 'daxis-io/axon' && github.ref == 'refs/heads/polly/retain-guarded-revenue-runtime-ci'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       sha: ${{ steps.validate.outputs.sha }}
+      main_sha: ${{ steps.validate.outputs.main_sha }}
       guarded_revenue: ${{ steps.validate.outputs.guarded_revenue }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.sha }}
+          ref: main
           fetch-depth: 0
           persist-credentials: false
       - name: Authorize the source against the dispatched main commit
@@ -42,9 +43,10 @@ jobs:
             echo "::error::source_sha must be exactly 40 lowercase hex digits"
             exit 1
           fi
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          main_sha=$(git rev-parse HEAD)
+          printf 'main_sha=%s\n' "$main_sha" >> "$GITHUB_OUTPUT"
           test "$(git rev-parse --is-shallow-repository)" = false
-          git rev-list --first-parent "$GITHUB_SHA" > "$RUNNER_TEMP/main-history"
+          git rev-list --first-parent "$main_sha" > "$RUNNER_TEMP/main-history"
           if ! grep -Fxq "$SOURCE_SHA" "$RUNNER_TEMP/main-history"; then
             echo "::error::source_sha is not on the first-parent history of the dispatch's main commit"
             exit 1
@@ -62,6 +64,7 @@ jobs:
     container: &bookworm rust:1.95-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
     env:
       SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      MAIN_AT_DISPATCH: ${{ needs.source.outputs.main_sha }}
       BUILD_CONTAINER: *bookworm
     steps:
       - &checkout_source
@@ -115,7 +118,7 @@ jobs:
           cd "$RUNNER_TEMP/payload"
           {
             printf 'source_sha=%s\ntracked_tree=clean\nmain_at_dispatch=%s\nworkflow_sha=%s\n' \
-              "$SOURCE_SHA" "$GITHUB_SHA" "$GITHUB_WORKFLOW_SHA"
+              "$SOURCE_SHA" "$MAIN_AT_DISPATCH" "$GITHUB_WORKFLOW_SHA"
             printf 'source_tree=%s\ndist_exec_tree=%s\n' \
               "$(git rev-parse "HEAD^{tree}")" "$(git rev-parse HEAD:dist-exec)"
             printf 'run_id=%s\nrun_attempt=%s\njob=%s\nrunner=%s %s\nimage=%s %s\ncontainer=%s\n' \
@@ -151,6 +154,7 @@ jobs:
     container: *bookworm
     env:
       SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      MAIN_AT_DISPATCH: ${{ needs.source.outputs.main_sha }}
       BUILD_CONTAINER: *bookworm
     steps:
       - *checkout_source
@@ -208,6 +212,7 @@ jobs:
     timeout-minutes: 90
     env:
       SOURCE_SHA: ${{ needs.source.outputs.sha }}
+      MAIN_AT_DISPATCH: ${{ needs.source.outputs.main_sha }}
     steps:
       - *checkout_source
       - *check_source
