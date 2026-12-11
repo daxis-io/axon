@@ -1,19 +1,32 @@
-//! Request-scoped bytes: a bounded, verified [`RangeReader`] over Parquet objects that the caller
-//! has already read for exactly one `ScanTaskV1`.
+//! Request-scoped bytes: a bounded, verified [`RangeReader`] over Parquet and deletion-vector
+//! objects that the caller has already read for exactly one `ScanTaskV1`.
 //!
 //! This is a private adapter, not a read authority. It never performs I/O, never resolves a
-//! location outside the task, and never outlives the single execution it is bound to:
+//! location outside the task, and never outlives the single execution it is bound to. The
+//! binder and the reader are private: the only entry point is [`execute_supplied_task_v1`],
+//! which binds, executes through the shared [`execute_task`] path, and drops the reader.
 //!
-//! * [`SuppliedBytesReader::bind`] runs before any read. It requires the supplied objects to be
-//!   exactly the set of locations the task can read: each data file's canonical URL
-//!   (`TableRoot::resolve_file(path).url`) and each external deletion vector's canonical URL
-//!   (`TableRoot::resolve_deletion_vector`). Missing, extra, duplicate or differently spelled
-//!   locations are refused, as are a length or SHA-256 that differs from the caller's frozen,
-//!   verified binding, and totals over [`SuppliedLimits`].
-//! * [`RangeReader::get_range`] serves only the bound objects, with checked bounds. Any other
-//!   location is an I/O error, so the executor cannot reach an arbitrary path, URL or credential.
-//! * The bytes live in the reader and nowhere else. The reader is dropped when the execution
-//!   returns; nothing is cached, persisted or published.
+//! * Binding runs before any read. The supplied set must be exactly the set of locations the
+//!   task can read: each data file's canonical URL (`TableRoot::resolve_file(path).url`) and
+//!   each external deletion-vector blob's canonical URL (`TableRoot::resolve_deletion_vector`).
+//!   Several descriptors may point at one external blob (distinct offsets); that is one object.
+//!   Refused: a missing, extra or duplicate supplied record; two data files at one location; a
+//!   deletion vector that shares a location with a data file (either order); a root outside
+//!   `s3`, `r2` or `file`; a length or SHA-256 that differs from the caller's binding; and any
+//!   total over [`SuppliedLimits`].
+//! * Serving answers only bound locations, with checked bounds. Any other location is an I/O
+//!   error, so the executor cannot reach an arbitrary path, URL or credential.
+//!
+//! Trust boundary. This adapter checks consistency, not authenticity. The trusted host must have
+//! verified, before calling, that:
+//!
+//! * each supplied object is an exact, immutable version of the snapshot the task names, and its
+//!   `location` is the canonical URL of that version;
+//! * `sha256` and `size` are the frozen binding's values for the whole object. For an external
+//!   deletion-vector blob this is the whole blob, not one range: its ownership by the snapshot
+//!   has been established, and every descriptor that uses it is bound to that same blob;
+//! * ingress bounds (request length, chunking, object count, total bytes) were enforced before
+//!   any payload was allocated. [`SuppliedLimits`] is a second, late check on the same totals.
 //!
 //! The leaf still enforces the task's own limits, deadline and identity through the shared
 //! [`execute_task`] path. Lease, admission and output authority stay with the host.
@@ -30,6 +43,10 @@ use crate::{execute_task, Bytes, Clock, IoError, RangeFuture, RangeReader, TaskR
 pub const MAX_SUPPLIED_FILES: usize = 32;
 /// Default cap on the total supplied bytes per execution (16 MiB).
 pub const MAX_SUPPLIED_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Root schemes a supplied task may name. Serving never performs I/O, so the scheme only
+/// rejects spellings the table contract does not use; `file` exists for native fixtures.
+const ROOT_SCHEMES: &[&str] = &["s3", "r2", "file"];
 
 /// Caps on one supplied execution. Enforced before any byte is served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,16 +104,17 @@ impl std::fmt::Display for SuppliedError {
 
 impl std::error::Error for SuppliedError {}
 
-/// A [`RangeReader`] over the bound objects of one task. Construct with [`Self::bind`].
+/// A [`RangeReader`] over the bound objects of one task. Private: it can only be built by
+/// [`SuppliedBytesReader::bind`] and only lives inside [`execute_supplied_task_v1`].
 #[derive(Debug)]
-pub struct SuppliedBytesReader {
+struct SuppliedBytesReader {
     objects: BTreeMap<String, Bytes>,
 }
 
 impl SuppliedBytesReader {
     /// Binds `files` to exactly the objects `task` can read, verifying each one's length and
     /// SHA-256 against its frozen binding. Fails closed on any difference.
-    pub fn bind(
+    fn bind(
         task: &ScanTaskV1,
         files: Vec<SuppliedFile>,
         limits: SuppliedLimits,
@@ -147,7 +165,7 @@ impl SuppliedBytesReader {
 
         let mut objects = BTreeMap::new();
         for (location, f) in supplied {
-            if let Some(Some(size)) = expected.get(&location) {
+            if let Some(Expected::DataFile(size)) = expected.get(&location) {
                 if f.size != *size {
                     return Err(SuppliedError::Mismatch(format!(
                         "{location}: binding size {} differs from task size {size}",
@@ -172,55 +190,84 @@ impl SuppliedBytesReader {
         }
         Ok(Self { objects })
     }
+}
 
-    /// Number of bound objects.
-    pub fn len(&self) -> usize {
-        self.objects.len()
+/// Serves `range` of the bound object at `location`, with checked bounds.
+fn serve(
+    objects: &BTreeMap<String, Bytes>,
+    location: &str,
+    range: Range<u64>,
+) -> Result<Bytes, IoError> {
+    let data = objects
+        .get(location)
+        .ok_or_else(|| IoError::new(format!("location not supplied for this task: {location}")))?;
+    if range.start > range.end || range.end > data.len() as u64 {
+        return Err(IoError::new(format!(
+            "range {range:?} out of bounds for {location} ({} bytes)",
+            data.len()
+        )));
     }
-
-    /// Whether no objects are bound.
-    pub fn is_empty(&self) -> bool {
-        self.objects.is_empty()
-    }
-
-    fn read(&self, location: &str, range: Range<u64>) -> Result<Bytes, IoError> {
-        let data = self.objects.get(location).ok_or_else(|| {
-            IoError::new(format!("location not supplied for this task: {location}"))
-        })?;
-        if range.start > range.end || range.end > data.len() as u64 {
-            return Err(IoError::new(format!(
-                "range {range:?} out of bounds for {location} ({} bytes)",
-                data.len()
-            )));
-        }
-        Ok(data.slice(range.start as usize..range.end as usize))
-    }
+    Ok(data.slice(range.start as usize..range.end as usize))
 }
 
 impl RangeReader for SuppliedBytesReader {
     fn get_range<'a>(&'a self, location: &'a str, range: Range<u64>) -> RangeFuture<'a> {
-        let result = self.read(location, range);
+        let result = serve(&self.objects, location, range);
         Box::pin(futures::future::ready(result))
     }
 }
 
-/// The objects a task can read, keyed by canonical URL. `Some(size)` for data files (whose size
-/// the task states); `None` for deletion vectors (whose file length the task does not state, so
-/// only the frozen binding's length and digest apply).
-fn expected_objects(task: &ScanTaskV1) -> Result<BTreeMap<String, Option<u64>>, SuppliedError> {
+/// What the task can read at one canonical location.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Expected {
+    /// A Parquet data file; its length is stated by the task.
+    DataFile(u64),
+    /// An external deletion-vector blob. Several descriptors may share it; the blob's length is
+    /// not stated by the task, so only the frozen binding's length and digest apply.
+    ExternalDv,
+}
+
+/// Records that the task reads `location` as `kind`. One external blob may be referenced by many
+/// descriptors (distinct offsets). Two data files at one location, or a data file and a blob at
+/// one location, are refused.
+fn claim(
+    out: &mut BTreeMap<String, Expected>,
+    location: String,
+    kind: Expected,
+) -> Result<(), SuppliedError> {
+    match (out.get(&location).copied(), kind) {
+        (None, _) => {
+            out.insert(location, kind);
+            Ok(())
+        }
+        (Some(Expected::ExternalDv), Expected::ExternalDv) => Ok(()),
+        (Some(Expected::DataFile(_)), Expected::DataFile(_)) => Err(SuppliedError::Unsupported(
+            format!("duplicate file location {location}"),
+        )),
+        _ => Err(SuppliedError::Unsupported(format!(
+            "deletion vector shares a location with a data file: {location}"
+        ))),
+    }
+}
+
+/// The objects a task can read, keyed by canonical URL.
+fn expected_objects(task: &ScanTaskV1) -> Result<BTreeMap<String, Expected>, SuppliedError> {
     let root = TableRoot::parse(&task.table.root_uri)
         .map_err(|e| SuppliedError::Unsupported(format!("table root: {e}")))?;
-    let mut out: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    let url = root.url();
+    let scheme = url.split("://").next().unwrap_or_default();
+    if !ROOT_SCHEMES.contains(&scheme) {
+        return Err(SuppliedError::Unsupported(format!(
+            "table root scheme {scheme:?} is not one of {ROOT_SCHEMES:?}"
+        )));
+    }
+    let mut out = BTreeMap::new();
     for file in &task.files {
         let location = root
             .resolve_file(&file.path)
             .map_err(|e| SuppliedError::Unsupported(format!("file {:?}: {e}", file.path)))?
             .url;
-        if out.insert(location.clone(), Some(file.size)).is_some() {
-            return Err(SuppliedError::Unsupported(format!(
-                "duplicate file location {location}"
-            )));
-        }
+        claim(&mut out, location, Expected::DataFile(file.size))?;
         let Some(dv) = &file.deletion_vector else {
             continue;
         };
@@ -240,11 +287,7 @@ fn expected_objects(task: &ScanTaskV1) -> Result<BTreeMap<String, Option<u64>>, 
                         )))
                     }
                 };
-                if out.insert(location.clone(), None).is_some() {
-                    return Err(SuppliedError::Unsupported(format!(
-                        "deletion vector shares a location with a data file: {location}"
-                    )));
-                }
+                claim(&mut out, location, Expected::ExternalDv)?;
             }
         }
     }
@@ -254,7 +297,8 @@ fn expected_objects(task: &ScanTaskV1) -> Result<BTreeMap<String, Option<u64>>, 
 /// Runs a `ScanTaskV1` against exactly the supplied objects, through the shared
 /// [`execute_task`] path (same budgets, deadline and result shape as the R2 leaf).
 ///
-/// The bind check runs first, so a refused binding performs no reads.
+/// The bind check runs first, so a refused binding performs no reads. The reader is private and
+/// is dropped when this returns.
 pub async fn execute_supplied_task_v1(
     task: &ScanTaskV1,
     files: Vec<SuppliedFile>,
@@ -265,4 +309,67 @@ pub async fn execute_supplied_task_v1(
     execute_task(task, &reader, clock)
         .await
         .map_err(SuppliedError::Task)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes(map: &[(&str, &'static [u8])]) -> BTreeMap<String, Bytes> {
+        map.iter()
+            .map(|(k, v)| (k.to_string(), Bytes::from_static(v)))
+            .collect()
+    }
+
+    #[test]
+    fn serve_answers_only_bound_locations_within_bounds() {
+        let objects = bytes(&[("s3://b/t/a.parquet", b"0123456789")]);
+        let got = serve(&objects, "s3://b/t/a.parquet", 2..5).unwrap();
+        assert_eq!(&got[..], b"234");
+        // Empty and whole-object ranges are in bounds.
+        assert_eq!(
+            serve(&objects, "s3://b/t/a.parquet", 4..4).unwrap().len(),
+            0
+        );
+        assert_eq!(
+            serve(&objects, "s3://b/t/a.parquet", 0..10).unwrap().len(),
+            10
+        );
+        // Past the end, reversed, and an unbound location are all I/O errors.
+        assert!(serve(&objects, "s3://b/t/a.parquet", 0..11).is_err());
+        let (lo, hi) = (std::hint::black_box(5u64), std::hint::black_box(4u64));
+        assert!(serve(&objects, "s3://b/t/a.parquet", lo..hi).is_err());
+        let err = serve(&objects, "s3://b/t/other.parquet", 0..1).unwrap_err();
+        assert!(err.message().contains("not supplied"), "{err}");
+    }
+
+    #[test]
+    fn claim_dedupes_only_external_blob_references() {
+        let mut out = BTreeMap::new();
+        claim(&mut out, "u".into(), Expected::ExternalDv).unwrap();
+        claim(&mut out, "u".into(), Expected::ExternalDv).unwrap();
+        assert_eq!(out.len(), 1);
+
+        let mut out = BTreeMap::new();
+        claim(&mut out, "f".into(), Expected::DataFile(1)).unwrap();
+        assert!(matches!(
+            claim(&mut out, "f".into(), Expected::DataFile(1)),
+            Err(SuppliedError::Unsupported(m)) if m.contains("duplicate file location")
+        ));
+    }
+
+    #[test]
+    fn claim_refuses_collisions_in_both_orders() {
+        for (first, second) in [
+            (Expected::DataFile(1), Expected::ExternalDv),
+            (Expected::ExternalDv, Expected::DataFile(1)),
+        ] {
+            let mut out = BTreeMap::new();
+            claim(&mut out, "x".into(), first).unwrap();
+            assert!(matches!(
+                claim(&mut out, "x".into(), second),
+                Err(SuppliedError::Unsupported(m)) if m.contains("shares a location")
+            ));
+        }
+    }
 }
