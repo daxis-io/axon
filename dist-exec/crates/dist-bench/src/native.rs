@@ -1,7 +1,7 @@
 //! A one-machine SQL baseline. It never publishes exports or manages a VM.
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -40,6 +40,9 @@ pub struct Args {
     /// Warm-requested repetitions following the first batch at each concurrency.
     #[arg(long, default_value_t = 3)]
     reps: u32,
+    /// Per-setup and per-cell deadline, including native SQL stream and digest.
+    #[arg(long, default_value_t = 600_000, value_parser = clap::value_parser!(u64).range(1..=1_800_000))]
+    deadline_ms: u64,
     #[arg(long)]
     receipt: PathBuf,
 }
@@ -74,27 +77,50 @@ pub fn phase(rep: u32) -> &'static str {
     }
 }
 
-pub fn persist(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+/// Check the destination before opening fixtures, and stage beside it for atomic publish.
+fn stage_receipt(path: &Path) -> Result<(tempfile::NamedTempFile, std::fs::File), Error> {
+    if path.file_name().is_none() || path.as_os_str().as_encoded_bytes().ends_with(b"/") {
+        return Err("receipt destination must name a new file".into());
+    }
+    match path.symlink_metadata() {
+        Ok(_) => {
+            return Err(format!("receipt destination already exists: {}", path.display()).into())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    staged.write_all(bytes)?;
-    staged.as_file().sync_all()?;
-    staged.persist_noclobber(path)?;
-    std::fs::File::open(parent)?.sync_all()?;
-    Ok(())
+    let directory = std::fs::File::open(parent)?;
+    directory.sync_all()?;
+    Ok((tempfile::NamedTempFile::new_in(parent)?, directory))
+}
+
+async fn bounded<T>(
+    deadline: tokio::time::Instant,
+    future: impl std::future::Future<Output = Result<T, Error>>,
+) -> Result<T, Error> {
+    match tokio::time::timeout_at(deadline, future).await {
+        Ok(result) if tokio::time::Instant::now() < deadline => result,
+        _ => Err("native deadline exceeded".into()),
+    }
 }
 
 async fn measure(
     args: &Args,
     receipt: &mut Value,
     summaries: &mut Vec<Value>,
+    source: &fixtures::SourceIdentity,
 ) -> Result<(), Error> {
     validate_schedule(&args.concurrency, args.reps)?;
     validate_caps(args.memory_bytes, args.spill_bytes)?;
+    if !args.scratch.is_dir() {
+        return Err("native scratch must be an existing directory".into());
+    }
     if let Some(endpoint) = &args.tables_s3_endpoint {
+        source.require_clean()?;
         let url = url::Url::parse(endpoint)?;
         if url.scheme() != "https"
             || url.host_str().is_none()
@@ -112,22 +138,30 @@ async fn measure(
         args.tables_s3_endpoint.as_deref(),
         &catalog,
     )?;
+    let timeout = Duration::from_millis(args.deadline_ms);
+    let setup_deadline = tokio::time::Instant::now() + timeout;
     let verified = Instant::now();
-    let (_, pins) = fixtures::verify(
-        &args.dataset,
-        &args.fixture_sha256,
-        store.as_ref(),
-        &catalog,
+    let (_, pins) = bounded(
+        setup_deadline,
+        fixtures::verify(
+            &args.dataset,
+            &args.fixture_sha256,
+            store.as_ref(),
+            &catalog,
+        ),
     )
     .await?;
     receipt["fixture_verification_us"] = json!(verified.elapsed().as_micros() as u64);
     receipt["pins"] = json!(pins);
-    let oracle = oracle::Oracle::new(
-        store,
-        &pins,
-        &args.scratch,
-        args.memory_bytes,
-        args.spill_bytes,
+    let oracle = bounded(
+        setup_deadline,
+        oracle::Oracle::new(
+            store,
+            &pins,
+            &args.scratch,
+            args.memory_bytes,
+            args.spill_bytes,
+        ),
     )
     .await?;
     let attempts = receipt["attempts"].as_array_mut().unwrap();
@@ -137,9 +171,14 @@ async fn measure(
         let start_index = attempts.len();
         for &c in &args.concurrency {
             for rep in 0..=args.reps {
-                let results =
-                    futures::future::join_all((0..c).map(|_| oracle.execute(w.sql, w.compare)))
-                        .await;
+                let deadline = tokio::time::Instant::now() + timeout;
+                let results = futures::future::join_all((0..c).map(|_| {
+                    let oracle = oracle.clone();
+                    tokio::spawn(async move {
+                        bounded(deadline, oracle.execute(w.sql, w.compare)).await
+                    })
+                }))
+                .await;
                 let mut failed = false;
                 for (i, result) in results.into_iter().enumerate() {
                     let mut attempt = json!({
@@ -147,7 +186,7 @@ async fn measure(
                         "rep": rep, "index": i, "phase": phase(rep), "cache_state": "unverified",
                         "timing_scope": "native_sql_stream", "durable_export_parity": "not_measured",
                     });
-                    match result {
+                    match result.map_err(|e| -> Error { e.into() }).and_then(|r| r) {
                         Err(e) => {
                             failed = true;
                             attempt["error"] = json!(e.to_string());
@@ -189,15 +228,16 @@ async fn measure(
 }
 
 pub async fn run(args: Args) -> Result<bool, Error> {
+    let (mut staged, directory) = stage_receipt(&args.receipt)?;
     let source = fixtures::SourceIdentity::current()?;
     let mut receipt = json!({
         "schema": "axon-native-baseline-attempts-v1", "fixture_sha256": args.fixture_sha256,
         "source": source, "catalog": args.catalog, "concurrency": args.concurrency,
         "warm_reps": args.reps, "memory_bytes": args.memory_bytes, "spill_bytes": args.spill_bytes,
-        "attempts": [],
+        "deadline_ms": args.deadline_ms, "attempts": [],
     });
     let mut workloads = Vec::new();
-    let result = measure(&args, &mut receipt, &mut workloads).await;
+    let result = measure(&args, &mut receipt, &mut workloads, &source).await;
     receipt["status"] = json!(if result.is_ok() {
         "completed"
     } else {
@@ -205,7 +245,19 @@ pub async fn run(args: Args) -> Result<bool, Error> {
     });
     receipt["error"] = json!(result.as_ref().err().map(ToString::to_string));
     let bytes = serde_json::to_vec(&receipt)?;
-    persist(&args.receipt, &bytes)?;
+    staged.write_all(&bytes)?;
+    staged.as_file().sync_all()?;
+    if let Err(e) = staged.persist_noclobber(&args.receipt) {
+        let cause = e.error;
+        let (_, retained) = e.file.keep()?;
+        directory.sync_all()?;
+        return Err(format!(
+            "cannot publish attempt receipt: {cause}; retained at {}",
+            retained.display()
+        )
+        .into());
+    }
+    directory.sync_all()?;
     // SSM inline stdout has a fixed limit. Keep all attempt records in the VM-local
     // receipt and return only the bounded, checksum-bound terminal summary.
     let summary = json!({
@@ -213,6 +265,7 @@ pub async fn run(args: Args) -> Result<bool, Error> {
         "fixture_sha256": args.fixture_sha256, "status": receipt["status"],
         "attempt_count": receipt["attempts"].as_array().unwrap().len(),
         "concurrency": receipt["concurrency"], "warm_reps": receipt["warm_reps"],
+        "deadline_ms": args.deadline_ms,
         "pins": receipt["pins"], "attempts_path": args.receipt,
         "attempts_sha256": fixtures::sha256(&bytes), "workloads": workloads,
     });
@@ -231,6 +284,28 @@ pub async fn run(args: Args) -> Result<bool, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn deadlines_fail_pending_and_overdue_work() {
+        let expired = tokio::time::Instant::now() - Duration::from_millis(1);
+        let overdue = bounded(expired, async { Ok(42) }).await.unwrap_err();
+        assert_eq!(overdue.to_string(), "native deadline exceeded");
+        let pending = bounded::<()>(expired, std::future::pending())
+            .await
+            .unwrap_err();
+        assert_eq!(pending.to_string(), "native deadline exceeded");
+    }
+
+    #[test]
+    fn receipt_preflight_refuses_existing_or_missing_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let receipt = dir.path().join("receipt");
+        assert!(stage_receipt(&receipt).is_ok());
+        std::fs::write(&receipt, b"previous").unwrap();
+        assert!(stage_receipt(&receipt).is_err());
+        assert_eq!(std::fs::read(&receipt).unwrap(), b"previous");
+        assert!(stage_receipt(&dir.path().join("missing/receipt")).is_err());
+    }
 
     #[test]
     fn caps_reject_unbounded_configurations() {

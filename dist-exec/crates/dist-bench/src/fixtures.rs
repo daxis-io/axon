@@ -102,6 +102,23 @@ pub fn write_dim(dir: &Path) -> Result<serde_json::Value, Error> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn hosted_source_requires_known_clean_tracked_tree() {
+        for (revision, tracked_tree, allowed) in [
+            ("abc", "clean", true),
+            ("abc", "dirty", false),
+            ("abc", "unverified", false),
+            ("unknown", "clean", false),
+        ] {
+            let source = SourceIdentity {
+                revision,
+                tracked_tree,
+                binary_sha256: String::new(),
+            };
+            assert_eq!(source.require_clean().is_ok(), allowed);
+        }
+    }
+
     #[tokio::test]
     async fn fixtures_are_deterministic_delta_tables() {
         let dir = tempfile::tempdir().unwrap();
@@ -232,6 +249,9 @@ pub async fn verify(
         return Err("unsupported or empty fixture inventory".into());
     }
 
+    if catalog.uris().count() != 2 {
+        return Err("benchmark fixture catalog must contain only fact and dim".into());
+    }
     let mut pins = Vec::new();
     let mut bucket = None;
     for (name, version) in [
@@ -244,7 +264,9 @@ pub async fn verify(
         let url = url::Url::parse(uri)?;
         let table_bucket =
             axon_front_door::hosted::bucket_of(uri).ok_or("expected an object-store catalog")?;
-        if url.path() != format!("/{name}/")
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != format!("/{name}/")
             || url.query().is_some()
             || url.fragment().is_some()
             || bucket.as_ref().is_some_and(|b| b != &table_bucket)
@@ -311,13 +333,24 @@ pub async fn verify(
 #[derive(Clone, Default, serde::Serialize)]
 pub struct SourceIdentity {
     revision: &'static str,
+    tracked_tree: &'static str,
     binary_sha256: String,
 }
 
 impl SourceIdentity {
+    pub fn require_clean(&self) -> Result<(), Error> {
+        if self.tracked_tree != "clean" || self.revision == "unknown" {
+            return Err(
+                "hosted benchmark requires a clean tracked build source and known revision".into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn current() -> Result<Self, Error> {
         Ok(Self {
             revision: env!("AXON_BENCH_REVISION"),
+            tracked_tree: env!("AXON_BENCH_TRACKED_TREE"),
             binary_sha256: file_sha256(&std::env::current_exe()?)?,
         })
     }

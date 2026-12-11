@@ -17,6 +17,7 @@ if not (
     and native["status"] == "completed" and card["fixture_sha256"] == native["fixture_sha256"]
     and card["source"] == native["source"] and levels == native["concurrency"]
     and warm_reps == native["warm_reps"] and card["settings"]["catalog"] == native["catalog"]
+    and card["settings"]["deadline_ms"] == native["deadline_ms"]
     and pins == {p["table"]: p["version"] for p in card["settings"]["pinned_versions"]}
 ):
     sys.exit("local/native identity or status mismatch")

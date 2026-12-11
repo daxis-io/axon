@@ -204,6 +204,7 @@ impl PartitionStream for DeltaPartition {
     fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
         let snapshot = self.snapshot.clone();
         let engine = self.engine.clone();
+        let declared = self.schema.clone();
         let mut stream = RecordBatchReceiverStreamBuilder::new(self.schema.clone(), 1);
         let tx = stream.tx();
         stream.spawn_blocking(move || {
@@ -214,6 +215,11 @@ impl PartitionStream for DeltaPartition {
                     *ArrowEngineData::try_from_engine_data(data.map_err(external)?)
                         .map_err(external)?,
                 );
+                if batch.schema() != declared {
+                    return Err(DataFusionError::Execution(
+                        "Delta batch differs from its declared schema".into(),
+                    ));
+                }
                 if batch.get_array_memory_size() > 16 << 20 {
                     return Err(DataFusionError::ResourcesExhausted(
                         "Delta scan batch exceeds 16 MiB".into(),
@@ -232,6 +238,7 @@ impl PartitionStream for DeltaPartition {
 pub const DEFAULT_MEMORY_BYTES: usize = 512 << 20;
 pub const DEFAULT_SPILL_BYTES: u64 = 4 << 30;
 
+#[derive(Clone)]
 pub struct Oracle {
     context: SessionContext,
 }
@@ -313,7 +320,8 @@ impl Oracle {
         let mut query_time = started.elapsed();
         let digest_started = Instant::now();
         let mut acc = Accumulator::default();
-        acc.add(&RecordBatch::new_empty(stream.schema()))?;
+        let declared = stream.schema();
+        acc.add(&RecordBatch::new_empty(declared.clone()))?;
         let mut digest_time = digest_started.elapsed();
         loop {
             let pulling = Instant::now();
@@ -321,6 +329,9 @@ impl Oracle {
             query_time += pulling.elapsed();
             let Some(batch) = batch else { break };
             let digest_started = Instant::now();
+            if batch.schema() != declared {
+                return Err("SQL batch differs from its declared schema".into());
+            }
             if batch.get_array_memory_size() > 16 << 20 {
                 return Err("SQL result batch exceeds 16 MiB".into());
             }
@@ -402,6 +413,72 @@ mod tests {
     use super::*;
     use arrow_array::{Float64Array, Int64Array};
     use arrow_schema::{DataType, Field, Schema};
+
+    #[tokio::test]
+    async fn streamed_matrix_matches_independent_eager_delta_reference() {
+        use datafusion::datasource::MemTable;
+
+        let work = tempfile::tempdir().unwrap();
+        crate::fixtures::write_fact(&work.path().join("fact"), 4_000, 2)
+            .await
+            .unwrap();
+        crate::fixtures::write_dim(&work.path().join("dim")).unwrap();
+        let store =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(work.path()).unwrap());
+        let pins = ["fact", "dim"]
+            .into_iter()
+            .map(|name| (name, format!("s3://tables/{name}/"), 0))
+            .collect();
+        let oracle = Oracle::new(
+            store.clone(),
+            &pins,
+            work.path(),
+            DEFAULT_MEMORY_BYTES,
+            DEFAULT_SPILL_BYTES,
+        )
+        .await
+        .unwrap();
+        let eager = tokio::task::spawn_blocking(move || {
+            let eager = SessionContext::new();
+            let engine = Arc::new(DefaultEngineBuilder::new(store).build());
+            for (name, uri, version) in pins {
+                let snapshot = Snapshot::builder_for(&uri)
+                    .at_version(version)
+                    .build(engine.as_ref())
+                    .unwrap();
+                let batches: Vec<RecordBatch> = snapshot
+                    .scan_builder()
+                    .build()
+                    .unwrap()
+                    .execute(engine.clone())
+                    .unwrap()
+                    .map(|data| {
+                        RecordBatch::from(
+                            *ArrowEngineData::try_from_engine_data(data.unwrap()).unwrap(),
+                        )
+                    })
+                    .collect();
+                let table = MemTable::try_new(batches[0].schema(), vec![batches]).unwrap();
+                eager.register_table(name, Arc::new(table)).unwrap();
+            }
+            eager
+        })
+        .await
+        .unwrap();
+        for w in crate::workloads::matrix() {
+            let expected = eager.sql(w.sql).await.unwrap().collect().await.unwrap();
+            let actual = oracle
+                .execute(w.sql, w.compare)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {e}", w.id));
+            assert_eq!(
+                actual.digest,
+                digest(&expected, w.compare).unwrap(),
+                "{}",
+                w.id
+            );
+        }
+    }
 
     fn batch(ids: &[i64], values: &[Option<f64>]) -> RecordBatch {
         RecordBatch::try_new(
