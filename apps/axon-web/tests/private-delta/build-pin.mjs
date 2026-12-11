@@ -41,6 +41,15 @@ const builds = new Map([
       brokerCommit: '48e09d9bd5f820b47ffe900643503d5dfa83239c',
     },
   ],
+  [
+    '93e6740f629ffc741b51283db1b25cdc9b019d79',
+    {
+      directory: 'checksum-package-93e6740',
+      sha256: 'e447d4f6ec2a7d92ff346df48b2dd6cde4f37768eb54368258f09c2686f43fba',
+      wasmSha256: '3f2b59c1959ec53c6e4cf83fd6c76f95e61fbf86e6125696f14c4c691f261019',
+      brokerCommit: '48e09d9bd5f820b47ffe900643503d5dfa83239c',
+    },
+  ],
 ]);
 export const BUILD_SOURCE = process.env.AXON_STAGING_BUILD_SOURCE ?? historicalSource;
 const selected = builds.get(BUILD_SOURCE);
@@ -48,6 +57,8 @@ assert(selected, 'unknown staging build pin');
 export const combined = BUILD_SOURCE !== historicalSource;
 export const MANIFEST_SHA256 = selected.sha256;
 export const BROKER_COMMIT = selected.brokerCommit;
+export const WASM_SHA256 =
+  selected.wasmSha256 ?? '26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a';
 
 export function staticRoutes(manifest) {
   assert(Object.hasOwn(manifest, 'index.html'), 'missing index.html in the static manifest');

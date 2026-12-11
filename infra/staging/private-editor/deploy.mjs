@@ -48,6 +48,7 @@ import {
   BROKER_COMMIT,
   BUILD_SOURCE,
   MANIFEST_SHA256,
+  WASM_SHA256,
   combined,
   expectedManifest,
   staticRoutes,
@@ -56,8 +57,7 @@ import {
 export const PROJECT = PINNED.projectName;
 export const TEAM = PINNED.teamSlug;
 export const FULL_NAME = 'axon_staging.analytics.orders';
-export { BUILD_SOURCE, MANIFEST_SHA256, expectedManifest };
-export const WASM_SHA256 = '26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a';
+export { BUILD_SOURCE, MANIFEST_SHA256, WASM_SHA256, expectedManifest };
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '../../..');
 const sha256 = (b) => createHash('sha256').update(b).digest('hex');
