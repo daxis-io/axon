@@ -286,6 +286,9 @@ pub(crate) fn decode_error(
 ///     fragmented runs separate).
 ///
 /// Empty buckets are dropped when the treemap is built, so they do not count.
+/// Both bounded kernel decoders debit each container from the descriptor cardinality before
+/// inserting positions and reject a nonzero remainder. This estimates the retained bitmap,
+/// excluding parser scratch space and allocator overhead.
 pub(crate) fn decoded_bound(cardinality: u64, rows: u64) -> u64 {
     let n = cardinality.min(rows);
     let containers = n.min(rows.div_ceil(1 << 16));
@@ -420,6 +423,33 @@ mod tests {
                 e.kind,
                 axon_scan_task::LeafErrorKindV1::Corrupt,
                 "{version}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_count_matches_the_descriptor() {
+        let encoded = DeletionVectorDescriptor::inline_from_positions([1, 3]).unwrap();
+        let mut p = plan(
+            &DeletionVectorDescriptorV1 {
+                storage_type: DvStorageTypeV1::Inline,
+                path_or_inline_dv: encoded.path_or_inline_dv,
+                offset: None,
+                size_in_bytes: encoded.size_in_bytes,
+                cardinality: encoded.cardinality,
+            },
+            &root(),
+            128,
+        )
+        .unwrap();
+        let limits = DvDecodeLimits::new(128, 4, 8);
+        let decode = |p: &DvPlan| decode_inline(p, &limits, "f", &mut || Ok(()));
+        assert_eq!(decode(&p).unwrap().iter().collect::<Vec<_>>(), [1, 3]);
+        for count in [1, 3] {
+            p.descriptor.cardinality = count;
+            assert_eq!(
+                decode(&p).unwrap_err().kind,
+                axon_scan_task::LeafErrorKindV1::Corrupt
             );
         }
     }

@@ -81,6 +81,8 @@ Kernel decodes inline and stored DVs with `decode_inline_deletion_vector_with_ch
 
 Before fetching or decoding, the executor reserves the padded inline bytes or stored header and frame plus a conservative bitmap bound against `max_buffered_bytes`. Kernel receives byte, cardinality and exclusive file-row limits and calls the task clock during decode. A valid logged physical count allows early inline decoding. Otherwise the footer supplies the bound. The footer and its row groups must agree, as must any logged count. The decoded bitmap is charged at its serialized size and released after the file.
 
+Both Kernel entry points charge each container against the descriptor's remaining position count before building it. They require the count to reach zero, so the leaf can reserve for the declared positions even when the bitmap is corrupt. Serialized size is a retained-byte proxy. Kernel's temporary Z85 chunks, temporary bitmap containers and allocator overhead are outside that proxy. A usable logged count puts inline DV validation ahead of the footer read. Otherwise footer and row-count errors can take precedence over the same DV error.
+
 | Kernel condition | Leaf outcome |
 |---|---|
 | Byte or cardinality limit | `LimitExceeded` |
@@ -99,6 +101,8 @@ The kernel emits a top-level `Expression::StructPatch` over the physical schema.
 - nested `Struct` without a nullability predicate
 
 Anything else is `UnsupportedFeature`. A struct-patch entry that is not `optional` must name a physical column, whatever other entries match (`InvalidTask`); an optional entry for an absent column is ignored, as kernel's contract for `ExpressionFieldPatch::optional` states.
+
+Transform columns must keep their value types, including nested types, or the task fails before I/O. Kernel applies the logical names and can preserve list or map wrapper labels and nested field IDs. The leaf relabels those buffers to its IPC schema after checking type, nullability and layout. An incompatible Arrow type is an error. The full transform input still includes typed null placeholders for unread physical columns. An unsupported type in one of those fields can therefore fail plan compilation even when it is outside the working projection.
 
 Transforms are decoded with `axon_scan_task::kernel_json`, which accepts a decimal literal's `bits` as a string of digits when it does not fit 64 bits. Kernel's JSON writes a NaN or infinite `float`/`double` literal as `null`, and the coordinator lists those partition columns in `FileTaskV1::non_finite_partitions`. Provenance is never taken from JSON content: the leaf walks the positions the transform actually emits for the file's physical schema (a field patch for a column the file lacks emits nothing), and every lost literal there must belong to a listed column of its type, which is restored from **its own** raw partition value (kernel parsed the literal with the same `parse_scalar`); every listed column must be restored exactly once. Anything else is `InvalidTask`: an unlisted or nested loss, a listed column that loses nothing, a raw value that does not parse or is not NaN or ±infinity, or a null literal of a non-primitive type (such as a forged marker).
 

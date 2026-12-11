@@ -1229,28 +1229,7 @@ impl FileRead<'_> {
             .transform
             .evaluate(&physical, &plan.logical)
             .map_err(|e| LeafError::corrupt(format!("{}: transform: {e}", fp.location)))?;
-        let columns = plan
-            .work
-            .iter()
-            .zip(plan.work_schema.fields())
-            .map(|(li, field)| {
-                let column = logical.column(*li);
-                if column.data_type() == field.data_type() {
-                    Ok(column.clone())
-                } else {
-                    // Kernel's Arrow fields carry its metadata (field ids); the leaf's carry none.
-                    arrow_cast::cast(column, field.data_type()).map_err(|e| {
-                        LeafError::internal(format!("logical column {}: {e}", field.name()))
-                    })
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        RecordBatch::try_new_with_options(
-            plan.work_schema.clone(),
-            columns,
-            &RecordBatchOptions::new().with_row_count(Some(rows)),
-        )
-        .map_err(|e| LeafError::internal(format!("logical batch: {e}")))
+        plan.working_batch(&logical, rows)
     }
 }
 

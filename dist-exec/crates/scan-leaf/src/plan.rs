@@ -94,6 +94,29 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn working_batch(&self, logical: &RecordBatch, rows: usize) -> Result<RecordBatch> {
+        if logical.num_rows() != rows || logical.num_columns() != self.logical.num_fields() {
+            return Err(LeafError::corrupt(format!(
+                "transform returned {} rows and {} columns, expected {rows} rows and {} columns",
+                logical.num_rows(),
+                logical.num_columns(),
+                self.logical.num_fields()
+            )));
+        }
+        let columns = self
+            .work
+            .iter()
+            .zip(self.work_schema.fields())
+            .map(|(i, field)| crate::schema::logical_column(logical.column(*i), field))
+            .collect::<Result<Vec<_>>>()?;
+        RecordBatch::try_new_with_options(
+            self.work_schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )
+        .map_err(|e| LeafError::internal(format!("logical batch: {e}")))
+    }
+
     /// Bytes per row the physical batch gains beyond the decoded columns: null columns for the
     /// physical fields not read, and the row index.
     pub(crate) fn unread_row_bytes(&self) -> u64 {
@@ -382,9 +405,11 @@ fn compile_file(
         .map(|d| dv::plan(d, root, max_buffered))
         .transpose()?;
     // Validate the same transform and input order used at execution, before any I/O.
-    transform
+    let logical = transform
         .evaluate(empty, &plan.logical)
         .map_err(|e| LeafError::invalid(format!("transform of {}: {e}", file.path)))?;
+    plan.working_batch(&logical, 0)
+        .map_err(|e| LeafError::invalid(format!("transform of {}: {}", file.path, e.message)))?;
     Ok(FilePlan {
         location,
         dv,
@@ -468,6 +493,7 @@ fn fallback_transform(
     for lf in logical.fields() {
         let name = physical_name(lf, mode);
         if let Some(index) = physical.index_of(&name) {
+            check_column(physical, &name, lf.data_type())?;
             names.push(name);
             indices.push(index);
         } else if let Some(raw) = file.partition_values.get(&name) {
@@ -557,7 +583,7 @@ fn restore_non_finite_partition_literals(
                     "non-finite literal inside a nested transform expression",
                 ));
             }
-            check_field(field, lf.data_type())?;
+            check_field(field, lf.data_type(), physical)?;
         }
         Ok(())
     };
@@ -572,16 +598,21 @@ fn restore_non_finite_partition_literals(
                 &mut pos,
             )?;
             for pf in physical.fields() {
-                if let Some(fp) = patch.field_patches.get_mut(pf.name()) {
-                    pos += usize::from(fp.keep_input);
+                let fp = patch.field_patches.get_mut(pf.name());
+                if fp.as_ref().is_none_or(|fp| fp.keep_input) {
+                    let lf = logical
+                        .field_at_index(pos)
+                        .ok_or_else(|| LeafError::invalid("transform exceeds logical schema"))?;
+                    check_column(physical, pf.name(), lf.data_type())?;
+                    pos += 1;
+                }
+                if let Some(fp) = fp {
                     let raw_field = &member(raw, "field_patches", 1)[pf.name().as_str()];
                     visit(
                         &mut fp.insertions,
                         member(raw_field, "insertions", 1),
                         &mut pos,
                     )?;
-                } else {
-                    pos += 1;
                 }
             }
             visit(
@@ -600,9 +631,43 @@ fn restore_non_finite_partition_literals(
     Ok(())
 }
 
+/// Kernel applies the logical schema by position and can cast compatible leaf types. Delta
+/// scan transforms may relabel an input but its value types must already match.
+fn check_column(physical: &StructType, name: &str, expected: &DataType) -> Result<()> {
+    fn same_values(input: &DataType, output: &DataType) -> bool {
+        match (input, output) {
+            (DataType::Struct(input), DataType::Struct(output)) => {
+                input.num_fields() == output.num_fields()
+                    && input
+                        .fields()
+                        .zip(output.fields())
+                        .all(|(a, b)| same_values(a.data_type(), b.data_type()))
+            }
+            (DataType::Array(input), DataType::Array(output)) => {
+                same_values(input.element_type(), output.element_type())
+            }
+            (DataType::Map(input), DataType::Map(output)) => {
+                same_values(input.key_type(), output.key_type())
+                    && same_values(input.value_type(), output.value_type())
+            }
+            _ => input == output,
+        }
+    }
+    let input = physical
+        .field(name)
+        .ok_or_else(|| LeafError::invalid(format!("unknown transform column {name}")))?;
+    if !same_values(input.data_type(), expected) {
+        return Err(LeafError::invalid(format!(
+            "transform column {name} has type {}, expected {expected}",
+            input.data_type()
+        )));
+    }
+    Ok(())
+}
+
 /// Admit the scan transform subset for which reconstruction charges allocations. Kernel checks
 /// the column references and evaluates the expression on a zero-row batch before any I/O.
-fn check_field(expr: &Expression, expected: &DataType) -> Result<()> {
+fn check_field(expr: &Expression, expected: &DataType, physical: &StructType) -> Result<()> {
     match expr {
         Expression::Literal(s) if s.data_type() != *expected => Err(LeafError::invalid(format!(
             "transform literal has type {:?}, expected {expected:?}",
@@ -618,7 +683,9 @@ fn check_field(expr: &Expression, expected: &DataType) -> Result<()> {
         Expression::Column(c) if c.path().is_empty() => {
             Err(LeafError::invalid("empty transform column"))
         }
-        Expression::Column(c) if c.path().len() == 1 => Ok(()),
+        Expression::Column(c) if c.path().len() == 1 => {
+            check_column(physical, &c.path()[0], expected)
+        }
         Expression::Struct(fields, None) => {
             let DataType::Struct(s) = expected else {
                 return Err(LeafError::invalid("expected a struct transform output"));
@@ -629,7 +696,7 @@ fn check_field(expr: &Expression, expected: &DataType) -> Result<()> {
             fields
                 .iter()
                 .zip(s.fields())
-                .try_for_each(|(e, f)| check_field(e, f.data_type()))
+                .try_for_each(|(e, f)| check_field(e, f.data_type(), physical))
         }
         other => Err(LeafError::unsupported(format!(
             "transform expression {other}"
