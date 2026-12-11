@@ -2,6 +2,8 @@
 
 This read-only workflow qualifies the registered Roeap facade on GitHub-hosted Ubuntu 24.04 x86_64 with the headless Chromium, Firefox and WebKit builds distributed by Playwright 1.57.0. It uses the existing #171 anonymous read of the pinned public S3 fixture.
 
+The [retained candidate record](EVIDENCE.md) reports the source pins, output hashes, gate verdicts and receipt provenance from the revised hosted run.
+
 The PR branch runs the workflow on pushes that change its code. Once the workflow is on Axon main, rerun it via Actions or with:
 
 ```sh
@@ -23,6 +25,8 @@ The Actions artifact contains the run/source identities, executed commands and v
 Axon main already contains the facade and archived receipts at `80e37070`, the worker at `f3c45829`, and the wire harness at the [#172 merge commit](https://github.com/daxis-io/axon/commit/2090d9980a70e237eb7ba2280d50dc891e2fa42d). The landed wire harness adds the worker digest to live corpus receipts. Archived reference receipts predate that field.
 
 The exact fixture commit `8d52f15d` still depends on [Axon #148](https://github.com/daxis-io/axon/pull/148). The Core pin `fb524abf` depends on [delta-rs #3](https://github.com/daxis-io/delta-rs/pull/3), based on `qualification/roeap-a686c3b`. The Kernel pin `830cf001` depends on the stack [#5](https://github.com/daxis-io/delta-kernel-rs/pull/5), [#6](https://github.com/daxis-io/delta-kernel-rs/pull/6), [#7](https://github.com/daxis-io/delta-kernel-rs/pull/7), and [#13](https://github.com/daxis-io/delta-kernel-rs/pull/13), based on `qualification/roeap-2cf0154`. Long-term replay after those source branches are deleted requires that the pinned commits become reachable from retained branches or tags. Merge commits can preserve that ancestry. Squash or rebase merges require retention of the original commits or fresh qualification of revised pins. The run uses exact Git objects and fails when one is unavailable.
+
+The frozen consumer lock also names external Roeap commits. The observed refs containing the pins are `roeap/delta-rs:olai/sm-plans` (`a686c3be`), `roeap/delta-kernel-rs:sm-plans-consolidation` (`2cf01549`), and `roeap/arrow-rs:wasm-codec-58.3.0` (`e76f4cfd`). Long-term source replay requires those Git objects, the pinned DAT asset, and the locked registry and toolchain downloads.
 
 ## Offline validator replay
 
