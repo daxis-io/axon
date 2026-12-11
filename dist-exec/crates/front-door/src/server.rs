@@ -188,6 +188,21 @@ impl FrontDoor {
         ok
     }
 
+    // Only an assertion: planning still resolves aliases through the server's catalog.
+    fn fixture_matches(&self, query: &QueryRequestV1) -> bool {
+        let Some(root) = &query.expected_fixture_root else {
+            return true;
+        };
+        root.ends_with('/')
+            && self.config.catalog.uris().count() == 2
+            && ["fact", "dim"].into_iter().all(|table| {
+                self.config.catalog.uri(table) == Some(format!("{root}{table}/").as_str())
+            })
+            && query.query.inputs().iter().all(|input| {
+                matches!(input.table.as_str(), "fact" | "dim") && input.snapshot_version.is_some()
+            })
+    }
+
     /// The execution's durable state, when its record can be read.
     async fn record(&self, execution_id: &str) -> Option<axon_scan_task::v3::ExecutionStateV3> {
         let root = crate::run::execution_root(&self.config.run.authorized, execution_id).ok()?;
@@ -361,6 +376,9 @@ impl FrontDoor {
                 )
             }
         };
+        if !self.fixture_matches(&query) {
+            return error(StatusCode::CONFLICT, "fixture_binding_mismatch", None);
+        }
         if !valid_execution_id(&query.execution_id) {
             return error(
                 StatusCode::BAD_REQUEST,
@@ -860,6 +878,10 @@ impl FrontDoor {
         if !valid_execution_id(&query.execution_id) || query.deadline_ms == 0 {
             return error(StatusCode::BAD_REQUEST, "invalid_request", None);
         }
+        if !self.fixture_matches(&query) {
+            return error(StatusCode::CONFLICT, "fixture_binding_mismatch", None);
+        }
+        let fixture_root = query.expected_fixture_root.clone();
         let Ok(_planning) = self.planning.try_acquire() else {
             return reply(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -907,13 +929,18 @@ impl FrontDoor {
         })
         .await;
         match planned {
-            Ok(Ok((estimate, limits, refusal))) => Json(serde_json::json!({
-                "estimate": estimate,
-                "limits": limits,
-                "within_limits": refusal.is_none(),
-                "refusal": refusal,
-            }))
-            .into_response(),
+            Ok(Ok((estimate, limits, refusal))) => {
+                let mut answer = serde_json::json!({
+                    "estimate": estimate,
+                    "limits": limits,
+                    "within_limits": refusal.is_none(),
+                    "refusal": refusal,
+                });
+                if let Some(root) = fixture_root {
+                    answer["fixture_root"] = root.into();
+                }
+                Json(answer).into_response()
+            }
             Ok(Err(e)) => {
                 let (status, code) = match &e {
                     PlanFailure::UnknownTable(_) => (StatusCode::NOT_FOUND, "unknown_table"),

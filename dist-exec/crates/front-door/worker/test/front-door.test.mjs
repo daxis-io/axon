@@ -152,6 +152,44 @@ function hosted(overrides = {}) {
   });
 }
 
+test("authenticated benchmark requests assert the live tier without selecting it", async () => {
+  for (const tier of ["tiny", "10g"]) {
+    const root = `r2://axon-dist-bench-fixtures/${tier}/`;
+    const forwarded = [];
+    const handle = async (_, request) => {
+      forwarded.push(await request.json());
+      return Response.json({ state: "fixture" });
+    };
+    const e = hosted({
+      TABLE_URI_PREFIX: root,
+      TABLES_CATALOG: `fact=${root}fact/,dim=${root}dim/`,
+      COORDINATOR: namespace(handle),
+      EXECUTION: namespace(handle),
+    });
+    const ask = (path, expected, secret = COORDINATOR_SECRET) => new Request(`https://door${path}`, {
+      method: "POST",
+      headers: { [COORDINATOR_HEADER]: secret },
+      body: JSON.stringify({ execution_id: "fixture", expected_fixture_root: expected }),
+    });
+    for (const path of ["/v1/estimates", "/v1/queries"]) {
+      const unauthenticated = await hostedWorker.fetch(ask(path, root, "wrong"), e);
+      assert.equal(unauthenticated.status, 401);
+      assert.equal(unauthenticated.headers.get("x-axon-benchmark-worker-root"), null);
+      const wrong = await hostedWorker.fetch(ask(path, root.replace(tier, "stale"), COORDINATOR_SECRET), e);
+      assert.equal(wrong.status, 409);
+      assert.equal(wrong.headers.get("x-axon-benchmark-worker-root"), null);
+    }
+    assert.deepEqual(forwarded, []);
+    const estimate = await hostedWorker.fetch(ask("/v1/estimates", root), e);
+    assert.equal(estimate.status, 200);
+    assert.equal(estimate.headers.get("x-axon-benchmark-worker-root"), root);
+    assert.equal((await hostedWorker.fetch(ask("/v1/queries", root), e)).status, 200);
+    assert.deepEqual(forwarded.map((request) => request.expected_fixture_root), [root, root]);
+    const regular = await hostedWorker.fetch(ask("/v1/estimates"), e);
+    assert.equal(regular.headers.get("x-axon-benchmark-worker-root"), null);
+  }
+});
+
 test("the named status reports only confirmed presence or absence under the configured key", async () => {
   const calls = [];
   const root = "r2://axon-dist-bench-exchange/bench/a%20b/";

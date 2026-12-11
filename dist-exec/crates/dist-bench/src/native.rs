@@ -122,7 +122,17 @@ async fn measure(
     if !args.scratch.is_dir() {
         return Err("native scratch must be an existing directory".into());
     }
-    if let Some(endpoint) = &args.tables_s3_endpoint {
+    // No directory means table_store would build S3, including any endpoint from AWS_*.
+    let remote = args.tables_dir.is_none();
+    let fixture_prefix = fixtures::fixture_prefix(args.fixture_prefix.as_deref(), remote)?;
+    if remote {
+        if !args.allow_remote {
+            return Err("native remote fixture access requires --allow-remote".into());
+        }
+        let endpoint = args
+            .tables_s3_endpoint
+            .as_deref()
+            .ok_or("native remote fixture access requires an explicit --tables-s3-endpoint")?;
         source.require_clean()?;
         let url = url::Url::parse(endpoint)?;
         if url.scheme() != "https"
@@ -136,10 +146,6 @@ async fn measure(
         }
     }
     let catalog = axon_front_door::Catalog::parse(&args.catalog)?;
-    let fixture_prefix = fixtures::fixture_prefix(
-        args.fixture_prefix.as_deref(),
-        args.tables_s3_endpoint.is_some(),
-    )?;
     let store = crate::table_store(
         args.tables_dir.as_deref(),
         args.tables_s3_endpoint.as_deref(),
@@ -272,6 +278,7 @@ pub async fn run(args: Args) -> Result<bool, Error> {
     let summary = json!({
         "schema": "axon-native-baseline-summary-v1", "source": source,
         "fixture_sha256": args.fixture_sha256, "status": receipt["status"],
+        "fixture_prefix": receipt["fixture_prefix"],
         "attempt_count": receipt["attempts"].as_array().unwrap().len(),
         "concurrency": receipt["concurrency"], "warm_reps": receipt["warm_reps"],
         "deadline_ms": args.deadline_ms,

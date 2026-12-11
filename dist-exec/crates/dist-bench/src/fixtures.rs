@@ -143,10 +143,25 @@ mod tests {
     #[tokio::test]
     async fn tier_verification_binds_only_the_exact_tables_objects_and_snapshots() {
         use axon_front_door::Catalog;
-        use object_store::local::LocalFileSystem;
+        use object_store::{memory::InMemory, path::Path as ObjectPath};
+
+        async fn load(store: &InMemory, dir: &Path, tier: &str) -> Vec<ObjectPin> {
+            let objects = inventory(dir).unwrap();
+            for object in &objects {
+                store
+                    .put(
+                        &ObjectPath::parse(format!("{tier}{}", object.key)).unwrap(),
+                        std::fs::read(dir.join(&object.key)).unwrap().into(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            objects
+        }
 
         let bucket = tempfile::tempdir().unwrap();
-        let store = Arc::new(LocalFileSystem::new_with_prefix(bucket.path()).unwrap());
+        // Delta Kernel expects lexicographically ordered listings for hosted-shaped URIs.
+        let store = Arc::new(InMemory::new());
         for invalid in ["", "/", "tiny", "tiny//", "../tiny/", "%74iny/", "tiny/\n"] {
             assert!(fixture_prefix(Some(invalid), false).is_err(), "{invalid:?}");
         }
@@ -154,19 +169,43 @@ mod tests {
         assert_eq!(fixture_prefix(None, false).unwrap(), "");
 
         // A sibling that would be visible to an over-broad listing.
-        let sibling = bucket.path().join("tiny-extra/fact");
-        std::fs::create_dir_all(&sibling).unwrap();
-        std::fs::write(sibling.join("unlisted"), b"outside the selected tier").unwrap();
-        for tier in ["tiny/", "10g/"] {
+        store
+            .put(
+                &ObjectPath::from("tiny-extra/fact/unlisted"),
+                b"outside the selected tier".to_vec().into(),
+            )
+            .await
+            .unwrap();
+        // A real bucket-root decoy detects accidental key rebasing, not just missing keys.
+        write_fact(&bucket.path().join("fact"), 200, 1)
+            .await
+            .unwrap();
+        write_dim(&bucket.path().join("dim")).unwrap();
+        load(&store, bucket.path(), "").await;
+        for (tier, rows) in [("tiny/", 400), ("10g/", 600)] {
             let prefix = fixture_prefix(Some(tier), true).unwrap();
             let dir = bucket.path().join(prefix);
-            let fact = write_fact(&dir.join("fact"), 400, 2).await.unwrap();
+            let fact = write_fact(&dir.join("fact"), rows, 2).await.unwrap();
             let dim = write_dim(&dir.join("dim")).unwrap();
-            std::fs::create_dir_all(dir.join("fact-extra")).unwrap();
-            std::fs::write(dir.join("fact-extra/unlisted"), b"outside the fact table").unwrap();
+            // Latest dim is empty. Its verified earlier pin still has all 256 rows.
+            std::fs::write(
+                dir.join("dim/_delta_log/00000000000000000001.json"),
+                concat!(
+                    r#"{"remove":{"path":"part-00000.parquet","dataChange":true}}"#,
+                    "\n"
+                ),
+            )
+            .unwrap();
+            store
+                .put(
+                    &ObjectPath::from(format!("{tier}fact-extra/unlisted")),
+                    b"outside the fact table".to_vec().into(),
+                )
+                .await
+                .unwrap();
             let mut data = json!({
                 "schema": "axon-bench-fixture-v1", "fact": fact, "dim": dim,
-                "objects": inventory(&dir).unwrap(),
+                "objects": load(&store, &dir, tier).await,
             });
             let manifest = dir.join("bench-dataset.json");
             let bytes = serde_json::to_vec(&data).unwrap();
@@ -187,7 +226,7 @@ mod tests {
                 );
                 assert_eq!(pins[1].2, 0);
                 // The oracle must open the verified subtree at the pinned versions.
-                crate::oracle::Oracle::new(
+                let oracle = crate::oracle::Oracle::new(
                     store.clone(),
                     &pins,
                     bucket.path(),
@@ -196,6 +235,39 @@ mod tests {
                 )
                 .await
                 .unwrap();
+                for (sql, expected_rows) in [
+                    (
+                        "SELECT id FROM fact",
+                        data["fact"]["live_rows"].as_u64().unwrap(),
+                    ),
+                    ("SELECT key FROM dim", 256),
+                ] {
+                    let result = oracle
+                        .execute(sql, crate::workloads::Compare::Multiset)
+                        .await
+                        .unwrap();
+                    assert_eq!(result.digest.rows, expected_rows, "{scheme} {tier} {sql}");
+                }
+                let mut latest = pins;
+                latest[1].2 = 1;
+                let latest = crate::oracle::Oracle::new(
+                    store.clone(),
+                    &latest,
+                    bucket.path(),
+                    crate::oracle::DEFAULT_MEMORY_BYTES,
+                    crate::oracle::DEFAULT_SPILL_BYTES,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    latest
+                        .execute("SELECT key FROM dim", crate::workloads::Compare::Multiset)
+                        .await
+                        .unwrap()
+                        .digest
+                        .rows,
+                    0
+                );
             }
 
             let fact_uri = format!("r2://fixtures/{tier}fact/");
@@ -216,7 +288,13 @@ mod tests {
 
             let catalog =
                 Catalog::parse(&format!("fact={fact_uri},dim=r2://fixtures/{tier}dim/")).unwrap();
-            std::fs::write(dir.join("dim/unlisted"), b"unexpected object").unwrap();
+            store
+                .put(
+                    &ObjectPath::from(format!("{tier}dim/unlisted")),
+                    b"unexpected object".to_vec().into(),
+                )
+                .await
+                .unwrap();
             assert!(verify(&manifest, &hash, store.as_ref(), &catalog, prefix)
                 .await
                 .unwrap_err()

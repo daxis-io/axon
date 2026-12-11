@@ -31,10 +31,17 @@ manifest to add the prefix. Omit `--fixture-prefix` for the existing bucket-root
 For local tier testing, `--tables-dir` points to the bucket directory, not the tier directory.
 Both paths verify the exact object set under the selected tables and stream-check each object
 size and SHA-256 (Delta log, Parquet, and deletion vectors) before opening the named snapshot.
-The front-door client additionally checks the snapshot versions in both the preflight
-and the query response. Use immutable fixture prefixes and an identical catalog mapping on
-the front door. The client cannot attest to a provider's internal storage mapping or to
-objects rewritten after verification. The inventory is scoped to the generated fact and dim
+The front-door client checks the snapshot versions in both the preflight and the query
+response. For Cloudflare, both requests also assert the verified tier root. On the existing
+authenticated routes, the Worker compares it to the native executor's configured
+`TABLE_URI_PREFIX` and the running coordinator compares it to the exact `fact` and `dim`
+aliases in its own catalog. The client sends no batch unless the estimate confirms both
+checks and its pinned versions. The assertion never selects a read location. Set the same
+tier in the front-door and scan Worker configs. The coordinator's planned file URLs stay
+under that tier, and both executor readers resolve those URLs, with no bucket-root fallback.
+Use immutable fixture prefixes. This does not attest to provider-side bucket bindings,
+artifact identity, executor warm state, or objects rewritten after verification.
+The inventory is scoped to the generated fact and dim
 prefixes, not proof that an arbitrary Delta log cannot reference objects outside them.
 Only use trusted generated manifests on immutable prefixes. Fixture verification reads the inputs and is not
 in either query timing window.
@@ -225,7 +232,7 @@ fixture endpoint configuration, and a dedicated scratch mount. The runbook suppl
 `--fixture-sha256` and a unique root-owned /var/tmp attempt receipt path. Leave those flags
 out of `benchmark_command`; a wrapper must forward them. Use the same tier, manifest hash
 and pins as the hosted scorecard. The AWS receipt retains these expectations and only
-accepts a native summary with the exact catalog paths and snapshot versions. It retains the bounded
+accepts a native summary with the exact fixture prefix, catalog paths and snapshot versions. It retains the bounded
 terminal summary from SSM stdout in `benchmark_result`, together with the VM receipt path
 and content SHA-256 (including on handled partial failure). It never downloads the full file
 through stdout. SSM success without a valid, identity-matched completed summary is exit 7.

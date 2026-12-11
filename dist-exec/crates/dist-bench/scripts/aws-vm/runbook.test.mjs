@@ -33,7 +33,7 @@ function summary(status, levels = [1, 8], tier = "tiny/") {
   });
   return {
     schema: "axon-native-baseline-summary-v1", source: { revision: REVISION, tracked_tree: "clean", binary_sha256: BINARY_SHA },
-    fixture_sha256: FIXTURE_SHA, status, attempt_count: workloads.reduce((n, w) => n + w.attempted, 0),
+    fixture_sha256: FIXTURE_SHA, fixture_prefix: tier, status, attempt_count: workloads.reduce((n, w) => n + w.attempted, 0),
     attempts_sha256: ATTEMPTS_HASH, attempts_path: "/var/tmp/axon-native-baseline.A1b2C3d4/attempts.json",
     concurrency: levels, warm_reps: 1, deadline_ms: 600000,
     pins: Object.entries(PINS).map(([name, version]) => [name, `s3://${BUCKET}/${tier}${name}/`, version]),
@@ -420,7 +420,7 @@ test("a failed benchmark still stops the instance and deletes the alarm", () => 
 test("bounded decoder accepts native schedules and rejects invalid result evidence", () => {
   const parse = (result, ssmStatus, tier = "tiny/") => spawnSync("python3", [
     join(here, "result-summary.py"), FIXTURE_SHA, REVISION, BINARY_SHA,
-    `s3://${BUCKET}/${tier}`, String(PINS.fact), String(PINS.dim), ssmStatus,
+    `s3://${BUCKET}/${tier}`, tier, String(PINS.fact), String(PINS.dim), ssmStatus,
   ], { input: "AXON_NATIVE_RECEIPT " + JSON.stringify(result), encoding: "utf8" });
   for (const levels of [[1], [8], [1, 8], [8, 1]]) {
     for (const status of ["completed", "failed"]) {
@@ -440,9 +440,11 @@ test("bounded decoder accepts native schedules and rejects invalid result eviden
   const larger = summary("completed", [1], "10g/");
   assert.equal(parse(larger, "Success", "10g/").status, 0);
   assert.equal(parse(larger, "Success").status, 1);
+  assert.equal(parse({ ...larger, fixture_prefix: "tiny/" }, "Success", "10g/").status, 1);
   for (const uri of [
     `s3://${BUCKET}/fact/`, `s3://${BUCKET}/tiny-extra/fact/`, `s3://${BUCKET}/tiny/nested/fact/`,
     `s3://${BUCKET}/tiny/%66act/`, `s3://${BUCKET}/tiny/dim/`, "s3://other-bucket/tiny/fact/",
+    `r2://${BUCKET}/tiny/fact/`, `s3://${BUCKET}/tiny/fact`, `s3://${BUCKET}/tiny/fact//`,
   ]) {
     const wrong = summary("completed");
     wrong.pins[0][1] = uri;
@@ -453,6 +455,19 @@ test("bounded decoder accepts native schedules and rejects invalid result eviden
     wrong.pins[0][2] = version;
     assert.equal(parse(wrong, "Success").status, 1);
   }
+});
+
+test("the shipped VM command uses the sourced canonical endpoint and parses in /bin/bash", () => {
+  const cfg = JSON.parse(readFileSync(join(here, "aws-vm.example.json"), "utf8"));
+  const box = sandbox();
+  const envFile = join(box.dir, "fixtures readonly.env");
+  writeFileSync(envFile, "AWS_ENDPOINT_URL_S3=https://fixtures.invalid\n");
+  const command = cfg.benchmark_command.replace(/^\/opt\/axon\/axon-dist-bench /, "printf '%s\\n' ");
+  const r = spawnSync("/bin/bash", [
+    "-c", `set -e; set -a; . "$1"; set +a; ${command}`, "--", envFile,
+  ], { env: { AWS_ENDPOINT_URL_S3: "https://inherited.invalid", R2_ENDPOINT: "https://legacy.invalid" }, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^native-baseline\n--allow-remote\n--tables-s3-endpoint\nhttps:\/\/fixtures\.invalid\n/);
 });
 
 test("the runbook sends and retains the selected larger-tier binding", () => {

@@ -304,6 +304,13 @@ fn durable_objects_containers_and_migrations_are_consistent() {
             && table_prefix.len() > "r2://axon-dist-bench-fixtures/".len(),
         "{table_prefix}"
     );
+    let leaf: toml::Value = read(&crates().join("scan-leaf-worker/wrangler.hosted.toml"))
+        .parse()
+        .unwrap();
+    assert_eq!(
+        leaf["vars"]["TABLE_URI_PREFIX"].as_str(),
+        Some(table_prefix)
+    );
     assert!(!vars.contains_key("ALLOW_ROOT_PREFIX"));
     assert_eq!(
         vars["CONTROL_BUCKET"].as_str(),

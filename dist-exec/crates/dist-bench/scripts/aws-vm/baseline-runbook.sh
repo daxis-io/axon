@@ -153,6 +153,18 @@ for tool in aws python3; do
     command -v "$tool" >/dev/null || { echo "refusing: $tool is required on PATH" >&2; exit 3; }
 done
 
+# Freeze validated receipt expectations before any provider call or EXIT trap.
+fixture_root="s3://$fixtures/$fixture_prefix"
+benchmark_expected=$(python3 - "$fixture_sha" "$revision" "$binary_sha" "$fixtures" "$fixture_prefix" "$fact_version" "$dim_version" <<'PY'
+import json, sys
+fixture, revision, binary, bucket, prefix, fact, dim = sys.argv[1:]
+print(json.dumps({
+    "fixture_sha256": fixture, "source_revision": revision, "binary_sha256": binary,
+    "fixtures_bucket": bucket, "fixture_prefix": prefix,
+    "snapshot_versions": {"fact": int(fact), "dim": int(dim)},
+}))
+PY
+)
 instance_type=$(cfg instance_type)
 r2_env=$(cfg r2_env_file)
 role=$(cfg scheduler_role_arn)
@@ -217,13 +229,11 @@ write_receipt() {
     python3 - "$1" "$2" "$(mask "$instance")" "$region" "$before_type" "$owner_clean" "$cap" \
         "$before_state" "$behavior" "$timer" "$timer_armed" "$alarm_created" "$schedule_created" \
         "$bench_status" "${start_ts:-0}" "${stop_ts:-}" "$rate" "$final_state" "$3" "${observed_ts:-0}" \
-        "$before_transition" "${previous:-}" "${current:-}" "${waiter_ok:-}" "${transition:-}" "$bench_result" "$fixture_sha" "$revision" "$binary_sha" \
-        "$fixtures" "$fixture_prefix" "$fact_version" "$dim_version" <<'PY'
+        "$before_transition" "${previous:-}" "${current:-}" "${waiter_ok:-}" "${transition:-}" "$bench_result" "$benchmark_expected" <<'PY'
 import json, os, sys, tempfile
 from pathlib import Path
 (path, status, instance, region, itype, owner, cap, before_state, behavior, timer, armed, alarm,
- schedule, bench, start, stop, rate, final, rc, observed, before_at, previous, current, waiter, transition, result, fixture_sha, revision, binary_sha,
- fixtures, fixture_prefix, fact_version, dim_version) = sys.argv[1:]
+ schedule, bench, start, stop, rate, final, rc, observed, before_at, previous, current, waiter, transition, result, expected) = sys.argv[1:]
 start, rate, observed = int(start), float(rate), int(observed)
 # Unconfirmed: the stop time and the cost stay open (null), never estimated.
 stop = int(stop) if stop else None
@@ -245,11 +255,7 @@ record = {
     "off_instance_switch": {"cloudwatch_alarm": alarm, "scheduler": schedule},
     "benchmark": bench,
     "benchmark_result": json.loads(result),
-    "benchmark_expected": {
-        "fixture_sha256": fixture_sha, "source_revision": revision, "binary_sha256": binary_sha,
-        "fixtures_bucket": fixtures, "fixture_prefix": fixture_prefix,
-        "snapshot_versions": {"fact": int(fact_version), "dim": int(dim_version)},
-    },
+    "benchmark_expected": json.loads(expected),
     "start_unix": start,
     "stop_unix": stop,
     "observed_unix": observed,
@@ -448,12 +454,11 @@ fi
 say "benchmark: starting"
 bench_status=running
 env_path=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$r2_env")
-fixture_root="s3://$fixtures/$fixture_prefix"
 bench_cmd=$(run_on_instance "set -e; set -a; . $env_path; set +a; umask 077; run_dir=\$(mktemp -d /var/tmp/axon-native-baseline.XXXXXXXX); $bench --catalog 'fact=${fixture_root}fact/,dim=${fixture_root}dim/' --fixture-prefix '$fixture_prefix' --fixture-sha256 '$fixture_sha' --receipt \"\$run_dir/attempts.json\"")
 wait_command "$bench_cmd" $(( (timer - 5) * 30 ))
 bench_status=$CMD_STATUS
 if result=$(printf '%s\n' "$CMD_OUTPUT" | python3 "$(dirname "$0")/result-summary.py" \
-    "$fixture_sha" "$revision" "$binary_sha" "$fixture_root" "$fact_version" "$dim_version" "$bench_status"); then
+    "$fixture_sha" "$revision" "$binary_sha" "$fixture_root" "$fixture_prefix" "$fact_version" "$dim_version" "$bench_status"); then
     bench_result=$result
 else
     say "benchmark: bounded result receipt missing or invalid"
