@@ -160,9 +160,10 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn interleaved_ranges_meter_only_actual_fetches_and_reject_oversized_manifest() {
+    #[test]
+    fn interleaved_ranges_meter_only_actual_fetches_and_reject_oversized_manifest() {
         use crate::OpCounts;
+        use futures::executor::block_on;
         use std::cell::RefCell;
         let manifest = |size: usize| {
             serde_json::to_vec(&serde_json::json!([
@@ -195,11 +196,11 @@ mod tests {
             let cache = VerifiedObjects::default();
             let a = format!("{prefix}a.parquet");
             let b = format!("{prefix}b.parquet");
-            let first = cache.range(&a, 0..1, get).await;
+            let first = block_on(cache.range(&a, 0..1, get));
             if allowed {
                 assert_eq!(&first.unwrap()[..], b"a");
-                assert_eq!(&cache.range(&b, 0..3, get).await.unwrap()[..], b"cde");
-                assert_eq!(&cache.range(&a, 1..2, get).await.unwrap()[..], b"b");
+                assert_eq!(&block_on(cache.range(&b, 0..3, get)).unwrap()[..], b"cde");
+                assert_eq!(&block_on(cache.range(&a, 1..2, get)).unwrap()[..], b"b");
                 assert_eq!(*fetched.borrow(), [MANIFEST, "a.parquet", "b.parquet"]);
             } else {
                 assert!(first.is_err());
