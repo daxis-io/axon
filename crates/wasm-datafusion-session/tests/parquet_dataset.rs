@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use parquet::basic::Compression;
 use parquet::data_type::Int64Type;
+use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
@@ -13,7 +14,9 @@ use query_contract::{
     CapabilityReport, ExecutionTarget, PartitionColumnType, QueryErrorCode, QueryExecutionOptions,
     QueryRequest, QueryRuntimeLimits,
 };
-use wasm_datafusion_session::BrowserDataFusionSession;
+use wasm_datafusion_session::{
+    BrowserDataFusionIpcCursorItem, BrowserDataFusionSession, IpcStreamLimits, QueryTerminalStatus,
+};
 use wasm_query_runtime::{BrowserExecutionBudget, BrowserObjectAccessMode, BrowserRuntimeConfig};
 
 #[path = "../../wasm-datafusion-poc/tests/support/mod.rs"]
@@ -993,8 +996,10 @@ fn open_delta_max_scan_bytes_requires_matching_strong_footer_identity_to_narrow(
             ),
             ("weak footer", None, "W/\"low-v1\"", false),
         ] {
-            let low_bytes = parquet_bytes_with_i64_columns(&[(1, 5), (2, 7)]);
-            let high_bytes = parquet_bytes_with_i64_columns(&[(3, 25), (4, 30)]);
+            let low_bytes = parquet_bytes_with_i64_row_groups(&[&[1, 2]]);
+            let high_bytes = parquet_bytes_with_i64_row_groups(&[&[3, 4], &[25, 30]]);
+            let low_payload = row_group_payload_ranges(&low_bytes);
+            let high_payload = row_group_payload_ranges(&high_bytes);
             let low_size = low_bytes.len() as u64;
             let high_size = high_bytes.len() as u64;
             let low = RequestCapturingServer::new_with_etag(low_bytes, Some(footer_etag.into()));
@@ -1012,7 +1017,7 @@ fn open_delta_max_scan_bytes_requires_matching_strong_footer_identity_to_narrow(
                         url: low.url(),
                         size_bytes: low_size,
                         partition_values: BTreeMap::new(),
-                        stats: Some(delta_i64_stats_json("value", 5, 7)),
+                        stats: Some(delta_i64_stats_json("id", 1, 2)),
                         object_etag: descriptor_etag.map(str::to_owned),
                     },
                     BrowserHttpFileDescriptor {
@@ -1020,7 +1025,7 @@ fn open_delta_max_scan_bytes_requires_matching_strong_footer_identity_to_narrow(
                         url: high.url(),
                         size_bytes: high_size,
                         partition_values: BTreeMap::new(),
-                        stats: Some(delta_i64_stats_json("value", 25, 30)),
+                        stats: Some(delta_i64_stats_json("id", 3, 30)),
                         object_etag: None,
                     },
                 ],
@@ -1030,7 +1035,7 @@ fn open_delta_max_scan_bytes_requires_matching_strong_footer_identity_to_narrow(
             let mut session = BrowserDataFusionSession::new(config, u64::MAX).unwrap();
             let request = QueryRequest::new(
                 &descriptor.table_uri,
-                "SELECT id FROM events WHERE value > 10 ORDER BY id",
+                "SELECT id FROM events WHERE id > 10 ORDER BY id",
                 ExecutionTarget::BrowserWasm,
             )
             .with_options(QueryExecutionOptions {
@@ -1044,17 +1049,72 @@ fn open_delta_max_scan_bytes_requires_matching_strong_footer_identity_to_narrow(
                 .open_delta_table("events", descriptor)
                 .await
                 .unwrap();
-            let result = session.sql("events", &request).await;
-            assert_eq!(
-                low.recorded_requests().len(),
-                2,
-                "{case}: trailer and footer"
-            );
+            let result = session
+                .start_arrow_ipc_cursor(
+                    "events",
+                    &request,
+                    IpcStreamLimits {
+                        preview_rows: 3,
+                        ..Default::default()
+                    },
+                )
+                .await;
             if admitted {
-                let result = result.expect("strong footer alone should admit the scan");
-                assert_eq!(result.runtime_result.row_count, 2);
-                assert_eq!(result.response.metrics.files_skipped, 1);
-                assert_eq!(result.response.metrics.files_touched, 1);
+                let mut cursor = result.expect("strong footer alone should admit the scan");
+                let terminal = loop {
+                    match cursor
+                        .next()
+                        .await
+                        .unwrap()
+                        .expect("query must emit a terminal item")
+                    {
+                        BrowserDataFusionIpcCursorItem::Chunk(_) => {}
+                        BrowserDataFusionIpcCursorItem::Terminal(terminal) => break terminal,
+                    }
+                };
+                assert_eq!(
+                    terminal.status,
+                    QueryTerminalStatus::Succeeded,
+                    "{:?}",
+                    terminal.error
+                );
+                assert!(!terminal.preview.truncated);
+                assert_eq!(terminal.preview.columns, ["id"]);
+                assert_eq!(
+                    terminal
+                        .preview
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            assert_eq!(row.len(), 1);
+                            row[0].as_str().unwrap()
+                        })
+                        .collect::<Vec<_>>(),
+                    ["25", "30"]
+                );
+
+                let requested = requested_payload_groups(&high, high_size, &high_payload);
+                let high_requests = high.recorded_requests();
+                eprintln!("{case}: payload extents {high_payload:?}, groups read {requested:?}, requests {high_requests:?}");
+                assert_eq!(
+                    requested,
+                    [1],
+                    "{case}: high file payload requests: {high_requests:?}"
+                );
+                assert!(
+                    high_requests.iter().any(|request| {
+                        request
+                            .headers
+                            .get("if-range")
+                            .is_some_and(|etag| etag == "\"high-v1\"")
+                    }),
+                    "scan should use the strong footer ETag as its If-Range validator"
+                );
+                let metrics = terminal.response.unwrap().metrics;
+                assert_eq!(metrics.files_skipped, 1);
+                assert_eq!(metrics.files_touched, 1);
+                assert_eq!(metrics.row_groups_touched, 1);
+                assert_eq!(metrics.row_groups_skipped, 1);
             } else {
                 let error = result
                     .err()
@@ -1067,8 +1127,25 @@ fn open_delta_max_scan_bytes_requires_matching_strong_footer_identity_to_narrow(
                     )),
                     "{case}: {error:?}"
                 );
-                assert_eq!(high.recorded_requests().len(), 2, "{case}: no data reads");
+                assert_eq!(
+                    high.recorded_requests().len(),
+                    2,
+                    "{case}: trailer and footer"
+                );
+                assert!(
+                    requested_payload_groups(&high, high_size, &high_payload).is_empty(),
+                    "{case}: high file payload was requested before refusal"
+                );
             }
+            assert_eq!(
+                low.recorded_requests().len(),
+                2,
+                "{case}: trailer and footer"
+            );
+            assert!(
+                requested_payload_groups(&low, low_size, &low_payload).is_empty(),
+                "{case}: low file payload was requested"
+            );
         }
     });
 }
@@ -1688,6 +1765,49 @@ fn single_identity_dataset(
 
 fn parquet_bytes_with_i64_columns(rows: &[(i64, i64)]) -> Vec<u8> {
     parquet_bytes_with_i64_columns_and_compression(rows, Compression::UNCOMPRESSED)
+}
+
+fn row_group_payload_ranges(object: &[u8]) -> Vec<(u64, u64)> {
+    let trailer = object.len() - 8;
+    let footer_len = u32::from_le_bytes(object[trailer..trailer + 4].try_into().unwrap()) as usize;
+    let metadata =
+        ParquetMetaDataReader::decode_metadata(&object[trailer - footer_len..trailer]).unwrap();
+    metadata
+        .row_groups()
+        .iter()
+        .map(|group| {
+            assert_eq!(group.num_columns(), 1, "fixture has one payload column");
+            group.column(0).byte_range()
+        })
+        .collect()
+}
+
+fn requested_payload_groups(
+    server: &RequestCapturingServer,
+    object_size: u64,
+    payload: &[(u64, u64)],
+) -> Vec<usize> {
+    let reads = server
+        .recorded_requests()
+        .iter()
+        .map(|request| {
+            let size = object_size as usize;
+            request
+                .headers
+                .get("range")
+                .map_or((0, size - 1), |range| support::resolve_range(range, size))
+        })
+        .collect::<Vec<_>>();
+    payload
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &(offset, length))| {
+            reads
+                .iter()
+                .any(|&(start, end)| (start as u64) < offset + length && offset <= end as u64)
+                .then_some(index)
+        })
+        .collect()
 }
 
 fn parquet_bytes_with_i64_row_groups(row_groups: &[&[i64]]) -> Vec<u8> {
