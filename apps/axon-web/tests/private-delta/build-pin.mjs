@@ -33,6 +33,14 @@ const builds = new Map([
       brokerCommit: '48e09d9bd5f820b47ffe900643503d5dfa83239c',
     },
   ],
+  [
+    '77d5c5fdac6ded0b2edd170047a36458b5166368',
+    {
+      directory: 'published-main-cdb81a2/guarded-77d5c5f',
+      sha256: '222bc500f1912f0e0abab4284769426f3d4898a9fa9ee560d87b456729d2d56d',
+      brokerCommit: '48e09d9bd5f820b47ffe900643503d5dfa83239c',
+    },
+  ],
 ]);
 export const BUILD_SOURCE = process.env.AXON_STAGING_BUILD_SOURCE ?? historicalSource;
 const selected = builds.get(BUILD_SOURCE);
