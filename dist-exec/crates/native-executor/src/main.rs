@@ -290,15 +290,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
     } else {
         return Err("TABLE_URI_PREFIX must be file:///, s3:// or r2://".into());
     };
-    // An unusable output configuration disables only `/v3/tasks` (503 `invalid_output_config`);
-    // `/scan` keeps serving.
+    // The output holds the STOP record. A configured but unusable output fails every task route
+    // closed (503 stop_unknown); an executor with no output at all must say it is scan-only.
     let output = output_config(&uri);
+    let scan_only = env::var("SCAN_ONLY").is_ok_and(|s| s == "1");
     let mut config = Config::new(secret, reader, uri);
     config.allow_root_prefix = allow_root;
     match output {
-        Ok(output) => config.output = output,
+        Ok(Some(output)) if scan_only => {
+            drop(output);
+            return Err("SCAN_ONLY=1 and OUTPUT_URI_PREFIX are mutually exclusive".into());
+        }
+        Ok(Some(output)) => config.output = Some(output),
+        Ok(None) if scan_only => {
+            eprintln!("scan-only executor (SCAN_ONLY=1): /v3/tasks is disabled, no STOP record");
+        }
+        Ok(None) => {
+            return Err(
+                "OUTPUT_URI_PREFIX is required (the STOP record and exports live under \
+                        it); set SCAN_ONLY=1 for a scan-only executor"
+                    .into(),
+            )
+        }
         Err(e) => {
-            eprintln!("POST /v3/tasks is disabled: {e}");
+            eprintln!("the output configuration is unusable: every task is refused (503): {e}");
             config.output_error = Some(e.to_string());
         }
     }
@@ -335,6 +350,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     config.queue_wait = Duration::from_millis(setting("QUEUE_WAIT_MS", 1_000)?);
     config.retry_after_secs = setting("RETRY_AFTER_SECS", config.retry_after_secs)?;
     config.stop_check = Duration::from_millis(setting("STOP_CHECK_MS", 1_000)?);
+    if config.stop_check > axon_native_executor::MAX_STOP_CHECK {
+        return Err(format!(
+            "STOP_CHECK_MS must be at most {} (a STOP takes effect within it)",
+            axon_native_executor::MAX_STOP_CHECK.as_millis()
+        )
+        .into());
+    }
     if env::var_os("MAX_SCRATCH_BYTES").is_some() {
         config.max_scratch_bytes = Some(setting("MAX_SCRATCH_BYTES", 0u64)?);
     }

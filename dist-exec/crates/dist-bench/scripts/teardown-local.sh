@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Stops everything bench-local.sh started under WORK_DIR and verifies that nothing is left:
 # every recorded process has exited, no recorded port is listening, and the native executor's
-# dedicated scratch directory is empty. Then it removes WORK_DIR (it must carry the marker
-# bench-local.sh writes). Exits non-zero if anything is left behind.
+# dedicated scratch directory is empty. Then it removes WORK_DIR, the run's own directory that
+# bench-local.sh created (it must carry its marker; a parent BENCH_WORK_DIR never does, so it is
+# never removed). Exits non-zero if anything is left behind.
 #
 # Usage: crates/dist-bench/scripts/teardown-local.sh WORK_DIR   (BENCH_KEEP_WORK=1 keeps it)
 set -uo pipefail

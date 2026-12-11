@@ -1,0 +1,13 @@
+{
+  "id": 16485583901,
+  "name": "axon-web-private-reader-staging-candidate",
+  "digest": "sha256:95faff49b709c0e91a3e4a087a350684239c1e81e03f4974ccb7e787a583b090",
+  "size_in_bytes": 12080055,
+  "workflow_run": {
+    "id": 48709490277,
+    "repository_id": 1187496542,
+    "head_repository_id": 1187496542,
+    "head_branch": "polly/qualify-published-main-private-read",
+    "head_sha": "77d5c5fdac6ded0b2edd170047a36458b5166368"
+  }
+}

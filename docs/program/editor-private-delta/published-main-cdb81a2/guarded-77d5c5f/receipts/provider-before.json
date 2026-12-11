@@ -1,0 +1,36 @@
+{
+  "projectId": "prj_gRVB3XOA2cm3WxMtl9v6Op9slfin",
+  "protection": "all_except_custom_domains",
+  "productionDeployment": null,
+  "aliasCount": 0,
+  "previews": [
+    {
+      "id": "dpl_9TXGT7fwDiht4GMXuE5iiS4D4CWF",
+      "url": "axon-private-editor-staging-bjuup63ua-daxis-tech.vercel.app",
+      "state": "READY",
+      "buildSource": "0ba49d420c6c4c2ddd0643caffd21a3626fb9d10",
+      "brokerCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c"
+    },
+    {
+      "id": "dpl_9vBUjYHVVVBJ5g5D6r7berNZQcoB",
+      "url": "axon-private-editor-staging-ke4b8y99m-daxis-tech.vercel.app",
+      "state": "READY",
+      "buildSource": "5f550a42dc8f20295c504dc3f38d81eaaf2fcc12",
+      "brokerCommit": "39752e8b3748fc4f1526d24ebed4a9379bc3ced7"
+    },
+    {
+      "id": "dpl_XtRyrV4UtrxWMQ7g38Pe7dYnG2pv",
+      "url": "axon-private-editor-staging-cr80eyqss-daxis-tech.vercel.app",
+      "state": "READY",
+      "buildSource": "cdaefab1ea2a36c5450761193e3dafd47b1d8b85",
+      "brokerCommit": "882063d52744837c16571e862345bdf520a67d64"
+    },
+    {
+      "id": "dpl_7kLMnYMoVroc1Zx8K5xBA3Yjaeve",
+      "url": "axon-private-editor-staging-alsd9zrin-daxis-tech.vercel.app",
+      "state": "READY",
+      "buildSource": "f4b6516a33259a9b1806e24607df16cfaac8fbd6",
+      "brokerCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c"
+    }
+  ]
+}

@@ -11,9 +11,9 @@
 //! - restricted casts ([`read_schema`]): kernel's reader widens integers, floats, decimals
 //!   and dates. Delta tables without `typeWidening` never hold such files and the leaf does not
 //!   admit that feature, so a narrower file type is refused rather than widened;
-//! - exact timestamps ([`check_exact_timestamps`]): kernel converts timestamp units with Arrow's
-//!   cast, which truncates nanoseconds and turns an overflow into a null. The leaf checks every
-//!   value converts exactly before kernel converts it;
+//! - exact timestamps ([`check_exact_timestamps`], [`cast_storage`]): the leaf checks and
+//!   normalizes decoded timestamps before kernel fixup. Arrow's cast can truncate nanoseconds
+//!   or null a value when converting units or assigning a timezone;
 //! - memory admission ([`missing_bytes`], [`visible`]): what kernel's null-filling of missing
 //!   nested fields will allocate, counted before it does, and sliced lists and maps narrowed to
 //!   their visible elements so kernel never rebuilds a whole parent batch for one slice.
@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, ListArray, MapArray, RecordBatch, StructArray};
+use arrow_data::ArrayData;
 use arrow_schema::{DataType as ArrowType, Field, Fields, TimeUnit};
 use axon_scan_task::ColumnMappingModeV1;
 use delta_kernel::expressions::Scalar;
@@ -103,6 +104,71 @@ pub(crate) fn arrow_fields(s: &StructType) -> Result<Fields> {
         .map(arrow_field)
         .collect::<Result<Vec<_>>>()
         .map(Fields::from)
+}
+
+/// Match fixed-up Arrow arrays against Kernel's expected Arrow types before evaluation.
+/// Kernel recurses by position into structs and map entries, and retains the list wrapper,
+/// map ordering flag, and offsets. None of those annotations can require a leaf cast. But
+/// every primitive type (including timestamp unit/timezone and decimal precision/scale)
+/// must match exactly. The read plan and evaluator still enforce names/IDs and nullability.
+pub(crate) fn same_transform_values(expected: &ArrowType, actual: &ArrowType) -> bool {
+    match (expected, actual) {
+        (ArrowType::List(e), ArrowType::List(a) | ArrowType::LargeList(a))
+        | (ArrowType::Map(e, _), ArrowType::Map(a, _)) => {
+            same_transform_values(e.data_type(), a.data_type())
+        }
+        (ArrowType::Struct(e), ArrowType::Struct(a)) => {
+            e.len() == a.len()
+                && e.iter()
+                    .zip(a)
+                    .all(|(e, a)| same_transform_values(e.data_type(), a.data_type()))
+        }
+        _ => expected == actual,
+    }
+}
+
+/// Match Axon's IPC schema without converting values. Kernel retains list/map wrapper names
+/// and can attach nested field IDs. Arrow's structural equality ignores those annotations
+/// but requires identical value types, nullability, and offset layouts.
+pub(crate) fn logical_column(column: &ArrayRef, field: &Field) -> Result<ArrayRef> {
+    let expected = field.data_type();
+    if column.data_type() == expected {
+        return Ok(column.clone());
+    }
+    if !column.data_type().equals_datatype(expected) {
+        return Err(LeafError::corrupt(format!(
+            "logical column {} has type {}, expected {expected}",
+            field.name(),
+            column.data_type()
+        )));
+    }
+    Ok(arrow_array::make_array(relabel(
+        column.to_data(),
+        expected,
+    )?))
+}
+
+fn relabel(data: ArrayData, expected: &ArrowType) -> Result<ArrayData> {
+    if data.data_type() == expected {
+        return Ok(data);
+    }
+    let children = match expected {
+        ArrowType::List(field) | ArrowType::Map(field, _) => {
+            vec![relabel(data.child_data()[0].clone(), field.data_type())?]
+        }
+        ArrowType::Struct(fields) => data
+            .child_data()
+            .iter()
+            .zip(fields)
+            .map(|(child, field)| relabel(child.clone(), field.data_type()))
+            .collect::<Result<_>>()?,
+        _ => return Err(LeafError::internal("unexpected logical Arrow layout")),
+    };
+    Ok(data
+        .into_builder()
+        .data_type(expected.clone())
+        .child_data(children)
+        .build()?)
 }
 
 /// The parquet name of a logical field (`delta.columnMapping.physicalName` under id/name mode).
@@ -269,7 +335,7 @@ fn read_field(
             };
             match (plain, &want) {
                 (f, t) if f == t => return Ok(field.clone()),
-                (Timestamp(_, _), Timestamp(_, _)) => return Ok(field.clone()),
+                (Timestamp(_, _), Timestamp(_, _)) => want,
                 (f, t)
                     if f.is_integer()
                         && t.is_integer()
@@ -324,12 +390,8 @@ pub(crate) fn cast_storage(
         .iter()
         .zip(schema.fields())
         .map(|(array, field)| {
-            if array.data_type() == field.data_type() {
-                Ok(array.clone())
-            } else {
-                arrow_cast::cast_with_options(array, field.data_type(), &strict)
-                    .map_err(|e| LeafError::corrupt(format!("column {}: {e}", field.name())))
-            }
+            cast_storage_array(array, field.data_type(), &strict)
+                .map_err(|e| LeafError::corrupt(format!("column {}: {e}", field.name())))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(RecordBatch::try_new_with_options(
@@ -339,8 +401,86 @@ pub(crate) fn cast_storage(
     )?)
 }
 
-/// Timestamps of another unit than microseconds must convert to microseconds exactly before
-/// kernel casts them: nanoseconds must be whole microseconds (`v % 1000 == 0`, negatives
+/// Rebuild the same storage containers with normalized children. An Arrow cast of the whole
+/// container would also use Arrow casts for its timestamps, even with strict options.
+fn cast_storage_array(
+    array: &ArrayRef,
+    expected: &ArrowType,
+    strict: &arrow_cast::CastOptions<'_>,
+) -> Result<ArrayRef, arrow_schema::ArrowError> {
+    use arrow_array::types::{
+        TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
+        TimestampSecondType,
+    };
+    if array.data_type() == expected {
+        return Ok(array.clone());
+    }
+    if let (ArrowType::Timestamp(unit, _), ArrowType::Timestamp(TimeUnit::Microsecond, tz)) =
+        (array.data_type(), expected)
+    {
+        let convert = |v| {
+            exact_micros(v, unit).ok_or_else(|| {
+                arrow_schema::ArrowError::CastError(format!(
+                    "timestamp {v} {unit:?} is not a whole number of microseconds or overflows microseconds"
+                ))
+            })
+        };
+        let micros = match unit {
+            TimeUnit::Second => array
+                .as_primitive::<TimestampSecondType>()
+                .try_unary(convert)?,
+            TimeUnit::Millisecond => array
+                .as_primitive::<TimestampMillisecondType>()
+                .try_unary(convert)?,
+            TimeUnit::Microsecond => array.as_primitive::<TimestampMicrosecondType>().clone(),
+            TimeUnit::Nanosecond => array
+                .as_primitive::<TimestampNanosecondType>()
+                .try_unary(convert)?,
+        };
+        // No calendar conversion even for naive -> UTC, and no change to the null mask.
+        return Ok(Arc::new(micros.with_timezone_opt(tz.clone())));
+    }
+    let fields = match (array.data_type(), expected) {
+        (ArrowType::Struct(_), ArrowType::Struct(fields)) => fields.clone(),
+        (ArrowType::List(_), ArrowType::List(f))
+        | (ArrowType::LargeList(_), ArrowType::LargeList(f))
+        | (ArrowType::FixedSizeList(_, _), ArrowType::FixedSizeList(f, _))
+        | (ArrowType::Map(_, _), ArrowType::Map(f, _)) => vec![f.clone()].into(),
+        _ => return arrow_cast::cast_with_options(array, expected, strict),
+    };
+    let data = array.to_data();
+    let children = data
+        .child_data()
+        .iter()
+        .zip(&fields)
+        .map(|(child, field)| {
+            cast_storage_array(
+                &arrow_array::make_array(child.clone()),
+                field.data_type(),
+                strict,
+            )
+            .map(|child| child.to_data())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(arrow_array::make_array(
+        data.into_builder()
+            .data_type(expected.clone())
+            .child_data(children)
+            .build()?,
+    ))
+}
+
+fn exact_micros(value: i64, unit: &TimeUnit) -> Option<i64> {
+    match unit {
+        TimeUnit::Second => value.checked_mul(1_000_000),
+        TimeUnit::Millisecond => value.checked_mul(1_000),
+        TimeUnit::Microsecond => Some(value),
+        TimeUnit::Nanosecond => (value % 1_000 == 0).then_some(value / 1_000),
+    }
+}
+
+/// Timestamps of another unit than microseconds must convert to microseconds exactly:
+/// nanoseconds must be whole microseconds (`v % 1000 == 0`, negatives
 /// included) and milliseconds and seconds must scale without overflow. Anything else is
 /// `Corrupt`: the file holds values a Delta `timestamp`/`timestamp_ntz` cannot represent, and
 /// Arrow's cast would truncate them or turn them into nulls.
@@ -349,13 +489,13 @@ pub(crate) fn check_exact_timestamps(array: &dyn Array) -> Result<()> {
         TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
     };
     let check = |values: &mut dyn Iterator<Item = Option<i64>>,
-                 exact: &dyn Fn(i64) -> bool,
-                 unit: &str|
+                 unit: &TimeUnit,
+                 label: &str|
      -> Result<()> {
-        match values.flatten().find(|v| !exact(*v)) {
+        match values.flatten().find(|v| exact_micros(*v, unit).is_none()) {
             None => Ok(()),
             Some(v) => Err(LeafError::corrupt(format!(
-                "timestamp column: timestamp {v} {unit} is not a whole number of microseconds \
+                "timestamp column: timestamp {v} {label} is not a whole number of microseconds \
                  or overflows microseconds"
             ))),
         }
@@ -363,17 +503,17 @@ pub(crate) fn check_exact_timestamps(array: &dyn Array) -> Result<()> {
     match array.data_type() {
         ArrowType::Timestamp(TimeUnit::Nanosecond, _) => check(
             &mut array.as_primitive::<TimestampNanosecondType>().iter(),
-            &|v| v % 1_000 == 0,
+            &TimeUnit::Nanosecond,
             "ns",
         ),
         ArrowType::Timestamp(TimeUnit::Millisecond, _) => check(
             &mut array.as_primitive::<TimestampMillisecondType>().iter(),
-            &|v| v.checked_mul(1_000).is_some(),
+            &TimeUnit::Millisecond,
             "ms",
         ),
         ArrowType::Timestamp(TimeUnit::Second, _) => check(
             &mut array.as_primitive::<TimestampSecondType>().iter(),
-            &|v| v.checked_mul(1_000_000).is_some(),
+            &TimeUnit::Second,
             "s",
         ),
         ArrowType::Struct(_) => array
@@ -636,6 +776,38 @@ pub(crate) fn parse_partition_value(raw: Option<&str>, dt: &DataType) -> Result<
 mod tests {
     use super::*;
     use arrow_array::{Int64Array, TimestampNanosecondArray, TimestampSecondArray};
+
+    #[test]
+    fn logical_columns_relabel_nested_fields_without_casting() {
+        let child = Arc::new(
+            Field::new("writer_item", ArrowType::Int64, true).with_metadata(
+                std::collections::HashMap::from([(PARQUET_FIELD_ID_META_KEY.into(), "1".into())]),
+            ),
+        );
+        let values = Arc::new(Int64Array::from(vec![Some(9_007_199_254_740_993), None]));
+        let list: ArrayRef = Arc::new(ListArray::new(
+            child,
+            arrow_buffer::OffsetBuffer::new(vec![0, 2].into()),
+            values.clone(),
+            None,
+        ));
+        let output = |ty| {
+            Field::new(
+                "x",
+                ArrowType::List(Arc::new(Field::new(LIST_ITEM, ty, true))),
+                true,
+            )
+        };
+        let field = output(ArrowType::Int64);
+        let canonical = logical_column(&list, &field).unwrap();
+        assert_eq!(canonical.data_type(), field.data_type());
+        assert_eq!(
+            canonical.as_list::<i32>().values().as_ref(),
+            values.as_ref() as &dyn Array
+        );
+        let e = logical_column(&list, &output(ArrowType::Float64)).unwrap_err();
+        assert_eq!(e.kind, axon_scan_task::LeafErrorKindV1::Corrupt);
+    }
 
     #[test]
     fn partition_values_follow_delta_rules() {

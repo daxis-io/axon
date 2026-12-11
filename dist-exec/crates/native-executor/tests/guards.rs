@@ -108,6 +108,11 @@ async fn the_stop_record_refuses_new_tasks_after_authentication_and_clears() {
     assert_eq!(snapshot["stopped"], true);
     assert_eq!(snapshot["refused_stopped"], 2);
     assert_eq!(snapshot["refused_unauthorized"], 4);
+    // The STOP reads are output GETs too (billable), counted like any other.
+    assert!(
+        snapshot["output"]["get"].as_u64().unwrap() >= 2,
+        "{snapshot}"
+    );
     // A present but invalid record fails closed (counts as a stop).
     let key = stop_record_key(&root);
     store.delete(&key).await.unwrap();
@@ -240,5 +245,81 @@ async fn metrics_need_the_secret_and_count_object_operations() {
     assert!(snapshot["table"]["get"].as_u64().unwrap() > 0, "{snapshot}");
     assert!(snapshot["table"]["bytes_read"].as_u64().unwrap() > 0);
     assert_eq!(snapshot["admitted"], 1);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_configured_but_unusable_output_fails_every_task_route_closed() {
+    let mut broken = config(None);
+    broken.output_error = Some("invalid OUTPUT_URI_PREFIX".into());
+    let (url, server) = serve(broken).await;
+    for path in ["/scan", "/v3/tasks"] {
+        let (status, retry, body) = post(&url, path, SECRET, "{}").await;
+        assert_eq!(
+            (status, code(&body).as_str()),
+            (503, "stop_unknown"),
+            "{path}"
+        );
+        assert_eq!(retry.as_deref(), Some("5"));
+    }
+    server.abort();
+    // An executor with no output configured at all is scan-only: /scan serves.
+    let (url, server) = serve(config(None)).await;
+    let (status, _, body) = post(&url, "/scan", SECRET, "{}").await;
+    assert_eq!((status, code(&body).as_str()), (400, "invalid_task_json"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_queued_request_rechecks_stop_once_it_holds_its_slot() {
+    let store = Arc::new(MemoryCommitStore::new(Arc::new(ManualClock::new(1))));
+    let mut config = config(Some(store.clone()));
+    config.set_concurrency(1);
+    config.max_queued = 1;
+    config.queue_wait = Duration::from_secs(30);
+    let (url, server) = serve(config).await;
+    let addr = url.trim_start_matches("http://").to_string();
+    // A request holding the only slot (its body never arrives).
+    let mut holder = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    holder
+        .write_all(
+            format!(
+                "POST /scan HTTP/1.1\r\nhost: x\r\nx-leaf-shared-secret: {SECRET}\r\n\
+                 content-length: 100\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    for _ in 0..200 {
+        let (_, snapshot) = metrics(&url, Some(SECRET)).await;
+        if snapshot["in_flight"] == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // A second request passes the STOP gate (no STOP yet) and queues.
+    let queued = {
+        let url = url.clone();
+        tokio::spawn(async move { post(&url, "/scan", SECRET, "{}").await })
+    };
+    for _ in 0..200 {
+        let (_, snapshot) = metrics(&url, Some(SECRET)).await;
+        if snapshot["queued_now"] == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // STOP is set while it waits; then the slot frees.
+    set_stop(
+        store.as_ref(),
+        &OutputRootV3::parse(ROOT).unwrap(),
+        &StopRecordV1::new("ops-oncall", "while queued", 2),
+    )
+    .await
+    .unwrap();
+    drop(holder);
+    let (status, _, body) = queued.await.unwrap();
+    assert_eq!((status, code(&body).as_str()), (503, "stopped"), "{body}");
     server.abort();
 }

@@ -490,16 +490,26 @@ pub async fn run_with(
     envelope: &TaskEnvelopeV3,
     options: SortOptions,
 ) -> (Result<u64, (LeafErrorKindV1, String)>, SortMetrics) {
-    let root = OutputRootV3::parse(ROOT).unwrap();
-    let outcome = execute_run_partition(
+    run_clocked(
+        store,
         envelope,
-        store.as_ref(),
-        &root,
-        &axon_scan_leaf::ManualClock::new(1),
         options,
+        &axon_scan_leaf::ManualClock::new(1),
     )
     .await
-    .unwrap();
+}
+
+/// [`run_with`] on `clock`.
+pub async fn run_clocked(
+    store: &Arc<dyn CommitStore>,
+    envelope: &TaskEnvelopeV3,
+    options: SortOptions,
+    clock: &dyn axon_scan_leaf::Clock,
+) -> (Result<u64, (LeafErrorKindV1, String)>, SortMetrics) {
+    let root = OutputRootV3::parse(ROOT).unwrap();
+    let outcome = execute_run_partition(envelope, store.as_ref(), &root, clock, options)
+        .await
+        .unwrap();
     let receipt = root.receipt(&envelope.identity).unwrap().object_key;
     let stored = store.get(&receipt, 1 << 20).await.unwrap();
     let result = match outcome.result.outcome {

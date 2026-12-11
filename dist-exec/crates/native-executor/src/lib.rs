@@ -1,4 +1,7 @@
-use axon_object_commit::{CommitStore, CountingStore, OpCounts, OpSnapshot, StopRecordV1};
+use axon_object_commit::{
+    CommitStore, CountingStore, ETag, ListedObject, OpCounts, OpSnapshot, PutIfAbsent, PutIfMatch,
+    StopRecordV1, StoreError, StoreFuture, StoredObject,
+};
 use axon_scan_leaf::{
     EpochClock, ExportOptions, IoError, ObjectStoreRangeReader, RangeFuture, RangeReader,
     SystemClock, TaskRejected, TaskRejectedV3,
@@ -13,6 +16,7 @@ use axum::{
     routing::any,
     Json, Router,
 };
+use bytes::Bytes;
 use futures::StreamExt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -38,8 +42,11 @@ pub struct Config {
     pub allow_root_prefix: bool,
     /// Version 3 exports; `None` answers `/v3/tasks` with 503 `output_not_configured`.
     pub output: Option<OutputConfig>,
-    /// Why the configured output is unusable (an invalid or overlapping `OUTPUT_URI_PREFIX`):
-    /// `/v3/tasks` answers 503 `invalid_output_config` while `/scan` keeps serving.
+    /// Why the configured output is unusable (an invalid or overlapping `OUTPUT_URI_PREFIX`, or
+    /// a store that cannot be built): the STOP record it holds cannot be read, so every task
+    /// route fails closed (`503 stop_unknown`; `/v3/tasks` answers `invalid_output_config`).
+    /// Only an output that is **not configured** (`output: None`, `output_error: None`: the
+    /// binary requires `SCAN_ONLY=1` for that) is a scan-only executor without a STOP check.
     pub output_error: Option<String>,
     concurrency: usize,
     pub max_buffered_bytes: u64,
@@ -59,17 +66,26 @@ pub struct Config {
     /// The `Retry-After` seconds of a `503 busy` or `503 stopped` (`RETRY_AFTER_SECS`).
     pub retry_after_secs: u64,
     /// How long a read of the STOP record is reused (`STOP_CHECK_MS`; 0 reads it on every
-    /// request). The record is `<OUTPUT_URI_PREFIX>_ops/stop.json`; without an output
-    /// configuration there is nothing to read and no STOP check.
+    /// request; at most [`MAX_STOP_CHECK`], which also caps a larger value set here). The
+    /// record is `<OUTPUT_URI_PREFIX>_ops/stop.json`. It is read before admission, again once a
+    /// request holds its slot, and before every write a running task makes: once STOP is seen a
+    /// task makes no new (non-cleanup) writes.
     pub stop_check: Duration,
     gate: Arc<Semaphore>,
     queued: AtomicUsize,
+    /// The last STOP read: when that read **started**, and what it found.
     stop_cache: Mutex<Option<(Instant, StopState)>>,
+    /// Held while one STOP read is in flight: refreshes are serialized, so a slow, older read
+    /// can never overwrite a newer one.
+    stop_refresh: tokio::sync::Mutex<()>,
     counters: Arc<ExecutorCounters>,
 }
 
 /// A read of the STOP record: the record when stopped, or why it could not be read.
 type StopState = Result<Option<StopRecordV1>, String>;
+
+/// The longest a STOP read is reused (`STOP_CHECK_MS` above it is refused at startup).
+pub const MAX_STOP_CHECK: Duration = Duration::from_secs(2);
 
 /// What the executor has done since it started (`GET /v1/metrics`).
 #[derive(Debug, Default)]
@@ -117,6 +133,7 @@ impl Config {
             gate: Arc::new(Semaphore::new(concurrency)),
             queued: AtomicUsize::new(0),
             stop_cache: Mutex::new(None),
+            stop_refresh: tokio::sync::Mutex::new(()),
             counters: Arc::new(ExecutorCounters::default()),
         }
     }
@@ -158,10 +175,9 @@ impl RangeReader for ScopedReader<'_> {
                 .root
                 .resolve_file(location)
                 .map_err(|_| IoError::new("location outside TABLE_URI_PREFIX or invalid"))?;
-            let got = self.reader.get_range(&resolved.url, range).await;
             self.counts
-                .note_get(got.as_ref().map_or(0, |b| b.len() as u64));
-            got
+                .count_range_get(self.reader.get_range(&resolved.url, range))
+                .await
         })
     }
 }
@@ -173,55 +189,131 @@ fn retry_after(mut response: Response, seconds: u64) -> Response {
     response
 }
 
-/// The STOP gate (after credentials and configuration, before admission): `503 stopped` while
-/// `<OUTPUT_URI_PREFIX>_ops/stop.json` exists, `503 stop_unknown` when it cannot be read (fail
-/// closed). Reads are reused for `stop_check`. Without an output configuration there is no
-/// record to read.
-async fn stop_gate(config: &Config) -> Option<Response> {
+/// The STOP record's state, reused for at most `stop_check` (capped at [`MAX_STOP_CHECK`]), its
+/// reads counted with the output's operations. `None` only for a scan-only executor (no output
+/// configured); a configured but unusable output is `Some(Err)`: fail closed.
+async fn stop_state(config: &Config) -> Option<StopState> {
     let output = match (&config.output, &config.output_error) {
+        (_, Some(error)) => {
+            return Some(Err(format!(
+                "the output configuration (and its STOP record) is unusable: {error}"
+            )))
+        }
         (Some(output), None) => output,
-        _ => return None,
+        (None, None) => return None,
     };
-    let cached = {
+    let reuse = config.stop_check.min(MAX_STOP_CHECK);
+    let requested = Instant::now();
+    // Waiters may share a refresh started since arrival, within the same cache lifetime.
+    let cached = |since: Option<Instant>| {
         let cache = config.stop_cache.lock().unwrap_or_else(|e| e.into_inner());
         cache
             .as_ref()
-            .filter(|(at, _)| !config.stop_check.is_zero() && at.elapsed() < config.stop_check)
+            .filter(|(started, _)| {
+                started.elapsed() < reuse && since.is_none_or(|since| *started >= since)
+            })
             .map(|(_, state)| state.clone())
     };
-    let state = match cached {
-        Some(state) => state,
-        None => {
-            let state = axon_object_commit::read_stop(output.store.as_ref(), &output.root)
-                .await
-                .map_err(|e| e.to_string());
-            *config.stop_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((Instant::now(), state.clone()));
-            state
-        }
+    if let Some(state) = cached(None) {
+        return Some(state);
+    }
+    // One refresh at a time: completions are stored in the order the reads started, never an
+    // older read over a newer one, and a request that waited gets a result no older than itself.
+    let _refresh = config.stop_refresh.lock().await;
+    if let Some(state) = cached(Some(requested)) {
+        return Some(state);
+    }
+    let started = Instant::now();
+    let counted = CountingStore::new(output.store.as_ref(), config.counters.output.clone());
+    let state = axon_object_commit::read_stop(&counted, &output.root)
+        .await
+        .map_err(|e| e.to_string());
+    *config.stop_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((started, state.clone()));
+    Some(state)
+}
+
+/// The STOP gate (after credentials and configuration, before admission, and again once a
+/// request holds its slot): `503 stopped` while `<OUTPUT_URI_PREFIX>_ops/stop.json` exists,
+/// `503 stop_unknown` when it cannot be read or the output configuration is unusable (fail
+/// closed). A scan-only executor (no output configured) has no record to read.
+async fn stop_gate(config: &Config) -> Option<Response> {
+    let refuse = |code: &str| {
+        config
+            .counters
+            .refused_stopped
+            .fetch_add(1, Ordering::Relaxed);
+        Some(retry_after(
+            error(StatusCode::SERVICE_UNAVAILABLE, code),
+            config.retry_after_secs.max(5),
+        ))
     };
-    match state {
+    match stop_state(config).await? {
         Ok(None) => None,
-        Ok(Some(_)) => {
-            config
-                .counters
-                .refused_stopped
-                .fetch_add(1, Ordering::Relaxed);
-            Some(retry_after(
-                error(StatusCode::SERVICE_UNAVAILABLE, "stopped"),
-                config.retry_after_secs.max(5),
-            ))
+        Ok(Some(_)) => refuse("stopped"),
+        Err(_) => refuse("stop_unknown"),
+    }
+}
+
+/// A task's output store: every new write first checks the STOP record (reused as the gate's
+/// reads are); once STOP is set, or cannot be read, the write is refused and the task fails
+/// without writing. Reads and deletes (cleanup) pass.
+struct StopFenced<'a, S: ?Sized> {
+    inner: &'a S,
+    config: &'a Config,
+}
+
+impl<S: CommitStore + ?Sized> StopFenced<'_, S> {
+    async fn check(&self, op: &'static str, key: &str) -> Result<(), StoreError> {
+        match stop_state(self.config).await {
+            None | Some(Ok(None)) => Ok(()),
+            Some(Ok(Some(record))) => Err(StoreError::Failed {
+                op,
+                key: key.into(),
+                message: format!("stopped: no new writes ({})", record.describe()),
+            }),
+            Some(Err(why)) => Err(StoreError::Failed {
+                op,
+                key: key.into(),
+                message: format!("the STOP record cannot be read: no new writes ({why})"),
+            }),
         }
-        Err(_) => {
-            config
-                .counters
-                .refused_stopped
-                .fetch_add(1, Ordering::Relaxed);
-            Some(retry_after(
-                error(StatusCode::SERVICE_UNAVAILABLE, "stop_unknown"),
-                config.retry_after_secs.max(5),
-            ))
-        }
+    }
+}
+
+impl<S: CommitStore + ?Sized> CommitStore for StopFenced<'_, S> {
+    fn put_if_absent<'a>(&'a self, key: &'a str, bytes: Bytes) -> StoreFuture<'a, PutIfAbsent> {
+        Box::pin(async move {
+            self.check("put_if_absent", key).await?;
+            self.inner.put_if_absent(key, bytes).await
+        })
+    }
+
+    fn get<'a>(&'a self, key: &'a str, max_bytes: u64) -> StoreFuture<'a, Option<StoredObject>> {
+        self.inner.get(key, max_bytes)
+    }
+
+    fn put_if_match<'a>(
+        &'a self,
+        key: &'a str,
+        bytes: Bytes,
+        etag: &'a ETag,
+    ) -> StoreFuture<'a, PutIfMatch> {
+        Box::pin(async move {
+            self.check("put_if_match", key).await?;
+            self.inner.put_if_match(key, bytes, etag).await
+        })
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+        self.inner.delete(key)
+    }
+
+    fn list<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Vec<ListedObject>> {
+        self.inner.list(prefix)
+    }
+
+    fn backend(&self) -> String {
+        self.inner.backend()
     }
 }
 
@@ -231,6 +323,14 @@ impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.0
             .fetch_add(self.1.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+/// One request's place in the queue, released when dropped.
+struct Waiting<'a>(&'a AtomicUsize);
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -250,6 +350,8 @@ async fn admit(config: &Config) -> Result<SemaphorePermit<'_>, Response> {
         return Ok(permit);
     }
     let waiting = config.queued.fetch_add(1, Ordering::SeqCst);
+    // Released however the wait ends, also when the waiting request is dropped.
+    let place = Waiting(&config.queued);
     let permit = if waiting < config.max_queued {
         tokio::time::timeout(config.queue_wait, config.gate.acquire())
             .await
@@ -258,7 +360,7 @@ async fn admit(config: &Config) -> Result<SemaphorePermit<'_>, Response> {
     } else {
         None
     };
-    config.queued.fetch_sub(1, Ordering::SeqCst);
+    drop(place);
     match permit {
         Some(permit) => {
             config.counters.admitted.fetch_add(1, Ordering::Relaxed);
@@ -349,14 +451,10 @@ async fn metrics(State(config): State<Arc<Config>>, req: Request) -> Response {
         return refused;
     }
     let c = &config.counters;
-    let stopped = match &config.output {
-        Some(output) if config.output_error.is_none() => {
-            match axon_object_commit::read_stop(output.store.as_ref(), &output.root).await {
-                Ok(record) => serde_json::json!(record.is_some()),
-                Err(_) => serde_json::json!("unknown"),
-            }
-        }
-        _ => serde_json::Value::Null,
+    let stopped = match stop_state(&config).await {
+        Some(Ok(record)) => serde_json::json!(record.is_some()),
+        Some(Err(_)) => serde_json::json!("unknown"),
+        None => serde_json::Value::Null,
     };
     Json(serde_json::json!({
         "in_flight": config.in_flight(),
@@ -438,6 +536,10 @@ async fn scan(State(config): State<Arc<Config>>, req: Request) -> Response {
         Ok(permit) => permit,
         Err(busy) => return busy,
     };
+    // At dequeue: a STOP set while the request waited still refuses it.
+    if let Some(stopped) = stop_gate(&config).await {
+        return stopped;
+    }
     let _busy = Busy(&config.counters.busy_ms, Instant::now());
     let root = match validate_prefix(&config.prefix, config.allow_root_prefix) {
         Some(root) => root,
@@ -565,6 +667,10 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
         Ok(permit) => permit,
         Err(busy) => return busy,
     };
+    // At dequeue: a STOP set while the request waited still refuses it.
+    if let Some(stopped) = stop_gate(&config).await {
+        return stopped;
+    }
     let _busy = Busy(&config.counters.busy_ms, Instant::now());
     let start = Instant::now();
     let result = tokio::time::timeout(config.timeout, async {
@@ -606,6 +712,11 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
             (None, None) => return error(StatusCode::SERVICE_UNAVAILABLE, "output_not_configured"),
         };
         let counted = CountingStore::new(output.store.as_ref(), config.counters.output.clone());
+        // Once STOP is seen, the task makes no new writes (cleanup deletes still pass).
+        let counted = StopFenced {
+            inner: &counted,
+            config: &config,
+        };
         let remaining = config
             .timeout
             .saturating_sub(start.elapsed())
@@ -789,4 +900,189 @@ async fn v3_task(State(config): State<Arc<Config>>, req: Request) -> Response {
     })
     .await;
     result.unwrap_or_else(|_| error(StatusCode::SERVICE_UNAVAILABLE, "lease_expired"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axon_object_commit::{ManualClock, MemoryCommitStore};
+
+    fn config_with_output() -> (Config, Arc<MemoryCommitStore>, OutputRootV3) {
+        let store = Arc::new(MemoryCommitStore::new(Arc::new(ManualClock::new(1))));
+        let root = OutputRootV3::parse("s3://exports/out/").unwrap();
+        let mut config = Config::new(
+            "secret".into(),
+            ObjectStoreRangeReader::local(),
+            "file:///tmp/tables/".into(),
+        );
+        config.output = Some(OutputConfig {
+            root: root.clone(),
+            store: store.clone(),
+        });
+        config.stop_check = Duration::ZERO;
+        (config, store, root)
+    }
+
+    #[tokio::test]
+    async fn once_stop_is_seen_a_task_makes_no_new_writes_but_cleans_up() {
+        let (config, store, root) = config_with_output();
+        let fenced = StopFenced {
+            inner: store.as_ref(),
+            config: &config,
+        };
+        fenced
+            .put_if_absent("out/part-0", Bytes::from_static(b"a"))
+            .await
+            .unwrap();
+        axon_object_commit::set_stop(store.as_ref(), &root, &StopRecordV1::new("ops", "now", 2))
+            .await
+            .unwrap();
+        let refused = fenced
+            .put_if_absent("out/part-1", Bytes::from_static(b"b"))
+            .await
+            .unwrap_err();
+        assert!(refused.to_string().contains("stopped"), "{refused}");
+        let got = store.get("out/part-0", 8).await.unwrap().unwrap();
+        assert!(fenced
+            .put_if_match("out/part-0", Bytes::from_static(b"c"), &got.etag)
+            .await
+            .is_err());
+        assert!(store.get("out/part-1", 8).await.unwrap().is_none());
+        // Cleanup still passes.
+        fenced.delete("out/part-0").await.unwrap();
+        // An unreadable record refuses writes too (fail closed).
+        let mut broken = config_with_output().0;
+        broken.output_error = Some("invalid OUTPUT_URI_PREFIX".into());
+        let fenced = StopFenced {
+            inner: store.as_ref(),
+            config: &broken,
+        };
+        assert!(fenced
+            .put_if_absent("out/part-2", Bytes::from_static(b"d"))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn the_stop_cache_is_capped_and_its_reads_are_counted() {
+        let (mut config, store, root) = config_with_output();
+        config.stop_check = Duration::from_secs(3600);
+        assert!(matches!(stop_state(&config).await, Some(Ok(None))));
+        assert_eq!(
+            config.counters.output.snapshot().get,
+            1,
+            "the STOP GET is counted"
+        );
+        axon_object_commit::set_stop(store.as_ref(), &root, &StopRecordV1::new("ops", "now", 2))
+            .await
+            .unwrap();
+        // Reused (the cache is younger than the cap)...
+        assert!(matches!(stop_state(&config).await, Some(Ok(None))));
+        // ...but never for longer than MAX_STOP_CHECK, however long stop_check is.
+        if let Some((at, _)) = config.stop_cache.lock().unwrap().as_mut() {
+            *at -= MAX_STOP_CHECK;
+        }
+        assert!(matches!(stop_state(&config).await, Some(Ok(Some(_)))));
+        assert_eq!(config.counters.output.snapshot().get, 2);
+    }
+
+    /// The first STOP read is slow: it reads the record at once but answers 300 ms later.
+    struct SlowFirstStopRead {
+        inner: Arc<MemoryCommitStore>,
+        first: std::sync::atomic::AtomicBool,
+    }
+
+    impl CommitStore for SlowFirstStopRead {
+        fn put_if_absent<'a>(&'a self, key: &'a str, bytes: Bytes) -> StoreFuture<'a, PutIfAbsent> {
+            self.inner.put_if_absent(key, bytes)
+        }
+        fn get<'a>(&'a self, key: &'a str, max: u64) -> StoreFuture<'a, Option<StoredObject>> {
+            Box::pin(async move {
+                let got = self.inner.get(key, max).await;
+                if key.ends_with("stop.json") && self.first.swap(false, Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                got
+            })
+        }
+        fn put_if_match<'a>(
+            &'a self,
+            key: &'a str,
+            bytes: Bytes,
+            etag: &'a ETag,
+        ) -> StoreFuture<'a, PutIfMatch> {
+            self.inner.put_if_match(key, bytes, etag)
+        }
+        fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, ()> {
+            self.inner.delete(key)
+        }
+        fn list<'a>(&'a self, prefix: &'a str) -> StoreFuture<'a, Vec<ListedObject>> {
+            self.inner.list(prefix)
+        }
+        fn backend(&self) -> String {
+            "slow-first-stop-read".into()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_stop_read_never_overwrites_a_newer_one() {
+        let (mut config, inner, root) = config_with_output();
+        config.output = Some(OutputConfig {
+            root: root.clone(),
+            store: Arc::new(SlowFirstStopRead {
+                inner: inner.clone(),
+                first: std::sync::atomic::AtomicBool::new(true),
+            }),
+        });
+        config.stop_check = Duration::from_secs(60);
+        let config = Arc::new(config);
+        // A: a slow read that saw no STOP.
+        let slow = {
+            let config = config.clone();
+            tokio::spawn(async move { stop_state(&config).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // STOP is set; B asks after it (and after A's read started).
+        axon_object_commit::set_stop(inner.as_ref(), &root, &StopRecordV1::new("ops", "now", 2))
+            .await
+            .unwrap();
+        let newer = stop_state(&config).await;
+        assert!(
+            matches!(newer, Some(Ok(Some(_)))),
+            "B sees the STOP: {newer:?}"
+        );
+        assert!(matches!(slow.await.unwrap(), Some(Ok(None))));
+        // A's older answer never replaced B's: the cached state is the STOP.
+        assert!(matches!(stop_state(&config).await, Some(Ok(Some(_)))));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_waiter_releases_its_queue_place() {
+        let mut config = config_with_output().0;
+        config.set_concurrency(1);
+        config.max_queued = 1;
+        config.queue_wait = Duration::from_secs(60);
+        let config = Arc::new(config);
+        let held = admit(&config).await.ok().unwrap();
+        let waiter = {
+            let config = config.clone();
+            tokio::spawn(async move { admit(&config).await.is_ok() })
+        };
+        while config.queued.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        waiter.abort();
+        let _ = waiter.await;
+        assert_eq!(config.queued.load(Ordering::SeqCst), 0, "released");
+        // Capacity recovers: another request may queue (and gets the slot once it frees).
+        let next = {
+            let config = config.clone();
+            tokio::spawn(async move { admit(&config).await.is_ok() })
+        };
+        while config.queued.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        drop(held);
+        assert!(next.await.unwrap());
+    }
 }

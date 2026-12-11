@@ -273,6 +273,8 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
   const { data: saved = [] } = useQuery(savedQueriesQueryOptions());
   const querySource = querySelection.kind === 'unavailable' ? undefined : querySelection.source;
 
+  const brokered = querySource?.kind === 'brokered_delta';
+  const snapshotPin = brokered ? querySource.snapshot : active.pin;
   const tableMeta = catalog?.tables[0];
 
   const runIsRunning = useAxonClientStore(selectRunIsRunning);
@@ -304,10 +306,10 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
         preferredTarget: contractExecutionTarget(active.preferred),
       }),
       querySelection,
-      active.pin ?? undefined,
+      snapshotPin ?? undefined,
       resultPageRun.readSnapshotVersion,
     );
-  }, [active.pin, active.preferred, active.sql, querySelection, resultPageRun]);
+  }, [snapshotPin, active.preferred, active.sql, querySelection, resultPageRun]);
   const activeResultPageRunRef = useRef<QueryResultPageRun | undefined>(undefined);
 
   useEffect(() => {
@@ -468,7 +470,7 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
       const browserInput = await resolveBrowserExecuteInput({
         selection: selectedSelection,
         query,
-        snapshotVersion: tab.pin ?? undefined,
+        snapshotVersion: snapshotPin ?? undefined,
         execution,
         signal: ctrl.signal,
       });
@@ -476,7 +478,7 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
         browserInput.table,
         query,
         selectedSelection,
-        tab.pin ?? undefined,
+        snapshotPin ?? undefined,
         browserReadSnapshotVersion(browserInput.request),
       );
       const admission = editorExecutionController.admit(browserInput.request);
@@ -713,10 +715,14 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
     } finally {
       clearOwnedRunTimer(runTimer, ownedTimer);
       unsubscribe();
-      releaseActiveEditorExecution(executionId);
+      releaseActiveEditorExecution(
+        executionId,
+        selectedSource.kind === 'brokered_delta' ? ctrl : undefined,
+      );
     }
   }, [
     active,
+    snapshotPin,
     localAccessNeedsReselect,
     queryClient,
     querySelection,
@@ -887,7 +893,10 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
       }
     } finally {
       unsubscribe();
-      releaseActiveEditorExecution(executionId);
+      releaseActiveEditorExecution(
+        executionId,
+        runForPage.selection.source.kind === 'brokered_delta' ? ctrl : undefined,
+      );
     }
   }, [activeResultPageRun, queryClient, runActions, showToast]);
 
@@ -1194,14 +1203,21 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
               </button>
             )}
             <button
-              className={'snap-pill ' + (active.pin != null ? 'pinned' : '')}
+              className={'snap-pill ' + (snapshotPin != null ? 'pinned' : '')}
+              disabled={brokered}
               onClick={togglePin}
-              title={active.pin != null ? 'Unpin snapshot' : 'Pin snapshot version (time travel)'}
+              title={
+                brokered
+                  ? 'Version selected at Connect'
+                  : active.pin != null
+                    ? 'Unpin snapshot'
+                    : 'Pin snapshot version (time travel)'
+              }
             >
               <IconHistory size={10} />
-              {active.pin != null ? (
+              {snapshotPin != null ? (
                 <>
-                  pinned <span className="v">v{active.pin}</span>
+                  pinned <span className="v">v{snapshotPin}</span>
                 </>
               ) : (
                 'latest'
@@ -1215,10 +1231,10 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
                   {tableMeta.partition_columns.map((p) => p.name).join(', ')}
                 </span>
               </span>
-            ) : (
+            ) : brokered ? null : (
               <span className="qref-info muted">unpartitioned</span>
             )}
-            {tableMeta && (
+            {tableMeta && !brokered && (
               <span className="qref-stats">
                 {formatBytes(tableMeta.size_bytes)} · {formatRows(tableMeta.row_count)} rows ·{' '}
                 {tableMeta.file_count} files
@@ -1240,10 +1256,11 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
               history={history}
               serverFallbackEnabled={SERVER_QUERY_FALLBACK_ENABLED}
               commits={commits}
-              snapshotPin={active.pin}
+              snapshotPin={snapshotPin}
               tableSnapshot={tableMeta?.snapshot}
               tableFileCount={tableMeta?.file_count}
               tableUri={tableMeta?.uri}
+              selectedSource={querySource}
               activeResultPageRun={activeResultPageRun}
               onLoadMoreRows={loadMoreRows}
               protocolVersion={

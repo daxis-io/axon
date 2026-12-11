@@ -1,0 +1,225 @@
+{
+  "main": {
+    "commit": "ce014604fcdd717f2a8bc001ec568478e17ad0c8",
+    "tree": "2065547e504160d593d3fcda4e22dc34f60f23eb"
+  },
+  "stack": {
+    "165": {
+      "baseAtComposition": {
+        "commit": "2adfbbf397fd94f65450d1a85c59efe714963872",
+        "tree": "83821c6fed48a051e7306f7ac68ca836780a06f5"
+      },
+      "head": {
+        "commit": "77dedbd3dc46262b7b842535c1c6735cc9542e1d",
+        "tree": "520c631d3c9fe72ff1640debf52f0164582a58d0"
+      }
+    },
+    "170": {
+      "baseAtComposition": {
+        "commit": "77dedbd3dc46262b7b842535c1c6735cc9542e1d",
+        "tree": "520c631d3c9fe72ff1640debf52f0164582a58d0"
+      },
+      "head": {
+        "commit": "0f96271f6cab1981dfdb41a1013d925fe7465791",
+        "tree": "339c516892c8c8d6a63d000ccf3094e5f517fb8f"
+      }
+    },
+    "174": {
+      "baseAtComposition": {
+        "commit": "0f96271f6cab1981dfdb41a1013d925fe7465791",
+        "tree": "339c516892c8c8d6a63d000ccf3094e5f517fb8f"
+      },
+      "head": {
+        "commit": "80e37070d5ddecd011a083714bfcadd90b9dbc46",
+        "tree": "bb38aee97c37246424a704587cfc1ccadfd11302"
+      }
+    },
+    "175": {
+      "baseAtComposition": {
+        "commit": "80e37070d5ddecd011a083714bfcadd90b9dbc46",
+        "tree": "bb38aee97c37246424a704587cfc1ccadfd11302"
+      },
+      "head": {
+        "commit": "0aa3812b0b2de252665e666a369714616044e88b",
+        "tree": "4f7a3718ffdb90ea174a9ccb24da981749223994"
+      }
+    },
+    "178": {
+      "baseAtComposition": {
+        "commit": "0aa3812b0b2de252665e666a369714616044e88b",
+        "tree": "4f7a3718ffdb90ea174a9ccb24da981749223994"
+      },
+      "head": {
+        "commit": "ed80fa1bf11c378095f9ba5be4dfb819c4b2c20a",
+        "tree": "8003c5595865d4fa88f4b49efe4cb0bb972c00c3"
+      }
+    },
+    "179": {
+      "baseAtComposition": {
+        "commit": "0aa3812b0b2de252665e666a369714616044e88b",
+        "tree": "4f7a3718ffdb90ea174a9ccb24da981749223994"
+      },
+      "head": {
+        "commit": "c361766a560bb93c04436a5bcf319d97097ca71a",
+        "tree": "76971c244d1e1e6144f79fc52bdd1f0d35867deb"
+      }
+    },
+    "183": {
+      "baseAtComposition": {
+        "commit": "ed80fa1bf11c378095f9ba5be4dfb819c4b2c20a",
+        "tree": "8003c5595865d4fa88f4b49efe4cb0bb972c00c3"
+      },
+      "head": {
+        "commit": "274db6767dc4bda4db7a3643e93faebc1a7a95c1",
+        "tree": "1a724c23242daad8558fa89743400a5b65b06132"
+      }
+    },
+    "189": {
+      "baseAtComposition": {
+        "commit": "51992f6d8a8e683f9893254b83addad61646d629",
+        "tree": "09e302d92776b6fb0ea831942d16bc62c6ace60c"
+      },
+      "head": {
+        "commit": "8205d4b15eb11560ac0651078c31ee45a5987c18",
+        "tree": "1a724c23242daad8558fa89743400a5b65b06132"
+      }
+    }
+  },
+  "candidate": {
+    "commit": "5f550a42dc8f20295c504dc3f38d81eaaf2fcc12",
+    "tree": "f309ee758b02153ca9f5681d6216f17b0c6948d4",
+    "parents": [
+      "ce014604fcdd717f2a8bc001ec568478e17ad0c8",
+      "274db6767dc4bda4db7a3643e93faebc1a7a95c1"
+    ],
+    "mergeBase": {
+      "commit": "2adfbbf397fd94f65450d1a85c59efe714963872",
+      "tree": "83821c6fed48a051e7306f7ac68ca836780a06f5"
+    },
+    "recomputedTree": "f309ee758b02153ca9f5681d6216f17b0c6948d4",
+    "conflicts": []
+  },
+  "operatorAndRunner": {
+    "commit": "39752e8b3748fc4f1526d24ebed4a9379bc3ced7",
+    "tree": "c738d4f97995341f76dda5faa5ca03d9c2d9ba9a"
+  },
+  "fixtureOracle": {
+    "commit": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+    "tree": "6dc44397dc294c62a38d705274d9c6602fe10031"
+  },
+  "archivedCandidate": {
+    "commit": "cdaefab1ea2a36c5450761193e3dafd47b1d8b85",
+    "tree": "2bad871da4833d32febabb0e2a9df0f2f62ad552"
+  },
+  "archivedOperatorAndRunner": {
+    "commit": "882063d52744837c16571e862345bdf520a67d64",
+    "tree": "c99bf00ba79428e895eab0b04a77f1e67d069140"
+  },
+  "archivedReceiptCommit": {
+    "commit": "8205d4b15eb11560ac0651078c31ee45a5987c18",
+    "tree": "1a724c23242daad8558fa89743400a5b65b06132"
+  },
+  "changedPathCounts": {
+    "candidateVsMain": 126,
+    "candidateVs183": 284,
+    "candidateVsArchivedCandidate": 297
+  },
+  "generatedDefaultReader": {
+    "source": {
+      "commit": "ce014604fcdd717f2a8bc001ec568478e17ad0c8",
+      "tree": "2065547e504160d593d3fcda4e22dc34f60f23eb"
+    },
+    "ciRunId": "47727625735",
+    "ciAttempt": 1,
+    "usedArtifactId": "16020398163",
+    "generatedFiles": {
+      "axon_web_wasm.d.ts": "7fee25e0dedd955113f27c8b816dff938eaeafe426a9453a9396a76401fb9849",
+      "axon_web_wasm.js": "3864e3733119926a74b2ed8ef904a0b3585dd870755c9cf14db9cd95cfc0bbbd",
+      "axon_web_wasm_bg.wasm": "7c98bd02883b8d398fac211942b8b0ac1f091e84f325612e2445b2f809b5ff14",
+      "axon_web_wasm_bg.wasm.d.ts": "3ac77a520bcde781c06b5a65e08ba297f1d1e61f2434b13dae35dfcf54f39df5"
+    },
+    "releaseComparisonOnlyWasmSha256": "d01c8ea584d0aff6ab5b778094f371398ea11f6ce7894274b5d98e5cf83a6a5b",
+    "ciArchives": {
+      "16020398163": {
+        "name": "browser-datafusion-engine-size-report",
+        "sha256": "c2e02fbe56a84fe88649ce411964dc38ff43c0692060651c2d82553207c1aed8"
+      },
+      "16022936448": {
+        "name": "axon-web-qualified-prebuilt",
+        "sha256": "207e2430ecba46cdbde68000f41cd5415df0387026589c40357a07724c848d77"
+      },
+      "16021814580": {
+        "name": "axon-web-qualified-release-evidence",
+        "sha256": "7c52cc84964b4183ded11e867a90023b2ae6135c697df6d3108cb0768341496f"
+      }
+    }
+  },
+  "dist": {
+    "fileCount": 56,
+    "manifestSha256": "0dc1a6baa4a08171c58e92acc30f3c3afb49d507804da964edc988f1b54c2ece",
+    "relativeToArchivedManifest": {
+      "added": [
+        "assets/App-D9MbV7q3.js",
+        "assets/CatalogsPage-BonXZepR.js",
+        "assets/ConnectModal-Wsdw-kPT.js",
+        "assets/ConnectPage-DyC7qF5v.js",
+        "assets/SettingsPage-BfdzLXF9.js",
+        "assets/axon_web_wasm-CKAweENu.js",
+        "assets/axon_web_wasm_bg-CAqdE03j.wasm",
+        "assets/brokered-query-BNrvgdfr.js",
+        "assets/editor-CdrvgMi5.js",
+        "assets/execution-ownership-Dd9eRzhX.js",
+        "assets/icons-DDQobDsP.js",
+        "assets/local-delta-DuiB0Ptm.js",
+        "assets/query-LQeZY34l.js",
+        "assets/sandbox-query-child-worker-CypOBxbw.js",
+        "assets/sandbox-query-worker-BQK5L5L0.js"
+      ],
+      "removed": [
+        "assets/App-h21Bnnxn.js",
+        "assets/CatalogsPage-B7-_nS1Z.js",
+        "assets/ConnectModal-D-XXpwZV.js",
+        "assets/ConnectPage-CmsK3owf.js",
+        "assets/SettingsPage-E51urijz.js",
+        "assets/axon_web_wasm-DV0XSwun.js",
+        "assets/axon_web_wasm_bg-ajsbl1LM.wasm",
+        "assets/brokered-query-B03fXdBQ.js",
+        "assets/editor-C5fKJKFX.js",
+        "assets/execution-ownership-CT0Gl-h6.js",
+        "assets/icons-ic4TVo9_.js",
+        "assets/local-delta-oum_ZgFl.js",
+        "assets/query-ChsjvNFV.js",
+        "assets/sandbox-query-child-worker-DDYVioVM.js",
+        "assets/sandbox-query-worker-CRQiemPS.js"
+      ],
+      "changedAtSamePath": [
+        "axon-runtime-build.json",
+        "index.html"
+      ],
+      "identicalAtSamePath": 39
+    }
+  },
+  "privateReaderFacade": {
+    "source": {
+      "commit": "80e37070d5ddecd011a083714bfcadd90b9dbc46",
+      "tree": "bb38aee97c37246424a704587cfc1ccadfd11302"
+    },
+    "archive": "poc/roeap-browser/kernel-candidate/package.tar.gz",
+    "archiveSha256": "d881e9442e8b23d8422c697317c01c83cfa547f64c705fa3f4287deb1cfc709b",
+    "glueSha256": "5249bb0160596b07ac57103466f879167b3b96f62e0d3ef6befaf87ecf39a651",
+    "decodedWasmSha256": "26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a",
+    "wireWasmSha256": "28ace3d8e80daa22d52897d9c0c4a94606ac1005039eff704ab3e58c3f4c19a1"
+  },
+  "buildTools": {
+    "node": "25.4.0",
+    "npm": "11.7.0",
+    "packageLockSha256": "7d519678edb648237bc0d2d8e7a6b4561333ec8b23f52af070b5574ce1b798b9",
+    "fixtureOraclePath": "apps/axon-web/tests/fixtures/canonical-checkpoint-v2-parquet-sidecar-tail/independent-oracle.json",
+    "fixtureOracleSha256": "33c9b4b9638433316351a4850dd8bea12fa26e5b46b5f8f5ebac879a5e746fb5",
+    "playwright": "1.57.0",
+    "pyarrow": "22.0.0",
+    "uv": "0.9.7",
+    "vercelCli": "54.4.1",
+    "minio": "minio version RELEASE.2025-10-15T17-29-55Z (commit-id=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a)"
+  }
+}

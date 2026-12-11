@@ -36,7 +36,7 @@ use crate::agg::{AggPlan, Semantics};
 use crate::dv::{self, DvPlan};
 use crate::error::{LeafError, Result};
 use crate::filter::{self, Pred};
-use crate::schema::{arrow_field, parse_partition_value, physical_name};
+use crate::schema::{arrow_field, parse_partition_value, physical_name, same_transform_values};
 
 /// Reader features this leaf honours: the list the coordinator plans with, shared through
 /// [`axon_scan_task::delta`]. Any other reader feature fails closed, including `typeWidening`.
@@ -68,8 +68,8 @@ pub(crate) enum Output {
 
 /// Where the transform's input column for one physical field comes from.
 pub(crate) enum Slot {
-    /// Field `i` of [`Plan::read`].
-    Read(usize),
+    /// A fixed-up field of [`Plan::read`] and its expected Arrow value type.
+    Read { index: usize, expected: ArrowType },
     /// Not needed by the working columns: all nulls of this (kernel's) Arrow type.
     Null(ArrowType),
 }
@@ -94,6 +94,29 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    pub(crate) fn working_batch(&self, logical: &RecordBatch, rows: usize) -> Result<RecordBatch> {
+        if logical.num_rows() != rows || logical.num_columns() != self.logical.num_fields() {
+            return Err(LeafError::corrupt(format!(
+                "transform returned {} rows and {} columns, expected {rows} rows and {} columns",
+                logical.num_rows(),
+                logical.num_columns(),
+                self.logical.num_fields()
+            )));
+        }
+        let columns = self
+            .work
+            .iter()
+            .zip(self.work_schema.fields())
+            .map(|(i, field)| crate::schema::logical_column(logical.column(*i), field))
+            .collect::<Result<Vec<_>>>()?;
+        RecordBatch::try_new_with_options(
+            self.work_schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(rows)),
+        )
+        .map_err(|e| LeafError::internal(format!("logical batch: {e}")))
+    }
+
     /// Bytes per row the physical batch gains beyond the decoded columns: null columns for the
     /// physical fields not read, and the row index.
     pub(crate) fn unread_row_bytes(&self) -> u64 {
@@ -101,7 +124,7 @@ impl Plan {
             .iter()
             .filter_map(|(_, slot)| match slot {
                 Slot::Null(t) => Some(t),
-                Slot::Read(_) => None,
+                Slot::Read { .. } => None,
             })
             .map(crate::dictionary::null_row_bytes)
             .sum::<u64>()
@@ -110,13 +133,34 @@ impl Plan {
 
     /// The full physical batch the transform reads: `read` (fixed up by kernel, aligned to
     /// [`Self::read`]) plus an all-null column for every physical field not read.
-    pub(crate) fn physical_batch(&self, read: &RecordBatch) -> Result<RecordBatch> {
+    pub(crate) fn physical_batch(&self, read: &RecordBatch) -> Result<PhysicalBatch> {
+        PhysicalBatch::from_read(read, &self.layout)
+    }
+}
+
+/// Only checked Arrow arrays and typed null placeholders may reach the transform evaluator.
+#[derive(Debug)]
+pub(crate) struct PhysicalBatch(RecordBatch);
+
+impl PhysicalBatch {
+    fn from_read(read: &RecordBatch, layout: &[(String, Slot)]) -> Result<Self> {
         let n = read.num_rows();
-        let mut fields = Vec::with_capacity(self.layout.len());
-        let mut columns: Vec<ArrayRef> = Vec::with_capacity(self.layout.len());
-        for (name, slot) in &self.layout {
+        let mut fields = Vec::with_capacity(layout.len());
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(layout.len());
+        for (name, slot) in layout {
             let column = match slot {
-                Slot::Read(i) => read.column(*i).clone(),
+                Slot::Read { index, expected } => {
+                    let column = read.columns().get(*index).ok_or_else(|| {
+                        LeafError::corrupt(format!("fixed-up batch has no physical column {name}"))
+                    })?;
+                    if !same_transform_values(expected, column.data_type()) {
+                        return Err(LeafError::corrupt(format!(
+                            "physical column {name} has Arrow type {}, expected {expected} before transform",
+                            column.data_type()
+                        )));
+                    }
+                    column.clone()
+                }
                 Slot::Null(t) => arrow_array::new_null_array(t, n),
             };
             fields.push(Field::new(name, column.data_type().clone(), true));
@@ -127,6 +171,7 @@ impl Plan {
             columns,
             &RecordBatchOptions::new().with_row_count(Some(n)),
         )
+        .map(Self)
         .map_err(|e| LeafError::internal(format!("physical batch: {e}")))
     }
 }
@@ -235,6 +280,8 @@ pub(crate) fn compile(task: &ScanTaskV2, semantics: Semantics) -> Result<Plan> {
     let mut layout = Vec::with_capacity(physical.num_fields());
     let mut row_index = false;
     for pf in physical.fields() {
+        let expected = ArrowType::try_from_kernel(pf.data_type())
+            .map_err(|e| LeafError::unsupported(format!("physical column {}: {e}", pf.name())))?;
         if needed.contains(pf.name()) {
             match pf.get_metadata_column_spec() {
                 None => {}
@@ -246,13 +293,16 @@ pub(crate) fn compile(task: &ScanTaskV2, semantics: Semantics) -> Result<Plan> {
                     )))
                 }
             }
-            layout.push((pf.name().clone(), Slot::Read(read_fields.len())));
+            layout.push((
+                pf.name().clone(),
+                Slot::Read {
+                    index: read_fields.len(),
+                    expected,
+                },
+            ));
             read_fields.push(pf.clone());
         } else {
-            let t = ArrowType::try_from_kernel(pf.data_type()).map_err(|e| {
-                LeafError::unsupported(format!("physical column {}: {e}", pf.name()))
-            })?;
-            layout.push((pf.name().clone(), Slot::Null(t)));
+            layout.push((pf.name().clone(), Slot::Null(expected)));
         }
     }
     let read = Arc::new(
@@ -368,7 +418,7 @@ fn compile_file(
     max_buffered: u64,
     file: &FileTaskV1,
     plan: &Plan,
-    empty: &RecordBatch,
+    empty: &PhysicalBatch,
     transform: Transform,
 ) -> Result<FilePlan> {
     // The canonical absolute URL is what the RangeReader receives.
@@ -382,9 +432,11 @@ fn compile_file(
         .map(|d| dv::plan(d, root, max_buffered))
         .transpose()?;
     // Validate the same transform and input order used at execution, before any I/O.
-    transform
+    let logical = transform
         .evaluate(empty, &plan.logical)
         .map_err(|e| LeafError::invalid(format!("transform of {}: {e}", file.path)))?;
+    plan.working_batch(&logical, 0)
+        .map_err(|e| LeafError::invalid(format!("transform of {}: {}", file.path, e.message)))?;
     Ok(FilePlan {
         location,
         dv,
@@ -404,12 +456,12 @@ pub(crate) struct Transform {
 impl Transform {
     pub(crate) fn evaluate(
         &self,
-        batch: &RecordBatch,
+        batch: &PhysicalBatch,
         logical: &StructType,
     ) -> delta_kernel::error::KernelResult<RecordBatch> {
         let batch = match &self.projection {
-            Some(indices) => batch.project(indices)?,
-            None => batch.clone(),
+            Some(indices) => batch.0.project(indices)?,
+            None => batch.0.clone(),
         };
         transform_to_logical_with_handler(
             &ArrowEvaluationHandler,
@@ -468,6 +520,7 @@ fn fallback_transform(
     for lf in logical.fields() {
         let name = physical_name(lf, mode);
         if let Some(index) = physical.index_of(&name) {
+            check_column(physical, &name, lf.data_type())?;
             names.push(name);
             indices.push(index);
         } else if let Some(raw) = file.partition_values.get(&name) {
@@ -557,7 +610,7 @@ fn restore_non_finite_partition_literals(
                     "non-finite literal inside a nested transform expression",
                 ));
             }
-            check_field(field, lf.data_type())?;
+            check_field(field, lf.data_type(), physical)?;
         }
         Ok(())
     };
@@ -572,16 +625,21 @@ fn restore_non_finite_partition_literals(
                 &mut pos,
             )?;
             for pf in physical.fields() {
-                if let Some(fp) = patch.field_patches.get_mut(pf.name()) {
-                    pos += usize::from(fp.keep_input);
+                let fp = patch.field_patches.get_mut(pf.name());
+                if fp.as_ref().is_none_or(|fp| fp.keep_input) {
+                    let lf = logical
+                        .field_at_index(pos)
+                        .ok_or_else(|| LeafError::invalid("transform exceeds logical schema"))?;
+                    check_column(physical, pf.name(), lf.data_type())?;
+                    pos += 1;
+                }
+                if let Some(fp) = fp {
                     let raw_field = &member(raw, "field_patches", 1)[pf.name().as_str()];
                     visit(
                         &mut fp.insertions,
                         member(raw_field, "insertions", 1),
                         &mut pos,
                     )?;
-                } else {
-                    pos += 1;
                 }
             }
             visit(
@@ -600,9 +658,43 @@ fn restore_non_finite_partition_literals(
     Ok(())
 }
 
+/// Kernel applies the logical schema by position and can cast compatible leaf types. Delta
+/// scan transforms may relabel an input but its value types must already match.
+fn check_column(physical: &StructType, name: &str, expected: &DataType) -> Result<()> {
+    fn same_values(input: &DataType, output: &DataType) -> bool {
+        match (input, output) {
+            (DataType::Struct(input), DataType::Struct(output)) => {
+                input.num_fields() == output.num_fields()
+                    && input
+                        .fields()
+                        .zip(output.fields())
+                        .all(|(a, b)| same_values(a.data_type(), b.data_type()))
+            }
+            (DataType::Array(input), DataType::Array(output)) => {
+                same_values(input.element_type(), output.element_type())
+            }
+            (DataType::Map(input), DataType::Map(output)) => {
+                same_values(input.key_type(), output.key_type())
+                    && same_values(input.value_type(), output.value_type())
+            }
+            _ => input == output,
+        }
+    }
+    let input = physical
+        .field(name)
+        .ok_or_else(|| LeafError::invalid(format!("unknown transform column {name}")))?;
+    if !same_values(input.data_type(), expected) {
+        return Err(LeafError::invalid(format!(
+            "transform column {name} has type {}, expected {expected}",
+            input.data_type()
+        )));
+    }
+    Ok(())
+}
+
 /// Admit the scan transform subset for which reconstruction charges allocations. Kernel checks
 /// the column references and evaluates the expression on a zero-row batch before any I/O.
-fn check_field(expr: &Expression, expected: &DataType) -> Result<()> {
+fn check_field(expr: &Expression, expected: &DataType, physical: &StructType) -> Result<()> {
     match expr {
         Expression::Literal(s) if s.data_type() != *expected => Err(LeafError::invalid(format!(
             "transform literal has type {:?}, expected {expected:?}",
@@ -618,7 +710,9 @@ fn check_field(expr: &Expression, expected: &DataType) -> Result<()> {
         Expression::Column(c) if c.path().is_empty() => {
             Err(LeafError::invalid("empty transform column"))
         }
-        Expression::Column(c) if c.path().len() == 1 => Ok(()),
+        Expression::Column(c) if c.path().len() == 1 => {
+            check_column(physical, &c.path()[0], expected)
+        }
         Expression::Struct(fields, None) => {
             let DataType::Struct(s) = expected else {
                 return Err(LeafError::invalid("expected a struct transform output"));
@@ -629,7 +723,7 @@ fn check_field(expr: &Expression, expected: &DataType) -> Result<()> {
             fields
                 .iter()
                 .zip(s.fields())
-                .try_for_each(|(e, f)| check_field(e, f.data_type()))
+                .try_for_each(|(e, f)| check_field(e, f.data_type(), physical))
         }
         other => Err(LeafError::unsupported(format!(
             "transform expression {other}"
@@ -678,7 +772,128 @@ fn literal_row_bytes(e: &Expression, top: bool) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow_array::cast::AsArray;
+    use arrow_array::{
+        Array, Int16Array, Int32Array, Int64Array, MapArray, StringArray, StructArray,
+    };
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
     use serde_json::json;
+
+    fn read_input(schema: &StructType, batch: &RecordBatch) -> Result<PhysicalBatch> {
+        let layout: Vec<_> = schema
+            .fields()
+            .enumerate()
+            .map(|(index, field)| {
+                (
+                    field.name().clone(),
+                    Slot::Read {
+                        index,
+                        expected: ArrowType::try_from_kernel(field.data_type()).unwrap(),
+                    },
+                )
+            })
+            .collect();
+        PhysicalBatch::from_read(batch, &layout)
+    }
+
+    #[test]
+    fn physical_nested_value_type_mismatch_cannot_reach_transform() {
+        let expected: StructType = serde_json::from_value(json!({"type": "struct", "fields": [
+            {"name": "data", "nullable": true, "type": {"type": "struct", "fields": [
+                {"name": "value", "nullable": true, "type": "integer"},
+            ]}},
+        ]}))
+        .unwrap();
+        let batch = |values: ArrayRef| {
+            let field = Arc::new(Field::new("value", values.data_type().clone(), true));
+            let nested = Arc::new(StructArray::from(vec![(field, values)]));
+            RecordBatch::try_from_iter([("data", nested as ArrayRef)]).unwrap()
+        };
+        // The top-level struct matches in both cases. Kernel accepts widening the actual
+        // Int16 child to Int32, but storage normalization must finish before this boundary.
+        read_input(&expected, &batch(Arc::new(Int32Array::from(vec![7])))).unwrap();
+        let error = read_input(&expected, &batch(Arc::new(Int16Array::from(vec![7])))).unwrap_err();
+        assert_eq!(error.kind, axon_scan_task::LeafErrorKindV1::Corrupt);
+        assert!(error.message.contains("physical column data"));
+        assert!(error.message.contains("before transform"));
+    }
+
+    #[test]
+    fn transform_preserves_mapped_map_struct_values_offsets_and_nulls() {
+        let schema = |root: &str, child: &str| {
+            serde_json::from_value::<StructType>(json!({"type": "struct", "fields": [
+                {"name": root, "nullable": true,
+                 "metadata": {"delta.columnMapping.physicalName": "physical_map"},
+                 "type": {"type": "map", "keyType": "string", "valueContainsNull": true,
+                    "valueType": {"type": "struct", "fields": [
+                        {"name": child, "nullable": true, "type": "long"}
+                    ]}}}
+            ]}))
+            .unwrap()
+        };
+        let physical = Arc::new(schema("physical_map", "physical_value"));
+        let logical = schema("map", "value");
+        let integers = Arc::new(Int64Array::from(vec![
+            Some(9_007_199_254_740_993),
+            None,
+            Some(-11),
+        ]));
+        let struct_nulls = NullBuffer::from(vec![true, false, true]);
+        let structs = StructArray::new(
+            vec![Field::new("physical_value", ArrowType::Int64, true)].into(),
+            vec![integers.clone()],
+            Some(struct_nulls.clone()),
+        );
+        let keys = Arc::new(StringArray::from(vec!["a", "b", "c"]));
+        let entries = StructArray::from(vec![
+            (
+                Arc::new(Field::new("writer_key", ArrowType::Utf8, false)),
+                keys.clone() as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new(
+                    "writer_value",
+                    structs.data_type().clone(),
+                    true,
+                )),
+                Arc::new(structs) as ArrayRef,
+            ),
+        ]);
+        let offsets = OffsetBuffer::new(vec![0, 2, 2, 3].into());
+        let map_nulls = NullBuffer::from(vec![true, false, true]);
+        let map = MapArray::new(
+            Arc::new(Field::new(
+                "writer_entries",
+                entries.data_type().clone(),
+                false,
+            )),
+            offsets.clone(),
+            entries,
+            Some(map_nulls.clone()),
+            false,
+        );
+        let read =
+            RecordBatch::try_from_iter([("physical_map", Arc::new(map) as ArrayRef)]).unwrap();
+        let batch = read_input(&physical, &read).unwrap();
+        let field = arrow_field(logical.field("map").unwrap()).unwrap();
+        let patch = Expression::StructPatch(ExpressionStructPatch::default());
+        for wire in [Some(serde_json::to_value(patch).unwrap()), None] {
+            let file = partition_file(wire, [None, None], &[]);
+            let transform =
+                transform(&file, &physical, &logical, &ColumnMappingModeV1::Name).unwrap();
+            let logical_batch = transform.evaluate(&batch, &logical).unwrap();
+            let output = crate::schema::logical_column(logical_batch.column(0), &field).unwrap();
+            assert_eq!(output.data_type(), field.data_type());
+            let output = output.as_map();
+            assert_eq!(output.offsets(), &offsets);
+            assert_eq!(output.nulls(), Some(&map_nulls));
+            assert_eq!(output.keys().as_ref(), keys.as_ref() as &dyn Array);
+            let values = output.values().as_struct();
+            assert_eq!(values.fields()[0].name(), "value");
+            assert_eq!(values.nulls(), Some(&struct_nulls));
+            assert_eq!(values.column(0).as_ref(), integers.as_ref() as &dyn Array);
+        }
+    }
 
     fn physical() -> KernelSchemaRef {
         Arc::new(
@@ -946,6 +1161,7 @@ mod tests {
             ("b", Arc::new(Int64Array::from(vec![2])) as ArrayRef),
         ])
         .unwrap();
+        let batch = read_input(&physical, &batch)?;
         let rows = expr.evaluate(&batch, &logical).unwrap();
         Ok((
             rows.column(0)

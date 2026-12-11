@@ -136,8 +136,8 @@ fn quote_wide_integers(text: &str) -> String {
     out
 }
 
-/// Whether `value` holds a `{"Decimal": {"bits": "<wide integer>"}}`.
-fn has_wide_bits(value: &Value) -> bool {
+/// Whether `value` holds a `{"Decimal": {"bits": "<wide integer>"}}`, which legacy leaves cannot decode.
+pub fn has_wide_bits(value: &Value) -> bool {
     match value {
         Value::Object(map) => decimal_bits(map).is_some() || map.values().any(has_wide_bits),
         Value::Array(items) => items.iter().any(has_wide_bits),

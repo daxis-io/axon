@@ -1,0 +1,344 @@
+// The coordinator front door Worker's code, shared by its two entries (dist-exec M3, PR 7):
+//
+//   src/index.js  the HOSTED entry (wrangler.hosted.toml): every billable path needs the full
+//                 hosted authorization; there is no stand-in for a container at all.
+//   src/local.js  the LOCAL entry (wrangler dev only: the dry run, e2e): no hosted authorization,
+//                 but it refuses a real container and any hosted setting, and holds the only code
+//                 that forwards to loopback processes.
+//
+// `makeFrontDoor(mode)` builds the Durable Object classes and the fetch handler of one entry:
+//   mode.gate(env)   null when a request may proceed, else the refusal Response
+//   mode.local       true for the local entry (a real container is then refused)
+//   mode.standIn     (role, env, path, init) => Response: the local entry's container stand-in
+//                    (absent in the hosted entry)
+//
+//   client ──x-axon-coordinator-secret──▶ this Worker (fetch)
+//     ├─ POST /v1/queries ──▶ Execution DO, one per execution (idFromName(execution_id))
+//     │                        ──▶ CoordinatorContainer DO ──▶ coordinator (`axon-front-door serve`)
+//     ├─ GET  /v1/queries/:id, POST /v1/queries/:id/cancel ──▶ the same Execution DO
+//     ├─ GET  /v1/metrics ──▶ CoordinatorContainer DO
+//     └─ /native/* ──x-leaf-shared-secret──▶ NativeExecutor DO (one of NATIVE_INSTANCES)
+//                                             ──▶ native executor (`axon-native-executor`)
+//
+// Every hop checks its credential again: the Worker, each Durable Object and the process behind
+// it. Secrets come from Worker secrets and are never logged or echoed. `/healthz` and
+// `/native/healthz` are answered by the Worker itself; every other path checks its secret and
+// then the gate before any R2 read or Durable Object call; a container starts only past both,
+// and the Execution alarm's backstop cancel passes the gate too.
+
+import {
+  COORDINATOR_HEADER,
+  LEAF_HEADER,
+  MAX_QUERY_BYTES,
+  authorized,
+  json,
+  readLimited,
+  refuse,
+  stopRefusal,
+  validExecutionId,
+} from "./lib.js";
+
+export function makeFrontDoor(mode) {
+  // A Containers class's process: hosted, the container's port (started on first use with the
+  // deployment's settings; it sleeps after CONTAINER_IDLE_TIMEOUT_MS of inactivity
+  // (setInactivityTimeout), and an alarm destroys it if it is still running with nothing in flight,
+  // so idle instances scale to zero); in the local entry only, the mode's loopback stand-in. The
+  // hosted path is not exercised in this PR.
+  class ContainerProcess {
+    constructor(ctx, env, { port, role, entrypoint, startEnv }) {
+      this.ctx = ctx;
+      this.env = env;
+      this.port = port;
+      this.role = role;
+      this.entrypoint = entrypoint;
+      this.startEnv = startEnv;
+      this.inflight = 0;
+    }
+
+    idleTimeoutMs() {
+      const ms = Number.parseInt(this.env.CONTAINER_IDLE_TIMEOUT_MS ?? "60000", 10);
+      return Number.isSafeInteger(ms) && ms > 0 && ms <= 6 * 3600 * 1000 ? ms : 60000;
+    }
+
+    async forward(request, path) {
+      const init = {
+        method: request.method,
+        headers: request.headers,
+        body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
+      };
+      // Never start (or reach) a container, or its stand-in, without the mode's authorization.
+      const unauthorized = mode.gate(this.env);
+      if (unauthorized) return unauthorized;
+      const container = this.ctx && this.ctx.container;
+      if (container) {
+        // A real container is never driven by the local entry.
+        if (mode.local) return refuse(503, "container_in_local_entry");
+        if (!container.running) {
+          container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
+          // Sleep after this long without activity (the documented inactivity timeout).
+          if (typeof container.setInactivityTimeout === "function") {
+            await container.setInactivityTimeout(this.idleTimeoutMs());
+          }
+        }
+        this.inflight++;
+        try {
+          return await container.getTcpPort(this.port).fetch(`http://container${path}`, init);
+        } finally {
+          this.inflight--;
+          await this.ctx.storage.setAlarm(Date.now() + this.idleTimeoutMs());
+        }
+      }
+      // No container: only the local entry has a stand-in (the hosted entry has none at all).
+      if (!mode.standIn) return refuse(503, "container_unavailable");
+      return mode.standIn(this.role, this.env, path, init);
+    }
+
+    // The idle alarm: stop the container when nothing is in flight, else look again later.
+    async alarm() {
+      const container = this.ctx && this.ctx.container;
+      if (!container || !container.running) return;
+      if (this.inflight > 0) {
+        await this.ctx.storage.setAlarm(Date.now() + this.idleTimeoutMs());
+        return;
+      }
+      await container.destroy();
+    }
+  }
+
+  // Store settings of both containers: read-only fixtures keys, exchange keys and control keys
+  // (read-write for the coordinator alone: it writes the control records and the spend ledger;
+  // read-only for the native executors, which only read the STOP record).
+  function storeEnv(env, control) {
+    return {
+      OUTPUT_URI_PREFIX: env.OUTPUT_URI_PREFIX,
+      CONTROL_BUCKET: env.CONTROL_BUCKET,
+      AWS_ENDPOINT: env.TABLES_S3_ENDPOINT,
+      AWS_REGION: "auto",
+      AWS_ACCESS_KEY_ID: env.TABLES_READ_ACCESS_KEY_ID,
+      AWS_SECRET_ACCESS_KEY: env.TABLES_READ_SECRET_ACCESS_KEY,
+      OUTPUT_AWS_ENDPOINT: env.OUTPUT_S3_ENDPOINT,
+      OUTPUT_AWS_REGION: "auto",
+      OUTPUT_AWS_ACCESS_KEY_ID: env.OUTPUT_ACCESS_KEY_ID,
+      OUTPUT_AWS_SECRET_ACCESS_KEY: env.OUTPUT_SECRET_ACCESS_KEY,
+      CONTROL_AWS_ACCESS_KEY_ID: control.accessKeyId,
+      CONTROL_AWS_SECRET_ACCESS_KEY: control.secretAccessKey,
+    };
+  }
+
+  // The coordinator process: `axon-front-door serve` (hosted: a container started with the
+  // deployment's secrets and every hosted guard; local entry: its loopback stand-in).
+  class CoordinatorContainer {
+    constructor(ctx, env) {
+      this.process = new ContainerProcess(ctx, env, {
+        port: 8090,
+        role: "coordinator",
+        entrypoint: (env) => [
+          "axon-front-door", "serve", "--allow-hosted", "--hosted-target", "cloudflare",
+          // Explicit values only (hostedMissing refused a start without them): no default cap.
+          "--spend-cap-usd", env.SPEND_CAP_USD, "--stop-owner", env.STOP_OWNER,
+          "--bucket-allowlist", env.BUCKET_ALLOWLIST,
+        ],
+        startEnv: (env) => ({
+          ...storeEnv(env, { accessKeyId: env.CONTROL_ACCESS_KEY_ID, secretAccessKey: env.CONTROL_SECRET_ACCESS_KEY }),
+          COORDINATOR_SECRET: env.COORDINATOR_SECRET,
+          LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
+          CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID,
+          TABLES: env.TABLES_CATALOG,
+          LEAF_ENDPOINTS: env.LEAF_ENDPOINTS,
+          NATIVE_ENDPOINTS: env.NATIVE_ENDPOINTS,
+        }),
+      });
+      this.env = env;
+    }
+
+    async fetch(request) {
+      if (!authorized(request, this.env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
+        return refuse(401, "unauthorized");
+      }
+      return this.process.forward(request, new URL(request.url).pathname);
+    }
+
+    async alarm() {
+      return this.process.alarm();
+    }
+  }
+
+  // A native executor instance: `axon-native-executor` (hosted: a container; local entry: its
+  // loopback stand-in). The Worker strips the `/native` prefix.
+  class NativeExecutor {
+    constructor(ctx, env) {
+      this.process = new ContainerProcess(ctx, env, {
+        port: 8080,
+        role: "native",
+        entrypoint: () => ["axon-native-executor"],
+        startEnv: (env) => ({
+          ...storeEnv(env, { accessKeyId: env.CONTROL_READ_ACCESS_KEY_ID, secretAccessKey: env.CONTROL_READ_SECRET_ACCESS_KEY }),
+          LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
+          TABLE_URI_PREFIX: env.TABLE_URI_PREFIX,
+          MAX_CONCURRENT_SCANS: env.NATIVE_MAX_CONCURRENT_SCANS ?? "2",
+          MAX_QUEUED_TASKS: env.NATIVE_MAX_QUEUED_TASKS ?? "4",
+        }),
+      });
+      this.env = env;
+    }
+
+    // Every path needs the leaf secret (public liveness is the Worker's own /native/healthz).
+    async fetch(request) {
+      const url = new URL(request.url);
+      if (!authorized(request, this.env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
+        return refuse(401, "unauthorized");
+      }
+      return this.process.forward(request, url.pathname);
+    }
+
+    async alarm() {
+      return this.process.alarm();
+    }
+  }
+
+  function coordinator(env) {
+    return env.COORDINATOR.get(env.COORDINATOR.idFromName("coordinator"));
+  }
+
+  // One Durable Object per execution: the execution's durable record (its final answer, replayed
+  // for a re-sent id), its deadline alarm (a backstop cancel when the deadline passes) and the
+  // authenticated hop to the coordinator.
+  class Execution {
+    constructor(ctx, env) {
+      this.ctx = ctx;
+      this.env = env;
+    }
+
+    async fetch(request) {
+      if (!authorized(request, this.env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
+        return refuse(401, "unauthorized");
+      }
+      const unauthorized = mode.gate(this.env);
+      if (unauthorized) return unauthorized;
+      const url = new URL(request.url);
+      const storage = this.ctx.storage;
+      if (request.method === "POST" && url.pathname === "/v1/queries") {
+        const finished = await storage.get("answer");
+        if (finished) return json(finished.body, finished.status);
+        const body = await request.text();
+        let parsed;
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          return refuse(400, "invalid_request");
+        }
+        await storage.put("execution_id", parsed.execution_id);
+        if (Number.isSafeInteger(parsed.deadline_ms) && parsed.deadline_ms > 0 && storage.setAlarm) {
+          // A backstop: the coordinator enforces the deadline itself; this cancels if it could not.
+          await storage.setAlarm(Date.now() + parsed.deadline_ms + 5000);
+        }
+        const response = await coordinator(this.env).fetch(
+          new Request("https://coordinator/v1/queries", {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET,
+            },
+            body,
+          }),
+        );
+        const text = await response.text();
+        let answer;
+        try {
+          answer = JSON.parse(text);
+        } catch {
+          answer = { error: "invalid_coordinator_answer" };
+        }
+        // Finished answers (published or a typed failure) are kept; refusals before admission
+        // (busy, stopped, budget) are not, so the id can be sent again.
+        if (response.status === 200 || ![401, 404, 409, 413, 422, 429, 503].includes(response.status)) {
+          await storage.put("answer", { status: response.status, body: answer });
+        }
+        return json(answer, response.status, response.headers.get("retry-after") ? { "retry-after": response.headers.get("retry-after") } : {});
+      }
+      return coordinator(this.env).fetch(
+        new Request(`https://coordinator${url.pathname}`, {
+          method: request.method,
+          headers: { [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET },
+        }),
+      );
+    }
+
+    async alarm() {
+      const id = await this.ctx.storage.get("execution_id");
+      if (!id || (await this.ctx.storage.get("answer"))) return;
+      // The backstop cancel reaches the coordinator only past the mode's gate (hosted: the full
+      // hosted authorization), like every other path.
+      if (mode.gate(this.env)) return;
+      await coordinator(this.env).fetch(
+        new Request(`https://coordinator/v1/queries/${id}/cancel`, {
+          method: "POST",
+          headers: { [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET },
+        }),
+      );
+    }
+  }
+
+  const handler = {
+    async fetch(request, env) {
+      const url = new URL(request.url);
+      const path = url.pathname;
+      // Public liveness: this Worker answers it itself (nothing billable behind it).
+      if (path === "/healthz" || path === "/native/healthz") return new Response("ok");
+      if (path.startsWith("/native/")) {
+        const inner = path.slice("/native".length);
+        if (!authorized(request, env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
+          return refuse(401, "unauthorized");
+        }
+        const unauthorized = mode.gate(env);
+        if (unauthorized) return unauthorized;
+        const n = Math.max(1, Number.parseInt(env.NATIVE_INSTANCES ?? "1", 10) || 1);
+        const instance = Math.floor(Math.random() * n);
+        const stub = env.NATIVE_EXECUTOR.get(env.NATIVE_EXECUTOR.idFromName(`native-${instance}`));
+        const forwarded = new URL(request.url);
+        forwarded.pathname = inner;
+        return stub.fetch(new Request(forwarded, request));
+      }
+      if (!path.startsWith("/v1/")) return refuse(404, "not_found");
+      if (!authorized(request, env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
+        return refuse(401, "unauthorized");
+      }
+      const unauthorized = mode.gate(env);
+      if (unauthorized) return unauthorized;
+      if (path === "/v1/metrics" || path === "/v1/estimates") {
+        return coordinator(env).fetch(new Request(`https://coordinator${path}`, request));
+      }
+      if (path === "/v1/queries") {
+        if (request.method !== "POST") return refuse(405, "method_not_allowed", { allow: "POST" });
+        const stopped = await stopRefusal(env);
+        if (stopped) return stopped;
+        // The limit is in UTF-8 bytes and enforced while the body streams.
+        const body = await readLimited(request, MAX_QUERY_BYTES);
+        if (body === null) return refuse(413, "body_too_large");
+        let id;
+        try {
+          id = JSON.parse(body).execution_id;
+        } catch {
+          return refuse(400, "invalid_request");
+        }
+        if (!validExecutionId(id)) return refuse(400, "invalid_execution_id");
+        const execution = env.EXECUTION.get(env.EXECUTION.idFromName(id));
+        return execution.fetch(
+          new Request("https://execution/v1/queries", {
+            method: "POST",
+            headers: request.headers,
+            body,
+          }),
+        );
+      }
+      const match = path.match(/^\/v1\/queries\/([A-Za-z0-9_-]{1,64})(\/cancel)?$/);
+      if (match && validExecutionId(match[1])) {
+        const execution = env.EXECUTION.get(env.EXECUTION.idFromName(match[1]));
+        return execution.fetch(new Request(`https://execution${path}`, request));
+      }
+      return refuse(404, "not_found");
+    },
+  };
+
+  return { ContainerProcess, CoordinatorContainer, NativeExecutor, Execution, handler };
+}

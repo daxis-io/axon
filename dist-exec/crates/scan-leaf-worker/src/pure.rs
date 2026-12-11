@@ -151,13 +151,42 @@ impl Rejection {
     }
 }
 
-/// The root whose `_ops/stop.json` this Worker checks before admitting a task: its configured
-/// output root, when `OUTPUT_URI_PREFIX` is set and valid. Without one there is no STOP record to
-/// read (a scan-only leaf); the coordinator's own STOP check and cancellation still apply.
-pub fn stop_root(output: Option<&str>, table: &Prefix) -> Option<OutputRootV3> {
+/// Where this Worker reads the STOP record, from its settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopSource {
+    /// `SCAN_ONLY = "1"` and no `OUTPUT_URI_PREFIX`: an intentionally scan-only leaf (no record
+    /// to read; the coordinator's own STOP check and cancellation still apply).
+    ScanOnly,
+    /// The record under this root, through the CONTROL (else OUTPUT) binding.
+    Record(OutputRootV3),
+    /// An output prefix is configured but no OUTPUT binding holds the output: `503
+    /// output_not_configured` on every task route (a CONTROL binding alone never stands in).
+    OutputUnbound,
+    /// A configuration that should hold a STOP record but cannot be read: every task is refused
+    /// (`503 stop_unknown`). Never mistaken for scan-only.
+    Unusable(&'static str),
+}
+
+/// Classifies the STOP settings: `OUTPUT_URI_PREFIX`, `SCAN_ONLY`, and whether the OUTPUT
+/// binding (validated on its own, independently of CONTROL) is bound.
+pub fn stop_source(
+    output: Option<&str>,
+    scan_only: Option<&str>,
+    table: &Prefix,
+    output_bound: bool,
+) -> StopSource {
+    let scan_only = scan_only == Some("1");
     match output {
-        None | Some("") => None,
-        Some(output) => output_root(output, table),
+        None | Some("") if scan_only => StopSource::ScanOnly,
+        None | Some("") => StopSource::Unusable("no OUTPUT_URI_PREFIX, and SCAN_ONLY is not \"1\""),
+        Some(_) if scan_only => {
+            StopSource::Unusable("SCAN_ONLY and OUTPUT_URI_PREFIX are mutually exclusive")
+        }
+        Some(output) => match output_root(output, table) {
+            None => StopSource::Unusable("OUTPUT_URI_PREFIX is not a usable output root"),
+            Some(_) if !output_bound => StopSource::OutputUnbound,
+            Some(root) => StopSource::Record(root),
+        },
     }
 }
 
@@ -281,13 +310,47 @@ mod review_tests {
         for code in ["stopped", "stop_unknown"] {
             assert_eq!(Rejection::new(503, code).headers(), &[("Retry-After", "5")]);
         }
+    }
+
+    #[test]
+    fn a_configured_but_unreadable_stop_record_is_never_scan_only() {
         let tables = Prefix::parse("s3://tables/").unwrap();
-        assert!(stop_root(None, &tables).is_none());
-        assert!(stop_root(Some(""), &tables).is_none());
-        // Overlapping the tables is no usable output, so there is no record to read either.
-        assert!(stop_root(Some("r2://tables/x/"), &tables).is_none());
-        let root = stop_root(Some("s3://exports/e2e/"), &tables).unwrap();
-        assert_eq!(root.object_prefix(), "e2e/");
+        assert_eq!(
+            stop_source(None, Some("1"), &tables, false),
+            StopSource::ScanOnly
+        );
+        assert_eq!(
+            stop_source(Some(""), Some("1"), &tables, true),
+            StopSource::ScanOnly
+        );
+        // No output and no explicit scan-only: refused, not silently unchecked.
+        assert!(matches!(
+            stop_source(None, None, &tables, true),
+            StopSource::Unusable(_)
+        ));
+        // An output root but no OUTPUT binding (a CONTROL binding alone never stands in for
+        // it): output_not_configured.
+        assert_eq!(
+            stop_source(Some("s3://exports/e2e/"), None, &tables, false),
+            StopSource::OutputUnbound
+        );
+        // An invalid (table-overlapping) output root.
+        assert!(matches!(
+            stop_source(Some("r2://tables/x/"), None, &tables, true),
+            StopSource::Unusable(_)
+        ));
+        assert!(matches!(
+            stop_source(Some("s3://exports/e2e/"), Some("1"), &tables, true),
+            StopSource::Unusable(_)
+        ));
+        match stop_source(Some("s3://exports/e2e/"), None, &tables, true) {
+            StopSource::Record(root) => assert_eq!(root.object_prefix(), "e2e/"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn metrics_document_reports_counters() {
         assert_eq!(
             metrics_json(&[("admitted", 2), ("refused_stopped", 0)]),
             "{\"admitted\":2,\"refused_stopped\":0}"

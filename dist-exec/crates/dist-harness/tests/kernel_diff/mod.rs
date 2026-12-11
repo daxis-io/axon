@@ -361,7 +361,9 @@ pub fn request(
 }
 
 pub async fn plan(dir: &Path, request: ScanRequest) -> Result<ScanPlan, PlanError> {
+    // Differential execution uses the leaf built from this same checkout.
     ScanCoordinator::try_new(dir.to_str().unwrap())?
+        .with_extended_leaf_json()
         .plan_scan(request)
         .await
 }

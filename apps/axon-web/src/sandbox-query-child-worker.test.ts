@@ -29,6 +29,10 @@ vi.mock('./wasm/axon_web_wasm', () => {
   }
 
   class SandboxQuerySession {
+    cancellation() {
+      return { cancel() {}, free() {} };
+    }
+
     set_external_memory_execution(executionId: number) {
       wasm.executionId = executionId;
       wasm.log.push(`set_external_memory_execution(${executionId === 0 ? 0 : 'opfs'})`);

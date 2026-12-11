@@ -14,9 +14,14 @@ import {
   selectRunState,
   useAxonClientStore,
 } from '../../state/hooks.ts';
+import { sameQuerySource, type QueryTableSource } from '../../services/query-source.ts';
+import { createDefaultRunState } from '../../state/slices/run.ts';
 import { Results } from './Results.tsx';
 
+const idle = createDefaultRunState();
+
 type RunResultsPanelProps = {
+  selectedSource: QueryTableSource | undefined;
   history: HistoryEntry[];
   serverFallbackEnabled: boolean;
   commits: CommitEntry[];
@@ -30,6 +35,7 @@ type RunResultsPanelProps = {
 };
 
 export function RunResultsPanel({
+  selectedSource,
   history,
   serverFallbackEnabled,
   commits,
@@ -48,7 +54,16 @@ export function RunResultsPanel({
   const metrics = useAxonClientStore(selectRunMetrics);
   const events = useAxonClientStore(selectRunEvents);
   const plan = useAxonClientStore(selectRunPlan);
+  const previous = resultPageRun?.selection.source;
+  const privateSelectionChanged =
+    previous &&
+    (previous.kind === 'brokered_delta' || selectedSource?.kind === 'brokered_delta') &&
+    (!selectedSource || !sameQuerySource(previous, selectedSource));
+  const visible = privateSelectionChanged
+    ? idle
+    : { runState, resultData, metrics, events, plan, loadingMoreRows };
   const canLoadMoreRows =
+    !privateSelectionChanged &&
     canLoadMoreResultRows(resultData?.page) &&
     resultPageRun !== undefined &&
     activeResultPageRun !== undefined &&
@@ -56,19 +71,14 @@ export function RunResultsPanel({
 
   return (
     <Results
-      runState={runState}
-      resultData={resultData}
-      metrics={metrics}
-      events={events}
+      {...visible}
       history={history}
       serverFallbackEnabled={serverFallbackEnabled}
-      plan={plan}
       commits={commits}
       snapshotPin={snapshotPin}
       tableSnapshot={tableSnapshot}
       tableFileCount={tableFileCount}
       tableUri={tableUri}
-      loadingMoreRows={loadingMoreRows}
       onLoadMoreRows={canLoadMoreRows ? onLoadMoreRows : undefined}
       protocolVersion={protocolVersion}
     />

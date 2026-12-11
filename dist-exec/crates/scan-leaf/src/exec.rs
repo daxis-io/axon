@@ -1190,8 +1190,9 @@ fn process_batch(
 impl FileRead<'_> {
     /// The working columns of `decoded` (the file columns of the rows the DV keeps, whose file
     /// positions `positions` yields): Axon checks timestamps convert exactly and narrows sliced
-    /// lists; kernel's `ParquetReadPlan::fixup` aligns the batch to the read schema (reorder,
-    /// dictionary decode, casts, null-filled missing fields, row index); the physical fields not
+    /// lists and normalizes storage types before kernel's `ParquetReadPlan::fixup` aligns the
+    /// batch to the read schema (reorder, dictionary decode, null-filled missing fields, row index);
+    /// the physical fields not
     /// read are null; kernel's evaluator applies the file's transform; the working columns are
     /// returned with the leaf's own Arrow types.
     fn logical(
@@ -1229,28 +1230,7 @@ impl FileRead<'_> {
             .transform
             .evaluate(&physical, &plan.logical)
             .map_err(|e| LeafError::corrupt(format!("{}: transform: {e}", fp.location)))?;
-        let columns = plan
-            .work
-            .iter()
-            .zip(plan.work_schema.fields())
-            .map(|(li, field)| {
-                let column = logical.column(*li);
-                if column.data_type() == field.data_type() {
-                    Ok(column.clone())
-                } else {
-                    // Kernel's Arrow fields carry its metadata (field ids); the leaf's carry none.
-                    arrow_cast::cast(column, field.data_type()).map_err(|e| {
-                        LeafError::internal(format!("logical column {}: {e}", field.name()))
-                    })
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        RecordBatch::try_new_with_options(
-            plan.work_schema.clone(),
-            columns,
-            &RecordBatchOptions::new().with_row_count(Some(rows)),
-        )
-        .map_err(|e| LeafError::internal(format!("logical batch: {e}")))
+        plan.working_batch(&logical, rows)
     }
 }
 

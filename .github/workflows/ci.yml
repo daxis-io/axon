@@ -6,6 +6,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      private_reader_candidate:
+        description: Retain an opt-in editor bundle for protected private-reader staging
+        type: boolean
+        default: false
 
 jobs:
   rust:
@@ -313,6 +318,26 @@ jobs:
           AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"
         run: npm run build
 
+      - name: Package the opt-in private-reader staging candidate
+        if: github.event_name == 'workflow_dispatch' && inputs.private_reader_candidate
+        working-directory: apps/axon-web
+        env:
+          AXON_RUNTIME_BUILD_SOURCE_COMMIT: ${{ github.sha }}
+          AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"
+          VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS: enabled
+        run: |
+          node --experimental-strip-types scripts/browser-runtime-build.ts build-candidate \
+            "$RUNNER_TEMP/axon-web-private-reader-candidate"
+
+      - name: Upload the opt-in private-reader staging candidate
+        if: github.event_name == 'workflow_dispatch' && inputs.private_reader_candidate
+        uses: actions/upload-artifact@v4
+        with:
+          name: axon-web-private-reader-staging-candidate
+          path: ${{ runner.temp }}/axon-web-private-reader-candidate
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Enforce the shipped WASM name-section and Brotli budget gate
         run: |
           bash tests/perf/report_shipped_wasm_size_test.sh
@@ -330,9 +355,9 @@ jobs:
         working-directory: apps/axon-web
         run: npm run test:page-index-v2-fixture
 
-      - name: Install Chromium for the bundle smoke and external-memory qualification
+      - name: Install browsers for the production bundle and external-memory qualification
         working-directory: apps/axon-web
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps chromium firefox webkit
 
       - name: Verify the installed preview package against this commit's browser build
         if: github.event_name == 'workflow_dispatch'
