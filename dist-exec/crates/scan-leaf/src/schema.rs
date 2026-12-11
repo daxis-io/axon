@@ -685,8 +685,9 @@ mod tests {
     #[test]
     fn logical_columns_relabel_nested_fields_without_casting() {
         let child = Arc::new(
-            Field::new("writer_item", ArrowType::Int64, true)
-                .with_metadata([(PARQUET_FIELD_ID_META_KEY.into(), "1".into())].into()),
+            Field::new("writer_item", ArrowType::Int64, true).with_metadata(
+                std::collections::HashMap::from([(PARQUET_FIELD_ID_META_KEY.into(), "1".into())]),
+            ),
         );
         let values = Arc::new(Int64Array::from(vec![Some(9_007_199_254_740_993), None]));
         let list: ArrayRef = Arc::new(ListArray::new(
