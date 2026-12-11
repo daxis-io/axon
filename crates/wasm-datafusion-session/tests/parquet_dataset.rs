@@ -9,12 +9,12 @@ use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 use query_contract::{
-    BrowserHttpFileDescriptor, BrowserHttpParquetDatasetDescriptor, CapabilityReport,
-    ExecutionTarget, PartitionColumnType, QueryErrorCode, QueryExecutionOptions, QueryRequest,
-    QueryRuntimeLimits,
+    BrowserHttpFileDescriptor, BrowserHttpParquetDatasetDescriptor, BrowserHttpSnapshotDescriptor,
+    CapabilityReport, ExecutionTarget, PartitionColumnType, QueryErrorCode, QueryExecutionOptions,
+    QueryRequest, QueryRuntimeLimits,
 };
 use wasm_datafusion_session::BrowserDataFusionSession;
-use wasm_query_runtime::{BrowserObjectAccessMode, BrowserRuntimeConfig};
+use wasm_query_runtime::{BrowserExecutionBudget, BrowserObjectAccessMode, BrowserRuntimeConfig};
 
 #[path = "../../wasm-datafusion-poc/tests/support/mod.rs"]
 mod support;
@@ -809,6 +809,173 @@ fn session_prunes_partitions_before_footer_bootstrap() {
         );
         assert_eq!(result.response.metrics.footer_reads, Some(1));
         assert_eq!(result.response.metrics.files_skipped, 1);
+    });
+}
+
+#[test]
+fn open_delta_never_prunes_matching_files_from_descriptor_stats() {
+    let _guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
+    runtime().block_on(async {
+        let left = parquet_bytes_with_i64_columns(&[(1, 25)]);
+        let right = parquet_bytes_with_i64_columns(&[(2, 30)]);
+        let left_size = left.len() as u64;
+        let right_size = right.len() as u64;
+        let left = RequestCapturingServer::new_with_etag(left, Some("\"left-v1\"".into()));
+        let right = RequestCapturingServer::new_with_etag(right, Some("\"right-v1\"".into()));
+        let mut session = BrowserDataFusionSession::new(browser_safe_http_config(), u64::MAX).unwrap();
+
+        for stats in [
+            Some(delta_i64_stats_json("value", 1, 7)),
+            None,
+            Some("not-json".into()),
+            Some(r#"{"maxValues":{"value":7}}"#.into()),
+            Some(delta_i64_stats_json("value", 9, 1)),
+            Some(r#"{"minValues":{"value":null},"maxValues":{"value":null},"nullCount":{"value":1}}"#.into()),
+        ] {
+            let descriptor = BrowserHttpSnapshotDescriptor {
+                table_uri: "s3://test/events".into(),
+                snapshot_version: 2,
+                partition_column_types: BTreeMap::new(),
+                browser_compatibility: CapabilityReport::default(),
+                required_capabilities: CapabilityReport::default(),
+                active_files: vec![
+                    BrowserHttpFileDescriptor {
+                        path: "left.parquet".into(), url: left.url(), size_bytes: left_size,
+                        partition_values: BTreeMap::new(), stats: stats.clone(), object_etag: None,
+                    },
+                    BrowserHttpFileDescriptor {
+                        path: "right.parquet".into(), url: right.url(), size_bytes: right_size,
+                        partition_values: BTreeMap::new(), stats: Some(delta_i64_stats_json("value", 30, 30)), object_etag: None,
+                    },
+                ],
+            };
+            session.open_delta_table("events", descriptor.clone()).await.unwrap();
+            assert_eq!(session.table("events").unwrap().descriptor(), &descriptor);
+            for (sql, rows) in [
+                ("SELECT id FROM events WHERE value > 10 ORDER BY id", 2),
+                ("SELECT id FROM events WHERE value > 10 ORDER BY id", 2),
+                ("SELECT value FROM events AS e(value, id) WHERE id > 10 ORDER BY value", 2),
+                ("SELECT id FROM events WHERE value > 26 AND (SELECT MIN(value) FROM events) < 26", 1),
+            ] {
+                let result = session.sql("events", &QueryRequest::new(
+                    &descriptor.table_uri, sql, ExecutionTarget::BrowserWasm,
+                )).await.unwrap();
+                assert_eq!(result.runtime_result.row_count, rows, "{stats:?}, {sql}");
+                assert_eq!(result.response.metrics.prebootstrap_files_pruned, Some(0));
+                assert_eq!(result.response.metrics.footer_reads_avoided, Some(0));
+            }
+        }
+        assert!(!left.recorded_requests().is_empty());
+    });
+}
+
+#[test]
+fn open_delta_recovers_single_bound_admission_only_from_strong_footer_evidence() {
+    let _guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
+    runtime().block_on(async {
+        for etag in [Some("\"low-v1\""), None] {
+            let low_bytes = parquet_bytes_with_i64_columns(&[(1, 5), (2, 7)]);
+            let high_bytes = parquet_bytes_with_i64_columns(&[(3, 25), (4, 30)]);
+            let low_size = low_bytes.len() as u64;
+            let high_size = high_bytes.len() as u64;
+            let low = RequestCapturingServer::new_with_etag(low_bytes, etag.map(str::to_owned));
+            let high =
+                RequestCapturingServer::new_with_etag(high_bytes, Some("\"high-v1\"".into()));
+            let files = vec![
+                BrowserHttpFileDescriptor {
+                    path: "low.parquet".into(),
+                    url: low.url(),
+                    size_bytes: low_size,
+                    partition_values: BTreeMap::new(),
+                    stats: Some(delta_i64_stats_json("value", 5, 7)),
+                    object_etag: None,
+                },
+                BrowserHttpFileDescriptor {
+                    path: "high.parquet".into(),
+                    url: high.url(),
+                    size_bytes: high_size,
+                    partition_values: BTreeMap::new(),
+                    stats: Some(delta_i64_stats_json("value", 25, 30)),
+                    object_etag: None,
+                },
+            ];
+            let table_uri = "https://example.invalid/events".to_string();
+            let config = BrowserRuntimeConfig {
+                execution_budget: Some(BrowserExecutionBudget {
+                    max_rows: 2,
+                    max_bytes: high_size,
+                }),
+                ..browser_safe_http_config()
+            };
+            let mut session = BrowserDataFusionSession::new(config, u64::MAX).unwrap();
+            let request = QueryRequest::new(
+                &table_uri,
+                "SELECT id FROM events WHERE value > 10 ORDER BY id",
+                ExecutionTarget::BrowserWasm,
+            );
+            session
+                .open_parquet_dataset(
+                    "events",
+                    BrowserHttpParquetDatasetDescriptor {
+                        table_uri: table_uri.clone(),
+                        partition_column_types: BTreeMap::new(),
+                        browser_compatibility: CapabilityReport::default(),
+                        required_capabilities: CapabilityReport::default(),
+                        files: files.clone(),
+                    },
+                )
+                .await
+                .unwrap();
+            let control = session.sql("events", &request).await.unwrap();
+            assert_eq!(control.runtime_result.row_count, 2);
+            assert_eq!(control.response.metrics.footer_reads_avoided, Some(1));
+            assert!(low.recorded_requests().is_empty());
+
+            session
+                .open_delta_table(
+                    "events",
+                    BrowserHttpSnapshotDescriptor {
+                        table_uri,
+                        snapshot_version: 2,
+                        partition_column_types: BTreeMap::new(),
+                        browser_compatibility: CapabilityReport::default(),
+                        required_capabilities: CapabilityReport::default(),
+                        active_files: files,
+                    },
+                )
+                .await
+                .unwrap();
+            for round in 1..=2 {
+                let result = session.sql("events", &request).await;
+                if etag.is_some() {
+                    let result = result.unwrap();
+                    assert_eq!(
+                        result.runtime_result.ipc_bytes,
+                        control.runtime_result.ipc_bytes
+                    );
+                    assert_eq!(result.response.metrics.footer_reads, Some(2));
+                    assert_eq!(result.response.metrics.footer_reads_avoided, Some(0));
+                    assert_eq!(result.response.metrics.files_skipped, 1);
+                    assert_eq!(result.response.metrics.files_touched, 1);
+                } else {
+                    assert_eq!(result.unwrap_err().code, QueryErrorCode::FallbackRequired);
+                }
+                assert_eq!(
+                    low.recorded_requests().len(),
+                    round * 2,
+                    "every admission checks the excluded object's footer"
+                );
+            }
+            let alias = QueryRequest::new(
+                &request.table_uri,
+                "SELECT value FROM events AS e(value, id) WHERE id > 4",
+                ExecutionTarget::BrowserWasm,
+            );
+            assert_eq!(
+                session.sql("events", &alias).await.unwrap_err().code,
+                QueryErrorCode::FallbackRequired
+            );
+        }
     });
 }
 

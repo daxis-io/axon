@@ -751,6 +751,7 @@ pub struct BootstrappedBrowserFile {
     partition_values: BTreeMap<String, Option<String>>,
     metadata: BrowserParquetFileMetadata,
     object_etag: Option<String>,
+    footer_pruning_bounds: BTreeMap<String, (i64, i64)>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1214,6 +1215,7 @@ impl BootstrappedBrowserFile {
             partition_values,
             metadata,
             object_etag,
+            footer_pruning_bounds: BTreeMap::new(),
         })
     }
 
@@ -1369,6 +1371,84 @@ impl BootstrappedBrowserSnapshot {
 
     pub fn access_mode(&self) -> Option<BrowserAccessMode> {
         self.access_mode
+    }
+
+    /// Narrows an over-budget SDK scan using only the footers read during this bootstrap.
+    /// The caller must not reuse a narrowed snapshot across queries.
+    pub fn retain_datafusion_footer_candidates(
+        &mut self,
+        table_name: &str,
+        sql: &str,
+        identity_matches: impl Fn(&BootstrappedBrowserFile) -> bool,
+    ) -> usize {
+        let Ok(analyzed) = analyze_datafusion_prebootstrap_query(sql, table_name) else {
+            return 0;
+        };
+        let Some(selection) = analyzed
+            .query
+            .body
+            .as_select()
+            .and_then(|select| select.selection.as_ref())
+        else {
+            return 0;
+        };
+        let mut selection = selection;
+        while let SqlExpr::Nested(expr) = selection {
+            selection = expr;
+        }
+        // Keep admission selection on the old, single-bound shape. Unlike per-scan
+        // pruning, changing registration affects every reference to the table.
+        let SqlExpr::BinaryOp { left, right, .. } = selection else {
+            return 0;
+        };
+        let ident = match (left.as_ref(), right.as_ref()) {
+            (SqlExpr::Identifier(ident), _) | (_, SqlExpr::Identifier(ident)) => ident,
+            _ => return 0,
+        };
+        let name = if ident.quote_style.is_some() {
+            ident.value.clone()
+        } else {
+            normalize_name(&ident.value)
+        };
+        let Ok(schema) = self.validate_uniform_schema() else {
+            return 0;
+        };
+        if schema
+            .partition_columns
+            .iter()
+            .any(|column| column.eq_ignore_ascii_case(&name))
+            || schema
+                .fields
+                .iter()
+                .filter(|field| field.name.eq_ignore_ascii_case(&name))
+                .count()
+                != 1
+            || !schema.fields.iter().any(|field| field.name == name)
+        {
+            return 0;
+        }
+        let Some(constraint) = lower_file_stats_pruning_constraint(
+            selection,
+            &BTreeSet::from([normalize_name(&name)]),
+        ) else {
+            return 0;
+        };
+        let matches = |file: &BootstrappedBrowserFile| {
+            !identity_matches(file)
+                || file
+                    .footer_pruning_bounds
+                    .get(&name)
+                    .is_none_or(|&(min, max)| {
+                        integer_stats_constraint_matches(min, max, constraint.comparison)
+                    })
+        };
+        // Keep a schema-bearing selection for empty results, as with prebootstrap pruning.
+        if !self.active_files.iter().any(matches) {
+            return 0;
+        }
+        let before = self.active_files.len();
+        self.active_files.retain(matches);
+        before - self.active_files.len()
     }
 
     pub fn validate_uniform_schema(&self) -> Result<BrowserSnapshotSchema, QueryError> {
@@ -1664,26 +1744,35 @@ impl BrowserRuntimeSession {
         table_name: &str,
         sql: &str,
     ) -> Result<PrebootstrappedBrowserSnapshot, QueryError> {
-        let analyzed = match analyze_datafusion_prebootstrap_query(sql, table_name) {
-            Ok(analyzed) => analyzed,
-            Err(_) => return self.bootstrap_datafusion_full_selection(snapshot).await,
-        };
-        let selection = match select_materialized_files_for_bootstrap(snapshot, &analyzed) {
-            Ok(selection) => selection,
-            Err(_) => return self.bootstrap_datafusion_full_selection(snapshot).await,
-        };
-
-        self.bootstrap_datafusion_selection(snapshot, selection)
-            .await
+        self.bootstrap_datafusion_sql_candidates_with_footer_bounds(
+            snapshot, table_name, sql, false,
+        )
+        .await
     }
 
-    async fn bootstrap_datafusion_full_selection(
+    /// Optionally collects identity-bound footer evidence for DataFusion session admission.
+    pub async fn bootstrap_datafusion_sql_candidates_with_footer_bounds(
         &self,
         snapshot: &MaterializedBrowserSnapshot,
+        table_name: &str,
+        sql: &str,
+        collect_footer_bounds: bool,
     ) -> Result<PrebootstrappedBrowserSnapshot, QueryError> {
-        let selection = full_materialized_bootstrap_selection(snapshot);
-        self.bootstrap_datafusion_selection(snapshot, selection)
-            .await
+        let selection = analyze_datafusion_prebootstrap_query(sql, table_name)
+            .and_then(|analyzed| select_materialized_files_for_bootstrap(snapshot, &analyzed))
+            .unwrap_or_else(|_| full_materialized_bootstrap_selection(snapshot));
+        let pruning = prebootstrap_pruning_summary_from_selection(&selection)?;
+        let bootstrapped_snapshot = self
+            .bootstrap_selected_snapshot_metadata_with_footer_bounds(
+                snapshot,
+                &selection.files,
+                collect_footer_bounds,
+            )
+            .await?;
+        Ok(PrebootstrappedBrowserSnapshot {
+            bootstrapped_snapshot,
+            pruning,
+        })
     }
 
     fn plan_query_from_analyzed(
@@ -1810,6 +1899,22 @@ impl BrowserRuntimeSession {
         &self,
         descriptor: &BrowserHttpSnapshotDescriptor,
     ) -> Result<MaterializedBrowserSnapshot, QueryError> {
+        self.materialize_snapshot_inner(descriptor, true)
+    }
+
+    /// Materializes the internal SDK snapshot without trusting optional descriptor bounds.
+    pub fn materialize_snapshot_without_descriptor_stats(
+        &self,
+        descriptor: &BrowserHttpSnapshotDescriptor,
+    ) -> Result<MaterializedBrowserSnapshot, QueryError> {
+        self.materialize_snapshot_inner(descriptor, false)
+    }
+
+    fn materialize_snapshot_inner(
+        &self,
+        descriptor: &BrowserHttpSnapshotDescriptor,
+        trust_descriptor_stats: bool,
+    ) -> Result<MaterializedBrowserSnapshot, QueryError> {
         validate_unique_descriptor_paths(&descriptor.active_files)?;
         let object_sources_by_path = descriptor
             .active_files
@@ -1818,7 +1923,17 @@ impl BrowserRuntimeSession {
                 Ok((
                     file.path.clone(),
                     BrowserObjectSource {
-                        url: validate_descriptor_source_url(&file.url)?,
+                        url: if trust_descriptor_stats {
+                            validate_descriptor_source_url(&file.url)?
+                        } else {
+                            // Match the Parquet dataset loopback seam for native integration tests.
+                            validate_browser_object_url(
+                                &file.url,
+                                runtime_target(),
+                                BrowserObjectUrlPolicy::HttpsOrLoopbackHttpForHostTestsOrBrowserLocalBlob,
+                                "browser object URL",
+                            )?
+                        },
                     },
                 ))
             })
@@ -1839,7 +1954,11 @@ impl BrowserRuntimeSession {
                     path: file.path.clone(),
                     size_bytes: file.size_bytes,
                     partition_values: file.partition_values.clone(),
-                    stats: file.stats.clone(),
+                    stats: file
+                        .stats
+                        .as_ref()
+                        .filter(|_| trust_descriptor_stats)
+                        .cloned(),
                 })
                 .collect(),
         };
@@ -2017,31 +2136,25 @@ impl BrowserRuntimeSession {
             .await
     }
 
-    async fn bootstrap_datafusion_selection<'a>(
-        &self,
-        snapshot: &'a MaterializedBrowserSnapshot,
-        selection: MaterializedBootstrapSelection<'a>,
-    ) -> Result<PrebootstrappedBrowserSnapshot, QueryError> {
-        let pruning = prebootstrap_pruning_summary_from_selection(&selection)?;
-        let bootstrapped_snapshot = self
-            .bootstrap_selected_snapshot_metadata(snapshot, &selection.files)
-            .await?;
-
-        Ok(PrebootstrappedBrowserSnapshot {
-            bootstrapped_snapshot,
-            pruning,
-        })
-    }
-
     async fn bootstrap_selected_snapshot_metadata(
         &self,
         snapshot: &MaterializedBrowserSnapshot,
         active_files: &[&MaterializedBrowserFile],
     ) -> Result<BootstrappedBrowserSnapshot, QueryError> {
+        self.bootstrap_selected_snapshot_metadata_with_footer_bounds(snapshot, active_files, false)
+            .await
+    }
+
+    async fn bootstrap_selected_snapshot_metadata_with_footer_bounds(
+        &self,
+        snapshot: &MaterializedBrowserSnapshot,
+        active_files: &[&MaterializedBrowserFile],
+        collect_footer_bounds: bool,
+    ) -> Result<BootstrappedBrowserSnapshot, QueryError> {
         validate_required_snapshot_capabilities(snapshot.required_capabilities())?;
         let bootstrap_started_at = BrowserRuntimeInstant::now();
         let fetches = stream::iter(active_files.iter().copied())
-            .map(|file| self.bootstrap_file_metadata(file))
+            .map(|file| self.bootstrap_file_metadata(file, collect_footer_bounds))
             .buffered(self.config.snapshot_preflight_max_concurrency)
             .try_collect::<Vec<_>>();
         let timeout = Delay::new(Duration::from_millis(
@@ -2212,6 +2325,7 @@ impl BrowserRuntimeSession {
     async fn bootstrap_file_metadata(
         &self,
         file: &MaterializedBrowserFile,
+        collect_footer_bounds: bool,
     ) -> Result<
         (
             BootstrappedBrowserFile,
@@ -2238,17 +2352,25 @@ impl BrowserRuntimeSession {
                 )?,
             );
         }
-        let metadata = wasm_parquet_engine::parse_parquet_metadata(&target, &footer)?;
+        let (metadata, footer_pruning_bounds) = if collect_footer_bounds {
+            wasm_parquet_engine::parse_parquet_metadata_with_pruning_bounds(&target, &footer)?
+        } else {
+            (
+                wasm_parquet_engine::parse_parquet_metadata(&target, &footer)?,
+                BTreeMap::new(),
+            )
+        };
         validate_browser_supported_parquet_compression(file.path(), &metadata.compression_codecs)?;
         let metadata = browser_metadata_from_engine(metadata);
 
-        let file = BootstrappedBrowserFile::new_with_object_etag(
+        let mut file = BootstrappedBrowserFile::new_with_object_etag(
             file.path(),
             file.size_bytes(),
             file.partition_values().clone(),
             metadata,
             footer.object_etag().map(str::to_string),
         )?;
+        file.footer_pruning_bounds = footer_pruning_bounds;
         Ok((file, range_read_metrics))
     }
 
