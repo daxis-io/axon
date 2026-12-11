@@ -27,9 +27,10 @@ jobs:
     outputs:
       sha: ${{ steps.validate.outputs.sha }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - name: Authorize the source against the dispatched main commit
         id: validate
@@ -41,9 +42,7 @@ jobs:
             exit 1
           fi
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then
-            git fetch --no-tags --unshallow origin "$GITHUB_SHA"
-          fi
+          test "$(git rev-parse --is-shallow-repository)" = false
           git rev-list --first-parent "$GITHUB_SHA" > "$RUNNER_TEMP/main-history"
           if ! grep -Fxq "$SOURCE_SHA" "$RUNNER_TEMP/main-history"; then
             echo "::error::source_sha is not on the first-parent history of the dispatch's main commit"
@@ -62,7 +61,7 @@ jobs:
       BUILD_CONTAINER: *bookworm
     steps:
       - &checkout_source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.source.outputs.sha }}
           persist-credentials: false
@@ -130,7 +129,7 @@ jobs:
           find . -type f ! -path './SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
           sha256sum -c SHA256SUMS
           tar -czf "$RUNNER_TEMP/retained.tar.gz" .
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: axon-dist-bench-linux-amd64-${{ needs.source.outputs.sha }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/retained.tar.gz
@@ -147,7 +146,7 @@ jobs:
     steps:
       - *checkout_source
       - *check_source
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: Install the CI Worker toolchain
@@ -177,7 +176,7 @@ jobs:
           js="$out/scan-leaf/build/index.js"
           test -s "$wasm"
           test -s "$js"
-          node --check "$js"
+          node --input-type=module --check < "$js"
           grep -Fq './index_bg.wasm' "$js"
           LC_ALL=C grep -a -q '__wbindgen_start' "$wasm"
           LC_ALL=C grep -a -q 'peak_buffered_bytes' "$wasm"
@@ -227,8 +226,22 @@ jobs:
             ['CoordinatorContainer', 'Execution', 'NativeExecutor', 'StopStatus', 'default']);
           JS
           node --input-type=module --check < "$out/src/index.js"
+          python3 - "$RUNNER_TEMP/payload" <<'PY'
+          import pathlib, sys, tomllib
+          root = pathlib.Path(sys.argv[1])
+          scan, door = (
+              tomllib.loads((root / worker / "wrangler.hosted.toml").read_text())
+              for worker in ("scan-leaf", "front-door")
+          )
+          assert scan["main"] == "build/index.js" and door["main"] == "src/index.js"
+          assert scan["services"] == [
+              {"binding": "STOP_STATUS", "service": door["name"], "entrypoint": "StopStatus"}
+          ]
+          assert {bucket["binding"] for bucket in scan["r2_buckets"]} == {"TABLES", "OUTPUT"}
+          assert {bucket["binding"] for bucket in door["r2_buckets"]} == {"CONTROL"}
+          PY
       - *seal
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: axon-dist-exec-hosted-workers-${{ needs.source.outputs.sha }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/retained.tar.gz
