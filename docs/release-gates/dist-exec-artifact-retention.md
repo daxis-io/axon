@@ -161,13 +161,20 @@ produced and passed download verification for all three archives.
 The first run recorded the exact source commit and hashed its inputs. Its Git
 tree fields were blank and were independently resolved from the source commit
 during verification. [Run 48903878629](https://github.com/daxis-io/axon/actions/runs/48903878629)
-has verified tree-bearing [Worker](https://github.com/daxis-io/axon/actions/runs/48903878629/artifacts/16586322676)
-and [benchmark](https://github.com/daxis-io/axon/actions/runs/48903878629/artifacts/16586874624)
-receipts. The retained scan WASM and guarded front door ran in local workerd
-with emulated bindings, including the named STOP service. Neither run
-establishes published images, a live deployment, or a full Turntable loopback.
-Validation of the explicit parser controls and expanded native Cargo inputs
-is tracked in [run 48908601891](https://github.com/daxis-io/axon/actions/runs/48908601891).
+has verified tree-bearing [Worker](https://github.com/daxis-io/axon/actions/runs/48903878629/artifacts/16586322676),
+[benchmark](https://github.com/daxis-io/axon/actions/runs/48903878629/artifacts/16586874624)
+and [guarded Linux](https://github.com/daxis-io/axon/actions/runs/48903878629/artifacts/16587608899)
+receipts.
+
+For the review updates, [run 48908601891](https://github.com/daxis-io/axon/actions/runs/48908601891)
+produced a verified [Worker archive](https://github.com/daxis-io/axon/actions/runs/48908601891/artifacts/16588885001)
+with explicit parser controls and a verified [benchmark archive](https://github.com/daxis-io/axon/actions/runs/48908601891/artifacts/16587538146)
+with the expanded native Cargo receipt. The same run tracks verification of
+the updated guarded Linux archive.
+
+The retained scan WASM and guarded front door ran in local workerd with
+emulated bindings, including the named STOP service. Image publication, live
+deployment and the full Turntable loopback remain separate gates.
 
 - **Worker layout and locks.** The published `worker-build` 0.9.0 crate records
   workers-rs revision `fcc2fae203cf6d3f9f1e074713772cfafc9793e5`.
