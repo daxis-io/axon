@@ -158,23 +158,41 @@ produced and passed download verification for all three archives.
 | Guarded Linux/amd64 executables | [16587087315](https://github.com/daxis-io/axon/actions/runs/48901317469/artifacts/16587087315) |
 | Linux/amd64 benchmark | [16584149528](https://github.com/daxis-io/axon/actions/runs/48901317469/artifacts/16584149528) |
 
-The first run recorded the exact source commit and hashed its inputs. Its Git
-tree fields were blank and were independently resolved from the source commit
-during verification. [Run 48903878629](https://github.com/daxis-io/axon/actions/runs/48903878629)
+Download verification for run 48901317469 checked each GitHub ZIP digest and
+the files extracted from each retained tarball against its `SHA256SUMS`.
+The archived receipts recorded the source commit and input hashes. Their Git
+tree fields were blank. The independent verifier resolved the root and
+`dist-exec` tree IDs from the exact source commit and recorded them separately
+from the archived build metadata.
+
+[Run 48903878629](https://github.com/daxis-io/axon/actions/runs/48903878629)
 has verified tree-bearing [Worker](https://github.com/daxis-io/axon/actions/runs/48903878629/artifacts/16586322676),
 [benchmark](https://github.com/daxis-io/axon/actions/runs/48903878629/artifacts/16586874624)
 and [guarded Linux](https://github.com/daxis-io/axon/actions/runs/48903878629/artifacts/16587608899)
 receipts.
 
-For the review updates, [run 48908601891](https://github.com/daxis-io/axon/actions/runs/48908601891)
-produced a verified [Worker archive](https://github.com/daxis-io/axon/actions/runs/48908601891/artifacts/16588885001)
-with explicit parser controls and a verified [benchmark archive](https://github.com/daxis-io/axon/actions/runs/48908601891/artifacts/16587538146)
-with the expanded native Cargo receipt. The same run tracks verification of
-the updated guarded Linux archive.
+All three archives in [run 48908601891](https://github.com/daxis-io/axon/actions/runs/48908601891)
+were built from source `1f49645f0b7f7d6f264b44a698271128a05b5ac1` using
+workflow commit `bbaf4d7866ed3f6653c702f87a5dabfd76aa4b50`. The temporary
+`polly/retain-guarded-revenue-runtime-ci` dispatch gate checked the source
+against the first-parent history of main. The main-only dispatch path still
+requires a post-merge run.
 
-The retained scan WASM and guarded front door ran in local workerd with
-emulated bindings, including the named STOP service. Image publication, live
-deployment and the full Turntable loopback remain separate gates.
+Download verification passed for the
+[Worker archive](https://github.com/daxis-io/axon/actions/runs/48908601891/artifacts/16588885001)
+with parser controls, the
+[Linux benchmark archive](https://github.com/daxis-io/axon/actions/runs/48908601891/artifacts/16587538146),
+and the
+[guarded Linux archive](https://github.com/daxis-io/axon/actions/runs/48908601891/artifacts/16590151342).
+The guarded job uses the shared `seal` step. Its `build.txt` records the
+workflow and source commits, both Git tree IDs, and the rustc and Cargo
+identities. The same archive includes `rust-tools.sha256` and the expanded
+native Cargo input receipt.
+
+The retained scan WASM and guarded front door were observed running in local
+workerd with emulated bindings, including the named STOP service. That check
+has no archived receipt. Image publication, live deployment and the full
+Turntable loopback remain separate gates.
 
 - **Worker layout and locks.** The published `worker-build` 0.9.0 crate records
   workers-rs revision `fcc2fae203cf6d3f9f1e074713772cfafc9793e5`.
