@@ -4,10 +4,11 @@ Use **Retain dist-exec artifacts** to archive the Linux/amd64 benchmark and both
 hosted Worker build outputs at one source commit. When the selected commit
 contains the guarded revenue entry, the workflow also archives that front-door
 bundle and the Linux/amd64 coordinator, native executor and revenue adapter.
-The workflow prepares artifacts without deploying, running a benchmark, contacting
-Cloudflare or AWS, or building, pushing or tagging an image. It needs no provider credentials. The native job
-pulls the pinned Bookworm builder used by the image workflow, but does not
-run that workflow. Cargo, npm, APT, and GitHub Actions still fetch build inputs.
+The workflow uses a pinned Bookworm builder for native executables. Cargo, npm,
+APT and GitHub Actions fetch build inputs. The archives contain Worker modules,
+configuration templates and standalone executables. Published images, live
+container bindings, deployment credentials and provider qualification are
+separate from this workflow.
 
 ## Run
 
@@ -38,11 +39,10 @@ and attempt. Artifact names include the attempt to avoid overwriting output.
 
 ## Download and verify
 
-Run this in a fresh Bash shell with GNU tar and coreutils. Set `SHA` to the
-source you requested, and `RUN` and `ATTEMPT` to the ID and attempt shown in
-the run listing. This creates a new output directory. For historical sources
-that predate the guarded entry, omit the guarded native archive and checks for guarded
-payload files.
+Run this from the root of a clean checkout of the selected source with Bash,
+GNU tar and coreutils. Set `SHA` to the source you requested, and set `RUN`
+and `ATTEMPT` from the run listing. The script checks the selected Git tree to
+determine which archives and payload files to expect.
 
 ```bash
 set -euo pipefail
@@ -54,19 +54,26 @@ if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ || ! "$RUN" =~ ^[1-9][0-9]*$ || ! "$ATTEMPT" =~
   printf 'Set SHA, RUN, and ATTEMPT before downloading.\n' >&2
   exit 1
 fi
+test "$(git rev-parse HEAD)" = "$SHA"
+test -z "$(git status --porcelain --untracked-files=no)"
+guarded_entry=dist-exec/crates/front-door/worker/src/synthetic-hosted.js
+prefixes=(axon-dist-bench-linux-amd64 axon-dist-exec-hosted-workers)
+if git cat-file -e "$SHA:$guarded_entry" 2>/dev/null; then
+  prefixes+=(axon-dist-exec-guarded-native-linux-amd64)
+fi
 gh run watch "$RUN" --repo "$repo" --exit-status
 receipt=$(mktemp -d)
 gh api --paginate "repos/$repo/actions/runs/$RUN/artifacts" \
   --jq '.artifacts[] | {id, name, digest, expired, expires_at}' \
   | tee "$receipt/github-artifacts.jsonl"
 
-for prefix in axon-dist-bench-linux-amd64 axon-dist-exec-hosted-workers \
-  axon-dist-exec-guarded-native-linux-amd64; do
+for prefix in "${prefixes[@]}"; do
   name="$prefix-$SHA-attempt-$ATTEMPT"
   dir="$receipt/$name"
   gh run download "$RUN" --repo "$repo" --name "$name" --dir "$dir"
   mkdir "$dir/payload"
   tar -xzf "$dir/retained.tar.gz" -C "$dir/payload"
+  sha256sum -c "$dir/payload/INPUTS.sha256"
   (
     cd "$dir/payload"
     sha256sum -c SHA256SUMS
@@ -86,19 +93,22 @@ grep -Fx 'cargo:rustc-env=AXON_BENCH_TRACKED_TREE=clean' "$native/build-identity
 test -s "$workers/scan-leaf/build/index.js"
 test -s "$workers/scan-leaf/build/index_bg.wasm"
 test -s "$workers/front-door/src/index.js"
-test -s "$workers/front-door/src/synthetic-hosted.js"
-for bin in axon-front-door axon-native-executor axon-orders-revenue; do
-  test -x "$guarded/$bin"
-done
+if git cat-file -e "$SHA:$guarded_entry" 2>/dev/null; then
+  test -s "$workers/front-door/src/synthetic-hosted.js"
+  for bin in axon-front-door axon-native-executor axon-orders-revenue; do
+    test -x "$guarded/$bin"
+  done
+fi
 printf 'Verified archives under %s\n' "$receipt"
 ```
 
-To check the source input hashes independently, use the same shell and run
-`sha256sum -c "$native/INPUTS.sha256"`,
-`sha256sum -c "$workers/INPUTS.sha256"` and
-`sha256sum -c "$guarded/INPUTS.sha256"` from the root of a clean checkout of
-`SHA`. The receipts identify the workflow and source commits, Git trees,
-runner, Rust version and tool hashes. Find GitHub-hosted image revisions in
+The download checks each archive's `INPUTS.sha256` against that checkout.
+The receipts identify the workflow and source commits, Git trees, runner,
+Rust version and tool hashes. Both native jobs record the selected workspace
+manifest, lockfile, and Rustup override, plus the hashes of the Cargo
+configuration files discovered from `dist-exec` through its parents and
+`CARGO_HOME`. The configuration receipt records the directories where
+neither Cargo configuration filename exists. Find GitHub-hosted image revisions in
 the runner report or job log. The receipts hash the build environment's
 OS-release file, Bash, Git, tar and sha256sum. These hashes are not a digest
 of the whole runner VM. Only the native build container has a pinned image
@@ -137,14 +147,27 @@ the evidence needs to outlive GitHub retention.
 
 ## Pinned qualification evidence
 
-Reference source `a3f07b7acf5d1f563961e61b738b63f7a000c62b`. The
-[successful dist-exec Worker job](https://github.com/daxis-io/axon/actions/runs/48805077739/job/150053114679)
-used Rust 1.95.0 and Node 22.23.5 on Ubuntu 26.04. Its **Build hosted Worker
-WASM** and **Check hosted Worker WASM time guard and size** steps built with
-`--profile release-worker --no-opt -- --locked` and passed the start, metrics,
-and time guards at 7,586,384 raw bytes (67,108,864 limit) and 1,747,706 gzip
-bytes (reported, not capped). Retention uses Ubuntu 24.04 and does not
-claim the same bytes.
+Source `1f49645f0b7f7d6f264b44a698271128a05b5ac1` passed the dist-exec
+build and smoke checks in [run 48896916035](https://github.com/daxis-io/axon/actions/runs/48896916035).
+That run had zero downloads. The artifact-only [run 48901317469](https://github.com/daxis-io/axon/actions/runs/48901317469)
+produced and passed download verification for all three archives.
+
+| Payload | Verified artifact from 48901317469 |
+| --- | --- |
+| Hosted Worker JS/WASM and front-door bundles | [16584823968](https://github.com/daxis-io/axon/actions/runs/48901317469/artifacts/16584823968) |
+| Guarded Linux/amd64 executables | [16587087315](https://github.com/daxis-io/axon/actions/runs/48901317469/artifacts/16587087315) |
+| Linux/amd64 benchmark | [16584149528](https://github.com/daxis-io/axon/actions/runs/48901317469/artifacts/16584149528) |
+
+The first run recorded the exact source commit and hashed its inputs. Its Git
+tree fields were blank and were independently resolved from the source commit
+during verification. [Run 48903878629](https://github.com/daxis-io/axon/actions/runs/48903878629)
+has verified tree-bearing [Worker](https://github.com/daxis-io/axon/actions/runs/48903878629/artifacts/16586322676)
+and [benchmark](https://github.com/daxis-io/axon/actions/runs/48903878629/artifacts/16586874624)
+receipts. The retained scan WASM and guarded front door ran in local workerd
+with emulated bindings, including the named STOP service. Neither run
+establishes published images, a live deployment, or a full Turntable loopback.
+Validation of the explicit parser controls and expanded native Cargo inputs
+is tracked in [run 48908601891](https://github.com/daxis-io/axon/actions/runs/48908601891).
 
 - **Worker layout and locks.** The published `worker-build` 0.9.0 crate records
   workers-rs revision `fcc2fae203cf6d3f9f1e074713772cfafc9793e5`.
@@ -161,10 +184,13 @@ claim the same bytes.
   CLI and npm esbuild binaries of those versions explicitly. In
   [retention run 48852710913](https://github.com/daxis-io/axon/actions/runs/48852710913/job/150230100667),
   Node 22 rejected the generated `import source Y from "./index_bg.wasm"`
-  syntax. The scan check parses the original JS with the npm-locked esbuild
-  binary and discards its transform output. The front-door entries use
-  `node --input-type=module --check` on stdin. These checks parse the JS
-  without evaluating the Workers.
+  syntax. The scan check feeds esbuild 0.28.2 the original staged JS in ESM
+  transform mode and discards the output. The same invocation must accept a
+  source-phase Worker import and reject malformed ESM after that import.
+  `scan-js-validation.txt` records both controls and the staged file result.
+  esbuild checks the syntax it supports without resolving the WASM module or
+  evaluating the Worker. The front-door ESM has no source-phase import and
+  uses `node --input-type=module --check`.
 - **Source paths and hosted bindings.** The pinned Git tree contains every
   `INPUTS.sha256` path: `rust-toolchain.toml`, `.github/shipping-fork-pins.toml`,
   `dist-exec/{Cargo.lock,Cargo.toml,.cargo/config.toml}`, and under
