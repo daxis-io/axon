@@ -1,9 +1,11 @@
 # Retain dist-exec artifacts from main
 
 Use **Retain dist-exec artifacts** to archive the Linux/amd64 benchmark and both
-hosted Worker build outputs at one source commit. This only prepares artifacts.
-It does not deploy, run a benchmark, contact Cloudflare or AWS, or build,
-push, or tag any image. It needs no provider credentials. The native job
+hosted Worker build outputs at one source commit. When the selected commit
+contains the guarded revenue entry, the workflow also archives that front-door
+bundle and the Linux/amd64 coordinator, native executor and revenue adapter.
+The workflow prepares artifacts without deploying, running a benchmark, contacting
+Cloudflare or AWS, or building, pushing or tagging an image. It needs no provider credentials. The native job
 pulls the pinned Bookworm builder used by the image workflow, but does not
 run that workflow. Cargo, npm, APT, and GitHub Actions still fetch build inputs.
 
@@ -31,14 +33,16 @@ gh run list --repo "$repo" --workflow "$workflow" --event workflow_dispatch \
 
 Select the new run whose title contains your exact source SHA. The run's
 `headSha` is the workflow revision, which can differ from the built source.
-Use a fresh dispatch if a job fails, so both archives come from the same run
+Use a fresh dispatch if a job fails, so all archives come from the same run
 and attempt. Artifact names include the attempt to avoid overwriting output.
 
 ## Download and verify
 
 Run this in a fresh Bash shell with GNU tar and coreutils. Set `SHA` to the
 source you requested, and `RUN` and `ATTEMPT` to the ID and attempt shown in
-the run listing. This creates a new output directory.
+the run listing. This creates a new output directory. For historical sources
+that predate the guarded entry, omit the guarded native archive and checks for guarded
+payload files.
 
 ```bash
 set -euo pipefail
@@ -56,7 +60,8 @@ gh api --paginate "repos/$repo/actions/runs/$RUN/artifacts" \
   --jq '.artifacts[] | {id, name, digest, expired, expires_at}' \
   | tee "$receipt/github-artifacts.jsonl"
 
-for prefix in axon-dist-bench-linux-amd64 axon-dist-exec-hosted-workers; do
+for prefix in axon-dist-bench-linux-amd64 axon-dist-exec-hosted-workers \
+  axon-dist-exec-guarded-native-linux-amd64; do
   name="$prefix-$SHA-attempt-$ATTEMPT"
   dir="$receipt/$name"
   gh run download "$RUN" --repo "$repo" --name "$name" --dir "$dir"
@@ -74,21 +79,27 @@ done
 
 native="$receipt/axon-dist-bench-linux-amd64-$SHA-attempt-$ATTEMPT/payload"
 workers="$receipt/axon-dist-exec-hosted-workers-$SHA-attempt-$ATTEMPT/payload"
+guarded="$receipt/axon-dist-exec-guarded-native-linux-amd64-$SHA-attempt-$ATTEMPT/payload"
 test -x "$native/axon-dist-bench"
 grep -Fx "cargo:rustc-env=AXON_BENCH_REVISION=$SHA" "$native/build-identity.txt"
 grep -Fx 'cargo:rustc-env=AXON_BENCH_TRACKED_TREE=clean' "$native/build-identity.txt"
 test -s "$workers/scan-leaf/build/index.js"
 test -s "$workers/scan-leaf/build/index_bg.wasm"
 test -s "$workers/front-door/src/index.js"
+test -s "$workers/front-door/src/synthetic-hosted.js"
+for bin in axon-front-door axon-native-executor axon-orders-revenue; do
+  test -x "$guarded/$bin"
+done
 printf 'Verified archives under %s\n' "$receipt"
 ```
 
 To check the source input hashes independently, use the same shell and run
-`sha256sum -c "$native/INPUTS.sha256"` and
-`sha256sum -c "$workers/INPUTS.sha256"` from the root of a clean checkout of
-`SHA`. Both receipts identify the workflow and source commits, runner,
-Rust version and tool hashes. GitHub-hosted image revisions are reported by
-the runner or in the job log. The receipts hash the build environment's
+`sha256sum -c "$native/INPUTS.sha256"`,
+`sha256sum -c "$workers/INPUTS.sha256"` and
+`sha256sum -c "$guarded/INPUTS.sha256"` from the root of a clean checkout of
+`SHA`. The receipts identify the workflow and source commits, Git trees,
+runner, Rust version and tool hashes. Find GitHub-hosted image revisions in
+the runner report or job log. The receipts hash the build environment's
 OS-release file, Bash, Git, tar and sha256sum. These hashes are not a digest
 of the whole runner VM. Only the native build container has a pinned image
 digest. The Worker receipt includes the original npm lock and the
@@ -101,16 +112,27 @@ build-script identity, ELF and dynamic-library evidence, and output from
 `--help` on Bookworm (glibc 2.36). This is not an execution check on the
 eventual benchmark VM.
 
+The guarded native archive keeps the coordinator and executor binaries built
+with the same individual Cargo package selections as their Dockerfiles, the
+revenue adapter, and the coordinator's pricing and spend-guard configuration.
+It records ELF and dynamic-library checks, coordinator CLI help, and startup
+refusals for a missing executor secret and an adapter profile hash mismatch.
+It contains standalone executables. The hosted topology still requires
+published container images and a separately configured deployment.
+
 The scan archive keeps the entire hosted `worker-build` output, including its
 JS entry, WASM, and generated sidecars. Its WASM must carry the hosted STOP
 service route, exclude the local `CONTROL` binding, and pass the CI time
-and size guards. The front-door archive keeps the ESM bundle of
-`src/index.js` with the named `StopStatus` export,
-not the local entry or its stand-ins. Both hosted Wrangler templates are
-retained unchanged with placeholders and are not deployment receipts.
+and size guards. The Worker archive keeps the generic hosted front-door bundle at
+`src/index.js` and the guarded revenue bundle at `src/synthetic-hosted.js`
+when present. Both export the named `StopStatus` service. Use the guarded
+entry and the dedicated topology described in the
+[orders revenue adapter README](../../dist-exec/crates/orders-revenue/README.md)
+for revenue. The archived Wrangler templates contain placeholders and require
+configuration before deployment.
 
 GitHub retention is requested for 30 days, subject to repository settings.
-Keep the two original archives and their run and artifact IDs together if
+Keep the original archives and their run and artifact IDs together if
 the evidence needs to outlive GitHub retention.
 
 ## Pinned qualification evidence
@@ -136,9 +158,13 @@ claim the same bytes.
   `dist-exec/Cargo.toml:43–48` defines the size-optimized profile and
   `dist-exec/Cargo.lock:4575–4577` pins wasm-bindgen 0.2.130. CI downloaded
   that CLI and esbuild 0.28.2 during smoke. Retention supplies the locked Cargo
-  CLI and npm esbuild binaries of those versions explicitly. Both JS entries
-  are checked with `node --input-type=module --check` on stdin, which parses
-  ESM without loading Cloudflare modules or evaluating the Worker.
+  CLI and npm esbuild binaries of those versions explicitly. In
+  [retention run 48852710913](https://github.com/daxis-io/axon/actions/runs/48852710913/job/150230100667),
+  Node 22 rejected the generated `import source Y from "./index_bg.wasm"`
+  syntax. The scan check parses the original JS with the npm-locked esbuild
+  binary and discards its transform output. The front-door entries use
+  `node --input-type=module --check` on stdin. These checks parse the JS
+  without evaluating the Workers.
 - **Source paths and hosted bindings.** The pinned Git tree contains every
   `INPUTS.sha256` path: `rust-toolchain.toml`, `.github/shipping-fork-pins.toml`,
   `dist-exec/{Cargo.lock,Cargo.toml,.cargo/config.toml}`, and under
@@ -169,9 +195,3 @@ claim the same bytes.
   `dist-exec/crates/native-executor/Dockerfile:5`. A registry manifest read
   (no image layers pulled) verified the index digest and its linux/amd64
   manifest `sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb`.
-
-Still pending a post-merge dispatch are the retention job's checkout on GitHub,
-the actual Bookworm link/load and embedded-SHA check, the staged hosted WASM
-and its STOP/size guards, and upload plus download verification of both
-archives from one successful run. Existing CI is evidence for the pinned
-source build, not for the retention workflow or the downloaded artifacts.
