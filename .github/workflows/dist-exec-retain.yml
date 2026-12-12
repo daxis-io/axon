@@ -79,9 +79,47 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=no)"
           df -h "$RUNNER_TEMP"
           mkdir "$RUNNER_TEMP/payload"
-          sha256sum dist-exec/Cargo.lock dist-exec/Cargo.toml dist-exec/.cargo/config.toml \
+          sha256sum dist-exec/Cargo.lock dist-exec/Cargo.toml \
             rust-toolchain.toml .github/shipping-fork-pins.toml \
             > "$RUNNER_TEMP/payload/INPUTS.sha256"
+          for config in .cargo/config .cargo/config.toml dist-exec/.cargo/config dist-exec/.cargo/config.toml; do
+            if [[ -f "$config" ]]; then
+              sha256sum "$config" >> "$RUNNER_TEMP/payload/INPUTS.sha256"
+            fi
+          done
+      - &native_cargo_inputs
+        name: Record the native Cargo workspace and configuration
+        working-directory: dist-exec
+        run: |
+          out="$RUNNER_TEMP/payload"
+          manifest=$(cargo locate-project --workspace --message-format plain)
+          test "$manifest" = "$PWD/Cargo.toml"
+          test "$PWD" = "$GITHUB_WORKSPACE/dist-exec"
+          record_config() {
+            local dir=$1
+            # Cargo prefers config when both filenames exist in the same directory.
+            if [[ -f "$dir/config" ]]; then
+              sha256sum "$dir/config"
+            elif [[ -f "$dir/config.toml" ]]; then
+              sha256sum "$dir/config.toml"
+            else
+              printf 'absent  %s/{config,config.toml}\n' "$dir"
+            fi
+          }
+          {
+            printf 'workspace_manifest=dist-exec/Cargo.toml\nlockfile=dist-exec/Cargo.lock\n'
+            printf 'rustup_toolchain_override=%s\n' "$RUSTUP_TOOLCHAIN"
+            for dir in "$PWD" "$GITHUB_WORKSPACE"; do
+              record_config "$dir/.cargo"
+            done
+            dir=$(dirname "$GITHUB_WORKSPACE")
+            while [[ "$dir" != / ]]; do
+              record_config "$dir/.cargo"
+              dir=$(dirname "$dir")
+            done
+            record_config /.cargo
+            record_config "${CARGO_HOME:-$HOME/.cargo}"
+          } > "$out/native-cargo-inputs.txt"
       - name: Build and inspect the Linux/amd64 benchmark
         working-directory: dist-exec
         run: |
@@ -114,6 +152,12 @@ jobs:
           sha256sum -c "$RUNNER_TEMP/payload/INPUTS.sha256"
           source_tree=$(git rev-parse "HEAD^{tree}")
           dist_exec_tree=$(git rev-parse HEAD:dist-exec)
+          (
+            cd dist-exec
+            rustc -vV
+            cargo -V
+            sha256sum "$(rustup which rustc)" "$(rustup which cargo)" > "$RUNNER_TEMP/payload/rust-tools.sha256"
+          ) > "$RUNNER_TEMP/rust-identity.txt"
           cd "$RUNNER_TEMP/payload"
           {
             printf 'source_sha=%s\ntracked_tree=clean\nmain_at_dispatch=%s\nworkflow_sha=%s\n' \
@@ -125,13 +169,11 @@ jobs:
             uname -smr
             cat /etc/os-release
             getconf GNU_LIBC_VERSION
-            rustc -vV
-            cargo -V
+            cat "$RUNNER_TEMP/rust-identity.txt"
           } > build.txt
           grep -Fxq 'release: 1.95.0' build.txt
           sha256sum /etc/os-release "$(command -v bash)" "$(command -v git)" \
             "$(command -v tar)" "$(command -v sha256sum)" > runner-files.sha256
-          sha256sum "$(rustup which rustc)" "$(rustup which cargo)" > rust-tools.sha256
           test -z "$(find . ! -type f ! -type d -print)"
           find . -type f ! -path './SHA256SUMS' -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
           sha256sum -c SHA256SUMS
@@ -156,6 +198,7 @@ jobs:
     steps:
       - *checkout_source
       - *check_source
+      - *native_cargo_inputs
       - name: Build and check the guarded Linux/amd64 executables
         working-directory: dist-exec
         run: |
@@ -242,8 +285,27 @@ jobs:
           js="$out/scan-leaf/build/index.js"
           test -s "$wasm"
           test -s "$js"
-          # Node 22 cannot parse wasm-bindgen's source-phase WASM import.
-          "$ESBUILD_BIN" --loader=js --format=esm < "$js" > /dev/null
+          # esbuild parses source-phase WASM imports that Node 22's syntax check rejects.
+          check_worker_esm() {
+            "$ESBUILD_BIN" --loader=js --format=esm > /dev/null
+          }
+          check_worker_esm <<'JS'
+          import source wasm from "./index_bg.wasm";
+          export default {fetch() { return new WebAssembly.Instance(wasm); }};
+          JS
+          if check_worker_esm 2>"$RUNNER_TEMP/malformed-worker-esm.log" <<'JS'
+          import source wasm from "./index_bg.wasm";
+          export default ;
+          JS
+          then
+            echo "::error::Worker parser accepted malformed ESM"
+            exit 1
+          fi
+          check_worker_esm < "$js"
+          {
+            printf 'parser=esbuild %s\n' "$("$ESBUILD_BIN" --version)"
+            printf 'source_phase_control=accepted\nmalformed_esm_control=rejected\nstaged_scan_js=accepted\n'
+          } > "$out/scan-js-validation.txt"
           grep -Fq './index_bg.wasm' "$js"
           LC_ALL=C grep -a -q '__wbindgen_start' "$wasm"
           LC_ALL=C grep -a -q 'peak_buffered_bytes' "$wasm"
