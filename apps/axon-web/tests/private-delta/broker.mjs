@@ -4,9 +4,12 @@ import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 export const fullName = 'project.analytics.orders';
-export async function privateFixture() {
-  const child = spawn('uv', ['run', '--python', '3.11', 'tests/private-delta/minio.py'], {
+export async function privateFixture({ scale = false } = {}) {
+  const args = ['run', '--python', '3.11', 'tests/private-delta/minio.py'];
+  if (scale) args.push('--scale');
+  const child = spawn('uv', args, {
     stdio: ['pipe', 'pipe', 'inherit'],
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
   });
   const exited = once(child, 'exit');
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();

@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import { FACADE_MODULE_SHA256 } from '../../src/services/facade-assets.ts';
 import { privateFixture, fullName } from './broker.mjs';
 import { exerciseCpuCancellation, cpuProbeModule, LATE_IPC } from './cpu-cancellation.mjs';
+import { phaseCosts, sampleChromiumRss, verifyFullScanCoverage } from './scale-costs.mjs';
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const dist = resolve('dist');
@@ -26,10 +27,12 @@ const workerAsset = assets.filter((a) => /^brokered-delta-worker-.*\.js$/.test(a
 assert.equal(workerAsset.length, 1);
 const workerPath = '/assets/' + workerAsset[0];
 const cpuMode = process.argv.includes('--cpu-cancellation');
+const scaleMode = process.argv.includes('--scale');
+assert(!(cpuMode && scaleMode), 'Run scale and CPU cancellation separately');
 const withoutTermination = process.argv.includes('--without-worker-termination');
 const [selectedBrowser, ...extraArgs] = process.argv
   .slice(2)
-  .filter((a) => !['--cpu-cancellation', '--without-worker-termination'].includes(a));
+  .filter((a) => !['--cpu-cancellation', '--without-worker-termination', '--scale'].includes(a));
 assert(
   !extraArgs.length &&
     (!selectedBrowser || ['chromium', 'firefox', 'webkit'].includes(selectedBrowser)),
@@ -41,18 +44,18 @@ assert(
 );
 const moduleAsset = assets.find((a) => a.endsWith('.wasm.br'));
 const compressed = readFileSync(dist + '/assets/' + moduleAsset);
-assert.equal(
-  digest(brotliDecompressSync(compressed)),
-  cpuMode
-    ? '26909a99f44e0a05630e58dd7d718719251715db779ae87316a46e69fab8f69a'
-    : FACADE_MODULE_SHA256,
-);
+const wasm = brotliDecompressSync(compressed);
+const wasmSha256 = digest(wasm);
 assert(compressed.length <= 6 * 1024 * 1024);
 const manifestBytes = JSON.stringify(hashes) + '\n';
 let harnessCommit, runtimeBuild;
-if (cpuMode) {
-  const { BUILD_SOURCE, MANIFEST_SHA256, expectedManifest } = await import('./build-pin.mjs');
-  assert.equal(BUILD_SOURCE, '77d5c5fdac6ded0b2edd170047a36458b5166368');
+if (cpuMode || scaleMode) {
+  const { BUILD_SOURCE, CHECKSUM_SOURCE, MANIFEST_SHA256, WASM_SHA256, expectedManifest } =
+    await import('./build-pin.mjs');
+  const historicalCpu = cpuMode && BUILD_SOURCE === '77d5c5fdac6ded0b2edd170047a36458b5166368';
+  assert(historicalCpu || BUILD_SOURCE === CHECKSUM_SOURCE, 'Expected a pinned opt-in editor');
+  assert.equal(wasmSha256, WASM_SHA256);
+  if (!historicalCpu) assert.equal(wasmSha256, FACADE_MODULE_SHA256);
   assert(entries.every((entry) => entry.isFile() || entry.isDirectory()));
   assert.equal(files.length, 56);
   assert.deepEqual(hashes, expectedManifest());
@@ -66,18 +69,38 @@ if (cpuMode) {
   assert.equal(
     execFileSync('git', ['status', '--porcelain', '--untracked-files=all'], { encoding: 'utf8' }),
     '',
-    'CPU qualification requires a clean committed harness',
+    'Qualification requires a clean committed harness',
   );
   harnessCommit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  if (!historicalCpu) {
+    execFileSync('git', [
+      'diff',
+      '--exit-code',
+      BUILD_SOURCE,
+      'HEAD',
+      '--',
+      ':(top)Cargo.toml',
+      ':(top)Cargo.lock',
+      ':(top).cargo',
+      ':(top)crates',
+      ':(top)apps/axon-web',
+      ':(exclude,top)apps/axon-web/tests/private-delta/**',
+      ':(top)poc/roeap-browser',
+      ':(top)vercel.json',
+    ]);
+  }
+} else {
+  assert.equal(wasmSha256, FACADE_MODULE_SHA256);
 }
 const output = resolve(
-  process.env.AXON_RECEIPTS ?? '../../.proof/editor-private' + (cpuMode ? '/cpu-cancellation' : ''),
+  process.env.AXON_RECEIPTS ??
+    '../../.proof/editor-private' + (cpuMode ? '/cpu-cancellation' : scaleMode ? '/scale' : ''),
 );
 mkdirSync(output, { recursive: true });
 writeFileSync(resolve(output, 'bundle-manifest.json'), manifestBytes);
 for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
   if (selectedBrowser && selectedBrowser !== name) continue;
-  const { control, handle, storage, close } = await privateFixture();
+  const { control, handle, storage, close } = await privateFixture({ scale: scaleMode });
   const resources = [];
   const server = await preview({
     logLevel: 'error',
@@ -98,6 +121,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
             }
             if (!req.url.startsWith('/object-grants/') && !req.url.startsWith('/v1/catalog/')) {
               const phase = control.phase;
+              assert(!req.headers['transfer-encoding'] && !Number(req.headers['content-length']));
               const asset = req.url.slice(1).split('?')[0];
               const hash = createHash('sha256');
               let bytes = 0;
@@ -121,6 +145,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
                 resources.push({
                   phase,
                   status: res.statusCode,
+                  ...(scaleMode && { method: req.method }),
                   asset,
                   bytes,
                   sha256: hash.digest('hex'),
@@ -135,11 +160,17 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
     ],
   });
   const base = 'https://127.0.0.1:' + server.httpServer.address().port;
-  const browser = await engine.launch();
+  let browserServer, browser, stopSampling;
   try {
+    if (scaleMode && name === 'chromium') {
+      browserServer = await engine.launchServer();
+      browser = await engine.connect(browserServer.wsEndpoint());
+    } else {
+      browser = await engine.launch();
+    }
     const ctx = await browser.newContext({
       ignoreHTTPSErrors: true,
-      ...(cpuMode && { locale: 'en-US' }),
+      ...((cpuMode || scaleMode) && { locale: 'en-US' }),
       viewport: { width: 1600, height: 1000 },
     });
     const denied = await ctx.request.post(base + '/v1/catalog/read-access-plan', {
@@ -167,7 +198,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
         runtimeBuild,
         bundleFiles: files.length,
         bundleSha256: digest(manifestBytes),
-        wasmSha256: digest(brotliDecompressSync(compressed)),
+        wasmSha256,
         fixtureRevision: storage.fixtureRevision,
         minio: storage.minio,
         anonymousStorageStatus: storage.anonymousStatus,
@@ -208,7 +239,8 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
     const headUrl = base + '/object-grants/' + grantId + '/head';
     for (const path of [
       '_delta_log/00000000000000000007.json',
-      'test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet',
+      storage.scale?.activeData['7'].at(-1) ??
+        'test%file%prefix-part-00000-8a3d46e0-9431-4cbd-b97d-6b62a2be1dc8-c000.snappy.parquet',
       '../another-project/private.parquet',
     ]) {
       const outside = await ctx.request.post(headUrl, { headers, data: { path } });
@@ -247,10 +279,19 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
     assert.equal(listed.status(), 200);
     const inventory = (await listed.json()).objects;
     const laterReadable = [];
-    for (const [version, sha256] of [
-      [7, 'd37f36419c4fe4ea41d1eeb5c563856694cdec476dbdf32fc1cfbbed64747cc5'],
-      [8, 'd3589581bb6fb75ec68bba7967e870596bcaa40fbc53590549088a986f6049ba'],
-    ]) {
+    const tails = storage.scale
+      ? [
+          [
+            7,
+            storage.scale.manifest.find((o) => o.path === '_delta_log/00000000000000000007.json')
+              .sha256,
+          ],
+        ]
+      : [
+          [7, 'd37f36419c4fe4ea41d1eeb5c563856694cdec476dbdf32fc1cfbbed64747cc5'],
+          [8, 'd3589581bb6fb75ec68bba7967e870596bcaa40fbc53590549088a986f6049ba'],
+        ];
+    for (const [version, sha256] of tails) {
       const path = '_delta_log/' + String(version).padStart(20, '0') + '.json';
       const entry = inventory.find((o) => o.path === path);
       assert(entry);
@@ -272,19 +313,59 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
       403,
     );
     control.records.length = 0;
-    const phaseNames = ['connect', 'approved', 'denied', 'recovery', 'before-connect', 'before'];
+    const queryPhases = [
+      ...(scaleMode ? ['selective', 'scan'] : []),
+      'approved',
+      'denied',
+      'recovery',
+      'before',
+    ];
+    const phaseNames = ['connect', ...queryPhases.slice(0, -1), 'before-connect', 'before'];
+    const page = await ctx.newPage();
+    const blockedOrigins = {};
+    if (scaleMode) {
+      await ctx.route(
+        (url) => ['https:', 'http:'].includes(url.protocol) && url.origin !== base,
+        (route) => {
+          const origin = new URL(route.request().url()).origin;
+          blockedOrigins[origin] = (blockedOrigins[origin] ?? 0) + 1;
+          return route.abort();
+        },
+      );
+
+      if (browserServer) {
+        control.phase = 'idle';
+        stopSampling = sampleChromiumRss(browserServer.process().pid, () => control.phase);
+      }
+      control.phase = 'connect';
+    }
     const { metadata, observations } = await exerciseEditor({
-      page: await ctx.newPage(),
+      page,
       base,
       fullName,
       fixtureOracle: storage.oracle,
       workerPath,
-      phases: ['approved', 'denied', 'recovery', 'before'],
+      phases: queryPhases,
       setPhase: (phase) => {
         control.phase = phase;
       },
+      ...(scaleMode && {
+        retainIpc: (_version, bytes, sha256, phase) => {
+          assert.equal(digest(bytes), sha256);
+          writeFileSync(resolve(output, name + '-' + phase + '.arrow'), bytes, { flag: 'wx' });
+        },
+      }),
     });
+    const memory = stopSampling ? await stopSampling() : null;
+    stopSampling = undefined;
     const records = control.records;
+    assert(
+      Object.keys(blockedOrigins).every(
+        (origin) =>
+          origin === 'https://fonts.googleapis.com' || origin === 'https://fonts.gstatic.com',
+      ),
+      'Unexpected foreign HTTP request',
+    );
     for (const phase of phaseNames) {
       const ops = records.filter((r) => r.phase === phase);
       assert(ops.some((r) => r.action === 'list' && r.status === 200));
@@ -304,10 +385,19 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
           )
           .map((r) => r.path),
       );
-      assert.equal(dataPaths.size, phase.includes('connect') ? 0 : phase === 'approved' ? 2 : 1);
+      if (scaleMode) {
+        const active = storage.scale.activeData[version];
+        assert([...dataPaths].every((path) => active.includes(path)));
+        if (phase.includes('connect')) assert.equal(dataPaths.size, 0);
+        else assert(dataPaths.size > 0);
+        if (memory) assert(memory.phases[phase]?.samples > 0, 'No RSS samples for ' + phase);
+      } else {
+        assert.equal(dataPaths.size, phase.includes('connect') ? 0 : phase === 'approved' ? 2 : 1);
+      }
       assert(ops.every((op) => op.scope === 'table'));
-      assert.deepEqual(ops.find((op) => op.action === 'list').listedCommits, [6, 7, 8]);
-      for (const future of [7, 8].filter((v) => v > version)) {
+      const commits = [6, ...tails.map(([version]) => version)];
+      assert.deepEqual(ops.find((op) => op.action === 'list').listedCommits, commits);
+      for (const future of commits.filter((v) => v > version)) {
         const key = '_delta_log/' + String(future).padStart(20, '0') + '.json';
         assert(
           !ops.some((r) => r.path === key),
@@ -329,9 +419,11 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
         assert(
           ops.some(
             (r) =>
-              r.path?.includes('test%file%prefix') &&
+              r.path?.includes(scaleMode ? 'scale%part' : 'test%file%prefix') &&
               r.status === 206 &&
-              r.storageRequests.some((s) => s.encodedPath.includes('test%25file%25prefix')),
+              r.storageRequests.some((s) =>
+                s.encodedPath.includes(scaleMode ? 'scale%25part' : 'test%25file%25prefix'),
+              ),
           ),
         );
       if (phase === 'approved' || phase === 'denied') verifyRenewal(ops, phase);
@@ -343,8 +435,10 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
     const totals = Object.fromEntries(
       phaseNames.map((phase) => {
         const ops = records.filter((r) => r.phase === phase);
-        const upstream = ops.flatMap((r) => r.storageRequests ?? []);
         const app = resources.filter((r) => r.phase === phase);
+        if (scaleMode)
+          return [phase, phaseCosts(ops, app, observations[phase], storage.scale.data)];
+        const upstream = ops.flatMap((r) => r.storageRequests ?? []);
         return [
           phase,
           {
@@ -359,12 +453,36 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
         ];
       }),
     );
+    if (scaleMode) {
+      const scan = totals.scan;
+      const selective = totals.selective;
+      assert.deepEqual(scan.preFooterPaths, [...storage.scale.activeData['7']].sort());
+      verifyFullScanCoverage(
+        records.filter((op) => op.phase === 'scan'),
+        storage.scale,
+        scan.preFooterResponseBytes,
+      );
+      assert(
+        selective.preFooterPaths.length > 0 &&
+          selective.preFooterPaths.length < scan.preFooterPaths.length,
+      );
+      assert(selective.preFooterResponseBytes < scan.preFooterResponseBytes);
+    }
     const receipt =
       JSON.stringify(
         {
           browser: name,
           version: browser.version(),
           fixtureRevision: storage.fixtureRevision,
+          ...(scaleMode && {
+            harnessCommit,
+            blockedOrigins,
+            bundleFiles: files.length,
+            decodedWasmBytes: wasm.length,
+            fixture: storage.scale,
+            oracleSha256: digest(JSON.stringify(storage.oracle)),
+            memory,
+          }),
           minio: storage.minio,
           anonymousStorageStatus: storage.anonymousStatus,
           anonymousBrokerStatus: denied.status(),
@@ -375,7 +493,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
             .map((r) => r.phase),
           runtimeBuild: JSON.parse(readFileSync(dist + '/axon-runtime-build.json', 'utf8')),
           bundleSha256: digest(JSON.stringify(hashes) + '\n'),
-          wasmSha256: digest(brotliDecompressSync(compressed)),
+          wasmSha256,
           wire,
           schema: metadata.columns,
           observations,
@@ -391,13 +509,15 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
         2,
       ) + '\n';
     control.assertRedacted(receipt);
-    writeFileSync(output + '/' + name + '.json', receipt);
+    writeFileSync(output + '/' + name + '.json', receipt, scaleMode ? { flag: 'wx' } : undefined);
     console.log(name, browser.version(), JSON.stringify(totals));
   } catch (error) {
     console.error('Failed at', control.phase, control.records.slice(-8), resources.slice(-3));
     throw error;
   } finally {
-    await browser.close();
+    await stopSampling?.();
+    await browser?.close();
+    await browserServer?.close();
     await server.close();
     await close();
   }

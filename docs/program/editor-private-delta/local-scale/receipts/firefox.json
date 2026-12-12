@@ -1,0 +1,5429 @@
+{
+  "browser": "firefox",
+  "version": "144.0.2",
+  "fixtureRevision": "8d52f15dfd303e1dec500afc5fd4d3cc29d414e2",
+  "harnessCommit": "c021ffd3d4f7a1b06050c932d2f9491143218d5e",
+  "blockedOrigins": {
+    "https://fonts.googleapis.com": 1
+  },
+  "bundleFiles": 56,
+  "decodedWasmBytes": 38772447,
+  "fixture": {
+    "manifest": [
+      {
+        "path": "_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+        "bytes": 32800,
+        "sha256": "c4ce9dd1bed5b7055abb96f45aa8a84bd842e587a75519aa802b9c094ebeb256"
+      },
+      {
+        "path": "_delta_log/00000000000000000006.json",
+        "bytes": 104,
+        "sha256": "642fd857728b4417f395b8b3515ab157472afe37c9f1dd7b6722cf3d6ba8da9e"
+      },
+      {
+        "path": "_delta_log/00000000000000000007.json",
+        "bytes": 290,
+        "sha256": "264522ff97b0ca14ab3b209e6bc422fbe8fbc99da13397a06eaf58c6b4986740"
+      },
+      {
+        "path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+        "bytes": 18926,
+        "sha256": "4b6b23287f18ebda7ffd42cba2366da6a05442b3448512c8098f773cb0aafd36"
+      },
+      {
+        "path": "scale%part-00.parquet",
+        "bytes": 1930408,
+        "sha256": "cd07f9c7e6a13114d83fbe0e76cbe0631a2e033aae43b4a844dbf2d870173345"
+      },
+      {
+        "path": "scale%part-01.parquet",
+        "bytes": 1930144,
+        "sha256": "944c42c7c4c283991d904b40ee3d1643ae2b7c76bdd915a959ff2b0636aa8f8a"
+      },
+      {
+        "path": "scale%part-02.parquet",
+        "bytes": 1930356,
+        "sha256": "9d550acf2c2dda5bdc257b257f15c1abab210a0ecae29e94314845186d833da3"
+      },
+      {
+        "path": "scale%part-03.parquet",
+        "bytes": 1930200,
+        "sha256": "1ba1d904c5fa8bc93a9d4b8774c86a800c416d6435f0a2e83f4880230518b753"
+      },
+      {
+        "path": "scale%part-04.parquet",
+        "bytes": 1930196,
+        "sha256": "5f239a79fcd9dac400e6a864aef4ccb5734d3284f2c6172fa53fb8768d9762ed"
+      },
+      {
+        "path": "scale%part-05.parquet",
+        "bytes": 1930360,
+        "sha256": "097a7880172bb2484f08c0b74e83d8ee6c41351e9853afe7eebc5e8a3e62f0d8"
+      },
+      {
+        "path": "scale%part-06.parquet",
+        "bytes": 1930260,
+        "sha256": "625c3d0aa2d5f4920430ad1ba1314b6488a6a160997c68014b0680eceda50555"
+      },
+      {
+        "path": "scale%part-07.parquet",
+        "bytes": 1930228,
+        "sha256": "16b75c164846eea3298db9989a92863b016d52350a36c136e6fe3ceb7720ea49"
+      },
+      {
+        "path": "scale%part-08.parquet",
+        "bytes": 1930164,
+        "sha256": "0bb8f5de43fc8194fadec1bfc9b57a9eb875d1fd4b1167fcd3ba31f9966fc66c"
+      }
+    ],
+    "manifestSha256": "99400e828023cf241f4b79eb308ea4c989284937f56e72c2deeb6831448886e4",
+    "data": [
+      {
+        "path": "scale%part-00.parquet",
+        "rows": 8192,
+        "rowGroups": 4,
+        "footerStart": 1927450,
+        "bytes": 1930408,
+        "sha256": "cd07f9c7e6a13114d83fbe0e76cbe0631a2e033aae43b4a844dbf2d870173345"
+      },
+      {
+        "path": "scale%part-01.parquet",
+        "rows": 8192,
+        "rowGroups": 4,
+        "footerStart": 1927318,
+        "bytes": 1930144,
+        "sha256": "944c42c7c4c283991d904b40ee3d1643ae2b7c76bdd915a959ff2b0636aa8f8a"
+      },
+      {
+        "path": "scale%part-02.parquet",
+        "rows": 8192,
+        "rowGroups": 4,
+        "footerStart": 1927424,
+        "bytes": 1930356,
+        "sha256": "9d550acf2c2dda5bdc257b257f15c1abab210a0ecae29e94314845186d833da3"
+      },
+      {
+        "path": "scale%part-03.parquet",
+        "rows": 8192,
+        "rowGroups": 4,
+        "footerStart": 1927346,
+        "bytes": 1930200,
+        "sha256": "1ba1d904c5fa8bc93a9d4b8774c86a800c416d6435f0a2e83f4880230518b753"
+      },
+      {
+        "path": "scale%part-04.parquet",
+        "rows": 8192,
+        "rowGroups": 4,
+        "footerStart": 1927344,
+        "bytes": 1930196,
+        "sha256": "5f239a79fcd9dac400e6a864aef4ccb5734d3284f2c6172fa53fb8768d9762ed"
+      },
+      {
+        "path": "scale%part-05.parquet",
+        "rows": 8192,
+        "rowGroups": 4,
+        "footerStart": 1927426,
+        "bytes": 1930360,
+        "sha256": "097a7880172bb2484f08c0b74e83d8ee6c41351e9853afe7eebc5e8a3e62f0d8"
+      },
+      {
+        "path": "scale%part-06.parquet",
+        "rows": 8192,
+        "rowGroups": 4,
+        "footerStart": 1927376,
+        "bytes": 1930260,
+        "sha256": "625c3d0aa2d5f4920430ad1ba1314b6488a6a160997c68014b0680eceda50555"
+      },
+      {
+        "path": "scale%part-07.parquet",
+        "rows": 8192,
+        "rowGroups": 4,
+        "footerStart": 1927360,
+        "bytes": 1930228,
+        "sha256": "16b75c164846eea3298db9989a92863b016d52350a36c136e6fe3ceb7720ea49"
+      },
+      {
+        "path": "scale%part-08.parquet",
+        "rows": 8192,
+        "rowGroups": 4,
+        "footerStart": 1927328,
+        "bytes": 1930164,
+        "sha256": "0bb8f5de43fc8194fadec1bfc9b57a9eb875d1fd4b1167fcd3ba31f9966fc66c"
+      }
+    ],
+    "activeData": {
+      "6": [
+        "scale%part-00.parquet",
+        "scale%part-01.parquet",
+        "scale%part-02.parquet",
+        "scale%part-03.parquet",
+        "scale%part-04.parquet",
+        "scale%part-05.parquet",
+        "scale%part-06.parquet"
+      ],
+      "7": [
+        "scale%part-00.parquet",
+        "scale%part-01.parquet",
+        "scale%part-02.parquet",
+        "scale%part-03.parquet",
+        "scale%part-04.parquet",
+        "scale%part-05.parquet",
+        "scale%part-06.parquet",
+        "scale%part-08.parquet"
+      ]
+    },
+    "pyarrow": "22.0.0"
+  },
+  "oracleSha256": "2e6b10aeb9820d98c667f39652de0faeb261d63c268201fcab1e1e6bdcb65069",
+  "memory": null,
+  "minio": "minio version RELEASE.2025-10-15T17-29-55Z (commit-id=9e49d5e7a648f00e26f2246f4dc28e6b07f8c84a)",
+  "anonymousStorageStatus": [
+    403,
+    403
+  ],
+  "anonymousBrokerStatus": 401,
+  "scopeControlStatuses": [
+    200,
+    403,
+    403,
+    403,
+    403,
+    403,
+    403
+  ],
+  "v6TableScopeReadableCommits": [
+    {
+      "version": 7,
+      "bytes": 290,
+      "sha256": "264522ff97b0ca14ab3b209e6bc422fbe8fbc99da13397a06eaf58c6b4986740"
+    }
+  ],
+  "moduleDownloadPhases": [
+    "connect"
+  ],
+  "runtimeBuild": {
+    "schema_version": 1,
+    "tier": "external-memory",
+    "browser_external_memory": true,
+    "source_commit": "93e6740f629ffc741b51283db1b25cdc9b019d79",
+    "source_dirty": false
+  },
+  "bundleSha256": "e447d4f6ec2a7d92ff346df48b2dd6cde4f37768eb54368258f09c2686f43fba",
+  "wasmSha256": "3f2b59c1959ec53c6e4cf83fd6c76f95e61fbf86e6125696f14c4c691f261019",
+  "wire": {
+    "phase": "connect",
+    "status": 200,
+    "method": "GET",
+    "asset": "assets/delta-facade-3f2b59c1959ec53c.wasm.br",
+    "bytes": 5199934,
+    "sha256": "0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e",
+    "encoding": "br"
+  },
+  "schema": [
+    {
+      "name": "id",
+      "type": "long",
+      "nullable": true
+    },
+    {
+      "name": "value",
+      "type": "string",
+      "nullable": true
+    }
+  ],
+  "observations": {
+    "connect": {
+      "readyMs": 1901.9286670000001
+    },
+    "selective": {
+      "sql": "SELECT id, value FROM orders WHERE id IN (57343, 65536) ORDER BY id",
+      "timing": {
+        "workerResultMs": 606,
+        "gridObservedMs": 898
+      },
+      "gridHeaders": [
+        {
+          "name": "id",
+          "type": "integer"
+        },
+        {
+          "name": "value",
+          "type": "string"
+        }
+      ],
+      "ipc": {
+        "sha256": "ac70ae8103d4d8369e2c2291dfca14cb429fb38d6d5d1ab10a781f89f64a045b",
+        "bytes": 1160,
+        "rows": 2,
+        "fields": [
+          {
+            "name": "id",
+            "type": "int64",
+            "nullable": true
+          },
+          {
+            "name": "value",
+            "type": "string_view",
+            "nullable": true
+          }
+        ],
+        "rejectedControls": [
+          "wrong_schema",
+          "wrong_value"
+        ]
+      },
+      "gridRowsMatched": 2,
+      "plan": "deltalake_core::delta_datafusion::table_provider::next::DeltaScan · snapshot v7"
+    },
+    "scan": {
+      "sql": "SELECT count(*) AS row_total, sum(id) AS id_sum, sum(length(value)) AS value_chars FROM orders",
+      "timing": {
+        "workerResultMs": 776,
+        "gridObservedMs": 868
+      },
+      "gridHeaders": [
+        {
+          "name": "row_total",
+          "type": "integer"
+        },
+        {
+          "name": "id_sum",
+          "type": "integer"
+        },
+        {
+          "name": "value_chars",
+          "type": "integer"
+        }
+      ],
+      "ipc": {
+        "sha256": "64a1b8550429cbea377b511004373b5af1e89c33cf29343ddaa006e5177adc2c",
+        "bytes": 968,
+        "rows": 1,
+        "fields": [
+          {
+            "name": "row_total",
+            "type": "int64",
+            "nullable": false
+          },
+          {
+            "name": "id_sum",
+            "type": "int64",
+            "nullable": true
+          },
+          {
+            "name": "value_chars",
+            "type": "int64",
+            "nullable": true
+          }
+        ],
+        "rejectedControls": [
+          "wrong_schema",
+          "wrong_value"
+        ]
+      },
+      "gridRowsMatched": 1,
+      "plan": "deltalake_core::delta_datafusion::table_provider::next::DeltaScan · snapshot v7"
+    },
+    "approved": {
+      "sql": "SELECT id, value FROM orders WHERE id IN (57343, 65536) ORDER BY id",
+      "timing": {
+        "workerResultMs": 4633,
+        "gridObservedMs": 4889
+      },
+      "gridHeaders": [
+        {
+          "name": "id",
+          "type": "integer"
+        },
+        {
+          "name": "value",
+          "type": "string"
+        }
+      ],
+      "ipc": {
+        "sha256": "ac70ae8103d4d8369e2c2291dfca14cb429fb38d6d5d1ab10a781f89f64a045b",
+        "bytes": 1160,
+        "rows": 2,
+        "fields": [
+          {
+            "name": "id",
+            "type": "int64",
+            "nullable": true
+          },
+          {
+            "name": "value",
+            "type": "string_view",
+            "nullable": true
+          }
+        ],
+        "rejectedControls": [
+          "wrong_schema",
+          "wrong_value"
+        ]
+      },
+      "gridRowsMatched": 2,
+      "plan": "deltalake_core::delta_datafusion::table_provider::next::DeltaScan · snapshot v7"
+    },
+    "denied": {
+      "publishedRows": 0,
+      "ipcMessages": 0,
+      "timing": {
+        "failedUiObservedMs": 4880
+      }
+    },
+    "recovery": {
+      "sql": "SELECT value FROM orders WHERE id = 65536",
+      "timing": {
+        "workerResultMs": 582,
+        "gridObservedMs": 895
+      },
+      "gridHeaders": [
+        {
+          "name": "value",
+          "type": "string"
+        }
+      ],
+      "ipc": {
+        "sha256": "2e1aa2a4e3d783088a6b6d4c3281fbe41624482d0c07cba66716a28717f4227f",
+        "bytes": 648,
+        "rows": 1,
+        "fields": [
+          {
+            "name": "value",
+            "type": "string_view",
+            "nullable": true
+          }
+        ],
+        "rejectedControls": [
+          "wrong_schema",
+          "wrong_value"
+        ]
+      },
+      "gridRowsMatched": 1,
+      "plan": "deltalake_core::delta_datafusion::table_provider::next::DeltaScan · snapshot v7"
+    },
+    "reconnect": {
+      "staleRows": 0
+    },
+    "before-connect": {
+      "readyMs": 1646.6014580000046
+    },
+    "before": {
+      "sql": "SELECT id, value FROM orders WHERE id IN (57343, 65536) ORDER BY id",
+      "timing": {
+        "workerResultMs": 511,
+        "gridObservedMs": 866
+      },
+      "gridHeaders": [
+        {
+          "name": "id",
+          "type": "integer"
+        },
+        {
+          "name": "value",
+          "type": "string"
+        }
+      ],
+      "ipc": {
+        "sha256": "7d0f612f1a354ebfb38f6c03ab5bdc8bf3bcde630ddc6a028fe3e873bb5e204d",
+        "bytes": 968,
+        "rows": 1,
+        "fields": [
+          {
+            "name": "id",
+            "type": "int64",
+            "nullable": true
+          },
+          {
+            "name": "value",
+            "type": "string_view",
+            "nullable": true
+          }
+        ],
+        "rejectedControls": [
+          "wrong_schema",
+          "wrong_value"
+        ]
+      },
+      "gridRowsMatched": 1,
+      "plan": "deltalake_core::delta_datafusion::table_provider::next::DeltaScan · snapshot v6"
+    }
+  },
+  "provider": "deltalake_core::delta_datafusion::table_provider::next::DeltaScan",
+  "snapshot": 7,
+  "deniedHistoryFailures": 1,
+  "deniedVisibleRows": 0,
+  "totals": {
+    "connect": {
+      "staticOrigin": {
+        "requests": 14,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 5445502
+      },
+      "broker": {
+        "requests": 6,
+        "requestBodyBytes": 83,
+        "responseBodyBytes": 53150
+      },
+      "minio": {
+        "requests": 6,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 54067
+      },
+      "dataRangeResponseBytes": 0,
+      "dataPaths": [],
+      "preFooterResponseBytes": 0,
+      "preFooterPaths": [],
+      "workerToPage": null
+    },
+    "selective": {
+      "staticOrigin": {
+        "requests": 6,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 48142
+      },
+      "broker": {
+        "requests": 32,
+        "requestBodyBytes": 339,
+        "responseBodyBytes": 1040652
+      },
+      "minio": {
+        "requests": 32,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 1040785
+      },
+      "dataRangeResponseBytes": 986718,
+      "dataPaths": [
+        "scale%part-00.parquet",
+        "scale%part-01.parquet",
+        "scale%part-02.parquet",
+        "scale%part-03.parquet",
+        "scale%part-04.parquet",
+        "scale%part-05.parquet",
+        "scale%part-06.parquet",
+        "scale%part-08.parquet"
+      ],
+      "preFooterResponseBytes": 963642,
+      "preFooterPaths": [
+        "scale%part-06.parquet",
+        "scale%part-08.parquet"
+      ],
+      "workerToPage": {
+        "resultMessages": 1,
+        "arrowBytes": 1160
+      }
+    },
+    "scan": {
+      "staticOrigin": {
+        "requests": 2,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 13426
+      },
+      "broker": {
+        "requests": 62,
+        "requestBodyBytes": 339,
+        "responseBodyBytes": 15495990
+      },
+      "minio": {
+        "requests": 62,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 15496123
+      },
+      "dataRangeResponseBytes": 15442056,
+      "dataPaths": [
+        "scale%part-00.parquet",
+        "scale%part-01.parquet",
+        "scale%part-02.parquet",
+        "scale%part-03.parquet",
+        "scale%part-04.parquet",
+        "scale%part-05.parquet",
+        "scale%part-06.parquet",
+        "scale%part-08.parquet"
+      ],
+      "preFooterResponseBytes": 15418980,
+      "preFooterPaths": [
+        "scale%part-00.parquet",
+        "scale%part-01.parquet",
+        "scale%part-02.parquet",
+        "scale%part-03.parquet",
+        "scale%part-04.parquet",
+        "scale%part-05.parquet",
+        "scale%part-06.parquet",
+        "scale%part-08.parquet"
+      ],
+      "workerToPage": {
+        "resultMessages": 1,
+        "arrowBytes": 968
+      }
+    },
+    "approved": {
+      "staticOrigin": {
+        "requests": 2,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 13426
+      },
+      "broker": {
+        "requests": 34,
+        "requestBodyBytes": 398,
+        "responseBodyBytes": 1041115
+      },
+      "minio": {
+        "requests": 32,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 1040785
+      },
+      "dataRangeResponseBytes": 986718,
+      "dataPaths": [
+        "scale%part-00.parquet",
+        "scale%part-01.parquet",
+        "scale%part-02.parquet",
+        "scale%part-03.parquet",
+        "scale%part-04.parquet",
+        "scale%part-05.parquet",
+        "scale%part-06.parquet",
+        "scale%part-08.parquet"
+      ],
+      "preFooterResponseBytes": 963642,
+      "preFooterPaths": [
+        "scale%part-06.parquet",
+        "scale%part-08.parquet"
+      ],
+      "workerToPage": {
+        "resultMessages": 1,
+        "arrowBytes": 1160
+      }
+    },
+    "denied": {
+      "staticOrigin": {
+        "requests": 2,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 13426
+      },
+      "broker": {
+        "requests": 10,
+        "requestBodyBytes": 174,
+        "responseBodyBytes": 53298
+      },
+      "minio": {
+        "requests": 8,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 54075
+      },
+      "dataRangeResponseBytes": 8,
+      "dataPaths": [
+        "scale%part-08.parquet"
+      ],
+      "preFooterResponseBytes": 0,
+      "preFooterPaths": [],
+      "workerToPage": {
+        "resultMessages": 0,
+        "arrowBytes": 0
+      }
+    },
+    "recovery": {
+      "staticOrigin": {
+        "requests": 2,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 13426
+      },
+      "broker": {
+        "requests": 31,
+        "requestBodyBytes": 339,
+        "responseBodyBytes": 558814
+      },
+      "minio": {
+        "requests": 31,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 558947
+      },
+      "dataRangeResponseBytes": 504880,
+      "dataPaths": [
+        "scale%part-00.parquet",
+        "scale%part-01.parquet",
+        "scale%part-02.parquet",
+        "scale%part-03.parquet",
+        "scale%part-04.parquet",
+        "scale%part-05.parquet",
+        "scale%part-06.parquet",
+        "scale%part-08.parquet"
+      ],
+      "preFooterResponseBytes": 481804,
+      "preFooterPaths": [
+        "scale%part-08.parquet"
+      ],
+      "workerToPage": {
+        "resultMessages": 1,
+        "arrowBytes": 648
+      }
+    },
+    "before-connect": {
+      "staticOrigin": {
+        "requests": 2,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 13426
+      },
+      "broker": {
+        "requests": 5,
+        "requestBodyBytes": 83,
+        "responseBodyBytes": 52860
+      },
+      "minio": {
+        "requests": 5,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 53777
+      },
+      "dataRangeResponseBytes": 0,
+      "dataPaths": [],
+      "preFooterResponseBytes": 0,
+      "preFooterPaths": [],
+      "workerToPage": null
+    },
+    "before": {
+      "staticOrigin": {
+        "requests": 2,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 13426
+      },
+      "broker": {
+        "requests": 27,
+        "requestBodyBytes": 307,
+        "responseBodyBytes": 555624
+      },
+      "minio": {
+        "requests": 27,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 555855
+      },
+      "dataRangeResponseBytes": 502078,
+      "dataPaths": [
+        "scale%part-00.parquet",
+        "scale%part-01.parquet",
+        "scale%part-02.parquet",
+        "scale%part-03.parquet",
+        "scale%part-04.parquet",
+        "scale%part-05.parquet",
+        "scale%part-06.parquet"
+      ],
+      "preFooterResponseBytes": 481838,
+      "preFooterPaths": [
+        "scale%part-06.parquet"
+      ],
+      "workerToPage": {
+        "resultMessages": 1,
+        "arrowBytes": 968
+      }
+    }
+  },
+  "operations": [
+    {
+      "phase": "connect",
+      "action": "plan",
+      "status": 200,
+      "requestId": "991d17fa-577b-4b3b-987e-70c504d9bfb4",
+      "generation": 1,
+      "scope": "table",
+      "path": null,
+      "snapshotVersion": 7,
+      "requestBytes": 59,
+      "bodyBytes": 439
+    },
+    {
+      "phase": "connect",
+      "action": "list",
+      "status": 200,
+      "requestId": "991d17fa-577b-4b3b-987e-70c504d9bfb4",
+      "generation": 1,
+      "scope": "table",
+      "listedCommits": [
+        6,
+        7
+      ],
+      "path": null,
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 961
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 986
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 24,
+      "bodyBytes": 591
+    },
+    {
+      "phase": "connect",
+      "action": "range",
+      "status": 206,
+      "requestId": "991d17fa-577b-4b3b-987e-70c504d9bfb4",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+          "status": 206,
+          "bodyBytes": 32800
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 32800,
+      "start": 0,
+      "end": 32800
+    },
+    {
+      "phase": "connect",
+      "action": "range",
+      "status": 206,
+      "requestId": "991d17fa-577b-4b3b-987e-70c504d9bfb4",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000006.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000006.json",
+          "status": 206,
+          "bodyBytes": 104
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 104,
+      "start": 0,
+      "end": 104
+    },
+    {
+      "phase": "connect",
+      "action": "range",
+      "status": 206,
+      "requestId": "991d17fa-577b-4b3b-987e-70c504d9bfb4",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000007.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000007.json",
+          "status": 206,
+          "bodyBytes": 290
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 290,
+      "start": 0,
+      "end": 290
+    },
+    {
+      "phase": "connect",
+      "action": "range",
+      "status": 206,
+      "requestId": "991d17fa-577b-4b3b-987e-70c504d9bfb4",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+          "status": 206,
+          "bodyBytes": 18926
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 18926,
+      "start": 0,
+      "end": 18926
+    },
+    {
+      "phase": "selective",
+      "action": "plan",
+      "status": 200,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": null,
+      "snapshotVersion": 7,
+      "requestBytes": 59,
+      "bodyBytes": 439
+    },
+    {
+      "phase": "selective",
+      "action": "list",
+      "status": 200,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "listedCommits": [
+        6,
+        7
+      ],
+      "path": null,
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 961
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 986
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 24,
+      "bodyBytes": 591
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+          "status": 206,
+          "bodyBytes": 32800
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 32800,
+      "start": 0,
+      "end": 32800
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000006.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000006.json",
+          "status": 206,
+          "bodyBytes": 104
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 104,
+      "start": 0,
+      "end": 104
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000007.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000007.json",
+          "status": 206,
+          "bodyBytes": 290
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 290,
+      "start": 0,
+      "end": 290
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+          "status": 206,
+          "bodyBytes": 18926
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 18926,
+      "start": 0,
+      "end": 18926
+    },
+    {
+      "phase": "selective",
+      "action": "head",
+      "status": 200,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930156,
+      "end": 1930164
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 2828
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2828,
+      "start": 1927328,
+      "end": 1930156
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 481804
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481804,
+      "start": 4,
+      "end": 481808
+    },
+    {
+      "phase": "selective",
+      "action": "head",
+      "status": 200,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930400,
+      "end": 1930408
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 2950
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2950,
+      "start": 1927450,
+      "end": 1930400
+    },
+    {
+      "phase": "selective",
+      "action": "head",
+      "status": 200,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930136,
+      "end": 1930144
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 2818
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2818,
+      "start": 1927318,
+      "end": 1930136
+    },
+    {
+      "phase": "selective",
+      "action": "head",
+      "status": 200,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930348,
+      "end": 1930356
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 2924
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2924,
+      "start": 1927424,
+      "end": 1930348
+    },
+    {
+      "phase": "selective",
+      "action": "head",
+      "status": 200,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930192,
+      "end": 1930200
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 2846
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2846,
+      "start": 1927346,
+      "end": 1930192
+    },
+    {
+      "phase": "selective",
+      "action": "head",
+      "status": 200,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930188,
+      "end": 1930196
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 2844
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2844,
+      "start": 1927344,
+      "end": 1930188
+    },
+    {
+      "phase": "selective",
+      "action": "head",
+      "status": 200,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930352,
+      "end": 1930360
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 2926
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2926,
+      "start": 1927426,
+      "end": 1930352
+    },
+    {
+      "phase": "selective",
+      "action": "head",
+      "status": 200,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930252,
+      "end": 1930260
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 2876
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2876,
+      "start": 1927376,
+      "end": 1930252
+    },
+    {
+      "phase": "selective",
+      "action": "range",
+      "status": 206,
+      "requestId": "210a35d5-71a8-4426-a34d-a650e1c533e5",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 481838
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481838,
+      "start": 1445538,
+      "end": 1927376
+    },
+    {
+      "phase": "scan",
+      "action": "plan",
+      "status": 200,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": null,
+      "snapshotVersion": 7,
+      "requestBytes": 59,
+      "bodyBytes": 439
+    },
+    {
+      "phase": "scan",
+      "action": "list",
+      "status": 200,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "listedCommits": [
+        6,
+        7
+      ],
+      "path": null,
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 961
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 986
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 24,
+      "bodyBytes": 591
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+          "status": 206,
+          "bodyBytes": 32800
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 32800,
+      "start": 0,
+      "end": 32800
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000006.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000006.json",
+          "status": 206,
+          "bodyBytes": 104
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 104,
+      "start": 0,
+      "end": 104
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000007.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000007.json",
+          "status": 206,
+          "bodyBytes": 290
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 290,
+      "start": 0,
+      "end": 290
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+          "status": 206,
+          "bodyBytes": 18926
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 18926,
+      "start": 0,
+      "end": 18926
+    },
+    {
+      "phase": "scan",
+      "action": "head",
+      "status": 200,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930156,
+      "end": 1930164
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 2828
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2828,
+      "start": 1927328,
+      "end": 1930156
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 481804
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481804,
+      "start": 4,
+      "end": 481808
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 481888
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481888,
+      "start": 481808,
+      "end": 963696
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 481814
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481814,
+      "start": 963696,
+      "end": 1445510
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 481818
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481818,
+      "start": 1445510,
+      "end": 1927328
+    },
+    {
+      "phase": "scan",
+      "action": "head",
+      "status": 200,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930400,
+      "end": 1930408
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 2950
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2950,
+      "start": 1927450,
+      "end": 1930400
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 481842
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481842,
+      "start": 4,
+      "end": 481846
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 481866
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481866,
+      "start": 481846,
+      "end": 963712
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 481846
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481846,
+      "start": 963712,
+      "end": 1445558
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 481892
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481892,
+      "start": 1445558,
+      "end": 1927450
+    },
+    {
+      "phase": "scan",
+      "action": "head",
+      "status": 200,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930136,
+      "end": 1930144
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 2818
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2818,
+      "start": 1927318,
+      "end": 1930136
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 481792
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481792,
+      "start": 4,
+      "end": 481796
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 481848
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481848,
+      "start": 481796,
+      "end": 963644
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 481810
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481810,
+      "start": 963644,
+      "end": 1445454
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 481864
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481864,
+      "start": 1445454,
+      "end": 1927318
+    },
+    {
+      "phase": "scan",
+      "action": "head",
+      "status": 200,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930348,
+      "end": 1930356
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 2924
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2924,
+      "start": 1927424,
+      "end": 1930348
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 481850
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481850,
+      "start": 4,
+      "end": 481854
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 481900
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481900,
+      "start": 481854,
+      "end": 963754
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 481828
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481828,
+      "start": 963754,
+      "end": 1445582
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 481842
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481842,
+      "start": 1445582,
+      "end": 1927424
+    },
+    {
+      "phase": "scan",
+      "action": "head",
+      "status": 200,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930192,
+      "end": 1930200
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 2846
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2846,
+      "start": 1927346,
+      "end": 1930192
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 481820
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481820,
+      "start": 4,
+      "end": 481824
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 481842
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481842,
+      "start": 481824,
+      "end": 963666
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 481838
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481838,
+      "start": 963666,
+      "end": 1445504
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 481842
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481842,
+      "start": 1445504,
+      "end": 1927346
+    },
+    {
+      "phase": "scan",
+      "action": "head",
+      "status": 200,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930188,
+      "end": 1930196
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 2844
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2844,
+      "start": 1927344,
+      "end": 1930188
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 481818
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481818,
+      "start": 4,
+      "end": 481822
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 481840
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481840,
+      "start": 481822,
+      "end": 963662
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 481850
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481850,
+      "start": 963662,
+      "end": 1445512
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 481832
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481832,
+      "start": 1445512,
+      "end": 1927344
+    },
+    {
+      "phase": "scan",
+      "action": "head",
+      "status": 200,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930352,
+      "end": 1930360
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 2926
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2926,
+      "start": 1927426,
+      "end": 1930352
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 481886
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481886,
+      "start": 4,
+      "end": 481890
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 481874
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481874,
+      "start": 481890,
+      "end": 963764
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 481846
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481846,
+      "start": 963764,
+      "end": 1445610
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 481816
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481816,
+      "start": 1445610,
+      "end": 1927426
+    },
+    {
+      "phase": "scan",
+      "action": "head",
+      "status": 200,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930252,
+      "end": 1930260
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 2876
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2876,
+      "start": 1927376,
+      "end": 1930252
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 481834
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481834,
+      "start": 4,
+      "end": 481838
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 481830
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481830,
+      "start": 481838,
+      "end": 963668
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 481870
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481870,
+      "start": 963668,
+      "end": 1445538
+    },
+    {
+      "phase": "scan",
+      "action": "range",
+      "status": 206,
+      "requestId": "5b3fc438-1170-4fe8-8eca-74aa77f14273",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 481838
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481838,
+      "start": 1445538,
+      "end": 1927376
+    },
+    {
+      "phase": "approved",
+      "action": "plan",
+      "status": 200,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 1,
+      "scope": "table",
+      "path": null,
+      "snapshotVersion": 7,
+      "requestBytes": 59,
+      "bodyBytes": 439
+    },
+    {
+      "phase": "approved",
+      "action": "list",
+      "status": 200,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 1,
+      "scope": "table",
+      "listedCommits": [
+        6,
+        7
+      ],
+      "path": null,
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 961
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 986
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 24,
+      "bodyBytes": 591
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+          "status": 206,
+          "bodyBytes": 32800
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 32800,
+      "start": 0,
+      "end": 32800
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000006.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000006.json",
+          "status": 206,
+          "bodyBytes": 104
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 104,
+      "start": 0,
+      "end": 104
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000007.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000007.json",
+          "status": 206,
+          "bodyBytes": 290
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 290,
+      "start": 0,
+      "end": 290
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+          "status": 206,
+          "bodyBytes": 18926
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 18926,
+      "start": 0,
+      "end": 18926
+    },
+    {
+      "phase": "approved",
+      "action": "head",
+      "status": 200,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930156,
+      "end": 1930164
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 403,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "code": "grant_expired",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 24,
+      "start": 1927328,
+      "end": 1930156
+    },
+    {
+      "phase": "approved",
+      "action": "plan",
+      "status": 200,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": null,
+      "snapshotVersion": 7,
+      "requestBytes": 59,
+      "bodyBytes": 439
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 2828
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2828,
+      "start": 1927328,
+      "end": 1930156
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 481804
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481804,
+      "start": 4,
+      "end": 481808
+    },
+    {
+      "phase": "approved",
+      "action": "head",
+      "status": 200,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930400,
+      "end": 1930408
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 2950
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2950,
+      "start": 1927450,
+      "end": 1930400
+    },
+    {
+      "phase": "approved",
+      "action": "head",
+      "status": 200,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930136,
+      "end": 1930144
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 2818
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2818,
+      "start": 1927318,
+      "end": 1930136
+    },
+    {
+      "phase": "approved",
+      "action": "head",
+      "status": 200,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930348,
+      "end": 1930356
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 2924
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2924,
+      "start": 1927424,
+      "end": 1930348
+    },
+    {
+      "phase": "approved",
+      "action": "head",
+      "status": 200,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930192,
+      "end": 1930200
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 2846
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2846,
+      "start": 1927346,
+      "end": 1930192
+    },
+    {
+      "phase": "approved",
+      "action": "head",
+      "status": 200,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930188,
+      "end": 1930196
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 2844
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2844,
+      "start": 1927344,
+      "end": 1930188
+    },
+    {
+      "phase": "approved",
+      "action": "head",
+      "status": 200,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930352,
+      "end": 1930360
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 2926
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2926,
+      "start": 1927426,
+      "end": 1930352
+    },
+    {
+      "phase": "approved",
+      "action": "head",
+      "status": 200,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930252,
+      "end": 1930260
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 2876
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2876,
+      "start": 1927376,
+      "end": 1930252
+    },
+    {
+      "phase": "approved",
+      "action": "range",
+      "status": 206,
+      "requestId": "631b294b-b0e3-4804-8073-ad83797f1234",
+      "generation": 2,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 481838
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481838,
+      "start": 1445538,
+      "end": 1927376
+    },
+    {
+      "phase": "denied",
+      "action": "plan",
+      "status": 200,
+      "requestId": "9734255a-b9a5-4bee-baf9-0c035540be77",
+      "generation": 1,
+      "scope": "table",
+      "path": null,
+      "snapshotVersion": 7,
+      "requestBytes": 59,
+      "bodyBytes": 439
+    },
+    {
+      "phase": "denied",
+      "action": "list",
+      "status": 200,
+      "requestId": "9734255a-b9a5-4bee-baf9-0c035540be77",
+      "generation": 1,
+      "scope": "table",
+      "listedCommits": [
+        6,
+        7
+      ],
+      "path": null,
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 961
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 986
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 24,
+      "bodyBytes": 591
+    },
+    {
+      "phase": "denied",
+      "action": "range",
+      "status": 206,
+      "requestId": "9734255a-b9a5-4bee-baf9-0c035540be77",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+          "status": 206,
+          "bodyBytes": 32800
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 32800,
+      "start": 0,
+      "end": 32800
+    },
+    {
+      "phase": "denied",
+      "action": "range",
+      "status": 206,
+      "requestId": "9734255a-b9a5-4bee-baf9-0c035540be77",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000006.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000006.json",
+          "status": 206,
+          "bodyBytes": 104
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 104,
+      "start": 0,
+      "end": 104
+    },
+    {
+      "phase": "denied",
+      "action": "range",
+      "status": 206,
+      "requestId": "9734255a-b9a5-4bee-baf9-0c035540be77",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000007.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000007.json",
+          "status": 206,
+          "bodyBytes": 290
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 290,
+      "start": 0,
+      "end": 290
+    },
+    {
+      "phase": "denied",
+      "action": "range",
+      "status": 206,
+      "requestId": "9734255a-b9a5-4bee-baf9-0c035540be77",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+          "status": 206,
+          "bodyBytes": 18926
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 18926,
+      "start": 0,
+      "end": 18926
+    },
+    {
+      "phase": "denied",
+      "action": "head",
+      "status": 200,
+      "requestId": "9734255a-b9a5-4bee-baf9-0c035540be77",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "denied",
+      "action": "range",
+      "status": 206,
+      "requestId": "9734255a-b9a5-4bee-baf9-0c035540be77",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930156,
+      "end": 1930164
+    },
+    {
+      "phase": "denied",
+      "action": "range",
+      "status": 403,
+      "requestId": "9734255a-b9a5-4bee-baf9-0c035540be77",
+      "code": "grant_expired",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 24,
+      "start": 1927328,
+      "end": 1930156
+    },
+    {
+      "phase": "denied",
+      "action": "plan",
+      "status": 403,
+      "requestId": "9734255a-b9a5-4bee-baf9-0c035540be77",
+      "generation": 2,
+      "scope": "table",
+      "path": null,
+      "snapshotVersion": 7,
+      "requestBytes": 59,
+      "bodyBytes": 18
+    },
+    {
+      "phase": "recovery",
+      "action": "plan",
+      "status": 200,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": null,
+      "snapshotVersion": 7,
+      "requestBytes": 59,
+      "bodyBytes": 439
+    },
+    {
+      "phase": "recovery",
+      "action": "list",
+      "status": 200,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "listedCommits": [
+        6,
+        7
+      ],
+      "path": null,
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 961
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 986
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 24,
+      "bodyBytes": 591
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+          "status": 206,
+          "bodyBytes": 32800
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 32800,
+      "start": 0,
+      "end": 32800
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000006.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000006.json",
+          "status": 206,
+          "bodyBytes": 104
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 104,
+      "start": 0,
+      "end": 104
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000007.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000007.json",
+          "status": 206,
+          "bodyBytes": 290
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 290,
+      "start": 0,
+      "end": 290
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+          "status": 206,
+          "bodyBytes": 18926
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 18926,
+      "start": 0,
+      "end": 18926
+    },
+    {
+      "phase": "recovery",
+      "action": "head",
+      "status": 200,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930156,
+      "end": 1930164
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 2828
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2828,
+      "start": 1927328,
+      "end": 1930156
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-08.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-08.parquet",
+          "status": 206,
+          "bodyBytes": 481804
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 481804,
+      "start": 4,
+      "end": 481808
+    },
+    {
+      "phase": "recovery",
+      "action": "head",
+      "status": 200,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930400,
+      "end": 1930408
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 2950
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2950,
+      "start": 1927450,
+      "end": 1930400
+    },
+    {
+      "phase": "recovery",
+      "action": "head",
+      "status": 200,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930136,
+      "end": 1930144
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 2818
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2818,
+      "start": 1927318,
+      "end": 1930136
+    },
+    {
+      "phase": "recovery",
+      "action": "head",
+      "status": 200,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930348,
+      "end": 1930356
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 2924
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2924,
+      "start": 1927424,
+      "end": 1930348
+    },
+    {
+      "phase": "recovery",
+      "action": "head",
+      "status": 200,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930192,
+      "end": 1930200
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 2846
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2846,
+      "start": 1927346,
+      "end": 1930192
+    },
+    {
+      "phase": "recovery",
+      "action": "head",
+      "status": 200,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930188,
+      "end": 1930196
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 2844
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2844,
+      "start": 1927344,
+      "end": 1930188
+    },
+    {
+      "phase": "recovery",
+      "action": "head",
+      "status": 200,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930352,
+      "end": 1930360
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 2926
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2926,
+      "start": 1927426,
+      "end": 1930352
+    },
+    {
+      "phase": "recovery",
+      "action": "head",
+      "status": 200,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930252,
+      "end": 1930260
+    },
+    {
+      "phase": "recovery",
+      "action": "range",
+      "status": 206,
+      "requestId": "ace672e7-0dd3-4ab6-83c0-cd728daa34a6",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 2876
+        }
+      ],
+      "snapshotVersion": 7,
+      "requestBytes": 0,
+      "bodyBytes": 2876,
+      "start": 1927376,
+      "end": 1930252
+    },
+    {
+      "phase": "before-connect",
+      "action": "plan",
+      "status": 200,
+      "requestId": "f2ce6216-1eff-4f92-83cb-b4f6c32cf4a0",
+      "generation": 1,
+      "scope": "table",
+      "path": null,
+      "snapshotVersion": 6,
+      "requestBytes": 59,
+      "bodyBytes": 439
+    },
+    {
+      "phase": "before-connect",
+      "action": "list",
+      "status": 200,
+      "requestId": "f2ce6216-1eff-4f92-83cb-b4f6c32cf4a0",
+      "generation": 1,
+      "scope": "table",
+      "listedCommits": [
+        6,
+        7
+      ],
+      "path": null,
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 961
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 986
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 24,
+      "bodyBytes": 591
+    },
+    {
+      "phase": "before-connect",
+      "action": "range",
+      "status": 206,
+      "requestId": "f2ce6216-1eff-4f92-83cb-b4f6c32cf4a0",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+          "status": 206,
+          "bodyBytes": 32800
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 32800,
+      "start": 0,
+      "end": 32800
+    },
+    {
+      "phase": "before-connect",
+      "action": "range",
+      "status": 206,
+      "requestId": "f2ce6216-1eff-4f92-83cb-b4f6c32cf4a0",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000006.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000006.json",
+          "status": 206,
+          "bodyBytes": 104
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 104,
+      "start": 0,
+      "end": 104
+    },
+    {
+      "phase": "before-connect",
+      "action": "range",
+      "status": 206,
+      "requestId": "f2ce6216-1eff-4f92-83cb-b4f6c32cf4a0",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+          "status": 206,
+          "bodyBytes": 18926
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 18926,
+      "start": 0,
+      "end": 18926
+    },
+    {
+      "phase": "before",
+      "action": "plan",
+      "status": 200,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": null,
+      "snapshotVersion": 6,
+      "requestBytes": 59,
+      "bodyBytes": 439
+    },
+    {
+      "phase": "before",
+      "action": "list",
+      "status": 200,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "listedCommits": [
+        6,
+        7
+      ],
+      "path": null,
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 961
+        },
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project",
+          "status": 200,
+          "bodyBytes": 986
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 24,
+      "bodyBytes": 591
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet",
+          "status": 206,
+          "bodyBytes": 32800
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 32800,
+      "start": 0,
+      "end": 32800
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/00000000000000000006.json",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/00000000000000000006.json",
+          "status": 206,
+          "bodyBytes": 104
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 104,
+      "start": 0,
+      "end": 104
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet",
+          "status": 206,
+          "bodyBytes": 18926
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 18926,
+      "start": 0,
+      "end": 18926
+    },
+    {
+      "phase": "before",
+      "action": "head",
+      "status": 200,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930400,
+      "end": 1930408
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-00.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-00.parquet",
+          "status": 206,
+          "bodyBytes": 2950
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 2950,
+      "start": 1927450,
+      "end": 1930400
+    },
+    {
+      "phase": "before",
+      "action": "head",
+      "status": 200,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930136,
+      "end": 1930144
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-01.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-01.parquet",
+          "status": 206,
+          "bodyBytes": 2818
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 2818,
+      "start": 1927318,
+      "end": 1930136
+    },
+    {
+      "phase": "before",
+      "action": "head",
+      "status": 200,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930348,
+      "end": 1930356
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-02.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-02.parquet",
+          "status": 206,
+          "bodyBytes": 2924
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 2924,
+      "start": 1927424,
+      "end": 1930348
+    },
+    {
+      "phase": "before",
+      "action": "head",
+      "status": 200,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930192,
+      "end": 1930200
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-03.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-03.parquet",
+          "status": 206,
+          "bodyBytes": 2846
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 2846,
+      "start": 1927346,
+      "end": 1930192
+    },
+    {
+      "phase": "before",
+      "action": "head",
+      "status": 200,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930188,
+      "end": 1930196
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-04.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-04.parquet",
+          "status": 206,
+          "bodyBytes": 2844
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 2844,
+      "start": 1927344,
+      "end": 1930188
+    },
+    {
+      "phase": "before",
+      "action": "head",
+      "status": 200,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930352,
+      "end": 1930360
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-05.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-05.parquet",
+          "status": 206,
+          "bodyBytes": 2926
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 2926,
+      "start": 1927426,
+      "end": 1930352
+    },
+    {
+      "phase": "before",
+      "action": "head",
+      "status": 200,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "HEAD",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 200,
+          "bodyBytes": 0
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 32,
+      "bodyBytes": 98
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 8
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 8,
+      "start": 1930252,
+      "end": 1930260
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 2876
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 2876,
+      "start": 1927376,
+      "end": 1930252
+    },
+    {
+      "phase": "before",
+      "action": "range",
+      "status": 206,
+      "requestId": "d457b26d-607d-4c3c-99d6-d80c41db706e",
+      "generation": 1,
+      "scope": "table",
+      "path": "scale%part-06.parquet",
+      "storageRequests": [
+        {
+          "method": "GET",
+          "encodedPath": "/axon-private-project/orders/scale%25part-06.parquet",
+          "status": 206,
+          "bodyBytes": 481838
+        }
+      ],
+      "snapshotVersion": 6,
+      "requestBytes": 0,
+      "bodyBytes": 481838,
+      "start": 1445538,
+      "end": 1927376
+    }
+  ],
+  "resources": [
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "connect",
+      "bytes": 893,
+      "sha256": "296a5157fe6a193986f1d1a777bb73c665d89037997d9eb5c373ad082cab7a37"
+    },
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/editor-Ctv1b2bV.css",
+      "bytes": 12544,
+      "sha256": "6e792f9cff439f711370af0f194c4cd5869986060aaaefddc51de3c893a01b75",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/editor-DmElcjX7.js",
+      "bytes": 179853,
+      "sha256": "43f55dea57125d33aea29b51505e92cff23fdea1f92444e1f77b3f8049a8b884",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "connect",
+      "status": 404,
+      "method": "GET",
+      "asset": "_vercel/insights/script.js",
+      "bytes": 78,
+      "sha256": "52daebe7e70a0c53175e974f79b84291d9e4f0b407d1955950c170bfa10cf282"
+    },
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/ConnectPage-CZV_RdUJ.js",
+      "bytes": 1964,
+      "sha256": "f8aaf79b010a8a73d4bf37ed43735e7655fb742244f991092b29a8c578ae7538",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/icons-C-_PS5Lv.js",
+      "bytes": 1082,
+      "sha256": "33a74058710a48586b2b51c90e00485eca297db03404f314e78a3a25139f5bd1",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/server-fallback-DA0KEuIv.js",
+      "bytes": 112,
+      "sha256": "7870945138666b303102c8ed6d569a79fd8bae98d4e73a99a7d03d6133c3c2d9"
+    },
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/execution-ownership-ByAoRqL3.js",
+      "bytes": 6007,
+      "sha256": "8a9bf5054b64857dde31497bd4e8ab708669cd8c919ad52a947f3624dab6893e",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/ConnectModal-CHbfEmso.js",
+      "bytes": 10363,
+      "sha256": "755878dd4e0028749092c32c229b35e0f7348188750a36bb3bd3b66e89d9449e",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/brokered-delta-worker-DorRyjQM.js",
+      "bytes": 5945,
+      "sha256": "73caced976bdbb1823cd933ab749f3f3a7a77e7d771eea3a3ed0905fd2b1539f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/delta-facade-7e31a4608d7b8f93.js",
+      "bytes": 7481,
+      "sha256": "95181c94283c19110016d9fe1c806e46577a6f39df5c31c09471f7e455828e3f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/delta-facade-3f2b59c1959ec53c.wasm.br",
+      "bytes": 5199934,
+      "sha256": "0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e",
+      "encoding": "br"
+    },
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/local-delta-session-waajYH07.js",
+      "bytes": 130,
+      "sha256": "3b345c00ceb8f430f4d9c5f9e1244e554fde303596bd6d558effdc05861a9ce0"
+    },
+    {
+      "phase": "connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/App-zPdRgG1z.js",
+      "bytes": 19116,
+      "sha256": "fed95f74dc398df37102128db29df2e685a3cd1562cd3003a1d705644f3c792d",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "selective",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/axon_web_wasm-DSmkj1Bs.js",
+      "bytes": 5812,
+      "sha256": "2b29899a68367283a04a26783a761d03220cff983eeb82e712ff563d621e2d72",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "selective",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/query-Kda5TGFa.js",
+      "bytes": 15086,
+      "sha256": "366ec8206d65d40fd3439cf32815163c963ce20776ad3e2e9c9ee48a89c5a93c",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "selective",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/local-delta-Dt5wxpyL.js",
+      "bytes": 5725,
+      "sha256": "ec01a39fe6efaed554daf0907141aff539aa7e6824dd4c938d6d54d0fb767026",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "selective",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/brokered-delta-worker-DorRyjQM.js",
+      "bytes": 5945,
+      "sha256": "73caced976bdbb1823cd933ab749f3f3a7a77e7d771eea3a3ed0905fd2b1539f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "selective",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/brokered-query-DKf15CgE.js",
+      "bytes": 8093,
+      "sha256": "641a4f40617c4be4bed9d2cea733e2edaa390958ee52731a553dfc6f1fb53703",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "selective",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/delta-facade-7e31a4608d7b8f93.js",
+      "bytes": 7481,
+      "sha256": "95181c94283c19110016d9fe1c806e46577a6f39df5c31c09471f7e455828e3f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "scan",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/brokered-delta-worker-DorRyjQM.js",
+      "bytes": 5945,
+      "sha256": "73caced976bdbb1823cd933ab749f3f3a7a77e7d771eea3a3ed0905fd2b1539f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "scan",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/delta-facade-7e31a4608d7b8f93.js",
+      "bytes": 7481,
+      "sha256": "95181c94283c19110016d9fe1c806e46577a6f39df5c31c09471f7e455828e3f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "approved",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/brokered-delta-worker-DorRyjQM.js",
+      "bytes": 5945,
+      "sha256": "73caced976bdbb1823cd933ab749f3f3a7a77e7d771eea3a3ed0905fd2b1539f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "approved",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/delta-facade-7e31a4608d7b8f93.js",
+      "bytes": 7481,
+      "sha256": "95181c94283c19110016d9fe1c806e46577a6f39df5c31c09471f7e455828e3f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "denied",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/brokered-delta-worker-DorRyjQM.js",
+      "bytes": 5945,
+      "sha256": "73caced976bdbb1823cd933ab749f3f3a7a77e7d771eea3a3ed0905fd2b1539f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "denied",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/delta-facade-7e31a4608d7b8f93.js",
+      "bytes": 7481,
+      "sha256": "95181c94283c19110016d9fe1c806e46577a6f39df5c31c09471f7e455828e3f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "recovery",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/brokered-delta-worker-DorRyjQM.js",
+      "bytes": 5945,
+      "sha256": "73caced976bdbb1823cd933ab749f3f3a7a77e7d771eea3a3ed0905fd2b1539f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "recovery",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/delta-facade-7e31a4608d7b8f93.js",
+      "bytes": 7481,
+      "sha256": "95181c94283c19110016d9fe1c806e46577a6f39df5c31c09471f7e455828e3f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "before-connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/brokered-delta-worker-DorRyjQM.js",
+      "bytes": 5945,
+      "sha256": "73caced976bdbb1823cd933ab749f3f3a7a77e7d771eea3a3ed0905fd2b1539f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "before-connect",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/delta-facade-7e31a4608d7b8f93.js",
+      "bytes": 7481,
+      "sha256": "95181c94283c19110016d9fe1c806e46577a6f39df5c31c09471f7e455828e3f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "before",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/brokered-delta-worker-DorRyjQM.js",
+      "bytes": 5945,
+      "sha256": "73caced976bdbb1823cd933ab749f3f3a7a77e7d771eea3a3ed0905fd2b1539f",
+      "encoding": "gzip"
+    },
+    {
+      "phase": "before",
+      "status": 200,
+      "method": "GET",
+      "asset": "assets/delta-facade-7e31a4608d7b8f93.js",
+      "bytes": 7481,
+      "sha256": "95181c94283c19110016d9fe1c806e46577a6f39df5c31c09471f7e455828e3f",
+      "encoding": "gzip"
+    }
+  ]
+}
