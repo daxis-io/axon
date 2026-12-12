@@ -191,13 +191,14 @@ is tracked in [run 48908601891](https://github.com/daxis-io/axon/actions/runs/48
   esbuild checks the syntax it supports without resolving the WASM module or
   evaluating the Worker. The front-door ESM has no source-phase import and
   uses `node --input-type=module --check`.
-- **Source paths and hosted bindings.** The pinned Git tree contains every
-  `INPUTS.sha256` path: `rust-toolchain.toml`, `.github/shipping-fork-pins.toml`,
-  `dist-exec/{Cargo.lock,Cargo.toml,.cargo/config.toml}`, and under
-  `dist-exec/crates/`, `scan-leaf-worker/{package.json,package-lock.json,wrangler.hosted.toml}`
-  and `front-door/worker/wrangler.hosted.toml`. It also contains the benchmark
-  and scan manifests, `dist-exec/vendor/delta_kernel/Cargo.toml`, and the
-  front door's `worker/src/index.js`. The scan
+- **Source paths and hosted bindings.** Shared source hashes cover the
+  selected Cargo manifest and lockfile, the root and dist-exec Cargo config
+  files when present, `rust-toolchain.toml` and the shipping fork pins.
+  Worker inputs also cover the scan npm manifest and lockfile and both hosted
+  Wrangler templates. Guarded native inputs also cover the three package
+  manifests, both Dockerfiles, and the coordinator's pricing and spend-guard
+  configuration. The whole dist-exec Git tree identifies the remaining build
+  inputs, including the vendored Delta Kernel source. The scan
   template (lines 11–37) points to `build/index.js` with `TABLES`, `OUTPUT`,
   and `STOP_STATUS → axon-front-door/StopStatus`. The front-door template
   (lines 28–31, 59–62) points to `src/index.js` and owns `CONTROL`.
