@@ -112,12 +112,13 @@ jobs:
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           test -z "$(git status --porcelain --untracked-files=no)"
           sha256sum -c "$RUNNER_TEMP/payload/INPUTS.sha256"
+          source_tree=$(git rev-parse "HEAD^{tree}")
+          dist_exec_tree=$(git rev-parse HEAD:dist-exec)
           cd "$RUNNER_TEMP/payload"
           {
             printf 'source_sha=%s\ntracked_tree=clean\nmain_at_dispatch=%s\nworkflow_sha=%s\n' \
               "$SOURCE_SHA" "$GITHUB_SHA" "$GITHUB_WORKFLOW_SHA"
-            printf 'source_tree=%s\ndist_exec_tree=%s\n' \
-              "$(git rev-parse "HEAD^{tree}")" "$(git rev-parse HEAD:dist-exec)"
+            printf 'source_tree=%s\ndist_exec_tree=%s\n' "$source_tree" "$dist_exec_tree"
             printf 'run_id=%s\nrun_attempt=%s\njob=%s\nrunner=%s %s\nimage=%s %s\ncontainer=%s\n' \
               "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GITHUB_JOB" "$RUNNER_OS" "$RUNNER_ARCH" \
               "${ImageOS:-see run log}" "${ImageVersion:-see run log}" "${BUILD_CONTAINER:-none}"
