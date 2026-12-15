@@ -9,7 +9,7 @@ import {
   verifyFullScanCoverage,
 } from "../../../../apps/axon-web/tests/private-delta/scale-costs.mjs";
 import { verifyRenewal } from "../../../../apps/axon-web/tests/private-delta/staging-evidence.mjs";
-import { cpuProbeModule } from "../../../../apps/axon-web/tests/private-delta/cpu-cancellation.mjs";
+import { checkCpu } from "./cpu-evidence.mjs";
 
 const read = (name) => readFileSync(new URL(name, import.meta.url));
 const json = (name) => JSON.parse(read(name + ".json"));
@@ -53,6 +53,11 @@ assert(
 );
 const privacy = json("privacy");
 assert.equal(privacy.stack, v.stack.name);
+const inventory = v.privacy.inventory;
+assert.equal(inventory.objects, fixture.manifest.length);
+assert.equal(inventory.pinnedFixture, v.health.inventorySha256);
+assert.equal(inventory.liveBucket, inventory.pinnedFixture);
+assert.equal(inventory.brokerConfig, inventory.pinnedFixture);
 for (const key of [
   "?list-type=2&prefix=orders%2F",
   "?list-type=2&prefix=orders%2F_delta_log%2F",
@@ -133,96 +138,6 @@ function checkEvidence(r, phase) {
   const { minio, ...counts } = cost;
   delete counts.staticOrigin;
   return { ...counts, s3: minio };
-}
-
-function checkCpu(r) {
-  assert.equal(r.probeSha256, sha(cpuProbeModule(r.identity.workerPath)));
-  assert.equal(r.probes, 3);
-  assert.equal(
-    r.mode,
-    r.kind === "negative" ? "without-worker-termination" : "normal",
-  );
-  const { control, cancel, recovery } = r.attempts;
-  const witness = (a) =>
-    a.probe.find((p) => p.kind === "cpu" && p.count === 24);
-  assert.equal(control.payloadSql, cancel.payloadSql);
-  assert.equal(
-    sha(Buffer.from(r.arrow.control, "base64")),
-    "db5ea17d2881475bf44735c211f2cbdbd1f34e28814469ecb5bd4c71fdb8cd42",
-  );
-  assert.deepEqual(r.workload.expected, [["1200000", "3551154600000"]]);
-  assert.match(control.payloadSql, /length\(uuid\(\)\).*id = 65536/s);
-  assert.equal(control.probe.find((p) => p.kind === "return").count, 293);
-  assert.deepEqual(witness(control).frames, witness(cancel).frames);
-  assert(witness(cancel).frames.length > 2);
-  for (const phase of ["control", "cancel", "recovery"]) {
-    const a = r.attempts[phase];
-    const cost = checkEvidence(r, phase);
-    assert(cost.preFooterPaths.includes("scale%part-08.parquet"));
-    assert.deepEqual(
-      a.terminal.map((t) => t.state),
-      [phase === "cancel" ? "cancelled" : "completed"],
-    );
-    assert.deepEqual(a.workerErrors, []);
-    assert.deepEqual(a.invariantViolations, []);
-    assert.equal(a.terminations.length, 1);
-    assert.equal(a.workers, 1);
-    const ev = r.evidence[phase];
-    assert.equal(ev.requestIds[0], a.requestId);
-    const key = (o) => [o.path, o.start, o.end, o.bodyBytes];
-    const ranges = ev.operations
-      .filter((o) => o.status === 206 && !o.path.startsWith("_delta_log/"))
-      .map(key);
-    const reads = a.probe.filter((p) => p.kind === "data-body");
-    assert.deepEqual(reads.map(key).sort(), ranges.sort());
-    if (phase !== "recovery")
-      assert(
-        reads.every((p) => a.probe.indexOf(p) < a.probe.indexOf(witness(a))),
-      );
-    if (phase !== "cancel") {
-      assert.equal(a.ipc.length, 1);
-      assert.equal(a.ipc[0].sha256, sha(Buffer.from(r.arrow[phase], "base64")));
-    }
-  }
-  assert(
-    cancel.trustedClick &&
-      cancel.probe.indexOf(witness(cancel)) < cancel.probesAtClick,
-  );
-  assert(
-    !cancel.probe
-      .slice(0, cancel.probesAtClick)
-      .some((p) => ["return", "worker-result"].includes(p.kind)),
-  );
-  assert.equal(cancel.rowsAfterClick, 0);
-  assert.equal(
-    cancel.probe
-      .slice(0, cancel.probesAtClick)
-      .filter((p) => p.kind === "data-body").length,
-    witness(cancel).ranges,
-  );
-  assert(cancel.cancelAt >= witness(cancel).receivedAt);
-  assert(
-    cancel.terminations[0] >= cancel.cancelAt &&
-      cancel.terminal[0].at >= cancel.terminations[0],
-  );
-  assert(cancel.terminal[0].at - cancel.cancelAt < 1000);
-  assert(!cancel.frames.some((f) => f.at >= cancel.cancelAt));
-  assert(cancel.observedAt - cancel.cancelAt >= 1999);
-  if (r.kind === "negative") {
-    assert.equal(cancel.ipc.length, 1);
-    assert(cancel.ipc[0].at > cancel.terminal[0].at);
-    assert.equal(cancel.ipc[0].sha256, control.ipc[0].sha256);
-  } else {
-    assert.deepEqual(cancel.ipc, []);
-    assert.equal(cancel.workerClosed.length, 1);
-    assert(cancel.workerClosed[0] - r.clickCommandAt < 2000);
-  }
-  return {
-    dataBodies: witness(cancel).ranges,
-    terminalMs: cancel.terminal[0].at - cancel.cancelAt,
-    lateIpc: cancel.ipc.length,
-    recoveryRows: recovery.arrowOracle.rows,
-  };
 }
 
 const report = {};
@@ -309,9 +224,15 @@ for (const name of ["chromium", "firefox", "webkit"]) {
     denied.publishedRows + denied.ipcMessages + reconnect.staleRows,
     0,
   );
-  assert.equal(matrix.cpu.arrow.recovery, matrix.selective.arrow.recovery);
-  result.cpu = checkCpu(matrix.cpu);
-  if (name === "chromium") result.negative = checkCpu(matrix.negative);
+  assert.equal(matrix.selective.observations.recovery.gridRowsMatched, 1);
+  for (const kind of name === "chromium" ? ["cpu", "negative"] : ["cpu"]) {
+    const r = matrix[kind];
+    for (const phase of ["control", "cancel", "recovery"]) {
+      const cost = checkEvidence(r, phase);
+      assert(cost.preFooterPaths.includes("scale%part-08.parquet"));
+    }
+    result[kind] = checkCpu(r, kind, matrix.selective.arrow.recovery);
+  }
 }
 const exported = json("export-summary");
 assert.equal(exported.deploymentId, id);

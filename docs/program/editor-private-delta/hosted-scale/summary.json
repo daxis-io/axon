@@ -42,13 +42,19 @@
     },
     "cpu": {
       "dataBodies": 17,
+      "lastRngCountReceivedByClick": 80,
       "terminalMs": 1.399999976158142,
+      "internalResultReceivedAfterClickMs": 170.69999992847443,
+      "driverCommandToCloseNoticeMs": 186.7915839999987,
       "lateIpc": 0,
       "recoveryRows": 1
     },
     "negative": {
       "dataBodies": 17,
+      "lastRngCountReceivedByClick": 96,
       "terminalMs": 1.399999976158142,
+      "internalResultReceivedAfterClickMs": 167.69999992847443,
+      "driverCommandToCloseNoticeMs": null,
       "lateIpc": 1,
       "recoveryRows": 1
     }
@@ -96,7 +102,10 @@
     },
     "cpu": {
       "dataBodies": 17,
+      "lastRngCountReceivedByClick": 40,
       "terminalMs": 2,
+      "internalResultReceivedAfterClickMs": null,
+      "driverCommandToCloseNoticeMs": 62.4007500000007,
       "lateIpc": 0,
       "recoveryRows": 1
     }
@@ -144,7 +153,10 @@
     },
     "cpu": {
       "dataBodies": 17,
+      "lastRngCountReceivedByClick": 120,
       "terminalMs": 1.000000000001819,
+      "internalResultReceivedAfterClickMs": null,
+      "driverCommandToCloseNoticeMs": 18.39854200000991,
       "lateIpc": 0,
       "recoveryRows": 1
     }
