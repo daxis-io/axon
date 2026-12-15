@@ -1,3 +1,4 @@
+import { isBrokeredSource } from './brokered-source.ts';
 import { clone } from '@bufbuild/protobuf';
 import {
   TableNodeSchema,
@@ -373,7 +374,7 @@ function querySourceForTable(
     return undefined;
   }
   if (
-    catalog.kind === 'unity_catalog' &&
+    isBrokeredSource(catalog.kind) &&
     table.logicalTable?.resource?.providerNamespace === 'axon.brokered-delta/v1'
   ) {
     const identity = table.logicalTable.resource.identity;
@@ -458,7 +459,7 @@ function isQueryableTable(
   table: QueryCatalogCandidate['schemas'][number]['tables'][number],
 ): boolean {
   return (
-    (catalog.kind === 'unity_catalog' &&
+    (isBrokeredSource(catalog.kind) &&
       table.logicalTable?.resource?.providerNamespace === 'axon.brokered-delta/v1') ||
     !!table.manifestUrl ||
     !!table.localRegistryId ||

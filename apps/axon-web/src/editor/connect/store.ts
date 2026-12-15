@@ -1,6 +1,7 @@
 // Persistence for connected catalogs from the Connect Catalog workflow.
 // Stored in localStorage so non-sensitive catalog metadata survives reloads.
 
+import { isBrokeredSource } from '../../services/brokered-source.ts';
 import { clone, equals, toJson } from '@bufbuild/protobuf';
 import {
   TableMetadataSchema,
@@ -208,7 +209,7 @@ export function buildCatalogFromResult(result: ConnectResult): ConnectedCatalog 
           uri:
             source === 'object_store'
               ? (t.uri ?? form.uri)
-              : source === 'unity_catalog'
+              : isBrokeredSource(source)
                 ? form.uc_full_name
                 : t.name,
           manifestUrl: t.manifestUrl,
@@ -953,7 +954,7 @@ function regionForResult(result: ConnectResult): string {
     }
     return region || 'auto';
   }
-  if (source === 'unity_catalog') return 'brokered';
+  if (isBrokeredSource(source)) return 'brokered';
   if (source === 'delta_share') return 'provider-vended';
   return 'browser-local';
 }

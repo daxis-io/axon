@@ -56,6 +56,22 @@ credential. Nothing here is live policy.
   (not built here) and one pre-existing `query.ts` error in an unchanged file.
 - `eslint` and `prettier --check` pass on the changed files.
 
+## `directExternalEngineRead` for `daxis`
+
+The Daxis plan must send `directExternalEngineRead: "not_confirmed"`. That is the conservative,
+evidence-accurate value: Daxis does not confirm direct external-engine reads.
+
+- Consumers of `confirmed` are the direct-read paths only: `snapshotFromBrokeredDeltaReadPlan` in
+  `apps/axon-web/src/axon-browser-sdk.ts` (signed-URL snapshot, used by `openUnityCatalogTable`), and
+  `BrokeredDeltaReadPlan::to_browser_http_snapshot_descriptor` in `crates/query-contract/src/lib.rs`.
+- The first-party worker (`brokered-delta-worker.ts`) never calls either. It reads only through the
+  grant proxy (list, head, range), so it does not need `confirmed`.
+- The `readGrant` gate now requires `confirmed` only in the `external` domain (BFF, UC, mock). For the
+  `daxis` domain, the gate instead requires the proxy routes (list, head, get, rangeGet, proxyRange),
+  `delta_log` access mode, the exact table identity, the domain, and an unexpired grant.
+- The schema, Rust, and TS contracts are unchanged. `not_confirmed` was already a valid value, so no
+  contract widening was needed. Unity Catalog and Delta Sharing still require `confirmed`.
+
 ## Live-hosted limits
 
 - No hosted Daxis policy endpoint, enrolled identity, or session was exercised. The local

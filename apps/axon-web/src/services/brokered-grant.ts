@@ -30,7 +30,9 @@ export async function readGrant(
     plan.fullName !== fullName ||
     (plan.policyAuthority.authority === 'daxis') !== (domain === 'daxis') ||
     plan.deltaAccessMode !== 'delta_log' ||
-    plan.policyAuthority.directExternalEngineRead !== 'confirmed' ||
+    // Direct external-engine reads need `confirmed`. The Daxis proxy path never performs them,
+    // so `daxis` plans are gated by their proxy routes below, not by this field.
+    (domain === 'external' && plan.policyAuthority.directExternalEngineRead !== 'confirmed') ||
     !plan.objectAccess.list ||
     !plan.objectAccess.head ||
     !plan.objectAccess.get ||

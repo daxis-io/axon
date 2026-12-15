@@ -4,7 +4,8 @@ import { createInterface } from 'node:readline';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 export const fullName = 'project.analytics.orders';
-export async function privateFixture({ scale = false } = {}) {
+// `authority` is the policy authority the local fixture asserts. `daxis` is the first-party opt-in.
+export async function privateFixture({ scale = false, authority = 'mock_broker' } = {}) {
   const args = ['run', '--python', '3.11', 'tests/private-delta/minio.py'];
   if (scale) args.push('--scale');
   const child = spawn('uv', args, {
@@ -29,6 +30,7 @@ export async function privateFixture({ scale = false } = {}) {
   const seen = new Map();
   const records = [];
   const control = {
+    revoked: false,
     phase: 'connect',
     scope: 'snapshot',
     session,
@@ -83,6 +85,8 @@ export async function privateFixture({ scale = false } = {}) {
     }
     if (req.headers.cookie !== 'private_session=' + session)
       return reply(401, { code: 'session_required' });
+    // A revoked fixture refuses every new plan and every grant route, as a withdrawn grant would.
+    if (control.revoked) return reply(403, { code: isPlan ? 'blocked' : 'grant_expired' });
 
     if (isPlan) {
       if (body.fullName !== fullName || !id) return reply(403, { code: 'blocked' });
@@ -108,7 +112,11 @@ export async function privateFixture({ scale = false } = {}) {
           grantId,
           expiresAtEpochMs,
           deltaAccessMode: 'delta_log',
-          policyAuthority: { authority: 'mock_broker', directExternalEngineRead: 'confirmed' },
+          // The first-party proxy path never reads storage directly, so it asserts the conservative value.
+          policyAuthority: {
+            authority,
+            directExternalEngineRead: authority === 'daxis' ? 'not_confirmed' : 'confirmed',
+          },
           objectAccess: {
             list: true,
             head: true,

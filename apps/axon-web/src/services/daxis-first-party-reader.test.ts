@@ -36,7 +36,11 @@ function localDaxisAuthority(authority: 'daxis' | 'mock_broker' = 'daxis') {
           grantId,
           expiresAtEpochMs,
           deltaAccessMode: 'delta_log',
-          policyAuthority: { authority, directExternalEngineRead: 'confirmed' },
+          // Conservative: Daxis never confirms external-engine direct reads; the proxy path does not need it.
+          policyAuthority: {
+            authority,
+            directExternalEngineRead: authority === 'daxis' ? 'not_confirmed' : 'confirmed',
+          },
           objectAccess: {
             list: true,
             head: true,
@@ -136,6 +140,36 @@ it('keeps the daxis and external authority domains separate in both directions',
   await expect(readGrant(fullName, 7, 'req-6', mock.send)).resolves.toMatchObject({
     policyAuthority: { authority: 'mock_broker' },
   });
+});
+
+it('accepts the conservative not_confirmed status on the proxy path only', async () => {
+  const authority = localDaxisAuthority('daxis');
+  const plan = await readGrant(fullName, 7, 'req-8', authority.send, 'daxis');
+  expect(plan.policyAuthority).toEqual({
+    authority: 'daxis',
+    directExternalEngineRead: 'not_confirmed',
+  });
+  const client = createDaxisObjectGrantClient({ fetch: authority.send, requestId: 'req-8' });
+  expect([...(await client.range(plan, { path: 'part-0.parquet', start: 0, end: 4 }))]).toEqual([
+    80, 65, 82, 49,
+  ]);
+});
+
+it('still requires proxy range access for a daxis plan', async () => {
+  const authority = localDaxisAuthority('daxis');
+  const origin = authority.send;
+  const send = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await origin(input, init);
+    if (!String(input).startsWith('/v1/catalog/read-access-plan')) return response;
+    const plan = await response.json();
+    return Response.json(
+      { ...plan, objectAccess: { ...plan.objectAccess, proxyRange: false } },
+      { headers: response.headers },
+    );
+  }) as typeof globalThis.fetch;
+  await expect(readGrant(fullName, 7, 'req-9', send, 'daxis')).rejects.toThrow(
+    'Broker did not authorize a private Delta log and range read.',
+  );
 });
 
 it('reports grant revocation to the client and recovers through a fresh grant', async () => {

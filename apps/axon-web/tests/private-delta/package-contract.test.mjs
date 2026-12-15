@@ -200,3 +200,17 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
   assert.match(release, /name: axon-web-qualified-prebuilt/);
   assert.doesNotMatch(release, /private.reader.candidate|VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS/);
 });
+
+test('the first-party Daxis candidate is manual, validated, and separate from the BFF candidate', () => {
+  const ci = readFileSync(new URL('../../../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const step = (name) => ci.split('- name: ' + name + '\n')[1]?.split('\n      - name:')[0];
+  const dispatch =
+    "if: github.event_name == 'workflow_dispatch' && inputs.daxis_first_party_target != ''";
+  const build = step('Package the first-party Daxis reader staging candidate');
+  assert(build?.includes(dispatch));
+  assert.match(build, /\^https:\/\//);
+  assert.match(build, /VITE_AXON_DAXIS_FIRST_PARTY_READER: enabled/);
+  assert.doesNotMatch(build, /VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS/);
+  assert(step('Upload the first-party Daxis reader staging candidate')?.includes(dispatch));
+  assert.match(ci, /daxis_first_party_target:\n[\s\S]*?default: ''/);
+});
