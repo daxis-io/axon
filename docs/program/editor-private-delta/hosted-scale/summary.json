@@ -1,0 +1,152 @@
+{
+  "chromium": {
+    "selective": {
+      "broker": {
+        "requests": 38,
+        "requestBodyBytes": 432,
+        "responseBodyBytes": 1093908
+      },
+      "s3": {
+        "requests": 38,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 1095812
+      },
+      "staticRequests": 21,
+      "staticReportedBytes": 5491668,
+      "browserRequests": 59,
+      "missingStaticSizes": 3,
+      "preFooterBytes": 963642,
+      "connectMs": 3845.3337920000004,
+      "arrowMs": 5447.200000047684,
+      "runPeakKiB": 584352
+    },
+    "scan": {
+      "broker": {
+        "requests": 68,
+        "requestBodyBytes": 432,
+        "responseBodyBytes": 15549246
+      },
+      "s3": {
+        "requests": 68,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 15551150
+      },
+      "staticRequests": 21,
+      "staticReportedBytes": 5491647,
+      "browserRequests": 89,
+      "missingStaticSizes": 3,
+      "preFooterBytes": 15418980,
+      "connectMs": 3073.9897090000013,
+      "arrowMs": 8961.200000047684,
+      "runPeakKiB": 629296
+    },
+    "cpu": {
+      "dataBodies": 17,
+      "terminalMs": 1.399999976158142,
+      "lateIpc": 0,
+      "recoveryRows": 1
+    },
+    "negative": {
+      "dataBodies": 17,
+      "terminalMs": 1.399999976158142,
+      "lateIpc": 1,
+      "recoveryRows": 1
+    }
+  },
+  "firefox": {
+    "selective": {
+      "broker": {
+        "requests": 38,
+        "requestBodyBytes": 432,
+        "responseBodyBytes": 1093908
+      },
+      "s3": {
+        "requests": 38,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 1095812
+      },
+      "staticRequests": 19,
+      "staticReportedBytes": 10689990,
+      "browserRequests": 57,
+      "missingStaticSizes": 0,
+      "preFooterBytes": 963642,
+      "connectMs": 4195.369915999996,
+      "arrowMs": 4921,
+      "runPeakKiB": null
+    },
+    "scan": {
+      "broker": {
+        "requests": 68,
+        "requestBodyBytes": 432,
+        "responseBodyBytes": 15549246
+      },
+      "s3": {
+        "requests": 68,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 15551150
+      },
+      "staticRequests": 19,
+      "staticReportedBytes": 10689990,
+      "browserRequests": 87,
+      "missingStaticSizes": 0,
+      "preFooterBytes": 15418980,
+      "connectMs": 4665.7537500000035,
+      "arrowMs": 9636,
+      "runPeakKiB": null
+    },
+    "cpu": {
+      "dataBodies": 17,
+      "terminalMs": 2,
+      "lateIpc": 0,
+      "recoveryRows": 1
+    }
+  },
+  "webkit": {
+    "selective": {
+      "broker": {
+        "requests": 38,
+        "requestBodyBytes": 432,
+        "responseBodyBytes": 1093908
+      },
+      "s3": {
+        "requests": 38,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 1095812
+      },
+      "staticRequests": 19,
+      "staticReportedBytes": 10697882,
+      "browserRequests": 57,
+      "missingStaticSizes": 0,
+      "preFooterBytes": 963642,
+      "connectMs": 3435.0022499999905,
+      "arrowMs": 5100,
+      "runPeakKiB": null
+    },
+    "scan": {
+      "broker": {
+        "requests": 68,
+        "requestBodyBytes": 432,
+        "responseBodyBytes": 15549246
+      },
+      "s3": {
+        "requests": 68,
+        "requestBodyBytes": 0,
+        "responseBodyBytes": 15551150
+      },
+      "staticRequests": 19,
+      "staticReportedBytes": 10697882,
+      "browserRequests": 87,
+      "missingStaticSizes": 0,
+      "preFooterBytes": 15418980,
+      "connectMs": 3294.6579580000252,
+      "arrowMs": 9582,
+      "runPeakKiB": null
+    },
+    "cpu": {
+      "dataBodies": 17,
+      "terminalMs": 1.000000000001819,
+      "lateIpc": 0,
+      "recoveryRows": 1
+    }
+  }
+}
