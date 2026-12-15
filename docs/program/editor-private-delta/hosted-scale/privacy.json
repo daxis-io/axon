@@ -1,0 +1,29 @@
+{
+  "stack": "axon-private-editor-stg-20261215t1409z",
+  "privacy": {
+    "blockPublicAcls": true,
+    "ignorePublicAcls": true,
+    "blockPublicPolicy": true,
+    "restrictPublicBuckets": true,
+    "policyIsPublic": false,
+    "objectOwnership": "BucketOwnerEnforced"
+  },
+  "objects": 13,
+  "anonymous": {
+    "?list-type=2&prefix=orders%2F": 403,
+    "?list-type=2&prefix=orders%2F_delta_log%2F": 403,
+    "orders/_delta_log/00000000000000000005.checkpoint.f376503f-80c5-44c4-a353-a741181e8197.parquet": 403,
+    "orders/_delta_log/00000000000000000006.json": 403,
+    "orders/_delta_log/00000000000000000007.json": 403,
+    "orders/_delta_log/_sidecars/00000000000000000005.checkpoint.0000000001.0000000001.014cb627-30e0-46dd-a539-09d3247e9b7d.parquet": 403,
+    "orders/scale%25part-00.parquet": 403,
+    "orders/scale%25part-01.parquet": 403,
+    "orders/scale%25part-02.parquet": 403,
+    "orders/scale%25part-03.parquet": 403,
+    "orders/scale%25part-04.parquet": 403,
+    "orders/scale%25part-05.parquet": 403,
+    "orders/scale%25part-06.parquet": 403,
+    "orders/scale%25part-07.parquet": 403,
+    "orders/scale%25part-08.parquet": 403
+  }
+}

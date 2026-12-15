@@ -1,0 +1,59 @@
+{
+  "normal1": {
+    "preflight": {
+      "checkedAt": "2026-12-15T14:12:56.189Z",
+      "deploymentId": "dpl_EXstv2H8kx56p2nGVTxLJGfgzPHb",
+      "origin": "https://axon-private-editor-staging-8qvj9gnj0-daxis-tech.vercel.app",
+      "stagingCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+      "sourceCommit": "93e6740f629ffc741b51283db1b25cdc9b019d79",
+      "manifestSha256": "e447d4f6ec2a7d92ff346df48b2dd6cde4f37768eb54368258f09c2686f43fba",
+      "verifiedPaths": 58,
+      "modulePath": "/assets/delta-facade-3f2b59c1959ec53c.wasm.br",
+      "moduleWireSha256": "0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e",
+      "workerPath": "/assets/brokered-delta-worker-DorRyjQM.js",
+      "decodedSha256": "3f2b59c1959ec53c6e4cf83fd6c76f95e61fbf86e6125696f14c4c691f261019"
+    },
+    "revocation": {
+      "revoked": true,
+      "status": 200
+    }
+  },
+  "cpu1": {
+    "preflight": {
+      "checkedAt": "2026-12-15T14:14:27.695Z",
+      "deploymentId": "dpl_EXstv2H8kx56p2nGVTxLJGfgzPHb",
+      "origin": "https://axon-private-editor-staging-8qvj9gnj0-daxis-tech.vercel.app",
+      "stagingCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+      "sourceCommit": "93e6740f629ffc741b51283db1b25cdc9b019d79",
+      "manifestSha256": "e447d4f6ec2a7d92ff346df48b2dd6cde4f37768eb54368258f09c2686f43fba",
+      "verifiedPaths": 58,
+      "modulePath": "/assets/delta-facade-3f2b59c1959ec53c.wasm.br",
+      "moduleWireSha256": "0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e",
+      "workerPath": "/assets/brokered-delta-worker-DorRyjQM.js",
+      "decodedSha256": "3f2b59c1959ec53c6e4cf83fd6c76f95e61fbf86e6125696f14c4c691f261019"
+    },
+    "revocation": {
+      "revoked": true,
+      "status": 200
+    }
+  },
+  "negative1": {
+    "preflight": {
+      "checkedAt": "2026-12-15T14:16:13.922Z",
+      "deploymentId": "dpl_EXstv2H8kx56p2nGVTxLJGfgzPHb",
+      "origin": "https://axon-private-editor-staging-8qvj9gnj0-daxis-tech.vercel.app",
+      "stagingCommit": "48e09d9bd5f820b47ffe900643503d5dfa83239c",
+      "sourceCommit": "93e6740f629ffc741b51283db1b25cdc9b019d79",
+      "manifestSha256": "e447d4f6ec2a7d92ff346df48b2dd6cde4f37768eb54368258f09c2686f43fba",
+      "verifiedPaths": 58,
+      "modulePath": "/assets/delta-facade-3f2b59c1959ec53c.wasm.br",
+      "moduleWireSha256": "0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e",
+      "workerPath": "/assets/brokered-delta-worker-DorRyjQM.js",
+      "decodedSha256": "3f2b59c1959ec53c6e4cf83fd6c76f95e61fbf86e6125696f14c4c691f261019"
+    },
+    "revocation": {
+      "revoked": true,
+      "status": 200
+    }
+  }
+}
