@@ -75,7 +75,7 @@ use axon_scan_task::{
 };
 use delta_kernel::schema::{DataType, PrimitiveType};
 use delta_kernel::table_features::ColumnMappingMode;
-use delta_kernel::{Engine, KernelError, Predicate, Snapshot};
+use delta_kernel::{DeltaError, Engine, KernelError, Predicate, Snapshot};
 use delta_kernel_default_engine::storage::store_from_url;
 use delta_kernel_default_engine::DefaultEngineBuilder;
 use futures::{StreamExt, TryStreamExt};
@@ -228,6 +228,11 @@ pub enum PlanError {
     UnsupportedFeature { feature: String, reason: String },
     #[error("delta kernel: {0}")]
     Kernel(#[from] KernelError),
+    /// A stable, user-facing Delta failure from kernel (`delta_kernel::Error::Delta`), for
+    /// example a missing table or a log that skips versions. Its condition
+    /// (`DeltaError::condition`) is kept rather than flattened into [`PlanError::Kernel`].
+    #[error("delta: {0}")]
+    Delta(#[from] DeltaError),
     #[error("invalid Delta log: {0}")]
     InvalidLog(String),
     /// **Unsupported in Milestone 1:** a data file or deletion vector names another object store
@@ -589,14 +594,30 @@ fn to_json<T: Serialize + ?Sized>(what: &str, value: &T) -> Result<Value, PlanEr
     })
 }
 
+/// Kernel's top-level error: a Delta failure keeps its condition, a kernel failure is
+/// [`PlanError::Kernel`].
+impl From<delta_kernel::Error> for PlanError {
+    fn from(error: delta_kernel::Error) -> Self {
+        match error {
+            delta_kernel::Error::Delta(e) => PlanError::Delta(e),
+            delta_kernel::Error::Kernel(e) => PlanError::Kernel(e),
+            // `Error` is non-exhaustive; a future envelope variant stays a kernel failure.
+            other => PlanError::Kernel(KernelError::generic(other.to_string())),
+        }
+    }
+}
+
 /// Unsupported-table errors raised by the kernel itself are also feature rejections.
-pub(crate) fn snapshot_error(error: KernelError) -> PlanError {
-    match error {
-        KernelError::Unsupported(reason) => PlanError::UnsupportedFeature {
-            feature: "kernel".to_string(),
-            reason,
+pub(crate) fn snapshot_error(error: impl Into<delta_kernel::Error>) -> PlanError {
+    match error.into() {
+        delta_kernel::Error::Kernel(e) => match e.without_backtrace() {
+            KernelError::Unsupported(reason) => PlanError::UnsupportedFeature {
+                feature: "kernel".to_string(),
+                reason: reason.clone(),
+            },
+            _ => PlanError::Kernel(e),
         },
-        other => PlanError::Kernel(other),
+        other => PlanError::from(other),
     }
 }
 

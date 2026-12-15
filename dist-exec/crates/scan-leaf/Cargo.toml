@@ -16,7 +16,11 @@ axon-scan-task = { path = "../scan-task" }
 # Version 3 Parquet export: parts, manifest and receipt go through the commit protocol's writer.
 axon-object-commit = { path = "../object-commit" }
 sha2 = "0.11"
-delta_kernel.workspace = true
+# The Worker leaf builds kernel without its engine: `parquet-read-plan` (implies `arrow-only` and
+# `arrow-expression`) gives `ParquetReadPlan`, `ArrowEngineData`, `ArrowEvaluationHandler` and
+# `transform_to_logical_with_handler` without Parquet async I/O, object_store, Tokio or TLS, so it
+# builds for wasm32-unknown-unknown. Bounded DV decoding needs no feature.
+delta_kernel = { workspace = true, features = ["parquet-read-plan"] }
 arrow-arith.workspace = true
 arrow-array.workspace = true
 arrow-buffer.workspace = true
@@ -32,6 +36,8 @@ futures.workspace = true
 roaring.workspace = true
 serde_json.workspace = true
 base64.workspace = true
+# Kernel's deletion vector ranges take the table root as a `url::Url` (already in the graph).
+url = "2"
 object_store = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]

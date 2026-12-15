@@ -1,7 +1,7 @@
 # axon-scan-coordinator
 
 Native-only coordinator for Milestone 1 Delta scan fan-out. It resolves one Delta snapshot with
-`delta_kernel` 0.30.1 and the default engine, then emits `axon_scan_task::ScanTask` tasks that
+the pinned Daxis `delta_kernel` 0.31 fork and the default engine, then emits `axon_scan_task::ScanTask` tasks that
 every leaf and every retry share. Leaves never read `_delta_log`. A plan is contract version 1
 unless the request sets `output_partitions` or uses `AggFuncV2::CountDistinct`; then every task
 is `ScanTaskV2` (`plan.contract_version == 2`). Version 1 tasks and task ids are exactly what
@@ -34,13 +34,10 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    `SUPPORTED_READER_FEATURES` from `axon_scan_task::delta`, the list leaves also apply (fail
    closed, below).
 3. The scan is built with the read schema (projection plus predicate columns, table order) and the
-   predicate; `scan_metadata()` + `visit_scan_files()` give each file. The exact DV descriptor is
-   read from the `deletionVector.*` columns of `ScanMetadata::scan_files`, because
-   `DvInfo::deletion_vector` is `pub(crate)` with no accessor in kernel 0.30.1. The descriptor is
-   validated by kernel's `DeletionVectorDescriptor::try_new` and `DvInfo::from(descriptor)` must
-   equal the kernel's `DvInfo` for the same row, which compares all five descriptor fields
-   (`PlanError::InvalidLog` otherwise). The DV's location must also equal what kernel's
-   `absolute_path` derives, resolved under the same containment rules.
+   predicate; `scan_metadata()` + `visit_scan_files()` give each file. `ScanFile::deletion_vector_descriptor()` borrows the descriptor from that file.
+   The coordinator validates it with kernel's `DeletionVectorDescriptor::try_new` and copies all
+   five fields to the task. Its resolved location must agree with kernel's `absolute_path` under
+   Axon's root-containment rules. A separate visit reads only the raw stats and matching path.
 4. Locations follow the shared contract, `axon_scan_task::location`; the coordinator has no
    rules of its own. The caller's table URI is validated on its **original spelling** with
    `TableRoot::parse` before the kernel or any `Url` parser sees it, so `t/../u`, `.`, empty
@@ -86,7 +83,7 @@ let plan = axon_scan_coordinator::plan_scan("s3://bucket/table", ScanRequest {
    fails with `PlanError::MissingFieldId`, as leaves report `Corrupt`. A projected id absent
    from a file (a column added later) is not an error: leaves null-fill it and it is sized as
    0 bytes.
-   `stats.numRecords` is read from the logged stats (kernel 0.30.1 turns a count it cannot
+   `stats.numRecords` is read from the logged stats (kernel turns a count it cannot
    parse as `u64` into "no stats"), and only that field: other statistics are skipped without
    being converted, so an unknown field such as `"futureStat": 1e400` is harmless. Absent stats,
    or stats without a count, become `num_records: null` and sizing comes from the footer, with or

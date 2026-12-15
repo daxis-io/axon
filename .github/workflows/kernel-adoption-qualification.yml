@@ -1,0 +1,92 @@
+name: Kernel adoption qualification
+on:
+  push:
+    branches: [polly/dist-kernel-adopt]
+    paths:
+      - '.github/workflows/kernel-adoption-qualification.yml'
+      - 'dist-exec/**/*.rs'
+      - 'dist-exec/**/Cargo.toml'
+      - 'dist-exec/Cargo.lock'
+      - 'dist-exec/crates/dist-harness/scripts/e2e-fanout.sh'
+permissions:
+  contents: read
+jobs:
+  local-worker:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [baseline, adoption]
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      WRANGLER_SEND_METRICS: 'false'
+      CC_wasm32_unknown_unknown: clang
+      AR_wasm32_unknown_unknown: llvm-ar
+    defaults:
+      run:
+        working-directory: dist-exec
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.revision == 'baseline' && 'bdb0a5ca48dc33933f4f6bcee2a2a620f68dafac' || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          git rev-parse HEAD
+          df -h .
+          sudo apt-get update
+          sudo apt-get install -y clang llvm
+          clang --version
+          llvm-ar --version
+          rustc -Vv
+          node --version
+          cargo install worker-build --version 0.9.0 --locked
+          cargo install wasm-bindgen-cli --version 0.2.130 --locked
+      - run: npm ci
+        working-directory: dist-exec/crates/scan-leaf-worker
+      - run: crates/scan-leaf-worker/scripts/smoke.sh
+      - name: Measure shipping Worker
+        run: |
+          wasm=crates/scan-leaf-worker/build/index_bg.wasm
+          wc -c "$wasm"
+          sha256sum "$wasm"
+          gzip -nc "$wasm" | wc -c
+      - run: crates/object-commit/scripts/r2-conditional-parity.sh
+      - run: crates/leaf-client/scripts/http-fanout-smoke.sh
+      - run: crates/dist-harness/scripts/e2e-fanout.sh
+      - name: Check WASM consumers and warnings
+        if: matrix.revision == 'adoption'
+        run: |
+          crates/scan-leaf/scripts/check-wasm.sh
+          cargo check --locked --target wasm32-unknown-unknown -p axon-scan-task -p axon-kernel-wasm-check -p axon-object-commit -p axon-scan-leaf
+          cargo clippy --locked --target wasm32-unknown-unknown -p axon-scan-leaf-worker -p axon-scan-leaf -p axon-scan-task -- -D warnings
+  native:
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    defaults:
+      run:
+        working-directory: dist-exec
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          components: clippy, rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked --no-fail-fast

@@ -442,7 +442,7 @@ pub fn try_kernel_rows(
     dir: &Path,
     columns: Option<&[&str]>,
     predicate: Option<Predicate>,
-) -> delta_kernel::KernelResult<Vec<RecordBatch>> {
+) -> delta_kernel::Result<Vec<RecordBatch>> {
     let (engine, snapshot) = kernel_engine(dir);
     let mut builder = snapshot.clone().scan_builder();
     if let Some(columns) = columns {

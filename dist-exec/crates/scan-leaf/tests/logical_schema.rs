@@ -222,6 +222,34 @@ fn unsupported_transforms_and_features_fail_closed() {
 }
 
 #[test]
+fn transform_columns_cannot_change_value_types() {
+    let dir = table_dir("basic_partitioned");
+    let (task, _) = table_task(&dir, &["letter", "number"]);
+
+    for keep_transform in [true, false] {
+        let mut task = task.clone();
+        let number = task.logical_schema["fields"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|field| field["name"] == "number")
+            .unwrap();
+        assert_eq!(number["type"], "long");
+        number["type"] = json!("timestamp_ntz");
+        if !keep_transform {
+            for file in &mut task.files {
+                file.transform = None;
+            }
+        }
+        let reader = memory_reader(&dir);
+        let result = run(&task, &reader);
+        assert_eq!(err(&result).kind, LeafErrorKindV1::InvalidTask);
+        assert!(err(&result).message.contains("transform column number"));
+        assert!(reader.requests().is_empty());
+    }
+}
+
+#[test]
 fn kernel_built_predicates_round_trip_into_the_leaf() {
     use delta_kernel::expressions::{column_expr, Expression};
     use delta_kernel::Predicate;

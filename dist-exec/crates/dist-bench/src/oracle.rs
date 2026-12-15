@@ -208,7 +208,10 @@ impl PartitionStream for DeltaPartition {
         let mut stream = RecordBatchReceiverStreamBuilder::new(self.schema.clone(), 1);
         let tx = stream.tx();
         stream.spawn_blocking(move || {
-            let external = |e: delta_kernel::KernelError| DataFusionError::External(Box::new(e));
+            // The public scan API returns Error, while the Arrow adapter returns KernelError.
+            fn external(e: impl std::error::Error + Send + Sync + 'static) -> DataFusionError {
+                DataFusionError::External(Box::new(e))
+            }
             let scan = snapshot.scan_builder().build().map_err(external)?;
             for data in scan.execute(engine).map_err(external)? {
                 let batch = RecordBatch::from(

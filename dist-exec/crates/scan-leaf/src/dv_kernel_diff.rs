@@ -1,4 +1,5 @@
-//! Differential tests: Axon's deletion-vector decoder ([`crate::dv`]) against kernel's
+//! Differential tests: the leaf's deletion-vector path ([`crate::dv`]: Axon's plan, read shape and
+//! limits around kernel's bounded decoder) against kernel's engine read
 //! (`DeletionVectorDescriptor::row_indexes` through the default engine's storage handler).
 //!
 //! Stored DVs are written by kernel's `StreamingDeletionVectorWriter`, many to one file so
@@ -22,7 +23,10 @@ use delta_kernel_default_engine::storage::store_from_url;
 use delta_kernel_default_engine::DefaultEngineBuilder;
 use roaring::RoaringTreemap;
 
-use crate::dv::{decode_bitmap, decode_inline, decode_stored, DvBounds};
+use axon_scan_task::location::TableRoot;
+use axon_scan_task::{DeletionVectorDescriptorV1, DvStorageTypeV1};
+
+use crate::dv::{self, DvPlan};
 
 const MAGIC: u32 = 1_681_511_377;
 /// Kernel test vector: "vBn[lx{q8@P<9BNH/isA" is 61d16c75-6994-46b7-a15b-8b538852e50e.
@@ -140,13 +144,39 @@ fn kernel_rows(
         .unwrap()
 }
 
-fn axon_bounds(positions: &[u64]) -> DvBounds {
-    // The tightest bounds a leaf could apply: exact cardinality, rows just past the last
-    // position. Kernel applies none, so equal results also show the bounds reject nothing valid.
-    DvBounds {
-        cardinality: positions.len() as u64,
-        rows: positions.iter().max().map_or(0, |m| m + 1),
-    }
+/// The tightest limits a leaf could apply: exact cardinality, rows just past the last position.
+/// Kernel's engine read applies none, so equal results also show the limits reject nothing valid.
+fn axon_bounds(positions: &[u64]) -> delta_kernel::actions::deletion_vector::DvDecodeLimits {
+    let rows = positions.iter().max().map_or(0, |m| m + 1);
+    dv::limits(u64::MAX, 4 * positions.len() as u64, rows)
+}
+
+/// The leaf's plan of a descriptor (validated by kernel's `try_new`, located by the contract).
+fn leaf_plan(root: &str, descriptor: DeletionVectorDescriptorV1) -> DvPlan {
+    dv::plan(&descriptor, &TableRoot::parse(root).unwrap(), u64::MAX).unwrap()
+}
+
+/// The leaf's stored decode: the header and frame at the plan's ranges of `file`.
+fn decode_stored(
+    root: &str,
+    file: &[u8],
+    descriptor: DeletionVectorDescriptorV1,
+    positions: &[u64],
+) -> crate::error::Result<RoaringTreemap> {
+    let plan = leaf_plan(root, descriptor);
+    let (header, frame) = match &plan.read {
+        dv::DvRead::Stored { header, frame, .. } => (header.clone(), frame.clone()),
+        other => panic!("{other:?}"),
+    };
+    let slice = |r: std::ops::Range<u64>| &file[r.start as usize..r.end as usize];
+    dv::decode_stored(
+        &plan,
+        slice(header),
+        slice(frame),
+        &axon_bounds(positions),
+        "dv",
+        &mut || Ok(()),
+    )
 }
 
 /// Kernel writes every set (both encodings, and the independent fixtures) into one DV file;
@@ -196,11 +226,17 @@ fn stored_deletion_vectors_decode_like_kernel() {
     assert!(written.iter().filter(|w| w.2.offset > 1).count() > 20);
 
     for (name, positions, w) in written {
-        let (offset, size) = (w.offset as usize, w.size_in_bytes as u32);
-        let stored = &file[offset..offset + 8 + size as usize];
+        let offset = w.offset as usize;
         assert_eq!(file[0], 1, "version byte");
-        let axon: Vec<u64> = decode_stored(stored, size, axon_bounds(&positions), &mut || Ok(()))
-            .unwrap_or_else(|e| panic!("{name}: Axon refused a kernel-written DV: {e:?}"))
+        let descriptor = DeletionVectorDescriptorV1 {
+            storage_type: DvStorageTypeV1::Uuid,
+            path_or_inline_dv: UUID_Z85.into(),
+            offset: Some(w.offset),
+            size_in_bytes: w.size_in_bytes,
+            cardinality: w.cardinality,
+        };
+        let axon: Vec<u64> = decode_stored(&root, &file, descriptor, &positions)
+            .unwrap_or_else(|e| panic!("{name}: the leaf refused a kernel-written DV: {e:?}"))
             .into_iter()
             .collect();
         for (storage_type, path) in [
@@ -246,12 +282,21 @@ fn inline_deletion_vectors_decode_like_kernel() {
         payload.extend_from_slice(&treemap);
         let size = payload.len() as u32;
         let text = z85_encode_padded(&payload);
-        let bytes = decode_inline(&text, size, &mut || Ok(())).unwrap();
-        assert_eq!(bytes, payload, "{name}");
-        let axon: Vec<u64> = decode_bitmap(&bytes, axon_bounds(&positions), &mut || Ok(()))
-            .unwrap_or_else(|e| panic!("{name}: {e:?}"))
-            .into_iter()
-            .collect();
+        let plan = leaf_plan(
+            &root,
+            DeletionVectorDescriptorV1 {
+                storage_type: DvStorageTypeV1::Inline,
+                path_or_inline_dv: text.clone(),
+                offset: None,
+                size_in_bytes: size as i32,
+                cardinality: positions.len() as i64,
+            },
+        );
+        let axon: Vec<u64> =
+            dv::decode_inline(&plan, &axon_bounds(&positions), "dv", &mut || Ok(()))
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+                .into_iter()
+                .collect();
         let kernel = kernel_rows(
             engine.as_ref(),
             &root,
