@@ -932,6 +932,33 @@ fn read_access_plan_schema_fixture_is_checked_in_for_ts_consumers() {
 }
 
 #[test]
+fn daxis_policy_authority_is_a_first_party_domain_on_the_wire_and_in_the_schema() {
+    let authority = BrokeredPolicyAuthority {
+        authority: PolicyAuthorityKind::Daxis,
+        direct_external_engine_read: query_contract::DirectExternalEngineReadSupport::Confirmed,
+    };
+    let wire = serde_json::to_value(&authority).expect("authority should serialize");
+    assert_eq!(wire["authority"], "daxis");
+    assert_eq!(wire["directExternalEngineRead"], "confirmed");
+    let parsed: BrokeredPolicyAuthority =
+        serde_json::from_value(wire).expect("daxis authority should deserialize");
+    assert_eq!(parsed, authority);
+
+    let schema: serde_json::Value =
+        serde_json::from_str(include_str!("../schemas/read-access-plan.schema.json"))
+            .expect("read access plan schema fixture should be valid JSON");
+    let authorities = &schema["$defs"]["BrokeredPolicyAuthority"]["properties"]["authority"]["enum"];
+    assert!(
+        authorities
+            .as_array()
+            .expect("authority enum should be an array")
+            .iter()
+            .any(|value| value == "daxis"),
+        "schema must admit the first-party daxis authority"
+    );
+}
+
+#[test]
 fn read_access_plan_schema_fixture_restricts_partition_values_to_strings_or_null() {
     let fixture = include_str!("../schemas/read-access-plan.schema.json");
     let schema: serde_json::Value = serde_json::from_str(fixture)

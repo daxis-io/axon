@@ -469,7 +469,7 @@ export type ResolvedSnapshotDescriptor = {
 };
 
 export type BrokeredDeltaAccessMode = 'delta_log' | 'presigned_files';
-export type PolicyAuthorityKind = 'unity_catalog' | 'delta_sharing' | 'mock_broker';
+export type PolicyAuthorityKind = 'unity_catalog' | 'delta_sharing' | 'mock_broker' | 'daxis';
 export type DirectExternalEngineReadSupport = 'confirmed' | 'not_confirmed';
 
 export type BrokeredPolicyAuthority = {
@@ -5882,6 +5882,7 @@ const POLICY_AUTHORITY_KINDS = [
   'unity_catalog',
   'delta_sharing',
   'mock_broker',
+  'daxis',
 ] as const satisfies readonly PolicyAuthorityKind[];
 const DIRECT_EXTERNAL_ENGINE_READ_SUPPORT = [
   'confirmed',

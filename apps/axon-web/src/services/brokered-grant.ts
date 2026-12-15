@@ -1,10 +1,17 @@
 import { parseReadAccessPlan } from '../axon-browser-sdk.ts';
 
+/**
+ * `daxis` accepts only first-party Daxis plans; `external` (BFF/UC/mock) rejects them.
+ * The worker derives the domain from its own build flags, never from the page.
+ */
+export type GrantAuthorityDomain = 'daxis' | 'external';
+
 export async function readGrant(
   fullName: string,
   version: number,
   requestId: string,
   send: typeof fetch,
+  domain: GrantAuthorityDomain = 'external',
 ) {
   const response = await send('/v1/catalog/read-access-plan', {
     method: 'POST',
@@ -21,6 +28,7 @@ export async function readGrant(
   if (
     plan.plan_type !== 'brokered_delta' ||
     plan.fullName !== fullName ||
+    (plan.policyAuthority.authority === 'daxis') !== (domain === 'daxis') ||
     plan.deltaAccessMode !== 'delta_log' ||
     plan.policyAuthority.directExternalEngineRead !== 'confirmed' ||
     !plan.objectAccess.list ||

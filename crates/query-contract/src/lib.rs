@@ -1208,6 +1208,8 @@ pub enum PolicyAuthorityKind {
     UnityCatalog,
     DeltaSharing,
     MockBroker,
+    /// First-party Daxis policy. Only the opt-in Daxis reader may accept it.
+    Daxis,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, JsonSchema, PartialEq, Serialize)]
