@@ -11,7 +11,7 @@ arrow-schema.workspace = true
 bytes.workspace = true
 blake3 = "1"
 clap = { version = "4.6", features = ["derive"] }
-delta_kernel = { workspace = true, features = ["arrow"] }
+delta_kernel = { workspace = true, features = ["arrow", "internal-api"] }
 delta_kernel_default_engine.workspace = true
 futures.workspace = true
 object_store = { workspace = true, features = ["aws", "azure", "gcp", "http"] }

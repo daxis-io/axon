@@ -31,6 +31,14 @@ the front door. The client cannot attest to a provider's internal storage mappin
 objects rewritten after verification. Fixture verification itself reads the inputs and is not
 in either query timing window.
 
+For local `fixtures` writes of 100 rows or more, Kernel creates the fact table with its
+seeded deletion vectors in version 0. The fact table protocol includes the Invariants
+writer feature for its non-nullable columns. Use the inventory and SHA-256 from that
+generation. The fact log has a new identity even when the Parquet and DV objects are
+byte-identical to an older fixture. With 1–99 rows, the generator produces no deletion
+vectors and writes the legacy fact log and protocol. General `axon-dist-datagen` profiles
+continue to use their existing writer.
+
 **Oracle.** A result is read back through its manifest reference with the
 `axon-dist-harness` readers (execution record `Published` with this seal; seal, receipts, pages
 and parts verified by size and SHA-256) and digested as **typed rows**: each row in Arrow's row
