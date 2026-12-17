@@ -67,7 +67,8 @@ fn table(rows: i64, keys: i64) -> (tempfile::TempDir, String) {
     let url = delta_kernel::try_parse_uri(&uri).unwrap();
     let engine = Arc::new(DefaultEngineBuilder::new(store_from_url(&url).unwrap()).build());
     let delta_schema = Arc::new(StructType::try_from_arrow(batch.schema()).unwrap());
-    let mut txn = create_table(&uri, delta_schema, "join-commit", true)
+    let data_change = true; // CREATE inserts the fixture's initial rows.
+    let mut txn = create_table(&uri, delta_schema, "join-commit", data_change)
         .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
         .unwrap();
     let write_context = txn
