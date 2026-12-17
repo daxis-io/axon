@@ -1,4 +1,7 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { CapabilityPopover } from '../editor/components/Capabilities.tsx';
 import { defaultCapabilityMatrix, overlayCapabilityReport } from './capabilities.ts';
 
 describe('browser external-memory capability reporting', () => {
@@ -16,5 +19,35 @@ describe('browser external-memory capability reporting', () => {
     }).find((capability) => capability.key === 'browser_external_memory');
 
     expect(externalMemory?.browser).toBe('supported');
+  });
+});
+
+describe('browser Delta reader capability parity', () => {
+  // wasm-delta-snapshot reports column_mapping and timestamp_ntz as native_only, and the
+  // browser gate refuses that state. The browser column must not claim support for either.
+  it('marks column mapping and timestamp NTZ as native-only in the browser column', () => {
+    const browserStates = Object.fromEntries(
+      defaultCapabilityMatrix().map((row) => [row.key, row.browser]),
+    );
+
+    expect(browserStates.column_mapping).toBe('native_only');
+    expect(browserStates.timestamp_ntz).toBe('native_only');
+  });
+
+  it('shows native only, not supported, for those rows in the capability popover', () => {
+    const markup = renderToStaticMarkup(
+      createElement(CapabilityPopover, {
+        matrix: defaultCapabilityMatrix(),
+        serverFallbackEnabled: false,
+        onClose: () => {},
+      }),
+    );
+    const rowFor = (label: string) =>
+      markup.split('class="cap-row').find((row) => row.includes(`>${label}<`));
+
+    expect(rowFor('Column Mapping')).toMatch(/class="state state-native_only">native only</);
+    expect(rowFor('Column Mapping')).not.toContain('state-supported');
+    expect(rowFor('Timestamp NTZ')).toMatch(/class="state state-native_only">native only</);
+    expect(rowFor('Timestamp NTZ')).not.toContain('state-experimental');
   });
 });

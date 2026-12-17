@@ -4,17 +4,20 @@ import type { CapabilityKey, CapabilityMatrixRow, CapabilityState } from './type
 // At runtime, a QueryResponse.capabilities map can override the browser column for
 // the currently-loaded snapshot — see overlayCapabilityReport().
 
+// The browser column must match what the browser Delta reader reports: wasm-delta-snapshot
+// marks column_mapping and timestamp_ntz as native_only, and the browser gate refuses
+// native_only and experimental alike, so neither is readable in the browser.
 const BROWSER: Partial<Record<CapabilityKey, CapabilityState>> = {
   browser_external_memory: 'unsupported',
   change_data_feed: 'native_only',
-  column_mapping: 'supported',
+  column_mapping: 'native_only',
   deletion_vectors: 'native_only',
   multi_partition_execution: 'experimental',
   proxy_access: 'supported',
   range_reads: 'supported',
   signed_url_access: 'supported',
   time_travel: 'supported',
-  timestamp_ntz: 'experimental',
+  timestamp_ntz: 'native_only',
   unknown_protocol_features: 'unsupported',
 };
 
