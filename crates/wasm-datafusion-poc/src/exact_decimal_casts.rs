@@ -238,6 +238,16 @@ mod tests {
         (data_type, values)
     }
 
+    /// Runs `sql` through the engine and returns only the first column's type, for non-decimal
+    /// outputs whose values are not rendered here.
+    async fn first_column_type(sql: &str) -> ArrowDataType {
+        let (schema, _batches) = WasmDataFusionEngine::new()
+            .sql_to_record_batches(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        schema.field(0).data_type().clone()
+    }
+
     fn block_on<F: Future<Output = ()>>(future: F) {
         runtime().block_on(future);
     }
@@ -375,11 +385,11 @@ mod tests {
     #[test]
     fn uncast_and_float_cast_controls_keep_float64() {
         block_on(async {
-            let (data_type, _) = first_column("SELECT -12345678901234567890.12 AS v").await;
+            let data_type = first_column_type("SELECT -12345678901234567890.12 AS v").await;
             assert_eq!(data_type, ArrowDataType::Float64);
 
-            let (data_type, _) =
-                first_column("SELECT CAST(-12345678901234567890.12 AS DOUBLE) AS v").await;
+            let data_type =
+                first_column_type("SELECT CAST(-12345678901234567890.12 AS DOUBLE) AS v").await;
             assert_eq!(data_type, ArrowDataType::Float64);
         });
     }
