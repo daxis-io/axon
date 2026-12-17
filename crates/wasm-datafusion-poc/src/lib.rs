@@ -2,6 +2,7 @@
 
 #[cfg(target_arch = "wasm32")]
 mod browser_spill;
+mod exact_decimal_casts;
 mod ipc_cursor;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod spill_io;
@@ -2651,7 +2652,9 @@ impl WasmDataFusionEngine {
         let cancellation = self.cancellation.snapshot();
         cancellation.check_cancelled_at("SQL planning")?;
         let (query_ctx, query_context) = self.begin_query_session(&cancellation);
-        let frame = query_ctx.sql(sql).await.map_err(map_datafusion_error)?;
+        let frame = exact_decimal_casts::plan_sql(&query_ctx, sql)
+            .await
+            .map_err(map_datafusion_error)?;
         cancellation.check_cancelled_at("SQL planning")?;
         let output_schema = frame.schema().inner().clone();
         let task_ctx = query_ctx.task_ctx();

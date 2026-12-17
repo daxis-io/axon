@@ -973,7 +973,8 @@ impl WasmDataFusionEngine {
         query_cancellation.check_cancelled_at("SQL planning")?;
         self.memory_pool.reset_peak_for_query();
         let (query_ctx, query_context) = self.begin_query_session(&query_cancellation);
-        let frame = query_ctx.sql(sql).await.map_err(|error| {
+        let planned = super::exact_decimal_casts::plan_sql(&query_ctx, sql).await;
+        let frame = planned.map_err(|error| {
             if !parameters.is_empty()
                 && matches!(
                     error.find_root(),
