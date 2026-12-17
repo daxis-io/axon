@@ -3677,13 +3677,16 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
             .iter()
             .any(|field| matches!(field.data_type(), ArrowDataType::Decimal128(..)))
     });
-    if let Some(schema) = expected_decimals.and_then(|expected| {
-        decimal_scan_schema(
+    let scan_schema = match expected_schema {
+        Some(expected) => decimal_scan_schema(
             arrow_metadata.schema(),
             expected,
             arrow_metadata.parquet_schema(),
-        )
-    }) {
+            &target.path,
+        )?,
+        None => None,
+    };
+    if let Some(schema) = scan_schema {
         reader_options = reader_options.with_schema(schema);
         arrow_metadata = ArrowReaderMetadata::try_new(
             Arc::clone(arrow_metadata.metadata()),
@@ -5913,26 +5916,49 @@ fn decimal_scan_schema(
     inferred: &ArrowSchema,
     expected: &ArrowSchema,
     parquet_schema: &parquet::schema::types::SchemaDescriptor,
-) -> Option<Arc<ArrowSchema>> {
+    path: &str,
+) -> Result<Option<Arc<ArrowSchema>>, QueryError> {
+    for column in parquet_schema.columns() {
+        if column.physical_type() == RawParquetPhysicalType::BYTE_ARRAY
+            && (column.converted_type() == RawParquetConvertedType::DECIMAL
+                || matches!(
+                    column.logical_type_ref(),
+                    Some(RawParquetLogicalType::Decimal { .. })
+                ))
+        {
+            return Err(QueryError::new(
+                QueryErrorCode::UnsupportedFeature,
+                format!(
+                    "Parquet file '{path}' has unsupported BYTE_ARRAY DECIMAL field '{}'",
+                    column.path().string()
+                ),
+                runtime_target(),
+            ));
+        }
+    }
     let mut fields = None;
-    for (index, field) in inferred.fields().iter().enumerate() {
-        let Ok(expected) = expected.field_with_name(field.name()) else {
-            continue;
-        };
+    for expected in expected.fields() {
         let data_type = expected.data_type();
         let ArrowDataType::Decimal128(precision, scale) = data_type else {
             continue;
         };
-        if data_type == field.data_type() {
+        let Ok(index) = inferred.index_of(expected.name()) else {
             continue;
-        }
-        // Override embedded Arrow hints only for the same flat Parquet DECIMAL annotation.
+        };
+        let field = &inferred.fields()[index];
+        // On a degraded identity read, the scan footer may differ from the bootstrap footer.
+        let mismatch = || {
+            execution_runtime_error(format!(
+                "Parquet file '{path}' field '{}' has a declaration that does not match expected DECIMAL({precision},{scale})",
+                field.name()
+            ))
+        };
         let mut columns = parquet_schema
             .columns()
             .iter()
             .filter(|column| matches!(column.path().parts(), [name] if name == field.name()));
         let Some(column) = columns.next() else {
-            continue;
+            return Err(mismatch());
         };
         if columns.next().is_some()
             || !matches!(
@@ -5941,6 +5967,8 @@ fn decimal_scan_schema(
                     | RawParquetPhysicalType::INT64
                     | RawParquetPhysicalType::FIXED_LEN_BYTE_ARRAY
             )
+            || (column.physical_type() == RawParquetPhysicalType::FIXED_LEN_BYTE_ARRAY
+                && !(1..=16).contains(&column.type_length()))
             || column.type_precision() != i32::from(*precision)
             || column.type_scale() != i32::from(*scale)
             || !match (column.logical_type_ref(), column.converted_type()) {
@@ -5955,18 +5983,21 @@ fn decimal_scan_schema(
                 _ => false,
             }
         {
+            return Err(mismatch());
+        }
+        if data_type == field.data_type() {
             continue;
         }
         let fields =
             fields.get_or_insert_with(|| inferred.fields().iter().cloned().collect::<Vec<_>>());
         fields[index] = Arc::new(field.as_ref().clone().with_data_type(data_type.clone()));
     }
-    fields.map(|fields| {
+    Ok(fields.map(|fields| {
         Arc::new(ArrowSchema::new_with_metadata(
             fields,
             inferred.metadata().clone(),
         ))
-    })
+    }))
 }
 
 fn validate_decimal_batch(batch: &RecordBatch, path: &str) -> Result<(), QueryError> {
@@ -6292,34 +6323,68 @@ mod tests {
     fn decimal_scan_override_requires_matching_parquet_annotation_and_name() {
         use super::{decimal_scan_schema, ArrowDataType, ArrowField, ArrowSchema};
         use parquet::schema::{parser::parse_message_type, types::SchemaDescriptor};
+        use query_contract::QueryErrorCode;
         use std::sync::Arc;
 
         let parquet = SchemaDescriptor::new(Arc::new(
             parse_message_type(
-                "message schema { REQUIRED INT32 Amount (DECIMAL(9,2)); REQUIRED INT32 id; }",
+                "message schema { OPTIONAL INT32 Amount (DECIMAL(9,2)); REQUIRED INT32 id; }",
             )
             .unwrap(),
         ));
         let inferred = ArrowSchema::new(vec![
-            ArrowField::new("Amount", ArrowDataType::Decimal32(9, 3), false),
+            ArrowField::new("Amount", ArrowDataType::Decimal32(9, 3), true),
             ArrowField::new("id", ArrowDataType::Int32, false),
         ]);
-        let expected = |name, scale| {
+        let expected = |name, precision, scale| {
             ArrowSchema::new(vec![ArrowField::new(
                 name,
-                ArrowDataType::Decimal128(9, scale),
-                false,
+                ArrowDataType::Decimal128(precision, scale),
+                true,
             )])
         };
-        for (name, scale) in [("amount", 2), ("Amount", 3), ("id", 2)] {
-            assert!(decimal_scan_schema(&inferred, &expected(name, scale), &parquet).is_none());
+        for (name, precision, scale) in [("Amount", 8, 2), ("Amount", 9, 3), ("id", 9, 2)] {
+            let error = decimal_scan_schema(
+                &inferred,
+                &expected(name, precision, scale),
+                &parquet,
+                "part.parquet",
+            )
+            .unwrap_err();
+            assert_eq!(error.code, QueryErrorCode::ExecutionFailed);
+            assert!(error.message.contains(&format!("field '{name}'")));
         }
-        let result = decimal_scan_schema(&inferred, &expected("Amount", 2), &parquet).unwrap();
+        assert!(decimal_scan_schema(
+            &inferred,
+            &expected("missing", 9, 2),
+            &parquet,
+            "part.parquet"
+        )
+        .unwrap()
+        .is_none());
+        let result = decimal_scan_schema(
+            &inferred,
+            &expected("Amount", 9, 2),
+            &parquet,
+            "part.parquet",
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(
             result.field(0).data_type(),
             &ArrowDataType::Decimal128(9, 2)
         );
+        assert!(result.field(0).is_nullable());
         assert_eq!(result.field(1), inferred.field(1));
+
+        let byte_array = SchemaDescriptor::new(Arc::new(
+            parse_message_type("message schema { OPTIONAL BYTE_ARRAY Amount (DECIMAL(9,2)); }")
+                .unwrap(),
+        ));
+        let error =
+            decimal_scan_schema(&inferred, &inferred, &byte_array, "part.parquet").unwrap_err();
+        assert_eq!(error.code, QueryErrorCode::UnsupportedFeature);
+        assert!(error.message.contains("BYTE_ARRAY DECIMAL"));
     }
 
     use super::{

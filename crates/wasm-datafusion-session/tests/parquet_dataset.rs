@@ -257,6 +257,53 @@ fn session_rejects_out_of_precision_decimals_in_normal_and_indexed_scans() {
 
 const DECIMAL_DATASET_URI: &str = "https://example.invalid/datasets/amounts";
 
+#[test]
+fn session_decimal_predicate_agrees_with_and_without_page_index_pruning() {
+    let _guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
+    runtime().block_on(async {
+        let (_server, mut session) = open_decimal_dataset(false).await;
+        for mode in [PageIndexMode::Skip, PageIndexMode::Predicate] {
+            session.set_page_index_mode(mode, None).unwrap();
+            for (id_filter, expected) in [
+                ("", &[Some(999_999_999), Some(-999_999_999)][..]),
+                (" AND id >= 2", &[Some(-999_999_999)][..]),
+            ] {
+                // -9999999.99 matches this bound, while its unscaled -999999999 does not.
+                let sql =
+                    format!("SELECT d32 FROM amounts WHERE d32 > -10000000{id_filter} ORDER BY id");
+                let result = session
+                    .sql(
+                        "amounts",
+                        &QueryRequest::new(DECIMAL_DATASET_URI, sql, ExecutionTarget::BrowserWasm),
+                    )
+                    .await
+                    .unwrap();
+                let decision = result.response.metrics.page_index_decision.unwrap();
+                if mode == PageIndexMode::Predicate && !id_filter.is_empty() {
+                    assert_eq!(decision.chosen_plan, PageIndexPlan::Predicate);
+                    assert!(decision.pages_skipped > 0);
+                } else {
+                    assert_eq!(decision.chosen_plan, PageIndexPlan::Skip);
+                }
+                let ipc =
+                    StreamReader::try_new(result.runtime_result.ipc_bytes.as_ref(), None).unwrap();
+                let values = ipc
+                    .flat_map(|batch| {
+                        let batch = batch.unwrap();
+                        let values = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Decimal128Array>()
+                            .unwrap();
+                        values.iter().collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(values, expected, "{mode:?} {id_filter}");
+            }
+        }
+    });
+}
+
 async fn open_decimal_dataset(
     invalid_values: bool,
 ) -> (RequestCapturingServer, BrowserDataFusionSession) {
