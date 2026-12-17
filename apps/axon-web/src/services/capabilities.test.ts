@@ -42,12 +42,15 @@ describe('browser Delta reader capability parity', () => {
         onClose: () => {},
       }),
     );
-    const rowFor = (label: string) =>
-      markup.split('class="cap-row').find((row) => row.includes(`>${label}<`));
+    // The browser cell is the first state span in a row. With serverFallbackEnabled false it is
+    // the only one, so the check reads that cell and not any other text in the row.
+    const browserCellFor = (label: string) => {
+      const row = markup.split('class="cap-row').find((chunk) => chunk.includes(`>${label}<`));
+      const cell = row?.match(/<span class="state state-([a-z_]+)">([^<]*)<\/span>/);
+      return cell ? { state: cell[1], text: cell[2] } : undefined;
+    };
 
-    expect(rowFor('Column Mapping')).toMatch(/class="state state-native_only">native only</);
-    expect(rowFor('Column Mapping')).not.toContain('state-supported');
-    expect(rowFor('Timestamp NTZ')).toMatch(/class="state state-native_only">native only</);
-    expect(rowFor('Timestamp NTZ')).not.toContain('state-experimental');
+    expect(browserCellFor('Column Mapping')).toEqual({ state: 'native_only', text: 'native only' });
+    expect(browserCellFor('Timestamp NTZ')).toEqual({ state: 'native_only', text: 'native only' });
   });
 });
