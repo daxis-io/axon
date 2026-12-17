@@ -71,6 +71,8 @@ pub fn write_dim(dir: &Path) -> Result<serde_json::Value, Error> {
     // Fixed identities for independent copies of this immutable fixture.
     const TABLE_ID: Uuid = Uuid::from_u128(0x24193f82_e2f1_44a5_badb_b0b4d95536ab);
     const COMMIT_ID: Uuid = Uuid::from_u128(0x9d4721d5_b422_4042_9e40_f9900578dd0a);
+    const CREATED_TIME_MS: i64 = 0;
+    const COMMIT_TIMESTAMP_MS: i64 = 0;
 
     std::fs::create_dir_all(dir)?;
     let url = url::Url::from_directory_path(dir.canonicalize()?)
@@ -88,7 +90,7 @@ pub fn write_dim(dir: &Path) -> Result<serde_json::Value, Error> {
         "axon-dist-bench",
         /* data_change */ true,
     )
-    .with_deterministic_create_metadata(TABLE_ID, 0, COMMIT_ID, 0)
+    .with_deterministic_create_metadata(TABLE_ID, CREATED_TIME_MS, COMMIT_ID, COMMIT_TIMESTAMP_MS)
     .build(&engine, Box::new(FileSystemCommitter::new()))?;
     let write_context = txn.write_state()?.write_context_builder().build()?;
 
@@ -138,22 +140,76 @@ mod tests {
     #[tokio::test]
     async fn fixtures_are_deterministic_delta_tables() {
         let dir = tempfile::tempdir().unwrap();
-        let fact = write_fact(&dir.path().join("fact"), 4_000, 2)
-            .await
-            .unwrap();
+        let fixture = dir.path().join("fixture %");
+        let fact = write_fact(&fixture.join("fact"), 4_000, 2).await.unwrap();
         assert_eq!(fact["physical_rows"], 4_000);
         assert_eq!(fact["live_rows"], 4_000 - 40);
-        let dim_dir = dir.path().join("dim %");
+        let dim_dir = fixture.join("dim");
         let dim = write_dim(&dim_dir).unwrap();
-        assert_eq!(dim["live_rows"], 256);
         let log = "_delta_log/00000000000000000000.json";
         let parquet = "part-00000.parquet";
         let log_bytes = std::fs::read(dim_dir.join(log)).unwrap();
         let parquet_bytes = std::fs::read(dim_dir.join(parquet)).unwrap();
+        assert_eq!(
+            dim,
+            json!({"snapshot_version": 0, "files": 1, "live_rows": 256, "parquet_bytes": parquet_bytes.len()})
+        );
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("kname", DataType::Utf8, false),
+            Field::new("weight", DataType::Int64, false),
+        ]));
+        let actions: Vec<serde_json::Value> = std::str::from_utf8(&log_bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let action = |name: &str| {
+            let mut matches = actions.iter().filter_map(|entry| entry.get(name));
+            let only = matches.next().unwrap();
+            assert!(matches.next().is_none(), "duplicate {name} action");
+            only
+        };
+        let protocol = action("protocol");
+        assert_eq!(protocol["minReaderVersion"], 3);
+        assert_eq!(protocol["minWriterVersion"], 7);
+        assert_eq!(protocol["readerFeatures"], json!([]));
+        assert_eq!(protocol["writerFeatures"], json!(["invariants"]));
+        let metadata = action("metaData");
+        assert_eq!(metadata["id"], "24193f82-e2f1-44a5-badb-b0b4d95536ab");
+        assert_eq!(metadata["createdTime"], 0);
+        assert_eq!(metadata["format"]["provider"], "parquet");
+        assert_eq!(metadata["format"]["options"], json!({}));
+        assert_eq!(metadata["partitionColumns"], json!([]));
+        assert_eq!(metadata["configuration"], json!({}));
+        assert_eq!(
+            serde_json::from_str::<StructType>(metadata["schemaString"].as_str().unwrap()).unwrap(),
+            StructType::try_from_arrow(schema.clone()).unwrap()
+        );
+        let commit = action("commitInfo");
+        assert_eq!(commit["operation"], "CREATE TABLE");
+        assert_eq!(commit["txnId"], "9d4721d5-b422-4042-9e40-f9900578dd0a");
+        assert_eq!(commit["timestamp"], 0);
+        let add = action("add");
+        assert_eq!(add["path"], parquet);
+        assert_eq!(add["size"], parquet_bytes.len());
+        assert_eq!(add["partitionValues"], json!({}));
+        assert_eq!(add["modificationTime"], 0);
+        assert_eq!(add["dataChange"], true);
+        assert!(add.get("deletionVector").is_none());
+        let stats: serde_json::Value =
+            serde_json::from_str(add["stats"].as_str().unwrap()).unwrap();
+        assert_eq!(stats["numRecords"], 256);
+
         let other = dir.path().join("dim-2");
         assert_eq!(write_dim(&other).unwrap(), dim);
         assert!(write_dim(&dim_dir).is_err());
         for root in [&dim_dir, &other] {
+            assert_eq!(std::fs::read_dir(root).unwrap().count(), 2);
+            assert_eq!(
+                std::fs::read_dir(root.join("_delta_log")).unwrap().count(),
+                1
+            );
             assert_eq!(std::fs::read(root.join(log)).unwrap(), log_bytes);
             assert_eq!(std::fs::read(root.join(parquet)).unwrap(), parquet_bytes);
         }
@@ -170,6 +226,7 @@ mod tests {
             .at_version(0)
             .build(engine.as_ref())
             .unwrap();
+        assert_eq!(snapshot.version(), 0);
         let batches: Vec<RecordBatch> = snapshot
             .scan_builder()
             .build()
@@ -180,11 +237,6 @@ mod tests {
                 RecordBatch::from(*ArrowEngineData::try_from_engine_data(batch.unwrap()).unwrap())
             })
             .collect();
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("key", DataType::Int64, false),
-            Field::new("kname", DataType::Utf8, false),
-            Field::new("weight", DataType::Int64, false),
-        ]));
         assert_eq!(batches[0].schema(), schema);
         let readback = concat_batches(&schema, &batches).unwrap();
         assert_eq!(readback.num_rows(), 256);
