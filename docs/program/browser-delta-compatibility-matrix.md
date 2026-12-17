@@ -1,7 +1,8 @@
 # Browser Delta Compatibility Matrix
 
 - Status: Current repo contract
-- Date: 2026-05-19
+- Date: 2026-12-17
+- Runtime baseline: exact commit `a19a508ed0d3f6b914bd90a62db174fd5a0f9fbb`, shipped SDK in Chromium, 2026-12-17. Rows marked "runtime evidence" cite this baseline. Other rows are source-level only.
 - Scope: browser-safe Delta reads through `apps/axon-web`, `query-contract`,
   `wasm-delta-snapshot`, `wasm-datafusion-session`, browser snapshot resolver,
   descriptor materializer, access-broker, and explicit server snapshot resolver
@@ -42,16 +43,18 @@ outside browser-target packages.
 
 ## Delta Features
 
-| Feature                         | State                                | Browser behavior                                                                                                         |
-| ------------------------------- | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------ |
-| Append-only/read-only tables    | Supported                            | Browser paths are read-only.                                                                                             |
-| Partition values                | Supported                            | String, integer, and boolean partition values are represented explicitly when known.                                     |
-| File statistics pruning         | Supported for tested numeric stats   | Browser may prune with validated metadata; residual filters remain above scan when needed.                               |
-| Time travel                     | Supported through pinned descriptors | The browser snapshot resolver, descriptor materializer, or explicit server snapshot resolver chooses the stable version. |
-| Change data feed                | Not executed in browser              | Requires native/service fallback.                                                                                        |
-| Column mapping                  | Not executed in browser              | Requires native/service fallback unless a later compatibility contract adds support.                                     |
-| Deletion vectors                | Not executed in browser              | Detection/descriptor facts may exist, but scan application is not a current browser success claim.                       |
-| Writes, OPTIMIZE, VACUUM, MERGE | Unsupported                          | Browser package is read-only.                                                                                            |
+| Feature                         | State                                | Browser behavior                                                                                                                                                                                                                                                                                                                                                                 |
+| ------------------------------- | ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Append-only/read-only tables    | Supported                            | Browser paths are read-only.                                                                                                                                                                                                                                                                                                                                                     |
+| Partition values                | Supported                            | String, integer, and boolean partition values are represented explicitly when known.                                                                                                                                                                                                                                                                                             |
+| File statistics pruning         | Supported for tested numeric stats   | Browser may prune with validated metadata; residual filters remain above scan when needed. Missing, malformed, or incompatible stats fail open to the unpruned file set and are counted in `prebootstrap_fail_open_count`.                                                                                                                                                       |
+| Time travel                     | Supported through pinned descriptors | The browser snapshot resolver, descriptor materializer, or explicit server snapshot resolver chooses the stable version.                                                                                                                                                                                                                                                         |
+| Change data feed                | Not executed in browser              | Refused before execution with `fallback_required`; the reported state is `native_only`.                                                                                                                                                                                                                                                                                          |
+| Column mapping                  | Not executed in browser              | Refused before execution with `fallback_required` when a schema field carries `delta.columnMapping.*` metadata (`native_only`). Execution requires a later compatibility contract.                                                                                                                                                                                               |
+| Deletion vectors                | Not executed in browser              | Detection/descriptor facts may exist, but scan application is not a current browser success claim.                                                                                                                                                                                                                                                                               |
+| Timestamp NTZ                   | Not executed in browser              | Refused before execution with `fallback_required` when a schema column uses the `timestamp_ntz` type (`native_only`). Parquet local-timestamp shapes are rejected as `unsupported_feature`.                                                                                                                                                                                      |
+| DECIMAL                         | Not executed in browser              | Source-level only, as of `a19a508` (2026-12-17): Parquet DECIMAL annotations on INT32, INT64, or BYTE_ARRAY fields are rejected as `unsupported_feature` by the shipped session's schema adapter. The legacy runtime's lowering also yields no value type for them. Not runtime-tested in this matrix. A separate PR changes DECIMAL handling; re-check this row after it lands. |
+| Writes, OPTIMIZE, VACUUM, MERGE | Unsupported                          | Browser package is read-only.                                                                                                                                                                                                                                                                                                                                                    |
 
 ## Object Access
 
@@ -67,12 +70,39 @@ outside browser-target packages.
 
 ## SQL Execution
 
-| SQL surface                                      | State                             | Notes                                                                                                      |
-| ------------------------------------------------ | --------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| Projection, filters, grouping, common aggregates | Supported where covered by corpus | Browser/native parity corpus is the source of truth.                                                       |
-| `ORDER BY` / `LIMIT` over supported outputs      | Supported where covered by corpus | Unsupported order expressions fail closed.                                                                 |
-| Broad SQL / joins / set operations / windows     | Native or service fallback        | Browser returns a fallback reason or invalid-request error rather than a wrong result.                     |
-| DataFusion-backed app execution                  | Supported in `apps/axon-web`      | This is the production app path; the shipped worker artifact still has separate size and capability gates. |
+Only the shapes listed here are claimed. Runtime evidence is from the exact `a19a508` commit in the shipped SDK in Chromium (2026-12-17). Nothing in this table says that joins, subqueries, or windows work in general.
+
+| SQL surface                                                                                                                              | State                             | Notes                                                                                                                                                                                                                                                                                                                                                                                        |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Projection, filters, grouping, common aggregates                                                                                         | Supported where covered by corpus | SELECT over the opened table only. Covered by the engine UAT corpus in `tests/conformance/axon-engine-query-uat-corpus.json`.                                                                                                                                                                                                                                                                |
+| `ORDER BY` / `LIMIT` over supported outputs                                                                                              | Supported where covered by corpus | Unsupported order expressions fail closed.                                                                                                                                                                                                                                                                                                                                                   |
+| Same-table scalar subquery and same-table `IN` subquery                                                                                  | Narrow runtime evidence           | Both ran in the shipped Chromium SDK at `a19a508`. Other subquery shapes (correlated, `EXISTS`, deeper nesting) are not asserted here.                                                                                                                                                                                                                                                       |
+| Simple `ROW_NUMBER()` window                                                                                                             | Narrow runtime evidence           | A simple `ROW_NUMBER()` query matched DuckDB in the shipped Chromium SDK at `a19a508`. Other window functions, frames, and window shapes are not asserted here.                                                                                                                                                                                                                              |
+| Explicit self or cross-table joins, multi-`FROM`, `WITH` (CTE), `UNION ALL` and other set operations, subqueries that read another table | Rejected by shipped session       | Runtime evidence at `a19a508`: returns `invalid_request` with no fallback reason. CTE and set-operation queries return `only read-only SELECT statements are supported`; other-table relations return `query must read only from table '<name>'`. Nothing runs these natively or through a service. Named `WINDOW` and `QUALIFY` are rejected by source validation, not runtime-tested here. |
+| DataFusion-backed app execution                                                                                                          | Supported in `apps/axon-web`      | This is the production app path; the shipped worker artifact still has separate size and capability gates.                                                                                                                                                                                                                                                                                   |
+
+## Refusal Diagnostics
+
+Each refusal has one meaning. A SQL-scope refusal is not a fallback.
+
+| Diagnostic                            | Where it comes from                                                                         | Meaning                                                                                                               |
+| ------------------------------------- | ------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `invalid_request`                     | Session SQL validator in `wasm-datafusion-session`                                          | SQL outside the shipped scope. Not a fallback reason, and nothing routes it to native or service execution.           |
+| `unsupported_feature`                 | Schema adapter and partition-type checks                                                    | A field or partition shape the browser cannot represent, such as a Parquet DECIMAL annotation.                        |
+| `fallback_required` (capability gate) | Browser snapshot gate for required capabilities, and the wasm32 multi-partition merge check | A physical capability the browser cannot apply (`native_only` or `experimental`). Terminal; nothing reruns the query. |
+| `remote_required`                     | Host read resolver (`DataAccessResolver`), before execution is accepted                     | The read must run under a remote enforcer. It is not a query-engine error code.                                       |
+
+## Read Resolution Outcomes
+
+Host read resolution (`DataAccessResolver`) decides whether a read may run in the browser, before execution is accepted. Its outcomes are distinct from query-engine refusals.
+
+| Outcome           | Decided by                            | Browser behavior                                                                                                                                                                         |
+| ----------------- | ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `browser_read`    | Host read resolver                    | Browser opens the resolved access envelope.                                                                                                                                              |
+| `remote_required` | Host read resolver, before acceptance | A remote enforcer must run the read. The TypeScript SDK rejects it as `unsupported_feature` (`requireBrowserReadResolution` in `apps/axon-web/src/services/browser-read-resolution.ts`). |
+| `denied`          | Host read resolver                    | Rejected as `access_denied`.                                                                                                                                                             |
+
+`fallback_required` is a query-engine outcome from a capability gate. It is not a read-resolution outcome. The engine error codes in `query-contract` (`QueryErrorCode`) have no `remote_required` variant.
 
 ## Verification Anchors
 
@@ -83,6 +113,7 @@ outside browser-target packages.
 - `cargo test -p wasm-query-runtime --locked`
 - `npm run test:sdk` in `apps/axon-web`
 - `npm run test:e2e` in `apps/axon-web`
+- `bash tests/uat/run_axon_engine_uat.sh` (engine UAT corpus on host and wasm32; see `tests/uat/README.md`)
 - `bash tests/security/verify_browser_dependency_guardrails.sh`
 
 If it isn't listed above as supported, treat it as unsupported in the browser
