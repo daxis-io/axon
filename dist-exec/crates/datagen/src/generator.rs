@@ -19,7 +19,7 @@ use crate::{
     delta::{self, Checkpoint, LAST_CHECKPOINT},
     oracle::{DataFile, Manifest, Oracle, MANIFEST_NAME},
     rows::{parquet_properties, Layout, Rows},
-    Config, Result,
+    Config, Encoding, Mapping, Result, Shape, Skew,
 };
 
 struct Destination {
@@ -119,9 +119,43 @@ fn destination_path(url: &Url) -> Result<(Url, Path)> {
     Ok((url, prefix))
 }
 
+/// Generate the fixed, local dist-bench fact profile. Below 100 rows the seeded
+/// 1% deletes produce no DV, so retain that profile's legacy v0 log.
+pub async fn generate_bench_fact(url: &Url, rows: u64, files: u64) -> Result<Manifest> {
+    if url.scheme() != "file" {
+        return Err("benchmark fact generation requires a file:// destination".into());
+    }
+    let config = Config {
+        seed: 42,
+        rows: Some(rows),
+        target_bytes: None,
+        files: Some(files),
+        target_file_bytes: 32 << 20,
+        // Row groups well under the leaf floor (16 MiB), so scans place on Workers.
+        row_group_rows: 16_384,
+        shape: Shape::Narrow,
+        encoding: Encoding::Uncompressed,
+        payload_bytes: 256,
+        partition_by: vec![],
+        mapping: Mapping::None,
+        delete_percent: 1,
+        skew: Skew::Zipf,
+        null_percent: 5,
+        float_edges: true,
+        remove: false,
+        checkpoint: false,
+        allow_remote: false,
+    };
+    generate_inner(url, &config, rows >= 100).await
+}
+
 /// Generate one fixture into an empty prefix. The manifest is published last.
 /// All elapsed time, destination information, and credentials are excluded from the fixture.
 pub async fn generate(url: &Url, config: &Config) -> Result<Manifest> {
+    generate_inner(url, config, false).await
+}
+
+async fn generate_inner(url: &Url, config: &Config, kernel_create: bool) -> Result<Manifest> {
     let local = url.scheme() == "file";
     config.validate(local)?;
     let (url, prefix) = destination_path(url)?;
@@ -170,7 +204,11 @@ pub async fn generate(url: &Url, config: &Config) -> Result<Manifest> {
         group_by_region: Default::default(),
     };
 
-    let mut actions = Vec::from(delta::header(config, &layout, rows, files)?);
+    let mut actions = Vec::new();
+    let mut descriptors = Vec::new();
+    if !kernel_create {
+        actions.extend(delta::header(config, &layout, rows, files)?);
+    }
     let mut first = 0;
     let mut remove = None;
     let estimated_file_bytes = (rows.div_ceil(files) * sample_bytes).div_ceil(sample_rows);
@@ -226,20 +264,23 @@ pub async fn generate(url: &Url, config: &Config) -> Result<Manifest> {
             dest.put(&path, bytes.clone()).await?;
             buffer = Vec::from(bytes);
             buffer.clear();
-            let mut add = json!({
-                "path": path, "partitionValues": partitions, "size": size, "modificationTime": 0,
-                "dataChange": true, "stats": json!({"numRecords": file_rows}).to_string(),
-            });
-            let mut dv_storage = None;
-            let mut dv_path = None;
-            if let Some((kind, descriptor)) =
-                delta::encode_dv(file, &bitmap, &uuid, &mut dv_writer)?
-            {
-                add["deletionVector"] = descriptor;
-                dv_storage = Some(kind);
-                if kind == 'u' {
-                    dv_path = Some(shared_path.clone());
+            let dv = delta::encode_dv(file, &bitmap, &uuid, &mut dv_writer)?;
+            let dv_storage = dv.as_ref().map(|(kind, _)| *kind);
+            let dv_path = (dv_storage == Some('u')).then(|| shared_path.clone());
+            if kernel_create {
+                descriptors.push(
+                    dv.map(|(_, descriptor)| serde_json::from_value(descriptor))
+                        .transpose()?,
+                );
+            } else {
+                let mut add = json!({
+                    "path": path, "partitionValues": partitions, "size": size, "modificationTime": 0,
+                    "dataChange": true, "stats": json!({"numRecords": file_rows}).to_string(),
+                });
+                if let Some((_, descriptor)) = dv {
+                    add["deletionVector"] = descriptor;
                 }
+                actions.push(json!({"add": add}));
             }
             let record = DataFile {
                 path,
@@ -262,7 +303,6 @@ pub async fn generate(url: &Url, config: &Config) -> Result<Manifest> {
                 manifest.parquet_bytes += size;
                 manifest.files.push(record);
             }
-            actions.push(json!({"add": add}));
             first += file_rows;
         }
         dv_writer.finalize()?;
@@ -276,6 +316,31 @@ pub async fn generate(url: &Url, config: &Config) -> Result<Manifest> {
     manifest.group_by_bucket = oracle.buckets;
     manifest.group_by_key = oracle.keys;
     manifest.group_by_region = oracle.regions;
+    if kernel_create {
+        let bytes = serde_json::to_vec_pretty(&manifest)?;
+        let log_budget = dest
+            .remaining
+            .and_then(|remaining| remaining.checked_sub(bytes.len() as u64))
+            .ok_or("file:// output would exceed the 1 GiB limit")?;
+        let store = dest.store.clone();
+        let schema = serde_json::from_value(layout.delta)?;
+        let ids = delta::table_ids(config, rows, files)?;
+        let manifest = tokio::task::spawn_blocking(move || -> Result<_> {
+            crate::seeded_create::commit(
+                &url,
+                store,
+                schema,
+                ids,
+                &manifest.files,
+                descriptors,
+                log_budget,
+            )?;
+            Ok(manifest)
+        })
+        .await??;
+        dest.put(MANIFEST_NAME, bytes).await?;
+        return Ok(manifest);
+    }
     dest.put("_delta_log/00000000000000000000.json", ndjson(actions)?)
         .await?;
     if let Some(remove) = remove {

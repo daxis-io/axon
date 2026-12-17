@@ -25,16 +25,21 @@ pub(crate) fn dv_id(seed: u64, file: u64) -> Uuid {
     Uuid::from_u128((u128::from(mix(seed)) << 64) | u128::from(file))
 }
 
+pub(crate) fn table_ids(config: &Config, rows: u64, files: u64) -> Result<(Uuid, Uuid)> {
+    let digest = blake3::hash(&serde_json::to_vec(&(config, rows, files))?);
+    let uuid =
+        |bytes: &[u8]| uuid::Builder::from_custom_bytes(bytes.try_into().unwrap()).into_uuid();
+    let (table, commit) = digest.as_bytes().split_at(16);
+    Ok((uuid(table), uuid(commit)))
+}
+
 pub(crate) fn header(
     config: &Config,
     layout: &Layout,
     rows: u64,
     files: u64,
 ) -> Result<[Value; 2]> {
-    let digest = blake3::hash(&serde_json::to_vec(&(config, rows, files))?);
-    let mut id = [0; 16];
-    id.copy_from_slice(&digest.as_bytes()[..16]);
-    let id = uuid::Builder::from_custom_bytes(id).into_uuid();
+    let (id, _) = table_ids(config, rows, files)?;
     let mut features = vec![];
     let mut props = serde_json::Map::new();
     if config.mapping != Mapping::None {

@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType, Field, Schema};
-use axon_dist_datagen::{Config, Encoding, Mapping, Shape, Skew};
 use delta_kernel::{
     committer::FileSystemCommitter, engine::arrow_conversion::TryFromArrow, schema::StructType,
     transaction::create_table::create_table, FileMeta,
@@ -22,38 +21,13 @@ use uuid::Uuid;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// The fact table's generator settings for `rows` physical rows in `files` files.
-pub fn fact_config(rows: u64, files: u64) -> Config {
-    Config {
-        seed: 42,
-        rows: Some(rows),
-        target_bytes: None,
-        files: Some(files),
-        target_file_bytes: 32 << 20,
-        // Row groups well under the leaf floor (16 MiB), so scans place on Workers.
-        row_group_rows: 16_384,
-        shape: Shape::Narrow,
-        encoding: Encoding::Uncompressed,
-        payload_bytes: 256,
-        partition_by: vec![],
-        mapping: Mapping::None,
-        delete_percent: 1,
-        skew: Skew::Zipf,
-        null_percent: 5,
-        float_edges: true,
-        remove: false,
-        checkpoint: false,
-        allow_remote: false,
-    }
-}
-
 /// Generates `fact` with the datagen library (local destinations only: its `--allow-remote`
 /// guard stays off) and returns its manifest as JSON.
 pub async fn write_fact(dir: &Path, rows: u64, files: u64) -> Result<serde_json::Value, Error> {
     std::fs::create_dir_all(dir)?;
     let url = url::Url::from_directory_path(dir.canonicalize()?)
         .map_err(|()| format!("{} is not an absolute directory", dir.display()))?;
-    let manifest = axon_dist_datagen::generate(&url, &fact_config(rows, files)).await?;
+    let manifest = axon_dist_datagen::generate_bench_fact(&url, rows, files).await?;
     Ok(serde_json::json!({
         "snapshot_version": manifest.snapshot_version,
         "files": manifest.files.len(),
