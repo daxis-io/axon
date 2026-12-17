@@ -1,4 +1,5 @@
-import { isBrokeredSource } from './brokered-source.ts';
+import { brokeredDispatchAllowed, isBrokeredSource } from './brokered-source.ts';
+import { CONNECTOR_FEATURES } from './connector-features.ts';
 import { clone } from '@bufbuild/protobuf';
 import {
   TableNodeSchema,
@@ -150,6 +151,7 @@ export type QueryCatalogCandidate = {
       catalogMetadataJson?: Readonly<Record<string, unknown>>;
       logicalTable?: TableNode;
       source?: {
+        kind?: string;
         storage: string;
         region: string;
         endpoint?: string;
@@ -285,7 +287,7 @@ export function soleQueryableTableRef(
   for (const catalog of catalogs) {
     for (const schema of catalog.schemas) {
       for (const table of schema.tables) {
-        if (!table.logicalTable || !isQueryableTable(catalog, table)) continue;
+        if (!table.logicalTable || !querySourceForTable(catalog, schema.name, table)) continue;
         if (selected) return undefined;
         selected = clone(TableNodeSchema, table.logicalTable);
       }
@@ -370,14 +372,30 @@ function querySourceForTable(
   schemaName: string,
   table: QueryCatalogCandidate['schemas'][number]['tables'][number],
 ): QueryTableSource | undefined {
+  const source = catalogTableSource(catalog, schemaName, table);
+  if (
+    source?.kind === 'brokered_delta' &&
+    !brokeredDispatchAllowed(table.source?.kind ?? catalog.kind, CONNECTOR_FEATURES)
+  ) {
+    return undefined;
+  }
+  return source;
+}
+
+// Persistence validates the saved source shape independently of this build's dispatch policy.
+export function catalogTableSource(
+  catalog: QueryCatalogCandidate,
+  schemaName: string,
+  table: QueryCatalogCandidate['schemas'][number]['tables'][number],
+): QueryTableSource | undefined {
   if (table.logicalTable && table.logicalTable.tableType !== TableType.TABLE) {
     return undefined;
   }
-  if (
-    isBrokeredSource(catalog.kind) &&
-    table.logicalTable?.resource?.providerNamespace === 'axon.brokered-delta/v1'
-  ) {
-    const identity = table.logicalTable.resource.identity;
+  const brokeredKind = isBrokeredSource(table.source?.kind ?? catalog.kind);
+  const resource = table.logicalTable?.resource;
+  if (brokeredKind || resource?.providerNamespace === 'axon.brokered-delta/v1') {
+    if (!brokeredKind || resource?.providerNamespace !== 'axon.brokered-delta/v1') return undefined;
+    const identity = resource.identity;
     if (identity.case !== 'providerObjectId' || !table.uri || table.snapshot === undefined)
       return undefined;
     return {
@@ -452,19 +470,6 @@ function querySourceForTable(
   }
 
   return undefined;
-}
-
-function isQueryableTable(
-  catalog: QueryCatalogCandidate,
-  table: QueryCatalogCandidate['schemas'][number]['tables'][number],
-): boolean {
-  return (
-    (isBrokeredSource(catalog.kind) &&
-      table.logicalTable?.resource?.providerNamespace === 'axon.brokered-delta/v1') ||
-    !!table.manifestUrl ||
-    !!table.localRegistryId ||
-    !!publicObjectStoreTableRoot(catalog, table)
-  );
 }
 
 function publicObjectStoreTableRoot(

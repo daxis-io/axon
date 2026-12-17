@@ -1,17 +1,19 @@
-// Run from apps/axon-web after `npm run build` (default dist) and the first-party build:
-//   VITE_AXON_DAXIS_FIRST_PARTY_READER=enabled VITE_AXON_DAXIS_FIRST_PARTY_TARGET=https://127.0.0.1:4179 \
-//     npx vite build --outDir dist-daxis
-// then `node tests/private-delta/daxis-first-party.mjs [chromium|firefox|webkit]`.
-// Local fixture only: the `daxis` authority is the MinIO-backed test broker, not live Daxis policy.
+// Local production-build qualification for the opt-in Daxis first-party reader. MinIO fixture and
+// broker only; this is not hosted Daxis policy. Build first:
+//   npm run build                                             # default dist, no entry
+//   VITE_AXON_DAXIS_FIRST_PARTY_READER=enabled \
+//   VITE_AXON_DAXIS_FIRST_PARTY_TARGET=https://127.0.0.1:4179 \
+//     npx vite build --outDir dist-daxis                      # first-party build
+// Then: node tests/private-delta/daxis-first-party.mjs chromium firefox webkit
 import { chromium, firefox, webkit, expect } from '@playwright/test';
 import { preview } from 'vite';
 import assert from 'node:assert/strict';
 import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { privateFixture, fullName } from './broker.mjs';
+import { privateFixture, fullName, verifyRevokedRun } from './broker.mjs';
 import { exerciseEditor } from './editor-flow.mjs';
 
-// The build bakes this origin in; the page must be served from exactly it.
+// The build bakes this origin in; the page and its worker must be served from exactly it.
 const TARGET = 'https://127.0.0.1:4179';
 const OTHER_ORIGIN = 'https://localhost:4179';
 const UNENROLLED = 'project.analytics.not_enrolled';
@@ -24,16 +26,14 @@ assert(
 );
 
 const dist = resolve('dist-daxis');
-const workerAsset = readdirSync(resolve(dist, 'assets')).filter((a) =>
-  /^brokered-delta-worker-.*\.js$/.test(a),
-);
+const assets = readdirSync(resolve(dist, 'assets'));
+const workerAsset = assets.filter((a) => /^brokered-delta-worker-.*\.js$/.test(a));
 assert.equal(workerAsset.length, 1, 'expected one brokered worker in dist-daxis');
 const workerPath = '/assets/' + workerAsset[0];
-const facadeAssets = readdirSync(resolve(dist, 'assets')).filter((a) => /^delta-facade-/.test(a));
-assert.equal(facadeAssets.length, 2, 'the first-party build must carry the pinned facade');
+assert.equal(assets.filter((a) => /^delta-facade-/.test(a)).length, 2, 'pinned facade missing');
 
-// Same routing as editor.mjs: only the broker routes are fixtures; everything else is the built app.
-async function startServers(broker, outDir, port) {
+// Origins that sent a plan request reach the server; the sink makes "zero plan requests" observable.
+function startServer(broker, outDir, port, planOrigins) {
   return preview({
     logLevel: 'error',
     build: { outDir },
@@ -43,16 +43,20 @@ async function startServers(broker, outDir, port) {
         name: 'loopback-private-project',
         enforce: 'pre',
         configurePreviewServer(vite) {
-          vite.middlewares.use((req, res, next) => broker.handle(req, res, next).catch(next));
+          vite.middlewares.use((req, res, next) => {
+            if (req.url.startsWith('/v1/catalog/read-access-plan'))
+              planOrigins.push(req.headers.origin ?? '');
+            broker.handle(req, res, next).catch(next);
+          });
         },
       },
     ],
   });
 }
 
-// Counts Arrow result messages that the brokered worker posts to the page (`bytes`).
-const arrowCounter = () => {
+const observeWorkers = (table) => {
   window.__arrowMessages = 0;
+  window.__workerOpens = [];
   const Native = window.Worker;
   window.Worker = class extends Native {
     constructor(url, options) {
@@ -60,6 +64,11 @@ const arrowCounter = () => {
       this.addEventListener('message', ({ data }) => {
         if (data?.bytes instanceof Uint8Array) window.__arrowMessages++;
       });
+    }
+    postMessage(message, ...args) {
+      if (message?.fullName === table && typeof message.requestId === 'string')
+        window.__workerOpens.push(message.requestId);
+      return super.postMessage(message, ...args);
     }
   };
 };
@@ -72,8 +81,9 @@ async function connectOnPage(page, table, version) {
   await page.getByRole('button', { name: 'Test connection' }).click();
 }
 
-async function runEngine(name, engine, broker, control, storage) {
-  const server = await startServers(broker, 'dist-daxis', 4179);
+async function runEngine(engine, broker, control, storage) {
+  const planOrigins = [];
+  const server = await startServer(broker, 'dist-daxis', 4179, planOrigins);
   let browser;
   const checks = {};
   try {
@@ -82,11 +92,11 @@ async function runEngine(name, engine, broker, control, storage) {
       ignoreHTTPSErrors: true,
       viewport: { width: 1600, height: 1000 },
     });
-    await ctx.addInitScript(arrowCounter);
-    const denied = await ctx.request.post(TARGET + '/v1/catalog/read-access-plan', {
+    await ctx.addInitScript(observeWorkers, fullName);
+    const anonymous = await ctx.request.post(TARGET + '/v1/catalog/read-access-plan', {
       data: { fullName },
     });
-    assert.equal(denied.status(), 401, 'an anonymous plan request must be refused');
+    assert.equal(anonymous.status(), 401, 'an anonymous plan request must be refused');
     await ctx.addCookies([
       {
         name: 'private_session',
@@ -98,9 +108,9 @@ async function runEngine(name, engine, broker, control, storage) {
       },
     ]);
 
-    // 1. Enrolled table, exact version 7, through the normal Connect → Run workflow.
-    //    Includes denied (zero Arrow messages, zero published rows) and recovery.
+    // 1. The broker admits the Run at v7, then withdraws its grant at the first object request.
     const flow = await ctx.newPage();
+    let revokedRunId;
     const { observations } = await exerciseEditor({
       page: flow,
       base: TARGET,
@@ -108,71 +118,76 @@ async function runEngine(name, engine, broker, control, storage) {
       fixtureOracle: storage.oracle,
       workerPath,
       phases: ['approved', 'denied', 'recovery'],
-      setPhase: (phase) => {
-        control.phase = phase;
+      setPhase: async (phase) => {
+        const opens = await flow.evaluate(() => window.__workerOpens.splice(0));
+        if (phase === 'recovery') {
+          assert.equal(opens.length, 1, 'expected one worker open for the revoked Run');
+          [revokedRunId] = opens;
+        }
+        control.phase = phase === 'denied' ? 'revoke-on-first-object' : phase;
       },
       source: 'daxis',
     });
     checks.approved = { gridRowsMatchedOracle: observations.approved.gridRowsMatched };
-    checks.denied = observations.denied;
     assert.equal(observations.denied.ipcMessages, 0);
     assert.equal(observations.denied.publishedRows, 0);
+    checks.revokedMidRun = {
+      ...verifyRevokedRun(control.records, revokedRunId),
+      arrowMessages: observations.denied.ipcMessages,
+      publishedRows: observations.denied.publishedRows,
+    };
+    const recoveryOpens = await flow.evaluate(() => window.__workerOpens.splice(0));
+    assert.equal(recoveryOpens.length, 1, 'expected one worker open for the recovery Run');
+    assert.notEqual(recoveryOpens[0], revokedRunId);
+    const recovery = control.records.filter((record) => record.requestId === recoveryOpens[0]);
+    const [mint] = recovery;
+    assert(mint?.phase === 'recovery' && mint.action === 'plan' && mint.status === 200);
+    assert.equal(mint.generation, 1);
+    assert.equal(mint.snapshotVersion, 7);
+    assert(Number.isSafeInteger(mint.grantNumber));
+    assert.notEqual(mint.grantNumber, checks.revokedMidRun.grantNumber);
+    assert(
+      recovery.some(
+        (r) => r.action === 'list' && r.status === 200 && r.grantNumber === mint.grantNumber,
+      ),
+    );
+    checks.recovered = {
+      grantNumber: mint.grantNumber,
+      gridRowsMatchedOracle: observations.recovery.gridRowsMatched,
+      ipcSha256: observations.recovery.ipc.sha256,
+    };
     await flow.close();
 
-    // 2. Not enrolled: refused at the plan. No Arrow message, no grid row.
-    const unenrolled = await ctx.newPage();
-    const arrowBefore = await unenrolled.evaluate(() => window.__arrowMessages);
-    await connectOnPage(unenrolled, UNENROLLED, 7);
-    await expect(unenrolled.getByRole('dialog')).toContainText(/denied|did not authorize/, {
-      timeout: 30000,
-    });
-    assert.equal(
-      await unenrolled.evaluate(() => window.__arrowMessages),
-      arrowBefore,
-      'unenrolled table produced Arrow output',
+    // 2. Worker-open from a foreign origin, invoked directly (not via Test connection).
+    const foreignWorker = await ctx.newPage();
+    await foreignWorker.goto(OTHER_ORIGIN + '/connect');
+    const beforeWorker = planOrigins.length;
+    const reply = await foreignWorker.evaluate(
+      ({ path, table }) =>
+        new Promise((resolveReply) => {
+          const worker = new Worker(path, { type: 'module' });
+          worker.onmessage = ({ data }) => {
+            resolveReply(data);
+            worker.terminate();
+          };
+          worker.onerror = () => resolveReply({ error: 'worker failed to start' });
+          worker.postMessage({ fullName: table, version: 7, requestId: crypto.randomUUID() });
+        }),
+      { path: workerPath, table: fullName },
     );
-    checks.unenrolled = { refused: true, arrowMessages: 0 };
-    await unenrolled.close();
-
-    // 3. Enrolled table, but the grant is revoked at the broker: refused before any Arrow output.
-    control.revoked = true;
-    const revoked = await ctx.newPage();
-    await connectOnPage(revoked, fullName, 7);
-    await expect(revoked.getByRole('dialog')).toContainText(/denied|did not authorize/, {
-      timeout: 30000,
-    });
+    assert(reply.error, 'a foreign-origin worker must refuse to open');
+    assert.equal(reply.fullName, undefined, 'a foreign-origin worker returned a plan');
     assert.equal(
-      await revoked.evaluate(() => window.__arrowMessages),
+      planOrigins.slice(beforeWorker).filter((origin) => origin === OTHER_ORIGIN).length,
       0,
-      'revoked grant produced Arrow output',
+      'foreign worker reached the plan route',
     );
-    checks.revoked = { refused: true, arrowMessages: 0 };
-    await revoked.close();
+    checks.foreignWorkerOpen = { refused: true, planRequests: 0 };
+    await foreignWorker.close();
 
-    // 4. Recovery after the revocation is lifted: the same exact-version read succeeds again.
-    control.revoked = false;
-    const recovered = await ctx.newPage();
-    const after = await exerciseEditor({
-      page: recovered,
-      base: TARGET,
-      fullName,
-      fixtureOracle: storage.oracle,
-      workerPath,
-      phases: ['approved'],
-      setPhase: (phase) => {
-        control.phase = phase;
-      },
-      source: 'daxis',
-    });
-    checks.recovered = { gridRowsMatched: after.observations.approved.gridRowsMatched };
-    await recovered.close();
-
-    // 5. Strict origin: the same bundle on another origin refuses before any plan request.
+    // 3. Foreign origin through the Connect UI: refused before any plan request.
     const foreign = await ctx.newPage();
-    let planRequests = 0;
-    foreign.on('request', (request) => {
-      if (request.url().includes('/v1/catalog/read-access-plan')) planRequests++;
-    });
+    const beforeUi = planOrigins.length;
     await foreign.goto(OTHER_ORIGIN + '/connect');
     await foreign.getByRole('button', { name: 'Daxis first-party', exact: true }).click();
     await foreign.getByLabel('Table name', { exact: true }).fill(fullName);
@@ -181,10 +196,32 @@ async function runEngine(name, engine, broker, control, storage) {
     await expect(foreign.getByRole('dialog')).toContainText('not bound to this origin', {
       timeout: 30000,
     });
-    assert.equal(planRequests, 0, 'a foreign origin reached the plan route');
-    checks.foreignOrigin = { refused: true, planRequests };
+    assert.equal(planOrigins.slice(beforeUi).filter((origin) => origin === OTHER_ORIGIN).length, 0);
+    checks.foreignOrigin = { refused: true, planRequests: 0 };
     await foreign.close();
 
+    // 4. Not enrolled: refused at the plan, zero Arrow messages, zero rows.
+    const unenrolled = await ctx.newPage();
+    await connectOnPage(unenrolled, UNENROLLED, 7);
+    await expect(unenrolled.getByRole('dialog')).toContainText(/denied|did not authorize/, {
+      timeout: 30000,
+    });
+    assert.equal(await unenrolled.evaluate(() => window.__arrowMessages), 0);
+    checks.unenrolled = { refused: true, arrowMessages: 0 };
+    await unenrolled.close();
+
+    // 5. Enrolled table with the grant revoked before the connection is minted: refused at the plan.
+    control.revoked = true;
+    const revokedConnect = await ctx.newPage();
+    await connectOnPage(revokedConnect, fullName, 7);
+    await expect(revokedConnect.getByRole('dialog')).toContainText(/denied|did not authorize/, {
+      timeout: 30000,
+    });
+    assert.equal(await revokedConnect.evaluate(() => window.__arrowMessages), 0);
+    checks.revokedAtPlan = { refused: true, arrowMessages: 0 };
+    control.revoked = false;
+    await revokedConnect.close();
+    control.assertRedacted(JSON.stringify(checks));
     return checks;
   } finally {
     await browser?.close();
@@ -193,13 +230,13 @@ async function runEngine(name, engine, broker, control, storage) {
 }
 
 // The default build must not show the first-party entry at all.
-async function defaultBuildHidesEntry(chromiumEngine) {
+async function defaultBuildHidesEntry() {
   const server = await preview({
     logLevel: 'error',
     build: { outDir: 'dist' },
     preview: { host: '127.0.0.1', port: DEFAULT_PORT, strictPort: true },
   });
-  const browser = await chromiumEngine.launch();
+  const browser = await chromium.launch();
   try {
     const page = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
     await page.goto(`https://127.0.0.1:${DEFAULT_PORT}/connect`);
@@ -215,22 +252,17 @@ async function defaultBuildHidesEntry(chromiumEngine) {
 const receipts = {};
 let failure;
 for (const name of selected.length ? selected : Object.keys(engines)) {
-  const engine = engines[name];
   let fixture;
   try {
     fixture = await privateFixture({ authority: 'daxis' });
-    const checks = await runEngine(name, engine, fixture, fixture.control, fixture.storage);
+    const checks = await runEngine(engines[name], fixture, fixture.control, fixture.storage);
     receipts[name] = { status: 'passed', checks };
     console.log(name, 'passed');
   } catch (error) {
-    const blocked = /Executable doesn't exist|browserType\.launch|Failed to launch/.test(
-      String(error?.message),
-    );
-    receipts[name] = {
-      status: blocked ? 'blocked' : 'failed',
-      error: String(error?.message).slice(0, 500),
-    };
-    console.log(name, receipts[name].status, receipts[name].error.split('\n')[0]);
+    const message = String(error?.message ?? error);
+    const blocked = /Executable doesn't exist|Failed to launch|browserType\.launch/.test(message);
+    receipts[name] = { status: blocked ? 'blocked' : 'failed', error: message.slice(0, 500) };
+    console.log(name, receipts[name].status, message.split('\n')[0]);
     if (!blocked) failure ??= error;
   } finally {
     await fixture?.close();
@@ -238,13 +270,13 @@ for (const name of selected.length ? selected : Object.keys(engines)) {
 }
 if (!selected.length || selected.includes('chromium')) {
   try {
-    receipts.defaultBuild = await defaultBuildHidesEntry(chromium);
+    receipts.defaultBuild = await defaultBuildHidesEntry();
   } catch (error) {
     receipts.defaultBuild = { status: 'failed', error: String(error?.message).slice(0, 500) };
     failure ??= error;
   }
 }
-const output = resolve('../../.proof/daxis-first-party');
+const output = resolve(process.env.AXON_RECEIPTS ?? '../../.proof/daxis-first-party');
 mkdirSync(output, { recursive: true });
 writeFileSync(resolve(output, 'receipt.json'), JSON.stringify(receipts, null, 2) + '\n');
 if (failure) throw failure;

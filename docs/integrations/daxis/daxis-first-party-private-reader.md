@@ -5,8 +5,7 @@ existing real-core worker (`apps/axon-web/src/brokered-delta-worker.ts`), the ex
 `ReadAccessPlan` JSON shape, and the existing grant list/head/range/refresh routes. It adds one
 policy authority value, `daxis`, and a build flag that only enables that domain.
 
-It is not a hosted trial. It does not configure a Daxis policy service, a session, or any
-credential. Nothing here is live policy.
+The local trial uses a fixture broker and disposable loopback MinIO.
 
 ## What changed
 
@@ -25,8 +24,8 @@ credential. Nothing here is live policy.
 - Target binding: `assertDaxisFirstPartyOrigin` runs in `validateSelection`, before any plan
   request. The page origin must equal the explicit build target. Grant requests remain same-origin
   relative URLs with `redirect: 'error'`, so no other origin receives the session.
-- Unchanged: Unity Catalog and Databricks cards, the BFF connector gate, and the mock/staging
-  harness under `apps/axon-web/tests/private-delta/`.
+- The opt-in build shows the Daxis connector in the editor. Saved catalog metadata survives mode
+  changes, and brokered query dispatch requires the current build's connector kind.
 
 ## Prerequisites to run the trial
 
@@ -36,52 +35,46 @@ credential. Nothing here is live policy.
 3. The Daxis side must serve `POST /v1/catalog/read-access-plan` and
    `POST /object-grants/<grantId>/{list,head,batch-sign}` and `GET /object-grants/<grantId>/range`
    on that origin, using the shapes in `docs/integrations/daxis/daxis-first-class-integration-examples/`.
-4. The Daxis plan must set `policyAuthority.authority` to `daxis` and `directExternalEngineRead`
-   to `confirmed`. A plan with any other authority is refused in this domain.
+4. The Daxis plan must set `policyAuthority.authority` to `daxis`. Use `not_confirmed` for
+   `directExternalEngineRead` on the grant-proxy plan.
 
-## Verified here (no hosted credentials)
+## Local browser fixture
 
-- `cargo shared test -p query-contract`: all suites pass, including
-  `daxis_policy_authority_is_a_first_party_domain_on_the_wire_and_in_the_schema`.
-- `npx vitest run src/services/daxis-first-party-reader.test.ts src/services/connector-features.test.ts src/services/brokered-grant.test.ts`: 16 tests pass.
-  The reader suite drives the real `readGrant` and `createDaxisObjectGrantClient` against an
-  in-process local test authority. It covers the exact snapshot, a non-enrolled table and a stale
-  snapshot (both denied before any object route), domain separation in both directions,
-  revocation surfacing as `grant_expired`, and recovery through a fresh grant.
-  The authority is a test fixture. It is not live policy.
-- `node --experimental-strip-types --test tests/private-delta/package-contract.test.mjs`: 5 pass,
-  1 skips because `BROKER_COMMIT` is unset. The default build emits no facade, the daxis build
-  emits only the pinned pair, and a combined or non-origin target fails.
-- `npx tsc --noEmit`: no new errors. The remaining errors are missing `axon_web_wasm.js` glue
-  (not built here) and one pre-existing `query.ts` error in an unchanged file.
-- `eslint` and `prettier --check` pass on the changed files.
+From `apps/axon-web`, with the dependencies, Rust/WASM toolchain, Playwright browsers, and `uv`
+available, build the default and first-party editor and run the fixture.
+
+```bash
+npm run build
+VITE_AXON_DAXIS_FIRST_PARTY_READER=enabled \
+  VITE_AXON_DAXIS_FIRST_PARTY_TARGET=https://127.0.0.1:4179 \
+  npx --no-install vite build --outDir dist-daxis
+node tests/private-delta/daxis-first-party.mjs chromium firefox webkit
+```
+
+The fixture checks Connect → Run against an enrolled snapshot, denial for an unenrolled table, a
+foreign page and worker, mid-Run revocation, and recovery. It also checks that the default build
+omits the Daxis connector. Set `AXON_RECEIPTS` to choose a location for the fixture receipt.
 
 ## `directExternalEngineRead` for `daxis`
 
-The Daxis plan must send `directExternalEngineRead: "not_confirmed"`. That is the conservative,
-evidence-accurate value: Daxis does not confirm direct external-engine reads.
+The fixture sends `directExternalEngineRead: "not_confirmed"` for its Daxis plans.
 
 - Consumers of `confirmed` are the direct-read paths only: `snapshotFromBrokeredDeltaReadPlan` in
   `apps/axon-web/src/axon-browser-sdk.ts` (signed-URL snapshot, used by `openUnityCatalogTable`), and
   `BrokeredDeltaReadPlan::to_browser_http_snapshot_descriptor` in `crates/query-contract/src/lib.rs`.
-- The first-party worker (`brokered-delta-worker.ts`) never calls either. It reads only through the
-  grant proxy (list, head, range), so it does not need `confirmed`.
+- Both direct-read converters reject Daxis plans even if they claim `confirmed`. The first-party
+  worker (`brokered-delta-worker.ts`) reads through the grant proxy (list, head, range).
 - The `readGrant` gate now requires `confirmed` only in the `external` domain (BFF, UC, mock). For the
   `daxis` domain, the gate instead requires the proxy routes (list, head, get, rangeGet, proxyRange),
   `delta_log` access mode, the exact table identity, the domain, and an unexpired grant.
-- The schema, Rust, and TS contracts are unchanged. `not_confirmed` was already a valid value, so no
-  contract widening was needed. Unity Catalog and Delta Sharing still require `confirmed`.
+- The existing `not_confirmed` value covers the proxy flow. Unity Catalog and Delta Sharing direct
+  reads still require `confirmed`.
 
 ## Live-hosted limits
 
-- No hosted Daxis policy endpoint, enrolled identity, or session was exercised. The local
-  authority is a fixture. Do not cite it as evidence of live policy.
-- The browser end-to-end harness (`tests/private-delta/editor.mjs`) needs the wasm glue, a
-  Playwright browser, and the MinIO fixture under `uv`. None was run here.
-- No visible editor card was added. The trial is reachable through `discoverBrokeredTable`. A
-  card would be a follow-up, kept separate from the Unity Catalog branch.
-- The first-party build cannot be deployed from this change. Staging and production deploy and the
-  protected CI candidate step are not touched.
+- Live Daxis policy, enrollment and authenticated sessions remain unverified.
+- The CI workflow can package a staging candidate when manually dispatched with
+  `daxis_first_party_target`. Hosted deployment and live policy qualification are separate gates.
 
 ## Remaining blocker
 

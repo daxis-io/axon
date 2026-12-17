@@ -4,7 +4,11 @@ import {
   type DaxisObjectGrantObject,
 } from '../examples/daxis-object-grant-adapter.ts';
 import { readGrant, requireSameTable } from './services/brokered-grant.ts';
-import { brokeredGrantDomain, CONNECTOR_FEATURES } from './services/connector-features.ts';
+import {
+  assertDaxisFirstPartyOrigin,
+  brokeredGrantDomain,
+  CONNECTOR_FEATURES,
+} from './services/connector-features.ts';
 import { FACADE_GLUE, FACADE_MODULE } from './services/facade-assets.ts';
 import type { FacadeOpen, FacadeQuery, FacadeResult } from './services/facade-client.ts';
 import type { BrokeredDeltaReadAccessPlan } from './axon-browser-sdk.ts';
@@ -180,6 +184,9 @@ function safePath(path: string) {
 // The worker owns its grant from authorization through its one admitted query.
 self.onmessage = async ({ data: open }: MessageEvent<FacadeOpen>) => {
   try {
+    // Before the first plan request: a first-party worker runs only on its pinned origin.
+    if (CONNECTOR_FEATURES.daxisFirstPartyReader)
+      assertDaxisFirstPartyOrigin(CONNECTOR_FEATURES, self.location.origin);
     const initial = await readGrant(
       open.fullName,
       open.version,

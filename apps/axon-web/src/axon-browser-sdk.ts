@@ -1817,6 +1817,12 @@ export function snapshotFromBrokeredDeltaReadPlan(
   resolvedSnapshot: ResolvedSnapshotDescriptor,
   signedUrlsByPath: Record<string, string>,
 ): BrowserHttpSnapshotDescriptor {
+  // Daxis reads go only through the grant proxy, so even a confirmed daxis plan never reaches here.
+  if (plan.policyAuthority.authority === 'daxis') {
+    throw new AxonProtocolError(
+      'daxis plans use the grant proxy and never take the direct-read descriptor path',
+    );
+  }
   if (plan.policyAuthority.directExternalEngineRead !== 'confirmed') {
     throw new AxonProtocolError(
       'brokered Delta direct read requires confirmed external-engine support',

@@ -32,9 +32,9 @@ import {
   type PublicObjectStorageProvider,
 } from '../../services/object-storage.ts';
 import {
+  catalogTableSource,
   SAMPLE_QUERY_SOURCE,
   SAMPLE_QUERY_SOURCE_REF,
-  querySourceForConnectedTableRef,
 } from '../../services/query-source.ts';
 
 const STORAGE_KEY = 'axon.connect.catalogs.v1';
@@ -663,9 +663,7 @@ function validateConnectedCatalogMetadata(catalogs: ConnectedCatalog[]): Connect
         tableIdentities.add(identity);
         if (!table.catalogMetadataJson) continue;
         if (table.logicalTable?.tableType !== TableType.TABLE) continue;
-        const source = table.logicalTable
-          ? querySourceForConnectedTableRef([catalog], table.logicalTable)
-          : undefined;
+        const source = catalogTableSource(catalog, schema.name, table);
         if (!source || source.kind === 'manifest') {
           throw new Error('persisted generated metadata source is invalid');
         }

@@ -1,5 +1,6 @@
 import { create, toJson } from '@bufbuild/protobuf';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { skipToken } from '@tanstack/react-query';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   TableMetadataSchema,
   TableNodeSchema,
@@ -19,6 +20,7 @@ import {
   createPublicObjectStorageCatalogProvider,
   discoverFlatCatalog,
 } from '../../services/catalog-provider.ts';
+import { brokeredCanonicalTable } from '../../services/canonical-table-identity.ts';
 import { publicObjectStorageCatalogMetadata } from '../../services/object-storage.ts';
 import {
   querySourcesForCatalog,
@@ -112,6 +114,56 @@ function catalog(id: string, alias = id): ConnectedCatalog {
   };
 }
 
+function brokeredCatalog(kind: 'daxis' | 'unity_catalog', project = 'project'): ConnectedCatalog {
+  const fullName = `${project}.analytics.${kind}_orders`;
+  const storage = `s3://private/${kind}/orders`;
+  const logicalTable = brokeredCanonicalTable({
+    kind: 'brokered_delta',
+    fullName,
+    tableName: `${kind}_orders`,
+    tableId: `${kind}-orders`,
+  });
+  return {
+    id: logicalTable.resource!.connectionId,
+    catalogName: project,
+    alias: project,
+    kind,
+    storage,
+    region: 'brokered',
+    status: 'connected',
+    connectedAt: 'fixture',
+    schemas: [
+      {
+        name: 'analytics',
+        tables: [
+          {
+            name: logicalTable.name,
+            uri: fullName,
+            snapshot: 7,
+            rows: 1,
+            files: 1,
+            size: '1 byte',
+            protocol: 'r1/w1',
+            logicalTable,
+            catalogMetadataJson: toJson(
+              TableMetadataSchema,
+              create(TableMetadataSchema, { table: logicalTable, storageLocation: storage }),
+            ) as Readonly<Record<string, unknown>>,
+            source: {
+              id: `${kind}-orders`,
+              kind,
+              storage,
+              region: 'brokered',
+              canonicalKey: `${kind}-orders`,
+              connectedAt: 'fixture',
+            },
+          },
+        ],
+      },
+    ],
+  };
+}
+
 function legacySampleCatalog(): ConnectedCatalog {
   return {
     id: 'sample-lake-fixture',
@@ -169,6 +221,94 @@ describe('connected catalog persistence', () => {
 
     expect(loadConnectedCatalogs()).toEqual([]);
   });
+
+  it.each([
+    { mode: 'default', enabled: 'unity_catalog', disabled: 'daxis', deniedProject: 'other' },
+    { mode: 'daxis', enabled: 'daxis', disabled: 'unity_catalog', deniedProject: 'other' },
+    { mode: 'default', enabled: 'unity_catalog', disabled: 'daxis', deniedProject: 'project' },
+    { mode: 'daxis', enabled: 'daxis', disabled: 'unity_catalog', deniedProject: 'project' },
+  ] as const)(
+    'restores mixed catalogs with $mode dispatch rules and denied project $deniedProject',
+    async (fixture) => {
+      vi.resetModules();
+      vi.doMock('../../services/connector-features.ts', async (importOriginal) => {
+        const actual =
+          await importOriginal<typeof import('../../services/connector-features.ts')>();
+        return {
+          ...actual,
+          CONNECTOR_FEATURES: actual.connectorFeaturesFromEnv({
+            VITE_AXON_DAXIS_FIRST_PARTY_READER: fixture.mode === 'daxis' ? 'enabled' : '',
+            VITE_AXON_DAXIS_FIRST_PARTY_TARGET: 'https://axon.example',
+          }),
+        };
+      });
+      const fetch = vi
+        .spyOn(globalThis, 'fetch')
+        .mockRejectedValue(new Error('Unexpected request'));
+      onTestFinished(() => {
+        fetch.mockRestore();
+        vi.doUnmock('../../services/connector-features.ts');
+        vi.resetModules();
+      });
+
+      const { catalogsAvailableForFeatures, loadConnectedCatalogs, saveConnectedCatalogs } =
+        await import('./store.ts');
+      const { CONNECTOR_FEATURES } = await import('../../services/connector-features.ts');
+      const { resolveQuerySourceSelection, querySourcesForCatalog, soleQueryableTableRef } =
+        await import('../../services/query-source.ts');
+      const { catalogQueryOptions, commitsQueryOptions } = await import('../../query/catalog.ts');
+
+      const ordinary = catalog('public-orders');
+      const allowed = brokeredCatalog(fixture.enabled);
+      const denied = brokeredCatalog(fixture.disabled, fixture.deniedProject);
+      const stored = JSON.stringify([allowed, ordinary, denied]);
+      storage.setItem(STORAGE_KEY, stored);
+
+      const restored = loadConnectedCatalogs();
+      expect(restored.map(({ id }) => id)).toEqual([
+        ...new Set([allowed.id, ordinary.id, denied.id]),
+      ]);
+      expect(storage.getItem(STORAGE_KEY)).toBe(stored);
+
+      const ordinaryRef = ordinary.schemas[0]!.tables[0]!.logicalTable!;
+      const available = catalogsAvailableForFeatures(restored, CONNECTOR_FEATURES);
+      expect(resolveQuerySourceSelection(available, ordinaryRef)).toMatchObject({
+        kind: 'resource',
+        source: { kind: 'object_store_table_root' },
+      });
+      expect(
+        restored.flatMap(querySourcesForCatalog).filter(({ kind }) => kind === 'brokered_delta'),
+      ).toMatchObject([{ kind: 'brokered_delta', tableId: `${fixture.enabled}-orders` }]);
+
+      const deniedRef = denied.schemas[0]!.tables[0]!.logicalTable!;
+      expect(soleQueryableTableRef([denied])).toBeUndefined();
+      const selection = resolveQuerySourceSelection(restored, deniedRef);
+      expect(selection).toMatchObject({ kind: 'unavailable', reason: 'unqueryable' });
+      expect(catalogQueryOptions(selection)).toMatchObject({ enabled: false, queryFn: skipToken });
+      expect(commitsQueryOptions(selection)).toMatchObject({ enabled: false, queryFn: skipToken });
+
+      saveConnectedCatalogs([...restored, catalog('new-public-orders')]);
+      const names = loadConnectedCatalogs().flatMap(({ schemas }) =>
+        schemas.flatMap(({ tables }) => tables.map(({ name }) => name)),
+      );
+      expect(names.sort()).toEqual([
+        'daxis_orders',
+        'new-public-orders',
+        'public-orders',
+        'unity_catalog_orders',
+      ]);
+
+      const saved = storage.getItem(STORAGE_KEY);
+      const deniedTable = denied.schemas[0]!.tables[0]!;
+      deniedTable.catalogMetadataJson = {
+        ...deniedTable.catalogMetadataJson,
+        storageLocation: 's3://wrong/table',
+      };
+      saveConnectedCatalogs([ordinary, denied]);
+      expect(storage.getItem(STORAGE_KEY)).toBe(saved);
+      expect(fetch).not.toHaveBeenCalled();
+    },
+  );
 
   it('round-trips the exact explicit sample fixture through whole-record validation', () => {
     saveConnectedCatalogs([SAMPLE_CONNECTED_CATALOG]);

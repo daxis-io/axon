@@ -947,7 +947,8 @@ fn daxis_policy_authority_is_a_first_party_domain_on_the_wire_and_in_the_schema(
     let schema: serde_json::Value =
         serde_json::from_str(include_str!("../schemas/read-access-plan.schema.json"))
             .expect("read access plan schema fixture should be valid JSON");
-    let authorities = &schema["$defs"]["BrokeredPolicyAuthority"]["properties"]["authority"]["enum"];
+    let authorities =
+        &schema["$defs"]["BrokeredPolicyAuthority"]["properties"]["authority"]["enum"];
     assert!(
         authorities
             .as_array()
@@ -1081,6 +1082,23 @@ fn brokered_delta_adapter_rejects_unconfirmed_policy_or_url_coverage_drift() {
         .to_browser_http_snapshot_descriptor(empty_resolved_snapshot(), &BTreeMap::new())
         .expect_err("descriptor adapter needs batch signed object URLs");
     assert_eq!(missing_capability.code, QueryErrorCode::FallbackRequired);
+}
+
+#[test]
+fn daxis_plans_never_take_the_direct_read_descriptor_path_even_when_confirmed() {
+    let mut daxis = brokered_delta_plan();
+    daxis.policy_authority.authority = PolicyAuthorityKind::Daxis;
+    for support in [
+        DirectExternalEngineReadSupport::Confirmed,
+        DirectExternalEngineReadSupport::NotConfirmed,
+    ] {
+        daxis.policy_authority.direct_external_engine_read = support;
+        let error = daxis
+            .to_browser_http_snapshot_descriptor(empty_resolved_snapshot(), &BTreeMap::new())
+            .expect_err("daxis must not reach the direct-read converter");
+        assert_eq!(error.code, QueryErrorCode::FallbackRequired);
+        assert!(error.message.contains("grant proxy"));
+    }
 }
 
 fn brokered_delta_plan() -> BrokeredDeltaReadPlan {

@@ -1059,6 +1059,14 @@ impl BrokeredDeltaReadPlan {
         resolved_snapshot: ResolvedSnapshotDescriptor,
         object_urls_by_path: &BTreeMap<String, String>,
     ) -> Result<BrowserHttpSnapshotDescriptor, QueryError> {
+        // Daxis reads go only through the grant proxy; a confirmed daxis plan is still refused here.
+        if self.policy_authority.authority == PolicyAuthorityKind::Daxis {
+            return Err(QueryError::new(
+                QueryErrorCode::FallbackRequired,
+                "daxis plans use the grant proxy and never take the direct-read descriptor path",
+                ExecutionTarget::BrowserWasm,
+            ));
+        }
         if self.policy_authority.direct_external_engine_read
             != DirectExternalEngineReadSupport::Confirmed
         {
