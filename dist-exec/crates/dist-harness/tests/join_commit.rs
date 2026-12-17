@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType, Field, Schema};
 use axon_dist_harness::{read_join, run_join, JoinInput, JoinOptions, JoinRunError};
 use axon_object_commit::native::ObjectStoreCommitStore;
@@ -18,9 +18,16 @@ use axon_object_commit::{
 use axon_scan_coordinator::{JoinSpec, ScanRequest};
 use axon_scan_task::v3::{ExecutionRecordV3, ExecutionStateV3, OutputRootV3};
 use axon_scan_task::TaskLimitsV2;
-use delta_kernel_default_engine::{storage::store_from_url, DefaultEngineBuilder};
+use delta_kernel::{
+    arrow::compute::concat_batches, committer::FileSystemCommitter,
+    engine::arrow_conversion::TryFromArrow, engine::arrow_data::ArrowEngineData,
+    schema::StructType, transaction::create_table::create_table, FileMeta, Snapshot,
+};
+use delta_kernel_default_engine::{
+    build_add_file_metadata, parquet::DataFileMetadata, storage::store_from_url,
+    DefaultEngineBuilder,
+};
 use parquet::arrow::ArrowWriter;
-use serde_json::json;
 
 const AUTHORIZED: &str = "s3://exchange/";
 /// Every left key `k` (0..400) matches the right rows with `k % 100` equal: 4 x 4 per key.
@@ -29,7 +36,6 @@ const EXPECTED_ROWS: usize = 400 * 4;
 /// A one-file Delta table of `k bigint`, `v string` with `k = i % keys` for `rows` rows.
 fn table(rows: i64, keys: i64) -> (tempfile::TempDir, String) {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join("_delta_log")).unwrap();
     let uri = format!("file://{}/", dir.path().canonicalize().unwrap().display());
     let schema = Arc::new(Schema::new(vec![
         Field::new("k", DataType::Int64, true),
@@ -57,23 +63,48 @@ fn table(rows: i64, keys: i64) -> (tempfile::TempDir, String) {
     writer.write(&batch).unwrap();
     writer.close().unwrap();
     let size = std::fs::metadata(dir.path().join(path)).unwrap().len();
-    let delta_schema = json!({"type":"struct","fields":[
-        {"name":"k","type":"long","nullable":true,"metadata":{}},
-        {"name":"v","type":"string","nullable":true,"metadata":{}}]});
-    let log = [
-        json!({"protocol":{"minReaderVersion":1,"minWriterVersion":2}}),
-        json!({"metaData":{"id":"join-commit","format":{"provider":"parquet","options":{}},"schemaString":delta_schema.to_string(),"partitionColumns":[],"configuration":{}}}),
-        json!({"add":{"path":path,"partitionValues":{},"size":size,"modificationTime":0,"dataChange":true,"stats":json!({"numRecords":rows}).to_string()}}),
-    ];
-    std::fs::write(
-        dir.path().join("_delta_log/00000000000000000000.json"),
-        log.iter()
-            .map(|a| a.to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
-            + "\n",
-    )
-    .unwrap();
+
+    let url = delta_kernel::try_parse_uri(&uri).unwrap();
+    let engine = Arc::new(DefaultEngineBuilder::new(store_from_url(&url).unwrap()).build());
+    let delta_schema = Arc::new(StructType::try_from_arrow(batch.schema()).unwrap());
+    let data_change = true; // CREATE inserts the fixture's initial rows.
+    let mut txn = create_table(&uri, delta_schema, "join-commit", data_change)
+        .build(engine.as_ref(), Box::new(FileSystemCommitter::new()))
+        .unwrap();
+    let write_context = txn
+        .write_state()
+        .unwrap()
+        .write_context_builder()
+        .build()
+        .unwrap();
+    let stats = StructArray::from(vec![(
+        Arc::new(Field::new("numRecords", DataType::Int64, true)),
+        Arc::new(Int64Array::from(vec![rows])) as ArrayRef,
+    )]);
+    let file = FileMeta {
+        location: url.join(path).unwrap(),
+        last_modified: 0,
+        size,
+    };
+    txn.add_files(
+        build_add_file_metadata(DataFileMetadata::new(file, stats), &write_context).unwrap(),
+    );
+    let outcome = txn.commit(engine.as_ref()).unwrap();
+    assert!(outcome.is_committed(), "{outcome:?}");
+
+    let snapshot = Snapshot::builder_for(&uri).build(engine.as_ref()).unwrap();
+    assert_eq!(snapshot.version(), 0);
+    let readback: Vec<RecordBatch> = snapshot
+        .scan_builder()
+        .build()
+        .unwrap()
+        .execute(engine)
+        .unwrap()
+        .map(|data| {
+            RecordBatch::from(*ArrowEngineData::try_from_engine_data(data.unwrap()).unwrap())
+        })
+        .collect();
+    assert_eq!(concat_batches(&batch.schema(), &readback).unwrap(), batch);
     (dir, uri)
 }
 
