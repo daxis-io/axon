@@ -2,20 +2,22 @@
 mod pure;
 #[cfg(target_arch = "wasm32")]
 mod r2_store;
+mod supplied;
 
 #[cfg(target_arch = "wasm32")]
 mod worker_impl {
     use super::pure::{
         body_chunk_ok, body_length_ok, clamp, lease_remaining, metrics_json, read_header,
-        secret_eq, stop_source, Config, Gate, Prefix, Rejection, StopSource, SECRET_HEADER,
+        secret_eq, stop_source, Budget, Config, Gate, Prefix, Rejection, StopSource, SECRET_HEADER,
     };
     use super::r2_store::R2CommitStore;
+    use super::supplied;
     #[cfg(not(feature = "local-stop"))]
     use axon_object_commit::StoreError;
     use axon_object_commit::{CountingStore, OpCounts, StoreFuture};
     use axon_scan_leaf::{
-        Bytes, Clock, ExportOptions, IoError, RangeFuture, RangeReader, TaskRejected,
-        TaskRejectedV3,
+        Bytes, Clock, ExportOptions, IoError, PreparedSuppliedTaskV1, RangeFuture, RangeReader,
+        SuppliedError, TaskRejected, TaskRejectedV3,
     };
     use axon_scan_task::v3::{OutputKindV3, OutputRootV3, TaskEnvelopeV3, TaskKindV3};
     use axon_scan_task::{DecodeError, ScanTask};
@@ -33,6 +35,12 @@ mod worker_impl {
     /// `GET /v1/metrics`: this isolate's counters (authenticated). Each isolate counts only
     /// what it served; hosted totals come from R2's own analytics.
     const METRICS: &str = "/v1/metrics";
+    /// `POST` of one private supplied-bytes envelope (`RECIPIENT_MODE = "private_supplied"` only).
+    const PRIVATE_SCAN: &str = "/private/v1/supplied-scan";
+    /// `GET` of the private route's counters (adapter secret required).
+    const PRIVATE_METRICS: &str = "/private/v1/metrics";
+    /// The longest the private route waits for one request body, before the adapter may retry.
+    const UPLOAD_DEADLINE_MS: u64 = 10_000;
 
     /// This isolate's counters since it started.
     #[derive(Default)]
@@ -41,6 +49,8 @@ mod worker_impl {
         refused_busy: Cell<u64>,
         refused_stopped: Cell<u64>,
         refused_unauthorized: Cell<u64>,
+        /// Private route refusals before admission (envelope, snapshot, binding, limit).
+        refused_pre_admission: Cell<u64>,
         /// `TABLES` ranged GETs.
         table: Arc<OpCounts>,
         /// `OUTPUT` operations (parts, pages, receipts, STOP record reads).
@@ -129,6 +139,18 @@ mod worker_impl {
     }
     #[event(fetch)]
     async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
+        // `RECIPIENT_MODE` absent or "public" is the existing ingress, unchanged. The private
+        // recipient is a separate configuration with no TABLES, OUTPUT or STOP binding.
+        match env
+            .var("RECIPIENT_MODE")
+            .ok()
+            .map(|v| v.to_string())
+            .as_deref()
+        {
+            None | Some("public") => {}
+            Some("private_supplied") => return private_fetch(req, &env).await,
+            Some(_) => return error(503, "invalid_config"),
+        }
         let path = req.path();
         let v3 = path == V3_TASKS;
         if path != "/healthz" && path != "/scan" && path != METRICS && !v3 {
@@ -302,6 +324,226 @@ mod worker_impl {
             Err(TaskRejected::UnsupportedVersion(_)) => error(400, "unsupported_contract_version"),
             Err(TaskRejected::EmptyQueryId | TaskRejected::EmptyTaskId) => {
                 error(400, "invalid_task_identity")
+            }
+        }
+    }
+
+    /// The private recipient: `GET /healthz`, `POST /private/v1/supplied-scan` and
+    /// `GET /private/v1/metrics`. Every other path is 404, including `/scan` and `/v3/tasks`.
+    ///
+    /// Order, and what each step guarantees:
+    /// 1. The adapter secret. An unauthenticated request never takes the permit or reads a byte.
+    /// 2. The per-instance permit, acquired before the body is read and held until this function
+    ///    returns. With the default `MAX_CONCURRENT_SCANS = 1`, one upload, verification or scan
+    ///    runs at a time.
+    /// 3. The declared length, then the body, read within `UPLOAD_DEADLINE_MS` (never past the
+    ///    lease) and within the source budget.
+    /// 4. The parse (declared sizes checked before any base64 is decoded), then the leaf's one
+    ///    shared validation, `PreparedSuppliedTaskV1::prepare`.
+    /// 5. The lease is checked again. Only then is `admitted` incremented, and the bound task runs
+    ///    under the remaining lease.
+    async fn private_fetch(mut req: Request, env: &Env) -> Result<Response> {
+        let path = req.path();
+        let method = req.method();
+        if path == "/healthz" {
+            return if method == Method::Get {
+                Response::ok("ok")
+            } else {
+                method_not_allowed("GET")
+            };
+        }
+        if path != PRIVATE_SCAN && path != PRIVATE_METRICS {
+            return error(404, "not_found");
+        }
+        let metrics = path == PRIVATE_METRICS;
+        let allow = if metrics { "GET" } else { "POST" };
+        if (metrics && method != Method::Get) || (!metrics && method != Method::Post) {
+            return method_not_allowed(allow);
+        }
+        let counters = COUNTERS.with(Rc::clone);
+        let secret = match env.secret("PRIVATE_ADAPTER_SECRET") {
+            Ok(s) if !s.to_string().is_empty() => s.to_string(),
+            _ => return error(503, "secret_not_configured"),
+        };
+        // The header is read as a plain string: an unreadable value is simply a wrong secret.
+        let presented = req
+            .headers()
+            .get(supplied::ADAPTER_SECRET_HEADER)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        if !secret_eq(secret.as_bytes(), presented.as_bytes()) {
+            bump(&counters.refused_unauthorized);
+            return error(401, "unauthorized");
+        }
+        if metrics {
+            let mut response = Response::from_bytes(
+                metrics_json(&[
+                    ("admitted", counters.admitted.get()),
+                    ("refused_busy", counters.refused_busy.get()),
+                    ("refused_unauthorized", counters.refused_unauthorized.get()),
+                    (
+                        "refused_pre_admission",
+                        counters.refused_pre_admission.get(),
+                    ),
+                    ("wasm_memory_bytes", wasm_memory_bytes()),
+                ])
+                .into_bytes(),
+            )?;
+            response
+                .headers_mut()
+                .set("Content-Type", "application/json")?;
+            return Ok(response);
+        }
+        let budget = match Budget::parse(
+            env.var("MAX_CONCURRENT_SCANS")
+                .ok()
+                .map(|v| v.to_string())
+                .as_deref(),
+            env.var("MAX_BUFFERED_BYTES")
+                .ok()
+                .map(|v| v.to_string())
+                .as_deref(),
+            env.var("MAX_SCAN_LEASE_MS")
+                .ok()
+                .map(|v| v.to_string())
+                .as_deref(),
+        ) {
+            Some(budget) => budget,
+            None => return error(503, "invalid_config"),
+        };
+        let limits = supplied::source_limits(budget.ceiling);
+        let per_scan_buffer = budget.ceiling / budget.concurrency as u64;
+        let max_body = supplied::max_body_bytes(limits.max_total_bytes);
+        let now = WallClock.now_ms();
+        let expires_at = now.saturating_add(budget.lease_ms);
+
+        // The permit comes before any body byte is read, and is held until this function returns.
+        let gate = GATE.with(Rc::clone);
+        let _permit = match gate.acquire(budget.concurrency, now, budget.lease_ms) {
+            Some(permit) => permit,
+            None => {
+                bump(&counters.refused_busy);
+                return error(503, "busy");
+            }
+        };
+
+        let length = match read_header("content-length", req.headers().get("content-length")) {
+            Ok(v) => v,
+            Err(rejection) => {
+                bump(&counters.refused_pre_admission);
+                return reject(rejection);
+            }
+        };
+        if !body_length_ok(length.as_deref(), max_body) {
+            bump(&counters.refused_pre_admission);
+            return error(413, "body_too_large");
+        }
+        let upload_ms = UPLOAD_DEADLINE_MS.min(budget.lease_ms);
+        let body = match read_upload(&mut req, max_body, upload_ms).await {
+            Ok(body) => body,
+            Err((status, code)) => {
+                bump(&counters.refused_pre_admission);
+                return error(status, code);
+            }
+        };
+
+        // Deadlines are checked after the async read, before any parsing or binding.
+        if let Err(rejection) = lease_remaining(expires_at, WallClock.now_ms()) {
+            bump(&counters.refused_pre_admission);
+            return reject(rejection);
+        }
+        let parsed = match supplied::parse(&body, limits) {
+            Ok(parsed) => parsed,
+            Err(rejection) => {
+                bump(&counters.refused_pre_admission);
+                return reject(rejection);
+            }
+        };
+        drop(body);
+        let mut prepared =
+            match PreparedSuppliedTaskV1::prepare(parsed.task, parsed.objects, limits) {
+                Ok(prepared) => prepared,
+                Err(e) => {
+                    bump(&counters.refused_pre_admission);
+                    let (status, code) = supplied_refusal(&e);
+                    return error(status, code);
+                }
+            };
+
+        // The binding has passed. Count the scan only if the lease still covers it, and count it
+        // immediately before the real execution under the remaining lease.
+        let remaining = match lease_remaining(expires_at, WallClock.now_ms()) {
+            Ok(remaining) => remaining,
+            Err(rejection) => {
+                bump(&counters.refused_pre_admission);
+                return reject(rejection);
+            }
+        };
+        prepared.cap_limits(supplied::caps(remaining, per_scan_buffer));
+        bump(&counters.admitted);
+        match prepared.execute(&WallClock).await {
+            Ok(result) => {
+                let json = match serde_json::to_vec(&result) {
+                    Ok(json) => json,
+                    Err(_) => return error(500, "internal_error"),
+                };
+                if json.len() > supplied::MAX_RESPONSE_BYTES {
+                    return error(413, "response_too_large");
+                }
+                let mut response = Response::from_bytes(json)?;
+                response
+                    .headers_mut()
+                    .set("Content-Type", "application/json")?;
+                Ok(response)
+            }
+            Err(e) => {
+                let (status, code) = supplied_refusal(&e);
+                error(status, code)
+            }
+        }
+    }
+
+    /// One request body, read within `max_body` bytes and `deadline_ms` milliseconds. A stalled
+    /// client is cut off at the deadline, which releases the permit when the request returns.
+    async fn read_upload(
+        req: &mut Request,
+        max_body: usize,
+        deadline_ms: u64,
+    ) -> std::result::Result<Vec<u8>, (u16, &'static str)> {
+        let mut stream = req
+            .stream()
+            .map_err(|_| (400, "invalid_supplied_envelope"))?;
+        let read = async move {
+            let mut body = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|_| (400, "invalid_supplied_envelope"))?;
+                if !body_chunk_ok(body.len(), chunk.len(), max_body) {
+                    return Err((413, "body_too_large"));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(body)
+        };
+        let timer = Delay::from(std::time::Duration::from_millis(deadline_ms));
+        match futures::future::select(std::pin::pin!(read), std::pin::pin!(timer)).await {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right(_) => Err((408, "upload_deadline_exceeded")),
+        }
+    }
+
+    /// The HTTP status and code for one refused binding or execution. Only `Task` can come from
+    /// the executor's identity check; the others are the leaf's shared validation.
+    fn supplied_refusal(error: &SuppliedError) -> (u16, &'static str) {
+        match error {
+            SuppliedError::Unsupported(_) => (400, "unsupported_task_shape"),
+            SuppliedError::Mismatch(_) => (422, "supplied_binding_mismatch"),
+            SuppliedError::Limit(_) => (413, "supplied_limit_exceeded"),
+            SuppliedError::Task(TaskRejected::UnsupportedVersion(_)) => {
+                (400, "unsupported_contract_version")
+            }
+            SuppliedError::Task(TaskRejected::EmptyQueryId | TaskRejected::EmptyTaskId) => {
+                (400, "invalid_task_identity")
             }
         }
     }

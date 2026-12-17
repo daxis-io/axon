@@ -263,15 +263,15 @@ pub fn body_length_ok(length: Option<&str>, max: usize) -> bool {
 pub fn body_chunk_ok(current: usize, added: usize, max: usize) -> bool {
     current.checked_add(added).is_some_and(|n| n <= max)
 }
-pub struct Config {
-    pub prefix: Prefix,
+/// The admission and memory budget shared by every entry point: concurrency, the buffered-byte
+/// ceiling and the scan lease, parsed once from the same settings on each route.
+pub struct Budget {
     pub concurrency: usize,
     pub ceiling: u64,
     pub lease_ms: u64,
 }
-impl Config {
+impl Budget {
     pub fn parse(
-        prefix: Option<&str>,
         concurrency: Option<&str>,
         ceiling: Option<&str>,
         lease: Option<&str>,
@@ -285,13 +285,39 @@ impl Config {
                 None => Some(default),
             }
         }
-        let prefix = Prefix::parse(prefix?)?;
         let concurrency = positive(concurrency, 1usize)?;
         let ceiling = positive(ceiling, 16 * 1024 * 1024u64)?;
         let lease_ms = positive(lease, 120_000u64)?;
         if ceiling < concurrency as u64 || lease_ms < 1000 {
             return None;
         }
+        Some(Self {
+            concurrency,
+            ceiling,
+            lease_ms,
+        })
+    }
+}
+
+pub struct Config {
+    pub prefix: Prefix,
+    pub concurrency: usize,
+    pub ceiling: u64,
+    pub lease_ms: u64,
+}
+impl Config {
+    pub fn parse(
+        prefix: Option<&str>,
+        concurrency: Option<&str>,
+        ceiling: Option<&str>,
+        lease: Option<&str>,
+    ) -> Option<Self> {
+        let prefix = Prefix::parse(prefix?)?;
+        let Budget {
+            concurrency,
+            ceiling,
+            lease_ms,
+        } = Budget::parse(concurrency, ceiling, lease)?;
         Some(Self {
             prefix,
             concurrency,

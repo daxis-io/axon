@@ -41,6 +41,6 @@ pub use io::{Bytes, IoError, MaybeSendSync, MemoryRangeReader, RangeFuture, Rang
 pub use native::{local_roots_overlap, EpochClock, ObjectStoreRangeReader, SystemClock};
 pub use plan::SUPPORTED_READER_FEATURES;
 pub use supplied::{
-    execute_supplied_task_v1, SuppliedError, SuppliedFile, SuppliedLimits, MAX_SUPPLIED_BYTES,
-    MAX_SUPPLIED_FILES,
+    execute_supplied_task_v1, LimitCaps, PreparedSuppliedTaskV1, SuppliedError, SuppliedFile,
+    SuppliedLimits, SuppliedObject, MAX_SUPPLIED_BYTES, MAX_SUPPLIED_FILES,
 };
