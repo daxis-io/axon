@@ -133,6 +133,22 @@ fn wrong_identity_and_resource_caps_leave_failed_receipts() {
     );
     assert!(attempts.iter().all(|r| r["phase"] == "cold_requested"));
 
+    let log = dir.join("dim/_delta_log/00000000000000000000.json");
+    let original = fs::read(&log).unwrap();
+    let mut tampered = original.clone();
+    tampered[0] ^= 1;
+    fs::write(&log, tampered).unwrap();
+    let rejected_log = rejected(
+        dir,
+        &dataset,
+        &fixture,
+        "changed-dim-log",
+        &[],
+        "fixture object SHA-256 mismatch: dim/_delta_log/00000000000000000000.json",
+    );
+    assert_eq!(rejected_log["attempts"], serde_json::json!([]));
+    fs::write(log, original).unwrap();
+
     let parquet = dir.join("dim/part-00000.parquet");
     let mut content = fs::read(&parquet).unwrap();
     content[40] ^= 1;

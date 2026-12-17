@@ -18,7 +18,7 @@ arrow-row.workspace = true
 arrow-schema.workspace = true
 clap = { version = "4.6", features = ["derive"] }
 datafusion.workspace = true
-delta_kernel = { workspace = true, features = ["arrow"] }
+delta_kernel = { workspace = true, features = ["arrow", "internal-api"] }
 delta_kernel_default_engine.workspace = true
 futures.workspace = true
 object_store = { workspace = true, features = ["aws"] }
@@ -30,3 +30,4 @@ sha2 = "0.11"
 tempfile = "3"
 tokio = { workspace = true, features = ["full"] }
 url = "2"
+uuid.workspace = true

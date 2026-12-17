@@ -4,12 +4,21 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch, StringArray};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray, StructArray};
 use arrow_schema::{DataType, Field, Schema};
 use axon_dist_datagen::{Config, Encoding, Mapping, Shape, Skew};
+use delta_kernel::{
+    committer::FileSystemCommitter, engine::arrow_conversion::TryFromArrow, schema::StructType,
+    transaction::create_table::create_table, FileMeta,
+};
+use delta_kernel_default_engine::{
+    build_add_file_metadata, parquet::DataFileMetadata, storage::store_from_url,
+    DefaultEngineBuilder,
+};
 use object_store::ObjectStoreExt;
 use parquet::arrow::ArrowWriter;
 use serde_json::json;
+use uuid::Uuid;
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
@@ -57,13 +66,33 @@ pub async fn write_fact(dir: &Path, rows: u64, files: u64) -> Result<serde_json:
 
 /// Writes `dim`: `key` 0..=255 (one row each), `kname`, `weight`.
 pub fn write_dim(dir: &Path) -> Result<serde_json::Value, Error> {
-    std::fs::create_dir_all(dir.join("_delta_log"))?;
+    const ROWS: i64 = 256;
+    const PATH: &str = "part-00000.parquet";
+    // Fixed identities for independent copies of this immutable fixture.
+    const TABLE_ID: Uuid = Uuid::from_u128(0x24193f82_e2f1_44a5_badb_b0b4d95536ab);
+    const COMMIT_ID: Uuid = Uuid::from_u128(0x9d4721d5_b422_4042_9e40_f9900578dd0a);
+
+    std::fs::create_dir_all(dir)?;
+    let url = url::Url::from_directory_path(dir.canonicalize()?)
+        .map_err(|()| format!("{} is not an absolute directory", dir.display()))?;
     let schema = Arc::new(Schema::new(vec![
         Field::new("key", DataType::Int64, false),
         Field::new("kname", DataType::Utf8, false),
         Field::new("weight", DataType::Int64, false),
     ]));
-    let keys: Vec<i64> = (0..256).collect();
+    let delta_schema = Arc::new(StructType::try_from_arrow(schema.clone())?);
+    let engine = DefaultEngineBuilder::new(store_from_url(&url)?).build();
+    let mut txn = create_table(
+        url.as_str(),
+        delta_schema,
+        "axon-dist-bench",
+        /* data_change */ true,
+    )
+    .with_deterministic_create_metadata(TABLE_ID, 0, COMMIT_ID, 0)
+    .build(&engine, Box::new(FileSystemCommitter::new()))?;
+    let write_context = txn.write_state()?.write_context_builder().build()?;
+
+    let keys: Vec<i64> = (0..ROWS).collect();
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
@@ -74,33 +103,37 @@ pub fn write_dim(dir: &Path) -> Result<serde_json::Value, Error> {
             Arc::new(Int64Array::from_iter_values(keys.iter().map(|k| k * 3 + 1))),
         ],
     )?;
-    let path = "part-00000.parquet";
-    let mut writer = ArrowWriter::try_new(std::fs::File::create(dir.join(path))?, schema, None)?;
+    let parquet_path = dir.join(PATH);
+    let mut writer = ArrowWriter::try_new(std::fs::File::create_new(&parquet_path)?, schema, None)?;
     writer.write(&batch)?;
     writer.close()?;
-    let size = std::fs::metadata(dir.join(path))?.len();
-    let field =
-        |name: &str, ty: &str| json!({"name": name, "type": ty, "nullable": false, "metadata": {}});
-    let schema_string = json!({"type": "struct", "fields": [
-        field("key", "long"), field("kname", "string"), field("weight", "long")
-    ]})
-    .to_string();
-    let actions = [
-        json!({"protocol": {"minReaderVersion": 1, "minWriterVersion": 2}}),
-        json!({"metaData": {"id": "axon-bench-dim", "format": {"provider": "parquet", "options": {}},
-            "schemaString": schema_string, "partitionColumns": [], "configuration": {},
-            "createdTime": 0}}),
-        json!({"add": {"path": path, "partitionValues": {}, "size": size, "modificationTime": 0,
-            "dataChange": true, "stats": json!({"numRecords": 256}).to_string()}}),
-    ];
-    let log: String = actions.iter().map(|a| format!("{a}\n")).collect();
-    std::fs::write(dir.join("_delta_log/00000000000000000000.json"), log)?;
-    Ok(json!({"snapshot_version": 0, "files": 1, "live_rows": 256, "parquet_bytes": size}))
+    let size = std::fs::metadata(parquet_path)?.len();
+    let file = FileMeta {
+        location: url.join(PATH)?,
+        last_modified: 0,
+        size,
+    };
+    let stats = StructArray::from(vec![(
+        Arc::new(Field::new("numRecords", DataType::Int64, true)),
+        Arc::new(Int64Array::from(vec![ROWS])) as ArrayRef,
+    )]);
+    txn.add_files(build_add_file_metadata(
+        DataFileMetadata::new(file, stats),
+        &write_context,
+    )?);
+    let outcome = txn.commit(&engine)?;
+    if !outcome.is_committed() {
+        return Err(format!("dimension CREATE did not commit: {outcome:?}").into());
+    }
+    Ok(json!({"snapshot_version": 0, "files": 1, "live_rows": ROWS, "parquet_bytes": size}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use delta_kernel::{
+        arrow::compute::concat_batches, engine::arrow_data::ArrowEngineData, Snapshot,
+    };
 
     #[tokio::test]
     async fn fixtures_are_deterministic_delta_tables() {
@@ -110,12 +143,71 @@ mod tests {
             .unwrap();
         assert_eq!(fact["physical_rows"], 4_000);
         assert_eq!(fact["live_rows"], 4_000 - 40);
-        let dim = write_dim(&dir.path().join("dim")).unwrap();
+        let dim_dir = dir.path().join("dim %");
+        let dim = write_dim(&dim_dir).unwrap();
         assert_eq!(dim["live_rows"], 256);
-        assert!(dir
-            .path()
-            .join("dim/_delta_log/00000000000000000000.json")
-            .is_file());
+        let log = "_delta_log/00000000000000000000.json";
+        let parquet = "part-00000.parquet";
+        let log_bytes = std::fs::read(dim_dir.join(log)).unwrap();
+        let parquet_bytes = std::fs::read(dim_dir.join(parquet)).unwrap();
+        let other = dir.path().join("dim-2");
+        assert_eq!(write_dim(&other).unwrap(), dim);
+        assert!(write_dim(&dim_dir).is_err());
+        for root in [&dim_dir, &other] {
+            assert_eq!(std::fs::read(root.join(log)).unwrap(), log_bytes);
+            assert_eq!(std::fs::read(root.join(parquet)).unwrap(), parquet_bytes);
+        }
+        let orphan = dir.path().join("orphan");
+        std::fs::create_dir(&orphan).unwrap();
+        std::fs::write(orphan.join(parquet), b"existing").unwrap();
+        assert!(write_dim(&orphan).is_err());
+        assert_eq!(std::fs::read(orphan.join(parquet)).unwrap(), b"existing");
+        assert!(!orphan.join(log).exists());
+
+        let url = url::Url::from_directory_path(dim_dir.canonicalize().unwrap()).unwrap();
+        let engine = Arc::new(DefaultEngineBuilder::new(store_from_url(&url).unwrap()).build());
+        let snapshot = Snapshot::builder_for(url)
+            .at_version(0)
+            .build(engine.as_ref())
+            .unwrap();
+        let batches: Vec<RecordBatch> = snapshot
+            .scan_builder()
+            .build()
+            .unwrap()
+            .execute(engine)
+            .unwrap()
+            .map(|batch| {
+                RecordBatch::from(*ArrowEngineData::try_from_engine_data(batch.unwrap()).unwrap())
+            })
+            .collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int64, false),
+            Field::new("kname", DataType::Utf8, false),
+            Field::new("weight", DataType::Int64, false),
+        ]));
+        assert_eq!(batches[0].schema(), schema);
+        let readback = concat_batches(&schema, &batches).unwrap();
+        assert_eq!(readback.num_rows(), 256);
+        let keys = readback
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        let names = readback
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let weights = readback
+            .column(2)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        for (i, key) in (0..256).enumerate() {
+            assert_eq!(keys.value(i), key);
+            assert_eq!(names.value(i), format!("key-{key:03}"));
+            assert_eq!(weights.value(i), key * 3 + 1);
+        }
         // The same seed and settings write the same objects.
         let again = write_fact(&dir.path().join("fact-2"), 4_000, 2)
             .await

@@ -7,8 +7,8 @@ resolver = "2"
 # crates come from one commit of axon/kernel-0.31: upstream v0.31.0 plus fork PRs #9 (wasm32
 # gate, DV descriptor accessor), #8 (bounded DV decoding) and #10 (arrow-only features,
 # ParquetReadPlan). Its AXON.md lists every divergence from upstream.
-delta_kernel = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "216e06c67784bc77e372afa7d37689386dd9276b", default-features = false }
-delta_kernel_default_engine = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "216e06c67784bc77e372afa7d37689386dd9276b" }
+delta_kernel = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "a518ab535ff3e1c192dce22f0048bbcab7537e48", default-features = false }
+delta_kernel_default_engine = { git = "https://github.com/daxis-io/delta-kernel-rs", rev = "a518ab535ff3e1c192dce22f0048bbcab7537e48" }
 datafusion = "56.0.0"
 arrow = { version = "60.2.0", default-features = false }
 arrow-arith = "60"
