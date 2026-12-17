@@ -39,6 +39,7 @@ const WASM_REACHABLE: &[(&str, &str)] = &[
     ("lib.rs", include_str!("../src/lib.rs")),
     ("plan.rs", include_str!("../src/plan.rs")),
     ("schema.rs", include_str!("../src/schema.rs")),
+    ("supplied.rs", include_str!("../src/supplied.rs")),
 ];
 
 #[test]

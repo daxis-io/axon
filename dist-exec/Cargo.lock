@@ -794,9 +794,13 @@ dependencies = [
  "axon-object-commit",
  "axon-scan-leaf",
  "axon-scan-task",
+ "base64",
  "bytes",
  "futures",
  "js-sys",
+ "serde",
+ "serde_json",
+ "sha2",
  "subtle",
  "worker",
 ]
