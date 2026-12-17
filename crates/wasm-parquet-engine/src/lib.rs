@@ -3656,16 +3656,29 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
     }
     let decode_context = async_reader.adaptive_page_index_context.clone();
     let fallback_reader = async_reader.clone();
-    let mut builder = ParquetRecordBatchStreamBuilder::new(async_reader)
-        .await
-        .map_err(|error| {
-            query_error_from_parquet_error(error, |message| {
-                format!(
-                    "browser runtime could not open parquet file '{}' for batch decoding: {message}",
-                    target.path
-                )
-            })
-        })?;
+    let mut reader_options = ArrowReaderOptions::new();
+    let open_error = |error| {
+        query_error_from_parquet_error(error, |message| {
+            format!(
+                "browser runtime could not open parquet file '{}' for batch decoding: {message}",
+                target.path
+            )
+        })
+    };
+    let mut arrow_metadata =
+        ArrowReaderMetadata::load_async(&mut async_reader, reader_options.clone())
+            .await
+            .map_err(open_error)?;
+    if let Some(schema) = decimal_scan_schema(arrow_metadata.schema(), expected_schema) {
+        reader_options = reader_options.with_schema(schema);
+        arrow_metadata = ArrowReaderMetadata::try_new(
+            Arc::clone(arrow_metadata.metadata()),
+            reader_options.clone(),
+        )
+        .map_err(open_error)?;
+    }
+    let mut builder =
+        ParquetRecordBatchStreamBuilder::new_with_metadata(async_reader, arrow_metadata);
     let (row_group_predicate, row_group_plan) = {
         let compatible = |predicate: &&ParquetRowGroupPruningPredicate| {
             let name = &predicate.column;
@@ -3748,7 +3761,7 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
     decision.decision_duration_us = initial_decision_started_at.elapsed_us();
     let mut page_selection = None;
     if decision.chosen_plan == PageIndexPlan::Predicate {
-        let reader_options = ArrowReaderOptions::new()
+        let reader_options = reader_options
             .with_column_index_policy(PageIndexPolicy::Optional)
             .with_offset_index_policy(PageIndexPolicy::Optional);
         let mut page_index_reader = fallback_reader;
@@ -5876,6 +5889,37 @@ fn parquet_column_index_for_name(metadata: &ParquetMetaData, column_name: &str) 
         .columns()
         .iter()
         .position(|column| normalize_name(&column.path().string()) == normalized_column)
+}
+
+fn decimal_scan_schema(
+    inferred: &ArrowSchema,
+    expected: Option<&ArrowSchema>,
+) -> Option<Arc<ArrowSchema>> {
+    let expected = expected?;
+    // Embedded Arrow metadata can override the Parquet decimal's physical Arrow width.
+    let mut changed = false;
+    let fields = inferred
+        .fields()
+        .iter()
+        .map(|field| {
+            if let Ok(expected) = expected.field_with_name(field.name()) {
+                let data_type = expected.data_type();
+                if matches!(data_type, ArrowDataType::Decimal128(..))
+                    && data_type != field.data_type()
+                {
+                    changed = true;
+                    return Arc::new(field.as_ref().clone().with_data_type(data_type.clone()));
+                }
+            }
+            Arc::clone(field)
+        })
+        .collect::<Vec<_>>();
+    changed.then(|| {
+        Arc::new(ArrowSchema::new_with_metadata(
+            fields,
+            inferred.metadata().clone(),
+        ))
+    })
 }
 
 fn signed_arrow_width(schema: &ArrowSchema, name: &str) -> Option<i8> {

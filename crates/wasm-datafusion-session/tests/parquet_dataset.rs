@@ -3,8 +3,12 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use arrow_array::Decimal128Array;
+use arrow_ipc::reader::StreamReader;
+use arrow_schema::{DataType, Field, Schema};
+use parquet::arrow::add_encoded_arrow_schema_to_metadata;
 use parquet::basic::Compression;
-use parquet::data_type::Int64Type;
+use parquet::data_type::{ByteArrayType, FixedLenByteArrayType, Int32Type, Int64Type};
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::WriterProperties;
 use parquet::file::writer::SerializedFileWriter;
@@ -164,6 +168,134 @@ fn session_queries_standard_parquet_dataset_over_loopback_range_reads() {
             "standard Parquet scans should use browser range I/O"
         );
     });
+}
+
+#[test]
+fn session_returns_exact_decimal_ipc_for_all_supported_parquet_encodings() {
+    let _guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
+    runtime().block_on(async {
+        let object = parquet_bytes_with_decimal_columns();
+        let size_bytes = object.len() as u64;
+        let server = RequestCapturingServer::new(object);
+        let table_uri = "https://example.invalid/datasets/amounts";
+        let dataset = BrowserHttpParquetDatasetDescriptor {
+            table_uri: table_uri.to_string(),
+            partition_column_types: BTreeMap::new(),
+            browser_compatibility: CapabilityReport::default(),
+            required_capabilities: CapabilityReport::default(),
+            files: vec![BrowserHttpFileDescriptor {
+                path: "part-000.parquet".to_string(),
+                url: server.url(),
+                size_bytes,
+                partition_values: BTreeMap::new(),
+                stats: None,
+                object_etag: None,
+            }],
+        };
+        let mut session =
+            BrowserDataFusionSession::new(browser_safe_http_config(), u64::MAX).unwrap();
+        session
+            .open_parquet_dataset("amounts", dataset)
+            .await
+            .unwrap();
+        let result = session
+            .sql(
+                "amounts",
+                &QueryRequest::new(
+                    table_uri,
+                    "SELECT d32, d64, fixed, bytes FROM amounts ORDER BY d32 NULLS LAST",
+                    ExecutionTarget::BrowserWasm,
+                ),
+            )
+            .await
+            .unwrap();
+        let mut ipc =
+            StreamReader::try_new(result.runtime_result.ipc_bytes.as_ref(), None).unwrap();
+        let batch = ipc.next().unwrap().unwrap();
+        assert!(ipc.next().is_none());
+        for (index, (precision, scale, magnitude)) in [
+            (9, 2, 999_999_999),
+            (18, 4, 999_999_999_999_999_999),
+            (38, 6, 10_i128.pow(38) - 1),
+            (38, 38, 10_i128.pow(38) - 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let field = batch.schema().field(index).clone();
+            assert_eq!(field.data_type(), &DataType::Decimal128(precision, scale));
+            assert!(field.is_nullable());
+            let values = batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap();
+            assert_eq!(
+                values.iter().collect::<Vec<_>>(),
+                [Some(-magnitude), Some(magnitude), None]
+            );
+        }
+    });
+}
+
+fn parquet_bytes_with_decimal_columns() -> Vec<u8> {
+    let schema = parse_message_type(
+        "message schema {
+            OPTIONAL INT32 d32 (DECIMAL(9,2));
+            OPTIONAL INT64 d64 (DECIMAL(18,4));
+            OPTIONAL FIXED_LEN_BYTE_ARRAY(16) fixed (DECIMAL(38,6));
+            OPTIONAL BYTE_ARRAY bytes (DECIMAL(38,38));
+        }",
+    )
+    .unwrap();
+    let mut properties = WriterProperties::builder().build();
+    add_encoded_arrow_schema_to_metadata(
+        &Schema::new(vec![
+            Field::new("d32", DataType::Decimal32(9, 2), true),
+            Field::new("d64", DataType::Decimal64(18, 4), true),
+            Field::new("fixed", DataType::Decimal128(38, 6), true),
+            Field::new("bytes", DataType::Decimal128(38, 38), true),
+        ]),
+        &mut properties,
+    );
+    let mut output = Vec::new();
+    let mut writer =
+        SerializedFileWriter::new(&mut output, Arc::new(schema), Arc::new(properties)).unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    let levels = Some([1, 0, 1].as_slice());
+    let wide = 10_i128.pow(38) - 1;
+    let wide_bytes = [wide.to_be_bytes().to_vec(), (-wide).to_be_bytes().to_vec()];
+    let mut column = group.next_column().unwrap().unwrap();
+    column
+        .typed::<Int32Type>()
+        .write_batch(&[999_999_999, -999_999_999], levels, None)
+        .unwrap();
+    column.close().unwrap();
+    let mut column = group.next_column().unwrap().unwrap();
+    column
+        .typed::<Int64Type>()
+        .write_batch(
+            &[999_999_999_999_999_999, -999_999_999_999_999_999],
+            levels,
+            None,
+        )
+        .unwrap();
+    column.close().unwrap();
+    let mut column = group.next_column().unwrap().unwrap();
+    column
+        .typed::<FixedLenByteArrayType>()
+        .write_batch(&wide_bytes.clone().map(Into::into), levels, None)
+        .unwrap();
+    column.close().unwrap();
+    let mut column = group.next_column().unwrap().unwrap();
+    column
+        .typed::<ByteArrayType>()
+        .write_batch(&wide_bytes.map(Into::into), levels, None)
+        .unwrap();
+    column.close().unwrap();
+    group.close().unwrap();
+    writer.close().unwrap();
+    output
 }
 
 #[test]
