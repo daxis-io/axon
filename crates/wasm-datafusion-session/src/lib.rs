@@ -1317,6 +1317,16 @@ fn datafusion_decimal_type_from_parquet_field(
     field: &BrowserParquetField,
 ) -> Result<DeltaTableFieldDataType, QueryError> {
     use BrowserParquetConvertedType::Decimal;
+    if field.physical_type == BrowserParquetPhysicalType::ByteArray {
+        return Err(QueryError::new(
+            QueryErrorCode::UnsupportedFeature,
+            format!(
+                "browser DataFusion does not support Parquet BYTE_ARRAY DECIMAL field '{}'",
+                field.name
+            ),
+            runtime_target(),
+        ));
+    }
     let (precision, scale) = match (&field.logical_type, &field.converted_type) {
         (Some(BrowserParquetLogicalType::Decimal { precision, scale }), None | Some(Decimal)) => {
             (Some(*precision), Some(*scale))
@@ -1336,7 +1346,6 @@ fn datafusion_decimal_type_from_parquet_field(
     let fits_physical_type = match field.physical_type {
         BrowserParquetPhysicalType::Int32 => precision <= 9,
         BrowserParquetPhysicalType::Int64 => precision <= 18,
-        BrowserParquetPhysicalType::ByteArray => true,
         BrowserParquetPhysicalType::FixedLenByteArray => field.type_length.is_some_and(|length| {
             (1..=16).contains(&length)
                 && 10_u128.pow(precision as u32) <= 1_u128 << (8 * length - 1)
@@ -1515,14 +1524,11 @@ fn unsupported_datafusion_parquet_field(field: &BrowserParquetField) -> QueryErr
     QueryError::new(
         QueryErrorCode::UnsupportedFeature,
         format!(
-            "browser DataFusion schema does not yet support Parquet field '{}' with physical type {}, logical type {}, converted type {}, length {:?}, precision {:?}, scale {:?}, definition level {}, repetition level {}, repetition {}",
+            "browser DataFusion schema does not yet support Parquet field '{}' with physical type {}, logical type {}, converted type {}, definition level {}, repetition level {}, repetition {}",
             field.name,
             field.physical_type,
             logical_type,
             converted_type,
-            field.type_length,
-            field.precision,
-            field.scale,
             field.max_definition_level,
             field.max_repetition_level,
             field.repetition
@@ -3256,13 +3262,37 @@ mod tests {
     }
 
     #[test]
+    fn schema_adapter_refuses_valid_byte_array_decimal_annotations() {
+        let mut field = parquet_field(
+            "amount",
+            BrowserParquetPhysicalType::ByteArray,
+            Some(BrowserParquetLogicalType::Decimal {
+                precision: 10,
+                scale: 2,
+            }),
+            Some(BrowserParquetConvertedType::Decimal),
+        );
+        field.precision = Some(10);
+        field.scale = Some(2);
+        for logical_type in [field.logical_type.clone(), None] {
+            field.logical_type = logical_type;
+            let error = datafusion_data_type_from_parquet_field(&field).unwrap_err();
+            assert_eq!(error.code, QueryErrorCode::UnsupportedFeature);
+            assert_eq!(
+                error.message,
+                "browser DataFusion does not support Parquet BYTE_ARRAY DECIMAL field 'amount'"
+            );
+        }
+    }
+
+    #[test]
     fn schema_adapter_rejects_decimals_outside_the_decoder_domain() {
-        use BrowserParquetPhysicalType::{Boolean, ByteArray, FixedLenByteArray, Int32, Int64};
+        use BrowserParquetPhysicalType::{Boolean, FixedLenByteArray, Int32, Int64};
         for (physical, precision, scale, width) in [
-            (ByteArray, 0, 0, None),
-            (ByteArray, 39, 2, None),
-            (ByteArray, 10, -1, None),
-            (ByteArray, 10, 11, None),
+            (Int32, 0, 0, None),
+            (FixedLenByteArray, 39, 2, Some(16)),
+            (Int64, 10, -1, None),
+            (Int64, 10, 11, None),
             (Int32, 10, 2, None),
             (Int64, 19, 2, None),
             (FixedLenByteArray, 10, 2, Some(4)),
