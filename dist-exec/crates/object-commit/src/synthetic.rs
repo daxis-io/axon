@@ -82,9 +82,15 @@ impl Entry {
     }
 }
 
-/// One authenticated manifest and at most MAX_BYTES of object bodies per task.
+/// At most one fetch for the manifest and each listed object per task, including failures.
 #[derive(Default)]
-pub struct VerifiedObjects(Mutex<Option<VerifiedFixture>>);
+pub struct VerifiedObjects(Mutex<FixtureCache>);
+
+#[derive(Default)]
+struct FixtureCache {
+    fixture: Option<VerifiedFixture>,
+    fetch_failed: bool,
+}
 
 struct VerifiedFixture {
     prefix: String,
@@ -106,16 +112,26 @@ impl VerifiedObjects {
     {
         let (pin, _, path) = split(key)?.ok_or("not a synthetic object")?;
         let prefix = &key[..key.len() - path.len()];
-        let mut slot = self.0.lock().await;
-        if slot.is_none() {
+        let mut cache = self.0.lock().await;
+        if cache.fetch_failed {
+            return Err("previous synthetic fetch did not verify".into());
+        }
+        // Leave the cache closed if a fetch is dropped after issuing the storage request.
+        let FixtureCache {
+            fixture,
+            fetch_failed,
+        } = &mut *cache;
+        if fixture.is_none() {
+            *fetch_failed = true;
             let raw = fetch(format!("{prefix}{MANIFEST}"), MAX_MANIFEST).await?;
-            *slot = Some(VerifiedFixture {
+            *fixture = Some(VerifiedFixture {
                 prefix: prefix.into(),
                 entries: entries(&raw, pin)?,
                 objects: BTreeMap::new(),
             });
+            *fetch_failed = false;
         }
-        let fixture = slot.as_mut().expect("initialized");
+        let fixture = fixture.as_mut().expect("initialized");
         if fixture.prefix != prefix {
             return Err("mixed synthetic task roots".into());
         }
@@ -128,9 +144,11 @@ impl VerifiedObjects {
             return Err("invalid synthetic range".into());
         }
         if !fixture.objects.contains_key(path) {
+            *fetch_failed = true;
             let raw = fetch(key.into(), entry.byte_size).await?;
             entry.verify(&raw)?;
             fixture.objects.insert(path.into(), Bytes::from(raw));
+            *fetch_failed = false;
         }
         Ok(fixture.objects[path].slice(range.start as usize..range.end as usize))
     }
@@ -211,6 +229,56 @@ mod tests {
                 counts.snapshot().bytes_read,
                 raw.len() as u64 + if allowed { 5 } else { 0 }
             );
+        }
+    }
+
+    #[test]
+    fn a_failed_or_dropped_fetch_cannot_spend_the_same_reservation_twice() {
+        use futures::executor::block_on;
+        use futures::{pin_mut, poll};
+        use std::cell::Cell;
+
+        let raw = serde_json::to_vec(&serde_json::json!([
+            {"byte_size":2,"path":"a.parquet","sha256":sha256_hex(b"ab")},
+            {"byte_size":2,"path":"b.parquet","sha256":sha256_hex(b"cd")}
+        ]))
+        .unwrap();
+        let prefix = format!("{NAMESPACE}{}/{}/", sha256_hex(&raw), "0".repeat(64));
+        let path = format!("{prefix}a.parquet");
+        let other = format!("{prefix}b.parquet");
+        for failure in ["manifest", "corrupt object", "interrupted object"] {
+            let cache = VerifiedObjects::default();
+            let requested = Cell::new(0);
+            let fetch = |key: String, limit: usize| {
+                requested.set(requested.get() + limit);
+                let raw = &raw;
+                async move {
+                    if key.ends_with(MANIFEST) {
+                        return if failure == "manifest" {
+                            Err("manifest transport failed".into())
+                        } else {
+                            Ok(raw.clone())
+                        };
+                    }
+                    if failure == "interrupted object" {
+                        futures::future::pending::<()>().await;
+                    }
+                    Ok(b"xx".to_vec())
+                }
+            };
+            if failure == "interrupted object" {
+                block_on(async {
+                    let range = cache.range(&path, 0..1, fetch);
+                    pin_mut!(range);
+                    assert!(poll!(range).is_pending());
+                });
+            } else {
+                assert!(block_on(cache.range(&path, 0..1, fetch)).is_err());
+            }
+            assert!(block_on(cache.range(&path, 0..1, fetch)).is_err());
+            assert!(block_on(cache.range(&other, 0..1, fetch)).is_err());
+            let expected = MAX_MANIFEST + if failure == "manifest" { 0 } else { 2 };
+            assert_eq!(requested.get(), expected, "{failure}");
         }
     }
 }

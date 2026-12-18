@@ -12,12 +12,16 @@ mod worker_impl {
     use super::r2_store::R2CommitStore;
     #[cfg(not(feature = "local-stop"))]
     use axon_object_commit::StoreError;
-    use axon_object_commit::{synthetic, CountingStore, OpCounts, StoreFuture};
+    use axon_object_commit::{
+        checksum::sha256_hex, synthetic, CommitStore, CountingStore, OpCounts, PutIfAbsent,
+        StoreFuture,
+    };
     use axon_scan_leaf::{
         Bytes, Clock, ExportOptions, IoError, RangeFuture, RangeReader, TaskRejected,
         TaskRejectedV3,
     };
     use axon_scan_task::v3::{OutputKindV3, OutputRootV3, TaskEnvelopeV3, TaskKindV3};
+    use axon_scan_task::AggFuncV2;
     use axon_scan_task::{DecodeError, ScanTask};
     use futures::StreamExt;
     use std::cell::Cell;
@@ -28,6 +32,8 @@ mod worker_impl {
     const MAX_BODY: usize = 1024 * 1024;
     /// Contract version 3 tasks (never served on `/scan`).
     const V3_TASKS: &str = "/v3/tasks";
+    const V3_COUNT: &str = "/v3/count";
+    const COUNT_RESERVATION: &str = "COUNT_READ_RESERVATION_V1";
     /// Out-of-band export metrics (JSON), including WASM linear memory.
     const EXPORT_METRICS_HEADER: &str = "x-axon-export-metrics";
     /// `GET /v1/metrics`: this isolate's counters (authenticated). Each isolate counts only
@@ -62,21 +68,64 @@ mod worker_impl {
         verified: synthetic::VerifiedObjects,
         prefix: Prefix,
         counts: Arc<OpCounts>,
+        count_read: Option<CountRead>,
     }
+
+    struct CountRead {
+        file_key: String,
+        file_bytes: u64,
+        remaining: Cell<u64>,
+        deadline_at_ms: u64,
+    }
+
+    impl CountRead {
+        fn check_deadline(&self) -> std::result::Result<(), String> {
+            if WallClock.now_ms() >= self.deadline_at_ms {
+                return Err("count read deadline exceeded".into());
+            }
+            Ok(())
+        }
+
+        fn reserve(&self, key: &str, limit: u64) -> std::result::Result<(), String> {
+            self.check_deadline()?;
+            if key == self.file_key && limit != self.file_bytes {
+                return Err("count file size does not match the reservation".into());
+            }
+            let left = self
+                .remaining
+                .get()
+                .checked_sub(limit)
+                .ok_or("count read budget exhausted")?;
+            self.remaining.set(left);
+            Ok(())
+        }
+    }
+
     impl R2Reader {
         async fn bounded_object(
             &self,
             key: String,
             limit: usize,
         ) -> std::result::Result<Vec<u8>, String> {
+            // Debit the requested bound even if the R2 call fails or is dropped.
+            if let Some(read) = &self.count_read {
+                read.reserve(&key, limit as u64)?;
+            }
             self.counts.note_get(0);
             let object = self
                 .bucket
                 .get(&key)
+                .range(worker::Range::OffsetWithLength {
+                    offset: 0,
+                    length: limit as u64,
+                })
                 .execute()
                 .await
                 .map_err(|e| e.to_string())?
                 .ok_or("missing synthetic object")?;
+            if let Some(read) = &self.count_read {
+                read.check_deadline()?;
+            }
             if object.size() > limit as u64 {
                 return Err("synthetic object too large".into());
             }
@@ -89,6 +138,9 @@ mod worker_impl {
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|e| e.to_string())?;
                 self.counts.note_read_bytes(chunk.len() as u64);
+                if let Some(read) = &self.count_read {
+                    read.check_deadline()?;
+                }
                 if chunk.len() > limit - bytes.len() {
                     return Err("synthetic object too large".into());
                 }
@@ -104,6 +156,13 @@ mod worker_impl {
                 let key = self.prefix.key(location).map_err(|e| {
                     IoError::new(format!("location refused by TABLE_URI_PREFIX: {e}"))
                 })?;
+                if self
+                    .count_read
+                    .as_ref()
+                    .is_some_and(|read| key != read.file_key)
+                {
+                    return Err(IoError::new("file outside count read reservation"));
+                }
                 if key.starts_with(synthetic::NAMESPACE) {
                     return self
                         .verified
@@ -173,7 +232,7 @@ mod worker_impl {
     #[event(fetch)]
     async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
         let path = req.path();
-        let v3 = path == V3_TASKS;
+        let v3 = path == V3_TASKS || path == V3_COUNT;
         if path != "/healthz" && path != "/scan" && path != METRICS && !v3 {
             return error(404, "not_found");
         }
@@ -231,6 +290,10 @@ mod worker_impl {
                 .headers_mut()
                 .set("Content-Type", "application/json")?;
             return Ok(response);
+        }
+        let count_reservation = env.var(COUNT_RESERVATION).ok().map(|v| v.to_string());
+        if (path == V3_COUNT) != count_reservation.is_some() {
+            return error(503, "count_reservation_not_configured");
         }
         let prefix = env.var("TABLE_URI_PREFIX").ok().map(|v| v.to_string());
         let concurrency = env.var("MAX_CONCURRENT_SCANS").ok().map(|v| v.to_string());
@@ -312,7 +375,16 @@ mod worker_impl {
             Err(_) => return error(400, "invalid_task_json"),
         };
         if v3 {
-            return v3_task(json, &env, config, expires_at, &counters, stop.as_ref()).await;
+            return v3_task(
+                json,
+                &env,
+                config,
+                expires_at,
+                &counters,
+                stop.as_ref(),
+                count_reservation.as_deref(),
+            )
+            .await;
         }
         // Contract versions 1 and 2; the result answers in the task's version.
         let mut task = match ScanTask::from_json(json) {
@@ -340,6 +412,7 @@ mod worker_impl {
             verified: Default::default(),
             prefix: config.prefix,
             counts: counters.table.clone(),
+            count_read: None,
         };
         match axon_scan_leaf::execute(&task, &reader, &WallClock).await {
             Ok(result) => Response::from_json(&result),
@@ -434,7 +507,73 @@ mod worker_impl {
         }
     }
 
-    /// `POST /v3/tasks`: write only under the task's authorized sink through OUTPUT.
+    // The dedicated leaf accepts exactly the task pinned in its trusted binding.
+    // The bytes in the binding are the leaf allocation granted at upstream admission.
+    fn count_read(
+        profile: &str,
+        json: &str,
+        task: &TaskEnvelopeV3,
+        prefix: &Prefix,
+        authorized: &OutputRootV3,
+        expires_at: u64,
+    ) -> std::result::Result<CountRead, Rejection> {
+        let refused = || Rejection::new(403, "count_reservation_mismatch");
+        let (digest, bytes) = profile.split_once(':').ok_or_else(refused)?;
+        let allowance: u64 = bytes.parse().map_err(|_| refused())?;
+        if sha256_hex(json.as_bytes()) != digest || !synthetic::digest(&task.identity.execution_id)
+        {
+            return Err(refused());
+        }
+        task.validate().map_err(|_| refused())?;
+        let TaskKindV3::ScanToObjects { scan, sink } = &task.task else {
+            return Err(refused());
+        };
+        let [file] = scan.files.as_slice() else {
+            return Err(refused());
+        };
+        let count = scan.aggregate.as_ref().is_some_and(|agg| {
+            agg.group_by.is_empty()
+                && matches!(agg.aggs.as_slice(), [a] if a.func == AggFuncV2::CountStar && a.alias == "row_count")
+        });
+        if !count
+            || scan.physical_predicate.is_some()
+            || scan.residual_filter.is_some()
+            || file.deletion_vector.is_some()
+            || sink.output != OutputKindV3::AggregateStateExchange
+            || scan
+                .output_partitioning
+                .is_some_and(|p| p.num_partitions != 1)
+        {
+            return Err(refused());
+        }
+        axon_scan_leaf::export::check_sink_root(sink, authorized, &scan.table.root_uri)
+            .map_err(|_| refused())?;
+        let root = axon_scan_task::location::TableRoot::parse(&scan.table.root_uri)
+            .map_err(|_| refused())?;
+        let file_bytes = file.size;
+        let location = root.resolve_file(&file.path).map_err(|_| refused())?;
+        let file_key = prefix.key(&location.url).map_err(|_| refused())?;
+        if !matches!(synthetic::split(&file_key), Ok(Some((_, _, path))) if path.ends_with(".parquet") && !path.contains('/'))
+        {
+            return Err(refused());
+        }
+
+        let needed = (synthetic::MAX_MANIFEST as u64)
+            .checked_add(file_bytes)
+            .filter(|needed| *needed <= allowance && file_bytes <= synthetic::MAX_BYTES as u64)
+            .ok_or_else(|| Rejection::new(422, "count_read_limit_exceeded"))?;
+        let read = CountRead {
+            file_key,
+            file_bytes,
+            remaining: Cell::new(needed),
+            deadline_at_ms: task.deadline_at_ms.min(expires_at),
+        };
+        read.check_deadline()
+            .map_err(|_| Rejection::new(408, "count_expired"))?;
+        Ok(read)
+    }
+
+    /// V3 tasks write only under the task's authorized sink through OUTPUT.
     async fn v3_task(
         json: &str,
         env: &Env,
@@ -442,6 +581,7 @@ mod worker_impl {
         expires_at: u64,
         counters: &Counters,
         stop: Option<&StopAuthority>,
+        count_reservation: Option<&str>,
     ) -> Result<Response> {
         let mut task = match TaskEnvelopeV3::from_json(json) {
             Ok(task) => task,
@@ -469,6 +609,14 @@ mod worker_impl {
             Ok(remaining) => remaining,
             Err(rejection) => return reject(rejection),
         };
+        let count_read = if let Some(profile) = count_reservation {
+            match count_read(profile, json, &task, &config.prefix, &stop.root, expires_at) {
+                Ok(read) => Some(read),
+                Err(rejection) => return reject(rejection),
+            }
+        } else {
+            None
+        };
         let share = config.ceiling / config.concurrency as u64;
         let mut max_task_bytes = None;
         if let TaskKindV3::ScanToObjects { scan, sink } = &mut task.task {
@@ -488,11 +636,37 @@ mod worker_impl {
             Ok(b) => b,
             Err(_) => return error(503, "invalid_config"),
         };
+        if let (Some(profile), Some(read)) = (count_reservation, &count_read) {
+            // One slot per execution on this one-leaf route. Attempts and plan changes
+            // must never select a new key. Only a positive create permits a body read.
+            let key = format!(
+                "{}_ops/count-read-v1/{}",
+                stop.root.object_prefix(),
+                task.identity.execution_id
+            );
+            if key.len() > axon_scan_task::v3::MAX_KEY_BYTES_V3 {
+                return error(503, "count_reservation_not_configured");
+            }
+            match store
+                .put_if_absent(&key, bytes::Bytes::copy_from_slice(profile.as_bytes()))
+                .await
+            {
+                Ok(PutIfAbsent::Created) => {}
+                Ok(PutIfAbsent::AlreadyExists(_)) => {
+                    return error(409, "count_read_already_claimed")
+                }
+                Err(_) => return error(503, "count_read_claim_unknown"),
+            }
+            if read.check_deadline().is_err() {
+                return error(408, "count_expired");
+            }
+        }
         let reader = R2Reader {
             bucket: tables,
             verified: Default::default(),
             prefix: config.prefix,
             counts: counters.table.clone(),
+            count_read,
         };
         let before = wasm_memory_bytes();
         let outcome = match axon_scan_leaf::execute_scan_to_objects(

@@ -376,6 +376,27 @@ pub fn output_only(env: Lookup<'_>) -> Result<(OutputRootV3, Arc<dyn CommitStore
 /// Reads the whole coordinator configuration. Returns it with its [`Reach`]; the caller refuses
 /// a hosted reach without the hosted guard **before** serving anything.
 pub fn from_env(env: Lookup<'_>) -> Result<(FrontDoorConfig, Reach), String> {
+    build(env, None)
+}
+
+/// Configures the private COUNT coordinator with its invocation-scoped memory store.
+pub fn for_count(
+    env: Lookup<'_>,
+    table_store: Arc<CountingObjectStore>,
+    table_ops: Arc<TableOps>,
+    leaf_bytes: u64,
+) -> Result<FrontDoorConfig, String> {
+    let (config, reach) = build(env, Some((table_store, table_ops, leaf_bytes)))?;
+    if !reach.hosted.is_empty() {
+        return Err("private COUNT requires local task, control and exchange transport".into());
+    }
+    Ok(config)
+}
+
+fn build(
+    env: Lookup<'_>,
+    count: Option<(Arc<CountingObjectStore>, Arc<TableOps>, u64)>,
+) -> Result<(FrontDoorConfig, Reach), String> {
     let coordinator_secret =
         var(env, "COORDINATOR_SECRET").ok_or("COORDINATOR_SECRET is required (non-empty)")?;
     let leaf_secret =
@@ -388,27 +409,37 @@ pub fn from_env(env: Lookup<'_>) -> Result<(FrontDoorConfig, Reach), String> {
     let authorized = output_reach(env, &mut reach)?;
     // The table store: a local directory standing in for the tables bucket (test only), or S3
     // with read-only credentials from the standard AWS_* settings.
-    let table_store: Arc<dyn ObjectStore> = match (
-        var(env, "ENABLE_TEST_LOCAL_STORE").as_deref(),
-        var(env, "TABLE_LOCAL_STORE_ROOT"),
-    ) {
-        (Some("1"), Some(dir)) => Arc::new(
-            object_store::local::LocalFileSystem::new_with_prefix(dir)
-                .map_err(|e| format!("invalid TABLE_LOCAL_STORE_ROOT: {e}"))?,
-        ),
-        _ => {
-            let buckets: Vec<String> = catalog.uris().filter_map(bucket_of).collect();
-            let bucket = buckets
-                .first()
-                .cloned()
-                .ok_or("the catalog's tables must be s3:// or r2:// without a local store")?;
-            if buckets.iter().any(|b| b != &bucket) {
-                return Err("every catalog table must be in one bucket".into());
+    let (table_store, table_ops, count_bytes) = if let Some((store, ops, bytes)) = count {
+        (store, ops, Some(bytes))
+    } else {
+        let inner: Arc<dyn ObjectStore> = match (
+            var(env, "ENABLE_TEST_LOCAL_STORE").as_deref(),
+            var(env, "TABLE_LOCAL_STORE_ROOT"),
+        ) {
+            (Some("1"), Some(dir)) => Arc::new(
+                object_store::local::LocalFileSystem::new_with_prefix(dir)
+                    .map_err(|e| format!("invalid TABLE_LOCAL_STORE_ROOT: {e}"))?,
+            ),
+            _ => {
+                let buckets: Vec<String> = catalog.uris().filter_map(bucket_of).collect();
+                let bucket = buckets
+                    .first()
+                    .cloned()
+                    .ok_or("the catalog's tables must be s3:// or r2:// without a local store")?;
+                if buckets.iter().any(|b| b != &bucket) {
+                    return Err("every catalog table must be in one bucket".into());
+                }
+                let settings = S3Settings::resolve(env, &bucket, &[]);
+                settings.classify(&format!("table store {bucket}"), &mut reach);
+                settings.build("table")?
             }
-            let settings = S3Settings::resolve(env, &bucket, &[]);
-            settings.classify(&format!("table store {bucket}"), &mut reach);
-            settings.build("table")?
-        }
+        };
+        let ops = Arc::new(TableOps::default());
+        (
+            Arc::new(CountingObjectStore::new(inner, ops.clone())),
+            ops,
+            None,
+        )
     };
     for uri in catalog.uris() {
         if let Some(bucket) = bucket_of(uri) {
@@ -432,18 +463,31 @@ pub fn from_env(env: Lookup<'_>) -> Result<(FrontDoorConfig, Reach), String> {
                 .push(redact(&format!("executor endpoint {endpoint}")));
         }
     }
-    let leaf_pool = LeafClient::new(
-        leaf_endpoints.clone(),
-        leaf_secret.clone(),
-        parse(env, "LEAF_CONCURRENCY", 1usize)?,
-    )
+    let leaf_pool = if let Some(bytes) = count_bytes {
+        let [leaf] = leaf_endpoints.as_slice() else {
+            return Err("private COUNT requires one leaf endpoint".into());
+        };
+        if native_endpoints.len() != 1 || native_endpoints[0] == *leaf {
+            return Err("private COUNT requires a distinct native endpoint".into());
+        }
+        LeafClient::count(leaf.clone(), leaf_secret.clone(), bytes)
+    } else {
+        LeafClient::new(
+            leaf_endpoints.clone(),
+            leaf_secret.clone(),
+            parse(env, "LEAF_CONCURRENCY", 1usize)?,
+        )
+    }
     .map_err(|e| e.to_string())?;
-    let native_pool = LeafClient::new(
+    let mut native_pool = LeafClient::new(
         native_endpoints,
         leaf_secret,
         parse(env, "NATIVE_CONCURRENCY", 2usize)?,
     )
     .map_err(|e| e.to_string())?;
+    if count_bytes.is_some() {
+        native_pool.max_retries = 0;
+    }
     let pricing = PricingV1::from_json(
         &std::fs::read_to_string(var(env, "PRICING_CONFIG").ok_or("PRICING_CONFIG is required")?)
             .map_err(|e| format!("PRICING_CONFIG: {e}"))?,
@@ -454,14 +498,13 @@ pub fn from_env(env: Lookup<'_>) -> Result<(FrontDoorConfig, Reach), String> {
         )
         .map_err(|e| format!("SPEND_GUARD_CONFIG: {e}"))?,
     )?;
-    let table_ops = Arc::new(TableOps::default());
     let output_ops = Arc::new(OpCounts::default());
     let output: Arc<dyn CommitStore> = Arc::new(CountingStore::new(
         output_store(env, &authorized)?,
         output_ops.clone(),
     ));
     let run = RunContext {
-        table_store: Arc::new(CountingObjectStore::new(table_store, table_ops.clone())),
+        table_store,
         output,
         authorized,
         executor: Executor::Http {
