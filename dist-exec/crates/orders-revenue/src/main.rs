@@ -153,6 +153,7 @@ async fn frozen_source(req: &OrdersRevenueV1) -> Result<(Arc<InMemory>, Value)> 
 struct ScopedBundle<'a> {
     manifest: &'a [axon_object_commit::synthetic::Entry],
     meter: &'a CountingObjectStore,
+    deadline_at_ms: Option<u64>,
 }
 
 async fn freeze(
@@ -270,7 +271,13 @@ async fn bundle_object(
             return Err(MISMATCH.into());
         }
         bundle.meter.reserve_read(entry.byte_size as u64)?;
-        let bytes = handoff::read_scoped_object(directory, &entry.path, entry.byte_size).await?;
+        let bytes = handoff::read_scoped_object(
+            directory,
+            &entry.path,
+            entry.byte_size,
+            bundle.deadline_at_ms,
+        )
+        .await?;
         entry.verify(&bytes).map_err(|_| MISMATCH)?;
         return Ok(bytes.into());
     }
@@ -848,6 +855,7 @@ mod tests {
             Some(ScopedBundle {
                 manifest: &manifest,
                 meter: &frozen,
+                deadline_at_ms: None,
             }),
         )
         .await

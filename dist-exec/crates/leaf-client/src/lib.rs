@@ -70,6 +70,7 @@ pub struct LeafClient {
     next: AtomicUsize,
     pub timeout_slack: Duration,
     pub max_retries: u32,
+    count_read_bytes: Option<u64>,
 }
 impl std::fmt::Debug for LeafClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -84,6 +85,28 @@ impl LeafClient {
         endpoints: Vec<String>,
         secret: String,
         concurrency: usize,
+    ) -> Result<Self, ClientError> {
+        Self::build(endpoints, secret, concurrency, None)
+    }
+
+    /// Private transport to a trusted adapter for the dedicated COUNT leaf. The adapter
+    /// binds the exact received bytes and allocation to the leaf's trusted reservation.
+    pub fn count(endpoint: String, secret: String, read_bytes: u64) -> Result<Self, ClientError> {
+        if read_bytes == 0 {
+            return Err(ClientError::InvalidConfig);
+        }
+        Self::build(vec![endpoint], secret, 1, Some(read_bytes))
+    }
+
+    pub fn count_read_bytes(&self) -> Option<u64> {
+        self.count_read_bytes
+    }
+
+    fn build(
+        endpoints: Vec<String>,
+        secret: String,
+        concurrency: usize,
+        count_read_bytes: Option<u64>,
     ) -> Result<Self, ClientError> {
         if endpoints.is_empty() || secret.is_empty() || concurrency == 0 {
             return Err(ClientError::InvalidConfig);
@@ -110,7 +133,12 @@ impl LeafClient {
             let base = url.path().trim_end_matches('/').to_string();
             let mut v3 = url.clone();
             url.set_path(&format!("{base}/scan"));
-            v3.set_path(&format!("{base}{V3_TASKS_PATH}"));
+            let path = if count_read_bytes.is_some() {
+                "/v3/count"
+            } else {
+                V3_TASKS_PATH
+            };
+            v3.set_path(&format!("{base}{path}"));
             pool.push(Endpoint {
                 url: url.into(),
                 v3_url: v3.into(),
@@ -133,7 +161,8 @@ impl LeafClient {
             secret,
             next: AtomicUsize::new(0),
             timeout_slack: Duration::from_secs(5),
-            max_retries: 3,
+            max_retries: if count_read_bytes.is_some() { 0 } else { 3 },
+            count_read_bytes,
         })
     }
     /// Total configured capacity across all endpoints, not the number of free slots.
@@ -172,6 +201,9 @@ impl LeafClient {
         &self,
         task: &ScanTask,
     ) -> Result<(LeafResult, Vec<EndpointAttempt>), ClientError> {
+        if self.count_read_bytes.is_some() {
+            return Err(ClientError::InvalidConfig);
+        }
         let budget = Duration::from_millis(task.deadline_ms());
         tokio::time::timeout(
             budget.saturating_add(self.timeout_slack),
@@ -360,10 +392,15 @@ impl LeafClient {
         task: &TaskEnvelopeV3,
         mut remaining: Duration,
     ) -> Result<(V3Response, Vec<EndpointAttempt>), ClientError> {
+        let max_retries = if self.count_read_bytes.is_some() {
+            0
+        } else {
+            self.max_retries
+        };
         let mut dispatches = Vec::new();
         let mut previous = None;
         let mut dispatched = task.clone();
-        for resend in 0..=self.max_retries {
+        for resend in 0..=max_retries {
             if remaining.is_zero() {
                 return Err(ClientError::Deadline);
             }
@@ -410,7 +447,7 @@ impl LeafClient {
                         .unwrap_or_else(|| "invalid_error_response".into());
                     if status != reqwest::StatusCode::SERVICE_UNAVAILABLE
                         || !matches!(code.as_str(), "busy" | "lease_expired")
-                        || resend == self.max_retries
+                        || resend == max_retries
                     {
                         return Err(ClientError::Http {
                             status: status.as_u16(),
@@ -425,7 +462,7 @@ impl LeafClient {
                     // `busy` was refused at admission: the same invocation is resent.
                     retry_after
                 }
-                Err(ClientError::Transport(e)) if !e.is_builder() && resend < self.max_retries => {
+                Err(ClientError::Transport(e)) if !e.is_builder() && resend < max_retries => {
                     // The copy may still be running: the resend is a new invocation.
                     dispatched.identity.invocation_id = fresh_invocation_id()?;
                     None
@@ -447,13 +484,15 @@ impl LeafClient {
         endpoint: &Endpoint,
         task: &TaskEnvelopeV3,
     ) -> Result<(reqwest::StatusCode, Option<u64>, Option<String>, Vec<u8>), ClientError> {
-        let response = self
+        let mut request = self
             .http
             .post(&endpoint.v3_url)
             .header("x-leaf-shared-secret", self.secret.clone())
-            .json(task)
-            .send()
-            .await?;
+            .json(task);
+        if let Some(read_bytes) = self.count_read_bytes {
+            request = request.header("x-axon-count-read-bytes", read_bytes);
+        }
+        let response = request.send().await?;
         let status = response.status();
         let header = |name: &str| {
             response
