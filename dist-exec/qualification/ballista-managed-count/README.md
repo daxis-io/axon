@@ -19,7 +19,7 @@ The scheduler assignment and the executor's task context are checked against the
 
 ## Run
 
-From the Axon root on ARM64 macOS, set the variables below to the retained inputs. `BALLISTA_DEPS` is the stock Ballista `target/debug/deps` used by the earlier spike. The linker checks its direct dependency hashes and runs Clippy with warnings denied. `LEAF_BUILD` contains the pinned `index.js` and `index_bg.wasm`. `COUNT_TOOLS_PACKAGE` is the path to the pinned Miniflare installation's `package.json`. Use an absolute scratch path outside the checkout and an absolute Node 22 path.
+From the Axon root on ARM64 macOS, set the variables below to the retained inputs. `BALLISTA_DEPS` is the stock Ballista `target/debug/deps` used by the earlier spike. The linker checks its direct dependency hashes and runs Clippy with warnings denied. `LEAF_BUILD` contains the pinned `index.js` and `index_bg.wasm`. `COUNT_TOOLS_PACKAGE` is the path to the pinned Miniflare installation's `package.json`. Set `AXON_RECEIPT_ROOT` to an existing absolute directory outside the checkout and `NODE22` to the absolute Node 22 executable.
 
 ```sh
 fixture=dist-exec/qualification/ballista-managed-count
