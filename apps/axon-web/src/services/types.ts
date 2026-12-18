@@ -153,6 +153,8 @@ export type QueryRunResult = {
   result: QueryResultData;
   metrics: QueryMetricsSummary;
   executed_on: ExecutionTarget;
+  /** Delta version bound to the completed read. */
+  snapshot_version?: number;
   capabilities: CapabilityReport;
   fallback_reason?: FallbackReason;
   explain?: string;

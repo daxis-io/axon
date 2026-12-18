@@ -149,6 +149,12 @@ async fn frozen_source(req: &OrdersRevenueV1) -> Result<(Arc<InMemory>, Value)> 
     Ok((frozen, identity))
 }
 
+#[derive(Clone, Copy)]
+struct ScopedBundle<'a> {
+    manifest: &'a [axon_object_commit::synthetic::Entry],
+    meter: &'a CountingObjectStore,
+}
+
 async fn freeze(
     directory: &std::path::Path,
     pin: u64,
@@ -156,7 +162,7 @@ async fn freeze(
     owner_hash: &str,
     frozen: Arc<dyn object_store::ObjectStore>,
     remaining: &mut u64,
-    approved: Option<&[axon_object_commit::synthetic::Entry]>,
+    approved: Option<ScopedBundle<'_>>,
 ) -> Result<Value> {
     let source = object_store::local::LocalFileSystem::new_with_prefix(directory)?;
     let mut owner_entries = Vec::new();
@@ -249,10 +255,11 @@ async fn bundle_object(
     key: &object_store::path::Path,
     cap: u64,
     expected: Option<u64>,
-    approved: Option<&[axon_object_commit::synthetic::Entry]>,
+    approved: Option<ScopedBundle<'_>>,
 ) -> Result<bytes::Bytes> {
-    if let Some(entries) = approved {
-        let entry = entries
+    if let Some(bundle) = approved {
+        let entry = bundle
+            .manifest
             .iter()
             .find(|entry| entry.path == key.as_ref())
             .ok_or(MISMATCH)?;
@@ -262,6 +269,7 @@ async fn bundle_object(
         if expected.is_some_and(|size| size != entry.byte_size as u64) {
             return Err(MISMATCH.into());
         }
+        bundle.meter.reserve_read(entry.byte_size as u64)?;
         let bytes = handoff::read_scoped_object(directory, &entry.path, entry.byte_size).await?;
         entry.verify(&bytes).map_err(|_| MISMATCH)?;
         return Ok(bytes.into());
@@ -297,8 +305,8 @@ fn front_door_refusal(code: &str, detail: Option<&Value>) -> Option<Refusal> {
 }
 
 async fn loopback(
-    store: Arc<InMemory>,
-    read_limit: Option<u64>,
+    store: Arc<dyn object_store::ObjectStore>,
+    shared_meter: bool,
     table_ops: Arc<TableOps>,
     servers: &mut tokio::task::JoinSet<()>,
 ) -> Result<(String, String, OutputRootV3, Arc<dyn CommitStore>)> {
@@ -308,26 +316,14 @@ async fn loopback(
     )));
     let leaf_secret = uuid::Uuid::new_v4().to_string();
     let coordinator_secret = uuid::Uuid::new_v4().to_string();
-    let (planner_store, native_store): (Arc<dyn object_store::ObjectStore>, _) =
-        if let Some(limit) = read_limit {
-            let metered = Arc::new(CountingObjectStore::bounded_memory(
-                store,
-                table_ops.clone(),
-                limit,
-            ));
-            (
-                metered.clone(),
-                metered as Arc<dyn object_store::ObjectStore>,
-            )
-        } else {
-            (
-                Arc::new(CountingObjectStore::new(store.clone(), table_ops.clone())),
-                store,
-            )
-        };
+    let planner_store = if shared_meter {
+        store.clone()
+    } else {
+        Arc::new(CountingObjectStore::new(store.clone(), table_ops.clone()))
+    };
     let mut native = axon_native_executor::Config::new(
         leaf_secret.clone(),
-        axon_scan_leaf::ObjectStoreRangeReader::new(native_store, TABLE),
+        axon_scan_leaf::ObjectStoreRangeReader::new(store, TABLE),
         TABLE.into(),
     );
     native.allow_root_prefix = true; // The store itself is rooted at this invocation's Delta directory.
@@ -344,7 +340,7 @@ async fn loopback(
         leaf_secret.clone(),
         1,
     )?);
-    let native_pool = if read_limit.is_some() {
+    let native_pool = if shared_meter {
         let native_endpoint = serve(axon_native_executor::app(native), servers).await?;
         Arc::new(axon_leaf_client::LeafClient::new(
             vec![native_endpoint],
@@ -447,7 +443,7 @@ async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -
         }
         None => {
             let (door, secret, root, store) =
-                loopback(store, None, Arc::new(TableOps::default()), &mut servers).await?;
+                loopback(store, false, Arc::new(TableOps::default()), &mut servers).await?;
             (door, secret, root, store, "revenue".into(), "orders".into())
         }
     };
@@ -818,6 +814,45 @@ mod tests {
             assert_eq!(pinned.as_ref(), original);
             std::fs::write(&path, original).unwrap();
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scoped_freeze_charges_raw_bodies_and_kernel_log_reads_to_the_same_meter() {
+        let (root, req) = fixture();
+        let manifest = [LOG0, LOG1, FILE].map(|path| {
+            let body = std::fs::read(root.path().join(path)).unwrap();
+            axon_object_commit::synthetic::Entry {
+                path: path.to_string(),
+                byte_size: body.len(),
+                sha256: sha256_hex(&body),
+            }
+        });
+        let source_bytes = manifest
+            .iter()
+            .map(|entry| entry.byte_size as u64)
+            .sum::<u64>();
+        let ops = Arc::new(TableOps::default());
+        let frozen = Arc::new(CountingObjectStore::bounded_memory(
+            Arc::new(InMemory::new()),
+            ops.clone(),
+            MAX_SOURCE_BYTES,
+        ));
+        let mut remaining = MAX_SOURCE_BYTES;
+        freeze(
+            root.path(),
+            req.delta_version,
+            &req.active_snapshot_sha256,
+            &req.manifest_sha256,
+            frozen.clone(),
+            &mut remaining,
+            Some(ScopedBundle {
+                manifest: &manifest,
+                meter: &frozen,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(ops.snapshot().bytes_read > source_bytes);
     }
 
     #[tokio::test(flavor = "multi_thread")]

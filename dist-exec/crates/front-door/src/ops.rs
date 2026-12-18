@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
+    CopyOptions, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
 };
 
 /// Operation counts of a [`CountingObjectStore`].
@@ -72,6 +72,29 @@ impl CountingObjectStore {
             read_limit: Some(read_limit),
         }
     }
+
+    /// Charge source bodies copied into this snapshot against the same meter as later table reads.
+    pub fn reserve_read(&self, bytes: u64) -> Result<()> {
+        if let Some(limit) = self.read_limit {
+            if self
+                .ops
+                .bytes_read
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(bytes).filter(|total| *total <= limit)
+                })
+                .is_err()
+            {
+                self.ops.read_limit_exceeded.store(true, Ordering::Relaxed);
+                return Err(object_store::Error::Generic {
+                    store: "bounded snapshot",
+                    source: "snapshot read budget exhausted".into(),
+                });
+            }
+        } else {
+            self.ops.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Display for CountingObjectStore {
@@ -103,31 +126,18 @@ impl ObjectStore for CountingObjectStore {
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
         let head = options.head;
-        let result = self.inner.get_opts(location, options).await;
+        let mut result = self.inner.get_opts(location, options).await;
         if head {
             self.ops.head.fetch_add(1, Ordering::Relaxed);
+            if let (Some(_), Ok(response)) = (self.read_limit, &mut result) {
+                // InMemory retains the body even when GetOptions requests metadata only.
+                response.payload = GetResultPayload::Stream(Box::pin(futures::stream::empty()));
+                response.range = 0..0;
+            }
         } else {
             self.ops.get.fetch_add(1, Ordering::Relaxed);
-            if let Ok(r) = &result {
-                let bytes = r.range.end - r.range.start;
-                if let Some(limit) = self.read_limit {
-                    if self
-                        .ops
-                        .bytes_read
-                        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                            used.checked_add(bytes).filter(|total| *total <= limit)
-                        })
-                        .is_err()
-                    {
-                        self.ops.read_limit_exceeded.store(true, Ordering::Relaxed);
-                        return Err(object_store::Error::Generic {
-                            store: "bounded snapshot",
-                            source: "snapshot read budget exhausted".into(),
-                        });
-                    }
-                } else {
-                    self.ops.bytes_read.fetch_add(bytes, Ordering::Relaxed);
-                }
+            if let Ok(response) = &result {
+                self.reserve_read(response.range.end - response.range.start)?;
             }
         }
         result
@@ -173,13 +183,20 @@ mod tests {
             .await
             .unwrap();
         let store = CountingObjectStore::bounded_memory(inner, ops.clone(), 4);
-        assert_eq!(store.head(&path).await.unwrap().size, 5);
+        let head = store
+            .get_opts(&path, GetOptions::new().with_head(true))
+            .await
+            .unwrap();
+        assert_eq!(head.meta.size, 5);
+        assert!(head.bytes().await.unwrap().is_empty());
         let (first, second) =
             tokio::join!(store.get_range(&path, 0..3), store.get_range(&path, 2..5));
         assert_ne!(first.is_ok(), second.is_ok());
         assert_eq!(ops.snapshot().bytes_read, 3);
         assert!(ops.read_limit_exceeded.load(Ordering::Relaxed));
-        assert_eq!(store.get_range(&path, 4..5).await.unwrap().as_ref(), b"5");
+        assert!(store.get_ranges(&path, &[1..2, 3..4]).await.is_err());
+        store.reserve_read(1).unwrap();
+        assert!(store.get_range(&path, 4..5).await.is_err());
         assert_eq!(ops.snapshot().bytes_read, 4);
     }
 

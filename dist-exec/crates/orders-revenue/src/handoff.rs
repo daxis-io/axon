@@ -72,6 +72,7 @@ struct Ingress {
     profile: Profile,
     used_marker: PathBuf,
     manifest: Vec<Entry>,
+    count_ipc_bytes: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -219,7 +220,10 @@ async fn receive(
     if scan_cap == 0 {
         return Err(Rejection::ReadLimitExceeded);
     }
-    if ipc_cap == 0 || request.max_result_rows == Some(0) {
+    if ipc_cap < state.count_ipc_bytes
+        || request.max_result_rows == Some(0)
+        || request.max_preview_string_bytes == Some(0)
+    {
         return Err(Rejection::OutputLimitExceeded);
     }
     let result = tokio::time::timeout_at(
@@ -247,14 +251,7 @@ async fn receive(
     if count.to_string().len() as u64 > request.max_preview_string_bytes.unwrap_or(u64::MAX) {
         return Err(Rejection::OutputLimitExceeded);
     }
-    let mut bytes = Vec::new();
-    let mut writer = StreamWriter::try_new(&mut bytes, &result.batch.schema())
-        .map_err(|_| Rejection::ExecutionFailed)?;
-    writer
-        .write(&result.batch)
-        .map_err(|_| Rejection::ExecutionFailed)?;
-    writer.finish().map_err(|_| Rejection::ExecutionFailed)?;
-    drop(writer);
+    let bytes = encode_count(count).map_err(|_| Rejection::ExecutionFailed)?;
     if bytes.len() as u64 > ipc_cap {
         return Err(Rejection::OutputLimitExceeded);
     }
@@ -297,6 +294,18 @@ async fn receive(
     Ok(response)
 }
 
+// A single non-null Int64 has the same encoded size for every count.
+fn encode_count(count: i64) -> Result<Vec<u8>> {
+    let values: arrow_array::ArrayRef = Arc::new(Int64Array::from(vec![count]));
+    let batch = RecordBatch::try_from_iter_with_nullable([("row_count", values, false)])?;
+    let mut bytes = Vec::new();
+    let mut writer = StreamWriter::try_new(&mut bytes, &batch.schema())?;
+    writer.write(&batch)?;
+    writer.finish()?;
+    drop(writer);
+    Ok(bytes)
+}
+
 fn validate_count(batch: &RecordBatch) -> std::result::Result<i64, Rejection> {
     if batch.num_columns() != 1
         || batch.num_rows() != 1
@@ -329,7 +338,12 @@ async fn execute_count(
     scan_cap: u64,
 ) -> std::result::Result<CountResult, Rejection> {
     let binding = &profile.binding;
-    let store = Arc::new(InMemory::new());
+    let table_ops = Arc::new(TableOps::default());
+    let store = Arc::new(CountingObjectStore::bounded_memory(
+        Arc::new(InMemory::new()),
+        table_ops.clone(),
+        scan_cap,
+    ));
     let mut remaining = scan_cap;
     let identity = freeze(
         &profile.source_directory,
@@ -338,25 +352,32 @@ async fn execute_count(
         &binding.manifest_sha256,
         store.clone(),
         &mut remaining,
-        Some(manifest),
+        Some(ScopedBundle {
+            manifest,
+            meter: &store,
+        }),
     )
     .await
-    .map_err(|e| match e.downcast_ref::<Refusal>() {
-        Some(Refusal("LIMIT_EXCEEDED")) => Rejection::ReadLimitExceeded,
-        _ => Rejection::SnapshotMismatch,
+    .map_err(|e| {
+        if table_ops.read_limit_exceeded.load(Ordering::Relaxed)
+            || matches!(e.downcast_ref::<Refusal>(), Some(Refusal("LIMIT_EXCEEDED")))
+        {
+            Rejection::ReadLimitExceeded
+        } else {
+            Rejection::SnapshotMismatch
+        }
     })?;
+    let remaining = scan_cap - table_ops.snapshot().bytes_read;
+    if remaining == 0 {
+        return Err(Rejection::ReadLimitExceeded);
+    }
     let mut servers = tokio::task::JoinSet::new();
-    let table_ops = Arc::new(TableOps::default());
-    let (door, secret, root, output) =
-        loopback(store, Some(remaining), table_ops.clone(), &mut servers)
-            .await
-            .map_err(|_| Rejection::ExecutionFailed)?;
+    let (door, secret, root, output) = loopback(store, true, table_ops.clone(), &mut servers)
+        .await
+        .map_err(|_| Rejection::ExecutionFailed)?;
     let left = deadline_at_ms.saturating_sub(now_ms());
     if left == 0 {
         return Err(Rejection::DeadlineExceeded);
-    }
-    if remaining == 0 {
-        return Err(Rejection::ReadLimitExceeded);
     }
 
     let query = QueryRequestV1 {
@@ -453,7 +474,7 @@ async fn execute_count(
     }
     Ok(CountResult {
         batch,
-        scan_bytes: scan_cap - remaining + table_ops.snapshot().bytes_read,
+        scan_bytes: table_ops.snapshot().bytes_read,
         leaf_invocations: answer.metrics.leaf_invocations,
         native_invocations: answer.metrics.native_invocations,
         files: identity["file_count"]
@@ -502,6 +523,7 @@ pub(super) async fn serve(file: &str, sha: &str) -> Result<()> {
             profile,
             used_marker,
             manifest,
+            count_ipc_bytes: encode_count(0)?.len() as u64,
         }));
     axum::serve(listener, router).await?;
     Ok(())

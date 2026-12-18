@@ -4,7 +4,8 @@
 
 import { BrowserAccessClass } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 import { clone, create, equals } from '@bufbuild/protobuf';
-import { timestampMs } from '@bufbuild/protobuf/wkt';
+import { TimestampSchema, timestampMs } from '@bufbuild/protobuf/wkt';
+import { CanonicalResourceRefSchema } from '../generated/contracts/protobuf/axon/common/v1/common_pb.ts';
 import init, { resolve_delta_snapshot_from_manifest } from '../wasm/axon_web_wasm.js';
 import { browserDataFusionMemoryOverrideBytes } from '../browser-datafusion-memory-policy.ts';
 import {
@@ -117,7 +118,11 @@ import {
   resolvePublicObjectStorageDescriptor,
   type PublicObjectStorageDescriptorResolutionMetrics,
 } from './object-storage.ts';
-import { queryPageFromRequest, resultPageFromContractPreview } from './query-pagination.ts';
+import {
+  browserReadSnapshotVersion,
+  queryPageFromRequest,
+  resultPageFromContractPreview,
+} from './query-pagination.ts';
 import {
   clearQueryRuntimeState,
   publishQueryRuntimeState,
@@ -1165,7 +1170,9 @@ export async function resolveQueryExecuteInput(
       ExecutionRejectionReason.INVALID_REQUEST,
     );
   }
-  const deadline = input.execution.deadline;
+  const deadline = policy
+    ? clone(TimestampSchema, input.execution.deadline)
+    : input.execution.deadline;
   const context = {
     executionId: input.execution.executionId,
     deadline,
@@ -1174,7 +1181,10 @@ export async function resolveQueryExecuteInput(
   };
   let resolution: ReadResolution;
   if (policy) {
-    const resolved = await policy.resolve(table.resource, context);
+    const resolved = await policy.resolve(clone(CanonicalResourceRefSchema, table.resource), {
+      ...context,
+      deadline: clone(TimestampSchema, deadline),
+    });
     throwIfCancelled(input.signal);
     resolution = resolved.resolution;
     if (resolution.outcome.case === 'remoteRequired') {
@@ -1207,6 +1217,16 @@ export async function resolveQueryExecuteInput(
     }).resolve(table.resource, context);
   }
   const browserRead = requireBrowserReadResolution(resolution);
+  if (
+    policy &&
+    (!browserRead.resource ||
+      !equals(CanonicalResourceRefSchema, table.resource, browserRead.resource))
+  ) {
+    throw new BrowserReadResolutionFailure(
+      'The browser read does not match the selected canonical resource.',
+      'access_denied',
+    );
+  }
   const request = create(ExecuteRequestSchema, {
     executionId: input.execution.executionId,
     binding: {
@@ -1234,6 +1254,15 @@ export async function resolveQueryExecuteInput(
           ? 'unsupported_feature'
           : 'execution_failed',
       rejectionReason,
+    );
+  }
+  if (
+    context.snapshotVersion !== undefined &&
+    browserReadSnapshotVersion(request) !== context.snapshotVersion
+  ) {
+    throw new BrowserReadResolutionFailure(
+      'The browser read does not match the explicitly requested snapshot.',
+      'snapshot_mismatch',
     );
   }
   return browserInput;
@@ -2041,6 +2070,7 @@ function queryOutcomeFromCompleted(
   fallbackReason: AxonQueryResult['fallbackReason'],
   elapsedMs: number,
   resultPageOrder: AxonQueryResult['result_page'],
+  snapshotVersion: number | undefined,
 ): QueryRunOutcome {
   if (!completed.response || !completed.result) {
     return {
@@ -2055,6 +2085,7 @@ function queryOutcomeFromCompleted(
     result: resultPageFromContractPreview(completed.preview, page, resultPageOrder),
     metrics: sdkQueryMetrics(completed.response.metrics),
     executed_on: sdkExecutionTarget(completed.response.executedOn),
+    ...(snapshotVersion !== undefined && { snapshot_version: snapshotVersion }),
     capabilities: sdkCapabilityReport(completed.response.capabilities),
     fallback_reason: fallbackReason,
     explain: completed.response.explain,
@@ -2313,7 +2344,14 @@ export async function runQuery(
       elapsed_ms: since(),
     };
   }
-  return queryOutcomeFromCompleted(completed, page, fallbackReason, since(), resultPageOrder);
+  return queryOutcomeFromCompleted(
+    completed,
+    page,
+    fallbackReason,
+    since(),
+    resultPageOrder,
+    browserReadSnapshotVersion(input.request),
+  );
 }
 
 export function queryFailureInvalidatesSession(error: unknown): boolean {

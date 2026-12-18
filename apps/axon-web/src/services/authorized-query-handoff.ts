@@ -45,7 +45,7 @@ type AuthorizedReadGrant = Readonly<{
 
 export type AuthorizedHandoffPolicy = Readonly<{
   enforcementOwner: string;
-  // Configure the recipient separately from the resolver. Browser deployments use a same-origin proxy.
+  // The embedding host owns both the read decision and recipient configuration.
   endpoint: string;
   resolve(
     ...args: Parameters<DataAccessResolver['resolve']>
@@ -174,9 +174,11 @@ const refusalMessages = {
   unsupported_shape: 'The recipient cannot execute this query shape.',
   execution_used: 'The authorized execution has already been used.',
   execution_failed: 'The recipient could not execute the authorized query.',
-  route_unavailable: 'Authorized query route is unavailable.',
   cancelled: 'Query cancelled.',
 } as const;
+
+const unknownOutcome =
+  'The recipient did not return a verifiable outcome. Execution may have started.';
 
 class ResponseLimitExceeded extends Error {}
 
@@ -207,10 +209,13 @@ export async function runAuthorizedCount(
 ): Promise<QueryRunOutcome> {
   const start = performance.now();
   const elapsed = () => Math.round(performance.now() - start);
-  const fail = (code: keyof typeof refusalMessages): QueryRunOutcome => ({
+  const fail = (
+    code: keyof typeof refusalMessages,
+    message: string = refusalMessages[code],
+  ): QueryRunOutcome => ({
     status: 'error',
     code,
-    message: refusalMessages[code],
+    message,
     target: 'native',
     elapsed_ms: elapsed(),
   });
@@ -238,7 +243,11 @@ export async function runAuthorizedCount(
   } catch {
     return fail('unsupported_shape');
   }
-  if (caps?.maxResultRows === 0n || caps?.maxArrowIpcBytes === 0n)
+  if (
+    caps?.maxResultRows === 0n ||
+    caps?.maxArrowIpcBytes === 0n ||
+    caps?.maxPreviewStringBytes === 0n
+  )
     return fail('output_limit_exceeded');
   if (caps?.maxScanBytes === 0n) return fail('read_limit_exceeded');
   const maxIpc = Math.min(MAX_IPC_BYTES, Number(caps?.maxArrowIpcBytes ?? MAX_IPC_BYTES));
@@ -272,17 +281,13 @@ export async function runAuthorizedCount(
       referrerPolicy: 'no-referrer',
       signal: abort,
     });
-    if (response.status === 404 || response.status === 405) {
-      void response.body?.cancel().catch(() => {});
-      return fail('route_unavailable');
-    }
     if (!response.ok) {
       const body: { error?: unknown } = JSON.parse(
         new TextDecoder().decode(await boundedBody(response, 512)),
       );
       return typeof body.error === 'string' && Object.hasOwn(refusalMessages, body.error)
         ? fail(body.error as keyof typeof refusalMessages)
-        : fail('execution_failed');
+        : fail('execution_failed', unknownOutcome);
     }
     if (
       response.headers.get('x-axon-execution-id') !== binding.execution_id ||
@@ -341,6 +346,7 @@ export async function runAuthorizedCount(
     return {
       status: 'done',
       executed_on: 'native',
+      snapshot_version: binding.delta_version,
       capabilities: { capabilities: {} },
       metrics: {
         bytes_fetched: bytesFetched,
@@ -366,6 +372,6 @@ export async function runAuthorizedCount(
     if (abort.aborted || Date.now() >= deadline) return fail('deadline_exceeded');
     if (response?.ok && error instanceof ResponseLimitExceeded)
       return fail('output_limit_exceeded');
-    return fail(response ? 'execution_failed' : 'route_unavailable');
+    return fail('execution_failed', unknownOutcome);
   }
 }

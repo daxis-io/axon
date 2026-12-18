@@ -169,11 +169,13 @@ test('browser provider and native placement return the same pinned count after v
     expect(local.current).toMatchObject({
       status: 'done',
       executed_on: 'browser_wasm',
+      snapshot_version: 1,
       result: { rows: [['20']] },
     });
     expect(local.pinned).toMatchObject({
       status: 'done',
       executed_on: 'browser_wasm',
+      snapshot_version: 0,
       result: { rows: [['10']] },
     });
     expect(local.schema).toEqual({
@@ -191,7 +193,9 @@ test('browser provider and native placement return the same pinned count after v
       active: fixture.active,
       manifest: fixture.manifest,
     };
-    const run = (input: typeof args & { reason?: 'denied' | 'other_owner' }) =>
+    const run = (
+      input: typeof args & { reason?: 'denied' | 'other_owner'; snapshotVersion?: number },
+    ) =>
       page.evaluate(async ({ module, input }) => (await import(module)).handoffCount(input), {
         module: browserModule,
         input,
@@ -212,6 +216,10 @@ test('browser provider and native placement return the same pinned count after v
       code: 'route_unavailable',
       resolutions: 1,
     });
+    expect(await run({ ...args, snapshotVersion: 1 })).toEqual({
+      code: 'snapshot_mismatch',
+      resolutions: 1,
+    });
     expect(sent).toEqual([]);
     const response = page.waitForResponse((response) => response.url().endsWith(path));
     expect(await run(args)).toMatchObject({
@@ -219,6 +227,7 @@ test('browser provider and native placement return the same pinned count after v
       outcome: {
         status: 'done',
         executed_on: 'native',
+        snapshot_version: 0,
         result: { columns: [{ name: 'row_count', type: 'int64' }], rows: [['10']] },
       },
     });
@@ -286,7 +295,7 @@ test('receiver refuses forged scope, snapshot, unsupported SQL and an expired tr
   }
 });
 
-for (const scenario of ['read', 'owner-read', 'output', 'changed-source', 'symlink'] as const) {
+for (const scenario of ['read', 'owner-read', 'changed-source', 'symlink'] as const) {
   test('receiver enforces ' + scenario + ' before releasing a result', async () => {
     const testInfo = test.info();
     const fixture = await capture(testInfo);
@@ -312,8 +321,6 @@ for (const scenario of ['read', 'owner-read', 'output', 'changed-source', 'symli
       const request = requestFor(grant);
       if (scenario === 'read') {
         request.max_scan_bytes = fixture.log.length + fixture.part.length + 1;
-      } else if (scenario === 'output') {
-        request.max_arrow_ipc_bytes = 64;
       }
       const result = await post(ingress.endpoint, grant.bearer, request);
       expect(result.ok).toBe(false);
@@ -321,7 +328,6 @@ for (const scenario of ['read', 'owner-read', 'output', 'changed-source', 'symli
         error: {
           read: 'read_limit_exceeded',
           'owner-read': 'read_limit_exceeded',
-          output: 'output_limit_exceeded',
           'changed-source': 'snapshot_mismatch',
           symlink: 'snapshot_mismatch',
         }[scenario],
@@ -331,3 +337,23 @@ for (const scenario of ['read', 'owner-read', 'output', 'changed-source', 'symli
     }
   });
 }
+
+test('impossible output caps are refused before the grant is consumed', async () => {
+  const testInfo = test.info();
+  const fixture = await capture(testInfo);
+  const grant = await provision(testInfo, fixture, 'owner');
+  const ingress = await start(grant);
+  try {
+    for (const cap of [
+      { max_arrow_ipc_bytes: 64 },
+      { max_preview_string_bytes: 0 },
+      { max_result_rows: 0 },
+    ]) {
+      const response = await post(ingress.endpoint, grant.bearer, { ...requestFor(grant), ...cap });
+      expect(await response.json()).toEqual({ error: 'output_limit_exceeded' });
+    }
+    expect((await post(ingress.endpoint, grant.bearer, requestFor(grant))).ok).toBe(true);
+  } finally {
+    await ingress.close();
+  }
+});

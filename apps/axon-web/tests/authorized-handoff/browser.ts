@@ -80,6 +80,7 @@ export async function handoffCount(args: {
   active: string;
   manifest: string;
   endpoint: string;
+  snapshotVersion?: number;
   reason?: 'denied' | 'other_owner';
 }) {
   const source: BrokeredDeltaSource = {
@@ -105,6 +106,7 @@ export async function handoffCount(args: {
       {
         selection: { kind: 'resource', source, ref },
         query,
+        snapshotVersion: args.snapshotVersion,
         execution: { executionId: 'authorized-count', deadline: timestampFromMs(args.deadline) },
         signal: new AbortController().signal,
       },

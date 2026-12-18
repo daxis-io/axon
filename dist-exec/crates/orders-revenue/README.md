@@ -56,13 +56,19 @@ The dist-exec adapter expects a committed Delta bundle with a physical `value` c
 The browser result and the sealed native result carry one signed Int64 count. The browser
 represents the count as a decimal string in its preview.
 
-The host resolves one read decision through `AuthorizedHandoffPolicy.resolve`. A
-`remoteRequired` outcome with a matching enforcement owner, table resource and grant can
-select the configured same-origin route before browser admission. The grant binds the
-original execution ID, authority decision, caller scope, table resource, explicit Delta
-version and the two owner-supplied digests. The browser sends it once and validates the returned
-execution ID, snapshot version, manifest and Arrow schema. Hosts pass `includeExplain=false`
-and use offset zero. The adapter refuses a separate speculative overfetch budget. The usual browser resolution and executor remain the default.
+An embedding host supplying `AuthorizedHandoffPolicy.resolve` owns the read decision for the
+selected canonical resource. The service verifies the resource on both browser-ready and remote
+decisions. An eligible `remoteRequired` decision and matching grant can select the configured
+same-origin route before browser admission. The grant binds the execution ID, authority decision,
+caller scope, resource, Delta version and owner digests. Only the caller's explicit
+`snapshotVersion` constrains the authorized pin. A newer catalog observation can coexist with an
+older captured grant. Successful service results expose the executed `snapshot_version`.
+
+The browser submits one request and verifies the returned execution ID, snapshot version, manifest
+and Arrow schema. A missing configured route fails during preflight. A transport failure after
+dispatch leaves the execution outcome unknown. Hosts pass `includeExplain=false` and use offset zero.
+The adapter refuses a separate speculative overfetch budget. The standard editor uses its ordinary
+browser resolver.
 
 Run `axon-orders-revenue --authorized-handoff PROFILE PROFILE_SHA256` on Unix. It binds to
 IPv4 loopback at the configured port and prints its address. The host owns the same-origin
@@ -82,20 +88,23 @@ Pass SHA-256 of the exact file bytes from the trusted supervisor. Set the follow
 The request body contains `binding`, `deadline_at_ms`, `sql` and optional integer caps
 `max_scan_bytes`, `max_arrow_ipc_bytes`, `max_result_rows` and `max_preview_string_bytes`.
 The ingress compares the binding to the profile and clamps the remaining deadline and caps
-to the stricter values. It consumes the grant by exclusively creating a receipt in the
-profile directory before reading source data. Retain that receipt through grant expiry.
+to the stricter values. It rejects caps too small for the fixed count output before consuming the
+grant. The ingress consumes an eligible grant by exclusively creating a receipt in the profile
+directory before reading source data. Retain that receipt through grant expiry.
 The reader verifies each listed object before accepting its bytes and opens the numbered
 commit prefix and active files through directory handles with symlink following disabled.
 The existing snapshot loader resolves the pinned version and checks the full active set.
-Planning and both executor stages share the resulting frozen store and the remaining read
-meter. The coordinator places and seals the typed dist-exec request, and the recipient
+Bundle copies, Delta log reconstruction, planning and both executor stages share one table-read
+meter. Metadata-only requests carry no object body. The coordinator places and seals the typed dist-exec request, and the recipient
 verifies the seal before encoding or returning any Arrow data. Errors are JSON with a typed
 `error` code. The read meter covers source bundle bodies and table-store reads. The internal
 seal exchange uses an isolated in-memory store, with a single bounded result part and an
 independent Arrow delivery cap.
 
-The loopback qualification uses the real coordinator and separate loopback endpoints backed by the native HTTP executor for each task pool. The host-issued grant and private profile in the qualification fixture stand
-in for the production owner's atomic policy-decision and snapshot-provisioning operation.
+The local ingress binds to loopback. The qualification uses the real coordinator and separate
+native HTTP endpoints for the two task pools. The fixture provides the grant and profile at the
+same integration boundary where a production owner supplies its atomic policy decision and
+snapshot provisioning.
 Hosted WASM leaf placement and production owner integration require separate qualification.
 
 Run the Chromium regression from `apps/axon-web` after building the browser WASM and
