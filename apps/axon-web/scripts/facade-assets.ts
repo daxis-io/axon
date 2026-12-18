@@ -40,7 +40,8 @@ export function facadeAssets(): Plugin {
   return {
     name: 'axon-release-delta-facade',
     configResolved(config) {
-      enabled = connectorFeaturesFromEnv(config.env).bffAuthServiceConnectors;
+      const features = connectorFeaturesFromEnv(config.env);
+      enabled = features.bffAuthServiceConnectors || features.turntablePreviewOrigin !== undefined;
     },
     configureServer(server) {
       if (!enabled) return;

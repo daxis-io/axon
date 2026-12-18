@@ -32,6 +32,12 @@ test('only the opt-in build emits the exact hosted checksum package', () => {
     [...emitted.keys()],
     ['assets/delta-facade-7e31a4608d7b8f93.js', 'assets/delta-facade-3f2b59c1959ec53c.wasm.br'],
   );
+  const legacy = new Map(emitted);
+  emitted.clear();
+  plugin.configResolved({ env: { VITE_AXON_TURNTABLE_PREVIEW_ORIGIN: 'https://preview.example.test' } });
+  plugin.generateBundle.call(ctx);
+  assert.deepEqual(emitted, legacy);
+
   const [glue, wire] = emitted.values();
   assert.equal(sha256(glue), '7e31a4608d7b8f934e39937a16c167c711986ea6c2eb099f1a09f20d2a74540f');
   assert.equal(sha256(wire), '0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e');

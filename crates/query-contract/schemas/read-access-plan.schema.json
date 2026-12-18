@@ -43,7 +43,7 @@
       "properties": {
         "authority": {
           "type": "string",
-          "enum": ["unity_catalog", "delta_sharing", "mock_broker"]
+          "enum": ["unity_catalog", "delta_sharing", "mock_broker", "turntable"]
         },
         "directExternalEngineRead": {
           "type": "string",

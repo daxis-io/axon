@@ -469,7 +469,7 @@ export type ResolvedSnapshotDescriptor = {
 };
 
 export type BrokeredDeltaAccessMode = 'delta_log' | 'presigned_files';
-export type PolicyAuthorityKind = 'unity_catalog' | 'delta_sharing' | 'mock_broker';
+export type PolicyAuthorityKind = 'unity_catalog' | 'delta_sharing' | 'mock_broker' | 'turntable';
 export type DirectExternalEngineReadSupport = 'confirmed' | 'not_confirmed';
 
 export type BrokeredPolicyAuthority = {
@@ -1817,6 +1817,9 @@ export function snapshotFromBrokeredDeltaReadPlan(
   resolvedSnapshot: ResolvedSnapshotDescriptor,
   signedUrlsByPath: Record<string, string>,
 ): BrowserHttpSnapshotDescriptor {
+  if (plan.policyAuthority.authority === 'turntable') {
+    throw new AxonProtocolError('Turntable read plans require the preview proxy.');
+  }
   if (plan.policyAuthority.directExternalEngineRead !== 'confirmed') {
     throw new AxonProtocolError(
       'brokered Delta direct read requires confirmed external-engine support',
@@ -3934,6 +3937,9 @@ async function openUnityCatalogTableWithTableOpener(
 
   switch (plan.plan_type) {
     case 'brokered_delta': {
+      if (plan.policyAuthority.authority === 'turntable') {
+        throw new AxonProtocolError('Turntable read plans require the preview proxy.');
+      }
       validateReadAccessPlanNotExpired(plan, Date.now());
       if (!options.brokeredDelta) {
         throw new AxonSdkError('brokered Delta read plans require a brokeredDelta adapter');
@@ -5882,6 +5888,7 @@ const POLICY_AUTHORITY_KINDS = [
   'unity_catalog',
   'delta_sharing',
   'mock_broker',
+  'turntable',
 ] as const satisfies readonly PolicyAuthorityKind[];
 const DIRECT_EXTERNAL_ENGINE_READ_SUPPORT = [
   'confirmed',
