@@ -52,7 +52,7 @@ use crate::export::commit::{Commit as Stages, Offer};
 use crate::export::{ExportError, MAX_EXPORT_DEADLINE_MS};
 
 /// Injected faults. Stage 1 by scan task id; stage 2 by partition.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ReduceFaults {
     /// Stage 1: dispatch a second invocation of the same attempt concurrently.
     pub duplicate_invocation: BTreeSet<String>,
@@ -730,6 +730,39 @@ pub async fn run_reduce(
         .plan_reduce(request, spec)
         .await
         .map_err(|e| ReduceRunError::Plan(e.to_string()))?;
+    if let Executor::Http {
+        leaf_pool,
+        native_pool,
+    } = &options.executor
+    {
+        if let Some(allowance) = leaf_pool.count_read_bytes() {
+            let single_count = matches!(plan.partial.as_slice(), [partial] if
+                partial.placement == Placement::Leaf
+                && matches!(partial.scan.files.as_slice(), [file] if
+                    file.deletion_vector.is_none()
+                    && file.size.checked_add(axon_object_commit::synthetic::MAX_MANIFEST as u64) == Some(allowance))
+                && partial.scan.physical_predicate.is_none()
+                && partial.scan.residual_filter.is_none()
+                && partial.scan.aggregate.as_ref().is_some_and(|agg| agg.group_by.is_empty()
+                    && matches!(agg.aggs.as_slice(), [a] if
+                        a.func == axon_scan_task::AggFuncV2::CountStar && a.alias == "row_count")));
+            if !single_count
+                || plan.empty.is_some()
+                || plan.num_partitions != 1
+                || plan.reducers.len() != 1
+                || options.max_retries != 0
+                || options.native_every.is_some()
+                || !native_pool
+                    .as_ref()
+                    .is_some_and(|pool| pool.max_retries == 0 && pool.count_read_bytes().is_none())
+                || options.faults != ReduceFaults::default()
+            {
+                return Err(ReduceRunError::Plan(
+                    "unsupported dedicated COUNT plan".into(),
+                ));
+            }
+        }
+    }
     // The deadline: the caller's absolute instant, or one derived from `deadline_ms`.
     crate::control::absolute_deadline(
         options.deadline_at_ms,
@@ -992,6 +1025,16 @@ pub async fn read_reduce(
     sealed: &SealedReduce,
     authorized: &OutputRootV3,
 ) -> Result<(RecordBatch, Vec<ReducedPart>, ReadbackTotals), String> {
+    read_reduce_bounded(store, sealed, authorized, 256 << 20).await
+}
+
+/// Reads the published reducer result with a caller-supplied maximum Parquet part size.
+pub async fn read_reduce_bounded(
+    store: &dyn CommitStore,
+    sealed: &SealedReduce,
+    authorized: &OutputRootV3,
+    max_part_bytes: u64,
+) -> Result<(RecordBatch, Vec<ReducedPart>, ReadbackTotals), String> {
     let export = SealedExport {
         execution_id: sealed.execution_id.clone(),
         plan_digest: sealed.plan_digest.clone(),
@@ -1002,17 +1045,23 @@ pub async fn read_reduce(
     };
     let (schema, _) = axon_reduce_task::output_schema(&sealed.spec).map_err(|e| e.to_string())?;
     let mut parts = Vec::new();
-    let totals = crate::read_export(store, &export, authorized, |part| {
-        let (_, batches) =
-            axon_scan_leaf::export::decode_part(part.bytes, None).map_err(|e| e.to_string())?;
-        parts.push(ReducedPart {
-            task_id: part.task_id,
-            key: part.entry.key.clone(),
-            partition: part.entry.partition,
-            batches,
-        });
-        Ok(())
-    })
+    let totals = crate::export::readback::read_export_bounded(
+        store,
+        &export,
+        authorized,
+        max_part_bytes,
+        &mut |part: crate::export::VerifiedExportPart| {
+            let (_, batches) =
+                axon_scan_leaf::export::decode_part(part.bytes, None).map_err(|e| e.to_string())?;
+            parts.push(ReducedPart {
+                task_id: part.task_id,
+                key: part.entry.key.clone(),
+                partition: part.entry.partition,
+                batches,
+            });
+            Ok(())
+        },
+    )
     .await?;
     let batches: Vec<RecordBatch> = parts.iter().flat_map(|p| p.batches.clone()).collect();
     let batch = arrow_select_concat(&schema, &batches)?;

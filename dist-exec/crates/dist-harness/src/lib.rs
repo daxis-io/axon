@@ -42,8 +42,8 @@ pub use join::{
 };
 use object_store::ObjectStore;
 pub use reduce::{
-    read_reduce, run_reduce, ReduceFaults, ReduceOptions, ReduceRunError, ReduceSummary,
-    ReducedPart, ReducerSummary, SealedReduce, StageSummary,
+    read_reduce, read_reduce_bounded, run_reduce, ReduceFaults, ReduceOptions, ReduceRunError,
+    ReduceSummary, ReducedPart, ReducerSummary, SealedReduce, StageSummary,
 };
 pub use sort::{
     read_row_number, read_sorted, run_order_by, run_row_number, ReadSortError, SealedSort,
