@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { signRequest, encodeKeyPath } from '../broker/lib/aws.mjs';
-import { harness, fixture, dataKeys, operatorKey } from './harness.mjs';
+import { harness, config, fixture, dataKeys, operatorKey } from './harness.mjs';
 
 // #178's evidence contract at its pinned handoff, loaded verbatim from Git rather than copied.
 // 8bd7b12 is not an ancestor of this branch: `git fetch origin 8bd7b122c06b6465a3d6d5563cefb107aeb72426`.
@@ -113,6 +113,73 @@ test('snapshot scope, pin, name and execution binding are enforced server-side',
       .status,
     403,
   );
+});
+
+test('withdrawing read access blocks the same configured table for only that session', async () => {
+  const h = harness();
+  const cookie = await h.login('snapshot');
+  const noRead = await h.login('snapshot');
+  const other = await h.login('snapshot');
+  const id = 'same-table-access';
+  const [data] = dataKeys;
+  const withdraw = { action: 'withdraw-table-read' };
+  const blocked = (res) => assert.deepEqual([res.status, res.json.code], [403, 'blocked']);
+  const read = (session, grant) => h.range(session, id, grant, data.path, 0, 16);
+
+  const plan = await h.plan(cookie, id, 7, config.fullName);
+  assert.equal(plan.status, 200);
+  assert.equal(plan.headers['x-axon-snapshot-version'], '7');
+  assert.equal(plan.json.fullName, config.fullName);
+  const { grantId, expiresAtEpochMs } = plan.json;
+  const before = await read(cookie, grantId);
+  assert.equal(before.status, 206);
+  assert.deepEqual(before.body, data.bytes.subarray(0, 16));
+
+  const route = '/v1/staging-test/control';
+  assert.equal((await h.s('POST', route, { cookie, body: withdraw })).status, 401);
+  assert.equal((await h.control(undefined, withdraw)).status, 401);
+  assert.equal((await h.control(cookie, { ...withdraw, sessionId: 'other-session' })).status, 400);
+  assert.equal(
+    (await harness({ store: h.store, deploymentId: 'dpl_other' }).control(cookie, withdraw)).status,
+    401,
+  );
+  const calls = h.s3.calls.length;
+  assert.equal(calls, 1);
+  assert.deepEqual((await h.control(noRead, withdraw)).json, {
+    tableReadWithdrawn: true,
+  });
+  blocked(await h.plan(noRead, id, 7, config.fullName));
+  const collect = { action: 'collect', requestIds: [id] };
+  const noReadEvidence = await h.control(noRead, collect);
+  assert.equal(noReadEvidence.status, 200, 'session can authenticate after withdrawal');
+  assert.deepEqual(
+    noReadEvidence.json.operations.map((o) => o.status),
+    [403],
+  );
+  assert.equal(noReadEvidence.json.layers.storage.requests, 0);
+  assert.equal((await read(cookie, grantId)).status, 206, 'control acts only on its own cookie');
+
+  assert.equal((await h.control(cookie, withdraw)).status, 200);
+  assert.equal((await h.control(cookie, withdraw)).status, 200, 'withdrawal is idempotent');
+  blocked(await h.list(cookie, id, grantId));
+  blocked(await h.head(cookie, id, grantId, data.path));
+  blocked(await read(cookie, grantId));
+  blocked(await h.range(cookie, id, grantId, '_delta_log/00000000000000000007.json', 0, 16));
+  blocked(await h.plan(cookie, id, 7, config.fullName));
+  assert.equal(expiresAtEpochMs - h.now(), config.grantMs, 'grant is still unexpired');
+  assert.equal(h.s3.calls.length, calls + 1, 'all denied requests avoided storage');
+  const evidence = await h.control(cookie, collect);
+  assert.equal(evidence.status, 200, 'original cookie still authenticates');
+  assert.equal(evidence.json.completeness.unknownOutcome, 0);
+  assert.equal(evidence.json.layers.storage.requests, calls + 1);
+  assert.deepEqual(
+    evidence.json.operations.slice(-5).map((o) => [o.action, o.status, o.storageRequests]),
+    ['list', 'head', 'range', 'range', 'plan'].map((action) => [action, 403, undefined]),
+  );
+
+  const otherPlan = await h.plan(other, id, 7, config.fullName);
+  assert.equal(otherPlan.status, 200);
+  assert.equal((await read(other, otherPlan.json.grantId)).status, 206);
 });
 
 test('table scope lists v6-v8 with checkpoint and sidecar and reads later commits', async () => {

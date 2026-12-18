@@ -88,9 +88,10 @@ export function createBroker({ config, s3, state, now = Date.now, sleep }) {
       requestBytes: raw.length,
     };
     // Session reads that fail cannot be attributed to a session; they fail closed unrecorded.
+    const sessionToken = cookie(headers.cookie, 'private_session');
     let session;
     try {
-      session = await state.session(cookie(headers.cookie, 'private_session'));
+      session = await state.session(sessionToken);
     } catch {
       return json(503, { code: 'broker_unavailable' });
     }
@@ -192,14 +193,17 @@ export function createBroker({ config, s3, state, now = Date.now, sleep }) {
       // Admission follows the execution's current state, not just the grant: a denied renewal is
       // terminal, and a grant from an earlier generation stops reading even before it expires.
       const admission = async () => {
+        const current = await state.session(sessionToken);
+        if (!current) return { status: 401, code: 'session_required' };
+        if (current.tableReadWithdrawn) return { status: 403, code: 'blocked' };
         const execution = await state.execution(session, requestId);
-        if (!execution || execution.denied) return { code: 'blocked' };
+        if (!execution || execution.denied) return { status: 403, code: 'blocked' };
         if (execution.generation !== grant.generation || now() >= grant.expiresAt)
-          return { code: 'grant_expired' };
+          return { status: 403, code: 'grant_expired' };
         return null;
       };
       let refusal = await admission();
-      if (refusal) return reply(403, refusal);
+      if (refusal) return reply(refusal.status, { code: refusal.code });
       // The whole request is validated before any reservation or storage I/O.
       if (action === 'list') {
         if (method !== 'POST' || body.prefix !== '_delta_log/')
@@ -227,9 +231,9 @@ export function createBroker({ config, s3, state, now = Date.now, sleep }) {
           await sleep(Math.max(0, grant.expiresAt - now() + 5));
           return reply(403, { code: 'grant_expired' });
         }
-        // The reservation was awaited: re-check expiry and the execution before reading storage.
+        // The reservation was awaited: re-check admission before reading storage.
         refusal = await admission();
-        if (refusal) return reply(403, refusal);
+        if (refusal) return reply(refusal.status, { code: refusal.code });
       }
       const trace = [];
       record.storageRequests = trace;
