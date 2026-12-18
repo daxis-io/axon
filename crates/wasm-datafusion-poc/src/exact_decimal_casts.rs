@@ -394,6 +394,147 @@ mod tests {
         });
     }
 
+    fn field_names(schema: &arrow_schema::SchemaRef) -> Vec<String> {
+        schema
+            .fields()
+            .iter()
+            .map(|field| field.name().to_string())
+            .collect()
+    }
+
+    /// Field names DataFusion derives for `sql` without this crate's rewrite.
+    async fn baseline_field_names(sql: &str) -> Vec<String> {
+        let frame = SessionContext::new()
+            .sql(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        field_names(frame.schema().inner())
+    }
+
+    /// Field names for `sql` through `plan_sql`, the path the engine plans with.
+    async fn planned_field_names(sql: &str) -> Vec<String> {
+        let frame = plan_sql(&SessionContext::new(), sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        field_names(frame.schema().inner())
+    }
+
+    /// Runs `sql` through the engine and renders every output cell as decimal text.
+    async fn decimal_rows(sql: &str) -> Vec<Vec<Option<String>>> {
+        let (_schema, batches) = WasmDataFusionEngine::new()
+            .sql_to_record_batches(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        let mut rows = Vec::new();
+        for batch in &batches {
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    (0..batch.num_columns())
+                        .map(|column| {
+                            let array = batch.column(column);
+                            (!array.is_null(row)).then(|| decimal_text(array.as_ref(), row))
+                        })
+                        .collect(),
+                );
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn single_unaliased_cast_keeps_its_derived_field_name() {
+        block_on(async {
+            let sql = "SELECT CAST(7.0 AS DECIMAL(10,2))";
+            assert_eq!(
+                planned_field_names(sql).await,
+                baseline_field_names(sql).await
+            );
+            assert_eq!(
+                decimal_rows(sql).await,
+                vec![vec![Some("7.00".to_string())]]
+            );
+        });
+    }
+
+    #[test]
+    fn mixed_unaliased_casts_keep_distinct_field_names() {
+        block_on(async {
+            let sql = "SELECT CAST(7.0 AS DECIMAL(10,2)), CAST('7.0' AS DECIMAL(10,2))";
+            assert_eq!(
+                planned_field_names(sql).await,
+                baseline_field_names(sql).await
+            );
+            assert_eq!(
+                decimal_rows(sql).await,
+                vec![vec![Some("7.00".to_string()), Some("7.00".to_string())]]
+            );
+        });
+    }
+
+    #[test]
+    fn explicit_aliases_and_nested_selects_keep_their_field_names() {
+        block_on(async {
+            for sql in [
+                "SELECT CAST(7.0 AS DECIMAL(10,2)) AS a, CAST('7.0' AS DECIMAL(10,2)) AS b",
+                "SELECT CAST(7.0 AS DECIMAL(10,2)) + 1",
+                "SELECT * FROM (SELECT CAST(7.0 AS DECIMAL(10,2)), CAST('7.0' AS DECIMAL(10,2))) AS s",
+                "SELECT * FROM (SELECT CAST(7.0 AS DECIMAL(10,2)) UNION ALL SELECT CAST('7.0' AS DECIMAL(10,2))) AS s",
+            ] {
+                assert_eq!(
+                    planned_field_names(sql).await,
+                    baseline_field_names(sql).await,
+                    "{sql}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn decimal38_high_scale_rounds_and_overflows_like_quoted_values() {
+        block_on(async {
+            let (data_type, values) = first_column(
+                "SELECT CAST(0.340282366920938463463374607431768211456 AS DECIMAL(38,38)) AS v",
+            )
+            .await;
+            assert_eq!(data_type, ArrowDataType::Decimal128(38, 38));
+            assert_eq!(
+                values,
+                vec![Some("0.34028236692093846346337460743176821146".to_string())]
+            );
+
+            let (_, values) = first_column(
+                "SELECT TRY_CAST(3.40282366920938463463374607431768211456 AS DECIMAL(38,38)) AS v",
+            )
+            .await;
+            assert_eq!(values, vec![None]);
+
+            let strict = WasmDataFusionEngine::new()
+                .sql_to_record_batches(
+                    "SELECT CAST(3.40282366920938463463374607431768211456 AS DECIMAL(38,38)) AS v",
+                )
+                .await;
+            assert!(
+                strict.is_err(),
+                "strict CAST must reject an out-of-range value"
+            );
+        });
+    }
+
+    #[test]
+    fn maximum_digit_carry_stays_exact_for_both_signs() {
+        block_on(async {
+            let nines = "9".repeat(75);
+            let (data_type, values) =
+                first_column(&format!("SELECT CAST({nines}.5 AS DECIMAL(76,0)) AS v")).await;
+            assert_eq!(data_type, ArrowDataType::Decimal256(76, 0));
+            assert_eq!(values, vec![Some(format!("1{}", "0".repeat(75)))]);
+
+            let (_, values) =
+                first_column(&format!("SELECT CAST(-{nines}.5 AS DECIMAL(76,0)) AS v")).await;
+            assert_eq!(values, vec![Some(format!("-1{}", "0".repeat(75)))]);
+        });
+    }
+
     #[test]
     fn reported_literal_also_plans_for_arrow_ipc_output() {
         block_on(async {
