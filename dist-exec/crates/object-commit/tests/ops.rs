@@ -22,7 +22,16 @@ async fn the_stop_record_is_set_replaced_read_and_cleared_under_the_reserved_ops
     assert_eq!(stop_record_key(&root), "q/_ops/stop.json");
     assert_eq!(read_stop(&store, &root).await.unwrap(), None);
     let first = StopRecordV1::new("ops-oncall", "spend spike", 10);
-    set_stop(&store, &root, &first).await.unwrap();
+    store
+        .put_if_absent(
+            &stop_record_key(&root),
+            Bytes::from_static(
+                br#"{"version":1,"stopped_by":"ops-oncall","reason":"spend spike","at_ms":10}"#,
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(!first.is_current_install(&store, &root).await.unwrap());
     assert_eq!(read_stop(&store, &root).await.unwrap(), Some(first));
     let second = StopRecordV1::new("ops-oncall", "still investigating", 20);
     set_stop(&store, &root, &second).await.unwrap();
@@ -44,6 +53,12 @@ async fn an_unreadable_or_invalid_stop_record_fails_closed() {
         Bytes::from_static(b"\xff\xfe not utf-8"),
         Bytes::from_static(b"{\"version\":2,\"stopped_by\":\"x\",\"reason\":\"\",\"at_ms\":0}"),
         Bytes::from_static(b"{\"version\":1,\"stopped_by\":\"\",\"reason\":\"\",\"at_ms\":0}"),
+        Bytes::from_static(
+            br#"{"version":1,"stopped_by":"x","reason":"","at_ms":0,"unexpected":true}"#,
+        ),
+        Bytes::from_static(
+            br#"{"version":1,"stopped_by":"x","reason":"","at_ms":0,"generation":"invalid"}"#,
+        ),
         Bytes::from(vec![b' '; 8192]),
     ] {
         store.delete(&key).await.unwrap();
@@ -63,6 +78,36 @@ async fn an_unreadable_or_invalid_stop_record_fails_closed() {
         .await
         .unwrap_err();
     assert!(error.to_string().contains("owner"), "{error}");
+}
+
+#[tokio::test]
+async fn stop_acknowledges_only_the_installation_that_started_the_sweep() {
+    use support::{Pause, T0};
+
+    let clock = ManualClock::new(T0);
+    let root = OutputRootV3::parse("s3://exports/q/").unwrap();
+    for recreate in [false, true] {
+        let store = store();
+        let stop = StopRecordV1::new_install("ops", "stop", T0);
+        set_stop(&store, &root, &stop).await.unwrap();
+
+        let paused = Pause::new(&store, "list", "_ops/running/", 0);
+        let mut sweep = Box::pin(fence_running(&paused, &root, &clock, "stop"));
+        assert!(futures::poll!(&mut sweep).is_pending());
+        assert!(paused.gate.is_reached());
+        if recreate {
+            clear_stop(&store, &root).await.unwrap();
+            let replacement = StopRecordV1::new_install("ops", "stop", T0);
+            set_stop(&store, &root, &replacement).await.unwrap();
+        }
+        paused.gate.release();
+
+        assert!(sweep.await.unwrap().is_complete());
+        assert_eq!(
+            stop.is_current_install(&store, &root).await.unwrap(),
+            !recreate
+        );
+    }
 }
 
 #[tokio::test]
