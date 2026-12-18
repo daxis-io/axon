@@ -201,6 +201,30 @@ pub enum CountReply {
     },
 }
 
+/// Deserializes `T` from a JSON object only. A derived struct would also accept a positional
+/// array (`["stale"]`); this wrapper asks the deserializer for a map, so arrays and every other
+/// shape are errors, while `T`'s own duplicate/unknown-field checks still apply to the map.
+struct MapOnly<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for MapOnly<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
+            type Value = MapOnly<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(MapOnly)
+            }
+        }
+        d.deserialize_map(V(std::marker::PhantomData))
+    }
+}
+
 /// `Some(inner)` iff the field is present on the wire, whether its value is `null` or not.
 fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
 where
@@ -227,7 +251,7 @@ struct RawReply {
     #[serde(default, deserialize_with = "present")]
     truncated: Option<Option<bool>>,
     #[serde(default, deserialize_with = "present")]
-    objects: Option<Option<Vec<WireObject>>>,
+    objects: Option<Option<Vec<MapOnly<WireObject>>>>,
     #[serde(default, deserialize_with = "present")]
     attempted: Option<Option<bool>>,
 }
@@ -241,7 +265,7 @@ struct WireReply {
     body: Option<String>,
     reason: Option<String>,
     truncated: Option<bool>,
-    objects: Option<Vec<WireObject>>,
+    objects: Option<Vec<MapOnly<WireObject>>>,
     attempted: Option<bool>,
 }
 
@@ -300,7 +324,9 @@ struct WireObject {
     key: String,
     etag: Option<String>,
     size: u64,
-    uploaded_ms: Option<u64>,
+    /// May be omitted (the current Worker does); an explicit `null` is an error.
+    #[serde(default, deserialize_with = "present")]
+    uploaded_ms: Option<Option<u64>>,
 }
 
 /// Why a wire reply could not be decoded.
@@ -324,7 +350,7 @@ impl CountReply {
         if bytes.len() > MAX_REPLY_BYTES {
             return Err(bad("reply over the bound"));
         }
-        let raw: RawReply =
+        let MapOnly(raw): MapOnly<RawReply> =
             serde_json::from_slice(bytes).map_err(|e| DecodeError(e.to_string()))?;
         // Presence is judged on the wire, before nulls are folded away.
         let present = raw.present();
@@ -382,15 +408,20 @@ impl CountReply {
                 truncated: wire.truncated.unwrap_or(true),
                 objects: wire
                     .objects
-                    .iter()
+                    .into_iter()
                     .flatten()
-                    .map(|o| CountListEntry {
-                        key: o.key.clone(),
-                        etag: o.etag.clone(),
-                        size: o.size,
-                        uploaded_ms: o.uploaded_ms,
+                    .map(|MapOnly(o)| {
+                        if matches!(o.uploaded_ms, Some(None)) {
+                            return Err(bad("`uploaded_ms` is null"));
+                        }
+                        Ok(CountListEntry {
+                            key: o.key,
+                            etag: o.etag,
+                            size: o.size,
+                            uploaded_ms: o.uploaded_ms.flatten(),
+                        })
                     })
-                    .collect(),
+                    .collect::<Result<_, _>>()?,
             },
             (_, "absent") => CountReply::Absent,
             (_, "created") => CountReply::Created { etag, size },
@@ -483,7 +514,7 @@ impl ScopeBinding {
         if bytes.len() > 4096 {
             return Err(bad("binding reply over the bound".into()));
         }
-        let wire: WireBinding =
+        let MapOnly(wire): MapOnly<WireBinding> =
             serde_json::from_slice(bytes).map_err(|e| bad(format!("binding reply: {e}")))?;
         let role = match wire.role.as_str() {
             "coordinator" => CountRole::Coordinator,

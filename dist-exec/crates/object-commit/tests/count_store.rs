@@ -537,6 +537,7 @@ fn the_client_is_paired_to_the_transport_bound_scope() {
         GOOD_BINDING.replace("}", r#","extra":1}"#),
         GOOD_BINDING.replace(r#""execution_id":"q-1""#, r#""execution_id":"a/b""#),
         "{}".to_string(),
+        r#"["bound","coordinator","axon/","q-1"]"#.to_string(),
     ] {
         assert!(ScopeBinding::from_wire(bad.as_bytes()).is_err(), "{bad}");
     }
@@ -595,6 +596,61 @@ fn contradictory_or_extra_wire_fields_are_never_authoritative() {
         (
             "list",
             r#"{"status":"ok","truncated":false,"objects":null}"#,
+        ),
+        // Positional arrays are not objects, at the top level and per list entry.
+        ("cas", r#"["stale"]"#),
+        ("get", r#"["absent"]"#),
+        ("get", r#"["ok",null,1,"00"]"#),
+        (
+            "create",
+            r#"["unknown",null,null,null,null,null,null,true]"#,
+        ),
+        ("get", r#""absent""#),
+        ("get", "null"),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":[["q/a",null,1]]}"#,
+        ),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":[["q/a",null,1,null]]}"#,
+        ),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":["q/a"]}"#,
+        ),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":{"key":"q/a"}}"#,
+        ),
+        // List entries: explicit null uploaded_ms, missing/duplicate/unknown fields.
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":[{"key":"q/a","etag":null,"size":1,"uploaded_ms":null}]}"#,
+        ),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":[{"key":"q/a","etag":null}]}"#,
+        ),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":[{"etag":null,"size":1}]}"#,
+        ),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":[{"key":"q/a","size":1,"size":1}]}"#,
+        ),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":[{"key":"q/a","size":1,"uploaded_ms":1,"uploaded_ms":1}]}"#,
+        ),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":[{"key":"q/a","size":1,"extra":1}]}"#,
+        ),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":[{"key":null,"size":1}]}"#,
         ),
         // Duplicate fields.
         ("get", r#"{"status":"absent","status":"absent"}"#),
