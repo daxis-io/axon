@@ -1,0 +1,20 @@
+# Opt-in placeholders. The loopback bridge needs a named Service binding to CountDispatch.
+name = "axon-private-count-dispatch"
+main = "src/count-dispatch.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+OUTPUT_URI_PREFIX = "r2://axon-dist-bench-exchange/<COUNT_ROOT>/"
+COUNT_OWNER_SHA256 = "<SHA256_OF_ENFORCEMENT_OWNER>"
+# Supply COUNT_DISPATCH_HMAC_KEY through the selected secret store at runtime.
+
+[[r2_buckets]]
+binding = "CONTROL"
+bucket_name = "axon-dist-bench-control"
+
+[[services]]
+binding = "COUNT_LEAF"
+service = "axon-private-count-leaf"
+entrypoint = "CountLeaf"

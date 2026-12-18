@@ -70,7 +70,14 @@ pub struct LeafClient {
     next: AtomicUsize,
     pub timeout_slack: Duration,
     pub max_retries: u32,
-    count_read_bytes: Option<u64>,
+    count: Option<CountDispatch>,
+}
+
+struct CountDispatch {
+    read_bytes: u64,
+    key: ring::hmac::Key,
+    owner_sha: String,
+    profile_sha: reqwest::header::HeaderValue,
 }
 impl std::fmt::Debug for LeafClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -89,24 +96,47 @@ impl LeafClient {
         Self::build(endpoints, secret, concurrency, None)
     }
 
-    /// Private transport to a trusted adapter for the dedicated COUNT leaf. The adapter
-    /// binds the exact received bytes and allocation to the leaf's trusted reservation.
-    pub fn count(endpoint: String, secret: String, read_bytes: u64) -> Result<Self, ClientError> {
-        if read_bytes == 0 {
+    /// Private transport to the COUNT adapter, authenticated independently of ordinary leaves.
+    pub fn count(
+        endpoint: String,
+        secret: String,
+        read_bytes: u64,
+        key_hex: &str,
+        owner_sha: String,
+        profile_sha: &str,
+    ) -> Result<Self, ClientError> {
+        let digest = |s: &str| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        if read_bytes == 0 || !digest(key_hex) || !digest(&owner_sha) || !digest(profile_sha) {
             return Err(ClientError::InvalidConfig);
         }
-        Self::build(vec![endpoint], secret, 1, Some(read_bytes))
+        let key = hex::decode(key_hex).map_err(|_| ClientError::InvalidConfig)?;
+        Self::build(
+            vec![endpoint],
+            secret,
+            1,
+            Some(CountDispatch {
+                read_bytes,
+                key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key),
+                owner_sha,
+                profile_sha: reqwest::header::HeaderValue::from_str(profile_sha)
+                    .map_err(|_| ClientError::InvalidConfig)?,
+            }),
+        )
     }
 
     pub fn count_read_bytes(&self) -> Option<u64> {
-        self.count_read_bytes
+        self.count.as_ref().map(|count| count.read_bytes)
     }
 
     fn build(
         endpoints: Vec<String>,
         secret: String,
         concurrency: usize,
-        count_read_bytes: Option<u64>,
+        count: Option<CountDispatch>,
     ) -> Result<Self, ClientError> {
         if endpoints.is_empty() || secret.is_empty() || concurrency == 0 {
             return Err(ClientError::InvalidConfig);
@@ -133,7 +163,7 @@ impl LeafClient {
             let base = url.path().trim_end_matches('/').to_string();
             let mut v3 = url.clone();
             url.set_path(&format!("{base}/scan"));
-            let path = if count_read_bytes.is_some() {
+            let path = if count.is_some() {
                 "/v3/count"
             } else {
                 V3_TASKS_PATH
@@ -161,8 +191,8 @@ impl LeafClient {
             secret,
             next: AtomicUsize::new(0),
             timeout_slack: Duration::from_secs(5),
-            max_retries: if count_read_bytes.is_some() { 0 } else { 3 },
-            count_read_bytes,
+            max_retries: if count.is_some() { 0 } else { 3 },
+            count,
         })
     }
     /// Total configured capacity across all endpoints, not the number of free slots.
@@ -201,7 +231,7 @@ impl LeafClient {
         &self,
         task: &ScanTask,
     ) -> Result<(LeafResult, Vec<EndpointAttempt>), ClientError> {
-        if self.count_read_bytes.is_some() {
+        if self.count.is_some() {
             return Err(ClientError::InvalidConfig);
         }
         let budget = Duration::from_millis(task.deadline_ms());
@@ -392,7 +422,7 @@ impl LeafClient {
         task: &TaskEnvelopeV3,
         mut remaining: Duration,
     ) -> Result<(V3Response, Vec<EndpointAttempt>), ClientError> {
-        let max_retries = if self.count_read_bytes.is_some() {
+        let max_retries = if self.count.is_some() {
             0
         } else {
             self.max_retries
@@ -484,15 +514,32 @@ impl LeafClient {
         endpoint: &Endpoint,
         task: &TaskEnvelopeV3,
     ) -> Result<(reqwest::StatusCode, Option<u64>, Option<String>, Vec<u8>), ClientError> {
-        let mut request = self
-            .http
-            .post(&endpoint.v3_url)
-            .header("x-leaf-shared-secret", self.secret.clone())
-            .json(task);
-        if let Some(read_bytes) = self.count_read_bytes {
-            request = request.header("x-axon-count-read-bytes", read_bytes);
+        let mut request = self.http.post(&endpoint.v3_url).json(task).build()?;
+        if let Some(count) = &self.count {
+            let body = request
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .ok_or(ClientError::InvalidConfig)?;
+            let mut mac = ring::hmac::Context::with_key(&count.key);
+            mac.update(b"axon-count-dispatch-v1\n");
+            mac.update(count.owner_sha.as_bytes());
+            mac.update(b"\n");
+            mac.update(count.profile_sha.as_bytes());
+            mac.update(format!("\n{}\n", count.read_bytes).as_bytes());
+            mac.update(body);
+            let mut signature = reqwest::header::HeaderValue::from_str(&hex::encode(mac.sign()))
+                .map_err(|_| ClientError::InvalidConfig)?;
+            signature.set_sensitive(true);
+            let headers = request.headers_mut();
+            headers.insert("x-axon-count-signature-v1", signature);
+            headers.insert("x-axon-count-profile-sha256", count.profile_sha.clone());
+            headers.insert("x-axon-count-read-bytes", count.read_bytes.into());
+        } else {
+            request
+                .headers_mut()
+                .insert("x-leaf-shared-secret", self.secret.clone());
         }
-        let response = request.send().await?;
+        let response = self.http.execute(request).await?;
         let status = response.status();
         let header = |name: &str| {
             response

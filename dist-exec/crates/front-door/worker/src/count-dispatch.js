@@ -1,0 +1,111 @@
+import { WorkerEntrypoint } from "cloudflare:workers";
+import { refuse, stopRecordAddress, stopRefusal } from "./lib.js";
+
+// Match the normal-build WASM leaf's request limit.
+const MAX_BODY = 1024 * 1024;
+const MAX_RECEIPT = 1024;
+const encoder = new TextEncoder();
+const digest = (value) => typeof value === "string" && value.length === 64 && /^[0-9a-f]{64}$/.test(value);
+const positive = (value) => Number.isSafeInteger(value) && value > 0;
+
+async function readBody(request) {
+  if (Number(request.headers.get("content-length")) > MAX_BODY) return null;
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request.body ?? []) {
+    size += chunk.byteLength;
+    if (size > MAX_BODY) return null;
+    chunks.push(chunk);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return bytes;
+}
+
+export class CountDispatch extends WorkerEntrypoint {
+  async fetch(request) {
+    const url = new URL(request.url);
+    if (request.method !== "POST" || url.pathname !== "/v3/count" || url.search) {
+      return refuse(404, "not_found");
+    }
+    const env = this.env;
+    const owner = env.COUNT_OWNER_SHA256;
+    const signingKey = env.COUNT_DISPATCH_HMAC_KEY;
+    const address = stopRecordAddress(env.OUTPUT_URI_PREFIX);
+    if (!digest(owner) || !digest(signingKey) || !address || address.root !== env.OUTPUT_URI_PREFIX ||
+        !env.CONTROL || !env.COUNT_LEAF) {
+      return refuse(503, "count_dispatch_not_configured");
+    }
+    const signature = request.headers.get("x-axon-count-signature-v1");
+    const profile = request.headers.get("x-axon-count-profile-sha256");
+    const claimed = request.headers.get("x-axon-count-read-bytes");
+    const allowance = Number(claimed);
+    if (!digest(signature) || !digest(profile) || !positive(allowance) || String(allowance) !== claimed) {
+      return refuse(401, "unauthorized");
+    }
+
+    let body;
+    try {
+      body = await readBody(request);
+    } catch {
+      return refuse(400, "invalid_task_json");
+    }
+    if (!body) return refuse(413, "body_too_large");
+    // The coordinator signs its serialized request. The exact bytes include execution and deadline.
+    const prefix = encoder.encode(`axon-count-dispatch-v1\n${owner}\n${profile}\n${claimed}\n`);
+    const signed = new Uint8Array(prefix.byteLength + body.byteLength);
+    signed.set(prefix);
+    signed.set(body, prefix.byteLength);
+    const key = await crypto.subtle.importKey("raw", Uint8Array.fromHex(signingKey),
+      { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+    if (!await crypto.subtle.verify("HMAC", key, Uint8Array.fromHex(signature), signed)) {
+      return refuse(401, "unauthorized");
+    }
+
+    let task;
+    try {
+      task = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(body));
+    } catch {
+      return refuse(400, "invalid_task_json");
+    }
+    const execution = task?.identity?.execution_id;
+    const deadline = task?.deadline_at_ms;
+    if (task?.contract_version !== 3 || !digest(execution) || !positive(deadline)) {
+      return refuse(400, "invalid_count_dispatch");
+    }
+    if (Date.now() >= deadline) return refuse(408, "count_expired");
+
+    const receiptKey = `${address.prefix}_ops/count-admission-v1/${owner}/${execution}`;
+    if (encoder.encode(receiptKey).byteLength > 1024) return refuse(503, "count_dispatch_not_configured");
+    let receipt;
+    try {
+      const object = await env.CONTROL.get(receiptKey);
+      if (object === null) return refuse(403, "count_admission_missing");
+      if (object.size > MAX_RECEIPT) return refuse(403, "count_admission_invalid");
+      receipt = await object.json();
+    } catch {
+      return refuse(503, "count_admission_unknown");
+    }
+    const leafBytes = receipt?.leaf_read_bytes;
+    const planningBytes = receipt?.planning_read_bytes;
+    const reserved = receipt?.reserved_table_read_bytes;
+    if (receipt?.profile_sha256 !== profile || !positive(leafBytes) || !positive(planningBytes) ||
+        !positive(reserved) || reserved - planningBytes !== leafBytes) {
+      return refuse(403, "count_admission_invalid");
+    }
+    if (receipt.deadline_at_ms !== deadline) return refuse(403, "count_deadline_mismatch");
+    if (leafBytes !== allowance) return refuse(403, "count_allowance_mismatch");
+
+    const stopped = await stopRefusal(env);
+    if (stopped) return stopped;
+    const hash = await crypto.subtle.digest("SHA-256", body);
+    if (Date.now() >= deadline) return refuse(408, "count_expired");
+    return env.COUNT_LEAF.runCount(body, `${new Uint8Array(hash).toHex()}:${leafBytes}`);
+  }
+}
+
+export default { fetch: () => refuse(404, "not_found") };

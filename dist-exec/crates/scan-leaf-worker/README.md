@@ -46,15 +46,15 @@ Every sink root must lie inside `OUTPUT_URI_PREFIX`, with no `_`-prefixed (reser
 
 ### Dedicated COUNT leaf reservation
 
-`POST /v3/count` accepts one single-file synthetic `ScanToObjects` task for
+The private `CountLeaf` Service entrypoint accepts one single-file synthetic `ScanToObjects` task for
 ungrouped `COUNT(*) AS row_count`, with no filter or deletion vector and one
-aggregate-state exchange partition. The trusted Worker binding
+aggregate-state exchange partition. The wrapper passes a per-invocation binding
 `COUNT_READ_RESERVATION_V1=<sha256-of-exact-request-body>:<leaf-table-byte-allocation>`
 pins the full V3 envelope, including the synthetic manifest in the table root,
 the Delta version, file and row groups, execution and plan identity, sink, and
-absolute deadline. A caller cannot supply or increase this allocation. The
-dedicated Worker refuses `/scan` and `/v3/tasks` while this binding is present.
-Without the binding, it refuses `/v3/count`.
+absolute deadline. The named RPC receives that binding from `CountDispatch` after it
+authenticates the coordinator and verifies the admission receipt. The private overlay's default
+HTTP fetch rejects `/v3/count` and delegates ordinary routes to the normal WASM build.
 
 Before any table GET, the Worker checks that the allocation covers the 16 KiB
 manifest allowance plus the full pinned Parquet object size. It then conditionally

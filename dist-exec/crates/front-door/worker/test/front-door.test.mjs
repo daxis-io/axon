@@ -2,6 +2,7 @@
 // bindings (no Cloudflare account, no network): `node --test test/`.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash, createHmac } from "node:crypto";
 import { registerHooks } from "node:module";
 import { readFileSync } from "node:fs";
 // The local entry (wrangler dev) for the local-mode tests; the hosted entry for the hosted ones.
@@ -20,6 +21,7 @@ const hooks = registerHooks({
   },
 });
 const entry = await import("../src/index.js");
+const { CountDispatch, default: countDefault } = await import("../src/count-dispatch.js");
 hooks.deregister();
 const { default: hostedWorker, CoordinatorContainer: HostedCoordinator, Execution: HostedExecution, NativeExecutor: HostedNative, StopStatus } = entry;
 
@@ -72,6 +74,71 @@ test("both hosted entries share the named STOP entrypoint", async () => {
   assert.deepEqual(Object.getOwnPropertyNames(StopStatus.prototype).sort(), ["constructor", "fetch"]);
   const syntheticEntry = await import("../src/synthetic-hosted.js");
   assert.equal(syntheticEntry.StopStatus, StopStatus);
+});
+
+test("private COUNT dispatch verifies origin and receipt before the leaf call", async () => {
+  const owner = "a".repeat(64);
+  const execution = "b".repeat(64);
+  const profile = "c".repeat(64);
+  const key = "d".repeat(64);
+  const deadline = Date.now() + 60_000;
+  const body = JSON.stringify({ contract_version: 3, identity: { execution_id: execution },
+    deadline_at_ms: deadline, task: { file: "part-a.parquet", sink: "r2://output/scope/a/" } });
+  const signature = createHmac("sha256", Buffer.from(key, "hex"))
+    .update(`axon-count-dispatch-v1\n${owner}\n${profile}\n17000\n`).update(body).digest("hex");
+  const request = (payload = body, proof = signature) => new Request("https://adapter/v3/count", {
+    method: "POST", body: payload, headers: { "x-axon-count-signature-v1": proof,
+      "x-axon-count-profile-sha256": profile, "x-axon-count-read-bytes": "17000" },
+  });
+  const admission = { profile_sha256: profile, leaf_read_bytes: 17_000, planning_read_bytes: 16_384,
+    reserved_table_read_bytes: 33_384, deadline_at_ms: deadline };
+  let receipt = admission;
+  let stopped = false;
+  let lookups = 0;
+  const calls = [];
+  const adapter = new CountDispatch(null, {
+    COUNT_OWNER_SHA256: owner, COUNT_DISPATCH_HMAC_KEY: key, OUTPUT_URI_PREFIX: "r2://output/scope/",
+    CONTROL: {
+      async get(name) {
+        assert.equal(name, `scope/_ops/count-admission-v1/${owner}/${execution}`);
+        lookups++;
+        return receipt && { size: JSON.stringify(receipt).length, json: async () => receipt };
+      },
+      async head(name) {
+        assert.equal(name, "scope/_ops/stop.json");
+        return stopped ? {} : null;
+      },
+    },
+    COUNT_LEAF: { runCount(bytes, reservation) {
+      calls.push([Buffer.from(bytes).toString(), reservation]);
+      return new Response("leaf");
+    } },
+  });
+  assert.equal(countDefault.fetch(request()).status, 404);
+  for (const mutated of [body + " ", body.replace("part-a", "part-b"), body.replace("/a/", "/b/"),
+    body.replace(execution, "e".repeat(64))]) {
+    assert.equal((await adapter.fetch(request(mutated))).status, 401);
+  }
+  assert.equal((await adapter.fetch(request(body, ""))).status, 401);
+  assert.equal(lookups, 0);
+  for (const [changed, error] of [
+    [null, "count_admission_missing"],
+    [{ ...admission, profile_sha256: owner }, "count_admission_invalid"],
+    [{ ...admission, deadline_at_ms: deadline + 1 }, "count_deadline_mismatch"],
+    [{ ...admission, leaf_read_bytes: 17_001, reserved_table_read_bytes: 33_385 }, "count_allowance_mismatch"],
+  ]) {
+    receipt = changed;
+    const reply = await adapter.fetch(request());
+    assert.equal(reply.status, 403);
+    assert.deepEqual(await reply.json(), { error });
+  }
+  receipt = admission;
+  stopped = true;
+  assert.equal((await adapter.fetch(request())).status, 503);
+  assert.equal(calls.length, 0);
+  stopped = false;
+  assert.equal(await (await adapter.fetch(request())).text(), "leaf");
+  assert.deepEqual(calls, [[body, `${createHash("sha256").update(body).digest("hex")}:17000`]]);
 });
 
 test("secrets compare exactly and never match when empty", () => {
