@@ -47,3 +47,61 @@ The synthetic execution ID binds the typed invocation, verified scope digest, no
 Use a dedicated copy of #186's hosted topology with `src/synthetic-hosted.js` as the front Worker entry. Set `TABLE_URI_PREFIX=r2://<tables>/synthetic-orders-v1/` and `TABLES_CATALOG=<snapshot_id>=<table_uri>,...` from the profile. Bind the hosted leaf's TABLES and OUTPUT to those exact buckets and its STOP_STATUS service to the dedicated front Worker's named StopStatus entrypoint. Bind CONTROL on the front Worker. Set the leaf and native endpoints to the dedicated routes. Keep #186's distinct coordinator and executor control credentials, guarded admission, STOP polling, bounded container instances and idle timeout. Supply `SYNTHETIC_PROFILE_SHA256` as the hash of the adapter's private file, `SYNTHETIC_EXPIRES_AT_MS` from that file, and `SYNTHETIC_STOP_OWNER` and `SYNTHETIC_SPEND_CAP_USD` equal to the deployment's explicit `STOP_OWNER` and `SPEND_CAP_USD`. Use privately supplied secrets for authentication at each hop. The trial route admits a named aggregate at `/synthetic/v1/<snapshot_id>/<manifest_sha256>/queries`.
 
 Before a provider trial, the stop owner must verify the deployed source and image digests, effective token scopes, account, bucket bindings, spend ledger and scoped lifecycle rules. Reserve a fresh trial prefix in exchange and control. Record expiration for those exact prefixes, the fixture prefixes and the dedicated trial DO namespace. At expiry close ingress, apply STOP, drain and retain the receipt before authorized retirement. Preserve shared fixtures when their owner requires retention. Admission expiry closes the trial window. Object expiration, DO retirement and the final provider bill require provider-side evidence. No profile check performs them.
+
+## Authorized count handoff
+
+The browser app's `resolveQueryExecuteInput` and `runQuery` support a host-configured
+`POST /private/v1/authorized-count` for `SELECT COUNT(*) AS row_count FROM axon_table`.
+The dist-exec adapter expects a committed Delta bundle with a physical `value` column.
+The browser result and the sealed native result carry one signed Int64 count. The browser
+represents the count as a decimal string in its preview.
+
+The host resolves one read decision through `AuthorizedHandoffPolicy.resolve`. A
+`remoteRequired` outcome with a matching enforcement owner, table resource and grant can
+select the configured same-origin route before browser admission. The grant binds the
+original execution ID, authority decision, caller scope, table resource, explicit Delta
+version and the two owner-supplied digests. The browser sends it once and validates the returned
+execution ID, snapshot version, manifest and Arrow schema. Hosts pass `includeExplain=false`
+and use offset zero. The adapter refuses a separate speculative overfetch budget. The usual browser resolution and executor remain the default.
+
+Run `axon-orders-revenue --authorized-handoff PROFILE PROFILE_SHA256` on Unix. It binds to
+IPv4 loopback at the configured port and prints its address. The host owns the same-origin
+HTTPS proxy, the private staging directory, grant issuance and revocation. Provision one
+profile per authorized invocation in a mode-0700 owner directory with a mode-0600 JSON file.
+Pass SHA-256 of the exact file bytes from the trusted supervisor. Set the following fields in the profile.
+
+- `port` (zero selects an ephemeral port), `source_directory` (absolute), and `manifest_json`
+  (the owner manifest's exact compact UTF-8 JSON encoded as a string).
+- `bearer_sha256` (SHA-256 of the 64-lowercase-hex-character grant secret the host gives the
+  browser), `deadline_at_ms` (the original absolute expiry), `max_scan_bytes` (up to 8 MiB),
+  and `max_arrow_ipc_bytes` (up to 4096 bytes).
+- `binding` with `execution_id`, `enforcement_owner`, `scope_id`, `policy_decision_id`,
+  `table_uri`, `delta_version` (0–15), `active_snapshot_sha256`, `manifest_sha256`, and
+  `resource` containing `connection_id`, `provider_namespace` and `provider_object_id`.
+
+The request body contains `binding`, `deadline_at_ms`, `sql` and optional integer caps
+`max_scan_bytes`, `max_arrow_ipc_bytes`, `max_result_rows` and `max_preview_string_bytes`.
+The ingress compares the binding to the profile and clamps the remaining deadline and caps
+to the stricter values. It consumes the grant by exclusively creating a receipt in the
+profile directory before reading source data. Retain that receipt through grant expiry.
+The reader verifies each listed object before accepting its bytes and opens the numbered
+commit prefix and active files through directory handles with symlink following disabled.
+The existing snapshot loader resolves the pinned version and checks the full active set.
+Planning and both executor stages share the resulting frozen store and the remaining read
+meter. The coordinator places and seals the typed dist-exec request, and the recipient
+verifies the seal before encoding or returning any Arrow data. Errors are JSON with a typed
+`error` code. The read meter covers source bundle bodies and table-store reads. The internal
+seal exchange uses an isolated in-memory store, with a single bounded result part and an
+independent Arrow delivery cap.
+
+The loopback qualification uses the real coordinator and separate loopback endpoints backed by the native HTTP executor for each task pool. The host-issued grant and private profile in the qualification fixture stand
+in for the production owner's atomic policy-decision and snapshot-provisioning operation.
+Hosted WASM leaf placement and production owner integration require separate qualification.
+
+Run the Chromium regression from `apps/axon-web` after building the browser WASM and
+`axon-orders-revenue` from this checkout. Resolve the native binary through Cargo metadata.
+
+```sh
+AXON_HANDOFF_BIN="$(cargo shared metadata --no-deps --format-version 1 --manifest-path ../../dist-exec/Cargo.toml | jq -r .target_directory)/debug/axon-orders-revenue" \
+  npm exec -- playwright test --config=playwright.authorized-handoff.config.ts --reporter=list
+```

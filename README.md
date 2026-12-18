@@ -2,7 +2,7 @@
 
 Axon is an embeddable lakehouse query engine and workbench runtime for inspecting and querying open lakehouse data. It owns the browser execution path for Delta and Parquet reads: provider contracts, descriptor validation, byte-range I/O, scan planning, pruning, caching, Arrow IPC, runtime budgets, metrics, and typed refusals (`fallback_required`, `remote_required`) when the browser cannot make a safe correctness claim.
 
-> Axon is early. Browser support is intentionally bounded, and queries run only in the browser today. Expect things to change.
+> Axon is early. The standard query path runs in the browser and supports a bounded set of workloads. Expect things to change.
 
 ## What is Axon?
 
@@ -12,7 +12,7 @@ Axon gives that data a workbench. For queries the browser can handle, it pulls P
 
 Anonymous public object storage currently includes GCS, S3, and Cloudflare R2. R2 uses a logical `r2://bucket/table-prefix` locator, a separately configured public HTTPS origin, and a table-owned closed Delta-log index because public R2 endpoints do not expose bucket listing. See the [web runtime documentation](apps/axon-web/README.md) and [index schema](apps/axon-web/schemas/public-delta-log-index-v1.schema.json).
 
-No native DataFusion runtime runs outside the browser: the shipped app has no native or server execution path. A query the browser cannot run safely ends with a typed refusal, and nothing reruns it elsewhere. The query engine returns `fallback_required` for capability gates and `unsupported_feature` or `invalid_request` for unsupported schema or SQL shapes. Host read resolution is separate: its `remote_required` outcome means the read must run under a remote enforcer, and it is rejected before execution is accepted. The `native-query-runtime` crate (DataFusion + delta-rs) is compiled and run only by tests; nothing deploys it and the app cannot call it.
+The standard workbench runs queries in the browser. Its query engine returns `fallback_required` for capability gates and `unsupported_feature` or `invalid_request` for unsupported schema or SQL shapes. Host read resolution can return `remote_required` before execution. An embedding host with a compatible read decision can route one bounded Delta count to the [private handoff ingress](dist-exec/crates/orders-revenue/README.md#authorized-count-handoff). The recipient executes against the captured snapshot through dist-exec and returns a bounded Arrow stream. Accepted browser failures remain terminal.
 
 Axon is the engine layer, not the business analytics platform around it. Host products provide identity, tenancy, policy, catalog governance, billing, audit, workflow, dashboards, agents, and rollout. Axon integrates with those hosts through browser-safe session, descriptor, read-plan, and execution contracts while keeping secrets and product authority outside the engine.
 

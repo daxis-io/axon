@@ -466,8 +466,8 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
 
     let admitted = false;
     try {
-      const { resolveBrowserExecuteInput, runQuery } = await import('../services/query.ts');
-      const browserInput = await resolveBrowserExecuteInput({
+      const { resolveQueryExecuteInput, runQuery } = await import('../services/query.ts');
+      const browserInput = await resolveQueryExecuteInput({
         selection: selectedSelection,
         query,
         snapshotVersion: snapshotPin ?? undefined,
@@ -791,9 +791,9 @@ export function App({ routeTable }: { routeTable?: ActiveConnectedTableRef } = {
 
     let admitted = false;
     try {
-      const { resolveBrowserExecuteInput, runQuery } = await import('../services/query.ts');
+      const { resolveQueryExecuteInput, runQuery } = await import('../services/query.ts');
       const browserInput = await resolveNextResultPage(runForPage, (snapshotVersion) =>
-        resolveBrowserExecuteInput({
+        resolveQueryExecuteInput({
           selection: runForPage.selection,
           table: runForPage.table,
           query: req,

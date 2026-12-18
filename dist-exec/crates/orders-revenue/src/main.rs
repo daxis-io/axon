@@ -1,4 +1,5 @@
 //! Private single-request local process. The caller supplies a verified, immutable Delta directory.
+mod handoff;
 mod hosted_worker;
 mod local_worker;
 use arrow_array::{Array, Date32Array, Int64Array, RecordBatch};
@@ -32,6 +33,7 @@ use std::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const TABLE: &str = "file:///";
+const MAX_SOURCE_BYTES: u64 = 8 << 20;
 const MEMORY: u64 = 64 << 20;
 const MAX_ROWS: usize = 10_000;
 
@@ -72,10 +74,10 @@ fn date32(text: &str) -> Result<i32> {
     Ok(date.to_epoch_days())
 }
 
-async fn serve(router: axum::Router) -> Result<String> {
+async fn serve(router: axum::Router, servers: &mut tokio::task::JoinSet<()>) -> Result<String> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
-    tokio::spawn(async move {
+    servers.spawn(async move {
         let _ = axum::serve(listener, router).await;
     });
     Ok(format!("http://{addr}"))
@@ -133,12 +135,15 @@ fn daily(batch: &RecordBatch) -> Result<Vec<Value>> {
 // this same store; pruning predicates therefore cannot hide an unauthorized active file.
 async fn frozen_source(req: &OrdersRevenueV1) -> Result<(Arc<InMemory>, Value)> {
     let frozen = Arc::new(InMemory::new());
+    let mut remaining = MAX_SOURCE_BYTES;
     let identity = freeze(
         &req.delta_directory,
         req.delta_version,
         &req.active_snapshot_sha256,
         &req.manifest_sha256,
         frozen.clone(),
+        &mut remaining,
+        None,
     )
     .await?;
     Ok((frozen, identity))
@@ -150,22 +155,24 @@ async fn freeze(
     active_hash: &str,
     owner_hash: &str,
     frozen: Arc<dyn object_store::ObjectStore>,
+    remaining: &mut u64,
+    approved: Option<&[axon_object_commit::synthetic::Entry]>,
 ) -> Result<Value> {
     let source = object_store::local::LocalFileSystem::new_with_prefix(directory)?;
-    let mut remaining = 8 * 1024 * 1024;
     let mut owner_entries = Vec::new();
     for number in 0..=pin {
         let key = format!("_delta_log/{number:020}.json").into();
-        let log = source.get(&key).await?;
-        if log.meta.size > (256 * 1024).min(remaining) {
-            return Err(Refusal("LIMIT_EXCEEDED").into());
-        }
-        let size = log.meta.size;
-        let bytes = log.bytes().await?;
-        if bytes.len() as u64 != size {
-            return Err(MISMATCH.into());
-        }
-        remaining -= bytes.len() as u64;
+        let bytes = bundle_object(
+            directory,
+            &source,
+            &key,
+            (256 * 1024).min(*remaining),
+            None,
+            approved,
+        )
+        .await?;
+        let size = bytes.len() as u64;
+        *remaining -= size;
         owner_entries
             .push(json!({"byte_size":size,"path":key.as_ref(),"sha256":sha256_hex(&bytes)}));
         frozen.put(&key, bytes.into()).await?;
@@ -202,18 +209,17 @@ async fn freeze(
             return Err(MISMATCH.into());
         }
         let key = name.as_str().into();
-        let file = source.get(&key).await?;
-        if file.meta.size > remaining {
-            return Err(Refusal("LIMIT_EXCEEDED").into());
-        }
-        if Some(file.meta.size) != u64::try_from(size).ok() {
-            return Err(MISMATCH.into());
-        }
-        let bytes = file.bytes().await?;
-        if Some(bytes.len()) != usize::try_from(size).ok() {
-            return Err(MISMATCH.into());
-        }
-        remaining -= bytes.len() as u64;
+        let expected = u64::try_from(size).map_err(|_| MISMATCH)?;
+        let bytes = bundle_object(
+            directory,
+            &source,
+            &key,
+            *remaining,
+            Some(expected),
+            approved,
+        )
+        .await?;
+        *remaining -= bytes.len() as u64;
         manifest.insert(name, (size, sha256_hex(&bytes)));
         frozen.put(&key, bytes.into()).await?;
     }
@@ -237,6 +243,44 @@ async fn freeze(
     )
 }
 
+async fn bundle_object(
+    directory: &std::path::Path,
+    source: &object_store::local::LocalFileSystem,
+    key: &object_store::path::Path,
+    cap: u64,
+    expected: Option<u64>,
+    approved: Option<&[axon_object_commit::synthetic::Entry]>,
+) -> Result<bytes::Bytes> {
+    if let Some(entries) = approved {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.path == key.as_ref())
+            .ok_or(MISMATCH)?;
+        if entry.byte_size as u64 > cap {
+            return Err(Refusal("LIMIT_EXCEEDED").into());
+        }
+        if expected.is_some_and(|size| size != entry.byte_size as u64) {
+            return Err(MISMATCH.into());
+        }
+        let bytes = handoff::read_scoped_object(directory, &entry.path, entry.byte_size).await?;
+        entry.verify(&bytes).map_err(|_| MISMATCH)?;
+        return Ok(bytes.into());
+    }
+    let object = source.get(key).await?;
+    let size = object.meta.size;
+    if size > cap {
+        return Err(Refusal("LIMIT_EXCEEDED").into());
+    }
+    if expected.is_some_and(|expected| expected != size) {
+        return Err(MISMATCH.into());
+    }
+    let bytes = object.bytes().await?;
+    if bytes.len() as u64 != size {
+        return Err(MISMATCH.into());
+    }
+    Ok(bytes)
+}
+
 fn front_door_refusal(code: &str, detail: Option<&Value>) -> Option<Refusal> {
     match (code, detail.and_then(|v| v["kind"].as_str())) {
         ("deadline_exceeded", _) => Some(Refusal("DEADLINE_EXCEEDED")),
@@ -254,6 +298,9 @@ fn front_door_refusal(code: &str, detail: Option<&Value>) -> Option<Refusal> {
 
 async fn loopback(
     store: Arc<InMemory>,
+    read_limit: Option<u64>,
+    table_ops: Arc<TableOps>,
+    servers: &mut tokio::task::JoinSet<()>,
 ) -> Result<(String, String, OutputRootV3, Arc<dyn CommitStore>)> {
     let root = OutputRootV3::parse("s3://private-results/attempt/")?;
     let output: Arc<dyn CommitStore> = Arc::new(MemoryCommitStore::new(Arc::new(
@@ -261,9 +308,26 @@ async fn loopback(
     )));
     let leaf_secret = uuid::Uuid::new_v4().to_string();
     let coordinator_secret = uuid::Uuid::new_v4().to_string();
+    let (planner_store, native_store): (Arc<dyn object_store::ObjectStore>, _) =
+        if let Some(limit) = read_limit {
+            let metered = Arc::new(CountingObjectStore::bounded_memory(
+                store,
+                table_ops.clone(),
+                limit,
+            ));
+            (
+                metered.clone(),
+                metered as Arc<dyn object_store::ObjectStore>,
+            )
+        } else {
+            (
+                Arc::new(CountingObjectStore::new(store.clone(), table_ops.clone())),
+                store,
+            )
+        };
     let mut native = axon_native_executor::Config::new(
         leaf_secret.clone(),
-        axon_scan_leaf::ObjectStoreRangeReader::new(store.clone(), TABLE),
+        axon_scan_leaf::ObjectStoreRangeReader::new(native_store, TABLE),
         TABLE.into(),
     );
     native.allow_root_prefix = true; // The store itself is rooted at this invocation's Delta directory.
@@ -273,13 +337,23 @@ async fn loopback(
         root: root.clone(),
         store: output.clone(),
     });
-    let endpoint = serve(axon_native_executor::app(Arc::new(native))).await?;
+    let native = Arc::new(native);
+    let endpoint = serve(axon_native_executor::app(native.clone()), servers).await?;
     let pool = Arc::new(axon_leaf_client::LeafClient::new(
         vec![endpoint.clone()],
-        leaf_secret,
+        leaf_secret.clone(),
         1,
     )?);
-    let table_ops = Arc::new(TableOps::default());
+    let native_pool = if read_limit.is_some() {
+        let native_endpoint = serve(axon_native_executor::app(native), servers).await?;
+        Arc::new(axon_leaf_client::LeafClient::new(
+            vec![native_endpoint],
+            leaf_secret,
+            1,
+        )?)
+    } else {
+        pool.clone()
+    };
     let output_ops = Arc::new(OpCounts::default());
     let config = FrontDoorConfig {
         coordinator_secret: coordinator_secret.clone(),
@@ -293,12 +367,12 @@ async fn loopback(
             "../../front-door/config/spend-guard.local.json"
         ))?,
         run: RunContext {
-            table_store: Arc::new(CountingObjectStore::new(store, table_ops.clone())),
+            table_store: planner_store,
             output: Arc::new(CountingStore::new(output.clone(), output_ops.clone())),
             authorized: root.clone(),
             executor: axon_dist_harness::Executor::Http {
-                leaf_pool: pool.clone(),
-                native_pool: Some(pool),
+                leaf_pool: pool,
+                native_pool: Some(native_pool),
             },
             leaf_endpoints: vec![endpoint],
             max_concurrency: 1,
@@ -316,7 +390,7 @@ async fn loopback(
         output_ops,
         stop_owner: None,
     };
-    let door = serve(app(FrontDoor::new(config))).await?;
+    let door = serve(app(FrontDoor::new(config)), servers).await?;
     Ok((door, coordinator_secret, root, output))
 }
 
@@ -349,6 +423,7 @@ async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -
     let (store, resolved_source) = frozen_source(&req).await?;
     let worker = route.is_some();
     let mut hosted = None;
+    let mut servers = tokio::task::JoinSet::new();
     let (door, coordinator_secret, root, output, execution_id, table) = match route {
         Some((Route::Local(route), snapshot, invocation)) => {
             let id = route.execution_id(&req, &snapshot, &invocation)?;
@@ -371,7 +446,8 @@ async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -
             (door, secret, root, store, id, snapshot)
         }
         None => {
-            let (door, secret, root, store) = loopback(store).await?;
+            let (door, secret, root, store) =
+                loopback(store, None, Arc::new(TableOps::default()), &mut servers).await?;
             (door, secret, root, store, "revenue".into(), "orders".into())
         }
     };
@@ -539,6 +615,9 @@ async fn execute(req: OrdersRevenueV1, route: Option<(Route, String, String)>) -
 async fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     if let [mode, file, sha] = args.as_slice() {
+        if mode == "--authorized-handoff" {
+            return handoff::serve(file, sha).await;
+        }
         if mode == "--fixture-coordinator" {
             return LocalWorker::load(file, sha)?.serve().await;
         }

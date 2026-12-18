@@ -13,6 +13,9 @@ axon-object-commit = { path = "../object-commit" }
 axon-dist-harness = { path = "../dist-harness" }
 axon-leaf-client = { path = "../leaf-client" }
 arrow-array.workspace = true
+arrow-ipc.workspace = true
+bytes.workspace = true
+subtle = "2.6"
 object_store.workspace = true
 delta_kernel.workspace = true
 delta_kernel_default_engine.workspace = true
@@ -23,6 +26,9 @@ uuid = { workspace = true, features = ["v4"] }
 chrono = "0.4"
 axum = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 tempfile = "3"

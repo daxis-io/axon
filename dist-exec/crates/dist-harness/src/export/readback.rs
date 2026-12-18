@@ -119,7 +119,7 @@ pub async fn read_export_bounded(
     export: &SealedExport,
     authorized: &OutputRootV3,
     max_part_bytes: u64,
-    visit: &mut dyn FnMut(VerifiedExportPart) -> Result<(), String>,
+    visit: &mut (impl FnMut(VerifiedExportPart) -> Result<(), String> + ?Sized),
 ) -> Result<ReadbackTotals, String> {
     let inspector = axon_scan_leaf::export::ParquetPartInspector;
     read_export_inspected(store, export, authorized, max_part_bytes, &inspector, visit).await
@@ -134,7 +134,7 @@ pub async fn read_export_inspected(
     authorized: &OutputRootV3,
     max_part_bytes: u64,
     inspector: &dyn axon_object_commit::PartInspector,
-    visit: &mut dyn FnMut(VerifiedExportPart) -> Result<(), String>,
+    visit: &mut (impl FnMut(VerifiedExportPart) -> Result<(), String> + ?Sized),
 ) -> Result<ReadbackTotals, String> {
     let root = OutputRootV3::parse(&export.output_root).map_err(|e| e.to_string())?;
     if !authorized.contains(&root) {

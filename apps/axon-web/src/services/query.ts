@@ -44,6 +44,7 @@ import {
   PartitionValueSchema,
   type BrowserHttpSnapshotDescriptor as ContractBrowserHttpSnapshotDescriptor,
   type CapabilityReport as ContractCapabilityReport,
+  type ReadResolution,
   type ResolvedBrowserRead,
 } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 import {
@@ -122,6 +123,10 @@ import {
   publishQueryRuntimeState,
   publishWorkerEvent,
 } from './query-runtime-state.ts';
+import type {
+  AuthorizedExecuteInput,
+  AuthorizedHandoffPolicy,
+} from './authorized-query-handoff.ts';
 import { isBrowserDataFusionCancellation } from './query-cancellation.ts';
 import {
   isMissingOpenTableError,
@@ -1120,14 +1125,30 @@ async function loadPublicObjectStorageDescriptor(input: {
   return descriptor;
 }
 
-export async function resolveBrowserExecuteInput(input: {
+type QueryResolutionInput = {
   selection: AvailableQuerySourceSelection;
   table?: TableNode;
   query: ContractQueryRequest;
   snapshotVersion?: number;
   execution: PreparedExecution;
   signal: AbortSignal;
-}): Promise<BrowserExecuteInput> {
+};
+
+export function resolveBrowserExecuteInput(
+  input: QueryResolutionInput,
+): Promise<BrowserExecuteInput> {
+  return resolveQueryExecuteInput(input);
+}
+
+export function resolveQueryExecuteInput(input: QueryResolutionInput): Promise<BrowserExecuteInput>;
+export function resolveQueryExecuteInput(
+  input: QueryResolutionInput,
+  policy: AuthorizedHandoffPolicy,
+): Promise<BrowserExecuteInput | AuthorizedExecuteInput>;
+export async function resolveQueryExecuteInput(
+  input: QueryResolutionInput,
+  policy?: AuthorizedHandoffPolicy,
+): Promise<BrowserExecuteInput | AuthorizedExecuteInput> {
   const expectedTable = canonicalTableForSelection(input.selection);
   if (input.table && !equals(TableNodeSchema, input.table, expectedTable)) {
     throw new BrowserReadResolutionFailure(
@@ -1145,15 +1166,46 @@ export async function resolveBrowserExecuteInput(input: {
     );
   }
   const deadline = input.execution.deadline;
-  const resolution = await dataAccessResolverForSelection(input.selection, {
-    loadPublicObjectStorageDescriptor,
-    loadSampleFixtureDescriptor,
-  }).resolve(table.resource, {
+  const context = {
     executionId: input.execution.executionId,
     deadline,
     snapshotVersion: input.snapshotVersion,
     signal: input.signal,
-  });
+  };
+  let resolution: ReadResolution;
+  if (policy) {
+    const resolved = await policy.resolve(table.resource, context);
+    throwIfCancelled(input.signal);
+    resolution = resolved.resolution;
+    if (resolution.outcome.case === 'remoteRequired') {
+      const { selectAuthorizedHandoff } = await import('./authorized-query-handoff.ts');
+      const handoff = selectAuthorizedHandoff(
+        policy,
+        resolution.outcome.value,
+        resolved.grant,
+        table,
+        context.executionId,
+        context.snapshotVersion,
+      );
+      const query = clone(QueryRequestSchema, input.query);
+      query.preferredTarget = ContractExecutionTarget.NATIVE;
+      return {
+        table,
+        handoff,
+        request: create(ExecuteRequestSchema, {
+          executionId: context.executionId,
+          binding: { case: 'logicalResource', value: table.resource },
+          deadline,
+          query,
+        }),
+      };
+    }
+  } else {
+    resolution = await dataAccessResolverForSelection(input.selection, {
+      loadPublicObjectStorageDescriptor,
+      loadSampleFixtureDescriptor,
+    }).resolve(table.resource, context);
+  }
   const browserRead = requireBrowserReadResolution(resolution);
   const request = create(ExecuteRequestSchema, {
     executionId: input.execution.executionId,
@@ -2043,12 +2095,16 @@ function createAsyncQueue<T>() {
 }
 
 export async function runQuery(
-  input: BrowserExecuteInput,
+  input: BrowserExecuteInput | AuthorizedExecuteInput,
   onEvent: (event: QueryEvent) => void,
   source: QueryTableSource,
   signal: AbortSignal = new AbortController().signal,
   deadlineSignal?: AbortSignal,
 ): Promise<QueryRunOutcome> {
+  if ('handoff' in input) {
+    const { runAuthorizedCount } = await import('./authorized-query-handoff.ts');
+    return runAuthorizedCount(input, signal, deadlineSignal);
+  }
   const startedAt = performance.now();
   const since = () => Math.round(performance.now() - startedAt);
   const query = input.request.query;

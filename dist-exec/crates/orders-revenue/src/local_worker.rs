@@ -107,12 +107,15 @@ impl LocalWorker {
         let mut entries = Vec::new();
         for (id, f) in &self.fixtures {
             let dest = object_store::prefix::PrefixStore::new(tables.clone(), id.as_str());
+            let mut remaining = MAX_SOURCE_BYTES;
             freeze(
                 &f.delta_directory,
                 f.delta_version,
                 &f.active_snapshot_sha256,
                 &f.manifest_sha256,
                 Arc::new(dest),
+                &mut remaining,
+                None,
             )
             .await?;
             entries.push(format!("{id}=s3://tables/{id}/"));

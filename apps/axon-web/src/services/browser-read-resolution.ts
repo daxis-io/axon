@@ -56,6 +56,8 @@ export interface DataAccessResolver {
 
 type BrowserReadResolutionFailureCode =
   | 'access_denied'
+  | 'route_unavailable'
+  | 'snapshot_mismatch'
   | 'unsupported_feature'
   | 'execution_failed';
 
@@ -72,10 +74,12 @@ export class BrowserReadResolutionFailure extends Error {
 
 function defaultRejectionReason(code: BrowserReadResolutionFailureCode): ExecutionRejectionReason {
   switch (code) {
+    case 'snapshot_mismatch':
     case 'access_denied':
       return ExecutionRejectionReason.ACCESS_DENIED;
     case 'unsupported_feature':
       return ExecutionRejectionReason.UNSUPPORTED;
+    case 'route_unavailable':
     case 'execution_failed':
       return ExecutionRejectionReason.UNAVAILABLE;
   }
