@@ -21,21 +21,33 @@
 //! - a scale above the precision, a precision above 76, or a negative scale;
 //! - literals whose significant integer digits plus scale exceed 76, or whose fraction has more
 //!   than 76 digits;
-//! - parameters and literals wrapped in parentheses or other expressions.
+//! - parameters, and literals wrapped in parentheses;
+//! - a cast inside an unaliased select item that is not the whole item, such as `SELECT
+//!   CAST(7.0 AS DECIMAL(10,2)) + 1`, or inside a subquery of such an item. The enclosing
+//!   expression's derived name depends on the literal, so the literal keeps DataFusion's path.
+//!
+//! Field names are preserved. A direct unaliased cast item becomes an explicit alias equal to the
+//! name DataFusion derives for the original cast, so `SELECT CAST(7.0 AS DECIMAL(10,2)), CAST('7.0'
+//! AS DECIMAL(10,2))` keeps two distinct columns. Explicit aliases are never changed.
 
 use std::ops::ControlFlow;
 
+use datafusion::common::DFSchema;
 use datafusion::error::Result as DataFusionResult;
+use datafusion::execution::SessionState;
 use datafusion::prelude::{DataFrame, SQLOptions, SessionContext};
 use datafusion::sql::parser::{CopyToSource, Statement as DfStatement};
 use datafusion::sql::sqlparser::ast::{
-    DataType as SqlDataType, ExactNumberInfo, Expr, UnaryOperator, Value, ValueWithSpan, VisitMut,
-    VisitorMut,
+    DataType as SqlDataType, ExactNumberInfo, Expr, ExprWithAlias, Ident, Query, SelectItem,
+    SetExpr, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut,
 };
 
 /// Largest decimal precision DataFusion plans, as Decimal256. It is also the digit budget for
-/// Arrow's exact string parser: at most 76 digits keep every intermediate value below 10^76,
-/// which fits in i256, so its integer and fraction arithmetic cannot wrap.
+/// Arrow's exact string parser (`parse_string_to_decimal_native` in arrow-cast 58.3.0, pinned at
+/// 7fda638). Accepted literals have at most 76 significant integer digits plus scale, and at most
+/// 76 fraction digits. Then the largest intermediate value is `integer * 10^scale < 10^76`, and
+/// rounding adds at most one unit in the last place, which stays below 10^76. That is inside i256,
+/// so the parser's `mul_wrapping` and `add_wrapping` never wrap.
 const MAX_DECIMAL_DIGITS: usize = 76;
 
 /// Plans `sql` the way `SessionContext::sql` does, with exact DECIMAL-cast literals rewritten.
@@ -43,51 +55,154 @@ pub(crate) async fn plan_sql(ctx: &SessionContext, sql: &str) -> DataFusionResul
     let state = ctx.state();
     let dialect = state.config().options().sql_parser.dialect;
     let mut statement = state.sql_to_statement(sql, &dialect)?;
-    rewrite_statement(&mut statement);
+    rewrite_statement(&state, &mut statement);
     let plan = state.statement_to_plan(statement).await?;
     SQLOptions::new().verify_plan(&plan)?;
     ctx.execute_logical_plan(plan).await
 }
 
-fn rewrite_statement(statement: &mut DfStatement) {
+fn rewrite_statement(state: &SessionState, statement: &mut DfStatement) {
     match statement {
         DfStatement::Statement(inner) => {
-            let _ = inner.visit(&mut ExactDecimalCasts);
+            let _ = inner.visit(&mut ExactDecimalCasts { state });
         }
-        DfStatement::Explain(explain) => rewrite_statement(&mut explain.statement),
+        DfStatement::Explain(explain) => rewrite_statement(state, &mut explain.statement),
         DfStatement::CopyTo(copy) => {
             if let CopyToSource::Query(query) = &mut copy.source {
-                let _ = query.visit(&mut ExactDecimalCasts);
+                let _ = query.visit(&mut ExactDecimalCasts { state });
             }
         }
         DfStatement::CreateExternalTable(_) | DfStatement::Reset(_) => {}
     }
 }
 
-/// Rewrites exact DECIMAL-cast literals in place. The visitor runs after a node's children, so
-/// the cast sees its operand in final form.
-struct ExactDecimalCasts;
+/// Rewrites exact DECIMAL-cast literals in place.
+///
+/// DataFusion names an unaliased select item from its expression, so rewriting a literal would
+/// rename the column. Before a query's children are visited, its unaliased items are handled:
+/// a direct cast item gets an explicit alias equal to the name DataFusion derives for the
+/// original cast, and any other unaliased item keeps its literals (see `neutralize_nested_casts`).
+/// The post-order pass then rewrites the remaining casts.
+struct ExactDecimalCasts<'a> {
+    state: &'a SessionState,
+}
 
-impl VisitorMut for ExactDecimalCasts {
+impl VisitorMut for ExactDecimalCasts<'_> {
     type Break = ();
 
+    fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
+        self.preserve_projection_names(&mut query.body);
+        ControlFlow::Continue(())
+    }
+
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        if let Expr::Cast {
-            data_type,
-            expr: operand,
-            array,
-            format,
-            ..
-        } = expr
-        {
-            if !*array && format.is_none() {
-                let text = match decimal_scale(data_type) {
-                    Some(scale) => plain_decimal_text(operand, scale),
-                    None => None,
-                };
-                if let Some(text) = text {
-                    **operand = Expr::Value(Value::SingleQuotedString(text).with_empty_span());
+        if let Some(text) = rewritten_literal(expr) {
+            if let Expr::Cast { expr: operand, .. } = expr {
+                **operand = Expr::Value(Value::SingleQuotedString(text).with_empty_span());
+            }
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+impl ExactDecimalCasts<'_> {
+    /// Visits the projections of `body`. A set operation's branches are visited directly. A
+    /// parenthesized query is left to the visitor, which reaches it as its own query.
+    fn preserve_projection_names(&self, body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(select) => {
+                for item in select.projection.iter_mut() {
+                    self.preserve_item_name(item);
                 }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.preserve_projection_names(left);
+                self.preserve_projection_names(right);
+            }
+            _ => {}
+        }
+    }
+
+    fn preserve_item_name(&self, item: &mut SelectItem) {
+        if let SelectItem::UnnamedExpr(expr) = item {
+            if rewritten_literal(expr).is_some() {
+                if let Some(name) = self.derived_name(expr) {
+                    let aliased = SelectItem::ExprWithAlias {
+                        expr: expr.clone(),
+                        alias: Ident::with_quote('"', name),
+                    };
+                    *item = aliased;
+                    return;
+                }
+            }
+            neutralize_nested_casts(expr);
+        }
+    }
+
+    /// The name DataFusion derives for `cast` before any rewrite, from planning the cast alone.
+    /// A rewritable cast has only a literal operand, so an empty schema is enough. `None` means
+    /// the cast could not be planned, and the caller keeps the original literal.
+    fn derived_name(&self, cast: &Expr) -> Option<String> {
+        let sql_expr = ExprWithAlias {
+            expr: cast.clone(),
+            alias: None,
+        };
+        let expr = self
+            .state
+            .create_logical_expr_from_sql_expr(sql_expr, &DFSchema::empty())
+            .ok()?;
+        Some(expr.schema_name().to_string())
+    }
+}
+
+/// The quoted replacement text when `expr` is an explicit DECIMAL cast of a plain decimal literal.
+fn rewritten_literal(expr: &Expr) -> Option<String> {
+    let Expr::Cast {
+        expr: operand,
+        data_type,
+        array,
+        format,
+        ..
+    } = expr
+    else {
+        return None;
+    };
+    if *array || format.is_some() {
+        return None;
+    }
+    plain_decimal_text(operand, decimal_scale(data_type)?)
+}
+
+/// Wraps the literal operand of each rewritable cast in `expr` in parentheses, which skips the
+/// rewrite. DataFusion plans a parenthesized literal as the same expression, so the name derived
+/// for the enclosing item stays the same. Casts inside subqueries are skipped, because those
+/// queries preserve their own names.
+fn neutralize_nested_casts(expr: &mut Expr) {
+    let _ = expr.visit(&mut NeutralizeCasts { subquery_depth: 0 });
+}
+
+struct NeutralizeCasts {
+    subquery_depth: usize,
+}
+
+impl VisitorMut for NeutralizeCasts {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.subquery_depth += 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
+        self.subquery_depth -= 1;
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
+        if self.subquery_depth == 0 && rewritten_literal(expr).is_some() {
+            if let Expr::Cast { expr: operand, .. } = expr {
+                let inner = (**operand).clone();
+                **operand = Expr::Nested(Box::new(inner));
             }
         }
         ControlFlow::Continue(())
@@ -168,7 +283,7 @@ fn plain_decimal_text(expr: &Expr, scale: u8) -> Option<String> {
 fn number_token(expr: &Expr) -> Option<&String> {
     match expr {
         Expr::Value(ValueWithSpan {
-            value: Value::Number(token, _),
+            value: Value::Number(token, false),
             ..
         }) => Some(token),
         _ => None,
@@ -192,7 +307,7 @@ mod tests {
         let mut statement = state
             .sql_to_statement(sql, &dialect)
             .expect("test SQL should parse");
-        rewrite_statement(&mut statement);
+        rewrite_statement(&state, &mut statement);
         statement.to_string()
     }
 
