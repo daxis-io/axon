@@ -158,3 +158,13 @@ route. The physical plan must contain one eligible WASM scan and one native redu
 dispatches have no resends, replacement fences, or speculative copies. Arrow delivery requires
 verified published state and the bounded single-result checks above. In this mode
 `x-axon-scan-bytes` reports the reserved upper bound, including unused allowance.
+
+### Receiver container image (build and smoke test only)
+
+`Dockerfile` builds `axon-orders-revenue` for linux/amd64 with `--authorized-handoff` as the
+entrypoint (non-root user, no exposed port, no default arguments, no baked-in secret or profile).
+`scripts/image-gate.sh` builds it with a local engine, checks platform, revision label, user and
+ELF executable, and confirms startup refuses a missing staging profile and a proxy variable. The
+`count receiver image` workflow runs it on pull requests. Nothing is published: the tag-driven
+`dist-exec-images.yml` does not build this image, and it stays unpublished until a reviewed
+transport and an operator qualify it. The smoke test starts no receiver and serves no COUNT.

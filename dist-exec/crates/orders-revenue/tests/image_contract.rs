@@ -1,0 +1,189 @@
+//! Contract checks for the private COUNT receiver image, its PR gate and the gate script (run
+//! against a stub container engine: no real engine, registry or network is used).
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+fn manifest() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn read(path: PathBuf) -> String {
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+#[test]
+fn the_dockerfile_pins_bases_runs_non_root_and_bakes_in_no_secret() {
+    let text = read(manifest().join("Dockerfile"));
+    let executor = read(manifest().join("../native-executor/Dockerfile"));
+    for from in executor.lines().filter(|l| l.starts_with("FROM ")) {
+        let pin = from.split_whitespace().nth(1).unwrap();
+        assert!(
+            text.contains(pin),
+            "base pin {pin} differs from the executor image"
+        );
+    }
+    for required in [
+        "cargo build --locked --release -p axon-orders-revenue",
+        "ARG SOURCE_COMMIT",
+        "^[0-9a-f]{40}$",
+        "org.opencontainers.image.revision=\"$SOURCE_COMMIT\"",
+        "USER receiver",
+        "ENTRYPOINT [\"axon-orders-revenue\", \"--authorized-handoff\"]",
+    ] {
+        assert!(text.contains(required), "Dockerfile lacks {required:?}");
+    }
+    for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let upper = line.to_ascii_uppercase();
+        assert!(
+            !line.starts_with("EXPOSE") && !line.starts_with("CMD"),
+            "{line}"
+        );
+        assert!(
+            !upper.contains("SECRET") && !upper.contains("TOKEN") && !upper.contains("PASSWORD"),
+            "{line}"
+        );
+        assert!(
+            !upper.starts_with("ENV ") || !upper.contains("PROXY"),
+            "{line}"
+        );
+    }
+    let rules = |text: String| -> Vec<String> {
+        text.lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(String::from)
+            .collect()
+    };
+    assert_eq!(
+        rules(read(manifest().join("Dockerfile.dockerignore"))),
+        rules(read(manifest().join("../../.dockerignore"))),
+        "keep the two dockerignore files in sync"
+    );
+}
+
+#[test]
+fn the_pr_workflow_builds_without_publishing_and_the_tag_workflow_is_unchanged() {
+    let text = read(manifest().join("../../../.github/workflows/count-receiver-image.yml"));
+    for required in [
+        "pull_request:",
+        "permissions:\n  contents: read\n",
+        "runs-on: ubuntu-24.04",
+        "docker/setup-buildx-action@v3",
+        "image-gate.sh",
+        "persist-credentials: false",
+    ] {
+        assert!(text.contains(required), "workflow lacks {required:?}");
+    }
+    for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let upper = line.to_ascii_uppercase();
+        for forbidden in [
+            "--PUSH",
+            "LOGIN",
+            "SECRETS.",
+            "PACKAGES:",
+            "CLOUDFLARE",
+            "WRANGLER",
+            "GHCR",
+            "TAGS:",
+        ] {
+            assert!(!upper.contains(forbidden), "{forbidden}: {line}");
+        }
+    }
+    let tags = read(manifest().join("../../../.github/workflows/dist-exec-images.yml"));
+    assert!(!tags.contains("orders-revenue") && !tags.contains("count-receiver"));
+}
+
+const STUB_ENGINE: &str = r#"#!/usr/bin/env bash
+echo "$*" >> "$STUB_DIR/calls"
+case "$1 $2" in
+  "buildx build") exit 0 ;;
+  "image inspect")
+    case "$4" in
+      *'.Os}}/'*) echo "${STUB_PLATFORM:-linux/amd64}" ;;
+      *revision*) echo "$STUB_COMMIT" ;;
+      *.Config.User*) echo receiver ;;
+      *Entrypoint*) echo '["axon-orders-revenue","--authorized-handoff"]nullnull' ;;
+      *.Config.Env*) echo '["PATH=/usr/bin"]' ;;
+      *) echo sha256:stub ;;
+    esac ;;
+  run*)
+    if [[ "$*" == *--entrypoint* ]]; then exit 0; fi
+    [[ -z "${STUB_ACCEPTS:-}" ]] || exit 0
+    [[ "$*" == *HTTPS_PROXY* ]] && echo "authorized handoff requires direct loopback transport" >&2 \
+      || echo "No such file or directory (os error 2)" >&2
+    exit 1 ;;
+  *) exit 1 ;;
+esac
+"#;
+
+fn gate(extra: &[(&str, &str)], commit: &str) -> (i32, String, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("engine");
+    std::fs::write(&engine, STUB_ENGINE).unwrap();
+    std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut cmd = Command::new("bash");
+    cmd.arg(manifest().join("scripts/image-gate.sh"))
+        .args(["--engine"])
+        .arg(&engine)
+        .args(["--commit", commit, "--receipt"])
+        .arg(dir.path().join("receipt.json"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("STUB_DIR", dir.path())
+        .env("STUB_COMMIT", COMMIT);
+    for (k, v) in extra {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (out.status.code().unwrap_or(-1), text, dir)
+}
+
+#[test]
+fn the_gate_builds_amd64_locally_smoke_tests_and_never_publishes() {
+    let (code, text, dir) = gate(&[], COMMIT);
+    assert_eq!(code, 0, "{text}");
+    assert!(
+        text.contains("ok: missing staging profile") && text.contains("ok: proxy variable set")
+    );
+    let calls = read(dir.path().join("calls"));
+    assert!(
+        calls.contains("buildx build --platform linux/amd64"),
+        "{calls}"
+    );
+    assert!(calls.contains("--load") && calls.contains(&format!("SOURCE_COMMIT={COMMIT}")));
+    assert!(calls.contains("--network none"), "{calls}");
+    for forbidden in ["push", "login", "tag ", "copy"] {
+        assert!(!calls.contains(forbidden), "{forbidden}: {calls}");
+    }
+    let receipt: serde_json::Value =
+        serde_json::from_str(&read(dir.path().join("receipt.json"))).unwrap();
+    assert_eq!(receipt["platform"], "linux/amd64");
+    assert_eq!(receipt["published"], false);
+}
+
+#[test]
+fn the_gate_fails_on_a_wrong_platform_a_bad_commit_a_missing_engine_or_a_receiver_that_starts() {
+    let (code, text, _) = gate(&[("STUB_PLATFORM", "linux/arm64")], COMMIT);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("expected linux/amd64"), "{text}");
+    let (code, text, _) = gate(&[("STUB_ACCEPTS", "1")], COMMIT);
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("expected a refusal"), "{text}");
+    let (code, _, _) = gate(&[], "main");
+    assert_eq!(code, 2);
+    let out = Command::new("bash")
+        .arg(manifest().join("scripts/image-gate.sh"))
+        .args(["--engine", "no-such-engine", "--commit", COMMIT])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+}
