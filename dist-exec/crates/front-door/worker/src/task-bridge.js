@@ -16,18 +16,21 @@
 // Only those two exact hosts, the two task paths and POST are accepted, with a bounded JSON body.
 // The bridge adds no credential: the coordinator's `x-leaf-shared-secret` is forwarded unchanged
 // (the leaf and the native executor still verify it), the response (status, retry-after, metrics
-// header, body) is returned untouched, and the hosted gate applies as it does to `/native/*`. It
+// header, body) is returned untouched (except that any 3xx is refused as 502 task_redirect: a
+// task destination never redirects, and a redirect is never relayed to the coordinator), and the
+// hosted gate applies as it does to `/native/*`. It
 // is off unless TASK_BRIDGE = "1", and then refuses (503) rather than falling back when its
 // bindings are absent. Hostname intercepts only: never interceptAllOutboundHttp.
 import { LEAF_HEADER, authorized, readLimited, refuse } from "./lib.js";
 
 export const TASK_BRIDGE_HOSTS = { leaf: "axon-leaf.task.internal", native: "axon-native.task.internal" };
-// Plain HTTP on port 80 is what interceptOutboundHttp covers; the traffic never leaves the host.
+// Plain HTTP (port 80) is what interceptOutboundHttp covers; the traffic never leaves the host.
 export const TASK_BRIDGE_ENDPOINTS = {
   leaf: `http://${TASK_BRIDGE_HOSTS.leaf}`,
   native: `http://${TASK_BRIDGE_HOSTS.native}`,
 };
-export const TASK_BRIDGE_ADDRESSES = { leaf: `${TASK_BRIDGE_HOSTS.leaf}:80`, native: `${TASK_BRIDGE_HOSTS.native}:80` };
+// Hostname rules are registered by bare hostname (docs: "my.kv"); `host:port` is the IP-rule form.
+export const TASK_BRIDGE_ADDRESSES = { leaf: TASK_BRIDGE_HOSTS.leaf, native: TASK_BRIDGE_HOSTS.native };
 export const TASK_PATHS = ["/scan", "/v3/tasks"];
 export const MAX_TASK_BYTES = 16 * 1024 * 1024;
 
@@ -44,7 +47,8 @@ export async function handleTaskBridge(target, request, env, { gate, native }) {
     return refuse(404, "not_found");
   }
   if (request.method !== "POST") return refuse(405, "method_not_allowed", { allow: "POST" });
-  if (!(request.headers.get("content-type") ?? "").toLowerCase().startsWith("application/json")) {
+  // Exactly application/json, parameters (charset) allowed; not application/jsonx, not text/*.
+  if ((request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase() !== "application/json") {
     return refuse(415, "unsupported_media_type");
   }
   const secret = request.headers.get(LEAF_HEADER) ?? "";

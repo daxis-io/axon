@@ -6,7 +6,6 @@ import { registerHooks, createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LEAF_HEADER } from "../src/lib.js";
-import { TASK_BRIDGE_ADDRESSES, TASK_BRIDGE_ENDPOINTS } from "../src/task-bridge.js";
 
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -51,7 +50,9 @@ test("leaf and native task dispatch route to their own destination, unchanged", 
     const n = await bridge("native", e).fetch(post("axon-native.task.internal", path));
     assert.equal(n.status, 200);
   }
-  assert.equal(leaf.calls.length, 2);
+  const withCharset = await bridge("leaf", e).fetch(post("axon-leaf.task.internal", "/scan", { headers: { "content-type": "Application/JSON; charset=utf-8" } }));
+  assert.equal(withCharset.status, 200);
+  assert.equal(leaf.calls.length, 3);
   assert.equal(nativeRec.calls.length, 2);
   const c = leaf.calls[1];
   assert.equal(c.url, "https://leaf.task.internal/v3/tasks");
@@ -85,6 +86,7 @@ test("a wrong target, host, path, method, port or body is refused before any des
     ["leaf", post("axon-leaf.task.internal", "/scan?x=1"), 404],
     ["leaf", new Request("http://axon-leaf.task.internal/scan", { method: "GET" }), 405],
     ["leaf", post("axon-leaf.task.internal", "/scan", { headers: { "content-type": "text/plain" } }), 415],
+    ["leaf", post("axon-leaf.task.internal", "/scan", { headers: { "content-type": "application/jsonx" } }), 415],
     ["leaf", post("axon-leaf.task.internal", "/scan", { headers: { [LEAF_HEADER]: "" } }), 401],
     ["native", post("axon-native.task.internal", "/scan", { headers: { [LEAF_HEADER]: "wrong" } }), 401],
     ["leaf", post("axon-leaf.task.internal", "/scan", { body: "x".repeat(16 * 1024 * 1024 + 1) }), 413],
@@ -111,6 +113,10 @@ test("the bridge fails closed: off, missing bindings, or an unauthorized hosted 
   assert.equal(leaf.calls.length, 0);
 });
 
+function memoryStorage() {
+  const data = new Map();
+  return { setAlarm: async () => {}, get: async (k) => data.get(k), put: async (k, v) => { data.set(k, v); }, delete: async (k) => { data.delete(k); }, data };
+}
 function container(log) {
   return {
     running: false,
@@ -127,21 +133,23 @@ const exportsFor = (log) => ({ TaskBridge: (o) => ({ bridge: o.props }) });
 test("the coordinator registers exactly two hostname intercepts before it starts, with bridge endpoints", async () => {
   const log = [];
   const { e } = env({ COORDINATOR_SECRET: "c", LEAF_ENDPOINTS: "https://not-provisioned.invalid", NATIVE_ENDPOINTS: "https://not-provisioned.invalid/native" });
-  const ctx = { container: container(log), exports: exportsFor(log), storage: { setAlarm: async () => {} } };
+  const ctx = { container: container(log), exports: exportsFor(log), storage: memoryStorage() };
   const response = await new CoordinatorContainer(ctx, e).fetch(coordRequest());
   assert.equal(response.status, 200);
   assert.deepEqual(log.map((x) => x[0]), ["intercept", "intercept", "start"]);
+  // Literal names, independent of the production constants: hostname HTTP rules take a bare
+  // hostname (docs: interceptOutboundHttp("my.kv", ...)); `host:port` is the IP-rule form.
   assert.deepEqual(log.slice(0, 2).map((x) => [x[1], x[2].bridge.target]), [
-    [TASK_BRIDGE_ADDRESSES.leaf, "leaf"], [TASK_BRIDGE_ADDRESSES.native, "native"]]);
+    ["axon-leaf.task.internal", "leaf"], ["axon-native.task.internal", "native"]]);
   const start = log[2][1];
-  assert.equal(start.env.LEAF_ENDPOINTS, TASK_BRIDGE_ENDPOINTS.leaf);
-  assert.equal(start.env.NATIVE_ENDPOINTS, TASK_BRIDGE_ENDPOINTS.native);
+  assert.equal(start.env.LEAF_ENDPOINTS, "http://axon-leaf.task.internal");
+  assert.equal(start.env.NATIVE_ENDPOINTS, "http://axon-native.task.internal");
 });
 
 test("with the bridge off the coordinator is started exactly as before, with no intercept", async () => {
   const log = [];
   const { e } = env({ TASK_BRIDGE: undefined, COORDINATOR_SECRET: "c", LEAF_ENDPOINTS: "https://leaf.example", NATIVE_ENDPOINTS: "https://door.example/native" });
-  const ctx = { container: container(log), exports: exportsFor(log), storage: { setAlarm: async () => {} } };
+  const ctx = { container: container(log), exports: exportsFor(log), storage: memoryStorage() };
   assert.equal((await new CoordinatorContainer(ctx, e).fetch(coordRequest())).status, 200);
   assert.deepEqual(log.map((x) => x[0]), ["start"]);
   assert.equal(log[0][1].env.LEAF_ENDPOINTS, "https://leaf.example");
@@ -154,7 +162,7 @@ test("an enabled bridge never starts the coordinator without its bindings or the
     const { e } = env({ COORDINATOR_SECRET: "c", ...over });
     const c = container(log);
     if (ctxOver.noIntercept) delete c.interceptOutboundHttp;
-    const ctx = { container: c, exports: exportsFor(log), storage: { setAlarm: async () => {} }, ...ctxOver };
+    const ctx = { container: c, exports: exportsFor(log), storage: memoryStorage(), ...ctxOver };
     delete ctx.noIntercept;
     const r = await new CoordinatorContainer(ctx, e).fetch(coordRequest());
     assert.equal(r.status, 503);
@@ -217,4 +225,104 @@ test("pinned workerd routes both targets through the TaskBridge entrypoint", asy
   } finally {
     await mf.dispose();
   }
+});
+
+// ---- single flight and warm-container activation (fake container; no task call may be made) ----
+function gatedContainer(log) {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const c = container(log);
+  c.interceptOutboundHttp = async (addr, binding) => { log.push(["intercept", addr, binding]); await gate; };
+  c.start = (o) => { log.push(["start", o]); c.running = true; };
+  c.destroy = async () => { log.push(["destroy"]); c.running = false; };
+  c.getTcpPort = () => ({ fetch: async (url) => { log.push(["task-call", url]); return new Response("{}"); } });
+  return { c, release };
+}
+
+test("concurrent cold starts register and start once, and all callers share the outcome", async () => {
+  const log = [];
+  const { c, release } = gatedContainer(log);
+  const { e } = env({ COORDINATOR_SECRET: "c" });
+  const door = new CoordinatorContainer({ container: c, exports: exportsFor(log), storage: memoryStorage() }, e);
+  const calls = [door.fetch(coordRequest()), door.fetch(coordRequest()), door.fetch(coordRequest())];
+  await new Promise((r) => setTimeout(r, 10)); // all three are inside the first registration
+  assert.equal(log.filter((x) => x[0] === "start").length, 0);
+  release();
+  const responses = await Promise.all(calls);
+  assert.deepEqual(responses.map((r) => r.status), [200, 200, 200]);
+  assert.equal(log.filter((x) => x[0] === "intercept").length, 2, "one registration pair");
+  assert.equal(log.filter((x) => x[0] === "start").length, 1, "one start");
+  assert.equal(log.filter((x) => x[0] === "task-call").length, 3, "served only after activation");
+});
+
+test("a failed registration is shared by concurrent callers, starts nothing, and a later call retries", async () => {
+  const log = [];
+  const c = container(log);
+  let fail = true;
+  c.interceptOutboundHttp = async (addr) => { log.push(["intercept", addr]); await new Promise((r) => setTimeout(r, 5)); if (fail) throw new Error("boom"); };
+  c.start = (o) => { log.push(["start", o]); c.running = true; };
+  const { e } = env({ COORDINATOR_SECRET: "c" });
+  const door = new CoordinatorContainer({ container: c, exports: exportsFor(log), storage: memoryStorage() }, e);
+  const results = await Promise.allSettled([door.fetch(coordRequest()), door.fetch(coordRequest())]);
+  assert.ok(results.every((r) => r.status === "rejected"));
+  assert.equal(log.filter((x) => x[0] === "intercept").length, 1, "one flight, not one per caller");
+  assert.equal(log.filter((x) => x[0] === "start").length, 0);
+  fail = false;
+  assert.equal((await door.fetch(coordRequest())).status, 200);
+  assert.equal(log.filter((x) => x[0] === "start").length, 1);
+});
+
+async function warm(over, later) {
+  // Cold start with `over`, then a restarted Durable Object (fresh instance, same storage and the
+  // still-running container) under `later` settings.
+  const log = [];
+  const storage = memoryStorage();
+  const c = container(log);
+  c.start = (o) => { log.push(["start", o]); c.running = true; };
+  c.destroy = async () => { log.push(["destroy"]); c.running = false; };
+  c.getTcpPort = () => ({ fetch: async (url) => { log.push(["task-call", url]); return new Response("{}"); } });
+  const base = { COORDINATOR_SECRET: "c", LEAF_ENDPOINTS: "https://leaf.example", NATIVE_ENDPOINTS: "https://door.example/native" };
+  const ctx = { container: c, exports: exportsFor(log), storage };
+  const first = new CoordinatorContainer(ctx, env({ ...base, ...over }).e);
+  assert.equal((await first.fetch(coordRequest())).status, 200);
+  log.length = 0;
+  const second = new CoordinatorContainer(ctx, env({ ...base, ...later }).e);
+  return { log, second };
+}
+
+test("a warm coordinator started with the same settings is reused after a Durable Object restart", async () => {
+  const { log, second } = await warm({}, {});
+  assert.equal((await second.fetch(coordRequest())).status, 200);
+  assert.deepEqual(log.map((x) => x[0]), ["task-call"], "no restart, no re-registration");
+});
+
+test("a warm coordinator with stale task settings makes zero calls, drains, and then cold-starts", async () => {
+  // bridge off -> on, and on -> off (rollback), each across a Durable Object restart.
+  for (const [over, later] of [[{ TASK_BRIDGE: undefined }, {}], [{}, { TASK_BRIDGE: undefined }]]) {
+    const { log, second } = await warm(over, later);
+    const results = await Promise.all([second.fetch(coordRequest()), second.fetch(coordRequest())]);
+    for (const r of results) {
+      assert.equal(r.status, 503);
+      assert.deepEqual(await r.json(), { error: "container_config_stale" });
+      assert.equal(r.headers.get("retry-after"), "5");
+    }
+    assert.equal(log.filter((x) => x[0] === "task-call").length, 0, "no call reached the stale coordinator");
+    assert.ok(log.filter((x) => x[0] === "destroy").length >= 1, "drained");
+    assert.equal((await second.fetch(coordRequest())).status, 200);
+    assert.equal(log.filter((x) => x[0] === "start").length, 1, "the next call cold-starts");
+    assert.equal(log.at(-1)[0], "task-call");
+  }
+});
+
+test("a running coordinator with no activation record (an older Worker version) fails closed", async () => {
+  const log = [];
+  const c = container(log);
+  c.running = true;
+  c.destroy = async () => { log.push(["destroy"]); c.running = false; };
+  c.getTcpPort = () => ({ fetch: async () => { log.push(["task-call"]); return new Response("{}"); } });
+  const { e } = env({ COORDINATOR_SECRET: "c" });
+  const door = new CoordinatorContainer({ container: c, exports: exportsFor(log), storage: memoryStorage() }, e);
+  const r = await door.fetch(coordRequest());
+  assert.equal(r.status, 503);
+  assert.deepEqual(log, [["destroy"]]);
 });

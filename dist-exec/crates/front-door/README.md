@@ -31,20 +31,59 @@ axon-front-door serve (the coordinator process)
    ◀── QueryResponseV1 { manifest: the sealed reference, metrics, estimate } (never rows)
 ```
 
-**Private task bridge (`TASK_BRIDGE = "1"`, `worker/src/task-bridge.js`).** The coordinator's HTTP task
-client needs two destinations a Container cannot otherwise reach privately. With the bridge on, the
+**Private task bridge (opt-in, `worker/src/task-bridge.js`).** The coordinator's HTTP task client
+needs two destinations a Container cannot otherwise reach privately. With `TASK_BRIDGE = "1"` the
 coordinator is started with `LEAF_ENDPOINTS=http://axon-leaf.task.internal` and
-`NATIVE_ENDPOINTS=http://axon-native.task.internal`, and before every start the coordinator Durable
-Object registers exactly two hostname intercepts (`ctx.container.interceptOutboundHttp`, never
-`interceptAllOutboundHttp`) to the `TaskBridge` entrypoint: `leaf` calls the `LEAF_TASKS` Service
-binding, `native` calls a `NativeExecutor` instance. Only POST of `/scan` or `/v3/tasks` with a
-bounded (16 MiB) JSON body to the exact host passes; the bridge forwards only `content-type` and
-the coordinator's own `x-leaf-shared-secret` (still verified by the leaf, the Worker and the
-executor), returns the response unchanged (status, `retry-after`, metrics header) and applies the
-hosted gate. Without the binding, the entrypoint or the intercept API the coordinator is not
-started (503 `task_bridge_unconfigured`). Staging-owned R2 credentials (table read, exchange,
-control, STOP read) and host-validated ingress for the front door stay separate operator inputs;
-the bridge adds no credential.
+`NATIVE_ENDPOINTS=http://axon-native.task.internal`, and before the start the coordinator Durable
+Object registers exactly two hostname intercepts by bare hostname
+(`ctx.container.interceptOutboundHttp("axon-leaf.task.internal", ...)`; `host:port` is the IP-rule
+form; never `interceptAllOutboundHttp`) to the `TaskBridge` entrypoint. The bridge enforces the exact
+host, HTTP and port 80 again: `leaf` calls the `LEAF_TASKS` Service binding, `native` calls a
+`NativeExecutor` instance. Only POST of `/scan` or `/v3/tasks` with exactly `application/json`
+(parameters allowed) and a 16 MiB bounded body passes. It forwards only `content-type` and the
+coordinator's own `x-leaf-shared-secret` (still verified by the leaf, the Worker and the executor),
+returns the response unchanged (status, `retry-after`, metrics header, typed errors) and applies the
+hosted gate. Any 3xx from a destination is deliberately refused as 502 `task_redirect`: a task
+destination never redirects and a redirect is never relayed. Without the binding, the entrypoint or
+the intercept API the coordinator is not started (503 `task_bridge_unconfigured`).
+
+*Configuration.* `wrangler.hosted.toml` has the bridge off and no scan Worker binding, so a
+bridge-off deployment has no unresolved required binding. The opt-in lives in
+`worker/wrangler.task-bridge.overlay.example.toml` (placeholders only): append it to a private copy
+and deploy with `--var TASK_BRIDGE:1`. `tests/hosted_config.rs` checks the default has no service
+binding and the overlay owns exactly `LEAF_TASKS`.
+
+*Lifecycle (single flight, activation, rollback).* Registration, start and the activation record are
+one single-flight critical section per Durable Object: concurrent calls share one registration pair
+and one start, and the same refusal or failure; a failure clears the flight so the next call retries.
+After a successful start the coordinator records (in Durable Object storage, non-secret) the task
+destinations it was started with. A running container is used only if that record equals the current
+configuration, including after the Durable Object was evicted while the container stayed warm. A
+missing or different record (bridge turned on or off, an older Worker version, a start interrupted
+before its record) fails closed: 503 `container_config_stale`, no request reaches the container, and
+the container is stopped as soon as nothing is in flight (here: immediately, once this Durable
+Object has no in-flight call), so the next call cold-starts with the new settings. The existing idle
+timeout and alarm remain the other stop path. Practical activation: deploy with the bridge on, send
+one authenticated call, expect 503 `container_config_stale` at most once, retry, and expect 200.
+Rollback: redeploy without `TASK_BRIDGE` and repeat; the same drain applies. To avoid the one stale
+refusal, stop the coordinator container before a version change.
+
+*Evidence boundary.* `worker/test/task-bridge.test.mjs` uses fake containers and a local workerd
+(Miniflare) run of the named `TaskBridge` entrypoint with two stand-ins. That proves entrypoint
+routing, the request allowlist and the lifecycle logic. It does not prove that a real Container's
+egress is intercepted, that bare-hostname rules match its DNS and HTTP traffic, or the production
+behavior of intercept registration on a warm container. Smallest staging gate (no code change, run
+by the operator on a staging-only Worker version, no public route): (1) cold start with the bridge on:
+one authenticated estimate-free query reaches a leaf scan and a native scan and returns the typed
+response; (2) warm reuse: a second query within the idle timeout makes no restart; (3) restart with
+the container warm: redeploy the same version (or evict the Durable Object) and confirm the next
+query is served without a stale refusal only if the record matches, else one 503
+`container_config_stale` followed by a successful cold start; (4) STOP: write the STOP record and
+confirm queries refuse and an in-flight task ends with the typed stopped answer; (5) deadline and
+cancel: a short deadline returns the typed deadline error and `POST /v1/queries/:id/cancel` ends the
+execution; (6) verify the Container instance list is empty afterwards. Staging-owned R2 credentials
+(table read, exchange, control, STOP read) and host-validated front-door ingress remain separate
+operator inputs; the bridge adds no credential.
 
 **Why the coordinator is a container behind a per-execution Durable Object** (the documented
 equivalent of "Worker + one Durable Object per execution"): the planner and drivers are native

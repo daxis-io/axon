@@ -441,7 +441,7 @@ test("a hosted container starts with every guard and stops when idle", async () 
     setInactivityTimeout: async (ms) => calls.push(["inactivity", ms]),
     getTcpPort: (port) => ({ fetch: async (url) => { calls.push(["fetch", port, url]); return new Response("ok"); } }),
   };
-  const ctx = { container, storage: { setAlarm: async (at) => alarms.push(at) } };
+  const ctx = { container, storage: { setAlarm: async (at) => alarms.push(at), get: async () => undefined, put: async () => {}, delete: async () => {} } };
   const e = hosted({
     CONTAINER_IDLE_TIMEOUT_MS: "1000",
     SPEND_CAP_USD: "35",

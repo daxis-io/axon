@@ -46,9 +46,12 @@ export function makeFrontDoor(mode) {
   // so idle instances scale to zero); in the local entry only, the mode's loopback stand-in. The
   // hosted path is not exercised in this PR.
   class ContainerProcess {
-    constructor(ctx, env, { port, role, entrypoint, startEnv, prepare }) {
+    constructor(ctx, env, { port, role, entrypoint, startEnv, prepare, fingerprint }) {
       this.ctx = ctx;
       this.prepare = prepare;
+      this.fingerprint = fingerprint;
+      this.activating = null;
+      this.stale = false;
       this.env = env;
       this.port = port;
       this.role = role;
@@ -60,6 +63,61 @@ export function makeFrontDoor(mode) {
     idleTimeoutMs() {
       const ms = Number.parseInt(this.env.CONTAINER_IDLE_TIMEOUT_MS ?? "60000", 10);
       return Number.isSafeInteger(ms) && ms > 0 && ms <= 6 * 3600 * 1000 ? ms : 60000;
+    }
+
+    // The configuration a started container was given, as a non-secret string (null: not tracked).
+    fingerprintNow() {
+      return this.fingerprint ? this.fingerprint(this.env) : null;
+    }
+
+    // Bring the container to a running state that matches the current configuration, once for
+    // all concurrent callers (single flight: registration, start and activation record are one
+    // critical section; every waiter gets the same refusal or success, and a failure clears the
+    // flight so the next call starts afresh). Returns null when the container may be used, else
+    // the refusal Response. Never starts a second container or re-registers intercepts while one
+    // flight runs.
+    activate(container) {
+      if (!this.activating) {
+        this.activating = this.activateOnce(container).finally(() => { this.activating = null; });
+      }
+      return this.activating;
+    }
+
+    async activateOnce(container) {
+      const want = this.fingerprintNow();
+      if (container.running) {
+        if (want === null) return null;
+        // A warm container (also after this Durable Object was evicted and restarted) is used
+        // only if it was verifiably started with exactly this configuration: the record is written
+        // after a successful start. A missing or different record (an older Worker version, bridge
+        // turned on or off, a start interrupted before its record) fails closed: refuse, drain
+        // (stop once nothing is in flight) and let the next call cold-start with the new settings.
+        if (!this.stale && (await this.ctx.storage.get("start_fingerprint")) === want) return null;
+        this.stale = true;
+        await this.drainIfIdle(container);
+        return refuse(503, "container_config_stale", { "retry-after": "5" });
+      }
+      this.stale = false;
+      // Egress intercepts last only until the container stops: (re-)register them before every
+      // start, and refuse the start when a configured bridge cannot be registered.
+      if (this.prepare) {
+        const refused = await this.prepare(container);
+        if (refused) return refused;
+      }
+      container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
+      // Sleep after this long without activity (the documented inactivity timeout).
+      if (typeof container.setInactivityTimeout === "function") {
+        await container.setInactivityTimeout(this.idleTimeoutMs());
+      }
+      if (want !== null) await this.ctx.storage.put("start_fingerprint", want);
+      return null;
+    }
+
+    async drainIfIdle(container) {
+      if (!this.stale || this.inflight > 0) return;
+      this.stale = false;
+      await container.destroy();
+      await this.ctx.storage.delete("start_fingerprint");
     }
 
     async forward(request, path) {
@@ -75,25 +133,16 @@ export function makeFrontDoor(mode) {
       if (container) {
         // A real container is never driven by the local entry.
         if (mode.local) return refuse(503, "container_in_local_entry");
-        if (!container.running) {
-          // Egress intercepts last only until the container stops: (re-)register them before
-          // every start, and refuse the start when a configured bridge cannot be registered.
-          if (this.prepare) {
-            const refused = await this.prepare(container);
-            if (refused) return refused;
-          }
-          container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
-          // Sleep after this long without activity (the documented inactivity timeout).
-          if (typeof container.setInactivityTimeout === "function") {
-            await container.setInactivityTimeout(this.idleTimeoutMs());
-          }
-        }
+        const refused = await this.activate(container);
+        // Waiters share one flight's outcome; each gets its own copy of a refusal's body.
+        if (refused) return refused.clone();
         this.inflight++;
         try {
           return await container.getTcpPort(this.port).fetch(`http://container${path}`, init);
         } finally {
           this.inflight--;
           await this.ctx.storage.setAlarm(Date.now() + this.idleTimeoutMs());
+          if (this.stale) await this.drainIfIdle(container);
         }
       }
       // No container: only the local entry has a stand-in (the hosted entry has none at all).
@@ -157,6 +206,10 @@ export function makeFrontDoor(mode) {
           LEAF_ENDPOINTS: env.TASK_BRIDGE === "1" ? TASK_BRIDGE_ENDPOINTS.leaf : env.LEAF_ENDPOINTS,
           NATIVE_ENDPOINTS: env.TASK_BRIDGE === "1" ? TASK_BRIDGE_ENDPOINTS.native : env.NATIVE_ENDPOINTS,
         }),
+        // What the running coordinator was started with (the task destinations; no secret).
+        fingerprint: (env) => env.TASK_BRIDGE === "1"
+          ? `bridge|${TASK_BRIDGE_ENDPOINTS.leaf}|${TASK_BRIDGE_ENDPOINTS.native}`
+          : `direct|${env.LEAF_ENDPOINTS}|${env.NATIVE_ENDPOINTS}`,
         prepare: async (container) => {
           if (env.TASK_BRIDGE !== "1") return null;
           // The bridge is hosted-only and never reached without its bindings (fail closed).
@@ -166,7 +219,8 @@ export function makeFrontDoor(mode) {
               || typeof container.interceptOutboundHttp !== "function") {
             return refuse(503, "task_bridge_unconfigured");
           }
-          // Exact hosts only, hostname intercepts, never interceptAllOutboundHttp.
+          // Bare hostnames (the documented form for hostname HTTP rules; ports are for IP rules),
+          // never interceptAllOutboundHttp. Port and origin are enforced again by the bridge.
           await container.interceptOutboundHttp(TASK_BRIDGE_ADDRESSES.leaf, bridge({ props: { target: "leaf" } }));
           await container.interceptOutboundHttp(TASK_BRIDGE_ADDRESSES.native, bridge({ props: { target: "native" } }));
           return null;
