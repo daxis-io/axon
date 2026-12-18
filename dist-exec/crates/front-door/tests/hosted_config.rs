@@ -209,7 +209,11 @@ fn private_configs_have_no_public_ingress_and_reach_each_other_only_by_service_b
         assert_eq!(config["workers_dev"].as_bool(), Some(false), "{name}");
         assert_eq!(config["preview_urls"].as_bool(), Some(false), "{name}");
         let mut values = Vec::new();
-        strings(&toml::Value::Table(config.clone()), String::new(), &mut values);
+        strings(
+            &toml::Value::Table(config.clone()),
+            String::new(),
+            &mut values,
+        );
         for (at, value) in &values {
             assert!(looks_real(value).is_none(), "{name}{at} = {value:?}");
         }
