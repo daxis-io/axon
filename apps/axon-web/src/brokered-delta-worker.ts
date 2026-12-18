@@ -4,6 +4,11 @@ import {
   type DaxisObjectGrantObject,
 } from '../examples/daxis-object-grant-adapter.ts';
 import { readGrant, requireSameTable } from './services/brokered-grant.ts';
+import {
+  assertDaxisFirstPartyOrigin,
+  brokeredGrantDomain,
+  CONNECTOR_FEATURES,
+} from './services/connector-features.ts';
 import { FACADE_GLUE, FACADE_MODULE } from './services/facade-assets.ts';
 import type { FacadeOpen, FacadeQuery, FacadeResult } from './services/facade-client.ts';
 import type { BrokeredDeltaReadAccessPlan } from './axon-browser-sdk.ts';
@@ -12,6 +17,8 @@ import type { BrokeredDeltaReadAccessPlan } from './axon-browser-sdk.ts';
 // is routable. Every object operation goes through the service-owned session proxy.
 const root = 'https://delta.invalid/table/';
 const network = globalThis.fetch.bind(globalThis);
+// Fixed by this build's flags: the page cannot choose which authority domain this worker accepts.
+const grantDomain = brokeredGrantDomain(CONNECTOR_FEATURES);
 const scan = 'deltalake_core::delta_datafusion::table_provider::next::DeltaScan';
 
 async function execute(
@@ -55,13 +62,17 @@ async function execute(
         original !== initial
       )
         throw err;
-      refresh ??= readGrant(original.fullName, input.version, input.requestId, network).then(
-        (next) => {
-          requireSameTable(next, original);
-          plan = next;
-          return next;
-        },
-      );
+      refresh ??= readGrant(
+        original.fullName,
+        input.version,
+        input.requestId,
+        network,
+        grantDomain,
+      ).then((next) => {
+        requireSameTable(next, original);
+        plan = next;
+        return next;
+      });
       return operation(await refresh);
     }
   }
@@ -173,7 +184,16 @@ function safePath(path: string) {
 // The worker owns its grant from authorization through its one admitted query.
 self.onmessage = async ({ data: open }: MessageEvent<FacadeOpen>) => {
   try {
-    const initial = await readGrant(open.fullName, open.version, open.requestId, network);
+    // Before the first plan request: a first-party worker runs only on its pinned origin.
+    if (CONNECTOR_FEATURES.daxisFirstPartyReader)
+      assertDaxisFirstPartyOrigin(CONNECTOR_FEATURES, self.location.origin);
+    const initial = await readGrant(
+      open.fullName,
+      open.version,
+      open.requestId,
+      network,
+      grantDomain,
+    );
     const { fullName, tableRoot, tableId, expiresAtEpochMs } = initial;
     self.onmessage = async ({ data: query }: MessageEvent<FacadeQuery>) => {
       self.onmessage = null;

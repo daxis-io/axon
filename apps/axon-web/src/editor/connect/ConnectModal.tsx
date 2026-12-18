@@ -3,6 +3,7 @@
 //   2. Configure (varies by source) + Test connection
 //   3. Review & connect (alias + included schemas/tables)
 
+import { isBrokeredSource } from '../../services/brokered-source.ts';
 import { create } from '@bufbuild/protobuf';
 import {
   Fragment,
@@ -21,6 +22,7 @@ import {
   LOCAL_DISCOVERY,
   OBJECT_STORE_PROVIDERS,
   SOURCES,
+  visibleSources,
   availabilityForSource,
   type DiscoveryPayload,
   type ObjectStoreProvider,
@@ -112,7 +114,7 @@ export function ConnectModal({
     if (source === 'object_store' && form.objectStorage) {
       return discoveryPayloadFromCatalogDiscovery(form.objectStorage.catalogDiscovery);
     }
-    if (source === 'unity_catalog' && form.ucDiscovery)
+    if (isBrokeredSource(source) && form.ucDiscovery)
       return discoveryPayloadFromCatalogDiscovery(form.ucDiscovery);
     return source ? discoveryForSource(source) : null;
   }, [form.localCatalogDiscovery, form.objectStorage, form.ucDiscovery, source]);
@@ -172,7 +174,7 @@ export function ConnectModal({
       setTestState('ok');
       return;
     }
-    if (source === 'unity_catalog') {
+    if (isBrokeredSource(source)) {
       try {
         const { discoverBrokeredTable } = await import('../../services/brokered-delta.ts');
         const ucDiscovery = await discoverBrokeredTable(
@@ -314,7 +316,7 @@ export function ConnectModal({
             ? (form.localCatalogDiscovery ?? undefined)
             : source === 'object_store'
               ? form.objectStorage?.catalogDiscovery
-              : source === 'unity_catalog'
+              : isBrokeredSource(source)
                 ? form.ucDiscovery
                 : undefined,
       });
@@ -333,7 +335,7 @@ export function ConnectModal({
           ? !!form.localDelta && !!form.localCatalogDiscovery
           : source === 'object_store'
             ? form.uri.length > 8 && (form.provider !== 'r2' || form.endpoint.trim().length > 0)
-            : source === 'unity_catalog'
+            : isBrokeredSource(source)
               ? form.uc_full_name.length > 0 && /^\d+$/.test(form.uc_version)
               : source === 'delta_share'
                 ? form.ds_mode === 'profile'
@@ -403,7 +405,7 @@ export function ConnectModal({
               error={objectStorageError}
             />
           )}
-          {step === 2 && source === 'unity_catalog' && (
+          {step === 2 && isBrokeredSource(source) && (
             <ConfigUnityCatalog
               form={form}
               setForm={(next) => {
@@ -515,7 +517,7 @@ function SourcePicker({
       </p>
 
       <div className="cc-source-list" role="radiogroup" aria-label="Choose a Delta source">
-        {SOURCES.map((s) => {
+        {visibleSources(connectorFeatures).map((s) => {
           const availability = availabilityForSource(s, connectorFeatures);
           const disabled = !availability.enabled;
           const selected = value === s.id;
@@ -1725,6 +1727,7 @@ function labelForSource(s: SourceId) {
     local: 'Local files',
     object_store: 'Object storage',
     unity_catalog: 'Unity Catalog (brokered)',
+    daxis: 'Daxis first-party',
     delta_share: 'Delta Sharing',
   }[s];
 }
@@ -1733,6 +1736,7 @@ function endpointFor(s: SourceId) {
     local: 'Selected browser-local folder',
     object_store: 'gs://acme-lake/silver',
     unity_catalog: 'acme-prod.cloud.databricks.com',
+    daxis: 'Daxis read-access plan',
     delta_share: 'https://sharing.acme.io/delta-sharing',
   }[s];
 }
@@ -1746,6 +1750,7 @@ function titleForConfig(s: SourceId | null) {
     local: 'Connect a local Delta folder',
     object_store: 'Connect to object storage',
     unity_catalog: 'Connect to Unity Catalog',
+    daxis: 'Connect to Daxis first-party',
     delta_share: 'Connect a Delta Sharing provider',
   }[s];
 }
@@ -1755,6 +1760,7 @@ function subtitleForConfig(s: SourceId | null) {
     local: 'Read a Delta table directly from this machine — nothing leaves disk.',
     object_store: 'Bring up a public GCS or S3 Delta table root as a queryable catalog.',
     unity_catalog: 'Use a session-backed broker that returns ReadAccessPlan responses.',
+    daxis: 'Read a Daxis-enrolled table at an exact snapshot through the trusted origin.',
     delta_share: 'Read tables shared by another organisation through the open protocol.',
   }[s];
 }

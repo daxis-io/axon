@@ -6,6 +6,7 @@ target/
 .generated-delta/
 node_modules/
 apps/axon-web/dist/
+apps/axon-web/dist-daxis/
 apps/axon-web/node_modules/
 apps/axon-web/public/fixtures/s3-perf/table/
 apps/axon-web/playwright-report/
@@ -16,6 +17,7 @@ apps/axon-web/test-results/
 .vercel/
 
 .proof/editor-private/
+.proof/daxis-first-party/
 
 # Playwright CLI page captures
 .playwright-cli/

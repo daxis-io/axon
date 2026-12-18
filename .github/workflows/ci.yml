@@ -11,6 +11,10 @@ on:
         description: Retain an opt-in editor bundle for protected private-reader staging
         type: boolean
         default: false
+      daxis_first_party_target:
+        description: Explicit https origin the first-party Daxis reader is pinned to (empty builds no candidate)
+        type: string
+        default: ''
 
 jobs:
   rust:
@@ -335,6 +339,34 @@ jobs:
         with:
           name: axon-web-private-reader-staging-candidate
           path: ${{ runner.temp }}/axon-web-private-reader-candidate
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Package the first-party Daxis reader staging candidate
+        if: github.event_name == 'workflow_dispatch' && inputs.daxis_first_party_target != ''
+        working-directory: apps/axon-web
+        env:
+          AXON_RUNTIME_BUILD_SOURCE_COMMIT: ${{ github.sha }}
+          AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"
+          VITE_AXON_DAXIS_FIRST_PARTY_READER: enabled
+          DAXIS_FIRST_PARTY_TARGET: ${{ inputs.daxis_first_party_target }}
+        run: |
+          set -eu
+          # The origin is a validated input, never shell-interpolated: https host and optional port only.
+          if ! printf '%s' "$DAXIS_FIRST_PARTY_TARGET" | grep -Eq '^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*(:[0-9]{1,5})?$'; then
+            echo 'daxis_first_party_target must be an explicit https origin' >&2
+            exit 1
+          fi
+          export VITE_AXON_DAXIS_FIRST_PARTY_TARGET="$DAXIS_FIRST_PARTY_TARGET"
+          node --experimental-strip-types scripts/browser-runtime-build.ts build-candidate \
+            "$RUNNER_TEMP/axon-web-daxis-first-party-candidate"
+
+      - name: Upload the first-party Daxis reader staging candidate
+        if: github.event_name == 'workflow_dispatch' && inputs.daxis_first_party_target != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: axon-web-daxis-first-party-staging-candidate
+          path: ${{ runner.temp }}/axon-web-daxis-first-party-candidate
           if-no-files-found: error
           retention-days: 30
 

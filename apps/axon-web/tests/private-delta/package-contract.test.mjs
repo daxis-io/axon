@@ -41,6 +41,48 @@ test('only the opt-in build emits the exact hosted checksum package', () => {
   );
 });
 
+test('the first-party Daxis reader emits the same pinned facade and refuses to share a BFF build', () => {
+  const plugin = facadeAssets();
+  const emitted = new Map();
+  const ctx = { emitFile: ({ fileName, source }) => emitted.set(fileName, source) };
+  const pinned = [
+    'assets/delta-facade-7e31a4608d7b8f93.js',
+    'assets/delta-facade-3f2b59c1959ec53c.wasm.br',
+  ];
+  const target = 'https://axon-private.test';
+
+  plugin.configResolved({
+    env: {
+      VITE_AXON_DAXIS_FIRST_PARTY_READER: 'enabled',
+      VITE_AXON_DAXIS_FIRST_PARTY_TARGET: target,
+    },
+  });
+  plugin.generateBundle.call(ctx);
+  assert.deepEqual([...emitted.keys()], pinned);
+
+  assert.throws(
+    () =>
+      plugin.configResolved({
+        env: {
+          VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS: 'enabled',
+          VITE_AXON_DAXIS_FIRST_PARTY_READER: 'enabled',
+          VITE_AXON_DAXIS_FIRST_PARTY_TARGET: target,
+        },
+      }),
+    /cannot be combined/,
+  );
+  assert.throws(
+    () =>
+      plugin.configResolved({
+        env: {
+          VITE_AXON_DAXIS_FIRST_PARTY_READER: 'enabled',
+          VITE_AXON_DAXIS_FIRST_PARTY_TARGET: 'https://axon-private.test/x',
+        },
+      }),
+    /explicit origin/,
+  );
+});
+
 test('candidate packaging rejects unpinned, dirty, wrong-source and missing default builds', (t) => {
   const cwd = mkdtempSync(join(tmpdir(), 'axon-package-test-'));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
@@ -157,4 +199,18 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
   assert.match(release, /run\.event !== "push" \|\| run\.head_branch !== "main"/);
   assert.match(release, /name: axon-web-qualified-prebuilt/);
   assert.doesNotMatch(release, /private.reader.candidate|VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS/);
+});
+
+test('the first-party Daxis candidate is manual, validated, and separate from the BFF candidate', () => {
+  const ci = readFileSync(new URL('../../../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const step = (name) => ci.split('- name: ' + name + '\n')[1]?.split('\n      - name:')[0];
+  const dispatch =
+    "if: github.event_name == 'workflow_dispatch' && inputs.daxis_first_party_target != ''";
+  const build = step('Package the first-party Daxis reader staging candidate');
+  assert(build?.includes(dispatch));
+  assert.match(build, /\^https:\/\//);
+  assert.match(build, /VITE_AXON_DAXIS_FIRST_PARTY_READER: enabled/);
+  assert.doesNotMatch(build, /VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS/);
+  assert(step('Upload the first-party Daxis reader staging candidate')?.includes(dispatch));
+  assert.match(ci, /daxis_first_party_target:\n[\s\S]*?default: ''/);
 });
