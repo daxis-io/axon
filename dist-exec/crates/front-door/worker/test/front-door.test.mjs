@@ -14,7 +14,7 @@ import { hostedNativeStartEnv } from "../tools/hosted-native-env.mjs";
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "cloudflare:workers") {
-      return { url: "data:text/javascript,export class WorkerEntrypoint { constructor(ctx, env) { this.env = env; } }", shortCircuit: true };
+      return { url: "data:text/javascript,export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }", shortCircuit: true };
     }
     return nextResolve(specifier, context);
   },
@@ -68,7 +68,7 @@ function query(id = "q-1", secret = COORDINATOR_SECRET) {
 
 test("both hosted entries share the named STOP entrypoint", async () => {
   assert.deepEqual(Object.keys(localEntry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "default"]);
-  assert.deepEqual(Object.keys(entry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "StopStatus", "default"]);
+  assert.deepEqual(Object.keys(entry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "StopStatus", "TaskBridge", "default"]);
   assert.deepEqual(Object.getOwnPropertyNames(StopStatus.prototype).sort(), ["constructor", "fetch"]);
   const syntheticEntry = await import("../src/synthetic-hosted.js");
   assert.equal(syntheticEntry.StopStatus, StopStatus);
@@ -441,7 +441,7 @@ test("a hosted container starts with every guard and stops when idle", async () 
     setInactivityTimeout: async (ms) => calls.push(["inactivity", ms]),
     getTcpPort: (port) => ({ fetch: async (url) => { calls.push(["fetch", port, url]); return new Response("ok"); } }),
   };
-  const ctx = { container, storage: { setAlarm: async (at) => alarms.push(at) } };
+  const ctx = { container, storage: { setAlarm: async (at) => alarms.push(at), get: async () => undefined, put: async () => {}, delete: async () => {}, sync: async () => {} } };
   const e = hosted({
     CONTAINER_IDLE_TIMEOUT_MS: "1000",
     SPEND_CAP_USD: "35",

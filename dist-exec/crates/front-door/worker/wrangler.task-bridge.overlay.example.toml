@@ -1,0 +1,13 @@
+# OPT-IN OVERLAY, PLACEHOLDERS ONLY. NOT DEPLOYED. Not a standalone config.
+#
+# The private task bridge (worker/src/task-bridge.js) needs one Service binding to the deployed
+# scan leaf Worker. The default hosted config deliberately has none, so a bridge-off deployment
+# has no unresolved required binding. An operator who opts in appends this block to a PRIVATE COPY
+# of wrangler.hosted.toml (never commit the copy with a real service name) and deploys with
+# `--var TASK_BRIDGE:1`. TASK_BRIDGE is read only when exactly "1"; with it set and this binding
+# absent the coordinator is not started (503 task_bridge_unconfigured). tests/hosted_config.rs
+# checks that the default plus this overlay parse as one valid config owning exactly this binding.
+
+[[services]]
+binding = "LEAF_TASKS"
+service = "<SCAN_WORKER_NAME>"

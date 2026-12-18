@@ -50,6 +50,9 @@ CONTAINER_IDLE_TIMEOUT_MS = "60000"
 # The hosted authorization (lib.js hostedMissing): set ALLOW_HOSTED to "1" only in the hosted
 # phase. The spend cap (USD; explicit, there is no default: $50 is the approved figure), the
 # free-text stop owner and the bucket allowlist are passed to the coordinator's hosted guard.
+# The private task bridge is OFF here (TASK_BRIDGE is unset) and this file needs no scan Worker
+# binding. To opt in, append wrangler.task-bridge.overlay.example.toml to a private copy of this
+# file and deploy with `--var TASK_BRIDGE:1`; see README "Private task bridge".
 ALLOW_HOSTED = "<SET_TO_1_IN_THE_HOSTED_PHASE>"
 SPEND_CAP_USD = "50"
 STOP_OWNER = "<STOP_OWNER>"

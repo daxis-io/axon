@@ -433,3 +433,48 @@ fn the_lint_catches_what_it_should() {
     assert!(looks_real("https://<ACCOUNT_ID>.r2.cloudflarestorage.com").is_none());
     assert!(looks_real("16777216").is_none());
 }
+
+// The bridge-off default needs no scan Worker binding; only the opt-in overlay owns it.
+#[test]
+fn task_bridge_binding_is_owned_by_the_opt_in_overlay_only() {
+    let worker = crates().join("front-door/worker");
+    let default_text = read(&worker.join("wrangler.hosted.toml"));
+    let overlay_text = read(&worker.join("wrangler.task-bridge.overlay.example.toml"));
+    let default: toml::Table = toml::from_str(&default_text).unwrap();
+    assert!(
+        default.get("services").is_none(),
+        "default manifest has no required service binding"
+    );
+    assert!(
+        default["vars"].get("TASK_BRIDGE").is_none(),
+        "the bridge is off by default"
+    );
+    assert!(
+        !default_text.contains("LEAF_TASKS"),
+        "no bridge binding outside the overlay"
+    );
+
+    let overlay: toml::Table = toml::from_str(&overlay_text).unwrap();
+    let services = overlay["services"].as_array().unwrap();
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0]["binding"].as_str(), Some("LEAF_TASKS"));
+    assert_eq!(services[0]["service"].as_str(), Some("<SCAN_WORKER_NAME>"));
+    assert!(
+        services[0].get("entrypoint").is_none(),
+        "the leaf's default fetch handler"
+    );
+    assert_eq!(
+        overlay.len(),
+        1,
+        "the overlay holds nothing but the binding"
+    );
+
+    let merged: toml::Table = toml::from_str(&format!("{default_text}\n{overlay_text}")).unwrap();
+    assert_eq!(merged["services"].as_array().unwrap().len(), 1);
+    assert_eq!(merged["name"], default["name"]);
+    let mut found = Vec::new();
+    strings(&toml::Value::Table(overlay), String::new(), &mut found);
+    for (at, value) in found {
+        assert!(looks_real(&value).is_none(), "{at}: placeholders only");
+    }
+}

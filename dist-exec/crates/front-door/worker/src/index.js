@@ -19,4 +19,11 @@ export class StopStatus extends WorkerEntrypoint {
     return stopStatus(request, this.env);
   }
 }
+// Reachable only when the coordinator Container registers it as an outbound intercept (the
+// private task bridge, src/task-bridge.js); `props.target` is "leaf" or "native".
+export class TaskBridge extends WorkerEntrypoint {
+  fetch(request) {
+    return hosted.taskBridge(this.ctx?.props?.target, request, this.env);
+  }
+}
 export default hosted.handler;

@@ -31,6 +31,106 @@ axon-front-door serve (the coordinator process)
    ◀── QueryResponseV1 { manifest: the sealed reference, metrics, estimate } (never rows)
 ```
 
+**Private task bridge (opt-in, `worker/src/task-bridge.js`).** The coordinator's HTTP task client
+needs two destinations a Container cannot otherwise reach privately. With `TASK_BRIDGE = "1"` the
+coordinator is started with `LEAF_ENDPOINTS=http://axon-leaf.task.internal` and
+`NATIVE_ENDPOINTS=http://axon-native.task.internal`, and before the start the coordinator Durable
+Object registers exactly two hostname intercepts by bare hostname
+(`ctx.container.interceptOutboundHttp("axon-leaf.task.internal", ...)`; `host:port` is the IP-rule
+form; never `interceptAllOutboundHttp`) to the `TaskBridge` entrypoint. The bridge enforces the exact
+host, HTTP and port 80 again: `leaf` calls the `LEAF_TASKS` Service binding, `native` calls a
+`NativeExecutor` instance. Only POST of `/scan` or `/v3/tasks` with exactly `application/json`
+(parameters allowed) and a 16 MiB bounded body passes. It forwards only `content-type` and the
+coordinator's own `x-leaf-shared-secret` (still verified by the leaf, the Worker and the executor),
+returns the response unchanged (status, `retry-after`, metrics header, typed errors) and applies the
+hosted gate. Any 3xx from a destination is deliberately refused as 502 `task_redirect`: a task
+destination never redirects and a redirect is never relayed. Without the binding, the entrypoint or
+the intercept API the coordinator is not started (503 `task_bridge_unconfigured`).
+
+*Configuration.* `wrangler.hosted.toml` has the bridge off and no scan Worker binding, so a
+bridge-off deployment has no unresolved required binding. The opt-in lives in
+`worker/wrangler.task-bridge.overlay.example.toml` (placeholders only): append it to a private copy
+and deploy with `--var TASK_BRIDGE:1`. `tests/hosted_config.rs` checks the default has no service
+binding and the overlay owns exactly `LEAF_TASKS`.
+
+*Lifecycle (single flight, start record, stale refusal).* Per Durable Object, the non-mutating
+bridge prerequisites (the `LEAF_TASKS` binding, the `TaskBridge` entrypoint and the intercept API)
+are checked on every use, cold or warm, before any task client can run. A cold start is one
+single-flight critical section: registration, then a durable `pending` start record that invalidates
+any earlier committed one, then a storage flush (`storage.sync()`; a missing or failing flush refuses with 503
+`start_record_unavailable` and no start), then `container.start`, the inactivity setup and finally the `committed`
+record (the task destinations it was started with; non-secret). Concurrent callers share one
+outcome; a failure clears the flight. A start that fails or is interrupted (reset, inactivity-setup
+error) leaves `pending`, so an older committed record can never authorize the live process. A warm
+container serves new work only under a committed record equal to the current settings, also after
+the Durable Object was replaced. One exception keeps today's behavior: a warm coordinator with no
+record at all (started before records existed) while the bridge is off is served unchanged, with no
+stop. Anything else (pending, different, or absent in bridge mode) is stale: new queries get 503
+`container_config_stale` and nothing is forwarded; status (`GET /v1/queries/:id`) and cancel
+(`POST /v1/queries/:id/cancel`) of an already-running coordinator are forwarded as they are, even if the
+bridge configuration is stale or incomplete (no registration, start or record write; neither dispatches
+a task); every new query still needs the prerequisites and a committed matching record. This code never stops a container on a stale record: its in-flight count is
+volatile and a restart does not prove quiescence. The existing idle timeout and alarm remain the
+normal idle stop and are not relied on for safety here.
+
+*Activation and rollback (operator procedure).* A single request is not a restart mechanism, and
+STOP stays set from before quiescence until after the new code is verified.
+1. Write the STOP record and wait for it to be effective. Keep it set for every step below.
+2. Verify quiescence and record the readback: no running executions (status and coordinator
+   metrics), no admitted task in the leaf or native executors, and the coordinator and native
+   Container instance lists showing no running instance (stop an instance through the Containers
+   API if the idle timeout has not; this code never does).
+3. Upload and pin the exact Version ID. If the version does not exist yet, upload it with
+   `wrangler versions upload` (with the private config copy; record the printed Version ID). For a
+   rollback, use the recorded Version ID of the previously pinned version. Nothing is deployed by
+   the upload.
+4. Deploy that Version ID with immediate Durable Object code adoption, while STOP remains set and
+   only after step 2:
+   `wrangler versions deploy <VERSION_ID>@100% --durable-objects-code-update-mode immediate`
+   (activation and rollback alike). `immediate` makes an active Durable Object reset and adopt the
+   new code without waiting to hibernate; the default is `deferred` with a delay (300 s default), so
+   never rely on it here. A gradual (partial) percentage is not allowed for this cutover. Record
+   the exact command and the successful response of that command, which is the evidence for the
+   requested strategy: `wrangler deployments status` does not expose the strategy (it is
+   write-only), so no strategy readback is required or claimed. Separately record
+   `wrangler deployments status` showing the intended pinned Version ID at 100% and no other
+   version.
+   The flag spelling and values (`immediate`, or `deferred <duration>`) were checked against the
+   installed Wrangler 4.169.1 help (`wrangler versions deploy --help`) and the docs: Durable Object
+   code updates
+   (https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)
+   and the Wrangler `versions` commands
+   (https://developers.cloudflare.com/workers/wrangler/commands/workers/). No Wrangler minimum
+   is stated for the flag itself; use the Wrangler version your help output confirms lists it.
+5. Verify again that the coordinator and native Container instance lists are still empty (no
+   instance started during or after the deploy). Clear STOP only if all of this evidence is
+   recorded: (a) the earlier verified quiescence readback, (b) the successful
+   `versions deploy ... --durable-objects-code-update-mode immediate` command and response,
+   (c) `wrangler deployments status` showing the intended pinned Version ID at 100% only, and
+   (d) the final empty coordinator and native Container lists. The same evidence applies to a
+   rollback. A successful deploy command alone does not prove the cutover works; that is the
+   staging gate's job.
+6. The next authenticated call cold-starts the coordinator under the new code. A stale refusal at
+   any point means an old process is alive: set STOP again and return to step 2.
+
+*Evidence boundary.* `worker/test/task-bridge.test.mjs` uses fake containers and a local workerd
+(Miniflare) run of the named `TaskBridge` entrypoint with two stand-ins. That proves entrypoint
+routing, the request allowlist and the lifecycle logic. It does not prove that a real Container's
+egress is intercepted, that bare-hostname rules match its DNS and HTTP traffic, or the production
+behavior of intercept registration on a warm container. Smallest staging gate (no code change, run
+by the operator on a staging-only Worker version, no public route): (1) cold start with the bridge on:
+one authenticated estimate-free query reaches a leaf scan and a native scan and returns the typed
+response; (2) warm reuse: a second query within the idle timeout makes no restart; (3) replacement with
+the container warm: redeploy the same version (or evict the Durable Object) and confirm the next
+query is served only because the committed record matches; after a settings change confirm 503
+`container_config_stale`, no task call, and no stop until the operator procedure above has verified
+quiescence and stopped the instance, followed by a successful cold start; (4) STOP: write the STOP record and
+confirm queries refuse and an in-flight task ends with the typed stopped answer; (5) deadline and
+cancel: a short deadline returns the typed deadline error and `POST /v1/queries/:id/cancel` ends the
+execution; (6) verify the Container instance list is empty afterwards. Staging-owned R2 credentials
+(table read, exchange, control, STOP read) and host-validated front-door ingress remain separate
+operator inputs; the bridge adds no credential.
+
 **Why the coordinator is a container behind a per-execution Durable Object** (the documented
 equivalent of "Worker + one Durable Object per execution"): the planner and drivers are native
 Rust (Delta Kernel's default engine, `object_store`, DataFusion-free but tokio-based) and do not

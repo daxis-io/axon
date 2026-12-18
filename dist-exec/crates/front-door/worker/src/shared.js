@@ -37,6 +37,7 @@ import {
   stopRefusal,
   validExecutionId,
 } from "./lib.js";
+import { TASK_BRIDGE_ADDRESSES, TASK_BRIDGE_ENDPOINTS, handleTaskBridge, taskBridgeConfigured } from "./task-bridge.js";
 
 export function makeFrontDoor(mode) {
   // A Containers class's process: hosted, the container's port (started on first use with the
@@ -45,8 +46,14 @@ export function makeFrontDoor(mode) {
   // so idle instances scale to zero); in the local entry only, the mode's loopback stand-in. The
   // hosted path is not exercised in this PR.
   class ContainerProcess {
-    constructor(ctx, env, { port, role, entrypoint, startEnv }) {
+    constructor(ctx, env, { port, role, entrypoint, startEnv, prepare, prerequisites, fingerprint, legacyDirect, controlPath }) {
       this.ctx = ctx;
+      this.prepare = prepare;
+      this.prerequisites = prerequisites;
+      this.fingerprint = fingerprint;
+      this.legacyDirect = legacyDirect;
+      this.controlPath = controlPath;
+      this.activating = null;
       this.env = env;
       this.port = port;
       this.role = role;
@@ -58,6 +65,77 @@ export function makeFrontDoor(mode) {
     idleTimeoutMs() {
       const ms = Number.parseInt(this.env.CONTAINER_IDLE_TIMEOUT_MS ?? "60000", 10);
       return Number.isSafeInteger(ms) && ms > 0 && ms <= 6 * 3600 * 1000 ? ms : 60000;
+    }
+
+    // The configuration a started container was given, as a non-secret string (null: not tracked).
+    fingerprintNow() {
+      return this.fingerprint ? this.fingerprint(this.env) : null;
+    }
+
+    // Bring the container to a state that matches the current configuration, once for all
+    // concurrent callers (single flight: prerequisites, registration, the pending record, start
+    // and commit are one critical section; every waiter gets the same refusal or failure, and a
+    // failure clears the flight so the next call starts afresh). Returns null when the container
+    // may be used, else the refusal Response (callers copy it with clone()).
+    activate(container, request) {
+      if (!this.activating) {
+        this.activating = this.activateOnce(container, request).finally(() => { this.activating = null; });
+      }
+      return this.activating;
+    }
+
+    async activateOnce(container, request) {
+      const want = this.fingerprintNow();
+      // Status and cancel of an already-running coordinator never need the bridge configuration
+      // (neither dispatches a task, and the caller was authenticated by the class): they use the
+      // warm process as it is, with no registration, start or record write.
+      if (container.running && this.controlPath && request && this.controlPath(request)) return null;
+      // Non-mutating prerequisites, checked before any new task or query admission (cold or
+      // warm): an absent binding, entrypoint or intercept API fails here, before the task client.
+      if (this.prerequisites) {
+        const refused = this.prerequisites(container);
+        if (refused) return refused;
+      }
+      if (container.running) {
+        if (want === null) return null;
+        // The start record (Durable Object storage, non-secret) survives eviction. Only a
+        // committed record equal to the current settings admits work. A different or pending
+        // record, or a missing one in a mode that is not the legacy direct mode, is stale: no
+        // task-dispatching request reaches the process and nothing is stopped here (the old
+        // process may still serve admitted work; a stop needs operator-verified quiescence).
+        const record = await this.ctx.storage.get("start_state");
+        if (record === undefined && this.legacyDirect && this.legacyDirect(this.env)) return null;
+        if (record?.state === "committed" && record.fingerprint === want) return null;
+        return refuse(503, "container_config_stale", { "retry-after": "5" });
+      }
+      // Cold start. Egress intercepts last only until the container stops: (re-)register them
+      // before every start, and refuse the start when a configured bridge cannot be registered.
+      if (this.prepare) {
+        const refused = await this.prepare(container);
+        if (refused) return refused;
+      }
+      // Invalidate any earlier committed record BEFORE the start, so that a start that fails or is
+      // interrupted (reset, inactivity-timeout error) can never leave a previous record
+      // authorizing the live process. Only the commit below, after a complete start, admits work.
+      if (want !== null) {
+        // The pending record must be durable before the start: flush it (SQLite-backed Durable
+        // Object storage) and fail closed, without starting, if the flush is unavailable or fails.
+        const storage = this.ctx.storage;
+        try {
+          if (typeof storage?.sync !== "function") throw new Error("storage.sync unavailable");
+          await storage.put("start_state", { state: "pending" });
+          await storage.sync();
+        } catch {
+          return refuse(503, "start_record_unavailable", { "retry-after": "5" });
+        }
+      }
+      container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
+      // Sleep after this long without activity (the documented inactivity timeout).
+      if (typeof container.setInactivityTimeout === "function") {
+        await container.setInactivityTimeout(this.idleTimeoutMs());
+      }
+      if (want !== null) await this.ctx.storage.put("start_state", { state: "committed", fingerprint: want });
+      return null;
     }
 
     async forward(request, path) {
@@ -73,13 +151,9 @@ export function makeFrontDoor(mode) {
       if (container) {
         // A real container is never driven by the local entry.
         if (mode.local) return refuse(503, "container_in_local_entry");
-        if (!container.running) {
-          container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
-          // Sleep after this long without activity (the documented inactivity timeout).
-          if (typeof container.setInactivityTimeout === "function") {
-            await container.setInactivityTimeout(this.idleTimeoutMs());
-          }
-        }
+        const refused = await this.activate(container, { method: request.method, path });
+        // Waiters share one flight's outcome; each gets its own copy of a refusal's body.
+        if (refused) return refused.clone();
         this.inflight++;
         try {
           return await container.getTcpPort(this.port).fetch(`http://container${path}`, init);
@@ -144,9 +218,42 @@ export function makeFrontDoor(mode) {
           LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
           CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID,
           TABLES: env.TABLES_CATALOG,
-          LEAF_ENDPOINTS: env.LEAF_ENDPOINTS,
-          NATIVE_ENDPOINTS: env.NATIVE_ENDPOINTS,
+          // With the private task bridge on, the task destinations are the two fixed virtual
+          // hosts that only the bridge answers; otherwise the deployment's own endpoints.
+          LEAF_ENDPOINTS: env.TASK_BRIDGE === "1" ? TASK_BRIDGE_ENDPOINTS.leaf : env.LEAF_ENDPOINTS,
+          NATIVE_ENDPOINTS: env.TASK_BRIDGE === "1" ? TASK_BRIDGE_ENDPOINTS.native : env.NATIVE_ENDPOINTS,
         }),
+        // What the running coordinator was started with (the task destinations; no secret).
+        fingerprint: (env) => env.TASK_BRIDGE === "1"
+          ? `bridge|${TASK_BRIDGE_ENDPOINTS.leaf}|${TASK_BRIDGE_ENDPOINTS.native}`
+          : `direct|${env.LEAF_ENDPOINTS}|${env.NATIVE_ENDPOINTS}`,
+        // A coordinator running without any start record predates the records; with the bridge off
+        // it is still served exactly as before (no stop, no restart).
+        legacyDirect: (env) => env.TASK_BRIDGE !== "1",
+        // Already-admitted work keeps its status and cancel paths on a stale process (neither
+        // dispatches a task). Everything else, including new queries, is refused.
+        controlPath: ({ method, path }) =>
+          (method === "GET" && /^\/v1\/queries\/[A-Za-z0-9_-]{1,64}$/.test(path))
+          || (method === "POST" && /^\/v1\/queries\/[A-Za-z0-9_-]{1,64}\/cancel$/.test(path)),
+        prerequisites: (container) => {
+          if (env.TASK_BRIDGE !== "1") return null;
+          // The bridge is hosted-only and never reached without its bindings (fail closed).
+          if (mode.local) return refuse(503, "task_bridge_in_local_entry");
+          if (!taskBridgeConfigured(env) || typeof ctx.exports?.TaskBridge !== "function"
+              || typeof container.interceptOutboundHttp !== "function") {
+            return refuse(503, "task_bridge_unconfigured");
+          }
+          return null;
+        },
+        prepare: async (container) => {
+          if (env.TASK_BRIDGE !== "1") return null;
+          // Bare hostnames (the documented form for hostname HTTP rules; ports are for IP rules),
+          // never interceptAllOutboundHttp. Port and origin are enforced again by the bridge.
+          const bridge = ctx.exports.TaskBridge;
+          await container.interceptOutboundHttp(TASK_BRIDGE_ADDRESSES.leaf, bridge({ props: { target: "leaf" } }));
+          await container.interceptOutboundHttp(TASK_BRIDGE_ADDRESSES.native, bridge({ props: { target: "native" } }));
+          return null;
+        },
       });
       this.env = env;
     }
@@ -285,6 +392,24 @@ export function makeFrontDoor(mode) {
     }
   }
 
+  // One native executor instance (chosen at random among NATIVE_INSTANCES) at `innerPath`.
+  function dispatchNative(env, innerPath, request) {
+    const n = Math.max(1, Number.parseInt(env.NATIVE_INSTANCES ?? "1", 10) || 1);
+    const instance = Math.floor(Math.random() * n);
+    const stub = env.NATIVE_EXECUTOR.get(env.NATIVE_EXECUTOR.idFromName(`native-${instance}`));
+    const forwarded = new URL(request.url);
+    forwarded.pathname = innerPath;
+    return stub.fetch(new Request(forwarded, request));
+  }
+
+  // The private task bridge (TaskBridge entrypoint): see task-bridge.js.
+  function taskBridge(target, request, env) {
+    return handleTaskBridge(target, request, env, {
+      gate: () => mode.gate(env),
+      native: (inner, forwarded) => dispatchNative(env, inner, forwarded),
+    });
+  }
+
   const handler = {
     async fetch(request, env) {
       const url = new URL(request.url);
@@ -298,12 +423,7 @@ export function makeFrontDoor(mode) {
         }
         const unauthorized = mode.gate(env);
         if (unauthorized) return unauthorized;
-        const n = Math.max(1, Number.parseInt(env.NATIVE_INSTANCES ?? "1", 10) || 1);
-        const instance = Math.floor(Math.random() * n);
-        const stub = env.NATIVE_EXECUTOR.get(env.NATIVE_EXECUTOR.idFromName(`native-${instance}`));
-        const forwarded = new URL(request.url);
-        forwarded.pathname = inner;
-        return stub.fetch(new Request(forwarded, request));
+        return dispatchNative(env, inner, request);
       }
       if (!path.startsWith("/v1/")) return refuse(404, "not_found");
       if (!authorized(request, env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
@@ -364,5 +484,5 @@ export function makeFrontDoor(mode) {
     },
   };
 
-  return { ContainerProcess, CoordinatorContainer, NativeExecutor, Execution, handler };
+  return { ContainerProcess, CoordinatorContainer, NativeExecutor, Execution, handler, taskBridge };
 }
