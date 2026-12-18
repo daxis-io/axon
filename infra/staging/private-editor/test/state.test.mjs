@@ -101,6 +101,40 @@ test('a renewal after revocation is refused atomically', async () => {
   assert.equal(grants(h).length, 1);
 });
 
+for (const mode of ['ordinary', 'armed', 'renewal']) {
+  test(`withdrawal wins against a stale ${mode} plan transaction`, async () => {
+    let withdraw;
+    const h = harness({
+      hooks: {
+        async before(kind, { ops } = {}) {
+          if (withdraw && kind === 'transact' && ops.some((op) => op.put?.item.kind === 'grant')) {
+            const run = withdraw;
+            withdraw = undefined;
+            await run();
+          }
+        },
+      },
+    });
+    const cookie = await h.login();
+    const id = 'withdraw-race';
+    if (mode === 'armed')
+      assert.equal((await h.control(cookie, { action: 'arm', phase: 'approved' })).status, 200);
+    if (mode === 'renewal') assert.equal((await h.plan(cookie, id, 7)).status, 200);
+    withdraw = async () => {
+      assert.equal((await h.control(cookie, { action: 'withdraw-table-read' })).status, 200);
+    };
+    const res = await h.plan(cookie, id, 7);
+    assert.deepEqual([res.status, res.json.code], [403, 'blocked']);
+    assert.deepEqual(
+      execItems(h, cookie).map((exec) => exec.generation),
+      mode === 'renewal' ? [1] : [],
+    );
+    assert.equal(grants(h).length, mode === 'renewal' ? 1 : 0);
+    assert.equal(sessionItem(h, cookie).revoked, false);
+    if (mode === 'armed') assert.equal(sessionItem(h, cookie).armPhase, 'approved');
+  });
+}
+
 test('concurrent first plans bind one execution and number generations without gaps', async () => {
   const h = harness();
   const cookie = await h.login('table');
@@ -481,6 +515,11 @@ for (const [name, fault] of [
 for (const [name, interleave, code] of [
   ['the grant expires', (h) => h.advance(10_000), 'grant_expired'],
   ['a renewal lands', (h, cookie, id) => h.plan(cookie, id, 7), 'grant_expired'],
+  [
+    'read access is withdrawn',
+    (h, cookie) => h.control(cookie, { action: 'withdraw-table-read' }),
+    'blocked',
+  ],
 ])
   test(`when ${name} during the awaited reservation, storage is not read`, async () => {
     let hook;

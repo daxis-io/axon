@@ -61,6 +61,8 @@ export function createState({
   ];
   const usable = (s) =>
     s && s.revoked === false && s.expiresAt > now() && s.deploymentId === deploymentId;
+  // Older sessions and newly minted sessions start with read access to the sole fixture table.
+  const canRead = () => [...live(), missing('tableReadWithdrawn')];
 
   return {
     deploymentId,
@@ -93,6 +95,24 @@ export function createState({
           condition: [exists('pk')],
         },
       ]);
+    },
+
+    async withdrawTableRead(session) {
+      try {
+        await tx([
+          {
+            update: {
+              key: sessionKey(session.id),
+              update: { set: { tableReadWithdrawn: true } },
+            },
+            condition: live(),
+          },
+        ]);
+        return true;
+      } catch (e) {
+        if (conditionFailed(e)) return false;
+        throw e;
+      }
     },
 
     async arm(session, { phase, grantMs, windowMs }) {
@@ -137,6 +157,7 @@ export function createState({
         const s =
           attempt === 0 ? session : { ...(await read(sessionKey(session.id))), id: session.id };
         if (!usable(s)) return { outcome: 'closed' };
+        if (s.tableReadWithdrawn) return { outcome: 'blocked', reason: 'table_read' };
         const exec = await read(execKey(s.id, requestId));
         const grantId = random();
         const t = now();
@@ -161,9 +182,9 @@ export function createState({
               armed
                 ? {
                     update: { key: sessionKey(s.id), update: { remove: ARM } },
-                    condition: [...live(), eq('armId', armed.armId), gt('armUntil', t)],
+                    condition: [...canRead(), eq('armId', armed.armId), gt('armUntil', t)],
                   }
-                : { check: { key: sessionKey(s.id) }, condition: live() },
+                : { check: { key: sessionKey(s.id) }, condition: canRead() },
               {
                 put: {
                   key: grantKey(grantId),
@@ -181,7 +202,7 @@ export function createState({
             ]);
             return { outcome: 'granted', ...binding, grantId, issuedAt: t, expiresAt };
           } catch (e) {
-            if (conditionFailed(e)) continue; // created concurrently, arm taken, or session closed
+            if (conditionFailed(e)) continue; // re-read the session and execution
             throw e;
           }
         }
@@ -206,7 +227,7 @@ export function createState({
                 eq('scope', exec.scope),
               ],
             },
-            { check: { key: sessionKey(s.id) }, condition: live() },
+            { check: { key: sessionKey(s.id) }, condition: canRead() },
             ...(denied
               ? []
               : [
@@ -230,7 +251,7 @@ export function createState({
             ? { outcome: 'denied', ...binding }
             : { outcome: 'granted', ...binding, grantId, issuedAt: t, expiresAt };
         } catch (e) {
-          if (conditionFailed(e)) continue; // another renewal advanced the generation, or session closed
+          if (conditionFailed(e)) continue; // re-read the session and execution
           throw e;
         }
       }
