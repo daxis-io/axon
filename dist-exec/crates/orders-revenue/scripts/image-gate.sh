@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build the private COUNT receiver image for linux/amd64 and smoke-test it WITHOUT publishing:
 # no login, no push, no registry contact beyond pulling the pinned base images. Run from anywhere:
-#   crates/orders-revenue/scripts/image-gate.sh [--engine docker] [--commit <40-hex sha>] [--receipt FILE]
+#   crates/orders-revenue/scripts/image-gate.sh [--engine docker] [--commit <sha of checkout HEAD>] [--receipt FILE]
 # The smoke test runs the real binary with no network, no staging data and no provider access, so
 # it proves the platform, the executable and the fail-closed startup refusals only; it does not
 # start a receiver or serve a COUNT.
@@ -15,10 +15,15 @@ while [[ $# -gt 0 ]]; do
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+command -v "$engine" >/dev/null || { echo "refusing: container engine '$engine' not found" >&2; exit 3; }
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 [[ -n "$commit" ]] || commit=$(git -C "$root" rev-parse HEAD)
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "refusing: --commit must be a 40-hex sha" >&2; exit 2; }
-command -v "$engine" >/dev/null || { echo "refusing: container engine '$engine' not found" >&2; exit 3; }
+# The label must name the tree that is built: the checkout HEAD must be exactly --commit (in
+# Actions, check out the pull request head, not the merge commit) with no tracked changes.
+head=$(git -C "$root" rev-parse HEAD) || { echo "refusing: not a git checkout" >&2; exit 2; }
+[[ "$head" == "$commit" ]] || { echo "refusing: checkout HEAD $head != --commit $commit" >&2; exit 2; }
+git -C "$root" diff --quiet HEAD -- || { echo "refusing: tracked changes in the checkout" >&2; exit 2; }
 tag="axon-count-receiver:gate-${commit:0:12}"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 

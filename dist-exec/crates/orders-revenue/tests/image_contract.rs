@@ -73,6 +73,7 @@ fn the_pr_workflow_builds_without_publishing_and_the_tag_workflow_is_unchanged()
         "docker/setup-buildx-action@v3",
         "image-gate.sh",
         "persist-credentials: false",
+        "ref: ${{ github.event.pull_request.head.sha }}",
     ] {
         assert!(text.contains(required), "workflow lacks {required:?}");
     }
@@ -118,21 +119,58 @@ case "$1 $2" in
 esac
 "#;
 
-fn gate(extra: &[(&str, &str)], commit: &str) -> (i32, String, tempfile::TempDir) {
+/// Runs a copy of the gate inside a throwaway git checkout. `commit` is the --commit argument;
+/// `None` means the checkout's real HEAD. `dirty` edits a tracked file first.
+fn gate(
+    extra: &[(&str, &str)],
+    commit: Option<&str>,
+    dirty: bool,
+) -> (i32, String, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    let scripts = repo.join("dist-exec/crates/orders-revenue/scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::copy(
+        manifest().join("scripts/image-gate.sh"),
+        scripts.join("image-gate.sh"),
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    std::fs::write(repo.join("tracked.txt"), "x\n").unwrap();
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "x"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    if dirty {
+        std::fs::write(repo.join("tracked.txt"), "changed\n").unwrap();
+    }
     let engine = dir.path().join("engine");
     std::fs::write(&engine, STUB_ENGINE).unwrap();
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let commit = commit.unwrap_or(&head);
     let mut cmd = Command::new("bash");
-    cmd.arg(manifest().join("scripts/image-gate.sh"))
+    cmd.arg(scripts.join("image-gate.sh"))
         .args(["--engine"])
         .arg(&engine)
         .args(["--commit", commit, "--receipt"])
         .arg(dir.path().join("receipt.json"))
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
         .env("STUB_DIR", dir.path())
-        .env("STUB_COMMIT", COMMIT);
+        .env("STUB_COMMIT", commit);
     for (k, v) in extra {
         cmd.env(k, v);
     }
@@ -147,42 +185,67 @@ fn gate(extra: &[(&str, &str)], commit: &str) -> (i32, String, tempfile::TempDir
 
 #[test]
 fn the_gate_builds_amd64_locally_smoke_tests_and_never_publishes() {
-    let (code, text, dir) = gate(&[], COMMIT);
+    let (code, text, dir) = gate(&[], None, false);
     assert_eq!(code, 0, "{text}");
     assert!(
         text.contains("ok: missing staging profile") && text.contains("ok: proxy variable set")
     );
+    let receipt: serde_json::Value =
+        serde_json::from_str(&read(dir.path().join("receipt.json"))).unwrap();
     let calls = read(dir.path().join("calls"));
     assert!(
         calls.contains("buildx build --platform linux/amd64"),
         "{calls}"
     );
-    assert!(calls.contains("--load") && calls.contains(&format!("SOURCE_COMMIT={COMMIT}")));
+    assert!(
+        calls.contains("--load")
+            && calls.contains(&format!(
+                "SOURCE_COMMIT={}",
+                receipt["commit"].as_str().unwrap()
+            ))
+    );
     assert!(calls.contains("--network none"), "{calls}");
     for forbidden in ["push", "login", "tag ", "copy"] {
         assert!(!calls.contains(forbidden), "{forbidden}: {calls}");
     }
-    let receipt: serde_json::Value =
-        serde_json::from_str(&read(dir.path().join("receipt.json"))).unwrap();
     assert_eq!(receipt["platform"], "linux/amd64");
     assert_eq!(receipt["published"], false);
 }
 
 #[test]
 fn the_gate_fails_on_a_wrong_platform_a_bad_commit_a_missing_engine_or_a_receiver_that_starts() {
-    let (code, text, _) = gate(&[("STUB_PLATFORM", "linux/arm64")], COMMIT);
+    let (code, text, _) = gate(&[("STUB_PLATFORM", "linux/arm64")], None, false);
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("expected linux/amd64"), "{text}");
-    let (code, text, _) = gate(&[("STUB_ACCEPTS", "1")], COMMIT);
+    let (code, text, _) = gate(&[("STUB_ACCEPTS", "1")], None, false);
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("expected a refusal"), "{text}");
-    let (code, _, _) = gate(&[], "main");
+    let (code, _, _) = gate(&[], Some("main"), false);
     assert_eq!(code, 2);
+    // A well-formed sha that is not the checkout's HEAD (e.g. a PR head vs a merge checkout).
+    let (code, text, dir) = gate(&[], Some(COMMIT), false);
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.contains("checkout HEAD") && !dir.path().join("calls").exists(),
+        "{text}"
+    );
+    let (code, text, dir) = gate(&[], None, true);
+    assert_eq!(code, 2, "{text}");
+    assert!(
+        text.contains("tracked changes") && !dir.path().join("calls").exists(),
+        "{text}"
+    );
+    let head = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(manifest())
+        .output()
+        .unwrap();
+    let head = String::from_utf8(head.stdout).unwrap().trim().to_string();
     let out = Command::new("bash")
         .arg(manifest().join("scripts/image-gate.sh"))
-        .args(["--engine", "no-such-engine", "--commit", COMMIT])
+        .args(["--engine", "no-such-engine", "--commit", &head])
         .env_clear()
-        .env("PATH", "/usr/bin:/bin")
+        .env("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin")
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3));

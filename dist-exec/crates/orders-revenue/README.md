@@ -163,7 +163,7 @@ verified published state and the bounded single-result checks above. In this mod
 
 `Dockerfile` builds `axon-orders-revenue` for linux/amd64 with `--authorized-handoff` as the
 entrypoint (non-root user, no exposed port, no default arguments, no baked-in secret or profile).
-`scripts/image-gate.sh` builds it with a local engine, checks platform, revision label, user and
+`scripts/image-gate.sh` refuses unless the checkout HEAD equals the 40-hex `--commit` (and has no tracked changes), builds with a local engine, checks platform, revision label, user and
 ELF executable, and confirms startup refuses a missing staging profile and a proxy variable. The
 `count receiver image` workflow runs it on pull requests. Nothing is published: the tag-driven
 `dist-exec-images.yml` does not build this image, and it stays unpublished until a reviewed

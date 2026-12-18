@@ -23,8 +23,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
+      # Build the exact pull request head, not GitHub's synthetic merge commit, so the source
+      # label names the tree that was built; image-gate.sh asserts HEAD equals --commit.
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Check free disk
         run: |
