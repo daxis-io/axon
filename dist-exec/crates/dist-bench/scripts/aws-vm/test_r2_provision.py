@@ -1,6 +1,7 @@
 """Offline protocol tests. All provider requests are mocked."""
 
 import contextlib
+import ctypes
 import hashlib
 import importlib.util
 import io
@@ -8,10 +9,12 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import r2_provision_guest as guest
@@ -50,7 +53,12 @@ def binding():
 class TransportTests(unittest.TestCase):
     def setUp(self):
         self.binding = binding()
-        temp = tempfile.TemporaryDirectory()
+        tmpfs = (
+            "/dev/shm"
+            if sys.platform == "linux" and Path("/dev/shm").is_dir()
+            else None
+        )
+        temp = tempfile.TemporaryDirectory(dir=tmpfs)
         self.addCleanup(temp.cleanup)
         self.directory = Path(temp.name)
         self.state = self.directory / "provision"
@@ -73,6 +81,20 @@ class TransportTests(unittest.TestCase):
         self.assertTrue(self.arm_cleanup)
         return self.real_run(ctx, *args, body=body)
 
+    def native_rename(self):
+        if sys.platform != "darwin":
+            return contextlib.nullcontext()
+        # Exercise the same atomic no-replace semantics locally on macOS.
+        renameatx = ctypes.CDLL(None, use_errno=True).renameatx_np
+
+        def renameat2(source, name, target, destination, flags):
+            self.assertEqual(flags, 1)
+            return renameatx(source, name, target, destination, 4)  # RENAME_EXCL
+
+        return patch.object(
+            guest.ctypes, "CDLL", return_value=SimpleNamespace(renameat2=renameat2)
+        )
+
     def transport(self, change=None):
         with (
             patch.dict(guest.GUEST_ENV, {"PATH": os.environ["PATH"]}),
@@ -80,6 +102,12 @@ class TransportTests(unittest.TestCase):
             patch.object(guest, "private_directory", return_value=True),
             patch.object(guest, "loader_path", return_value=self.loader),
             patch.object(guest.os, "fchown"),
+            patch.object(
+                guest.os,
+                "link",
+                side_effect=AssertionError("publication must stay one-link"),
+            ),
+            self.native_rename(),
         ):
             reply = guest.prepare(self.binding, self.state)
             self.ciphertext = operator.encrypt(self.binding, ENV, reply, self.directory)
@@ -99,7 +127,22 @@ class TransportTests(unittest.TestCase):
                     wrong, ENV, reply | {"binding": wrong}, self.directory
                 )
                 digest = hashlib.sha256(self.ciphertext).hexdigest()
-            guest.publish(self.binding, self.state, self.loader, digest)
+            if change == "competing":
+                rename = guest.rename_noreplace
+
+                def compete(*args):
+                    (self.loader / "credentials.json").write_bytes(
+                        b"competing destination"
+                    )
+                    return rename(*args)
+
+                with patch.object(guest, "rename_noreplace", side_effect=compete):
+                    guest.publish(self.binding, self.state, self.loader, digest)
+            elif change == "no-renameat2":
+                with patch.object(guest.ctypes, "CDLL", return_value=object()):
+                    guest.publish(self.binding, self.state, self.loader, digest)
+            else:
+                guest.publish(self.binding, self.state, self.loader, digest)
 
     def test_cms_round_trip_and_atomic_loader_file(self):
         self.transport()
@@ -129,6 +172,20 @@ class TransportTests(unittest.TestCase):
             b"sha256",
         ):
             self.assertIn(oid, structure)
+
+    def test_competing_publication_stays_untouched(self):
+        with self.assertRaises(FileExistsError):
+            self.transport("competing")
+        target = self.loader / "credentials.json"
+        self.assertEqual(target.read_bytes(), b"competing destination")
+        self.assertEqual(target.stat().st_nlink, 1)
+        self.assertEqual([path.name for path in self.state.iterdir()], ["binding.json"])
+
+    def test_unavailable_renameat2_fails_closed(self):
+        with self.assertRaises(AttributeError):
+            self.transport("no-renameat2")
+        self.assertEqual(list(self.loader.iterdir()), [])
+        self.assertEqual([path.name for path in self.state.iterdir()], ["binding.json"])
 
     def test_replaced_ciphertext_rejected(self):
         with self.assertRaises(ValueError):
@@ -253,25 +310,36 @@ class OperatorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             guest.validate_env(ENV, "https://" + "f" * 32 + ".r2.cloudflarestorage.com")
 
-    def test_cleanup_only_after_acknowledged_put_and_reports_unknown(self):
+    def test_cleanup_uses_acknowledged_or_reconciled_ownership(self):
         for problem in (
             "none",
             "wrong-account",
-            "put",
             "publish",
             "delete",
             "versioned",
+            "put-committed",
+            "put-absent",
+            "put-foreign",
+            "put-wrong-digest",
+            "put-delete",
+            "put-malformed-response",
         ):
             with self.subTest(problem=problem):
                 self.check_cleanup(problem)
 
     def check_cleanup(self, problem):
         ctx = binding()
-        etag = '"' + "f" * 32 + '"'
+        object_args = tuple(guest.object_args(ctx))
+        etag = '"provider-generated-etag"'
         requests = []
-        objects = {}
+        publishes = []
+        object_body = None
+        metadata = {}
+        reads = 0
+        ciphertext = b"mock ciphertext"
 
-        def aws(*args, **kwargs):
+        def aws(*args, timeout=12):
+            nonlocal object_body, metadata, reads
             requests.append(args[:2])
             if args[0] == "sts":
                 return {
@@ -279,34 +347,59 @@ class OperatorTests(unittest.TestCase):
                     if problem == "wrong-account"
                     else ctx["aws_account"]
                 }
+            self.assertEqual(args[2:8], object_args)
             if args[1] == "put-object":
-                self.assertEqual(list(args[2:8]), guest.object_args(ctx))
-                self.assertEqual(args[8:11], ("--if-none-match", "*", "--body"))
-                objects[args[5]] = Path(args[-1]).read_bytes()
-                if problem == "put":
+                self.assertEqual(args[8:11], ("--if-none-match", "*", "--metadata"))
+                metadata = json.loads(args[11])
+                self.assertEqual(set(metadata), {"axon-r2-owner"})
+                self.assertRegex(metadata["axon-r2-owner"], r"^[a-f0-9]{64}$")
+                self.assertEqual(args[12], "--body")
+                self.assertEqual(Path(args[13]).read_bytes(), ciphertext)
+                if problem != "put-absent":
+                    object_body = (
+                        b"different ciphertext"
+                        if problem == "put-wrong-digest"
+                        else ciphertext
+                    )
+                if problem == "put-malformed-response":
+                    return {}
+                if problem.startswith("put-"):
                     raise TimeoutError
                 return {"ETag": etag} | (
                     {"VersionId": "opaque-version"} if problem == "versioned" else {}
                 )
-            self.assertEqual(list(args[2:8]), guest.object_args(ctx))
+            if args[1] == "get-object":
+                self.assertEqual(timeout, 3)
+                self.assertEqual(
+                    args[8:10], ("--range", f"bytes=0-{guest.MAX_CIPHERTEXT}")
+                )
+                reads += 1
+                if object_body is None or (problem == "put-committed" and reads == 1):
+                    raise RuntimeError("NoSuchKey")
+                Path(args[10]).write_bytes(object_body)
+                return {
+                    "ETag": etag,
+                    "Metadata": {"axon-r2-owner": "0" * 64}
+                    if problem == "put-foreign"
+                    else metadata,
+                }
             expected = (
                 ("--version-id=opaque-version",)
                 if problem == "versioned"
                 else ("--if-match", etag)
             )
             self.assertEqual(args[8:], expected)
-            if problem == "delete":
-                raise TimeoutError
-            del objects[args[5]]
+            if problem in ("delete", "put-delete"):
+                raise RuntimeError("PreconditionFailed")
+            object_body = None
             return {}
 
         def invoke(operation, public_binding, digest=None):
             self.assertEqual(public_binding, ctx)
             if operation == "prepare":
                 return {}
-            self.assertEqual(
-                digest, hashlib.sha256(next(iter(objects.values()))).hexdigest()
-            )
+            publishes.append(operation)
+            self.assertEqual(digest, hashlib.sha256(ciphertext).hexdigest())
             if problem == "publish":
                 raise TimeoutError
             return {"published": ctx["transfer"], "sha256": digest}
@@ -317,31 +410,45 @@ class OperatorTests(unittest.TestCase):
             contextlib.redirect_stdout(output),
             patch.object(operator, "aws", side_effect=aws),
             patch.object(operator, "invoke", side_effect=invoke),
-            patch.object(operator, "encrypt", return_value=b"mock ciphertext"),
+            patch.object(operator, "encrypt", return_value=ciphertext),
+            patch.object(operator.time, "sleep"),
         ):
             self.assertEqual(
                 operator.provision(ctx, ENV), int(problem not in ("none", "versioned"))
             )
-            self.assertEqual(bool(objects), problem in ("put", "delete"))
-            self.assertEqual(
-                ("s3api", "delete-object") in requests,
-                problem not in ("put", "wrong-account"),
+        unresolved = problem in ("put-absent", "put-foreign", "put-wrong-digest")
+        self.assertEqual(
+            ("s3api", "delete-object") in requests,
+            not unresolved and problem != "wrong-account",
+        )
+        self.assertEqual(
+            bool(publishes),
+            not problem.startswith("put-") and problem != "wrong-account",
+        )
+        self.assertEqual(
+            object_body is not None,
+            problem in ("delete", "put-delete", "put-foreign", "put-wrong-digest"),
+        )
+        if problem == "wrong-account":
+            self.assertEqual(requests, [("sts", "get-caller-identity")])
+        if problem == "put-absent":
+            self.assertEqual(reads, 3)
+        if problem == "put-committed":
+            self.assertEqual(reads, 2)
+        if unresolved:
+            self.assertIn("S3: upload unresolved", output.getvalue())
+            self.assertIn(f"s3://{ctx['bucket']}/{object_args[3]}", output.getvalue())
+        if problem in ("put-committed", "put-malformed-response"):
+            self.assertIn(
+                "Publication: not attempted. S3: cleanup confirmed", output.getvalue()
             )
-            if problem == "wrong-account":
-                self.assertEqual(requests, [("sts", "get-caller-identity")])
-            if problem == "put":
-                self.assertIn("S3: unknown", output.getvalue())
-            if problem == "publish":
-                self.assertIn(
-                    "Publication: unknown. S3: cleanup confirmed", output.getvalue()
-                )
-            if problem == "delete":
-                self.assertIn(
-                    "Publication: confirmed. S3: cleanup unconfirmed", output.getvalue()
-                )
-            self.assertFalse(
-                any(secret in output.getvalue() for secret in ENV.values())
+        if problem == "publish":
+            self.assertIn(
+                "Publication: unknown. S3: cleanup confirmed", output.getvalue()
             )
+        if problem in ("delete", "put-delete"):
+            self.assertIn("S3: cleanup unconfirmed", output.getvalue())
+        self.assertFalse(any(secret in output.getvalue() for secret in ENV.values()))
 
 
 if __name__ == "__main__":

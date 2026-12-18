@@ -149,6 +149,45 @@ def encrypt(binding, env, reply, directory):
     ).stdout
 
 
+def delete_match(result):
+    version = result.get("VersionId")
+    if version not in (None, "null"):
+        require(isinstance(version, str) and re.fullmatch(r"[!-~]{1,1024}", version))
+        return [f"--version-id={version}"]
+    etag = result["ETag"]
+    require(isinstance(etag, str) and re.fullmatch(r'"[A-Za-z0-9._-]{1,256}"', etag))
+    return ["--if-match", etag] + (["--version-id=null"] if version == "null" else [])
+
+
+def reconcile_upload(objects, metadata, digest, readback):
+    # A timeout can precede the commit. Absence and denied reads leave ownership unresolved.
+    for attempt in range(3):
+        if attempt:
+            time.sleep(0.5)
+        readback.unlink(missing_ok=True)
+        try:
+            result = aws(
+                "s3api",
+                "get-object",
+                *objects,
+                "--range",
+                f"bytes=0-{MAX_CIPHERTEXT}",
+                str(readback),
+                timeout=3,
+            )
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            continue
+        require(result.get("Metadata") == metadata)
+        with readback.open("rb") as source:
+            ciphertext = source.read(MAX_CIPHERTEXT + 1)
+        require(
+            len(ciphertext) <= MAX_CIPHERTEXT
+            and hashlib.sha256(ciphertext).hexdigest() == digest
+        )
+        return delete_match(result)
+    return None
+
+
 def provision(binding, env):
     stage = "AWS account validation"
     upload = "not attempted"
@@ -181,33 +220,27 @@ def provision(binding, env):
                     flush=True,
                 )
                 timeout = min(12, remaining(binding))
-                upload = "unknown"
-                put = aws(
-                    "s3api",
-                    "put-object",
-                    *objects,
-                    "--if-none-match",
-                    "*",
-                    "--body",
-                    str(path),
-                    timeout=timeout,
-                )
-                version = put.get("VersionId")
-                if version not in (None, "null"):
-                    require(
-                        isinstance(version, str)
-                        and re.fullmatch(r"[!-~]{1,1024}", version)
+                metadata = {"axon-r2-owner": secrets.token_hex(32)}
+                upload = "upload unresolved"
+                try:
+                    put = aws(
+                        "s3api",
+                        "put-object",
+                        *objects,
+                        "--if-none-match",
+                        "*",
+                        "--metadata",
+                        encode(metadata).decode("ascii"),
+                        "--body",
+                        str(path),
+                        timeout=timeout,
                     )
-                    match = [f"--version-id={version}"]
-                else:
-                    # Match the acknowledged bytes even if another writer replaces this key.
-                    etag = put["ETag"]
-                    require(
-                        isinstance(etag, str) and re.fullmatch(r'"[a-f0-9]{32}"', etag)
+                    match = delete_match(put)
+                except (Exception, KeyboardInterrupt):
+                    match = reconcile_upload(
+                        objects, metadata, digest, directory / "readback.cms"
                     )
-                    match = ["--if-match", etag]
-                    if version == "null":
-                        match += ["--version-id=null"]
+                    raise
                 upload = "confirmed"
             stage = "guest publication"
             publication = "unknown"

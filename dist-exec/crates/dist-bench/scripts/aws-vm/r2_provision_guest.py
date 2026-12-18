@@ -1,6 +1,7 @@
 """Fixed SSM recipient and publisher for the guarded R2 loader."""
 
 import base64
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -20,6 +21,7 @@ MOUNTS = Path("/proc/self/mountinfo")
 UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 REGION = "us-east-2"
 MAX_CIPHERTEXT = 16384
+RENAME_NOREPLACE = 1
 AWS_ENV = {
     "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS": "true",
     "AWS_MAX_ATTEMPTS": "1",
@@ -184,6 +186,14 @@ def prepare(binding, state):
         raise
 
 
+def rename_noreplace(source_dir, target_dir):
+    renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    name = b"credentials.json"
+    if renameat2(source_dir, name, target_dir, name, RENAME_NOREPLACE) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
 def publish(binding, state, loader, digest):
     require(re.fullmatch(r"[0-9a-f]{64}", digest))
     fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -246,9 +256,12 @@ def publish(binding, state, loader, digest):
                 handle.write(body)
             key.unlink()
             require(loader_path(binding) == loader)
-            target = loader / "credentials.json"
-            require(not os.path.lexists(target))
-            os.rename(staged, target)
+            target_fd = os.open(loader, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                require(private_directory(os.fstat(target_fd)))
+                rename_noreplace(fd, target_fd)
+            finally:
+                os.close(target_fd)
         finally:
             for path in (key, ciphertext, staged):
                 path.unlink(missing_ok=True)

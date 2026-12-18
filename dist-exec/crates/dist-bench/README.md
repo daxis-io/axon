@@ -309,8 +309,10 @@ successful SSM invocation. OpenSSL CMS AuthEnvelopedData uses AES-256-GCM with
 RSA-OAEP/SHA-256. S3 carries the ciphertext under a create-only run-specific key.
 The second exact-instance SSM operation pins the ciphertext SHA-256 and checks
 the decrypted binding and expiry. It stages the loader file on private tmpfs
-and atomically renames it into the loader directory. A guest timer expires the
-provisioner's private staging directory even if the operator loses contact.
+and uses Linux `renameat2(RENAME_NOREPLACE)` to publish it as a one-link file.
+Publication fails if that operation is unavailable or the destination already
+exists. A guest timer expires the private staging directory even if the
+operator loses contact.
 
 Live qualification is pending for the selected guest's root SSM execution,
 Python, OpenSSL 3, AWS CLI and instance-profile S3 access, systemd timer, and
@@ -320,10 +322,12 @@ live run. S3 requires existing
 `s3:GetObject` and `s3:DeleteObject` for ETag-matched deletion, or
 `s3:DeleteObjectVersion` for an acknowledged version ID. If the current
 authority cannot perform the applicable cleanup, that live gate is blocked.
-The companion reports unknown outcomes with the exact ciphertext key. Use
-existing authorized S3 evidence to establish ownership before reconciling an
-unknown upload or delete. The launcher receipt independently confirms loader
-readiness and benchmark outcome.
+After an ambiguous upload, the companion performs bounded reads of the exact
+attempt key. It requires matching attempt metadata and ciphertext SHA-256
+before deleting by the ETag or version from that same read. An absent read
+cannot rule out a late upload. The companion reports unresolved uploads and
+unconfirmed deletes with the exact key for follow-up. The launcher receipt
+independently confirms loader readiness and benchmark outcome.
 
 ### Remaining gates
 
