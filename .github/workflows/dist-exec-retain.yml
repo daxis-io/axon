@@ -384,13 +384,14 @@ jobs:
             assert.ok(Object.hasOwn(metafile.inputs, 'src/synthetic.js'));
           }
           const [output] = Object.values(metafile.outputs);
-          const exports = ['CoordinatorContainer', 'Execution', 'NativeExecutor', 'StopStatus', 'default'];
+          const expectedExports = ['CoordinatorContainer', 'Execution', 'NativeExecutor', 'StopStatus', 'default'];
           if (entry === 'src/index.private.js') {
-            assert.ok(Object.hasOwn(metafile.inputs, 'src/private.js'));
-            assert.ok(Object.hasOwn(metafile.inputs, 'src/private-core.js'));
-            exports.push('LeafOutbound', 'NativeOutbound');
+            for (const input of ['src/private.js', 'src/private-core.js']) {
+              assert.ok(Object.hasOwn(metafile.inputs, input), `${entry} is missing ${input}`);
+            }
+            expectedExports.push('LeafOutbound', 'NativeOutbound');
           }
-          assert.deepEqual(output.exports.sort(), exports.sort());
+          assert.deepEqual(output.exports.sort(), expectedExports.sort(), `${entry} exports`);
           JS
             node --input-type=module --check < "$out/src/$entry.js"
           done
@@ -474,15 +475,23 @@ jobs:
           (scan_dir / "wrangler.private.retained.json").write_text(json.dumps(scan, indent=2) + "\n")
           PY
           wrangler="$PWD/$scan/node_modules/.bin/wrangler"
+          python3 --version >> "$out/worker-tools.txt"
           "$wrangler" --version >> "$out/worker-tools.txt"
           sha256sum "$scan/node_modules/wrangler/wrangler-dist/cli.js" >> "$out/worker-tools.sha256"
+          stage=$(mktemp -d "$RUNNER_TEMP/private-scan-dry-run.XXXXXX")
+          cp -R "$out/scan-leaf/"{build,wrangler.private.retained.json} "$stage/"
           (
-            cd "$out/scan-leaf"
+            cd "$stage"
             "$wrangler" deploy --config wrangler.private.retained.json --dry-run \
-              --outdir "$RUNNER_TEMP/private-scan-dry-run"
-            cmp build/index.js "$RUNNER_TEMP/private-scan-dry-run/index.js"
-            cmp build/index_bg.wasm "$RUNNER_TEMP/private-scan-dry-run/index_bg.wasm"
+              --outdir "$stage/out"
+            cmp "$out/scan-leaf/build/index.js" "$stage/out/index.js"
+            cmp "$out/scan-leaf/build/index_bg.wasm" "$stage/out/index_bg.wasm"
           ) > "$out/private-scan-validation.txt"
+          residue=$(find "$out" -name .wrangler -print)
+          if [[ -n "$residue" ]]; then
+            printf '::error::Wrangler residue in payload: %s\n' "$residue"
+            exit 1
+          fi
           printf 'retained_scan_js_and_wasm=byte_identical\n' >> "$out/private-scan-validation.txt"
       - *seal
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -114,6 +114,7 @@ if git cat-file -e "$SHA:dist-exec/crates/front-door/worker/src/index.private.js
   test -s "$workers/scan-leaf/wrangler.private.retained.json"
   test -s "$workers/private-bootstrap/stub.mjs"
   test -s "$workers/private-bootstrap/wrangler.json"
+  test -z "$(find "$workers" -name .wrangler -print)"
   cmp dist-exec/crates/scan-leaf-worker/package-lock.json "$workers/scan-leaf/package-lock.json"
   grep -Fx 'retained_scan_js_and_wasm=byte_identical' "$workers/private-scan-validation.txt"
   grep -Fx "source_tree=$(git rev-parse 'HEAD^{tree}')" "$workers/build.txt"
@@ -175,37 +176,53 @@ the bridge's remote `DOOR` binding on loopback. The archive uses the same
 The source scan TOML includes a custom build. Use the derived
 `scan-leaf/wrangler.private.retained.json` for the retained scan Worker. It
 preserves the private bindings, removes the custom build and opts out of
-Wrangler bundling. The retention run compares the locked Wrangler dry-run
-output to the original scan JS and WASM byte for byte. The front-door bundle
-can also be staged directly with `--no-bundle`. See
+Wrangler bundling. The retention run stages a scratch copy for the locked
+Wrangler dry-run, compares its output to the original scan JS and WASM byte
+for byte, and checks the payload for `.wrangler` before sealing. The front-door
+bundle can also be staged directly with `--no-bundle`. See
 [Wrangler bundling](https://developers.cloudflare.com/workers/wrangler/bundling/).
 
-From the download procedure above, keep `workers` set to the verified
-payload's absolute path. These commands use the archived npm lock and write
-only to a scratch directory. The dry-runs use the templates as archived.
+The Worker job selects Node 22 and uses Ubuntu 24.04's `python3` for TOML
+validation and config generation. The private Worker receipt records the
+actual Node, npm, Python and Wrangler versions in `worker-tools.txt`.
+Use Node 22 for the local dry-runs and the same `npm ci` flags as CI against
+the archived manifest and lockfile. The local dry-runs use the already
+generated config and require no Python.
+
+In a fresh Bash shell, set `workers` to the absolute path of the verified
+Worker payload from the download procedure. Run Wrangler from scratch copies
+so its project metadata and output stay separate from the verified files.
 
 ```bash
+set -euo pipefail
+workers='/absolute/path/to/axon-dist-exec-hosted-workers-SHA-attempt-N/payload'
+test "$(node -p 'process.versions.node.split(".")[0]')" = 22
 scratch=$(mktemp -d)
 cp "$workers/scan-leaf/"{package.json,package-lock.json} "$scratch/"
-npm ci --prefix "$scratch" --ignore-scripts --no-audit --no-fund
+cp -R "$workers/"{front-door,scan-leaf,private-bootstrap} "$scratch/"
+(
+  cd "$scratch"
+  npm ci --ignore-scripts --no-audit --no-fund
+)
 wrangler="$scratch/node_modules/.bin/wrangler"
 export WRANGLER_SEND_METRICS=false
 (
-  cd "$workers/front-door"
+  cd "$scratch/front-door"
   "$wrangler" deploy --config wrangler.private.toml --no-bundle --dry-run --outdir "$scratch/door"
-  cmp src/index.private.js "$scratch/door/index.private.js"
+  cmp "$workers/front-door/src/index.private.js" "$scratch/door/index.private.js"
   "$wrangler" deploy --config tools/private-bridge/wrangler.toml --dry-run --outdir "$scratch/bridge"
 )
 (
-  cd "$workers/scan-leaf"
+  cd "$scratch/scan-leaf"
   "$wrangler" deploy --config wrangler.private.retained.json --dry-run --outdir "$scratch/scan"
-  cmp build/index.js "$scratch/scan/index.js"
-  cmp build/index_bg.wasm "$scratch/scan/index_bg.wasm"
+  cmp "$workers/scan-leaf/build/index.js" "$scratch/scan/index.js"
+  cmp "$workers/scan-leaf/build/index_bg.wasm" "$scratch/scan/index_bg.wasm"
 )
 (
-  cd "$workers/private-bootstrap"
+  cd "$scratch/private-bootstrap"
   "$wrangler" deploy --config wrangler.json --dry-run --outdir "$scratch/bootstrap"
 )
+test -z "$(find "$workers" -name .wrangler -print)"
 ```
 
 The separate `private-bootstrap/` stub is for Plan A in the
