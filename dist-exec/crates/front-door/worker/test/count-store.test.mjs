@@ -39,10 +39,11 @@ function fakeBucket() {
       return view(k, o);
     },
     delete: async (k) => { calls.push(["delete", k]); objects.delete(k); },
-    list: async ({ prefix, limit }) => {
+    list: async ({ prefix, limit, cursor }) => {
       calls.push(["list", prefix]);
       const all = [...objects].filter(([k]) => k.startsWith(prefix)).map(([k, o]) => view(k, o));
-      return { objects: all.slice(0, limit), truncated: all.length > limit };
+      const start = Number(cursor ?? 0);
+      return { objects: all.slice(start, start + limit), truncated: all.length > start + limit, cursor: String(start + limit) };
     },
   };
 }
@@ -55,7 +56,7 @@ const calls = (s) => s.control.calls.length + s.output.calls.length;
 
 test("off by default: placeholder or missing config rejects with zero R2 calls", async () => {
   for (const extra of [{ COUNT_STORE_ENABLED: "<SET_TO_1_IN_STAGING>" }, { COUNT_STORE_ENABLED: undefined },
-    { COUNT_STORE_ROOT: "<AUTHORIZED_ROOT>/" }, { COUNT_STORE_ROOT: "../" }, { COUNT_STORE_EXECUTION_ID: "<EXECUTION_ID>" },
+    { COUNT_STORE_ROOT: "<AUTHORIZED_ROOT>/" }, { COUNT_STORE_ROOT: "../" }, { COUNT_STORE_ROOT: "bench/_ops/" }, { COUNT_STORE_ROOT: "_control/x/" }, { COUNT_STORE_EXECUTION_ID: "<EXECUTION_ID>" },
     { COUNT_STORE_EXECUTION_ID: "_ops" }, { COUNT_STORE_OWNER_SHA256: "<OWNER_SHA256>" }, { COUNT_STORE_OWNER_SHA256: "AB".repeat(32) }]) {
     const s = stores(extra);
     assert.equal((await s.coordinator.get({ key: "_ops/stop.json" })).status, "rejected");
@@ -72,6 +73,15 @@ test("rejections make zero R2 calls: traversal, escapes, scope, role, options, b
     ["coordinator", "get", { key: `${EXEC}/../other/x` }, "out_of_scope"],
     ["coordinator", "get", { key: `${EXEC}/%2e%2e/x` }, "out_of_scope"],
     ["coordinator", "get", { key: `${EXEC}//x` }, "out_of_scope"],
+    // reserved segments inside free-form tails alias another root's claim/STOP
+    ["coordinator", "get", { key: `${EXEC}/_ops/count-read-v1/other` }, "out_of_scope"],
+    ["coordinator", "create", { key: `${EXEC}/_ops/count-read-v1/other`, body: "x" }, "out_of_scope"],
+    ["executor", "create", { key: `${EXEC}/_ops/count-read-v1/other`, body: "x" }, "out_of_scope"],
+    ["executor", "head", { key: `${EXEC}/a/_control/x` }, "out_of_scope"],
+    ["coordinator", "get", { key: `_control/${EXEC}/_ops/stop.json` }, "out_of_scope"],
+    ["coordinator", "create", { key: `_control/${EXEC}/x/_control/y`, body: "x" }, "out_of_scope"],
+    ["coordinator", "list", { prefix: `${EXEC}/_ops/` }, "out_of_scope"],
+    ["coordinator", "list", { prefix: `_control/${EXEC}/_ops/` }, "out_of_scope"],
     ["coordinator", "get", { key: `/${EXEC}/x` }, "out_of_scope"],
     ["coordinator", "get", { key: `${EXEC}/a\\b` }, "out_of_scope"],
     ["coordinator", "get", { key: `${EXEC}/a\u0000b` }, "out_of_scope"],
@@ -179,6 +189,28 @@ test("admission reservation: create-only, immutable same-ID repeats, physical CO
   stopped.control.objects.set("bench/_ops/stop.json", { bytes: enc("{}"), meta: {}, etag: "e".repeat(32) });
   assert.equal((await stopped.coordinator.create({ key: ADMIT, body: "x" })).status, "stopped");
   assert.equal(stopped.control.calls.filter(([c]) => c === "put").length, 0);
+});
+
+test("list never exposes reserved, aliased or other-area keys and still pages legitimate results", async () => {
+  const s = stores();
+  const put = (bucket, key) => bucket.objects.set(`bench/${key}`, { bytes: enc("x"), meta: {}, etag: "a".repeat(32) });
+  put(s.output, `${EXEC}/_ops/count-read-v1/other`); put(s.output, `${EXEC}/a/_control/x`);
+  put(s.output, `${EXEC}/sub/_ops/y`); put(s.control, `_control/${EXEC}/_ops/stop.json`);
+  for (let i = 0; i < 5; i++) put(s.output, `${EXEC}/part-${i}`);
+  for (let i = 0; i < 3; i++) put(s.control, `_control/${EXEC}/c-${i}`);
+  const all = (await s.executor.list({ prefix: `${EXEC}/` })).objects.map((o) => o.key);
+  assert.deepEqual(all, [0, 1, 2, 3, 4].map((i) => `${EXEC}/part-${i}`));
+  const two = await s.coordinator.list({ prefix: `${EXEC}/`, limit: 2 });
+  assert.deepEqual([two.objects.length, two.truncated], [2, true]);
+  assert.equal((await s.coordinator.list({ prefix: `${EXEC}/`, limit: 5 })).truncated, false);
+  assert.deepEqual((await s.executor.list({ prefix: `_control/${EXEC}/` })).objects.map((o) => o.key), [0, 1, 2].map((i) => `_control/${EXEC}/c-${i}`));
+  // Hidden keys filling whole pages do not hide the legitimate ones, and over-read stays bounded.
+  const many = stores();
+  for (let i = 0; i < 150; i++) put(many.output, `${EXEC}/_ops/z-${String(i).padStart(3, "0")}`);
+  for (let i = 0; i < 3; i++) put(many.output, `${EXEC}/part-${i}`);
+  const pages = await many.executor.list({ prefix: `${EXEC}/` });
+  assert.deepEqual(pages.objects.map((o) => o.key), [0, 1, 2].map((i) => `${EXEC}/part-${i}`));
+  assert.ok(many.output.calls.length <= 4);
 });
 
 test("create-only, same-ID duplicate vs conflict, CAS stale, strong etag, bounded get/list", async () => {
@@ -383,6 +415,29 @@ test("pinned workerd: STOP, scope and role rejections reach no bucket, claims su
   t.after(() => mf.dispose());
   const claim = `${ROOT}_ops/count-read-v1/${EXEC}`;
   await output.put(claim, "leaf-claim");
+  // Another root's claim aliased below this one (root bench/q-1/, execution "other"), plus a nested control key.
+  const alias = `${ROOT}${EXEC}/_ops/count-read-v1/other`;
+  await output.put(alias, "other-root-claim");
+  await control.put(`${ROOT}_control/${EXEC}/_ops/stop.json`, "nested-stop");
+  const snapshot = async () => JSON.stringify([(await output.list()).objects.map((o) => [o.key, o.etag]), (await control.list()).objects.map((o) => [o.key, o.etag])]);
+  const before = await snapshot();
+  for (const [role, op, args] of [
+    ["coordinator", "create", { key: `${EXEC}/_ops/count-read-v1/other`, body: "forged" }],
+    ["executor", "create", { key: `${EXEC}/_ops/count-read-v1/other`, body: "forged" }],
+    ["coordinator", "get", { key: `${EXEC}/_ops/count-read-v1/other` }],
+    ["executor", "head", { key: `${EXEC}/_ops/count-read-v1/other` }],
+    ["coordinator", "get", { key: `_control/${EXEC}/_ops/stop.json` }],
+    ["coordinator", "list", { prefix: `${EXEC}/_ops/count-read-v1/` }],
+  ]) assert.equal((await call(role, op, args)).status, "rejected", `${role}.${op}`);
+  assert.equal(await snapshot(), before);
+  await output.put(`${ROOT}${EXEC}/part-0`, "legit");
+  const listed = await call("coordinator", "list", { prefix: `${EXEC}/` });
+  assert.deepEqual(listed.objects.map((o) => o.key), [`${EXEC}/part-0`]);
+  assert.ok(!JSON.stringify(listed).includes("count-read-v1"));
+  assert.deepEqual((await call("executor", "list", { prefix: `_control/${EXEC}/` })).objects, []);
+  await output.delete(`${ROOT}${EXEC}/part-0`);
+  await control.delete(`${ROOT}_control/${EXEC}/_ops/stop.json`);
+  await output.delete(alias);
   const claimEtag = (await output.head(claim)).etag;
 
   const rejected = [

@@ -46,6 +46,7 @@ import { validExecutionId } from "./lib.js";
 
 export const MAX_BODY_BYTES = 256 * 1024;
 export const MAX_LIST = 100;
+const MAX_LIST_PAGES = 4;
 const MAX_KEY_BYTES = 512;
 const MAX_FULL_KEY_BYTES = 1024;
 const HEX_ETAG = /^[0-9a-f]{32}$/;
@@ -86,12 +87,14 @@ function configure(env, role) {
   if (env?.COUNT_STORE_ENABLED !== "1") return { off: "count_store_disabled" };
   const root = env.COUNT_STORE_ROOT;
   const execution = env.COUNT_STORE_EXECUTION_ID;
-  if (typeof root !== "string" || !ROOT.test(root) || root.split("/").some((s) => s === "." || s === "..")) return { off: "count_store_root_invalid" };
+  if (typeof root !== "string" || !ROOT.test(root) || root.split("/").some((s) => s === "." || s === ".." || reserved(s))) return { off: "count_store_root_invalid" };
   if (!validExecutionId(execution)) return { off: "count_store_execution_invalid" };
   for (const name of ["CONTROL", "OUTPUT"]) if (typeof env[name]?.head !== "function") return { off: "count_store_binding_missing" };
   if (!/^[0-9a-f]{64}$/.test(env.COUNT_STORE_OWNER_SHA256 ?? "")) return { off: "count_store_owner_invalid" };
   return { root, execution, owner: env.COUNT_STORE_OWNER_SHA256 };
 }
+
+const reserved = (segment) => segment === "_ops" || segment === "_control";
 
 // A relative key -> { area, rel }, or null. Only unescaped plain segments: no empty, "." or ".."
 // segment, no "%", backslash, NUL/control, leading slash or scheme, so there is nothing to decode.
@@ -104,8 +107,10 @@ function classify(key, execution, owner) {
   if (s[0] === "_ops" && s[1] === "running" && s.length === 3) return s[2] === execution ? { area: "running" } : null;
   if (s[0] === "_ops" && s[1] === "count-admission-v1" && s.length === 4) return s[2] === owner && s[3] === execution ? { area: "reservation" } : null;
   if (s[0] === "_ops" && s[1] === "count-read-v1" && s.length === 3) return s[2] === execution ? { area: "claim" } : null;
-  if (s[0] === "_control" && s[1] === execution && s.length >= 3) return { area: "control" };
-  if (s[0] === execution && s.length >= 2) return { area: "exchange" };
+  // Free-form tails may never hold a reserved segment: SplitStore would route such a physical key
+  // to CONTROL (or it would alias another root's claim/STOP below a nested root).
+  if (s[0] === "_control" && s[1] === execution && s.length >= 3) return s.slice(2).some(reserved) ? null : { area: "control" };
+  if (s[0] === execution && s.length >= 2) return s.slice(1).some(reserved) ? null : { area: "exchange" };
   return null;
 }
 
@@ -170,12 +175,28 @@ export function makeCountStore(env, role) {
         return out;
       }
       if (op === "list") {
-        const page = await bucket.list({ prefix: full, limit: args.limit ?? MAX_LIST });
+        // Every listed key is re-classified like a point operation: only keys this role may list
+        // in the same area as the prefix are exposed (a reserved or aliased key never is). Hidden
+        // keys can fill a page, so follow the cursor internally, at most MAX_LIST_PAGES pages.
+        const want = args.limit ?? MAX_LIST;
         const cut = cfg.root.length;
-        return {
-          status: "ok", truncated: page.truncated === true,
-          objects: page.objects.map((o) => ({ key: o.key.slice(cut), etag: etagOf(o), size: o.size })),
-        };
+        const objects = [];
+        let cursor;
+        let truncated = false;
+        for (let pages = 0; pages < MAX_LIST_PAGES && !truncated; pages++) {
+          const page = await bucket.list({ prefix: full, limit: MAX_LIST, cursor });
+          for (const o of page.objects) {
+            const rel = o.key.slice(cut);
+            const t = o.key.startsWith(cfg.root) ? classify(rel, cfg.execution, cfg.owner) : null;
+            if (t?.area !== target.area || o.key.length > MAX_FULL_KEY_BYTES) continue;
+            if (objects.length === want) { truncated = true; break; }
+            objects.push({ key: rel, etag: etagOf(o), size: o.size });
+          }
+          if (page.truncated !== true) break;
+          if (pages === MAX_LIST_PAGES - 1) truncated = true;
+          cursor = page.cursor;
+        }
+        return { status: "ok", truncated, objects };
       }
       if (op === "remove") {
         if (target.area !== "running") return reject("role_denied");
