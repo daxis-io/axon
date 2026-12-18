@@ -3,16 +3,20 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use arrow_array::Decimal128Array;
+use arrow_ipc::reader::StreamReader;
+use arrow_schema::{DataType, Field, Schema};
+use parquet::arrow::add_encoded_arrow_schema_to_metadata;
 use parquet::basic::Compression;
-use parquet::data_type::Int64Type;
+use parquet::data_type::{FixedLenByteArrayType, Int32Type, Int64Type};
 use parquet::file::metadata::ParquetMetaDataReader;
-use parquet::file::properties::WriterProperties;
+use parquet::file::properties::{EnabledStatistics, WriterProperties};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::parser::parse_message_type;
 use query_contract::{
     BrowserHttpFileDescriptor, BrowserHttpParquetDatasetDescriptor, BrowserHttpSnapshotDescriptor,
-    CapabilityReport, ExecutionTarget, PartitionColumnType, QueryErrorCode, QueryExecutionOptions,
-    QueryRequest, QueryRuntimeLimits,
+    CapabilityReport, ExecutionTarget, PageIndexMode, PageIndexPlan, PartitionColumnType,
+    QueryErrorCode, QueryExecutionOptions, QueryRequest, QueryRuntimeLimits,
 };
 use wasm_datafusion_session::{
     BrowserDataFusionIpcCursorItem, BrowserDataFusionSession, IpcStreamLimits, QueryTerminalStatus,
@@ -164,6 +168,224 @@ fn session_queries_standard_parquet_dataset_over_loopback_range_reads() {
             "standard Parquet scans should use browser range I/O"
         );
     });
+}
+
+#[test]
+fn session_returns_exact_decimal_ipc_for_all_supported_parquet_encodings() {
+    let _guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
+    runtime().block_on(async {
+        let (_server, mut session) = open_decimal_dataset(false).await;
+        let result = session
+            .sql(
+                "amounts",
+                &QueryRequest::new(
+                    DECIMAL_DATASET_URI,
+                    r#"SELECT d32, d64, "Fixed" FROM amounts ORDER BY d32 NULLS LAST"#,
+                    ExecutionTarget::BrowserWasm,
+                ),
+            )
+            .await
+            .unwrap();
+        let mut ipc =
+            StreamReader::try_new(result.runtime_result.ipc_bytes.as_ref(), None).unwrap();
+        let batch = ipc.next().unwrap().unwrap();
+        assert!(ipc.next().is_none());
+        for (index, (precision, scale, magnitude)) in [
+            (9, 2, 999_999_999),
+            (18, 4, 999_999_999_999_999_999),
+            (4, 2, 9_999),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let field = batch.schema().field(index).clone();
+            assert_eq!(field.data_type(), &DataType::Decimal128(precision, scale));
+            assert!(field.is_nullable());
+            let values = batch
+                .column(index)
+                .as_any()
+                .downcast_ref::<Decimal128Array>()
+                .unwrap();
+            assert_eq!(
+                values.iter().collect::<Vec<_>>(),
+                [Some(-magnitude), Some(magnitude), None, None]
+            );
+        }
+    });
+}
+
+#[test]
+fn session_rejects_out_of_precision_decimals_in_normal_and_indexed_scans() {
+    let _guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
+    runtime().block_on(async {
+        let (_server, mut session) = open_decimal_dataset(true).await;
+        for mode in [PageIndexMode::Skip, PageIndexMode::Predicate] {
+            session.set_page_index_mode(mode, None).unwrap();
+            for (column, precision, scale) in [("d32", 9, 2), ("d64", 18, 4), ("Fixed", 4, 2)] {
+                let sql = format!(r#"SELECT SUM("{column}") FROM amounts WHERE id < 2"#);
+                let error = session
+                    .sql("amounts", &QueryRequest::new(DECIMAL_DATASET_URI, sql, ExecutionTarget::BrowserWasm))
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.code, QueryErrorCode::ExecutionFailed);
+                assert!(error.message.contains(&format!(
+                    "Parquet file 'part-000.parquet' field '{column}' has a value outside DECIMAL({precision},{scale})"
+                )), "{mode:?}: {}", error.message);
+            }
+        }
+
+        let result = session
+            .sql("amounts", &QueryRequest::new(
+                DECIMAL_DATASET_URI,
+                r#"SELECT d32, d64, "Fixed" FROM amounts WHERE id >= 2 ORDER BY id"#,
+                ExecutionTarget::BrowserWasm,
+            ))
+            .await
+            .unwrap();
+        let decision = result.response.metrics.page_index_decision.unwrap();
+        assert_eq!(decision.chosen_plan, PageIndexPlan::Predicate);
+        assert!(decision.pages_skipped > 0);
+        let mut ipc = StreamReader::try_new(result.runtime_result.ipc_bytes.as_ref(), None).unwrap();
+        let batch = ipc.next().unwrap().unwrap();
+        assert!(ipc.next().is_none());
+        for (column, value) in batch.columns().iter().zip([-999_999_999, -999_999_999_999_999_999, -9_999]) {
+            let values = column.as_any().downcast_ref::<Decimal128Array>().unwrap();
+            assert_eq!(values.iter().collect::<Vec<_>>(), [Some(value), None]);
+        }
+    });
+}
+
+const DECIMAL_DATASET_URI: &str = "https://example.invalid/datasets/amounts";
+
+#[test]
+fn session_decimal_predicate_agrees_with_and_without_page_index_pruning() {
+    let _guard = PARQUET_DATASET_TEST_LOCK.lock().unwrap();
+    runtime().block_on(async {
+        let (_server, mut session) = open_decimal_dataset(false).await;
+        for mode in [PageIndexMode::Skip, PageIndexMode::Predicate] {
+            session.set_page_index_mode(mode, None).unwrap();
+            for (id_filter, expected) in [
+                ("", &[Some(999_999_999), Some(-999_999_999)][..]),
+                (" AND id >= 2", &[Some(-999_999_999)][..]),
+            ] {
+                // -9999999.99 matches this bound, while its unscaled -999999999 does not.
+                let sql =
+                    format!("SELECT d32 FROM amounts WHERE d32 > -10000000{id_filter} ORDER BY id");
+                let result = session
+                    .sql(
+                        "amounts",
+                        &QueryRequest::new(DECIMAL_DATASET_URI, sql, ExecutionTarget::BrowserWasm),
+                    )
+                    .await
+                    .unwrap();
+                let decision = result.response.metrics.page_index_decision.unwrap();
+                if mode == PageIndexMode::Predicate && !id_filter.is_empty() {
+                    assert_eq!(decision.chosen_plan, PageIndexPlan::Predicate);
+                    assert!(decision.pages_skipped > 0);
+                } else {
+                    assert_eq!(decision.chosen_plan, PageIndexPlan::Skip);
+                }
+                let ipc =
+                    StreamReader::try_new(result.runtime_result.ipc_bytes.as_ref(), None).unwrap();
+                let values = ipc
+                    .flat_map(|batch| {
+                        let batch = batch.unwrap();
+                        let values = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Decimal128Array>()
+                            .unwrap();
+                        values.iter().collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(values, expected, "{mode:?} {id_filter}");
+            }
+        }
+    });
+}
+
+async fn open_decimal_dataset(
+    invalid_values: bool,
+) -> (RequestCapturingServer, BrowserDataFusionSession) {
+    let object = parquet_bytes_with_decimal_columns(invalid_values);
+    let size_bytes = object.len() as u64;
+    let etag = "\"decimal-fixture\"";
+    let server = RequestCapturingServer::new_with_etag(object, Some(etag.to_string()));
+    let dataset = single_identity_dataset(DECIMAL_DATASET_URI, server.url(), size_bytes, etag);
+    let mut session = BrowserDataFusionSession::new(browser_safe_http_config(), u64::MAX).unwrap();
+    session
+        .open_parquet_dataset("amounts", dataset)
+        .await
+        .unwrap();
+    (server, session)
+}
+
+fn parquet_bytes_with_decimal_columns(invalid_values: bool) -> Vec<u8> {
+    let schema = parse_message_type(
+        "message schema {
+            REQUIRED INT64 id;
+            OPTIONAL INT32 d32 (DECIMAL(9,2));
+            OPTIONAL INT64 d64 (DECIMAL(18,4));
+            OPTIONAL FIXED_LEN_BYTE_ARRAY(2) Fixed (DECIMAL(4,2));
+        }",
+    )
+    .unwrap();
+    let mut properties = WriterProperties::builder()
+        .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(2)
+        .set_write_batch_size(2)
+        .set_dictionary_enabled(false)
+        .build();
+    add_encoded_arrow_schema_to_metadata(
+        &Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("d32", DataType::Decimal32(9, 3), true),
+            Field::new("d64", DataType::Decimal64(18, 4), true),
+            Field::new("Fixed", DataType::Decimal128(4, 2), true),
+        ]),
+        &mut properties,
+    );
+    let mut output = Vec::new();
+    let mut writer =
+        SerializedFileWriter::new(&mut output, Arc::new(schema), Arc::new(properties)).unwrap();
+    let mut group = writer.next_row_group().unwrap();
+    let levels = Some([1, 0, 1, 0].as_slice());
+    let (d32, d64, fixed): (i32, i64, i16) = if invalid_values {
+        (1_000_000_000, -1_000_000_000_000_000_000, -10_000)
+    } else {
+        (999_999_999, 999_999_999_999_999_999, 9_999)
+    };
+    let mut column = group.next_column().unwrap().unwrap();
+    column
+        .typed::<Int64Type>()
+        .write_batch(&[0, 1, 2, 3], None, None)
+        .unwrap();
+    column.close().unwrap();
+    let mut column = group.next_column().unwrap().unwrap();
+    column
+        .typed::<Int32Type>()
+        .write_batch(&[d32, -999_999_999], levels, None)
+        .unwrap();
+    column.close().unwrap();
+    let mut column = group.next_column().unwrap().unwrap();
+    column
+        .typed::<Int64Type>()
+        .write_batch(&[d64, -999_999_999_999_999_999], levels, None)
+        .unwrap();
+    column.close().unwrap();
+    let mut column = group.next_column().unwrap().unwrap();
+    column
+        .typed::<FixedLenByteArrayType>()
+        .write_batch(
+            &[fixed, -9_999].map(|value| value.to_be_bytes().to_vec().into()),
+            levels,
+            None,
+        )
+        .unwrap();
+    column.close().unwrap();
+    group.close().unwrap();
+    writer.close().unwrap();
+    output
 }
 
 #[test]
