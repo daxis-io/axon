@@ -40,17 +40,30 @@ function configured(env) {
 
 // Call from the opted-in receiver's Durable Object, before its first start.
 export async function startCountContainer(ctx, env, receiverEnv) {
-  const container = ctx.container;
-  const handler = ctx.exports?.CountEgress;
-  const image = container?.images?.base;
-  if (!configured(env) || !handler || !image || container.running !== false ||
-      typeof container.interceptOutboundHttp !== "function" || typeof container.start !== "function") {
+  if (typeof ctx?.blockConcurrencyWhile !== "function") {
     throw new Error("COUNT Container egress is unavailable");
   }
-  await container.interceptOutboundHttp(HOST, handler);
-  container.start({
-    image, enableInternet: false, env: { ...receiverEnv, COUNT_STAGING_ENABLED: "1" },
+  const started = await ctx.blockConcurrencyWhile(async () => {
+    try {
+      const container = ctx.container;
+      const handler = ctx.exports?.CountEgress;
+      const image = container?.images?.base;
+      const canStart = () => configured(env) && container?.running === false &&
+        typeof container.interceptOutboundHttp === "function" && typeof container.start === "function";
+      if (typeof handler?.fetch !== "function" || !image || !canStart()) return false;
+
+      await container.interceptOutboundHttp(HOST, handler);
+      if (!canStart()) return false;
+      container.start({
+        image, enableInternet: false, env: { ...receiverEnv, COUNT_STAGING_ENABLED: "1" },
+      });
+      return true;
+    } catch {
+      // Report startup failure outside the DO gate so a rejected intercept cannot reset the object.
+      return false;
+    }
   });
+  if (!started) throw new Error("COUNT Container egress is unavailable");
 }
 
 export class CountEgress extends WorkerEntrypoint {

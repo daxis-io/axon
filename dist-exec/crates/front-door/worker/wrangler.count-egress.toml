@@ -1,4 +1,5 @@
-# Private staging template. The receiver's Durable Object supplies the Container.
+# Standalone local binding template. The owning DO's Worker must export CountEgress
+# and declare COUNT_DISPATCH and COUNT_STAGING_ENABLED in its own environment.
 name = "axon-private-count-egress"
 main = "src/count-egress.js"
 compatibility_date = "2026-11-01"

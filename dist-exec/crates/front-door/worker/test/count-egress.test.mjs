@@ -27,7 +27,7 @@ async function fixture(t) {
   const source = await readFile(new URL("../src/count-egress.js", import.meta.url), "utf8");
   const calls = [];
   const accepted = [];
-  const common = { compatibilityDate: "2026-11-27", modules: true };
+  const common = { compatibilityDate: "2026-11-01", modules: true };
   const binding = { COUNT_DISPATCH: { name: "authority", entrypoint: "CountDispatch" } };
   const enabled = { COUNT_STAGING_ENABLED: "1" };
   const mf = new Miniflare(convertV4MiniflareOptions({
@@ -50,28 +50,58 @@ async function fixture(t) {
       { ...common, name: "unbound", script: source, bindings: enabled },
       {
         ...common, name: "launcher", serviceBindings: binding, bindings: enabled,
+        durableObjects: { START_STATE: { className: "StartState", useSQLite: true } },
         script: source + `
+          import { DurableObject } from "cloudflare:workers";
+
           export class StartProbe extends WorkerEntrypoint {
             async fetch(req) {
               const scenario = new URL(req.url).pathname.slice(1);
+              return this.env.START_STATE.getByName(scenario).run(scenario);
+            }
+          }
+
+          export class StartState extends DurableObject {
+            async run(scenario) {
               const calls = [];
-              const ctx = { container: { images: { base: "test-image" }, running: scenario === "running",
-                start(options) { calls.push(["start", options]); },
-              }, exports: { CountEgress: "named-egress" } };
+              const config = {
+                COUNT_STAGING_ENABLED: scenario === "off" ? "0" : this.env.COUNT_STAGING_ENABLED,
+                COUNT_DISPATCH: scenario === "unbound" ? undefined : this.env.COUNT_DISPATCH,
+              };
+              const handler = this.ctx.exports.CountEgress;
+              const container = {
+                images: { base: "test-image" },
+                running: scenario === "running",
+                start(options) {
+                  calls.push(["start", options]);
+                  this.running = true;
+                },
+              };
+              const ctx = {
+                container,
+                exports: { CountEgress: scenario === "missing-export" ? undefined : handler },
+                blockConcurrencyWhile: scenario === "missing-gate" ? undefined :
+                  this.ctx.blockConcurrencyWhile.bind(this.ctx),
+              };
               if (scenario !== "unsupported") {
-                ctx.container.interceptOutboundHttp = async (...args) => {
-                  calls.push(["intercept", ...args]);
+                container.interceptOutboundHttp = async (host, entrypoint) => {
+                  calls.push(["intercept", host, entrypoint === handler ? "named-egress" : "wrong"]);
+                  await new Promise(resolve => setTimeout(resolve, 1));
                   if (scenario === "registration-fails") throw new Error("unsupported");
+                  if (scenario === "running-during-registration") container.running = true;
+                  if (scenario === "off-during-registration") config.COUNT_STAGING_ENABLED = "0";
+                  if (scenario === "unbound-during-registration") delete config.COUNT_DISPATCH;
                 };
               }
-              try {
-                await startCountContainer(ctx, scenario === "off" ? {} : this.env, {
-                  COUNT_LOOPBACK_LISTEN: "127.0.0.1:49152",
-                });
-                return Response.json(calls);
-              } catch {
-                return Response.json(calls, { status: 503 });
+              const start = () => startCountContainer(ctx, config, {
+                COUNT_LOOPBACK_LISTEN: "127.0.0.1:49152",
+              });
+              if (scenario === "concurrent") {
+                const results = await Promise.allSettled([start(), start()]);
+                return Response.json({ calls, results: results.map(result => result.status) });
               }
+              const [result] = await Promise.allSettled([start()]);
+              return Response.json(calls, { status: result.status === "fulfilled" ? 200 : 503 });
             }
           }`,
       },
@@ -161,23 +191,52 @@ test("pinned workerd uses only the named COUNT binding and preserves signed byte
   assert.deepEqual(accepted, [body]);
 });
 
-test("Container startup requires its exact outbound intercept and disables Internet", async (t) => {
+async function startupFixture(t) {
   const { mf } = await fixture(t);
   const start = (scenario) => mf.dispatchFetch("http://local/" + scenario, {
     headers: { "test-target": "start" },
   });
   const intercept = ["intercept", "axon-count-dispatch.invalid", "named-egress"];
-  const ready = await start("ready");
-  assert.equal(ready.status, 200);
-  assert.deepEqual(await ready.json(), [intercept, ["start", {
+  const started = ["start", {
     image: "test-image", enableInternet: false,
     env: { COUNT_LOOPBACK_LISTEN: "127.0.0.1:49152", COUNT_STAGING_ENABLED: "1" },
-  }]]);
-  for (const scenario of ["unsupported", "registration-fails", "off", "running"]) {
+  }];
+  return { start, intercept, started };
+}
+
+test("Container startup requires its exact outbound intercept and disables Internet", async (t) => {
+  const { start, intercept, started } = await startupFixture(t);
+  const ready = await start("ready");
+  assert.equal(ready.status, 200);
+  assert.deepEqual(await ready.json(), [intercept, started]);
+  for (const scenario of ["unsupported", "off", "running", "unbound", "missing-export", "missing-gate"]) {
     const denied = await start(scenario);
-    assert.equal(denied.status, 503);
-    assert.deepEqual(await denied.json(), scenario === "registration-fails" ? [intercept] : []);
+    assert.equal(denied.status, 503, scenario);
+    assert.deepEqual(await denied.json(), [], scenario);
   }
+  const failed = await start("registration-fails");
+  assert.equal(failed.status, 503);
+  assert.deepEqual(await failed.json(), [intercept]);
+});
+
+test("Container startup rechecks running state and configuration after registration", async (t) => {
+  const { start, intercept } = await startupFixture(t);
+  for (const scenario of ["running-during-registration", "off-during-registration",
+    "unbound-during-registration"]) {
+    const denied = await start(scenario);
+    assert.equal(denied.status, 503, scenario);
+    assert.deepEqual(await denied.json(), [intercept], scenario);
+  }
+});
+
+test("the owning Durable Object serializes two Container starts", async (t) => {
+  const { start, intercept, started } = await startupFixture(t);
+  const concurrent = await start("concurrent");
+  assert.equal(concurrent.status, 200);
+  assert.deepEqual(await concurrent.json(), {
+    calls: [intercept, started],
+    results: ["fulfilled", "rejected"],
+  });
 });
 
 test("native loopback reaches pinned workerd once and suppresses concurrent replays", {
