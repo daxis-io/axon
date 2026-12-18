@@ -74,11 +74,27 @@ export function makeFrontDoor(mode) {
         // A real container is never driven by the local entry.
         if (mode.local) return refuse(503, "container_in_local_entry");
         if (!container.running) {
-          container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
-          // Sleep after this long without activity (the documented inactivity timeout).
-          if (typeof container.setInactivityTimeout === "function") {
-            await container.setInactivityTimeout(this.idleTimeoutMs());
+          // Cold start. Private mode serializes it: overlapping cold requests share ONE
+          // prepare-then-start (the DO interleaves at awaits), and a refusal is returned to all.
+          const begin = async () => {
+            // The private mode registers its fixed outbound intercepts first and fails closed.
+            const refused = mode.prepareContainer ? await mode.prepareContainer(this.role, this.ctx, this.env) : null;
+            if (refused) return refused;
+            container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
+            // Sleep after this long without activity (the documented inactivity timeout).
+            if (typeof container.setInactivityTimeout === "function") {
+              await container.setInactivityTimeout(this.idleTimeoutMs());
+            }
+            return null;
+          };
+          let refused;
+          if (mode.prepareContainer) {
+            this.starting ??= begin().finally(() => { this.starting = null; });
+            refused = (await this.starting)?.clone() ?? null;
+          } else {
+            refused = await begin();
           }
+          if (refused) return refused;
         }
         this.inflight++;
         try {
@@ -144,8 +160,9 @@ export function makeFrontDoor(mode) {
           LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
           CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID,
           TABLES: env.TABLES_CATALOG,
-          LEAF_ENDPOINTS: env.LEAF_ENDPOINTS,
-          NATIVE_ENDPOINTS: env.NATIVE_ENDPOINTS,
+          // The private mode pins both to its fixed virtual hostnames, never a deployment var.
+          LEAF_ENDPOINTS: mode.endpoints?.leaf ?? env.LEAF_ENDPOINTS,
+          NATIVE_ENDPOINTS: mode.endpoints?.native ?? env.NATIVE_ENDPOINTS,
         }),
       });
       this.env = env;
@@ -285,26 +302,33 @@ export function makeFrontDoor(mode) {
     }
   }
 
+  // The native executor route: the leaf secret, the mode's gate, then one NativeExecutor DO. The
+  // private outbound adapter reuses this exact function, so it adds no second path to a container.
+  async function routeNative(request, env) {
+    const inner = new URL(request.url).pathname.slice("/native".length);
+    if (!authorized(request, env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
+      return refuse(401, "unauthorized");
+    }
+    const unauthorized = mode.gate(env);
+    if (unauthorized) return unauthorized;
+    const n = Math.max(1, Number.parseInt(env.NATIVE_INSTANCES ?? "1", 10) || 1);
+    const instance = Math.floor(Math.random() * n);
+    const stub = env.NATIVE_EXECUTOR.get(env.NATIVE_EXECUTOR.idFromName(`native-${instance}`));
+    const forwarded = new URL(request.url);
+    forwarded.pathname = inner;
+    return stub.fetch(new Request(forwarded, request));
+  }
+
   const handler = {
     async fetch(request, env) {
       const url = new URL(request.url);
       const path = url.pathname;
       // Public liveness: this Worker answers it itself (nothing billable behind it).
+      // The private mode has no client-facing /native: only the internal NativeOutbound adapter
+      // reaches routeNative. Rejected before any secret, gate or Durable Object lookup.
+      if (mode.internalNativeOnly && (path === "/native" || path.startsWith("/native/"))) return refuse(404, "not_found");
       if (path === "/healthz" || path === "/native/healthz") return new Response("ok");
-      if (path.startsWith("/native/")) {
-        const inner = path.slice("/native".length);
-        if (!authorized(request, env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
-          return refuse(401, "unauthorized");
-        }
-        const unauthorized = mode.gate(env);
-        if (unauthorized) return unauthorized;
-        const n = Math.max(1, Number.parseInt(env.NATIVE_INSTANCES ?? "1", 10) || 1);
-        const instance = Math.floor(Math.random() * n);
-        const stub = env.NATIVE_EXECUTOR.get(env.NATIVE_EXECUTOR.idFromName(`native-${instance}`));
-        const forwarded = new URL(request.url);
-        forwarded.pathname = inner;
-        return stub.fetch(new Request(forwarded, request));
-      }
+      if (path.startsWith("/native/")) return routeNative(request, env);
       if (!path.startsWith("/v1/")) return refuse(404, "not_found");
       if (!authorized(request, env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
         return refuse(401, "unauthorized");
@@ -364,5 +388,5 @@ export function makeFrontDoor(mode) {
     },
   };
 
-  return { ContainerProcess, CoordinatorContainer, NativeExecutor, Execution, handler };
+  return { ContainerProcess, CoordinatorContainer, NativeExecutor, Execution, handler, routeNative };
 }
