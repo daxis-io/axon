@@ -119,7 +119,9 @@ test("private COUNT dispatch verifies origin and receipt before the leaf call", 
     body.replace(execution, "e".repeat(64))]) {
     assert.equal((await adapter.fetch(request(mutated))).status, 401);
   }
-  assert.equal((await adapter.fetch(request(body, ""))).status, 401);
+  for (const malformed of ["", signature.slice(1), signature + "0", "A" + signature.slice(1), "g" + signature.slice(1)]) {
+    assert.equal((await adapter.fetch(request(body, malformed))).status, 401);
+  }
   assert.equal(lookups, 0);
   for (const [changed, error] of [
     [null, "count_admission_missing"],

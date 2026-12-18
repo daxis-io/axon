@@ -8,6 +8,15 @@ const encoder = new TextEncoder();
 const digest = (value) => typeof value === "string" && value.length === 64 && /^[0-9a-f]{64}$/.test(value);
 const positive = (value) => Number.isSafeInteger(value) && value > 0;
 
+function decodeDigest(value) {
+  if (!digest(value)) return null;
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < bytes.length; i++) {
+    bytes[i] = Number.parseInt(value.slice(2 * i, 2 * i + 2), 16);
+  }
+  return bytes;
+}
+
 async function readBody(request) {
   if (Number(request.headers.get("content-length")) > MAX_BODY) return null;
   const chunks = [];
@@ -34,17 +43,17 @@ export class CountDispatch extends WorkerEntrypoint {
     }
     const env = this.env;
     const owner = env.COUNT_OWNER_SHA256;
-    const signingKey = env.COUNT_DISPATCH_HMAC_KEY;
+    const signingKey = decodeDigest(env.COUNT_DISPATCH_HMAC_KEY);
     const address = stopRecordAddress(env.OUTPUT_URI_PREFIX);
-    if (!digest(owner) || !digest(signingKey) || !address || address.root !== env.OUTPUT_URI_PREFIX ||
+    if (!digest(owner) || !signingKey || !address || address.root !== env.OUTPUT_URI_PREFIX ||
         !env.CONTROL || !env.COUNT_LEAF) {
       return refuse(503, "count_dispatch_not_configured");
     }
-    const signature = request.headers.get("x-axon-count-signature-v1");
+    const signature = decodeDigest(request.headers.get("x-axon-count-signature-v1"));
     const profile = request.headers.get("x-axon-count-profile-sha256");
     const claimed = request.headers.get("x-axon-count-read-bytes");
     const allowance = Number(claimed);
-    if (!digest(signature) || !digest(profile) || !positive(allowance) || String(allowance) !== claimed) {
+    if (!signature || !digest(profile) || !positive(allowance) || String(allowance) !== claimed) {
       return refuse(401, "unauthorized");
     }
 
@@ -60,9 +69,9 @@ export class CountDispatch extends WorkerEntrypoint {
     const signed = new Uint8Array(prefix.byteLength + body.byteLength);
     signed.set(prefix);
     signed.set(body, prefix.byteLength);
-    const key = await crypto.subtle.importKey("raw", Uint8Array.fromHex(signingKey),
+    const key = await crypto.subtle.importKey("raw", signingKey,
       { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-    if (!await crypto.subtle.verify("HMAC", key, Uint8Array.fromHex(signature), signed)) {
+    if (!await crypto.subtle.verify("HMAC", key, signature, signed)) {
       return refuse(401, "unauthorized");
     }
 
@@ -102,9 +111,10 @@ export class CountDispatch extends WorkerEntrypoint {
 
     const stopped = await stopRefusal(env);
     if (stopped) return stopped;
-    const hash = await crypto.subtle.digest("SHA-256", body);
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
+    const hashHex = Array.from(hash, byte => byte.toString(16).padStart(2, "0")).join("");
     if (Date.now() >= deadline) return refuse(408, "count_expired");
-    return env.COUNT_LEAF.runCount(body, `${new Uint8Array(hash).toHex()}:${leafBytes}`);
+    return env.COUNT_LEAF.runCount(body, `${hashHex}:${leafBytes}`);
   }
 }
 
