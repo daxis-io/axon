@@ -25,6 +25,10 @@
 //! - a cast inside an unaliased select item that is not the whole item, such as `SELECT
 //!   CAST(7.0 AS DECIMAL(10,2)) + 1`, or inside a subquery of such an item. The enclosing
 //!   expression's derived name depends on the literal, so the literal keeps DataFusion's path.
+//! - every literal of a statement with an identity-coupled query at any depth: ORDER BY, GROUP
+//!   BY or GROUPING SETS, HAVING, QUALIFY, DISTINCT, the Hive sort, cluster and distribute lists,
+//!   and set operations such as `UNION`, including a parenthesized branch of one. The statement
+//!   keeps DataFusion's original plan throughout, so no expression is rewritten on one side only.
 //!
 //! Field names are preserved. A direct unaliased cast item becomes an explicit alias equal to the
 //! name DataFusion derives for the original cast, so `SELECT CAST(7.0 AS DECIMAL(10,2)), CAST('7.0'
@@ -39,7 +43,7 @@ use datafusion::prelude::{DataFrame, SQLOptions, SessionContext};
 use datafusion::sql::parser::{CopyToSource, Statement as DfStatement};
 use datafusion::sql::sqlparser::ast::{
     DataType as SqlDataType, ExactNumberInfo, Expr, ExprWithAlias, GroupByExpr, Ident, Query,
-    SelectItem, SetExpr, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut,
+    SelectItem, SetExpr, UnaryOperator, Value, ValueWithSpan, Visit, VisitMut, Visitor, VisitorMut,
 };
 
 /// Largest decimal precision DataFusion plans, as Decimal256. It is also the digit budget for
@@ -61,12 +65,25 @@ pub(crate) async fn plan_sql(ctx: &SessionContext, sql: &str) -> DataFusionResul
     ctx.execute_logical_plan(plan).await
 }
 
+/// Rewrites a statement, or leaves it untouched when any of its queries is identity-coupled.
+///
+/// The gate covers the whole statement, nested scopes included. Rewriting some scopes of a
+/// statement and not others can make one expression differ between its branches, for example
+/// `SELECT CAST(..) UNION (SELECT CAST(..))`, where the unparenthesized branch is coupled to the
+/// set operation and the parenthesized one is not.
 fn rewrite_statement(state: &SessionState, statement: &mut DfStatement) {
+    if statement_is_coupled(statement) {
+        return;
+    }
+    rewrite_eligible_statement(state, statement);
+}
+
+fn rewrite_eligible_statement(state: &SessionState, statement: &mut DfStatement) {
     match statement {
         DfStatement::Statement(inner) => {
             let _ = inner.visit(&mut ExactDecimalCasts { state });
         }
-        DfStatement::Explain(explain) => rewrite_statement(state, &mut explain.statement),
+        DfStatement::Explain(explain) => rewrite_eligible_statement(state, &mut explain.statement),
         DfStatement::CopyTo(copy) => {
             if let CopyToSource::Query(query) = &mut copy.source {
                 let _ = query.visit(&mut ExactDecimalCasts { state });
@@ -76,17 +93,48 @@ fn rewrite_statement(state: &SessionState, statement: &mut DfStatement) {
     }
 }
 
-/// Rewrites exact DECIMAL-cast literals in place.
+/// Whether any query in `statement`, at any depth, is identity-coupled. See `is_coupled`.
+fn statement_is_coupled(statement: &DfStatement) -> bool {
+    let mut scan = CoupledScan { coupled: false };
+    match statement {
+        DfStatement::Statement(inner) => {
+            let _ = inner.visit(&mut scan);
+        }
+        DfStatement::Explain(explain) => return statement_is_coupled(&explain.statement),
+        DfStatement::CopyTo(copy) => {
+            if let CopyToSource::Query(query) = &copy.source {
+                let _ = query.visit(&mut scan);
+            }
+        }
+        DfStatement::CreateExternalTable(_) | DfStatement::Reset(_) => {}
+    }
+    scan.coupled
+}
+
+/// Reports whether any query it visits is identity-coupled, stopping at the first one.
+struct CoupledScan {
+    coupled: bool,
+}
+
+impl Visitor for CoupledScan {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if is_coupled(query) {
+            self.coupled = true;
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// Rewrites exact DECIMAL-cast literals in place, for a statement that no query couples.
 ///
 /// DataFusion names an unaliased select item from its expression, so rewriting a literal would
 /// rename the column. Before a query's children are visited, its unaliased items are handled:
 /// a direct cast item gets an explicit alias equal to the name DataFusion derives for the
 /// original cast, and any other unaliased item keeps its literals (see `neutralize_nested_casts`).
 /// The post-order pass then rewrites the remaining casts.
-///
-/// A query whose clauses tie its projection to other expressions by identity, see `is_coupled`,
-/// is excluded entirely from the rewrite, so its casts keep DataFusion's original plan. Only the
-/// name rule above is applied to the other queries.
 struct ExactDecimalCasts<'a> {
     state: &'a SessionState,
 }
@@ -95,9 +143,7 @@ impl VisitorMut for ExactDecimalCasts<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        if is_coupled(query) {
-            neutralize_query_scope(query);
-        } else if let SetExpr::Select(select) = &mut *query.body {
+        if let SetExpr::Select(select) = &mut *query.body {
             for item in select.projection.iter_mut() {
                 self.preserve_item_name(item);
             }
@@ -172,7 +218,7 @@ fn rewritten_literal(expr: &Expr) -> Option<String> {
 /// for the enclosing item stays the same. Casts inside subqueries are skipped, because those
 /// queries preserve their own names.
 fn neutralize_nested_casts(expr: &mut Expr) {
-    let _ = expr.visit(&mut NeutralizeCasts { nesting: 0 });
+    let _ = expr.visit(&mut NeutralizeCasts { subquery_depth: 0 });
 }
 
 /// Whether `query` ties a projected expression to other expressions of the same query by
@@ -180,8 +226,8 @@ fn neutralize_nested_casts(expr: &mut Expr) {
 ///
 /// That is an ORDER BY, a GROUP BY or GROUPING SETS, a HAVING or QUALIFY, a DISTINCT, the Hive
 /// sort, cluster and distribute lists, or a body other than a plain SELECT or VALUES, such as a
-/// set operation. A coupled query keeps every rewritable cast in its own scope on DataFusion's
-/// original path, so an expression is never rewritten on one side of such a tie only.
+/// set operation. A statement containing any coupled query, at any depth, is not rewritten at all
+/// (see `rewrite_statement`).
 fn is_coupled(query: &Query) -> bool {
     if query.order_by.is_some() {
         return true;
@@ -208,32 +254,26 @@ fn group_by_present(group_by: &GroupByExpr) -> bool {
     }
 }
 
-/// Parenthesizes every rewritable cast in the clauses of a coupled `query`. Nested queries are
-/// skipped, because they are separate scopes with their own checks.
-fn neutralize_query_scope(query: &mut Query) {
-    let _ = query.visit(&mut NeutralizeCasts { nesting: -1 });
-}
-
-/// Counts query nesting, with the walk's root query, if any, at nesting zero.
+/// Counts subquery depth, so casts inside a subquery are left to that query.
 struct NeutralizeCasts {
-    nesting: isize,
+    subquery_depth: usize,
 }
 
 impl VisitorMut for NeutralizeCasts {
     type Break = ();
 
     fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
-        self.nesting += 1;
+        self.subquery_depth += 1;
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
-        self.nesting -= 1;
+        self.subquery_depth -= 1;
         ControlFlow::Continue(())
     }
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        if self.nesting == 0 && rewritten_literal(expr).is_some() {
+        if self.subquery_depth == 0 && rewritten_literal(expr).is_some() {
             if let Expr::Cast { expr: operand, .. } = expr {
                 let inner = (**operand).clone();
                 **operand = Expr::Nested(Box::new(inner));
@@ -767,6 +807,58 @@ mod tests {
             ] {
                 assert_eq!(planned_rows(sql).await, original_rows(sql).await, "{sql}");
             }
+        });
+    }
+
+    /// Field names and data types of a planned frame, as text.
+    fn frame_types(frame: &DataFrame) -> Vec<String> {
+        frame
+            .schema()
+            .inner()
+            .fields()
+            .iter()
+            .map(|field| format!("{}: {}", field.name(), field.data_type()))
+            .collect()
+    }
+
+    /// Field names and data types of `sql` planned by DataFusion without this crate's rewrite.
+    async fn original_types(sql: &str) -> Vec<String> {
+        let ctx = SessionContext::new();
+        let frame = ctx
+            .sql(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        frame_types(&frame)
+    }
+
+    /// Field names and data types of `sql` planned through `plan_sql`.
+    async fn planned_types(sql: &str) -> Vec<String> {
+        let frame = plan_sql(&SessionContext::new(), sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        frame_types(&frame)
+    }
+
+    #[test]
+    fn parenthesized_union_distinct_matches_the_original_plan() {
+        block_on(async {
+            // The left branch is coupled to the set operation, so the whole statement keeps the
+            // original plan. The parenthesized right branch must not be rewritten on its own, or
+            // the two branches would produce distinct values and UNION would return two rows.
+            let sql = "SELECT CAST(-12345678901234567890.12 AS DECIMAL(24,2)) AS v UNION (SELECT CAST(-12345678901234567890.12 AS DECIMAL(24,2)) AS v)";
+            let original = original_rows(sql).await;
+            assert_eq!(
+                original.len(),
+                1,
+                "UNION DISTINCT keeps one row: {original:?}"
+            );
+            assert_eq!(planned_rows(sql).await, original, "{sql}");
+            assert_eq!(
+                planned_types(sql).await,
+                vec!["v: Decimal128(24, 2)".to_string()],
+                "{sql}"
+            );
+            assert_eq!(planned_types(sql).await, original_types(sql).await, "{sql}");
         });
     }
 
