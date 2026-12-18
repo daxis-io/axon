@@ -38,10 +38,22 @@ pub struct Args {
     memory_bytes: usize,
     #[arg(long, default_value_t = oracle::DEFAULT_SPILL_BYTES)]
     spill_bytes: u64,
-    #[arg(long, value_delimiter = ',', default_value = "1,8")]
+    /// Run only cold-requested W1 at concurrency 1 against the version-zero tiny tier.
+    #[arg(long)]
+    tiny_w1_smoke: bool,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "1,8",
+        default_value_if("tiny_w1_smoke", "true", "1")
+    )]
     concurrency: Vec<u32>,
     /// Warm-requested repetitions following the first batch at each concurrency.
-    #[arg(long, default_value_t = 3)]
+    #[arg(
+        long,
+        default_value = "3",
+        default_value_if("tiny_w1_smoke", "true", "0")
+    )]
     reps: u32,
     /// Per-setup and per-cell deadline, including native SQL stream and digest.
     #[arg(long, default_value_t = 600_000, value_parser = clap::value_parser!(u64).range(1..=1_800_000))]
@@ -117,7 +129,16 @@ async fn measure(
     summaries: &mut Vec<Value>,
     source: &fixtures::SourceIdentity,
 ) -> Result<(), Error> {
-    validate_schedule(&args.concurrency, args.reps)?;
+    if args.tiny_w1_smoke {
+        if args.concurrency != [1] || args.reps != 0 {
+            return Err("--tiny-w1-smoke requires concurrency 1 and zero warm reps".into());
+        }
+        if args.fixture_prefix.as_deref() != Some("tiny/") {
+            return Err("--tiny-w1-smoke requires --fixture-prefix tiny/".into());
+        }
+    } else {
+        validate_schedule(&args.concurrency, args.reps)?;
+    }
     validate_caps(args.memory_bytes, args.spill_bytes)?;
     if !args.scratch.is_dir() {
         return Err("native scratch must be an existing directory".into());
@@ -165,6 +186,9 @@ async fn measure(
         ),
     )
     .await?;
+    if args.tiny_w1_smoke && pins.iter().any(|(_, _, version)| *version != 0) {
+        return Err("--tiny-w1-smoke requires both snapshot pins at version 0".into());
+    }
     receipt["fixture_verification_us"] = json!(verified.elapsed().as_micros() as u64);
     receipt["pins"] = json!(pins);
     let oracle = bounded(
@@ -179,7 +203,10 @@ async fn measure(
     )
     .await?;
     let attempts = receipt["attempts"].as_array_mut().unwrap();
-    for w in workloads::matrix() {
+    for w in workloads::matrix()
+        .into_iter()
+        .filter(|w| !args.tiny_w1_smoke || w.id == "W1")
+    {
         let sql_sha256 = fixtures::sha256(w.sql.as_bytes());
         let mut reference = None;
         let start_index = attempts.len();
@@ -251,6 +278,9 @@ pub async fn run(args: Args) -> Result<bool, Error> {
         "warm_reps": args.reps, "memory_bytes": args.memory_bytes, "spill_bytes": args.spill_bytes,
         "deadline_ms": args.deadline_ms, "attempts": [],
     });
+    if args.tiny_w1_smoke {
+        receipt["mode"] = json!("tiny-w1-smoke");
+    }
     let mut workloads = Vec::new();
     let result = measure(&args, &mut receipt, &mut workloads, &source).await;
     receipt["status"] = json!(if result.is_ok() {
@@ -275,7 +305,7 @@ pub async fn run(args: Args) -> Result<bool, Error> {
     directory.sync_all()?;
     // SSM inline stdout has a fixed limit. Keep all attempt records in the VM-local
     // receipt and return only the bounded, checksum-bound terminal summary.
-    let summary = json!({
+    let mut summary = json!({
         "schema": "axon-native-baseline-summary-v1", "source": source,
         "fixture_sha256": args.fixture_sha256, "status": receipt["status"],
         "fixture_prefix": receipt["fixture_prefix"],
@@ -285,6 +315,9 @@ pub async fn run(args: Args) -> Result<bool, Error> {
         "pins": receipt["pins"], "attempts_path": args.receipt,
         "attempts_sha256": fixtures::sha256(&bytes), "workloads": workloads,
     });
+    if args.tiny_w1_smoke {
+        summary["mode"] = receipt["mode"].clone();
+    }
     let line = serde_json::to_string(&summary)?;
     if line.len() > 16_384 {
         return Err("native receipt summary exceeded its transport bound".into());
