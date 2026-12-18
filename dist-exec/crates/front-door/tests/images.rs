@@ -1,6 +1,4 @@
-//! Static checks of the image pipeline, which this PR never runs: the GitHub Actions workflow
-//! that builds and publishes both images to GHCR, and the guarded script that copies them to
-//! Cloudflare's registry (its refusal paths and its dry run only; no registry is contacted).
+//! Contract checks for the image workflow and guarded copy script, using local registry stubs.
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -64,7 +62,7 @@ fn the_images_workflow_is_tag_triggered_least_privilege_and_amd64() {
         "docker/setup-buildx-action@v3",
         "registry: ghcr.io",
         "password: ${{ secrets.GITHUB_TOKEN }}",
-        "--platform linux/amd64",
+        "--platform linux/amd64 --provenance=false --sbom=false",
         "--push .",
         "IMAGE: ghcr.io/daxis-io/${{ matrix.image }}",
         "-t \"$IMAGE:$GITHUB_SHA\"",
@@ -73,6 +71,10 @@ fn the_images_workflow_is_tag_triggered_least_privilege_and_amd64() {
         "crate: native-executor",
         "crate: front-door",
         "actions/upload-artifact@v4",
+        "name: digest-${{ matrix.image }}",
+        "path: ${{ runner.temp }}/digests/${{ matrix.image }}.json",
+        "if-no-files-found: error",
+        "test \"$(git rev-parse HEAD)\" = \"$GITHUB_SHA\"",
         "df -h /",
         "persist-credentials: false",
     ] {
@@ -90,6 +92,116 @@ fn script() -> PathBuf {
 
 const ACCOUNT: &str = "0123456789abcdef0123456789abcdef";
 const COMMIT: &str = "eefc322509ffbf89207eea0a9ef075e97e6ef511";
+
+#[test]
+fn the_digest_step_records_only_linux_amd64_images() {
+    let text = workflow();
+    let step = text
+        .split_once("      - name: Record the digest\n        run: |\n")
+        .unwrap()
+        .1
+        .split_once("\n      - uses: actions/upload-artifact@v4")
+        .unwrap()
+        .0
+        .lines()
+        .map(|line| line.strip_prefix("          ").unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let docker_stub = r#"
+docker() {
+    [[ "$#" -eq 6 && "$1" == buildx && "$2" == imagetools && "$3" == inspect &&
+       "$4" == "$IMAGE@$EXPECTED_DIGEST" && "$5" == --format &&
+       "$6" == '{{json .Image.Platform}}' ]] || return 1
+    printf '%s\n' "$PLATFORM_FIXTURE"
+}
+"#;
+    let digest = format!("sha256:{}", "a".repeat(64));
+    for (name, platform, valid) in [
+        ("compact", r#"{"architecture":"amd64","os":"linux"}"#, true),
+        (
+            "pretty",
+            "{\n  \"architecture\": \"amd64\",\n  \"os\": \"linux\"\n}",
+            true,
+        ),
+        (
+            "wrong OS",
+            r#"{"os":"windows","architecture":"amd64"}"#,
+            false,
+        ),
+        (
+            "wrong arch",
+            r#"{"os":"linux","architecture":"arm64"}"#,
+            false,
+        ),
+        ("missing OS", r#"{"architecture":"amd64"}"#, false),
+        ("missing arch", r#"{"os":"linux"}"#, false),
+        ("null OS", r#"{"os":null,"architecture":"amd64"}"#, false),
+        ("numeric arch", r#"{"os":"linux","architecture":64}"#, false),
+        ("null platform", "null", false),
+        (
+            "nested platform",
+            r#"[{"os":"linux","architecture":"amd64"}]"#,
+            false,
+        ),
+        (
+            "malformed JSON",
+            r#"{"os":"linux","architecture":"amd64""#,
+            false,
+        ),
+        ("empty output", "", false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let image_name = "axon-front-door";
+        let image = format!("ghcr.io/daxis-io/{image_name}");
+        let summary = dir.path().join("summary");
+        let receipt = dir.path().join(format!("digests/{image_name}.json"));
+        std::fs::write(
+            dir.path().join("metadata.json"),
+            serde_json::json!({"containerimage.digest": digest}).to_string(),
+        )
+        .unwrap();
+        let shell = format!(
+            "{docker_stub}\n{}",
+            step.replace("${{ matrix.image }}", image_name)
+        );
+        let out = Command::new("bash")
+            .args(["-c", &shell])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("IMAGE", &image)
+            .env("GITHUB_SHA", COMMIT)
+            .env("GITHUB_STEP_SUMMARY", &summary)
+            .env("RUNNER_TEMP", dir.path())
+            .env("EXPECTED_DIGEST", &digest)
+            .env("PLATFORM_FIXTURE", platform)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.success(),
+            valid,
+            "{name}: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if valid {
+            let receipt: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
+            assert_eq!(
+                receipt,
+                serde_json::json!({
+                    "image": image, "tag": COMMIT, "digest": digest,
+                    "commit": COMMIT, "platform": "linux/amd64"
+                })
+            );
+            assert_eq!(
+                std::fs::read_to_string(summary).unwrap(),
+                format!("{image_name} {image}:{COMMIT} {digest}\n")
+            );
+        } else {
+            assert!(!receipt.exists() && !summary.exists(), "{name}");
+        }
+    }
+}
 
 /// Runs the script with a minimal environment (no registry tools on PATH, no logins).
 fn run(args: &[&str], account: Option<&str>) -> (i32, String) {
