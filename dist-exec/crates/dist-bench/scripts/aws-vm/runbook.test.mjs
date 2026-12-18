@@ -457,6 +457,79 @@ test("bounded decoder accepts native schedules and rejects invalid result eviden
   }
 });
 
+test("tiny W1 smoke requires version-zero tiny pins before contacting AWS", () => {
+  for (const config of [
+    { benchmark_mode: "typo" }, { benchmark_mode: null },
+    { benchmark_mode: "tiny-w1-smoke" },
+    { benchmark_mode: "tiny-w1-smoke", fact_snapshot_version: 0, fixture_prefix: "1g/" },
+    { benchmark_mode: "tiny-w1-smoke", fact_snapshot_version: 0, dim_snapshot_version: 1 },
+  ]) {
+    const box = sandbox(config);
+    const r = run(box, GUARDED(box));
+    assert.equal(r.code, 2, r.text);
+    assert.match(r.text, /benchmark_mode/);
+    assert.deepEqual(r.calls, []);
+  }
+});
+
+test("tiny W1 smoke binds the guarded command and receipt to exactly one typed W1 attempt", () => {
+  const mode = "tiny-w1-smoke";
+  const result = summary("completed", [1]);
+  result.mode = mode;
+  result.pins[0][2] = 0;
+  result.warm_reps = 0;
+  result.attempt_count = 1;
+  result.workloads.length = 1;
+  const w1 = result.workloads[0];
+  w1.attempted = 1;
+  w1.sql_sha256 = "afc9bb7162995efe8d07090cf2f56ff7f14ea509b0641298c9a6022c70a13f7f";
+  const line = (doc) => "AXON_NATIVE_RECEIPT " + JSON.stringify(doc);
+  const box = sandbox({ benchmark_mode: mode, fact_snapshot_version: 0 });
+  const r = run(box, GUARDED(box), { STUB_RESULT: line(result) });
+  assert.equal(r.code, 0, r.text);
+  const benchmark = index(r.calls, "/opt/axon/run-baseline.sh --tiny-w1-smoke");
+  assert.ok(benchmark > index(r.calls, "describe-alarms"));
+  assert.ok(benchmark < index(r.calls, "stop-instances"));
+  const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
+  assert.equal(receipt.benchmark_expected.mode, mode);
+  assert.deepEqual(receipt.benchmark_result, result);
+
+  const decode = (output, expectedMode = mode, status = "Success") => spawnSync("python3", [
+    join(here, "result-summary.py"), FIXTURE_SHA, REVISION, BINARY_SHA,
+    `s3://${BUCKET}/tiny/`, "tiny/", "0", "0", status, expectedMode,
+  ], { input: output, encoding: "utf8" });
+  const failed = line({
+    ...result, status: "failed", workloads: [{ ...w1, digest: null, complete: false }],
+  });
+  assert.equal(decode(failed, mode, "Failed").status, 0);
+  assert.equal(decode(failed).status, 1);
+  assert.equal(decode(line(result), "matrix").status, 1);
+  for (const output of [
+    "", "AXON_NATIVE_RECEIPT {", line(result) + "\n" + line(result),
+    line(result).replace('"warm_reps":0', '"warm_reps":1,"warm_reps":0'),
+    line(summary("completed")),
+    line({ ...result, mode: undefined }),
+    line({ ...result, concurrency: [true] }),
+    line({ ...result, warm_reps: 1 }),
+    line({ ...result, attempt_count: 2 }),
+    line({ ...result, workloads: [] }),
+    line({ ...result, workloads: [{ ...w1, workload: "W2" }] }),
+    line({ ...result, workloads: [{ ...w1, sql_sha256: "0".repeat(64) }] }),
+    line({ ...result, workloads: [{ ...w1, digest: { ...w1.digest, types: ["Int64", "UInt64", "Int64"] } }] }),
+  ]) {
+    const rejected = decode(output);
+    assert.equal(rejected.status, 1, output);
+    assert.equal(rejected.stdout, "");
+  }
+  const wrong = sandbox({ benchmark_mode: mode, fact_snapshot_version: 0 });
+  const invalid = run(wrong, GUARDED(wrong), { STUB_RESULT: line(summary("completed")) });
+  assert.equal(invalid.code, 7, invalid.text);
+  const failure = JSON.parse(readFileSync(wrong.receipt, "utf8"));
+  assert.equal(failure.benchmark, "invalid-result-receipt");
+  assert.equal(failure.benchmark_result, null);
+  assert.equal(failure.final_state, "stopped");
+});
+
 test("the shipped VM command uses the sourced canonical endpoint and parses in /bin/bash", () => {
   const cfg = JSON.parse(readFileSync(join(here, "aws-vm.example.json"), "utf8"));
   const box = sandbox();

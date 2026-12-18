@@ -116,12 +116,17 @@ if not isinstance(prefix, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}/",
 pins = [config.get(f"{name}_snapshot_version") for name in ("fact", "dim")]
 if not all(type(pin) is int and 0 <= pin < 2**64 for pin in pins):
     sys.exit(1)
-print(prefix, *pins)
+mode = config.get("benchmark_mode", "matrix")
+if mode not in ("matrix", "tiny-w1-smoke"):
+    sys.exit(1)
+if mode == "tiny-w1-smoke" and (prefix != "tiny/" or pins != [0, 0]):
+    sys.exit(1)
+print(prefix, *pins, mode)
 PY
     ); then
-        read -r fixture_prefix fact_version dim_version <<<"$layout"
+        read -r fixture_prefix fact_version dim_version benchmark_mode <<<"$layout"
     else
-        missing+=("a normalized fixture_prefix (e.g. tiny/) and pinned fact_snapshot_version and dim_snapshot_version in the config")
+        missing+=("a normalized fixture_prefix and pinned fact_snapshot_version and dim_snapshot_version, with benchmark_mode matrix or tiny-w1-smoke (requires tiny/ and versions 0, 0)")
     fi
     region=$(cfg region)
     [[ "$region" == us-east-2 ]] || missing+=("config region us-east-2 (the approved region), not '$region'")
@@ -155,16 +160,21 @@ done
 
 # Freeze validated receipt expectations before any provider call or EXIT trap.
 fixture_root="s3://$fixtures/$fixture_prefix"
-benchmark_expected=$(python3 - "$fixture_sha" "$revision" "$binary_sha" "$fixtures" "$fixture_prefix" "$fact_version" "$dim_version" <<'PY'
+benchmark_expected=$(python3 - "$fixture_sha" "$revision" "$binary_sha" "$fixtures" "$fixture_prefix" "$fact_version" "$dim_version" "$benchmark_mode" <<'PY'
 import json, sys
-fixture, revision, binary, bucket, prefix, fact, dim = sys.argv[1:]
-print(json.dumps({
+fixture, revision, binary, bucket, prefix, fact, dim, mode = sys.argv[1:]
+expected = {
     "fixture_sha256": fixture, "source_revision": revision, "binary_sha256": binary,
     "fixtures_bucket": bucket, "fixture_prefix": prefix,
     "snapshot_versions": {"fact": int(fact), "dim": int(dim)},
-}))
+}
+if mode == "tiny-w1-smoke":
+    expected["mode"] = mode
+print(json.dumps(expected))
 PY
 )
+smoke_arg=
+if [[ "$benchmark_mode" == tiny-w1-smoke ]]; then smoke_arg=" --tiny-w1-smoke"; fi
 instance_type=$(cfg instance_type)
 r2_env=$(cfg r2_env_file)
 role=$(cfg scheduler_role_arn)
@@ -454,11 +464,11 @@ fi
 say "benchmark: starting"
 bench_status=running
 env_path=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$r2_env")
-bench_cmd=$(run_on_instance "set -e; set -a; . $env_path; set +a; umask 077; run_dir=\$(mktemp -d /var/tmp/axon-native-baseline.XXXXXXXX); $bench --catalog 'fact=${fixture_root}fact/,dim=${fixture_root}dim/' --fixture-prefix '$fixture_prefix' --fixture-sha256 '$fixture_sha' --receipt \"\$run_dir/attempts.json\"")
+bench_cmd=$(run_on_instance "set -e; set -a; . $env_path; set +a; umask 077; run_dir=\$(mktemp -d /var/tmp/axon-native-baseline.XXXXXXXX); $bench$smoke_arg --catalog 'fact=${fixture_root}fact/,dim=${fixture_root}dim/' --fixture-prefix '$fixture_prefix' --fixture-sha256 '$fixture_sha' --receipt \"\$run_dir/attempts.json\"")
 wait_command "$bench_cmd" $(( (timer - 5) * 30 ))
 bench_status=$CMD_STATUS
 if result=$(printf '%s\n' "$CMD_OUTPUT" | python3 "$(dirname "$0")/result-summary.py" \
-    "$fixture_sha" "$revision" "$binary_sha" "$fixture_root" "$fixture_prefix" "$fact_version" "$dim_version" "$bench_status"); then
+    "$fixture_sha" "$revision" "$binary_sha" "$fixture_root" "$fixture_prefix" "$fact_version" "$dim_version" "$bench_status" "$benchmark_mode"); then
     bench_result=$result
 else
     say "benchmark: bounded result receipt missing or invalid"

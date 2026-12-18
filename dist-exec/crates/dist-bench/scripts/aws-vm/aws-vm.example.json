@@ -15,5 +15,6 @@
   "fixture_sha256": "<PINNED_FIXTURE_MANIFEST_SHA256>",
   "source_revision": "<PINNED_AXON_GIT_SHA>",
   "binary_sha256": "<PINNED_NATIVE_BINARY_SHA256>",
+  "benchmark_mode": "matrix",
   "benchmark_command": "/opt/axon/axon-dist-bench native-baseline --allow-remote --tables-s3-endpoint \"$AWS_ENDPOINT_URL_S3\" --dataset /opt/axon/bench-dataset.json --scratch /mnt/axon-baseline-scratch --concurrency 1,8 --reps 3"
 }

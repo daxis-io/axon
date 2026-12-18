@@ -125,6 +125,13 @@ Native deadlines are cooperative, not an OS kill deadline. A handled timeout sto
 and writes a synced failed receipt with all completed cells and outcomes from the failed cell.
 Abrupt process or VM loss can still leave the receipt missing.
 
+For the tiny native W1 smoke, add `--tiny-w1-smoke` and `--fixture-prefix tiny/` and
+point the catalog at the `tiny/fact/` and `tiny/dim/` roots. Supply the pinned tiny
+manifest and its SHA-256 as usual. Both snapshot pins must be version 0. The flag
+defaults to `--concurrency 1 --reps 0` and rejects other schedules. It runs the
+matrix W1 SQL once, with phase `cold_requested` and cache state `unverified`.
+The attempt receipt and terminal summary carry `mode: "tiny-w1-smoke"`.
+
 ## Targets
 
 `bench-local.sh` uses `cargo shared` for metadata and builds when `cargo-shared` is on
@@ -239,6 +246,15 @@ and content SHA-256 (including on handled partial failure). It never downloads t
 through stdout. SSM success without a valid, identity-matched completed summary is exit 7.
 A missing/invalid summary is null even if shutdown succeeds. Stop attribution, durable
 lifecycle receipts and exit 6 take precedence regardless of benchmark outcome.
+
+Set `"benchmark_mode": "tiny-w1-smoke"` in the guarded AWS config for the single
+W1 attempt. Set `fixture_prefix` to `tiny/` and both snapshot versions to the JSON
+integer `0`. Remove the matrix `--concurrency 1,8 --reps 3` arguments from
+`benchmark_command`. The runbook supplies `--tiny-w1-smoke` alongside the fixture
+flags. Completion requires a smoke-mode summary with one complete W1 result,
+the exact SQL SHA-256, and the three Int64 columns in the multiset digest. The
+receipt records the expected mode in `benchmark_expected.mode`. The default
+`benchmark_mode` is `matrix`, which continues to require all ten workloads.
 
 ### Remaining gates
 
