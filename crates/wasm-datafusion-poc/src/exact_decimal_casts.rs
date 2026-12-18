@@ -151,7 +151,8 @@ impl ExactDecimalCasts<'_> {
             .state
             .create_logical_expr_from_sql_expr(sql_expr, &DFSchema::empty())
             .ok()?;
-        Some(expr.schema_name().to_string())
+        let name = expr.schema_name().to_string();
+        Some(name)
     }
 }
 
