@@ -107,6 +107,25 @@ fn the_gate_script_is_executable() {
         0,
         "image-gate.sh must be executable (mode {mode:o})"
     );
+    // CI runs it directly, so the committed (index) mode must be 100755 too.
+    let out = Command::new("git")
+        .args(["ls-files", "-s", "--", "scripts/image-gate.sh"])
+        .current_dir(manifest())
+        .output()
+        .unwrap();
+    let listed = String::from_utf8(out.stdout).unwrap();
+    assert!(listed.starts_with("100755 "), "index mode: {listed:?}");
+}
+
+#[test]
+fn the_workflow_invokes_the_script_by_a_direct_path_that_exists() {
+    let text = read(manifest().join("../../../.github/workflows/count-receiver-image.yml"));
+    let call = "dist-exec/crates/orders-revenue/scripts/image-gate.sh";
+    assert!(
+        text.contains(&format!("{call} \\")),
+        "workflow call changed"
+    );
+    assert!(manifest().join("../../..").join(call).is_file());
 }
 
 const STUB_ENGINE: &str = r#"#!/usr/bin/env bash
