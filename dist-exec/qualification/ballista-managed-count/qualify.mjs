@@ -1,6 +1,6 @@
 // Synthetic joined Workerd/Miniflare COUNT fixture based on the #236/#237 proof.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { mkdir, open, readFile, writeFile } from "node:fs/promises";
@@ -13,27 +13,79 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const dist = resolve(here, "../..");
-assert.equal(process.argv.length, 9, "expected scratch, adapter, receiver, reducer, loopback test bin, leaf build, and tools package");
-const [out, adapter, receiver, reducer, companion, build, tools] = process.argv.slice(2).map(arg => resolve(arg));
-await mkdir(out, { mode: 0o700 });
-const require = createRequire(tools);
-const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
-const workerd = require("workerd");
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 async function fileSha(path) {
     const hash = createHash("sha256");
     for await (const chunk of createReadStream(path)) hash.update(chunk);
     return hash.digest("hex");
 }
+async function expectFile(path, expected, name) {
+    const actual = await fileSha(path);
+    assert.equal(actual, expected, `provenance mismatch: ${name}`);
+    return actual;
+}
+if (process.argv.length === 3 && process.argv[2] === "--self-check") {
+    const script = fileURLToPath(import.meta.url);
+    await expectFile(script, sha(await readFile(script)), "self-check");
+    await assert.rejects(expectFile(script, "0".repeat(64), "self-check"), /provenance mismatch/);
+    console.log("provenance mismatch rejected");
+    process.exit(0);
+}
+
+assert.equal(process.argv.length, 10, "expected scratch, adapter, receiver, reducer, companion, leaf build, tools package, and Ballista checkout");
+const [out, adapter, receiver, reducer, companion, build, tools, ballista] = process.argv.slice(2).map(arg => resolve(arg));
+const pinsText = await readFile(join(here, "inputs-macos-arm64.json"));
+const pins = JSON.parse(pinsText);
+assert.equal(`${process.platform}-${process.arch}`, pins.platform);
+assert.equal(process.version, pins.tools.node);
+const git = (dir, ...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
+const cleanHead = dir => {
+    assert.equal(git(dir, "status", "--porcelain", "--untracked-files=all"), "", "expected clean qualification inputs");
+    return git(dir, "rev-parse", "HEAD");
+};
+const checkout = resolve(dist, "..");
+const head = cleanHead(checkout);
+git(checkout, "merge-base", "--is-ancestor", pins.axon_base, head);
+assert.equal(cleanHead(ballista), pins.ballista.source);
+const baseFiles = {};
+for (const [name, expected] of Object.entries(pins.axon_base_files)) {
+    const baseBytes = execFileSync("git", ["-C", checkout, "show", `${pins.axon_base}:${name}`]);
+    assert.equal(sha(baseBytes), expected, `base provenance mismatch: ${name}`);
+    baseFiles[name] = await expectFile(join(checkout, name), expected, name);
+}
+const adapterInputs = {};
+for (const [name, expected] of Object.entries(pins.ballista.adapter_inputs)) {
+    adapterInputs[name] = await expectFile(join(here, name), expected, name);
+}
+const retainedLinks = {};
+for (const line of (await readFile(join(here, "retained-macos.sha256"), "utf8")).trim().split("\n")) {
+    const [expected, name] = line.split(/ +/);
+    retainedLinks[name] = await expectFile(join(ballista, "target/debug/deps", name), expected, name);
+}
+const binaries = {};
+for (const [name, path, expected] of [
+    ["adapter", adapter, pins.ballista.adapter_sha256],
+    ["receiver", receiver, pins.native.receiver_sha256],
+    ["reducer", reducer, pins.native.reducer_sha256],
+    ["companion", companion, pins.native.companion_sha256],
+]) {
+    binaries[name] = await expectFile(path, expected, name);
+}
+const leafFiles = {};
+for (const [name, expected] of Object.entries(pins.leaf.files)) {
+    leafFiles[name] = await expectFile(join(build, name), expected, name);
+}
+await expectFile(tools, pins.tools.package_json_sha256, "Miniflare tools package.json");
+await expectFile(join(dirname(tools), "package-lock.json"), pins.tools.package_lock_sha256, "Miniflare tools lock");
+const require = createRequire(tools);
+const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
+const workerd = require("workerd");
+assert.equal(workerd.version, pins.tools.workerd);
+assert.equal(require("miniflare/package.json").version, pins.tools.miniflare);
+await expectFile(workerd.default, pins.tools.workerd_sha256, "workerd");
+await mkdir(out, { mode: 0o700 });
 const secret = () => randomBytes(32).toString("hex");
 const save = (name, value) => writeFile(join(out, name), JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
-const leafSource = "bacb1f85807d6d8c7cbbed214042d03ec53cf92d";
-const ballistaSource = "40a6197aa10cc899f540b6160a6a8b46aff745a7";
-const wasmSha = "e78b183237521bb77d52a9264bfa7e42137518ec16a8dd49b77b0601919b50f8";
-assert.equal(await fileSha(join(build, "index_bg.wasm")), wasmSha);
-assert.equal(await fileSha(join(build, "index.js")), "ac7c415425f48af8b721febb6efb56670621f8cf089a63501168cc4284963890");
-assert.equal(workerd.version, "1.20261127.1");
-assert.equal(require("miniflare/package.json").version, "5.20261127.1-beta");
 
 const part = "part-00000-517f5d32-9c95-48e8-82b4-0229cc194867-c000.snappy.parquet";
 const log = version => "_delta_log/" + String(version).padStart(20, "0") + ".json";
@@ -74,15 +126,15 @@ const workers = join(dist, "crates/front-door/worker/src");
 const adapterJs = join(dist, "crates/scan-leaf-worker/private-count.js");
 const countOrigin = "http://axon-count-dispatch.invalid/v3/count";
 const runtime = {
-    ballista_source: ballistaSource, leaf_source: leafSource, leaf_wasm_sha256: wasmSha,
-    leaf_glue_sha256: await fileSha(join(build, "index.js")), node: process.version,
-    workerd: workerd.version, workerd_sha256: await fileSha(workerd.default),
-    miniflare: require("miniflare/package.json").version,
-    adapter_sha256: await fileSha(adapter), receiver_sha256: await fileSha(receiver),
-    reducer_sha256: await fileSha(reducer), companion_sha256: await fileSha(companion),
-    count_leaf_js_sha256: await fileSha(adapterJs),
-    count_egress_sha256: await fileSha(join(workers, "count-egress.js")),
-    count_dispatch_sha256: await fileSha(join(workers, "count-dispatch.js")),
+    qualification_head: head, input_pins_sha256: sha(pinsText), axon_base: pins.axon_base, axon_base_files: baseFiles,
+    ballista: pins.ballista, retained_link_inputs: retainedLinks, adapter_inputs: adapterInputs,
+    native: pins.native, verified_binaries: binaries, leaf: pins.leaf, verified_leaf_files: leafFiles, tools: pins.tools,
+    worker_config_source_sha256: await fileSha(fileURLToPath(import.meta.url)),
+    sandbox_profile_sha256: await fileSha(join(here, "localhost.sb")),
+    spend_guard_sha256: await fileSha(join(out, "guard.json")),
+    local_intercept: "tests::serve_with_local_intercept: fixed COUNT origin resolved to Miniflare loopback",
+    workerd_outbound: "403 deny stub except the fixture's named local service bindings",
+    executor_repeat_task: "unexercised",
 };
 const loop = port => "http://127.0.0.1:" + port;
 async function ports(n) {
@@ -131,14 +183,40 @@ import { CountLeaf } from "./private-count.js";
 export class ObservedCountLeaf extends CountLeaf {
     constructor(ctx, env) {
         const observed = Object.create(env);
-        Object.defineProperty(observed, "TABLES", {value: new Proxy(env.TABLES, {get(target, key) {
-            if (key !== "get") return Reflect.get(target, key);
+        async function trace(event) {
+            const response = await env.TRACE.fetch("http://proof/trace", {
+                method: "POST", body: JSON.stringify(event),
+            });
+            if (response.status !== 204) throw new Error("TABLES trace unavailable");
+        }
+        Object.defineProperty(observed, "TABLES", {value: new Proxy(env.TABLES, {get(target, method) {
+            // workers-rs checks the binding's constructor name before using it.
+            if (method === "constructor") return Reflect.get(target, method);
             return async (key, options) => {
-                const result = await target.get(key, options);
-                const trace = await env.TRACE.fetch("http://proof/trace", {method:"POST",
-                    body:JSON.stringify({key, requested:options?.range, size:result?.size})});
-                if (trace.status !== 204) throw new Error("TABLES trace unavailable");
-                return result;
+                const requested = options?.range;
+                if (method !== "get" || requested?.offset !== 0
+                    || !Number.isSafeInteger(requested.length) || requested.length <= 0 || requested.length > 16384) {
+                    await trace({method: String(method), blocked: true});
+                    throw new Error("unexpected TABLES operation");
+                }
+                let size, sha256;
+                try {
+                    const result = await target.get(key, options);
+                    size = result?.size;
+                    if (!result?.body || size > requested.length) throw new Error("unexpected TABLES object");
+                    const [body, evidence] = result.body.tee();
+                    const bytes = await new Response(evidence).arrayBuffer();
+                    if (bytes.byteLength !== size) throw new Error("unexpected TABLES byte length");
+                    const digest = await crypto.subtle.digest("SHA-256", bytes);
+                    sha256 = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+                    const forwarded = new Response(body);
+                    return new Proxy(result, {get(object, property) {
+                        if (property === "body" || property === "bodyUsed") return forwarded[property];
+                        return Reflect.get(object, property, object);
+                    }});
+                } finally {
+                    await trace({method, key, requested, size, sha256});
+                }
             };
         }})});
         super(ctx, observed);
@@ -311,7 +389,8 @@ try {
     assert.deepEqual(JSON.parse(await readFile(join(out, "client.log"), "utf8")), { row_count: 10 });
 
     const verified = (await readFile(join(out, "executor.log"), "utf8")).split("\n")
-        .filter(line => line.startsWith('{"arrow_sha256"')).map(line => JSON.parse(line));
+        .filter(line => line.startsWith("{")).map(line => JSON.parse(line))
+        .filter(record => record.event === "verified_count");
     assert.equal(verified.length, 1);
     const assignment = verified[0];
     const [, job, stage, task] = /^TID ([A-Za-z0-9]+)\/(\d+)\.0\/(\d+)\.0$/.exec(assignment.tid);
@@ -330,7 +409,9 @@ try {
     ]);
     assert.equal(events[1].status, 200);
     assert.deepEqual(reads.map(read => read.key), [tablePrefix + "_fixture.json", tablePrefix + part]);
-    assert.deepEqual(reads.map(read => read.requested.length), [16384, data.length]);
+    assert.deepEqual(reads.map(read => [read.method, read.requested.length, read.size, read.sha256]), [
+        ["get", 16384, Buffer.byteLength(manifestBytes), manifest], ["get", data.length, data.length, sha(data)],
+    ]);
 
     const admission = await control.get(reservation(execution));
     assert(admission);
@@ -369,8 +450,13 @@ try {
     const stopped = await direct(newScan, 503, "stopped");
     assert.equal(await control.get(reservation(newScan.request.binding.execution_id)), null);
 
+    runtime.executor_binding_sha256 = await fileSha(join(out, "executor-binding.json"));
+    runtime.receiver_profile_sha256 = await fileSha(join(out, "receiver.profile.json"));
+    runtime.stopped_receiver_profile_sha256 = await fileSha(join(out, "stopped-receiver.profile.json"));
+    runtime.observed_leaf_source_sha256 = sha(observe);
+    assert.equal(receipt.profile_sha256, runtime.receiver_profile_sha256);
     await save("joined.json", {
-        runtime, assignment, ballista: { job, stage, task, status: jobResult.status },
+        fixture_binding: local.request.binding, manifest_json: manifestBytes, runtime, assignment, ballista: { job, stage, task, status: jobResult.status },
         events, table_reads: reads, replay, stopped, receipt, inventory, dispatches, outputUri, tableUri,
     });
 } finally {
