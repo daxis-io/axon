@@ -170,6 +170,27 @@ binds the two routes to the same fixture, but is not independent pin evidence.
   Where hosted counters are not sampled, the client marks usage unavailable and uses the
   worst-case estimate. Provider analytics are separate. **No provider was run in this PR.**
 
+## Cloudflare tiny W1 smoke
+
+Add `--tiny-w1-smoke --target cloudflare --fixture-prefix tiny/` to the guarded
+`run` command. Set the catalog to the tiny `fact/` and `dim/` roots in the same
+fixture bucket, supply the retained manifest and its independently pinned SHA-256,
+and provide the explicit tables S3 endpoint. Both snapshots must be version 0.
+Use new, distinct paths for `--json` and `--markdown`.
+
+The flag selects `--workloads W1 --concurrency 1 --reps 0` and rejects conflicting
+settings. The client authenticates an estimate to verify the tier, pinned version and
+spend bound, then sends one authenticated `POST /v1/queries` with a fresh execution
+ID. A refused preflight sends zero queries. The client disables HTTP retries and
+redirects for the smoke and submits no follow-up query, even if the response is lost.
+The front door and executors continue to enforce their deployed STOP and deadline rules.
+
+The JSON scorecard identifies `mode: "tiny-w1-smoke"`. A pass requires one published
+answer whose execution record, seal, receipts, result parts, and typed digest verify.
+The single phase is `cold_requested` and provider cache state is `unverified`.
+The smoke keeps hosted result objects for every outcome. A failed or ambiguous query
+exits nonzero and records its execution ID and outcome for reconciliation in the scorecard.
+
 ## AWS baseline runbook (`--target aws-vm`)
 
 The matched single-node baseline runs on ONE pre-existing, stopped `temporary-native-baseline`

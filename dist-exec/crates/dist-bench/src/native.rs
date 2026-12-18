@@ -74,6 +74,29 @@ pub fn validate_schedule(concurrency: &[u32], reps: u32) -> Result<(), Error> {
     Ok(())
 }
 
+pub const TINY_W1_SMOKE: &str = "tiny-w1-smoke";
+
+pub fn validate_tiny_w1(
+    concurrency: &[u32],
+    reps: u32,
+    fixture_prefix: Option<&str>,
+) -> Result<(), Error> {
+    if concurrency != [1] || reps != 0 {
+        return Err("--tiny-w1-smoke requires concurrency 1 and zero warm reps".into());
+    }
+    if fixture_prefix != Some("tiny/") {
+        return Err("--tiny-w1-smoke requires --fixture-prefix tiny/".into());
+    }
+    Ok(())
+}
+
+pub fn validate_tiny_pins(pins: &fixtures::Pins) -> Result<(), Error> {
+    if pins.iter().any(|(_, _, version)| *version != 0) {
+        return Err("--tiny-w1-smoke requires both snapshot pins at version 0".into());
+    }
+    Ok(())
+}
+
 fn validate_caps(memory: usize, spill: u64) -> Result<(), Error> {
     if !(1..=8 << 30).contains(&memory) || !(1..=64 << 30).contains(&spill) {
         return Err(
@@ -93,7 +116,7 @@ pub fn phase(rep: u32) -> &'static str {
 }
 
 /// Check the destination before opening fixtures, and stage beside it for atomic publish.
-fn stage_receipt(path: &Path) -> Result<(tempfile::NamedTempFile, std::fs::File), Error> {
+pub fn stage_receipt(path: &Path) -> Result<(tempfile::NamedTempFile, std::fs::File), Error> {
     if path.file_name().is_none() || path.as_os_str().as_encoded_bytes().ends_with(b"/") {
         return Err("receipt destination must name a new file".into());
     }
@@ -113,6 +136,27 @@ fn stage_receipt(path: &Path) -> Result<(tempfile::NamedTempFile, std::fs::File)
     Ok((tempfile::NamedTempFile::new_in(parent)?, directory))
 }
 
+pub fn publish_receipt(
+    (mut staged, directory): (tempfile::NamedTempFile, std::fs::File),
+    path: &Path,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    if let Err(e) = staged.persist_noclobber(path) {
+        let cause = e.error;
+        let (_, retained) = e.file.keep()?;
+        directory.sync_all()?;
+        return Err(format!(
+            "cannot publish attempt receipt: {cause}; retained at {}",
+            retained.display()
+        )
+        .into());
+    }
+    directory.sync_all()?;
+    Ok(())
+}
+
 async fn bounded<T>(
     deadline: tokio::time::Instant,
     future: impl std::future::Future<Output = Result<T, Error>>,
@@ -130,12 +174,7 @@ async fn measure(
     source: &fixtures::SourceIdentity,
 ) -> Result<(), Error> {
     if args.tiny_w1_smoke {
-        if args.concurrency != [1] || args.reps != 0 {
-            return Err("--tiny-w1-smoke requires concurrency 1 and zero warm reps".into());
-        }
-        if args.fixture_prefix.as_deref() != Some("tiny/") {
-            return Err("--tiny-w1-smoke requires --fixture-prefix tiny/".into());
-        }
+        validate_tiny_w1(&args.concurrency, args.reps, args.fixture_prefix.as_deref())?;
     } else {
         validate_schedule(&args.concurrency, args.reps)?;
     }
@@ -186,8 +225,8 @@ async fn measure(
         ),
     )
     .await?;
-    if args.tiny_w1_smoke && pins.iter().any(|(_, _, version)| *version != 0) {
-        return Err("--tiny-w1-smoke requires both snapshot pins at version 0".into());
+    if args.tiny_w1_smoke {
+        validate_tiny_pins(&pins)?;
     }
     receipt["fixture_verification_us"] = json!(verified.elapsed().as_micros() as u64);
     receipt["pins"] = json!(pins);
@@ -269,7 +308,7 @@ async fn measure(
 }
 
 pub async fn run(args: Args) -> Result<bool, Error> {
-    let (mut staged, directory) = stage_receipt(&args.receipt)?;
+    let staged = stage_receipt(&args.receipt)?;
     let source = fixtures::SourceIdentity::current()?;
     let mut receipt = json!({
         "schema": "axon-native-baseline-attempts-v1", "fixture_sha256": args.fixture_sha256,
@@ -279,7 +318,7 @@ pub async fn run(args: Args) -> Result<bool, Error> {
         "deadline_ms": args.deadline_ms, "attempts": [],
     });
     if args.tiny_w1_smoke {
-        receipt["mode"] = json!("tiny-w1-smoke");
+        receipt["mode"] = json!(TINY_W1_SMOKE);
     }
     let mut workloads = Vec::new();
     let result = measure(&args, &mut receipt, &mut workloads, &source).await;
@@ -290,19 +329,7 @@ pub async fn run(args: Args) -> Result<bool, Error> {
     });
     receipt["error"] = json!(result.as_ref().err().map(ToString::to_string));
     let bytes = serde_json::to_vec(&receipt)?;
-    staged.write_all(&bytes)?;
-    staged.as_file().sync_all()?;
-    if let Err(e) = staged.persist_noclobber(&args.receipt) {
-        let cause = e.error;
-        let (_, retained) = e.file.keep()?;
-        directory.sync_all()?;
-        return Err(format!(
-            "cannot publish attempt receipt: {cause}; retained at {}",
-            retained.display()
-        )
-        .into());
-    }
-    directory.sync_all()?;
+    publish_receipt(staged, &args.receipt, &bytes)?;
     // SSM inline stdout has a fixed limit. Keep all attempt records in the VM-local
     // receipt and return only the bounded, checksum-bound terminal summary.
     let mut summary = json!({
