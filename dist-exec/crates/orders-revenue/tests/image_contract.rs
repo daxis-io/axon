@@ -96,6 +96,19 @@ fn the_pr_workflow_builds_without_publishing_and_the_tag_workflow_is_unchanged()
     assert!(!tags.contains("orders-revenue") && !tags.contains("count-receiver"));
 }
 
+#[test]
+fn the_gate_script_is_executable() {
+    let mode = std::fs::metadata(manifest().join("scripts/image-gate.sh"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(
+        mode & 0o111,
+        0,
+        "image-gate.sh must be executable (mode {mode:o})"
+    );
+}
+
 const STUB_ENGINE: &str = r#"#!/usr/bin/env bash
 echo "$*" >> "$STUB_DIR/calls"
 case "$1 $2" in
