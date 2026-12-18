@@ -12,7 +12,7 @@ Axon gives that data a workbench. For queries the browser can handle, it pulls P
 
 Anonymous public object storage currently includes GCS, S3, and Cloudflare R2. R2 uses a logical `r2://bucket/table-prefix` locator, a separately configured public HTTPS origin, and a table-owned closed Delta-log index because public R2 endpoints do not expose bucket listing. See the [web runtime documentation](apps/axon-web/README.md) and [index schema](apps/axon-web/schemas/public-delta-log-index-v1.schema.json).
 
-No native DataFusion runtime runs outside the browser: the shipped app has no native or server execution path. A query the browser cannot run safely ends with a typed `fallback_required` or `remote_required` diagnostic; nothing reruns it elsewhere. The `native-query-runtime` crate (DataFusion + delta-rs) is compiled and run only by tests; nothing deploys it and the app cannot call it.
+No native DataFusion runtime runs outside the browser: the shipped app has no native or server execution path. A query the browser cannot run safely ends with a typed refusal, and nothing reruns it elsewhere. The query engine returns `fallback_required` for capability gates and `unsupported_feature` or `invalid_request` for unsupported schema or SQL shapes. Host read resolution is separate: its `remote_required` outcome means the read must run under a remote enforcer, and it is rejected before execution is accepted. The `native-query-runtime` crate (DataFusion + delta-rs) is compiled and run only by tests; nothing deploys it and the app cannot call it.
 
 Axon is the engine layer, not the business analytics platform around it. Host products provide identity, tenancy, policy, catalog governance, billing, audit, workflow, dashboards, agents, and rollout. Axon integrates with those hosts through browser-safe session, descriptor, read-plan, and execution contracts while keeping secrets and product authority outside the engine.
 
@@ -38,7 +38,7 @@ What that buys you:
        ┌──────────┴──────────┐
        ▼                     ▼
  Result, metrics       Typed refusal
-                       fallback_required / remote_required
+                       fallback_required
 ```
 
 `query-router` models a browser-or-native decision, but no crate or app code links it, and no host executor receives refused queries.
@@ -48,7 +48,7 @@ Four rules keep the providers and execution targets honest:
 1. **Providers are not execution engines.** `LocalDelta`, `ObjectStorage`, `UnityCatalog`, and `DeltaSharing` describe how Axon opens lakehouse data; execution targets decide where a query runs.
 2. **One contract.** The browser runtime and the test-only native reference crate use the same request and response types from `query-contract`, including the fallback reasons.
 3. **Results are checked against fixed expectations.** The shipped DataFusion engine's SQL corpora assert literal expected rows. The CI "browser/native parity" tests exercise the legacy `wasm-query-runtime` executor, not the shipped engine, and the native reference builds on the same patched DataFusion, Arrow, and Parquet forks as the browser, so it cannot catch a defect in those forks.
-4. **The browser tells you when it can't help.** Unsupported aggregates, unknown partition types, multi-partition execution, missing footer stats, identity drift — all come back as a typed refusal with a reason instead of a guess. The refusal is terminal; nothing reruns the query natively.
+4. **The browser tells you when it can't help.** A Delta capability the browser cannot apply (column mapping, timestamp NTZ, change data feed, deletion vectors) and a multi-partition merge on wasm32 return `fallback_required` with a capability-gate reason. An unsupported partition column type returns `unsupported_feature`, and SQL outside the shipped scope, such as joins, CTEs, set operations, or reads from another table, returns `invalid_request`. An `invalid_request` is not a fallback reason. Missing, malformed, or incompatible file statistics do not refuse: the query runs without that pruning and reports `prebootstrap_fail_open_count`. The refusal is terminal; nothing reruns the query natively.
 
 Control-plane integrations can provide governed descriptors, approved read plans, release evidence, or deployment policy. They do not become lakehouse providers unless they expose a provider contract that Axon can use independently of that integration policy.
 
@@ -122,7 +122,7 @@ udf-abi, udf-host-wasi      Placeholders for hosted UDF execution
 - Standard Parquet datasets through browser-safe file descriptors, using the same Parquet range-read and DataFusion query path without requiring Delta log metadata.
 - An OPFS persistent extent cache in `wasm-http-object-store`, bounded per object identity; the app's query path does not use it yet. If persistence fails, it's a cache miss, not an error.
 - A TypeScript SDK with a manifest-based bundle selector. Only the single-threaded bundle is built; the SIMD and threaded tiers in its manifest are placeholders marked `future`, and the app creates its worker directly.
-- Typed `fallback_required` and `remote_required` refusals instead of guesses.
+- Typed `fallback_required` refusals and `unsupported_feature` or `invalid_request` errors instead of guesses. Host read resolution's `remote_required` is a separate outcome decided before execution, not an engine refusal.
 - CI gates for `wasm32` build, host tests, WASM smokes, the served `axon-web-wasm` asset (no name section, 6 MiB Brotli -q 11 budget), a query through the built bundle under production routing, the legacy `browser-engine-worker.wasm` size budget, and dependency guardrails that keep cloud SDKs out of that legacy worker bundle.
 
 ## What's not here yet

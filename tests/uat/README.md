@@ -27,9 +27,11 @@ The default suite is offline and deterministic. It covers:
   UAT query through both in-memory DataFusion tables and the descriptor-backed
   `AxonParquetScanExec` path in host tests for the WASM engine implementation.
 - `crates/wasm-datafusion-poc/tests/axon_engine_wasm_uat_corpus.rs` through
-  `wasm-bindgen-test`, executing a representative UAT query slice under the
-  actual `wasm32-unknown-unknown` build and asserting the single-partition
-  descriptor-backed `AxonParquetScanExec` physical plan.
+  `wasm-bindgen-test`, executing the same corpus under the actual
+  `wasm32-unknown-unknown` build. It runs at one scan partition
+  (`ORDERS_SCAN_PARTITIONS` in `tests/support/uat.rs`) and asserts that the
+  descriptor-backed `AxonParquetScanExec` path runs, with each descriptor-backed
+  scan case's physical plan containing `AxonParquetScanExec`.
 - Native latest-snapshot, partitioned-pruning, and historical snapshot corpora.
 - Browser/native planning and result parity checks on the partitioned fixture.
 - The existing browser DataFusion performance smoke, including first-query,
@@ -37,7 +39,7 @@ The default suite is offline and deterministic. It covers:
 
 The native runtime rows are correctness oracles and fallback-comparison checks.
 They are not the proof that the WASM engine ran; the `actual wasm32 UAT query
-slice` row is the deterministic compiled-WASM gate.
+corpus` row is the deterministic compiled-WASM gate.
 
 Live public-object-storage proof remains env-gated outside this default suite.
 Use `npm run test:browser:public-gcs-live` from `apps/axon-web` only when
