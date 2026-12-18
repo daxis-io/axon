@@ -115,7 +115,8 @@ test("the bridge fails closed: off, missing bindings, or an unauthorized hosted 
 
 function memoryStorage() {
   const data = new Map();
-  return { setAlarm: async () => {}, get: async (k) => data.get(k), put: async (k, v) => { data.set(k, v); }, delete: async (k) => { data.delete(k); }, data };
+  const storage = { setAlarm: async () => {}, get: async (k) => data.get(k), put: async (k, v) => { data.set(k, v); }, delete: async (k) => { data.delete(k); }, sync: async () => {}, data };
+  return storage;
 }
 function container(log) {
   return {
@@ -398,9 +399,55 @@ test("a warm matching coordinator still needs the bridge prerequisites before an
     mutate(ctx, e);
     log.length = 0;
     const door = new CoordinatorContainer(ctx, e);
-    const r = await door.fetch(queryRequest());
-    assert.equal(r.status, 503, what);
-    assert.deepEqual(await r.json(), { error: "task_bridge_unconfigured" }, what);
+    for (const make of [queryRequest, coordRequest]) {
+      const r = await door.fetch(make());
+      assert.equal(r.status, 503, what);
+      assert.deepEqual(await r.json(), { error: "task_bridge_unconfigured" }, what);
+    }
     assert.deepEqual(log, [], what);
+    // Authenticated status and cancel of the already-running coordinator stay usable.
+    for (const make of [statusRequest, cancelRequest]) assert.equal((await door.fetch(make())).status, 200, what);
+    assert.deepEqual(log.map((x) => x[0]), ["task-call", "task-call"], what);
+  }
+});
+
+test("the pending record is flushed before container.start; a deferred flush means zero starts", async () => {
+  const log = [];
+  const storage = memoryStorage();
+  let release;
+  storage.sync = () => { log.push(["sync", storage.data.get("start_state")]); return new Promise((r) => { release = r; }); };
+  const c = container(log);
+  c.start = () => { log.push(["start"]); c.running = true; };
+  const door = new CoordinatorContainer({ container: c, exports: exportsFor(log), storage }, env({ COORDINATOR_SECRET: "c" }).e);
+  const calls = [door.fetch(coordRequest()), door.fetch(coordRequest())];
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(count(log, "start"), 0, "no start while the flush is pending");
+  assert.deepEqual(log.filter((x) => x[0] === "sync"), [["sync", { state: "pending" }]], "one flush of the pending record");
+  release();
+  assert.deepEqual((await Promise.all(calls)).map((r) => r.status), [200, 200]);
+  assert.deepEqual(log.filter((x) => x[0] === "sync" || x[0] === "start").map((x) => x[0]), ["sync", "start"]);
+  assert.equal(storage.data.get("start_state").state, "committed");
+});
+
+test("a failed or missing durability flush fails closed with zero starts, then a later call retries", async () => {
+  for (const broken of [() => { throw new Error("flush"); }, undefined]) {
+    const log = [];
+    const storage = memoryStorage();
+    let healthy = false;
+    storage.sync = broken === undefined ? undefined : async () => { if (!healthy) broken(); };
+    const c = container(log);
+    c.start = () => { log.push(["start"]); c.running = true; };
+    const door = new CoordinatorContainer({ container: c, exports: exportsFor(log), storage }, env({ COORDINATOR_SECRET: "c" }).e);
+    const results = await Promise.all([door.fetch(coordRequest()), door.fetch(coordRequest())]);
+    for (const r of results) {
+      assert.equal(r.status, 503);
+      assert.deepEqual(await r.json(), { error: "start_record_unavailable" });
+    }
+    assert.equal(count(log, "start"), 0);
+    if (broken !== undefined) {
+      healthy = true;
+      assert.equal((await door.fetch(coordRequest())).status, 200);
+      assert.equal(count(log, "start"), 1);
+    }
   }
 });

@@ -46,13 +46,13 @@ export function makeFrontDoor(mode) {
   // so idle instances scale to zero); in the local entry only, the mode's loopback stand-in. The
   // hosted path is not exercised in this PR.
   class ContainerProcess {
-    constructor(ctx, env, { port, role, entrypoint, startEnv, prepare, prerequisites, fingerprint, legacyDirect, staleAllow }) {
+    constructor(ctx, env, { port, role, entrypoint, startEnv, prepare, prerequisites, fingerprint, legacyDirect, controlPath }) {
       this.ctx = ctx;
       this.prepare = prepare;
       this.prerequisites = prerequisites;
       this.fingerprint = fingerprint;
       this.legacyDirect = legacyDirect;
-      this.staleAllow = staleAllow;
+      this.controlPath = controlPath;
       this.activating = null;
       this.env = env;
       this.port = port;
@@ -86,8 +86,12 @@ export function makeFrontDoor(mode) {
 
     async activateOnce(container, request) {
       const want = this.fingerprintNow();
-      // Non-mutating prerequisites, checked for every use (cold or warm) before the task client
-      // can run: an absent binding, entrypoint or intercept API fails here.
+      // Status and cancel of an already-running coordinator never need the bridge configuration
+      // (neither dispatches a task, and the caller was authenticated by the class): they use the
+      // warm process as it is, with no registration, start or record write.
+      if (container.running && this.controlPath && request && this.controlPath(request)) return null;
+      // Non-mutating prerequisites, checked before any new task or query admission (cold or
+      // warm): an absent binding, entrypoint or intercept API fails here, before the task client.
       if (this.prerequisites) {
         const refused = this.prerequisites(container);
         if (refused) return refused;
@@ -102,7 +106,6 @@ export function makeFrontDoor(mode) {
         const record = await this.ctx.storage.get("start_state");
         if (record === undefined && this.legacyDirect && this.legacyDirect(this.env)) return null;
         if (record?.state === "committed" && record.fingerprint === want) return null;
-        if (this.staleAllow && request && this.staleAllow(request)) return null;
         return refuse(503, "container_config_stale", { "retry-after": "5" });
       }
       // Cold start. Egress intercepts last only until the container stops: (re-)register them
@@ -114,7 +117,18 @@ export function makeFrontDoor(mode) {
       // Invalidate any earlier committed record BEFORE the start, so that a start that fails or is
       // interrupted (reset, inactivity-timeout error) can never leave a previous record
       // authorizing the live process. Only the commit below, after a complete start, admits work.
-      if (want !== null) await this.ctx.storage.put("start_state", { state: "pending" });
+      if (want !== null) {
+        // The pending record must be durable before the start: flush it (SQLite-backed Durable
+        // Object storage) and fail closed, without starting, if the flush is unavailable or fails.
+        const storage = this.ctx.storage;
+        try {
+          if (typeof storage?.sync !== "function") throw new Error("storage.sync unavailable");
+          await storage.put("start_state", { state: "pending" });
+          await storage.sync();
+        } catch {
+          return refuse(503, "start_record_unavailable", { "retry-after": "5" });
+        }
+      }
       container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
       // Sleep after this long without activity (the documented inactivity timeout).
       if (typeof container.setInactivityTimeout === "function") {
@@ -218,7 +232,7 @@ export function makeFrontDoor(mode) {
         legacyDirect: (env) => env.TASK_BRIDGE !== "1",
         // Already-admitted work keeps its status and cancel paths on a stale process (neither
         // dispatches a task). Everything else, including new queries, is refused.
-        staleAllow: ({ method, path }) =>
+        controlPath: ({ method, path }) =>
           (method === "GET" && /^\/v1\/queries\/[A-Za-z0-9_-]{1,64}$/.test(path))
           || (method === "POST" && /^\/v1\/queries\/[A-Za-z0-9_-]{1,64}\/cancel$/.test(path)),
         prerequisites: (container) => {

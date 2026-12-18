@@ -57,7 +57,8 @@ binding and the overlay owns exactly `LEAF_TASKS`.
 bridge prerequisites (the `LEAF_TASKS` binding, the `TaskBridge` entrypoint and the intercept API)
 are checked on every use, cold or warm, before any task client can run. A cold start is one
 single-flight critical section: registration, then a durable `pending` start record that invalidates
-any earlier committed one, then `container.start`, the inactivity setup and finally the `committed`
+any earlier committed one, then a storage flush (`storage.sync()`; a missing or failing flush refuses with 503
+`start_record_unavailable` and no start), then `container.start`, the inactivity setup and finally the `committed`
 record (the task destinations it was started with; non-secret). Concurrent callers share one
 outcome; a failure clears the flight. A start that fails or is interrupted (reset, inactivity-setup
 error) leaves `pending`, so an older committed record can never authorize the live process. A warm
@@ -66,19 +67,30 @@ the Durable Object was replaced. One exception keeps today's behavior: a warm co
 record at all (started before records existed) while the bridge is off is served unchanged, with no
 stop. Anything else (pending, different, or absent in bridge mode) is stale: new queries get 503
 `container_config_stale` and nothing is forwarded; status (`GET /v1/queries/:id`) and cancel
-(`POST /v1/queries/:id/cancel`) of already-admitted executions are still forwarded, since neither
-dispatches a task. This code never stops a container on a stale record: its in-flight count is
+(`POST /v1/queries/:id/cancel`) of an already-running coordinator are forwarded as they are, even if the
+bridge configuration is stale or incomplete (no registration, start or record write; neither dispatches
+a task); every new query still needs the prerequisites and a committed matching record. This code never stops a container on a stale record: its in-flight count is
 volatile and a restart does not prove quiescence. The existing idle timeout and alarm remain the
 normal idle stop and are not relied on for safety here.
 
-*Activation and rollback (operator procedure).* A single request is not a restart mechanism.
-Before changing `TASK_BRIDGE` or the task endpoints: write the STOP record, wait for it to be
-effective, and verify quiescence: no running executions (status and the coordinator metrics), no
-admitted task in the leaf or native executors, and the coordinator and native Container instance
-lists showing no running instance (stop it through the Containers API if the idle timeout has not;
-record that readback). Only then deploy the new version, clear STOP, and let the next authenticated
-call cold-start the coordinator; a stale refusal before that point means the old process is still
-alive. Rollback is the same procedure with the previous version.
+*Activation and rollback (operator procedure).* A single request is not a restart mechanism, and
+STOP stays set from before quiescence until after the new code is verified.
+1. Write the STOP record and wait for it to be effective. Keep it set for every step below.
+2. Verify quiescence and record the readback: no running executions (status and coordinator
+   metrics), no admitted task in the leaf or native executors, and the coordinator and native
+   Container instance lists showing no running instance (stop an instance through the Containers
+   API if the idle timeout has not; this code never does).
+3. Deploy the new version (activation) or the previous one (rollback). Record `wrangler deployments
+   status` showing that version at 100%.
+4. Verify adoption of the intended coordinator Durable Object code. No endpoint in this front door
+   reports a Durable Object's loaded code version, and none is added: record the Cloudflare
+   documentation (with its date) that a deployment replaces Durable Object code, and the deployment
+   record from step 3. Where that cannot be cited, do not rely on it: repeat step 2 after a further
+   quiescent interval (no instance ever started) before continuing.
+5. Verify again that the old coordinator and native instance lists are still empty (no instance
+   started during or after the deploy), then clear STOP.
+6. The next authenticated call cold-starts the coordinator under the new code. A stale refusal at
+   any point means an old process is alive: set STOP again and return to step 2.
 
 *Evidence boundary.* `worker/test/task-bridge.test.mjs` uses fake containers and a local workerd
 (Miniflare) run of the named `TaskBridge` entrypoint with two stand-ins. That proves entrypoint
