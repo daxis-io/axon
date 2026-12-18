@@ -137,6 +137,29 @@ Run `probe::probe(store, prefix, racers)` before trusting a backend. It checks:
 - bounded reads;
 - listing and deletion.
 
+### Private COUNT store client (`count_store`, feature `native`)
+
+An opt-in, typed `CommitStore` client for the scoped COUNT store Worker (#238, `count-store.js`; interop-tested against 7b52940, `count-store.js` sha256 `6fa7c4ca...8cc`). It is a **component seam with no production caller**: not an S3 client, no SigV4, no credentials, no bucket/profile/endpoint choice, no retries, no redirects or proxy discovery. A `CountStoreTransport` carries typed requests to one fixed loopback forwarder (`LoopbackEndpoint`: IP-literal loopback, `POST /v1/count-store` only) that pins role, root, execution and buckets server side. The wire is JSON with hex bodies (`CountRequest::to_wire`, `CountReply::from_wire`: strict, bounded to `MAX_REPLY_BYTES`).
+
+Outcomes are translated, never synthesized (see the module docs for the full table): `created`/`duplicate`/`conflict`/`swapped`/`stale` map to the trait's variants; `stopped`, `stop_unknown` and `rejected` are `Failed` (the Worker wrote nothing); `unknown`, a lost or timed-out call and an impossible reply to a write are `Ambiguous`; a refused connection is `Failed`. Writes are attempted once.
+
+Mismatches with the current #238 Worker (surfaced as typed errors, no workaround):
+
+| Existing protocol need | #238 behaviour | Effect |
+|---|---|---|
+| `delete` of attempt objects (`gc::sweep_stage`, `replace` in conformance) | `remove` only for `_ops/running/<execution>` | GC and the tamper scenarios fail with `Failed role_denied`; GC needs a separate, wider capability |
+| `list` of everything under a prefix | one page, at most 100 objects, `truncated`, no cursor | a truncated page is `Failed` ("truncated"); never a partial list or a paging loop. Stage prefixes over 100 objects need a cursor or a count-bound |
+| `fence_running` lists `_ops/running/` | that prefix is `out_of_scope` for list; the Worker takes `_ops/running/<execution>` only, while owner-specific markers use `<id>~<owner>` and `~` is not an allowed segment character | fencing cannot enumerate markers through this Worker |
+| `ListedObject::last_modified_ms` | not returned (`uploaded_ms` accepted if added) | `0`; nothing in the protocol reads it (GC uses fences) |
+| Any once-decoded key | segments `[A-Za-z0-9._=-]` only, `_ops`/`_control` never in free-form tails, 512 bytes relative / 1024 full | other keys are `Failed` before any call; execution/stage/task ids with other characters cannot use this store |
+| Many executions per store | exactly one execution id and owner per deployment | `terminal_races` (race-1..3) and `corrupt_inputs` (two executions) are not applicable; each other scenario runs on its own pinned execution |
+| `get` bound below 256 KiB | Worker caps all bodies at 256 KiB and returns them | `TooLarge` is decided after the (<=256 KiB) body arrives, not before |
+| `StoreError` has no STOP variant | `stopped`/`stop_unknown` | `Failed` with a `stopped`/`stop_unknown` message prefix |
+
+Wiring still needed before real Container use: a production forwarder (trusted caller -> Service binding, not built here; the Node stub in `tests/support` is test-only), a transport with a deadline and bounded reads (the reqwest one in `tests/count_store_interop.rs` is the reference), construction of the client from deployment config in the Container, `StopFencedStore` wrapping, a cursor or marker-listing path for #238 if fencing/GC are needed, and hosted qualification.
+
+Interop run: `AXON_COUNT_STORE_WORKER_DIR=<.../crates/front-door/worker> AXON_PINNED_TOOLS=<dir with npm ci of scan-leaf-worker> cargo test -p axon-object-commit --test count_store --test count_store_interop`. The interop tests print `SKIP` when those inputs are missing (and fail when `CI` is set).
+
 ## Protocol
 
 ```text
