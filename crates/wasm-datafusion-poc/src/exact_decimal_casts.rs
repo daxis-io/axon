@@ -38,8 +38,8 @@ use datafusion::execution::SessionState;
 use datafusion::prelude::{DataFrame, SQLOptions, SessionContext};
 use datafusion::sql::parser::{CopyToSource, Statement as DfStatement};
 use datafusion::sql::sqlparser::ast::{
-    DataType as SqlDataType, ExactNumberInfo, Expr, ExprWithAlias, Ident, Query, SelectItem,
-    SetExpr, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut,
+    DataType as SqlDataType, ExactNumberInfo, Expr, ExprWithAlias, GroupByExpr, Ident, Query,
+    SelectItem, SetExpr, UnaryOperator, Value, ValueWithSpan, VisitMut, VisitorMut,
 };
 
 /// Largest decimal precision DataFusion plans, as Decimal256. It is also the digit budget for
@@ -83,6 +83,10 @@ fn rewrite_statement(state: &SessionState, statement: &mut DfStatement) {
 /// a direct cast item gets an explicit alias equal to the name DataFusion derives for the
 /// original cast, and any other unaliased item keeps its literals (see `neutralize_nested_casts`).
 /// The post-order pass then rewrites the remaining casts.
+///
+/// A query whose clauses tie its projection to other expressions by identity, see `is_coupled`,
+/// is excluded entirely from the rewrite, so its casts keep DataFusion's original plan. Only the
+/// name rule above is applied to the other queries.
 struct ExactDecimalCasts<'a> {
     state: &'a SessionState,
 }
@@ -91,7 +95,13 @@ impl VisitorMut for ExactDecimalCasts<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<Self::Break> {
-        self.preserve_projection_names(&mut query.body);
+        if is_coupled(query) {
+            neutralize_query_scope(query);
+        } else if let SetExpr::Select(select) = &mut *query.body {
+            for item in select.projection.iter_mut() {
+                self.preserve_item_name(item);
+            }
+        }
         ControlFlow::Continue(())
     }
 
@@ -106,23 +116,6 @@ impl VisitorMut for ExactDecimalCasts<'_> {
 }
 
 impl ExactDecimalCasts<'_> {
-    /// Visits the projections of `body`. A set operation's branches are visited directly. A
-    /// parenthesized query is left to the visitor, which reaches it as its own query.
-    fn preserve_projection_names(&self, body: &mut SetExpr) {
-        match body {
-            SetExpr::Select(select) => {
-                for item in select.projection.iter_mut() {
-                    self.preserve_item_name(item);
-                }
-            }
-            SetExpr::SetOperation { left, right, .. } => {
-                self.preserve_projection_names(left);
-                self.preserve_projection_names(right);
-            }
-            _ => {}
-        }
-    }
-
     fn preserve_item_name(&self, item: &mut SelectItem) {
         if let SelectItem::UnnamedExpr(expr) = item {
             if rewritten_literal(expr).is_some() {
@@ -179,28 +172,68 @@ fn rewritten_literal(expr: &Expr) -> Option<String> {
 /// for the enclosing item stays the same. Casts inside subqueries are skipped, because those
 /// queries preserve their own names.
 fn neutralize_nested_casts(expr: &mut Expr) {
-    let _ = expr.visit(&mut NeutralizeCasts { subquery_depth: 0 });
+    let _ = expr.visit(&mut NeutralizeCasts { nesting: 0 });
 }
 
+/// Whether `query` ties a projected expression to other expressions of the same query by
+/// identity, or otherwise makes its projection depend on more than its own row values.
+///
+/// That is an ORDER BY, a GROUP BY or GROUPING SETS, a HAVING or QUALIFY, a DISTINCT, the Hive
+/// sort, cluster and distribute lists, or a body other than a plain SELECT or VALUES, such as a
+/// set operation. A coupled query keeps every rewritable cast in its own scope on DataFusion's
+/// original path, so an expression is never rewritten on one side of such a tie only.
+fn is_coupled(query: &Query) -> bool {
+    if query.order_by.is_some() {
+        return true;
+    }
+    match query.body.as_ref() {
+        SetExpr::Select(select) => {
+            select.distinct.is_some()
+                || select.having.is_some()
+                || select.qualify.is_some()
+                || !select.sort_by.is_empty()
+                || !select.cluster_by.is_empty()
+                || !select.distribute_by.is_empty()
+                || group_by_present(&select.group_by)
+        }
+        SetExpr::Values(_) => false,
+        _ => true,
+    }
+}
+
+fn group_by_present(group_by: &GroupByExpr) -> bool {
+    match group_by {
+        GroupByExpr::All(_) => true,
+        GroupByExpr::Expressions(exprs, modifiers) => !exprs.is_empty() || !modifiers.is_empty(),
+    }
+}
+
+/// Parenthesizes every rewritable cast in the clauses of a coupled `query`. Nested queries are
+/// skipped, because they are separate scopes with their own checks.
+fn neutralize_query_scope(query: &mut Query) {
+    let _ = query.visit(&mut NeutralizeCasts { nesting: -1 });
+}
+
+/// Counts query nesting, with the walk's root query, if any, at nesting zero.
 struct NeutralizeCasts {
-    subquery_depth: usize,
+    nesting: isize,
 }
 
 impl VisitorMut for NeutralizeCasts {
     type Break = ();
 
     fn pre_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
-        self.subquery_depth += 1;
+        self.nesting += 1;
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _query: &mut Query) -> ControlFlow<Self::Break> {
-        self.subquery_depth -= 1;
+        self.nesting -= 1;
         ControlFlow::Continue(())
     }
 
     fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<Self::Break> {
-        if self.subquery_depth == 0 && rewritten_literal(expr).is_some() {
+        if self.nesting == 0 && rewritten_literal(expr).is_some() {
             if let Expr::Cast { expr: operand, .. } = expr {
                 let inner = (**operand).clone();
                 **operand = Expr::Nested(Box::new(inner));
