@@ -130,9 +130,24 @@ PY
     fi
     region=$(cfg region)
     [[ "$region" == us-east-2 ]] || missing+=("config region us-east-2 (the approved region), not '$region'")
+    if ! bootstrap_seconds=$(python3 -c '
+import json, sys
+seconds = json.load(open(sys.argv[1])).get("r2_bootstrap_seconds", 0)
+if type(seconds) is not int or not 0 <= seconds <= 300:
+    sys.exit(1)
+print(seconds)
+' "$config"); then
+        missing+=("r2_bootstrap_seconds as a JSON integer in 0..300")
+    elif (( bootstrap_seconds > 0 )); then
+        if ! bootstrap_source=$(cat "$(dirname "$0")/r2-bootstrap.py"); then
+            missing+=("the fixed guest R2 bootstrap loader")
+        fi
+    fi
     timer=${timer:-$(cfg timer_minutes)}
     if [[ ! "$timer" =~ ^[0-9]+$ ]] || (( timer < 1 || timer > MAX_TIMER_MINUTES )); then
         missing+=("--timer-minutes in 1..$MAX_TIMER_MINUTES")
+    elif [[ -n "$bootstrap_seconds" ]] && (( bootstrap_seconds > 0 && (timer - 5) * 60 <= bootstrap_seconds )); then
+        missing+=("an R2 bootstrap window that fits inside the timer with five minutes reserved")
     fi
     rate=$(cfg hourly_usd)
     bench=$(cfg benchmark_command)
@@ -220,6 +235,7 @@ say "before: state=$before_state type=$before_type shutdown_behavior=$behavior"
 # 4. The stop-on-exit path, armed for an ATTEMPTED start (before start-instances is called).
 start_attempted=0 start_ts= stop_ts= final_state=unknown timer_armed=no alarm_created=no
 schedule_created=no bench_status=not-run bench_result=null
+bootstrap_status=not-started bootstrap_boot='' bootstrap_nonce='' bootstrap_until='' timer_cmd='' bench_cmd=''
 # The state and its transition reason (EC2 records "User initiated (YYYY-MM-DD HH:MM:SS GMT)"
 # when an API call stops it); "unknown" when the describe fails.
 state_and_reason() {
@@ -239,11 +255,13 @@ write_receipt() {
     python3 - "$1" "$2" "$(mask "$instance")" "$region" "$before_type" "$owner_clean" "$cap" \
         "$before_state" "$behavior" "$timer" "$timer_armed" "$alarm_created" "$schedule_created" \
         "$bench_status" "${start_ts:-0}" "${stop_ts:-}" "$rate" "$final_state" "$3" "${observed_ts:-0}" \
-        "$before_transition" "${previous:-}" "${current:-}" "${waiter_ok:-}" "${transition:-}" "$bench_result" "$benchmark_expected" <<'PY'
+        "$before_transition" "${previous:-}" "${current:-}" "${waiter_ok:-}" "${transition:-}" "$bench_result" "$benchmark_expected" \
+        "$bootstrap_seconds" "$bootstrap_status" "$bootstrap_boot" "$bootstrap_nonce" "$bootstrap_until" "$timer_cmd" "$bench_cmd" <<'PY'
 import json, os, sys, tempfile
 from pathlib import Path
 (path, status, instance, region, itype, owner, cap, before_state, behavior, timer, armed, alarm,
- schedule, bench, start, stop, rate, final, rc, observed, before_at, previous, current, waiter, transition, result, expected) = sys.argv[1:]
+ schedule, bench, start, stop, rate, final, rc, observed, before_at, previous, current, waiter, transition, result, expected,
+ bootstrap_seconds, bootstrap_status, boot, nonce, until, timer_cmd, bench_cmd) = sys.argv[1:]
 start, rate, observed = int(start), float(rate), int(observed)
 # Unconfirmed: the stop time and the cost stay open (null), never estimated.
 stop = int(stop) if stop else None
@@ -275,6 +293,15 @@ record = {
     "final_state": final,
     "exit_code": int(rc),
 }
+if int(bootstrap_seconds):
+    record["r2_bootstrap"] = {
+        "status": bootstrap_status,
+        "boot_id": boot or None,
+        "nonce": nonce or None,
+        "wait_until_unix": int(until) if until else None,
+        "timer_command_id": timer_cmd or None,
+        "benchmark_command_id": bench_cmd or None,
+    }
 target = Path(path).resolve()
 if target.exists() and not target.is_file():
     sys.exit("receipt destination must be a regular file")
@@ -304,6 +331,7 @@ stop_now() {
     exec 1>&8 2>&9
     set +e
     [[ $bench_status == running ]] && bench_status=interrupted
+    [[ $bootstrap_status == waiting ]] && bootstrap_status=interrupted
     if [[ $start_attempted == 1 ]]; then
         say "stopping the instance (exit code $rc)"
         # The start's response may have been lost: reconcile and stop whatever state it is in.
@@ -391,7 +419,13 @@ done
 [[ "$ping" == Online ]] || { say "refusing: SSM is not online on the instance; cannot arm the timer"; exit 5; }
 run_on_instance() {
     local parameters
-    parameters=$(python3 -c 'import json,sys; print(json.dumps({"commands":[sys.argv[1]]}))' "$1")
+    parameters=$(python3 -c '
+import json, sys
+params = {"commands": [sys.argv[1]]}
+if sys.argv[2]:
+    params["executionTimeout"] = [sys.argv[2]]
+print(json.dumps(params))
+' "$1" "${2:-}")
     aws_value --region "$region" --output text ssm send-command --instance-ids "$instance" \
         --document-name AWS-RunShellScript --parameters "$parameters" --query 'Command.CommandId'
 }
@@ -412,21 +446,32 @@ wait_command() {
 }
 armed_at=$(date -u +%s)
 timer_armed=unconfirmed
-cmd=$(run_on_instance "sudo shutdown -h +$timer && cat /run/systemd/shutdown/scheduled")
-wait_command "$cmd" 60
+timer_command="sudo shutdown -h +$timer && cat /run/systemd/shutdown/scheduled"
+if (( bootstrap_seconds > 0 )); then
+    timer_command+=" && printf 'BOOT_ID=' && cat /proc/sys/kernel/random/boot_id"
+fi
+timer_cmd=$(run_on_instance "$timer_command")
+wait_command "$timer_cmd" 60
 # The read-back must name a power-off and a deadline (USEC=, microseconds since the epoch) within
 # two minutes of arming + N minutes; anything else (an empty USEC=, another deadline) fails.
 if [[ "$CMD_STATUS" != Success ]] || ! printf '%s\n' "$CMD_OUTPUT" | grep -Eq '^MODE=(poweroff|halt)$' ||
-    ! printf '%s\n' "$CMD_OUTPUT" | python3 -c '
-import sys, time
-armed, minutes = int(sys.argv[1]), int(sys.argv[2])
-usec = [l[5:].strip() for l in sys.stdin.read().splitlines() if l.startswith("USEC=")]
+    ! timer_identity=$(printf '%s\n' "$CMD_OUTPUT" | python3 -c '
+import re, sys, time
+armed, minutes, bootstrap = map(int, sys.argv[1:])
+lines = sys.stdin.read().splitlines()
+usec = [line[5:].strip() for line in lines if line.startswith("USEC=")]
 if len(usec) != 1 or not usec[0].isdigit():
     sys.exit(1)
 deadline = int(usec[0]) / 1e6
 expected = armed + 60 * minutes
-sys.exit(0 if abs(deadline - expected) <= 120 and deadline > time.time() else 1)
-' "$armed_at" "$timer"; then
+if not (abs(deadline - expected) <= 120 and deadline > time.time()):
+    sys.exit(1)
+if bootstrap:
+    boots = [line[8:] for line in lines if line.startswith("BOOT_ID=")]
+    if len(boots) != 1 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boots[0]):
+        sys.exit(1)
+    print(boots[0], int(deadline))
+' "$armed_at" "$timer" "$bootstrap_seconds"); then
     say "refusing: the on-instance timer could not be confirmed (status $CMD_STATUS)"
     exit 5
 fi
@@ -460,13 +505,46 @@ else
     say "off-instance switch: no scheduler execution role configured; the CloudWatch alarm is the backstop"
 fi
 
-# The benchmark: the VM sources its read-only fixtures credentials itself.
+# The benchmark receives its read-only fixtures credentials on the guest.
 say "benchmark: starting"
-bench_status=running
-env_path=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$r2_env")
-bench_cmd=$(run_on_instance "set -e; set -a; . $env_path; set +a; umask 077; run_dir=\$(mktemp -d /var/tmp/axon-native-baseline.XXXXXXXX); $bench$smoke_arg --catalog 'fact=${fixture_root}fact/,dim=${fixture_root}dim/' --fixture-prefix '$fixture_prefix' --fixture-sha256 '$fixture_sha' --receipt \"\$run_dir/attempts.json\"")
-wait_command "$bench_cmd" $(( (timer - 5) * 30 ))
+bench_payload="umask 077; run_dir=\$(mktemp -d /var/tmp/axon-native-baseline.XXXXXXXX); $bench$smoke_arg --catalog 'fact=${fixture_root}fact/,dim=${fixture_root}dim/' --fixture-prefix '$fixture_prefix' --fixture-sha256 '$fixture_sha' --receipt \"\$run_dir/attempts.json\""
+polls=$(( (timer - 5) * 30 ))
+if (( bootstrap_seconds > 0 )); then
+    read -r bootstrap_boot shutdown_at <<<"$timer_identity"
+    now=$(date -u +%s)
+    remaining=$(( shutdown_at - now - 300 ))
+    if (( remaining <= bootstrap_seconds )); then
+        bootstrap_status=insufficient-time
+        say "refusing: R2 bootstrap window no longer fits the confirmed shutdown deadline"
+        exit 5
+    fi
+    (( remaining / 2 >= polls )) || polls=$(( remaining / 2 ))
+    bootstrap_until=$(( now + bootstrap_seconds ))
+    bootstrap_nonce=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+    bootstrap_command=$(python3 -c 'import shlex, sys; print(" ".join(map(shlex.quote, sys.argv[1:])))' \
+        python3 -I - "$instance" "$bootstrap_boot" "$bootstrap_nonce" "$bootstrap_until" "set -e; $bench_payload")
+    bootstrap_status=waiting bench_status=running
+    bench_cmd=$(run_on_instance "$bootstrap_command <<'AXON_R2_BOOTSTRAP_PY'
+$bootstrap_source
+AXON_R2_BOOTSTRAP_PY" "$(( polls * 2 ))")
+    say "R2 bootstrap boot=$bootstrap_boot nonce=$bootstrap_nonce until_unix=$bootstrap_until path=/run/axon-r2-$bootstrap_nonce/credentials.json"
+else
+    env_path=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$r2_env")
+    bench_status=running
+    bench_cmd=$(run_on_instance "set -e; set -a; . $env_path; set +a; $bench_payload")
+fi
+wait_command "$bench_cmd" "$polls"
 bench_status=$CMD_STATUS
+if (( bootstrap_seconds > 0 )); then
+    if [[ $(grep -c '^AXON_R2_BOOTSTRAP_READY ' <<<"$CMD_OUTPUT") != 1 ]] ||
+        ! grep -Fxq "AXON_R2_BOOTSTRAP_READY $bootstrap_nonce $bootstrap_boot" <<<"$CMD_OUTPUT"; then
+        bootstrap_status=failed
+        bench_status=invalid-bootstrap
+        say "benchmark: R2 bootstrap readiness missing or invalid"
+        exit 7
+    fi
+    bootstrap_status=ready
+fi
 if result=$(printf '%s\n' "$CMD_OUTPUT" | python3 "$(dirname "$0")/result-summary.py" \
     "$fixture_sha" "$revision" "$binary_sha" "$fixture_root" "$fixture_prefix" "$fact_version" "$dim_version" "$bench_status" "$benchmark_mode"); then
     bench_result=$result
