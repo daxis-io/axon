@@ -378,27 +378,41 @@ mod tests {
 
     #[test]
     fn plain_decimal_literals_become_their_quoted_spelling() {
+        // Aliased, so the select item keeps its name and only the literal changes.
         for (sql, quoted) in [
             (
-                "SELECT CAST(1.5 AS DECIMAL(10,2))",
-                "SELECT CAST('1.5' AS DECIMAL(10,2))",
+                "SELECT CAST(1.5 AS DECIMAL(10,2)) AS v",
+                "SELECT CAST('1.5' AS DECIMAL(10,2)) AS v",
             ),
             (
-                "SELECT CAST(+2.5 AS DECIMAL(10,1))",
-                "SELECT CAST('2.5' AS DECIMAL(10,1))",
+                "SELECT CAST(+2.5 AS DECIMAL(10,1)) AS v",
+                "SELECT CAST('2.5' AS DECIMAL(10,1)) AS v",
             ),
             (
-                "SELECT CAST(-0.125 AS NUMERIC(10,2))",
-                "SELECT CAST('-0.125' AS NUMERIC(10,2))",
+                "SELECT CAST(-0.125 AS NUMERIC(10,2)) AS v",
+                "SELECT CAST('-0.125' AS NUMERIC(10,2)) AS v",
             ),
             (
-                "SELECT TRY_CAST(-1.5 AS DECIMAL(10,2))",
-                "SELECT TRY_CAST('-1.5' AS DECIMAL(10,2))",
+                "SELECT TRY_CAST(-1.5 AS DECIMAL(10,2)) AS v",
+                "SELECT TRY_CAST('-1.5' AS DECIMAL(10,2)) AS v",
             ),
-            ("SELECT 7::DECIMAL(10,2)", "SELECT '7.0'::DECIMAL(10,2)"),
+            (
+                "SELECT 7::DECIMAL(10,2) AS v",
+                "SELECT '7.0'::DECIMAL(10,2) AS v",
+            ),
         ] {
             assert_eq!(rewritten(sql), parsed(quoted), "{sql}");
         }
+    }
+
+    #[test]
+    fn unaliased_direct_cast_gets_the_name_datafusion_derives() {
+        // The original cast is named by its literal, `Float64(1.5)`, so the rewrite keeps that
+        // name as an explicit alias.
+        assert_eq!(
+            rewritten("SELECT CAST(1.5 AS DECIMAL(10,2))"),
+            parsed("SELECT CAST('1.5' AS DECIMAL(10,2)) AS \"Float64(1.5)\"")
+        );
     }
 
     #[test]
