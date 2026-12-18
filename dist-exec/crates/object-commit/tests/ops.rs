@@ -88,10 +88,13 @@ async fn stop_acknowledges_only_the_installation_that_started_the_sweep() {
     let root = OutputRootV3::parse("s3://exports/q/").unwrap();
     for recreate in [false, true] {
         let store = store();
+        let marker = marker(&root, "query");
+        mark_running(&store, &root, &marker).await.unwrap();
         let stop = StopRecordV1::new_install("ops", "stop", T0);
         set_stop(&store, &root, &stop).await.unwrap();
 
-        let paused = Pause::new(&store, "list", "_ops/running/", 0);
+        let key = running_marker_key(&root, &marker.execution_id);
+        let paused = Pause::new(&store, "get", &key, 0);
         let mut sweep = Box::pin(fence_running(&paused, &root, &clock, "stop"));
         assert!(futures::poll!(&mut sweep).is_pending());
         assert!(paused.gate.is_reached());
@@ -102,7 +105,9 @@ async fn stop_acknowledges_only_the_installation_that_started_the_sweep() {
         }
         paused.gate.release();
 
-        assert!(sweep.await.unwrap().is_complete());
+        let report = sweep.await.unwrap();
+        assert!(report.is_complete());
+        assert_eq!(report.tombstoned, ["query"]);
         assert_eq!(
             stop.is_current_install(&store, &root).await.unwrap(),
             !recreate
