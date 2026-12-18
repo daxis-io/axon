@@ -27,6 +27,7 @@ jobs:
     outputs:
       sha: ${{ steps.validate.outputs.sha }}
       guarded_revenue: ${{ steps.validate.outputs.guarded_revenue }}
+      private_workers: ${{ steps.validate.outputs.private_workers }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -52,6 +53,23 @@ jobs:
           printf 'sha=%s\n' "$SOURCE_SHA" >> "$GITHUB_OUTPUT"
           if git cat-file -e "$SOURCE_SHA:dist-exec/crates/front-door/worker/src/synthetic-hosted.js"; then
             echo 'guarded_revenue=true' >> "$GITHUB_OUTPUT"
+          fi
+          private_files=(
+            dist-exec/crates/front-door/worker/src/{index.private,private,private-core}.js
+            dist-exec/crates/{front-door/worker,scan-leaf-worker}/wrangler.private.toml
+            dist-exec/crates/front-door/worker/tools/private-bridge/{bridge.js,wrangler.toml}
+          )
+          missing=()
+          for path in "${private_files[@]}"; do
+            if ! git cat-file -e "$SOURCE_SHA:$path" 2>/dev/null; then
+              missing+=("$path")
+            fi
+          done
+          if [[ "${#missing[@]}" == 0 ]]; then
+            echo 'private_workers=true' >> "$GITHUB_OUTPUT"
+          elif [[ "${#missing[@]}" != "${#private_files[@]}" ]]; then
+            printf '::error::Incomplete private Worker graph, missing %s\n' "${missing[@]}"
+            exit 1
           fi
 
   native:
@@ -336,6 +354,8 @@ jobs:
             "$ESBUILD_BIN" "$(command -v clang)" > "$out/worker-tools.sha256"
       - name: Bundle the hosted front door and verify its exports
         working-directory: dist-exec/crates/front-door/worker
+        env:
+          PRIVATE_WORKERS: ${{ needs.source.outputs.private_workers }}
         run: |
           out="$RUNNER_TEMP/payload/front-door"
           mkdir -p "$out/src"
@@ -343,6 +363,9 @@ jobs:
           entries=(index)
           if [[ -f src/synthetic-hosted.js ]]; then
             entries+=(synthetic-hosted)
+          fi
+          if [[ "$PRIVATE_WORKERS" == true ]]; then
+            entries+=(index.private)
           fi
           for entry in "${entries[@]}"; do
             node --input-type=commonjs - "$entry" "$out/src/$entry.js" <<'JS'
@@ -361,8 +384,13 @@ jobs:
             assert.ok(Object.hasOwn(metafile.inputs, 'src/synthetic.js'));
           }
           const [output] = Object.values(metafile.outputs);
-          assert.deepEqual(output.exports.sort(),
-            ['CoordinatorContainer', 'Execution', 'NativeExecutor', 'StopStatus', 'default']);
+          const exports = ['CoordinatorContainer', 'Execution', 'NativeExecutor', 'StopStatus', 'default'];
+          if (entry === 'src/index.private.js') {
+            assert.ok(Object.hasOwn(metafile.inputs, 'src/private.js'));
+            assert.ok(Object.hasOwn(metafile.inputs, 'src/private-core.js'));
+            exports.push('LeafOutbound', 'NativeOutbound');
+          }
+          assert.deepEqual(output.exports.sort(), exports.sort());
           JS
             node --input-type=module --check < "$out/src/$entry.js"
           done
@@ -380,6 +408,82 @@ jobs:
           assert {bucket["binding"] for bucket in scan["r2_buckets"]} == {"TABLES", "OUTPUT"}
           assert {bucket["binding"] for bucket in door["r2_buckets"]} == {"CONTROL"}
           PY
+      - name: Stage and verify the private Worker graph
+        if: needs.source.outputs.private_workers == 'true'
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          out="$RUNNER_TEMP/payload"
+          door=dist-exec/crates/front-door/worker
+          scan=dist-exec/crates/scan-leaf-worker
+          bridge=tools/private-bridge
+          sha256sum "$door"/src/{index.private,private,private-core}.js \
+            "$door/wrangler.private.toml" "$scan/wrangler.private.toml" \
+            "$door/$bridge/bridge.js" "$door/$bridge/wrangler.toml" >> "$out/INPUTS.sha256"
+          cp "$door/wrangler.private.toml" "$out/front-door/"
+          cp "$scan/wrangler.private.toml" "$out/scan-leaf/"
+          mkdir -p "$out/front-door/$bridge"
+          cp "$door/$bridge/"{bridge.js,wrangler.toml} "$out/front-door/$bridge/"
+          node --input-type=module --check < "$out/front-door/$bridge/bridge.js"
+
+          python3 - "$out" <<'PY'
+          import json, pathlib, sys, tomllib
+          root = pathlib.Path(sys.argv[1])
+          scan_dir = root / "scan-leaf"
+          door, scan, bridge = (
+              tomllib.loads((root / path).read_text()) for path in (
+                  "front-door/wrangler.private.toml", "scan-leaf/wrangler.private.toml",
+                  "front-door/tools/private-bridge/wrangler.toml",
+              )
+          )
+          for config in (door, scan, bridge):
+              assert config["workers_dev"] is False and config["preview_urls"] is False
+              assert not config.keys() & {
+                  "account_id", "route", "routes", "zone_id", "zone_name", "custom_domain", "env"
+              }
+          assert door["main"] == "src/index.private.js" and scan["main"] == "build/index.js"
+          assert door["name"] != scan["name"]
+          assert door["services"] == [{"binding": "LEAF", "service": scan["name"]}]
+          assert scan["services"] == [
+              {"binding": "STOP_STATUS", "service": door["name"], "entrypoint": "StopStatus"}
+          ]
+          assert bridge["main"] == "bridge.js" and bridge["dev"]["ip"] == "127.0.0.1"
+          assert bridge["services"] == [{"binding": "DOOR", "service": door["name"], "remote": True}]
+          assert not door["vars"].keys() & {"LEAF_ENDPOINTS", "NATIVE_ENDPOINTS"}
+          assert all(door["vars"].get(flag) != "1" for flag in ("ALLOW_HOSTED", "PRIVATE_M3"))
+          for key in ("TABLE_URI_PREFIX", "OUTPUT_URI_PREFIX"):
+              assert scan["vars"][key] == door["vars"][key]
+          for worker, config in (("scan-leaf", scan), ("front-door", door)):
+              hosted = tomllib.loads((root / worker / "wrangler.hosted.toml").read_text())
+              assert config["r2_buckets"] == hosted["r2_buckets"]
+          assert {binding["name"]: binding["class_name"] for binding in door["durable_objects"]["bindings"]} == {
+              "EXECUTION": "Execution", "COORDINATOR": "CoordinatorContainer", "NATIVE_EXECUTOR": "NativeExecutor"
+          }
+
+          # PRIVATE.md's Plan A requires a closed, binding-free scan Worker before the circular bindings exist.
+          stub = root / "private-bootstrap"
+          stub.mkdir()
+          (stub / "stub.mjs").write_text('export default { fetch: () => new Response(null, { status: 503 }) };\n')
+          stub_config = {key: scan[key] for key in ("name", "compatibility_date", "workers_dev", "preview_urls")}
+          stub_config["main"] = "stub.mjs"
+          (stub / "wrangler.json").write_text(json.dumps(stub_config, indent=2) + "\n")
+
+          # Preserve the source TOML and disable both build layers in the config for the retained bytes.
+          del scan["build"]
+          scan["no_bundle"] = True
+          (scan_dir / "wrangler.private.retained.json").write_text(json.dumps(scan, indent=2) + "\n")
+          PY
+          wrangler="$PWD/$scan/node_modules/.bin/wrangler"
+          "$wrangler" --version >> "$out/worker-tools.txt"
+          sha256sum "$scan/node_modules/wrangler/wrangler-dist/cli.js" >> "$out/worker-tools.sha256"
+          (
+            cd "$out/scan-leaf"
+            "$wrangler" deploy --config wrangler.private.retained.json --dry-run \
+              --outdir "$RUNNER_TEMP/private-scan-dry-run"
+            cmp build/index.js "$RUNNER_TEMP/private-scan-dry-run/index.js"
+            cmp build/index_bg.wasm "$RUNNER_TEMP/private-scan-dry-run/index_bg.wasm"
+          ) > "$out/private-scan-validation.txt"
+          printf 'retained_scan_js_and_wasm=byte_identical\n' >> "$out/private-scan-validation.txt"
       - *seal
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
