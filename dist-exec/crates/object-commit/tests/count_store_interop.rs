@@ -3,7 +3,8 @@
 //! Miniflare/workerd with real local R2 bindings. No network beyond 127.0.0.1, no hosted service,
 //! no credentials.
 //!
-//! Inputs (otherwise every test here prints SKIP and passes; with `CI` set a missing input fails):
+//! Opt-in target: `required-features = ["count-store-interop"]`, so ordinary `cargo test` and
+//! `--workspace` runs do not build it. When enabled, every input is required (no skips):
 //! * `AXON_COUNT_STORE_WORKER_DIR`: the `crates/front-door/worker` directory holding
 //!   `src/count-store-entry.js` (default `../front-door/worker`, present once #238 is on main);
 //! * `AXON_PINNED_TOOLS`: a directory whose `node_modules` has the pinned miniflare and esbuild
@@ -128,19 +129,11 @@ fn inputs() -> Result<(PathBuf, PathBuf), String> {
 }
 
 impl Harness {
-    /// `None` (printing why) when the inputs are missing, unless `CI` is set.
-    fn start(executions: &[&str]) -> Option<Self> {
-        let (worker, tools) = match inputs() {
-            Ok(i) => i,
-            Err(why) => {
-                assert!(
-                    std::env::var_os("CI").is_none(),
-                    "interop inputs are required in CI: {why}"
-                );
-                println!("SKIP: {why}");
-                return None;
-            }
-        };
+    /// Fails closed: this target is opt-in (feature `count-store-interop`), so missing inputs are
+    /// an error, never a skip.
+    fn start(executions: &[&str]) -> Self {
+        let (worker, tools) =
+            inputs().unwrap_or_else(|why| panic!("count-store-interop inputs missing: {why}"));
         let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/count_store_stub.mjs");
         let config = json!({ "root": ROOT, "owner": OWNER, "executions": executions }).to_string();
         let mut child = Command::new("node")
@@ -158,7 +151,7 @@ impl Harness {
             .unwrap();
         let ports: Value =
             serde_json::from_str(&line).unwrap_or_else(|e| panic!("stub said {line:?}: {e}"));
-        Some(Self {
+        Self {
             child,
             ports,
             admin: reqwest::Client::builder()
@@ -166,7 +159,7 @@ impl Harness {
                 .timeout(Duration::from_secs(30))
                 .build()
                 .unwrap(),
-        })
+        }
     }
 
     fn port(&self, exec: &str, role: &str) -> u64 {
@@ -245,9 +238,7 @@ fn strong(e: &ETag) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn roles_etags_races_and_bounds_against_the_real_worker() {
-    let Some(h) = Harness::start(&["q-1"]) else {
-        return;
-    };
+    let h = Harness::start(&["q-1"]);
     let co = Arc::new(h.store("q-1", CountRole::Coordinator));
     let ex = Arc::new(h.store("q-1", CountRole::Executor));
     let key = "axon/q-1/result.json";
@@ -424,9 +415,7 @@ async fn roles_etags_races_and_bounds_against_the_real_worker() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unauthorized_work_claims_and_stop_reach_no_bucket() {
-    let Some(h) = Harness::start(&["q-1"]) else {
-        return;
-    };
+    let h = Harness::start(&["q-1"]);
     let co = h.store("q-1", CountRole::Coordinator);
     let ex = h.store("q-1", CountRole::Executor);
     let claim = "axon/_ops/count-read-v1/q-1";
@@ -593,9 +582,7 @@ async fn unauthorized_work_claims_and_stop_reach_no_bucket() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lost_replies_are_ambiguous_and_never_retried() {
-    let Some(h) = Harness::start(&["q-1"]) else {
-        return;
-    };
+    let h = Harness::start(&["q-1"]);
     let co = h.store("q-1", CountRole::Coordinator);
     h.admin(json!({"cmd":"reset_calls","exec":"q-1"})).await;
 
@@ -683,9 +670,7 @@ async fn lost_replies_are_ambiguous_and_never_retried() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forwarder_serves_one_fixed_route_without_redirects() {
-    let Some(h) = Harness::start(&["q-1"]) else {
-        return;
-    };
+    let h = Harness::start(&["q-1"]);
     let port = h.port("q-1", "coordinator");
     let c = reqwest::Client::builder()
         .no_proxy()
@@ -728,9 +713,7 @@ async fn shared_conformance_scenarios_that_fit_the_allowlist() {
     let mut all: Vec<&str> = APPLICABLE.to_vec();
     all.push("gc");
     all.push("race-1");
-    let Some(h) = Harness::start(&all) else {
-        return;
-    };
+    let h = Harness::start(&all);
     let clock = ManualClock::new(SystemClock.now_ms());
     let root = OutputRootV3::parse("s3://exchange/axon/").unwrap();
     macro_rules! scenario {

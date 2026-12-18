@@ -158,7 +158,15 @@ Mismatches with the current #238 Worker (surfaced as typed errors, no workaround
 
 Wiring still needed before real Container use: a production forwarder (trusted caller -> Service binding, not built here; the Node stub in `tests/support` is test-only), a transport with a deadline and bounded reads (the reqwest one in `tests/count_store_interop.rs` is the reference), construction of the client from deployment config in the Container, `StopFencedStore` wrapping, a cursor or marker-listing path for #238 if fencing/GC are needed, and hosted qualification.
 
-Interop run: `AXON_COUNT_STORE_WORKER_DIR=<.../crates/front-door/worker> AXON_PINNED_TOOLS=<dir with npm ci of scan-leaf-worker> cargo test -p axon-object-commit --test count_store --test count_store_interop`. The interop tests print `SKIP` when those inputs are missing (and fail when `CI` is set).
+Interop run (opt-in; the `count_store_interop` target needs feature `count-store-interop` and is not built by ordinary or `--workspace` runs; with the feature on, missing inputs fail, nothing is skipped). Inputs, none installed or fetched by CI: node; the exact #238 Worker source (`git archive 7b52940 dist-exec/crates/front-door/worker/src` into a scratch dir); and the pinned tools (`npm ci` of `crates/scan-leaf-worker`, wrangler 4.169.1). Then:
+
+```
+export AXON_COUNT_STORE_WORKER_DIR=<scratch>/dist-exec/crates/front-door/worker
+export AXON_PINNED_TOOLS=<dir holding scan-leaf-worker's package.json/package-lock.json after npm ci>
+CARGO_TARGET_DIR=<shared target> cargo test -j2 -p axon-object-commit --features count-store-interop --test count_store_interop
+```
+
+The 8 offline client tests (`--test count_store`) run in default coverage.
 
 ## Protocol
 
