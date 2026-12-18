@@ -296,33 +296,111 @@ test("a warm coordinator started with the same settings is reused after a Durabl
   assert.deepEqual(log.map((x) => x[0]), ["task-call"], "no restart, no re-registration");
 });
 
-test("a warm coordinator with stale task settings makes zero calls, drains, and then cold-starts", async () => {
-  // bridge off -> on, and on -> off (rollback), each across a Durable Object restart.
+const queryRequest = () => new Request("https://coordinator/v1/queries", { method: "POST", headers: { "x-axon-coordinator-secret": "c" }, body: "{}" });
+const cancelRequest = () => new Request("https://coordinator/v1/queries/q-1/cancel", { method: "POST", headers: { "x-axon-coordinator-secret": "c" } });
+const statusRequest = () => new Request("https://coordinator/v1/queries/q-1", { headers: { "x-axon-coordinator-secret": "c" } });
+const count = (log, kind) => log.filter((x) => x[0] === kind).length;
+
+test("stale settings (bridge on to off and off to on) forward no new query, never stop, even after DO replacement", async () => {
   for (const [over, later] of [[{ TASK_BRIDGE: undefined }, {}], [{}, { TASK_BRIDGE: undefined }]]) {
     const { log, second } = await warm(over, later);
-    const results = await Promise.all([second.fetch(coordRequest()), second.fetch(coordRequest())]);
-    for (const r of results) {
+    for (const make of [coordRequest, queryRequest, queryRequest]) {
+      const r = await second.fetch(make());
       assert.equal(r.status, 503);
       assert.deepEqual(await r.json(), { error: "container_config_stale" });
       assert.equal(r.headers.get("retry-after"), "5");
     }
-    assert.equal(log.filter((x) => x[0] === "task-call").length, 0, "no call reached the stale coordinator");
-    assert.ok(log.filter((x) => x[0] === "destroy").length >= 1, "drained");
-    assert.equal((await second.fetch(coordRequest())).status, 200);
-    assert.equal(log.filter((x) => x[0] === "start").length, 1, "the next call cold-starts");
-    assert.equal(log.at(-1)[0], "task-call");
+    assert.equal(count(log, "task-call"), 0, "no request reached the stale coordinator");
+    assert.equal(count(log, "destroy"), 0, "never stopped on a volatile in-flight count");
+    assert.equal(count(log, "start"), 0);
+    // Admitted work keeps its status and cancel paths: neither dispatches a task.
+    assert.equal((await second.fetch(cancelRequest())).status, 200);
+    assert.equal((await second.fetch(statusRequest())).status, 200);
+    assert.equal(count(log, "task-call"), 2);
   }
 });
 
-test("a running coordinator with no activation record (an older Worker version) fails closed", async () => {
+test("a legacy warm coordinator with no start record keeps serving direct traffic untouched while the bridge is off", async () => {
   const log = [];
   const c = container(log);
   c.running = true;
-  c.destroy = async () => { log.push(["destroy"]); c.running = false; };
+  c.destroy = async () => { log.push(["destroy"]); };
   c.getTcpPort = () => ({ fetch: async () => { log.push(["task-call"]); return new Response("{}"); } });
-  const { e } = env({ COORDINATOR_SECRET: "c" });
-  const door = new CoordinatorContainer({ container: c, exports: exportsFor(log), storage: memoryStorage() }, e);
-  const r = await door.fetch(coordRequest());
+  const storage = memoryStorage();
+  const base = { COORDINATOR_SECRET: "c", TASK_BRIDGE: undefined, LEAF_ENDPOINTS: "https://leaf.example", NATIVE_ENDPOINTS: "https://door.example/native" };
+  const door = new CoordinatorContainer({ container: c, exports: exportsFor(log), storage }, env(base).e);
+  assert.equal((await door.fetch(coordRequest())).status, 200);
+  assert.equal((await door.fetch(queryRequest())).status, 200);
+  assert.deepEqual(log.map((x) => x[0]), ["task-call", "task-call"]);
+  assert.equal(storage.data.size, 0, "no record is invented for a process whose launch is unknown");
+  // The same process under the bridge is NOT legacy-admitted: new-mode work needs a committed record.
+  const bridged = new CoordinatorContainer({ container: c, exports: exportsFor(log), storage }, env({ COORDINATOR_SECRET: "c" }).e);
+  const r = await bridged.fetch(queryRequest());
   assert.equal(r.status, 503);
-  assert.deepEqual(log, [["destroy"]]);
+  assert.deepEqual(log.map((x) => x[0]), ["task-call", "task-call"]);
+});
+
+test("a cold start records pending before container.start and commits only after a complete start", async () => {
+  const log = [];
+  const storage = memoryStorage();
+  const c = container(log);
+  c.start = (o) => { log.push(["start", storage.data.get("start_state")]); c.running = true; };
+  c.setInactivityTimeout = async () => { log.push(["timeout", storage.data.get("start_state")]); };
+  const door = new CoordinatorContainer({ container: c, exports: exportsFor(log), storage }, env({ COORDINATOR_SECRET: "c" }).e);
+  assert.equal((await door.fetch(coordRequest())).status, 200);
+  assert.deepEqual(log.filter((x) => x[0] === "start" || x[0] === "timeout"), [["start", { state: "pending" }], ["timeout", { state: "pending" }]]);
+  assert.equal(storage.data.get("start_state").state, "committed");
+});
+
+test("an interrupted start never lets the previous committed record authorize the live process", async () => {
+  for (const later of [{}, { TASK_BRIDGE: undefined, LEAF_ENDPOINTS: "https://leaf.example", NATIVE_ENDPOINTS: "https://door.example/native" }]) {
+    const log = [];
+    const storage = memoryStorage();
+    const c = container(log);
+    c.start = (o) => { log.push(["start"]); c.running = true; };
+    c.destroy = async () => { log.push(["destroy"]); c.running = false; };
+    c.getTcpPort = () => ({ fetch: async () => { log.push(["task-call"]); return new Response("{}"); } });
+    const ctx = { container: c, exports: exportsFor(log), storage };
+    // 1. A committed start under the bridge.
+    const first = new CoordinatorContainer(ctx, env({ COORDINATOR_SECRET: "c" }).e);
+    assert.equal((await first.fetch(coordRequest())).status, 200);
+    // 2. The container stops; the next start is interrupted after container.start (inactivity setup error).
+    c.running = false;
+    c.setInactivityTimeout = async () => { throw new Error("reset"); };
+    await assert.rejects(new CoordinatorContainer(ctx, env({ COORDINATOR_SECRET: "c" }).e).fetch(coordRequest()), /reset/);
+    assert.equal(c.running, true);
+    assert.deepEqual(storage.data.get("start_state"), { state: "pending" }, "the old commit was invalidated before the start");
+    log.length = 0;
+    // 3. A replaced Durable Object, with the OLD committed settings or a replacement, sees a live
+    //    process with only a pending record: nothing is forwarded or stopped.
+    const replaced = new CoordinatorContainer(ctx, env({ COORDINATOR_SECRET: "c", ...later }).e);
+    for (const make of [coordRequest, queryRequest]) {
+      const r = await replaced.fetch(make());
+      assert.equal(r.status, 503);
+      assert.deepEqual(await r.json(), { error: "container_config_stale" });
+    }
+    assert.deepEqual(log, []);
+  }
+});
+
+test("a warm matching coordinator still needs the bridge prerequisites before any task client runs", async () => {
+  const { log, second } = await warm({}, {});
+  const base = { COORDINATOR_SECRET: "c", LEAF_ENDPOINTS: "https://leaf.example", NATIVE_ENDPOINTS: "https://door.example/native" };
+  const ctxOf = (second_) => second_.process.ctx;
+  for (const [what, mutate] of [
+    ["binding", (ctx, e) => { e.LEAF_TASKS = undefined; }],
+    ["entrypoint", (ctx) => { ctx.exports = {}; }],
+    ["intercept API", (ctx) => { delete ctx.container.interceptOutboundHttp; }],
+  ]) {
+    const { e } = env(base);
+    const ctx = { ...ctxOf(second) };
+    ctx.container = Object.assign(Object.create(Object.getPrototypeOf(ctx.container)), ctx.container);
+    mutate(ctx, e);
+    log.length = 0;
+    const door = new CoordinatorContainer(ctx, e);
+    const r = await door.fetch(queryRequest());
+    assert.equal(r.status, 503, what);
+    assert.deepEqual(await r.json(), { error: "task_bridge_unconfigured" }, what);
+    assert.deepEqual(log, [], what);
+  }
 });

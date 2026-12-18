@@ -53,20 +53,32 @@ bridge-off deployment has no unresolved required binding. The opt-in lives in
 and deploy with `--var TASK_BRIDGE:1`. `tests/hosted_config.rs` checks the default has no service
 binding and the overlay owns exactly `LEAF_TASKS`.
 
-*Lifecycle (single flight, activation, rollback).* Registration, start and the activation record are
-one single-flight critical section per Durable Object: concurrent calls share one registration pair
-and one start, and the same refusal or failure; a failure clears the flight so the next call retries.
-After a successful start the coordinator records (in Durable Object storage, non-secret) the task
-destinations it was started with. A running container is used only if that record equals the current
-configuration, including after the Durable Object was evicted while the container stayed warm. A
-missing or different record (bridge turned on or off, an older Worker version, a start interrupted
-before its record) fails closed: 503 `container_config_stale`, no request reaches the container, and
-the container is stopped as soon as nothing is in flight (here: immediately, once this Durable
-Object has no in-flight call), so the next call cold-starts with the new settings. The existing idle
-timeout and alarm remain the other stop path. Practical activation: deploy with the bridge on, send
-one authenticated call, expect 503 `container_config_stale` at most once, retry, and expect 200.
-Rollback: redeploy without `TASK_BRIDGE` and repeat; the same drain applies. To avoid the one stale
-refusal, stop the coordinator container before a version change.
+*Lifecycle (single flight, start record, stale refusal).* Per Durable Object, the non-mutating
+bridge prerequisites (the `LEAF_TASKS` binding, the `TaskBridge` entrypoint and the intercept API)
+are checked on every use, cold or warm, before any task client can run. A cold start is one
+single-flight critical section: registration, then a durable `pending` start record that invalidates
+any earlier committed one, then `container.start`, the inactivity setup and finally the `committed`
+record (the task destinations it was started with; non-secret). Concurrent callers share one
+outcome; a failure clears the flight. A start that fails or is interrupted (reset, inactivity-setup
+error) leaves `pending`, so an older committed record can never authorize the live process. A warm
+container serves new work only under a committed record equal to the current settings, also after
+the Durable Object was replaced. One exception keeps today's behavior: a warm coordinator with no
+record at all (started before records existed) while the bridge is off is served unchanged, with no
+stop. Anything else (pending, different, or absent in bridge mode) is stale: new queries get 503
+`container_config_stale` and nothing is forwarded; status (`GET /v1/queries/:id`) and cancel
+(`POST /v1/queries/:id/cancel`) of already-admitted executions are still forwarded, since neither
+dispatches a task. This code never stops a container on a stale record: its in-flight count is
+volatile and a restart does not prove quiescence. The existing idle timeout and alarm remain the
+normal idle stop and are not relied on for safety here.
+
+*Activation and rollback (operator procedure).* A single request is not a restart mechanism.
+Before changing `TASK_BRIDGE` or the task endpoints: write the STOP record, wait for it to be
+effective, and verify quiescence: no running executions (status and the coordinator metrics), no
+admitted task in the leaf or native executors, and the coordinator and native Container instance
+lists showing no running instance (stop it through the Containers API if the idle timeout has not;
+record that readback). Only then deploy the new version, clear STOP, and let the next authenticated
+call cold-start the coordinator; a stale refusal before that point means the old process is still
+alive. Rollback is the same procedure with the previous version.
 
 *Evidence boundary.* `worker/test/task-bridge.test.mjs` uses fake containers and a local workerd
 (Miniflare) run of the named `TaskBridge` entrypoint with two stand-ins. That proves entrypoint
@@ -75,10 +87,11 @@ egress is intercepted, that bare-hostname rules match its DNS and HTTP traffic, 
 behavior of intercept registration on a warm container. Smallest staging gate (no code change, run
 by the operator on a staging-only Worker version, no public route): (1) cold start with the bridge on:
 one authenticated estimate-free query reaches a leaf scan and a native scan and returns the typed
-response; (2) warm reuse: a second query within the idle timeout makes no restart; (3) restart with
+response; (2) warm reuse: a second query within the idle timeout makes no restart; (3) replacement with
 the container warm: redeploy the same version (or evict the Durable Object) and confirm the next
-query is served without a stale refusal only if the record matches, else one 503
-`container_config_stale` followed by a successful cold start; (4) STOP: write the STOP record and
+query is served only because the committed record matches; after a settings change confirm 503
+`container_config_stale`, no task call, and no stop until the operator procedure above has verified
+quiescence and stopped the instance, followed by a successful cold start; (4) STOP: write the STOP record and
 confirm queries refuse and an in-flight task ends with the typed stopped answer; (5) deadline and
 cancel: a short deadline returns the typed deadline error and `POST /v1/queries/:id/cancel` ends the
 execution; (6) verify the Container instance list is empty afterwards. Staging-owned R2 credentials
