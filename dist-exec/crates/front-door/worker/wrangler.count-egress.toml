@@ -1,0 +1,15 @@
+# Standalone local binding template. The owning DO's Worker must export CountEgress
+# and declare COUNT_DISPATCH and COUNT_STAGING_ENABLED in its own environment.
+name = "axon-private-count-egress"
+main = "src/count-egress.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+COUNT_STAGING_ENABLED = "0"
+
+[[services]]
+binding = "COUNT_DISPATCH"
+service = "axon-private-count-dispatch"
+entrypoint = "CountDispatch"

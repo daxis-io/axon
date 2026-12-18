@@ -137,3 +137,45 @@ test("pinned workerd routes an intercepted leaf request through the fixed adapte
     await mf.dispose();
   }
 });
+
+test("the dedicated COUNT worker exposes only its named RPC", async (t) => {
+  const leaf = join(worker, "../../scan-leaf-worker");
+  const secret = "ordinary-leaf-secret";
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    host: "127.0.0.1", cf: false, telemetry: { enabled: false },
+    workers: [
+      {
+        name: "caller", compatibilityDate: "2026-11-01", modules: true,
+        script: `export default { async fetch(req, env) {
+          if (new URL(req.url).pathname === "/named") {
+            return env.NAMED.runCount(new Uint8Array([1]), "verified-reservation");
+          }
+          return env.DEFAULT.fetch(req);
+        } }`,
+        serviceBindings: { DEFAULT: "leaf", NAMED: { name: "leaf", entrypoint: "CountLeaf" } },
+      },
+      {
+        name: "leaf", compatibilityDate: "2026-11-01", modulesRoot: leaf,
+        modules: [
+          { type: "ESModule", path: join(leaf, "private-count.js") },
+          { type: "ESModule", path: join(leaf, "build/index.js"), contents: `export default class {
+            constructor(ctx, env) { this.env = env; }
+            fetch(req) { return Response.json({ path: new URL(req.url).pathname,
+              reservation: this.env.COUNT_READ_RESERVATION_V1 }); }
+          }` },
+        ],
+        bindings: { LEAF_SHARED_SECRET: secret },
+      },
+    ],
+  }));
+  t.after(() => mf.dispose());
+  for (const path of ["/scan", "/v3/tasks", "/v3/count", "/healthz"]) {
+    const reply = await mf.dispatchFetch(`http://localhost${path}`, {
+      method: "POST", headers: { "x-leaf-shared-secret": secret }, body: "{}",
+    });
+    assert.equal(reply.status, 404, path);
+  }
+  assert.deepEqual(await (await mf.dispatchFetch("http://localhost/named")).json(), {
+    path: "/v3/count", reservation: "verified-reservation",
+  });
+});

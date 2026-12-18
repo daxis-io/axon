@@ -1,0 +1,73 @@
+# Private COUNT loopback transport
+
+Set the receiver's single `LEAF_ENDPOINTS` to an HTTP origin such as
+`http://127.0.0.1:49152`. Set the forwarder's `COUNT_LOOPBACK_LISTEN` to the
+same numeric address and explicit non-default port, and give it
+`COUNT_STAGING_ENABLED=1`. The forwarder accepts only `POST /v3/count` with a
+`Host` header equal to the listener's socket address, including the port. Use
+`[::1]:49152` for IPv6. The numeric address and non-default port let the
+existing client send the exact `Host` header. The native executor uses a
+distinct loopback endpoint.
+
+The owning private Durable Object calls `startCountContainer(ctx, env,
+receiverEnv)` from `front-door/worker/src/count-egress.js`. Its own Worker
+module must export `CountEgress` so `ctx.exports.CountEgress` resolves in that
+module. Give that Worker's environment the `COUNT_DISPATCH` Service binding
+to the named `CountDispatch` entrypoint and set `COUNT_STAGING_ENABLED=1` there
+for the opted-in receiver. Use `compatibility_date = "2026-11-01"` to match
+the template and the local Workerd tests. That date enables `ctx.exports`
+by default. [Workers context exports](https://developers.cloudflare.com/workers/runtime-apis/context/#exports)
+
+The bootstrap helper holds the owning Durable Object's concurrency gate
+while it checks the stopped Container, registers the fixed HTTP intercept on
+`axon-count-dispatch.invalid`, and starts the `base` image with Internet access
+disabled. It rechecks the running state and startup prerequisites after
+registration completes. The forwarder uses the fixed intercept origin with
+proxies, redirects, and retries disabled. [Durable Object concurrency gate](https://developers.cloudflare.com/durable-objects/api/state/#blockconcurrencywhile)
+[Cloudflare outbound interception](https://developers.cloudflare.com/containers/configuration/outbound-traffic/)
+
+The [standalone binding template](../front-door/worker/wrangler.count-egress.toml)
+shows the local egress module and named binding in isolation. It has no public
+route, disables preview and workers.dev URLs, and defaults the staging flag to
+`0`. The owning Durable Object's module and environment supply the live
+intercept export and bindings described above.
+
+Run the loopback listener in a dedicated trusted network namespace. It
+validates the request format and forwards the signature, profile digest,
+allowance, and original JSON bytes. It caps concurrent requests at eight and
+holds up to 1,024 replay entries in process through their original deadlines.
+The signing receiver and dispatch authority hold the HMAC key, and the leaf
+shared secret stays at its existing endpoints. A peer in the Container
+namespace can bypass the listener and reach the fixed intercept. That path
+still reaches the same protected `CountDispatch`, which checks the HMAC,
+admission receipt, and STOP, and the same leaf, which claims the read durably.
+Both hops reject deadlines more than 30 seconds ahead. The receiver's COUNT
+limit is 10 seconds.
+
+## Local checks
+
+Run from the repository root with Node 22 and the scan-leaf-worker lockfile's
+installed Wrangler dependencies. `AXON_COUNT_RUNTIME_PACKAGE` can point to an
+isolated installation of the same lockfile.
+
+```sh
+cargo shared test --manifest-path dist-exec/Cargo.toml --locked -p axon-count-loopback --bin axon-count-loopback
+cargo shared test --manifest-path dist-exec/Cargo.toml --locked -p axon-count-loopback \
+  --bin axon-count-loopback --no-run
+AXON_COUNT_LOOPBACK_TEST_BIN=/absolute/path/from/cargo/axon_count_loopback-TEST_HASH \
+  node --test dist-exec/crates/front-door/worker/test/count-egress.test.mjs
+```
+
+The local tests use Node 22.17.0, Miniflare 5.20261127.1-beta and Workerd
+1.20261127.1 with Worker compatibility date `2026-11-01`. The native smoke
+uses the production router and HTTP client with a test-only DNS override
+mapping the fixed origin to Miniflare's loopback socket. A local test Worker
+invokes the named egress entrypoint. Workerd executes the egress, named
+Service bindings, and Durable Object concurrency gate. The startup tests
+substitute a double for the Container API.
+
+Staging still needs a private Durable Object caller for the start helper,
+receiver image and process wiring, and a qualified scoped adapter for the
+TABLES fixture and the receiver's CONTROL and exchange paths. Real Container
+DNS, TPROXY interception, and stop/drain behavior remain provider gates
+before enabling staging.
