@@ -89,8 +89,12 @@ STOP stays set from before quiescence until after the new code is verified.
    `wrangler versions deploy <VERSION_ID>@100% --durable-objects-code-update-mode immediate`
    (activation and rollback alike). `immediate` makes an active Durable Object reset and adopt the
    new code without waiting to hibernate; the default is `deferred` with a delay (300 s default), so
-   never rely on it here. A gradual (partial) percentage is not allowed for this cutover. Record the
-   command, the 100% Version ID and the immediate strategy from `wrangler deployments status`.
+   never rely on it here. A gradual (partial) percentage is not allowed for this cutover. Record
+   the exact command and the successful response of that command, which is the evidence for the
+   requested strategy: `wrangler deployments status` does not expose the strategy (it is
+   write-only), so no strategy readback is required or claimed. Separately record
+   `wrangler deployments status` showing the intended pinned Version ID at 100% and no other
+   version.
    The flag spelling and values (`immediate`, or `deferred <duration>`) were checked against the
    installed Wrangler 4.169.1 help (`wrangler versions deploy --help`) and the docs: Durable Object
    code updates
@@ -99,9 +103,13 @@ STOP stays set from before quiescence until after the new code is verified.
    (https://developers.cloudflare.com/workers/wrangler/commands/workers/). No Wrangler minimum
    is stated for the flag itself; use the Wrangler version your help output confirms lists it.
 5. Verify again that the coordinator and native Container instance lists are still empty (no
-   instance started during or after the deploy). Clear STOP only if every piece of evidence above
-   holds: quiescence readback, the recorded Version ID at 100% with the immediate strategy, and the
-   empty lists.
+   instance started during or after the deploy). Clear STOP only if all of this evidence is
+   recorded: (a) the earlier verified quiescence readback, (b) the successful
+   `versions deploy ... --durable-objects-code-update-mode immediate` command and response,
+   (c) `wrangler deployments status` showing the intended pinned Version ID at 100% only, and
+   (d) the final empty coordinator and native Container lists. The same evidence applies to a
+   rollback. A successful deploy command alone does not prove the cutover works; that is the
+   staging gate's job.
 6. The next authenticated call cold-starts the coordinator under the new code. A stale refusal at
    any point means an old process is alive: set STOP again and return to step 2.
 
