@@ -124,6 +124,7 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
     seen.push({ action, requestId, path, start, end });
     const data = !path.startsWith('_delta_log/');
     if (data && requestId === 'withdrawn') return reply(res, 403, { code: 'grant_expired' });
+    if (data && requestId === 'blocked') return reply(res, 403, { code: 'blocked' });
     return reply(res, 206, file.bytes.subarray(start, end), {
       'content-type': 'application/octet-stream',
       'content-range': `bytes ${start}-${end - 1}/${file.bytes.length}`,
@@ -205,7 +206,7 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
   );
   assert.ok(seen.some((r) => r.action === 'range' && r.path === 'part-00000.snappy.parquet'));
 
-  for (const phase of ['etag-drift', 'withdrawn']) {
+  for (const phase of ['etag-drift', 'withdrawn', 'blocked']) {
     const denied = await run(phase);
     assert.match(denied.error, /Private Delta read failed/);
     assert.equal(denied.publications, 0);
@@ -217,6 +218,18 @@ test('Turntable preview reads through the reviewed worker and publishes no IPC o
       { action: 'plan', requestId: 'withdrawn', fullName, snapshotVersion: version },
       { action: 'plan', requestId: 'withdrawn', fullName, snapshotVersion: version },
     ],
+  );
+
+  assert.ok(
+    seen.some(
+      (r) =>
+        r.requestId === 'blocked' && r.action === 'range' && r.path === 'part-00000.snappy.parquet',
+    ),
+    'the issued grant reached a data range before being blocked',
+  );
+  assert.deepEqual(
+    seen.filter((r) => r.action === 'plan' && r.requestId === 'blocked'),
+    [{ action: 'plan', requestId: 'blocked', fullName, snapshotVersion: version }],
   );
 
   const priorPlanRequests = planRequests;

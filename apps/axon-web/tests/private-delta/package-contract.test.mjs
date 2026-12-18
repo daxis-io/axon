@@ -154,7 +154,18 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
   assert.match(build, /AXON_RUNTIME_BUILD_SOURCE_COMMIT: \$\{\{ github\.sha \}\}/);
   assert.match(build, /AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"/);
   assert.match(build, /browser-runtime-build\.ts build-candidate/);
-  assert(step('Upload the opt-in private-reader staging candidate')?.includes(dispatch));
+  const install = 'Install browsers for the production bundle and external-memory qualification';
+  const testReader = 'Test the opt-in private reader';
+  const upload = 'Upload the opt-in private-reader staging candidate';
+  const focused = step(testReader);
+  assert.match(step(install), /playwright install --with-deps chromium/);
+  assert(focused?.includes(dispatch));
+  assert.match(focused, /node --experimental-strip-types --test/);
+  assert.match(focused, /tests\/private-delta\/turntable-preview\.test\.mjs/);
+  assert.match(focused, /tests\/private-delta\/package-contract\.test\.mjs/);
+  assert(step(upload)?.includes(dispatch));
+  const position = (name) => ci.indexOf('- name: ' + name);
+  assert(position(install) < position(testReader) && position(testReader) < position(upload));
   assert.match(
     ci.split('\n  wasm-stack-release-qualification:')[1],
     /github\.event_name == 'push' && github\.ref == 'refs\/heads\/main'/,

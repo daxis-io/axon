@@ -46,15 +46,30 @@ it.each(['unity_catalog', 'delta_sharing', 'mock_broker'])(
   },
 );
 
-it.each([undefined, '', 'https://*.example.test', 'http://preview.example.test', origin + '/'])(
-  'ignores invalid or absent origin configuration %s',
-  (value) => {
-    expect(
-      connectorFeaturesFromEnv({ VITE_AXON_TURNTABLE_PREVIEW_ORIGIN: value })
-        .turntablePreviewOrigin,
-    ).toBeUndefined();
-  },
-);
+it.each([
+  undefined,
+  '',
+  'not a URL',
+  'https://*.example.test',
+  'http://preview.example.test',
+  'https://preview.example.test:443',
+  'https://user:pass@preview.example.test',
+  'https://Preview.example.test',
+  origin + '/',
+  origin + '/preview',
+  origin + '?preview=1',
+  origin + '#preview',
+])('ignores invalid or absent origin configuration %s', (value) => {
+  expect(
+    connectorFeaturesFromEnv({ VITE_AXON_TURNTABLE_PREVIEW_ORIGIN: value }).turntablePreviewOrigin,
+  ).toBeUndefined();
+});
+
+it.each(['https://preview.example.test', origin])('accepts canonical HTTPS origin %s', (value) => {
+  expect(
+    connectorFeaturesFromEnv({ VITE_AXON_TURNTABLE_PREVIEW_ORIGIN: value }).turntablePreviewOrigin,
+  ).toBe(value);
+});
 
 it('requires a build origin, exact browser origin and explicit valid mode', async () => {
   const send = vi.fn<typeof fetch>(async () => reply(turntable));

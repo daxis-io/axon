@@ -11,13 +11,25 @@ export function connectorFeaturesFromEnv(input: ViteEnv): ConnectorFeatureFlags 
   const rawMode = String(input.VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS ?? '').toLowerCase();
 
   const origin = input.VITE_AXON_TURNTABLE_PREVIEW_ORIGIN;
-  const preview = typeof origin === 'string' ? URL.parse(origin) : null;
+  let turntablePreviewOrigin: string | undefined;
+  if (typeof origin === 'string') {
+    try {
+      const preview = new URL(origin);
+      if (
+        preview.protocol === 'https:' &&
+        preview.origin === origin &&
+        !preview.hostname.includes('*')
+      ) {
+        turntablePreviewOrigin = preview.origin;
+      }
+    } catch {
+      // A malformed origin leaves the preview disabled.
+    }
+  }
+
   return {
     bffAuthServiceConnectors: rawMode === 'enabled',
-    turntablePreviewOrigin:
-      preview?.protocol === 'https:' && preview.origin === origin && !preview.hostname.includes('*')
-        ? preview.origin
-        : undefined,
+    turntablePreviewOrigin,
   };
 }
 

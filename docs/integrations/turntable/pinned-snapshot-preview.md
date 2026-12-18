@@ -9,11 +9,13 @@ withdrawal. Axon runs the query in the browser through the existing
 ## Preview host and Axon entry point
 
 Set `VITE_AXON_TURNTABLE_PREVIEW_ORIGIN` for the preview build to its exact canonical
-HTTPS origin, including a non-default port when applicable. Supply the origin without a
-path or trailing slash. This setting includes the existing checksum-pinned facade
-assets. Invoke the existing Axon source entry point
-`apps/axon-web/src/services/facade-client.ts` from that origin with a user-approved,
-fully qualified table name and explicit snapshot version.
+HTTPS origin, including a non-default port when applicable. Supply the origin without
+credentials, an explicit default port, a path, a trailing slash, a query, or a fragment.
+Vite embeds this setting in the page and worker bundle at build time and includes the
+existing checksum-pinned facade assets. Setting or changing the origin for a packaged
+preview requires a fresh Vite build with the intended origin. Invoke the existing
+Axon source entry point `apps/axon-web/src/services/facade-client.ts` from that origin
+with a user-approved, fully qualified table name and explicit snapshot version.
 
 ```ts
 const read = await authorizeFacade(
@@ -61,15 +63,20 @@ and `policyAuthority: { "authority": "turntable", "directExternalEngineRead": "n
 It requires `list`, `head`, `get`, `rangeGet`, and `proxyRange` with
 `batchSign: false`. Return an expiring, opaque, route-safe grant ID containing
 only ASCII letters, digits, underscores, or hyphens. The logical `tableRoot` is
-used to compare table identity. The proxy keeps storage credentials server-side
-and serves the bytes through the range route.
+used to compare table identity. The reader currently accepts
+`s3://<authority>/<path>`, `gs://<authority>/<path>`, `r2://<authority>/<path>`,
+and `abfss://<authority>/<path>`. The authority accepts ASCII letters, digits,
+underscore, dot, and hyphen. The required path also accepts slash and percent.
+The proxy keeps storage credentials server-side and serves the bytes through the
+range route.
 
-On expiry the worker can renew once through the same plan route using the same
-request ID, table, and version. This requires the same table ID and root. Return
-a denial for withdrawn access and reserve `grant_expired` for an expired grant.
-The worker publishes Arrow IPC only after the pinned query finishes successfully.
-A denied read, denied renewal, or invalid ETag or range yields no IPC. Withdrawal
-is enforced on proxy requests, including renewal.
+For an expired grant, an object route can return an error body with
+`"code": "grant_expired"`. The worker can request one renewal through the same plan
+route using the same request ID, table, and version. A renewed grant must match the
+original table ID and root. For an issued grant whose access has been withdrawn,
+return HTTP 403 with `{"code":"blocked"}`. The worker fails the read immediately
+without requesting renewal. A denied read, denied renewal, or invalid ETag or range
+yields no Arrow IPC.
 
 ## Loopback fixture
 
@@ -77,6 +84,15 @@ From `apps/axon-web`, with its dependencies and Playwright Chromium installed, r
 `node --experimental-strip-types --test tests/private-delta/turntable-preview.test.mjs`.
 The fixture serves the checked-in Snappy Delta table at version 0 through the
 loopback proxy. It calls the entry point above and checks the decoded aggregate,
-the exact plan and object requests, changed ETag rejection, withdrawn access
-with zero IPC, and origin rejection in the worker. It uses the checked-in facade
-assets and a synthetic session.
+the exact plan and object requests, changed ETag rejection, expiry with a denied
+renewal, direct withdrawal with zero IPC and no renewal, and origin rejection in the
+worker. It uses the checked-in facade assets and a synthetic session.
+
+The GitHub CI **Browser external-memory artifact** job runs this fixture and
+`tests/private-delta/package-contract.test.mjs` on the existing
+`private_reader_candidate` opt-in dispatch, after installing Chromium and before
+uploading the candidate. Ordinary pull requests cover the origin checks in the
+web unit suite. The opt-in candidate build sets the legacy
+`VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS` flag. The loopback test sets its own
+preview origin in its Vite server. A bundle for a Turntable trial needs a Vite build
+with the trial origin supplied as `VITE_AXON_TURNTABLE_PREVIEW_ORIGIN`.
