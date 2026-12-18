@@ -354,6 +354,56 @@ async fn stop_fences_an_admitted_start_on_either_side_of_the_create_race() {
 }
 
 #[tokio::test]
+async fn stop_requires_completed_fencing_for_interrupted_closures() {
+    use axon_object_commit::faults::{Fault, FaultRule, FaultyStore, Op};
+    use support::{coord, mem, DEADLINE};
+
+    for expires in [false, true] {
+        let (clock, store) = mem();
+        let root = OutputRootV3::parse("s3://exports/bench/").unwrap();
+        let marker = marker(&root, "q");
+        let execution_root = OutputRootV3::parse(&marker.execution_root).unwrap();
+        mark_running(&store, &root, &marker).await.unwrap();
+        let broken = FaultyStore::new(&store).with_rule(
+            FaultRule::new(Op::PutIfMatch, "_execution.json", Fault::FailBefore)
+                .skip(1)
+                .times(u32::MAX),
+        );
+        let c = coord(&broken, &execution_root, &clock, "query");
+        c.start_execution("q", axon_object_commit::conformance::PLAN, DEADLINE)
+            .await
+            .unwrap();
+        clock.set(DEADLINE);
+        let close = if expires {
+            c.expire_deadline("q").await
+        } else {
+            c.cancel("q", "query cancelled").await
+        };
+        assert!(close.is_err());
+        let closing = c.execution("q").await.unwrap().state;
+        assert!(closing.is_closing(), "{closing:?}");
+
+        set_stop(&store, &root, &StopRecordV1::new("ops", "stop", DEADLINE))
+            .await
+            .unwrap();
+        let report = fence_running(&broken, &root, clock.as_ref(), "stop")
+            .await
+            .unwrap();
+        assert!(!report.is_complete(), "{report:?}");
+        assert_eq!(report.failed[0].0, "q");
+        assert!(report.terminal.is_empty() && report.cancelled.is_empty());
+
+        let retry = fence_running(&store, &root, clock.as_ref(), "stop")
+            .await
+            .unwrap();
+        assert!(retry.is_complete(), "{retry:?}");
+        let closed = c.execution("q").await.unwrap().state;
+        assert!(closed.is_closed(), "{closed:?}");
+        assert_eq!(closed.closure(), closing.closure());
+    }
+}
+
+#[tokio::test]
 async fn only_confirmed_tombstones_count_toward_stop_coverage() {
     use axon_object_commit::faults::{Fault, FaultRule, FaultyStore, Op};
     let clock = ManualClock::new(2);

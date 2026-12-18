@@ -216,25 +216,8 @@ impl FrontDoor {
             .ok()??;
         serde_json::from_slice::<axon_scan_task::v3::ExecutionRecordV3>(&stored.bytes)
             .ok()
+            .filter(|record| record.execution_id == execution_id)
             .map(|record| record.state)
-    }
-
-    /// True once the execution's record reads terminal (published, cancelled or expired).
-    async fn record_terminal(&self, execution_id: &str) -> bool {
-        self.record(execution_id)
-            .await
-            .is_some_and(|state| state.is_terminal())
-    }
-
-    /// True once the execution's record is confirmed closed (`Cancelled` or `DeadlineExceeded`).
-    async fn confirmed_closed(&self, execution_id: &str) -> bool {
-        matches!(
-            self.record(execution_id).await,
-            Some(
-                axon_scan_task::v3::ExecutionStateV3::Cancelled { .. }
-                    | axon_scan_task::v3::ExecutionStateV3::DeadlineExceeded { .. }
-            )
-        )
     }
 
     /// The STOP record, read now (fail closed).
@@ -764,6 +747,7 @@ impl FrontDoor {
             },
         };
         if let Some((response, refund)) = refusal {
+            // The driver has not been called, even if the ledger start was ambiguous.
             drop(permit);
             drop(ticket);
             let unmarked = axon_object_commit::unmark_running(
@@ -852,7 +836,11 @@ impl FrontDoor {
                     other => match door.stop_state().await {
                         Ok(None) => door.failure(other),
                         stop => {
-                            if door.confirmed_closed(&id).await {
+                            if door
+                                .record(&id)
+                                .await
+                                .is_some_and(|state| state.is_closed())
+                            {
                                 let why = match stop {
                                     Ok(Some(record)) => record.describe(),
                                     _ => "the STOP record cannot be read".into(),
@@ -867,10 +855,12 @@ impl FrontDoor {
                     },
                 },
             };
-            // The marker goes only once the durable record reads terminal (published, cancelled,
-            // expired): after an unknown outcome it stays, so a STOP keeps listing the execution
-            // and drives it to closure. Only this run's own marker is ever removed.
-            if door.record_terminal(&id).await {
+            // Leave unresolved executions visible to STOP so it can finish fencing them.
+            if door
+                .record(&id)
+                .await
+                .is_some_and(|state| state.is_settled())
+            {
                 let _ = axon_object_commit::unmark_running(
                     door.config.run.output.as_ref(),
                     &door.config.run.authorized,

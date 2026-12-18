@@ -179,14 +179,16 @@ reserved segment no sink can write, so executors can read but never clear it.
   installs `_ops/running/<id>~<owner>`, and reads STOP again. Admission is the final running
   read after the marker is durable and listable, not receipt of the request or acquisition of
   the owner slot. A request still waiting for its marker while STOP is swept is refused if that
-  check sees STOP, or admitted in the new running interval if it checks after resume. A competing run gets
-  `409 execution_conflict`. After a terminal record, the owner deletes its marker and releases
-  its slot by CAS. A replayed delete can only reach that owner's key. An unresolved execution
-  stays listed. A crash during acquisition or release can leave the slot held for reconciliation.
-- STOP lists both current and pre-upgrade markers. It closes existing running records by CAS
-  and creates a terminal cancellation at the execution record key if no record exists yet.
+  check sees STOP, or admitted in the new running interval if it checks after resume. A competing
+  run gets `409 execution_conflict`. The owner deletes its marker and releases its slot by CAS
+  after publication or full fencing of a cancellation or expiry. A replayed delete can only
+  reach that owner's key. An unresolved execution stays listed. A crash during acquisition or
+  release can leave the slot held for reconciliation.
+- STOP lists both current and pre-upgrade markers. It closes running executions, finishes
+  interrupted fencing, and creates a fenced cancellation at the execution record key if no
+  record exists yet.
   Start uses the same create-only key. If start wins the race, STOP cancels that record instead.
-  The acknowledgement distinguishes cancelled, already terminal, and tombstoned executions.
+  The acknowledgement distinguishes cancelled, already settled, and tombstoned executions.
   If coverage could not be confirmed, retry STOP before resuming. Resume clears the switch, not
   terminal records. Use a new execution ID for a fresh query after resume and retain the terminal
   records. Retire older coordinator binaries before enabling new admissions.

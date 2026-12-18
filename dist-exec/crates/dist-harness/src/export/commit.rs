@@ -182,17 +182,10 @@ impl<'a> Commit<'a> {
             .map_err(message)
     }
 
-    /// Publishes the sealed stage and settles the outcome; only the execution's creator calls
-    /// it. `Ok` exactly when this seal is the published result. A terminal state the protocol's
-    /// publish itself reports settles it at once (this seal published: success; anything else:
-    /// definitive failure). Any other failed (or unacknowledged) publish is reconciled against
-    /// the record: its first successful read
-    /// classifies every terminal state (this seal published: success; anything else terminal:
-    /// definitive failure, no cancellation). Only when it reads `Running` (or cannot be read)
-    /// does the creator cancel. A cancellation refused because this seal was published (a
-    /// publish that landed late) is success too. If storage prevents establishing either
-    /// terminal state, the outcome is [`ExportError::OutcomeUnknown`]: the export may or may
-    /// not be visible, and a later read of the execution record settles it.
+    /// Publishes the sealed stage and settles the outcome for the run that created it. This
+    /// exact result is success. A different publication or a fully fenced closure establishes
+    /// failure. If the outcome remains unresolved, try to close the execution and reconcile any
+    /// failed write against its record before returning [`ExportError::OutcomeUnknown`].
     pub(crate) async fn publish(
         &self,
         execution_id: &str,
@@ -206,13 +199,10 @@ impl<'a> Commit<'a> {
                     if s == stage_id && x == seal
             )
         };
-        // 0. The protocol's own answer settles a terminal state it observed: this seal
-        //    published is success; any other terminal state is a definitive failure, with no
-        //    re-read and no cancellation attempt.
         let error = match self.inner.publish(execution_id, stage_id, seal).await {
             Ok(_) => return Ok(()),
             Err(CoordError::ExecutionTerminal(state)) if ours(&state) => return Ok(()),
-            Err(CoordError::ExecutionTerminal(state)) => {
+            Err(CoordError::ExecutionTerminal(state)) if state.is_settled() => {
                 return Err(ExportError::Commit(format!(
                     "publishing refused: the execution is {state:?}"
                 )))
@@ -224,32 +214,28 @@ impl<'a> Commit<'a> {
                 "publishing failed ({error}); the execution is {state:?}"
             ))
         };
-        // 1. Reconcile against the record. The first successful read settles every terminal
-        //    state: this seal published is success; any other terminal state (cancelled,
-        //    deadline exceeded, or another result) is a definitive failure, with no cancellation
-        //    attempt. Only `Running` or an unreadable record falls through to cancellation.
         match self.inner.execution(execution_id).await {
             Ok(record) if ours(&record.state) => return Ok(()),
-            Ok(record) if record.state.is_terminal() => return Err(not_published(&record.state)),
+            Ok(record) if record.state.is_settled() => return Err(not_published(&record.state)),
             _ => {}
         }
-        // 2. Settle it: cancel (completing any interrupted cancellation). The publish may still
-        //    land before the cancellation's decision; then the cancellation is refused with
-        //    this very seal published.
+        // Publication may still win before cancellation decides the record.
         let cancel = match self
             .inner
-            .cancel(execution_id, &format!("publishing failed: {error}"))
+            .cancel_or_finish_expiry(execution_id, &format!("publishing failed: {error}"))
             .await
         {
             Ok(record) => return Err(not_published(&record.state)),
             Err(CoordError::ExecutionTerminal(state)) if ours(&state) => return Ok(()),
-            Err(CoordError::ExecutionTerminal(state)) => return Err(not_published(&state)),
+            Err(CoordError::ExecutionTerminal(state)) if state.is_settled() => {
+                return Err(not_published(&state))
+            }
             Err(e) => message(e),
         };
-        // 3. The cancellation's outcome is unknown too: one last read.
+        // Reconcile an unresolved closure with one last read.
         match self.inner.execution(execution_id).await {
             Ok(record) if ours(&record.state) => Ok(()),
-            Ok(record) if record.state.is_terminal() => Err(not_published(&record.state)),
+            Ok(record) if record.state.is_settled() => Err(not_published(&record.state)),
             last => Err(ExportError::OutcomeUnknown(format!(
                 "execution {execution_id}: publishing failed ({error}), cancelling failed \
                  ({cancel}), and the record reads {}",
@@ -273,8 +259,12 @@ impl<'a> Commit<'a> {
     ) -> Result<crate::control::Interrupt, String> {
         use crate::control::Interrupt;
         match state {
-            ExecutionStateV3::Cancelled { reason, .. } => Ok(Interrupt::Cancelled(reason.clone())),
-            ExecutionStateV3::DeadlineExceeded { .. } => {
+            ExecutionStateV3::Cancelled {
+                reason,
+                fenced: true,
+                ..
+            } => Ok(Interrupt::Cancelled(reason.clone())),
+            ExecutionStateV3::DeadlineExceeded { fenced: true, .. } => {
                 Ok(Interrupt::DeadlineExceeded { deadline_at_ms })
             }
             other => Err(format!("the execution is {other:?}")),
@@ -285,7 +275,7 @@ impl<'a> Commit<'a> {
     fn settled(result: Result<ExecutionRecordV3, CoordError>) -> Result<ExecutionStateV3, String> {
         match result {
             Ok(record) => Ok(record.state),
-            Err(CoordError::ExecutionTerminal(state)) => Ok(state),
+            Err(CoordError::ExecutionTerminal(state)) if state.is_settled() => Ok(state),
             Err(e) => Err(message(e)),
         }
     }
@@ -326,7 +316,11 @@ impl<'a> Commit<'a> {
         reason: &str,
         deadline_at_ms: u64,
     ) -> Result<crate::control::Interrupt, String> {
-        let attempt = Self::settled(self.inner.cancel(execution_id, reason).await);
+        let attempt = Self::settled(
+            self.inner
+                .cancel_or_finish_expiry(execution_id, reason)
+                .await,
+        );
         self.durable_closure(execution_id, attempt, deadline_at_ms)
             .await
     }
@@ -337,10 +331,9 @@ impl<'a> Commit<'a> {
     /// `DeadlineExceeded` (`expire_deadline`), or a cancellation when the store's record says the
     /// deadline is not reached yet (clock skew) or the expiry cannot be recorded.
     ///
-    /// Returns the terminal state the **durable record** establishes, whatever the interrupt was:
+    /// Returns the closed state the **durable record** establishes, whatever the interrupt was:
     /// a run cancelled while its deadline fired concurrently stays `Cancelled` if the record says
-    /// so, and the other way round. `Err` only when the closure is genuinely unresolved (the
-    /// record is neither cancelled nor expired, or cannot be read).
+    /// so, and the other way round. Returns `Err` if completed fencing cannot be confirmed.
     pub(crate) async fn close_interrupted(
         &self,
         execution_id: &str,
@@ -349,9 +342,11 @@ impl<'a> Commit<'a> {
     ) -> Result<crate::control::Interrupt, String> {
         use crate::control::Interrupt;
         let attempt = match interrupt {
-            Interrupt::Cancelled(reason) => {
-                Self::settled(self.inner.cancel(execution_id, reason).await)
-            }
+            Interrupt::Cancelled(reason) => Self::settled(
+                self.inner
+                    .cancel_or_finish_expiry(execution_id, reason)
+                    .await,
+            ),
             Interrupt::DeadlineExceeded { deadline_at_ms } => {
                 // `DeadlineExceeded` is recorded only once the deadline itself has passed.
                 crate::control::deadline_reached(*deadline_at_ms).await;
@@ -360,7 +355,7 @@ impl<'a> Commit<'a> {
                     Ok(state) => Ok(state),
                     Err(first) => Self::settled(
                         self.inner
-                            .cancel(
+                            .cancel_or_finish_expiry(
                                 execution_id,
                                 &format!("deadline exceeded (expiry not recorded: {first})"),
                             )
