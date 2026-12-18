@@ -1,0 +1,14 @@
+# Private staging template. The receiver's Durable Object supplies the Container.
+name = "axon-private-count-egress"
+main = "src/count-egress.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+COUNT_STAGING_ENABLED = "0"
+
+[[services]]
+binding = "COUNT_DISPATCH"
+service = "axon-private-count-dispatch"
+entrypoint = "CountDispatch"
