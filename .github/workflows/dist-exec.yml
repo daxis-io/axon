@@ -59,6 +59,8 @@ jobs:
         working-directory: dist-exec/crates/front-door/worker
       - run: node --test
         working-directory: dist-exec/crates/dist-bench/scripts/aws-vm
+      - run: python3 -B -m unittest test_r2_provision.py test_r2_bootstrap.py
+        working-directory: dist-exec/crates/dist-bench/scripts/aws-vm
       - run: cargo clippy -p axon-scan-leaf-worker --target wasm32-unknown-unknown --locked -- -D warnings
       - run: crates/scan-leaf/scripts/check-wasm.sh
       - run: crates/scan-leaf-worker/scripts/smoke.sh

@@ -282,15 +282,48 @@ environment. The receipt records public handoff IDs and readiness without
 credentials. A timeout or invalid handoff follows the same stop and failure
 receipt path.
 
-The runbook and fixed loader cover the VM launch, credential handoff on that
-boot, and benchmark start. The operator-side provisioner separately owns
-credential issuance, authenticating the guest's ephemeral recipient certificate
-by exact SSM command and instance IDs, ciphertext-only S3 transfer, guest
-decryption and atomic publication, and removal of its certificate, key and S3
-object. Stage and review that provisioner separately. Keep credential bytes in
-process memory or private guest tmpfs throughout the handoff. The mock tests
-cover the launch and receipt protocol, and a live credential round trip requires
-separate qualification of the guest and provisioner.
+For a separately authorized run, use the operator companion in `scripts/aws-vm` as
+soon as the launcher prints its guarded handoff. Set the same `AWS_ACCOUNT_ID`
+and `AXON_BASELINE_INSTANCE_IDS` as the launcher. Use the exact full instance
+ID from the launch command and the boot ID, nonce and deadline from that session.
+
+```sh
+python3 -B scripts/aws-vm/r2-provision.py \
+  --instance-id "$instance" --boot-id "$boot" --nonce "$nonce" --until-unix "$until" \
+  --inputs-bucket "$approved_bucket" --inputs-prefix "$approved_prefix" \
+  --expected-r2-endpoint "$expected_r2_endpoint"
+```
+
+At the hidden prompt, supply one JSON object with `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3`, and optional
+`AWS_SESSION_TOKEN`. An existing secure source can pipe the same JSON directly
+to stdin. Use an already issued bucket-scoped read-only credential that remains
+valid throughout the benchmark. The handoff deadline only limits delivery.
+Supply the independently known R2 endpoint and the existing private,
+block-public-access inputs bucket and approved prefix (ending in `/`) from the
+metadata review. The inputs bucket must belong to `AWS_ACCOUNT_ID`.
+
+The companion targets the allowlisted instance in `us-east-2`. It checks the
+same-boot loader directory and obtains a fresh RSA recipient from the exact
+successful SSM invocation. OpenSSL CMS AuthEnvelopedData uses AES-256-GCM with
+RSA-OAEP/SHA-256. S3 carries the ciphertext under a create-only run-specific key.
+The second exact-instance SSM operation pins the ciphertext SHA-256 and checks
+the decrypted binding and expiry. It stages the loader file on private tmpfs
+and atomically renames it into the loader directory. A guest timer expires the
+provisioner's private staging directory even if the operator loses contact.
+
+Live qualification is pending for the selected guest's root SSM execution,
+Python, OpenSSL 3, AWS CLI and instance-profile S3 access, systemd timer, and
+tmpfs publication. The operator needs Python 3.9+, OpenSSL 3 and a current
+AWS CLI. Verify cleanup authority on the approved prefix before the first
+live run. S3 requires existing
+`s3:GetObject` and `s3:DeleteObject` for ETag-matched deletion, or
+`s3:DeleteObjectVersion` for an acknowledged version ID. If the current
+authority cannot perform the applicable cleanup, that live gate is blocked.
+The companion reports unknown outcomes with the exact ciphertext key. Use
+existing authorized S3 evidence to establish ownership before reconciling an
+unknown upload or delete. The launcher receipt independently confirms loader
+readiness and benchmark outcome.
 
 ### Remaining gates
 
