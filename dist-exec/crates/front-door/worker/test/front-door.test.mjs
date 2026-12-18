@@ -14,7 +14,7 @@ import { hostedNativeStartEnv } from "../tools/hosted-native-env.mjs";
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "cloudflare:workers") {
-      return { url: "data:text/javascript,export class WorkerEntrypoint { constructor(ctx, env) { this.env = env; } }", shortCircuit: true };
+      return { url: "data:text/javascript,export class WorkerEntrypoint { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }", shortCircuit: true };
     }
     return nextResolve(specifier, context);
   },
@@ -68,7 +68,7 @@ function query(id = "q-1", secret = COORDINATOR_SECRET) {
 
 test("both hosted entries share the named STOP entrypoint", async () => {
   assert.deepEqual(Object.keys(localEntry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "default"]);
-  assert.deepEqual(Object.keys(entry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "StopStatus", "default"]);
+  assert.deepEqual(Object.keys(entry).sort(), ["CoordinatorContainer", "Execution", "NativeExecutor", "StopStatus", "TaskBridge", "default"]);
   assert.deepEqual(Object.getOwnPropertyNames(StopStatus.prototype).sort(), ["constructor", "fetch"]);
   const syntheticEntry = await import("../src/synthetic-hosted.js");
   assert.equal(syntheticEntry.StopStatus, StopStatus);

@@ -50,6 +50,12 @@ CONTAINER_IDLE_TIMEOUT_MS = "60000"
 # The hosted authorization (lib.js hostedMissing): set ALLOW_HOSTED to "1" only in the hosted
 # phase. The spend cap (USD; explicit, there is no default: $50 is the approved figure), the
 # free-text stop owner and the bucket allowlist are passed to the coordinator's hosted guard.
+# The private task bridge (src/task-bridge.js): a Container egress intercept routes the coordinator's
+# two task destinations to the LEAF_TASKS service binding and the NativeExecutor class, so
+# LEAF_ENDPOINTS/NATIVE_ENDPOINTS above are ignored. Only exactly "1" turns it on; anything else
+# (this placeholder) leaves it off, and when on it refuses to start the coordinator without the
+# binding below. No public route is involved.
+TASK_BRIDGE = "<SET_TO_1_FOR_THE_PRIVATE_TASK_BRIDGE>"
 ALLOW_HOSTED = "<SET_TO_1_IN_THE_HOSTED_PHASE>"
 SPEND_CAP_USD = "50"
 STOP_OWNER = "<STOP_OWNER>"
@@ -85,6 +91,11 @@ image = "registry.cloudflare.com/<ACCOUNT_ID>/axon-native-executor:<IMAGE_TAG>"
 instance_type = "standard-2"
 scheduling_policy = "default"
 max_instances = 2
+
+# The deployed scan leaf Worker (a placeholder name); only the TaskBridge entrypoint calls it.
+[[services]]
+binding = "LEAF_TASKS"
+service = "<SCAN_WORKER_NAME>"
 
 [[durable_objects.bindings]]
 name = "EXECUTION"

@@ -37,6 +37,7 @@ import {
   stopRefusal,
   validExecutionId,
 } from "./lib.js";
+import { TASK_BRIDGE_ADDRESSES, TASK_BRIDGE_ENDPOINTS, handleTaskBridge, taskBridgeConfigured } from "./task-bridge.js";
 
 export function makeFrontDoor(mode) {
   // A Containers class's process: hosted, the container's port (started on first use with the
@@ -45,8 +46,9 @@ export function makeFrontDoor(mode) {
   // so idle instances scale to zero); in the local entry only, the mode's loopback stand-in. The
   // hosted path is not exercised in this PR.
   class ContainerProcess {
-    constructor(ctx, env, { port, role, entrypoint, startEnv }) {
+    constructor(ctx, env, { port, role, entrypoint, startEnv, prepare }) {
       this.ctx = ctx;
+      this.prepare = prepare;
       this.env = env;
       this.port = port;
       this.role = role;
@@ -74,6 +76,12 @@ export function makeFrontDoor(mode) {
         // A real container is never driven by the local entry.
         if (mode.local) return refuse(503, "container_in_local_entry");
         if (!container.running) {
+          // Egress intercepts last only until the container stops: (re-)register them before
+          // every start, and refuse the start when a configured bridge cannot be registered.
+          if (this.prepare) {
+            const refused = await this.prepare(container);
+            if (refused) return refused;
+          }
           container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
           // Sleep after this long without activity (the documented inactivity timeout).
           if (typeof container.setInactivityTimeout === "function") {
@@ -144,9 +152,25 @@ export function makeFrontDoor(mode) {
           LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
           CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID,
           TABLES: env.TABLES_CATALOG,
-          LEAF_ENDPOINTS: env.LEAF_ENDPOINTS,
-          NATIVE_ENDPOINTS: env.NATIVE_ENDPOINTS,
+          // With the private task bridge on, the task destinations are the two fixed virtual
+          // hosts that only the bridge answers; otherwise the deployment's own endpoints.
+          LEAF_ENDPOINTS: env.TASK_BRIDGE === "1" ? TASK_BRIDGE_ENDPOINTS.leaf : env.LEAF_ENDPOINTS,
+          NATIVE_ENDPOINTS: env.TASK_BRIDGE === "1" ? TASK_BRIDGE_ENDPOINTS.native : env.NATIVE_ENDPOINTS,
         }),
+        prepare: async (container) => {
+          if (env.TASK_BRIDGE !== "1") return null;
+          // The bridge is hosted-only and never reached without its bindings (fail closed).
+          if (mode.local) return refuse(503, "task_bridge_in_local_entry");
+          const bridge = ctx.exports?.TaskBridge;
+          if (!taskBridgeConfigured(env) || typeof bridge !== "function"
+              || typeof container.interceptOutboundHttp !== "function") {
+            return refuse(503, "task_bridge_unconfigured");
+          }
+          // Exact hosts only, hostname intercepts, never interceptAllOutboundHttp.
+          await container.interceptOutboundHttp(TASK_BRIDGE_ADDRESSES.leaf, bridge({ props: { target: "leaf" } }));
+          await container.interceptOutboundHttp(TASK_BRIDGE_ADDRESSES.native, bridge({ props: { target: "native" } }));
+          return null;
+        },
       });
       this.env = env;
     }
@@ -285,6 +309,24 @@ export function makeFrontDoor(mode) {
     }
   }
 
+  // One native executor instance (chosen at random among NATIVE_INSTANCES) at `innerPath`.
+  function dispatchNative(env, innerPath, request) {
+    const n = Math.max(1, Number.parseInt(env.NATIVE_INSTANCES ?? "1", 10) || 1);
+    const instance = Math.floor(Math.random() * n);
+    const stub = env.NATIVE_EXECUTOR.get(env.NATIVE_EXECUTOR.idFromName(`native-${instance}`));
+    const forwarded = new URL(request.url);
+    forwarded.pathname = innerPath;
+    return stub.fetch(new Request(forwarded, request));
+  }
+
+  // The private task bridge (TaskBridge entrypoint): see task-bridge.js.
+  function taskBridge(target, request, env) {
+    return handleTaskBridge(target, request, env, {
+      gate: () => mode.gate(env),
+      native: (inner, forwarded) => dispatchNative(env, inner, forwarded),
+    });
+  }
+
   const handler = {
     async fetch(request, env) {
       const url = new URL(request.url);
@@ -298,12 +340,7 @@ export function makeFrontDoor(mode) {
         }
         const unauthorized = mode.gate(env);
         if (unauthorized) return unauthorized;
-        const n = Math.max(1, Number.parseInt(env.NATIVE_INSTANCES ?? "1", 10) || 1);
-        const instance = Math.floor(Math.random() * n);
-        const stub = env.NATIVE_EXECUTOR.get(env.NATIVE_EXECUTOR.idFromName(`native-${instance}`));
-        const forwarded = new URL(request.url);
-        forwarded.pathname = inner;
-        return stub.fetch(new Request(forwarded, request));
+        return dispatchNative(env, inner, request);
       }
       if (!path.startsWith("/v1/")) return refuse(404, "not_found");
       if (!authorized(request, env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
@@ -364,5 +401,5 @@ export function makeFrontDoor(mode) {
     },
   };
 
-  return { ContainerProcess, CoordinatorContainer, NativeExecutor, Execution, handler };
+  return { ContainerProcess, CoordinatorContainer, NativeExecutor, Execution, handler, taskBridge };
 }

@@ -31,6 +31,21 @@ axon-front-door serve (the coordinator process)
    ◀── QueryResponseV1 { manifest: the sealed reference, metrics, estimate } (never rows)
 ```
 
+**Private task bridge (`TASK_BRIDGE = "1"`, `worker/src/task-bridge.js`).** The coordinator's HTTP task
+client needs two destinations a Container cannot otherwise reach privately. With the bridge on, the
+coordinator is started with `LEAF_ENDPOINTS=http://axon-leaf.task.internal` and
+`NATIVE_ENDPOINTS=http://axon-native.task.internal`, and before every start the coordinator Durable
+Object registers exactly two hostname intercepts (`ctx.container.interceptOutboundHttp`, never
+`interceptAllOutboundHttp`) to the `TaskBridge` entrypoint: `leaf` calls the `LEAF_TASKS` Service
+binding, `native` calls a `NativeExecutor` instance. Only POST of `/scan` or `/v3/tasks` with a
+bounded (16 MiB) JSON body to the exact host passes; the bridge forwards only `content-type` and
+the coordinator's own `x-leaf-shared-secret` (still verified by the leaf, the Worker and the
+executor), returns the response unchanged (status, `retry-after`, metrics header) and applies the
+hosted gate. Without the binding, the entrypoint or the intercept API the coordinator is not
+started (503 `task_bridge_unconfigured`). Staging-owned R2 credentials (table read, exchange,
+control, STOP read) and host-validated ingress for the front door stay separate operator inputs;
+the bridge adds no credential.
+
 **Why the coordinator is a container behind a per-execution Durable Object** (the documented
 equivalent of "Worker + one Durable Object per execution"): the planner and drivers are native
 Rust (Delta Kernel's default engine, `object_store`, DataFusion-free but tokio-based) and do not
