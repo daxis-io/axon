@@ -1,5 +1,7 @@
 # The private COUNT receiver image: axon-orders-revenue in its `--authorized-handoff` mode.
-# Build with dist-exec as the Docker context (linux/amd64):
+# Build and verify it ONLY with crates/orders-revenue/scripts/image-gate.sh, which builds a
+# git-archive of the verified commit; a manual docker build (below) does not verify its source and
+# its SOURCE_COMMIT label proves nothing. Unverified manual build, dist-exec as the context (linux/amd64):
 #   docker buildx build --platform linux/amd64 --build-arg SOURCE_COMMIT=<40-hex sha> \
 #     -f crates/orders-revenue/Dockerfile .
 # crates/orders-revenue/scripts/image-gate.sh builds and smoke-tests it without publishing.

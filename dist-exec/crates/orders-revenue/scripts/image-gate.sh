@@ -20,15 +20,28 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 [[ -n "$commit" ]] || commit=$(git -C "$root" rev-parse HEAD)
 [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "refusing: --commit must be a 40-hex sha" >&2; exit 2; }
 # The label must name the tree that is built: the checkout HEAD must be exactly --commit (in
-# Actions, check out the pull request head, not the merge commit) with no tracked changes.
+# Actions, check out the pull request head, not the merge commit) with no tracked changes. The
+# build context itself is a `git archive` of that commit (below), so this script is the only
+# supported way to build a source-labelled image; a manual docker build with a SOURCE_COMMIT
+# argument does not verify the source and its label proves nothing.
 head=$(git -C "$root" rev-parse HEAD) || { echo "refusing: not a git checkout" >&2; exit 2; }
 [[ "$head" == "$commit" ]] || { echo "refusing: checkout HEAD $head != --commit $commit" >&2; exit 2; }
 git -C "$root" diff --quiet HEAD -- || { echo "refusing: tracked changes in the checkout" >&2; exit 2; }
 tag="axon-count-receiver:gate-${commit:0:12}"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+# Build from the committed tree only: materialize dist-exec at --commit with `git archive` into a
+# private temp context, so untracked or ignored files (e.g. a stray .cargo/config.toml or
+# target/) can never reach the build under the revision label. Only this temp dir is removed.
+ctx=$(mktemp -d "${TMPDIR:-/tmp}/count-receiver-ctx.XXXXXX")
+trap 'rm -rf "$ctx"' EXIT
+# Run inside dist-exec, `git archive` is limited to that subtree, with paths relative to it.
+git -C "$root" archive --format=tar "$commit" | tar -x -C "$ctx"
+[[ -f "$ctx/crates/orders-revenue/Dockerfile" && -f "$ctx/crates/orders-revenue/Dockerfile.dockerignore" ]] \
+  || fail "the commit lacks the receiver Dockerfile or its ignore file"
+
 "$engine" buildx build --platform linux/amd64 --provenance=false --sbom=false \
-  --build-arg "SOURCE_COMMIT=$commit" -f "$root/crates/orders-revenue/Dockerfile" --load -t "$tag" "$root"
+  --build-arg "SOURCE_COMMIT=$commit" -f "$ctx/crates/orders-revenue/Dockerfile" --load -t "$tag" "$ctx"
 
 inspect() { "$engine" image inspect --format "$1" "$tag"; }
 platform=$(inspect '{{.Os}}/{{.Architecture}}')
@@ -64,7 +77,8 @@ refuse() { # name expected-text command...
 zero=$(printf '0%.0s' {1..64})
 refuse "missing staging profile" "No such file" run "$tag" /staging/profile.json "$zero"
 refuse "proxy variable set" "direct loopback transport" run -e HTTPS_PROXY=http://127.0.0.1:1 "$tag" /staging/profile.json "$zero"
-refuse "wrong arity" "" run "$tag" /staging/profile.json
+# Two arguments is not handoff mode: the receiver reads stdin (closed) and reports its own parse error.
+refuse "wrong arity" "EOF while parsing" run "$tag" /staging/profile.json
 
 if [[ -n "$receipt" ]]; then
   printf '{"image":"%s","commit":"%s","platform":"%s","image_id":"%s","published":false}\n' \

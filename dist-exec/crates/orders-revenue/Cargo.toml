@@ -30,5 +30,14 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"] }
 
+[features]
+# Gates the explicit image-gate suite (tests/image_gate.rs); adds no dependency.
+gate-suite = []
+
+[[test]]
+name = "image_gate"
+path = "tests/image_gate.rs"
+required-features = ["gate-suite"]
+
 [dev-dependencies]
 tempfile = "3"
