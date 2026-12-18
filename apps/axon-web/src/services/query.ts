@@ -4,7 +4,8 @@
 
 import { BrowserAccessClass } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 import { clone, create, equals } from '@bufbuild/protobuf';
-import { timestampMs } from '@bufbuild/protobuf/wkt';
+import { TimestampSchema, timestampMs } from '@bufbuild/protobuf/wkt';
+import { CanonicalResourceRefSchema } from '../generated/contracts/protobuf/axon/common/v1/common_pb.ts';
 import init, { resolve_delta_snapshot_from_manifest } from '../wasm/axon_web_wasm.js';
 import { browserDataFusionMemoryOverrideBytes } from '../browser-datafusion-memory-policy.ts';
 import {
@@ -44,6 +45,7 @@ import {
   PartitionValueSchema,
   type BrowserHttpSnapshotDescriptor as ContractBrowserHttpSnapshotDescriptor,
   type CapabilityReport as ContractCapabilityReport,
+  type ReadResolution,
   type ResolvedBrowserRead,
 } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 import {
@@ -116,12 +118,20 @@ import {
   resolvePublicObjectStorageDescriptor,
   type PublicObjectStorageDescriptorResolutionMetrics,
 } from './object-storage.ts';
-import { queryPageFromRequest, resultPageFromContractPreview } from './query-pagination.ts';
+import {
+  browserReadSnapshotVersion,
+  queryPageFromRequest,
+  resultPageFromContractPreview,
+} from './query-pagination.ts';
 import {
   clearQueryRuntimeState,
   publishQueryRuntimeState,
   publishWorkerEvent,
 } from './query-runtime-state.ts';
+import type {
+  AuthorizedExecuteInput,
+  AuthorizedHandoffPolicy,
+} from './authorized-query-handoff.ts';
 import { isBrowserDataFusionCancellation } from './query-cancellation.ts';
 import {
   isMissingOpenTableError,
@@ -1120,14 +1130,30 @@ async function loadPublicObjectStorageDescriptor(input: {
   return descriptor;
 }
 
-export async function resolveBrowserExecuteInput(input: {
+type QueryResolutionInput = {
   selection: AvailableQuerySourceSelection;
   table?: TableNode;
   query: ContractQueryRequest;
   snapshotVersion?: number;
   execution: PreparedExecution;
   signal: AbortSignal;
-}): Promise<BrowserExecuteInput> {
+};
+
+export function resolveBrowserExecuteInput(
+  input: QueryResolutionInput,
+): Promise<BrowserExecuteInput> {
+  return resolveQueryExecuteInput(input);
+}
+
+export function resolveQueryExecuteInput(input: QueryResolutionInput): Promise<BrowserExecuteInput>;
+export function resolveQueryExecuteInput(
+  input: QueryResolutionInput,
+  policy: AuthorizedHandoffPolicy,
+): Promise<BrowserExecuteInput | AuthorizedExecuteInput>;
+export async function resolveQueryExecuteInput(
+  input: QueryResolutionInput,
+  policy?: AuthorizedHandoffPolicy,
+): Promise<BrowserExecuteInput | AuthorizedExecuteInput> {
   const expectedTable = canonicalTableForSelection(input.selection);
   if (input.table && !equals(TableNodeSchema, input.table, expectedTable)) {
     throw new BrowserReadResolutionFailure(
@@ -1144,17 +1170,63 @@ export async function resolveBrowserExecuteInput(input: {
       ExecutionRejectionReason.INVALID_REQUEST,
     );
   }
-  const deadline = input.execution.deadline;
-  const resolution = await dataAccessResolverForSelection(input.selection, {
-    loadPublicObjectStorageDescriptor,
-    loadSampleFixtureDescriptor,
-  }).resolve(table.resource, {
+  const deadline = policy
+    ? clone(TimestampSchema, input.execution.deadline)
+    : input.execution.deadline;
+  const context = {
     executionId: input.execution.executionId,
     deadline,
     snapshotVersion: input.snapshotVersion,
     signal: input.signal,
-  });
+  };
+  let resolution: ReadResolution;
+  if (policy) {
+    const resolved = await policy.resolve(clone(CanonicalResourceRefSchema, table.resource), {
+      ...context,
+      deadline: clone(TimestampSchema, deadline),
+    });
+    throwIfCancelled(input.signal);
+    resolution = resolved.resolution;
+    if (resolution.outcome.case === 'remoteRequired') {
+      const { selectAuthorizedHandoff } = await import('./authorized-query-handoff.ts');
+      const handoff = selectAuthorizedHandoff(
+        policy,
+        resolution.outcome.value,
+        resolved.grant,
+        table,
+        context.executionId,
+        context.snapshotVersion,
+      );
+      const query = clone(QueryRequestSchema, input.query);
+      query.preferredTarget = ContractExecutionTarget.NATIVE;
+      return {
+        table,
+        handoff,
+        request: create(ExecuteRequestSchema, {
+          executionId: context.executionId,
+          binding: { case: 'logicalResource', value: table.resource },
+          deadline,
+          query,
+        }),
+      };
+    }
+  } else {
+    resolution = await dataAccessResolverForSelection(input.selection, {
+      loadPublicObjectStorageDescriptor,
+      loadSampleFixtureDescriptor,
+    }).resolve(table.resource, context);
+  }
   const browserRead = requireBrowserReadResolution(resolution);
+  if (
+    policy &&
+    (!browserRead.resource ||
+      !equals(CanonicalResourceRefSchema, table.resource, browserRead.resource))
+  ) {
+    throw new BrowserReadResolutionFailure(
+      'The browser read does not match the selected canonical resource.',
+      'access_denied',
+    );
+  }
   const request = create(ExecuteRequestSchema, {
     executionId: input.execution.executionId,
     binding: {
@@ -1182,6 +1254,15 @@ export async function resolveBrowserExecuteInput(input: {
           ? 'unsupported_feature'
           : 'execution_failed',
       rejectionReason,
+    );
+  }
+  if (
+    context.snapshotVersion !== undefined &&
+    browserReadSnapshotVersion(request) !== context.snapshotVersion
+  ) {
+    throw new BrowserReadResolutionFailure(
+      'The browser read does not match the explicitly requested snapshot.',
+      'snapshot_mismatch',
     );
   }
   return browserInput;
@@ -1989,6 +2070,7 @@ function queryOutcomeFromCompleted(
   fallbackReason: AxonQueryResult['fallbackReason'],
   elapsedMs: number,
   resultPageOrder: AxonQueryResult['result_page'],
+  snapshotVersion: number | undefined,
 ): QueryRunOutcome {
   if (!completed.response || !completed.result) {
     return {
@@ -2003,6 +2085,7 @@ function queryOutcomeFromCompleted(
     result: resultPageFromContractPreview(completed.preview, page, resultPageOrder),
     metrics: sdkQueryMetrics(completed.response.metrics),
     executed_on: sdkExecutionTarget(completed.response.executedOn),
+    ...(snapshotVersion !== undefined && { snapshot_version: snapshotVersion }),
     capabilities: sdkCapabilityReport(completed.response.capabilities),
     fallback_reason: fallbackReason,
     explain: completed.response.explain,
@@ -2043,12 +2126,16 @@ function createAsyncQueue<T>() {
 }
 
 export async function runQuery(
-  input: BrowserExecuteInput,
+  input: BrowserExecuteInput | AuthorizedExecuteInput,
   onEvent: (event: QueryEvent) => void,
   source: QueryTableSource,
   signal: AbortSignal = new AbortController().signal,
   deadlineSignal?: AbortSignal,
 ): Promise<QueryRunOutcome> {
+  if ('handoff' in input) {
+    const { runAuthorizedCount } = await import('./authorized-query-handoff.ts');
+    return runAuthorizedCount(input, signal, deadlineSignal);
+  }
   const startedAt = performance.now();
   const since = () => Math.round(performance.now() - startedAt);
   const query = input.request.query;
@@ -2257,7 +2344,14 @@ export async function runQuery(
       elapsed_ms: since(),
     };
   }
-  return queryOutcomeFromCompleted(completed, page, fallbackReason, since(), resultPageOrder);
+  return queryOutcomeFromCompleted(
+    completed,
+    page,
+    fallbackReason,
+    since(),
+    resultPageOrder,
+    browserReadSnapshotVersion(input.request),
+  );
 }
 
 export function queryFailureInvalidatesSession(error: unknown): boolean {
