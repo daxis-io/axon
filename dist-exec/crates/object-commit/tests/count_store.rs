@@ -567,6 +567,45 @@ fn contradictory_or_extra_wire_fields_are_never_authoritative() {
             "create",
             r#"{"status":"unknown","attempted":true,"reason":"x"}"#,
         ),
+        // An explicit null is a present field: it is never the same as an omitted one.
+        ("get", r#"{"status":"absent","attempted":null}"#),
+        ("head", r#"{"status":"absent","attempted":null}"#),
+        ("cas", r#"{"status":"stale","attempted":null}"#),
+        ("cas", r#"{"status":"stale","etag":null}"#),
+        ("get", r#"{"status":"absent","etag":null}"#),
+        ("remove", r#"{"status":"removed","reason":null}"#),
+        (
+            "create",
+            r#"{"status":"rejected","reason":"x","attempted":null}"#,
+        ),
+        (
+            "create",
+            r#"{"status":"rejected","reason":"x","size":null}"#,
+        ),
+        ("create", r#"{"status":"stopped","size":null}"#),
+        (
+            "create",
+            r#"{"status":"duplicate","etag":null,"body":null}"#,
+        ),
+        ("create", r#"{"status":"unknown","attempted":null}"#),
+        ("create", r#"{"status":"created","size":null}"#),
+        ("cas", r#"{"status":"swapped","etag":null,"size":null}"#),
+        ("get", r#"{"status":"ok","size":1,"body":null}"#),
+        ("list", r#"{"status":"ok","truncated":null,"objects":[]}"#),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":null}"#,
+        ),
+        // Duplicate fields.
+        ("get", r#"{"status":"absent","status":"absent"}"#),
+        (
+            "create",
+            r#"{"status":"duplicate","etag":null,"etag":"0123456789abcdef0123456789abcdef"}"#,
+        ),
+        (
+            "create",
+            r#"{"status":"unknown","attempted":true,"attempted":true}"#,
+        ),
         // Extra fields on otherwise legitimate statuses.
         ("get", r#"{"status":"absent","etag":"x"}"#),
         ("get", r#"{"status":"absent","size":0}"#),
@@ -626,10 +665,30 @@ fn contradictory_or_extra_wire_fields_are_never_authoritative() {
         d("get", r#"{"status":"unknown","attempted":true}"#).unwrap(),
         CountReply::Unknown
     );
+    // `etag: null` is the one legitimate explicit null (R2 returned none).
     assert_eq!(
         d("create", r#"{"status":"duplicate","etag":null}"#).unwrap(),
         CountReply::Duplicate { etag: None }
     );
+    assert_eq!(
+        d("create", r#"{"status":"conflict","etag":null}"#).unwrap(),
+        CountReply::Conflict { etag: None }
+    );
+    assert_eq!(
+        d("create", r#"{"status":"created","etag":null,"size":1}"#).unwrap(),
+        CountReply::Created {
+            etag: None,
+            size: 1
+        }
+    );
+    assert!(matches!(
+        d("get", r#"{"status":"ok","etag":null,"size":0,"body":""}"#).unwrap(),
+        CountReply::Object {
+            etag: None,
+            size: 0,
+            ..
+        }
+    ));
     assert_eq!(
         d(
             "create",

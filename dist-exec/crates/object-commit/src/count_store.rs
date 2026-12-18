@@ -201,8 +201,39 @@ pub enum CountReply {
     },
 }
 
+/// `Some(inner)` iff the field is present on the wire, whether its value is `null` or not.
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+/// The reply as sent: presence is tracked apart from value, so an explicit `null` is never
+/// mistaken for an omitted field. Duplicate and unknown fields are errors.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawReply {
+    status: String,
+    #[serde(default, deserialize_with = "present")]
+    etag: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    size: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "present")]
+    body: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    reason: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    truncated: Option<Option<bool>>,
+    #[serde(default, deserialize_with = "present")]
+    objects: Option<Option<Vec<WireObject>>>,
+    #[serde(default, deserialize_with = "present")]
+    attempted: Option<Option<bool>>,
+}
+
+/// A validated reply: every field that is present is non-null, except `etag`, which #238 sends as
+/// `null` when R2 returned none.
 struct WireReply {
     status: String,
     etag: Option<String>,
@@ -214,22 +245,8 @@ struct WireReply {
     attempted: Option<bool>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WireObject {
-    key: String,
-    etag: Option<String>,
-    size: u64,
-    uploaded_ms: Option<u64>,
-}
-
-/// Why a wire reply could not be decoded.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("bad count-store reply: {0}")]
-pub struct DecodeError(pub String);
-
-impl WireReply {
-    /// The names of the fields (besides `status`) this reply carries.
+impl RawReply {
+    /// The names of the fields (besides `status`) that are present, null or not.
     fn present(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         for (name, set) in [
@@ -247,7 +264,49 @@ impl WireReply {
         }
         out
     }
+
+    /// Rejects an explicit `null` on any field but `etag`, then drops the presence layer.
+    fn into_wire(self) -> Result<WireReply, DecodeError> {
+        let null = |name: &str| DecodeError(format!("`{name}` is null"));
+        let strict = |name: &str, inner_is_null: bool| {
+            if inner_is_null {
+                Err(null(name))
+            } else {
+                Ok(())
+            }
+        };
+        strict("size", matches!(self.size, Some(None)))?;
+        strict("body", matches!(self.body, Some(None)))?;
+        strict("reason", matches!(self.reason, Some(None)))?;
+        strict("truncated", matches!(self.truncated, Some(None)))?;
+        strict("objects", matches!(self.objects, Some(None)))?;
+        strict("attempted", matches!(self.attempted, Some(None)))?;
+        Ok(WireReply {
+            status: self.status,
+            etag: self.etag.flatten(),
+            size: self.size.flatten(),
+            body: self.body.flatten(),
+            reason: self.reason.flatten(),
+            truncated: self.truncated.flatten(),
+            objects: self.objects.flatten(),
+            attempted: self.attempted.flatten(),
+        })
+    }
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireObject {
+    key: String,
+    etag: Option<String>,
+    size: u64,
+    uploaded_ms: Option<u64>,
+}
+
+/// Why a wire reply could not be decoded.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("bad count-store reply: {0}")]
+pub struct DecodeError(pub String);
 
 fn clip(text: &str) -> String {
     text.chars().take(64).collect()
@@ -265,8 +324,11 @@ impl CountReply {
         if bytes.len() > MAX_REPLY_BYTES {
             return Err(bad("reply over the bound"));
         }
-        let wire: WireReply =
+        let raw: RawReply =
             serde_json::from_slice(bytes).map_err(|e| DecodeError(e.to_string()))?;
+        // Presence is judged on the wire, before nulls are folded away.
+        let present = raw.present();
+        let wire = raw.into_wire()?;
         let status = wire.status.as_str();
         // (required, optional) fields for this pair.
         let shape: (&[&str], &[&str]) = match (op, status) {
@@ -285,7 +347,6 @@ impl CountReply {
             (_, "rejected") => (&["reason"], &[]),
             _ => return Err(DecodeError(format!("status `{}` for `{op}`", clip(status)))),
         };
-        let present = wire.present();
         if let Some(missing) = shape.0.iter().find(|f| !present.contains(f)) {
             return Err(DecodeError(format!("`{status}` without `{missing}`")));
         }
