@@ -114,3 +114,47 @@ Run the Chromium regression from `apps/axon-web` after building the browser WASM
 AXON_HANDOFF_BIN="$(cargo shared metadata --no-deps --format-version 1 --manifest-path ../../dist-exec/Cargo.toml | jq -r .target_directory)/debug/axon-orders-revenue" \
   npm exec -- playwright test --config=playwright.authorized-handoff.config.ts --reporter=list
 ```
+
+### Private COUNT with a WASM leaf
+
+For loopback qualification through the same ingress, add a `hosted` object to the trusted
+profile with these required fields.
+
+| Field | Owner-supplied value |
+|---|---|
+| `plan` | `one_wasm_scan_one_native_count_reducer` |
+| `planning_read_bytes` | The positive byte allowance for source capture, Delta reconstruction, and both planning passes |
+| `output_root`, `control_bucket` | The exact `OUTPUT_URI_PREFIX` and `CONTROL_BUCKET` of the scoped dist-exec deployment |
+
+Use a lowercase SHA-256 execution ID and a synthetic `table_uri` with the profile's manifest
+digest in its path. The manifest lists the numbered commits through the explicit version,
+followed by exactly one active Parquet object. The runtime verifies those exact bytes and
+resolves the active set again from Delta. The source directory may also contain newer commits.
+
+Use the front door's existing pricing, spend guard, and exchange/control store settings. Set
+`TABLES=orders=<table_uri>`, one `LEAF_ENDPOINTS` base and one distinct `NATIVE_ENDPOINTS`
+base, and the private `LEAF_SHARED_SECRET`. The adapter builds a separate empty planning
+store and makes no startup fixture reads. The ingress and the task and store endpoints are
+loopback-only for this mode. The adapter creates its own internal coordinator credential.
+
+The ingress compares the sum of the planning allowance and the leaf's 16 KiB manifest plus
+Parquet allowance with the smallest of the owner cap, any explicit caller cap and the deployed
+per-execution scan cap. This precedes source capture. An atomic create in the deployment's
+control store must acknowledge the owner/execution reservation before any table body read.
+The reservation identifies the exact profile digest and effective deadline. Replacements for
+the same owner/execution use the same control location and key, including after expiry or an
+ambiguous response. The owner must supply a stable control namespace and authorize retention
+of these reservations and the leaf slots for the full replay window. The route never deletes
+them. Source and table reads use this allocation. STOP, spend, exchange and bounded result
+readback keep their own controls.
+
+The private leaf transport accepts authenticated `POST /v3/count` from the coordinator. The
+trusted adapter must verify the reservation, bind the exact envelope bytes and private
+`x-axon-count-read-bytes` allocation to #230's `COUNT_READ_RESERVATION_V1` environment
+binding, then deliver the original bytes to the dedicated leaf. The test adapter does this
+inside the local workerd harness. A deployment needs an owner-operated binding mechanism
+before it can offer this route. Keep the binding and allocation off any caller-controlled
+route. The physical plan must contain one eligible WASM scan and one native reducer. The two
+dispatches have no resends, replacement fences, or speculative copies. Arrow delivery requires
+verified published state and the bounded single-result checks above. In this mode
+`x-axon-scan-bytes` reports the reserved upper bound, including unused allowance.
