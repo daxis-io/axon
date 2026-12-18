@@ -53,8 +53,10 @@ aggregate-state exchange partition. The wrapper passes a per-invocation binding
 pins the full V3 envelope, including the synthetic manifest in the table root,
 the Delta version, file and row groups, execution and plan identity, sink, and
 absolute deadline. The named RPC receives that binding from `CountDispatch` after it
-authenticates the coordinator and verifies the admission receipt. The private overlay's default
-HTTP fetch rejects `/v3/count` and delegates ordinary routes to the normal WASM build.
+authenticates the coordinator and verifies the admission receipt. Grant the `CountLeaf` named
+binding only to `CountDispatch`. The dedicated overlay's default fetch refuses every path,
+including authenticated calls over a default Service binding. Ordinary clients use the separate
+ordinary Worker with `build/index.js` as its entry module.
 
 Before any table GET, the Worker checks that the allocation covers the 16 KiB
 manifest allowance plus the full pinned Parquet object size. It then conditionally

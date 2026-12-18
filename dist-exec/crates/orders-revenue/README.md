@@ -166,6 +166,10 @@ absolute deadline and observes live STOP on that same control root. Only the ada
 named RPC call. The leaf verifies the bytes again against the per-invocation reservation,
 checks STOP independently and creates its single-use claim before reads.
 
+The configured output URL uses canonical percent escapes. The receipt and STOP keys use its
+once-decoded path segments. Native `object_store` preserves that string as the object key and
+escapes it for HTTP transport. Workerd uses the same string directly in the R2 binding.
+
 Both `wrangler.private-count.toml` overlays are opt-in placeholders. Hosting needs the native
 receiver and reducer, the owner-operated loopback bridge, provisioned scoped control and exchange
 transport, and an immutable authorized fixture available both to the receiver's local source

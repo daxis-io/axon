@@ -84,8 +84,9 @@ test("private COUNT dispatch verifies origin and receipt before the leaf call", 
   const deadline = Date.now() + 60_000;
   const body = JSON.stringify({ contract_version: 3, identity: { execution_id: execution },
     deadline_at_ms: deadline, task: { file: "part-a.parquet", sink: "r2://output/scope/a/" } });
-  const signature = createHmac("sha256", Buffer.from(key, "hex"))
-    .update(`axon-count-dispatch-v1\n${owner}\n${profile}\n17000\n`).update(body).digest("hex");
+  const sign = (payload) => createHmac("sha256", Buffer.from(key, "hex"))
+    .update(`axon-count-dispatch-v1\n${owner}\n${profile}\n17000\n`).update(payload).digest("hex");
+  const signature = sign(body);
   const request = (payload = body, proof = signature) => new Request("https://adapter/v3/count", {
     method: "POST", body: payload, headers: { "x-axon-count-signature-v1": proof,
       "x-axon-count-profile-sha256": profile, "x-axon-count-read-bytes": "17000" },
@@ -115,6 +116,14 @@ test("private COUNT dispatch verifies origin and receipt before the leaf call", 
     } },
   });
   assert.equal(countDefault.fetch(request()).status, 404);
+  for (const path of ["/v3/count?key=other", "/v3/%63ount", "/v3/count/"]) {
+    assert.equal((await adapter.fetch(new Request(`https://adapter${path}`, request()))).status, 404);
+  }
+  assert.equal((await adapter.fetch(new Request("https://adapter/v3/count"))).status, 404);
+  const changedAllowance = request();
+  changedAllowance.headers.set("x-axon-count-read-bytes", "17001");
+  assert.equal((await adapter.fetch(changedAllowance)).status, 401);
+  assert.equal((await adapter.fetch(request("{", sign("{")))).status, 400);
   for (const mutated of [body + " ", body.replace("part-a", "part-b"), body.replace("/a/", "/b/"),
     body.replace(execution, "e".repeat(64))]) {
     assert.equal((await adapter.fetch(request(mutated))).status, 401);
@@ -141,6 +150,33 @@ test("private COUNT dispatch verifies origin and receipt before the leaf call", 
   stopped = false;
   assert.equal(await (await adapter.fetch(request())).text(), "leaf");
   assert.deepEqual(calls, [[body, `${createHash("sha256").update(body).digest("hex")}:17000`]]);
+});
+
+test("private COUNT admission reads keys with the shared STOP golden prefix", async () => {
+  const fixture = readFileSync(new URL("../../../scan-leaf-worker/tests/stop-roots.tsv", import.meta.url), "utf8");
+  const owner = "a".repeat(64);
+  const execution = "b".repeat(64);
+  const profile = "c".repeat(64);
+  const key = "d".repeat(64);
+  const body = JSON.stringify({ contract_version: 3, identity: { execution_id: execution },
+    deadline_at_ms: Date.now() + 60_000 });
+  const signature = createHmac("sha256", Buffer.from(key, "hex"))
+    .update(`axon-count-dispatch-v1\n${owner}\n${profile}\n17000\n`).update(body).digest("hex");
+  for (const row of fixture.split(/\r?\n/).filter(line => line && !line.startsWith("#"))) {
+    const [configured, stop, canonical] = row.split("\t");
+    const keys = [];
+    const adapter = new CountDispatch(null, {
+      COUNT_OWNER_SHA256: owner, COUNT_DISPATCH_HMAC_KEY: key, OUTPUT_URI_PREFIX: canonical ?? configured,
+      CONTROL: { async get(name) { keys.push(name); return null; } }, COUNT_LEAF: {},
+    });
+    const response = await adapter.fetch(new Request("https://adapter/v3/count", {
+      method: "POST", body, headers: { "x-axon-count-signature-v1": signature,
+        "x-axon-count-profile-sha256": profile, "x-axon-count-read-bytes": "17000" },
+    }));
+    assert.equal(response.status, stop ? 403 : 503, configured);
+    const admission = stop?.replace(/_ops\/stop\.json$/, `_ops/count-admission-v1/${owner}/${execution}`);
+    assert.deepEqual(keys, admission ? [admission] : [], configured);
+  }
 });
 
 test("secrets compare exactly and never match when empty", () => {

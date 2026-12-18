@@ -15,11 +15,4 @@ export class CountLeaf extends WorkerEntrypoint {
   }
 }
 
-export default class extends Leaf {
-  fetch(request) {
-    if (new URL(request.url).pathname === "/v3/count") {
-      return Response.json({ error: "not_found" }, { status: 404 });
-    }
-    return super.fetch(request);
-  }
-}
+export default { fetch: () => Response.json({ error: "not_found" }, { status: 404 }) };
