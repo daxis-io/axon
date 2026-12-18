@@ -48,6 +48,10 @@ jobs:
       - name: Gate script suite
         working-directory: dist-exec
         run: cargo test --locked -p axon-orders-revenue --features gate-suite --test image_gate
+      # The runner is ephemeral: drop the suite's cargo build output before the image build so the
+      # Docker build keeps its disk. image-gate.sh re-checks free disk right before buildx.
+      - name: Free the suite's build output
+        run: rm -rf dist-exec/target
       - uses: docker/setup-buildx-action@v3
       - name: Build and smoke-test (linux/amd64, not published)
         env:
@@ -55,6 +59,6 @@ jobs:
         run: |
           set -euo pipefail
           dist-exec/crates/orders-revenue/scripts/image-gate.sh \
-            --commit "$PR_HEAD_SHA" \
+            --commit "$PR_HEAD_SHA" --min-free-gib 20 \
             --receipt "$RUNNER_TEMP/count-receiver-image.json"
           cat "$RUNNER_TEMP/count-receiver-image.json"

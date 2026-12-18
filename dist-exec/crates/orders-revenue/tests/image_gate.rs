@@ -45,6 +45,8 @@ case "$1 $2" in
     ctx=${@: -1}
     (cd "$ctx" && find . -type f | sort) > "$STUB_DIR/context-files"
     echo "$ctx" > "$STUB_DIR/context-dir"
+    cp "$ctx/crates/orders-revenue/Dockerfile" "$STUB_DIR/context-dockerfile"
+    cp "$ctx/marker.txt" "$STUB_DIR/context-marker"
     exit 0 ;;
   "image inspect")
     case "$4" in
@@ -78,11 +80,28 @@ struct Gate {
     dir: tempfile::TempDir,
 }
 
+#[derive(Default)]
+struct Setup<'a> {
+    /// --commit argument; `None` = the checkout's real HEAD.
+    commit: Option<&'a str>,
+    /// Edit a tracked file first.
+    dirty: bool,
+    /// Add untracked and ignored files first.
+    inject: bool,
+    /// Add a local info/attributes export-ignore and a replacement commit for HEAD.
+    adversarial: bool,
+    /// Run from a linked worktree (separate git dir and common dir).
+    linked_worktree: bool,
+    extra_env: Vec<(&'a str, &'a str)>,
+    extra_args: Vec<&'a str>,
+}
+
+const TRACKED_DOCKERFILE_MARKER: &str = "committed Dockerfile\n";
+
 /// Runs a copy of the gate inside a throwaway git checkout laid out like the real one (the
 /// receiver Dockerfile and ignore files are committed; `.cargo/config.toml` is tracked), with
-/// the caller's PATH. `commit` is the --commit argument (`None` = the checkout's real HEAD);
-/// `dirty` edits a tracked file; `inject` adds an untracked file and an ignored file first.
-fn gate(extra: &[(&str, &str)], commit: Option<&str>, dirty: bool, inject: bool) -> Gate {
+/// the caller's PATH and a stub engine.
+fn gate(setup: Setup) -> Gate {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
     let exec = repo.join("dist-exec");
@@ -90,6 +109,7 @@ fn gate(extra: &[(&str, &str)], commit: Option<&str>, dirty: bool, inject: bool)
     std::fs::create_dir_all(&scripts).unwrap();
     std::fs::create_dir_all(exec.join(".cargo")).unwrap();
     std::fs::write(exec.join(".cargo/config.toml"), "# tracked\n").unwrap();
+    std::fs::write(exec.join("marker.txt"), "committed marker\n").unwrap();
     std::fs::write(repo.join(".gitignore"), "ignored.txt\n").unwrap();
     for name in ["Dockerfile", "Dockerfile.dockerignore"] {
         std::fs::copy(
@@ -98,6 +118,14 @@ fn gate(extra: &[(&str, &str)], commit: Option<&str>, dirty: bool, inject: bool)
         )
         .unwrap();
     }
+    std::fs::write(
+        exec.join("crates/orders-revenue/Dockerfile"),
+        format!(
+            "{TRACKED_DOCKERFILE_MARKER}{}",
+            read(manifest().join("Dockerfile"))
+        ),
+    )
+    .unwrap();
     std::fs::copy(
         manifest().join("../../.dockerignore"),
         exec.join(".dockerignore"),
@@ -109,11 +137,11 @@ fn gate(extra: &[(&str, &str)], commit: Option<&str>, dirty: bool, inject: bool)
     )
     .unwrap();
     std::fs::write(repo.join("tracked.txt"), "x\n").unwrap();
-    let git = |args: &[&str]| {
+    let git_in = |cwd: &Path, args: &[&str]| {
         let out = Command::new("git")
             .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
             .args(args)
-            .current_dir(&repo)
+            .current_dir(cwd)
             .output()
             .unwrap();
         assert!(
@@ -123,14 +151,44 @@ fn gate(extra: &[(&str, &str)], commit: Option<&str>, dirty: bool, inject: bool)
         );
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
+    let git = |args: &[&str]| git_in(&repo, args);
     git(&["init", "-q"]);
     git(&["add", "."]);
     git(&["commit", "-q", "-m", "x"]);
     let head = git(&["rev-parse", "HEAD"]);
-    if dirty {
-        std::fs::write(repo.join("tracked.txt"), "changed\n").unwrap();
+    let mut checkout = repo.clone();
+    if setup.linked_worktree {
+        git(&["branch", "other"]);
+        checkout = dir.path().join("linked");
+        git(&["worktree", "add", "-q", checkout.to_str().unwrap(), "other"]);
     }
-    if inject {
+    if setup.adversarial {
+        // Local-only metadata that a naive `git archive` in this repository would honour.
+        let common = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        std::fs::create_dir_all(format!("{common}/info")).unwrap();
+        std::fs::write(
+            format!("{common}/info/attributes"),
+            "* export-ignore\nmarker.txt export-ignore\nDockerfile export-ignore\n",
+        )
+        .unwrap();
+        // A replacement for the HEAD commit whose tree carries tampered build inputs.
+        std::fs::write(exec.join("marker.txt"), "TAMPERED marker\n").unwrap();
+        std::fs::write(
+            exec.join("crates/orders-revenue/Dockerfile"),
+            "FROM scratch # TAMPERED\n",
+        )
+        .unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "tampered"]);
+        let evil = git(&["rev-parse", "HEAD"]);
+        git(&["reset", "-q", "--hard", &head]);
+        git(&["replace", "-f", &head, &evil]);
+    }
+    if setup.dirty {
+        std::fs::write(checkout.join("tracked.txt"), "changed\n").unwrap();
+    }
+    let exec = checkout.join("dist-exec");
+    if setup.inject {
         std::fs::write(exec.join("untracked.txt"), "u\n").unwrap();
         std::fs::write(exec.join("ignored.txt"), "i\n").unwrap();
         std::fs::write(
@@ -142,16 +200,17 @@ fn gate(extra: &[(&str, &str)], commit: Option<&str>, dirty: bool, inject: bool)
     let engine = dir.path().join("engine");
     std::fs::write(&engine, STUB_ENGINE).unwrap();
     std::fs::set_permissions(&engine, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let commit = commit.unwrap_or(&head);
+    let commit = setup.commit.unwrap_or(&head);
     let mut cmd = Command::new("bash");
-    cmd.arg(scripts.join("image-gate.sh"))
+    cmd.arg(exec.join("crates/orders-revenue/scripts/image-gate.sh"))
         .arg("--engine")
         .arg(&engine)
         .args(["--commit", commit, "--receipt"])
         .arg(dir.path().join("receipt.json"))
+        .args(&setup.extra_args)
         .env("STUB_DIR", dir.path())
         .env("STUB_COMMIT", commit);
-    for (k, v) in extra {
+    for (k, v) in &setup.extra_env {
         cmd.env(k, v);
     }
     let out = cmd.output().unwrap();
@@ -169,7 +228,7 @@ fn gate(extra: &[(&str, &str)], commit: Option<&str>, dirty: bool, inject: bool)
 
 #[test]
 fn the_gate_builds_amd64_locally_smoke_tests_and_never_publishes() {
-    let g = gate(&[], None, false, false);
+    let g = gate(Setup::default());
     assert_eq!(g.code, 0, "{}", g.text);
     assert!(
         g.text.contains("ok: missing staging profile") && g.text.contains("ok: proxy variable set")
@@ -199,7 +258,10 @@ fn the_gate_builds_amd64_locally_smoke_tests_and_never_publishes() {
 
 #[test]
 fn the_build_context_is_the_committed_tree_only_and_is_cleaned_up() {
-    let g = gate(&[], None, false, true);
+    let g = gate(Setup {
+        inject: true,
+        ..Default::default()
+    });
     assert_eq!(g.code, 0, "{}", g.text);
     let files = read(g.dir.path().join("context-files"));
     // Tracked files are present (including tracked dotfiles the build needs).
@@ -238,31 +300,49 @@ fn the_build_context_is_the_committed_tree_only_and_is_cleaned_up() {
 
 #[test]
 fn the_gate_fails_on_a_wrong_platform_a_receiver_that_starts_or_an_engine_failure() {
-    let g = gate(&[("STUB_PLATFORM", "linux/arm64")], None, false, false);
+    let g = gate(Setup {
+        extra_env: vec![("STUB_PLATFORM", "linux/arm64")],
+        ..Default::default()
+    });
     assert_eq!(g.code, 1, "{}", g.text);
     assert!(g.text.contains("expected linux/amd64"), "{}", g.text);
-    let g = gate(&[("STUB_ACCEPTS", "1")], None, false, false);
+    let g = gate(Setup {
+        extra_env: vec![("STUB_ACCEPTS", "1")],
+        ..Default::default()
+    });
     assert_eq!(g.code, 1, "{}", g.text);
     assert!(g.text.contains("expected a refusal"), "{}", g.text);
     // A docker failure is not a receiver diagnostic and must not satisfy the smoke checks.
-    let g = gate(&[("STUB_ENGINE_ERROR", "1")], None, false, false);
+    let g = gate(Setup {
+        extra_env: vec![("STUB_ENGINE_ERROR", "1")],
+        ..Default::default()
+    });
     assert_eq!(g.code, 1, "{}", g.text);
     assert!(g.text.contains("missing 'No such file'"), "{}", g.text);
 }
 
 #[test]
 fn the_gate_refuses_a_mislabeled_or_dirty_checkout_a_bad_sha_and_a_missing_engine() {
-    let g = gate(&[], Some("main"), false, false);
+    let g = gate(Setup {
+        commit: Some("main"),
+        ..Default::default()
+    });
     assert_eq!(g.code, 2, "{}", g.text);
     // A well-formed sha that is not the checkout's HEAD (e.g. a PR head vs a merge checkout).
-    let g = gate(&[], Some(COMMIT), false, false);
+    let g = gate(Setup {
+        commit: Some(COMMIT),
+        ..Default::default()
+    });
     assert_eq!(g.code, 2, "{}", g.text);
     assert!(
         g.text.contains("checkout HEAD") && !g.dir.path().join("calls").exists(),
         "{}",
         g.text
     );
-    let g = gate(&[], None, true, false);
+    let g = gate(Setup {
+        dirty: true,
+        ..Default::default()
+    });
     assert_eq!(g.code, 2, "{}", g.text);
     assert!(
         g.text.contains("tracked changes") && !g.dir.path().join("calls").exists(),
@@ -275,4 +355,55 @@ fn the_gate_refuses_a_mislabeled_or_dirty_checkout_a_bad_sha_and_a_missing_engin
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(3));
+}
+
+#[test]
+fn local_attributes_and_replacement_objects_cannot_change_the_build_inputs() {
+    for linked_worktree in [false, true] {
+        let g = gate(Setup {
+            adversarial: true,
+            linked_worktree,
+            ..Default::default()
+        });
+        assert_eq!(g.code, 0, "linked={linked_worktree}: {}", g.text);
+        // The build inputs are the original commit's: not export-ignored, not the replacement.
+        assert_eq!(
+            read(g.dir.path().join("context-marker")),
+            "committed marker\n"
+        );
+        let dockerfile = read(g.dir.path().join("context-dockerfile"));
+        assert!(
+            dockerfile.starts_with(TRACKED_DOCKERFILE_MARKER),
+            "{dockerfile}"
+        );
+        assert!(!dockerfile.contains("TAMPERED"));
+        let files = read(g.dir.path().join("context-files"));
+        assert!(
+            files.contains("./crates/orders-revenue/Dockerfile.dockerignore"),
+            "{files}"
+        );
+        let receipt: serde_json::Value =
+            serde_json::from_str(&read(g.dir.path().join("receipt.json"))).unwrap();
+        assert_eq!(receipt["tree"].as_str().unwrap().len(), 40);
+    }
+}
+
+#[test]
+fn the_baseline_gate_runs_from_a_linked_worktree_and_checks_free_disk_before_building() {
+    let g = gate(Setup {
+        linked_worktree: true,
+        inject: true,
+        ..Default::default()
+    });
+    assert_eq!(g.code, 0, "{}", g.text);
+    let g = gate(Setup {
+        extra_args: vec!["--min-free-gib", "999999999"],
+        ..Default::default()
+    });
+    assert_eq!(g.code, 4, "{}", g.text);
+    assert!(
+        g.text.contains("GiB free") && !g.dir.path().join("calls").exists(),
+        "{}",
+        g.text
+    );
 }

@@ -71,6 +71,7 @@ fn the_pr_workflow_builds_without_publishing_and_the_tag_workflow_is_unchanged()
         "image-gate.sh",
         "cargo test --locked -p axon-orders-revenue --features gate-suite --test image_gate",
         "toolchain: 1.95.0",
+        "--min-free-gib 20",
         "persist-credentials: false",
         "ref: ${{ github.event.pull_request.head.sha }}",
     ] {
