@@ -16,6 +16,44 @@ use axon_scan_task::v3::OutputRootV3;
 use bytes::Bytes;
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
+use object_store::path::Path;
+use object_store::ObjectStoreExt;
+
+#[tokio::test]
+async fn native_count_admission_and_stop_use_the_shared_decoded_keys() {
+    let objects = Arc::new(InMemory::new());
+    let store = ObjectStoreCommitStore::new(objects.clone());
+    let owner = "a".repeat(64);
+    let execution = "b".repeat(64);
+    for row in include_str!("../../scan-leaf-worker/tests/stop-roots.tsv").lines() {
+        let [_, expected_stop, canonical] = row.split('\t').collect::<Vec<_>>()[..] else {
+            continue;
+        };
+        let root = OutputRootV3::parse(canonical).unwrap();
+        let expected_prefix = expected_stop.strip_suffix("_ops/stop.json").unwrap();
+        let relative = format!("_ops/count-admission-v1/{owner}/{execution}");
+        for (key, expected) in [
+            (
+                axon_object_commit::stop_record_key(&root),
+                expected_stop.to_string(),
+            ),
+            (
+                format!("{}{relative}", root.object_prefix()),
+                format!("{expected_prefix}{relative}"),
+            ),
+        ] {
+            let address = Path::parse(&expected).unwrap();
+            assert_eq!(address.as_ref(), expected);
+            let payload = Bytes::copy_from_slice(canonical.as_bytes());
+            store.put_if_absent(&key, payload.clone()).await.unwrap();
+            assert_eq!(
+                objects.get(&address).await.unwrap().bytes().await.unwrap(),
+                payload
+            );
+            store.delete(&key).await.unwrap();
+        }
+    }
+}
 
 async fn suite(store: &ObjectStoreCommitStore, cas: bool) -> Vec<conformance::Outcome> {
     let clock = ManualClock::new(SystemClock.now_ms());

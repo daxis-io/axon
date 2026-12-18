@@ -92,6 +92,7 @@ struct HostedAdmission {
 impl HostedAdmission {
     fn configure(
         profile: &Profile,
+        profile_sha: &str,
         hosted: &HostedCount,
         entries: &[Entry],
         deployment: axon_front_door::deploy::Lookup<'_>,
@@ -153,8 +154,15 @@ impl HostedAdmission {
             "COORDINATOR_SECRET" => Some(internal_secret.clone()),
             _ => deployment(key),
         };
-        let cfg =
-            axon_front_door::deploy::for_count(&env, store.clone(), table_ops.clone(), leaf_bytes)?;
+        let owner = sha256_hex(b.enforcement_owner.as_bytes());
+        let cfg = axon_front_door::deploy::for_count(
+            &env,
+            store.clone(),
+            table_ops.clone(),
+            leaf_bytes,
+            owner.clone(),
+            profile_sha,
+        )?;
         if cfg.catalog.uris().count() != 1
             || cfg.catalog.uri("orders") != Some(b.table_uri.as_str())
             || cfg.run.authorized.url() != hosted.output_root
@@ -164,7 +172,6 @@ impl HostedAdmission {
             return Err("COUNT profile and deployment scope differ".into());
         }
         // Stable across bearer rotation, deadline changes and replacement coordinators.
-        let owner = sha256_hex(b.enforcement_owner.as_bytes());
         let reservation_key = format!(
             "{}_ops/count-admission-v1/{owner}/{}",
             cfg.run.authorized.object_prefix(),
@@ -769,7 +776,9 @@ pub(super) async fn serve(file: &str, sha: &str) -> Result<()> {
     let hosted = profile
         .hosted
         .as_ref()
-        .map(|h| HostedAdmission::configure(&profile, h, &manifest, &|key| std::env::var(key).ok()))
+        .map(|h| {
+            HostedAdmission::configure(&profile, sha, h, &manifest, &|key| std::env::var(key).ok())
+        })
         .transpose()?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", profile.port)).await?;
     println!("{}", listener.local_addr()?);
@@ -915,20 +924,23 @@ mod tests {
             ("LEAF_ENDPOINTS", "http://127.0.0.1:9/leaf".into()),
             ("NATIVE_ENDPOINTS", "http://127.0.0.1:9/native".into()),
             ("LEAF_SHARED_SECRET", "test-secret".into()),
+            ("COUNT_DISPATCH_HMAC_KEY", "a".repeat(64)),
             ("PRICING_CONFIG", pricing.display().to_string()),
             ("SPEND_GUARD_CONFIG", guard.display().to_string()),
         ]);
         let manifest =
             synthetic::entries(profile.manifest_json.as_bytes(), &binding.manifest_sha256)?;
+        let profile_sha = sha256_hex(&serde_json::to_vec(&profile)?);
         let hosted = HostedAdmission::configure(
             &profile,
+            &profile_sha,
             profile.hosted.as_ref().unwrap(),
             &manifest,
             &|key| config.get(key).cloned(),
         )?;
         let state = Arc::new(Ingress {
             used_marker: dir.path().join("unused"),
-            profile_sha: sha256_hex(&serde_json::to_vec(&profile)?),
+            profile_sha,
             count_ipc_bytes: encode_count(0)?.len() as u64,
             profile,
             hosted: Some(hosted),

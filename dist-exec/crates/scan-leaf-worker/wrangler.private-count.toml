@@ -1,0 +1,29 @@
+# Opt-in placeholders for the same normal WASM build used by the ordinary Worker.
+name = "axon-private-count-leaf"
+main = "private-count.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+preview_urls = false
+
+[build]
+command = "worker-build --profile release-worker --no-opt -- --locked"
+
+[vars]
+TABLE_URI_PREFIX = "r2://axon-dist-bench-fixtures/<COUNT_TABLE_ROOT>/"
+OUTPUT_URI_PREFIX = "r2://axon-dist-bench-exchange/<COUNT_ROOT>/"
+MAX_CONCURRENT_SCANS = "1"
+MAX_BUFFERED_BYTES = "16777216"
+MAX_SCAN_LEASE_MS = "120000"
+
+[[r2_buckets]]
+binding = "TABLES"
+bucket_name = "axon-dist-bench-fixtures"
+
+[[r2_buckets]]
+binding = "OUTPUT"
+bucket_name = "axon-dist-bench-exchange"
+
+[[services]]
+binding = "STOP_STATUS"
+service = "axon-front-door"
+entrypoint = "StopStatus"
