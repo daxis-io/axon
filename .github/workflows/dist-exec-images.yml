@@ -4,7 +4,7 @@ name: dist-exec images
 # Trigger: push a tag `dist-images/<anything>` on the commit to build. No Cloudflare credential
 # is used or referenced here: copying an image to Cloudflare's registry is a separate, local,
 # guarded step (dist-exec/crates/front-door/scripts/publish-images-to-cloudflare.sh).
-# dist-exec/crates/front-door/tests/images_workflow.rs lints this file.
+# dist-exec/crates/front-door/tests/images.rs checks this workflow.
 on:
   push:
     tags:
@@ -73,8 +73,19 @@ jobs:
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
           platform=$(docker buildx imagetools inspect "$IMAGE@$digest" --format '{{json .Image.Platform}}')
           echo "platform: $platform"
-          echo "$platform" | grep -q '"architecture":"amd64"'
-          echo "$platform" | grep -q '"os":"linux"'
+          python3 - "$platform" <<'PY'
+          import json
+          import sys
+
+          try:
+              platform = json.loads(sys.argv[1])
+          except json.JSONDecodeError as error:
+              raise SystemExit(f"Invalid image platform JSON: {error}")
+          if not isinstance(platform, dict) or (
+              platform.get("os"), platform.get("architecture")
+          ) != ("linux", "amd64"):
+              raise SystemExit("Expected image platform linux/amd64")
+          PY
           mkdir -p "$RUNNER_TEMP/digests"
           printf '{"image":"%s","tag":"%s","digest":"%s","commit":"%s","platform":"linux/amd64"}\n' \
             "$IMAGE" "$GITHUB_SHA" "$digest" "$GITHUB_SHA" > "$RUNNER_TEMP/digests/${{ matrix.image }}.json"
