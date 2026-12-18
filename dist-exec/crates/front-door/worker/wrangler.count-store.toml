@@ -1,0 +1,35 @@
+# SCOPED COUNT STORE - PLACEHOLDERS ONLY. NOT DEPLOYED IN THIS PR. OFF BY DEFAULT.
+#
+# A private Worker with two named RPC entrypoints (CountCoordinatorStore, CountExecutorStore),
+# reached only through Service bindings from the trusted COUNT control/exchange caller. No route,
+# no zone, no workers.dev, no preview URL, and its fetch handler answers 404. It binds CONTROL and
+# OUTPUT only: never TABLES (the fixture is an immutable pre-staged owner object), and it holds no
+# credentials or secrets. See src/count-store.js for the exact key space, roles and STOP behavior.
+#
+# Until COUNT_STORE_ENABLED = "1" and the root and execution id are real, every call is answered
+# `rejected` / `count_store_disabled` before any R2 access. The root and execution id are pinned
+# here at deploy time; a request can never choose a bucket, a root, an execution or a role.
+name = "axon-count-store"
+main = "src/count-store-entry.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+preview_urls = false
+
+[vars]
+COUNT_STORE_ENABLED = "<SET_TO_1_IN_STAGING>"
+# The authorized root inside both buckets (trailing slash), e.g. OUTPUT_URI_PREFIX's path.
+COUNT_STORE_ROOT = "<AUTHORIZED_ROOT>/"
+COUNT_STORE_EXECUTION_ID = "<EXECUTION_ID>"
+# sha256 hex of the enforcement owner (the receiver's _ops/count-admission-v1/<this>/<execution>).
+COUNT_STORE_OWNER_SHA256 = "<OWNER_SHA256>"
+
+# The caller binds each role separately, e.g.
+#   [[services]] binding = "COUNT_STORE" service = "axon-count-store" entrypoint = "CountCoordinatorStore"
+# and gives executors only CountExecutorStore.
+[[r2_buckets]]
+binding = "CONTROL"
+bucket_name = "axon-dist-bench-control"
+
+[[r2_buckets]]
+binding = "OUTPUT"
+bucket_name = "axon-dist-bench-exchange"
