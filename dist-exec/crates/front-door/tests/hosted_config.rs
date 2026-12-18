@@ -181,6 +181,66 @@ fn hosted_scan_can_call_only_the_named_stop_service_with_a_matching_root() {
     );
 }
 
+#[test]
+fn private_configs_have_no_public_ingress_and_reach_each_other_only_by_service_binding() {
+    let [door, leaf] = [
+        "front-door/worker/wrangler.private.toml",
+        "scan-leaf-worker/wrangler.private.toml",
+    ]
+    .map(|path| {
+        let text = read(&crates().join(path));
+        assert!(
+            text.starts_with("# HOSTED SHAPE - PLACEHOLDERS ONLY. NOT DEPLOYED IN THIS PR."),
+            "{path}: banner"
+        );
+        toml::from_str::<toml::Table>(&text).unwrap_or_else(|e| panic!("{path}: {e}"))
+    });
+    for (name, config) in [("door", &door), ("leaf", &leaf)] {
+        for forbidden in [
+            "account_id",
+            "route",
+            "routes",
+            "zone_id",
+            "zone_name",
+            "custom_domain",
+        ] {
+            assert!(!config.contains_key(forbidden), "{name}: {forbidden}");
+        }
+        assert_eq!(config["workers_dev"].as_bool(), Some(false), "{name}");
+        assert_eq!(config["preview_urls"].as_bool(), Some(false), "{name}");
+        let mut values = Vec::new();
+        strings(&toml::Value::Table(config.clone()), String::new(), &mut values);
+        for (at, value) in &values {
+            assert!(looks_real(value).is_none(), "{name}{at} = {value:?}");
+        }
+    }
+    assert_eq!(door["main"].as_str(), Some("src/index.private.js"));
+    let door_vars = door["vars"].as_table().unwrap();
+    // The private entry pins both endpoints itself: no deployment var can select a target.
+    assert!(!door_vars.contains_key("LEAF_ENDPOINTS"));
+    assert!(!door_vars.contains_key("NATIVE_ENDPOINTS"));
+    let door_services = door["services"].as_array().unwrap();
+    assert_eq!(door_services.len(), 1);
+    assert_eq!(door_services[0]["binding"].as_str(), Some("LEAF"));
+    assert_eq!(door_services[0]["service"], leaf["name"]);
+    assert!(door_services[0].get("entrypoint").is_none());
+    let leaf_services = leaf["services"].as_array().unwrap();
+    assert_eq!(leaf_services.len(), 1);
+    assert_eq!(leaf_services[0]["binding"].as_str(), Some("STOP_STATUS"));
+    assert_eq!(leaf_services[0]["service"], door["name"]);
+    assert_eq!(leaf_services[0]["entrypoint"].as_str(), Some("StopStatus"));
+    assert_eq!(
+        leaf["vars"]["OUTPUT_URI_PREFIX"],
+        door["vars"]["OUTPUT_URI_PREFIX"]
+    );
+    // The scan Worker still has no control-bucket binding.
+    assert!(leaf["r2_buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|b| b["bucket_name"].as_str() != Some("axon-dist-bench-control")));
+}
+
 /// The hosted phase's buckets (agreed names, not account-specific): fixtures (read-only for
 /// executors), exchange (data and results), control (records and STOP, apart from data).
 const BUCKETS: [&str; 3] = [

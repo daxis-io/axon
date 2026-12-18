@@ -1,0 +1,11 @@
+# Operator bridge (loopback only; see ../../PRIVATE.md). Run: wrangler dev --ip 127.0.0.1
+name = "axon-private-bridge"
+main = "bridge.js"
+compatibility_date = "2026-11-01"
+workers_dev = false
+preview_urls = false
+
+[[services]]
+binding = "DOOR"
+service = "axon-front-door-private"
+remote = true
