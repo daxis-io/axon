@@ -80,15 +80,28 @@ STOP stays set from before quiescence until after the new code is verified.
    metrics), no admitted task in the leaf or native executors, and the coordinator and native
    Container instance lists showing no running instance (stop an instance through the Containers
    API if the idle timeout has not; this code never does).
-3. Deploy the new version (activation) or the previous one (rollback). Record `wrangler deployments
-   status` showing that version at 100%.
-4. Verify adoption of the intended coordinator Durable Object code. No endpoint in this front door
-   reports a Durable Object's loaded code version, and none is added: record the Cloudflare
-   documentation (with its date) that a deployment replaces Durable Object code, and the deployment
-   record from step 3. Where that cannot be cited, do not rely on it: repeat step 2 after a further
-   quiescent interval (no instance ever started) before continuing.
-5. Verify again that the old coordinator and native instance lists are still empty (no instance
-   started during or after the deploy), then clear STOP.
+3. Upload and pin the exact Version ID. If the version does not exist yet, upload it with
+   `wrangler versions upload` (with the private config copy; record the printed Version ID). For a
+   rollback, use the recorded Version ID of the previously pinned version. Nothing is deployed by
+   the upload.
+4. Deploy that Version ID with immediate Durable Object code adoption, while STOP remains set and
+   only after step 2:
+   `wrangler versions deploy <VERSION_ID>@100% --durable-objects-code-update-mode immediate`
+   (activation and rollback alike). `immediate` makes an active Durable Object reset and adopt the
+   new code without waiting to hibernate; the default is `deferred` with a delay (300 s default), so
+   never rely on it here. A gradual (partial) percentage is not allowed for this cutover. Record the
+   command, the 100% Version ID and the immediate strategy from `wrangler deployments status`.
+   The flag spelling and values (`immediate`, or `deferred <duration>`) were checked against the
+   installed Wrangler 4.169.1 help (`wrangler versions deploy --help`) and the docs: Durable Object
+   code updates
+   (https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)
+   and the Wrangler `versions` commands
+   (https://developers.cloudflare.com/workers/wrangler/commands/workers/). No Wrangler minimum
+   is stated for the flag itself; use the Wrangler version your help output confirms lists it.
+5. Verify again that the coordinator and native Container instance lists are still empty (no
+   instance started during or after the deploy). Clear STOP only if every piece of evidence above
+   holds: quiescence readback, the recorded Version ID at 100% with the immediate strategy, and the
+   empty lists.
 6. The next authenticated call cold-starts the coordinator under the new code. A stale refusal at
    any point means an old process is alive: set STOP again and return to step 2.
 
