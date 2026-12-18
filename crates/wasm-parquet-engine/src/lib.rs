@@ -3903,6 +3903,7 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
         snapshot.pages_touched = page_selection.pages_touched;
     }
     let target_for_stream = target.clone();
+    let preserve_parquet_names = expected_schema.is_some();
     let required_columns = required_columns.to_vec();
     let partition_column_types = partition_column_types.clone();
     let mut builder = builder
@@ -3975,6 +3976,7 @@ pub async fn stream_scan_target_batches_with_conjunctive_row_group_pruning(
                 &target_for_stream,
                 &partition_column_types,
                 &required_columns,
+                preserve_parquet_names,
             )
         })
         .boxed();
@@ -4854,6 +4856,7 @@ fn merge_partition_columns_into_batch(
     target: &ScanTarget,
     partition_column_types: &BTreeMap<String, PartitionColumnType>,
     required_columns: &[String],
+    preserve_parquet_names: bool,
 ) -> Result<RecordBatch, QueryError> {
     let required_columns = required_columns
         .iter()
@@ -4864,11 +4867,16 @@ fn merge_partition_columns_into_batch(
         .fields()
         .iter()
         .map(|field| {
-            Arc::new(ArrowField::new(
-                normalize_name(field.name()),
-                field.data_type().clone(),
-                field.is_nullable(),
-            ))
+            if preserve_parquet_names {
+                // DataFusion resolves these names before attaching the registered output schema.
+                Arc::clone(field)
+            } else {
+                Arc::new(ArrowField::new(
+                    normalize_name(field.name()),
+                    field.data_type().clone(),
+                    field.is_nullable(),
+                ))
+            }
         })
         .collect::<Vec<_>>();
     let mut columns = batch.columns().to_vec();
@@ -5917,6 +5925,29 @@ fn parquet_column_index_for_name(metadata: &ParquetMetaData, column_name: &str) 
         .position(|column| normalize_name(&column.path().string()) == normalized_column)
 }
 
+/// Resolves a projected field by exact name, falling back to a unique ASCII case-insensitive match.
+pub fn resolve_projected_field<'a>(
+    name: &str,
+    fields: impl Iterator<Item = (usize, &'a str)>,
+) -> Result<Option<usize>, QueryError> {
+    let mut case_match = None;
+    let mut ambiguous = false;
+    for (index, field) in fields {
+        if field == name {
+            return Ok(Some(index));
+        }
+        if field.eq_ignore_ascii_case(name) && case_match.replace(index).is_some() {
+            ambiguous = true;
+        }
+    }
+    if ambiguous {
+        return Err(execution_runtime_error(format!(
+            "AxonParquetScanExec decoded batch has multiple columns matching projected schema column '{name}' after name normalization"
+        )));
+    }
+    Ok(case_match)
+}
+
 fn decimal_scan_schema(
     inferred: &ArrowSchema,
     expected: &ArrowSchema,
@@ -5925,6 +5956,7 @@ fn decimal_scan_schema(
     projection: &ProjectionMask,
     path: &str,
 ) -> Result<Option<Arc<ArrowSchema>>, QueryError> {
+    let mut projected_decimal = false;
     for (index, column) in parquet_schema.columns().iter().enumerate() {
         if column.converted_type() != RawParquetConvertedType::DECIMAL
             && !matches!(
@@ -5944,39 +5976,62 @@ fn decimal_scan_schema(
                 runtime_target(),
             ));
         }
-        if !projection.leaf_included(index) {
-            continue;
-        }
-        let name = column.path().string();
-        for required in required_columns {
-            // Match the scan's exact-name preference before considering a case-only match.
-            if required != &name
-                && (!required.eq_ignore_ascii_case(&name) || inferred.index_of(required).is_ok())
-            {
-                continue;
-            }
-            if let Ok(field) = expected.field_with_name(required) {
-                if !field.data_type().is_decimal() {
-                    return Err(execution_runtime_error(format!(
-                        "Parquet file '{path}' field '{name}' declares DECIMAL({},{}) but the scan expects {}",
-                        column.type_precision(),
-                        column.type_scale(),
-                        field.data_type(),
-                    )));
-                }
-            }
-        }
+        projected_decimal |= projection.leaf_included(index);
     }
+    if !projected_decimal
+        && !expected
+            .fields()
+            .iter()
+            .any(|field| field.data_type().is_decimal())
+    {
+        return Ok(None);
+    }
+    let projected_roots = (0..parquet_schema.num_columns())
+        .filter(|&leaf| projection.leaf_included(leaf))
+        .map(|leaf| parquet_schema.get_column_root_idx(leaf))
+        .collect::<BTreeSet<_>>();
     let mut fields = None;
-    for expected in expected.fields() {
-        let data_type = expected.data_type();
-        let ArrowDataType::Decimal128(precision, scale) = data_type else {
+    for required in required_columns {
+        let Ok(expected) = expected.field_with_name(required) else {
             continue;
         };
-        let Ok(index) = inferred.index_of(expected.name()) else {
+        let data_type = expected.data_type();
+        let projected_fields = projected_roots
+            .iter()
+            .map(|&index| (index, inferred.field(index).name().as_str()));
+        let Some(index) = resolve_projected_field(required, projected_fields)? else {
             continue;
         };
         let field = &inferred.fields()[index];
+        let mut columns = parquet_schema
+            .columns()
+            .iter()
+            .enumerate()
+            .filter(|(leaf, column)| {
+                projection.leaf_included(*leaf)
+                    && parquet_schema.get_column_root_idx(*leaf) == index
+                    && matches!(column.path().parts(), [name] if name == field.name())
+            })
+            .map(|(_, column)| column);
+        let column = columns.next();
+        let ArrowDataType::Decimal128(precision, scale) = data_type else {
+            if let Some(column) = column.filter(|column| {
+                !data_type.is_decimal()
+                    && (column.converted_type() == RawParquetConvertedType::DECIMAL
+                        || matches!(
+                            column.logical_type_ref(),
+                            Some(RawParquetLogicalType::Decimal { .. })
+                        ))
+            }) {
+                return Err(execution_runtime_error(format!(
+                    "Parquet file '{path}' field '{}' declares DECIMAL({},{}) but the scan expects {data_type}",
+                    field.name(),
+                    column.type_precision(),
+                    column.type_scale(),
+                )));
+            }
+            continue;
+        };
         // On a degraded identity read, the scan footer may differ from the bootstrap footer.
         let mismatch = || {
             execution_runtime_error(format!(
@@ -5984,11 +6039,7 @@ fn decimal_scan_schema(
                 field.name()
             ))
         };
-        let mut columns = parquet_schema
-            .columns()
-            .iter()
-            .filter(|column| matches!(column.path().parts(), [name] if name == field.name()));
-        let Some(column) = columns.next() else {
+        let Some(column) = column else {
             return Err(mismatch());
         };
         if columns.next().is_some()
@@ -6424,24 +6475,29 @@ mod tests {
                 true,
             )])
         };
-        for (name, precision, scale) in [("Amount", 8, 2), ("Amount", 9, 3), ("id", 9, 2)] {
+        for (name, precision, scale) in [
+            ("Amount", 8, 2),
+            ("amount", 8, 2),
+            ("amount", 9, 3),
+            ("id", 9, 2),
+        ] {
             let error = decimal_scan_schema(
                 &inferred,
                 &expected(name, precision, scale),
                 &parquet,
-                &[],
+                &[name.to_string()],
                 &ProjectionMask::all(),
                 "part.parquet",
             )
             .unwrap_err();
             assert_eq!(error.code, QueryErrorCode::ExecutionFailed);
-            assert!(error.message.contains(&format!("field '{name}'")));
+            assert!(error.message.contains("does not match expected DECIMAL"));
         }
         assert!(decimal_scan_schema(
             &inferred,
             &expected("missing", 9, 2),
             &parquet,
-            &[],
+            &["missing".to_string()],
             &ProjectionMask::all(),
             "part.parquet"
         )
@@ -6449,9 +6505,9 @@ mod tests {
         .is_none());
         let result = decimal_scan_schema(
             &inferred,
-            &expected("Amount", 9, 2),
+            &expected("amount", 9, 2),
             &parquet,
-            &[],
+            &["amount".to_string()],
             &ProjectionMask::all(),
             "part.parquet",
         )
@@ -6461,6 +6517,7 @@ mod tests {
             result.field(0).data_type(),
             &ArrowDataType::Decimal128(9, 2)
         );
+        assert_eq!(result.field(0).name(), "Amount");
         assert!(result.field(0).is_nullable());
         assert_eq!(result.field(1), inferred.field(1));
 
@@ -6479,6 +6536,50 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.code, QueryErrorCode::UnsupportedFeature);
         assert!(error.message.contains("BYTE_ARRAY DECIMAL"));
+    }
+
+    #[test]
+    fn decimal_scan_resolves_only_projected_leaves_and_prefers_exact_names() {
+        use super::{decimal_scan_schema, ArrowDataType, ArrowField, ArrowSchema, ProjectionMask};
+        use parquet::{
+            arrow::parquet_to_arrow_schema,
+            schema::{parser::parse_message_type, types::SchemaDescriptor},
+        };
+
+        let parquet = SchemaDescriptor::new(Arc::new(
+            parse_message_type(
+                "message schema {
+                    OPTIONAL INT64 Amount (DECIMAL(10,2));
+                    OPTIONAL INT64 amount (DECIMAL(9,2));
+                    OPTIONAL INT64 AMOUNT (DECIMAL(10,2));
+                }",
+            )
+            .unwrap(),
+        ));
+        let inferred = parquet_to_arrow_schema(&parquet, None).unwrap();
+        let expected = ArrowSchema::new(vec![ArrowField::new(
+            "amount",
+            ArrowDataType::Decimal128(9, 2),
+            true,
+        )]);
+        let required = ["amount".to_string()];
+        let scan = |projection| {
+            decimal_scan_schema(
+                &inferred,
+                &expected,
+                &parquet,
+                &required,
+                &projection,
+                "part.parquet",
+            )
+        };
+        assert!(scan(ProjectionMask::all()).unwrap().is_none());
+        let error = scan(ProjectionMask::leaves(&parquet, [0])).unwrap_err();
+        assert!(error.message.contains("field 'Amount'"));
+        assert!(error.message.contains("expected DECIMAL(9,2)"));
+        let error = scan(ProjectionMask::leaves(&parquet, [0, 2])).unwrap_err();
+        assert!(error.message.contains("multiple columns matching"));
+        assert!(scan(ProjectionMask::none(3)).unwrap().is_none());
     }
 
     use super::{

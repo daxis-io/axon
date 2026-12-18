@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use arrow_array::{
-    cast::AsArray, Array, BinaryArray, BooleanArray, Date32Array, Float32Array, Float64Array,
-    Int32Array, RecordBatch, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    cast::AsArray, Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array,
+    Float64Array, Int32Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
@@ -160,6 +161,82 @@ fn delta_descriptor_scan_aligns_normalized_parquet_names_to_projected_schema() {
         );
         assert_eq!(int64_column_values(&batches, 0), vec![2, 3]);
         assert_eq!(int64_column_values(&batches, 1), vec![12, 25]);
+    });
+}
+
+#[test]
+fn decimal_scan_uses_the_same_case_resolution_for_admission_and_output() {
+    let _guard = PARQUET_SCAN_TEST_LOCK.lock().unwrap();
+    test_runtime().block_on(async {
+        for (columns, values, expected) in [
+            (
+                "REQUIRED INT64 Amount (DECIMAL(10,2));",
+                &[123_i64][..],
+                None,
+            ),
+            (
+                "REQUIRED INT64 Amount (DECIMAL(9,2));",
+                &[123_i64][..],
+                Some(123),
+            ),
+            (
+                "REQUIRED INT64 Amount (DECIMAL(10,2)); REQUIRED INT64 amount (DECIMAL(9,2));",
+                &[123_i64, -456][..],
+                Some(-456),
+            ),
+        ] {
+            let parquet = parse_message_type(&format!("message schema {{ {columns} }}")).unwrap();
+            let mut bytes = Vec::new();
+            let mut writer = SerializedFileWriter::new(
+                &mut bytes,
+                Arc::new(parquet),
+                Arc::new(WriterProperties::default()),
+            )
+            .unwrap();
+            let mut row_group = writer.next_row_group().unwrap();
+            for &value in values {
+                let mut column = row_group.next_column().unwrap().unwrap();
+                column
+                    .typed::<Int64Type>()
+                    .write_batch(&[value], None, None)
+                    .unwrap();
+                column.close().unwrap();
+            }
+            row_group.close().unwrap();
+            writer.close().unwrap();
+            let size = bytes.len() as u64;
+            let server = RequestCapturingServer::new(bytes);
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "amount",
+                DataType::Decimal128(9, 2),
+                false,
+            )]));
+            let mut engine = WasmDataFusionEngine::new();
+            engine
+                .open_delta_table(delta_descriptor("events", schema, server.url(), size))
+                .await
+                .unwrap();
+            let result = engine
+                .sql_to_record_batches("SELECT amount FROM events")
+                .await;
+            if let Some(expected) = expected {
+                let (schema, batches) = result.unwrap();
+                assert_eq!(schema.field(0).name(), "amount");
+                assert_eq!(schema.field(0).data_type(), &DataType::Decimal128(9, 2));
+                let values = batches[0]
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Decimal128Array>()
+                    .unwrap();
+                assert_eq!(values.values().as_ref(), &[expected]);
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.code, QueryErrorCode::ExecutionFailed);
+                assert!(error.message.contains(
+                    "field 'Amount' has a declaration that does not match expected DECIMAL(9,2)"
+                ));
+            }
+        }
     });
 }
 

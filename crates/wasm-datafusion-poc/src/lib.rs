@@ -68,7 +68,7 @@ use query_contract::{
 use wasm_bindgen::prelude::*;
 use wasm_http_object_store::HttpRangeReader;
 use wasm_parquet_engine::{
-    merge_page_index_decision_summaries, merge_parquet_range_read_metrics,
+    merge_page_index_decision_summaries, merge_parquet_range_read_metrics, resolve_projected_field,
     stream_scan_target_batches_with_conjunctive_row_group_pruning, AdaptivePageIndexState,
     ObjectSource, ParquetIntegerComparison, ParquetMetadataCache, ParquetPageIndexPolicy,
     ParquetRangeCache, ParquetRangeQueryContext, ParquetRangeReadMetrics,
@@ -2006,34 +2006,18 @@ fn decoded_batch_index_for_projected_field(
     batch_schema: &SchemaRef,
     projected_field_name: &str,
 ) -> DataFusionResult<usize> {
-    if let Ok(index) = batch_schema.index_of(projected_field_name) {
-        return Ok(index);
-    }
-
-    let normalized_projected_name = normalize_column_name(projected_field_name);
-    let mut matches = batch_schema
+    let fields = batch_schema
         .fields()
         .iter()
         .enumerate()
-        .filter(|(_index, field)| normalize_column_name(field.name()) == normalized_projected_name)
-        .map(|(index, _field)| index);
-
-    let Some(index) = matches.next() else {
-        return Err(DataFusionError::Execution(format!(
-            "AxonParquetScanExec could not align decoded batch to projected schema column '{projected_field_name}'"
-        )));
-    };
-    if matches.next().is_some() {
-        return Err(DataFusionError::Execution(format!(
-            "AxonParquetScanExec decoded batch has multiple columns matching projected schema column '{projected_field_name}' after name normalization"
-        )));
-    }
-
-    Ok(index)
-}
-
-fn normalize_column_name(name: &str) -> String {
-    name.to_ascii_lowercase()
+        .map(|(index, field)| (index, field.name().as_str()));
+    resolve_projected_field(projected_field_name, fields)
+        .map_err(|error| DataFusionError::Execution(error.message))?
+        .ok_or_else(|| {
+            DataFusionError::Execution(format!(
+                "AxonParquetScanExec could not align decoded batch to projected schema column '{projected_field_name}'"
+            ))
+        })
 }
 
 fn map_parquet_query_error(error: QueryError) -> DataFusionError {
