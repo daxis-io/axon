@@ -665,6 +665,78 @@ mod tests {
         });
     }
 
+    /// Rows of `batches` as sorted display strings, so result sets compare regardless of order.
+    fn sorted_rows(batches: &[arrow_array::RecordBatch]) -> Vec<Vec<String>> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    (0..batch.num_columns())
+                        .map(|column| {
+                            datafusion::common::ScalarValue::try_from_array(
+                                batch.column(column).as_ref(),
+                                row,
+                            )
+                            .expect("column should yield a scalar")
+                            .to_string()
+                        })
+                        .collect(),
+                );
+            }
+        }
+        rows.sort();
+        rows
+    }
+
+    /// Rows of `sql` planned by DataFusion without this crate's rewrite.
+    async fn original_rows(sql: &str) -> Vec<Vec<String>> {
+        let ctx = SessionContext::new();
+        let frame = ctx
+            .sql(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let batches = frame
+            .collect()
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        sorted_rows(&batches)
+    }
+
+    /// Rows of `sql` planned through `plan_sql`, the path the engine uses.
+    async fn planned_rows(sql: &str) -> Vec<Vec<String>> {
+        let ctx = SessionContext::new();
+        let frame = plan_sql(&ctx, sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let batches = frame
+            .collect()
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        sorted_rows(&batches)
+    }
+
+    #[test]
+    fn grouped_and_ordered_casts_keep_their_original_results() {
+        block_on(async {
+            let grouped = "SELECT x + CAST(7.0 AS DECIMAL(10,2)), COUNT(*) FROM (VALUES (1), (2)) AS t(x) GROUP BY x + CAST(7.0 AS DECIMAL(10,2))";
+            let planned = planned_rows(grouped).await;
+            assert_eq!(planned.len(), 2, "two groups: {planned:?}");
+            assert_eq!(planned, original_rows(grouped).await, "{grouped}");
+
+            for sql in [
+                // ORDER BY and DISTINCT tie the projection to other expressions.
+                "SELECT CAST(7.0 AS DECIMAL(10,2)) AS a FROM (VALUES (1), (2)) AS t(x) ORDER BY CAST(7.0 AS DECIMAL(10,2))",
+                "SELECT DISTINCT CAST(7.0 AS DECIMAL(10,2)) AS a FROM (VALUES (1), (2)) AS t(x)",
+                // A set operation is not a single projection, so its literals keep the original path.
+                "SELECT CAST(7.0 AS DECIMAL(10,2)) AS a FROM (VALUES (1)) AS t(x) UNION ALL SELECT CAST('7.0' AS DECIMAL(10,2)) AS a FROM (VALUES (1)) AS u(y)",
+                // A wide cast in a grouped block keeps the original path, a documented fallback.
+                "SELECT CAST(-12345678901234567890.12 AS DECIMAL(24,2)) AS v, COUNT(*) FROM (VALUES (1)) AS t(x) GROUP BY x",
+            ] {
+                assert_eq!(planned_rows(sql).await, original_rows(sql).await, "{sql}");
+            }
+        });
+    }
+
     #[test]
     fn reported_literal_also_plans_for_arrow_ipc_output() {
         block_on(async {
