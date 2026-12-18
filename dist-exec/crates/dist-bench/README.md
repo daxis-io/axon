@@ -256,6 +256,79 @@ the exact SQL SHA-256, and the three Int64 columns in the multiset digest. The
 receipt records the expected mode in `benchmark_expected.mode`. The default
 `benchmark_mode` is `matrix`, which continues to require all ten workloads.
 
+### Same-boot R2 credential handoff
+
+`r2_bootstrap_seconds` defaults to `0`, which uses `r2_env_file`. Set it to a
+JSON integer from 1 through 300 to let a separately reviewed provisioner hand
+off a bucket-scoped read-only credential during the guarded boot. The confirmed
+shutdown time must leave the full handoff window and at least five minutes of
+margin when the runbook submits the command. The same SSM command bounds the
+wait and subsequent benchmark within the remaining pre-shutdown budget.
+
+After confirming the guest timer and the off-instance stop switch, the runbook
+prints the boot ID read from the timer's authenticated SSM invocation, a fresh
+nonce, the wait deadline, and the guest path. The fixed `r2-bootstrap.py` loader
+checks that boot ID, creates the nonce directory under a verified tmpfs `/run`
+with mode `0700`, and waits for one atomic rename to
+`/run/axon-r2-<nonce>/credentials.json`. The provisioner must write a regular
+`root:root` file with mode `0600`, installed from a private staging file on the
+same mount. Its JSON fields are `instance_id`, `boot_id`, `nonce`, the integer
+`expires_unix`, and an `env` object with `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3`, and optional
+`AWS_SESSION_TOKEN`. The endpoint must be the HTTPS Cloudflare R2 account
+endpoint. The loader validates the binding and expiry, removes the file and
+directory, and passes the credential only in the existing benchmark process's
+environment. The receipt records public handoff IDs and readiness without
+credentials. A timeout or invalid handoff follows the same stop and failure
+receipt path.
+
+For a separately authorized run, use the operator companion in `scripts/aws-vm` as
+soon as the launcher prints its guarded handoff. Set the same `AWS_ACCOUNT_ID`
+and `AXON_BASELINE_INSTANCE_IDS` as the launcher. Use the exact full instance
+ID from the launch command and the boot ID, nonce and deadline from that session.
+
+```sh
+python3 -B scripts/aws-vm/r2-provision.py \
+  --instance-id "$instance" --boot-id "$boot" --nonce "$nonce" --until-unix "$until" \
+  --inputs-bucket "$approved_bucket" --inputs-prefix "$approved_prefix" \
+  --expected-r2-endpoint "$expected_r2_endpoint"
+```
+
+At the hidden prompt, supply one JSON object with `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3`, and optional
+`AWS_SESSION_TOKEN`. An existing secure source can pipe the same JSON directly
+to stdin. Use an already issued bucket-scoped read-only credential that remains
+valid throughout the benchmark. The handoff deadline only limits delivery.
+Supply the independently known R2 endpoint and the existing private,
+block-public-access inputs bucket and approved prefix (ending in `/`) from the
+metadata review. The inputs bucket must belong to `AWS_ACCOUNT_ID`.
+
+The companion targets the allowlisted instance in `us-east-2`. It checks the
+same-boot loader directory and obtains a fresh RSA recipient from the exact
+successful SSM invocation. OpenSSL CMS AuthEnvelopedData uses AES-256-GCM with
+RSA-OAEP/SHA-256. S3 carries the ciphertext under a create-only run-specific key.
+The second exact-instance SSM operation pins the ciphertext SHA-256 and checks
+the decrypted binding and expiry. It stages the loader file on private tmpfs
+and uses Linux `renameat2(RENAME_NOREPLACE)` to publish it as a one-link file.
+Publication fails if that operation is unavailable or the destination already
+exists. A guest timer expires the private staging directory even if the
+operator loses contact.
+
+Live qualification is pending for the selected guest's root SSM execution,
+Python, OpenSSL 3, AWS CLI and instance-profile S3 access, systemd timer, and
+tmpfs publication. The operator needs Python 3.9+, OpenSSL 3 and a current
+AWS CLI. Verify cleanup authority on the approved prefix before the first
+live run. S3 requires existing
+`s3:GetObject` and `s3:DeleteObject` for ETag-matched deletion, or
+`s3:DeleteObjectVersion` for an acknowledged version ID. If the current
+authority cannot perform the applicable cleanup, that live gate is blocked.
+After an ambiguous upload, the companion performs bounded reads of the exact
+attempt key. It requires matching attempt metadata and ciphertext SHA-256
+before deleting by the ETag or version from that same read. An absent read
+cannot rule out a late upload. The companion reports unresolved uploads and
+unconfirmed deletes with the exact key for follow-up. The launcher receipt
+independently confirms loader readiness and benchmark outcome.
+
 ### Remaining gates
 
 The tiny loopback/native run is a correctness and measurement-wiring check, not hosted

@@ -24,6 +24,9 @@ jobs:
         working-directory: dist-exec
     steps:
       - uses: actions/checkout@v4
+      - name: Test offline AWS R2 handoff
+        run: python3 -B -m unittest test_r2_provision.py test_r2_bootstrap.py
+        working-directory: dist-exec/crates/dist-bench/scripts/aws-vm
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.95.0

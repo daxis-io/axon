@@ -16,6 +16,7 @@ const ACCOUNT = "123456789012";
 const FIXTURE_SHA = "a".repeat(64);
 const REVISION = "b".repeat(40);
 const BINARY_SHA = "e".repeat(64);
+const BOOT_ID = "00000000-0000-0000-0000-000000000001";
 const ATTEMPTS_HASH = "c".repeat(64);
 const BUCKET = "axon-dist-bench-fixtures";
 const PINS = { fact: 1, dim: 0 };
@@ -99,7 +100,19 @@ case "$args" in
   *"wait instance-"*) ;;
   *describe-instance-information*) echo Online ;;
   *send-command*)
-    if [[ "$args" == *shutdown* ]]; then echo cmd-timer; else echo cmd-bench; touch "$STUB_LOG.bench"; fi ;;
+    if [[ "$args" == *shutdown* ]]; then
+      echo cmd-timer
+    else
+      echo cmd-bench
+      touch "$STUB_LOG.bench"
+      pattern='python3 -I - (i-[0-9a-f]+) ([0-9a-f-]+) ([0-9a-f]+)'
+      if [[ "$args" =~ $pattern ]]; then
+        case "\${STUB_BOOTSTRAP:-ready}" in
+          ready) printf 'AXON_R2_BOOTSTRAP_READY %s %s\\n' "\${BASH_REMATCH[3]}" "\${BASH_REMATCH[2]}" > "$STUB_LOG.bootstrap" ;;
+          wrong) printf 'AXON_R2_BOOTSTRAP_READY wrong-boot-and-nonce\\n' > "$STUB_LOG.bootstrap" ;;
+        esac
+      fi
+    fi ;;
   *get-command-invocation*)
     if [[ "$args" == *cmd-timer* ]]; then
       if [[ "$args" == *StandardOutputContent* ]]; then
@@ -108,11 +121,16 @@ case "$args" in
           ok) printf 'USEC=%s000000\\nWARN_WALL=1\\nMODE=poweroff\\n' "$(( $(date +%s) + 60 * minutes ))" ;;
           empty) printf 'USEC=\\nWARN_WALL=1\\nMODE=poweroff\\n' ;;
           far) printf 'USEC=%s000000\\nMODE=poweroff\\n' "$(( $(date +%s) + 60 * minutes + 5 * 3600 ))" ;;
+          near) printf 'USEC=%s000000\\nMODE=poweroff\\n' "$(( $(date +%s) + 60 * minutes - 60 ))" ;;
           *) ;;
         esac
+        if grep -q 'BOOT_ID=' "$STUB_LOG" && [[ -z "\${STUB_MISSING_BOOT:-}" ]]; then
+          printf 'BOOT_ID=${BOOT_ID}\\n'
+        fi
       else echo Success; fi
     else
       if [[ "$args" == *StandardOutputContent* ]]; then
+        [[ ! -f "$STUB_LOG.bootstrap" ]] || cat "$STUB_LOG.bootstrap"
         printf '%s\\n' "$STUB_RESULT"
       else echo "\${STUB_BENCH:-Success}"; fi
     fi ;;
@@ -541,6 +559,58 @@ test("the shipped VM command uses the sourced canonical endpoint and parses in /
   ], { env: { AWS_ENDPOINT_URL_S3: "https://inherited.invalid", R2_ENDPOINT: "https://legacy.invalid" }, encoding: "utf8" });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^native-baseline\n--allow-remote\n--tables-s3-endpoint\nhttps:\/\/fixtures\.invalid\n/);
+});
+
+test("the guarded R2 bootstrap starts after both stop safeguards and binds readiness to this attempt", () => {
+  const box = sandbox({ r2_bootstrap_seconds: 30 });
+  const r = run(box, GUARDED(box));
+  assert.equal(r.code, 0, r.text);
+  const sent = index(r.calls, "python3 -I -");
+  assert.ok(sent > index(r.calls, "describe-alarms"));
+  assert.ok(sent < index(r.calls, "stop-instances"));
+  const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
+  const boot = receipt.r2_bootstrap;
+  assert.equal(boot.status, "ready");
+  assert.equal(boot.boot_id, BOOT_ID);
+  assert.match(boot.nonce, /^[0-9a-f]{32}$/);
+  assert.equal(boot.timer_command_id, "cmd-timer");
+  assert.equal(boot.benchmark_command_id, "cmd-bench");
+  assert.match(r.calls[sent], /"executionTimeout": \["[1-9][0-9]*"\]/);
+  assert.ok(r.calls[sent].includes(`${INSTANCE} ${BOOT_ID} ${boot.nonce} ${boot.wait_until_unix}`));
+  assert.doesNotMatch(r.calls[sent], /r2-fixtures-readonly\.env/);
+  assert.ok(r.text.includes(`/run/axon-r2-${boot.nonce}/credentials.json`));
+});
+
+test("the guarded R2 bootstrap fails closed with a durable stop receipt", () => {
+  for (const [extra, code, status] of [
+    [{ STUB_MISSING_BOOT: "1" }, 5, "not-started"],
+    [{ STUB_ALARM_UNCONFIRMED: "1" }, 1, "not-started"],
+    [{ STUB_BOOTSTRAP: "missing", STUB_BENCH: "TimedOut" }, 7, "failed"],
+    [{ STUB_BOOTSTRAP: "wrong" }, 7, "failed"],
+  ]) {
+    const box = sandbox({ r2_bootstrap_seconds: 30 });
+    const r = run(box, GUARDED(box), extra);
+    assert.equal(r.code, code, r.text);
+    const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
+    assert.equal(receipt.r2_bootstrap.status, status);
+    assert.equal(receipt.benchmark_result, null);
+    assert.equal(receipt.final_state, "stopped");
+    assert.equal(index(r.calls, "python3 -I -") !== -1, code === 7);
+  }
+  const short = sandbox({ r2_bootstrap_seconds: 60, timer_minutes: 6 });
+  const refused = run(short, GUARDED(short));
+  assert.equal(refused.code, 2, refused.text);
+  assert.deepEqual(refused.calls, []);
+  const near = sandbox({ r2_bootstrap_seconds: 30, timer_minutes: 6 });
+  const exhausted = run(near, GUARDED(near), { STUB_TIMER: "near" });
+  assert.equal(exhausted.code, 5, exhausted.text);
+  assert.equal(index(exhausted.calls, "python3 -I -"), -1);
+  assert.equal(JSON.parse(readFileSync(near.receipt, "utf8")).r2_bootstrap.status, "insufficient-time");
+});
+
+test("the R2 bootstrap loader rejects invalid handoffs in guest-local mocks", () => {
+  const r = spawnSync("python3", ["-B", join(here, "test_r2_bootstrap.py")], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
 });
 
 test("the runbook sends and retains the selected larger-tier binding", () => {
