@@ -458,6 +458,25 @@ struct Ctx {
 }
 
 impl Ctx {
+    fn submission_path(&self) -> PathBuf {
+        let mut path = self.args.json.as_os_str().to_os_string();
+        path.push(".submission.json");
+        PathBuf::from(path)
+    }
+
+    fn retain_submission(&self, id: &str) -> Result<(), Error> {
+        let path = self.submission_path();
+        let staged = native::stage_receipt(&path)?;
+        let execution_root = axon_front_door::run::execution_root(&self.authorized, id)?;
+        let receipt = serde_json::json!({
+            "mode": native::TINY_W1_SMOKE,
+            "state": "may_have_submitted",
+            "execution_id": id,
+            "execution_root": execution_root.url(),
+        });
+        native::publish_receipt(staged, &path, &serde_json::to_vec_pretty(&receipt)?)
+    }
+
     async fn post(
         &self,
         path: &str,
@@ -572,6 +591,10 @@ fn check_versions(body: &serde_json::Value, versions: &[u64]) -> Result<(), Erro
     Ok(())
 }
 
+fn execution_id(workload: &str, concurrency: u32, rep: u32, index: u32, nonce: &str) -> String {
+    format!("bench-{workload}-c{concurrency}-r{rep}-{index}-{nonce}")
+}
+
 async fn run_batch(
     ctx: &Ctx,
     workload: &workloads::Workload,
@@ -582,7 +605,7 @@ async fn run_batch(
     nonce: &str,
 ) -> Result<(Vec<RunRecord>, serde_json::Value), Error> {
     let ids: Vec<String> = (0..concurrency)
-        .map(|i| format!("bench-{}-c{concurrency}-r{rep}-{i}-{nonce}", workload.id))
+        .map(|i| execution_id(workload.id, concurrency, rep, i, nonce))
         .collect();
     // Every input carries the pinned snapshot version (estimates and executions alike).
     let requests: Vec<serde_json::Value> = ids
@@ -622,6 +645,10 @@ async fn run_batch(
     let estimate_started = Instant::now();
     let (estimate_usd, worst) = ctx.preflight(&requests[0], concurrency, &versions).await?;
     let estimate_ms = estimate_started.elapsed().as_millis() as u64;
+    if ctx.args.tiny_w1_smoke {
+        // A crash as POST starts leaves its identity available for reconciliation.
+        ctx.retain_submission(&ids[0])?;
+    }
     let answers = futures::future::join_all(requests.iter().map(|request| async move {
         let started = Instant::now();
         let answer = ctx.post("/v1/queries", request).await;
@@ -812,6 +839,22 @@ async fn run_batch(
     Ok((records, batch))
 }
 
+fn run_scratch() -> std::io::Result<tempfile::TempDir> {
+    // The random suffix keeps execution ids distinct across benchmark invocations.
+    tempfile::Builder::new()
+        .prefix("bench-")
+        .rand_bytes(24)
+        .tempdir()
+}
+
+fn run_nonce(scratch: &tempfile::TempDir) -> Result<&str, Error> {
+    scratch
+        .path()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("benchmark scratch has no valid name".into())
+}
+
 async fn run(args: RunArgs) -> Result<bool, Error> {
     let catalog = axon_front_door::Catalog::parse(&args.catalog)?;
     validate_run(&args)?;
@@ -851,11 +894,7 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
     if args.tiny_w1_smoke {
         native::validate_tiny_pins(&pinned)?;
     }
-    // An execution id must be fresh across simultaneous and consecutive smoke invocations.
-    let scratch = tempfile::Builder::new()
-        .prefix("bench-")
-        .rand_bytes(24)
-        .tempdir()?;
+    let scratch = run_scratch()?;
     let oracle = oracle::Oracle::new(
         tables,
         &pinned,
@@ -886,11 +925,6 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         spent_usd: std::sync::Mutex::new(0.0),
         args,
     };
-    let nonce = scratch
-        .path()
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or("benchmark scratch has no valid name")?;
     run_scorecard(
         &ctx,
         &oracle,
@@ -898,7 +932,7 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         dataset,
         source,
         fixture_verification_ms,
-        nonce,
+        run_nonce(&scratch)?,
     )
     .await
 }
@@ -916,6 +950,21 @@ async fn run_scorecard(
     let evidence = if ctx.args.tiny_w1_smoke {
         if ctx.args.json == ctx.args.markdown {
             return Err("smoke scorecard requires distinct --json and --markdown files".into());
+        }
+        let submission = ctx.submission_path();
+        if submission == ctx.args.markdown {
+            return Err("smoke --markdown conflicts with the submission receipt".into());
+        }
+        match submission.symlink_metadata() {
+            Ok(_) => {
+                return Err(format!(
+                    "submission receipt already exists: {}",
+                    submission.display()
+                )
+                .into())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
         Some((
             native::stage_receipt(&ctx.args.json)?,
@@ -1426,8 +1475,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn production_ids_fit_the_front_door_and_object_key_layout() {
+        use axon_scan_task::v3::{validate_object_key, PartCodecV3, TaskIdentityV3};
+
+        let authorized = OutputRootV3::parse("s3://exports/bench/").unwrap();
+        let scratch = run_scratch().unwrap();
+        let another = run_scratch().unwrap();
+        let nonce = run_nonce(&scratch).unwrap();
+        assert_ne!(nonce, run_nonce(&another).unwrap());
+        let mut ids = std::collections::BTreeSet::new();
+        let mut longest = 0;
+        // Includes smoke W1/c1/r0 and the largest schedule the matrix permits.
+        for workload in workloads::matrix() {
+            for concurrency in [1, 8] {
+                for rep in 0..=20 {
+                    for index in 0..concurrency {
+                        let id = execution_id(workload.id, concurrency, rep, index, nonce);
+                        assert!(axon_front_door::api::valid_execution_id(&id), "{id}");
+                        longest = longest.max(id.len());
+                        let root = axon_front_door::run::execution_root(&authorized, &id).unwrap();
+                        assert_eq!(root.object_prefix(), format!("bench/x/{id}/"));
+                        let identity = TaskIdentityV3 {
+                            execution_id: id.clone(),
+                            plan_digest: "0".repeat(64),
+                            stage_id: "reduce-final".into(),
+                            task_id: "t-00000000".into(),
+                            fence: u64::MAX,
+                            invocation_id: "invocation-00000000".into(),
+                        };
+                        root.execution_record(&id).unwrap();
+                        root.stage_seal(&id, &identity.stage_id).unwrap();
+                        root.receipt(&identity).unwrap();
+                        root.manifest_page(&identity, u32::MAX).unwrap();
+                        root.part(&identity, u32::MAX, u64::MAX, PartCodecV3::Parquet)
+                            .unwrap();
+                        validate_object_key(&axon_object_commit::ops::running_marker_key(
+                            &authorized,
+                            &id,
+                        ))
+                        .unwrap();
+                        assert!(ids.insert(id));
+                    }
+                }
+            }
+        }
+        assert_eq!((ids.len(), longest), (1890, 48));
+    }
+
     #[tokio::test]
-    async fn cloudflare_smoke_submits_once_and_records_success_stop_or_lost_response() {
+    async fn cloudflare_smoke_http_submission_and_preflight_receipts() {
         use axon_front_door::{api::QueryRequestV1, run::RunContext, Catalog};
         use axon_object_commit::clock::{Clock, SystemClock};
         use serde_json::json;
@@ -1456,7 +1553,57 @@ mod tests {
         .await
         .unwrap();
 
-        for status in [200, 503, 0] {
+        for (name, status, rejection) in [
+            ("published", 200, None),
+            ("stopped", 503, None),
+            ("lost", 0, None),
+            ("lost-race", 0, None),
+            (
+                "limits",
+                0,
+                Some(("/within_limits", json!(false), "per-query limits")),
+            ),
+            (
+                "limits-race",
+                0,
+                Some(("/within_limits", json!(false), "per-query limits")),
+            ),
+            (
+                "overspend",
+                0,
+                Some(("/estimate/worst_case_usd", json!(2.01), "spend cap")),
+            ),
+            (
+                "version",
+                0,
+                Some((
+                    "/estimate/snapshot_versions",
+                    json!([1]),
+                    "requested Delta snapshot versions",
+                )),
+            ),
+            (
+                "fixture",
+                0,
+                Some((
+                    "/fixture_root",
+                    json!("s3://fixtures/10g/"),
+                    "coordinator did not confirm",
+                )),
+            ),
+        ] {
+            let mut estimate = json!({
+                "fixture_root": ROOT, "within_limits": true,
+                "estimate": {"usd": 0.25, "worst_case_usd": 1.25, "snapshot_versions": [0]}
+            });
+            if let Some((pointer, value, _)) = &rejection {
+                *estimate.pointer_mut(pointer).unwrap() = value.clone();
+            }
+            let submission_path = dir.path().join(format!("{name}.json.submission.json"));
+            let server_submission = submission_path.clone();
+            let occupied_path = dir.path().join(format!("{name}.json"));
+            let race = name.ends_with("-race");
+            let preflight_refused = rejection.is_some();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
             let cli = Cli::try_parse_from([
@@ -1482,9 +1629,9 @@ mod tests {
                 "--spend-cap-usd",
                 "2",
                 "--json",
-                dir.path().join(format!("{status}.json")).to_str().unwrap(),
+                dir.path().join(format!("{name}.json")).to_str().unwrap(),
                 "--markdown",
-                dir.path().join(format!("{status}.md")).to_str().unwrap(),
+                dir.path().join(format!("{name}.md")).to_str().unwrap(),
             ])
             .unwrap();
             let Command::Run(args) = cli.command else {
@@ -1526,17 +1673,29 @@ mod tests {
                     let request: QueryRequestV1 = serde_json::from_str(body).unwrap();
                     assert_eq!(request.expected_fixture_root.as_deref(), Some(ROOT));
                     assert_eq!(request.query.inputs()[0].snapshot_version, Some(0));
+                    assert!(axon_front_door::api::valid_execution_id(
+                        &request.execution_id
+                    ));
                     let path = head.split_whitespace().nth(1).unwrap();
                     seen.send((path.to_owned(), request.execution_id.clone()))
                         .unwrap();
+                    let collision_endpoint = if preflight_refused {
+                        "/v1/estimates"
+                    } else {
+                        "/v1/queries"
+                    };
+                    if race && path == collision_endpoint {
+                        std::fs::write(&occupied_path, "competing receipt").unwrap();
+                    }
+                    if path == "/v1/queries" {
+                        let pending: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(&server_submission).unwrap())
+                                .unwrap();
+                        assert_eq!(pending["execution_id"], request.execution_id);
+                        assert_eq!(pending["state"], "may_have_submitted");
+                    }
                     let (status, body) = match path {
-                        "/v1/estimates" => (
-                            "200 OK",
-                            json!({
-                                "fixture_root": ROOT, "within_limits": true,
-                                "estimate": {"usd": 0.25, "worst_case_usd": 1.25, "snapshot_versions": [0]}
-                            }),
-                        ),
+                        "/v1/estimates" => ("200 OK", estimate.clone()),
                         "/v1/queries" if status == 0 => continue,
                         "/v1/queries" if status == 503 => {
                             ("503 Service Unavailable", json!({"error": "stopped"}))
@@ -1596,23 +1755,73 @@ mod tests {
                     .unwrap(),
                 spent_usd: std::sync::Mutex::new(0.0),
             };
-            let ok = tokio::select! {
+            let scratch = run_scratch().unwrap();
+            let nonce = run_nonce(&scratch).unwrap();
+            let result = tokio::select! {
                 _ = server => unreachable!("test front door keeps serving"),
-                result = run_scorecard(&ctx, &oracle, &pinned, json!({}), Default::default(), 0, "test") => result.unwrap(),
+                result = run_scorecard(&ctx, &oracle, &pinned, json!({}), Default::default(), 0, nonce) => result,
+            };
+            let (ok, bytes) = if race {
+                let error = result.unwrap_err().to_string();
+                let (_, retained) = error.rsplit_once("; retained at ").unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&ctx.args.json).unwrap(),
+                    "competing receipt"
+                );
+                (false, std::fs::read(retained).unwrap())
+            } else {
+                (result.unwrap(), std::fs::read(&ctx.args.json).unwrap())
             };
             assert_eq!(ok, status == 200);
             let (estimate, estimated_id) = requests.try_recv().unwrap();
-            let (query, id) = requests.try_recv().unwrap();
-            assert_eq!(
-                (estimate.as_str(), query.as_str()),
-                ("/v1/estimates", "/v1/queries")
-            );
-            assert_eq!(estimated_id, id);
-            assert!(requests.try_recv().is_err(), "an extra request was sent");
-            let card: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&ctx.args.json).unwrap()).unwrap();
+            assert_eq!(estimate, "/v1/estimates");
+            assert_eq!(estimated_id, execution_id("W1", 1, 0, 0, nonce));
+            let card: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(card["mode"], "tiny-w1-smoke");
             assert_eq!(card["verdict"]["all_identical"], ok);
+            if !race {
+                let markdown = std::fs::read_to_string(&ctx.args.markdown).unwrap();
+                assert!(markdown.contains(if ok {
+                    "smoke — PASS"
+                } else {
+                    "smoke — FAIL"
+                }));
+                if preflight_refused {
+                    assert!(markdown.contains("Query attempts: 0"));
+                }
+            }
+            if let Some((_, _, reason)) = rejection {
+                assert!(requests.try_recv().is_err(), "{name}: a query was sent");
+                assert_eq!(card["runs"], json!([]));
+                assert_eq!(card["retained_for_reconciliation"], json!([]));
+                assert!(
+                    card["stopped"]["error"].as_str().unwrap().contains(reason),
+                    "{card}"
+                );
+                assert!(!submission_path.exists());
+                if !race {
+                    let error = run_scorecard(
+                        &ctx,
+                        &oracle,
+                        &pinned,
+                        json!({}),
+                        Default::default(),
+                        0,
+                        nonce,
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(error
+                        .to_string()
+                        .contains("receipt destination already exists"));
+                    assert_eq!(std::fs::read(&ctx.args.json).unwrap(), bytes);
+                }
+                continue;
+            }
+            let (query, id) = requests.try_recv().unwrap();
+            assert_eq!(query, "/v1/queries");
+            assert_eq!(estimated_id, id);
+            assert!(requests.try_recv().is_err(), "an extra request was sent");
             assert_eq!(card["runs"].as_array().unwrap().len(), 1);
             let run = &card["runs"][0];
             assert_eq!(run["execution_id"], id);
@@ -1627,12 +1836,6 @@ mod tests {
                 assert!(run["error"].is_string());
                 assert_eq!(card["retained_for_reconciliation"], json!([id]));
             }
-            let markdown = std::fs::read_to_string(&ctx.args.markdown).unwrap();
-            assert!(markdown.contains(if ok {
-                "smoke — PASS"
-            } else {
-                "smoke — FAIL"
-            }));
         }
     }
 

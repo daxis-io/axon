@@ -190,6 +190,11 @@ answer whose execution record, seal, receipts, result parts, and typed digest ve
 The single phase is `cold_requested` and provider cache state is `unverified`.
 The smoke keeps hosted result objects for every outcome. A failed or ambiguous query
 exits nonzero and records its execution ID and outcome for reconciliation in the scorecard.
+After a successful estimate, the client durably creates `<json-path>.submission.json`
+before sending the query. This receipt records the execution ID and root with
+`state: "may_have_submitted"`. Use it to reconcile an interrupted run when the final
+scorecard is unavailable. It remains alongside the final scorecard. Both JSON files
+are create-only. A refused estimate writes a FAIL scorecard with zero query attempts.
 
 ## AWS baseline runbook (`--target aws-vm`)
 
