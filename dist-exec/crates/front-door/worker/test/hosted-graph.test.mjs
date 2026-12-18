@@ -89,7 +89,8 @@ test("pinned workerd routes an intercepted leaf request through the fixed adapte
   const common = { compatibilityDate: "2026-11-01", modules: true };
   const hostedVars = {
     ALLOW_HOSTED: "1", SPEND_CAP_USD: "1", STOP_OWNER: "test", CLOUDFLARE_ACCOUNT_ID: "0".repeat(32),
-    OUTPUT_URI_PREFIX: "r2://exchange/bench/", CONTROL_BUCKET: "control", BUCKET_ALLOWLIST: "exchange,control",
+    OUTPUT_URI_PREFIX: "r2://exchange/bench/", CONTROL_BUCKET: "control", BUCKET_ALLOWLIST: "exchange,control,fixtures",
+    TABLE_URI_PREFIX: "r2://fixtures/tiny/", TABLES_CATALOG: "fact=r2://fixtures/tiny/fact/",
     LEAF_SHARED_SECRET: "leaf-secret",
   };
   const mf = new Miniflare(convertV4MiniflareOptions({

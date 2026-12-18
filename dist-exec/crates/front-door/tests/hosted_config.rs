@@ -237,6 +237,37 @@ fn private_configs_have_no_public_ingress_and_reach_each_other_only_by_service_b
         leaf["vars"]["OUTPUT_URI_PREFIX"],
         door["vars"]["OUTPUT_URI_PREFIX"]
     );
+    assert_eq!(
+        leaf["vars"]["TABLE_URI_PREFIX"], door["vars"]["TABLE_URI_PREFIX"],
+        "one tier for both Workers"
+    );
+    let native = door["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["class_name"].as_str() == Some("NativeExecutor"))
+        .unwrap();
+    assert_eq!(
+        door_vars["NATIVE_INSTANCES"].as_str(),
+        Some(
+            native["max_instances"]
+                .as_integer()
+                .unwrap()
+                .to_string()
+                .as_str()
+        ),
+        "NATIVE_INSTANCES equals the native max_instances"
+    );
+    assert_eq!(
+        door["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["class_name"].as_str() == Some("CoordinatorContainer"))
+            .unwrap()["max_instances"]
+            .as_integer(),
+        Some(1)
+    );
     // The scan Worker still has no control-bucket binding.
     assert!(leaf["r2_buckets"]
         .as_array()

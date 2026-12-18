@@ -9,3 +9,9 @@ preview_urls = false
 binding = "DOOR"
 service = "axon-front-door-private"
 remote = true
+
+# Wrangler binds the dev server to loopback only.
+[dev]
+ip = "127.0.0.1"
+port = 8787
+local_protocol = "http"

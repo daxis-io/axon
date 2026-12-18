@@ -74,14 +74,27 @@ export function makeFrontDoor(mode) {
         // A real container is never driven by the local entry.
         if (mode.local) return refuse(503, "container_in_local_entry");
         if (!container.running) {
-          // The private mode registers its fixed outbound intercepts first and fails closed.
-          const refused = mode.prepareContainer ? await mode.prepareContainer(this.role, this.ctx, this.env) : null;
-          if (refused) return refused;
-          container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
-          // Sleep after this long without activity (the documented inactivity timeout).
-          if (typeof container.setInactivityTimeout === "function") {
-            await container.setInactivityTimeout(this.idleTimeoutMs());
+          // Cold start. Private mode serializes it: overlapping cold requests share ONE
+          // prepare-then-start (the DO interleaves at awaits), and a refusal is returned to all.
+          const begin = async () => {
+            // The private mode registers its fixed outbound intercepts first and fails closed.
+            const refused = mode.prepareContainer ? await mode.prepareContainer(this.role, this.ctx, this.env) : null;
+            if (refused) return refused;
+            container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
+            // Sleep after this long without activity (the documented inactivity timeout).
+            if (typeof container.setInactivityTimeout === "function") {
+              await container.setInactivityTimeout(this.idleTimeoutMs());
+            }
+            return null;
+          };
+          let refused;
+          if (mode.prepareContainer) {
+            this.starting ??= begin().finally(() => { this.starting = null; });
+            refused = (await this.starting)?.clone() ?? null;
+          } else {
+            refused = await begin();
           }
+          if (refused) return refused;
         }
         this.inflight++;
         try {

@@ -67,29 +67,59 @@ test("the leaf adapter forwards the normal method, path, query, headers and body
   assert.equal(call.body, '{"t":1}');
   assert.equal(call.headers.get(LEAF_HEADER), LEAF_SECRET, "the caller's own credential, passed through");
   assert.equal(call.headers.get("x-extra"), "1");
-  const get = await new LeafOutbound({}, e).fetch(new Request("http://axon-leaf.internal/healthz"));
-  assert.equal(get.status, 200);
-  assert.equal(e.LEAF.calls[1].method, "GET");
+  for (const path of ["/scan", "/v3/count"]) {
+    assert.equal((await new LeafOutbound({}, e).fetch(task("axon-leaf.internal", path))).status, 200);
+  }
+  assert.deepEqual(e.LEAF.calls.map((c) => c.method + " " + new URL(c.url).pathname), ["POST /v3/tasks", "POST /scan", "POST /v3/count"]);
 });
 
 test("the adapters refuse any other host, scheme, port, method or path without a call", async () => {
   const e = privateEnv();
   const leaf = new LeafOutbound({}, e);
   const native = new NativeOutbound({}, e);
+  const get = (host, path) => new Request(`http://${host}${path}`, { headers: { [LEAF_HEADER]: LEAF_SECRET } });
   const cases = [
     [leaf, task("example.com", "/v3/tasks"), 403],
     [leaf, task("axon-native.internal", "/v3/tasks"), 403],
     [leaf, task("axon-leaf.internal:8080", "/v3/tasks"), 403],
     [leaf, new Request("https://axon-leaf.internal/v3/tasks", { method: "POST", body: "{}" }), 403],
     [leaf, task("axon-leaf.internal", "/v3/tasks", { method: "DELETE", body: undefined }), 405],
+    [leaf, task("axon-leaf.internal", "/v3/tasks", { method: "PUT" }), 405],
+    [leaf, get("axon-leaf.internal", "/v3/tasks"), 405],
+    [leaf, get("axon-leaf.internal", "/v1/metrics"), 404],
+    [leaf, get("axon-leaf.internal", "/healthz"), 404],
+    [leaf, task("axon-leaf.internal", "/v1/metrics"), 404],
+    [leaf, task("axon-leaf.internal", "/v3/other"), 404],
     [leaf, task("axon-leaf.internal", "/admin"), 404],
     [leaf, task("axon-leaf.internal", "/v3/a/b"), 404],
     [native, task("axon-leaf.internal", "/v3/tasks"), 403],
+    [native, task("axon-native.internal", "/v3/count"), 404],
     [native, task("axon-native.internal", "/v1/queries"), 404],
+    [native, task("axon-native.internal", "/v1/metrics"), 404],
+    [native, get("axon-native.internal", "/v3/tasks"), 405],
+    [native, task("axon-native.internal", "/healthz"), 405],
+    [native, task("axon-native.internal", "/v3/tasks", { method: "PATCH" }), 405],
   ];
   for (const [adapter, request, status] of cases) assert.equal((await adapter.fetch(request)).status, status, request.url);
   assert.equal(e.LEAF.calls.length, 0);
   assert.equal(e.nativeCalls.length, 0);
+});
+
+test("native GET /healthz stays at the Worker after the secret and the private gate", async () => {
+  const e = privateEnv();
+  const health = (headers = { [LEAF_HEADER]: LEAF_SECRET }) => new Request("http://axon-native.internal/healthz", { headers });
+  const ok = await new NativeOutbound({}, e).fetch(health());
+  assert.equal(ok.status, 200);
+  assert.equal(await ok.text(), "ok");
+  assert.equal((await new NativeOutbound({}, e).fetch(health({}))).status, 401);
+  assert.equal((await new NativeOutbound({}, e).fetch(health({ [LEAF_HEADER]: "wrong" }))).status, 401);
+  for (const overrides of [{ PRIVATE_M3: undefined }, { LEAF: undefined }, { ALLOW_HOSTED: undefined }]) {
+    const closed = privateEnv(overrides);
+    assert.equal((await new NativeOutbound({}, closed).fetch(health())).status, 503);
+    assert.equal(closed.nativeCalls.length, 0);
+  }
+  assert.equal(e.nativeCalls.length, 0, "no NativeExecutor DO, so no container, is ever reached");
+  assert.equal(e.LEAF.calls.length, 0);
 });
 
 test("the native adapter reaches the NativeExecutor through the leaf secret and the gate", async () => {
@@ -168,6 +198,68 @@ test("a coordinator start fails closed without the intercept API, an entrypoint 
   }
 });
 
+test("a failed second intercept never starts a container and a retry registers both again", async () => {
+  const c = container();
+  let failures = 1;
+  const original = c.interceptOutboundHttp;
+  c.interceptOutboundHttp = async (host, target) => {
+    if (host === "axon-native.internal" && failures-- > 0) throw new Error("provider failure with secret detail");
+    return original(host, target);
+  };
+  const e = privateEnv();
+  const ctx = { container: c, exports: { LeafOutbound: "l", NativeOutbound: "n" }, storage: { setAlarm: async () => {} } };
+  const request = () => new Request("https://coordinator/v1/queries", { method: "POST", headers: { "x-axon-coordinator-secret": e.COORDINATOR_SECRET }, body: "{}" });
+  const coordinator = new CoordinatorContainer(ctx, e);
+  const failed = await coordinator.fetch(request());
+  assert.equal(failed.status, 503);
+  assert.deepEqual(await failed.json(), { error: "private_intercept_failed" }, "no provider detail echoed");
+  assert.equal(c.calls.filter((x) => x[0] === "start").length, 0);
+  assert.equal((await coordinator.fetch(request())).status, 200);
+  assert.deepEqual(c.calls.map((x) => x[0] === "intercept" ? x[1] : x[0]), ["axon-leaf.internal", "axon-leaf.internal", "axon-native.internal", "start"]);
+});
+
+test("overlapping cold coordinator requests register intercepts and start exactly once", async () => {
+  const c = container();
+  const original = c.interceptOutboundHttp;
+  c.interceptOutboundHttp = async (host, target) => { await new Promise((r) => setTimeout(r, 5)); return original(host, target); };
+  const e = privateEnv();
+  const ctx = { container: c, exports: { LeafOutbound: "l", NativeOutbound: "n" }, storage: { setAlarm: async () => {} } };
+  const request = () => new Request("https://coordinator/v1/queries", { method: "POST", headers: { "x-axon-coordinator-secret": e.COORDINATOR_SECRET }, body: "{}" });
+  const coordinator = new CoordinatorContainer(ctx, e);
+  const results = await Promise.all([1, 2, 3].map(() => coordinator.fetch(request())));
+  assert.deepEqual(results.map((r) => r.status), [200, 200, 200]);
+  assert.deepEqual(c.calls.map((x) => x[0]), ["intercept", "intercept", "start"]);
+  // A refusal is shared by overlapping callers, each with its own readable body.
+  const refusing = privateEnv({ LEAF: undefined });
+  const bare = new CoordinatorContainer({ container: container(), exports: {}, storage: { setAlarm: async () => {} } }, refusing);
+  const refused = await Promise.all([1, 2].map(() => bare.fetch(new Request("https://coordinator/v1/queries", { method: "POST", headers: { "x-axon-coordinator-secret": refusing.COORDINATOR_SECRET }, body: "{}" }))));
+  assert.deepEqual(await Promise.all(refused.map((r) => r.json())), [{ error: "private_binding_missing" }, { error: "private_binding_missing" }]);
+});
+
+test("a mismatched tier/catalog or capacity setting is refused before any start or relay", async () => {
+  const base = { exports: { LeafOutbound: "l", NativeOutbound: "n" } };
+  for (const overrides of [
+    { TABLE_URI_PREFIX: "r2://axon-dist-bench-fixtures/" },
+    { TABLE_URI_PREFIX: "r2://axon-dist-bench-fixtures/tiny" },
+    { TABLES_CATALOG: "fact=r2://axon-dist-bench-fixtures/10g/fact/" },
+    { TABLES_CATALOG: "" },
+    { OUTPUT_URI_PREFIX: "r2://axon-dist-bench-exchange/bench" },
+    { NATIVE_INSTANCES: "0" },
+    { NATIVE_INSTANCES: "x" },
+    { NATIVE_MAX_CONCURRENT_SCANS: "0" },
+    { NATIVE_MAX_QUEUED_TASKS: "-1" },
+  ]) {
+    const e = privateEnv(overrides);
+    const c = container();
+    const ctx = { container: c, ...base, storage: { setAlarm: async () => {} } };
+    const response = await new CoordinatorContainer(ctx, e).fetch(new Request("https://coordinator/v1/queries", { method: "POST", headers: { "x-axon-coordinator-secret": e.COORDINATOR_SECRET }, body: "{}" }));
+    assert.equal(response.status, 503, JSON.stringify(overrides));
+    assert.equal(c.calls.length, 0, "no intercept and no start");
+    assert.equal((await new LeafOutbound({}, e).fetch(task("axon-leaf.internal", "/v3/tasks"))).status, 503);
+    assert.equal(e.LEAF.calls.length, 0);
+  }
+});
+
 test("a native executor registers no intercept", async () => {
   const c = container();
   const e = privateEnv({ CONTROL_READ_ACCESS_KEY_ID: "k", CONTROL_READ_SECRET_ACCESS_KEY: "s" });
@@ -191,15 +283,27 @@ test("the private configs have no public ingress and no broad binding", () => {
   assert.match(door, /^main = "src\/index\.private\.js"$/m);
 });
 
-test("the private bridge forwards only the door's client routes and only on loopback", async () => {
+test("the private bridge forwards only the door's exact method+path pairs and only on loopback", async () => {
   const { bridge } = await import("../tools/private-bridge/bridge.js");
   const door = recorder();
   const e = { DOOR: door };
-  assert.equal((await bridge(new Request("http://127.0.0.1:8787/v1/queries", { method: "POST", headers: { "x-axon-coordinator-secret": "s" }, body: "{}" }), e)).status, 200);
-  assert.equal(door.calls[0].headers.get("x-axon-coordinator-secret"), "s");
-  assert.equal(new URL(door.calls[0].url).pathname, "/v1/queries");
-  assert.equal((await bridge(new Request("http://example.com/v1/queries"), e)).status, 403);
-  assert.equal((await bridge(new Request("http://127.0.0.1/native/v3/tasks"), e)).status, 404);
+  const ask = (method, path, host = "127.0.0.1:8787") =>
+    bridge(new Request(`http://${host}${path}`, { method, headers: { "x-axon-coordinator-secret": "s" }, body: method === "POST" ? "{}" : undefined }), e);
+  const allowed = [["GET", "/healthz"], ["GET", "/v1/metrics"], ["POST", "/v1/estimates"], ["POST", "/v1/queries"], ["GET", "/v1/queries/q-1"], ["POST", "/v1/queries/q-1/cancel"]];
+  for (const [method, path] of allowed) assert.equal((await ask(method, path)).status, 200, `${method} ${path}`);
+  assert.equal(door.calls.length, allowed.length);
+  assert.equal(door.calls[3].headers.get("x-axon-coordinator-secret"), "s", "the operator's own credential, passed through");
+  const before = door.calls.length;
+  for (const [method, path, host] of [
+    ["POST", "/healthz"], ["POST", "/v1/metrics"], ["GET", "/v1/estimates"], ["GET", "/v1/queries"], ["DELETE", "/v1/queries/q-1"],
+    ["POST", "/v1/queries/q-1"], ["GET", "/v1/queries/q-1/cancel"], ["PUT", "/v1/queries"], ["POST", "/native/v3/tasks"],
+    ["POST", "/v1/queries/a/b/cancel"], ["GET", "/v1/other"], ["GET", "/v1/queries", "example.com"],
+  ]) {
+    assert.notEqual((await ask(method, path, host)).status, 200, `${method} ${path}`);
+  }
+  assert.equal(door.calls.length, before, "rejected before the binding");
   assert.equal((await bridge(new Request("http://127.0.0.1/v1/queries"), {})).status, 503);
-  assert.equal(door.calls.length, 1);
+  const config = readFileSync(new URL("../tools/private-bridge/wrangler.toml", import.meta.url), "utf8");
+  assert.match(config, /^ip = "127\.0\.0\.1"$/m);
+  assert.match(config, /^remote = true$/m);
 });
