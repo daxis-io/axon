@@ -12,9 +12,20 @@
 //   CONTROL  _ops/ledger.json                admission/spend ledger        (coordinator only)
 //   CONTROL  _ops/running/<execution>        running marker                (coordinator only)
 //   CONTROL  _control/<execution>/<rel>      control records               (coordinator rw; executor read)
+//   CONTROL  _ops/count-admission-v1/<owner>/<execution>
+//                                            the COUNT admission reservation written by the receiver
+//                                            (orders-revenue handoff.rs): <owner> is the deploy-pinned
+//                                            sha256 hex of the enforcement owner, <execution> the pinned
+//                                            one. Coordinator create-only/get/head; no CAS, no delete,
+//                                            no executor access, no other owner or execution.
 //   OUTPUT   <execution>/<rel>               exchange result/part/seal     (both create+read, bounded list)
 //   OUTPUT   _ops/count-read-v1/<execution>  the leaf's one-shot claim     (coordinator read only; no role
 //                                            may create, CAS or delete it: the leaf owns it)
+//
+// The physical keys are `<root><relative key>` with the root's already-decoded segments
+// (OutputRootV3::object_prefix); SplitStore sends any key with an `_ops` or `_control` segment to
+// CONTROL and the rest to OUTPUT, which is exactly this table. The root must therefore be spelled
+// decoded here (plain segments only), and the whole key stays within MAX_KEY_BYTES_V3 (1024).
 //
 // Operations: get, head, list (bounded, one page, no cursor), create (create-only), cas (strong-ETag
 // compare-and-swap), remove (only the running marker, which is what a drain needs). There is no
@@ -36,6 +47,7 @@ import { validExecutionId } from "./lib.js";
 export const MAX_BODY_BYTES = 256 * 1024;
 export const MAX_LIST = 100;
 const MAX_KEY_BYTES = 512;
+const MAX_FULL_KEY_BYTES = 1024;
 const HEX_ETAG = /^[0-9a-f]{32}$/;
 const ROOT = /^(?:[A-Za-z0-9._=-]+\/)+$/;
 const SEGMENT = /^[A-Za-z0-9._=-]+$/;
@@ -47,6 +59,7 @@ const POLICY = {
     stop: ["get", "head"],
     admission: ["get", "head", "create", "cas"],
     running: ["get", "head", "create", "remove"],
+    reservation: ["get", "head", "create"],
     control: ["get", "head", "list", "create", "cas"],
     exchange: ["get", "head", "list", "create"],
     claim: ["get", "head"],
@@ -57,7 +70,7 @@ const POLICY = {
     exchange: ["get", "head", "list", "create"],
   },
 };
-const BUCKET = { stop: "CONTROL", admission: "CONTROL", running: "CONTROL", control: "CONTROL", exchange: "OUTPUT", claim: "OUTPUT" };
+const BUCKET = { stop: "CONTROL", admission: "CONTROL", reservation: "CONTROL", running: "CONTROL", control: "CONTROL", exchange: "OUTPUT", claim: "OUTPUT" };
 const WRITES = ["create", "cas"];
 const FIELDS = {
   get: ["key"], head: ["key"], remove: ["key"], list: ["prefix", "limit"],
@@ -76,18 +89,20 @@ function configure(env, role) {
   if (typeof root !== "string" || !ROOT.test(root) || root.split("/").some((s) => s === "." || s === "..")) return { off: "count_store_root_invalid" };
   if (!validExecutionId(execution)) return { off: "count_store_execution_invalid" };
   for (const name of ["CONTROL", "OUTPUT"]) if (typeof env[name]?.head !== "function") return { off: "count_store_binding_missing" };
-  return { root, execution };
+  if (!/^[0-9a-f]{64}$/.test(env.COUNT_STORE_OWNER_SHA256 ?? "")) return { off: "count_store_owner_invalid" };
+  return { root, execution, owner: env.COUNT_STORE_OWNER_SHA256 };
 }
 
 // A relative key -> { area, rel }, or null. Only unescaped plain segments: no empty, "." or ".."
 // segment, no "%", backslash, NUL/control, leading slash or scheme, so there is nothing to decode.
-function classify(key, execution) {
+function classify(key, execution, owner) {
   if (typeof key !== "string" || new TextEncoder().encode(key).length > MAX_KEY_BYTES) return null;
   const s = key.split("/");
   if (s.some((x) => !SEGMENT.test(x) || x === "." || x === "..")) return null;
   if (key === STOP_KEY) return { area: "stop" };
   if (key === "_ops/ledger.json") return { area: "admission" };
   if (s[0] === "_ops" && s[1] === "running" && s.length === 3) return s[2] === execution ? { area: "running" } : null;
+  if (s[0] === "_ops" && s[1] === "count-admission-v1" && s.length === 4) return s[2] === owner && s[3] === execution ? { area: "reservation" } : null;
   if (s[0] === "_ops" && s[1] === "count-read-v1" && s.length === 3) return s[2] === execution ? { area: "claim" } : null;
   if (s[0] === "_control" && s[1] === execution && s.length >= 3) return { area: "control" };
   if (s[0] === execution && s.length >= 2) return { area: "exchange" };
@@ -114,8 +129,8 @@ export function makeCountStore(env, role) {
       const limit = args.limit ?? MAX_LIST;
       if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_LIST) return reject("bad_limit");
     }
-    const target = classify(key, cfg.execution);
-    if (!target) return reject("out_of_scope");
+    const target = classify(key, cfg.execution, cfg.owner);
+    if (!target || new TextEncoder().encode(cfg.root + key).length > MAX_FULL_KEY_BYTES) return reject("out_of_scope");
     if (isList && target.area !== "control" && target.area !== "exchange") return reject("out_of_scope");
     if (!POLICY[role][target.area]?.includes(op)) return reject("role_denied");
     if (op === "cas" && (typeof args.etag !== "string" || !HEX_ETAG.test(args.etag))) return reject("bad_etag");

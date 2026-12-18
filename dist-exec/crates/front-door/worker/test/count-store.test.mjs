@@ -13,9 +13,11 @@ import { makeCountStore, MAX_BODY_BYTES, MAX_LIST } from "../src/count-store.js"
 
 const worker = dirname(dirname(fileURLToPath(import.meta.url)));
 const EXEC = "q-1";
+const OWNER = "ab".repeat(32);
+const ADMIT = `_ops/count-admission-v1/${OWNER}/${EXEC}`;
 const ROOT = "bench/";
 const enc = (s) => new TextEncoder().encode(s);
-const baseEnv = (extra = {}) => ({ COUNT_STORE_ENABLED: "1", COUNT_STORE_ROOT: ROOT, COUNT_STORE_EXECUTION_ID: EXEC, ...extra });
+const baseEnv = (extra = {}) => ({ COUNT_STORE_ENABLED: "1", COUNT_STORE_ROOT: ROOT, COUNT_STORE_EXECUTION_ID: EXEC, COUNT_STORE_OWNER_SHA256: OWNER, ...extra });
 
 // ---- stand-in bucket: counts every call, implements onlyIf like R2 (atomic, strong md5-ish etag) ----
 function fakeBucket() {
@@ -54,7 +56,7 @@ const calls = (s) => s.control.calls.length + s.output.calls.length;
 test("off by default: placeholder or missing config rejects with zero R2 calls", async () => {
   for (const extra of [{ COUNT_STORE_ENABLED: "<SET_TO_1_IN_STAGING>" }, { COUNT_STORE_ENABLED: undefined },
     { COUNT_STORE_ROOT: "<AUTHORIZED_ROOT>/" }, { COUNT_STORE_ROOT: "../" }, { COUNT_STORE_EXECUTION_ID: "<EXECUTION_ID>" },
-    { COUNT_STORE_EXECUTION_ID: "_ops" }]) {
+    { COUNT_STORE_EXECUTION_ID: "_ops" }, { COUNT_STORE_OWNER_SHA256: "<OWNER_SHA256>" }, { COUNT_STORE_OWNER_SHA256: "AB".repeat(32) }]) {
     const s = stores(extra);
     assert.equal((await s.coordinator.get({ key: "_ops/stop.json" })).status, "rejected");
     assert.equal((await s.coordinator.create({ key: `${EXEC}/part-0`, body: "x" })).status, "rejected");
@@ -81,6 +83,18 @@ test("rejections make zero R2 calls: traversal, escapes, scope, role, options, b
     ["coordinator", "get", { key: `${EXEC}/${"a".repeat(600)}` }, "out_of_scope"],
     ["coordinator", "get", { key: `${EXEC}` }, "out_of_scope"],
     ["coordinator", "get", { key: 7 }, "out_of_scope"],
+    // admission reservation: exact pinned owner and execution, coordinator create/get/head only
+    ["coordinator", "create", { key: `_ops/count-admission-v1/${"cd".repeat(32)}/${EXEC}`, body: "x" }, "out_of_scope"],
+    ["coordinator", "create", { key: `_ops/count-admission-v1/${OWNER}/other-exec`, body: "x" }, "out_of_scope"],
+    ["coordinator", "get", { key: `_ops/count-admission-v1/${OWNER}` }, "out_of_scope"],
+    ["coordinator", "get", { key: `_ops/count-admission-v1/${OWNER}/${EXEC}/x` }, "out_of_scope"],
+    ["coordinator", "get", { key: `_ops/count-admission-v1/%61b/${EXEC}` }, "out_of_scope"],
+    ["coordinator", "cas", { key: ADMIT, body: "x", etag: "0".repeat(32) }, "role_denied"],
+    ["coordinator", "remove", { key: ADMIT }, "role_denied"],
+    ["executor", "get", { key: ADMIT }, "role_denied"],
+    ["executor", "head", { key: ADMIT }, "role_denied"],
+    ["executor", "create", { key: ADMIT, body: "x" }, "role_denied"],
+    ["coordinator", "list", { prefix: `_ops/count-admission-v1/${OWNER}/` }, "out_of_scope"],
     // physical-area and role policy
     ["coordinator", "create", { key: "_ops/stop.json", body: "x" }, "role_denied"],
     ["coordinator", "cas", { key: "_ops/stop.json", body: "x", etag: "0".repeat(32) }, "role_denied"],
@@ -140,6 +154,31 @@ test("routing: control keys reach CONTROL, exchange keys reach OUTPUT, both unde
   assert.equal(new TextDecoder().decode(read.body), "a");
   const head = await s.executor.head({ key: "_ops/stop.json" });
   assert.equal(head.status, "absent");
+});
+
+test("admission reservation: create-only, immutable same-ID repeats, physical CONTROL key", async () => {
+  const s = stores();
+  const first = await s.coordinator.create({ key: ADMIT, body: '{"r":1}' });
+  assert.equal(first.status, "created");
+  assert.deepEqual([...s.control.objects.keys()], [`bench/_ops/count-admission-v1/${OWNER}/${EXEC}`]);
+  assert.equal(s.output.calls.length, 0);
+  const again = await s.coordinator.create({ key: ADMIT, body: '{"r":1}' });
+  assert.deepEqual([again.status, again.etag], ["duplicate", first.etag]);
+  const other = await s.coordinator.create({ key: ADMIT, body: '{"r":2}' });
+  assert.deepEqual([other.status, other.etag], ["conflict", first.etag]);
+  const got = await s.coordinator.get({ key: ADMIT });
+  assert.deepEqual([new TextDecoder().decode(got.body), got.etag], ['{"r":1}', first.etag]);
+  assert.equal((await s.coordinator.head({ key: ADMIT })).etag, first.etag);
+  // A lost or ambiguous create is unknown, never retried, and leaves nothing to overwrite.
+  const lost = stores();
+  lost.control.put = async () => { lost.control.calls.push(["put"]); throw new Error("net"); };
+  assert.equal((await lost.coordinator.create({ key: ADMIT, body: "x" })).status, "unknown");
+  assert.equal(lost.control.calls.filter(([c]) => c === "put").length, 1);
+  // STOP gates creation with zero writes.
+  const stopped = stores();
+  stopped.control.objects.set("bench/_ops/stop.json", { bytes: enc("{}"), meta: {}, etag: "e".repeat(32) });
+  assert.equal((await stopped.coordinator.create({ key: ADMIT, body: "x" })).status, "stopped");
+  assert.equal(stopped.control.calls.filter(([c]) => c === "put").length, 0);
 });
 
 test("create-only, same-ID duplicate vs conflict, CAS stale, strong etag, bounded get/list", async () => {
@@ -229,15 +268,17 @@ function pinned() {
   return null;
 }
 const tools = pinned();
-const skip = tools ? false : "pinned miniflare/esbuild not installed (npm ci in crates/scan-leaf-worker or set AXON_PINNED_TOOLS)";
+// In CI the pinned tools are installed by `npm ci` (dist-exec.yml); missing there is a failure.
+const skip = tools || process.env.CI ? false : "pinned miniflare/esbuild not installed (npm ci in crates/scan-leaf-worker or set AXON_PINNED_TOOLS)";
 
 async function miniflare(extraVars = {}) {
+  assert.ok(tools, "pinned miniflare/esbuild must be installed in CI (npm ci in crates/scan-leaf-worker)");
   const { Miniflare, convertV4MiniflareOptions, build } = tools;
   const { outputFiles } = await build({
     absWorkingDir: worker, entryPoints: ["src/count-store-entry.js"], bundle: true,
     format: "esm", write: false, external: ["cloudflare:workers"],
   });
-  const vars = { COUNT_STORE_ENABLED: "1", COUNT_STORE_ROOT: ROOT, COUNT_STORE_EXECUTION_ID: EXEC, ...extraVars };
+  const vars = { COUNT_STORE_ENABLED: "1", COUNT_STORE_ROOT: ROOT, COUNT_STORE_EXECUTION_ID: EXEC, COUNT_STORE_OWNER_SHA256: OWNER, ...extraVars };
   const store = { compatibilityDate: "2026-11-01", modules: true, script: outputFiles[0].text, bindings: vars, r2Buckets: ["CONTROL", "OUTPUT"] };
   const mf = new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1", cf: false, telemetry: { enabled: false },
@@ -307,6 +348,34 @@ test("pinned workerd: conditional create, same-ID duplicate, CAS and strong ETag
   const huge = await call("executor", "create", { key: `${EXEC}/huge`, body: bytes(Array.from({ length: MAX_BODY_BYTES + 1 }, () => 1)) });
   assert.deepEqual([huge.status, huge.reason], ["rejected", "body_too_large"]);
   assert.equal((await output.list()).objects.length, objectsBefore);
+});
+
+test("pinned workerd: admission reservation concurrent creates, immutable repeats, STOP zero writes", { skip }, async (t) => {
+  const { mf, call, control, output } = await miniflare();
+  t.after(() => mf.dispose());
+  const physical = `${ROOT}_ops/count-admission-v1/${OWNER}/${EXEC}`;
+  const race = await Promise.all(Array.from({ length: 8 }, () => call("coordinator", "create", { key: ADMIT, body: "receipt-A" })));
+  assert.equal(race.filter((r) => r.status === "created").length, 1);
+  assert.equal(race.filter((r) => r.status === "duplicate").length, 7);
+  const stored = await control.head(physical);
+  assert.equal(await (await control.get(physical)).text(), "receipt-A");
+  assert.deepEqual([...new Set(race.map((r) => r.etag))], [stored.etag]);
+  const mixed = await Promise.all(["receipt-B", "receipt-C", "receipt-A"].map((body) => call("coordinator", "create", { key: ADMIT, body })));
+  assert.deepEqual(mixed.map((r) => r.status), ["conflict", "conflict", "duplicate"]);
+  assert.equal((await control.head(physical)).etag, stored.etag);
+  assert.equal(await (await control.get(physical)).text(), "receipt-A");
+  assert.deepEqual((await output.list()).objects, []);
+  for (const [role, op] of [["executor", "get"], ["executor", "create"], ["coordinator", "cas"], ["coordinator", "remove"]]) {
+    assert.notEqual((await call(role, op, { key: ADMIT, body: "x", etag: stored.etag })).status, "created", `${role}.${op}`);
+  }
+  assert.equal((await control.head(physical)).etag, stored.etag);
+
+  // STOP before the first create: zero writes.
+  const stopped = await miniflare();
+  t.after(() => stopped.mf.dispose());
+  await stopped.control.put(`${ROOT}_ops/stop.json`, "{}");
+  assert.equal((await stopped.call("coordinator", "create", { key: ADMIT, body: "x" })).status, "stopped");
+  assert.deepEqual((await stopped.control.list()).objects.map((o) => o.key), [`${ROOT}_ops/stop.json`]);
 });
 
 test("pinned workerd: STOP, scope and role rejections reach no bucket, claims survive", { skip }, async (t) => {

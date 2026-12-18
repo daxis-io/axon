@@ -20,6 +20,8 @@ COUNT_STORE_ENABLED = "<SET_TO_1_IN_STAGING>"
 # The authorized root inside both buckets (trailing slash), e.g. OUTPUT_URI_PREFIX's path.
 COUNT_STORE_ROOT = "<AUTHORIZED_ROOT>/"
 COUNT_STORE_EXECUTION_ID = "<EXECUTION_ID>"
+# sha256 hex of the enforcement owner (the receiver's _ops/count-admission-v1/<this>/<execution>).
+COUNT_STORE_OWNER_SHA256 = "<OWNER_SHA256>"
 
 # The caller binds each role separately, e.g.
 #   [[services]] binding = "COUNT_STORE" service = "axon-count-store" entrypoint = "CountCoordinatorStore"
