@@ -256,6 +256,42 @@ the exact SQL SHA-256, and the three Int64 columns in the multiset digest. The
 receipt records the expected mode in `benchmark_expected.mode`. The default
 `benchmark_mode` is `matrix`, which continues to require all ten workloads.
 
+### Same-boot R2 credential handoff
+
+`r2_bootstrap_seconds` defaults to `0`, which uses `r2_env_file`. Set it to a
+JSON integer from 1 through 300 to let a separately reviewed provisioner hand
+off a bucket-scoped read-only credential during the guarded boot. The confirmed
+shutdown time must leave the full handoff window and at least five minutes of
+margin when the runbook submits the command. The same SSM command bounds the
+wait and subsequent benchmark within the remaining pre-shutdown budget.
+
+After confirming the guest timer and the off-instance stop switch, the runbook
+prints the boot ID read from the timer's authenticated SSM invocation, a fresh
+nonce, the wait deadline, and the guest path. The fixed `r2-bootstrap.py` loader
+checks that boot ID, creates the nonce directory under a verified tmpfs `/run`
+with mode `0700`, and waits for one atomic rename to
+`/run/axon-r2-<nonce>/credentials.json`. The provisioner must write a regular
+`root:root` file with mode `0600`, installed from a private staging file on the
+same mount. Its JSON fields are `instance_id`, `boot_id`, `nonce`, the integer
+`expires_unix`, and an `env` object with `AWS_ACCESS_KEY_ID`,
+`AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3`, and optional
+`AWS_SESSION_TOKEN`. The endpoint must be the HTTPS Cloudflare R2 account
+endpoint. The loader validates the binding and expiry, removes the file and
+directory, and passes the credential only in the existing benchmark process's
+environment. The receipt records public handoff IDs and readiness without
+credentials. A timeout or invalid handoff follows the same stop and failure
+receipt path.
+
+The runbook and fixed loader cover the VM launch, credential handoff on that
+boot, and benchmark start. The operator-side provisioner separately owns
+credential issuance, authenticating the guest's ephemeral recipient certificate
+by exact SSM command and instance IDs, ciphertext-only S3 transfer, guest
+decryption and atomic publication, and removal of its certificate, key and S3
+object. Stage and review that provisioner separately. Keep credential bytes in
+process memory or private guest tmpfs throughout the handoff. The mock tests
+cover the launch and receipt protocol, and a live credential round trip requires
+separate qualification of the guest and provisioner.
+
 ### Remaining gates
 
 The tiny loopback/native run is a correctness and measurement-wiring check, not hosted
