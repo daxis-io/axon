@@ -31,11 +31,30 @@ const OWNER: &str = "abababababababababababababababababababababababababababababa
 struct Http {
     client: reqwest::Client,
     url: String,
+    binding: ScopeBinding,
 }
 
 impl Http {
+    /// Establishes the transport: the forwarder's own startup handshake yields the immutable
+    /// scope it is pinned to (nothing here is caller-supplied).
     fn new(port: u64, deadline: Duration) -> Self {
+        let probe = Self::with_binding(
+            port,
+            deadline,
+            ScopeBinding::new(CountRole::Executor, "probe/", "probe").unwrap(),
+        );
+        let bytes = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(probe.post("binding", BINDING_REQUEST.to_vec()))
+        })
+        .expect("binding handshake");
+        let binding = ScopeBinding::from_wire(&bytes).expect("binding reply");
+        Self { binding, ..probe }
+    }
+
+    fn with_binding(port: u64, deadline: Duration, binding: ScopeBinding) -> Self {
         Self {
+            binding,
             client: reqwest::Client::builder()
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
@@ -84,13 +103,18 @@ impl Http {
 }
 
 impl CountStoreTransport for Http {
+    fn binding(&self) -> &ScopeBinding {
+        &self.binding
+    }
+
     fn call<'a>(
         &'a self,
         request: &'a CountRequest,
     ) -> BoxFuture<'a, Result<CountReply, CallError>> {
         Box::pin(async move {
             let bytes = self.post(request.op(), request.to_wire()).await?;
-            CountReply::from_wire(request.op(), &bytes).map_err(|e| CallError::Lost(e.to_string()))
+            CountReply::from_wire(request.op(), &bytes)
+                .map_err(|e| CallError::BadReply(e.to_string()))
         })
     }
 }
@@ -100,6 +124,7 @@ struct Harness {
     child: Child,
     ports: Value,
     admin: reqwest::Client,
+    root: String,
 }
 
 fn inputs() -> Result<(PathBuf, PathBuf), String> {
@@ -132,10 +157,14 @@ impl Harness {
     /// Fails closed: this target is opt-in (feature `count-store-interop`), so missing inputs are
     /// an error, never a skip.
     fn start(executions: &[&str]) -> Self {
+        Self::start_rooted(executions, ROOT)
+    }
+
+    fn start_rooted(executions: &[&str], root: &str) -> Self {
         let (worker, tools) =
             inputs().unwrap_or_else(|why| panic!("count-store-interop inputs missing: {why}"));
         let stub = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/count_store_stub.mjs");
-        let config = json!({ "root": ROOT, "owner": OWNER, "executions": executions }).to_string();
+        let config = json!({ "root": root, "owner": OWNER, "executions": executions }).to_string();
         let mut child = Command::new("node")
             .arg(stub)
             .arg(worker)
@@ -159,6 +188,7 @@ impl Harness {
                 .timeout(Duration::from_secs(30))
                 .build()
                 .unwrap(),
+            root: root.to_string(),
         }
     }
 
@@ -181,7 +211,9 @@ impl Harness {
         } else {
             "executor"
         };
-        CountStoreClient::new(Http::new(self.port(exec, name), deadline), role, ROOT).unwrap()
+        let expected = ScopeBinding::new(role, &self.root, exec).unwrap();
+        CountStoreClient::new_expecting(Http::new(self.port(exec, name), deadline), &expected)
+            .expect("the forwarder is bound to the scope this test expects")
     }
 
     async fn admin(&self, cmd: Value) -> Value {
@@ -210,7 +242,11 @@ impl Harness {
 
     /// A raw forged request to a role's forwarder: what a compromised caller could send.
     async fn raw(&self, exec: &str, role: &str, op: &str, args: Value) -> CountReply {
-        let http = Http::new(self.port(exec, role), Duration::from_secs(10));
+        let http = Http::with_binding(
+            self.port(exec, role),
+            Duration::from_secs(10),
+            ScopeBinding::new(CountRole::Executor, "raw/", "raw").unwrap(),
+        );
         let wire = serde_json::to_vec(&json!({"op": op, "args": args})).unwrap();
         CountReply::from_wire(op, &http.post(op, wire).await.unwrap()).unwrap()
     }
@@ -237,6 +273,7 @@ fn strong(e: &ETag) -> bool {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in: needs node, the #238 Worker source and pinned Miniflare; run with --features count-store-interop -- --ignored"]
 async fn roles_etags_races_and_bounds_against_the_real_worker() {
     let h = Harness::start(&["q-1"]);
     let co = Arc::new(h.store("q-1", CountRole::Coordinator));
@@ -414,6 +451,7 @@ async fn roles_etags_races_and_bounds_against_the_real_worker() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in: needs node, the #238 Worker source and pinned Miniflare; run with --features count-store-interop -- --ignored"]
 async fn unauthorized_work_claims_and_stop_reach_no_bucket() {
     let h = Harness::start(&["q-1"]);
     let co = h.store("q-1", CountRole::Coordinator);
@@ -581,6 +619,7 @@ async fn unauthorized_work_claims_and_stop_reach_no_bucket() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in: needs node, the #238 Worker source and pinned Miniflare; run with --features count-store-interop -- --ignored"]
 async fn lost_replies_are_ambiguous_and_never_retried() {
     let h = Harness::start(&["q-1"]);
     let co = h.store("q-1", CountRole::Coordinator);
@@ -656,12 +695,11 @@ async fn lost_replies_are_ambiguous_and_never_retried() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
-    let dead = CountStoreClient::new(
-        Http::new(port as u64, Duration::from_secs(2)),
-        CountRole::Coordinator,
-        ROOT,
-    )
-    .unwrap();
+    let dead = CountStoreClient::new(Http::with_binding(
+        port as u64,
+        Duration::from_secs(2),
+        ScopeBinding::new(CountRole::Coordinator, ROOT, "q-1").unwrap(),
+    ));
     assert!(matches!(
         dead.put_if_absent("axon/q-1/c", b("C")).await,
         Err(StoreError::Failed { .. })
@@ -669,6 +707,7 @@ async fn lost_replies_are_ambiguous_and_never_retried() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in: needs node, the #238 Worker source and pinned Miniflare; run with --features count-store-interop -- --ignored"]
 async fn forwarder_serves_one_fixed_route_without_redirects() {
     let h = Harness::start(&["q-1"]);
     let port = h.port("q-1", "coordinator");
@@ -709,6 +748,7 @@ const APPLICABLE: &[&str] = &[
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in: needs node, the #238 Worker source and pinned Miniflare; run with --features count-store-interop -- --ignored"]
 async fn shared_conformance_scenarios_that_fit_the_allowlist() {
     let mut all: Vec<&str> = APPLICABLE.to_vec();
     all.push("gc");
@@ -782,5 +822,131 @@ async fn shared_conformance_scenarios_that_fit_the_allowlist() {
     assert!(
         races.is_err(),
         "the scenario spans executions; the Worker pins one"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in: needs node, the #238 Worker source and pinned Miniflare; run with --features count-store-interop -- --ignored"]
+async fn a_forwarder_bound_to_another_scope_is_refused_before_any_operation() {
+    // The forwarder is pinned to `other/`; the caller expects `axon/`. The client must not pair
+    // axon/ keys with an other/ adapter, and no store operation may reach the Worker.
+    let h = Harness::start_rooted(&["q-1"], "other/");
+    for (role_name, role) in [
+        ("coordinator", CountRole::Coordinator),
+        ("executor", CountRole::Executor),
+    ] {
+        let http = Http::new(h.port("q-1", role_name), Duration::from_secs(10));
+        assert_eq!(http.binding().root(), "other/");
+        let expected = ScopeBinding::new(role, ROOT, "q-1").unwrap();
+        assert!(
+            CountStoreClient::new_expecting(http, &expected).is_err(),
+            "{role_name}"
+        );
+    }
+    // Wrong role (executor listener where a coordinator is expected) and wrong execution.
+    let h2 = Harness::start(&["q-1", "q-2"]);
+    let exec_http = Http::new(h2.port("q-1", "executor"), Duration::from_secs(10));
+    let want = ScopeBinding::new(CountRole::Coordinator, ROOT, "q-1").unwrap();
+    assert!(CountStoreClient::new_expecting(exec_http, &want).is_err());
+    let other_exec = Http::new(h2.port("q-2", "coordinator"), Duration::from_secs(10));
+    assert!(CountStoreClient::new_expecting(other_exec, &want).is_err());
+    // The matching pairing works and the handshake itself did no store work.
+    let ok = h2.store("q-1", CountRole::Coordinator);
+    assert_eq!(h2.calls("q-1").await, json!({}));
+    assert_eq!(h.calls("q-1").await, json!({}));
+    assert!(ok.get("axon/q-1/none", 8).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "opt-in: needs node, the #238 Worker source and pinned Miniflare; run with --features count-store-interop -- --ignored"]
+async fn unknown_methods_are_refused_before_dispatch_and_rpc_throws_after_dispatch_are_unknown() {
+    let h = Harness::start(&["q-1"]);
+    let co = h.store("q-1", CountRole::Coordinator);
+    let ex = h.store("q-1", CountRole::Executor);
+
+    // Pre-dispatch: an unknown method, and a method the role has no entrypoint for, are refused by
+    // the forwarder with nothing dispatched (no call counted, no bucket touched).
+    let before = h.snapshot("q-1").await;
+    for (role, op) in [
+        ("executor", "cas"),
+        ("executor", "remove"),
+        ("coordinator", "put"),
+        ("executor", "delete"),
+    ] {
+        let reply = h
+            .raw(
+                "q-1",
+                role,
+                op,
+                json!({"key": "q-1/a", "etag": "0".repeat(32)}),
+            )
+            .await;
+        assert!(
+            matches!(reply, CountReply::Rejected { ref reason, .. } if reason == "no_such_method"),
+            "{role}.{op}: {reply:?}"
+        );
+    }
+    assert_eq!(h.calls("q-1").await, json!({}), "nothing was dispatched");
+    assert_eq!(
+        h.admin(json!({"cmd":"refused","exec":"q-1"})).await["executor.cas"],
+        1
+    );
+    assert_eq!(h.snapshot("q-1").await, before);
+
+    // After dispatch: the RPC method call itself throws (a real workerd RPC failure on a method
+    // that does not exist on the entrypoint). For writes that is `unknown`, never a refusal.
+    h.admin(json!({"cmd":"mode","exec":"q-1","mode":"rpc_throw"}))
+        .await;
+    let e = co
+        .put_if_absent("axon/q-1/thrown", b("A"))
+        .await
+        .unwrap_err();
+    assert!(e.is_ambiguous(), "{e}");
+    let led = ETag::new("0".repeat(32));
+    assert!(co
+        .put_if_match("axon/_ops/ledger.json", b("2"), &led)
+        .await
+        .unwrap_err()
+        .is_ambiguous());
+    assert!(co
+        .delete("axon/_ops/running/q-1")
+        .await
+        .unwrap_err()
+        .is_ambiguous());
+    assert!(ex
+        .put_if_absent("axon/q-1/thrown2", b("A"))
+        .await
+        .unwrap_err()
+        .is_ambiguous());
+    let raw = h
+        .raw(
+            "q-1",
+            "coordinator",
+            "create",
+            json!({"key":"q-1/thrown3","body_hex":"41"}),
+        )
+        .await;
+    assert_eq!(
+        raw,
+        CountReply::Unknown,
+        "the stub answers unknown, not rejected"
+    );
+    // Reads that throw after dispatch do not become an absence: they are not a reply at all.
+    assert!(ex.get("axon/q-1/thrown", 8).await.is_err());
+    let calls = h.calls("q-1").await;
+    assert_eq!(
+        (
+            calls["coordinator.create"].as_u64(),
+            calls["coordinator.cas"].as_u64(),
+            calls["executor.create"].as_u64()
+        ),
+        (Some(2), Some(1), Some(1)),
+        "each attempted once"
+    );
+    h.admin(json!({"cmd":"mode","exec":"q-1","mode":"normal"}))
+        .await;
+    assert!(
+        co.get("axon/q-1/thrown", 8).await.unwrap().is_none(),
+        "nothing was written"
     );
 }

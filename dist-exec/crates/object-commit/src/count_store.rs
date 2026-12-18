@@ -228,9 +228,38 @@ struct WireObject {
 #[error("bad count-store reply: {0}")]
 pub struct DecodeError(pub String);
 
+impl WireReply {
+    /// The names of the fields (besides `status`) this reply carries.
+    fn present(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        for (name, set) in [
+            ("etag", self.etag.is_some()),
+            ("size", self.size.is_some()),
+            ("body", self.body.is_some()),
+            ("reason", self.reason.is_some()),
+            ("truncated", self.truncated.is_some()),
+            ("objects", self.objects.is_some()),
+            ("attempted", self.attempted.is_some()),
+        ] {
+            if set {
+                out.push(name);
+            }
+        }
+        out
+    }
+}
+
+fn clip(text: &str) -> String {
+    text.chars().take(64).collect()
+}
+
 impl CountReply {
-    /// Strictly decodes the forwarder's reply to `op`. Unknown fields, unknown statuses, replies
-    /// over [`MAX_REPLY_BYTES`] and malformed bodies are errors.
+    /// Strictly decodes the forwarder's reply to `op`. Every `(op, status)` pair has an exact set
+    /// of required and permitted fields (the shapes `count-store.js` emits); an extra,
+    /// contradictory or missing field (`absent` with `attempted`, `rejected` with `attempted`,
+    /// `unknown` without `attempted: true`, ...) is an error, as are unknown fields and statuses,
+    /// replies over [`MAX_REPLY_BYTES`] and malformed bodies. A decoded reply is therefore never an
+    /// authoritative absence or a definite refusal merely because one field looked right.
     pub fn from_wire(op: &str, bytes: &[u8]) -> Result<Self, DecodeError> {
         let bad = |m: &str| DecodeError(m.to_string());
         if bytes.len() > MAX_REPLY_BYTES {
@@ -238,29 +267,62 @@ impl CountReply {
         }
         let wire: WireReply =
             serde_json::from_slice(bytes).map_err(|e| DecodeError(e.to_string()))?;
-        let size = || wire.size.ok_or_else(|| bad("missing size"));
-        let reply = match (op, wire.status.as_str()) {
+        let status = wire.status.as_str();
+        // (required, optional) fields for this pair.
+        let shape: (&[&str], &[&str]) = match (op, status) {
+            ("get", "ok") => (&["size", "body"], &["etag"]),
+            ("head", "ok") => (&["size"], &["etag"]),
+            ("list", "ok") => (&["truncated", "objects"], &[]),
+            ("get" | "head", "absent") => (&[], &[]),
+            ("create", "created") | ("cas", "swapped") => (&["size"], &["etag"]),
+            ("create", "duplicate" | "conflict") => (&[], &["etag"]),
+            ("cas", "stale") | ("remove", "removed") => (&[], &[]),
+            ("create" | "cas", "stopped" | "stop_unknown") => (&[], &[]),
+            (_, "unknown") => (&["attempted"], &[]),
+            ("get" | "head", "rejected") if wire.reason.as_deref() == Some("object_too_large") => {
+                (&["reason", "size"], &[])
+            }
+            (_, "rejected") => (&["reason"], &[]),
+            _ => return Err(DecodeError(format!("status `{}` for `{op}`", clip(status)))),
+        };
+        let present = wire.present();
+        if let Some(missing) = shape.0.iter().find(|f| !present.contains(f)) {
+            return Err(DecodeError(format!("`{status}` without `{missing}`")));
+        }
+        if let Some(extra) = present
+            .iter()
+            .find(|f| !shape.0.contains(f) && !shape.1.contains(f))
+        {
+            return Err(DecodeError(format!("`{status}` with unexpected `{extra}`")));
+        }
+        if status == "unknown" && wire.attempted != Some(true) {
+            return Err(bad("`unknown` must say attempted: true"));
+        }
+        let etag = wire.etag.clone();
+        let size = wire.size.unwrap_or(0);
+        Ok(match (op, status) {
             ("get", "ok") => {
-                let body = hex_decode(wire.body.as_deref().ok_or_else(|| bad("missing body"))?)
-                    .map_err(bad)?;
+                let body = hex_decode(wire.body.as_deref().unwrap_or("")).map_err(bad)?;
+                if body.len() as u64 != size {
+                    return Err(bad("size does not match the body"));
+                }
                 CountReply::Object {
-                    etag: wire.etag.clone(),
-                    size: size()?,
+                    etag,
+                    size,
                     body: Some(Bytes::from(body)),
                 }
             }
             ("head", "ok") => CountReply::Object {
-                etag: wire.etag.clone(),
-                size: size()?,
+                etag,
+                size,
                 body: None,
             },
             ("list", "ok") => CountReply::Page {
-                truncated: wire.truncated.ok_or_else(|| bad("missing truncated"))?,
+                truncated: wire.truncated.unwrap_or(true),
                 objects: wire
                     .objects
-                    .as_deref()
-                    .ok_or_else(|| bad("missing objects"))?
                     .iter()
+                    .flatten()
                     .map(|o| CountListEntry {
                         key: o.key.clone(),
                         etag: o.etag.clone(),
@@ -269,59 +331,133 @@ impl CountReply {
                     })
                     .collect(),
             },
-            ("get" | "head", "absent") => CountReply::Absent,
-            ("create", "created") => CountReply::Created {
-                etag: wire.etag.clone(),
-                size: size()?,
-            },
-            ("create", "duplicate") => CountReply::Duplicate {
-                etag: wire.etag.clone(),
-            },
-            ("create", "conflict") => CountReply::Conflict {
-                etag: wire.etag.clone(),
-            },
-            ("cas", "swapped") => CountReply::Swapped {
-                etag: wire.etag.clone(),
-                size: size()?,
-            },
-            ("cas", "stale") => CountReply::Stale,
-            ("remove", "removed") => CountReply::Removed,
-            ("create" | "cas", "stopped") => CountReply::Stopped,
-            ("create" | "cas", "stop_unknown") => CountReply::StopUnknown,
-            (_, "unknown") if wire.attempted == Some(true) => CountReply::Unknown,
-            (_, "rejected") => CountReply::Rejected {
-                reason: wire
-                    .reason
-                    .clone()
-                    .ok_or_else(|| bad("rejected without reason"))?,
+            (_, "absent") => CountReply::Absent,
+            (_, "created") => CountReply::Created { etag, size },
+            (_, "duplicate") => CountReply::Duplicate { etag },
+            (_, "conflict") => CountReply::Conflict { etag },
+            (_, "swapped") => CountReply::Swapped { etag, size },
+            (_, "stale") => CountReply::Stale,
+            (_, "removed") => CountReply::Removed,
+            (_, "stopped") => CountReply::Stopped,
+            (_, "stop_unknown") => CountReply::StopUnknown,
+            (_, "unknown") => CountReply::Unknown,
+            _ => CountReply::Rejected {
+                reason: clip(wire.reason.as_deref().unwrap_or("")),
                 size: wire.size,
             },
-            (op, status) => return Err(DecodeError(format!("status `{status}` for `{op}`"))),
-        };
-        if wire.body.is_some() && !matches!(reply, CountReply::Object { body: Some(_), .. }) {
-            return Err(bad("unexpected body"));
-        }
-        Ok(reply)
+        })
     }
 }
 
-/// A transport call that produced no reply.
+/// A transport call that produced no usable reply.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CallError {
     /// The request was certainly never delivered (for example the connection was refused).
     #[error("not sent: {0}")]
     NotSent(String),
-    /// The request may have been delivered: a timeout, a reset, an over-long or malformed reply.
+    /// The request may have been delivered: a timeout, a reset, a non-200 or over-long reply.
     #[error("lost: {0}")]
     Lost(String),
+    /// A reply arrived but is not a valid reply to this request ([`CountReply::from_wire`]
+    /// failed). For a write the outcome is unknown (`Ambiguous`); for a read it fails closed.
+    #[error("bad reply: {0}")]
+    BadReply(String),
+}
+
+/// The scope a trusted adapter is pinned to: its role, the root inside the buckets and the one
+/// execution. The client derives its root and role gate from this and from nothing else, so no
+/// constructor combination can strip root A and report root B.
+///
+/// Contract for implementors of [`CountStoreTransport::binding`]: the value must come from the
+/// trusted adapter's own deployment-pinned configuration (for the loopback forwarder, its answer
+/// to the one startup `binding` handshake, [`BINDING_REQUEST`]), be taken once when the transport
+/// is established, and never be derived from caller or test-supplied settings. This type cannot
+/// prove that by itself; this crate does not wire a production adapter, so the proof belongs to
+/// the eventual dedicated forwarder and is kept out of the client on purpose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeBinding {
+    role: CountRole,
+    root: String,
+    execution_id: String,
+}
+
+/// The startup handshake request the forwarder answers with its pinned [`ScopeBinding`]. It
+/// performs no store operation and carries no argument.
+pub const BINDING_REQUEST: &[u8] = br#"{"op":"binding"}"#;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireBinding {
+    status: String,
+    role: String,
+    root: String,
+    execution_id: String,
+}
+
+impl ScopeBinding {
+    /// `root` is decoded plain segments with a trailing `/`; `execution_id` is one plain segment.
+    pub fn new(role: CountRole, root: &str, execution_id: &str) -> Result<Self, ConfigError> {
+        let trimmed = root.strip_suffix('/').unwrap_or("");
+        if !root.ends_with('/')
+            || !plain_segments(trimmed)
+            || root.len() >= MAX_RELATIVE_KEY_BYTES
+            || execution_id.contains('/')
+            || !plain_segments(execution_id)
+        {
+            return Err(ConfigError(
+                "root must be plain decoded segments ending in `/` and the execution one segment"
+                    .into(),
+            ));
+        }
+        Ok(Self {
+            role,
+            root: root.into(),
+            execution_id: execution_id.into(),
+        })
+    }
+
+    /// Strictly decodes the forwarder's answer to [`BINDING_REQUEST`].
+    pub fn from_wire(bytes: &[u8]) -> Result<Self, ConfigError> {
+        let bad = |m: String| ConfigError(m);
+        if bytes.len() > 4096 {
+            return Err(bad("binding reply over the bound".into()));
+        }
+        let wire: WireBinding =
+            serde_json::from_slice(bytes).map_err(|e| bad(format!("binding reply: {e}")))?;
+        let role = match wire.role.as_str() {
+            "coordinator" => CountRole::Coordinator,
+            "executor" => CountRole::Executor,
+            _ => return Err(bad("binding reply names an unknown role".into())),
+        };
+        if wire.status != "bound" {
+            return Err(bad("binding reply is not `bound`".into()));
+        }
+        Self::new(role, &wire.root, &wire.execution_id)
+    }
+
+    pub fn role(&self) -> CountRole {
+        self.role
+    }
+
+    pub fn root(&self) -> &str {
+        &self.root
+    }
+
+    pub fn execution_id(&self) -> &str {
+        &self.execution_id
+    }
 }
 
 /// Carries one typed request to the fixed loopback forwarder and returns its decoded reply.
 ///
 /// Implementations must: never follow redirects, never read proxy environment, never retry, bound
 /// every call with a deadline (a missed deadline is [`CallError::Lost`]), and stop reading a
-/// reply at [`MAX_REPLY_BYTES`]. They must not choose a role, a bucket or a root.
+/// reply at [`MAX_REPLY_BYTES`]. They must not choose a role, a bucket or a root, and must report
+/// the scope they are pinned to through [`CountStoreTransport::binding`] (see [`ScopeBinding`]).
 pub trait CountStoreTransport: crate::store::MaybeSendSync {
+    /// The adapter's verified, immutable scope for the life of this transport.
+    fn binding(&self) -> &ScopeBinding;
+
     fn call<'a>(
         &'a self,
         request: &'a CountRequest,
@@ -396,20 +532,27 @@ fn strong_etag(etag: &str) -> bool {
 }
 
 impl<T: CountStoreTransport> CountStoreClient<T> {
-    /// `root` is the Worker's pinned `COUNT_STORE_ROOT`: decoded plain segments with a trailing
-    /// `/` (`OutputRootV3::object_prefix`).
-    pub fn new(transport: T, role: CountRole, root: &str) -> Result<Self, ConfigError> {
-        let trimmed = root.strip_suffix('/').unwrap_or("");
-        if !root.ends_with('/') || !plain_segments(trimmed) || root.len() >= MAX_FULL_KEY_BYTES {
-            return Err(ConfigError(
-                "root must be plain decoded segments ending in `/`".into(),
-            ));
-        }
-        Ok(Self {
+    /// A client for exactly the scope the transport is bound to; there is no way to give a
+    /// different root or role.
+    pub fn new(transport: T) -> Self {
+        let role = transport.binding().role();
+        let root = transport.binding().root().to_string();
+        Self {
             transport,
             role,
-            root: root.to_string(),
-        })
+            root,
+        }
+    }
+
+    /// Like [`Self::new`], but refuses a transport whose bound scope is not `expected` (checked
+    /// before any operation).
+    pub fn new_expecting(transport: T, expected: &ScopeBinding) -> Result<Self, ConfigError> {
+        if transport.binding() != expected {
+            return Err(ConfigError(
+                "the transport is bound to a different role, root or execution".into(),
+            ));
+        }
+        Ok(Self::new(transport))
     }
 
     fn failed(&self, op: &'static str, key: &str, message: impl Into<String>) -> StoreError {
@@ -469,10 +612,19 @@ impl<T: CountStoreTransport> CountStoreClient<T> {
         key: &str,
         request: CountRequest,
     ) -> Result<CountReply, StoreError> {
-        match self.transport.call(&request).await {
+        let reply = self.transport.call(&request).await;
+        match reply {
             Ok(reply) => Ok(reply),
             Err(CallError::NotSent(m)) => Err(self.failed(op, key, format!("not sent: {m}"))),
             Err(CallError::Lost(m)) => Err(self.ambiguous(op, key, format!("lost: {m}"))),
+            Err(CallError::BadReply(m)) if request.is_write() => Err(self.ambiguous(
+                op,
+                key,
+                format!("unusable reply to a write, outcome unknown: {m}"),
+            )),
+            Err(CallError::BadReply(m)) => {
+                Err(self.failed(op, key, format!("unusable reply: {m}")))
+            }
         }
     }
 
@@ -548,8 +700,12 @@ impl<T: CountStoreTransport> CommitStore for CountStoreClient<T> {
                     size,
                     body: Some(body),
                 } => {
-                    if body.len() as u64 != size {
-                        return Err(self.failed(op, key, "reply size does not match its body"));
+                    if body.len() as u64 != size || size > MAX_BODY_BYTES as u64 {
+                        return Err(self.failed(
+                            op,
+                            key,
+                            "reply size does not match its body or exceeds the Worker bound",
+                        ));
                     }
                     if size > max_bytes {
                         return Err(too_large(size));
@@ -567,7 +723,9 @@ impl<T: CountStoreTransport> CommitStore for CountStoreClient<T> {
                 CountReply::Rejected {
                     reason,
                     size: Some(size),
-                } if reason == "object_too_large" => Err(too_large(size)),
+                } if reason == "object_too_large" && size > MAX_BODY_BYTES as u64 => {
+                    Err(too_large(size))
+                }
                 CountReply::Rejected { reason, .. } => {
                     Err(self.failed(op, key, format!("rejected: {reason}")))
                 }
@@ -600,19 +758,21 @@ impl<T: CountStoreTransport> CommitStore for CountStoreClient<T> {
                     "bad_etag: only strong 32-hex ETags can be matched",
                 ));
             }
+            let len = bytes.len() as u64;
             let request = CountRequest::Cas {
                 key: rel,
                 body: bytes,
                 etag: etag.0.clone(),
             };
             match self.send(op, key, request).await? {
-                CountReply::Swapped { etag: Some(e), .. } if strong_etag(&e) => {
-                    Ok(PutIfMatch::Updated(ETag(e)))
-                }
+                CountReply::Swapped {
+                    etag: Some(e),
+                    size,
+                } if strong_etag(&e) && size == len => Ok(PutIfMatch::Updated(ETag(e))),
                 CountReply::Swapped { .. } => Err(self.ambiguous(
                     op,
                     key,
-                    "swapped without a strong ETag; read the object back",
+                    "swapped without a strong ETag or with another size; read the object back",
                 )),
                 CountReply::Stale => Ok(PutIfMatch::PreconditionFailed),
                 other => Err(self.refusal(op, key, other)),
@@ -653,7 +813,11 @@ impl<T: CountStoreTransport> CommitStore for CountStoreClient<T> {
             let rel = prefix
                 .strip_prefix(&self.root)
                 .filter(|r| r.ends_with('/') && plain_segments(&r[..r.len() - 1]))
-                .filter(|r| r.len() <= MAX_RELATIVE_KEY_BYTES)
+                // The Worker classifies `prefix + "x"`: that key obeys both key bounds.
+                .filter(|r| {
+                    r.len() < MAX_RELATIVE_KEY_BYTES
+                        && self.root.len() + r.len() < MAX_FULL_KEY_BYTES
+                })
                 .ok_or_else(|| {
                     self.failed(
                         op,
@@ -674,24 +838,34 @@ impl<T: CountStoreTransport> CommitStore for CountStoreClient<T> {
                     prefix,
                     format!("truncated: more than {MAX_LIST} objects and the Worker has no cursor"),
                 )),
-                CountReply::Page { objects, .. } if objects.len() <= MAX_LIST => objects
-                    .into_iter()
-                    .map(|o| {
-                        if !o.key.starts_with(&rel) || !plain_segments(&o.key) {
-                            return Err(self.failed(
+                CountReply::Page { objects, .. } if objects.len() <= MAX_LIST => {
+                    let mut seen = std::collections::BTreeSet::new();
+                    objects
+                        .into_iter()
+                        .map(|o| {
+                            let valid = o.key.len() > rel.len()
+                                && o.key.starts_with(&rel)
+                                && o.key.len() <= MAX_RELATIVE_KEY_BYTES
+                                && self.root.len() + o.key.len() <= MAX_FULL_KEY_BYTES
+                                && plain_segments(&o.key)
+                                && o.etag.as_deref().is_none_or(strong_etag)
+                                && seen.insert(o.key.clone());
+                            if !valid {
+                                return Err(self.failed(
                                 op,
                                 prefix,
-                                "listed key outside the requested prefix",
+                                "listed key is invalid, duplicated or outside the requested prefix",
                             ));
-                        }
-                        Ok(ListedObject {
-                            key: format!("{}{}", self.root, o.key),
-                            size: o.size,
-                            // Not reported by the current Worker; nothing in the protocol reads it.
-                            last_modified_ms: o.uploaded_ms.unwrap_or(0),
+                            }
+                            Ok(ListedObject {
+                                key: format!("{}{}", self.root, o.key),
+                                size: o.size,
+                                // Not reported by the current Worker; nothing in the protocol reads it.
+                                last_modified_ms: o.uploaded_ms.unwrap_or(0),
+                            })
                         })
-                    })
-                    .collect(),
+                        .collect()
+                }
                 CountReply::Rejected { reason, .. } => {
                     Err(self.failed(op, prefix, format!("rejected: {reason}")))
                 }

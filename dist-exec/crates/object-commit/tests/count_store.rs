@@ -26,13 +26,21 @@ impl Mock {
     }
 }
 
-impl CountStoreTransport for &Mock {
+/// A transport over the mock, pinned to one scope (as a trusted adapter's handshake would).
+struct Bound<'a>(&'a Mock, ScopeBinding);
+
+impl CountStoreTransport for Bound<'_> {
+    fn binding(&self) -> &ScopeBinding {
+        &self.1
+    }
+
     fn call<'a>(
         &'a self,
         request: &'a CountRequest,
     ) -> BoxFuture<'a, Result<CountReply, CallError>> {
-        self.calls.lock().unwrap().push(request.clone());
+        self.0.calls.lock().unwrap().push(request.clone());
         let reply = self
+            .0
             .replies
             .lock()
             .unwrap()
@@ -45,8 +53,12 @@ impl CountStoreTransport for &Mock {
 const E1: &str = "0123456789abcdef0123456789abcdef";
 const E2: &str = "fedcba9876543210fedcba9876543210";
 
-fn client(mock: &Mock, role: CountRole) -> CountStoreClient<&Mock> {
-    CountStoreClient::new(mock, role, "axon/").unwrap()
+fn scope(role: CountRole, root: &str) -> ScopeBinding {
+    ScopeBinding::new(role, root, "q").unwrap()
+}
+
+fn client(mock: &Mock, role: CountRole) -> CountStoreClient<Bound<'_>> {
+    CountStoreClient::new(Bound(mock, scope(role, "axon/")))
 }
 
 #[tokio::test]
@@ -248,10 +260,25 @@ async fn refusals_before_any_call() {
         assert!(co.list(prefix).await.is_err(), "{prefix}");
     }
     assert_eq!(m.calls(), 0);
-    assert!(CountStoreClient::new(&m, CountRole::Coordinator, "axon").is_err());
-    assert!(CountStoreClient::new(&m, CountRole::Coordinator, "../").is_err());
-    assert!(CountStoreClient::new(&m, CountRole::Coordinator, "a%2fb/").is_err());
-    assert!(CountStoreClient::new(&m, CountRole::Coordinator, "/").is_err());
+    for root in [
+        "axon",
+        "../",
+        "a%2fb/",
+        "/",
+        "a//b/",
+        &format!("{}/", "a".repeat(600)),
+    ] {
+        assert!(
+            ScopeBinding::new(CountRole::Coordinator, root, "q").is_err(),
+            "{root}"
+        );
+    }
+    for exec in ["", "a/b", "..", "a b"] {
+        assert!(
+            ScopeBinding::new(CountRole::Coordinator, "axon/", exec).is_err(),
+            "{exec}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -459,4 +486,387 @@ fn endpoint_is_explicitly_loopback_with_a_fixed_path() {
     ] {
         assert!(LoopbackEndpoint::parse(bad).is_err(), "{bad}");
     }
+}
+
+const GOOD_BINDING: &str =
+    r#"{"status":"bound","role":"coordinator","root":"axon/","execution_id":"q-1"}"#;
+
+#[test]
+fn the_client_is_paired_to_the_transport_bound_scope() {
+    // Root A in the keys can never be reported as root B: the root comes only from the binding.
+    let m = Mock::default();
+    let b_scope = Bound(&m, scope(CountRole::Coordinator, "rootb/"));
+    let c = CountStoreClient::new(b_scope);
+    futures::executor::block_on(async {
+        for key in ["axon/q/a", "rootb", "rootb/", "other/rootb/q/a"] {
+            assert!(c.put_if_absent(key, Bytes::new()).await.is_err(), "{key}");
+            assert!(c.get(key, 1).await.is_err(), "{key}");
+        }
+        assert!(c.list("axon/q/").await.is_err());
+    });
+    assert_eq!(m.calls(), 0);
+
+    // A mismatch with the expected scope is refused before any operation.
+    for (role, root, exec) in [
+        (CountRole::Coordinator, "axon/", "q-2"),
+        (CountRole::Coordinator, "other/", "q-1"),
+        (CountRole::Executor, "axon/", "q-1"),
+    ] {
+        let t = Bound(&m, ScopeBinding::new(role, root, exec).unwrap());
+        let expected = ScopeBinding::new(CountRole::Coordinator, "axon/", "q-1").unwrap();
+        assert!(
+            CountStoreClient::new_expecting(t, &expected).is_err(),
+            "{root} {exec}"
+        );
+    }
+    let expected = ScopeBinding::new(CountRole::Coordinator, "axon/", "q-1").unwrap();
+    let t = Bound(&m, expected.clone());
+    assert!(CountStoreClient::new_expecting(t, &expected).is_ok());
+    assert_eq!(m.calls(), 0);
+
+    // The handshake reply is strict.
+    let ok = ScopeBinding::from_wire(GOOD_BINDING.as_bytes()).unwrap();
+    assert_eq!(
+        (ok.role(), ok.root(), ok.execution_id()),
+        (CountRole::Coordinator, "axon/", "q-1")
+    );
+    for bad in [
+        GOOD_BINDING.replace("coordinator", "admin"),
+        GOOD_BINDING.replace("bound", "ok"),
+        GOOD_BINDING.replace("axon/", "../"),
+        GOOD_BINDING.replace("}", r#","extra":1}"#),
+        GOOD_BINDING.replace(r#""execution_id":"q-1""#, r#""execution_id":"a/b""#),
+        "{}".to_string(),
+    ] {
+        assert!(ScopeBinding::from_wire(bad.as_bytes()).is_err(), "{bad}");
+    }
+    assert_eq!(BINDING_REQUEST, br#"{"op":"binding"}"#);
+}
+
+#[test]
+fn contradictory_or_extra_wire_fields_are_never_authoritative() {
+    let d = |op, s: &str| CountReply::from_wire(op, s.as_bytes());
+    // Contradictions with `attempted`.
+    for (op, body) in [
+        ("get", r#"{"status":"absent","attempted":true}"#),
+        ("head", r#"{"status":"absent","attempted":true}"#),
+        (
+            "create",
+            r#"{"status":"rejected","reason":"role_denied","attempted":true}"#,
+        ),
+        ("cas", r#"{"status":"stale","attempted":true}"#),
+        (
+            "create",
+            r#"{"status":"created","size":1,"attempted":true}"#,
+        ),
+        ("remove", r#"{"status":"removed","attempted":true}"#),
+        ("create", r#"{"status":"stopped","attempted":true}"#),
+        ("create", r#"{"status":"unknown","attempted":false}"#),
+        ("create", r#"{"status":"unknown"}"#),
+        (
+            "create",
+            r#"{"status":"unknown","attempted":true,"reason":"x"}"#,
+        ),
+        // Extra fields on otherwise legitimate statuses.
+        ("get", r#"{"status":"absent","etag":"x"}"#),
+        ("get", r#"{"status":"absent","size":0}"#),
+        (
+            "cas",
+            r#"{"status":"stale","etag":"0123456789abcdef0123456789abcdef"}"#,
+        ),
+        ("create", r#"{"status":"rejected","reason":"x","size":3}"#),
+        (
+            "get",
+            r#"{"status":"rejected","reason":"out_of_scope","size":3}"#,
+        ),
+        ("create", r#"{"status":"duplicate","etag":null,"size":1}"#),
+        ("create", r#"{"status":"conflict","reason":"x"}"#),
+        ("remove", r#"{"status":"removed","reason":"x"}"#),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":[],"size":1}"#,
+        ),
+        (
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":[],"body":"00"}"#,
+        ),
+        ("head", r#"{"status":"ok","size":1,"reason":"x"}"#),
+        (
+            "get",
+            r#"{"status":"ok","size":1,"body":"00","truncated":false}"#,
+        ),
+        // Missing required fields.
+        ("create", r#"{"status":"created"}"#),
+        ("cas", r#"{"status":"swapped","etag":null}"#),
+        ("get", r#"{"status":"rejected"}"#),
+        (
+            "get",
+            r#"{"status":"rejected","reason":"object_too_large"}"#,
+        ),
+        ("list", r#"{"status":"ok","objects":[]}"#),
+        // Status for the wrong op.
+        ("get", r#"{"status":"stopped"}"#),
+        ("remove", r#"{"status":"stale"}"#),
+        ("list", r#"{"status":"absent"}"#),
+        ("get", r#"{"status":"ok","size":2,"body":"00"}"#),
+    ] {
+        assert!(d(op, body).is_err(), "{op} {body}");
+    }
+    // The genuine #238 shapes still decode.
+    let e = "0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        d("get", r#"{"status":"absent"}"#).unwrap(),
+        CountReply::Absent
+    );
+    assert_eq!(
+        d("create", r#"{"status":"unknown","attempted":true}"#).unwrap(),
+        CountReply::Unknown
+    );
+    assert_eq!(
+        d("get", r#"{"status":"unknown","attempted":true}"#).unwrap(),
+        CountReply::Unknown
+    );
+    assert_eq!(
+        d("create", r#"{"status":"duplicate","etag":null}"#).unwrap(),
+        CountReply::Duplicate { etag: None }
+    );
+    assert_eq!(
+        d(
+            "create",
+            &format!(r#"{{"status":"created","etag":"{e}","size":1}}"#)
+        )
+        .unwrap(),
+        CountReply::Created {
+            etag: Some(e.into()),
+            size: 1
+        }
+    );
+    assert_eq!(
+        d(
+            "cas",
+            &format!(r#"{{"status":"swapped","etag":"{e}","size":2}}"#)
+        )
+        .unwrap(),
+        CountReply::Swapped {
+            etag: Some(e.into()),
+            size: 2
+        }
+    );
+    assert_eq!(
+        d("cas", r#"{"status":"stale"}"#).unwrap(),
+        CountReply::Stale
+    );
+    assert_eq!(
+        d("remove", r#"{"status":"removed"}"#).unwrap(),
+        CountReply::Removed
+    );
+    assert_eq!(
+        d("create", r#"{"status":"stop_unknown"}"#).unwrap(),
+        CountReply::StopUnknown
+    );
+    assert_eq!(
+        d(
+            "get",
+            r#"{"status":"rejected","reason":"object_too_large","size":262145}"#
+        )
+        .unwrap(),
+        CountReply::Rejected {
+            reason: "object_too_large".into(),
+            size: Some(262145)
+        }
+    );
+    assert_eq!(
+        d(
+            "create",
+            r#"{"status":"rejected","reason":"body_too_large"}"#
+        )
+        .unwrap(),
+        CountReply::Rejected {
+            reason: "body_too_large".into(),
+            size: None
+        }
+    );
+    assert!(matches!(
+        d(
+            "list",
+            r#"{"status":"ok","truncated":false,"objects":[{"key":"q/a","etag":null,"size":3}]}"#
+        )
+        .unwrap(),
+        CountReply::Page {
+            truncated: false,
+            ..
+        }
+    ));
+    assert!(matches!(
+        d(
+            "head",
+            &format!(r#"{{"status":"ok","etag":"{e}","size":3}}"#)
+        )
+        .unwrap(),
+        CountReply::Object { body: None, .. }
+    ));
+}
+
+#[tokio::test]
+async fn bad_replies_are_ambiguous_for_writes_and_closed_for_reads() {
+    let bad = || Err(CallError::BadReply("contradictory".into()));
+    let m = Mock::with(vec![bad(), bad(), bad(), bad(), bad(), bad()]);
+    let c = client(&m, CountRole::Coordinator);
+    let b = Bytes::from_static(b"x");
+    let etag = ETag::new(E1);
+    assert!(c
+        .put_if_absent("axon/q/a", b.clone())
+        .await
+        .unwrap_err()
+        .is_ambiguous());
+    assert!(c
+        .put_if_match("axon/q/a", b.clone(), &etag)
+        .await
+        .unwrap_err()
+        .is_ambiguous());
+    assert!(c
+        .delete("axon/_ops/running/q")
+        .await
+        .unwrap_err()
+        .is_ambiguous());
+    for e in [
+        c.get("axon/q/a", 9).await.map(|_| ()).unwrap_err(),
+        c.list("axon/q/").await.map(|_| ()).unwrap_err(),
+    ] {
+        assert!(matches!(e, StoreError::Failed { .. }), "{e}");
+    }
+    assert!(matches!(
+        c.get("axon/q/a", 9).await,
+        Err(StoreError::Failed { .. })
+    ));
+    assert_eq!(m.calls(), 6, "never retried");
+}
+
+#[tokio::test]
+async fn swapped_must_match_etag_and_size() {
+    let b = Bytes::from_static(b"abc");
+    let etag = ETag::new(E1);
+    let m = Mock::with(vec![
+        Ok(CountReply::Swapped {
+            etag: Some(E2.into()),
+            size: 3,
+        }),
+        Ok(CountReply::Swapped {
+            etag: Some(E2.into()),
+            size: 2,
+        }),
+        Ok(CountReply::Swapped {
+            etag: Some(E2.into()),
+            size: 0,
+        }),
+        Ok(CountReply::Swapped {
+            etag: Some("W/x".into()),
+            size: 3,
+        }),
+    ]);
+    let c = client(&m, CountRole::Coordinator);
+    assert_eq!(
+        c.put_if_match("axon/_ops/ledger.json", b.clone(), &etag)
+            .await,
+        Ok(PutIfMatch::Updated(ETag::new(E2)))
+    );
+    for _ in 0..3 {
+        assert!(c
+            .put_if_match("axon/_ops/ledger.json", b.clone(), &etag)
+            .await
+            .unwrap_err()
+            .is_ambiguous());
+    }
+}
+
+#[tokio::test]
+async fn get_and_list_apply_the_worker_key_and_body_bounds() {
+    let obj = |size: u64| {
+        Ok(CountReply::Object {
+            etag: Some(E1.into()),
+            size,
+            body: Some(Bytes::from(vec![0u8; size as usize])),
+        })
+    };
+    let m = Mock::with(vec![
+        obj(MAX_BODY_BYTES as u64),
+        obj(MAX_BODY_BYTES as u64 + 1),
+        Ok(CountReply::Rejected {
+            reason: "object_too_large".into(),
+            size: Some(10),
+        }),
+    ]);
+    let c = client(&m, CountRole::Executor);
+    assert!(c.get("axon/q/a", u64::MAX).await.unwrap().is_some());
+    assert!(
+        matches!(
+            c.get("axon/q/a", u64::MAX).await,
+            Err(StoreError::Failed { .. })
+        ),
+        "over the Worker bound"
+    );
+    assert!(
+        matches!(
+            c.get("axon/q/a", u64::MAX).await,
+            Err(StoreError::Failed { .. })
+        ),
+        "object_too_large below the bound is a lie"
+    );
+
+    // List: the prefix obeys `prefix + "x"` bounds; every returned key obeys the full equation.
+    let root = "axon/";
+    let m0 = Mock::default();
+    let c0 = client(&m0, CountRole::Coordinator);
+    assert!(c0
+        .list(&format!("{root}q/{}/", "a".repeat(MAX_RELATIVE_KEY_BYTES)))
+        .await
+        .is_err());
+    assert!(
+        c0.list(&format!(
+            "{root}{}/",
+            "a".repeat(MAX_RELATIVE_KEY_BYTES - 1)
+        ))
+        .await
+        .is_err(),
+        "512-byte directory prefix + x is over"
+    );
+    assert_eq!(m0.calls(), 0);
+    let entry = |k: &str| CountListEntry {
+        key: k.into(),
+        etag: Some(E1.into()),
+        size: 1,
+        uploaded_ms: None,
+    };
+    let page = |objects: Vec<CountListEntry>| {
+        Ok(CountReply::Page {
+            truncated: false,
+            objects,
+        })
+    };
+    let too_long = format!("q/{}", "a".repeat(MAX_RELATIVE_KEY_BYTES));
+    let m = Mock::with(vec![
+        page(vec![entry("q/ok")]),
+        page(vec![entry("q/")]),                // the prefix itself
+        page(vec![entry("q/a"), entry("q/a")]), // duplicate
+        page(vec![entry(&too_long)]),           // over the relative bound
+        page(vec![entry("q/a b")]),             // not plain
+        page(vec![entry("r/a")]),               // outside the prefix
+        page(vec![CountListEntry {
+            etag: Some("W/x".into()),
+            ..entry("q/a")
+        }]),
+        page((0..=MAX_LIST).map(|i| entry(&format!("q/{i}"))).collect()),
+        Ok(CountReply::Page {
+            truncated: true,
+            objects: vec![entry("q/a")],
+        }),
+    ]);
+    let c = client(&m, CountRole::Coordinator);
+    assert_eq!(c.list("axon/q/").await.unwrap().len(), 1);
+    for n in 0..7 {
+        assert!(c.list("axon/q/").await.is_err(), "case {n}");
+    }
+    assert!(
+        matches!(c.list("axon/q/").await, Err(StoreError::Failed { message, .. }) if message.contains("truncated"))
+    );
 }

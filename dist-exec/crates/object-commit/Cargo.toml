@@ -15,7 +15,7 @@ native = ["dep:object_store", "dep:getrandom"]
 conformance = []
 # Opt-in only: enables the `count_store_interop` test target, which needs the #238 Worker source,
 # pinned Miniflare/workerd and node. Not part of any default or workspace test run.
-count-store-interop = []
+count-store-interop = ["native", "conformance"]
 
 [dependencies]
 axon-scan-task = { path = "../scan-task" }
@@ -35,6 +35,10 @@ object_store.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tempfile = "3"
 reqwest = { version = "0.13", default-features = false }
+
+[[test]]
+name = "count_store"
+required-features = ["native"]
 
 [[test]]
 name = "count_store_interop"

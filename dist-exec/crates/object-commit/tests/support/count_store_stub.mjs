@@ -36,11 +36,16 @@ const workers = [{
   script: `const hex = (u) => [...u].map((b) => b.toString(16).padStart(2, "0")).join("");
 const unhex = (s) => { const u = new Uint8Array(s.length / 2); for (let i = 0; i < u.length; i++) u[i] = parseInt(s.slice(2 * i, 2 * i + 2), 16); return u; };
 export default { async fetch(req, env) {
-  const { exec, role, op, args } = await req.json();
+  const { exec, role, op, args, dispatchOp } = await req.json();
   const bind = env[(role === "coordinator" ? "C" : "E") + exec];
   const a = args && typeof args === "object" && "body_hex" in args ? (({ body_hex, ...rest }) => ({ ...rest, body: unhex(body_hex) }))(args) : args;
   let out;
-  try { out = await bind[op](a); } catch (e) { return Response.json({ status: "rejected", reason: "no_such_method" }); }
+  try { out = await bind[dispatchOp ?? op](a); } catch (e) {
+    // The RPC call was dispatched and then threw (missing method, worker exception, lost RPC):
+    // for a write the outcome is unknown, never a refusal. A read just fails (502 at the stub).
+    if (["create", "cas", "remove"].includes(op)) return Response.json({ status: "unknown", attempted: true });
+    return new Response("rpc failed", { status: 502 });
+  }
   return Response.json(out && out.body ? { ...out, body: hex(out.body) } : out);
 } }`,
   serviceBindings: Object.fromEntries(execs.flatMap((e) => [
@@ -59,7 +64,11 @@ const mf = new Miniflare(convertV4MiniflareOptions({ host: "127.0.0.1", cf: fals
 const buckets = {};
 for (const e of execs) buckets[e] = { control: await mf.getR2Bucket("CONTROL", "store-" + e), output: await mf.getR2Bucket("OUTPUT", "store-" + e) };
 
-const state = Object.fromEntries(execs.map((e) => [e, { mode: "normal", calls: {} }]));
+const ALLOWED = {
+  coordinator: ["get", "head", "list", "create", "cas", "remove"],
+  executor: ["get", "head", "list", "create"],
+};
+const state = Object.fromEntries(execs.map((e) => [e, { mode: "normal", calls: {}, refused: {} }]));
 const readBody = (req, limit) => new Promise((resolve, reject) => {
   const chunks = []; let n = 0;
   req.on("data", (c) => { n += c.length; if (n > limit) { reject(new Error("too large")); req.destroy(); } else chunks.push(c); });
@@ -78,10 +87,22 @@ function forwarder(exec, role) {
       const raw = await readBody(req, 1 << 20);
       const { op, args } = JSON.parse(raw.toString("utf8"));
       const st = state[exec];
+      if (op === "binding") {
+        // The startup proof: this listener's own pinned scope, no store operation, not counted.
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ status: "bound", role, root: cfg.root, execution_id: exec }));
+        return;
+      }
+      // Reject unknown / role-absent methods BEFORE any RPC dispatch.
+      if (!ALLOWED[role].includes(op)) {
+        st.refused[role + "." + op] = (st.refused[role + "." + op] ?? 0) + 1;
+        res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ status: "rejected", reason: "no_such_method" }));
+        return;
+      }
       const k = role + "." + op;
       st.calls[k] = (st.calls[k] ?? 0) + 1;
       if (st.mode === "refuse") { req.socket.destroy(); return; } // lost before forwarding
-      const r = await mf.dispatchFetch("http://caller/", { method: "POST", body: JSON.stringify({ exec, role, op, args }) });
+      const r = await mf.dispatchFetch("http://caller/", { method: "POST", body: JSON.stringify({ exec, role, op, args, dispatchOp: st.mode === "rpc_throw" ? "no_such_rpc_method" : undefined }) });
+      if (r.status !== 200) { res.writeHead(502).end(); return; }
       const text = await r.text();
       if (st.mode === "lost_ack") { req.socket.destroy(); return; } // applied, reply lost
       if (st.mode === "stall") return; // applied, never answered
@@ -105,6 +126,7 @@ const admin = createServer(async (req, res) => {
     else if (cmd.cmd === "snapshot") out = { control: await listAll(b.control), output: await listAll(b.output) };
     else if (cmd.cmd === "mode") state[cmd.exec].mode = cmd.mode;
     else if (cmd.cmd === "calls") out = state[cmd.exec].calls;
+    else if (cmd.cmd === "refused") out = state[cmd.exec].refused;
     else if (cmd.cmd === "reset_calls") state[cmd.exec].calls = {};
     else if (cmd.cmd === "claim_race") {
       // The leaf's one-shot claim: n racing create-only puts straight to OUTPUT (not through a role).

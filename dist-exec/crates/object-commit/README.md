@@ -158,15 +158,17 @@ Mismatches with the current #238 Worker (surfaced as typed errors, no workaround
 
 Wiring still needed before real Container use: a production forwarder (trusted caller -> Service binding, not built here; the Node stub in `tests/support` is test-only), a transport with a deadline and bounded reads (the reqwest one in `tests/count_store_interop.rs` is the reference), construction of the client from deployment config in the Container, `StopFencedStore` wrapping, a cursor or marker-listing path for #238 if fencing/GC are needed, and hosted qualification.
 
-Interop run (opt-in; the `count_store_interop` target needs feature `count-store-interop` and is not built by ordinary or `--workspace` runs; with the feature on, missing inputs fail, nothing is skipped). Inputs, none installed or fetched by CI: node; the exact #238 Worker source (`git archive 7b52940 dist-exec/crates/front-door/worker/src` into a scratch dir); and the pinned tools (`npm ci` of `crates/scan-leaf-worker`, wrangler 4.169.1). Then:
+Scope pairing: the client has no root or role parameter. `CountStoreClient::new(transport)` takes both from `CountStoreTransport::binding()`, the immutable `ScopeBinding` (role, root, execution) of the trusted adapter, and `new_expecting(transport, &expected)` refuses any other scope before the first operation. The contract (documented on `ScopeBinding`): the binding must come from the adapter's own deployment-pinned configuration, e.g. the forwarder's answer to the one startup `{"op":"binding"}` handshake, never from caller or test-supplied settings. This crate cannot prove that itself and nothing production is wired, so the proof belongs to the eventual dedicated forwarder; the test harness checks the handshake against its expected scope before any operation.
+
+Interop run (opt-in). The `count_store_interop` target needs feature `count-store-interop` (which implies `native` and `conformance`) AND its tests are `#[ignore]`d, so neither ordinary, `--workspace` nor `--all-features` runs execute them (the latter only compiles it). Run explicitly with `-- --ignored`; the tests then hard-fail, never skip, if node, the Worker source or the pinned tools are missing. Inputs, none installed or fetched by CI: node; the exact #238 Worker source (`git archive 7b52940 dist-exec/crates/front-door/worker/src` into a scratch dir); and the pinned tools (`npm ci` of `crates/scan-leaf-worker`, wrangler 4.169.1). Then:
 
 ```
 export AXON_COUNT_STORE_WORKER_DIR=<scratch>/dist-exec/crates/front-door/worker
 export AXON_PINNED_TOOLS=<dir holding scan-leaf-worker's package.json/package-lock.json after npm ci>
-CARGO_TARGET_DIR=<shared target> cargo test -j2 -p axon-object-commit --features count-store-interop --test count_store_interop
+CARGO_TARGET_DIR=<shared target> cargo test -j2 -p axon-object-commit --locked --features count-store-interop --test count_store_interop -- --ignored
 ```
 
-The 8 offline client tests (`--test count_store`) run in default coverage.
+The offline client tests (`--test count_store`, `required-features = ["native"]`) run in default coverage.
 
 ## Protocol
 
