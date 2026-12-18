@@ -150,7 +150,7 @@ test("everything fails closed without the opt-in, the LEAF binding or the hosted
     }
     assert.equal(e.nativeCalls.length, 0);
     const door = await entry.default.fetch(new Request("https://door/native/v3/tasks", { method: "POST", headers: { [LEAF_HEADER]: LEAF_SECRET }, body: "{}" }), e);
-    assert.equal(door.status, 503);
+    assert.equal(door.status, 404, "no client-facing /native on the private door");
   }
 });
 
@@ -236,6 +236,27 @@ test("overlapping cold coordinator requests register intercepts and start exactl
   assert.deepEqual(await Promise.all(refused.map((r) => r.json())), [{ error: "private_binding_missing" }, { error: "private_binding_missing" }]);
 });
 
+test("the private door entrypoint rejects direct /native requests before any Durable Object lookup", async () => {
+  const e = privateEnv();
+  let lookups = 0;
+  const native = e.NATIVE_EXECUTOR;
+  e.NATIVE_EXECUTOR = { idFromName: (n) => { lookups++; return native.idFromName(n); }, get: (id) => { lookups++; return native.get(id); } };
+  for (const path of ["/native/v3/tasks", "/native/healthz", "/native/", "/native"]) {
+    for (const headers of [{}, { [LEAF_HEADER]: LEAF_SECRET }]) {
+      const response = await entry.default.fetch(new Request(`https://door${path}`, { method: "POST", headers, body: "{}" }), e);
+      assert.equal(response.status, 404, path);
+    }
+  }
+  assert.equal(lookups, 0);
+  assert.equal(e.nativeCalls.length, 0);
+  // The internal adapter still reaches the same route and DO.
+  assert.equal((await new NativeOutbound({}, e).fetch(task("axon-native.internal", "/v3/tasks"))).status, 200);
+  assert.equal(lookups, 2);
+  assert.equal(e.nativeCalls.length, 1);
+  // The door's other client routes still work.
+  assert.equal((await entry.default.fetch(new Request("https://door/healthz"), e)).status, 200);
+});
+
 test("a mismatched tier/catalog or capacity setting is refused before any start or relay", async () => {
   const base = { exports: { LeafOutbound: "l", NativeOutbound: "n" } };
   for (const overrides of [
@@ -246,6 +267,9 @@ test("a mismatched tier/catalog or capacity setting is refused before any start 
     { OUTPUT_URI_PREFIX: "r2://axon-dist-bench-exchange/bench" },
     { NATIVE_INSTANCES: "0" },
     { NATIVE_INSTANCES: "x" },
+    ...["1e1", "+1", "-1", " 1", "1 ", "1.0", "01", "17", "99999999999999999999", "\uff11", "0x1", ""].map((v) => ({ NATIVE_INSTANCES: v })),
+    { NATIVE_MAX_CONCURRENT_SCANS: "1e1" },
+    { NATIVE_MAX_QUEUED_TASKS: " 4" },
     { NATIVE_MAX_CONCURRENT_SCANS: "0" },
     { NATIVE_MAX_QUEUED_TASKS: "-1" },
   ]) {

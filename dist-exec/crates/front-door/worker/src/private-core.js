@@ -20,9 +20,12 @@ const NATIVE_ROUTES = new Set(["POST /scan", "POST /v3/tasks"]);
 // The tier/catalog and capacity contracts the hosted native startup enforces (tests/hosted_env):
 // a tier prefix under a bucket (never the root) that holds every catalog table, a prefix-shaped
 // exchange root, and positive integer capacity settings.
+// Canonical ASCII decimal only (no sign, whitespace, exponent, fraction or leading zero), in range.
 function positive(value, fallback, max, min = 1) {
-  const n = Number(value ?? fallback);
-  return Number.isSafeInteger(n) && n >= min && n <= max;
+  const text = value ?? fallback;
+  if (typeof text !== "string" || !/^(?:0|[1-9][0-9]{0,5})$/.test(text)) return false;
+  const n = Number(text);
+  return n >= min && n <= max;
 }
 
 function misconfigured(env) {

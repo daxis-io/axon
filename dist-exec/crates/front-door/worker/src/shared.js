@@ -324,6 +324,9 @@ export function makeFrontDoor(mode) {
       const url = new URL(request.url);
       const path = url.pathname;
       // Public liveness: this Worker answers it itself (nothing billable behind it).
+      // The private mode has no client-facing /native: only the internal NativeOutbound adapter
+      // reaches routeNative. Rejected before any secret, gate or Durable Object lookup.
+      if (mode.internalNativeOnly && (path === "/native" || path.startsWith("/native/"))) return refuse(404, "not_found");
       if (path === "/healthz" || path === "/native/healthz") return new Response("ok");
       if (path.startsWith("/native/")) return routeNative(request, env);
       if (!path.startsWith("/v1/")) return refuse(404, "not_found");

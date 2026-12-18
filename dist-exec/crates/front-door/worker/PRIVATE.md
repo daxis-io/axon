@@ -25,10 +25,13 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
   | native liveness | `GET /healthz`: after the leaf secret and the private gate, answered `ok` by the Worker. No DO, no container. |
   Nothing is injected: the caller's `x-leaf-shared-secret` is checked by the scan Worker / `/native` route as before.
   Containers still have `enableInternet: true` for R2 (S3 API); only these two hostnames are intercepted.
+- The private door has no client-facing `/native` or `/native/healthz`: both answer 404 before any secret check or
+  Durable Object lookup. Only `NativeOutbound` reaches the `/native` route. The default entry's `/native` is unchanged.
 - Fail closed (503, no container start, no relay): hosted authorization missing, `PRIVATE_M3 != "1"`, no
   `LEAF` binding, an invalid tier/catalog (`TABLE_URI_PREFIX` a tier prefix under a bucket that holds
   every `TABLES_CATALOG` table; `OUTPUT_URI_PREFIX` prefix-shaped) or capacity (`NATIVE_INSTANCES` 1..16,
-  `NATIVE_MAX_CONCURRENT_SCANS` 1..64, `NATIVE_MAX_QUEUED_TASKS` 0..1024), no intercept API or entrypoint, or
+  `NATIVE_MAX_CONCURRENT_SCANS` 1..64, `NATIVE_MAX_QUEUED_TASKS` 0..1024, each canonical ASCII decimal: no sign,
+  whitespace, exponent, fraction or leading zero), no intercept API or entrypoint, or
   an intercept registration error. Both intercepts are registered before any start; a failure after the
   first leaves nothing started and a retry registers both again (registering replaces). Overlapping cold
   coordinator requests share one prepare-then-start (DO interleaving is at awaits); a refusal is shared.
@@ -42,18 +45,27 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
   `x-axon-coordinator-secret`; the bridge never logs headers or bodies. Redact the account id, Worker version
   ids, endpoints and secrets from anything shared; keep receipts private.
 
+Starting the bridge (`wrangler dev` with a `remote = true` binding) creates an ephemeral, authenticated provider
+preview session for the bridge's own proxy. It is distinct from the target door's ingress (which stays private)
+and from the coordinator credential (which the bridge never sees or stores; the operator supplies it per request).
+
 ## Bootstrap, activation and teardown (runbook; nothing here is run by this PR)
 
 All names are the campaign's own (`axon-front-door-private`, `axon-scan-leaf-private`, or a per-run
 suffix). Never act on a resource whose name is not in the reserved list recorded before the run.
 
 1. Before-inventory: record existing Workers, container applications and R2 roots. Do nothing to others.
-2. Closed deploy of the door: no `ALLOW_HOSTED`, no `PRIVATE_M3`, no Worker secrets. Every authenticated path
-   answers 503 `hosted_not_authorized` from the Worker; no DO, container or R2 call; zero instances.
+2. Closed deploy of the door: no `ALLOW_HOSTED`, no `PRIVATE_M3`. Install ONLY the coordinator probe secret
+   (`COORDINATOR_SECRET`, by name; no leaf, R2 or control keys). With both compute flags closed, an
+   unauthenticated `POST /v1/queries` is 401 and an authenticated one is 503 `hosted_not_authorized` from the
+   Worker (check them separately); no DO, container or R2 call; zero instances.
    The `LEAF` and `STOP_STATUS` bindings reference each other, and a binding to a missing Worker is expected
    to be rejected at deploy. UNVERIFIED: Plan A is to deploy an inert, binding-free stub Worker named
    `axon-scan-leaf-private` first, then the closed door, then the real scan Worker over the stub. If the provider
    rejects Plan A or the later overwrite, stop and report; do not widen ingress to work around it.
+   Before starting the bridge: with a read-only account call, verify the intended authorized account already has
+   its approved `workers.dev` subdomain; abort if absent, because Wrangler could otherwise offer to register one
+   (an account change). This PR changes no subdomain.
 3. Validation while closed (no compute): `wrangler deploy --dry-run` of both configs with the exact bytes;
    inventory shows `workers_dev`/preview URLs disabled, no routes or domains, zero container instances,
    bindings exactly `LEAF` (door) and `STOP_STATUS` -> `StopStatus` (scan Worker); probe through the bridge:
@@ -74,10 +86,13 @@ Local (this PR): `node --test` in `front-door/worker` (mocks plus pinned workerd
 service-binding path), `wrangler deploy --dry-run` of the door and bridge configs, Rust config lint
 (`cargo test -p axon-front-door --test hosted_config`, in CI).
 
-Provider (NOT proven; needed before any launch): (1) `interceptOutboundHttp` on plain-HTTP port 80 for a
-made-up hostname works with `enableInternet: true` and the Rust coordinator's HTTP client resolves it;
-(2) Plan A for the circular bindings; (3) request bodies and headers survive the intercept for
-`/v3/tasks`; (4) whether `ctx.exports` entrypoints need a `ContainerProxy` export or flag; (5)
-`container.running` flips at `start()` (the cold-start memo bounds overlap only on that assumption; a
-second start on a running container is otherwise untested); (6) `wrangler dev` remote service binding
-to a Worker with no public ingress; (7) private STOP, caps and teardown end to end.
+Registration is a direct Durable Object `ctx.container.interceptOutboundHttp` with named `WorkerEntrypoint`
+exports from `ctx.exports`. Axon uses no Container SDK, so no `ContainerProxy` export applies (source and docs
+trace 1ceedecb confirms).
+
+Provider (NOT proven; needed before any launch): (1) real plain-HTTP interception of the synthetic hosts on port 80
+with `enableInternet: true`, resolved by the Rust coordinator's HTTP client; (2) Plan A for the circular bindings;
+(3) request bodies and headers survive the intercept for `/v3/tasks`; (4) startup and restart: `container.running`
+flips at `start()` (the cold-start memo bounds overlap only on that assumption) and intercepts re-register on every
+start; (5) `wrangler dev` remote service binding to a Worker with no public ingress; (6) private STOP, caps, binding
+and teardown end to end.
