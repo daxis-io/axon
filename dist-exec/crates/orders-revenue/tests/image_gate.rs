@@ -157,6 +157,7 @@ fn gate(setup: Setup) -> Gate {
     git(&["commit", "-q", "-m", "x"]);
     let head = git(&["rev-parse", "HEAD"]);
     let mut checkout = repo.clone();
+    let mut host_env: Vec<(String, String)> = Vec::new();
     if setup.linked_worktree {
         git(&["branch", "other"]);
         checkout = dir.path().join("linked");
@@ -183,6 +184,27 @@ fn gate(setup: Setup) -> Gate {
         let evil = git(&["rev-parse", "HEAD"]);
         git(&["reset", "-q", "--hard", &head]);
         git(&["replace", "-f", &head, &evil]);
+        // Config-driven attribute files: a global/system core.attributesFile and the XDG default
+        // that a `git archive` run with the caller's environment would honour.
+        let attrs = dir.path().join("host-attributes");
+        std::fs::write(&attrs, "* export-ignore\n").unwrap();
+        let config = dir.path().join("host-gitconfig");
+        std::fs::write(
+            &config,
+            format!("[core]\n\tattributesFile = {}\n", attrs.display()),
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("xdg/git")).unwrap();
+        std::fs::write(dir.path().join("xdg/git/attributes"), "* export-ignore\n").unwrap();
+        host_env = vec![
+            ("GIT_CONFIG_GLOBAL".into(), config.display().to_string()),
+            ("GIT_CONFIG_SYSTEM".into(), config.display().to_string()),
+            ("HOME".into(), dir.path().display().to_string()),
+            (
+                "XDG_CONFIG_HOME".into(),
+                dir.path().join("xdg").display().to_string(),
+            ),
+        ];
     }
     if setup.dirty {
         std::fs::write(checkout.join("tracked.txt"), "changed\n").unwrap();
@@ -210,6 +232,9 @@ fn gate(setup: Setup) -> Gate {
         .args(&setup.extra_args)
         .env("STUB_DIR", dir.path())
         .env("STUB_COMMIT", commit);
+    for (k, v) in &host_env {
+        cmd.env(k, v);
+    }
     for (k, v) in &setup.extra_env {
         cmd.env(k, v);
     }

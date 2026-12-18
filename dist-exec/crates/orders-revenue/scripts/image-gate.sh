@@ -36,7 +36,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 # under the revision label. The export runs in a freshly initialised bare repository (no
 # template, hooks, config, refs or info/attributes) that only borrows this repository's object
 # store through `objects/info/alternates`, with replace objects, system/user config and every
-# GIT_* variable off (PATH is kept). So neither local info/attributes, replace refs, a worktree
+# GIT_* variable off, including the system-wide gitattributes file (PATH is kept). So neither local info/attributes, replace refs, a worktree
 # .gitattributes nor user config can change the exported bytes: they come from the commit's own
 # tree and its committed attributes. No repository data is copied; the temp dirs are removed.
 prefix=$(git -C "$root" --no-replace-objects rev-parse --show-prefix)
@@ -46,10 +46,10 @@ trap 'rm -rf "$work"' EXIT
 ctx="$work/context"
 mkdir "$ctx"
 isolated() {
-  env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 \
+  env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_NO_REPLACE_OBJECTS=1 \
     GIT_DIR="$work/git" git "$@"
 }
-env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git init -q --bare --template= "$work/git"
+env -i PATH="$PATH" GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git init -q --bare --template= "$work/git"
 mkdir -p "$work/git/objects/info"
 printf '%s\n' "$objects" > "$work/git/objects/info/alternates"
 tree=$(isolated rev-parse --verify "$commit^{tree}") || fail "commit $commit is not in this repository"
