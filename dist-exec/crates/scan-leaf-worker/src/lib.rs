@@ -73,6 +73,10 @@ mod worker_impl {
             let object = self
                 .bucket
                 .get(&key)
+                .range(worker::Range::OffsetWithLength {
+                    offset: 0,
+                    length: limit as u64,
+                })
                 .execute()
                 .await
                 .map_err(|e| e.to_string())?
