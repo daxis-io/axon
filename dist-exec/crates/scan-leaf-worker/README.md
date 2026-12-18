@@ -44,6 +44,35 @@ Every sink root must lie inside `OUTPUT_URI_PREFIX`, with no `_`-prefixed (reser
 - maps create-only writes to `put(…, { onlyIf: { etagDoesNotMatch: "*" } })` and compare-and-swap to `onlyIf: { etagMatches }`;
 - refuses an object larger than a read's limit from its metadata, without reading the body.
 
+### Dedicated COUNT leaf reservation
+
+`POST /v3/count` accepts one single-file synthetic `ScanToObjects` task for
+ungrouped `COUNT(*) AS row_count`, with no filter or deletion vector and one
+aggregate-state exchange partition. The trusted Worker binding
+`COUNT_READ_RESERVATION_V1=<sha256-of-exact-request-body>:<leaf-table-byte-allocation>`
+pins the full V3 envelope, including the synthetic manifest in the table root,
+the Delta version, file and row groups, execution and plan identity, sink, and
+absolute deadline. A caller cannot supply or increase this allocation. The
+dedicated Worker refuses `/scan` and `/v3/tasks` while this binding is present.
+Without the binding, it refuses `/v3/count`.
+
+Before any table GET, the Worker checks that the allocation covers the 16 KiB
+manifest allowance plus the full pinned Parquet object size. It then conditionally
+creates `_ops/count-read-v1/<execution_id>` below its configured `OUTPUT_URI_PREFIX`
+in `OUTPUT`. Only a positive create response allows reads. Conflict, ambiguous
+create, expiry and budget refusal return without table GETs. A replacement fence
+or invocation uses the same key. The verified synthetic cache debits each R2
+range allowance before issuing the GET, including failed or interrupted misses.
+Exchange and STOP operations keep their existing limits.
+
+The admission owner must keep one authoritative output bucket and root for the
+execution, keep the claim in force while the grant is usable, and treat ambiguous
+outcomes as spent. This leaf boundary requires upstream admission to claim the
+grant before source capture, verify the active Delta set and exact plan, reserve
+coordinator and leaf allocations against the minimum authorized total, and
+dispatch once without resends. The hosted coordinator still needs that
+admission and routing before this leaf can serve an authorized hosted COUNT.
+
 **Part size.** A part is one known-length `put`. `part_target_bytes` (4 MiB by default) is advisory. The hard per-part ceiling is `min(2 × part_target_bytes, max_bytes, 256 MiB)`, checked on the encoded part before upload; a single row that cannot fit is `LimitExceeded`. The upload's two copies are reserved against the task's buffer budget before it starts: the Rust buffer handed to the binding and the binding's JavaScript copy. The answer is the `TaskResultV3`: the receipt reference, never rows. `x-axon-export-metrics` reports the sink's peak, part sizes and `wasm_memory_bytes`, the WASM linear memory after the task (it only grows, so it is the isolate's high-water mark). In `e2e-fanout.sh`, 4 MiB parts leave it at 15.0–15.6 MiB across runs.
 
 For local testing, install Rust 1.95, wasm32-unknown-unknown, clang for wasm, worker-build 0.9.0, wasm-bindgen-cli 0.2.130, and Node, then run `npm ci` and `scripts/smoke.sh`. On macOS export `CC_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/clang` and `AR_wasm32_unknown_unknown=/opt/homebrew/opt/llvm/bin/llvm-ar`. The smoke test uses wrangler local R2 and needs no Cloudflare account; it runs the existing split-DV fixture generator test and deletes its own temporary data. It also runs global and grouped version 2 `COUNT(DISTINCT)` tasks with 4 output partitions and checks the partitioned results. `release-worker` is a workspace profile because Cargo profiles are workspace-wide.
