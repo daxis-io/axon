@@ -14,6 +14,7 @@ export class CountCoordinatorStore extends WorkerEntrypoint {
   create(args) { return this.#store.create(args); }
   cas(args) { return this.#store.cas(args); }
   remove(args) { return this.#store.remove(args); }
+  binding(args) { return this.#store.binding(args); }
 }
 
 export class CountExecutorStore extends WorkerEntrypoint {
@@ -22,6 +23,7 @@ export class CountExecutorStore extends WorkerEntrypoint {
   head(args) { return this.#store.head(args); }
   list(args) { return this.#store.list(args); }
   create(args) { return this.#store.create(args); }
+  binding(args) { return this.#store.binding(args); }
   // No cas/remove methods: the executor policy has no such operation.
 }
 
