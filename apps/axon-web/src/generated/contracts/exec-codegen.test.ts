@@ -63,7 +63,9 @@ type LegacySqlCommand = Omit<BrowserWorkerSqlCommand, 'query'> & {
   request?: QueryRequest;
 };
 
-type LegacyWorkerCommand = BrowserWorkerCommand | { sql: LegacySqlCommand };
+type LegacyWorkerCommand =
+  | Exclude<BrowserWorkerCommand, { register_arrow_ipc_table: unknown }>
+  | { sql: LegacySqlCommand };
 
 type ContractQueryRequest = Omit<QueryRequest, 'preferred_target'> & {
   preferred_target: QueryRequest['preferred_target'] | 'remote_service';

@@ -3,6 +3,7 @@ export const ARROW_IPC_STREAM_CONTENT_TYPE = 'application/vnd.apache.arrow.strea
 export const ARROW_IPC_FILE_CONTENT_TYPE = 'application/vnd.apache.arrow.file';
 export const BROWSER_SAFE_RESULT_ROW_LIMIT = 501;
 export const BROWSER_SAFE_ARROW_IPC_BYTES = 8 * 1024 * 1024;
+export const MAX_LOCAL_ARROW_IPC_INPUT_BYTES = 8 * 1024 * 1024;
 export const BROWSER_SAFE_PREVIEW_STRING_BYTES = 256 * 1024;
 
 export function redactUrlSecrets(message: string): string {
@@ -777,6 +778,20 @@ export type BrowserWorkerOpenParquetDatasetCommand = {
   dataset: BrowserHttpParquetDatasetDescriptor;
 };
 
+export type BrowserWorkerRegisterArrowIpcTableCommand = {
+  request_id: string;
+  name: string;
+  bytes: Uint8Array;
+};
+
+export type ArrowIpcTableSummary = {
+  name: string;
+  row_count: number;
+  batch_count: number;
+  input_bytes: number;
+  retained_bytes: number;
+};
+
 export type BrowserWorkerInspectParquetCommand = {
   request_id: string;
   name: string;
@@ -807,6 +822,7 @@ export type BrowserWorkerCommand =
   | { open_table: BrowserWorkerOpenTableCommand }
   | { open_delta_table: BrowserWorkerOpenDeltaTableCommand }
   | { open_parquet_dataset: BrowserWorkerOpenParquetDatasetCommand }
+  | { register_arrow_ipc_table: BrowserWorkerRegisterArrowIpcTableCommand }
   | { inspect_parquet: BrowserWorkerInspectParquetCommand }
   | { sql: BrowserWorkerSqlCommand }
   | { cancel: BrowserWorkerCancelCommand }
@@ -836,6 +852,7 @@ export type ArrowIpcResult = {
 export type BrowserWorkerOpenedEnvelope = {
   request_id: string;
   name: string;
+  arrow_ipc?: ArrowIpcTableSummary;
 };
 
 export type BrowserWorkerSuccessEnvelope = {
@@ -1302,6 +1319,12 @@ export interface AxonBrowserClient {
     dataset: BrowserHttpParquetDatasetDescriptor,
     options?: AxonRequestOptions,
   ): Promise<BrowserWorkerOpenedEnvelope>;
+  /** Registers one complete, uncompressed Arrow IPC stream in this client session. */
+  registerArrowIpcTable(
+    name: string,
+    bytes: Uint8Array,
+    options?: AxonRequestOptions,
+  ): Promise<ArrowIpcTableSummary>;
   openUnityCatalogTable(
     name: string,
     options: UnityCatalogOpenOptions,
@@ -4069,6 +4092,14 @@ class LazyAxonBrowserClient implements AxonBrowserClient {
     return this.workerClient().openParquetDataset(name, dataset, options);
   }
 
+  async registerArrowIpcTable(
+    name: string,
+    bytes: Uint8Array,
+    options?: AxonRequestOptions,
+  ): Promise<ArrowIpcTableSummary> {
+    return this.workerClient().registerArrowIpcTable(name, bytes, options);
+  }
+
   async openUnityCatalogTable(
     name: string,
     options: UnityCatalogOpenOptions,
@@ -4141,6 +4172,7 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
   private readonly requestId: RequestIdFactory;
   private readonly onEvent?: BrowserWorkerEventHandler;
   private readonly pending = new Map<string, PendingRequest>();
+  private pendingLocalArrowIpcBytes = 0;
   private readonly tables = new Map<string, OpenedTableMetadata>();
   private readonly completedRequests = new Set<string>();
   private terminated = false;
@@ -4328,6 +4360,65 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
     );
   }
 
+  async registerArrowIpcTable(
+    name: string,
+    bytes: Uint8Array,
+    options: AxonRequestOptions = {},
+  ): Promise<ArrowIpcTableSummary> {
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
+      throw new AxonProtocolError('local Arrow IPC input must be a nonempty Uint8Array');
+    }
+    if (bytes.byteLength > MAX_LOCAL_ARROW_IPC_INPUT_BYTES) {
+      throw new AxonProtocolError('local Arrow IPC input exceeds 8 MiB');
+    }
+
+    const inputLength = bytes.byteLength;
+    if (this.pendingLocalArrowIpcBytes + inputLength > MAX_LOCAL_ARROW_IPC_INPUT_BYTES) {
+      throw new AxonWorkerError({
+        request_id: options.requestId ?? this.requestId(),
+        error: {
+          code: 'resource_exhausted',
+          target: 'browser_wasm',
+          message: 'pending local Arrow IPC input exceeds 8 MiB',
+          resource_details: { resource: 'operator_memory', reason: 'quota_exceeded' },
+        },
+      });
+    }
+
+    const requestId = options.requestId ?? this.requestId();
+    // Copy the exact view for transfer so the caller retains ownership of its buffer.
+    const input = new Uint8Array(bytes);
+    this.pendingLocalArrowIpcBytes += inputLength;
+    const response = await this.send(
+      { register_arrow_ipc_table: { request_id: requestId, name, bytes: input } },
+      'opened',
+      [input.buffer],
+    ).finally(() => {
+      this.pendingLocalArrowIpcBytes -= inputLength;
+    });
+    if (
+      !('opened' in response) ||
+      response.opened.name !== name ||
+      response.opened.arrow_ipc?.name !== name
+    ) {
+      throw new AxonProtocolError(`worker did not confirm local Arrow IPC table '${name}'`);
+    }
+    const summary = response.opened.arrow_ipc;
+    if (
+      !Number.isSafeInteger(summary.row_count) ||
+      summary.row_count < 0 ||
+      !Number.isSafeInteger(summary.batch_count) ||
+      summary.batch_count < 0 ||
+      !Number.isSafeInteger(summary.retained_bytes) ||
+      summary.retained_bytes <= 0 ||
+      summary.input_bytes !== inputLength
+    ) {
+      throw new AxonProtocolError(`worker returned invalid Arrow IPC accounting for '${name}'`);
+    }
+    this.tables.set(name, { table_uri: `axon-local:${name}` });
+    return summary;
+  }
+
   async inspectParquet(
     name: string,
     path: string,
@@ -4460,6 +4551,7 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
   private send(
     command: BrowserWorkerCommand,
     expected: PendingRequest['expected'],
+    transfer: Transferable[] = [],
   ): Promise<BrowserWorkerResponseEnvelope> {
     if (this.terminated) {
       return Promise.reject(new AxonSdkError('Axon browser client has been terminated'));
@@ -4474,7 +4566,7 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
       this.pending.set(requestId, { expected, resolve, reject });
 
       try {
-        this.worker.postMessage(command);
+        this.worker.postMessage(command, transfer);
       } catch (error) {
         this.pending.delete(requestId);
         reject(toError(error));
@@ -4647,6 +4739,7 @@ function defaultRequestIdFactory(): RequestIdFactory {
 }
 
 function commandRequestId(command: BrowserWorkerCommand): string {
+  if ('register_arrow_ipc_table' in command) return command.register_arrow_ipc_table.request_id;
   if ('open_table' in command) {
     return command.open_table.request_id;
   }

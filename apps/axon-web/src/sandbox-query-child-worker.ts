@@ -8,6 +8,8 @@ import {
   BROWSER_SAFE_ARROW_IPC_BYTES,
   BROWSER_SAFE_PREVIEW_STRING_BYTES,
   BROWSER_SAFE_RESULT_ROW_LIMIT,
+  MAX_LOCAL_ARROW_IPC_INPUT_BYTES,
+  type ArrowIpcTableSummary,
   type BrowserWorkerCommand,
   type BrowserWorkerEventContext,
   type BrowserWorkerEventEnvelope,
@@ -154,6 +156,25 @@ async function handleCommand(command: BrowserWorkerCommand): Promise<void> {
     }
     if ('open_parquet_dataset' in command) {
       await handleOpenParquetDataset(command.open_parquet_dataset, context);
+      return;
+    }
+    if ('register_arrow_ipc_table' in command) {
+      const { request_id, name, bytes } = command.register_arrow_ipc_table;
+      if (
+        !(bytes instanceof Uint8Array) ||
+        bytes.byteLength === 0 ||
+        bytes.byteLength > MAX_LOCAL_ARROW_IPC_INPUT_BYTES
+      ) {
+        throw queryError(
+          'invalid_request',
+          'local Arrow IPC input must be a nonempty Uint8Array of at most 8 MiB',
+        );
+      }
+      const session = await ensureSession(context);
+      const summary = JSON.parse(
+        await session.register_arrow_ipc_table(name, bytes),
+      ) as ArrowIpcTableSummary;
+      postPublic({ opened: { request_id, name, arrow_ipc: summary } });
       return;
     }
     if ('inspect_parquet' in command) {
@@ -914,6 +935,10 @@ function postPrivate(message: PrivateChildMessage, transfer: Transferable[] = []
 }
 
 function commandContext(command: BrowserWorkerCommand): BrowserWorkerEventContext {
+  if ('register_arrow_ipc_table' in command) {
+    const { request_id, name } = command.register_arrow_ipc_table;
+    return { phase: 'open', request_id, table_name: name };
+  }
   if ('open_delta_table' in command) {
     return {
       phase: 'open',
@@ -965,6 +990,7 @@ function commandContext(command: BrowserWorkerCommand): BrowserWorkerEventContex
 }
 
 function requestId(command: BrowserWorkerCommand): string {
+  if ('register_arrow_ipc_table' in command) return command.register_arrow_ipc_table.request_id;
   if ('open_delta_table' in command) return command.open_delta_table.request_id;
   if ('open_parquet_dataset' in command) return command.open_parquet_dataset.request_id;
   if ('inspect_parquet' in command) return command.inspect_parquet.request_id;

@@ -85,6 +85,29 @@ async function bootCoordinator(config: { watchdogMs?: number } = {}) {
   };
 }
 
+it('bounds forwarded local Arrow IPC bytes and releases admission on child responses', async () => {
+  const coordinator = await bootCoordinator();
+  const child = FakeChild.all[0]!;
+  const send = (request_id: string, bytes: Uint8Array) =>
+    coordinator.send({
+      register_arrow_ipc_table: { request_id, name: 'events', bytes },
+    });
+  send('view', new Uint8Array(16).subarray(1));
+  send('first', new Uint8Array(8 * 1024 * 1024));
+  send('blocked', Uint8Array.of(1));
+  expect(coordinator.errorsFor('view')[0]?.code).toBe('invalid_request');
+  expect(coordinator.errorsFor('blocked')[0]?.code).toBe('resource_exhausted');
+  expect(child.commandIds('register_arrow_ipc_table')).toEqual(['first']);
+
+  child.deliver({
+    kind: 'public',
+    version: 1,
+    envelope: { opened: { request_id: 'first', name: 'events' } },
+  });
+  send('next', Uint8Array.of(1));
+  expect(child.commandIds('register_arrow_ipc_table')).toEqual(['first', 'next']);
+});
+
 function openTable(requestId: string) {
   return {
     open_delta_table: {

@@ -16,10 +16,11 @@ use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
 use wasm_datafusion_session::{
-    ArrowIpcPhase, BrowserDataFusionCancellation, BrowserDataFusionCursorCancellation,
-    BrowserDataFusionIpcCursor, BrowserDataFusionIpcCursorItem, BrowserDataFusionMemoryMetrics,
-    BrowserDataFusionQueryTerminal, BrowserDataFusionResultPageOrder, BrowserDataFusionSession,
-    IpcCursorMetrics, IpcPreview, IpcStreamLimits, IpcTransportChunk, QueryTerminalStatus,
+    ArrowIpcPhase, ArrowIpcTableLimits, BrowserDataFusionCancellation,
+    BrowserDataFusionCursorCancellation, BrowserDataFusionIpcCursor,
+    BrowserDataFusionIpcCursorItem, BrowserDataFusionMemoryMetrics, BrowserDataFusionQueryTerminal,
+    BrowserDataFusionResultPageOrder, BrowserDataFusionSession, IpcCursorMetrics, IpcPreview,
+    IpcStreamLimits, IpcTransportChunk, QueryTerminalStatus,
 };
 use wasm_delta_snapshot::{
     BrowserDeltaLogManifest, BrowserDeltaLogObject, BrowserHttpDeltaLogStorageHandler,
@@ -530,8 +531,46 @@ impl SandboxQuerySession {
     }
 
     pub fn dispose_table(&mut self, name: String) -> Result<String, JsValue> {
-        self.session.dispose_table(&name);
+        if self.session.arrow_ipc_table(&name).is_some() {
+            self.session
+                .dispose_arrow_ipc_table(&name)
+                .map_err(query_error_to_js_value)?;
+        } else {
+            self.session.dispose_table(&name);
+        }
         Ok(name)
+    }
+
+    /// Registers a table from one complete, uncompressed Arrow IPC stream held by the caller.
+    /// Returns the accepted row, batch, input byte and retained byte counts.
+    pub async fn register_arrow_ipc_table(
+        &mut self,
+        name: String,
+        ipc_bytes: js_sys::Uint8Array,
+    ) -> Result<String, JsValue> {
+        let limits = ArrowIpcTableLimits::default();
+        if u64::from(ipc_bytes.length()) > limits.max_input_bytes {
+            return Err(JsValue::from_str(
+                "Arrow IPC input exceeds the session byte limit",
+            ));
+        }
+        let summary = self
+            .session
+            .register_arrow_ipc_table(&name, &ipc_bytes.to_vec(), limits)
+            .await
+            .map_err(query_error_to_js_value)?;
+        serde_json::to_string(&json!({
+            "name": summary.name,
+            "row_count": summary.row_count,
+            "batch_count": summary.batch_count,
+            "retained_bytes": summary.retained_bytes,
+            "input_bytes": summary.input_bytes,
+        }))
+        .map_err(|error| {
+            JsValue::from_str(&format!(
+                "Arrow IPC table summary serialization failed: {error}"
+            ))
+        })
     }
 
     pub async fn start_sql_stream(

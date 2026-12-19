@@ -22,6 +22,41 @@ Pass `new URL(manifest.assets.coordinator.path, manifestUrl)` as `workerUrl`, wh
 
 The host supplies the pinned snapshot descriptor and authorization for browser-readable object URLs. The SDK does not discover this snapshot from its raw table URI. It executes in the browser and does not provision native fallback. The preview is not a production deployment.
 
+## Local Arrow IPC tables
+
+Register a stream you already hold on the browser client and query the registered name.
+
+```ts
+const table = await client.registerArrowIpcTable("local_results", streamBytes);
+try {
+  const result = await client.query(
+    "local_results",
+    "SELECT * FROM local_results",
+  );
+  // result.result.bytes is an Arrow IPC stream. The table can serve more queries.
+} finally {
+  await client.dispose(table.name);
+}
+```
+
+The caller selects and authorizes the bytes. Axon copies the supplied `Uint8Array` view for transfer and checks the stream before registration. The caller retains its original buffer. Queries read the named table in the client's worker session and use the regular browser SQL result API. After the worker assets are loaded, the table requires no network access or server fallback. Use SQL shorthand so the SDK supplies its local table identity.
+
+Supply a complete, little-endian Arrow IPC **stream** with one schema and an explicit end-of-stream marker. Supported columns are flat Null, Boolean, signed and unsigned integers of 8, 16, 32, or 64 bits, Float32, Float64, Decimal128, Date32, UTF-8, binary, and their large-offset UTF-8 and binary variants. Decimal128 precision is 1–38, and scale is −128 through the declared precision. Decimal128 and Date32 keep their Arrow types and values. Column names must be unique and nonempty. The subset excludes IPC files, compression, dictionaries, nested and view types, and custom schema or field metadata.
+
+Table names use 1–63 lowercase ASCII letters, digits, or underscores and begin with a letter or underscore. An open table name, including a name that resolves to the same DataFusion table, must be disposed before reuse. Invalid imports leave existing tables intact.
+
+| Limit                                                        |                       Maximum |
+| ------------------------------------------------------------ | ----------------------------: |
+| Stream bytes per registration and in flight per worker       |                         8 MiB |
+| Rows per table                                               |                     1,000,000 |
+| Columns and batches per table                                | 256 columns and 1,024 batches |
+| Metadata per IPC message                                     |                         1 MiB |
+| Accounted retained memory per table                          |                        32 MiB |
+| Accounted retained memory across local tables in the session |                        64 MiB |
+| Local tables per session                                     |                            32 |
+
+Registration returns `row_count`, `batch_count`, `input_bytes`, and `retained_bytes` with the name. Retained bytes include schema, batches and Arrow array memory. Shared backing buffers can be counted more than once. Disposal releases the table's buffers and restores its session allowance. Other clients have their own sessions. Worker termination or session invalidation releases all local tables, so a new session needs a fresh import.
+
 ## Delta scan admission and footer reads
 
 `openDeltaTable` accepts optional file statistics in the descriptor, but the SDK does not use them to exclude active files. A query can make additional Parquet footer range reads for files that descriptor statistics previously let it skip. Partition pruning is unchanged.
@@ -56,7 +91,7 @@ The verifier defaults to Chromium. To qualify all three browsers against one ins
 node packages/browser-engine/verify.mjs "$NEW_OUTPUT_DIR/axon-browser-engine-0.1.0-preview.1.tgz" chromium firefox webkit
 ```
 
-The verifier needs public npm and S3 access and the selected Playwright 1.57.0 browsers (install with `npx --yes playwright@1.57.0 install chromium firefox webkit` if needed). A missing browser or failed assertion fails the run. The verifier prints the path to its fresh consumer directory outside the checkout. It installs without lifecycle scripts, typechecks and builds the consumer, and serves it under `/preview/` on loopback. Each passing browser writes a receipt with the tarball SHA-256, asset hashes, browser identity, range responses, query results, and refusals. Chromium writes `browser-receipt.json`, Firefox writes `browser-receipt-firefox.json`, and WebKit writes `browser-receipt-webkit.json`.
+The verifier needs public npm and S3 access and the selected Playwright 1.57.0 browsers (install with `npx --yes playwright@1.57.0 install chromium firefox webkit` if needed). A missing browser or failed assertion fails the run. The verifier prints the path to its fresh consumer directory under the system temporary directory. It installs without lifecycle scripts, typechecks and builds the consumer, and serves it under `/preview/` on loopback. Each passing browser writes a receipt with the tarball SHA-256, asset hashes, browser identity, range responses, query results, and refusals. Chromium writes `browser-receipt.json`, Firefox writes `browser-receipt-firefox.json`, and WebKit writes `browser-receipt-webkit.json`.
 
 ## Publishing
 
