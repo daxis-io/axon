@@ -26,21 +26,42 @@ The companion's test-only DNS override, Workerd deny-outbound stub and explicit 
 
 ### Native and adapter build recipes
 
-Use the retained artifacts for the trial. The commands below describe the reported build recipes for a machine with adequate space. Run both commands in the clean Axon runtime checkout. Cargo's JSON `compiler-artifact` records supply executable paths for checking against the expected hashes in the digest list. The platform, toolchain, local profile and paths can affect byte-for-byte reproduction.
+Use the retained artifacts for the trial. If rebuilding on a machine with adequate space, run these commands from the clean Axon runtime checkout. Set `retained` to a new output directory and `pins` to the absolute path to `inputs-macos-arm64.json` in the qualification checkout. The platform, toolchain, local profile and paths can affect byte-for-byte reproduction.
 
 ```sh
 cargo shared build --manifest-path dist-exec/Cargo.toml --locked --offline \
   -p axon-orders-revenue -p axon-native-executor --bin axon-orders-revenue --bin axon-native-executor \
   --message-format=json-render-diagnostics
+mkdir -p "$retained"
 cargo shared test --manifest-path dist-exec/Cargo.toml --locked --offline \
-  -p axon-count-loopback --bin axon-count-loopback --no-run --message-format=json-render-diagnostics
+  -p axon-count-loopback --bin axon-count-loopback --no-run --jobs 2 \
+  --message-format=json-render-diagnostics > "$retained/companion-cargo.jsonl" 2> "$retained/companion-cargo.log"
+```
+
+The companion uses the test-profile executable for the `axon-count-loopback` bin. The retained build's JSON gives `target/debug/deps/axon_count_loopback-9ffaa864964d2088` under the shared target. Use the executable path from Cargo's record. With the existing retained build log, set `cargo_log` to that log and `retained` to a new output directory for the copy.
+
+```sh
+(
+  set -eu
+  cargo_log=${cargo_log:-"$retained/companion-cargo.jsonl"}
+  companion_exe=$(jq -ers '
+    [.[] | select(.reason == "compiler-artifact" and .target.name == "axon-count-loopback"
+      and .target.kind == ["bin"] and .profile.test and .executable != null) | .executable]
+    | if length == 1 then .[0] else error("expected one companion test executable") end
+  ' "$cargo_log")
+  mkdir -p "$retained/bin"
+  companion="$retained/bin/axon-count-loopback-smoke"
+  install -m 0755 "$companion_exe" "$companion"
+  expected=$(jq -er '.checks.binary_sha256.companion' "$pins")
+  printf '%s  %s\n' "$expected" "$companion" | shasum -a 256 -c -
+)
 ```
 
 The adapter linker takes the stock Ballista checkout's retained `target/debug/deps` and a new output file. It checks the pinned libraries and runs Clippy and rustc. The command uses Python 3.11+ and rustup's 1.95.0 Clippy and rustc. A rebuild that produces a different digest is outside this retained-binary gate.
 
 ### Run
 
-From the qualification checkout root, set the paths below for the retained inputs and clean Axon and Ballista checkouts. The retained directory may use symlinks. It holds the adapter, the three native executables under `bin/`, the two retained Leaf files under `leaf/build/`, and the pinned installed Wrangler 4.169.1 tool package and lockfile under `tools/` with its `node_modules/`. Preflight validates Node v22.17.0, Miniflare 5.20261127.1-beta, Workerd 1.20261127.1 and the Workerd executable digest. Use a Python 3.11+ interpreter with PyArrow 22.0.0. The verifier checks both requirements.
+From the qualification checkout root, set the paths below for the retained inputs and clean Axon and Ballista checkouts. The retained directory may use symlinks. It holds the adapter, the three native executables under `bin/`, the two retained Leaf files under `leaf/build/`, and the Wrangler 4.169.1 tools package under `tools/` with its lockfile and installed `node_modules/`. Preflight hashes the tools `package.json` and `package-lock.json`, checks the running Node version (v22.17.0), checks the installed Miniflare package version (5.20261127.1-beta) and Workerd module version (1.20261127.1), and hashes the installed Workerd executable. The JavaScript dependency tree is used as installed. Use a Python 3.11+ interpreter with PyArrow 22.0.0. The verifier checks both requirements.
 
 ```sh
 retained=/absolute/path/to/retained-input-directory
