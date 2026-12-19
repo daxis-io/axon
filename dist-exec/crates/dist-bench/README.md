@@ -379,8 +379,9 @@ Both arms use the same native benchmark binary for Delta planning, the independe
 DataFusion oracle, and result verification. Only the Worker build changes. The
 runner requires PR #261 to be merged into Axon main and verifies both clean source
 checkouts. It pairs the landed commit with its first parent. A merge must name
-the reviewed head as its second parent. A single-parent landing must carry the
-full reviewed patch with identical pre- and post-image blobs. The runner rejects
+the reviewed head as its second parent and have the exact tree produced by a
+clean `git merge-tree --write-tree` of those parents. A single-parent landing
+must carry the full reviewed patch with identical pre- and post-image blobs. The runner rejects
 a rebase tail or a squash whose patch differs. Fetch PR #261's reviewed head
 before running so that the reviewed diff is available for squash validation.
 
@@ -466,7 +467,9 @@ and the evidence destination. Its evidence preflight budgets the measured native
 executable size plus 168,458,642 bytes of object payload for the two retained R2
 copies, and rechecks each R2 copy budget after its Worker build. Allow additional
 space for Miniflare metadata, artifacts, scratch and any Cargo cache growth.
-Required space for compilation depends on the host's existing target.
+Compile space depends on the existing target, including which fingerprints and
+artifacts are reusable. There is no portable deterministic build-space minimum.
+Defer the build when the resolved target volume cannot support it.
 
 All scans run against one local isolate per arm. `table_get_attempts` counts
 TABLES GETs started, even if a started read fails or is dropped.

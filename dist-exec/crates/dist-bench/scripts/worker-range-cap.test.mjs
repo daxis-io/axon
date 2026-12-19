@@ -69,9 +69,15 @@ test("requires the 16 MiB typed coalesced control to agree across arms", () => {
     assert.match(result.unmet[0].reason, /16 MiB coalesced control/);
 });
 
-test("accepts the reviewed merge and exact squash, rejects a rebase tail or different head", () => {
-    assert.equal(landingMethod(["pre", "fdb6d7d669ef0ae4272098ac36ab6a3f69f7ba8c"]), "merge");
+test("accepts an exact squash, rejects a rebase tail or different head", () => {
     assert.equal(landingMethod(["pre"], "both PR patches", "both PR patches"), "squash");
     assert.throws(() => landingMethod(["pre"], "both PR patches", "last PR patch"));
-    assert.throws(() => landingMethod(["pre", "different head"]));
+    assert.throws(() => landingMethod(["pre", "different head"], "clean tree", "clean tree"));
+});
+
+test("requires a clean merge tree matching the landing even with the right parents", () => {
+    const parents = ["pre", "fdb6d7d669ef0ae4272098ac36ab6a3f69f7ba8c"];
+    assert.equal(landingMethod(parents, "clean tree", "clean tree"), "merge");
+    assert.throws(() => landingMethod(parents, "clean tree", "manual tree"), /differs from Git's clean merge/);
+    assert.throws(() => landingMethod(parents, undefined, "manual tree"), /differs from Git's clean merge/);
 });

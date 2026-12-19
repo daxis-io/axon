@@ -54,22 +54,31 @@ async function disk(path) {
     }
 }
 
-export function landingMethod(parents, originalPatch, landedPatch) {
-    if (parents.length === 2 && parents[1] === reviewedHead) return "merge";
-    if (parents.length === 1 && originalPatch && originalPatch === landedPatch) return "squash";
+export function landingMethod(parents, expected, landed) {
+    if (parents.length === 2 && parents[1] === reviewedHead) {
+        assert(expected && expected === landed, "PR #261 landed tree differs from Git's clean merge");
+        return "merge";
+    }
+    if (parents.length === 1 && expected && expected === landed) return "squash";
     throw new Error("PR #261 landing must be a merge of the reviewed head or its exact squash");
 }
 
 function landedPair(tree, post) {
     git(tree, "merge-base", "--is-ancestor", post, "origin/main");
     const parents = git(tree, "show", "-s", "--format=%P", post).split(" ").filter(Boolean);
+    const [pre, mergedHead] = parents;
+    const landedTree = git(tree, "rev-parse", post + "^{tree}");
     // Exact blob IDs plus content distinguish a whole squash from the last commit of a rebase.
     const patch = (from, to) => git(tree, "diff", "--no-ext-diff", "--no-textconv",
         "--no-color", "--no-renames", "--binary", "--full-index", from, to);
+    // Git exits nonzero on a conflicted merge, even when it emits a tree.
+    const cleanTree = parents.length === 2 && mergedHead === reviewedHead
+        ? git(tree, "merge-tree", "--write-tree", "--no-messages", pre, reviewedHead)
+        : undefined;
     const method = parents.length === 1
-        ? landingMethod(parents, patch(reviewedBase, reviewedHead), patch(parents[0], post))
-        : landingMethod(parents);
-    return { pre: parents[0], post, landing_method: method, parents, reviewed_head: reviewedHead };
+        ? landingMethod(parents, patch(reviewedBase, reviewedHead), patch(pre, post))
+        : landingMethod(parents, cleanTree, landedTree);
+    return { pre, post, landed_tree: landedTree, landing_method: method, parents, reviewed_head: reviewedHead };
 }
 
 function rustVersions(cwd) {
