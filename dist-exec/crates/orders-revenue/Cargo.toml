@@ -28,15 +28,22 @@ axum = "0.8"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 
 [features]
-# Gates the explicit image-gate suite (tests/image_gate.rs); adds no dependency.
+# Gates the explicit image-gate suite (tests/image_gate.rs) and the receiver supervisor's
+# lifecycle tests (tests/count_receiver_supervisor.rs, which also honours the test-only control
+# directory and startup bound). Adds no dependency.
 gate-suite = []
 
 [[test]]
 name = "image_gate"
 path = "tests/image_gate.rs"
+required-features = ["gate-suite"]
+
+[[test]]
+name = "count_receiver_supervisor"
+path = "tests/count_receiver_supervisor.rs"
 required-features = ["gate-suite"]
 
 [dev-dependencies]

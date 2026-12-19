@@ -58,6 +58,25 @@ case "$1 $2" in
       *) echo sha256:stub ;;
     esac ;;
   run*)
+    # The opt-in binaries refuse as their real code does (no network, no socket, no profile).
+    case "$*" in
+      *"/usr/local/bin/axon-count-loopback"*)
+        echo 'Error: "COUNT staging is disabled"' >&2; exit 1 ;;
+      *"/usr/local/bin/axon-count-receiver-supervisor"*)
+        case "$*" in
+          *" ABC "*) echo "refusing: profile sha256 must be 64 lowercase hex digits" >&2 ;;
+          *"0.0.0.0:9"*) echo "refusing: forwarder listen must be loopback with an explicit nonzero port" >&2 ;;
+          *) echo "usage: axon-count-receiver-supervisor <profile-sha256> <launch-id> <forwarder-listen>" >&2 ;;
+        esac
+        exit 1 ;;
+      *"/usr/local/bin/axon-count-receiver-exec"*)
+        if [[ "$*" == *readiness* ]]; then
+          echo "refusing: readiness input must be one 64-digit lowercase hex bearer" >&2; exit 2
+        fi
+        n=$(wc -c | tr -d ' ')
+        if [[ "$n" -gt 65536 ]]; then echo "refusing: profile input exceeds 65536 bytes" >&2; exit 2; fi
+        echo "refusing: supervisor control socket unavailable: No such file or directory" >&2; exit 2 ;;
+    esac
     if [[ "$*" == *--entrypoint* ]]; then exit 0; fi
     [[ -z "${STUB_ACCEPTS:-}" ]] || exit 0
     # An engine failure, not a receiver diagnostic.

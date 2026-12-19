@@ -1,0 +1,456 @@
+//! Lifecycle tests for the opt-in COUNT receiver supervisor, run against the real Linux binaries
+//! built from this package (`axon-count-receiver-supervisor`, `axon-count-receiver-exec`, and the
+//! receiver `axon-orders-revenue`). The forwarder `axon-count-loopback` is a sibling binary of
+//! another package; CI builds it before this suite. Nothing here reaches a provider, a registry or
+//! a network: every profile is the receiver's synthetic hosted fixture in a private temp directory.
+//! Run deliberately: `cargo test --locked -p axon-orders-revenue --features gate-suite --test count_receiver_supervisor`.
+#![cfg(all(unix, target_os = "linux"))]
+
+#[allow(dead_code)] // this suite uses only the fixture helpers
+mod support;
+
+use axon_object_commit::checksum::sha256_hex;
+use rustix::process::{kill_process, Pid, Signal};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    net::{SocketAddr, TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{ExitStatus, Stdio},
+    time::Duration,
+};
+use support::{hosted_fixture, private_dir};
+use tokio::{
+    io::AsyncWriteExt,
+    process::{Child, Command},
+    time::{sleep, timeout},
+};
+use uuid::Uuid;
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+
+struct Fixture {
+    root: tempfile::TempDir,
+    config: BTreeMap<&'static str, String>,
+    profile: Vec<u8>,
+    sha: String,
+    launch: String,
+    bearer: String,
+}
+
+fn fixture() -> Result<Fixture, Box<dyn std::error::Error + Send + Sync>> {
+    let root = private_dir()?;
+    let (mut profile, config) = hosted_fixture(root.path())?;
+    let launch = Uuid::new_v4().to_string();
+    let bearer = "d".repeat(64);
+    profile["readiness"] = json!({
+        "launch_id": launch,
+        "bearer_sha256": sha256_hex(bearer.as_bytes()),
+    });
+    let profile = serde_json::to_vec(&profile)?;
+    let sha = sha256_hex(&profile);
+    Ok(Fixture {
+        root,
+        config,
+        profile,
+        sha,
+        launch,
+        bearer,
+    })
+}
+
+struct Supervisor {
+    child: Child,
+    ctl: PathBuf,
+    forwarder: SocketAddr,
+    pid: u32,
+}
+
+fn free_port() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind a free port");
+    let address = listener.local_addr().expect("local address");
+    drop(listener);
+    address
+}
+
+fn spawn_supervisor(
+    fx: &Fixture,
+    forwarder: SocketAddr,
+    sha: &str,
+    launch: &str,
+    startup: Duration,
+) -> Supervisor {
+    let ctl = fx.root.path().join("ctl");
+    let child = Command::new(env!("CARGO_BIN_EXE_axon-count-receiver-supervisor"))
+        .arg(sha)
+        .arg(launch)
+        .arg(forwarder.to_string())
+        .env_clear()
+        .envs(&fx.config)
+        .env("AXON_COUNT_RECEIVER_TEST_DIR", &ctl)
+        .env(
+            "AXON_COUNT_RECEIVER_TEST_STARTUP_MS",
+            startup.as_millis().to_string(),
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn the supervisor");
+    let pid = child.id().expect("supervisor pid");
+    Supervisor {
+        child,
+        ctl,
+        forwarder,
+        pid,
+    }
+}
+
+async fn wait_for_socket(ctl: &Path) {
+    for _ in 0..200 {
+        if ctl.join("control.sock").exists() {
+            return;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the control socket never appeared");
+}
+
+struct Reply {
+    success: bool,
+    json: Value,
+    stderr: String,
+}
+
+impl Reply {
+    fn code(&self) -> Option<&str> {
+        self.json["error"].as_str()
+    }
+}
+
+/// Runs the fixed exec helper with `body` on stdin, exactly as an exec API would.
+async fn deliver(ctl: &Path, kind: &str, body: &[u8]) -> Reply {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_axon-count-receiver-exec"))
+        .arg(kind)
+        .env_clear()
+        .env("AXON_COUNT_RECEIVER_TEST_DIR", ctl)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn the exec helper");
+    let mut stdin = child.stdin.take().expect("helper stdin");
+    let _ = stdin.write_all(body).await;
+    drop(stdin);
+    let output = child.wait_with_output().await.expect("helper output");
+    Reply {
+        success: output.status.success(),
+        json: serde_json::from_slice(&output.stdout).unwrap_or(Value::Null),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+async fn wait_exit(child: &mut Child) -> ExitStatus {
+    timeout(Duration::from_secs(20), child.wait())
+        .await
+        .expect("the supervisor did not exit within the bound")
+        .expect("wait on the supervisor")
+}
+
+fn terminate(child: &Child) {
+    let pid = Pid::from_raw(child.id().expect("pid") as i32).expect("nonzero pid");
+    kill_process(pid, Signal::TERM).expect("send TERM");
+}
+
+fn assert_closed(address: SocketAddr) {
+    assert!(
+        TcpStream::connect_timeout(&address, Duration::from_millis(500)).is_err(),
+        "{address} still accepts connections"
+    );
+}
+
+/// Names of the fixture's store entries, excluding the supervisor's control directory.
+fn store_entries(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .expect("store root")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "ctl")
+        .collect();
+    names.sort();
+    names
+}
+
+fn proc_stat(pid: u32) -> Option<(String, u32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    let comm = stat[open + 1..close].to_owned();
+    let ppid = stat[close + 1..].split_whitespace().nth(1)?.parse().ok()?;
+    Some((comm, ppid))
+}
+
+fn children_named(parent: u32, name: &str) -> Vec<u32> {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| matches!(proc_stat(*pid), Some((ref comm, ppid)) if comm == name && ppid == parent))
+        .collect()
+}
+
+async fn gone(pid: u32) -> bool {
+    for _ in 0..100 {
+        if proc_stat(pid).is_none() {
+            return true;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+async fn bound_supervisor(fx: &Fixture) -> Supervisor {
+    let sup = spawn_supervisor(
+        fx,
+        free_port(),
+        &fx.sha,
+        &fx.launch,
+        Duration::from_secs(30),
+    );
+    wait_for_socket(&sup.ctl).await;
+    sup
+}
+
+#[tokio::test]
+async fn exact_delivery_reaches_ready_and_stops_cleanly() -> TestResult {
+    let fx = fixture()?;
+    let mut sup = bound_supervisor(&fx).await;
+
+    // Readiness before any profile is refused, and the helper refuses a malformed bearer itself.
+    let early = deliver(&sup.ctl, "readiness", fx.bearer.as_bytes()).await;
+    assert!(!early.success);
+    assert_eq!(early.code(), Some("NOT_READY"));
+    let malformed = deliver(&sup.ctl, "readiness", b"not-a-bearer").await;
+    assert!(!malformed.success);
+    assert!(malformed.stderr.contains("64-digit lowercase hex"));
+
+    // One changed byte is a different profile: refused by digest, nothing written.
+    let mut changed = fx.profile.clone();
+    changed[1] ^= 0x01;
+    let wrong = deliver(&sup.ctl, "profile", &changed).await;
+    assert_eq!(wrong.code(), Some("PROFILE_DIGEST_MISMATCH"));
+    assert!(!sup.ctl.join("profile.json").exists());
+
+    // The exact bytes are delivered once.
+    let delivered = deliver(&sup.ctl, "profile", &fx.profile).await;
+    assert!(delivered.success, "{}", delivered.stderr);
+    assert_eq!(delivered.json["state"].as_str(), Some("delivered"));
+    let duplicate = deliver(&sup.ctl, "profile", &fx.profile).await;
+    assert_eq!(duplicate.code(), Some("DUPLICATE_DELIVERY"));
+
+    // A readiness bearer that does not match the profile's digest is refused.
+    let bearer_mismatch = deliver(&sup.ctl, "readiness", "e".repeat(64).as_bytes()).await;
+    assert_eq!(bearer_mismatch.code(), Some("READINESS_BEARER_MISMATCH"));
+
+    // The exact bearer (the helper strips one trailing newline) reaches ready with the pinned
+    // launch and profile digest; the receiver's own bound address is reported.
+    let before = store_entries(fx.root.path());
+    let ready = deliver(&sup.ctl, "readiness", format!("{}\n", fx.bearer).as_bytes()).await;
+    assert!(ready.success, "{}", ready.stderr);
+    assert_eq!(ready.json["state"].as_str(), Some("ready"));
+    assert_eq!(ready.json["profile_sha256"].as_str(), Some(fx.sha.as_str()));
+    assert_eq!(ready.json["launch_id"].as_str(), Some(fx.launch.as_str()));
+    assert!(ready.json["boot_id"]
+        .as_str()
+        .is_some_and(|id| Uuid::parse_str(id).is_ok()));
+    // Readiness is a probe, not a query: the store is unchanged by it.
+    assert_eq!(store_entries(fx.root.path()), before);
+
+    // Ready is steady: a second readiness is refused and does not change the boot.
+    let again = deliver(&sup.ctl, "readiness", fx.bearer.as_bytes()).await;
+    assert_eq!(again.code(), Some("ALREADY_READY"));
+
+    let receiver: SocketAddr = ready.json["receiver"]
+        .as_str()
+        .expect("receiver address")
+        .parse()?;
+    terminate(&sup.child);
+    let status = wait_exit(&mut sup.child).await;
+    assert!(status.success(), "clean TERM must exit 0: {status}");
+    assert_closed(sup.forwarder);
+    assert_closed(receiver);
+    assert!(!sup.ctl.join("profile.json").exists());
+    assert!(!sup.ctl.join("control.sock").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_profile_for_another_launch_is_refused() -> TestResult {
+    let fx = fixture()?;
+    let other_launch = Uuid::new_v4().to_string();
+    let mut sup = spawn_supervisor(
+        &fx,
+        free_port(),
+        &fx.sha,
+        &other_launch,
+        Duration::from_secs(30),
+    );
+    wait_for_socket(&sup.ctl).await;
+    let reply = deliver(&sup.ctl, "profile", &fx.profile).await;
+    assert_eq!(reply.code(), Some("PROFILE_LAUNCH_MISMATCH"));
+    assert!(!sup.ctl.join("profile.json").exists());
+    terminate(&sup.child);
+    assert!(wait_exit(&mut sup.child).await.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_oversized_body_is_refused_by_the_helper_before_any_socket() -> TestResult {
+    let absent = private_dir()?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_axon-count-receiver-exec"))
+        .arg("profile")
+        .env_clear()
+        .env("AXON_COUNT_RECEIVER_TEST_DIR", absent.path().join("none"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().expect("helper stdin");
+    let body = [b'{'; 65_537];
+    let _ = stdin.write_all(&body).await;
+    drop(stdin);
+    let output = child.wait_with_output().await?;
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("profile input exceeds 65536 bytes"),
+        "{stderr}"
+    );
+    assert!(output.stdout.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_receiver_stops_the_supervisor_and_reaps_the_forwarder() -> TestResult {
+    let fx = fixture()?;
+    let mut sup = bound_supervisor(&fx).await;
+    let delivered = deliver(&sup.ctl, "profile", &fx.profile).await;
+    assert!(delivered.success, "{}", delivered.stderr);
+    let ready = deliver(&sup.ctl, "readiness", fx.bearer.as_bytes()).await;
+    assert!(ready.success, "{}", ready.stderr);
+
+    let receiver_pids = children_named(sup.pid, "axon-orders-revenue");
+    let forwarder_pids = children_named(sup.pid, "axon-count-loopback");
+    assert_eq!(receiver_pids.len(), 1, "one owned receiver");
+    assert_eq!(forwarder_pids.len(), 1, "one owned forwarder");
+    let receiver_pid = Pid::from_raw(receiver_pids[0] as i32).expect("pid");
+    kill_process(receiver_pid, Signal::KILL)?;
+
+    let status = wait_exit(&mut sup.child).await;
+    assert!(!status.success(), "a failed child must fail the supervisor");
+    assert!(
+        gone(forwarder_pids[0]).await,
+        "the surviving forwarder was not stopped and reaped"
+    );
+    assert_closed(sup.forwarder);
+    Ok(())
+}
+
+#[tokio::test]
+async fn term_during_startup_is_a_clean_stop() -> TestResult {
+    let fx = fixture()?;
+    let mut sup = bound_supervisor(&fx).await;
+    // The forwarder is spawned after the socket is bound; wait for it so the stop is mid-startup.
+    let mut forwarder_pids = Vec::new();
+    for _ in 0..100 {
+        forwarder_pids = children_named(sup.pid, "axon-count-loopback");
+        if !forwarder_pids.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        forwarder_pids.len(),
+        1,
+        "the forwarder must be running before TERM"
+    );
+    terminate(&sup.child);
+    let status = wait_exit(&mut sup.child).await;
+    assert!(status.success(), "{status}");
+    assert_closed(sup.forwarder);
+    for pid in forwarder_pids {
+        assert!(gone(pid).await, "forwarder {pid} survived the stop");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_startup_deadline_bounds_a_missing_profile() -> TestResult {
+    let fx = fixture()?;
+    let mut sup = spawn_supervisor(
+        &fx,
+        free_port(),
+        &fx.sha,
+        &fx.launch,
+        Duration::from_millis(1500),
+    );
+    let status = wait_exit(&mut sup.child).await;
+    assert!(!status.success(), "a startup that never delivers must fail");
+    assert_closed(sup.forwarder);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_forwarder_that_cannot_bind_fails_the_startup() -> TestResult {
+    let fx = fixture()?;
+    let held = TcpListener::bind("127.0.0.1:0")?;
+    let mut sup = spawn_supervisor(
+        &fx,
+        held.local_addr()?,
+        &fx.sha,
+        &fx.launch,
+        Duration::from_secs(30),
+    );
+    let status = wait_exit(&mut sup.child).await;
+    assert!(
+        !status.success(),
+        "the forwarder exit must fail the startup"
+    );
+    drop(held);
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_pins_are_refused_before_any_child_starts() -> TestResult {
+    let fx = fixture()?;
+    let attempts: [Vec<String>; 3] = [
+        Vec::new(),
+        vec!["ABC".into(), fx.launch.clone(), free_port().to_string()],
+        vec![fx.sha.clone(), "not-a-uuid".into(), free_port().to_string()],
+    ];
+    for args in attempts {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_axon-count-receiver-supervisor"))
+            .args(&args)
+            .env_clear()
+            .env("AXON_COUNT_RECEIVER_TEST_DIR", fx.root.path().join("ctl"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut stderr = child.stderr.take().expect("stderr");
+        let status = wait_exit(&mut child).await;
+        let mut text = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut text).await?;
+        assert!(!status.success(), "{args:?} must be refused");
+        assert!(!text.is_empty(), "{args:?} must say why");
+    }
+    assert!(
+        !fx.root.path().join("ctl").exists(),
+        "no control directory on refusal"
+    );
+    Ok(())
+}

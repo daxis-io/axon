@@ -243,3 +243,34 @@ A manual `docker build` does not verify its source, so its `SOURCE_COMMIT` label
 Nothing is published: the tag-driven `dist-exec-images.yml` does not build this image, and it
 stays unpublished until a reviewed transport and an operator qualify it. The smoke test starts no
 receiver and serves no COUNT.
+
+#### Opt-in startup supervisor (image side only)
+
+The image also carries three binaries from the same verified build: `axon-count-loopback` (the
+forwarder), `axon-count-receiver-supervisor` and `axon-count-receiver-exec` (the fixed helper). The
+default ENTRYPOINT is still the receiver directly, so #277's exact start command and this gate's
+entrypoint check are unchanged. A caller opts in per run with
+`--entrypoint /usr/local/bin/axon-count-receiver-supervisor`.
+
+- Pins: `axon-count-receiver-supervisor <profile-sha256> <launch-id> <forwarder-listen>`. The
+  digest and launch id are known before any profile byte arrives; the forwarder address is loopback.
+- Control: the supervisor binds `/run/axon-count-receiver/control.sock` (mode 0600) inside a
+  directory it verifies as owned and mode 0700. `axon-count-receiver-exec profile|readiness` reads
+  bounded stdin (profile at most 65536 bytes, readiness bearer 64 hex digits) and delivers it. The
+  helper has no shell and no other argument, and it never prints its input.
+- Order: forwarder started and answering HTTP on its bound address; one profile whose bytes match
+  the pinned digest and launch (any other bytes are refused and not counted; a second accepted
+  profile is refused); the profile is written once with create-new at mode 0600; the receiver starts
+  with an allowlisted environment (only the deployment keys in `RECEIVER_ENV`) and reports its bound
+  loopback address; a readiness bearer whose digest matches the profile must produce two responses
+  with the exact launch and profile digest and the same boot id before the supervisor reports ready.
+- Lifecycle: the whole startup has one deadline. TERM is handled at every stage. A child exit fails
+  the supervisor. Only owned children are signalled, first with TERM and then with KILL after a
+  bound, and both are reaped. Readiness does not query the store.
+
+Proof in this PR is image and runtime only: `tests/count_receiver_supervisor.rs` (feature
+`gate-suite`) runs the real Linux binaries natively in hosted CI with the receiver's synthetic hosted
+fixture in a private temporary directory, and `image-gate.sh` runs the three new binaries and their
+refusals under `--network none`. Nothing here is the Cloudflare Container exec path, and the
+production CONTROL and exchange adapter is not part of this PR. A readiness check in the real guest
+through a container exec API is a follow-up.
