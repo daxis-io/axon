@@ -49,7 +49,7 @@ jobs:
           test "$(uname -s):$(uname -m)" = Linux:x86_64
           test "$(awk 'END {print $4}' < <(df -Pk "$scratch/payload"))" -ge 25165824
           payload=qualification/ballista-stock-wire/payload.tar.gz
-          printf '%s  %s\n' 88a6f28754c70d6a7cf4715c1da935340db6042d2d01a3980d466ab4386e3f42 "$payload" \
+          printf '%s  %s\n' 5ac719d97bcbffc579bbfd3834514c8e26cc23ad491c6b8ef5496edc9f26e673 "$payload" \
             | sha256sum -c | tee "$scratch/report/payload-check.txt"
           tar -C "$scratch/payload" -xzf "$payload"
       - name: Prepare Python 3.11
@@ -76,6 +76,7 @@ jobs:
           printf '%s\n' started > "$scratch/report/candidate-state.txt"
           rc=0
           env -i PATH="$py_bin:/usr/sbin:/usr/bin:/sbin:/bin" HOME="$scratch/home" \
+            BALLISTA_CONTROLLER_SHA256=04cc36d9afa843e40ce7871cd8f72858d2ebdaf2affd0a07a138c30146f034a8 \
             LC_ALL=C LANG=C /usr/bin/timeout --kill-after=15s 42m /bin/bash "$scratch/payload/build-and-loopback.sh" \
             > "$scratch/driver.log" 2>&1 || rc=$?
           printf '%s\n' "$rc" > "$scratch/report/candidate-exit.txt"
