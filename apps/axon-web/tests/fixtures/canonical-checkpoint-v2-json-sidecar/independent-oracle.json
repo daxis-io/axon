@@ -1,0 +1,92 @@
+{
+  "cases": [
+    {
+      "id": "v2-json-sidecar-latest-5",
+      "selection": "Latest",
+      "version": 5,
+      "sql": "SELECT id, value FROM fixture ORDER BY id",
+      "expected_columns": [
+        "id",
+        "value"
+      ],
+      "expected_rows": [
+        [
+          "1",
+          "value_1"
+        ],
+        [
+          "2",
+          "value_2"
+        ],
+        [
+          "3",
+          "value_3"
+        ],
+        [
+          "4",
+          "value_4"
+        ],
+        [
+          "5",
+          "value_5"
+        ]
+      ],
+      "logical_schema": [
+        [
+          "id",
+          "long"
+        ],
+        [
+          "value",
+          "string"
+        ]
+      ]
+    },
+    {
+      "id": "v2-json-sidecar-version-5",
+      "selection": "Version",
+      "version": 5,
+      "sql": "SELECT id, value FROM fixture ORDER BY id",
+      "expected_columns": [
+        "id",
+        "value"
+      ],
+      "expected_rows": [
+        [
+          "1",
+          "value_1"
+        ],
+        [
+          "2",
+          "value_2"
+        ],
+        [
+          "3",
+          "value_3"
+        ],
+        [
+          "4",
+          "value_4"
+        ],
+        [
+          "5",
+          "value_5"
+        ]
+      ],
+      "logical_schema": [
+        [
+          "id",
+          "long"
+        ],
+        [
+          "value",
+          "string"
+        ]
+      ]
+    }
+  ],
+  "provenance": "Upstream Kernel checkpoint_stats_skipping five-row seed; V2 JSON checkpoint with a Parquet sidecar at version 5 and commits 0-5 omitted",
+  "upstream_commit": "e0ddd8d8f733ac79f2655cafbcc17ab6cfc3753c",
+  "upstream_source": "kernel/tests/integration/read/mod.rs",
+  "upstream_source_sha256": "27fb46963ecb5af81e08f5537b32f6c3bcf9b53123e5edad53c19bfbf1143183"
+}
