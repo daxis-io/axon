@@ -1,16 +1,17 @@
 // Pinned Workerd runs the real count-receiver-readiness.js verifier against the real
-// axon-orders-revenue --authorized-handoff process over loopback HTTP. The only test
-// seam is the container port adapter (getTcpPort), which forwards to 127.0.0.1:<port>.
-// Requires AXON_ORDERS_REVENUE_TEST_BIN=<exact checkout binary>; skipped locally without it.
+// axon-orders-revenue --authorized-handoff process over loopback HTTP. The only test seam is the container port
+// adapter (getTcpPort), which forwards only readiness probes to launched loopback ports and records every attempt
+// before awaiting the network. Requires AXON_ORDERS_REVENUE_TEST_BIN=<exact checkout binary>; skipped locally
+// without it, and refused (not skipped) under GitHub Actions.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { access, chmod, constants, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import { test } from "node:test";
+import { startBoundedChild, redact } from "../tools/bounded-child.mjs";
 
 const BIN = process.env.AXON_ORDERS_REVENUE_TEST_BIN;
 if (!BIN && process.env.GITHUB_ACTIONS === "true") {
@@ -19,19 +20,32 @@ if (!BIN && process.env.GITHUB_ACTIONS === "true") {
 const SKIP = BIN ? false : "set AXON_ORDERS_REVENUE_TEST_BIN to the exact checkout axon-orders-revenue binary";
 
 const READINESS_PATH = "/private/v1/count-readiness";
+const QUERY_PATH = "/private/v1/authorized-count";
 const MAX_MANIFEST = 16384; // synthetic::MAX_MANIFEST
 const NAMESPACE = "synthetic-orders-v1/"; // synthetic::NAMESPACE
 const READINESS_BEARER = "d".repeat(64);
 const QUERY_BEARER = "c".repeat(64); // same bytes as support::QUERY_BEARER in orders-revenue tests
 const OTHER_BEARER = "e".repeat(64);
+const SECRETS = [READINESS_BEARER, QUERY_BEARER, OTHER_BEARER];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const configDir = new URL("../../config/", import.meta.url);
 
-// Mirrors orders-revenue/tests/support/mod.rs hosted_fixture() plus the readiness block from
-// count_readiness.rs. Returns the profile file path, its SHA-256, and the native env (env_clear semantics).
-async function writeProfile(dir, launchId) {
+// Labels a bearer without ever echoing it into a record or message.
+function bearerLabel(header) {
+  if (header === undefined || header === null) return "none";
+  if (!header.startsWith("Bearer ")) return "malformed";
+  const value = header.slice(7);
+  if (value === READINESS_BEARER) return "readiness";
+  if (value === QUERY_BEARER) return "query";
+  if (value === OTHER_BEARER) return "other-wrong";
+  return "unrecognized";
+}
+
+// Mirrors orders-revenue/tests/support/mod.rs hosted_fixture() plus the readiness block from tests/count_readiness.rs.
+// The leaf and reducer endpoints are live stubs (see startStubs), not unobserved ports.
+async function writeProfile(dir, launchId, endpoints) {
   const guard = join(dir, "guard.json");
   const pricing = join(dir, "pricing.json");
   await writeFile(guard, await readFile(new URL("spend-guard.local.json", configDir)));
@@ -80,8 +94,8 @@ async function writeProfile(dir, launchId) {
     CONTROL_BUCKET: "control",
     ENABLE_TEST_LOCAL_STORE: "1",
     CONTROL_LOCAL_STORE_ROOT: dir,
-    LEAF_ENDPOINTS: "http://127.0.0.1:9/leaf",
-    NATIVE_ENDPOINTS: "http://127.0.0.1:9/native",
+    LEAF_ENDPOINTS: endpoints.leaf,
+    NATIVE_ENDPOINTS: endpoints.native,
     LEAF_SHARED_SECRET: "test-secret",
     COUNT_DISPATCH_HMAC_KEY: "a".repeat(64),
     PRICING_CONFIG: pricing,
@@ -90,57 +104,64 @@ async function writeProfile(dir, launchId) {
   return { file, sha: sha(bytes), env };
 }
 
-// Real native receiver: exact binary, env_clear semantics, bounded startup, first stdout line = loopback address.
-async function launchReceiver(file, digest, env) {
-  const child = spawn(BIN, ["--authorized-handoff", file, digest], {
-    env, stdio: ["ignore", "pipe", "pipe"],
-  });
-  let stderr = "";
-  child.stderr.on("data", chunk => { if (stderr.length < 8192) stderr += chunk; });
-  const exited = new Promise(ok => child.once("exit", (code, signal) => ok({ code, signal })));
-  exited.catch(() => {});
-  const lines = createInterface({ input: child.stdout, signal: AbortSignal.timeout(10_000) });
-  let address;
-  try {
-    for await (const line of lines) { address = line.trim(); break; }
-  } catch (error) {
-    child.kill("SIGKILL");
-    throw new Error(`receiver did not announce an address: ${error.message}\n${stderr}`);
-  } finally {
-    lines.close();
+// Live, counting leaf and reducer stubs. They refuse every dispatch with 503 and record it.
+async function startStubs(t) {
+  const counts = { leaf: [], native: [] };
+  const endpoints = {};
+  for (const name of ["leaf", "native"]) {
+    const server = createServer((req, res) => {
+      const chunks = [];
+      req.on("data", chunk => chunks.push(chunk));
+      req.on("error", () => {});
+      req.on("end", () => {
+        counts[name].push({ method: req.method, path: req.url, bytes: Buffer.concat(chunks).length });
+        res.writeHead(503, { "content-type": "text/plain", "cache-control": "no-store" }).end("refused by test stub");
+      });
+    });
+    await new Promise((ok, fail) => server.once("error", fail).listen(0, "127.0.0.1", ok));
+    t.after(() => new Promise(ok => { server.closeAllConnections(); server.close(() => ok()); }));
+    endpoints[name] = `http://127.0.0.1:${server.address().port}/${name}`;
   }
-  const match = /^127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(address ?? "");
-  assert.ok(match, `receiver address must be loopback, got ${address}\n${stderr}`);
-  return { child, exited, port: Number(match[1]), stderr: () => stderr };
-}
-
-async function stopReceiver(receiver) {
-  if (receiver.child.exitCode !== null || receiver.child.signalCode !== null) return receiver.exited;
-  receiver.child.kill("SIGTERM");
-  const timer = setTimeout(() => receiver.child.kill("SIGKILL"), 3_000);
-  try { return await receiver.exited; } finally { clearTimeout(timer); }
-}
-
-// Independent real HTTP to the receiver, not through Workerd, to cross-check boot identity.
-async function direct(port, { bearer, body, headers = {} }) {
-  const auth = bearer === undefined ? {} : { authorization: `Bearer ${bearer}` };
-  const response = await fetch(`http://127.0.0.1:${port}${READINESS_PATH}`, {
-    method: "POST",
-    redirect: "manual",
-    signal: AbortSignal.timeout(3_000),
-    headers: { ...auth, "content-type": "application/json", ...headers },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  const text = await response.text();
   return {
-    status: response.status,
-    cacheControl: response.headers.get("cache-control"),
-    contentType: response.headers.get("content-type"),
-    json: response.status === 200 ? JSON.parse(text) : null,
+    counts,
+    endpoints,
+    total: () => counts.leaf.length + counts.native.length,
+    reset: () => { counts.leaf.length = 0; counts.native.length = 0; },
+    // Proves the spy observes a real request on both stubs before any no-dispatch claim relies on it.
+    async selfCheck() {
+      for (const endpoint of Object.values(endpoints)) {
+        const response = await fetch(`${endpoint}/self-check`, {
+          method: "POST", body: "self-check", signal: AbortSignal.timeout(3_000),
+        });
+        assert.equal(response.status, 503);
+        await response.arrayBuffer();
+      }
+      assert.equal(counts.leaf.length, 1, "leaf spy did not observe its self-check");
+      assert.equal(counts.native.length, 1, "reducer spy did not observe its self-check");
+      this.reset();
+    },
   };
 }
 
-// Worker side: the real verifier, given a frozen claim whose port is a getTcpPort-style fetcher.
+// Native receiver: exact binary, env_clear semantics, bounded startup, loopback address required.
+async function launchReceiver(t, profile) {
+  const child = startBoundedChild(t, BIN, ["--authorized-handoff", profile.file, profile.sha], { env: profile.env });
+  let port;
+  try {
+    port = await child.announce(line => {
+      const match = /^127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(line);
+      if (!match) throw new Error(`receiver announced a malformed or non-loopback address (${line.length} bytes)`);
+      return Number(match[1]);
+    }, 10_000);
+  } catch (error) {
+    const stderr = redact(child.stderrText(), SECRETS);
+    throw new Error(`${error.message}; receiver stderr: ${stderr}`, { cause: error });
+  }
+  return { port, stop: () => child.stop(), child };
+}
+
+// Miniflare owner: the real verifier plus a getTcpPort-style adapter. The adapter records each attempt before it
+// awaits the network, and forwards only POST readiness probes to launched loopback ports.
 const harness = `
 import { createCountReceiverReadinessVerifier } from "./count-receiver-readiness.js";
 
@@ -184,7 +205,7 @@ export default {
 };
 `;
 
-async function owner(t) {
+async function owner(t, ledger, ports) {
   const require = createRequire(process.env.AXON_COUNT_RUNTIME_PACKAGE ??
     new URL("../../../scan-leaf-worker/package.json", import.meta.url));
   const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
@@ -192,9 +213,6 @@ async function owner(t) {
   assert.equal(require("workerd/package.json").version, "1.20261127.1");
   const module = (path, contents) => ({ type: "ESModule", path, contents });
   const read = async name => module(name, await readFile(new URL("../src/" + name, import.meta.url), "utf8"));
-
-  const ports = new Set();
-  const calls = [];
   const mf = new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
     workers: [{
@@ -202,167 +220,208 @@ async function owner(t) {
       compatibilityDate: "2026-11-01",
       modules: [module("main.js", harness), await read("count-receiver-readiness.js"), await read("lib.js")],
       serviceBindings: { CONTAINER_TCP: async request => {
-        // Test getTcpPort adapter: only ports launched by this test are reachable, all others 502.
         const port = Number(request.headers.get("x-axon-test-tcp-port"));
-        if (!ports.has(port)) return new Response("unknown tcp port", { status: 502 });
         const url = new URL(request.url);
-        const headers = new Headers(request.headers);
-        headers.delete("x-axon-test-tcp-port");
-        headers.delete("content-length");
-        headers.delete("host");
-        const body = await request.text();
-        const response = await fetch(`http://127.0.0.1:${port}${url.pathname}${url.search}`, {
-          method: request.method,
-          headers,
-          body: body === "" ? undefined : body,
-          redirect: "manual",
-          signal: AbortSignal.timeout(3_000),
-        });
-        const bytes = Buffer.from(await response.arrayBuffer());
-        const bootId = response.status === 200 ? JSON.parse(bytes.toString("utf8")).boot_id : undefined;
-        calls.push({ method: request.method, path: url.pathname, authorization: headers.get("authorization"),
-          body, status: response.status, bootId, port });
-        return new Response(bytes, { status: response.status, headers: response.headers });
+        const entry = {
+          channel: "verifier", method: request.method, path: url.pathname, port,
+          bearer: bearerLabel(request.headers.get("authorization")), status: "attempted", bootId: undefined,
+        };
+        ledger.attempts.push(entry); // recorded before any await on the network
+        if (!ports.has(port) || request.method !== "POST" || url.pathname !== READINESS_PATH) {
+          entry.status = "refused-by-adapter";
+          return new Response("refused by test adapter", { status: 404 });
+        }
+        try {
+          const headers = new Headers(request.headers);
+          headers.delete("x-axon-test-tcp-port");
+          headers.delete("content-length");
+          headers.delete("host");
+          const body = await request.text();
+          const response = await fetch(`http://127.0.0.1:${port}${url.pathname}${url.search}`, {
+            method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(3_000),
+          });
+          const bytes = Buffer.from(await response.arrayBuffer());
+          entry.status = response.status;
+          if (response.status === 200) entry.bootId = JSON.parse(bytes.toString("utf8")).boot_id;
+          return new Response(bytes, { status: response.status, headers: response.headers });
+        } catch {
+          entry.status = "transport-error";
+          return new Response("transport error", { status: 502 });
+        }
       } },
     }],
   }));
   t.after(() => mf.dispose());
-
   const send = async op => (await mf.dispatchFetch("http://owner.test/", {
     method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(op),
   })).json();
   return {
-    calls,
-    track: port => ports.add(port),
     reset: () => send({ op: "reset" }),
-    claim: (fields) => send({ op: "claim", frozen: true, ...fields }),
+    claim: fields => send({ op: "claim", frozen: true, ...fields }),
     probe: expectedBootId => send({ op: "probe", expectedBootId: expectedBootId ?? null }).then(r => r.bootId),
   };
 }
 
-async function snapshot(dir) {
-  const names = (await readdir(dir, { recursive: true })).sort();
-  const entries = [];
-  for (const name of names) {
-    const info = await stat(join(dir, name));
-    entries.push(info.isDirectory() ? `${name}/` : `${name}:${info.size}`);
-  }
-  return entries;
+// Direct HTTP to the receiver, outside Workerd, recorded in the same ledger before awaiting the network.
+async function direct(ledger, port, { bearer, role = "coordinator", launchId, body } = {}) {
+  const authorization = bearer === undefined ? undefined : `Bearer ${bearer}`;
+  const entry = {
+    channel: "direct", method: "POST", path: READINESS_PATH, port, bearer: bearerLabel(authorization),
+    role, status: "attempted", bootId: undefined,
+  };
+  ledger.attempts.push(entry);
+  const response = await fetch(`http://127.0.0.1:${port}${READINESS_PATH}`, {
+    method: "POST",
+    redirect: "manual",
+    signal: AbortSignal.timeout(3_000),
+    headers: { ...(authorization ? { authorization } : {}), "content-type": "application/json" },
+    body: body ?? JSON.stringify({ role, launch_id: launchId }),
+  });
+  const text = await response.text();
+  entry.status = response.status;
+  const json = response.status === 200 ? JSON.parse(text) : null;
+  entry.bootId = json?.boot_id;
+  return { status: response.status, cacheControl: response.headers.get("cache-control"),
+    contentType: response.headers.get("content-type"), json };
 }
 
-async function tempDir(t) {
+// Full content hash and size per file, so a same-size mutation changes the snapshot.
+async function snapshot(dir) {
+  const out = {};
+  for (const name of (await readdir(dir, { recursive: true })).sort()) {
+    const info = await lstat(join(dir, name));
+    if (info.isDirectory()) out[`${name}/`] = "dir";
+    else if (info.isFile()) out[name] = `${info.size}:${sha(await readFile(join(dir, name)))}`;
+    else out[name] = "non-regular";
+  }
+  return out;
+}
+
+async function setup(t) {
   const dir = await mkdtemp(join(tmpdir(), "axon-count-readiness-"));
   await chmod(dir, 0o700);
   t.after(() => rm(dir, { recursive: true, force: true }));
-  return dir;
+  const stubs = await startStubs(t);
+  const launchId = randomUUID();
+  const profile = await writeProfile(dir, launchId, stubs.endpoints);
+  const ledger = { attempts: [] };
+  const ports = new Set();
+  const ownerHandle = await owner(t, ledger, ports);
+  return { dir, launchId, profile, stubs, ledger, ports, owner: ownerHandle };
 }
 
-test("pinned Workerd verifier binds the real #262 receiver to its launch, profile, and boot",
+const claimFor = (env, port, changes = {}) => ({
+  launchId: env.launchId, profileSha256: env.profile.sha, readinessBearer: READINESS_BEARER, tcpPort: port, ...changes,
+});
+const coordinatorBody = launchId => ({ role: "coordinator", launch_id: launchId });
+
+test("initial pinned probe, refusals, and cleanup leave no side effects",
   { skip: SKIP }, async t => {
-    await access(BIN, constants.X_OK);
     t.diagnostic(`binary sha256 ${sha(await readFile(BIN))}`);
-    const dir = await tempDir(t);
-    const launchId = randomUUID();
-    const profile = await writeProfile(dir, launchId);
-    const receiver = await launchReceiver(profile.file, profile.sha, profile.env);
-    t.after(() => stopReceiver(receiver));
-    const probe = await owner(t);
-    probe.track(receiver.port);
+    const env = await setup(t);
+    const receiver = await launchReceiver(t, env.profile);
+    env.ports.add(receiver.port);
+    const baseline = await snapshot(env.dir); // after startup, before any probe
+    await env.stubs.selfCheck();
+    assert.equal(env.stubs.total(), 0);
 
-    const direct0 = await direct(receiver.port, { bearer: READINESS_BEARER, body: { role: "coordinator", launch_id: launchId } });
-    assert.equal(direct0.status, 200);
-    assert.equal(direct0.cacheControl, "no-store");
-    assert.equal(direct0.contentType, "application/json");
-    assert.equal(direct0.json.launch.launch_id, launchId);
-    assert.equal(direct0.json.profile_sha256, profile.sha);
-    assert.match(direct0.json.boot_id, UUID);
+    const first = await direct(env.ledger, receiver.port, { bearer: READINESS_BEARER, launchId: env.launchId });
+    assert.equal(first.status, 200);
+    assert.equal(first.cacheControl, "no-store");
+    assert.equal(first.contentType, "application/json");
+    assert.equal(first.json.launch.launch_id, env.launchId);
+    assert.equal(first.json.profile_sha256, env.profile.sha);
+    assert.match(first.json.boot_id, UUID);
+    assert.deepEqual(await snapshot(env.dir), baseline, "a direct readiness probe changed the handoff directory");
 
-    await probe.reset();
-    await probe.claim({ launchId, profileSha256: profile.sha, readinessBearer: READINESS_BEARER, tcpPort: receiver.port });
-    assert.equal(await probe.probe(), direct0.json.boot_id);
-    assert.equal(await probe.probe(direct0.json.boot_id), direct0.json.boot_id);
-    const before = probe.calls.length;
-    assert.equal(await probe.probe(randomUUID()), null, "a different expected boot is refused before I/O");
-    assert.equal(probe.calls.length, before);
-    assert.equal(probe.calls.length, 2);
-    for (const call of probe.calls) {
-      assert.equal(call.method, "POST");
-      assert.equal(call.path, READINESS_PATH);
-      assert.equal(call.authorization, `Bearer ${READINESS_BEARER}`);
-      assert.equal(call.body, JSON.stringify({ role: "coordinator", launch_id: launchId }));
-      assert.equal(call.status, 200);
-    }
-  });
+    await env.owner.reset();
+    await env.owner.claim(claimFor(env, receiver.port));
+    const verified = await env.owner.probe();
+    assert.equal(verified, first.json.boot_id, "the verifier must return the real receiver boot");
+    assert.equal(await env.owner.probe(verified), verified);
+    const beforeMismatch = env.ledger.attempts.length;
+    assert.equal(await env.owner.probe(randomUUID()), null, "a different expected boot is refused before I/O");
+    assert.equal(env.ledger.attempts.length, beforeMismatch);
 
-test("wrong auth, query bearer, launch, profile, and claim shape are refused by the real receiver",
-  { skip: SKIP }, async t => {
-    const dir = await tempDir(t);
-    const launchId = randomUUID();
-    const profile = await writeProfile(dir, launchId);
-    const receiver = await launchReceiver(profile.file, profile.sha, profile.env);
-    t.after(() => stopReceiver(receiver));
-    const probe = await owner(t);
-    probe.track(receiver.port);
-    const claim = { launchId, profileSha256: profile.sha, readinessBearer: READINESS_BEARER, tcpPort: receiver.port };
-    const cases = [
-      ["wrong readiness bearer", { readinessBearer: OTHER_BEARER }, 1, 403],
-      ["query bearer on readiness", { readinessBearer: QUERY_BEARER }, 1, 403],
-      ["wrong launch id", { launchId: randomUUID() }, 1, 403],
-      ["wrong profile digest", { profileSha256: sha(Buffer.from("other profile")) }, 1, 200],
-      ["unfrozen claim", { frozen: false }, 0, undefined],
-      ["malformed bearer", { readinessBearer: "not-a-digest" }, 0, undefined],
+    // Refusals through the verifier. Expected attempts are checked against the ledger, not inferred.
+    const refusals = [
+      ["wrong readiness bearer", { readinessBearer: OTHER_BEARER }, 1, 403, "other-wrong"],
+      ["query bearer on readiness", { readinessBearer: QUERY_BEARER }, 1, 403, "query"],
+      ["wrong launch id", { launchId: randomUUID() }, 1, 403, "readiness"],
+      ["wrong profile digest", { profileSha256: sha(Buffer.from("other profile")) }, 1, 200, "readiness"],
+      ["malformed bearer", { readinessBearer: "not-a-digest" }, 0, undefined, undefined],
+      ["unfrozen claim", { frozen: false }, 0, undefined, undefined],
     ];
-    for (const [name, change, expectedCalls, expectedStatus] of cases) {
-      await probe.reset();
-      probe.calls.length = 0;
-      await probe.claim({ ...claim, ...change });
-      assert.equal(await probe.probe(), null, name);
-      assert.equal(probe.calls.length, expectedCalls, name);
-      if (expectedStatus !== undefined) assert.equal(probe.calls[0].status, expectedStatus, name);
-      assert.ok(probe.calls.every(call => call.path === READINESS_PATH), name);
+    for (const [name, change, expected, status, label] of refusals) {
+      await env.owner.reset();
+      const before = env.ledger.attempts.length;
+      await env.owner.claim(claimFor(env, receiver.port, change));
+      assert.equal(await env.owner.probe(), null, name);
+      const attempts = env.ledger.attempts.slice(before);
+      assert.equal(attempts.length, expected, name);
+      for (const attempt of attempts) {
+        assert.equal(attempt.path, READINESS_PATH, name);
+        assert.equal(attempt.status, status, name);
+        assert.equal(attempt.bearer, label, name);
+      }
     }
-    // Role and auth refusals the verifier cannot send itself: exercised directly against the real receiver.
-    const executor = await direct(receiver.port, { bearer: READINESS_BEARER, body: { role: "executor", launch_id: launchId } });
-    assert.equal(executor.status, 422);
-    const missingAuth = await direct(receiver.port, { body: { role: "coordinator", launch_id: launchId } });
-    assert.equal(missingAuth.status, 403);
+    const executor = await direct(env.ledger, receiver.port, { bearer: READINESS_BEARER, role: "executor", launchId: env.launchId });
+    assert.equal(executor.status, 422, "wrong role");
+    const anonymous = await direct(env.ledger, receiver.port, { launchId: env.launchId });
+    assert.equal(anonymous.status, 403, "missing auth");
+
+    // End state: the only attempts were readiness probes, no query path was touched, no dispatch reached a stub,
+    // and no file changed, including the query handoff marker.
+    assert.ok(env.ledger.attempts.every(a => a.path === READINESS_PATH), "a non-readiness path was attempted");
+    assert.ok(!env.ledger.attempts.some(a => a.path === QUERY_PATH));
+    assert.equal(env.stubs.total(), 0, `stub dispatches: leaf ${env.stubs.counts.leaf.length}, native ${env.stubs.counts.native.length}`);
+    const end = await snapshot(env.dir);
+    assert.deepEqual(end, baseline);
+    assert.equal(end[`.${sha(QUERY_BEARER)}.used`], undefined, "the query handoff marker was written");
+
+    const outcome = await receiver.stop();
+    assert.equal(outcome.exited, true);
+    assert.equal(outcome.signal, "SIGTERM");
+    await assert.rejects(direct(env.ledger, receiver.port, { bearer: READINESS_BEARER, launchId: env.launchId }));
   });
 
-test("same-launch replacement with a new boot is refused and probes have no query, storage, or task effects",
+test("same-launch replacement with a new boot is refused and probes leave no side effects",
   { skip: SKIP }, async t => {
-    const dir = await tempDir(t);
-    const launchId = randomUUID();
-    const profile = await writeProfile(dir, launchId);
-    const first = await launchReceiver(profile.file, profile.sha, profile.env);
-    t.after(() => stopReceiver(first));
-    const probe = await owner(t);
-    probe.track(first.port);
-    await probe.reset();
-    await probe.claim({ launchId, profileSha256: profile.sha, readinessBearer: READINESS_BEARER, tcpPort: first.port });
-    const bootA = await probe.probe();
+    const env = await setup(t);
+    const first = await launchReceiver(t, env.profile);
+    env.ports.add(first.port);
+    await env.owner.reset();
+    await env.owner.claim(claimFor(env, first.port));
+    const bootA = await env.owner.probe();
     assert.match(bootA, UUID);
 
-    await stopReceiver(first);
-    await assert.rejects(direct(first.port, { bearer: READINESS_BEARER, body: { role: "coordinator", launch_id: launchId } }));
+    const stopped = await first.stop();
+    assert.equal(stopped.exited, true, "the first receiver must be verified exited");
+    await assert.rejects(direct(env.ledger, first.port, { bearer: READINESS_BEARER, launchId: env.launchId }));
 
-    const second = await launchReceiver(profile.file, profile.sha, profile.env);
-    t.after(() => stopReceiver(second));
-    probe.track(second.port);
-    const replacement = await direct(second.port, { bearer: READINESS_BEARER, body: { role: "coordinator", launch_id: launchId } });
+    const second = await launchReceiver(t, env.profile);
+    env.ports.add(second.port);
+    t.after(() => second.stop());
+    const replacement = await direct(env.ledger, second.port, { bearer: READINESS_BEARER, launchId: env.launchId });
     assert.equal(replacement.status, 200);
-    assert.notEqual(replacement.json.boot_id, bootA);
-    const baseline = await snapshot(dir);
+    assert.notEqual(replacement.json.boot_id, bootA, "the replacement must hold a new boot");
+    const baseline = await snapshot(env.dir); // after replacement startup, before its probes
+    assert.equal(env.stubs.total(), 0);
 
-    await probe.claim({ launchId, profileSha256: profile.sha, readinessBearer: READINESS_BEARER, tcpPort: second.port });
-    const callsBefore = probe.calls.length;
-    assert.equal(await probe.probe(), null, "replacement claim without the pinned boot is refused before I/O");
-    assert.equal(probe.calls.length, callsBefore);
-    assert.equal(await probe.probe(bootA), null, "replacement boot is contacted but refused");
-    assert.equal(probe.calls.length, callsBefore + 1);
-    assert.equal(probe.calls.at(-1).bootId, replacement.json.boot_id);
-    assert.equal(await probe.probe(replacement.json.boot_id), null, "replacement boot never becomes the pin");
+    await env.owner.claim(claimFor(env, second.port));
+    const beforeReplacement = env.ledger.attempts.length;
+    assert.equal(await env.owner.probe(), null, "replacement claim without the pinned boot is refused before I/O");
+    assert.equal(env.ledger.attempts.length, beforeReplacement);
+    assert.equal(await env.owner.probe(bootA), null, "replacement boot is contacted but refused");
+    const contacted = env.ledger.attempts.slice(beforeReplacement);
+    assert.equal(contacted.length, 1);
+    assert.equal(contacted[0].status, 200);
+    assert.equal(contacted[0].bootId, replacement.json.boot_id, "the refused reply is the new boot");
+    assert.equal(await env.owner.probe(replacement.json.boot_id), null, "the replacement boot never becomes the pin");
 
-    assert.ok(probe.calls.every(call => call.path === READINESS_PATH && call.method === "POST"));
-    assert.ok(probe.calls.every(call => call.authorization === `Bearer ${READINESS_BEARER}`));
-    assert.deepEqual(await snapshot(dir), baseline, "probes wrote nothing under the handoff directory");
+    assert.ok(env.ledger.attempts.every(a => a.path === READINESS_PATH));
+    assert.equal(env.stubs.total(), 0, "a probe reached a dispatch stub");
+    assert.deepEqual(await snapshot(env.dir), baseline, "replacement probes changed the handoff directory");
+    const outcome = await second.stop();
+    assert.equal(outcome.exited, true);
   });
