@@ -5,7 +5,11 @@ edition = "2021"
 license = "Apache-2.0"
 publish = false
 
+[features]
+count-store-binding = ["dep:axon-object-commit"]
+
 [dependencies]
+axon-object-commit = { path = "../object-commit", features = ["native"], optional = true }
 axum = "0.8"
 reqwest = { version = "0.13", default-features = false }
 serde_json.workspace = true

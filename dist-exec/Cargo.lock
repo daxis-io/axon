@@ -458,6 +458,7 @@ dependencies = [
 name = "axon-count-loopback"
 version = "0.1.0"
 dependencies = [
+ "axon-object-commit",
  "axum",
  "reqwest",
  "serde_json",
