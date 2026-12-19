@@ -1,8 +1,11 @@
-// The scoped COUNT store adapter. Logic and zero-call rejections run against a counting stand-in
-// bucket (always); conditional create/CAS/ETag, STOP, generation and claim survival run against the
-// pinned Miniflare/workerd with real local R2 bindings and a real Service-binding RPC (skipped, with
-// the reason, when the pinned tools are not installed: `npm ci` in crates/scan-leaf-worker, or point
+// The scoped COUNT store adapter, preparatory slice. Logic and zero-call rejections run against a
+// counting stand-in bucket (always); reads, STOP, generation and claim survival run against the pinned
+// Miniflare/workerd with real local R2 bindings and a real Service-binding RPC (skipped, with the
+// reason, when the pinned tools are not installed: `npm ci` in crates/scan-leaf-worker, or point
 // AXON_PINNED_TOOLS at a directory whose package.json installed miniflare and esbuild).
+//
+// Every mutation is refused before any bucket access (`durable_authority_required`): these tests seed
+// state directly in the stand-in or real buckets, the way an operator or the owning writer would.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -16,6 +19,7 @@ const EXEC = "q-1";
 const OWNER = "ab".repeat(32);
 const ROOT = "bench/";
 const TOKEN = "t-1";
+const REFUSED = "durable_authority_required";
 // The production shapes (object-commit ops.rs, front door run.rs, orders-revenue handoff.rs, scan-leaf-worker).
 const ADMIT = `_ops/count-admission-v1/${OWNER}/${EXEC}`;
 const LEDGER = "_ops/ledger.json";
@@ -26,7 +30,7 @@ const CLAIM = `_ops/count-read-v1/${EXEC}`;
 const EXCH = `x/${EXEC}/${EXEC}/`;
 const CTRL = `x/${EXEC}/_control/${EXEC}/`;
 const enc = (s) => new TextEncoder().encode(s);
-const dec = (b) => new TextDecoder().decode(b);
+const dec = (b) => new TextDecoder("utf-8", { ignoreBOM: true }).decode(b);
 const baseEnv = (extra = {}) => ({ COUNT_STORE_ENABLED: "1", COUNT_STORE_ROOT: ROOT, COUNT_STORE_EXECUTION_ID: EXEC, COUNT_STORE_OWNER_SHA256: OWNER, ...extra });
 const rejected = (out) => [out.status, out.reason];
 // SplitStore's inherited rule (object-commit ops.rs `is_control_key`), physical CONTROL keys only.
@@ -68,7 +72,8 @@ function stores(extra) {
 const calls = (s) => s.control.calls.length + s.output.calls.length;
 // Mutations that reached R2 (a put or a delete), on either bucket.
 const mutations = (s) => [...s.control.calls, ...s.output.calls].filter(([c]) => c === "put" || c === "delete").length;
-const seed = (bucket, key, text, etag = "a".repeat(32)) => bucket.objects.set(`${ROOT}${key}`, { bytes: enc(text), meta: {}, etag });
+// Seed state directly, as the owning writer or an operator would (the adapter itself never writes).
+const seed = (bucket, key, text, etag = "a".repeat(32)) => bucket.objects.set(`${ROOT}${key}`, { bytes: typeof text === "string" ? enc(text) : text, meta: {}, etag });
 
 test("off by default: placeholder or missing config rejects with zero R2 calls", async () => {
   for (const extra of [{ COUNT_STORE_ENABLED: "<SET_TO_1_IN_STAGING>" }, { COUNT_STORE_ENABLED: undefined },
@@ -81,6 +86,51 @@ test("off by default: placeholder or missing config rejects with zero R2 calls",
   }
   assert.equal((await makeCountStore(baseEnv(), "coordinator").get({ key: `${EXCH}a` })).reason, "count_store_binding_missing");
   assert.equal((await makeCountStore(baseEnv({ CONTROL: fakeBucket(), OUTPUT: fakeBucket() }), "admin").get({ key: `${EXCH}a` })).reason, "role");
+});
+
+test("roots: a root holding a producer segment (x, _ops, _control) is refused, so pins cannot alias", async () => {
+  for (const root of ["bench/x/", "x/", "bench/q/x/", "bench/x/q/", "bench/_ops/", "bench/_control/", "_ops/"]) {
+    const s = stores({ COUNT_STORE_ROOT: root });
+    assert.equal((await s.executor.get({ key: `${EXCH}a` })).reason, "count_store_root_invalid", root);
+    assert.deepEqual(s.executor.binding(), { status: "unbound", reason: "count_store_root_invalid" }, root);
+    assert.equal(calls(s), 0, root);
+  }
+  // The collision the rule closes: pin (bench/, execution x, relative x/x/part) and pin (bench/x/,
+  // execution x, relative x/part) would both write the same physical key.
+  const viaRootBench = "bench/" + "x/x/x/" + "x/part";
+  const viaRootBenchX = "bench/x/" + "x/x/x/" + "part";
+  assert.equal(viaRootBench, viaRootBenchX);
+  // Legitimate roots, and the execution id `x` (a producer branch of its own), are accepted.
+  for (const root of ["bench/", "bench/q-1/", "bench/a/b/"]) {
+    assert.equal(stores({ COUNT_STORE_ROOT: root }).executor.binding().status, "bound", root);
+  }
+  const x = stores({ COUNT_STORE_EXECUTION_ID: "x" });
+  seed(x.output, "x/x/x/part", "legit");
+  assert.equal(dec((await x.executor.get({ key: "x/x/x/part" })).body), "legit");
+  assert.equal(calls(x), 1);
+});
+
+test("pins with distinct roots never share a physical key (producer shapes under the root rule)", () => {
+  // Every producer key under a root is one of these shapes; the first segment is always `x` or `_ops`.
+  const shapes = (root, e) => [
+    `${root}x/${e}/${e}/part`, `${root}x/${e}/_control/${e}/rec`, `${root}_ops/count-read-v1/${e}`,
+    `${root}_ops/running/${e}~t-1`, `${root}_ops/owners/${e}`, `${root}_ops/running/${e}`,
+    `${root}_ops/count-admission-v1/${OWNER}/${e}`, `${root}_ops/ledger.json`, `${root}_ops/stop.json`,
+  ];
+  // Pins the rule admits (no root segment is x, _ops or _control) and their executions.
+  const pins = [["bench/", "q-1"], ["bench/", "x"], ["bench/q-1/", "q-1"], ["bench/a/b/", "x"], ["bench/q-1/", "x"]];
+  // STOP and the ledger are per root by design (one STOP covers every execution under it), so pins
+  // that share a root share those two keys; everything execution-scoped must be unique to its pin.
+  const rootLevel = (k) => /_ops\/(ledger\.json|stop\.json)$/.test(k);
+  const owners = new Map();
+  for (const [root, e] of pins) for (const k of shapes(root, e).filter((k) => !rootLevel(k))) {
+    const holder = owners.get(k);
+    assert.equal(holder, undefined, `${k} is produced by ${holder} and ${root}/${e}`);
+    owners.set(k, `${root}/${e}`);
+  }
+  for (const root of new Set(pins.map(([r]) => r))) {
+    assert.equal(shapes(root, "q-1").filter(rootLevel).length, 2);
+  }
 });
 
 test("binding: role, root and execution come only from the pinned config, with zero R2 calls", async () => {
@@ -115,7 +165,6 @@ test("rejections make zero R2 calls: traversal, escapes, aliases, scope, role, o
     ["coordinator", "get", { key: 7 }, "out_of_scope"],
     // reserved segments in a free-form tail: aliases of another root's claim, STOP or a control record
     ["coordinator", "get", { key: `${EXCH}_ops/count-read-v1/other` }, "out_of_scope"],
-    ["coordinator", "create", { key: `${EXCH}_ops/count-read-v1/other`, body: "x" }, "out_of_scope"],
     ["executor", "create", { key: `${EXCH}_ops/count-read-v1/other`, body: "x" }, "out_of_scope"],
     ["executor", "head", { key: `${EXCH}a/_control/x` }, "out_of_scope"],
     ["coordinator", "get", { key: `${CTRL}_ops/stop.json` }, "out_of_scope"],
@@ -145,7 +194,7 @@ test("rejections make zero R2 calls: traversal, escapes, aliases, scope, role, o
     ["coordinator", "get", { key: `_ops/running/${EXEC}~a/b` }, "out_of_scope"],
     ["coordinator", "list", { prefix: "_ops/running/" }, "out_of_scope"],
     ["coordinator", "list", { prefix: "_ops/owners/" }, "out_of_scope"],
-    // admission reservation: exact pinned owner and execution, coordinator create/get/head only
+    // admission reservation: exact pinned owner and execution
     ["coordinator", "create", { key: `_ops/count-admission-v1/${"cd".repeat(32)}/${EXEC}`, body: "x" }, "out_of_scope"],
     ["coordinator", "create", { key: `_ops/count-admission-v1/${OWNER}/other-exec`, body: "x" }, "out_of_scope"],
     ["coordinator", "get", { key: `_ops/count-admission-v1/${OWNER}` }, "out_of_scope"],
@@ -183,17 +232,17 @@ test("rejections make zero R2 calls: traversal, escapes, aliases, scope, role, o
     ["executor", "cas", { key: `${EXCH}part-0`, body: "x", etag: "0".repeat(32) }, "role_denied"],
     // unneeded verbs and request-selected bucket/root/role
     ["coordinator", "get", { key: `${EXCH}a`, range: { offset: 0, length: 1 } }, "unsupported_option"],
-    ["coordinator", "create", { key: `${EXCH}a`, body: "x", multipart: true }, "unsupported_option"],
-    ["coordinator", "create", { key: `${EXCH}a`, body: "x", copySource: "y" }, "unsupported_option"],
+    ["executor", "create", { key: `${EXCH}a`, body: "x", multipart: true }, "unsupported_option"],
+    ["executor", "create", { key: `${EXCH}a`, body: "x", copySource: "y" }, "unsupported_option"],
     ["coordinator", "get", { key: `${EXCH}a`, bucket: "other" }, "unsupported_option"],
     ["coordinator", "get", { key: `${EXCH}a`, root: "evil/" }, "unsupported_option"],
     ["executor", "get", { key: `${EXCH}a`, role: "coordinator" }, "unsupported_option"],
     ["coordinator", "list", { prefix: EXCH, cursor: "c" }, "unsupported_option"],
     ["coordinator", "get", null, "bad_request"],
-    // bounds
-    ["coordinator", "create", { key: `${EXCH}a`, body: new Uint8Array(MAX_BODY_BYTES + 1) }, "body_too_large"],
-    ["coordinator", "create", { key: `${EXCH}a`, body: "é".repeat(MAX_BODY_BYTES) }, "body_too_large"],
-    ["coordinator", "create", { key: `${EXCH}a`, body: 5 }, "bad_body"],
+    // bounds (validation still answers before the refusal)
+    ["executor", "create", { key: `${EXCH}a`, body: new Uint8Array(MAX_BODY_BYTES + 1) }, "body_too_large"],
+    ["executor", "create", { key: `${EXCH}a`, body: "é".repeat(MAX_BODY_BYTES) }, "body_too_large"],
+    ["executor", "create", { key: `${EXCH}a`, body: 5 }, "bad_body"],
     ["coordinator", "cas", { key: LEDGER, body: "x", etag: 'W/"abc"' }, "bad_etag"],
     ["coordinator", "cas", { key: LEDGER, body: "x", etag: "*" }, "bad_etag"],
     ["coordinator", "list", { prefix: EXCH, limit: MAX_LIST + 1 }, "bad_limit"],
@@ -210,47 +259,63 @@ test("rejections make zero R2 calls: traversal, escapes, aliases, scope, role, o
   assert.equal(calls(s), 0);
 });
 
-test("routing: CONTROL and OUTPUT follow the inherited SplitStore rule; the claim is the one raw OUTPUT key", async () => {
-  const s = stores();
-  assert.equal((await s.coordinator.create({ key: LEDGER, body: "{}" })).status, "created");
-  assert.equal((await s.coordinator.create({ key: SLOT, body: TOKEN })).status, "created");
-  assert.equal((await s.coordinator.create({ key: RUNNING, body: "r" })).status, "created");
-  assert.equal((await s.coordinator.create({ key: `${CTRL}admit.json`, body: "a" })).status, "created");
-  assert.equal((await s.executor.create({ key: `${EXCH}part-0.arrow`, body: new Uint8Array([1, 2]) })).status, "created");
-  const control = [...s.control.objects.keys()].sort();
-  assert.deepEqual(control, [`bench/${CTRL}admit.json`, `bench/${LEDGER}`, `bench/${RUNNING}`, `bench/${SLOT}`].sort());
-  assert.deepEqual([...s.output.objects.keys()], [`bench/${EXCH}part-0.arrow`]);
-  // Every physical CONTROL key is one SplitStore routes to CONTROL, and no OUTPUT exchange key is.
-  assert.ok(control.every((k) => splitStoreControl(k.slice(ROOT.length))));
-  assert.ok(!splitStoreControl(`${EXCH}part-0.arrow`));
-  const read = await s.executor.get({ key: `${CTRL}admit.json` });
-  assert.equal(dec(read.body), "a");
-  assert.equal((await s.executor.head({ key: "_ops/stop.json" })).status, "absent");
+test("every mutation is refused before any bucket access, for every role, STOP set or not", async () => {
+  const cases = [
+    ["coordinator", "create", { key: LEDGER, body: "x" }], ["coordinator", "cas", { key: LEDGER, body: "x", etag: "0".repeat(32) }],
+    ["coordinator", "create", { key: SLOT, body: TOKEN }], ["coordinator", "cas", { key: SLOT, body: `released:${TOKEN}`, etag: "0".repeat(32) }],
+    ["coordinator", "create", { key: RUNNING, body: "r" }], ["coordinator", "remove", { key: RUNNING }],
+    ["coordinator", "create", { key: ADMIT, body: "r" }], ["coordinator", "create", { key: `${CTRL}admit.json`, body: "a" }],
+    ["coordinator", "create", { key: `${EXCH}part-0`, body: "x" }], ["executor", "create", { key: `${EXCH}part-0`, body: "x" }],
+  ];
+  for (const stopSet of [false, true]) {
+    for (const [role, op, args] of cases) {
+      const s = stores();
+      if (stopSet) s.control.objects.set(`bench/_ops/stop.json`, { bytes: enc("{}"), meta: {}, etag: "e".repeat(32) });
+      seed(s.control, SLOT, TOKEN);
+      seed(s.control, RUNNING, "r");
+      assert.deepEqual(rejected(await s[role][op](args)), ["rejected", REFUSED], `${role}.${op} stop=${stopSet}`);
+      assert.equal(calls(s), 0, `${role}.${op}: no bucket access at all`);
+    }
+  }
+  // A broken STOP read is not consulted either: the refusal does not depend on it.
+  const broken = stores();
+  broken.control.head = async () => { throw new Error("boom"); };
+  assert.deepEqual(rejected(await broken.executor.create({ key: `${EXCH}a`, body: "x" })), ["rejected", REFUSED]);
+  assert.equal(calls(broken), 0);
 });
 
-test("admission reservation: create-only, immutable same-ID repeats, physical CONTROL key", async () => {
+test("routing: reads reach the physical bucket the inherited SplitStore rule names; the claim is the one raw OUTPUT key", async () => {
   const s = stores();
-  const first = await s.coordinator.create({ key: ADMIT, body: '{"r":1}' });
-  assert.equal(first.status, "created");
-  assert.deepEqual([...s.control.objects.keys()], [`bench/${ADMIT}`]);
-  assert.equal(s.output.calls.length, 0);
-  const again = await s.coordinator.create({ key: ADMIT, body: '{"r":1}' });
-  assert.deepEqual([again.status, again.etag], ["duplicate", first.etag]);
-  const other = await s.coordinator.create({ key: ADMIT, body: '{"r":2}' });
-  assert.deepEqual([other.status, other.etag], ["conflict", first.etag]);
+  seed(s.control, LEDGER, "{}");
+  seed(s.control, SLOT, TOKEN);
+  seed(s.control, RUNNING, "r");
+  seed(s.control, `${CTRL}admit.json`, "a");
+  seed(s.output, `${EXCH}part-0.arrow`, new Uint8Array([1, 2]));
+  seed(s.output, CLAIM, "leaf-claim");
+  const control = [...s.control.objects.keys()].sort();
+  assert.deepEqual(control, [`bench/${CTRL}admit.json`, `bench/${LEDGER}`, `bench/${RUNNING}`, `bench/${SLOT}`].sort());
+  assert.deepEqual([...s.output.objects.keys()].sort(), [`bench/${CLAIM}`, `bench/${EXCH}part-0.arrow`].sort());
+  // Every physical CONTROL key is one SplitStore routes to CONTROL; the exchange key is not.
+  assert.ok(control.every((k) => splitStoreControl(k.slice(ROOT.length))));
+  assert.ok(!splitStoreControl(`${EXCH}part-0.arrow`));
+  assert.equal(dec((await s.executor.get({ key: `${CTRL}admit.json` })).body), "a");
+  assert.equal(dec((await s.executor.get({ key: `${EXCH}part-0.arrow` })).body).length, 2);
+  assert.equal((await s.executor.head({ key: "_ops/stop.json" })).status, "absent");
+  // The claim is read from OUTPUT (where the leaf wrote it), and only by the coordinator.
+  assert.equal(dec((await s.coordinator.get({ key: CLAIM })).body), "leaf-claim");
+  assert.equal((await s.executor.get({ key: CLAIM })).reason, "role_denied");
+});
+
+test("admission reservation and ledger: reads are live, the reservation is never created or replaced here", async () => {
+  const s = stores();
+  seed(s.control, ADMIT, '{"r":1}', "f".repeat(32));
   const got = await s.coordinator.get({ key: ADMIT });
-  assert.deepEqual([dec(got.body), got.etag], ['{"r":1}', first.etag]);
-  assert.equal((await s.coordinator.head({ key: ADMIT })).etag, first.etag);
-  // A lost or ambiguous create is unknown, never retried, and leaves nothing to overwrite.
-  const lost = stores();
-  lost.control.put = async () => { lost.control.calls.push(["put"]); throw new Error("net"); };
-  assert.equal((await lost.coordinator.create({ key: ADMIT, body: "x" })).status, "unknown");
-  assert.equal(lost.control.calls.filter(([c]) => c === "put").length, 1);
-  // STOP gates creation with zero writes.
-  const stopped = stores();
-  stopped.control.objects.set("bench/_ops/stop.json", { bytes: enc("{}"), meta: {}, etag: "e".repeat(32) });
-  assert.equal((await stopped.coordinator.create({ key: ADMIT, body: "x" })).status, "stopped");
-  assert.equal(stopped.control.calls.filter(([c]) => c === "put").length, 0);
+  assert.deepEqual([dec(got.body), got.etag], ['{"r":1}', "f".repeat(32)]);
+  assert.equal((await s.coordinator.head({ key: ADMIT })).etag, "f".repeat(32));
+  assert.deepEqual(rejected(await s.coordinator.create({ key: ADMIT, body: '{"r":2}' })), ["rejected", REFUSED]);
+  assert.deepEqual(rejected(await s.coordinator.cas({ key: LEDGER, body: "2", etag: "f".repeat(32) })), ["rejected", REFUSED]);
+  assert.equal(dec(s.control.objects.get(`bench/${ADMIT}`).bytes), '{"r":1}');
+  assert.equal(mutations(s), 0);
 });
 
 test("list never exposes reserved, aliased or other-area keys and still pages legitimate results", async () => {
@@ -276,115 +341,85 @@ test("list never exposes reserved, aliased or other-area keys and still pages le
   assert.ok(many.output.calls.length <= 4);
 });
 
-test("create-only, same-ID duplicate vs conflict, CAS stale, strong etag, bounded get/list", async () => {
+test("bounded reads: strong ETags, get, list pages, object size, and no write path", async () => {
   const s = stores();
-  const key = `${EXCH}result.json`;
-  const first = await s.executor.create({ key, body: "A" });
-  assert.deepEqual([first.status, first.etag], ["created", "00000000000000000000000000000001"]);
-  assert.equal((await s.executor.create({ key, body: "A" })).status, "duplicate");
-  assert.equal((await s.executor.create({ key, body: "B" })).status, "conflict");
-  assert.equal(dec((await s.executor.get({ key })).body), "A");
-
-  const l1 = await s.coordinator.create({ key: LEDGER, body: "1" });
-  assert.equal((await s.coordinator.cas({ key: LEDGER, body: "2", etag: l1.etag })).status, "swapped");
-  assert.equal((await s.coordinator.cas({ key: LEDGER, body: "3", etag: l1.etag })).status, "stale");
-  assert.equal((await s.coordinator.cas({ key: `${CTRL}none`, body: "3", etag: l1.etag })).status, "stale");
-  assert.equal(dec((await s.coordinator.get({ key: LEDGER })).body), "2");
-
-  for (let i = 0; i < 3; i++) await s.executor.create({ key: `${EXCH}p-${i}`, body: "x" });
+  seed(s.output, `${EXCH}result.json`, "A", "00000000000000000000000000000001");
+  const got = await s.executor.get({ key: `${EXCH}result.json` });
+  assert.deepEqual([dec(got.body), got.etag], ["A", "00000000000000000000000000000001"]);
+  for (let i = 0; i < 3; i++) seed(s.output, `${EXCH}p-${i}`, "x");
   const page = await s.executor.list({ prefix: EXCH, limit: 2 });
   assert.deepEqual([page.objects.length, page.truncated, page.objects[0].key.startsWith(EXCH)], [2, true, true]);
-
   s.output.objects.set(`bench/${EXCH}big`, { bytes: new Uint8Array(MAX_BODY_BYTES + 1), meta: {}, etag: "f".repeat(32) });
   const before = s.output.calls.length;
   const big = await s.executor.get({ key: `${EXCH}big` });
   assert.deepEqual([big.status, big.reason, big.body], ["rejected", "object_too_large", undefined]);
   assert.equal(s.output.calls.length, before + 1);
+  assert.deepEqual(rejected(await s.executor.create({ key: `${EXCH}result.json`, body: "B" })), ["rejected", REFUSED]);
+  assert.equal(mutations(s), 0);
 });
 
-test("owner slot and running marker bind the generation: create, read, remove and release fail closed", async () => {
+test("owner slot and running marker: reads are generation-bound and byte-exact; every write is refused", async () => {
   const s = stores();
-  // A marker has no generation until its owner slot holds its token: refused with zero writes.
-  assert.deepEqual(rejected(await s.coordinator.create({ key: RUNNING, body: "r" })), ["rejected", "generation_mismatch"]);
-  assert.equal(mutations(s), 0);
-  const slot = await s.coordinator.create({ key: SLOT, body: TOKEN });
-  assert.equal(slot.status, "created");
-  assert.equal((await s.coordinator.create({ key: RUNNING, body: "r" })).status, "created");
+  // No slot: a marker has no generation to belong to.
+  seed(s.control, RUNNING, "r");
+  assert.deepEqual(rejected(await s.coordinator.get({ key: RUNNING })), ["rejected", "generation_mismatch"]);
+  seed(s.control, SLOT, TOKEN);
   assert.equal((await s.coordinator.get({ key: RUNNING })).status, "ok");
-  // Another generation's token, against the same slot: refused, zero writes.
-  const other = `_ops/running/${EXEC}~t-2`;
-  const before = mutations(s);
-  assert.deepEqual(rejected(await s.coordinator.create({ key: other, body: "x" })), ["rejected", "generation_mismatch"]);
-  assert.deepEqual(rejected(await s.coordinator.get({ key: other })), ["rejected", "generation_mismatch"]);
-  assert.deepEqual(rejected(await s.coordinator.remove({ key: other })), ["rejected", "generation_mismatch"]);
-  assert.equal(mutations(s), before);
-  // Its own generation clears the marker; the released slot then refuses the old generation.
-  assert.equal((await s.coordinator.remove({ key: RUNNING })).status, "removed");
-  assert.equal(s.control.objects.has(`bench/${RUNNING}`), false);
-  const released = await s.coordinator.cas({ key: SLOT, body: `released:${TOKEN}`, etag: slot.etag });
-  assert.equal(released.status, "swapped");
-  assert.deepEqual(rejected(await s.coordinator.create({ key: RUNNING, body: "r" })), ["rejected", "generation_mismatch"]);
-  // A successor acquires the slot with its own token; the old generation can no longer touch it.
-  assert.equal((await s.coordinator.cas({ key: SLOT, body: "t-2", etag: released.etag })).status, "swapped");
-  assert.equal((await s.coordinator.create({ key: other, body: "r2" })).status, "created");
-  assert.deepEqual(rejected(await s.coordinator.remove({ key: RUNNING })), ["rejected", "generation_mismatch"]);
-  assert.equal(s.control.objects.has(`bench/${other}`), true);
-  // Pre-upgrade marker: readable for detection, never created or removed here.
-  assert.equal((await s.coordinator.get({ key: LEGACY })).status, "absent");
-  assert.equal(s.control.objects.has(`bench/${LEGACY}`), false);
-  // An absent, oversized or unreadable slot fails closed before any write.
-  const absent = stores();
-  assert.equal((await absent.coordinator.create({ key: RUNNING, body: "r" })).reason, "generation_mismatch");
-  const big = stores();
-  seed(big.control, SLOT, "t".repeat(300));
-  assert.equal((await big.coordinator.create({ key: `_ops/running/${EXEC}~${"t".repeat(300)}`, body: "r" })).reason, "out_of_scope");
-  seed(big.control, SLOT, "t".repeat(300));
-  assert.equal((await big.coordinator.create({ key: RUNNING, body: "r" })).reason, "generation_mismatch");
+  assert.equal((await s.coordinator.head({ key: RUNNING })).status, "ok");
+  // Another generation's token, against the same slot, refused even though its marker exists.
+  seed(s.control, `_ops/running/${EXEC}~t-2`, "x");
+  assert.deepEqual(rejected(await s.coordinator.get({ key: `_ops/running/${EXEC}~t-2` })), ["rejected", "generation_mismatch"]);
+  assert.deepEqual(rejected(await s.coordinator.head({ key: `_ops/running/${EXEC}~t-2` })), ["rejected", "generation_mismatch"]);
+  // A released slot no longer holds the generation.
+  seed(s.control, SLOT, `released:${TOKEN}`);
+  assert.deepEqual(rejected(await s.coordinator.get({ key: RUNNING })), ["rejected", "generation_mismatch"]);
+  // Byte-exact: a BOM, a trailing newline or a different case is a different slot, not the token.
+  for (const held of ["﻿" + TOKEN, TOKEN + "\n", TOKEN.toUpperCase(), " " + TOKEN]) {
+    seed(s.control, SLOT, held);
+    assert.deepEqual(rejected(await s.coordinator.get({ key: RUNNING })), ["rejected", "generation_mismatch"], JSON.stringify(held));
+  }
+  seed(s.control, SLOT, enc(TOKEN));
+  assert.equal((await s.coordinator.get({ key: RUNNING })).status, "ok");
+  // Absent, oversized or unreadable slots fail closed.
+  seed(s.control, SLOT, "t".repeat(300));
+  assert.deepEqual(rejected(await s.coordinator.get({ key: RUNNING })), ["rejected", "generation_mismatch"]);
   const broken = stores();
   broken.control.get = async () => { throw new Error("boom"); };
   seed(broken.control, SLOT, TOKEN);
-  assert.equal((await broken.coordinator.create({ key: RUNNING, body: "r" })).reason, "generation_unknown");
-  assert.equal(mutations(broken), 0);
+  assert.deepEqual(rejected(await broken.coordinator.get({ key: RUNNING })), ["rejected", "generation_unknown"]);
+  // Pre-upgrade marker: readable for detection, never created or removed here.
+  assert.equal((await s.coordinator.get({ key: LEGACY })).status, "absent");
+  assert.deepEqual(rejected(await s.coordinator.create({ key: LEGACY, body: "x" })), ["rejected", "role_denied"]);
+  // Every write to the slot or a marker is refused before any bucket access.
+  const writes = mutations(s);
+  for (const [op, args] of [["create", { key: SLOT, body: "x" }], ["cas", { key: SLOT, body: "x", etag: "0".repeat(32) }], ["create", { key: RUNNING, body: "x" }], ["remove", { key: RUNNING }]]) {
+    assert.deepEqual(rejected(await s.coordinator[op](args)), ["rejected", REFUSED], `${op} ${args.key}`);
+  }
+  assert.equal(mutations(s), writes);
 });
 
-test("STOP blocks every mutable operation, fails closed when unreadable, and leaves reads and drain", async () => {
+test("STOP: reads stay live and STOP needs no write to be honored, because no write is made", async () => {
   const s = stores();
-  seed(s.control, SLOT, TOKEN);
-  seed(s.control, RUNNING, "r");
-  const led = await s.coordinator.create({ key: LEDGER, body: "1" });
-  s.control.objects.set("bench/_ops/stop.json", { bytes: enc("{}"), meta: {}, etag: "e".repeat(32) });
-  const writes = [
-    s.coordinator.create({ key: LEDGER, body: "x" }), s.coordinator.cas({ key: LEDGER, body: "x", etag: led.etag }),
-    s.coordinator.create({ key: `${CTRL}a`, body: "x" }), s.coordinator.create({ key: `${EXCH}a`, body: "x" }),
-    s.coordinator.cas({ key: SLOT, body: "x", etag: "0".repeat(32) }), s.coordinator.create({ key: `_ops/running/${EXEC}~t-2`, body: "x" }),
-    s.executor.create({ key: `${EXCH}a`, body: "x" }),
-  ];
-  for (const out of await Promise.all(writes)) assert.equal(out.status, "stopped");
-  assert.equal(s.output.calls.length, 0);
+  seed(s.control, "_ops/stop.json", "{}");
+  seed(s.control, LEDGER, "1");
   assert.equal((await s.executor.head({ key: "_ops/stop.json" })).status, "ok");
   assert.equal((await s.coordinator.get({ key: LEDGER })).status, "ok");
-  assert.equal((await s.coordinator.remove({ key: RUNNING })).status, "removed");
-
-  const broken = stores();
-  broken.control.head = async () => { throw new Error("boom"); };
-  assert.equal((await broken.executor.create({ key: `${EXCH}a`, body: "x" })).status, "stop_unknown");
-  assert.equal(broken.output.calls.length, 0);
+  for (const [role, op, args] of [
+    ["coordinator", "create", { key: LEDGER, body: "x" }], ["coordinator", "cas", { key: LEDGER, body: "x", etag: "a".repeat(32) }],
+    ["coordinator", "create", { key: `${CTRL}a`, body: "x" }], ["coordinator", "create", { key: `${EXCH}a`, body: "x" }],
+    ["executor", "create", { key: `${EXCH}a`, body: "x" }], ["coordinator", "remove", { key: RUNNING }],
+  ]) assert.deepEqual(rejected(await s[role][op](args)), ["rejected", REFUSED], `${role}.${op}`);
+  assert.equal(mutations(s), 0);
 });
 
-test("a failed write is `unknown` and never retried; the claim key has no write path", async () => {
+test("a failed R2 read is observable as unknown, never a success; writes never reach R2 to fail", async () => {
   const s = stores();
-  s.output.put = async () => { s.output.calls.push(["put"]); throw new Error("network"); };
-  const out = await s.executor.create({ key: `${EXCH}a`, body: "x" });
+  s.output.get = async () => { s.output.calls.push(["get"]); throw new Error("network"); };
+  const out = await s.executor.get({ key: `${EXCH}a` });
   assert.deepEqual([out.status, out.attempted], ["unknown", true]);
-  assert.equal(s.output.calls.filter(([c]) => c === "put").length, 1);
-
-  const claim = `bench/${CLAIM}`;
-  s.output.objects.set(claim, { bytes: enc("claimed"), meta: {}, etag: "c".repeat(32) });
-  for (const role of ["coordinator", "executor"]) for (const op of ["create", "cas", "remove"]) {
-    await s[role][op]({ key: CLAIM, body: "x", etag: "c".repeat(32) }).catch(() => {});
-  }
-  assert.equal(dec(s.output.objects.get(claim).bytes), "claimed");
-  assert.equal((await s.coordinator.get({ key: CLAIM })).status, "ok");
+  assert.equal(s.output.calls.filter(([c]) => c === "put").length, 0);
+  assert.deepEqual(rejected(await s.executor.create({ key: `${EXCH}a`, body: "x" })), ["rejected", REFUSED]);
+  assert.equal(s.output.calls.filter(([c]) => c === "put").length, 0);
 });
 
 test("wrangler.count-store.toml is private, off, placeholder-only and binds no TABLES", () => {
@@ -447,157 +482,76 @@ async function miniflare(extraVars = {}) {
   return { mf, call, control: await mf.getR2Bucket("CONTROL", "store"), output: await mf.getR2Bucket("OUTPUT", "store") };
 }
 const bytes = (a) => ({ __bytes: a });
+const snapshot = async ({ control, output }) => JSON.stringify([(await control.list()).objects.map((o) => [o.key, o.etag]), (await output.list()).objects.map((o) => [o.key, o.etag])]);
 
-test("pinned workerd: conditional create, same-ID duplicate, CAS and strong ETags on real R2", { skip }, async (t) => {
+test("pinned workerd: reads of seeded real R2 are scoped; every write is refused with zero R2 writes", { skip }, async (t) => {
   const { mf, call, control, output } = await miniflare();
   t.after(() => mf.dispose());
-  const created = await call("executor", "create", { key: `${EXCH}result.json`, body: "A" });
-  assert.equal(created.status, "created");
-  const stored = await output.head(`${ROOT}${EXCH}result.json`);
-  assert.equal(created.etag, stored.etag);
-  assert.match(created.etag, /^[0-9a-f]{32}$/);
-  assert.equal((await call("executor", "create", { key: `${EXCH}result.json`, body: "A" })).status, "duplicate");
-  assert.equal((await call("coordinator", "create", { key: `${EXCH}result.json`, body: "B" })).status, "conflict");
+  await output.put(`${ROOT}${EXCH}result.json`, "A");
+  await control.put(`${ROOT}${LEDGER}`, "v1");
+  const got = await call("executor", "get", { key: `${EXCH}result.json` });
+  assert.equal(got.status, "ok");
+  assert.equal(String.fromCharCode(...got.body), "A");
+  assert.equal((await call("coordinator", "get", { key: LEDGER })).status, "ok");
+  assert.equal((await call("executor", "get", { key: LEDGER })).reason, "role_denied");
+  const before = await snapshot({ control, output });
+  for (const [role, op, args] of [
+    ["executor", "create", { key: `${EXCH}result.json`, body: "B" }],
+    ["coordinator", "create", { key: `${EXCH}new`, body: "B" }],
+    ["coordinator", "cas", { key: LEDGER, body: "v2", etag: got.etag }],
+    ["coordinator", "create", { key: SLOT, body: TOKEN }],
+    ["coordinator", "remove", { key: RUNNING }],
+  ]) assert.deepEqual(rejected(await call(role, op, args)), ["rejected", REFUSED], `${role}.${op}`);
+  assert.equal(await snapshot({ control, output }), before);
   assert.equal(await (await output.get(`${ROOT}${EXCH}result.json`)).text(), "A");
-  assert.equal(await control.head(`${ROOT}${EXCH}result.json`), null);
-
-  const l1 = await call("coordinator", "create", { key: LEDGER, body: "v1" });
-  const swapped = await call("coordinator", "cas", { key: LEDGER, body: "v2", etag: l1.etag });
-  assert.equal(swapped.status, "swapped");
-  assert.notEqual(swapped.etag, l1.etag);
-  assert.equal((await call("coordinator", "cas", { key: LEDGER, body: "v3", etag: l1.etag })).status, "stale");
-  assert.equal(await (await control.get(`${ROOT}${LEDGER}`)).text(), "v2");
-  const got = await call("coordinator", "get", { key: LEDGER });
-  assert.deepEqual([got.status, got.etag, String.fromCharCode(...got.body)], ["ok", swapped.etag, "v2"]);
-  assert.equal((await call("executor", "cas", { key: `${EXCH}result.json`, body: "x", etag: created.etag })).status, "no_such_method");
-
-  // Atomic under concurrency: of 8 racing creates and 8 racing CAS from one ETag, exactly one wins.
-  const race = await Promise.all(Array.from({ length: 8 }, (_, i) => call("executor", "create", { key: `${EXCH}race`, body: `w${i}` })));
-  assert.equal(race.filter((r) => r.status === "created").length, 1);
-  assert.equal(race.filter((r) => r.status === "conflict").length, 7);
-  const base = (await call("coordinator", "get", { key: LEDGER })).etag;
-  const cas = await Promise.all(Array.from({ length: 8 }, (_, i) => call("coordinator", "cas", { key: LEDGER, body: `c${i}`, etag: base })));
-  assert.equal(cas.filter((r) => r.status === "swapped").length, 1);
-  assert.equal(cas.filter((r) => r.status === "stale").length, 7);
-
-  // Bounded list and bounded body through the real binding.
-  for (let i = 0; i < 3; i++) await call("executor", "create", { key: `${EXCH}p-${i}`, body: "x" });
-  const page = await call("coordinator", "list", { prefix: EXCH, limit: 2 });
-  assert.deepEqual([page.objects.length, page.truncated], [2, true]);
-  const objectsBefore = (await output.list()).objects.length;
-  const huge = await call("executor", "create", { key: `${EXCH}huge`, body: bytes(Array.from({ length: MAX_BODY_BYTES + 1 }, () => 1)) });
-  assert.deepEqual([huge.status, huge.reason], ["rejected", "body_too_large"]);
-  assert.equal((await output.list()).objects.length, objectsBefore);
 });
 
-test("pinned workerd: admission reservation concurrent creates, immutable repeats, STOP zero writes", { skip }, async (t) => {
+test("pinned workerd: generation-bound marker reads on real R2 are byte-exact; writes refused", { skip }, async (t) => {
   const { mf, call, control, output } = await miniflare();
   t.after(() => mf.dispose());
-  const physical = `${ROOT}${ADMIT}`;
-  const race = await Promise.all(Array.from({ length: 8 }, () => call("coordinator", "create", { key: ADMIT, body: "receipt-A" })));
-  assert.equal(race.filter((r) => r.status === "created").length, 1);
-  assert.equal(race.filter((r) => r.status === "duplicate").length, 7);
-  const stored = await control.head(physical);
-  assert.equal(await (await control.get(physical)).text(), "receipt-A");
-  assert.deepEqual([...new Set(race.map((r) => r.etag))], [stored.etag]);
-  const mixed = await Promise.all(["receipt-B", "receipt-C", "receipt-A"].map((body) => call("coordinator", "create", { key: ADMIT, body })));
-  assert.deepEqual(mixed.map((r) => r.status), ["conflict", "conflict", "duplicate"]);
-  assert.equal((await control.head(physical)).etag, stored.etag);
-  assert.equal(await (await control.get(physical)).text(), "receipt-A");
-  assert.deepEqual((await output.list()).objects, []);
-  for (const [role, op] of [["executor", "get"], ["executor", "create"], ["coordinator", "cas"], ["coordinator", "remove"]]) {
-    assert.notEqual((await call(role, op, { key: ADMIT, body: "x", etag: stored.etag })).status, "created", `${role}.${op}`);
-  }
-  assert.equal((await control.head(physical)).etag, stored.etag);
-
-  // STOP before the first create: zero writes.
-  const stopped = await miniflare();
-  t.after(() => stopped.mf.dispose());
-  await stopped.control.put(`${ROOT}_ops/stop.json`, "{}");
-  assert.equal((await stopped.call("coordinator", "create", { key: ADMIT, body: "x" })).status, "stopped");
-  assert.deepEqual((await stopped.control.list()).objects.map((o) => o.key), [`${ROOT}_ops/stop.json`]);
-});
-
-test("pinned workerd: owner slot and marker generation on real R2, release CAS, stale generation refused", { skip }, async (t) => {
-  const { mf, call, control, output } = await miniflare();
-  t.after(() => mf.dispose());
-  assert.deepEqual(rejected(await call("coordinator", "create", { key: RUNNING, body: "r" })), ["rejected", "generation_mismatch"]);
-  const slot = await call("coordinator", "create", { key: SLOT, body: TOKEN });
-  assert.equal(slot.status, "created");
+  await control.put(`${ROOT}${RUNNING}`, "r");
+  assert.deepEqual(rejected(await call("coordinator", "get", { key: RUNNING })), ["rejected", "generation_mismatch"]);
+  await control.put(`${ROOT}${SLOT}`, "﻿" + TOKEN);
+  assert.deepEqual(rejected(await call("coordinator", "get", { key: RUNNING })), ["rejected", "generation_mismatch"]);
+  await control.put(`${ROOT}${SLOT}`, TOKEN);
+  assert.equal(await (await call("coordinator", "get", { key: RUNNING })).status, "ok");
+  assert.deepEqual(rejected(await call("coordinator", "create", { key: `_ops/running/${EXEC}~t-2`, body: "x" })), ["rejected", REFUSED]);
+  assert.deepEqual(rejected(await call("coordinator", "cas", { key: SLOT, body: `released:${TOKEN}`, etag: "0".repeat(32) })), ["rejected", REFUSED]);
   assert.equal(await (await control.get(`${ROOT}${SLOT}`)).text(), TOKEN);
-  assert.equal((await call("coordinator", "create", { key: RUNNING, body: "r" })).status, "created");
   assert.equal(await (await control.get(`${ROOT}${RUNNING}`)).text(), "r");
-  assert.deepEqual(rejected(await call("coordinator", "create", { key: `_ops/running/${EXEC}~t-2`, body: "x" })), ["rejected", "generation_mismatch"]);
-  assert.equal((await call("coordinator", "remove", { key: RUNNING })).status, "removed");
-  assert.equal(await control.head(`${ROOT}${RUNNING}`), null);
-  const released = await call("coordinator", "cas", { key: SLOT, body: `released:${TOKEN}`, etag: slot.etag });
-  assert.equal(released.status, "swapped");
-  assert.deepEqual(rejected(await call("coordinator", "create", { key: RUNNING, body: "r" })), ["rejected", "generation_mismatch"]);
-  assert.equal((await call("coordinator", "cas", { key: SLOT, body: "t-2", etag: slot.etag })).status, "stale");
-  assert.equal(await (await control.get(`${ROOT}${SLOT}`)).text(), `released:${TOKEN}`);
-  // The leaf's claim is outside every coordinator and executor write path.
-  await output.put(`${ROOT}${CLAIM}`, "leaf-claim");
-  assert.equal((await call("coordinator", "remove", { key: CLAIM })).status, "rejected");
-  assert.equal(await (await output.get(`${ROOT}${CLAIM}`)).text(), "leaf-claim");
 });
 
-test("pinned workerd: STOP, scope and role rejections reach no bucket, claims survive", { skip }, async (t) => {
+test("pinned workerd: STOP, scope, role and claim reads on real R2; claim survives; writes refused", { skip }, async (t) => {
   const { mf, call, control, output } = await miniflare();
   t.after(() => mf.dispose());
   await output.put(`${ROOT}${CLAIM}`, "leaf-claim");
   // Another root's claim aliased below this execution's commit root, and a nested control key.
-  const alias = `${ROOT}${EXCH}_ops/count-read-v1/other`;
-  await output.put(alias, "other-root-claim");
+  await output.put(`${ROOT}${EXCH}_ops/count-read-v1/other`, "other-root-claim");
   await control.put(`${ROOT}${CTRL}_ops/stop.json`, "nested-stop");
-  const snapshot = async () => JSON.stringify([(await output.list()).objects.map((o) => [o.key, o.etag]), (await control.list()).objects.map((o) => [o.key, o.etag])]);
-  const before = await snapshot();
+  await control.put(`${ROOT}_ops/stop.json`, "{}");
+  const before = await snapshot({ control, output });
   for (const [role, op, args] of [
-    ["coordinator", "create", { key: `${EXCH}_ops/count-read-v1/other`, body: "forged" }],
-    ["executor", "create", { key: `${EXCH}_ops/count-read-v1/other`, body: "forged" }],
     ["coordinator", "get", { key: `${EXCH}_ops/count-read-v1/other` }],
     ["executor", "head", { key: `${EXCH}_ops/count-read-v1/other` }],
     ["coordinator", "get", { key: `${CTRL}_ops/stop.json` }],
     ["coordinator", "list", { prefix: `${EXCH}_ops/count-read-v1/` }],
-  ]) assert.equal((await call(role, op, args)).status, "rejected", `${role}.${op}`);
-  assert.equal(await snapshot(), before);
-  await output.put(`${ROOT}${EXCH}part-0`, "legit");
-  const listed = await call("coordinator", "list", { prefix: EXCH });
-  assert.deepEqual(listed.objects.map((o) => o.key), [`${EXCH}part-0`]);
-  assert.ok(!JSON.stringify(listed).includes("count-read-v1"));
-  assert.deepEqual((await call("executor", "list", { prefix: CTRL })).objects, []);
-  await output.delete(`${ROOT}${EXCH}part-0`);
-  await control.delete(`${ROOT}${CTRL}_ops/stop.json`);
-  await output.delete(alias);
-  const claimEtag = (await output.head(`${ROOT}${CLAIM}`)).etag;
-
-  const rejects = [
-    ["coordinator", "get", { key: `${EXCH}../x` }], ["executor", "create", { key: LEDGER, body: "x" }],
-    ["executor", "create", { key: `${CTRL}x`, body: "x" }], ["coordinator", "create", { key: "_ops/stop.json", body: "x" }],
-    ["coordinator", "create", { key: CLAIM, body: "x" }], ["coordinator", "remove", { key: CLAIM }],
-    ["coordinator", "cas", { key: CLAIM, body: "x", etag: claimEtag }],
-    ["executor", "get", { key: `${EXCH}a`, bucket: "OTHER" }], ["coordinator", "list", { prefix: "" }],
+    ["executor", "get", { key: CLAIM }],
     ["coordinator", "get", { key: `other/${EXEC}` }],
-    ["executor", "get", { key: SLOT }], ["coordinator", "remove", { key: SLOT }],
-  ];
-  for (const [role, op, args] of rejects) assert.equal((await call(role, op, args)).status, "rejected", `${role}.${op}`);
-  assert.deepEqual((await control.list()).objects, []);
-  assert.deepEqual((await output.list()).objects.map((o) => o.key), [`${ROOT}${CLAIM}`]);
-
-  await call("coordinator", "create", { key: SLOT, body: TOKEN });
-  await call("coordinator", "create", { key: RUNNING, body: "r" });
-  await control.put(`${ROOT}_ops/stop.json`, "{}");
+    ["executor", "get", { key: SLOT }],
+  ]) assert.equal((await call(role, op, args)).status, "rejected", `${role}.${op}`);
   for (const [role, op, args] of [
-    ["coordinator", "create", { key: LEDGER, body: "x" }], ["coordinator", "create", { key: `${CTRL}a`, body: "x" }],
-    ["executor", "create", { key: `${EXCH}part-0`, body: "x" }], ["coordinator", "create", { key: `${EXCH}seal`, body: "x" }],
-    ["coordinator", "cas", { key: SLOT, body: "released:t-1", etag: "0".repeat(32) }],
-  ]) assert.equal((await call(role, op, args)).status, "stopped", `${role}.${op}`);
-  assert.equal((await output.list()).objects.length, 1);
-  assert.equal((await call("executor", "head", { key: "_ops/stop.json" })).status, "ok");
-  assert.equal((await call("coordinator", "remove", { key: RUNNING })).status, "removed");
-  assert.equal(await control.head(`${ROOT}${RUNNING}`), null);
+    ["coordinator", "create", { key: LEDGER, body: "x" }], ["executor", "create", { key: `${EXCH}part-0`, body: "x" }],
+    ["coordinator", "create", { key: `${EXCH}seal`, body: "x" }],
+  ]) assert.deepEqual(rejected(await call(role, op, args)), ["rejected", REFUSED], `${role}.${op}`);
+  // The leaf's claim is outside every role's write policy: no create, CAS or remove, whatever the state.
+  for (const [op, args] of [["create", { key: CLAIM, body: "x" }], ["cas", { key: CLAIM, body: "x", etag: "0".repeat(32) }], ["remove", { key: CLAIM }]]) {
+    assert.deepEqual(rejected(await call("coordinator", op, args)), ["rejected", "role_denied"], op);
+  }
+  assert.equal(await snapshot({ control, output }), before);
   const survivor = await call("coordinator", "get", { key: CLAIM });
-  assert.deepEqual([survivor.status, survivor.etag, String.fromCharCode(...survivor.body)], ["ok", claimEtag, "leaf-claim"]);
+  assert.equal(String.fromCharCode(...survivor.body), "leaf-claim");
   assert.equal(await (await output.get(`${ROOT}${CLAIM}`)).text(), "leaf-claim");
+  assert.equal((await call("executor", "head", { key: "_ops/stop.json" })).status, "ok");
 });
 
 test("pinned workerd: binding answers per role from the pinned scope, refuses request scope, touches no bucket", { skip }, async (t) => {
