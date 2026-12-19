@@ -35,10 +35,21 @@ export function connectorFeaturesFromEnv(input: ViteEnv): ConnectorFeatureFlags 
 
 export const CONNECTOR_FEATURES = connectorFeaturesFromEnv(env);
 
+export const TURNTABLE_PREVIEW_TABLE = {
+  fullName: 'preview.analytics.orders',
+  version: 0,
+} as const;
+
+export function isTurntablePreviewOrigin(features: ConnectorFeatureFlags): boolean {
+  return (
+    !!features.turntablePreviewOrigin &&
+    globalThis.location?.origin === features.turntablePreviewOrigin
+  );
+}
+
 export function assertFacadeMode(mode: unknown): void {
   if (mode === undefined) return;
-  const origin = CONNECTOR_FEATURES.turntablePreviewOrigin;
-  if (mode !== 'turntable_preview' || !origin || globalThis.location?.origin !== origin) {
+  if (mode !== 'turntable_preview' || !isTurntablePreviewOrigin(CONNECTOR_FEATURES)) {
     throw new Error('Turntable preview requires opt-in at its trusted origin.');
   }
 }

@@ -165,6 +165,14 @@ export function ConnectPage() {
             >
               Delta Sharing
             </button>
+            {availabilityForSource('turntable_preview', CONNECTOR_FEATURES).enabled && (
+              <>
+                <span>·</span>
+                <button type="button" onClick={() => open(2, 'turntable_preview')}>
+                  Turntable Preview
+                </button>
+              </>
+            )}
           </div>
         </div>
 
@@ -229,12 +237,13 @@ export function ConnectPage() {
 function glyphLabel(c: ConnectedCatalog) {
   if (c.kind === 'local') return 'L';
   if (c.kind === 'unity_catalog') return 'UC';
+  if (c.kind === 'turntable_preview') return 'TT';
   if (c.kind === 'delta_share') return 'DS';
   return (c.provider || 'OS').toUpperCase();
 }
 function glyphClass(c: ConnectedCatalog) {
   if (c.kind === 'local') return 'local';
-  if (c.kind === 'unity_catalog') return 'uc';
+  if (c.kind === 'unity_catalog' || c.kind === 'turntable_preview') return 'uc';
   if (c.kind === 'delta_share') return 'ds';
   return c.provider || 'gcs';
 }

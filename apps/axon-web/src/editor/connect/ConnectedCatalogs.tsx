@@ -191,12 +191,13 @@ export function ConnectedCatalogsPanel({
 function glyphLabel(c: ConnectedCatalog) {
   if (c.kind === 'local') return 'L';
   if (c.kind === 'unity_catalog') return 'UC';
+  if (c.kind === 'turntable_preview') return 'TT';
   if (c.kind === 'delta_share') return 'DS';
   return (c.provider || 'OS').toUpperCase();
 }
 function glyphClass(c: ConnectedCatalog) {
   if (c.kind === 'local') return 'local';
-  if (c.kind === 'unity_catalog') return 'uc';
+  if (c.kind === 'unity_catalog' || c.kind === 'turntable_preview') return 'uc';
   if (c.kind === 'delta_share') return 'ds';
   return c.provider || 'gcs';
 }
@@ -227,9 +228,11 @@ function ManageDrawer({
               ? 'Local Delta'
               : catalog.kind === 'unity_catalog'
                 ? 'Unity Catalog'
-                : catalog.kind === 'delta_share'
-                  ? 'Delta Sharing'
-                  : 'Public ' + (catalog.provider || 'object storage').toUpperCase()}
+                : catalog.kind === 'turntable_preview'
+                  ? 'Turntable Preview'
+                  : catalog.kind === 'delta_share'
+                    ? 'Delta Sharing'
+                    : 'Public ' + (catalog.provider || 'object storage').toUpperCase()}
           </span>
         </div>
         <div className="field-row">
