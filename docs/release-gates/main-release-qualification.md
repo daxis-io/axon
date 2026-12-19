@@ -12,11 +12,16 @@ Delta Kernel 0.28.0, and delta-rs sources. The Kernel fork also supplies `datafu
 closure with those package versions and exact source revisions. The installed SDK exercises
 real HTTP range reads against a generated loopback fixture on pull requests.
 
-The `axon-wasm-v1.0.2-rc.1` and `axon-wasm-v1.0.2` names are reserved for the cutover source set.
+The protected branch `axon-wasm/v1.0.2` and tags `axon-wasm-v1.0.2-rc.1` and
+`axon-wasm-v1.0.2` are reserved for the cutover source set. The earlier `axon-wasm/v1`
+branch and release tags retain the DataFusion 53 source set.
 The five `candidate_sha` fields remain `UNSET` pending the protected fork release review. Final
 qualification requires the approved candidate revisions, annotated tags at the pinned stack
 revisions, ancestry and DCO verification, and the credentialed main workflow. That workflow
 produces the qualified prebuilt and verifies its release attestation before deployment can proceed.
+The pinned Kernel range includes `ef23d85673517f2133c89b8eb5b2c48bfd13b35d` and
+`8fb048d2defe678d0270b0be9ee1fbd1e9270e94`, which lack matching DCO sign-offs. Any
+replacement fork revisions require an updated source lock and a fresh qualification run.
 
 ## Historical DataFusion 53 release checkpoint
 

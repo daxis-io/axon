@@ -6,7 +6,7 @@ wasm_roots = ["axon-web-wasm"]
 # remain UNSET until reviewed and published through the protected fork release process.
 
 [release]
-branch = "axon-wasm/v1"
+branch = "axon-wasm/v1.0.2"
 candidate_tag = "axon-wasm-v1.0.2-rc.1"
 final_tag = "axon-wasm-v1.0.2"
 

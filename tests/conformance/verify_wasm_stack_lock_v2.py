@@ -359,11 +359,12 @@ def main() -> None:
     release = lock.get("release")
     if not isinstance(release, dict):
         fail("wasm-stack.lock.toml must contain a release table")
-    if release.get("branch") != "axon-wasm/v1":
-        fail("release.branch must be axon-wasm/v1")
     final_tag = release.get("final_tag")
-    if final_tag not in ("axon-wasm-v1.0.1", "axon-wasm-v1.0.2"):
+    branches = {"axon-wasm-v1.0.1": "axon-wasm/v1", "axon-wasm-v1.0.2": "axon-wasm/v1.0.2"}
+    if not isinstance(final_tag, str) or final_tag not in branches:
         fail("release.final_tag must name an approved Axon WASM stack version")
+    if release.get("branch") != branches[final_tag]:
+        fail(f"release.branch must be {branches[final_tag]} for {final_tag}")
     if release.get("candidate_tag") != f"{final_tag}-rc.1":
         fail("release.candidate_tag must match release.final_tag with the -rc.1 suffix")
 

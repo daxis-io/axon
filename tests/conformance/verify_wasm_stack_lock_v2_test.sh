@@ -89,7 +89,7 @@ target_triple = "wasm32-unknown-unknown"
 wasm_roots = ["stack-v2-fixture"]
 
 [release]
-branch = "axon-wasm/v1"
+branch = "axon-wasm/v1.0.2"
 candidate_tag = "axon-wasm-v1.0.2-rc.1"
 final_tag = "axon-wasm-v1.0.2"
 
