@@ -200,36 +200,48 @@ impl Worker {
 
     async fn attempt(&self, task: &ScanTaskV1, expected: &oracle::Digest) -> Result<Value, Error> {
         let payload = serde_json::to_vec(task)?;
-        let before = self.metrics().await?;
+        let request_sha256 = fixtures::sha256(&payload);
+        let before = self.metrics().await.ok();
         let started = Instant::now();
-        let response = async {
-            let response = self.scan(payload).await?;
-            Ok::<_, reqwest::Error>((response.status(), response.bytes().await?))
-        }
-        .await;
+        let (status, body) = match self.scan(payload).await {
+            Ok(response) => (Some(response.status()), response.bytes().await),
+            Err(error) => (None, Err(error)),
+        };
         let wall_us = started.elapsed().as_micros() as u64;
         let reads = self
             .metrics()
             .await
             .ok()
-            .and_then(|after| read_delta(before, after));
+            .zip(before)
+            .and_then(|(after, before)| read_delta(before, after));
         let mut record = json!({
+            "request_sha256": request_sha256,
+            "http_status": status.map(|status| status.as_u16()),
+            "outcome": "ungraded",
             "wall_us": wall_us,
-            "get_attempts": reads.map(|r| r.0),
-            "get_completed_bytes": reads.map(|r| r.1),
+            "table_get_attempts": reads.map(|r| r.0),
+            "table_completed_body_bytes": reads.map(|r| r.1),
             "worker_cpu_us": null,
         });
-        match response {
-            Ok((status, body)) if status.is_success() => match grade(task, expected, &body) {
-                Ok(result) => record.as_object_mut().unwrap().extend(result),
-                Err(error) => record["harness_error"] = json!(error.to_string()),
-            },
-            Ok((status, body)) => {
-                record["http_status"] = json!(status.as_u16());
+        // /scan serializes an admitted leaf's result, including LeafErrorV1, as HTTP 200.
+        match body {
+            Ok(body) if status == Some(reqwest::StatusCode::OK) => {
+                match grade(task, expected, &body) {
+                    Ok(result) => record.as_object_mut().unwrap().extend(result),
+                    Err(error) => record["harness_error"] = json!(error.to_string()),
+                }
+            }
+            Ok(body) => {
                 record["http_body"] = json!(String::from_utf8_lossy(&body));
             }
             Err(error) => record["harness_error"] = json!(error.to_string()),
         }
+        record["read_reconciliation"] =
+            json!(match (reads, record["leaf_bytes_fetched"].as_u64()) {
+                (Some((_, bytes)), Some(leaf)) if bytes == leaf => "reconciled",
+                (Some(_), Some(_)) => "mismatch",
+                _ => "unavailable",
+            });
         Ok(record)
     }
 }
@@ -296,10 +308,11 @@ pub async fn run(args: Args) -> Result<bool, Error> {
     let (mut task, expected, pins) = prepare(&args).await?;
     let task_bytes = serde_json::to_vec(&task)?;
     let header = json!({
-        "schema": "axon-worker-range-cap-v1",
+        "schema": "axon-worker-range-cap-v2",
         "target": "local_workerd_miniflare_r2",
         "source": fixtures::SourceIdentity::current()?,
         "fixture_sha256": FIXTURE_SHA,
+        "fixture_seed": 42,
         "pins": pins,
         "task_sha256": fixtures::sha256(&task_bytes),
         "task": task,
