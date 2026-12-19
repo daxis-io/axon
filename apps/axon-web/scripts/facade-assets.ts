@@ -6,20 +6,17 @@ import { connectorFeaturesFromEnv } from '../src/services/connector-features.ts'
 import type { Plugin } from 'vite';
 import { FACADE_GLUE, FACADE_MODULE, FACADE_MODULE_SHA256 } from '../src/services/facade-assets.ts';
 
+export const FACADE_GLUE_SHA256 =
+  '7e31a4608d7b8f934e39937a16c167c711986ea6c2eb099f1a09f20d2a74540f';
+export const FACADE_WASM_BROTLI_SHA256 =
+  '0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e';
+
 // Keep the reviewed bindgen pair byte-identical, including the on-wire Brotli body.
 export function facadeAssets(): Plugin {
   let enabled = false;
   const entries = [
-    [
-      'pkg/proof.js',
-      FACADE_GLUE,
-      '7e31a4608d7b8f934e39937a16c167c711986ea6c2eb099f1a09f20d2a74540f',
-    ],
-    [
-      'pkg/proof_bg.wasm.br',
-      FACADE_MODULE,
-      '0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e',
-    ],
+    ['pkg/proof.js', FACADE_GLUE, FACADE_GLUE_SHA256],
+    ['pkg/proof_bg.wasm.br', FACADE_MODULE, FACADE_WASM_BROTLI_SHA256],
   ] as const;
   function asset(member: string, digest: string) {
     const archive = resolve(
