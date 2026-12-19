@@ -224,3 +224,22 @@ restart.
 cargo shared test --locked -p axon-orders-revenue --bin axon-orders-revenue -j2 count_readiness -- --nocapture
 cargo shared test --locked -p axon-orders-revenue --test count_readiness -j2 -- --nocapture
 ```
+
+### Receiver container image (build and smoke test only)
+
+`Dockerfile` builds `axon-orders-revenue` for linux/amd64 with `--authorized-handoff` as the
+entrypoint (non-root user, no exposed port, no default arguments, no baked-in secret or profile).
+Build and verify it only with `scripts/image-gate.sh`. The script refuses unless the checkout HEAD
+equals the 40-hex `--commit` and has no tracked changes. It then builds from an isolated
+`git archive` of that commit: a fresh bare repository that borrows only the object store, so
+local `info/attributes`, replace refs, system and user config do not affect the bytes. Untracked
+and ignored files cannot reach the build. It checks platform, revision label, user and ELF
+executable, and confirms startup refuses a missing staging profile, a proxy variable and wrong
+arguments, each with the receiver's own diagnostic.
+
+The script suite is `cargo test -p axon-orders-revenue --features gate-suite --test image_gate`.
+It stays outside default test discovery, and the `count receiver image` PR workflow runs it.
+A manual `docker build` does not verify its source, so its `SOURCE_COMMIT` label proves nothing.
+Nothing is published: the tag-driven `dist-exec-images.yml` does not build this image, and it
+stays unpublished until a reviewed transport and an operator qualify it. The smoke test starts no
+receiver and serves no COUNT.

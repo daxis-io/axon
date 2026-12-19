@@ -1,0 +1,64 @@
+name: count receiver image
+# Builds the private COUNT receiver image (axon-orders-revenue --authorized-handoff, linux/amd64)
+# and smoke-tests it on the runner. It never pushes, logs in to a registry or uses a secret: the
+# image stays on the runner. The tag-driven dist-exec-images.yml does not build this image; it is
+# published only after a reviewed transport and an operator qualify it.
+# dist-exec/crates/orders-revenue/tests/image_contract.rs checks this workflow.
+on:
+  pull_request:
+    paths:
+      - 'dist-exec/**'
+      - '.github/workflows/count-receiver-image.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: count-receiver-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: axon-count-receiver (build, no push)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      # Build the exact pull request head, not GitHub's synthetic merge commit, so the source
+      # label names the tree that was built; image-gate.sh asserts HEAD equals --commit.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Check free disk
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+          free_kb=$(df --output=avail -k / | tail -1)
+          if [ "$free_kb" -lt 20971520 ]; then
+            echo "::error::only $((free_kb / 1048576)) GiB free; need 20 GiB"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      # The gate suite is feature-gated out of default `cargo test`; it runs here with the
+      # runner's git and bash (stub engine only; no registry, network or real image).
+      - name: Gate script suite
+        working-directory: dist-exec
+        run: cargo test --locked -p axon-orders-revenue --features gate-suite --test image_gate
+      # The runner is ephemeral: drop the suite's cargo build output before the image build so the
+      # Docker build keeps its disk. image-gate.sh re-checks free disk right before buildx.
+      - name: Free the suite's build output
+        run: rm -rf dist-exec/target
+      - uses: docker/setup-buildx-action@v3
+      - name: Build and smoke-test (linux/amd64, not published)
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          dist-exec/crates/orders-revenue/scripts/image-gate.sh \
+            --commit "$PR_HEAD_SHA" --min-free-gib 20 \
+            --receipt "$RUNNER_TEMP/count-receiver-image.json"
+          cat "$RUNNER_TEMP/count-receiver-image.json"
