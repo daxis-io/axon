@@ -8,11 +8,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use arrow_array::{
+use deltalake::arrow::array::{
     ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
     TimestampMicrosecondArray,
 };
-use arrow_schema::{DataType as ArrowDataType, Field, Schema as ArrowSchema, TimeUnit};
+use deltalake::arrow::datatypes::{
+    DataType as ArrowDataType, Field, Schema as ArrowSchema, TimeUnit,
+};
 use deltalake::kernel::{DataType, PrimitiveType, StructField};
 use deltalake::parquet::basic::Compression;
 use deltalake::parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
