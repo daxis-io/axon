@@ -11,10 +11,11 @@
 //!
 //! * keys must sit under the configured root and be plain `[A-Za-z0-9._=-]` segments, at most
 //!   512 bytes relative and 1024 in full. Coordinator point reads, creates and removes also admit
-//!   the pinned execution's `_ops/running/<execution>~<owner>` marker;
+//!   the pinned execution's `_ops/running/<execution>~<owner>` marker. The legacy marker is
+//!   read-only, and the owner slot and both marker forms are coordinator-only;
 //! * bodies are at most [`MAX_BODY_BYTES`]; CAS ETags must be strong (32 lowercase hex digits);
-//! * the executor role has no `put_if_match` and no `delete`, and `delete` only ever names the
-//!   pinned execution's legacy or generation-specific running marker;
+//! * the executor role has no `put_if_match` and no `delete`, and `delete` only ever names a
+//!   generation-specific running marker of the pinned execution;
 //! * replies are bounded ([`MAX_REPLY_BYTES`]), strictly decoded, and checked against the request.
 //!
 //! Outcome translation is deliberately conservative. A write is **never retried here** and its
@@ -38,11 +39,12 @@
 //! protocol reads), and `delete` is limited to the running marker.
 use std::net::{IpAddr, SocketAddr};
 
+use axon_scan_task::v3::OutputRootV3;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 
-use crate::ops::RUNNING_DIR;
+use crate::ops::{RunningMarkerV1, RUNNING_DIR};
 use crate::store::{
     CommitStore, ETag, ListedObject, PutIfAbsent, PutIfMatch, StoreError, StoreFuture, StoredObject,
 };
@@ -458,8 +460,7 @@ pub enum CallError {
 }
 
 /// The scope a trusted adapter is pinned to: its role, the root inside the buckets and the one
-/// execution. The client derives its root and role gate from this and from nothing else, so no
-/// constructor combination can strip root A and report root B.
+/// execution. The client derives its point-operation scope from this binding.
 ///
 /// Contract for implementors of [`CountStoreTransport::binding`]: the value must come from the
 /// trusted adapter's own deployment-pinned configuration (for the loopback forwarder, its answer
@@ -488,17 +489,19 @@ struct WireBinding {
 }
 
 impl ScopeBinding {
-    /// `root` is decoded plain segments with a trailing `/`; `execution_id` is one plain segment.
+    /// `root` is decoded plain segments with a trailing `/`; the execution follows the front
+    /// door's 1–64 byte identity grammar and cannot start with an underscore.
     pub fn new(role: CountRole, root: &str, execution_id: &str) -> Result<Self, ConfigError> {
         let trimmed = root.strip_suffix('/').unwrap_or("");
         if !root.ends_with('/')
             || !plain_segments(trimmed)
             || root.len() >= MAX_RELATIVE_KEY_BYTES
-            || execution_id.contains('/')
-            || !plain_segments(execution_id)
+            || execution_id.len() > 64
+            || execution_id.starts_with('_')
+            || !marker_identity(execution_id)
         {
             return Err(ConfigError(
-                "root must be plain decoded segments ending in `/` and the execution one segment"
+                "expected a plain decoded root ending in `/` and a valid front door execution ID"
                     .into(),
             ));
         }
@@ -621,6 +624,13 @@ fn plain_segments(key: &str) -> bool {
         })
 }
 
+fn marker_identity(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 fn strong_etag(etag: &str) -> bool {
     etag.len() == 32 && etag.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -681,20 +691,18 @@ impl<T: CountStoreTransport> CountStoreClient<T> {
                 return false;
             }
             if let Some((execution, owner)) = marker.split_once('~') {
-                // Match the identity grammar in ops::checked_marker_key.
+                // The producer's token alphabet, with the Worker adapter's length bound.
                 return execution == self.execution_id
                     && matches!(op, "get" | "put_if_absent" | "delete")
-                    && [execution, owner].into_iter().all(|id| {
-                        !id.is_empty()
-                            && id
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                    });
+                    && owner.len() <= 128
+                    && marker_identity(owner);
             }
-            return marker == self.execution_id;
+            return marker == self.execution_id && op == "get";
         }
         if let Some(execution) = rel.strip_prefix("_ops/owners/") {
-            return self.role == CountRole::Coordinator && execution == self.execution_id;
+            return self.role == CountRole::Coordinator
+                && execution == self.execution_id
+                && matches!(op, "get" | "put_if_absent" | "put_if_match");
         }
         plain_segments(rel)
     }
@@ -778,6 +786,27 @@ impl<T: CountStoreTransport> CommitStore for CountStoreClient<T> {
             let op = "put_if_absent";
             let rel = self.relative(op, key)?;
             self.check_body(op, key, &bytes)?;
+            if let Some((execution, owner)) = rel
+                .strip_prefix(RUNNING_DIR)
+                .and_then(|marker| marker.split_once('~'))
+            {
+                let marker: RunningMarkerV1 = serde_json::from_slice(&bytes)
+                    .map_err(|_| self.failed(op, key, "invalid running marker payload"))?;
+                // The binding supplies the decoded prefix but no bucket or URI scheme.
+                let expected = format!("{}x/{execution}/", self.root);
+                if marker.version != 1
+                    || marker.execution_id != execution
+                    || marker.owner != owner
+                    || !OutputRootV3::parse(&marker.execution_root)
+                        .is_ok_and(|root| root.object_prefix() == expected)
+                {
+                    return Err(self.failed(
+                        op,
+                        key,
+                        "running marker payload is outside the pinned scope or generation",
+                    ));
+                }
+            }
             let len = bytes.len() as u64;
             match self
                 .send(

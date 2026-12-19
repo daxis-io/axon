@@ -5,8 +5,8 @@ use std::sync::Mutex;
 
 use axon_object_commit::count_store::*;
 use axon_object_commit::{
-    mark_running, unmark_running, CommitStore, ETag, PutIfAbsent, PutIfMatch, RunningMarkerV1,
-    StoreError,
+    mark_running, unmark_running, CommitStore, ETag, MarkerError, PutIfAbsent, PutIfMatch,
+    RunningMarkerV1, StoreError,
 };
 use axon_scan_task::v3::OutputRootV3;
 use bytes::Bytes;
@@ -65,27 +65,25 @@ fn client(mock: &Mock, role: CountRole) -> CountStoreClient<Bound<'_>> {
     CountStoreClient::new(Bound(mock, scope(role, "axon/")))
 }
 
+fn running_marker() -> RunningMarkerV1 {
+    RunningMarkerV1 {
+        version: 1,
+        execution_id: "q".into(),
+        execution_root: "s3://exchange/axon/x/q/".into(),
+        owner: "Owner_1-a".into(),
+        at_ms: 42,
+    }
+}
+
 #[tokio::test]
 async fn running_marker_lifecycle_uses_the_exact_generation_and_slot_etag() {
     let root = OutputRootV3::parse("s3://exchange/axon/").unwrap();
-    let marker = RunningMarkerV1 {
-        version: 1,
-        execution_id: "q".into(),
-        execution_root: "s3://exchange/axon/q/".into(),
-        owner: "Owner_1-a".into(),
-        at_ms: 42,
-    };
+    let marker = running_marker();
     let token = Bytes::copy_from_slice(marker.owner.as_bytes());
     let body = Bytes::from(serde_json::to_vec(&marker).unwrap());
     let released = Bytes::from_static(b"released:Owner_1-a");
     let slot = "_ops/owners/q";
     let generation = "_ops/running/q~Owner_1-a";
-    let created = |bytes: &Bytes| {
-        Ok(CountReply::Created {
-            etag: Some(E1.into()),
-            size: bytes.len() as u64,
-        })
-    };
     let active = || {
         Ok(CountReply::Object {
             etag: Some(E1.into()),
@@ -101,7 +99,8 @@ async fn running_marker_lifecycle_uses_the_exact_generation_and_slot_etag() {
 
     let m = Mock::with(vec![
         Ok(CountReply::Absent),
-        created(&token),
+        Err(CallError::Lost("owner slot create acknowledgement".into())),
+        active(),
         Err(CallError::Lost("marker create acknowledgement".into())),
         Ok(CountReply::Object {
             etag: Some(E2.into()),
@@ -134,6 +133,7 @@ async fn running_marker_lifecycle_uses_the_exact_generation_and_slot_etag() {
                 key: slot.into(),
                 body: token.clone(),
             },
+            CountRequest::Get { key: slot.into() },
             CountRequest::Create {
                 key: generation.into(),
                 body,
@@ -179,7 +179,184 @@ async fn running_marker_lifecycle_uses_the_exact_generation_and_slot_etag() {
 }
 
 #[tokio::test]
-async fn invalid_running_markers_and_executor_mutations_make_no_calls() {
+async fn a_legacy_hit_or_unconfirmed_slot_stops_before_marker_create() {
+    let root = OutputRootV3::parse("s3://exchange/axon/").unwrap();
+    let marker = running_marker();
+    let probe = CountRequest::Get {
+        key: "_ops/running/q".into(),
+    };
+    let legacy = Mock::with(vec![Ok(CountReply::Object {
+        etag: Some(E1.into()),
+        size: 6,
+        body: Some(Bytes::from_static(b"legacy")),
+    })]);
+    assert!(matches!(
+        mark_running(&client(&legacy, CountRole::Coordinator), &root, &marker).await,
+        Err(MarkerError::Conflict(id)) if id == "q"
+    ));
+    assert_eq!(
+        legacy.calls.lock().unwrap().as_slice(),
+        std::slice::from_ref(&probe)
+    );
+
+    let missing = Mock::with(vec![
+        Ok(CountReply::Absent),
+        Err(CallError::Lost("owner slot create acknowledgement".into())),
+        Ok(CountReply::Absent),
+    ]);
+    assert!(matches!(
+        mark_running(&client(&missing, CountRole::Coordinator), &root, &marker).await,
+        Err(MarkerError::Conflict(id)) if id == "q"
+    ));
+    assert_eq!(
+        *missing.calls.lock().unwrap(),
+        [
+            probe,
+            CountRequest::Create {
+                key: "_ops/owners/q".into(),
+                body: Bytes::copy_from_slice(marker.owner.as_bytes()),
+            },
+            CountRequest::Get {
+                key: "_ops/owners/q".into()
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_marker_create_keeps_the_slot_and_returns_ambiguous() {
+    let root = OutputRootV3::parse("s3://exchange/axon/").unwrap();
+    let marker = running_marker();
+    let token = Bytes::copy_from_slice(marker.owner.as_bytes());
+    let body = Bytes::from(serde_json::to_vec(&marker).unwrap());
+    let mut wrong_marker = marker.clone();
+    wrong_marker.at_ms += 1;
+    let wrong_body = Bytes::from(serde_json::to_vec(&wrong_marker).unwrap());
+    for readback in [
+        CountReply::Absent,
+        CountReply::Object {
+            etag: Some(E2.into()),
+            size: wrong_body.len() as u64,
+            body: Some(wrong_body),
+        },
+    ] {
+        let m = Mock::with(vec![
+            Ok(CountReply::Absent),
+            Ok(CountReply::Created {
+                etag: Some(E1.into()),
+                size: token.len() as u64,
+            }),
+            Err(CallError::Lost("marker create acknowledgement".into())),
+            Ok(readback),
+        ]);
+        assert!(matches!(
+            mark_running(&client(&m, CountRole::Coordinator), &root, &marker).await,
+            Err(MarkerError::Store(StoreError::Ambiguous { op: "mark_running", key, .. }))
+                if key == "axon/_ops/running/q~Owner_1-a"
+        ));
+        assert_eq!(
+            *m.calls.lock().unwrap(),
+            [
+                CountRequest::Get {
+                    key: "_ops/running/q".into()
+                },
+                CountRequest::Create {
+                    key: "_ops/owners/q".into(),
+                    body: token.clone()
+                },
+                CountRequest::Create {
+                    key: "_ops/running/q~Owner_1-a".into(),
+                    body: body.clone(),
+                },
+                CountRequest::Get {
+                    key: "_ops/running/q~Owner_1-a".into()
+                },
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn lost_remove_keeps_the_slot_until_an_explicit_remove_acknowledgement() {
+    let root = OutputRootV3::parse("s3://exchange/axon/").unwrap();
+    let slot = "_ops/owners/q";
+    let generation = "_ops/running/q~Owner_1-a";
+    let token = Bytes::from_static(b"Owner_1-a");
+    let released = Bytes::from_static(b"released:Owner_1-a");
+    let active = || {
+        Ok(CountReply::Object {
+            etag: Some(E1.into()),
+            size: token.len() as u64,
+            body: Some(token.clone()),
+        })
+    };
+    // The first remove took effect remotely before its acknowledgement was lost. A read sees
+    // absence, but only a valid "removed" reply can authorize the CAS on a separate call.
+    let absent_wire = CountReply::from_wire("remove", br#"{"status":"absent"}"#)
+        .map_err(|e| CallError::BadReply(e.to_string()));
+    for (retry, acknowledged) in [
+        (Ok(CountReply::Absent), false),
+        (absent_wire, false),
+        (Ok(CountReply::Removed), true),
+    ] {
+        let mut replies = vec![
+            active(),
+            Err(CallError::Lost("remove acknowledgement".into())),
+            Ok(CountReply::Absent),
+            active(),
+            retry,
+        ];
+        if acknowledged {
+            replies.push(Ok(CountReply::Swapped {
+                etag: Some(E2.into()),
+                size: released.len() as u64,
+            }));
+        }
+        let m = Mock::with(replies);
+        let co = client(&m, CountRole::Coordinator);
+        let get_slot = CountRequest::Get { key: slot.into() };
+        let remove = CountRequest::Remove {
+            key: generation.into(),
+        };
+        assert!(matches!(
+            unmark_running(&co, &root, "q", "Owner_1-a").await,
+            Err(StoreError::Ambiguous { op: "delete", .. })
+        ));
+        assert_eq!(*m.calls.lock().unwrap(), [get_slot.clone(), remove.clone()]);
+        assert!(co
+            .get(&format!("axon/{generation}"), 4096)
+            .await
+            .unwrap()
+            .is_none());
+        let result = unmark_running(&co, &root, "q", "Owner_1-a").await;
+        let mut expected = vec![
+            get_slot.clone(),
+            remove.clone(),
+            CountRequest::Get {
+                key: generation.into(),
+            },
+            get_slot,
+            remove,
+        ];
+        if acknowledged {
+            assert_eq!(result, Ok(true));
+            expected.push(CountRequest::Cas {
+                key: slot.into(),
+                body: released.clone(),
+                etag: E1.into(),
+            });
+        } else {
+            assert!(matches!(
+                result,
+                Err(StoreError::Ambiguous { op: "delete", .. })
+            ));
+        }
+        assert_eq!(*m.calls.lock().unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn invalid_running_markers_and_unauthorized_point_operations_make_no_calls() {
     let m = Mock::default();
     let co = client(&m, CountRole::Coordinator);
     let ex = client(&m, CountRole::Executor);
@@ -197,6 +374,7 @@ async fn invalid_running_markers_and_executor_mutations_make_no_calls() {
         "axon/_ops/running/q~owner.1",
         "axon/_ops/running/q~owner=1",
         "axon/_ops/running/q%7Eowner",
+        &format!("axon/_ops/running/q~{}", "a".repeat(129)),
         &format!("axon/_ops/running/q~{}", "a".repeat(MAX_RELATIVE_KEY_BYTES)),
     ] {
         assert!(co.put_if_absent(key, body.clone()).await.is_err(), "{key}");
@@ -204,12 +382,21 @@ async fn invalid_running_markers_and_executor_mutations_make_no_calls() {
         assert!(co.delete(key).await.is_err(), "{key}");
     }
     let generation = "axon/_ops/running/q~owner";
-    assert!(ex.put_if_absent(generation, body.clone()).await.is_err());
-    assert!(ex
-        .put_if_absent("axon/_ops/owners/q", body.clone())
-        .await
-        .is_err());
-    assert!(ex.delete(generation).await.is_err());
+    let legacy = "axon/_ops/running/q";
+    let slot = "axon/_ops/owners/q";
+    for key in [generation, legacy, slot] {
+        assert!(ex.get(key, 4096).await.is_err(), "{key}");
+        assert!(ex.put_if_absent(key, body.clone()).await.is_err(), "{key}");
+        assert!(
+            ex.put_if_match(key, body.clone(), &etag).await.is_err(),
+            "{key}"
+        );
+        assert!(ex.delete(key).await.is_err(), "{key}");
+    }
+    assert!(co.put_if_absent(legacy, body.clone()).await.is_err());
+    assert!(co.put_if_match(legacy, body.clone(), &etag).await.is_err());
+    assert!(co.delete(legacy).await.is_err());
+    assert!(co.delete(slot).await.is_err());
     assert!(co.put_if_match(generation, body, &etag).await.is_err());
     assert!(co.list(&format!("{generation}/")).await.is_err());
     assert!(ScopeBinding::new(CountRole::Coordinator, "axon~other/", "q").is_err());
@@ -219,7 +406,7 @@ async fn invalid_running_markers_and_executor_mutations_make_no_calls() {
         let marker = RunningMarkerV1 {
             version: 1,
             execution_id: execution_id.into(),
-            execution_root: format!("s3://exchange/axon/{execution_id}/"),
+            execution_root: format!("s3://exchange/axon/x/{execution_id}/"),
             owner: owner.into(),
             at_ms: 42,
         };
@@ -228,6 +415,53 @@ async fn invalid_running_markers_and_executor_mutations_make_no_calls() {
             .await
             .is_err());
     }
+    assert_eq!(m.calls(), 0);
+}
+
+#[tokio::test]
+async fn running_marker_create_checks_payload_identity_and_decoded_execution_prefix() {
+    let m = Mock::default();
+    let co = client(&m, CountRole::Coordinator);
+    let key = "axon/_ops/running/q~Owner_1-a";
+    let marker = running_marker();
+    let invalid = [
+        RunningMarkerV1 {
+            execution_id: "other".into(),
+            ..marker.clone()
+        },
+        RunningMarkerV1 {
+            owner: "other".into(),
+            ..marker.clone()
+        },
+        RunningMarkerV1 {
+            version: 2,
+            ..marker.clone()
+        },
+        RunningMarkerV1 {
+            execution_root: "s3://exchange/other/x/q/".into(),
+            ..marker.clone()
+        },
+        RunningMarkerV1 {
+            execution_root: "s3://exchange/axon/x/other/".into(),
+            ..marker.clone()
+        },
+        RunningMarkerV1 {
+            execution_root: "not a URI".into(),
+            ..marker
+        },
+    ];
+    for marker in invalid {
+        let body = Bytes::from(serde_json::to_vec(&marker).unwrap());
+        assert!(matches!(
+            co.put_if_absent(key, body).await,
+            Err(StoreError::Failed { .. })
+        ));
+    }
+    assert!(matches!(
+        co.put_if_absent(key, Bytes::from_static(b"not a marker"))
+            .await,
+        Err(StoreError::Failed { .. })
+    ));
     assert_eq!(m.calls(), 0);
 }
 
@@ -443,12 +677,13 @@ async fn refusals_before_any_call() {
             "{root}"
         );
     }
-    for exec in ["", "a/b", "..", "a b"] {
+    for exec in ["", "a/b", "..", "a b", "_q", "q.1", "q=1", &"q".repeat(65)] {
         assert!(
             ScopeBinding::new(CountRole::Coordinator, "axon/", exec).is_err(),
             "{exec}"
         );
     }
+    assert!(ScopeBinding::new(CountRole::Coordinator, "axon/", &"q".repeat(64)).is_ok());
 }
 
 #[tokio::test]
@@ -1010,7 +1245,7 @@ async fn bad_replies_are_ambiguous_for_writes_and_closed_for_reads() {
         .unwrap_err()
         .is_ambiguous());
     assert!(c
-        .delete("axon/_ops/running/q")
+        .delete("axon/_ops/running/q~owner")
         .await
         .unwrap_err()
         .is_ambiguous());
