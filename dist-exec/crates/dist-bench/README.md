@@ -282,6 +282,41 @@ the exact SQL SHA-256, and the three Int64 columns in the multiset digest. The
 receipt records the expected mode in `benchmark_expected.mode`. The default
 `benchmark_mode` is `matrix`, which continues to require all ten workloads.
 
+### Retain native attempt timings
+
+Pass `--retain-attempts-bucket "$approved_bucket"` to keep the native `attempts.json`
+after a completed benchmark with a validated summary. Supply the existing private,
+block-public-access AWS staging bucket in `us-east-2` owned by `AWS_ACCOUNT_ID`. The
+instance profile needs its existing put access to `outputs/*` and an AWS CLI that
+supports conditional `put-object`. The upload runs on the timer's verified boot,
+using instance profile credentials in a fresh SSM command. It checks the native
+file's SHA-256 against the summary and requests SSE-S3 encryption, SHA-256
+verification, and creation only at `outputs/native-baseline/<run-id>/attempts.json`.
+The default omits the export and its receipt field. Failed benchmarks retain their
+bounded summary when available. Their raw reports can contain provider diagnostics.
+
+For an opted-in run, `attempts_retention` records the bucket, key, expected SHA-256,
+SSM command ID when available, and status. `retained` requires SSM success and a
+checksum and encryption confirmation. `unconfirmed` covers errors including key
+collisions, upload failures, lost responses, and interruption after submission.
+The object may exist in that case. The runbook issues one conditional upload and
+preserves the key for independent inspection. `not-attempted` means the run did
+not reach submission. A completed benchmark with incomplete retention exits 9
+after stopping, with `benchmark: "Success"` in the receipt. Stop reconciliation,
+including exit 6 for an unconfirmed stop, still takes precedence.
+
+To verify independently from an operator shell using approved AWS read access,
+set `bucket` and `key` from `attempts_retention` and `expected_sha256` from
+`benchmark_result.attempts_sha256`. Download to a new private directory and
+compare the file's SHA-256 to the native summary.
+
+```sh
+download_dir=$(mktemp -d)
+aws --region us-east-2 s3api get-object --bucket "$bucket" --key "$key" \
+  --expected-bucket-owner "$AWS_ACCOUNT_ID" "$download_dir/attempts.json" >/dev/null &&
+  printf '%s  %s\n' "$expected_sha256" "$download_dir/attempts.json" | shasum -a 256 -c -
+```
+
 ### Same-boot R2 credential handoff
 
 `r2_bootstrap_seconds` defaults to `0`, which uses `r2_env_file`. Set it to a

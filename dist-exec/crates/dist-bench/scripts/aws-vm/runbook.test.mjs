@@ -18,6 +18,8 @@ const REVISION = "b".repeat(40);
 const BINARY_SHA = "e".repeat(64);
 const BOOT_ID = "00000000-0000-0000-0000-000000000001";
 const ATTEMPTS_HASH = "c".repeat(64);
+const RETAIN_BUCKET = "axon-private-staging";
+const RETAIN_CMD = "00000000-0000-0000-0000-000000000002";
 const BUCKET = "axon-dist-bench-fixtures";
 const PINS = { fact: 1, dim: 0 };
 
@@ -102,6 +104,9 @@ case "$args" in
   *send-command*)
     if [[ "$args" == *shutdown* ]]; then
       echo cmd-timer
+    elif [[ "$args" == *AXON_RETAIN_ATTEMPTS_PY* ]]; then
+      [[ -z "\${STUB_LOST_UPLOAD:-}" ]] || exit 255
+      echo "${RETAIN_CMD}"
     else
       echo cmd-bench
       touch "$STUB_LOG.bench"
@@ -128,6 +133,11 @@ case "$args" in
           printf 'BOOT_ID=${BOOT_ID}\\n'
         fi
       else echo Success; fi
+    elif [[ "$args" == *"${RETAIN_CMD}"* ]]; then
+      if [[ "$args" == *StandardOutputContent* ]]; then
+        printf '%s\\n' "\${STUB_UPLOAD_OUTPUT-AXON_ATTEMPTS_RETAINED ${ATTEMPTS_HASH}}"
+        exit "\${STUB_UPLOAD_OUTPUT_RC:-0}"
+      else echo "\${STUB_UPLOAD_STATUS:-Success}"; fi
     else
       if [[ "$args" == *StandardOutputContent* ]]; then
         [[ ! -f "$STUB_LOG.bootstrap" ]] || cat "$STUB_LOG.bootstrap"
@@ -218,6 +228,9 @@ test("the hosted guard refuses without each piece, before any AWS call", () => {
     [[...without("--bucket-allowlist"), "--bucket-allowlist", "someone-elses-bucket"], {}, "bucket allowlist"],
     [[...without("--spend-cap-usd"), "--spend-cap-usd", "0"], {}, "spend cap"],
     [[...full, "--timer-minutes", "181"], {}, "--timer-minutes"],
+    [[...full, "--retain-attempts-bucket"], {}, "private AWS staging bucket"],
+    [[...full, "--retain-attempts-bucket", BUCKET], {}, "private AWS staging bucket"],
+    [[...full, "--retain-attempts-bucket", RETAIN_BUCKET, "--timer-minutes", "5"], {}, "longer than five minutes"],
     [[...without("--spend-cap-usd"), "--timer-minutes", "180", "--spend-cap-usd", "1"], {}, "covers the timer"],
   ];
   for (const [args, extra, needle] of cases) {
@@ -313,6 +326,9 @@ test("the safeties run in order and the instance is stopped, the alarm deleted, 
   assert.equal(receipt.final_state, "stopped");
   assert.equal(receipt.waiter_succeeded, true);
   assert.deepEqual(receipt.stop_request, {previous: "running", current: "stopping"});
+  assert.equal(receipt.attempts_retention, undefined);
+  assert.equal(index(r.calls, "AXON_RETAIN_ATTEMPTS_PY"), -1);
+  assert.equal(index(r.calls, "BOOT_ID="), -1);
   assert.equal(receipt.benchmark_result.attempt_count, 180);
   assert.equal(receipt.benchmark_result.attempts_sha256, ATTEMPTS_HASH);
   assert.deepEqual(receipt.benchmark_expected, {
@@ -433,6 +449,74 @@ test("a failed benchmark still stops the instance and deletes the alarm", () => 
   assert.equal(receipt.benchmark_result.attempt_count, 19);
   assert.equal(receipt.benchmark_result.attempts_sha256, ATTEMPTS_HASH);
   assert.equal(receipt.benchmark_result.workloads[1].complete, false);
+});
+
+test("retention binds the validated native summary to a create-only upload before stop", () => {
+  const keys = [];
+  for (const config of [{}, { r2_bootstrap_seconds: 30 }]) {
+    const box = sandbox(config);
+    const r = run(box, [...GUARDED(box), "--retain-attempts-bucket", RETAIN_BUCKET]);
+    assert.equal(r.code, 0, r.text);
+    const receipt = JSON.parse(readFileSync(box.receipt));
+    const retained = receipt.attempts_retention;
+    assert.equal(receipt.benchmark, "Success");
+    assert.equal(receipt.final_state, "stopped");
+    assert.equal(retained.status, "retained");
+    assert.equal(retained.bucket, RETAIN_BUCKET);
+    assert.equal(retained.sha256, receipt.benchmark_result.attempts_sha256);
+    assert.equal(retained.command_id, RETAIN_CMD);
+    assert.match(retained.key, /^outputs\/native-baseline\/[a-f0-9]{32}\/attempts\.json$/);
+    keys.push(retained.key);
+    const upload = index(r.calls, "AXON_RETAIN_ATTEMPTS_PY");
+    const benchRead = index(r.calls, "--command-id cmd-bench --instance-id " + INSTANCE + " --query StandardOutputContent");
+    const uploadRead = index(r.calls, `--command-id ${RETAIN_CMD} --instance-id ${INSTANCE} --query StandardOutputContent`);
+    assert.ok(benchRead > index(r.calls, "describe-alarms") && upload > benchRead);
+    assert.ok(uploadRead > upload && uploadRead < index(r.calls, "stop-instances"));
+    assert.match(r.calls[upload], new RegExp(`--instance-ids ${INSTANCE} .*'${BOOT_ID}' '${ACCOUNT}' '${RETAIN_BUCKET}'`));
+    assert.ok(r.calls[upload].includes(`'${retained.key}' '${receipt.benchmark_result.attempts_path}' '${ATTEMPTS_HASH}'`));
+    assert.ok(!r.text.includes(ACCOUNT) && !r.text.includes("AXON_ATTEMPTS_RETAINED"));
+  }
+  assert.notEqual(...keys);
+});
+
+test("failed or ambiguous retention still stops and preserves the benchmark result", () => {
+  for (const stub of [
+    { STUB_UPLOAD_STATUS: "Failed", STUB_UPLOAD_OUTPUT: "private guest text" },
+    { STUB_UPLOAD_OUTPUT: "AXON_ATTEMPTS_RETAINED " + "0".repeat(64) },
+    { STUB_UPLOAD_OUTPUT_RC: "255" },
+    { STUB_LOST_UPLOAD: "1" },
+  ]) {
+    const box = sandbox();
+    const r = run(box, [...GUARDED(box), "--retain-attempts-bucket", RETAIN_BUCKET], stub);
+    assert.equal(r.code, 9, r.text);
+    const receipt = JSON.parse(readFileSync(box.receipt));
+    assert.equal(receipt.attempts_retention.status, "unconfirmed");
+    assert.equal(receipt.attempts_retention.sha256, ATTEMPTS_HASH);
+    assert.match(receipt.attempts_retention.key, /^outputs\/native-baseline\//);
+    assert.equal(receipt.benchmark, "Success");
+    assert.equal(receipt.benchmark_result.status, "completed");
+    assert.equal(receipt.final_state, "stopped");
+    assert.equal(receipt.off_instance_switch.cloudwatch_alarm, "deleted");
+    assert.doesNotMatch(r.text + JSON.stringify(receipt), /private guest text|AXON_ATTEMPTS_RETAINED/);
+  }
+});
+
+test("retention needs a confirmed boot and completed benchmark, and stop failure takes precedence", () => {
+  for (const [stub, code, status] of [
+    [{ STUB_MISSING_BOOT: "1" }, 5, "not-attempted"],
+    [{ STUB_BENCH: "Failed" }, 7, "not-attempted"],
+    [{ STUB_RESULT: "private guest text" }, 7, "not-attempted"],
+    [{ STUB_UPLOAD_STATUS: "Failed", STUB_STOP_STATES: "stopped stopped" }, 6, "unconfirmed"],
+  ]) {
+    const box = sandbox();
+    const r = run(box, [...GUARDED(box), "--retain-attempts-bucket", RETAIN_BUCKET], stub);
+    assert.equal(r.code, code, r.text);
+    const path = code === 6 ? box.receipt.replace(".json", ".FAILURE.json") : box.receipt;
+    const receipt = JSON.parse(readFileSync(path));
+    assert.equal(receipt.attempts_retention.status, status);
+    assert.ok(index(r.calls, "stop-instances") >= 0);
+    assert.equal(index(r.calls, "AXON_RETAIN_ATTEMPTS_PY") >= 0, status === "unconfirmed");
+  }
 });
 
 test("bounded decoder accepts native schedules and rejects invalid result evidence", () => {

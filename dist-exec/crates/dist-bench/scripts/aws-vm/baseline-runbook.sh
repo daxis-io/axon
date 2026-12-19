@@ -35,14 +35,14 @@
 #
 # Usage: baseline-runbook.sh --config aws-vm.json --instance-id i-… --allow-hosted \
 #          --spend-cap-usd 50 --stop-owner "NAME" --bucket-allowlist axon-dist-bench-fixtures \
-#          [--timer-minutes 90] [--receipt PATH]
+#          [--timer-minutes 90] [--receipt PATH] [--retain-attempts-bucket PRIVATE_BUCKET]
 set -euo pipefail
 set +x
 # The original stdout/stderr, restored by the exit trap: when a redirected function call
 # (`ec2 … >/dev/null`) fails under errexit, bash exits with that redirection still in place.
 exec 8>&1 9>&2
 
-allow=0 cap= owner= instance= config= timer= receipt= buckets=
+allow=0 cap= owner= instance= config= timer= receipt= buckets= attempts_bucket= retain_attempts=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --allow-hosted) allow=1; shift ;;
@@ -51,6 +51,7 @@ while [[ $# -gt 0 ]]; do
         --instance-id) instance=${2-}; shift 2 || shift ;;
         --config) config=${2-}; shift 2 || shift ;;
         --timer-minutes) timer=${2-}; shift 2 || shift ;;
+        --retain-attempts-bucket) retain_attempts=1; attempts_bucket=${2-}; shift 2 || shift ;;
         --receipt) receipt=${2-}; shift 2 || shift ;;
         --bucket-allowlist) buckets=${2-}; shift 2 || shift ;;
         *) echo "refusing: unknown argument $1" >&2; exit 2 ;;
@@ -143,11 +144,20 @@ print(seconds)
             missing+=("the fixed guest R2 bootstrap loader")
         fi
     fi
+    if (( retain_attempts )); then
+        [[ "$attempts_bucket" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ && "$attempts_bucket" != "$fixtures" ]] ||
+            missing+=("a named private AWS staging bucket for --retain-attempts-bucket")
+        if ! attempts_source=$(cat "$(dirname "$0")/retain-attempts.py"); then
+            missing+=("the fixed guest attempt uploader")
+        fi
+    fi
     timer=${timer:-$(cfg timer_minutes)}
     if [[ ! "$timer" =~ ^[0-9]+$ ]] || (( timer < 1 || timer > MAX_TIMER_MINUTES )); then
         missing+=("--timer-minutes in 1..$MAX_TIMER_MINUTES")
     elif [[ -n "$bootstrap_seconds" ]] && (( bootstrap_seconds > 0 && (timer - 5) * 60 <= bootstrap_seconds )); then
         missing+=("an R2 bootstrap window that fits inside the timer with five minutes reserved")
+    elif (( retain_attempts && timer <= 5 )); then
+        missing+=("a timer longer than five minutes for attempt retention")
     fi
     rate=$(cfg hourly_usd)
     bench=$(cfg benchmark_command)
@@ -235,6 +245,7 @@ say "before: state=$before_state type=$before_type shutdown_behavior=$behavior"
 # 4. The stop-on-exit path, armed for an ATTEMPTED start (before start-instances is called).
 start_attempted=0 start_ts= stop_ts= final_state=unknown timer_armed=no alarm_created=no
 schedule_created=no bench_status=not-run bench_result=null
+attempts_status=not-attempted attempts_key= attempts_sha= attempts_cmd=
 bootstrap_status=not-started bootstrap_boot='' bootstrap_nonce='' bootstrap_until='' timer_cmd='' bench_cmd=''
 # The state and its transition reason (EC2 records "User initiated (YYYY-MM-DD HH:MM:SS GMT)"
 # when an API call stops it); "unknown" when the describe fails.
@@ -256,12 +267,14 @@ write_receipt() {
         "$before_state" "$behavior" "$timer" "$timer_armed" "$alarm_created" "$schedule_created" \
         "$bench_status" "${start_ts:-0}" "${stop_ts:-}" "$rate" "$final_state" "$3" "${observed_ts:-0}" \
         "$before_transition" "${previous:-}" "${current:-}" "${waiter_ok:-}" "${transition:-}" "$bench_result" "$benchmark_expected" \
-        "$bootstrap_seconds" "$bootstrap_status" "$bootstrap_boot" "$bootstrap_nonce" "$bootstrap_until" "$timer_cmd" "$bench_cmd" <<'PY'
+        "$bootstrap_seconds" "$bootstrap_status" "$bootstrap_boot" "$bootstrap_nonce" "$bootstrap_until" "$timer_cmd" "$bench_cmd" \
+        "$attempts_bucket" "$attempts_status" "$attempts_key" "$attempts_sha" "$attempts_cmd" <<'PY'
 import json, os, sys, tempfile
 from pathlib import Path
 (path, status, instance, region, itype, owner, cap, before_state, behavior, timer, armed, alarm,
  schedule, bench, start, stop, rate, final, rc, observed, before_at, previous, current, waiter, transition, result, expected,
- bootstrap_seconds, bootstrap_status, boot, nonce, until, timer_cmd, bench_cmd) = sys.argv[1:]
+ bootstrap_seconds, bootstrap_status, boot, nonce, until, timer_cmd, bench_cmd,
+ attempts_bucket, attempts_status, attempts_key, attempts_sha, attempts_cmd) = sys.argv[1:]
 start, rate, observed = int(start), float(rate), int(observed)
 # Unconfirmed: the stop time and the cost stay open (null), never estimated.
 stop = int(stop) if stop else None
@@ -301,6 +314,14 @@ if int(bootstrap_seconds):
         "wait_until_unix": int(until) if until else None,
         "timer_command_id": timer_cmd or None,
         "benchmark_command_id": bench_cmd or None,
+    }
+if attempts_bucket:
+    record["attempts_retention"] = {
+        "status": attempts_status,
+        "bucket": attempts_bucket,
+        "key": attempts_key or None,
+        "sha256": attempts_sha or None,
+        "command_id": attempts_cmd or None,
     }
 target = Path(path).resolve()
 if target.exists() and not target.is_file():
@@ -442,12 +463,12 @@ wait_command() {
         sleep 2
     done
     CMD_OUTPUT=$(aws_value --region "$region" --output text ssm get-command-invocation --command-id "$id" \
-        --instance-id "$instance" --query 'StandardOutputContent' || true)
+        --instance-id "$instance" --query 'StandardOutputContent') || CMD_OUTPUT=
 }
 armed_at=$(date -u +%s)
 timer_armed=unconfirmed
 timer_command="sudo shutdown -h +$timer && cat /run/systemd/shutdown/scheduled"
-if (( bootstrap_seconds > 0 )); then
+if (( bootstrap_seconds > 0 || retain_attempts )); then
     timer_command+=" && printf 'BOOT_ID=' && cat /proc/sys/kernel/random/boot_id"
 fi
 timer_cmd=$(run_on_instance "$timer_command")
@@ -457,7 +478,7 @@ wait_command "$timer_cmd" 60
 if [[ "$CMD_STATUS" != Success ]] || ! printf '%s\n' "$CMD_OUTPUT" | grep -Eq '^MODE=(poweroff|halt)$' ||
     ! timer_identity=$(printf '%s\n' "$CMD_OUTPUT" | python3 -c '
 import re, sys, time
-armed, minutes, bootstrap = map(int, sys.argv[1:])
+armed, minutes, bind_boot = map(int, sys.argv[1:])
 lines = sys.stdin.read().splitlines()
 usec = [line[5:].strip() for line in lines if line.startswith("USEC=")]
 if len(usec) != 1 or not usec[0].isdigit():
@@ -466,12 +487,12 @@ deadline = int(usec[0]) / 1e6
 expected = armed + 60 * minutes
 if not (abs(deadline - expected) <= 120 and deadline > time.time()):
     sys.exit(1)
-if bootstrap:
+if bind_boot:
     boots = [line[8:] for line in lines if line.startswith("BOOT_ID=")]
     if len(boots) != 1 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boots[0]):
         sys.exit(1)
     print(boots[0], int(deadline))
-' "$armed_at" "$timer" "$bootstrap_seconds"); then
+' "$armed_at" "$timer" "$(( bootstrap_seconds > 0 || retain_attempts ))"); then
     say "refusing: the on-instance timer could not be confirmed (status $CMD_STATUS)"
     exit 5
 fi
@@ -509,16 +530,23 @@ fi
 say "benchmark: starting"
 bench_payload="umask 077; run_dir=\$(mktemp -d /var/tmp/axon-native-baseline.XXXXXXXX); $bench$smoke_arg --catalog 'fact=${fixture_root}fact/,dim=${fixture_root}dim/' --fixture-prefix '$fixture_prefix' --fixture-sha256 '$fixture_sha' --receipt \"\$run_dir/attempts.json\""
 polls=$(( (timer - 5) * 30 ))
-if (( bootstrap_seconds > 0 )); then
-    read -r bootstrap_boot shutdown_at <<<"$timer_identity"
+if (( bootstrap_seconds > 0 || retain_attempts )); then
+    read -r timer_boot shutdown_at <<<"$timer_identity"
     now=$(date -u +%s)
     remaining=$(( shutdown_at - now - 300 ))
     if (( remaining <= bootstrap_seconds )); then
-        bootstrap_status=insufficient-time
-        say "refusing: R2 bootstrap window no longer fits the confirmed shutdown deadline"
+        if (( bootstrap_seconds > 0 )); then
+            bootstrap_status=insufficient-time
+            say "refusing: R2 bootstrap window no longer fits the confirmed shutdown deadline"
+        else
+            say "refusing: the benchmark window no longer fits the confirmed shutdown deadline"
+        fi
         exit 5
     fi
     (( remaining / 2 >= polls )) || polls=$(( remaining / 2 ))
+fi
+if (( bootstrap_seconds > 0 )); then
+    bootstrap_boot=$timer_boot
     bootstrap_until=$(( now + bootstrap_seconds ))
     bootstrap_nonce=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
     bootstrap_command=$(python3 -c 'import shlex, sys; print(" ".join(map(shlex.quote, sys.argv[1:])))' \
@@ -531,7 +559,11 @@ AXON_R2_BOOTSTRAP_PY" "$(( polls * 2 ))")
 else
     env_path=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$r2_env")
     bench_status=running
-    bench_cmd=$(run_on_instance "set -e; set -a; . $env_path; set +a; $bench_payload")
+    if (( retain_attempts )); then
+        bench_cmd=$(run_on_instance "set -e; test \"\$(cat /proc/sys/kernel/random/boot_id)\" = '$timer_boot'; set -a; . $env_path; set +a; $bench_payload" "$(( polls * 2 ))")
+    else
+        bench_cmd=$(run_on_instance "set -e; set -a; . $env_path; set +a; $bench_payload")
+    fi
 fi
 wait_command "$bench_cmd" "$polls"
 bench_status=$CMD_STATUS
@@ -554,4 +586,31 @@ else
 fi
 say "benchmark: $bench_status"
 [[ "$bench_status" == Success ]] || exit 7
+
+if (( retain_attempts )); then
+    read -r attempts_path attempts_sha <<<"$(python3 -c '
+import json, sys
+result = json.load(sys.stdin)
+print(result["attempts_path"], result["attempts_sha256"])
+' <<<"$bench_result")"
+    # Keep a full upload window inside the read-back shutdown deadline.
+    if (( $(date -u +%s) + 60 >= shutdown_at )); then
+        say "attempt retention: insufficient time before shutdown"
+        exit 9
+    fi
+    attempts_key="outputs/native-baseline/$(python3 -c 'import uuid; print(uuid.uuid4().hex)')/attempts.json"
+    attempts_status=unconfirmed
+    if attempts_cmd=$(run_on_instance "python3 -I - '$timer_boot' '$account' '$attempts_bucket' '$attempts_key' '$attempts_path' '$attempts_sha' <<'AXON_RETAIN_ATTEMPTS_PY'
+$attempts_source
+AXON_RETAIN_ATTEMPTS_PY" 30) && [[ "$attempts_cmd" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
+        wait_command "$attempts_cmd" 20
+        if [[ "$CMD_STATUS" == Success && "$CMD_OUTPUT" == "AXON_ATTEMPTS_RETAINED $attempts_sha" ]]; then
+            attempts_status=retained
+        fi
+    else
+        attempts_cmd=
+    fi
+    say "attempt retention: $attempts_status"
+    [[ "$attempts_status" == retained ]] || exit 9
+fi
 exit 0
