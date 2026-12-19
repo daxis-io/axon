@@ -8,29 +8,31 @@ The verifier independently derives v0 and v1 counts of 10 and 20 from the Delta 
 
 ## Retained ARM64 macOS inputs
 
-The `checks` section of [inputs-macos-arm64.json](inputs-macos-arm64.json) defines the enforced input pins. Preflight records the clean qualification checkout and checks the Workers, pricing config and v0 fixture against merged base `ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3`. It checks the actual receiver, reducer, companion and adapter executable digests, the exact Ballista checkout and retained direct-library digests, the adapter source and linker recipe, the retained Leaf WASM and glue, and the runtime tool versions and pinned files. The adapter self-check runs after the binary checks, inside the sandbox. The receipt records those checks separately from build history.
+The `checks` section of [inputs-macos-arm64.json](inputs-macos-arm64.json) defines the enforced input pins. Preflight records the clean qualification checkout and requires a separate clean runtime checkout at `ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3`. The harness loads the checked Workers, pricing config and v0 fixture from that runtime checkout. It also checks the receiver, reducer, companion and adapter executable digests, the exact Ballista checkout and retained direct-library digests, the adapter source and linker recipe, the retained Leaf WASM and glue, and the runtime tool versions and pinned files. The adapter self-check runs inside the sandbox after the binary checks.
 
 The following are **declared, unverified build provenance** in this run. Comparing the retained binary digests and the current source or library digests does not attest which inputs built the binaries.
 
-- **Native receiver, reducer and companion.** The prior records attribute the receiver and reducer build to `509c0ce155c4a28868c9f40e90989c17fa1d02f4` and their reuse to the `aa7b34f5bc2f0dddf67eca6d13273fcd597906a0` review. They attribute the companion test build to the merged Axon base. This run checks the executable bytes. It does not verify the native build records or bind those commits to the executables.
+- **Native receiver, reducer and companion.** The localhost build records refer to the runtime checkout at `ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3` and Rust 1.95.0 on Darwin arm64. The companion is the retained `axon-count-loopback-smoke` test executable. The guarded Linux/amd64 retention archive contains a separate build.
 - **Ballista adapter.** Prior records describe compiling with Rust 1.95.0, the adapter source later published in `4b825d3`, and link inputs from Ballista `40a6197aa10cc899f540b6160a6a8b46aff745a7`. This run checks exact adapter, source and direct-library digests separately. It does not rebuild the adapter or verify the toolchain that produced the retained binary.
-- **Leaf.** The [reported retention run](https://github.com/daxis-io/axon/actions/runs/50390581595), attempt 1, lists source `bacb1f85807d6d8c7cbbed214042d03ec53cf92d` and [artifact 17267393435](https://github.com/daxis-io/axon/actions/runs/50390581595/artifacts/17267393435). The archive checksum and `build.txt` checksum are historical metadata. This run verifies the actual WASM and glue digests and the separate `private-count.js` from merged Axon. Fresh merged-source Leaf integration is a separate gate.
+- **Leaf.** The [retention run](https://github.com/daxis-io/axon/actions/runs/50401859927), attempt 1, built source `ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3` and published [artifact 17273737128](https://github.com/daxis-io/axon/actions/runs/50401859927/artifacts/17273737128). Check the retained ZIP and its `build.txt` against the pinned archive metadata when assembling inputs. The harness checks the extracted WASM and glue digests and loads `private-count.js` from the pinned runtime checkout.
+
+Use the [reviewed #244 harness and pins at b62b6cb](https://github.com/daxis-io/axon/tree/b62b6cb83c3c22e002a42d7eb10f7be86694f7dd/dist-exec/qualification/ballista-managed-count) to verify the earlier joined receipts. That baseline used artifact 17267393435 and its own pinned native binaries.
 
 ### Local isolation
 
-The official entrypoint, `qualify.mjs`, hashes the checked-in [macOS sandbox profile](localhost.sb) and passes the verified contents to `/usr/bin/sandbox-exec`. The launcher records the profile hash and the digest of the completed joined run. Before starting any service, the sandboxed child queries its inherited macOS policy for a default outbound denial (without an address filter) and requires `EPERM` from an explicit non-loopback bind to a documentation address. Both probes are offline and send no packets. The receipt distinguishes the configured profile from the observed kernel results. The successful joined run exercises the loopback connections.
+The official entrypoint, `qualify.mjs`, hashes the checked-in [macOS sandbox profile](localhost.sb) and passes the verified contents to `/usr/bin/sandbox-exec`. The launcher records the profile hash and the digest of the completed joined run. Before starting any service, the sandboxed child queries its inherited macOS policy for a default outbound denial (without an address filter) and requires `EPERM` from an explicit non-loopback bind to a documentation address. Both probes are offline and send no packets. The receipt distinguishes the configured profile from the observed kernel results. After shutdown the harness probes the loopback listeners and records the checked ports in `closed-loopback-listeners.json`.
 
 The companion's test-only DNS override, Workerd deny-outbound stub and explicit local service bindings are configured fixture settings. The outbound policy query does not probe any real destination or certify a hosted Container.
 
 ### Native and adapter build recipes
 
-Use the retained artifacts for the trial. The commands below describe the reported build recipes for a machine with adequate space. Run the first command in the clean checkout of the receiver/reducer build source above and the second in the clean merged Axon base. Cargo's JSON `compiler-artifact` records supply executable paths for checking against the expected hashes in the digest list. The platform, toolchain, local profile and paths can affect byte-for-byte reproduction.
+Use the retained artifacts for the trial. The commands below describe the reported build recipes for a machine with adequate space. Run both commands in the clean Axon runtime checkout. Cargo's JSON `compiler-artifact` records supply executable paths for checking against the expected hashes in the digest list. The platform, toolchain, local profile and paths can affect byte-for-byte reproduction.
 
 ```sh
 cargo shared build --manifest-path dist-exec/Cargo.toml --locked --offline \
   -p axon-orders-revenue -p axon-native-executor --bin axon-orders-revenue --bin axon-native-executor \
   --message-format=json-render-diagnostics
-cargo shared test --manifest-path dist-exec/Cargo.toml --locked \
+cargo shared test --manifest-path dist-exec/Cargo.toml --locked --offline \
   -p axon-count-loopback --bin axon-count-loopback --no-run --message-format=json-render-diagnostics
 ```
 
@@ -38,10 +40,11 @@ The adapter linker takes the stock Ballista checkout's retained `target/debug/de
 
 ### Run
 
-From the qualification checkout root, set the two paths below for the retained input directory and clean Ballista checkout. The retained directory may use symlinks. Put the native and adapter files at the named paths, the two retained Leaf files under `leaf/build/`, and the pinned installed Wrangler 4.169.1 tool package and lockfile under `tools/` with its `node_modules/`. Preflight validates Node v22.17.0, Miniflare 5.20261127.1-beta, Workerd 1.20261127.1 and the Workerd executable digest. Use a Python 3.11+ interpreter with PyArrow 22.0.0. The verifier checks both requirements.
+From the qualification checkout root, set the paths below for the retained inputs and clean Axon and Ballista checkouts. The retained directory may use symlinks. It holds the adapter, the three native executables under `bin/`, the two retained Leaf files under `leaf/build/`, and the pinned installed Wrangler 4.169.1 tool package and lockfile under `tools/` with its `node_modules/`. Preflight validates Node v22.17.0, Miniflare 5.20261127.1-beta, Workerd 1.20261127.1 and the Workerd executable digest. Use a Python 3.11+ interpreter with PyArrow 22.0.0. The verifier checks both requirements.
 
 ```sh
 retained=/absolute/path/to/retained-input-directory
+runtime=/absolute/path/to/clean-ec5f8b6-axon-checkout
 ballista=/absolute/path/to/clean-pinned-ballista-checkout
 node22=$(command -v node)
 python=$(command -v python3)
@@ -55,8 +58,8 @@ scratch=$(mktemp -d "$scratch_root/ballista-managed-count.XXXXXXXX")
 "$node22" "$fixture/qualify.mjs" --self-check
 "$python" -B "$fixture/verify.py" --self-check
 "$node22" "$fixture/qualify.mjs" "$scratch/run" "$retained/ballista-managed-count" \
-  "$retained/axon-orders-revenue" "$retained/axon-native-executor" "$retained/axon-count-loopback" \
-  "$retained/leaf/build" "$retained/tools/package.json" "$ballista"
+  "$retained/bin/axon-orders-revenue" "$retained/bin/axon-native-executor" "$retained/bin/axon-count-loopback-smoke" \
+  "$retained/leaf/build" "$retained/tools/package.json" "$ballista" "$runtime"
 /usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' \
   "$python" -B "$fixture/verify.py" "$scratch/run"
 ```
