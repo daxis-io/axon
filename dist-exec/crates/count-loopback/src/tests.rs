@@ -259,5 +259,10 @@ async fn serve_with_paired_store_intercepts() {
         println!("PAIR_LISTEN {case} {addr}");
     }
     println!("PAIR_RESULT accepted={accepted} refused={refused} relays={relays}");
-    std::future::pending::<()>().await;
+    // Stay up until the driver closes our stdin, then finish normally so a premature exit is distinguishable.
+    tokio::task::spawn_blocking(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()))
+        .await
+        .unwrap()
+        .unwrap();
+    println!("PAIR_DONE");
 }

@@ -19,9 +19,12 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 
-const require = createRequire(process.env.AXON_COUNT_RUNTIME_PACKAGE ??
-  new URL("../../../scan-leaf-worker/package.json", import.meta.url));
-const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
+// Miniflare is loaded only in paired mode, so ordinary runs stay light.
+const load = () => {
+  const require = createRequire(process.env.AXON_COUNT_RUNTIME_PACKAGE ??
+    new URL("../../../scan-leaf-worker/package.json", import.meta.url));
+  return { require, ...require("miniflare") };
+};
 
 // Verified #247 head 239e58338ad329acca2726089ce5b34cfba4a987 (stacked on #238 7b52940adbe1e911296e5360b290cc5d7706e77f).
 const SOURCE_SHA256 = {
@@ -57,26 +60,48 @@ const rawReply = (base, rawPath, headers, body = probe) => new Promise((resolve,
   req.end(body);
 });
 
-async function sourceDir() {
+// Reads each allowlisted module exactly once, verifies those bytes, and returns them as strings. The
+// fixture hands only these verified contents to Miniflare under virtual names, so nothing is reread from the
+// filesystem after the hash check, and any import outside the allowlist cannot resolve.
+async function verifiedModules() {
   assert.ok(paired);
   const dir = process.env.AXON_COUNT_STORE_PAIR_SOURCE;
   assert.ok(dir, "AXON_COUNT_STORE_PAIR_SOURCE is required in paired mode");
+  const modules = [];
   for (const [name, expected] of Object.entries(SOURCE_SHA256)) {
     const bytes = await readFile(join(dir, "src", name));
     assert.equal(createHash("sha256").update(bytes).digest("hex"), expected, `${name} is not the verified #247 source`);
+    const contents = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    assert.ok(Buffer.from(contents, "utf8").equals(bytes), `${name} is not byte-preserving UTF-8`);
+    modules.push({ type: "ESModule", path: name, contents });
   }
-  return dir;
+  return modules;
+}
+
+// The module graph must close inside the allowlist: every relative import resolves to an allowlisted file.
+function assertClosedGraph(modules) {
+  const names = new Set(modules.map(m => m.path));
+  for (const { path: file, contents } of modules) {
+    for (const [, specifier] of contents.matchAll(/^\s*(?:import|export)\b[^'"\n]*?from\s+["']([^"']+)["']|^\s*import\s+["']([^"']+)["']/gm)) {
+      if (specifier === "cloudflare:workers") continue;
+      assert.ok(specifier?.startsWith("./") && names.has(specifier.slice(2)), `${file} imports ${specifier} outside the allowlist`);
+    }
+    assert.ok(!/\bimport\s*\(/.test(contents), `${file} uses a dynamic import`);
+  }
 }
 
 async function fixture(t) {
-  const dir = await sourceDir();
+  const modules = await verifiedModules();
+  assertClosedGraph(modules);
+  const { require, Miniflare, convertV4MiniflareOptions } = load();
   assert.equal(require("miniflare/package.json").version, "5.20261127.1-beta");
   assert.equal(require("workerd/package.json").version, "1.20261127.1");
   const egressSource = await readFile(new URL("../src/count-store-egress.js", import.meta.url), "utf8");
   const bucketOps = [];
+  const hits = []; // hostnames that reached the intercept Worker
   const store = (name, config) => ({
-    compatibilityDate: common.compatibilityDate, name, modulesRoot: join(dir, "src"),
-    modules: Object.keys(SOURCE_SHA256).map(file => ({ type: "ESModule", path: join(dir, "src", file) })),
+    compatibilityDate: common.compatibilityDate, name,
+    modules: modules.map(m => ({ ...m })), // contents only; Miniflare never sees a filesystem path
     bindings: config,
     serviceBindings: {
       CONTROL: { name: "buckets", entrypoint: "ControlBucket" },
@@ -110,7 +135,8 @@ async function fixture(t) {
     workers: [
       {
         ...common, name: "intercept",
-        script: `export default { fetch(req, env) {
+        script: `export default { async fetch(req, env) {
+          await env.HIT.fetch("http://hit/" + new URL(req.url).hostname);
           switch (new URL(req.url).hostname) {
             case "${host("coordinator")}": return env.COORDINATOR.fetch(req);
             case "${host("executor")}": return env.EXECUTOR.fetch(req);
@@ -120,6 +146,10 @@ async function fixture(t) {
         serviceBindings: {
           COORDINATOR: { name: "egress", entrypoint: "CountCoordinatorStoreEgress" },
           EXECUTOR: { name: "egress", entrypoint: "CountExecutorStoreEgress" },
+          HIT: async req => {
+            hits.push(new URL(req.url).pathname.slice(1));
+            return new Response(null, { status: 204 });
+          },
         },
       },
       // Production shape: one module, both named bindings, distinct prebound routes.
@@ -175,7 +205,7 @@ async function fixture(t) {
   }));
   t.after(() => mf.dispose());
   await mf.ready;
-  return { mf, bucketOps, variants: Object.keys(variants) };
+  return { mf, bucketOps, hits, variants: Object.keys(variants) };
 }
 
 test("actual #247 coordinator and executor entrypoints answer their own pins and write nothing", { skip, timeout: 30_000 }, async t => {
@@ -197,7 +227,9 @@ test("actual #247 coordinator and executor entrypoints answer their own pins and
     const key = `x/query-${tag}/query-${tag}/part`;
     assert.deepEqual(await call(store, "create", { key, body: "x" }), { ok: { status: "rejected", reason: "durable_authority_required" } }, role);
   }
-  assert.ok((await call("EXECUTOR", "cas", { key: "x", body: "x", etag: "0".repeat(32) })).error, "the executor entrypoint has no cas");
+  const missingCas = await call("EXECUTOR", "cas", { key: "x", body: "x", etag: "0".repeat(32) });
+  assert.match(missingCas.error, /cas/, "the executor entrypoint has no cas method");
+  assert.ok(!("ok" in missingCas));
   assert.deepEqual(bucketOps, [], "refused writes must not touch a bucket");
   // Positive control: the counting doubles do observe a real read, so the zeros above are meaningful.
   assert.deepEqual(await call("COORDINATOR", "head", { key: "_ops/stop.json" }), { ok: { status: "absent" } });
@@ -208,7 +240,7 @@ test("native relay and actual Store: pins accepted, cross-role and wiring negati
   assert.ok(paired);
   const bin = process.env.AXON_COUNT_BINDING_TEST_BIN;
   assert.ok(bin, "AXON_COUNT_BINDING_TEST_BIN is required in paired mode");
-  const { mf, bucketOps, variants } = await fixture(t);
+  const { mf, bucketOps, hits, variants } = await fixture(t);
   const intercept = await mf.ready;
   const sockets = {};
   for (const name of variants) {
@@ -232,22 +264,54 @@ test("native relay and actual Store: pins accepted, cross-role and wiring negati
       ...process.env, AXON_COUNT_TEST_INTERCEPT: intercept.host,
       AXON_COUNT_TEST_VARIANTS: Object.entries(sockets).map(([name, address]) => `${name}=${address}`).join(","),
     },
-    stdio: ["ignore", "pipe", "inherit"],
+    stdio: ["pipe", "pipe", "inherit"],
   });
-  const closed = once(child, "close");
+  let expectedExit = false;
+  const exited = new Promise(resolve => {
+    child.once("error", error => resolve({ error }));
+    child.once("close", (code, signal) => resolve({ code, signal }));
+  });
+  // Rejects on a spawn error or any exit before we asked for one, even after the last HTTP response.
+  const failed = new Promise((_, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code, signal) => {
+      if (!expectedExit) reject(new Error(`the Rust test exited early (code ${code}, signal ${signal})`));
+    });
+  });
+  failed.catch(() => {});
   t.after(async () => {
-    child.kill();
-    await closed;
+    // Bounded cleanup: never leave the child running, and never mask a failure already reported.
+    if (child.exitCode === null && child.signalCode === null && child.pid !== undefined) child.kill("SIGKILL");
+    await exited;
+    assert.ok(child.exitCode !== null || child.signalCode !== null || child.pid === undefined, "child left running");
   });
+  const lines = [];
+  const waiting = [];
+  let ended = false;
+  const reader = createInterface({ input: child.stdout });
+  reader.on("line", line => (waiting.shift() ?? (value => lines.push(value)))(line));
+  reader.on("close", () => {
+    ended = true;
+    while (waiting.length) waiting.shift()(null);
+  });
+  const nextLine = () => Promise.race([
+    new Promise(resolve => {
+      if (lines.length) resolve(lines.shift());
+      else if (ended) resolve(null);
+      else waiting.push(resolve);
+    }),
+    failed,
+  ]);
   const listeners = new Map();
   let result;
-  for await (const line of createInterface({ input: child.stdout })) {
+  while (!result) {
+    const line = await nextLine();
+    assert.notEqual(line, null, "the Rust test closed stdout before PAIR_RESULT");
     if (line.startsWith("PAIR_LISTEN ")) {
       const [, name, address] = line.split(" ");
       listeners.set(name, `http://${address}`);
     } else if (line.startsWith("PAIR_RESULT ")) {
       result = line;
-      break;
     }
   }
   assert.equal(result, "PAIR_RESULT accepted=2 refused=6 relays=9", "the Rust test did not run to completion");
@@ -255,7 +319,10 @@ test("native relay and actual Store: pins accepted, cross-role and wiring negati
     host("coordinator"), host("executor"), "cross-coordinator-to-executor-host",
     "cross-executor-to-coordinator-host", "foreign-host", "missing-binding", "no-owner", "unpinned", "wrong-binding",
   ].sort());
+  // Three Node-side direct hits above, then exactly the two good Rust handshakes.
+  assert.deepEqual(hits, ["axon-count-store-foreign.invalid", host("coordinator"), host("executor"), host("coordinator"), host("executor")]);
 
+  const phase = async () => {
   const raw = async (base, rawPath, headers) => (await rawReply(base, rawPath, headers)).status;
   // The good relays carry exactly the Store's prebound pin whatever the caller sends.
   for (const role of ["coordinator", "executor"]) {
@@ -270,7 +337,21 @@ test("native relay and actual Store: pins accepted, cross-role and wiring negati
     assert.equal((await post(fetch, base + path, '{"op":"binding","role":"coordinator","root":"other/"}')).status, 413);
     assert.equal((await post(fetch, base + path, '{"op":"get"}')).status, 400);
     assert.equal(await raw(base, path, { host: host("coordinator") }), 404);
+    assert.equal((await fetch(base + path)).status, 404, "GET");
   }
+  // Each relay refuses a request addressed to its own port but carrying the other good listener's real
+  // 127.0.0.1:<port> authority, before any dispatch or store call.
+  const portOf = base => new URL(base).port;
+  const before = { hits: hits.length, ops: bucketOps.length };
+  for (const [role, other] of [["coordinator", "executor"], ["executor", "coordinator"]]) {
+    const base = listeners.get(host(role));
+    const foreignAuthority = `127.0.0.1:${portOf(listeners.get(host(other)))}`;
+    assert.notEqual(portOf(base), portOf(listeners.get(host(other))));
+    const refusal = await rawReply(base, path, { host: foreignAuthority });
+    assert.deepEqual(refusal, { status: 404, body: "" }, `${role} relay with ${other}'s authority`);
+  }
+  assert.equal(hits.length, before.hits, "a foreign authority must not reach the intercept");
+  assert.equal(bucketOps.length, before.ops);
   // Wrong named binding, absent binding, absent pin, wrong or foreign intercept host: all refused at
   // the relay, never reaching the Rust client with a scope.
   for (const name of [
@@ -281,5 +362,32 @@ test("native relay and actual Store: pins accepted, cross-role and wiring negati
     assert.equal(refused.status, 502, name);
     assert.equal(await refused.text(), "", name);
   }
+  };
+  await Promise.race([phase(), failed]);
   assert.deepEqual(bucketOps, [], "the binding-only path must perform zero bucket operations");
+
+  // Deliberate, bounded shutdown: the child must still be alive, then finish by itself with exit code 0.
+  assert.ok(child.exitCode === null && child.signalCode === null, "the Rust test died before shutdown");
+  expectedExit = true;
+  child.stdin.end();
+  const stop = setTimeout(() => child.kill("SIGKILL"), 10_000);
+  const outcome = await exited;
+  clearTimeout(stop);
+  assert.deepEqual(outcome, { code: 0, signal: null }, "the Rust test did not exit cleanly");
+  const rest = [];
+  for (let line = await nextLine(); line !== null; line = await nextLine()) rest.push(line);
+  assert.ok(rest.includes("PAIR_DONE"), "the Rust test did not report completion");
+});
+
+test("provenance guard closes the module graph over the allowlist", () => {
+  const module = (path, contents) => ({ type: "ESModule", path, contents });
+  const closed = [
+    module("a.js", 'import { WorkerEntrypoint } from "cloudflare:workers";\nimport { b } from "./b.js";'),
+    module("b.js", 'import { c } from "./c.js";'), module("c.js", "export const c = 1;"),
+  ];
+  assertClosedGraph(closed);
+  for (const bad of ['import x from "./other.js";', 'import "../escape.js";', 'export * from "node:fs";',
+    'const m = await import("./c.js");']) {
+    assert.throws(() => assertClosedGraph([...closed, module("d.js", bad)]), bad);
+  }
 });
