@@ -76,12 +76,29 @@ struct RunArgs {
     /// same endpoint and credentials; without it control records share the output bucket.
     #[arg(long)]
     control_bucket: Option<String>,
-    #[arg(long, value_delimiter = ',', default_value = "W1,W2,W3,W4,J,B,S,O,K,R")]
+    /// Submit one Cloudflare W1 query against the version-zero tiny tier.
+    #[arg(long)]
+    tiny_w1_smoke: bool,
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "W1,W2,W3,W4,J,B,S,O,K,R",
+        default_value_if("tiny_w1_smoke", "true", "W1")
+    )]
     workloads: Vec<String>,
     /// Warm-requested repetitions following the first batch at each concurrency.
-    #[arg(long, default_value_t = 3)]
+    #[arg(
+        long,
+        default_value = "3",
+        default_value_if("tiny_w1_smoke", "true", "0")
+    )]
     reps: u32,
-    #[arg(long, value_delimiter = ',', default_value = "1,8")]
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "1,8",
+        default_value_if("tiny_w1_smoke", "true", "1")
+    )]
     concurrency: Vec<u32>,
     #[arg(long, default_value_t = 600_000)]
     deadline_ms: u64,
@@ -96,7 +113,11 @@ struct RunArgs {
     /// Trusted tier prefix within the fixture bucket (e.g. `tiny/`); required when hosted.
     #[arg(long)]
     fixture_prefix: Option<String>,
-    #[arg(long, default_value = "LOCAL/DRY-RUN")]
+    #[arg(
+        long,
+        default_value = "LOCAL/DRY-RUN",
+        default_value_if("tiny_w1_smoke", "true", "CLOUDFLARE/TINY-W1-SMOKE")
+    )]
     label: String,
     #[arg(long)]
     json: PathBuf,
@@ -357,14 +378,31 @@ fn owned(
 
 /// The HTTP client: requests carry the coordinator and leaf secrets, so it never follows a
 /// redirect (a redirect could hand a secret to another host).
-fn client() -> Result<reqwest::Client, Error> {
-    Ok(reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?)
+fn client(tiny_w1_smoke: bool) -> Result<reqwest::Client, Error> {
+    let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let builder = if tiny_w1_smoke {
+        builder.retry(reqwest::retry::never())
+    } else {
+        builder
+    };
+    Ok(builder.build()?)
 }
 
 /// The workloads and concurrency levels asked for, validated before anything runs.
-fn validate_matrix(args: &RunArgs) -> Result<(), Error> {
+fn validate_run(args: &RunArgs) -> Result<(), Error> {
+    if !(1..=1_800_000).contains(&args.deadline_ms) {
+        return Err("--deadline-ms must be in 1..=1800000".into());
+    }
+    if args.tiny_w1_smoke {
+        if args.target != Target::Cloudflare || args.workloads != ["W1"] {
+            return Err("--tiny-w1-smoke requires --target cloudflare and only W1".into());
+        }
+        return native::validate_tiny_w1(
+            &args.concurrency,
+            args.reps,
+            args.fixture_prefix.as_deref(),
+        );
+    }
     let known: Vec<&str> = workloads::matrix().iter().map(|w| w.id).collect();
     let unknown: Vec<&String> = args
         .workloads
@@ -376,9 +414,6 @@ fn validate_matrix(args: &RunArgs) -> Result<(), Error> {
     }
     if args.workloads.is_empty() || args.concurrency.is_empty() {
         return Err("at least one workload and one concurrency level".into());
-    }
-    if !(1..=1_800_000).contains(&args.deadline_ms) {
-        return Err("--deadline-ms must be in 1..=1800000".into());
     }
     let unique: std::collections::BTreeSet<_> = args.workloads.iter().collect();
     if unique.len() != args.workloads.len() {
@@ -423,6 +458,25 @@ struct Ctx {
 }
 
 impl Ctx {
+    fn submission_path(&self) -> PathBuf {
+        let mut path = self.args.json.as_os_str().to_os_string();
+        path.push(".submission.json");
+        PathBuf::from(path)
+    }
+
+    fn retain_submission(&self, id: &str) -> Result<(), Error> {
+        let path = self.submission_path();
+        let staged = native::stage_receipt(&path)?;
+        let execution_root = axon_front_door::run::execution_root(&self.authorized, id)?;
+        let receipt = serde_json::json!({
+            "mode": native::TINY_W1_SMOKE,
+            "state": "may_have_submitted",
+            "execution_id": id,
+            "execution_root": execution_root.url(),
+        });
+        native::publish_receipt(staged, &path, &serde_json::to_vec_pretty(&receipt)?)
+    }
+
     async fn post(
         &self,
         path: &str,
@@ -537,6 +591,10 @@ fn check_versions(body: &serde_json::Value, versions: &[u64]) -> Result<(), Erro
     Ok(())
 }
 
+fn execution_id(workload: &str, concurrency: u32, rep: u32, index: u32, nonce: &str) -> String {
+    format!("bench-{workload}-c{concurrency}-r{rep}-{index}-{nonce}")
+}
+
 async fn run_batch(
     ctx: &Ctx,
     workload: &workloads::Workload,
@@ -547,7 +605,7 @@ async fn run_batch(
     nonce: &str,
 ) -> Result<(Vec<RunRecord>, serde_json::Value), Error> {
     let ids: Vec<String> = (0..concurrency)
-        .map(|i| format!("bench-{}-c{concurrency}-r{rep}-{i}-{nonce}", workload.id))
+        .map(|i| execution_id(workload.id, concurrency, rep, i, nonce))
         .collect();
     // Every input carries the pinned snapshot version (estimates and executions alike).
     let requests: Vec<serde_json::Value> = ids
@@ -587,6 +645,10 @@ async fn run_batch(
     let estimate_started = Instant::now();
     let (estimate_usd, worst) = ctx.preflight(&requests[0], concurrency, &versions).await?;
     let estimate_ms = estimate_started.elapsed().as_millis() as u64;
+    if ctx.args.tiny_w1_smoke {
+        // A crash as POST starts leaves its identity available for reconciliation.
+        ctx.retain_submission(&ids[0])?;
+    }
     let answers = futures::future::join_all(requests.iter().map(|request| async move {
         let started = Instant::now();
         let answer = ctx.post("/v1/queries", request).await;
@@ -748,12 +810,14 @@ async fn run_batch(
         } else if record.error.is_none() {
             record.error = Some(format!("{status}: {body}"));
         }
-        if cleanup_allowed(
-            status,
-            settled_and_owned,
-            &record.oracle,
-            ctx.args.keep_results,
-        ) {
+        if !ctx.args.tiny_w1_smoke
+            && cleanup_allowed(
+                status,
+                settled_and_owned,
+                &record.oracle,
+                ctx.args.keep_results,
+            )
+        {
             cleanup(ctx.output.as_ref(), &ctx.authorized, id).await;
             record.retained = false;
         }
@@ -775,9 +839,25 @@ async fn run_batch(
     Ok((records, batch))
 }
 
+fn run_scratch() -> std::io::Result<tempfile::TempDir> {
+    // The random suffix keeps execution ids distinct across benchmark invocations.
+    tempfile::Builder::new()
+        .prefix("bench-")
+        .rand_bytes(24)
+        .tempdir()
+}
+
+fn run_nonce(scratch: &tempfile::TempDir) -> Result<&str, Error> {
+    scratch
+        .path()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("benchmark scratch has no valid name".into())
+}
+
 async fn run(args: RunArgs) -> Result<bool, Error> {
     let catalog = axon_front_door::Catalog::parse(&args.catalog)?;
-    validate_matrix(&args)?;
+    validate_run(&args)?;
     check_target(&args, &catalog)?;
     if args.target == Target::Cloudflare
         && (args.tables_dir.is_some() || args.tables_s3_endpoint.is_none())
@@ -811,7 +891,10 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
     )
     .await?;
     let fixture_verification_ms = fixture_started.elapsed().as_millis() as u64;
-    let scratch = tempfile::tempdir()?;
+    if args.tiny_w1_smoke {
+        native::validate_tiny_pins(&pinned)?;
+    }
+    let scratch = run_scratch()?;
     let oracle = oracle::Oracle::new(
         tables,
         &pinned,
@@ -821,7 +904,7 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
     )
     .await?;
     let ctx = Ctx {
-        client: client()?,
+        client: client(args.tiny_w1_smoke)?,
         sources,
         coordinator_secret: env("COORDINATOR_SECRET")?,
         fixture_root: if args.target == Target::Cloudflare {
@@ -842,13 +925,54 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         spent_usd: std::sync::Mutex::new(0.0),
         args,
     };
-    let nonce = format!(
-        "{:x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_millis()
-            % 0xffff_ffff
-    );
+    run_scorecard(
+        &ctx,
+        &oracle,
+        &pinned,
+        dataset,
+        source,
+        fixture_verification_ms,
+        run_nonce(&scratch)?,
+    )
+    .await
+}
+
+async fn run_scorecard(
+    ctx: &Ctx,
+    oracle: &oracle::Oracle,
+    pinned: &fixtures::Pins,
+    dataset: serde_json::Value,
+    source: fixtures::SourceIdentity,
+    fixture_verification_ms: u64,
+    nonce: &str,
+) -> Result<bool, Error> {
+    // Check and stage both new evidence files before any front-door request.
+    let evidence = if ctx.args.tiny_w1_smoke {
+        if ctx.args.json == ctx.args.markdown {
+            return Err("smoke scorecard requires distinct --json and --markdown files".into());
+        }
+        let submission = ctx.submission_path();
+        if submission == ctx.args.markdown {
+            return Err("smoke --markdown conflicts with the submission receipt".into());
+        }
+        match submission.symlink_metadata() {
+            Ok(_) => {
+                return Err(format!(
+                    "submission receipt already exists: {}",
+                    submission.display()
+                )
+                .into())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Some((
+            native::stage_receipt(&ctx.args.json)?,
+            native::stage_receipt(&ctx.args.markdown)?,
+        ))
+    } else {
+        None
+    };
     let started = Instant::now();
     let mut summaries: Vec<WorkloadSummary> = Vec::new();
     let mut all_runs: Vec<serde_json::Value> = Vec::new();
@@ -868,7 +992,7 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
                 break;
             }
         };
-        let query = pinned_query(&workload.query, &pinned)?;
+        let query = pinned_query(&workload.query, pinned)?;
         eprintln!(
             "workload {}: oracle rows={} {}",
             workload.id, expected.rows, expected.value
@@ -876,13 +1000,13 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         let mut runs = Vec::new();
         for &c in &ctx.args.concurrency {
             for rep in 0..=ctx.args.reps {
-                match run_batch(&ctx, &workload, &query, &expected, c, rep, &nonce).await {
+                match run_batch(ctx, &workload, &query, &expected, c, rep, nonce).await {
                     Ok((records, batch)) => {
                         runs.extend(records);
                         batches.push(batch);
                     }
                     Err(e) => {
-                        eprintln!("stopping the matrix: {e}");
+                        eprintln!("stopping the benchmark: {e}");
                         stopped = Some(serde_json::json!({"workload": workload.id,
                             "phase": native::phase(rep), "concurrency": c, "rep": rep,
                             "sql_sha256": fixtures::sha256(workload.sql.as_bytes()),
@@ -918,8 +1042,10 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
         );
         summaries.push(summary);
     }
-    let all_identical = stopped.is_none() && summaries.iter().all(|s| s.all_identical);
-    let document = serde_json::json!({
+    let all_identical = stopped.is_none()
+        && (!ctx.args.tiny_w1_smoke || all_runs.len() == 1)
+        && summaries.iter().all(|s| s.all_identical);
+    let mut document = serde_json::json!({
         "schema": "axon-dist-scorecard-v2",
         "label": ctx.args.label,
         "target": match ctx.args.target { Target::Local => "local", Target::Cloudflare => "cloudflare", Target::AwsVm => "aws-vm" },
@@ -955,11 +1081,20 @@ async fn run(args: RunArgs) -> Result<bool, Error> {
             .collect::<Vec<_>>(),
         "verdict": {"all_identical": all_identical, "failures": summaries.iter().map(|s| s.failures).sum::<usize>(), "wall_s": started.elapsed().as_secs()},
     });
-    std::fs::write(&ctx.args.json, serde_json::to_string_pretty(&document)?)?;
-    std::fs::write(
-        &ctx.args.markdown,
-        scorecard::markdown(&ctx.args.label, &summaries),
-    )?;
+    let markdown = scorecard::markdown(&ctx.args.label, &summaries);
+    if let Some((json, md)) = evidence {
+        document["mode"] = serde_json::json!(native::TINY_W1_SMOKE);
+        let verdict = if all_identical { "PASS" } else { "FAIL" };
+        let markdown = format!(
+            "## Cloudflare tiny W1 smoke — {verdict}\n\nQuery attempts: {}. Provider cache state: unverified.\n\n{markdown}",
+            all_runs.len(),
+        );
+        native::publish_receipt(json, &ctx.args.json, &serde_json::to_vec_pretty(&document)?)?;
+        native::publish_receipt(md, &ctx.args.markdown, markdown.as_bytes())?;
+    } else {
+        std::fs::write(&ctx.args.json, serde_json::to_vec_pretty(&document)?)?;
+        std::fs::write(&ctx.args.markdown, markdown)?;
+    }
     println!(
         "scorecard {} workloads={} all_identical={all_identical} json={} markdown={}",
         ctx.args.label,
@@ -1066,6 +1201,7 @@ mod tests {
             output_root: "s3://bench-out/run/".into(),
             output_s3_endpoint: "http://127.0.0.1:9/cdn-cgi/local/r2/s3".into(),
             control_bucket: None,
+            tiny_w1_smoke: false,
             workloads: vec![],
             reps: 1,
             concurrency: vec![1],
@@ -1282,7 +1418,7 @@ mod tests {
             );
             let _ = socket.write_all(answer.as_bytes()).await;
         });
-        let response = client()
+        let response = client(true)
             .unwrap()
             .post(format!("{url}/v1/queries"))
             .header("x-axon-coordinator-secret", "a-secret")
@@ -1303,20 +1439,409 @@ mod tests {
         let mut a = args(Target::Local, "http://127.0.0.1:1");
         a.workloads = vec!["W1".into()];
         a.concurrency = vec![1, 8];
-        assert!(validate_matrix(&a).is_ok());
+        assert!(validate_run(&a).is_ok());
         a.workloads = vec!["W1".into(), "W9".into()];
-        assert!(validate_matrix(&a).unwrap_err().to_string().contains("W9"));
+        assert!(validate_run(&a).unwrap_err().to_string().contains("W9"));
         a.workloads = vec!["W1".into()];
         a.concurrency = vec![1, 0];
-        assert!(validate_matrix(&a).is_err());
+        assert!(validate_run(&a).is_err());
         a.concurrency = vec![1];
         a.reps = 0;
-        assert!(validate_matrix(&a).is_err());
+        assert!(validate_run(&a).is_err());
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut request = Vec::new();
+        let mut buf = [0; 8192];
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "incomplete HTTP request");
+            request.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&request);
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .unwrap_or(0);
+                if body.len() >= length {
+                    return text.into_owned();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn production_ids_fit_the_front_door_and_object_key_layout() {
+        use axon_scan_task::v3::{validate_object_key, PartCodecV3, TaskIdentityV3};
+
+        let authorized = OutputRootV3::parse("s3://exports/bench/").unwrap();
+        let scratch = run_scratch().unwrap();
+        let another = run_scratch().unwrap();
+        let nonce = run_nonce(&scratch).unwrap();
+        assert_ne!(nonce, run_nonce(&another).unwrap());
+        let mut ids = std::collections::BTreeSet::new();
+        let mut longest = 0;
+        // Includes smoke W1/c1/r0 and the largest schedule the matrix permits.
+        for workload in workloads::matrix() {
+            for concurrency in [1, 8] {
+                for rep in 0..=20 {
+                    for index in 0..concurrency {
+                        let id = execution_id(workload.id, concurrency, rep, index, nonce);
+                        assert!(axon_front_door::api::valid_execution_id(&id), "{id}");
+                        longest = longest.max(id.len());
+                        let root = axon_front_door::run::execution_root(&authorized, &id).unwrap();
+                        assert_eq!(root.object_prefix(), format!("bench/x/{id}/"));
+                        let identity = TaskIdentityV3 {
+                            execution_id: id.clone(),
+                            plan_digest: "0".repeat(64),
+                            stage_id: "reduce-final".into(),
+                            task_id: "t-00000000".into(),
+                            fence: u64::MAX,
+                            invocation_id: "invocation-00000000".into(),
+                        };
+                        root.execution_record(&id).unwrap();
+                        root.stage_seal(&id, &identity.stage_id).unwrap();
+                        root.receipt(&identity).unwrap();
+                        root.manifest_page(&identity, u32::MAX).unwrap();
+                        root.part(&identity, u32::MAX, u64::MAX, PartCodecV3::Parquet)
+                            .unwrap();
+                        validate_object_key(&axon_object_commit::ops::running_marker_key(
+                            &authorized,
+                            &id,
+                        ))
+                        .unwrap();
+                        assert!(ids.insert(id));
+                    }
+                }
+            }
+        }
+        assert_eq!((ids.len(), longest), (1890, 48));
+    }
+
+    #[tokio::test]
+    async fn cloudflare_smoke_http_submission_and_preflight_receipts() {
+        use axon_front_door::{api::QueryRequestV1, run::RunContext, Catalog};
+        use axon_object_commit::clock::{Clock, SystemClock};
+        use serde_json::json;
+        use tokio::io::AsyncWriteExt;
+
+        const ROOT: &str = "s3://fixtures/tiny/";
+        const CATALOG: &str = "fact=s3://fixtures/tiny/fact/,dim=s3://fixtures/tiny/dim/";
+        let dir = tempfile::tempdir().unwrap();
+        fixtures::write_fact(&dir.path().join("tiny/fact"), 400, 1)
+            .await
+            .unwrap();
+        fixtures::write_dim(&dir.path().join("tiny/dim")).unwrap();
+        let tables: Arc<dyn ObjectStore> =
+            Arc::new(object_store::local::LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let pinned = vec![
+            ("fact", format!("{ROOT}fact/"), 0),
+            ("dim", format!("{ROOT}dim/"), 0),
+        ];
+        let oracle = oracle::Oracle::new(
+            tables.clone(),
+            &pinned,
+            dir.path(),
+            oracle::DEFAULT_MEMORY_BYTES,
+            oracle::DEFAULT_SPILL_BYTES,
+        )
+        .await
+        .unwrap();
+
+        for (name, status, rejection) in [
+            ("published", 200, None),
+            ("stopped", 503, None),
+            ("lost", 0, None),
+            ("lost-race", 0, None),
+            (
+                "limits",
+                0,
+                Some(("/within_limits", json!(false), "per-query limits")),
+            ),
+            (
+                "limits-race",
+                0,
+                Some(("/within_limits", json!(false), "per-query limits")),
+            ),
+            (
+                "overspend",
+                0,
+                Some(("/estimate/worst_case_usd", json!(2.01), "spend cap")),
+            ),
+            (
+                "version",
+                0,
+                Some((
+                    "/estimate/snapshot_versions",
+                    json!([1]),
+                    "requested Delta snapshot versions",
+                )),
+            ),
+            (
+                "fixture",
+                0,
+                Some((
+                    "/fixture_root",
+                    json!("s3://fixtures/10g/"),
+                    "coordinator did not confirm",
+                )),
+            ),
+        ] {
+            let mut estimate = json!({
+                "fixture_root": ROOT, "within_limits": true,
+                "estimate": {"usd": 0.25, "worst_case_usd": 1.25, "snapshot_versions": [0]}
+            });
+            if let Some((pointer, value, _)) = &rejection {
+                *estimate.pointer_mut(pointer).unwrap() = value.clone();
+            }
+            let submission_path = dir.path().join(format!("{name}.json.submission.json"));
+            let server_submission = submission_path.clone();
+            let occupied_path = dir.path().join(format!("{name}.json"));
+            let race = name.ends_with("-race");
+            let preflight_refused = rejection.is_some();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let cli = Cli::try_parse_from([
+                "bench",
+                "run",
+                "--target",
+                "cloudflare",
+                "--tiny-w1-smoke",
+                "--front-door",
+                &url,
+                "--catalog",
+                CATALOG,
+                "--fixture-prefix",
+                "tiny/",
+                "--pricing",
+                "unused",
+                "--dataset",
+                "unused",
+                "--fixture-sha256",
+                "unused",
+                "--output-s3-endpoint",
+                "unused",
+                "--spend-cap-usd",
+                "2",
+                "--json",
+                dir.path().join(format!("{name}.json")).to_str().unwrap(),
+                "--markdown",
+                dir.path().join(format!("{name}.md")).to_str().unwrap(),
+            ])
+            .unwrap();
+            let Command::Run(args) = cli.command else {
+                panic!("expected run command")
+            };
+            let mut args = *args;
+            assert_eq!(args.workloads, ["W1"]);
+            assert_eq!(args.concurrency, [1]);
+            assert_eq!(args.reps, 0);
+            assert_eq!(args.label, "CLOUDFLARE/TINY-W1-SMOKE");
+            args.reps = 1;
+            assert!(validate_run(&args).is_err());
+            args.reps = 0;
+            validate_run(&args).unwrap();
+            let authorized = OutputRootV3::parse(&args.output_root).unwrap();
+            let output = Arc::new(axon_object_commit::MemoryCommitStore::new(Arc::new(
+                SystemClock,
+            )));
+            let coordinator = RunContext {
+                table_store: tables.clone(),
+                output: output.clone(),
+                authorized: authorized.clone(),
+                executor: axon_dist_harness::Executor::InProcess,
+                leaf_endpoints: vec![],
+                max_concurrency: 1,
+                task_concurrency: 1,
+                native_max_buffered_bytes: 256 << 20,
+                scratch_root: None,
+            };
+            let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let server = async move {
+                loop {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let request = read_request(&mut socket).await;
+                    let (head, body) = request.split_once("\r\n\r\n").unwrap();
+                    assert!(head
+                        .lines()
+                        .any(|l| l == "x-axon-coordinator-secret: coordinator"));
+                    let request: QueryRequestV1 = serde_json::from_str(body).unwrap();
+                    assert_eq!(request.expected_fixture_root.as_deref(), Some(ROOT));
+                    assert_eq!(request.query.inputs()[0].snapshot_version, Some(0));
+                    assert!(axon_front_door::api::valid_execution_id(
+                        &request.execution_id
+                    ));
+                    let path = head.split_whitespace().nth(1).unwrap();
+                    seen.send((path.to_owned(), request.execution_id.clone()))
+                        .unwrap();
+                    let collision_endpoint = if preflight_refused {
+                        "/v1/estimates"
+                    } else {
+                        "/v1/queries"
+                    };
+                    if race && path == collision_endpoint {
+                        std::fs::write(&occupied_path, "competing receipt").unwrap();
+                    }
+                    if path == "/v1/queries" {
+                        let pending: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(&server_submission).unwrap())
+                                .unwrap();
+                        assert_eq!(pending["execution_id"], request.execution_id);
+                        assert_eq!(pending["state"], "may_have_submitted");
+                    }
+                    let (status, body) = match path {
+                        "/v1/estimates" => ("200 OK", estimate.clone()),
+                        "/v1/queries" if status == 0 => continue,
+                        "/v1/queries" if status == 503 => {
+                            ("503 Service Unavailable", json!({"error": "stopped"}))
+                        }
+                        "/v1/queries" => {
+                            let id = &request.execution_id;
+                            let root =
+                                axon_front_door::run::execution_root(&coordinator.authorized, id)
+                                    .unwrap();
+                            let (plan, _) = axon_front_door::plan::plan(
+                                &request.query,
+                                id,
+                                &Catalog::parse(CATALOG).unwrap(),
+                                &coordinator.table_store,
+                                &root.url(),
+                                &Default::default(),
+                                request.deadline_ms,
+                            )
+                            .await
+                            .unwrap();
+                            let (manifest, metrics) = axon_front_door::run::run(
+                                &coordinator,
+                                plan,
+                                Default::default(),
+                                SystemClock.now_ms() + request.deadline_ms,
+                                0,
+                            )
+                            .await
+                            .unwrap();
+                            (
+                                "200 OK",
+                                json!({
+                                    "execution_id": id, "state": "published", "manifest": manifest, "metrics": metrics,
+                                    "estimate": {"snapshot_versions": [0]},
+                                }),
+                            )
+                        }
+                        other => panic!("unexpected request {other}"),
+                    };
+                    let body = body.to_string();
+                    socket.write_all(format!(
+                        "HTTP/1.1 {status}\r\nx-axon-benchmark-worker-root: {ROOT}\r\nretry-after: 0\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    ).as_bytes()).await.unwrap();
+                }
+            };
+            let ctx = Ctx {
+                args,
+                client: client(true).unwrap(),
+                sources: vec![],
+                coordinator_secret: "coordinator".into(),
+                fixture_root: Some(ROOT.into()),
+                leaf_secret: "leaf".into(),
+                output,
+                authorized,
+                pricing: PricingV1::from_json(include_str!("../../front-door/config/pricing.json"))
+                    .unwrap(),
+                spent_usd: std::sync::Mutex::new(0.0),
+            };
+            let scratch = run_scratch().unwrap();
+            let nonce = run_nonce(&scratch).unwrap();
+            let result = tokio::select! {
+                _ = server => unreachable!("test front door keeps serving"),
+                result = run_scorecard(&ctx, &oracle, &pinned, json!({}), Default::default(), 0, nonce) => result,
+            };
+            let (ok, bytes) = if race {
+                let error = result.unwrap_err().to_string();
+                let (_, retained) = error.rsplit_once("; retained at ").unwrap();
+                assert_eq!(
+                    std::fs::read_to_string(&ctx.args.json).unwrap(),
+                    "competing receipt"
+                );
+                (false, std::fs::read(retained).unwrap())
+            } else {
+                (result.unwrap(), std::fs::read(&ctx.args.json).unwrap())
+            };
+            assert_eq!(ok, status == 200);
+            let (estimate, estimated_id) = requests.try_recv().unwrap();
+            assert_eq!(estimate, "/v1/estimates");
+            assert_eq!(estimated_id, execution_id("W1", 1, 0, 0, nonce));
+            let card: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(card["mode"], "tiny-w1-smoke");
+            assert_eq!(card["verdict"]["all_identical"], ok);
+            if !race {
+                let markdown = std::fs::read_to_string(&ctx.args.markdown).unwrap();
+                assert!(markdown.contains(if ok {
+                    "smoke — PASS"
+                } else {
+                    "smoke — FAIL"
+                }));
+                if preflight_refused {
+                    assert!(markdown.contains("Query attempts: 0"));
+                }
+            }
+            if let Some((_, _, reason)) = rejection {
+                assert!(requests.try_recv().is_err(), "{name}: a query was sent");
+                assert_eq!(card["runs"], json!([]));
+                assert_eq!(card["retained_for_reconciliation"], json!([]));
+                assert!(
+                    card["stopped"]["error"].as_str().unwrap().contains(reason),
+                    "{card}"
+                );
+                assert!(!submission_path.exists());
+                if !race {
+                    let error = run_scorecard(
+                        &ctx,
+                        &oracle,
+                        &pinned,
+                        json!({}),
+                        Default::default(),
+                        0,
+                        nonce,
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(error
+                        .to_string()
+                        .contains("receipt destination already exists"));
+                    assert_eq!(std::fs::read(&ctx.args.json).unwrap(), bytes);
+                }
+                continue;
+            }
+            let (query, id) = requests.try_recv().unwrap();
+            assert_eq!(query, "/v1/queries");
+            assert_eq!(estimated_id, id);
+            assert!(requests.try_recv().is_err(), "an extra request was sent");
+            assert_eq!(card["runs"].as_array().unwrap().len(), 1);
+            let run = &card["runs"][0];
+            assert_eq!(run["execution_id"], id);
+            assert_eq!(run["status"], status);
+            assert_eq!(run["cache_state"], "unverified");
+            assert_eq!(run["measured_usd"], 1.25);
+            assert_eq!(run["retained"], true);
+            if ok {
+                assert_eq!(run["actual_digest"], run["expected_digest"]);
+                assert!(run["publication_seal"].is_object());
+            } else {
+                assert!(run["error"].is_string());
+                assert_eq!(card["retained_for_reconciliation"], json!([id]));
+            }
+        }
     }
 
     #[tokio::test]
     async fn batch_preflight_fails_closed_and_a_failed_metrics_sample_keeps_the_answers() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         // A fake front door: one metrics sample fails and queries are busy.
         const ROOT: &str = "r2://fixtures/10g/";
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1327,31 +1852,7 @@ mod tests {
                 let Ok((mut socket, _)) = listener.accept().await else {
                     return;
                 };
-                let mut request = Vec::new();
-                let mut buf = [0u8; 8192];
-                // Read the head and any declared body.
-                loop {
-                    let n = socket.read(&mut buf).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&buf[..n]);
-                    let text = String::from_utf8_lossy(&request).to_string();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let length = text
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                            })
-                            .unwrap_or(0);
-                        if request.len() >= end + 4 + length {
-                            break;
-                        }
-                    }
-                }
-                let text = String::from_utf8_lossy(&request).to_string();
+                let text = read_request(&mut socket).await;
                 let mut worker_root_header = String::new();
                 let (status, body) = if text.starts_with("GET /v1/metrics") {
                     samples += 1;
@@ -1396,7 +1897,7 @@ mod tests {
         run_args.workloads = vec!["W1".into()];
         let ctx = Ctx {
             args: run_args,
-            client: client().unwrap(),
+            client: client(false).unwrap(),
             sources: vec![Source::parse(&format!("door=front-door={url}")).unwrap()],
             coordinator_secret: "coordinator".into(),
             fixture_root: None,
