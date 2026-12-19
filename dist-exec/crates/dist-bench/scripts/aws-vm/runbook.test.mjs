@@ -296,6 +296,16 @@ function handoff(calls) {
   assert.equal(split.status, 0, split.stderr);
   const argv = JSON.parse(split.stdout);
   assert.equal(argv.length, 8, `the handoff has exactly 8 argv entries, got ${argv.length}`);
+  // Exact raw equality: the command up to and including the heredoc marker must equal the canonical
+  // shell-quoted rendering of the parsed argv (the same shlex.quote join the runbook uses), with the
+  // marker attached directly to it. A command separator, a newline or any other extra text before the
+  // marker cannot match, and no general shell parser is involved.
+  const canonical = spawnSync("python3", ["-I", "-c", "import shlex, sys; print(' '.join(map(shlex.quote, sys.argv[1:])))", ...argv.slice(1)], {
+    encoding: "utf8",
+  });
+  assert.equal(canonical.status, 0, canonical.stderr);
+  const canonicalLine = `python3 ${canonical.stdout.replace(/\n$/, "")}`;
+  assert.equal(command.slice(0, at + marker.length), `${canonicalLine} ${marker}`, "the heredoc is attached to the exact canonical invocation");
   const source = command.slice(at + marker.length, -"\nAXON_R2_BOOTSTRAP_PY".length);
   return { argv, source, guest: argv[7] };
 }
