@@ -28,6 +28,7 @@ const { privateRefusal, prepareContainer, ENDPOINTS } = await import("../src/pri
 const { PRIVATE_READINESS } = await import("../src/private.js");
 hooks.deregister();
 const { COORDINATOR_HEADER, LEAF_HEADER } = await import("../src/lib.js");
+const { createReadinessGate } = await import("../src/readiness.js");
 
 const SECRET = "coordinator-secret";
 const LEAF_SECRET = "leaf-secret";
@@ -145,6 +146,52 @@ function call(role, { body = '{"t":1}', signal } = {}) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function warmCoordinatorGate(c) {
+  return createReadinessGate({
+    container: c, port: 8090, path: SLOW.path, settings: SLOW,
+    prepare: () => assert.fail("alarm must not prepare a container"),
+    startContainer: () => assert.fail("alarm must not start a container"),
+    idleTimeoutMs: 60000,
+    startRecord: { storage: c.storage, fingerprint: "private-v1" },
+  });
+}
+
+test("an idle alarm awaits adoption of a running coordinator and leaves a stopped one alone", async () => {
+  const health = deferred();
+  const probing = deferred();
+  const c = fakeContainer({ probe: () => { probing.resolve(); return health.promise; } });
+  const gate = warmCoordinatorGate(c);
+  assert.equal(await gate.alarm(), "settled");
+  assert.deepEqual(c.log, []);
+
+  c.running = true;
+  let settled = false;
+  const alarm = gate.alarm().then((result) => { settled = true; return result; });
+  await Promise.race([probing.promise, alarm]);
+  assert.equal(settled, false, "the initiating alarm waits for the adoption probe");
+  assert.equal(await gate.alarm(), "busy", "only an overlapping alarm reports busy");
+  health.resolve(new Response("ok"));
+  assert.equal(await alarm, "settled");
+  assert.deepEqual(c.log, [["inactivity"], ["probe", 1]]);
+  assert.equal(c.running, true);
+  c.running = false;
+  assert.equal(await gate.alarm(), "settled");
+  assert.deepEqual(c.log, [["inactivity"], ["probe", 1]]);
+});
+
+test("idle adoption does not probe a coordinator that stops while inactivity setup is pending", async () => {
+  const inactivity = deferred();
+  const configuring = deferred();
+  const c = fakeContainer({ inactivity: () => { configuring.resolve(); return inactivity.promise; } });
+  c.running = true;
+  const alarm = warmCoordinatorGate(c).alarm();
+  await Promise.race([configuring.promise, alarm]);
+  c.running = false;
+  inactivity.resolve();
+  assert.equal(await alarm, "settled");
+  assert.deepEqual(c.log, [["inactivity"]]);
+});
 
 // ---- Admission and timeout: both roles.
 

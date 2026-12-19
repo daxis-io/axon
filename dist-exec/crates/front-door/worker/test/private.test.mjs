@@ -24,8 +24,8 @@ function recorder(respond = () => new Response("ok")) {
   const calls = [];
   return {
     calls,
-    fetch: async (request) => {
-      calls.push({ url: request.url, method: request.method, headers: request.headers, body: await request.text() });
+    fetch: async (request, init) => {
+      calls.push({ url: request.url, method: request.method, headers: request.headers, body: await request.text(), redirect: init?.redirect ?? request.redirect });
       return respond(request);
     },
   };
@@ -73,6 +73,7 @@ test("the leaf adapter forwards only JSON and the caller credential for scans an
   assert.deepEqual(e.LEAF.calls.map((c) => c.method + " " + new URL(c.url).pathname), ["POST /v3/tasks", "POST /scan", "POST /v3/count"]);
   assert.equal(new URL(e.LEAF.calls[2].url).search, "?x=1");
   assert.equal(e.LEAF.calls[2].headers.get("x-extra"), "1");
+  assert.equal(e.LEAF.calls[2].redirect, "manual");
 });
 
 test("the adapters refuse any other host, scheme, port, method or path without a call", async () => {
@@ -117,6 +118,7 @@ test("native GET /healthz stays at the Worker after the secret and the private g
   assert.equal((await new NativeOutbound({}, e).fetch(health({ [LEAF_HEADER]: "wrong" }))).status, 401);
   for (const overrides of [{ PRIVATE_M3: undefined }, { LEAF: undefined }, { ALLOW_HOSTED: undefined }]) {
     const closed = privateEnv(overrides);
+    assert.equal((await new NativeOutbound({}, closed).fetch(health({}))).status, 401);
     assert.equal((await new NativeOutbound({}, closed).fetch(health())).status, 503);
     assert.equal(closed.nativeCalls.length, 0);
   }
@@ -399,11 +401,13 @@ test("the private coordinator refuses an upstream redirect without exposing the 
   const c = container();
   const e = privateEnv();
   let forwards = 0;
+  let cancelled = false;
   c.getTcpPort = () => ({ fetch: async (url, init) => {
     assert.equal(init.redirect, "manual");
     if (new URL(url).pathname === "/healthz") return new Response("ok");
     forwards++;
-    return Response.redirect("https://example.invalid", 307);
+    const body = new ReadableStream({ cancel: () => { cancelled = true; } });
+    return new Response(body, { status: 307, headers: { location: "https://example.invalid" } });
   } });
   const coordinator = new CoordinatorContainer({ container: c, exports: { LeafOutbound: "l", NativeOutbound: "n" }, storage: coordinatorStorage() }, e);
   const response = await coordinator.fetch(new Request("https://coordinator/v1/estimates", { method: "POST", headers: { "x-axon-coordinator-secret": e.COORDINATOR_SECRET }, body: "{}" }));
@@ -411,6 +415,9 @@ test("the private coordinator refuses an upstream redirect without exposing the 
   assert.equal(response.headers.get("location"), null);
   assert.deepEqual(await response.json(), { error: "container_redirect" });
   assert.equal(forwards, 1);
+  assert.equal(cancelled, true);
+  await coordinator.alarm();
+  assert.equal(c.running, false, "a rejected redirect does not hold the coordinator lease");
 });
 
 test("the private door entrypoint rejects direct /native requests before any Durable Object lookup", async () => {

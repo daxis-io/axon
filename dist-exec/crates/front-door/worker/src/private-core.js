@@ -70,13 +70,16 @@ async function relayTask(request, url, send) {
   if (mediaType !== "application/json") return refuse(415, "unsupported_media_type");
   const body = await readLimited(request, MAX_TASK_BYTES);
   if (body === null) return refuse(413, "body_too_large");
-  const response = await send(new Request(url, {
+  return rejectTaskRedirect(await send(new Request(url, {
     method: "POST",
     headers: { "content-type": "application/json", [LEAF_HEADER]: request.headers.get(LEAF_HEADER) },
     body,
     signal: request.signal,
     redirect: "manual",
-  }));
+  })));
+}
+
+function rejectTaskRedirect(response) {
   if (response.status < 300 || response.status >= 400) return response;
   response.body?.cancel().catch(() => {});
   return refuse(502, "task_redirect");
@@ -89,7 +92,10 @@ export async function relayLeaf(request, env) {
   const gate = privateRefusal(env);
   if (gate) return gate;
   const url = new URL(request.url);
-  if (url.pathname === "/v3/count") return env.LEAF.fetch(new Request(`https://leaf.internal${url.pathname}${url.search}`, request));
+  if (url.pathname === "/v3/count") {
+    const forwarded = new Request(`https://leaf.internal${url.pathname}${url.search}`, request);
+    return rejectTaskRedirect(await env.LEAF.fetch(forwarded, { redirect: "manual" }));
+  }
   if (!authorized(request, env.LEAF_SHARED_SECRET, LEAF_HEADER)) return refuse(401, "unauthorized");
   const destination = new URL(`https://leaf.internal${url.pathname}${url.search}${url.hash}`);
   return relayTask(request, destination, (forwarded) => env.LEAF.fetch(forwarded));

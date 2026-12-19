@@ -22,13 +22,14 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
   |---|---|
   | leaf | `POST /scan`, `POST /v3/tasks`, `POST /v3/count` |
   | native | `POST /scan`, `POST /v3/tasks` |
-  | native liveness | `GET /healthz` on `axon-native.internal` returns `ok` from the adapter after the leaf secret and private gate. It does not reach the executor. |
+  | native liveness | `GET /healthz` on `axon-native.internal` checks the leaf secret first, then the private gate, and returns `ok` at the adapter. |
   `POST /scan` and `POST /v3/tasks` accept JSON with optional media type parameters and a 16 MiB body
   limit. They accept no query string and forward only `content-type` and the caller's `x-leaf-shared-secret`.
   The adapters check the credential before reading the body, and the executor routes check it again.
-  Responses pass through with their status, headers and body. A 3xx task response returns 502
-  `task_redirect`. A 3xx coordinator port response returns 502 `container_redirect`. Both fetches use
-  manual redirect handling.
+  The private COUNT hop passes the query, caller headers and body through to its LEAF binding,
+  which handles COUNT authentication. The private task and COUNT hops use manual redirect handling
+  and return 502 `task_redirect` on a 3xx. Other responses pass through with their status, headers
+  and body. A 3xx coordinator port response returns 502 `container_redirect`.
   Containers still have `enableInternet: true` for R2 (S3 API); only these two hostnames are intercepted.
 - The private door has no client-facing `/native` or `/native/healthz`: both answer 404 before any secret check or
   Durable Object lookup. Only `NativeOutbound` reaches the `/native` route. The default entry's `/native` is unchanged.
@@ -62,10 +63,11 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
   application request is never aborted, replayed or reconciled here, its response or error is surfaced as before,
   and the caller's abort does not invalidate readiness or retire the container. The shared probe is never aborted
   by one caller's cancellation.
-- The idle alarm defers while any caller is admitted or a setup runs. Overlapping cold callers and callers after a
-  restart share one start. The private door's own `/healthz` is the Worker liveness response. The readiness
-  probes use the actual coordinator and native Container ports directly. Both Rust servers answer
-  `GET /healthz` without executor credentials.
+- The idle alarm defers while any caller is admitted or a setup runs. Once the container has stopped
+  and there is no pending destroy, an idle alarm settles without a probe or start. An alarm that
+  initiates adoption of a running coordinator awaits the setup result. The private door's own
+  `/healthz` returns Worker liveness before authorization. Readiness probes use the actual Container
+  ports, where both Rust servers answer `GET /healthz` without executor credentials.
 - The private coordinator arms a durable cleanup alarm and flushes a `pending` record before starting. It commits its non-secret
   routing fingerprint after inactivity setup and the health probe. After Durable Object replacement, the
   running coordinator is re-probed and serves new work only with a matching committed record and the required
@@ -81,24 +83,50 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
 
 ## Rust task wire contract
 
-The [coordinator deployment code](../src/deploy.rs) builds a regular `LeafClient` for the leaf and
-another for native, supplying the same leaf secret. The private Worker supplies two bare HTTP
-origins. [LeafClient](../../leaf-client/src/lib.rs) rejects endpoint queries, fragments and
-credentials, then appends `/scan` for v1/v2 or `/v3/tasks` for v3. Both request builders use
-`reqwest::RequestBuilder::json` and set `x-leaf-shared-secret`. Only the separate COUNT client
-adds signed COUNT headers.
+The [coordinator deployment code][deploy] gives the regular leaf and native pools the same leaf
+secret. With the private Worker's fixed bare origins, [LeafClient endpoint construction][endpoints]
+rejects URL credentials, queries and fragments and builds `POST /scan` for v1/v2 or
+`POST /v3/tasks` for v3. The [scan sender][scan-sender] and the ordinary branch of the
+[v3 sender][v3-sender] serialize the request with `reqwest::RequestBuilder::json` and set
+`x-leaf-shared-secret`. [The COUNT constructor][count-constructor] selects `/v3/count` and the
+v3 sender's signed header branch. All share the [HTTP client's `Policy::none()`][redirect-policy].
+The separate [COUNT loopback HTTP forwarder][count-loopback] also sets `Policy::none()`.
 
-The [scan Worker](../../scan-leaf-worker/src/lib.rs) and [native executor](../../native-executor/src/lib.rs)
-match those POST paths, authenticate, and decode a bounded UTF-8 JSON body. Neither task handler
-requires another caller header. The scan Worker has a 1 MiB body cap. Native defaults to 1 MiB and
-the private Worker launch uses that default. The relay's 16 MiB cap is an outer ceiling. Each
-destination still enforces its own declared-length and streamed-body limits.
+The [scan Worker route and auth][leaf-route], [native scan][native-scan], and
+[native v3 handler][native-v3] admit these POSTs and decode bounded UTF-8 JSON after authorization.
+The scan Worker enforces its [1 MiB cap][leaf-cap] on [declared and streamed bytes][leaf-body].
+Native's [default cap][native-cap] is also 1 MiB and the private Worker uses that default. The
+16 MiB relay ceiling applies to ordinary scans and tasks.
 
-Local coverage exercises the real Rust client's `/scan` and `/v3/tasks` requests against the native
-HTTP server, the scan Worker's body limit helpers, and both named adapters in pinned workerd.
-The Worker tests assert header filtering, refusal of query strings and redirects, authorization
-before buffering, and the 16 MiB boundary. Live Cloudflare interception, timeout and alarm
-recovery require provider qualification.
+- [`fixture_matches_direct_execution_and_protocol_errors`][scan-test] executes a v1 fixture
+  through the actual Rust client and native HTTP server. [`exports_answer_with_the_receipt_reference_only`][v3-test]
+  exercises v3 against the same server and validates the receipt and metrics.
+- [`pure::review_tests::request_limits_and_config_are_checked`][leaf-test] exercises scan Worker
+  limit helpers. [`oversized_declared_body_is_rejected_without_waiting_for_body`][declared-test]
+  and [`chunked_body_over_limit_returns_413`][streamed-test] cover the native HTTP body limits.
+- Sender shape comes from the pinned Rust builders. The private Worker tests exercise request
+  filtering and response handling, including the COUNT round trip through a named binding in
+  pinned workerd. Live Cloudflare interception, timeout and alarm recovery require provider
+  qualification.
+
+[deploy]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/front-door/src/deploy.rs#L481-L511
+[endpoints]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/leaf-client/src/lib.rs#L150-L177
+[scan-sender]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/leaf-client/src/lib.rs#L572-L585
+[v3-sender]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/leaf-client/src/lib.rs#L512-L542
+[count-constructor]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/leaf-client/src/lib.rs#L99-L128
+[redirect-policy]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/leaf-client/src/lib.rs#L179-L186
+[count-loopback]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/count-loopback/src/main.rs#L53-L58
+[leaf-route]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/scan-leaf-worker/src/lib.rs#L233-L264
+[leaf-cap]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/scan-leaf-worker/src/lib.rs#L32
+[leaf-body]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/scan-leaf-worker/src/lib.rs#L351-L378
+[native-cap]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/native-executor/src/lib.rs#L125
+[native-scan]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/native-executor/src/lib.rs#L513-L583
+[native-v3]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/native-executor/src/lib.rs#L637-L705
+[scan-test]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/native-executor/tests/protocol.rs#L79-L97
+[v3-test]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/native-executor/tests/v3.rs#L122-L153
+[leaf-test]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/scan-leaf-worker/src/pure.rs#L399-L410
+[declared-test]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/native-executor/tests/protocol.rs#L214
+[streamed-test]: https://github.com/daxis-io/axon/blob/9fa32fbf28abbaea95becc775453d578b508c29b/dist-exec/crates/native-executor/tests/protocol.rs#L614
 
 ## Operator access
 

@@ -81,7 +81,7 @@ test("pinned workerd routes a bound status check to the named entrypoint", async
   }
 });
 
-test("pinned workerd routes intercepted task requests through the fixed leaf and native adapters", async () => {
+test("pinned workerd routes intercepted tasks and COUNT through the fixed adapters", async () => {
   const { outputFiles } = await build({
     absWorkingDir: worker, entryPoints: ["src/index.private.js"], bundle: true,
     format: "esm", write: false, external: ["cloudflare:workers"],
@@ -102,7 +102,17 @@ test("pinned workerd routes intercepted task requests through the fixed leaf and
     workers: [
       {
         ...common, name: "leaf",
-        script: `export default { ${echo} }`,
+        script: `const echo = { ${echo} };
+          export default { async fetch(req) {
+            const url = new URL(req.url);
+            if (url.pathname !== "/v3/count") return echo.fetch(req);
+            if (url.searchParams.has("redirect")) return Response.redirect("http://127.0.0.1:1/redirect-target", 307);
+            return new Response(await req.arrayBuffer(), { headers: {
+              "x-count-signature": req.headers.get("x-axon-count-signature-v1"),
+              "x-count-query": url.search,
+              "x-axon-export-metrics": "count-metrics",
+            } });
+          } }`,
       },
       {
         ...common, name: "door", script: `${outputFiles[0].text}\nexport class TaskProbe { ${echo} }`, r2Buckets: ["CONTROL"],
@@ -138,6 +148,21 @@ test("pinned workerd routes intercepted task requests through the fixed leaf and
       });
       assert.deepEqual(await response.json(), { method: "POST", path: "/v3/tasks", secret: "leaf-secret", extra: null, body: "{}" });
     }
+    const count = (query) => container.fetch(`http://axon-leaf.internal/v3/count?${query}`, {
+      method: "POST", redirect: "follow",
+      headers: { "content-type": "application/json", "x-axon-count-signature-v1": "test-signature" },
+      body: '{"t":"é"}\n',
+    });
+    const success = await count("run=1");
+    assert.equal(success.status, 200);
+    assert.equal(success.headers.get("x-count-signature"), "test-signature");
+    assert.equal(success.headers.get("x-count-query"), "?run=1");
+    assert.equal(success.headers.get("x-axon-export-metrics"), "count-metrics");
+    assert.equal(await success.text(), '{"t":"é"}\n');
+    const redirect = await count("redirect=1");
+    assert.equal(redirect.status, 502);
+    assert.equal(redirect.headers.get("location"), null);
+    assert.deepEqual(await redirect.json(), { error: "task_redirect" });
     assert.equal((await container.fetch("http://example.com/v3/tasks", { method: "POST", body: "x" })).status, 403);
     // Without PRIVATE_M3 and a LEAF binding the adapter fails closed.
     const closed = await mf.getWorker("closed-container");

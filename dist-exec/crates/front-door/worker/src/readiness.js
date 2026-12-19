@@ -100,8 +100,9 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
     const timer = setTimeout(() => controller.abort(), ms);
     const aborted = new Promise((resolve) => controller.signal.addEventListener("abort", () => resolve(false), { once: true }));
     const answered = Promise.resolve()
-      .then(() => container.getTcpPort(port).fetch(`http://container${path}`, { method: "GET", signal: controller.signal, redirect: "manual" }))
-      .then(async (response) => {
+      .then(async () => {
+        if (!container.running) return false;
+        const response = await container.getTcpPort(port).fetch(`http://container${path}`, { method: "GET", signal: controller.signal, redirect: "manual" });
         const ok = response.ok;
         await response.text().catch(() => {});
         return ok;
@@ -114,7 +115,7 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
   }
 
   async function probeReady(g) {
-    while (!g.aborted) {
+    while (!g.aborted && container.running) {
       const remaining = g.deadline - Date.now();
       if (remaining <= 0) return false;
       const ok = await attempt(g, Math.min(settings.attemptMs, remaining));
@@ -322,8 +323,8 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
     // The idle alarm: "busy" while any caller is admitted or a setup runs (the caller reschedules).
     async alarm() {
       if (admitted > 0 || phase === "setup") return "busy";
-      if (phase === "idle" && !container.running) return "settled";
-      if (phase === "ready" && !container.running) {
+      // A pending destroy still fences any later start, even after running clears.
+      if (!container.running && !teardown) {
         phase = "idle";
         gen = null;
         return "settled";
