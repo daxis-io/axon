@@ -24,8 +24,8 @@ function recorder(respond = () => new Response("ok")) {
   const calls = [];
   return {
     calls,
-    fetch: async (request) => {
-      calls.push({ url: request.url, method: request.method, headers: request.headers, body: await request.text() });
+    fetch: async (request, init) => {
+      calls.push({ url: request.url, method: request.method, headers: request.headers, body: await request.text(), redirect: init?.redirect ?? request.redirect });
       return respond(request);
     },
   };
@@ -57,20 +57,23 @@ function privateEnv(overrides = {}) {
 const task = (host, path, init = {}) =>
   new Request(`http://${host}${path}`, { method: "POST", headers: { [LEAF_HEADER]: LEAF_SECRET, "content-type": "application/json", "x-extra": "1" }, body: '{"t":1}', ...init });
 
-test("the leaf adapter forwards the normal method, path, query, headers and body to the LEAF binding only", async () => {
+test("the leaf adapter forwards only JSON and the caller credential for scans and tasks", async () => {
   const e = privateEnv();
-  const response = await new LeafOutbound({}, e).fetch(task("axon-leaf.internal", "/v3/tasks?x=1"));
+  const response = await new LeafOutbound({}, e).fetch(task("axon-leaf.internal", "/v3/tasks"));
   assert.equal(response.status, 200);
   const [call] = e.LEAF.calls;
   assert.equal(call.method, "POST");
-  assert.equal(new URL(call.url).pathname + new URL(call.url).search, "/v3/tasks?x=1");
+  assert.equal(new URL(call.url).pathname + new URL(call.url).search, "/v3/tasks");
   assert.equal(call.body, '{"t":1}');
   assert.equal(call.headers.get(LEAF_HEADER), LEAF_SECRET, "the caller's own credential, passed through");
-  assert.equal(call.headers.get("x-extra"), "1");
-  for (const path of ["/scan", "/v3/count"]) {
+  assert.equal(call.headers.get("x-extra"), null);
+  for (const path of ["/scan", "/v3/count?x=1"]) {
     assert.equal((await new LeafOutbound({}, e).fetch(task("axon-leaf.internal", path))).status, 200);
   }
   assert.deepEqual(e.LEAF.calls.map((c) => c.method + " " + new URL(c.url).pathname), ["POST /v3/tasks", "POST /scan", "POST /v3/count"]);
+  assert.equal(new URL(e.LEAF.calls[2].url).search, "?x=1");
+  assert.equal(e.LEAF.calls[2].headers.get("x-extra"), "1");
+  assert.equal(e.LEAF.calls[2].redirect, "manual");
 });
 
 test("the adapters refuse any other host, scheme, port, method or path without a call", async () => {
@@ -115,6 +118,7 @@ test("native GET /healthz stays at the Worker after the secret and the private g
   assert.equal((await new NativeOutbound({}, e).fetch(health({ [LEAF_HEADER]: "wrong" }))).status, 401);
   for (const overrides of [{ PRIVATE_M3: undefined }, { LEAF: undefined }, { ALLOW_HOSTED: undefined }]) {
     const closed = privateEnv(overrides);
+    assert.equal((await new NativeOutbound({}, closed).fetch(health({}))).status, 401);
     assert.equal((await new NativeOutbound({}, closed).fetch(health())).status, 503);
     assert.equal(closed.nativeCalls.length, 0);
   }
@@ -130,9 +134,52 @@ test("the native adapter reaches the NativeExecutor through the leaf secret and 
   assert.equal(call.method, "POST");
   assert.equal(call.body, '{"t":1}');
   assert.equal(call.headers.get(LEAF_HEADER), LEAF_SECRET);
+  assert.equal(call.headers.get("x-extra"), null);
   const unauthenticated = task("axon-native.internal", "/v3/tasks", { headers: {} });
   assert.equal((await new NativeOutbound({}, e).fetch(unauthenticated)).status, 401);
   assert.equal(e.nativeCalls.length, 1);
+});
+
+test("both task adapters enforce JSON, stream limits and manual redirects", async () => {
+  for (const [Adapter, host] of [[LeafOutbound, "axon-leaf.internal"], [NativeOutbound, "axon-native.internal"]]) {
+    const destination = recorder((request) => {
+      assert.equal(request.redirect, "manual");
+      return new Response("stopped", { status: 423, headers: { "retry-after": "5", "x-task-metrics": "kept" } });
+    });
+    const e = privateEnv({ LEAF: destination });
+    e.NATIVE_EXECUTOR.get = () => destination;
+    const adapter = new Adapter({}, e);
+    const headers = { [LEAF_HEADER]: LEAF_SECRET, "content-type": "application/json" };
+    assert.equal((await adapter.fetch(task(host, "/scan?x=1"))).status, 404);
+    assert.equal((await adapter.fetch(task(host, "/scan", { headers: { ...headers, "content-type": "application/jsonx" } }))).status, 415);
+    assert.equal((await adapter.fetch(task(host, "/scan", { headers: { "content-type": "application/json" } }))).status, 401);
+    const unread = new ReadableStream({ pull: () => assert.fail("unauthorized body was read") }, { highWaterMark: 0 });
+    assert.equal((await adapter.fetch(task(host, "/scan", { headers: { ...headers, [LEAF_HEADER]: "wrong" }, body: unread, duplex: "half" }))).status, 401);
+    const tooLarge = new ReadableStream({ start: (stream) => stream.enqueue(new Uint8Array(16 * 1024 * 1024 + 1)) });
+    assert.equal((await adapter.fetch(task(host, "/scan", { headers, body: tooLarge, duplex: "half" }))).status, 413);
+    assert.equal(destination.calls.length, 0);
+    const stopped = await adapter.fetch(task(host, "/scan"));
+    assert.equal(stopped.status, 423);
+    assert.equal(stopped.headers.get("retry-after"), "5");
+    assert.equal(stopped.headers.get("x-task-metrics"), "kept");
+    assert.equal(await stopped.text(), "stopped");
+    const redirect = { fetch: async () => Response.redirect("https://example.invalid") };
+    e.LEAF = redirect;
+    e.NATIVE_EXECUTOR.get = () => redirect;
+    assert.deepEqual(await (await adapter.fetch(task(host, "/scan"))).json(), { error: "task_redirect" });
+  }
+});
+
+test("the task relay accepts exactly 16 MiB of JSON and rejects a declared excess", async () => {
+  const limit = 16 * 1024 * 1024;
+  const e = privateEnv({ LEAF: { fetch: async (request) => {
+    assert.equal((await request.arrayBuffer()).byteLength, limit);
+    return new Response(null, { status: 204 });
+  } } });
+  const leaf = new LeafOutbound({}, e);
+  const headers = { [LEAF_HEADER]: LEAF_SECRET, "content-type": "application/json; charset=utf-8" };
+  assert.equal((await leaf.fetch(task("axon-leaf.internal", "/v3/tasks", { headers, body: JSON.stringify("a".repeat(limit - 2)) }))).status, 204);
+  assert.equal((await leaf.fetch(task("axon-leaf.internal", "/v3/tasks", { headers: { ...headers, "content-length": String(limit + 1) } }))).status, 413);
 });
 
 test("everything fails closed without the opt-in, the LEAF binding or the hosted authorization", async () => {
@@ -162,8 +209,19 @@ function container() {
     get running() { return running; },
     interceptOutboundHttp: async (host, target) => calls.push(["intercept", host, target]),
     start: (options) => { calls.push(["start", options]); running = true; },
+    destroy: async () => { running = false; },
     setInactivityTimeout: async () => {},
     getTcpPort: () => ({ fetch: async () => new Response("ok") }),
+  };
+}
+
+function coordinatorStorage() {
+  return {
+    record: undefined,
+    async get() { return this.record; },
+    async put(key, value) { assert.equal(key, "start_state"); this.record = value; },
+    async sync() {},
+    async setAlarm(at) { this.alarmAt = at; },
   };
 }
 
@@ -171,7 +229,7 @@ test("the coordinator registers exactly its two fixed intercepts before start an
   const c = container();
   const exportsStub = { LeafOutbound: "leaf-stub", NativeOutbound: "native-stub" };
   const e = privateEnv({ LEAF_ENDPOINTS: "https://evil.example", NATIVE_ENDPOINTS: "https://evil.example/native" });
-  const ctx = { container: c, exports: exportsStub, storage: { setAlarm: async () => {} } };
+  const ctx = { container: c, exports: exportsStub, storage: coordinatorStorage() };
   const request = new Request("https://coordinator/v1/queries", { method: "POST", headers: { "x-axon-coordinator-secret": e.COORDINATOR_SECRET }, body: "{}" });
   assert.equal((await new CoordinatorContainer(ctx, e).fetch(request)).status, 200);
   assert.deepEqual(c.calls.map((x) => x[0]), ["intercept", "intercept", "start"]);
@@ -186,6 +244,7 @@ test("a coordinator start fails closed without the intercept API, an entrypoint 
     [{ exports: {} }, {}],
     [{ exports: { LeafOutbound: 1, NativeOutbound: 1 }, noIntercept: true }, {}],
     [{ exports: { LeafOutbound: 1, NativeOutbound: 1 } }, { LEAF: undefined }],
+    [{ exports: { LeafOutbound: 1, NativeOutbound: 1 } }, { NATIVE_EXECUTOR: undefined }],
     [{ exports: { LeafOutbound: 1, NativeOutbound: 1 } }, { PRIVATE_M3: undefined }],
   ]) {
     const c = container();
@@ -207,7 +266,7 @@ test("a failed second intercept never starts a container and a retry registers b
     return original(host, target);
   };
   const e = privateEnv();
-  const ctx = { container: c, exports: { LeafOutbound: "l", NativeOutbound: "n" }, storage: { setAlarm: async () => {} } };
+  const ctx = { container: c, exports: { LeafOutbound: "l", NativeOutbound: "n" }, storage: coordinatorStorage() };
   const request = () => new Request("https://coordinator/v1/queries", { method: "POST", headers: { "x-axon-coordinator-secret": e.COORDINATOR_SECRET }, body: "{}" });
   const coordinator = new CoordinatorContainer(ctx, e);
   const failed = await coordinator.fetch(request());
@@ -223,7 +282,7 @@ test("overlapping cold coordinator requests register intercepts and start exactl
   const original = c.interceptOutboundHttp;
   c.interceptOutboundHttp = async (host, target) => { await new Promise((r) => setTimeout(r, 5)); return original(host, target); };
   const e = privateEnv();
-  const ctx = { container: c, exports: { LeafOutbound: "l", NativeOutbound: "n" }, storage: { setAlarm: async () => {} } };
+  const ctx = { container: c, exports: { LeafOutbound: "l", NativeOutbound: "n" }, storage: coordinatorStorage() };
   const request = () => new Request("https://coordinator/v1/queries", { method: "POST", headers: { "x-axon-coordinator-secret": e.COORDINATOR_SECRET }, body: "{}" });
   const coordinator = new CoordinatorContainer(ctx, e);
   const results = await Promise.all([1, 2, 3].map(() => coordinator.fetch(request())));
@@ -234,6 +293,131 @@ test("overlapping cold coordinator requests register intercepts and start exactl
   const bare = new CoordinatorContainer({ container: container(), exports: {}, storage: { setAlarm: async () => {} } }, refusing);
   const refused = await Promise.all([1, 2].map(() => bare.fetch(new Request("https://coordinator/v1/queries", { method: "POST", headers: { "x-axon-coordinator-secret": refusing.COORDINATOR_SECRET }, body: "{}" }))));
   assert.deepEqual(await Promise.all(refused.map((r) => r.json())), [{ error: "private_binding_missing" }, { error: "private_binding_missing" }]);
+});
+
+test("the pending start record must flush before start and a committed warm coordinator is reusable", async () => {
+  const c = container();
+  const storage = coordinatorStorage();
+  const ctx = { container: c, exports: { LeafOutbound: "l", NativeOutbound: "n" }, storage };
+  const e = privateEnv();
+  const query = () => new Request("https://coordinator/v1/queries", { method: "POST", headers: { "x-axon-coordinator-secret": e.COORDINATOR_SECRET }, body: "{}" });
+  const coordinator = new CoordinatorContainer(ctx, e);
+  storage.sync = undefined;
+  const failed = await coordinator.fetch(query());
+  assert.equal(failed.status, 503);
+  assert.deepEqual(await failed.json(), { error: "start_record_unavailable" });
+  assert.equal(c.running, false);
+
+  let release;
+  let flushing;
+  const flushed = new Promise((resolve) => { release = resolve; });
+  const entered = new Promise((resolve) => { flushing = resolve; });
+  storage.sync = async () => {
+    if (storage.record.state === "pending") {
+      flushing();
+      await flushed;
+    }
+  };
+  const retry = coordinator.fetch(query());
+  await entered;
+  assert.equal(c.running, false);
+  assert.ok(storage.alarmAt > Date.now(), "cleanup alarm is armed before start");
+  release();
+  assert.equal((await retry).status, 200);
+  assert.equal(storage.record.state, "committed");
+  const timeouts = [];
+  c.setInactivityTimeout = async (ms) => { timeouts.push(ms); };
+  const replacement = new CoordinatorContainer(ctx, e);
+  const [, warm] = await Promise.all([replacement.alarm(), replacement.fetch(query())]);
+  assert.equal(warm.status, 200);
+  assert.equal(await warm.text(), "ok");
+  await replacement.alarm();
+  assert.deepEqual(timeouts, [60000]);
+  assert.equal(c.running, true);
+  assert.equal(c.calls.filter(([kind]) => kind === "start").length, 1);
+  assert.equal(c.calls.filter(([kind]) => kind === "intercept").length, 4);
+});
+
+test("a partial start cannot leave an earlier commit authorizing the live coordinator", async () => {
+  const c = container();
+  const storage = coordinatorStorage();
+  const ctx = { container: c, exports: { LeafOutbound: "l", NativeOutbound: "n" }, storage };
+  const e = privateEnv();
+  const query = () => new Request("https://coordinator/v1/queries", { method: "POST", headers: { "x-axon-coordinator-secret": e.COORDINATOR_SECRET }, body: "{}" });
+  assert.equal((await new CoordinatorContainer(ctx, e).fetch(query())).status, 200);
+  assert.equal(storage.record.state, "committed");
+  await c.destroy();
+  c.setInactivityTimeout = async () => { throw new Error("timeout setup failed"); };
+  const destroy = c.destroy;
+  let destroys = 0;
+  c.destroy = async () => {
+    if (++destroys < 3) throw new Error("provider has not stopped the container");
+    await destroy();
+  };
+  assert.equal((await new CoordinatorContainer(ctx, e).fetch(query())).status, 503);
+  assert.equal(c.running, true);
+  assert.deepEqual(storage.record, { state: "pending" });
+  const replacement = new CoordinatorContainer(ctx, e);
+  assert.deepEqual(await (await replacement.fetch(query())).json(), { error: "container_config_stale" });
+  const status = new Request("https://coordinator/v1/queries/job", { headers: { "x-axon-coordinator-secret": e.COORDINATOR_SECRET } });
+  const warm = await replacement.fetch(status);
+  assert.equal(warm.status, 200);
+  assert.equal(await warm.text(), "ok");
+  await assert.rejects(replacement.alarm(), /private coordinator cleanup did not complete/);
+  assert.equal(c.running, true);
+  await replacement.alarm();
+  assert.equal(c.running, false);
+  assert.equal(destroys, 3);
+});
+
+test("a warm coordinator with a stale start record preserves status and cancel without stopping", async () => {
+  for (const record of [undefined, { state: "pending" }, { state: "committed", fingerprint: "old" }]) {
+    const c = container();
+    c.start({});
+    const timeouts = [];
+    c.setInactivityTimeout = async (ms) => { timeouts.push(ms); };
+    c.destroy = () => assert.fail("the replacement DO cannot prove quiescence");
+    const storage = coordinatorStorage();
+    storage.record = record;
+    const e = privateEnv();
+    const ctx = { container: c, exports: { LeafOutbound: "l", NativeOutbound: "n" }, storage };
+    const coordinator = new CoordinatorContainer(ctx, e);
+    const request = (path, method) => new Request(`https://coordinator/v1/queries${path}`, { method, headers: { "x-axon-coordinator-secret": e.COORDINATOR_SECRET }, body: method === "POST" ? "{}" : undefined });
+    const refused = await coordinator.fetch(request("", "POST"));
+    assert.equal(refused.status, 503);
+    assert.deepEqual(await refused.json(), { error: "container_config_stale" });
+    ctx.exports = {};
+    assert.equal(await (await coordinator.fetch(request("/job", "GET"))).text(), "ok");
+    assert.equal(await (await coordinator.fetch(request("/job/cancel", "POST"))).text(), "ok");
+    assert.deepEqual(await (await coordinator.fetch(request("", "POST"))).json(), { error: "private_intercept_unavailable" });
+    await coordinator.alarm();
+    assert.deepEqual(timeouts, [60000]);
+    assert.equal(storage.record, record);
+    assert.deepEqual(c.calls.map(([kind]) => kind), ["start"]);
+  }
+});
+
+test("the private coordinator refuses an upstream redirect without exposing the location", async () => {
+  const c = container();
+  const e = privateEnv();
+  let forwards = 0;
+  let cancelled = false;
+  c.getTcpPort = () => ({ fetch: async (url, init) => {
+    assert.equal(init.redirect, "manual");
+    if (new URL(url).pathname === "/healthz") return new Response("ok");
+    forwards++;
+    const body = new ReadableStream({ cancel: () => { cancelled = true; } });
+    return new Response(body, { status: 307, headers: { location: "https://example.invalid" } });
+  } });
+  const coordinator = new CoordinatorContainer({ container: c, exports: { LeafOutbound: "l", NativeOutbound: "n" }, storage: coordinatorStorage() }, e);
+  const response = await coordinator.fetch(new Request("https://coordinator/v1/estimates", { method: "POST", headers: { "x-axon-coordinator-secret": e.COORDINATOR_SECRET }, body: "{}" }));
+  assert.equal(response.status, 502);
+  assert.equal(response.headers.get("location"), null);
+  assert.deepEqual(await response.json(), { error: "container_redirect" });
+  assert.equal(forwards, 1);
+  assert.equal(cancelled, true);
+  await coordinator.alarm();
+  assert.equal(c.running, false, "a rejected redirect does not hold the coordinator lease");
 });
 
 test("the private door entrypoint rejects direct /native requests before any Durable Object lookup", async () => {

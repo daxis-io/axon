@@ -1,4 +1,4 @@
-import { ENDPOINTS, prepareContainer, privateRefusal } from "./private-core.js";
+import { coordinatorInterceptRefusal, ENDPOINTS, prepareContainer, privateRefusal } from "./private-core.js";
 import { makeFrontDoor } from "./shared.js";
 
 // Real-port readiness for each private container (coordinator and native), see readiness.js. Health is
@@ -21,5 +21,8 @@ export const privateDoor = makeFrontDoor({
   internalNativeOnly: true,
   endpoints: ENDPOINTS,
   prepareContainer,
+  coordinatorInterceptRefusal,
+  // Bump the version if the fixed intercept registration contract changes.
+  coordinatorStartFingerprint: `private-v1|${ENDPOINTS.leaf}|${ENDPOINTS.native}`,
   readiness: PRIVATE_READINESS,
 });

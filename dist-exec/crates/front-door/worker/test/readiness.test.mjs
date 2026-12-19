@@ -28,6 +28,7 @@ const { privateRefusal, prepareContainer, ENDPOINTS } = await import("../src/pri
 const { PRIVATE_READINESS } = await import("../src/private.js");
 hooks.deregister();
 const { COORDINATOR_HEADER, LEAF_HEADER } = await import("../src/lib.js");
+const { createReadinessGate } = await import("../src/readiness.js");
 
 const SECRET = "coordinator-secret";
 const LEAF_SECRET = "leaf-secret";
@@ -48,6 +49,7 @@ function env(overrides = {}) {
     BUCKET_ALLOWLIST: "axon-dist-bench-fixtures,axon-dist-bench-exchange,axon-dist-bench-control",
     PRIVATE_M3: "1",
     NATIVE_INSTANCES: "1",
+    NATIVE_EXECUTOR: { idFromName: (n) => n, get: () => ({ fetch: async () => new Response("native") }) },
     LEAF: { fetch: async () => new Response("leaf") },
     CONTROL: { head: async () => null },
     EXECUTION: { idFromName: (n) => n, get: () => ({ fetch: async () => new Response("exec") }) },
@@ -144,6 +146,102 @@ function call(role, { body = '{"t":1}', signal } = {}) {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function warmCoordinatorGate(c) {
+  return createReadinessGate({
+    container: c, port: 8090, path: SLOW.path, settings: SLOW,
+    prepare: () => assert.fail("alarm must not prepare a container"),
+    startContainer: () => assert.fail("alarm must not start a container"),
+    idleTimeoutMs: 60000,
+    startRecord: { storage: c.storage, fingerprint: "private-v1" },
+  });
+}
+
+test("an idle alarm awaits adoption of a running coordinator and leaves a stopped one alone", async () => {
+  const health = deferred();
+  const probing = deferred();
+  const c = fakeContainer({ probe: () => { probing.resolve(); return health.promise; } });
+  const gate = warmCoordinatorGate(c);
+  assert.equal(await gate.alarm(), "settled");
+  assert.deepEqual(c.log, []);
+
+  c.running = true;
+  let settled = false;
+  const alarm = gate.alarm().then((result) => { settled = true; return result; });
+  await Promise.race([probing.promise, alarm]);
+  assert.equal(settled, false, "the initiating alarm waits for the adoption probe");
+  assert.equal(await gate.alarm(), "busy", "only an overlapping alarm reports busy");
+  health.resolve(new Response("ok"));
+  assert.equal(await alarm, "settled");
+  assert.deepEqual(c.log, [["inactivity"], ["probe", 1]]);
+  assert.equal(c.running, true);
+  c.running = false;
+  assert.equal(await gate.alarm(), "settled");
+  assert.deepEqual(c.log, [["inactivity"], ["probe", 1]]);
+});
+
+test("idle adoption does not probe a coordinator that stops while inactivity setup is pending", async () => {
+  const inactivity = deferred();
+  const configuring = deferred();
+  const c = fakeContainer({ inactivity: () => { configuring.resolve(); return inactivity.promise; } });
+  c.running = true;
+  const alarm = warmCoordinatorGate(c).alarm();
+  await Promise.race([configuring.promise, alarm]);
+  c.running = false;
+  inactivity.resolve();
+  assert.equal(await alarm, "settled");
+  assert.deepEqual(c.log, [["inactivity"]]);
+});
+
+test("a stopped coordinator stays fenced until its pending destroy settles", { timeout: 5000 }, async () => {
+  const destroying = deferred();
+  const destroyed = deferred();
+  const c = fakeContainer({
+    inactivity: () => {
+      if (c.starts === 0) throw new Error("adopted coordinator inactivity setup failed");
+    },
+    destroy: async () => {
+      c.running = false;
+      destroying.resolve();
+      await destroyed.promise;
+    },
+  });
+  const gate = createReadinessGate({
+    container: c, port: 8090, path: SLOW.path, settings: { ...SLOW, stopBoundMs: 30 },
+    prepare: () => null,
+    startContainer: c.start,
+    idleTimeoutMs: 60000,
+    startRecord: {
+      storage: { ...c.storage, put: async () => {}, sync: async () => {} },
+      fingerprint: "private-v1",
+    },
+  });
+  assert.equal(await gate.alarm(), "settled");
+  assert.deepEqual(c.log, [], "a stopped coordinator without a fence needs no cleanup");
+
+  c.running = true;
+  const cleanupError = /private coordinator cleanup did not complete/;
+  const firstAlarm = assert.rejects(gate.alarm(), cleanupError);
+  await destroying.promise;
+  assert.equal(c.running, false, "the provider reports stopped before destroy settles");
+  await Promise.all([firstAlarm, assert.rejects(gate.alarm(), cleanupError)]);
+  assert.deepEqual(c.log, [["inactivity"], ["probe", 1], ["destroy", 1]],
+    "alarms join the existing destroy without re-probing, re-starting or destroying again");
+
+  const finalAlarm = gate.alarm();
+  const ticket = gate.enter();
+  const admission = gate.admit(ticket);
+  await Promise.resolve();
+  assert.equal(c.starts, 0, "admission also waits for the pending destroy");
+  destroyed.resolve();
+  assert.equal(await finalAlarm, "settled");
+  const { generation } = await admission;
+  gate.leave();
+  assert.ok(generation, "successful destroy released the fence for cold admission");
+  assert.equal(c.starts, 1);
+  assert.equal(c.probes, 2);
+  assert.equal(c.destroys, 1);
+});
 
 // ---- Admission and timeout: both roles.
 
@@ -655,9 +753,9 @@ test("a null-body status with an upstream body: the body is cancelled, the lease
   const c = countingStorage(fakeContainer({
     forward: () => ({ status: 304, statusText: "Not Modified", headers: new Headers({ "x-upstream": "kept" }), body: u.body }),
   }));
-  const p = processFor("coordinator", c);
+  const p = processFor("native", c);
   const before = c.alarmWrites;
-  const response = await p.fetch(call("coordinator"));
+  const response = await p.fetch(call("native"));
   assert.equal(response.status, 304);
   assert.equal(response.headers.get("x-upstream"), "kept");
   await waitFor(() => c.alarmWrites === before + 1);
