@@ -490,6 +490,20 @@ async fn invalid_pins_are_refused_before_any_child_starts() -> TestResult {
     Ok(())
 }
 
+/// Every regular file named `name` under `dir`, recursively.
+fn files_named(dir: &Path, name: &str) -> std::io::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            found.extend(files_named(&path, name)?);
+        } else if path.file_name().and_then(|file| file.to_str()) == Some(name) {
+            found.push(path);
+        }
+    }
+    Ok(found)
+}
+
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -534,10 +548,29 @@ async fn guest_fixture_export() -> TestResult {
         read_stop(store.as_ref(), &root).await?.as_ref(),
         Some(&stop)
     );
-    assert!(
-        host.join("_ops").join("stop.json").is_file(),
-        "the STOP record is not in the export directory"
+    // Control records route through SplitStore into CONTROL_LOCAL_STORE_ROOT/<bucket>, so the STOP
+    // object is not at a fixed place. Find the one record the store wrote, require `_ops/`, and
+    // export its path relative to the directory for the smoke to observe.
+    let stops = files_named(&host, "stop.json")?;
+    assert_eq!(
+        stops.len(),
+        1,
+        "the STOP record must be written once: {stops:?}"
     );
+    assert_eq!(
+        stops[0]
+            .parent()
+            .and_then(|dir| dir.file_name())
+            .and_then(|name| name.to_str()),
+        Some("_ops"),
+        "the STOP record is not under _ops/: {:?}",
+        stops[0]
+    );
+    let stop_relative = stops[0].strip_prefix(&host)?.to_string_lossy().into_owned();
+    std::fs::write(
+        host.join("stop-record.relpath"),
+        format!("{stop_relative}\n"),
+    )?;
 
     // Rewrite the host directory to the guest mount, once, in the profile and the environment.
     let guest = "/var/lib/axon-guest";

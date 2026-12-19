@@ -56,8 +56,11 @@ sha=$(tr -d '\n' < "$fixture/profile.sha256")
 launch=$(tr -d '\n' < "$fixture/launch.txt")
 [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || fail "fixture profile digest is malformed"
 [[ "$launch" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] || fail "fixture launch id is malformed"
-stop_before=$(sha256sum "$fixture/_ops/stop.json" | cut -d' ' -f1) || fail "synthetic STOP record missing before startup"
-log "fixture: profile sha256=$sha launch=$launch stop_record_sha256=$stop_before"
+# The STOP record's path is where the store wrote it, recorded by the export, relative to the fixture.
+stop_file="$fixture/$(tr -d '\n' < "$fixture/stop-record.relpath")"
+[[ -f "$stop_file" && "$(basename "$(dirname "$stop_file")")" == _ops ]] || fail "synthetic STOP record missing under _ops/ before startup"
+stop_before=$(sha256sum "$stop_file" | cut -d' ' -f1)
+log "fixture: profile sha256=$sha launch=$launch stop_record=${stop_file#"$fixture"/} stop_record_sha256=$stop_before"
 
 # Observation points: files on the host (control directory and fixture) and processes in the guest.
 observe() {
@@ -69,7 +72,7 @@ observe() {
 
 "$engine" run -d --name "$name" --platform linux/amd64 \
   --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-  --pids-limit 128 --memory 1g \
+  --pids-limit 128 --memory 1g --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
   --env-file "$fixture/receiver.env" \
   -v "$ctl:/run/axon-count-receiver" -v "$fixture:/var/lib/axon-guest" \
   --entrypoint /usr/local/bin/axon-count-receiver-supervisor \
@@ -166,7 +169,7 @@ oom=$("$engine" inspect -f '{{.State.OOMKilled}}' "$name")
 grep -Eq 'children stopped: forwarder signal: 15.*; receiver signal: 15' "$evidence/container-logs.txt" \
   || fail "shutdown log lacks both children's TERM status"
 observe shutdown
-[[ "$(sudo sha256sum "$fixture/_ops/stop.json" | cut -d' ' -f1)" == "$stop_before" ]] || fail "the STOP record changed during the run"
+[[ "$(sudo sha256sum "$stop_file" | cut -d' ' -f1)" == "$stop_before" ]] || fail "the STOP record changed during the run"
 sudo test ! -e "$ctl/profile.json" || fail "the profile was not removed on shutdown"
 sudo test ! -e "$ctl/control.sock" || fail "the control socket was not removed on shutdown"
 # The bearer and the profile bytes never reach the logs.
