@@ -12,7 +12,6 @@ import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const dist = resolve(here, "../..");
 const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 async function fileSha(path) {
     const hash = createHash("sha256");
@@ -42,8 +41,9 @@ const profileSha = sha(profile);
 assert.equal(profileSha, pins.sandbox_profile_sha256, "sandbox profile digest mismatch");
 const sandboxChild = process.argv[2] === "--sandbox-child";
 const args = process.argv.slice(sandboxChild ? 3 : 2);
-assert.equal(args.length, 8, "expected scratch, adapter, receiver, reducer, companion, leaf build, tools package, and Ballista checkout");
-const [out, adapter, receiver, reducer, companion, build, tools, ballista] = args.map(arg => resolve(arg));
+assert.equal(args.length, 9, "expected scratch, adapter, receiver, reducer, companion, leaf build, tools package, Ballista checkout, and Axon runtime checkout");
+const [out, adapter, receiver, reducer, companion, build, tools, ballista, runtime] = args.map(arg => resolve(arg));
+const dist = join(runtime, "dist-exec");
 const cleanEnv = { PATH: "/usr/bin:/bin" };
 
 if (!sandboxChild) {
@@ -80,16 +80,17 @@ const cleanHead = dir => {
     assert.equal(git(dir, "status", "--porcelain", "--untracked-files=all"), "", "expected clean qualification inputs");
     return git(dir, "rev-parse", "HEAD");
 };
-const checkout = resolve(dist, "..");
+const checkout = resolve(here, "../../..");
 const head = cleanHead(checkout);
 git(checkout, "merge-base", "--is-ancestor", pins.axon_base, head);
+assert.equal(cleanHead(runtime), pins.axon_base, "Axon runtime checkout mismatch");
 const ballistaHead = cleanHead(ballista);
 assert.equal(ballistaHead, pins.ballista_checkout);
 const baseFiles = {};
 for (const [name, expected] of Object.entries(pins.axon_base_files)) {
-    const baseBytes = execFileSync("git", ["-C", checkout, "show", `${pins.axon_base}:${name}`]);
+    const baseBytes = execFileSync("git", ["-C", runtime, "show", `${pins.axon_base}:${name}`]);
     assert.equal(sha(baseBytes), expected, `base provenance mismatch: ${name}`);
-    baseFiles[name] = await expectFile(join(checkout, name), expected, name);
+    baseFiles[name] = await expectFile(join(runtime, name), expected, name);
 }
 const adapterInputs = {};
 for (const [name, expected] of Object.entries(pins.adapter_inputs)) {
@@ -517,3 +518,4 @@ try {
         assert((await Promise.all(addresses.map(bound))).every(up => !up), "listener left running");
     }
 }
+await save("closed-loopback-listeners.json", addresses);

@@ -17,9 +17,9 @@
     "ballista_checkout": "40a6197aa10cc899f540b6160a6a8b46aff745a7",
     "binary_sha256": {
       "adapter": "bf85e86490ce71f565e2af2668623540ecb13e841abb294e2681640b45b42359",
-      "receiver": "a2d348bcc720bc8dfe7fe4602f700f0096b2c7893f34ec833fb3734aade05f54",
-      "reducer": "21a4ece7dc468e68406b3ae930df3bcd49c5c6caf268fb873fae55a619305d68",
-      "companion": "069858fc737e6873a5b227f880d8451e90a340520bd1f01ba3bf5b0830f1a1c8"
+      "receiver": "b3c268ce13d9b804f918dc8040955f903dc1b0d4c77262f1c2350d86d6ebe442",
+      "reducer": "7df2071f6a97e988280a06e06d86be41bcd197085258391b2a3a0c70e37d397f",
+      "companion": "ce9d1c4215b1db5a90576dfc0c248294d2d75138ae5d66543dfb8ab850e68379"
     },
     "adapter_inputs": {
       "adapter.rs": "49fac52670bc21427c2419a27c8900cde222eb7a6d352a24f072170d9739434d",
@@ -28,7 +28,7 @@
     },
     "leaf_files": {
       "index.js": "ac7c415425f48af8b721febb6efb56670621f8cf089a63501168cc4284963890",
-      "index_bg.wasm": "e78b183237521bb77d52a9264bfa7e42137518ec16a8dd49b77b0601919b50f8"
+      "index_bg.wasm": "bd16183c2b770ab713e3549c802de74f40505cd75bd9793b458615157c714af2"
     },
     "tools": {
       "node": "v22.17.0",
@@ -42,8 +42,7 @@
   },
   "declared_build_provenance": {
     "native": {
-      "receiver_reducer_build_source": "509c0ce155c4a28868c9f40e90989c17fa1d02f4",
-      "receiver_reducer_review_source": "aa7b34f5bc2f0dddf67eca6d13273fcd597906a0",
+      "receiver_reducer_build_source": "ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3",
       "companion_build_source_tree": "ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3"
     },
     "adapter": {
@@ -54,12 +53,12 @@
       "adapter_source_commit": "4b825d31e60f7b8e396d3e41c4e160213397a732"
     },
     "leaf": {
-      "source": "bacb1f85807d6d8c7cbbed214042d03ec53cf92d",
-      "retention_run": 50390581595,
+      "source": "ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3",
+      "retention_run": 50401859927,
       "retention_attempt": 1,
-      "artifact": 17267393435,
-      "archive_sha256": "9c8562f96abf52b70a81f8f50048d91c4c505ca7f7ec1f836e876e33daf68b50",
-      "build_txt_sha256": "cfe7350ab48558a8b420f5a58dc230103a17bd0e42d921b6821d014356776bd8"
+      "artifact": 17273737128,
+      "archive_sha256": "f82186e9159c653bc7be2ba32f41e5a01730d415e203b4ad8f5c107625a72283",
+      "build_txt_sha256": "a91a994cdefcdc2eb4ca5a4ff1fbae3f590a7a63c0947dcde40b3f0d6dd0fced"
     }
   }
 }
