@@ -62,7 +62,9 @@ const url = `${origin}/preview/`;
 let browser;
 try {
   browser = await browserType.launch();
-  const context = await browser.newContext();
+  const context = await browser.newContext({
+    ignoreHTTPSErrors: receipt.fixtureOrigin === 'loopback',
+  });
   const page = await context.newPage();
   const pageErrors = [];
   const external = [];

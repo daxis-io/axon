@@ -13,7 +13,7 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { createServer } from 'node:http';
+import { createServer } from 'node:https';
 import { join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -73,11 +73,33 @@ let fixtureServer;
 let tableUri = table_uri;
 let objectRoot;
 if (localFixtureRoot) {
-  fixtureServer = startFixtureServer(fileURLToPath(fixture), active_data_files, provenance);
+  const key = join(work, 'loopback-key.pem');
+  const cert = join(work, 'loopback-cert.pem');
+  execFileSync('openssl', [
+    'req',
+    '-x509',
+    '-newkey',
+    'rsa:2048',
+    '-nodes',
+    '-days',
+    '1',
+    '-subj',
+    '/CN=127.0.0.1',
+    '-addext',
+    'subjectAltName=IP:127.0.0.1',
+    '-keyout',
+    key,
+    '-out',
+    cert,
+  ]);
+  fixtureServer = startFixtureServer(fileURLToPath(fixture), active_data_files, provenance, {
+    key: readFileSync(key),
+    cert: readFileSync(cert),
+  });
   fixtureServer.listen(0, '127.0.0.1');
   await once(fixtureServer, 'listening');
   fixtureServer.unref();
-  objectRoot = `http://127.0.0.1:${fixtureServer.address().port}/`;
+  objectRoot = `https://127.0.0.1:${fixtureServer.address().port}/`;
   tableUri = `${objectRoot}table`;
 } else {
   const { hostname, pathname } = new URL(table_uri);
@@ -174,7 +196,7 @@ try {
   fixtureServer?.close();
 }
 
-function startFixtureServer(root, files, provenance) {
+function startFixtureServer(root, files, provenance, tls) {
   const checksumList = readFileSync(join(root, 's3-perf-object-sha256.txt'));
   assert.equal(sha256(checksumList), provenance.object_checksums_sha256);
   const checksums = new Map(
@@ -194,7 +216,7 @@ function startFixtureServer(root, files, provenance) {
     assert.equal(digest, checksums.get(`table/${relative_path}`), relative_path);
     return { path, size: size_bytes, etag: `"${digest}"` };
   });
-  return createServer((request, response) => {
+  return createServer(tls, (request, response) => {
     const index = /^\/objects\/(\d+)$/.exec(request.url)?.[1];
     const object = objects[index];
     if (!object) return response.writeHead(404).end();
