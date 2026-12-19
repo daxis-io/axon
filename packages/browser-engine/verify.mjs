@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import {
   cpSync,
   copyFileSync,
+  createReadStream,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -11,8 +13,9 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { createServer } from 'node:https';
+import { join, resolve, sep } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const tarball = process.argv[2] && resolve(process.argv[2]);
 assert(tarball && existsSync(tarball) && statSync(tarball).isFile(), 'SDK tarball is required');
@@ -50,7 +53,14 @@ for (const file of [
 }
 copyFileSync(tarball, join(work, 'engine.tgz'));
 
-const fixture = new URL('../../apps/axon-web/public/fixtures/s3-perf/', import.meta.url);
+const localFixtureRoot = process.env.AXON_SDK_LOCAL_FIXTURE_ROOT;
+assert(
+  process.env.GITHUB_EVENT_NAME !== 'pull_request' || localFixtureRoot,
+  'pull request SDK verification requires a local range fixture',
+);
+const fixture = localFixtureRoot
+  ? pathToFileURL(resolve(localFixtureRoot) + sep)
+  : new URL('../../apps/axon-web/public/fixtures/s3-perf/', import.meta.url);
 const fixtureBytes = readFileSync(new URL('s3-perf-fixture-manifest.json', fixture));
 const provenance = JSON.parse(readFileSync(new URL('s3-perf-provenance.json', fixture)));
 assert.equal(sha256(fixtureBytes), provenance.manifest_sha256);
@@ -59,14 +69,53 @@ assert.equal(expected_latest_version, 10);
 assert.equal(table_uri, provenance.table_uri);
 assert.equal(region, provenance.region);
 assert.equal(active_data_files.length, 8);
-const { hostname, pathname } = new URL(table_uri);
+let fixtureServer;
+let tableUri = table_uri;
+let objectRoot;
+if (localFixtureRoot) {
+  const key = join(work, 'loopback-key.pem');
+  const cert = join(work, 'loopback-cert.pem');
+  execFileSync('openssl', [
+    'req',
+    '-x509',
+    '-newkey',
+    'rsa:2048',
+    '-nodes',
+    '-days',
+    '1',
+    '-subj',
+    '/CN=127.0.0.1',
+    '-addext',
+    'subjectAltName=IP:127.0.0.1',
+    '-keyout',
+    key,
+    '-out',
+    cert,
+  ]);
+  fixtureServer = startFixtureServer(fileURLToPath(fixture), active_data_files, provenance, {
+    key: readFileSync(key),
+    cert: readFileSync(cert),
+  });
+  fixtureServer.listen(0, '127.0.0.1');
+  await once(fixtureServer, 'listening');
+  fixtureServer.unref();
+  objectRoot = `https://127.0.0.1:${fixtureServer.address().port}/`;
+  tableUri = `${objectRoot}table`;
+} else {
+  const { hostname, pathname } = new URL(table_uri);
+  objectRoot = `https://${hostname}.s3.${region}.amazonaws.com${pathname}/`;
+}
 const snapshot = {
-  table_uri,
+  table_uri: tableUri,
   snapshot_version: 10,
   partition_column_types: { event_date: 'string', region: 'string' },
-  active_files: active_data_files.map(({ relative_path, size_bytes, partition_values }) => ({
+  active_files: active_data_files.map(({ relative_path, size_bytes, partition_values }, index) => ({
     path: relative_path,
-    url: `https://${hostname}.s3.${region}.amazonaws.com${pathname}/${relative_path.split('/').map(encodeURIComponent).join('/')}`,
+    url:
+      objectRoot +
+      (localFixtureRoot
+        ? `objects/${index}`
+        : relative_path.split('/').map(encodeURIComponent).join('/')),
     size_bytes,
     partition_values,
   })),
@@ -116,7 +165,9 @@ assert.deepEqual(files.sort(), payload.map((file) => `package/${file}`).sort());
 const bin = (name) => join(work, 'node_modules/.bin', name);
 run(bin('tsc'), ['--project', 'tsconfig.json']);
 run(bin('vite'), ['build', '--base=/preview/']);
-cpSync(join(installed, 'assets'), join(work, 'dist/runtime/assets'), { recursive: true });
+cpSync(join(installed, 'assets'), join(work, 'dist/runtime/assets'), {
+  recursive: true,
+});
 writeFileSync(join(work, 'dist/runtime/asset-manifest.json'), JSON.stringify(manifest));
 writeFileSync(
   join(work, 'install-receipt.json'),
@@ -125,16 +176,74 @@ writeFileSync(
       sha256: sha256(readFileSync(join(work, 'engine.tgz'))),
       payload: files,
       fixtureManifestSha256: provenance.manifest_sha256,
+      fixtureOrigin: localFixtureRoot ? 'loopback' : 'public-s3',
     },
     null,
     2,
   ) + '\n',
 );
-for (const name of browsers) {
-  try {
-    run(process.execPath, ['browser.mjs', name]);
-  } catch (error) {
-    console.error(`FAIL ${name}: ${error.message}`);
-    process.exitCode = 1;
+try {
+  for (const name of browsers) {
+    const child = spawn(process.execPath, ['browser.mjs', name], {
+      cwd: work,
+      env,
+      stdio: 'inherit',
+    });
+    const [status] = await once(child, 'exit');
+    if (status !== 0) process.exitCode = 1;
   }
+} finally {
+  fixtureServer?.close();
+}
+
+function startFixtureServer(root, files, provenance, tls) {
+  const checksumList = readFileSync(join(root, 's3-perf-object-sha256.txt'));
+  assert.equal(sha256(checksumList), provenance.object_checksums_sha256);
+  const checksums = new Map(
+    checksumList
+      .toString()
+      .trim()
+      .split('\n')
+      .map((line) => line.split('  ').reverse()),
+  );
+  const objectRoot = resolve(root, 'table') + sep;
+  const objects = files.map(({ relative_path, size_bytes }) => {
+    const path = resolve(objectRoot, relative_path);
+    assert(path.startsWith(objectRoot), 'fixture object must stay under the table directory');
+    const bytes = readFileSync(path);
+    assert.equal(bytes.length, size_bytes, relative_path);
+    const digest = sha256(bytes);
+    assert.equal(digest, checksums.get(`table/${relative_path}`), relative_path);
+    return { path, size: size_bytes, etag: `"${digest}"` };
+  });
+  return createServer(tls, (request, response) => {
+    const index = /^\/objects\/(\d+)$/.exec(request.url)?.[1];
+    const object = objects[index];
+    if (!object) return response.writeHead(404).end();
+    response.setHeader('Access-Control-Allow-Origin', '*');
+    response.setHeader('Access-Control-Allow-Headers', 'Range, If-Range');
+    response.setHeader('Access-Control-Allow-Methods', 'GET, HEAD');
+    response.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, ETag');
+    if (request.method === 'OPTIONS') return response.writeHead(204).end();
+    if (request.method !== 'GET' && request.method !== 'HEAD') return response.writeHead(405).end();
+
+    const ifRange = request.headers['if-range'];
+    const rangeHeader = ifRange && ifRange !== object.etag ? undefined : request.headers.range;
+    const range = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader ?? '');
+    const start = range ? Number(range[1]) : 0;
+    const end = range?.[2] ? Math.min(Number(range[2]), object.size - 1) : object.size - 1;
+    if ((rangeHeader && !range) || start > end) {
+      return response.writeHead(416, { 'Content-Range': `bytes */${object.size}` }).end();
+    }
+    response.setHeader('Accept-Ranges', 'bytes');
+    response.setHeader('Content-Length', end - start + 1);
+    response.setHeader('ETag', object.etag);
+    if (range) response.setHeader('Content-Range', `bytes ${start}-${end}/${object.size}`);
+    response.writeHead(range ? 206 : 200);
+    if (request.method === 'HEAD') response.end();
+    else
+      createReadStream(object.path, { start, end })
+        .on('error', () => response.destroy())
+        .pipe(response);
+  });
 }

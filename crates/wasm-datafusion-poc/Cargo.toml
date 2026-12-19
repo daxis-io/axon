@@ -9,32 +9,41 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-arrow-array = "=58.3.0"
-arrow-ipc = "=58.3.0"
-arrow-schema = "=58.3.0"
+arrow-array = "=59.3.0"
+arrow-ipc = "=59.3.0"
+arrow-schema = "=59.3.0"
 async-trait = "=0.1.89"
 bytes = "=1.11.1"
-datafusion = { version = "=53.1.0", default-features = false, features = ["sql"] }
-datafusion-execution = "=53.1.0"
+datafusion = { version = "=55.0.0", default-features = false, features = ["sql"] }
+datafusion-execution = { version = "=55.0.0", default-features = false }
+datafusion-datasource-parquet = { version = "=55.0.0", default-features = false, features = ["parquet-read", "runtime-browser", "object-store-reader"] }
+datafusion_executor = { version = "=0.26.0", default-features = false }
+delta_kernel = { version = "=0.28.0", default-features = false, features = ["arrow-only", "arrow-expression", "operation-tasks", "declarative-plans", "vendored-protoc"] }
+deltalake-browser = { git = "https://github.com/daxis-io/delta-rs", rev = "8b31fdbb0d876b63d6aa0071ac44a653b2d51f8c" }
 futures-util = "=0.3.32"
+object_store = { version = "=0.14.1", default-features = false }
+parquet = { version = "=59.3.0", default-features = false, features = ["arrow", "snap"] }
 query-contract = { path = "../query-contract" }
+serde.workspace = true
 serde_json.workspace = true
+sha2 = "=0.10.9"
+url = "=2.5.8"
 wasm-http-object-store = { path = "../wasm-http-object-store" }
 wasm-parquet-engine = { path = "../wasm-parquet-engine" }
 
 [dev-dependencies]
-parquet = { version = "=58.3.0", default-features = false }
+parquet = { version = "=59.3.0", default-features = false }
 wasm-delta-snapshot = { path = "../wasm-delta-snapshot" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { version = "=1.52.3", features = ["macros", "rt-multi-thread"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-chrono = { version = "=0.4.44", features = ["wasmbind"] }
+chrono = { version = "=0.4.45", features = ["wasmbind"] }
 getrandom = { version = "=0.3.4", features = ["wasm_js"] }
-js-sys = "=0.3.91"
-wasm-bindgen = "=0.2.114"
-wasm-bindgen-futures = "=0.4.64"
+js-sys = "=0.3.95"
+wasm-bindgen = "=0.2.118"
+wasm-bindgen-futures = "=0.4.68"
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
-wasm-bindgen-test = "=0.3.64"
+wasm-bindgen-test = "=0.3.68"

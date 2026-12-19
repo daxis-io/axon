@@ -1,4 +1,3 @@
-use std::any::Any;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -11,8 +10,8 @@ use datafusion_expr::logical_plan::builder::LogicalTableSource;
 use datafusion_expr::planner::ExprPlanner;
 use datafusion_expr::utils::COUNT_STAR_EXPANSION;
 use datafusion_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, Expr, LogicalPlan, Operator, ScalarUDF, Signature,
-    TableSource, Volatility, WindowUDF,
+    Accumulator, AggregateUDF, AggregateUDFImpl, Expr, HigherOrderUDF, LogicalPlan, Operator,
+    ScalarUDF, Signature, TableSource, Volatility, WindowUDF,
 };
 use datafusion_sql::parser::{DFParser, Statement as DataFusionStatement};
 use datafusion_sql::planner::{ContextProvider, SqlToRel};
@@ -571,10 +570,6 @@ fn planner_aggregate_udf(
 }
 
 impl AggregateUDFImpl for PlannerAggregateUdf {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn name(&self) -> &str {
         self.name
     }
@@ -648,6 +643,10 @@ impl ContextProvider for AxonPlannerContext {
         None
     }
 
+    fn get_higher_order_meta(&self, _name: &str) -> Option<Arc<HigherOrderUDF>> {
+        None
+    }
+
     fn options(&self) -> &ConfigOptions {
         &self.options
     }
@@ -661,6 +660,10 @@ impl ContextProvider for AxonPlannerContext {
     }
 
     fn udwf_names(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn higher_order_function_names(&self) -> Vec<String> {
         Vec::new()
     }
 

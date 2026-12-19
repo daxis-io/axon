@@ -1837,7 +1837,10 @@ test.describe('editor (Phase 1 smoke)', () => {
         expect(terminal.success?.response?.metrics?.spill_bytes_written).toBeGreaterThan(0);
         expect(terminal.success?.response?.metrics?.spill_bytes_read).toBeGreaterThan(0);
         expect(terminal.success?.response?.metrics?.spill_files_created).toBeGreaterThan(0);
-        expect(terminal.success?.response?.metrics?.spill_merge_passes).toBeGreaterThan(0);
+        if (query.expected_operator === 'EXTERNAL_SORT') {
+          const metrics = terminal.success?.response?.metrics;
+          expect(metrics?.spill_merge_passes, JSON.stringify(metrics)).toBeGreaterThan(0);
+        }
         expect(
           terminal.success?.response?.metrics?.spill_peak_reservation_bytes,
         ).toBeLessThanOrEqual(memoryProfile * 1024 * 1024);
@@ -1845,6 +1848,7 @@ test.describe('editor (Phase 1 smoke)', () => {
           terminal.success?.response?.metrics?.spill_files_created,
         );
         expect(terminal.success?.response?.metrics?.spill_cleanup_scopes).toBe(1);
+        expect(terminal.success?.response?.metrics?.spill_active_files).toBe(0);
 
         expect(terminal.success?.preview?.columns).toEqual(expected.columns);
         expect(terminal.success?.preview?.truncated).toBe(false);

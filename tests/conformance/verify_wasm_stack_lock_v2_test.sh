@@ -15,7 +15,7 @@ git -C "$seed" config user.name "Axon stack lock v2 test"
 git -C "$seed" config user.email "stack-lock-v2@example.invalid"
 cat >"$seed/Cargo.toml" <<'EOF_COMPONENT_WORKSPACE'
 [workspace]
-members = ["arrow", "parquet", "object_store", "datafusion", "delta_kernel", "deltalake-browser"]
+members = ["arrow", "parquet", "object_store", "datafusion", "delta_kernel", "datafusion_executor", "deltalake-browser"]
 resolver = "2"
 EOF_COMPONENT_WORKSPACE
 for spec in \
@@ -24,7 +24,8 @@ for spec in \
   object_store:0.14.1 \
   datafusion:55.0.0 \
   delta_kernel:0.28.0 \
-  deltalake-browser:0.32.4; do
+  datafusion_executor:0.26.0 \
+  deltalake-browser:0.1.0; do
   package="${spec%%:*}"
   version="${spec#*:}"
   mkdir -p "$seed/$package/src"
@@ -37,7 +38,7 @@ EOF_COMPONENT
   printf '%s\n' 'pub fn qualified_component() {}' >"$seed/$package/src/lib.rs"
 done
 printf '%s\n' fixture >"$seed/README.md"
-git -C "$seed" add Cargo.toml README.md arrow parquet object_store datafusion delta_kernel deltalake-browser
+git -C "$seed" add Cargo.toml README.md arrow parquet object_store datafusion delta_kernel datafusion_executor deltalake-browser
 git -C "$seed" commit -q -s -m "test: seed stack lock v2 fixture"
 base_sha="$(git -C "$seed" rev-parse HEAD)"
 git -C "$seed" tag -a release-base -m "release base"
@@ -49,8 +50,8 @@ printf '%s\n' stack >>"$seed/README.md"
 git -C "$seed" add README.md
 git -C "$seed" commit -q -s -m "chore: wire qualified stack"
 stack_sha="$(git -C "$seed" rev-parse HEAD)"
-git -C "$seed" tag -a axon-wasm-v1.0.1-rc.1 -m "qualified release candidate"
-git -C "$seed" tag -a axon-wasm-v1.0.1 -m "qualified final release"
+git -C "$seed" tag -a axon-wasm-v1.0.2-rc.1 -m "qualified release candidate"
+git -C "$seed" tag -a axon-wasm-v1.0.2 -m "qualified final release"
 bare="$tmpdir/component.git"
 git clone -q --bare "$seed" "$bare"
 component_url="file://$bare"
@@ -77,6 +78,7 @@ parquet = { git = "$component_url", rev = "$stack_sha" }
 object_store = { git = "$component_url", rev = "$stack_sha" }
 datafusion = { git = "$component_url", rev = "$stack_sha" }
 delta_kernel = { git = "$component_url", rev = "$stack_sha" }
+datafusion_executor = { git = "$component_url", rev = "$stack_sha" }
 deltalake-browser = { git = "$component_url", rev = "$stack_sha" }
 EOF_DEPENDENCIES
 cargo generate-lockfile --manifest-path "$fixture/Cargo.toml" >/dev/null
@@ -87,9 +89,9 @@ target_triple = "wasm32-unknown-unknown"
 wasm_roots = ["stack-v2-fixture"]
 
 [release]
-branch = "axon-wasm/v1"
-candidate_tag = "axon-wasm-v1.0.1-rc.1"
-final_tag = "axon-wasm-v1.0.1"
+branch = "axon-wasm/v1.0.2"
+candidate_tag = "axon-wasm-v1.0.2-rc.1"
+final_tag = "axon-wasm-v1.0.2"
 
 [components.arrow_rs]
 canonical_url = "$component_url"
@@ -137,7 +139,8 @@ candidate_sha = "UNSET"
 stack_sha = "UNSET"
 target_triple = "wasm32-unknown-unknown"
 expected_package_source = "$component_url"
-package_patterns = ["delta_kernel"]
+package_patterns = ["delta_kernel", "datafusion_executor"]
+package_versions = { datafusion_executor = "0.26.0" }
 
 [components.delta_rs]
 canonical_url = "$component_url"
@@ -150,6 +153,7 @@ stack_sha = "UNSET"
 target_triple = "wasm32-unknown-unknown"
 expected_package_source = "$component_url"
 package_patterns = ["deltalake-browser"]
+package_versions = { deltalake-browser = "0.1.0" }
 EOF_LOCK
 
 # Rewrites the named components as declared absent from the WASM closure.
@@ -227,6 +231,20 @@ expect_rejection "a bootstrap lock that names another DataFusion release" \
   "WASM closure mismatch for datafusion: expected 53.1.0@" \
   bash "$verifier" --production --ci --repo-root "$drifted_version_fixture"
 
+drifted_executor_fixture="$tmpdir/drifted-executor-repo"
+cp -R "$fixture" "$drifted_executor_fixture"
+sed -i.bak 's/datafusion_executor = "0.26.0"/datafusion_executor = "0.28.0"/' "$drifted_executor_fixture/wasm-stack.lock.toml"
+expect_rejection "a bootstrap lock that expects a different Kernel executor version" \
+  "WASM closure mismatch for delta_kernel: expected 0.28.0@" \
+  bash "$verifier" --production --ci --repo-root "$drifted_executor_fixture"
+
+missing_executor_fixture="$tmpdir/missing-executor-repo"
+cp -R "$fixture" "$missing_executor_fixture"
+drop_dependencies "$missing_executor_fixture" datafusion_executor
+expect_rejection "a bootstrap graph missing the pinned Kernel executor" \
+  "WASM closure is missing pinned packages for delta_kernel: datafusion_executor" \
+  bash "$verifier" --production --ci --repo-root "$missing_executor_fixture"
+
 drifted_source_fixture="$tmpdir/drifted-source-repo"
 cp -R "$fixture" "$drifted_source_fixture"
 python3 - "$drifted_source_fixture/wasm-stack.lock.toml" "$component_url" <<'PY'
@@ -266,7 +284,7 @@ expect_rejection "a bootstrap lock whose pinned stack revision differs from the 
 # A component the closure does not contain must be declared absent rather than silently ignored.
 kernel_free_fixture="$tmpdir/kernel-free-repo"
 cp -R "$fixture" "$kernel_free_fixture"
-drop_dependencies "$kernel_free_fixture" delta_kernel deltalake-browser
+drop_dependencies "$kernel_free_fixture" delta_kernel datafusion_executor deltalake-browser
 expect_rejection "a present component that is missing from the closure" \
   "WASM closure has no package for delta_kernel" \
   bash "$verifier" --production --ci --repo-root "$kernel_free_fixture"
@@ -281,7 +299,7 @@ absent_but_linked_fixture="$tmpdir/absent-but-linked-repo"
 cp -R "$fixture" "$absent_but_linked_fixture"
 declare_absent "$absent_but_linked_fixture/wasm-stack.lock.toml" delta_kernel
 expect_rejection "a component declared absent that the closure links" \
-  "delta_kernel is declared absent from the WASM closure, but the closure contains delta_kernel" \
+  "delta_kernel is declared absent from the WASM closure, but the closure contains datafusion_executor, delta_kernel" \
   bash "$verifier" --production --bootstrap --repo-root "$absent_but_linked_fixture"
 
 absent_with_release_fixture="$tmpdir/absent-with-release-repo"
@@ -407,7 +425,7 @@ fi
 # that the closure does not contain.
 final_kernel_free_fixture="$tmpdir/final-kernel-free-repo"
 cp -R "$fixture" "$final_kernel_free_fixture"
-drop_dependencies "$final_kernel_free_fixture" delta_kernel deltalake-browser
+drop_dependencies "$final_kernel_free_fixture" delta_kernel datafusion_executor deltalake-browser
 declare_absent "$final_kernel_free_fixture/wasm-stack.lock.toml" delta_kernel delta_rs
 final_kernel_free_output="$(bash "$verifier" --production --ci --repo-root "$final_kernel_free_fixture")"
 if [[ "$final_kernel_free_output" != *"mode=final components=5"* ]]; then
@@ -456,8 +474,8 @@ fi
 
 lightweight_seed="$tmpdir/lightweight-seed"
 git clone -q "$seed" "$lightweight_seed"
-git -C "$lightweight_seed" tag -d axon-wasm-v1.0.1 >/dev/null
-git -C "$lightweight_seed" tag axon-wasm-v1.0.1 "$stack_sha"
+git -C "$lightweight_seed" tag -d axon-wasm-v1.0.2 >/dev/null
+git -C "$lightweight_seed" tag axon-wasm-v1.0.2 "$stack_sha"
 lightweight_bare="$tmpdir/lightweight.git"
 git clone -q --bare "$lightweight_seed" "$lightweight_bare"
 lightweight_url="file://$lightweight_bare"
@@ -599,10 +617,10 @@ GIT_COMMITTER_EMAIL="actual-committer@example.invalid" \
 bad_dco_sha="$(git -C "$bad_dco_seed" rev-parse HEAD)"
 GIT_COMMITTER_NAME="Axon stack lock v2 test" \
 GIT_COMMITTER_EMAIL="stack-lock-v2@example.invalid" \
-  git -C "$bad_dco_seed" tag -f -a axon-wasm-v1.0.1-rc.1 -m "bad DCO release candidate"
+  git -C "$bad_dco_seed" tag -f -a axon-wasm-v1.0.2-rc.1 -m "bad DCO release candidate"
 GIT_COMMITTER_NAME="Axon stack lock v2 test" \
 GIT_COMMITTER_EMAIL="stack-lock-v2@example.invalid" \
-  git -C "$bad_dco_seed" tag -f -a axon-wasm-v1.0.1 -m "bad DCO final release"
+  git -C "$bad_dco_seed" tag -f -a axon-wasm-v1.0.2 -m "bad DCO final release"
 bad_dco_bare="$tmpdir/bad-dco.git"
 git clone -q --bare "$bad_dco_seed" "$bad_dco_bare"
 bad_dco_url="file://$bad_dco_bare"

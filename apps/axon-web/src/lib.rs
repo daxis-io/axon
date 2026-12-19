@@ -496,6 +496,45 @@ impl SandboxQuerySession {
         })
     }
 
+    pub async fn open_canonical_checkpoint_table(
+        &mut self,
+        name: String,
+        table_uri: String,
+        version: i64,
+        staged_json: String,
+        cancelled: js_sys::Function,
+    ) -> Result<String, JsValue> {
+        let version = match version {
+            -1 => None,
+            value if value >= 0 => Some(value as u64),
+            _ => return Err(JsValue::from_str("invalid checkpoint version")),
+        };
+        self.session
+            .open_canonical_checkpoint_table_with_cancellation(
+                name,
+                table_uri,
+                version,
+                &staged_json,
+                || {
+                    cancelled
+                        .call0(&JsValue::UNDEFINED)
+                        .ok()
+                        .and_then(|value| value.as_bool())
+                        != Some(false)
+                },
+            )
+            .await
+            .map_err(query_error_to_js_value)?;
+        serde_json::to_string(&SandboxOpenTableOutput {
+            cache_metrics: cache_metrics(&self.session),
+        })
+        .map_err(|error| {
+            JsValue::from_str(&format!(
+                "open table metadata serialization failed: {error}"
+            ))
+        })
+    }
+
     pub async fn open_parquet_dataset(
         &mut self,
         name: String,
