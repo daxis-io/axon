@@ -49,14 +49,14 @@ jobs:
           test "$(uname -s):$(uname -m)" = Linux:x86_64
           test "$(awk 'END {print $4}' < <(df -Pk "$scratch/payload"))" -ge 25165824
           payload=qualification/ballista-stock-wire/payload.tar.gz
-          printf '%s  %s\n' a6e0bd8b53e54937ac5219e511196e258f7d314acdb0ba8d80e58def19f10c65 "$payload" \
+          printf '%s  %s\n' 88a6f28754c70d6a7cf4715c1da935340db6042d2d01a3980d466ab4386e3f42 "$payload" \
             | sha256sum -c | tee "$scratch/report/payload-check.txt"
           tar -C "$scratch/payload" -xzf "$payload"
       - name: Prepare Python 3.11
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: '3.11.11'
-      - name: Install test tools and check the network namespace
+      - name: Install capture and build tools
         run: |
           set -euo pipefail
           scratch="$RUNNER_TEMP/ballista-stock-wire"
@@ -65,10 +65,6 @@ jobs:
             ca-certificates cmake curl file g++ gcc git iproute2 libssl-dev make pkg-config \
             protobuf-compiler tcpdump tshark util-linux xz-utils
           getent passwd tcpdump > /dev/null
-          # The runner, not root, must own the exported receipt.
-          # shellcheck disable=SC2024
-          sudo -n unshare --net bash -euo pipefail -c 'test "$(ip -o link show | wc -l)" -eq 1; ip -brief link' \
-            > "$scratch/report/namespace-check.txt"
           dpkg-query -W tcpdump tshark iproute2 util-linux protobuf-compiler > "$scratch/report/packages.txt"
       - name: Run the exact locked stock candidate once
         run: |
@@ -79,9 +75,7 @@ jobs:
           py_bin=$(dirname "$(command -v python3.11)")
           printf '%s\n' started > "$scratch/report/candidate-state.txt"
           rc=0
-          # The outer log must remain readable by the unprivileged collector.
-          # shellcheck disable=SC2024
-          sudo -n env -i PATH="$py_bin:/usr/sbin:/usr/bin:/sbin:/bin" HOME="$scratch/home" \
+          env -i PATH="$py_bin:/usr/sbin:/usr/bin:/sbin:/bin" HOME="$scratch/home" \
             LC_ALL=C LANG=C /usr/bin/timeout --kill-after=15s 42m /bin/bash "$scratch/payload/build-and-loopback.sh" \
             > "$scratch/driver.log" 2>&1 || rc=$?
           printf '%s\n' "$rc" > "$scratch/report/candidate-exit.txt"
@@ -96,40 +90,11 @@ jobs:
           if [[ -f "$scratch/driver.log" ]]; then
             tail -c 131072 "$scratch/driver.log" > "$report/driver-tail.log"
           fi
-          receipt="$scratch/payload/receipt"
-          if ! sudo -n test -d "$receipt"; then
-            printf '%s\n' 'No candidate receipt directory.' > "$report/collection-status.txt"
-            exit 0
-          fi
-          # Root reads the private receipts; the runner owns the export.
-          # shellcheck disable=SC2024
-          sudo -n bash -euo pipefail -c '
-            cd "$1"
-            find . -type f \( -name "*.json" -o -name "*.csv" -o -name "*.txt" -o -name "*.sha256" \
-                -o -name "*.log" -o -name "*.file" -o -name "*.ldd" -o -name Cargo.lock \
-                -o -name phase -o -name INPUT-SHA256SUMS \) -print0 \
-              | tar --null -czf - -T -
-          ' _ "$receipt" > "$scratch/evidence.tar.gz"
-          if [[ $(wc -c < "$scratch/evidence.tar.gz") -gt 16777216 ]]; then
-            printf '%s\n' 'Archive exceeded 16 MiB; preserving mandatory wire and cancellation evidence only.' \
-              > "$report/collection-status.txt"
-            # Keep the reduced archive owned by the runner as well.
-            # shellcheck disable=SC2024
-            sudo -n bash -euo pipefail -c '
-              cd "$1"
-              find . -type f \( -name "*.csv" -o -name "*.sha256" -o -name "*exit.txt" \
-                -o -name "*tcpdump.log" -o -name "*namespace.txt" -o -name "*captured-frames.txt" \
-                -o -name comparator-receipt.json -o -name "cancel*.json" -o -name "width*.json" \
-                -o -name listeners-after.txt -o -name phase \) -print0 \
-                | tar --null -czf - -T -
-            ' _ "$receipt" > "$scratch/evidence.tar.gz"
-            test "$(wc -c < "$scratch/evidence.tar.gz")" -le 16777216
+          if [[ -f "$report/payload-check.txt" && -f "$scratch/payload/collect-ci.py" ]]; then
+            python3 "$scratch/payload/collect-ci.py" "$scratch/payload/receipt" "$report"
           else
-            printf '%s\n' 'Collected available allowlisted receipts.' > "$report/collection-status.txt"
+            printf '%s\n' '{"collection":"no_verified_payload","candidate_exit":null}' > "$report/failure-summary.json"
           fi
-          mv "$scratch/evidence.tar.gz" "$report/evidence.tar.gz"
-          cd "$report"
-          sha256sum evidence.tar.gz > evidence.sha256
       - name: Upload receipts, even on gate failure
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
