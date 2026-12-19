@@ -789,6 +789,15 @@ test("stub: a start whose reply arrives after the budget is refused, and nothing
   assert.equal(kinds(env)[0], "intercept", "the attempt did not release after the late reply settled");
 });
 
+test("stub: a same-launch restart is refused with zero provider calls after a refused readiness", async t => {
+  const env = await fixture(t, { native: false });
+  const launch = stubLaunch();
+  assert.equal((await env.owner.start(launch)).ok, false, "readiness refuses the stub");
+  env.events.length = 0;
+  assert.equal((await env.owner.start(launch)).ok, false, "a same-launch restart must not be pinned");
+  assert.deepEqual(env.events, [], "a burned launch id reached a provider");
+});
+
 test("stub: an ambiguous start burns its launch id, so a fresh handle cannot reopen it", async t => {
   const env = await fixture(t, { native: false });
   const launch = stubLaunch();
@@ -898,21 +907,22 @@ test("native: a wrong launch id draws the receiver's own scope refusal (403), no
     assert.equal(env.dispatchCount(), 0);
   });
 
-test("native: a same-launch replacement process is refused before any probe", { skip: SKIP }, async t => {
-  const env = await fixture(t, { native: true });
-  const staged = await stageLaunch(env, { port: await freePort() });
-  const first = await env.owner.start(staged.launch);
-  assert.equal(first.ok, true, "first startup refused");
-  assert.equal((await env.prov.stop(first.handle)).confirmed, true);
+test("native: a same-launch restart is refused with zero provider calls, after its first process was stopped",
+  { skip: SKIP }, async t => {
+    const env = await fixture(t, { native: true });
+    const staged = await stageLaunch(env, { port: await freePort() });
+    const first = await env.owner.start(staged.launch);
+    assert.equal(first.ok, true, "first startup refused");
+    assert.equal((await env.prov.stop(first.handle)).confirmed, true);
 
-  env.events.length = 0;
-  const replacement = await env.owner.start(staged.launch); // same launch id and profile, a new process
-  assert.equal(replacement.ok, false, "a replacement must not be pinned");
-  assert.deepEqual(kinds(env), ["intercept", "intercept", "start", "inspect"], "a same-launch replacement was probed");
-  assert.equal(await env.owner.probe(), null);
-  assert.equal(env.dispatchCount(), 0);
-  assert.equal((await env.prov.stop(replacement.handle)).confirmed, true);
-});
+    env.events.length = 0;
+    // Same launch id and profile. The id is burned by the first start, so the launcher refuses before any provider call.
+    const restart = await env.owner.start(staged.launch);
+    assert.equal(restart.ok, false, "a same-launch restart must not be pinned");
+    assert.deepEqual(env.events, [], "a burned launch id reached a provider");
+    assert.equal(await env.owner.probe(), null);
+    assert.equal(env.dispatchCount(), 0);
+  });
 
 test("native: a retired launch id is refused with no provider effect, even on a fresh handle", { skip: SKIP }, async t => {
   const env = await fixture(t, { native: true });
