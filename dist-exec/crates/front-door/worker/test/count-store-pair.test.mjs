@@ -215,15 +215,19 @@ async function fixture(t) {
 
 // ---- bounded child lifecycle (also exercised without Miniflare by the fault tests below) ----
 const within = (promise, ms, label) => new Promise((resolve, reject) => {
-  const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  const timer = setTimeout(() => reject(new Error(`${label} timed out`)), Math.max(1, ms));
   promise.then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
 });
 
-// Spawns `bin`, observing `exit` (never relying on `close`). Every wait is bounded, so a stdio stream that
-// stays open (inherited by a grandchild) or a failed kill can not hang the test.
-function startChild(bin, args, env, { deadline = 10_000 } = {}) {
+// Spawns `bin` and registers cleanup at once. It observes `exit` (never `close`), and every wait takes an
+// ABSOLUTE deadline (`until`, ms since epoch), so unrelated output can not restart a clock and a stdout
+// stream held open by a descendant can not hang a wait.
+function startChild(t, bin, args, env, { deadline = 10_000 } = {}) {
   const child = spawn(bin, args, { env, stdio: ["pipe", "pipe", "inherit"] });
   let expectedExit = false;
+  let disposed = false;
+  const problems = [];
+  child.on("error", error => problems.push(`child error: ${error.message}`)); // never uncaught
   const exited = new Promise(resolve => {
     child.once("error", error => resolve({ error }));
     child.once("exit", (code, signal) => resolve({ code, signal }));
@@ -246,55 +250,100 @@ function startChild(bin, args, env, { deadline = 10_000 } = {}) {
     ended = true;
     while (waiting.length) waiting.shift()(null);
   });
-  const nextLine = (ms = deadline) => within(Promise.race([
+  const nextLine = (until = Date.now() + deadline) => within(Promise.race([
     new Promise(resolve => {
       if (lines.length) resolve(lines.shift());
       else if (ended) resolve(null);
       else waiting.push(resolve);
     }),
     failed,
-  ]), ms, "waiting for child output");
+  ]), until - Date.now(), "waiting for child output");
   const running = () => child.exitCode === null && child.signalCode === null && child.pid !== undefined;
-  // Idempotent and synchronous: kill only a live child, then release every stream.
+  // Idempotent: marks itself disposed before killing, kills at most once, records a failed kill, releases
+  // streams, and drops the process reference if exit is not confirmed within the budget.
   const dispose = () => {
-    if (running()) try { child.kill("SIGKILL"); } catch { /* reported by the bounded waits */ }
+    if (disposed) return;
+    disposed = true;
+    if (running()) {
+      try {
+        if (!child.kill("SIGKILL")) problems.push("kill(SIGKILL) returned false");
+      } catch (error) {
+        problems.push(`kill threw: ${error.message}`);
+      }
+      const giveUp = setTimeout(() => {
+        if (running()) problems.push("exit not confirmed after kill");
+        child.unref();
+      }, deadline);
+      giveUp.unref();
+      child.once("exit", () => clearTimeout(giveUp));
+    }
     reader.close();
     child.stdout.destroy();
     child.stdin.destroy();
+    for (const problem of problems) console.error(`[count-store-pair] ${problem}`);
+  };
+  t.after(dispose);
+  const expectExit = () => {
+    assert.ok(running(), "the child was not running");
+    expectedExit = true;
+  };
+  // Reads to stdout EOF by `until`; a timeout is a failure, never a stand-in for EOF.
+  const drain = async until => {
+    const seen = [];
+    for (let line = await nextLine(until); line !== null; line = await nextLine(until)) seen.push(line);
+    return seen;
   };
   // Sends a fresh per-run challenge and requires the exact acknowledgement plus exit code 0, no signal.
   const shutdown = async () => {
-    assert.ok(running(), "the child was not running at shutdown");
+    const until = Date.now() + deadline; // one clock for the acknowledgement and the exit
     const challenge = randomBytes(16).toString("hex");
     const ack = `PAIR_DONE ${challenge}`;
-    expectedExit = true;
+    expectExit();
     child.stdin.end(`PAIR_SHUTDOWN ${challenge}\n`);
     const acknowledged = async () => {
-      for (let line = await nextLine(deadline); ; line = await nextLine(deadline)) {
+      for (;;) {
+        const line = await nextLine(until);
         assert.notEqual(line, null, "the child closed stdout without acknowledging the shutdown");
         if (line === ack) return;
         assert.ok(!line.startsWith("PAIR_DONE"), `unexpected acknowledgement: ${line}`);
       }
     };
     try {
-      const [, outcome] = await Promise.all([acknowledged(), within(exited, deadline, "waiting for child exit")]);
+      const [, outcome] = await Promise.all([acknowledged(), within(exited, until - Date.now(), "waiting for child exit")]);
       assert.deepEqual(outcome, { code: 0, signal: null }, "the child did not exit cleanly");
     } finally {
       dispose();
     }
   };
-  return { child, nextLine, failed, exited, running, dispose, shutdown, deadline };
+  // Sends `payload` instead of a valid shutdown. Requires the failing exit AND stdout EOF with no
+  // PAIR_DONE anywhere; the two waits are independent, so neither can substitute for the other.
+  const refuse = async (payload, status) => {
+    const until = Date.now() + deadline;
+    expectExit();
+    child.stdin.end(payload);
+    const [outcome, seen] = await Promise.all([within(exited, until - Date.now(), "waiting for the refusal exit"), drain(until)]);
+    assert.ok(!seen.some(line => line.includes("PAIR_DONE")), `acknowledged an invalid shutdown: ${seen}`);
+    assert.deepEqual(outcome, { code: status, signal: null });
+    dispose();
+  };
+  return { child, nextLine, failed, exited, running, dispose, shutdown, refuse, problems };
 }
 
-// Sends `payload` instead of a valid shutdown and requires a refusal: failing exit, no acknowledgement.
-async function refuseShutdown(handle, payload, status) {
-  handle.child.stdin.end(payload);
-  const outcome = await within(handle.exited, handle.deadline, "waiting for the refusal");
-  for (let line = await handle.nextLine().catch(() => null); line !== null; line = await handle.nextLine().catch(() => null)) {
-    assert.ok(!line.startsWith("PAIR_DONE"), `acknowledged an invalid shutdown: ${line}`);
+// Reads listener lines until PAIR_RESULT under ONE absolute deadline.
+async function waitReady(handle, ms = 20_000) {
+  const until = Date.now() + ms;
+  const listeners = new Map();
+  for (;;) {
+    const line = await handle.nextLine(until);
+    assert.notEqual(line, null, "the Rust test closed stdout before PAIR_RESULT");
+    if (line.startsWith("PAIR_LISTEN ")) {
+      const [, name, address] = line.split(" ");
+      listeners.set(name, `http://${address}`);
+    } else if (line.startsWith("PAIR_RESULT ")) {
+      assert.equal(line, "PAIR_RESULT accepted=2 refused=6 relays=9", "the Rust test did not run to completion");
+      return listeners;
+    }
   }
-  assert.deepEqual(outcome, { code: status, signal: null });
-  handle.dispose();
 }
 
 test("actual #247 coordinator and executor entrypoints answer their own pins and write nothing", { skip, timeout: 30_000 }, async t => {
@@ -353,30 +402,10 @@ test("native relay and actual Store: pins accepted, cross-role and wiring negati
     ...process.env, AXON_COUNT_TEST_INTERCEPT: intercept.host,
     AXON_COUNT_TEST_VARIANTS: Object.entries(sockets).map(([name, address]) => `${name}=${address}`).join(","),
   };
-  const ready = async handle => {
-    const listeners = new Map();
-    for (;;) {
-      const line = await handle.nextLine(20_000);
-      assert.notEqual(line, null, "the Rust test closed stdout before PAIR_RESULT");
-      if (line.startsWith("PAIR_LISTEN ")) {
-        const [, name, address] = line.split(" ");
-        listeners.set(name, `http://${address}`);
-      } else if (line.startsWith("PAIR_RESULT ")) {
-        assert.equal(line, "PAIR_RESULT accepted=2 refused=6 relays=9", "the Rust test did not run to completion");
-        return listeners;
-      }
-    }
-  };
-  const live = new Set();
-  t.after(() => { for (const handle of live) handle.dispose(); }); // synchronous, so it can not hang
-  const launch = () => {
-    const handle = startChild(bin, rustArgs, rustEnv);
-    live.add(handle);
-    return handle;
-  };
+  const launch = () => startChild(t, bin, rustArgs, rustEnv);
   const rust = launch();
   const { child, failed } = rust;
-  const listeners = await ready(rust);
+  const listeners = await waitReady(rust);
   assert.deepEqual([...listeners.keys()].sort(), [
     host("coordinator"), host("executor"), "cross-coordinator-to-executor-host",
     "cross-executor-to-coordinator-host", "foreign-host", "missing-binding", "no-owner", "unpinned", "wrong-binding",
@@ -433,27 +462,27 @@ test("native relay and actual Store: pins accepted, cross-role and wiring negati
   // The Rust driver refuses EOF and malformed shutdown requests with a failing exit and no acknowledgement.
   for (const payload of ["", "PAIR_SHUTDOWN not-a-challenge\n", "PAIR_SHUTDOWN " + "0".repeat(32), "PAIR_DONE\n"]) {
     const refused = launch();
-    await ready(refused);
-    await refuseShutdown(refused, payload, 101);
+    await waitReady(refused);
+    await refused.refuse(payload, 101);
   }
   assert.deepEqual(bucketOps, [], "refusals must not touch a bucket");
 });
 
 // Fault checks for the lifecycle helper, with fake children (no Miniflare, no Rust). Automated.
 const fake = body => ["-e", body];
-const fakeStart = (body, deadline = 600) => startChild(process.execPath, fake(body), process.env, { deadline });
+const fakeStart = (t, body, deadline = 600) => startChild(t, process.execPath, fake(body), process.env, { deadline });
 const readyThen = body => `console.log("READY"); const rl = require("readline").createInterface({ input: process.stdin }); ${body}`;
 const ackFor = (suffix = "") => `rl.once("line", l => { console.log("PAIR_DONE " + l.split(" ")[1] + ${JSON.stringify(suffix)}); })`;
 
-test("lifecycle helper: an exit right after the readiness marker is a failure", async () => {
-  const handle = fakeStart('console.log("READY"); process.exit(0)');
+test("lifecycle helper: an exit right after the readiness marker is a failure", async t => {
+  const handle = fakeStart(t, 'console.log("READY"); process.exit(0)');
   assert.equal(await handle.nextLine(), "READY");
   await assert.rejects(handle.failed, /exited early/);
   await assert.rejects(handle.shutdown(), /not running/);
   handle.dispose();
 });
 
-test("lifecycle helper: a missing, generic, wrong or buffered acknowledgement is rejected", async () => {
+test("lifecycle helper: a missing, generic, wrong or buffered acknowledgement is rejected", async t => {
   for (const [name, body, pattern] of [
     ["none", readyThen('rl.once("line", () => process.exit(0))'), /without acknowledging/],
     ["generic", readyThen('rl.once("line", () => { console.log("PAIR_DONE"); })'), /unexpected acknowledgement/],
@@ -461,7 +490,7 @@ test("lifecycle helper: a missing, generic, wrong or buffered acknowledgement is
     ["prebuffered", `console.log("PAIR_DONE"); ${readyThen('rl.once("line", () => process.exit(0))')}`, /unexpected acknowledgement|without acknowledging/],
     ["suffixed", readyThen(ackFor("x")), /unexpected acknowledgement/],
   ]) {
-    const handle = fakeStart(body);
+    const handle = fakeStart(t, body);
     await handle.nextLine();
     await assert.rejects(handle.shutdown(), pattern, name);
     await within(handle.exited, 2_000, "child exit");
@@ -469,13 +498,13 @@ test("lifecycle helper: a missing, generic, wrong or buffered acknowledgement is
   }
 });
 
-test("lifecycle helper: a nonzero exit or a hang after acknowledgement is bounded and killed", async () => {
-  const bad = fakeStart(readyThen(`${ackFor()}; rl.once("line", () => {}); rl.on("close", () => process.exit(3))`));
+test("lifecycle helper: a nonzero exit or a hang after acknowledgement is bounded and killed", async t => {
+  const bad = fakeStart(t, readyThen(`${ackFor()}; rl.once("line", () => {}); rl.on("close", () => process.exit(3))`));
   await bad.nextLine();
   await assert.rejects(bad.shutdown(), /did not exit cleanly/);
   await within(bad.exited, 2_000, "child exit");
   assert.ok(!bad.running());
-  const hang = fakeStart(readyThen(`${ackFor()}; setInterval(() => {}, 1000)`), 400);
+  const hang = fakeStart(t, readyThen(`${ackFor()}; setInterval(() => {}, 1000)`), 400);
   await hang.nextLine();
   const started = Date.now();
   await assert.rejects(hang.shutdown(), /timed out/);
@@ -484,12 +513,12 @@ test("lifecycle helper: a nonzero exit or a hang after acknowledgement is bounde
   assert.ok(!hang.running());
 });
 
-test("lifecycle helper: a clean acknowledged exit passes, even if a grandchild holds stdout open", async () => {
-  const plain = fakeStart(readyThen(`${ackFor()}; rl.on("close", () => process.exit(0))`));
+test("lifecycle helper: a clean acknowledged exit passes, even if a grandchild holds stdout open", async t => {
+  const plain = fakeStart(t, readyThen(`${ackFor()}; rl.on("close", () => process.exit(0))`));
   await plain.nextLine();
   await plain.shutdown();
   // The grandchild inherits stdout and outlives the child (it exits by itself after 2s), so `close` would lag.
-  const held = fakeStart(`
+  const held = fakeStart(t, `
     require("child_process").spawn("sleep", ["2"], { stdio: ["ignore", "inherit", "inherit"] }).unref();
     ${readyThen(`${ackFor()}; rl.on("close", () => process.exit(0))`)}`, 800);
   await held.nextLine();
@@ -510,4 +539,48 @@ test("provenance guard closes the module graph over the allowlist", () => {
     'const m = await import("./c.js");']) {
     assert.throws(() => assertClosedGraph([...closed, module("d.js", bad)]), bad);
   }
+});
+
+test("lifecycle helper: unrelated output can not restart the readiness or acknowledgement clock", async t => {
+  const noise = 'setInterval(() => console.log("noise"), 20);';
+  const silent = fakeStart(t, noise, 400);
+  let started = Date.now();
+  await assert.rejects(waitReady(silent, 400), /timed out/);
+  assert.ok(Date.now() - started < 1_500);
+  const chatty = fakeStart(t, readyThen(`rl.once("line", () => { ${noise} })`), 400);
+  await chatty.nextLine();
+  started = Date.now();
+  await assert.rejects(chatty.shutdown(), /timed out/);
+  assert.ok(Date.now() - started < 1_500);
+});
+
+test("lifecycle helper: a refused shutdown needs failing exit, real stdout EOF and no acknowledgement", async t => {
+  const refuses = body => fakeStart(t, readyThen(`rl.once("line", () => { ${body} })`), 500);
+  const good = refuses("process.exit(101)");
+  await good.nextLine();
+  await good.refuse("bad\n", 101);
+  const acked = refuses('console.log("PAIR_DONE " + "0".repeat(32)); process.exit(101)');
+  await acked.nextLine();
+  await assert.rejects(acked.refuse("bad\n", 101), /acknowledged an invalid shutdown/);
+  const wrongExit = refuses("process.exit(0)");
+  await wrongExit.nextLine();
+  await assert.rejects(wrongExit.refuse("bad\n", 101), /code: 0/s);
+  // The exit alone is not enough: a descendant keeps stdout open, so EOF never arrives and the wait fails.
+  const open = fakeStart(t, `
+    require("child_process").spawn("sleep", ["2"], { stdio: ["ignore", "inherit", "inherit"] }).unref();
+    ${readyThen('rl.once("line", () => process.exit(101))')}`, 400);
+  await open.nextLine();
+  await assert.rejects(open.refuse("bad\n", 101), /timed out/);
+});
+
+test("lifecycle helper: disposal is idempotent and survives a dead or unkillable child", async t => {
+  const handle = fakeStart(t, 'setInterval(() => {}, 1000)');
+  handle.dispose();
+  handle.dispose();
+  await within(handle.exited, 2_000, "kill");
+  assert.deepEqual(handle.problems, []);
+  const missing = startChild(t, "/nonexistent/axon-binary", [], process.env, { deadline: 300 });
+  await assert.rejects(missing.failed);
+  missing.dispose();
+  missing.dispose();
 });
