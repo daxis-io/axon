@@ -42,13 +42,20 @@ fn run() -> Result<bool, String> {
             ))
         }
     };
+    // The bound is the protocol's, on the raw input. A readiness bearer is 64 digits and may carry
+    // exactly one trailing newline (as `echo` writes it), so its raw bound is one byte larger; the
+    // newline is stripped before the digest check. Profile bytes are delivered exactly as given.
     let limit = kind.limit();
+    let raw_limit = match kind {
+        Kind::Profile => limit,
+        Kind::Readiness => limit + 1,
+    };
     let mut body = Vec::new();
     std::io::stdin()
-        .take(limit + 1)
+        .take(raw_limit + 1)
         .read_to_end(&mut body)
         .map_err(|error| format!("cannot read stdin: {error}"))?;
-    if body.len() as u64 > limit {
+    if body.len() as u64 > raw_limit {
         return Err(format!("{} input exceeds {limit} bytes", kind.name()));
     }
     if kind == Kind::Readiness {

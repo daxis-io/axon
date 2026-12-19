@@ -193,25 +193,46 @@ fn proc_stat(pid: u32) -> Option<(String, u32)> {
     Some((comm, ppid))
 }
 
-fn children_named(parent: u32, name: &str) -> Vec<u32> {
+/// The supervisor's own children whose executable is `name`. The parent link comes from
+/// /proc/<pid>/stat and the name from the full executable path. The 15-byte `comm` field is not
+/// used: it truncates both child names, so matching it finds nothing.
+fn owned_children(parent: u32, name: &str) -> Vec<u32> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
     };
     entries
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .filter(|pid| matches!(proc_stat(*pid), Some((ref comm, ppid)) if comm == name && ppid == parent))
+        .filter(|pid| proc_stat(*pid).is_some_and(|(_, ppid)| ppid == parent))
+        .filter(|pid| {
+            std::fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .and_then(|exe| {
+                    exe.file_name()
+                        .and_then(|file| file.to_str())
+                        .map(|file| file == name)
+                })
+                == Some(true)
+        })
         .collect()
 }
 
-async fn gone(pid: u32) -> bool {
+/// One bounded wait: polls `probe` every 50 ms for at most 5 s and returns its first value.
+async fn wait_for<T>(mut probe: impl FnMut() -> Option<T>) -> Option<T> {
     for _ in 0..100 {
-        if proc_stat(pid).is_none() {
-            return true;
+        if let Some(value) = probe() {
+            return Some(value);
         }
         sleep(Duration::from_millis(50)).await;
     }
-    false
+    None
+}
+
+/// True once `pid` has been reaped (its /proc entry is gone) within the bounded wait.
+async fn gone(pid: u32) -> bool {
+    wait_for(|| proc_stat(pid).is_none().then_some(()))
+        .await
+        .is_some()
 }
 
 async fn bound_supervisor(fx: &Fixture) -> Supervisor {
@@ -238,6 +259,19 @@ async fn exact_delivery_reaches_ready_and_stops_cleanly() -> TestResult {
     let malformed = deliver(&sup.ctl, "readiness", b"not-a-bearer").await;
     assert!(!malformed.success);
     assert!(malformed.stderr.contains("64-digit lowercase hex"));
+    // The one allowed newline is the only extra byte: a second one exceeds the raw bound.
+    let doubled = deliver(
+        &sup.ctl,
+        "readiness",
+        format!("{}\n\n", fx.bearer).as_bytes(),
+    )
+    .await;
+    assert!(!doubled.success);
+    assert!(
+        doubled.stderr.contains("exceeds 64 bytes"),
+        "{}",
+        doubled.stderr
+    );
 
     // One changed byte is a different profile: refused by digest, nothing written.
     let mut changed = fx.profile.clone();
@@ -344,8 +378,14 @@ async fn a_failed_receiver_stops_the_supervisor_and_reaps_the_forwarder() -> Tes
     let ready = deliver(&sup.ctl, "readiness", fx.bearer.as_bytes()).await;
     assert!(ready.success, "{}", ready.stderr);
 
-    let receiver_pids = children_named(sup.pid, "axon-orders-revenue");
-    let forwarder_pids = children_named(sup.pid, "axon-count-loopback");
+    // One bounded wait for both owned children, then exactly one of each.
+    let (receiver_pids, forwarder_pids) = wait_for(|| {
+        let receivers = owned_children(sup.pid, "axon-orders-revenue");
+        let forwarders = owned_children(sup.pid, "axon-count-loopback");
+        (!receivers.is_empty() && !forwarders.is_empty()).then_some((receivers, forwarders))
+    })
+    .await
+    .expect("the supervisor owns a receiver and a forwarder");
     assert_eq!(receiver_pids.len(), 1, "one owned receiver");
     assert_eq!(forwarder_pids.len(), 1, "one owned forwarder");
     let receiver_pid = Pid::from_raw(receiver_pids[0] as i32).expect("pid");
@@ -366,19 +406,13 @@ async fn term_during_startup_is_a_clean_stop() -> TestResult {
     let fx = fixture()?;
     let mut sup = bound_supervisor(&fx).await;
     // The forwarder is spawned after the socket is bound; wait for it so the stop is mid-startup.
-    let mut forwarder_pids = Vec::new();
-    for _ in 0..100 {
-        forwarder_pids = children_named(sup.pid, "axon-count-loopback");
-        if !forwarder_pids.is_empty() {
-            break;
-        }
-        sleep(Duration::from_millis(50)).await;
-    }
-    assert_eq!(
-        forwarder_pids.len(),
-        1,
-        "the forwarder must be running before TERM"
-    );
+    let forwarder_pids = wait_for(|| {
+        let forwarders = owned_children(sup.pid, "axon-count-loopback");
+        (!forwarders.is_empty()).then_some(forwarders)
+    })
+    .await
+    .expect("the forwarder must be running before TERM");
+    assert_eq!(forwarder_pids.len(), 1, "one owned forwarder before TERM");
     terminate(&sup.child);
     let status = wait_exit(&mut sup.child).await;
     assert!(status.success(), "{status}");
