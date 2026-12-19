@@ -25,6 +25,15 @@ test('accepts a packaged module and unrelated remote data URL', () => {
   );
 });
 
+test('accepts runtime URLs for a public storage authority and its manifest', () => {
+  checkWorkerAssets(
+    'const root = new URL(`${storageHost(bucket, region)}/`); new URL("fixture-manifest.json", root);',
+    worker,
+    packaged,
+    emitted,
+  );
+});
+
 for (const js of [
   'import "./part.js";',
   'export { part } from "./part.js";',
@@ -33,6 +42,7 @@ for (const js of [
   String.raw`import("./pa\u0072t.js");`,
   'new URL("../chunks/dep.bin", import.meta.url);',
   'new URL("chunks/part.js", import.meta.url);',
+  'new URL(`./${name}.js`, import.meta.url);',
   'const deps = ["./part.js"];',
   'fetch("/chunks/dep.bin");',
   'new URL("/engine.wasm", import.meta.url);',

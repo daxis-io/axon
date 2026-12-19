@@ -374,6 +374,7 @@ jobs:
         env:
           AXON_CI_BUILD_COMMIT: ${{ github.sha }}
         run: |
+          node --test packages/browser-engine/worker-assets.test.mjs
           node packages/browser-engine/pack.mjs --ci-dist apps/axon-web/dist "$GITHUB_SHA" "$RUNNER_TEMP/sdk-preview"
           node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium firefox webkit
           sha256sum "$RUNNER_TEMP"/sdk-preview/*.tgz
