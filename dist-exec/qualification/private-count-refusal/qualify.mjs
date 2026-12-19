@@ -116,17 +116,17 @@ try {
     "x-axon-count-signature-v1": signature, "x-axon-count-profile-sha256": profile,
     "x-axon-count-read-bytes": allowance,
   };
-  for (const [name, worker, auth] of [
-    ["unauthenticated", caller, {}],
-    ["missing_reservation", caller, headers],
-    ["dispatch_default", dispatch, headers],
-  ]) {
-    const response = await worker.fetch(target, { method: "POST", body, headers: auth, redirect: "error" });
+  for (const [name, auth] of [["unauthenticated", {}], ["missing_reservation", headers]]) {
+    const response = await caller.fetch(target, { method: "POST", body, headers: auth, redirect: "error" });
     cases[name] = {
       status: response.status, body: await response.json(),
       dispatch_traces: dispatchTraces.splice(0), callee_events: calleeEvents.splice(0),
     };
   }
+  const defaultReply = await dispatch.fetch(target, { method: "POST", body, headers, redirect: "error" });
+  cases.dispatch_default = {
+    status: defaultReply.status, body: await defaultReply.json(), callee_events: calleeEvents.splice(0),
+  };
   const response = await caller.fetch("http://tripwire.invalid/controls");
   cases.tripwire_control = {
     outcomes: await response.json(),

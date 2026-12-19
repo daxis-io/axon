@@ -19,10 +19,8 @@ assert.deepEqual(cases.missing_reservation, {
   dispatch_traces: [[{ boundary: "dispatch", binding: "CONTROL", operation: "get", result: "forwarded", key: admissionKey }]],
   callee_events: [{ binding: "CONTROL", operation: "get", key: admissionKey, result: "missing" }],
 });
-assert.deepEqual(cases.dispatch_default, {
-  status: 404, body: { error: "not_found" }, dispatch_traces: [], callee_events: [],
-});
-const { tripwire_control, ...refusals } = cases;
+const { dispatch_default, tripwire_control, ...namedRefusals } = cases;
+assert.deepEqual(dispatch_default, { status: 404, body: { error: "not_found" }, callee_events: [] });
 assert.deepEqual(tripwire_control.outcomes, Array(6).fill("rejected"));
 assert.deepEqual(tripwire_control.dispatch_traces,
   [[{ boundary: "dispatch", binding: "TABLES", operation: "unlistedProbe", result: "blocked" }]]);
@@ -30,17 +28,20 @@ assert.deepEqual(tripwire_control.callee_events.map(({ binding, operation, resul
   `${binding}.${operation}:${result}`).sort(),
   ["CONTROL.get:blocked", "CONTROL.put:blocked", "COUNT_LEAF.runCount:blocked", "TABLES.get:blocked"].sort());
 
-const attempts = Object.values(refusals).flatMap(result => result.dispatch_traces.flat());
+const attempts = Object.values(namedRefusals).flatMap(result => result.dispatch_traces.flat());
 await writeFile(receipt, JSON.stringify({
   source, platform, tool_pins, modules_sha256, stand_ins_sha256, observer_sha256,
   evidence_sha256: createHash("sha256").update(evidence).digest("hex"),
-  scope: "local workerd named dispatch with a caller-side binding observer and scoped empty CONTROL",
-  cases: Object.fromEntries(Object.entries(refusals).map(([name, result]) => [name, {
+  scope: "local workerd binding member accesses in the two wrapped named dispatch requests",
+  cases: Object.fromEntries(Object.entries(namedRefusals).map(([name, result]) => [name, {
     status: result.status, error: result.body.error,
     control_gets: result.callee_events.filter(event => event.binding === "CONTROL" && event.operation === "get").length,
   }])),
-  count_leaf_attempts_in_refusal_cases: attempts.filter(event => event.binding === "COUNT_LEAF").length,
-  tables_attempts_in_refusal_cases: attempts.filter(event => event.binding === "TABLES").length,
+  dispatch_default_routing_check: {
+    status: dispatch_default.status, error: dispatch_default.body.error, callee_events: dispatch_default.callee_events,
+  },
+  count_leaf_attempts_in_named_refusals: attempts.filter(event => event.binding === "COUNT_LEAF").length,
+  tables_attempts_in_named_refusals: attempts.filter(event => event.binding === "TABLES").length,
   forbidden_operation_controls_rejected: tripwire_control.outcomes.filter(outcome => outcome === "rejected").length,
   provider: "pending",
 }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
