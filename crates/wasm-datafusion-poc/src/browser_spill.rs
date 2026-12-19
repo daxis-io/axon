@@ -81,6 +81,8 @@ extern "C" {
     fn host_flush(execution_id: u32, handle_id: u32) -> std::result::Result<(), JsValue>;
     #[wasm_bindgen(catch, js_namespace = globalThis, js_name = axonSpillClose)]
     fn host_close(execution_id: u32, handle_id: u32) -> std::result::Result<(), JsValue>;
+    #[wasm_bindgen(js_namespace = globalThis, js_name = axonSpillRecordMergePass)]
+    fn record_merge_pass(execution_id: u32);
 }
 
 pub(crate) struct BrowserOpfsSpillFactory {
@@ -98,7 +100,7 @@ impl BrowserOpfsSpillFactory {
 }
 
 impl TempFileFactory for BrowserOpfsSpillFactory {
-    fn create_temp_file(&self, _description: &str) -> Result<Arc<dyn SpillFile>> {
+    fn create_temp_file(&self, description: &str) -> Result<Arc<dyn SpillFile>> {
         if self.execution_id == 0 {
             return Err(storage_error(ERROR_UNAVAILABLE));
         }
@@ -106,6 +108,8 @@ impl TempFileFactory for BrowserOpfsSpillFactory {
             state: Arc::new(OpfsFileState {
                 execution_id: self.execution_id,
                 memory_pool: self.memory_pool.clone(),
+                // shortcut: counts merge passes that re-spill, use the DF observer for final merges.
+                merge_output: description == "MultiLevelMergeBuilder intermediate spill",
                 writer_started: AtomicBool::new(false),
                 file_id: OnceLock::new(),
                 sealed_len: OnceLock::new(),
@@ -117,6 +121,7 @@ impl TempFileFactory for BrowserOpfsSpillFactory {
 struct OpfsFileState {
     execution_id: u32,
     memory_pool: Arc<dyn MemoryPool>,
+    merge_output: bool,
     writer_started: AtomicBool,
     file_id: OnceLock<u32>,
     sealed_len: OnceLock<usize>,
@@ -414,6 +419,9 @@ impl SpillWriter for OpfsWriter {
             .map_err(|_| DataFusionError::Internal("OPFS spill file already sealed".to_owned()))?;
         self.buffer = Vec::new();
         self.bridge_reservation.free();
+        if self.handle.file.merge_output {
+            record_merge_pass(self.handle.file.execution_id);
+        }
         Ok(())
     }
 }

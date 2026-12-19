@@ -49,6 +49,9 @@ jobs:
       - name: Check workspace
         run: cargo check --workspace --locked
 
+      - name: Check native fixture generators
+        run: cargo check -p axon-web-wasm --features fixture-generator --bins --locked
+
       - name: Test shared query contract
         run: cargo test -p query-contract --locked
 
@@ -311,6 +314,7 @@ jobs:
         run: npm ci
 
       - name: Build and verify the spill-capable browser artifact
+        id: browser_build
         working-directory: apps/axon-web
         env:
           # The emitted axon-runtime-build.json must name this exact, clean commit.
@@ -347,6 +351,11 @@ jobs:
         working-directory: apps/axon-web
         run: npm test
 
+      - name: Typecheck the web app
+        if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
+        working-directory: apps/axon-web
+        run: npx tsc --noEmit
+
       - name: Run the browser SDK suite
         working-directory: apps/axon-web
         run: npm run test:sdk
@@ -356,20 +365,23 @@ jobs:
         run: npm run test:page-index-v2-fixture
 
       - name: Install browsers for the production bundle and external-memory qualification
+        id: browser_install
+        if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
         working-directory: apps/axon-web
         run: npx playwright install --with-deps chromium firefox webkit
 
       - name: Verify the installed preview package against this commit's browser build
-        if: github.event_name == 'workflow_dispatch'
+        id: installed_sdk
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
         env:
           AXON_CI_BUILD_COMMIT: ${{ github.sha }}
         run: |
           node packages/browser-engine/pack.mjs --ci-dist apps/axon-web/dist "$GITHUB_SHA" "$RUNNER_TEMP/sdk-preview"
-          node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium
+          node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium firefox webkit
           sha256sum "$RUNNER_TEMP"/sdk-preview/*.tgz
 
       - name: Retain the tested CI preview tarball
-        if: github.event_name == 'workflow_dispatch'
+        if: ${{ !cancelled() && steps.installed_sdk.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: browser-engine-ci-preview
@@ -377,10 +389,47 @@ jobs:
           if-no-files-found: error
 
       - name: Query the built bundle under production routing and headers
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
         working-directory: apps/axon-web
         run: npm run test:browser:production-bundle
 
+      - name: Run checkpoint and OPFS parity across Chromium, Firefox and WebKit
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        working-directory: apps/axon-web
+        env:
+          AXON_BROWSER_EXTERNAL_MEMORY_FULL_PARITY: "1"
+        run: |
+          mkdir -p "$RUNNER_TEMP/browser-wasm-evidence"
+          sha256sum src/wasm/axon_web_wasm_bg.wasm dist/assets/*.wasm \
+            | tee "$RUNNER_TEMP/browser-wasm-evidence/wasm-sha256.txt"
+          cmp src/wasm/axon_web_wasm_bg.wasm dist/assets/*.wasm
+          npx playwright test tests/canonical-checkpoint-worker.spec.ts \
+            tests/canonical-checkpoint-multipart.spec.ts tests/opfs-external-memory.spec.ts \
+            --output "$RUNNER_TEMP/browser-wasm-evidence/checkpoint-and-opfs"
+
+      - name: Run the native-oracle browser spill corpus
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        working-directory: apps/axon-web
+        env:
+          AXON_EDITOR_BROWSER_MATRIX: "1"
+          AXON_WEBKIT_PERSISTENT: "1"
+          AXON_BROWSER_MEMORY_PROFILE_MIB: "64"
+          PLAYWRIGHT_BASE_URL: https://127.0.0.1:5174
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: |
+          cargo run --locked -p axon-web-wasm --features fixture-generator \
+            --bin generate-spill-conformance-fixture -- "$RUNNER_TEMP/spill-fixture"
+          npm run dev:server -- --port 5174 --strictPort &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          curl --insecure --fail --retry 30 --retry-connrefused --retry-delay 1 "$PLAYWRIGHT_BASE_URL/" >/dev/null
+          AXON_SPILL_CONFORMANCE_PATH="$RUNNER_TEMP/spill-fixture/table" \
+            npx playwright test --config playwright.editor-smoke.config.ts \
+            --grep 'external-memory conformance corpus' \
+            --output "$RUNNER_TEMP/browser-wasm-evidence/native-oracle-spill"
+
       - name: Run the ten-spill memory qualification
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
         working-directory: apps/axon-web
         run: npm run test:browser:external-memory:qualification
 
@@ -396,7 +445,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: browser-external-memory-playwright-evidence
-          path: apps/axon-web/test-results
+          path: |
+            apps/axon-web/test-results
+            ${{ runner.temp }}/browser-wasm-evidence
           if-no-files-found: warn
 
   browser-datafusion-wasm-size:

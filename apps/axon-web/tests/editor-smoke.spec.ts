@@ -1845,6 +1845,7 @@ test.describe('editor (Phase 1 smoke)', () => {
           terminal.success?.response?.metrics?.spill_files_created,
         );
         expect(terminal.success?.response?.metrics?.spill_cleanup_scopes).toBe(1);
+        expect(terminal.success?.response?.metrics?.spill_active_files).toBe(0);
 
         expect(terminal.success?.preview?.columns).toEqual(expected.columns);
         expect(terminal.success?.preview?.truncated).toBe(false);
