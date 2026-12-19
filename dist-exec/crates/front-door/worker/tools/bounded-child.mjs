@@ -7,6 +7,8 @@
 // - Once a pid exists, only an observed 'exit' event proves exit. A later 'error' (for example a failed kill) is
 //   recorded in signalErrors and never settles exit.
 // - Deadlines are absolute on performance.now(), so the escalation budget cannot be restarted by unrelated events.
+// - Every stop path releases the owned stdout and stderr streams, including when exit was already observed before
+//   stop was called. Release never waits for pipe EOF, because a descendant may hold the pipe open.
 // - An exit that stays unconfirmed after SIGKILL is an explicit failure: startup cleanup throws, and the
 //   registered teardown throws, so the test fails instead of passing over a live child.
 import { spawn as nodeSpawn } from "node:child_process";
@@ -75,34 +77,44 @@ export function startBoundedChild(t, bin, args, {
       signalErrors.push(`kill(${sig}) threw: ${error.message}`);
     }
   };
+  // Destroys, never drains to EOF: a descendant may hold the pipe open indefinitely.
+  const releaseStreams = () => {
+    child.stdout.destroy();
+    child.stderr.destroy();
+  };
   const report = (fields) => ({ started, pid, escalated: false, ...fields, problems: [...signalErrors] });
 
   let stopping;
   const stop = () => {
     stopping ??= (async () => {
-      if (!started) {
-        // ENOENT is emitted on a later tick. Wait for it within the budget before reporting.
-        const settled = await until(exited, clock() + killMs);
-        return report({ confirmed: settled !== TIMED_OUT, exited: settled !== TIMED_OUT,
-          error: spawnFailure?.code, spawnFailure });
+      try {
+        if (!started) {
+          // ENOENT is emitted on a later tick. Wait for it within the budget before reporting.
+          const settled = await until(exited, clock() + killMs);
+          return report({ confirmed: settled !== TIMED_OUT, exited: settled !== TIMED_OUT,
+            error: spawnFailure?.code, spawnFailure });
+        }
+        if (exitStatus) {
+          // Exit was observed before stop was entered. Nothing to signal; release the pipes and report.
+          return report({ confirmed: true, exited: true, code: exitStatus.code, signal: exitStatus.signal });
+        }
+        signalChild("SIGTERM");
+        let outcome = await until(exited, clock() + graceMs);
+        let escalated = false;
+        if (outcome === TIMED_OUT) {
+          escalated = true;
+          signalChild("SIGKILL");
+          outcome = await until(exited, clock() + killMs);
+        }
+        if (outcome === TIMED_OUT) {
+          child.unref?.();
+          signalErrors.push("exit not confirmed after SIGKILL");
+          return report({ confirmed: false, exited: false, escalated });
+        }
+        return report({ confirmed: true, exited: true, escalated, code: outcome.code, signal: outcome.signal });
+      } finally {
+        releaseStreams();
       }
-      if (exitStatus) return report({ confirmed: true, exited: true, code: exitStatus.code, signal: exitStatus.signal });
-      signalChild("SIGTERM");
-      let outcome = await until(exited, clock() + graceMs);
-      let escalated = false;
-      if (outcome === TIMED_OUT) {
-        escalated = true;
-        signalChild("SIGKILL");
-        outcome = await until(exited, clock() + killMs);
-      }
-      child.stdout.destroy();
-      child.stderr.destroy();
-      if (outcome === TIMED_OUT) {
-        child.unref?.();
-        signalErrors.push("exit not confirmed after SIGKILL");
-        return report({ confirmed: false, exited: false, escalated });
-      }
-      return report({ confirmed: true, exited: true, escalated, code: outcome.code, signal: outcome.signal });
     })();
     return stopping;
   };

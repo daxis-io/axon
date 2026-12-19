@@ -100,6 +100,29 @@ test("aborting the test lifecycle signal stops the child and releases its exit",
   assert.equal(pidAlive(child.pid), false);
 });
 
+test("exit observed before stop still releases both pipes without waiting for a descendant's EOF", async t => {
+  // The direct child exits at once. Its descendant inherits stdout and stderr and holds them for a bounded 3 s.
+  const script = [
+    "const { spawn } = require('node:child_process');",
+    "spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { stdio: ['ignore', 'inherit', 'inherit'] });",
+    "process.exit(0);",
+  ].join("\n");
+  const child = startBoundedChild(t, node, ["-e", script], { env: alive });
+  const exitStatus = await child.exited;
+  assert.deepEqual(exitStatus, { code: 0, signal: null }, "the direct child must exit before stop is entered");
+  const started = performance.now();
+  const outcome = await child.stop();
+  const elapsed = performance.now() - started;
+  assert.equal(outcome.confirmed, true);
+  assert.equal(outcome.exited, true);
+  assert.equal(outcome.code, 0);
+  assert.equal(outcome.escalated, false);
+  assert.ok(elapsed < 1_000, `stop waited ${elapsed} ms for a descendant's pipe EOF`);
+  assert.equal(child.child.stdout.destroyed, true, "stdout must be destroyed on an already-exited child");
+  assert.equal(child.child.stderr.destroyed, true, "stderr must be destroyed on an already-exited child");
+  assert.deepEqual(await child.stop(), outcome, "the repeat stop must return the same outcome");
+});
+
 // ---- injected ChildProcess mocks: no real process is spawned or signalled ----
 
 // Stands in for ChildProcess. Its kill() is entirely scripted, and its pid is never signalled by the helper.
