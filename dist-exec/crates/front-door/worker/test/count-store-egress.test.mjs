@@ -6,6 +6,7 @@ import { request } from "node:http";
 import { createRequire } from "node:module";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 const require = createRequire(process.env.AXON_COUNT_RUNTIME_PACKAGE ??
   new URL("../../../scan-leaf-worker/package.json", import.meta.url));
@@ -43,10 +44,10 @@ async function fixture(t) {
     egress("unbound", "executor", "Unbound"),
     egress("malformed", "executor", "Malformed"),
     egress("throwing", "executor", "Throwing"),
-    egress("slow", "executor", "Slow"),
   ];
   const calls = [];
-  const slowStarted = Promise.withResolvers();
+  const entered = Promise.withResolvers();
+  const release = Promise.withResolvers();
   const mf = new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
     workers: [
@@ -68,13 +69,28 @@ async function fixture(t) {
         serviceBindings: { HANDLER: { name: worker.name, entrypoint: handler } },
       }]),
       {
+        ...common, name: "barrier", script: source,
+        serviceBindings: {
+          COUNT_COORDINATOR_STORE: { name: "store", entrypoint: "CountCoordinatorStore" },
+          COUNT_EXECUTOR_STORE: { name: "store", entrypoint: "Blocked" },
+        },
+      },
+      ...["coordinator", "executor"].map(role => ({
+        ...common, name: `direct-barrier-${role}`,
+        script: "export default { fetch(req, env) { return env.HANDLER.fetch(req); } }",
+        serviceBindings: { HANDLER: {
+          name: "barrier",
+          entrypoint: role === "coordinator" ? "CountCoordinatorStoreEgress" : "CountExecutorStoreEgress",
+        } },
+      })),
+      {
         ...common, name: "store",
         script: `
           import { WorkerEntrypoint } from "cloudflare:workers";
           class Store extends WorkerEntrypoint {
             async observe(role, args) {
               if (args.length) throw new Error("unexpected binding arguments");
-              await this.env.OBSERVE.fetch("http://observe/" + role);
+              return this.env.OBSERVE.fetch("http://observe/" + role);
             }
             get() { throw new Error("unexpected object read"); }
             create() { throw new Error("unexpected object mutation"); }
@@ -100,30 +116,36 @@ async function fixture(t) {
           export class Throwing extends Store {
             binding() { throw new Error("test error"); }
           }
-          export class Slow extends Store {
+          export class Blocked extends Store {
             async binding(...args) {
-              await this.observe("slow", args);
-              await new Promise(resolve => setTimeout(resolve, 2800));
+              const result = await this.observe("blocked", args);
+              if (!result.ok) throw new Error("late binding failure");
               return ${JSON.stringify(executor)};
             }
           }
           export default { fetch() { throw new Error("wrong entrypoint"); } };
         `,
-        serviceBindings: { OBSERVE: req => {
+        serviceBindings: { OBSERVE: async req => {
           const role = new URL(req.url).pathname.slice(1);
           calls.push(role);
-          if (role === "slow") slowStarted.resolve();
+          if (role === "blocked" && calls.length === 1) {
+            entered.resolve();
+            if (await release.promise === "reject") return new Response(null, { status: 500 });
+          }
           return new Response(null, { status: 204 });
         } },
       },
     ],
   }));
-  t.after(() => mf.dispose());
+  t.after(() => {
+    release.resolve("reject");
+    return mf.dispose();
+  });
   const direct = async name => {
     const worker = await mf.getWorker(`direct-${name}`);
     return worker.fetch.bind(worker);
   };
-  return { mf, calls, direct, slowStarted: slowStarted.promise };
+  return { mf, calls, direct, entered: entered.promise, release: release.resolve };
 }
 
 test("fixed Worker handlers select only their own named binding on direct calls", async t => {
@@ -165,15 +187,63 @@ test("fixed Worker handlers select only their own named binding on direct calls"
   assert.deepEqual(calls, ["executor", "coordinator", "coordinator"]);
 });
 
-test("Worker admits one in-flight probe per role and bounds RPC wait", { timeout: 10_000 }, async t => {
-  const { calls, direct, slowStarted } = await fixture(t);
-  const fetcher = await direct("slow");
-  const first = post(fetcher, target("executor"));
-  await Promise.race([slowStarted, first]);
-  assert.deepEqual(calls, ["slow"]);
-  assert.equal((await post(fetcher, target("executor"))).status, 503);
-  assert.equal((await first).status, 408);
-  assert.deepEqual(calls, ["slow"]);
+for (const result of ["resolve", "reject"]) {
+  test(`Worker stays busy after a 408 until the RPC can ${result}`, { timeout: 10_000 }, async t => {
+    const { calls, direct, entered, release } = await fixture(t);
+    const executorFetch = await direct("barrier-executor");
+    const coordinatorFetch = await direct("barrier-coordinator");
+    const probeExecutor = () => post(executorFetch, target("executor"));
+    const first = probeExecutor();
+    await Promise.race([entered, first]);
+    assert.deepEqual(calls, ["blocked"]);
+    assert.equal((await probeExecutor()).status, 503);
+    const timedOut = await first;
+    assert.equal(timedOut.status, 408);
+    assert.equal(await timedOut.text(), "");
+
+    // The Store is still behind the barrier, even though the HTTP response completed.
+    assert.equal((await probeExecutor()).status, 503);
+    assert.deepEqual(calls, ["blocked"]);
+    assert.deepEqual(await (await post(coordinatorFetch, target("coordinator"))).json(), coordinator);
+    assert.deepEqual(calls, ["blocked", "coordinator"]);
+
+    release(result);
+    let reply = await probeExecutor();
+    for (let i = 0; reply.status === 503 && i < 200; i++) {
+      await delay(10);
+      reply = await probeExecutor();
+    }
+    assert.equal(reply.status, 200);
+    assert.deepEqual(await reply.json(), executor);
+    assert.deepEqual(calls, ["blocked", "coordinator", "blocked"]);
+  });
+}
+
+test("Worker rejects an oversized chunked probe and times out an unfinished body before RPC", {
+  timeout: 10_000,
+}, async t => {
+  const { mf, calls, direct } = await fixture(t);
+  const address = await mf.ready;
+  const upload = finish => new Promise((resolve, reject) => {
+    const req = request(address, {
+      method: "POST", path, headers: { host: host("executor"), "transfer-encoding": "chunked" },
+    }, reply => {
+      reply.resume();
+      resolve(reply.statusCode);
+      req.destroy();
+    });
+    req.on("error", reject);
+    req.write("{");
+    if (finish) req.end(probe.slice(1) + " ");
+  });
+
+  assert.equal(await upload(true), 413);
+  assert.equal(await upload(false), 408);
+  assert.deepEqual(calls, []);
+  const next = await post(await direct("executor"), target("executor"));
+  assert.equal(next.status, 200);
+  assert.deepEqual(await next.json(), executor);
+  assert.deepEqual(calls, ["executor"]);
 });
 
 test("native loopback proves both pins with CountStoreClient.new_expecting", {

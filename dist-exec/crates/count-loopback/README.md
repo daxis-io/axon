@@ -89,11 +89,16 @@ Container interception registration and its own named Service binding.
 | Coordinator | `axon-count-store-coordinator.invalid` | `CountCoordinatorStoreEgress` | `COUNT_COORDINATOR_STORE` → `CountCoordinatorStore` |
 | Executor | `axon-count-store-executor.invalid` | `CountExecutorStoreEgress` | `COUNT_EXECUTOR_STORE` → `CountExecutorStore` |
 
-Each handler accepts only its own exact URL and probe. It admits one in-flight
-request per role per Worker isolate, gives the probe two seconds, and invokes
-`binding()` with zero arguments. The root and execution in a successful reply
-come from the prebound Service. The client can compare that reply with its
-expected scope using `CountStoreClient::new_expecting`.
+Each handler accepts only its own exact URL and probe and holds one slot per
+role per Worker isolate from before body reading. If a probe is still pending
+after two seconds, its caller receives 408. The deadline aborts body reading
+and prevents dispatch if body validation is still pending. An admitted
+zero-argument `binding()` RPC retains the slot through fulfillment or rejection.
+`ctx.waitUntil()` extends the invocation after the response within the Workers
+execution limit. If the invocation ends without observing settlement, the slot
+stays busy in the isolate and later probes receive 503. The root and execution
+in a successful reply come from the prebound Service. The client can compare
+that reply with its expected scope using `CountStoreClient::new_expecting`.
 
 These pieces are unwired. An executor in the coordinator Container's network
 namespace could call the coordinator interception host directly. The different

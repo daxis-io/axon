@@ -34,7 +34,7 @@ const reject = (status) => new Response(null, { status });
 function handler(role, bindingName) {
   const target = `http://axon-count-store-${role}.invalid${PATH}`;
   let busy = false;
-  return async (request, env) => {
+  return async (request, env, ctx) => {
     if (request.method !== "POST" || request.url !== target) return reject(404);
     const store = env[bindingName];
     if (busy || typeof store?.binding !== "function") return reject(503);
@@ -42,40 +42,41 @@ function handler(role, bindingName) {
     busy = true;
     const controller = new AbortController();
     let timer;
-    try {
-      return await Promise.race([
-        new Promise(resolve => {
-          timer = setTimeout(() => {
-            controller.abort();
-            resolve(reject(408));
-          }, DEADLINE_MS);
-        }),
-        (async () => {
-          const status = await validateBody(request, controller.signal);
-          if (controller.signal.aborted) return reject(408);
-          if (status !== 200) return reject(status);
+    const deadline = new Promise(resolve => {
+      timer = setTimeout(() => {
+        controller.abort();
+        resolve(reject(408));
+      }, DEADLINE_MS);
+    });
+    const operation = (async () => {
+      try {
+        const status = await validateBody(request, controller.signal);
+        if (controller.signal.aborted) return reject(408);
+        if (status !== 200) return reject(status);
 
-          const proof = await store.binding();
-          if (proof?.status === "unbound") return reject(503);
-          if (proof?.status !== "bound" || proof.role !== role ||
-              Object.keys(proof).length !== 4 ||
-              !["status", "role", "root", "execution_id"].every(key => Object.hasOwn(proof, key)) ||
-              !validRoot(proof.root) || typeof proof.execution_id !== "string" ||
-              !proof.execution_id.length || proof.execution_id.length > 64 ||
-              proof.execution_id.startsWith("_") || /[^A-Za-z0-9_-]/.test(proof.execution_id)) {
-            return reject(502);
-          }
-          return Response.json({
-            status: "bound", role, root: proof.root, execution_id: proof.execution_id,
-          }, { headers: { "cache-control": "no-store" } });
-        })(),
-      ]);
-    } catch {
-      return reject(502);
-    } finally {
-      clearTimeout(timer);
-      busy = false;
-    }
+        const proof = await store.binding();
+        if (proof?.status === "unbound") return reject(503);
+        if (proof?.status !== "bound" || proof.role !== role ||
+            Object.keys(proof).length !== 4 ||
+            !["status", "role", "root", "execution_id"].every(key => Object.hasOwn(proof, key)) ||
+            !validRoot(proof.root) || typeof proof.execution_id !== "string" ||
+            !proof.execution_id.length || proof.execution_id.length > 64 ||
+            proof.execution_id.startsWith("_") || /[^A-Za-z0-9_-]/.test(proof.execution_id)) {
+          return reject(502);
+        }
+        return Response.json({
+          status: "bound", role, root: proof.root, execution_id: proof.execution_id,
+        }, { headers: { "cache-control": "no-store" } });
+      } catch {
+        return reject(502);
+      } finally {
+        clearTimeout(timer);
+        busy = false;
+      }
+    })();
+    // Keep the RPC context alive after the HTTP deadline so only its settlement releases the slot.
+    ctx.waitUntil(operation);
+    return Promise.race([deadline, operation]);
   };
 }
 
@@ -83,9 +84,9 @@ const coordinator = handler("coordinator", "COUNT_COORDINATOR_STORE");
 const executor = handler("executor", "COUNT_EXECUTOR_STORE");
 
 export class CountCoordinatorStoreEgress extends WorkerEntrypoint {
-  fetch(request) { return coordinator(request, this.env); }
+  fetch(request) { return coordinator(request, this.env, this.ctx); }
 }
 
 export class CountExecutorStoreEgress extends WorkerEntrypoint {
-  fetch(request) { return executor(request, this.env); }
+  fetch(request) { return executor(request, this.env, this.ctx); }
 }
