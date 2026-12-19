@@ -36,6 +36,14 @@ rustix = { version = "1", features = ["fs", "process"] }
 # directory and startup bound). Adds no dependency.
 gate-suite = []
 
+[[bin]]
+name = "axon-count-receiver-supervisor"
+path = "src/bin/count_receiver_supervisor.rs"
+
+[[bin]]
+name = "axon-count-receiver-exec"
+path = "src/bin/count_receiver_exec.rs"
+
 [[test]]
 name = "image_gate"
 path = "tests/image_gate.rs"

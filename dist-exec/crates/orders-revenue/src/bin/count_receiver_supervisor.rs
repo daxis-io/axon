@@ -17,6 +17,7 @@
 //!   5. accept a readiness bearer whose digest matches the profile; require two readiness
 //!      responses with the exact launch and profile digest and the same boot id;
 //!   6. steady state until TERM (clean stop) or a child exits (failed stop).
+//!
 //! TERM is handled in every stage. Only our own child handles are signalled: TERM first, then KILL
 //! after a bound. Both children are reaped before the process exits.
 #[path = "../guest/protocol.rs"]
