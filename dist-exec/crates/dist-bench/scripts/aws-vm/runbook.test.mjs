@@ -707,7 +707,33 @@ test("the guarded R2 bootstrap starts after both stop safeguards and binds readi
   assert.match(r.calls[sent], /"executionTimeout": \["[1-9][0-9]*"\]/);
   assert.ok(r.calls[sent].includes(`${INSTANCE} ${BOOT_ID} ${boot.nonce} ${boot.wait_until_unix}`));
   assert.doesNotMatch(r.calls[sent], /r2-fixtures-readonly\.env/);
-  assert.ok(r.text.includes(`/run/axon-r2-${boot.nonce}/credentials.json`));
+  // The exact guest path is the loader's contract: the mocked SSM command carries the nonce and
+  // the loader source that builds /run/axon-r2-<nonce>/credentials.json from it. The human log
+  // carries neither the nonce nor the path, so redaction of 12-digit runs cannot rewrite them.
+  assert.ok(r.calls[sent].includes(boot.nonce));
+  assert.ok(r.calls[sent].includes("axon-r2-{nonce}"));
+  assert.ok(r.calls[sent].includes("credentials.json"));
+  assert.equal(r.text.includes(boot.nonce), false, r.text);
+  assert.equal(r.text.includes(`/run/axon-r2-${boot.nonce}/credentials.json`), false, r.text);
+  assert.match(r.text, /R2 bootstrap armed: until_unix=\d+ \(guest nonce and credential path are recorded in the receipt/);
+});
+
+test("the human log masks account ids without rewriting the guest-facing status", () => {
+  // The same mask_provider the script pipes every printed line through, extracted verbatim.
+  const source = readFileSync(script, "utf8");
+  const fn = source.match(/^mask_provider\(\) \{\n[\s\S]*?\n\}\n/m);
+  assert.ok(fn, "mask_provider is defined in the runbook");
+  // 9876543210987 is 13 digits, so it is not an account id and must pass through unchanged.
+  const longer = "9876543210987";
+  const line = `caller account ${ACCOUNT} longer ${longer} instance ${INSTANCE}`;
+  const r = spawnSync("bash", ["-c", `instance=${INSTANCE}\n${fn[0]}\nmask_provider`], {
+    input: `${line}\n`, encoding: "utf8",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes(`caller account <AWS_ACCOUNT_ID> longer ${longer}`), r.stdout);
+  assert.equal(r.stdout.includes(ACCOUNT), false, r.stdout);
+  assert.equal(r.stdout.includes(INSTANCE), false, r.stdout);
+  assert.ok(r.stdout.includes("<INSTANCE_ID>"), r.stdout);
 });
 
 test("the guarded R2 bootstrap fails closed with a durable stop receipt", () => {
