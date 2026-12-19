@@ -1,0 +1,64 @@
+# Offline Ballista-managed Axon COUNT qualification
+
+A stock Ballista scheduler assigns a single static push-staged partition to the native executor. The codecs from the pattern at `77c18ec` serialize a fixed marker. The executor binds the loopback address, grant and immutable request locally, with proxies, redirects and HTTP retries disabled. Ballista repeat-task behavior is unexercised. The receiver owns authorization, admission, replay rejection and COUNT signing.
+
+The joined #236/#237 route uses the native loopback companion, named CountEgress and CountDispatch, the real CountLeaf WASM and a native reducer. Axon's production `read_reduce_bounded` verifies the seal before replying. The Ballista executor verifies private success metadata and decodes at most 512 bytes within a 12-second HTTP deadline. The independent verifier links the executor assignment to the accepted Arrow stream, checks the two sealed stages and compares the final Parquet part with that single non-null Int64 `row_count`.
+
+The verifier independently derives v0 and v1 counts of 10 and 20 from the Delta logs and Parquet metadata. The harness synthesizes v1 by adding a second copy of the pinned v0 Parquet file under a new name. The verifier independently checks the v0 log and Parquet digests against the merged fixture pins. It checks the v0 scan path, size and row count against the independent file, ties the SHA-256 to the receiver's bound manifest and compares it with bytes observed at the leaf's TABLES binding. The test wrapper logs every allowed range GET, rejects other binding operations and verifies the returned byte count and digest. The direct Axon controls separately require 409 `execution_used` on replay and 503 `stopped` on a new grant, with no further TABLES binding operations or dispatches. The STOP control also checks that admission was never recorded.
+
+## Retained ARM64 macOS inputs
+
+The `checks` section of [inputs-macos-arm64.json](inputs-macos-arm64.json) defines the enforced input pins. Preflight records the clean qualification checkout and checks the Workers, pricing config and v0 fixture against merged base `ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3`. It checks the actual receiver, reducer, companion and adapter executable digests, the exact Ballista checkout and retained direct-library digests, the adapter source and linker recipe, the retained Leaf WASM and glue, and the runtime tool versions and pinned files. The adapter self-check runs after the binary checks, inside the sandbox. The receipt records those checks separately from build history.
+
+The following are **declared, unverified build provenance** in this run. Comparing the retained binary digests and the current source or library digests does not attest which inputs built the binaries.
+
+- **Native receiver, reducer and companion.** The prior records attribute the receiver and reducer build to `509c0ce155c4a28868c9f40e90989c17fa1d02f4` and their reuse to the `aa7b34f5bc2f0dddf67eca6d13273fcd597906a0` review. They attribute the companion test build to the merged Axon base. This run checks the executable bytes. It does not verify the native build records or bind those commits to the executables.
+- **Ballista adapter.** Prior records describe compiling with Rust 1.95.0, the adapter source later published in `4b825d3`, and link inputs from Ballista `40a6197aa10cc899f540b6160a6a8b46aff745a7`. This run checks exact adapter, source and direct-library digests separately. It does not rebuild the adapter or verify the toolchain that produced the retained binary.
+- **Leaf.** The [reported retention run](https://github.com/daxis-io/axon/actions/runs/50390581595), attempt 1, lists source `bacb1f85807d6d8c7cbbed214042d03ec53cf92d` and [artifact 17267393435](https://github.com/daxis-io/axon/actions/runs/50390581595/artifacts/17267393435). The archive checksum and `build.txt` checksum are historical metadata. This run verifies the actual WASM and glue digests and the separate `private-count.js` from merged Axon. Fresh merged-source Leaf integration is a separate gate.
+
+### Local isolation
+
+The official entrypoint, `qualify.mjs`, hashes the checked-in [macOS sandbox profile](localhost.sb) and passes the verified contents to `/usr/bin/sandbox-exec`. The launcher records the profile hash and the digest of the completed joined run. Before starting any service, the sandboxed child queries its inherited macOS policy for a default outbound denial (without an address filter) and requires `EPERM` from an explicit non-loopback bind to a documentation address. Both probes are offline and send no packets. The receipt distinguishes the configured profile from the observed kernel results. The successful joined run exercises the loopback connections.
+
+The companion's test-only DNS override, Workerd deny-outbound stub and explicit local service bindings are configured fixture settings. The outbound policy query does not probe any real destination or certify a hosted Container.
+
+### Native and adapter build recipes
+
+Use the retained artifacts for the trial. The commands below describe the reported build recipes for a machine with adequate space. Run the first command in the clean checkout of the receiver/reducer build source above and the second in the clean merged Axon base. Cargo's JSON `compiler-artifact` records supply executable paths for checking against the expected hashes in the digest list. The platform, toolchain, local profile and paths can affect byte-for-byte reproduction.
+
+```sh
+cargo shared build --manifest-path dist-exec/Cargo.toml --locked --offline \
+  -p axon-orders-revenue -p axon-native-executor --bin axon-orders-revenue --bin axon-native-executor \
+  --message-format=json-render-diagnostics
+cargo shared test --manifest-path dist-exec/Cargo.toml --locked \
+  -p axon-count-loopback --bin axon-count-loopback --no-run --message-format=json-render-diagnostics
+```
+
+The adapter linker takes the stock Ballista checkout's retained `target/debug/deps` and a new output file. It checks the pinned libraries and runs Clippy and rustc. The command uses Python 3.11+ and rustup's 1.95.0 Clippy and rustc. A rebuild that produces a different digest is outside this retained-binary gate.
+
+### Run
+
+From the qualification checkout root, set the two paths below for the retained input directory and clean Ballista checkout. The retained directory may use symlinks. Put the native and adapter files at the named paths, the two retained Leaf files under `leaf/build/`, and the pinned installed Wrangler 4.169.1 tool package and lockfile under `tools/` with its `node_modules/`. Preflight validates Node v22.17.0, Miniflare 5.20261127.1-beta, Workerd 1.20261127.1 and the Workerd executable digest. Use a Python 3.11+ interpreter with PyArrow 22.0.0. The verifier checks both requirements.
+
+```sh
+retained=/absolute/path/to/retained-input-directory
+ballista=/absolute/path/to/clean-pinned-ballista-checkout
+node22=$(command -v node)
+python=$(command -v python3)
+fixture=dist-exec/qualification/ballista-managed-count
+scratch_root=${TMPDIR:-/private/tmp}
+df -h "$scratch_root"
+scratch=$(mktemp -d "$scratch_root/ballista-managed-count.XXXXXXXX")
+
+# Optional adapter link recipe, only with adequate disk
+# "$python" "$fixture/link-retained.py" "$ballista/target/debug/deps" "$scratch/relinked-adapter"
+"$node22" "$fixture/qualify.mjs" --self-check
+"$python" -B "$fixture/verify.py" --self-check
+"$node22" "$fixture/qualify.mjs" "$scratch/run" "$retained/ballista-managed-count" \
+  "$retained/axon-orders-revenue" "$retained/axon-native-executor" "$retained/axon-count-loopback" \
+  "$retained/leaf/build" "$retained/tools/package.json" "$ballista"
+/usr/bin/sandbox-exec -p '(version 1) (allow default) (deny network*)' \
+  "$python" -B "$fixture/verify.py" "$scratch/run"
+```
+
+The trial writes a sanitized `receipt.json` in the new run directory. The directory also contains private logs and synthetic grants, so publish only the sanitized receipt. Each run needs a new directory. The verifier refuses to overwrite an existing receipt. Provider Container interception remains outside this loopback run.
