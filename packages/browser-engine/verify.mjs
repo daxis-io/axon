@@ -221,16 +221,18 @@ function startFixtureServer(root, files, provenance, tls) {
     const object = objects[index];
     if (!object) return response.writeHead(404).end();
     response.setHeader('Access-Control-Allow-Origin', '*');
-    response.setHeader('Access-Control-Allow-Headers', 'Range');
+    response.setHeader('Access-Control-Allow-Headers', 'Range, If-Range');
     response.setHeader('Access-Control-Allow-Methods', 'GET, HEAD');
     response.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range, ETag');
     if (request.method === 'OPTIONS') return response.writeHead(204).end();
     if (request.method !== 'GET' && request.method !== 'HEAD') return response.writeHead(405).end();
 
-    const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? '');
+    const ifRange = request.headers['if-range'];
+    const rangeHeader = ifRange && ifRange !== object.etag ? undefined : request.headers.range;
+    const range = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader ?? '');
     const start = range ? Number(range[1]) : 0;
     const end = range?.[2] ? Math.min(Number(range[2]), object.size - 1) : object.size - 1;
-    if ((request.headers.range && !range) || start > end) {
+    if ((rangeHeader && !range) || start > end) {
       return response.writeHead(416, { 'Content-Range': `bytes */${object.size}` }).end();
     }
     response.setHeader('Accept-Ranges', 'bytes');
