@@ -183,6 +183,14 @@ fn hosted_scan_can_call_only_the_named_stop_service_with_a_matching_root() {
 
 #[test]
 fn private_configs_have_no_public_ingress_and_reach_each_other_only_by_service_binding() {
+    let hosted: toml::Table = toml::from_str(&read(
+        &crates().join("front-door/worker/wrangler.hosted.toml"),
+    ))
+    .unwrap();
+    assert_eq!(hosted["main"].as_str(), Some("src/index.js"));
+    assert!(hosted.get("services").is_none());
+    assert!(hosted["vars"].get("PRIVATE_M3").is_none());
+
     let [door, leaf] = [
         "front-door/worker/wrangler.private.toml",
         "scan-leaf-worker/wrangler.private.toml",
@@ -220,6 +228,10 @@ fn private_configs_have_no_public_ingress_and_reach_each_other_only_by_service_b
     }
     assert_eq!(door["main"].as_str(), Some("src/index.private.js"));
     let door_vars = door["vars"].as_table().unwrap();
+    assert_eq!(
+        door_vars["PRIVATE_M3"].as_str(),
+        Some("<SET_TO_1_FOR_PRIVATE_M3>")
+    );
     // The private entry pins both endpoints itself: no deployment var can select a target.
     assert!(!door_vars.contains_key("LEAF_ENDPOINTS"));
     assert!(!door_vars.contains_key("NATIVE_ENDPOINTS"));

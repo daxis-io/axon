@@ -114,6 +114,7 @@ export function makeFrontDoor(mode) {
         headers: request.headers,
         body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
       };
+      if (mode.internalNativeOnly && this.role === "native") init.redirect = "manual";
       // Never start (or reach) a container, or its stand-in, without the mode's authorization.
       const unauthorized = mode.gate(this.env);
       if (unauthorized) return unauthorized;
@@ -170,13 +171,23 @@ export function makeFrontDoor(mode) {
         prepare: () => (mode.prepareContainer ? mode.prepareContainer(this.role, this.ctx, this.env) : null),
         startContainer: () => container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true }),
         idleTimeoutMs: this.idleTimeoutMs(),
+        startRecord: this.role === "coordinator" && mode.coordinatorStartFingerprint
+          ? { storage: this.ctx.storage, fingerprint: mode.coordinatorStartFingerprint }
+          : null,
       });
       return this.gate;
     }
 
     async forwardWhenReady(container, request, path, init) {
+      const controlPath = /^\/v1\/queries\/([A-Za-z0-9_-]{1,64})(\/cancel)?$/.exec(path);
+      const control = this.role === "coordinator" && controlPath && validExecutionId(controlPath[1])
+        && request.method === (controlPath[2] ? "POST" : "GET");
+      if (this.role === "coordinator" && !(control && container.running)) {
+        const refused = mode.coordinatorInterceptRefusal?.(this.ctx, this.env);
+        if (refused) return refused;
+      }
       const gate = this.gateFor(container);
-      const ticket = gate.enter(request.signal);
+      const ticket = gate.enter(request.signal, control);
       // The admission lease and the dispatched generation's in-flight lease are released exactly once: at the
       // body's EOF, read error or cancel for a streamed response, or at once for a bodyless or undispatched one.
       let dispatched = null;

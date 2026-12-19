@@ -23,7 +23,10 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
   | leaf | `POST /scan`, `POST /v3/tasks`, `POST /v3/count` |
   | native | `POST /scan`, `POST /v3/tasks` |
   | native liveness | `GET /healthz`: after the leaf secret and the private gate, answered `ok` by the Worker. No DO, no container. |
-  Nothing is injected: the caller's `x-leaf-shared-secret` is checked by the scan Worker / `/native` route as before.
+  `POST /scan` and `POST /v3/tasks` accept JSON with optional media type parameters and a 16 MiB body
+  limit. They accept no query string and forward only `content-type` and the caller's `x-leaf-shared-secret`.
+  The scan Worker and the native route still verify the credential. Responses pass through with their status,
+  headers and body. A redirect returns 502 `task_redirect`.
   Containers still have `enableInternet: true` for R2 (S3 API); only these two hostnames are intercepted.
 - The private door has no client-facing `/native` or `/native/healthz`: both answer 404 before any secret check or
   Durable Object lookup. Only `NativeOutbound` reaches the `/native` route. The default entry's `/native` is unchanged.
@@ -39,8 +42,9 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
   and one tier prefix for both Workers.
 - Real-port readiness (private door only; `src/private.js` `PRIVATE_READINESS`, gate in `src/readiness.js`):
   `ctx.container.start()` returns before the process listens, and `running` is true from the start. A container
-  is dispatched to only through a live generation: intercepts registered, then the one start, then `GET /healthz`
-  on its own port (coordinator `8090`, native `8080`) answers 2xx. Provisional budget: 10 s per role. Each caller
+  is dispatched to only through a live generation. For a cold start, intercepts are registered, then the
+  container starts, then `GET /healthz` on its own port (coordinator `8090`, native `8080`) answers 2xx.
+  Provisional budget: 10 s per role. Each caller
   has one absolute cutoff (arrival + 10 s) covering setup, health, any teardown wait and the final synchronous
   check before dispatch. Each health attempt is bounded (2 s) and aborted when its generation retires; a late
   answer from an aborted attempt is never accepted. The two roles are called in series on one request
@@ -59,6 +63,13 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
 - The idle alarm defers while any caller is admitted or a setup runs. Overlapping cold callers and callers after a
   restart share one start. The public/default entry has no readiness and is unchanged. Worker `/healthz` never
   starts or probes a container.
+- The private coordinator flushes a durable `pending` record before starting and commits its non-secret
+  routing fingerprint after inactivity setup and the health probe. After Durable Object replacement, the
+  running coordinator is re-probed and serves new work only with a matching committed record and the required
+  bindings and intercept API. A missing, pending or mismatched record gives 503 `container_config_stale`.
+  Authenticated execution status and cancel can still reach the healthy warm coordinator. Its earlier
+  in-flight work is unknown to the replacement Durable Object, so the provider inactivity timeout and
+  operator-verified drain govern when it stops.
 
 - Operator: `tools/private-bridge` (`wrangler dev` with `[dev] ip = "127.0.0.1"` and a `remote = true`
   service binding to the private door). It accepts loopback hosts only and forwards only the door's exact
@@ -102,6 +113,12 @@ suffix). Never act on a resource whose name is not in the reserved list recorded
    scan Worker, then the container applications, each by exact reserved name after re-listing it. R2 data is a
    separate, explicitly authorized step. UNVERIFIED: whether a Worker referenced by a service binding, or a
    container application with a stale image, deletes cleanly; the order above is chosen to avoid both.
+
+For a private Worker version cutover or rollback, keep STOP set while verifying quiescence and empty
+coordinator and native Container instance lists. Deploy the pinned Worker version at 100% using
+`wrangler versions deploy <VERSION_ID>@100% --durable-objects-code-update-mode immediate`.
+Keep the command and successful response as evidence of the update mode. Before clearing STOP, check
+`wrangler deployments status` for the pinned version at 100% and verify both instance lists are still empty.
 
 ## Gates
 

@@ -48,6 +48,7 @@ function env(overrides = {}) {
     BUCKET_ALLOWLIST: "axon-dist-bench-fixtures,axon-dist-bench-exchange,axon-dist-bench-control",
     PRIVATE_M3: "1",
     NATIVE_INSTANCES: "1",
+    NATIVE_EXECUTOR: { idFromName: (n) => n, get: () => ({ fetch: async () => new Response("native") }) },
     LEAF: { fetch: async () => new Response("leaf") },
     CONTROL: { head: async () => null },
     EXECUTION: { idFromName: (n) => n, get: () => ({ fetch: async () => new Response("exec") }) },

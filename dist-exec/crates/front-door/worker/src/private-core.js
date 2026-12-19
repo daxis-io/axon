@@ -5,11 +5,12 @@
 // door's own /native route. No other host is intercepted, nothing here accepts a target from a
 // request, and every credential stays the caller's own (the leaf secret header is passed through,
 // never injected). Anything missing fails closed with a 503 before any container starts.
-import { LEAF_HEADER, authorized, hostedRefusal, refuse } from "./lib.js";
+import { LEAF_HEADER, authorized, hostedRefusal, readLimited, refuse } from "./lib.js";
 
 export const LEAF_HOST = "axon-leaf.internal";
 export const NATIVE_HOST = "axon-native.internal";
 export const ENDPOINTS = { leaf: `http://${LEAF_HOST}`, native: `http://${NATIVE_HOST}` };
+const MAX_TASK_BYTES = 16 * 1024 * 1024;
 
 // Exactly what the coordinator's executor client sends (leaf-client: `POST {base}/scan`,
 // `POST {base}/v3/tasks`, and `POST {base}/v3/count` for the private COUNT leaf only), plus the
@@ -63,14 +64,36 @@ function admit(request, host, routes) {
   return null;
 }
 
-// Intercepted request to the leaf host -> the LEAF binding, same method, path, query, headers, body.
+async function relayTask(request, url, send) {
+  if (url.search || url.hash) return refuse(404, "not_found");
+  const mediaType = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (mediaType !== "application/json") return refuse(415, "unsupported_media_type");
+  const secret = request.headers.get(LEAF_HEADER);
+  if (!secret) return refuse(401, "unauthorized");
+  const body = await readLimited(request, MAX_TASK_BYTES);
+  if (body === null) return refuse(413, "body_too_large");
+  const response = await send(new Request(url, {
+    method: "POST",
+    headers: { "content-type": "application/json", [LEAF_HEADER]: secret },
+    body,
+    signal: request.signal,
+    redirect: "manual",
+  }));
+  if (response.status < 300 || response.status >= 400) return response;
+  response.body?.cancel().catch(() => {});
+  return refuse(502, "task_redirect");
+}
+
+// COUNT keeps its existing wire contract. Scan/task requests use the bounded JSON relay.
 export async function relayLeaf(request, env) {
   const refused = admit(request, LEAF_HOST, LEAF_ROUTES);
   if (refused) return refused;
   const gate = privateRefusal(env);
   if (gate) return gate;
   const url = new URL(request.url);
-  return env.LEAF.fetch(new Request(`https://leaf.internal${url.pathname}${url.search}`, request));
+  const destination = new URL(`https://leaf.internal${url.pathname}${url.search}${url.hash}`);
+  if (url.pathname === "/v3/count") return env.LEAF.fetch(new Request(destination, request));
+  return relayTask(request, destination, (forwarded) => env.LEAF.fetch(forwarded));
 }
 
 // Intercepted request to the native host -> the door's /native route (leaf secret, hosted gate,
@@ -85,20 +108,27 @@ export async function relayNative(request, env, route) {
   const gate = privateRefusal(env);
   if (gate) return gate;
   if (health) return new Response("ok");
-  return route(new Request(`https://door.internal/native${url.pathname}${url.search}`, request), env);
+  if (!authorized(request, env.LEAF_SHARED_SECRET, LEAF_HEADER)) return refuse(401, "unauthorized");
+  const destination = new URL(`https://door.internal/native${url.pathname}${url.search}${url.hash}`);
+  return relayTask(request, destination, (forwarded) => route(forwarded, env));
+}
+
+export function coordinatorInterceptRefusal(ctx, env) {
+  if (typeof ctx.container?.interceptOutboundHttp !== "function" || !ctx.exports?.LeafOutbound || !ctx.exports?.NativeOutbound
+      || typeof env.NATIVE_EXECUTOR?.idFromName !== "function" || typeof env.NATIVE_EXECUTOR?.get !== "function") {
+    return refuse(503, "private_intercept_unavailable");
+  }
+  return null;
 }
 
 // Registered before every coordinator start; fails closed when the provider API or either
 // entrypoint is absent. Only these two hostnames are intercepted (no wildcard, no HTTPS).
 export async function prepareContainer(role, ctx, env) {
   if (role !== "coordinator") return null;
-  const gate = privateRefusal(env);
+  const gate = privateRefusal(env) ?? coordinatorInterceptRefusal(ctx, env);
   if (gate) return gate;
   const container = ctx.container;
   const exports = ctx.exports;
-  if (typeof container?.interceptOutboundHttp !== "function" || !exports?.LeafOutbound || !exports?.NativeOutbound) {
-    return refuse(503, "private_intercept_unavailable");
-  }
   try {
     await container.interceptOutboundHttp(LEAF_HOST, exports.LeafOutbound);
     await container.interceptOutboundHttp(NATIVE_HOST, exports.NativeOutbound);
