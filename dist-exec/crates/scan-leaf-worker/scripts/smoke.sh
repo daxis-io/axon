@@ -91,6 +91,7 @@ p = pathlib.Path(sys.argv[1])
 # Admit the eight-byte trailer, then refuse the larger footer before its GET.
 task = json.loads((p / 'table-without-dv-small.json').read_text())
 task['task_id'] = 'footer-cap'
+task['aggregate'] = None
 task['limits']['max_buffered_bytes'] = 8
 (p / 'footer-cap.json').write_text(json.dumps(task))
 PYTASK
