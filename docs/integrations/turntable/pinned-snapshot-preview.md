@@ -92,7 +92,41 @@ The GitHub CI **Browser external-memory artifact** job runs this fixture and
 `tests/private-delta/package-contract.test.mjs` on the existing
 `private_reader_candidate` opt-in dispatch, after installing Chromium and before
 uploading the candidate. Ordinary pull requests cover the origin checks in the
-web unit suite. The opt-in candidate build sets the legacy
-`VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS` flag. The loopback test sets its own
-preview origin in its Vite server. A bundle for a Turntable trial needs a Vite build
-with the trial origin supplied as `VITE_AXON_TURNTABLE_PREVIEW_ORIGIN`.
+web unit suite. The loopback test sets its own preview origin in its Vite server.
+
+## CI candidate for protected staging
+
+To package a Turntable trial candidate, dispatch **CI** at the intended Axon ref with
+`private_reader_candidate=true` and `turntable_preview_origin` set to the exact
+intended origin. An empty origin retains the existing
+`axon-web-private-reader-staging-candidate` artifact. With an origin, CI uploads
+`axon-web-turntable-staging-candidate` only after checking the packaged files.
+CI validates the supplied origin's HTTPS syntax and records it as the intended
+build target. Hosted approval is a separate decision. The staging operator must
+independently confirm the approved protected origin and compare it to
+`turntable_origin` in `candidate.json` before
+deploying the artifact or using a signed-in session. No real trial hostname has
+been approved yet.
+
+Use the successful run's commit and artifact archive digest to identify the
+download. Inside the archive, `candidate.json` names the origin, app version,
+commit, app entry, private worker, and engine WASM paths. Packaging checks the
+Vite module entry referenced by `index.html` and the worker referenced by that
+entry for the exact configured origin. The runtime manifest names the clean
+source commit.
+
+`engine-wasm-stack-attestation.json` binds the engine WASM and `engine.wasm.br`
+to the source and lockfiles. The staged private facade is verified against the
+existing package pins for the glue, Brotli body, and decoded WASM. The observed
+hashes are recorded under `private_facade` in `candidate.json`.
+`bundle-manifest.json` records SHA-256 for every path under `static/`, including
+the private facade files. The receipt records the SHA-256 of both the engine
+attestation and the file inventory.
+
+Serve the files from `static/` at the approved protected origin. Before the
+signed-in trial, compare served file bytes against the inventory and verify
+that the facade WASM response has `Content-Type: application/wasm` and
+`Content-Encoding: br`. For a client that decodes Brotli, compare the facade
+WASM response against `private_facade.wasm_decoded_sha256` in `candidate.json`. The
+host also needs the same-origin session and proxy routes described above and
+a caller that selects `turntable_preview`.
