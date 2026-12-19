@@ -371,3 +371,79 @@ to infer provider price, throughput, spill headroom or cold-start behavior.
 Credentials come from the environment only: `COORDINATOR_SECRET`, `LEAF_SHARED_SECRET` (for
 executor metrics), `BENCH_OUTPUT_ACCESS_KEY_ID` / `BENCH_OUTPUT_SECRET_ACCESS_KEY` (read the
 output and control buckets), and `AWS_*` for a hosted table store.
+
+## Matched scan Worker range-cap qualification
+
+This scorecard uses the real scan Worker WASM in local workerd with Miniflare R2.
+Both arms use the same native benchmark binary for Delta planning, the independent
+DataFusion oracle, and result verification. Only the Worker build changes. The
+runner requires PR #261 to be merged into Axon main and verifies both clean source
+checkouts. It compares the landed commit's first parent with the landed commit,
+including when GitHub lands the PR as a squash.
+
+The existing seed-42 tiny fixture is 250,000 physical rows, 12 fact Parquet files,
+and about 84 MB. The manifest SHA-256 is
+`29f5fa0b90a83bba8e7d78d0126fce549235641cc35a5c9037d7a6241a69430b`.
+Both Delta snapshots are version 0. The measured task projects adjacent
+`id` and `bucket` INT64 chunks from row group 0 of `fact/part-00000.parquet`.
+The residual `id < 1024` keeps IPC output small and the oracle applies the same
+filter independently over the pinned Delta snapshot with deletion vectors.
+The Worker receives the identical v1 task at every cap except for the buffer cap.
+
+The default sweep executes five serial iterations of 128, 320, 448, 640 and
+16,384 KiB. The two uncompressed INT64 chunks total about 256 KiB for 16,384
+rows. Coalescing with copy-out needs roughly 512 KiB plus the retained bitmap
+for that step. The middle caps bracket the expected exact-read band and 640 KiB
+and 16 MiB give coalesced controls. The scorecard requires a typed match above the
+cap band and an observed GET signature in the middle. Adjacent chunks can give
+equal transferred bytes in the two plans while their peaks and GET counts differ.
+
+From the harness checkout root, prepare the fixture and verify only its identity,
+plan and oracle with the following commands. Use a fresh evidence directory on
+the worktree's volume with sufficient space.
+
+```bash
+df -h .
+cargo shared build --offline --locked --manifest-path dist-exec/Cargo.toml -p axon-dist-bench -j 1
+target=$(cargo shared metadata --locked --no-deps --format-version 1 \
+  --manifest-path dist-exec/Cargo.toml | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
+bench="$target/debug/axon-dist-bench"
+proof=$(mktemp -d "$PWD/.worker-range-cap.XXXXXX")
+mkdir "$proof/scratch"
+"$bench" fixtures --dir "$proof/fixture" --rows 250000 --files 12
+"$bench" worker-range-cap --tables-dir "$proof/fixture" --scratch "$proof/scratch" \
+  --receipt "$proof/inputs.jsonl"
+```
+
+After #261 lands, prepare clean detached worktrees for the landed revision and
+its first parent. Install the locked Worker tools in the harness checkout with
+`npm ci --prefix dist-exec/crates/scan-leaf-worker` and use the Worker build
+prerequisites documented in the [scan Worker README](../scan-leaf-worker/README.md).
+Keep Rust and Node toolchains fixed for the pair. The runner uses the existing
+`release-worker` profile with the `local-stop` scan-only harness.
+
+```bash
+post=$(gh pr view 261 --repo daxis-io/axon --json state,mergeCommit \
+  --jq 'select(.state == "MERGED") | .mergeCommit.oid')
+test -n "$post"
+git fetch origin main
+pre=$(git rev-parse "$post^1")
+git worktree add --detach "$proof/pre-source" "$pre"
+git worktree add --detach "$proof/post-source" "$post"
+df -h "$proof"
+node dist-exec/crates/dist-bench/scripts/worker-range-cap.mjs \
+  "$bench" "$proof/pre-source" "$proof/post-source" "$proof/fixture" "$proof/matched"
+```
+
+`run.json` records the host, tools and source pair. Each arm retains Worker
+module hashes and JSONL attempt records. All scans run against one local isolate
+per arm, with metrics sampled immediately before and after each request.
+`get_attempts` counts TABLES GETs started, including during a refused scan.
+`get_completed_bytes` counts complete bodies read by the Worker binding.
+The leaf's accounted peak is present on success. Wall time covers the local
+HTTP submission through response body receipt. Hosted R2, provider latency and
+CPU time are outside this measurement. The accounted peak covers the leaf's
+buffer accounting. An avoided refusal requires a pre `LimitExceeded` and a post
+success whose digest, row count and column types agree with DataFusion.
+`scorecard.json` retains both attempts per cap and iteration and the total
+avoided refusals. The runner leaves the arm receipts in place if qualification fails.

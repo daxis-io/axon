@@ -11,6 +11,7 @@ mod metrics;
 mod native;
 mod oracle;
 mod scorecard;
+mod worker_range_cap;
 mod workloads;
 
 use std::path::{Path, PathBuf};
@@ -158,6 +159,8 @@ enum Command {
     Run(Box<RunArgs>),
     /// Run the matched DataFusion SQL matrix on one machine.
     NativeBaseline(Box<native::Args>),
+    /// Prepare or capture one local workerd range-cap arm. Use scripts/worker-range-cap.mjs.
+    WorkerRangeCap(Box<worker_range_cap::Args>),
 }
 
 fn env(name: &str) -> Result<String, Error> {
@@ -1127,6 +1130,7 @@ async fn main() {
         }
         Command::Run(args) => run(*args).await,
         Command::NativeBaseline(args) => native::run(*args).await,
+        Command::WorkerRangeCap(args) => worker_range_cap::run(*args).await,
     };
     match outcome {
         Ok(true) => {}
