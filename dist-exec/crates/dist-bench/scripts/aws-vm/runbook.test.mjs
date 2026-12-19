@@ -212,15 +212,15 @@ function sandbox(config = {}, { nonce } = {}) {
   writeFileSync(join(bin, "aws"), STUB);
   chmodSync(join(bin, "aws"), 0o755);
   if (nonce) {
-    // Test-only: the one token_hex call returns the fixed nonce; every other python3 call is real.
-    // Only the exact production statement is intercepted, and it still runs: the real secrets.token_hex(16)
-    // executes, with token_bytes (the only entropy source) pinned to the fixed nonce's bytes. A changed
-    // generator (for example token_hex(8)) fails the exact match and draws real entropy, so it cannot hide.
+    // Test-only: intercepts only an invocation of exactly two argv entries, `-c` and the production
+    // statement. That statement still runs: the real secrets.token_hex(16) executes, with token_bytes
+    // (the only entropy source) pinned to the fixed nonce's bytes. Any other shape, such as a split -c
+    // program or an extra argument, is not intercepted and draws real entropy, so it cannot hide.
     writeFileSync(join(bin, "python3"), `#!/usr/bin/env bash
-if [[ "$*" == "-c import secrets; print(secrets.token_hex(16))" ]]; then
+if [[ $# -eq 2 && "$1" == "-c" && "$2" == "import secrets; print(secrets.token_hex(16))" ]]; then
   exec ${REAL_PYTHON} -c 'import secrets, sys
 secrets.token_bytes = lambda n: bytes.fromhex(sys.argv[1])[:n]
-exec(sys.argv[2])' ${nonce} 'import secrets; print(secrets.token_hex(16))'
+exec(sys.argv[2])' ${nonce} "$2"
 fi
 exec ${REAL_PYTHON} "$@"
 `);
@@ -284,7 +284,12 @@ function handoff(calls) {
   const marker = "<<'AXON_R2_BOOTSTRAP_PY'\n";
   const at = command.indexOf(marker);
   assert.ok(at > 0 && command.endsWith("\nAXON_R2_BOOTSTRAP_PY"), "the loader is delivered whole through its heredoc marker");
-  const invocation = command.slice(0, at).replace(/ $/, "");
+  // Single physical line: the Python invocation and its heredoc operator share one line, separated by
+  // exactly one space, and the first newline in the command is the one that ends the marker line.
+  const prefix = command.slice(0, at);
+  assert.ok(prefix.endsWith(" ") && !prefix.slice(0, -1).endsWith(" "), "exactly one space before the heredoc operator");
+  assert.ok(!prefix.includes("\n") && command.indexOf("\n") === at + marker.length - 1, "no newline separates the command from its heredoc");
+  const invocation = prefix.slice(0, -1);
   const split = spawnSync("python3", ["-I", "-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.stdin.read())))"], {
     input: invocation, encoding: "utf8",
   });
