@@ -549,11 +549,9 @@ impl SandboxQuerySession {
         ipc_bytes: js_sys::Uint8Array,
     ) -> Result<String, JsValue> {
         let limits = ArrowIpcTableLimits::default();
-        if u64::from(ipc_bytes.length()) > limits.max_input_bytes {
-            return Err(JsValue::from_str(
-                "Arrow IPC input exceeds the session byte limit",
-            ));
-        }
+        limits
+            .validate_input_bytes(u64::from(ipc_bytes.length()))
+            .map_err(query_error_to_js_value)?;
         let summary = self
             .session
             .register_arrow_ipc_table(&name, &ipc_bytes.to_vec(), limits)

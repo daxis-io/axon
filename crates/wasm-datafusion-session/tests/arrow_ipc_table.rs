@@ -122,6 +122,9 @@ fn registered_ipc_table_serves_repeated_follow_up_queries_with_exact_types() {
         assert_eq!(summary.batch_count, 1);
         assert_eq!(summary.input_bytes, bytes.len() as u64);
         assert_eq!(session.arrow_ipc_table_count(), 1);
+        assert!(!session.contains_table("events"));
+        assert!(session.table("events").is_none());
+        assert_eq!(session.arrow_ipc_table("events"), Some(&summary));
 
         let (_, count) = query(
             &mut session,
@@ -140,7 +143,7 @@ fn registered_ipc_table_serves_repeated_follow_up_queries_with_exact_types() {
         let (schema, detail) = query(
             &mut session,
             "events",
-            "SELECT amount, event_date FROM events WHERE id = 2",
+            "SELECT amount, event_date FROM EVENTS WHERE id = 2",
         )
         .await
         .expect("second follow-up query runs");
@@ -410,31 +413,53 @@ fn follow_up_sql_is_scoped_to_the_named_table() {
             .await
             .expect("snapshot table opens");
 
-        let error = query(
-            &mut session,
-            "events",
-            "SELECT COUNT(*) FROM snapshot_table",
-        )
-        .await
-        .expect_err("SQL must not read another table");
-        assert!(matches!(
-            error.code,
-            QueryErrorCode::InvalidRequest | QueryErrorCode::UnsupportedFeature
-        ));
+        session
+            .open_parquet_dataset(r#""EVENTS""#, empty_snapshot())
+            .await
+            .expect("the quoted uppercase snapshot name is distinct from the local table name");
 
-        let error = query(
-            &mut session,
-            "events",
+        for sql in [
+            "SELECT COUNT(*) FROM snapshot_table",
             "SELECT (SELECT COUNT(*) FROM UNNEST(ARRAY[1])) FROM events",
-        )
-        .await
-        .expect_err("a nested table function must be refused");
-        assert_eq!(error.code, QueryErrorCode::InvalidRequest);
+            "CREATE TABLE copy AS SELECT * FROM events",
+            "SELECT * FROM events; SELECT * FROM events",
+            "TABLE events",
+            r#"SELECT * FROM "EVENTS""#,
+            "SELECT * FROM public.events",
+        ] {
+            let error = query(&mut session, "events", sql).await.unwrap_err();
+            assert_eq!(error.code, QueryErrorCode::InvalidRequest, "{sql}");
+        }
 
         let error = query(&mut session, "missing", "SELECT 1 FROM missing")
             .await
             .expect_err("unknown IPC table must fail");
         assert_eq!(error.code, QueryErrorCode::InvalidRequest);
+    });
+}
+
+#[test]
+fn failed_local_planning_does_not_change_next_query_budget() {
+    runtime().block_on(async {
+        let mut session = session();
+        session
+            .register_arrow_ipc_table("events", &ipc_stream(&analytics_batch()), default_limits())
+            .await
+            .unwrap();
+        let mut request = QueryRequest::new(
+            "axon-local:events",
+            "SELECT unknown_column FROM events",
+            ExecutionTarget::BrowserWasm,
+        );
+        request.options.runtime_limits = Some(query_contract::QueryRuntimeLimits {
+            max_result_rows: Some(1),
+            ..Default::default()
+        });
+        session.sql("events", &request).await.unwrap_err();
+        let (_, batches) = query(&mut session, "events", "SELECT id FROM events")
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     });
 }
 
@@ -475,6 +500,21 @@ fn limits_are_validated_before_any_parsing() {
     runtime().block_on(async {
         let mut session = session();
         let bytes = ipc_stream(&analytics_batch());
+        let limits = default_limits();
+        let oversize = limits
+            .validate_input_bytes(limits.max_input_bytes + 1)
+            .unwrap_err();
+        assert_eq!(oversize.code, QueryErrorCode::ResourceExhausted);
+        let details = oversize.resource_details.unwrap();
+        assert_eq!(
+            details.resource,
+            query_contract::QueryResource::OperatorMemory
+        );
+        assert_eq!(
+            details.reason,
+            query_contract::QueryResourceReason::QuotaExceeded
+        );
+
         let zero_rows = ArrowIpcTableLimits {
             max_rows: 0,
             ..default_limits()

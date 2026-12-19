@@ -66,6 +66,13 @@ pub mod browser_worker_command {
                 >,
             >,
         ),
+        RegisterArrowIpcTable(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::super::__buffa::view::BrowserWorkerRegisterArrowIpcTableCommandView<
+                    'a,
+                >,
+            >,
+        ),
     }
 }
 pub mod browser_worker_event_envelope {

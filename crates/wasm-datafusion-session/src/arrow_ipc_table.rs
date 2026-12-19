@@ -60,6 +60,17 @@ impl Default for ArrowIpcTableLimits {
 }
 
 impl ArrowIpcTableLimits {
+    /// Checks the upload size before the browser copies the input into Wasm.
+    pub fn validate_input_bytes(&self, input_bytes: u64) -> Result<(), QueryError> {
+        if input_bytes > self.max_input_bytes {
+            return Err(resource_exhausted(format!(
+                "Arrow IPC table input is {input_bytes} bytes, above the {} byte limit",
+                self.max_input_bytes
+            )));
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), QueryError> {
         if self.max_input_bytes == 0
             || self.max_retained_bytes == 0
@@ -123,12 +134,7 @@ impl BrowserDataFusionSession {
         self.ensure_table_name_available(name)?;
 
         let input_bytes = ipc_bytes.len() as u64;
-        if input_bytes > limits.max_input_bytes {
-            return Err(resource_exhausted(format!(
-                "Arrow IPC table input is {input_bytes} bytes, above the {} byte limit",
-                limits.max_input_bytes
-            )));
-        }
+        limits.validate_input_bytes(input_bytes)?;
 
         if self.arrow_ipc_tables.len() >= MAX_TABLES {
             return Err(resource_exhausted(format!(
@@ -470,6 +476,8 @@ fn decode_stream(
     admission: StreamAdmission,
     max_retained_bytes: u64,
 ) -> Result<DecodedTable, QueryError> {
+    // The safe reader builds each flat array with validate_data, including all variable-width
+    // offsets and UTF-8. The record-batch loop adds the Decimal128 precision check.
     let mut reader =
         StreamReader::try_new(Cursor::new(bytes), None).map_err(map_arrow_ipc_error)?;
     let schema = reader.schema();

@@ -1319,12 +1319,6 @@ export interface AxonBrowserClient {
     dataset: BrowserHttpParquetDatasetDescriptor,
     options?: AxonRequestOptions,
   ): Promise<BrowserWorkerOpenedEnvelope>;
-  /** Registers one complete, uncompressed Arrow IPC stream in this client session. */
-  registerArrowIpcTable(
-    name: string,
-    bytes: Uint8Array,
-    options?: AxonRequestOptions,
-  ): Promise<ArrowIpcTableSummary>;
   openUnityCatalogTable(
     name: string,
     options: UnityCatalogOpenOptions,
@@ -1343,6 +1337,15 @@ export interface AxonBrowserClient {
   cancelQuery(queryId: string, options?: AxonRequestOptions): void;
   dispose(name: string, options?: AxonRequestOptions): Promise<BrowserWorkerDisposedEnvelope>;
   terminate(): void;
+}
+
+export interface AxonBrowserClientWithLocalArrowIpc extends AxonBrowserClient {
+  /** Registers one complete, uncompressed Arrow IPC stream in this client session. */
+  registerArrowIpcTable(
+    name: string,
+    bytes: Uint8Array,
+    options?: AxonRequestOptions,
+  ): Promise<ArrowIpcTableSummary>;
 }
 
 type PendingRequest = {
@@ -1417,7 +1420,9 @@ export class DeltaSharingError extends Error {
   }
 }
 
-export function createAxonBrowserClient(options: AxonBrowserClientOptions): AxonBrowserClient {
+export function createAxonBrowserClient(
+  options: AxonBrowserClientOptions,
+): AxonBrowserClientWithLocalArrowIpc {
   if ('worker' in options && typeof options.worker !== 'function') {
     return new AxonBrowserWorkerClient(options.worker, options.requestId, options.onEvent);
   }
@@ -4036,7 +4041,7 @@ async function openUnityCatalogTableWithTableOpener(
   }
 }
 
-class LazyAxonBrowserClient implements AxonBrowserClient {
+class LazyAxonBrowserClient implements AxonBrowserClientWithLocalArrowIpc {
   private client: AxonBrowserWorkerClient | undefined;
   private terminated = false;
 
@@ -4167,7 +4172,7 @@ class LazyAxonBrowserClient implements AxonBrowserClient {
   }
 }
 
-class AxonBrowserWorkerClient implements AxonBrowserClient {
+class AxonBrowserWorkerClient implements AxonBrowserClientWithLocalArrowIpc {
   private readonly worker: Worker;
   private readonly requestId: RequestIdFactory;
   private readonly onEvent?: BrowserWorkerEventHandler;

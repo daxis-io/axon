@@ -45,6 +45,11 @@ pub mod browser_worker_command {
         Dispose(
             ::buffa::alloc::boxed::Box<super::super::super::BrowserWorkerDisposeCommand>,
         ),
+        RegisterArrowIpcTable(
+            ::buffa::alloc::boxed::Box<
+                super::super::super::BrowserWorkerRegisterArrowIpcTableCommand,
+            >,
+        ),
     }
     impl ::buffa::Oneof for Command {}
     impl From<super::super::super::BrowserWorkerOpenTableCommand> for Command {
@@ -121,6 +126,22 @@ pub mod browser_worker_command {
     impl From<super::super::super::BrowserWorkerDisposeCommand>
     for ::core::option::Option<Command> {
         fn from(v: super::super::super::BrowserWorkerDisposeCommand) -> Self {
+            Self::Some(Command::from(v))
+        }
+    }
+    impl From<super::super::super::BrowserWorkerRegisterArrowIpcTableCommand>
+    for Command {
+        fn from(
+            v: super::super::super::BrowserWorkerRegisterArrowIpcTableCommand,
+        ) -> Self {
+            Self::RegisterArrowIpcTable(::buffa::alloc::boxed::Box::new(v))
+        }
+    }
+    impl From<super::super::super::BrowserWorkerRegisterArrowIpcTableCommand>
+    for ::core::option::Option<Command> {
+        fn from(
+            v: super::super::super::BrowserWorkerRegisterArrowIpcTableCommand,
+        ) -> Self {
             Self::Some(Command::from(v))
         }
     }

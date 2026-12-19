@@ -41,6 +41,8 @@ try {
 
 The caller selects and authorizes the bytes. Axon copies the supplied `Uint8Array` view for transfer and checks the stream before registration. The caller retains its original buffer. Queries read the named table in the client's worker session and use the regular browser SQL result API. After the worker assets are loaded, the table requires no network access or server fallback. Use SQL shorthand so the SDK supplies its local table identity.
 
+The client returned by `createAxonBrowserClient` implements `AxonBrowserClientWithLocalArrowIpc`. Registration accepts the optional `requestId`. The packaged coordinator gives a registration 120 seconds from receipt, including time in the child queue. If the child cannot settle it, the coordinator rejects the request with a session invalidation error and releases its in-flight allowance. Reimport the bytes into the replacement session before querying. `cancelQuery` applies to SQL queries. An injected worker must implement the registration command and settle it through a response or worker error.
+
 Supply a complete, little-endian Arrow IPC **stream** with one schema and an explicit end-of-stream marker. Supported columns are flat Null, Boolean, signed and unsigned integers of 8, 16, 32, or 64 bits, Float32, Float64, Decimal128, Date32, UTF-8, binary, and their large-offset UTF-8 and binary variants. Decimal128 precision is 1–38, and scale is −128 through the declared precision. Decimal128 and Date32 keep their Arrow types and values. Column names must be unique and nonempty. The subset excludes IPC files, compression, dictionaries, nested and view types, and custom schema or field metadata.
 
 Table names use 1–63 lowercase ASCII letters, digits, or underscores and begin with a letter or underscore. An open table name, including a name that resolves to the same DataFusion table, must be disposed before reuse. Invalid imports leave existing tables intact.
@@ -56,6 +58,8 @@ Table names use 1–63 lowercase ASCII letters, digits, or underscores and begin
 | Local tables per session                                     |                            32 |
 
 Registration returns `row_count`, `batch_count`, `input_bytes`, and `retained_bytes` with the name. Retained bytes include schema, batches and Arrow array memory. Shared backing buffers can be counted more than once. Disposal releases the table's buffers and restores its session allowance. Other clients have their own sessions. Worker termination or session invalidation releases all local tables, so a new session needs a fresh import.
+
+The local tables' 64 MiB allowance is separate from the 64 MiB snapshot cache in the packaged worker. Together they can account for up to 128 MiB of retained session data. In-flight input, decoding, query operators and result buffers have their own limits and can add to total worker memory.
 
 ## Delta scan admission and footer reads
 

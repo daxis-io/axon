@@ -63,9 +63,7 @@ type LegacySqlCommand = Omit<BrowserWorkerSqlCommand, 'query'> & {
   request?: QueryRequest;
 };
 
-type LegacyWorkerCommand =
-  | Exclude<BrowserWorkerCommand, { register_arrow_ipc_table: unknown }>
-  | { sql: LegacySqlCommand };
+type LegacyWorkerCommand = BrowserWorkerCommand | { sql: LegacySqlCommand };
 
 type ContractQueryRequest = Omit<QueryRequest, 'preferred_target'> & {
   preferred_target: QueryRequest['preferred_target'] | 'remote_service';
@@ -192,6 +190,37 @@ describe('execution contract codegen', () => {
       expect(protobufJson).toHaveProperty(expectedJsonName);
       expect(Object.keys(requiredJsonObject(protobufJson))).toEqual([expectedJsonName]);
     }
+  });
+
+  it('round-trips local Arrow IPC registration bytes and accounting in the generated contract', () => {
+    const bytes = Uint8Array.of(1, 2, 3);
+    const command = normalizeWorkerCommand({
+      register_arrow_ipc_table: { request_id: 'ipc-open', name: 'local_results', bytes },
+    });
+    const decoded = fromJson(BrowserWorkerCommandSchema, command);
+    expect(decoded.command.case).toBe('registerArrowIpcTable');
+    expect(decoded.command.value).toMatchObject({ bytes, requestId: 'ipc-open' });
+    expect(toJson(BrowserWorkerCommandSchema, decoded)).toEqual(command);
+
+    const opened = normalizeWorkerResponse({
+      opened: {
+        request_id: 'ipc-open',
+        name: 'local_results',
+        arrow_ipc: {
+          name: 'local_results',
+          row_count: 2,
+          batch_count: 1,
+          input_bytes: 648,
+          retained_bytes: 821,
+        },
+      },
+    });
+    const response = fromJson(BrowserWorkerResponseEnvelopeSchema, opened);
+    expect(response.response.case).toBe('opened');
+    expect(response.response.value).toMatchObject({
+      arrowIpc: { rowCount: 2n, batchCount: 1n, inputBytes: 648n, retainedBytes: 821n },
+    });
+    expect(toJson(BrowserWorkerResponseEnvelopeSchema, response)).toEqual(opened);
   });
 
   it('uses canonical query plus legacy worker defaults for the checked-in SQL handoff', () => {
@@ -1751,6 +1780,12 @@ function normalizeWorkerCommand(command: LegacyWorkerCommand): JsonObject {
       }),
     };
   }
+  if ('register_arrow_ipc_table' in command) {
+    const { bytes, ...registration } = command.register_arrow_ipc_table;
+    return {
+      register_arrow_ipc_table: { ...registration, bytes: Buffer.from(bytes).toString('base64') },
+    };
+  }
   if ('inspect_parquet' in command) {
     return {
       inspect_parquet: {
@@ -1795,7 +1830,21 @@ function normalizeWorkerCommand(command: LegacyWorkerCommand): JsonObject {
 
 function normalizeWorkerResponse(response: WireBrowserWorkerResponseEnvelope): JsonObject {
   if ('opened' in response) {
-    return { opened: response.opened };
+    const { arrow_ipc, ...opened } = response.opened;
+    return {
+      opened: {
+        ...opened,
+        ...(arrow_ipc && {
+          arrow_ipc: {
+            name: arrow_ipc.name,
+            row_count: String(arrow_ipc.row_count),
+            batch_count: String(arrow_ipc.batch_count),
+            input_bytes: String(arrow_ipc.input_bytes),
+            retained_bytes: String(arrow_ipc.retained_bytes),
+          },
+        }),
+      },
+    };
   }
   if ('success' in response) {
     return {

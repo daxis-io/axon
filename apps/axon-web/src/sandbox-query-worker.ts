@@ -101,6 +101,7 @@ type ActiveCoordinatorQuery = {
 
 type PendingForwardedCommand = {
   arrowIpcBytes?: number;
+  deadline?: ReturnType<typeof setTimeout>;
   context: BrowserWorkerEventContext;
 };
 
@@ -249,16 +250,30 @@ function forwardCommand(command: BrowserWorkerCommand): void {
     }
     buffer = bytes.buffer;
   }
-  pendingForwardedCommands.set(requestId, { context, arrowIpcBytes: buffer?.byteLength });
+  const pending: PendingForwardedCommand = { context, arrowIpcBytes: buffer?.byteLength };
+  if (buffer) {
+    // A timed-out import may already have committed, so recycle its session before allowing retry.
+    pending.deadline = setTimeout(() => {
+      handleChildCrash(
+        `sandbox query child did not settle Arrow IPC registration '${requestId}' within ${runtimeConfig.deadlineMs}ms`,
+      );
+    }, runtimeConfig.deadlineMs);
+  }
+  pendingForwardedCommands.set(requestId, pending);
   try {
     postToChild(
       { kind: 'command', version: PRIVATE_STREAM_PROTOCOL_VERSION, command },
       buffer ? [buffer] : [],
     );
   } catch (error) {
-    pendingForwardedCommands.delete(requestId);
+    finishForwardedCommand(requestId);
     postQueryError(requestId, context, normalizeQueryError(error));
   }
+}
+
+function finishForwardedCommand(requestId: string): void {
+  clearTimeout(pendingForwardedCommands.get(requestId)?.deadline);
+  pendingForwardedCommands.delete(requestId);
 }
 
 function createChild(): Worker {
@@ -555,7 +570,7 @@ function handleChildMessage(message: PrivateChildMessage): void {
     if (message.kind === 'public') {
       workerScope.postMessage(message.envelope);
       const requestId = responseRequestId(message.envelope);
-      if (requestId) pendingForwardedCommands.delete(requestId);
+      if (requestId) finishForwardedCommand(requestId);
       return;
     }
     if (message.kind === 'child_fault') {
@@ -883,9 +898,9 @@ function recycleChild(invalidationReason: string): void {
   }
   activeQueries.clear();
   for (const [requestId, pending] of pendingForwardedCommands) {
+    finishForwardedCommand(requestId);
     postQueryError(requestId, pending.context, invalidationError);
   }
-  pendingForwardedCommands.clear();
   // A child that dies with nothing in flight — the common shape of a boot failure — reports through
   // neither loop above, so surface the reason on its own channel too.
   if (!hadInFlightWork) {

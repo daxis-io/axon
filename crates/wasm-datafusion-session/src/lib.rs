@@ -455,8 +455,9 @@ impl BrowserDataFusionSession {
         self.tables.len()
     }
 
+    /// Returns whether the session has a snapshot-backed table with this name.
     pub fn contains_table(&self, name: &str) -> bool {
-        self.tables.contains_key(name) || self.arrow_ipc_tables.contains_key(name)
+        self.tables.contains_key(name)
     }
 
     pub fn table(&self, name: &str) -> Option<&CachedDataFusionTable> {
@@ -678,19 +679,18 @@ impl BrowserDataFusionSession {
                 self.query_budget,
                 request.options.runtime_limits,
             );
-            let previous = self.datafusion.set_query_budget(budget.into());
             let cursor = self
                 .datafusion
-                .start_arrow_ipc_cursor_with_parameters(
+                .start_arrow_ipc_cursor_with_budget(
                     paged_sql.sql.as_ref(),
                     &request.parameters,
                     limits,
                     request.options.include_explain,
+                    budget.into(),
                 )
-                .await;
-            self.datafusion.set_query_budget(previous);
+                .await?;
             return Ok(BrowserDataFusionIpcCursor {
-                cursor: cursor?,
+                cursor,
                 completion: Some(BrowserDataFusionCursorCompletion {
                     capabilities: CapabilityReport::default(),
                     fallback_file_count: 0,
@@ -1769,7 +1769,11 @@ fn validate_datafusion_sql_scope_inner(
     };
 
     validate_datafusion_query_scope(table_name, query.as_ref())?;
-    if local_arrow && query.visit(&mut LocalArrowTableFactors).is_break() {
+    if local_arrow
+        && query
+            .visit(&mut LocalArrowTableFactors(table_name))
+            .is_break()
+    {
         return Err(wrong_datafusion_table_error(table_name));
     }
     let mut positions = BTreeSet::new();
@@ -1796,16 +1800,29 @@ fn validate_datafusion_sql_scope_inner(
     Ok(())
 }
 
-struct LocalArrowTableFactors;
+struct LocalArrowTableFactors<'a>(&'a str);
 
-impl Visitor for LocalArrowTableFactors {
+impl Visitor for LocalArrowTableFactors<'_> {
     type Break = ();
+
+    fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<Self::Break> {
+        match query.body.as_ref() {
+            SqlSetExpr::Select(select) if select.into.is_none() && query.with.is_none() => {
+                ControlFlow::Continue(())
+            }
+            SqlSetExpr::Query(_) if query.with.is_none() => ControlFlow::Continue(()),
+            _ => ControlFlow::Break(()),
+        }
+    }
 
     fn pre_visit_table_factor(&mut self, factor: &SqlTableFactor) -> ControlFlow<Self::Break> {
         match factor {
-            SqlTableFactor::Table { args: None, .. } | SqlTableFactor::Derived { .. } => {
+            SqlTableFactor::Table {
+                name, args: None, ..
+            } if WasmDataFusionEngine::table_names_match(self.0, &name.to_string()) => {
                 ControlFlow::Continue(())
             }
+            SqlTableFactor::Derived { .. } => ControlFlow::Continue(()),
             _ => ControlFlow::Break(()),
         }
     }
