@@ -1,13 +1,15 @@
 // Preparatory, default-off bootstrap for ONE private COUNT Container per role (coordinator or executor).
 // Nothing in a deployed entry, route, binding or wrangler file references this module.
 //
-// Scope: registration and start only. There is deliberately NO readiness wrapper here (see the later runtime-assembly gate below).
+// Scope: registration and start, plus one unregistered launch-label inspection (below). There is deliberately NO
+// readiness wrapper here (see the later runtime-assembly gate below).
 //
 // Per role, in ONE transaction under the owning Durable Object's start gate (ctx.blockConcurrencyWhile):
 //   coordinator: the signed COUNT dispatch intercept (CountEgress), then its fixed binding intercept
 //                (CountCoordinatorStoreEgress);
 //   executor:    its fixed binding intercept (CountExecutorStoreEgress) only;
-// then the one start with Internet disabled. Registration and start are never split across callbacks.
+// then the one start with Internet disabled and a fresh launch label. Registration and start are never split across
+// callbacks.
 //
 // Identity, not just validity. Before any effect the caller's Container handle, role, ctx.id.name, both pinned
 // authorities, provider callbacks (interceptOutboundHttp, start), the egress handlers, the role's service
@@ -34,10 +36,22 @@
 // LIMIT: this separates handles and registrations only. Handle separation (including with mock handles) cannot
 // prove the provider places the two roles' Containers in separate network namespaces; an approved integrator
 // must prove that against the real provider (see roleIsolationReport()).
+//
+// LAUNCH LABEL AND INSPECTION (unregistered). The one start carries a fresh label (LAUNCH_LABEL_NAME), generated at the
+// guarded launch and recorded only on that claim. inspectCountRoleLaunch() asks the provider for the handle's image and
+// labels, one call at a time under a hard deadline, and resolves true only while the exact claim still holds before and
+// after that call and the provider reports the snapshotted image and this claim's label. It is a provider-reported
+// point-in-time observation only: it admits no traffic, probes no query endpoint, does not start, restart, signal or
+// destroy a Container, mutates no storage, and is not readiness. Once an observation begins, any refusal is sticky.
+//
 // Literal copies of the hosts the existing handlers accept (count-egress.js, count-store-egress.js); those
 // modules may export handler classes only, so the tests pin these literals against the real handlers.
 const COUNT_DISPATCH_HOST = "axon-count-dispatch.invalid";
 const countStoreHost = (role) => `axon-count-store-${role}.invalid`;
+// 11 bytes (the pinned limit is 16); values are 36-byte UUIDs (the pinned limit is 64) with no control characters.
+const LAUNCH_LABEL_NAME = "axon-launch";
+const INSPECT_DEADLINE_MS = 2_000;
+const freshLaunchLabel = () => crypto.randomUUID();
 
 const ROLES = {
   coordinator: {
@@ -56,8 +70,10 @@ const ROLES = {
   },
 };
 
-// Container handle -> { phase, effects }. phase: "idle", "attempting", "started", "failed". The record is removed
-// again only when no provider call was made.
+// Container handle -> { phase, effects, snap, label, observing, inspectable }. phase: "idle", "attempting", "started",
+// "failed". The record is removed again only when no provider call was made. label is this claim's launch label;
+// observing is the single in-flight inspection slot (released only by that call settling); inspectable turns false
+// on the first refusal after an inspection begins, and never returns.
 const attempts = new WeakMap();
 
 const unavailable = () => new Error("COUNT role Container is unavailable");
@@ -75,6 +91,7 @@ function snapshot(ctx, env, role, receiverEnv) {
   if (!spec || env?.COUNT_STAGING_ENABLED !== "1" || !container || container.running !== false) throw unavailable();
   const intercept = container.interceptOutboundHttp;
   const start = container.start;
+  const inspect = container.inspect;
   const image = container.images?.base;
   const mine = pin(env[spec.authority]);
   const other = pin(env[spec.other]);
@@ -87,24 +104,29 @@ function snapshot(ctx, env, role, receiverEnv) {
   if (receiverEnv === null || typeof receiverEnv !== "object" ||
       !Object.values(receiverEnv).every((value) => typeof value === "string")) throw unavailable();
   return Object.freeze({
-    role, spec, container, name: mine, mine, other, image, intercept, start, handlers,
+    role, spec, container, name: mine, mine, other, image, intercept, start, inspect, handlers,
     services: spec.requires.map(([name]) => env[name]),
     receiverEnv: Object.freeze({ ...receiverEnv, COUNT_STAGING_ENABLED: "1" }),
   });
 }
 
-// Synchronous. Throws unless the live ctx/env still carry exactly the snapshotted identity.
-function verify(snap, ctx, env, running) {
+// Synchronous. True only while the live ctx/env still carry exactly the snapshotted identity.
+function holds(snap, ctx, env, running) {
   const { spec, container } = snap;
-  const same = env?.COUNT_STAGING_ENABLED === "1" && ctx?.container === container &&
+  return env?.COUNT_STAGING_ENABLED === "1" && ctx?.container === container &&
     (running === undefined || container.running === running) && ctx.id?.name === snap.name &&
     pin(env[spec.authority]) === snap.mine && pin(env[spec.other]) === snap.other &&
     container.interceptOutboundHttp === snap.intercept && container.start === snap.start &&
+    container.inspect === snap.inspect &&
     container.images?.base === snap.image &&
     spec.intercepts.every(([, entrypoint], i) => ctx.exports?.[entrypoint] === snap.handlers[i]) &&
     spec.requires.every(([name, method], i) => env[name] === snap.services[i] && typeof env[name]?.[method] === "function") &&
     spec.forbids.every((name) => env[name] === undefined || env[name] === null);
-  if (!same) throw unavailable();
+}
+
+// Synchronous. Throws unless the live ctx/env still carry exactly the snapshotted identity.
+function verify(snap, ctx, env, running) {
+  if (!holds(snap, ctx, env, running)) throw unavailable();
 }
 
 // The one transaction. Caller holds the DO start gate. Resolves true only when every registration resolved and
@@ -121,10 +143,13 @@ async function transact(snap, ctx, env, record) {
     }
     record.effects = true; // also true for a role with no registration: the start is a provider call
     record.phase = "attempting";
+    // Fresh per launch, generated after the last identity check and recorded only on this claim. Never a request input.
+    record.label = freshLaunchLabel();
     // `start` may be synchronous or return a thenable; an explicit false or a rejection is a failure. After any
     // start attempt the handle stays single use.
     const result = Reflect.apply(snap.start, snap.container, [{
       image: snap.image, enableInternet: false, env: { ...snap.receiverEnv },
+      labels: { [LAUNCH_LABEL_NAME]: record.label },
     }]);
     if (result === false || ((typeof result === "object" || typeof result === "function") && result !== null &&
         typeof result.then === "function" && (await result) === false)) throw unavailable();
@@ -142,7 +167,7 @@ export async function startCountRoleContainer(ctx, env, role, receiverEnv) {
   if (typeof ctx?.blockConcurrencyWhile !== "function") throw unavailable();
   const snap = snapshot(ctx, env, role, receiverEnv);
   if (attempts.has(snap.container)) throw unavailable();
-  const record = { phase: "idle", effects: false };
+  const record = { phase: "idle", effects: false, snap, label: null, observing: false, inspectable: true };
   attempts.set(snap.container, record); // synchronous claim: a racing caller is refused
   let started = false;
   try {
@@ -157,4 +182,64 @@ export async function startCountRoleContainer(ctx, env, role, receiverEnv) {
     if (!record.effects && attempts.get(snap.container) === record) attempts.delete(snap.container); // never after a provider call
     throw unavailable();
   }
+}
+
+// UNREGISTERED. Point-in-time, validation-only observation of this exact present claim. Resolves true only when the
+// provider reports the snapshotted image and this claim's launch label (both nonempty) while the claim's identity holds
+// before and after the one provider call. Throws otherwise and never returns provider data.
+// - At most one provider call is outstanding per claim. A call made while one is in flight is refused, not queued,
+//   and the slot is held until that call actually settles, even after its deadline has expired.
+// - The deadline is a relative setTimeout (the runtime's monotonic timer), raced against the call as in
+//   count-store-egress.js.
+// - Only the provider call's own completion releases the slot. A late or superseded completion cannot change phase,
+//   effects, label or any other claim, and cannot bless a swapped handle: its answer is ignored once refused.
+// - Once an observation begins, any refusal (mismatch, empty value, timeout, rejection, identity drift) is sticky for
+//   this claim. Launch state is never changed here.
+export async function inspectCountRoleLaunch(ctx, env, role) {
+  const record = attempts.get(ctx?.container);
+  if (!record || record.phase !== "started" || record.snap.role !== role || !record.inspectable) throw unavailable();
+  if (record.observing) throw unavailable();
+  const snap = record.snap;
+  const refuse = () => {
+    record.inspectable = false;
+    throw unavailable();
+  };
+  if (typeof snap.inspect !== "function" || !holds(snap, ctx, env, true)) refuse();
+
+  record.observing = true;
+  const provider = (async () => {
+    try {
+      return { settled: true, info: await Reflect.apply(snap.inspect, snap.container, []) };
+    } catch {
+      return { settled: false };
+    } finally {
+      record.observing = false; // the only completion of this one slot
+    }
+  })();
+  let timer;
+  const deadline = new Promise((resolve) => { timer = setTimeout(() => resolve(null), INSPECT_DEADLINE_MS); });
+  let outcome;
+  try {
+    outcome = await Promise.race([provider, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (outcome?.settled !== true) refuse(); // deadline expired, or the provider call failed
+
+  // The identity and the answer are both rechecked after the await. A swapped, superseded or drifted claim is refused.
+  let matches = false;
+  try {
+    const info = outcome.info;
+    const labels = info?.labels;
+    matches = attempts.get(snap.container) === record && record.inspectable && holds(snap, ctx, env, true) &&
+      info !== null && typeof info === "object" &&
+      typeof info.image === "string" && info.image.length > 0 && info.image === snap.image &&
+      labels !== null && typeof labels === "object" && Object.hasOwn(labels, LAUNCH_LABEL_NAME) &&
+      typeof labels[LAUNCH_LABEL_NAME] === "string" && record.label.length > 0 &&
+      labels[LAUNCH_LABEL_NAME] === record.label;
+  } catch {
+    matches = false;
+  }
+  if (!matches) refuse();
+  return true;
 }
