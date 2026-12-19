@@ -37,6 +37,8 @@ loader, root, boot_file, mounts, instance, boot, nonce, until = sys.argv[1:9]
 spec = importlib.util.spec_from_file_location("guest_loader", loader)
 guest = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guest)
+if guest.RUN != Path("/run"):
+    sys.exit("the real loader's RUN is not /run")
 polled = []
 real_open = os.open
 
@@ -211,8 +213,15 @@ function sandbox(config = {}, { nonce } = {}) {
   chmodSync(join(bin, "aws"), 0o755);
   if (nonce) {
     // Test-only: the one token_hex call returns the fixed nonce; every other python3 call is real.
+    // Only the exact production statement is intercepted, and it still runs: the real secrets.token_hex(16)
+    // executes, with token_bytes (the only entropy source) pinned to the fixed nonce's bytes. A changed
+    // generator (for example token_hex(8)) fails the exact match and draws real entropy, so it cannot hide.
     writeFileSync(join(bin, "python3"), `#!/usr/bin/env bash
-if [[ "$*" == *token_hex* ]]; then echo ${nonce}; exit 0; fi
+if [[ "$*" == "-c import secrets; print(secrets.token_hex(16))" ]]; then
+  exec ${REAL_PYTHON} -c 'import secrets, sys
+secrets.token_bytes = lambda n: bytes.fromhex(sys.argv[1])[:n]
+exec(sys.argv[2])' ${nonce} 'import secrets; print(secrets.token_hex(16))'
+fi
 exec ${REAL_PYTHON} "$@"
 `);
     chmodSync(join(bin, "python3"), 0o755);
@@ -261,18 +270,29 @@ function run(box, args, extra) {
 
 const index = (calls, needle) => calls.findIndex((c) => c.includes(needle));
 
-// Parses the logged `ssm send-command` that hands the credentials to the guest: the JSON
-// parameters are the logged argument between --parameters and the trailing --query.
+// Parses the logged `ssm send-command` that hands the credentials to the guest. The JSON parameters
+// are the logged argument between --parameters and the trailing --query. The guest command must be
+// the whole bootstrap invocation through its heredoc marker, and its argv is split the way a POSIX
+// shell splits it (shlex), so the arity is exact: python3, -I, -, instance, boot, nonce, deadline, command.
 function handoff(calls) {
   const line = calls.find((c) => c.includes("send-command") && c.includes("python3 -I -"));
   assert.ok(line, "the handoff SSM command was sent");
   const start = line.indexOf("--parameters ") + "--parameters ".length;
-  const [command] = JSON.parse(line.slice(start, line.lastIndexOf(" --query Command.CommandId"))).commands;
-  const head = command.match(/^python3 -I - (\S+) (\S+) (\S+) (\S+) /);
-  assert.ok(head, "the handoff runs the loader with instance, boot, nonce and deadline argv");
+  const parameters = JSON.parse(line.slice(start, line.lastIndexOf(" --query Command.CommandId")));
+  assert.equal(parameters.commands.length, 1, "the handoff is a single guest command");
+  const [command] = parameters.commands;
   const marker = "<<'AXON_R2_BOOTSTRAP_PY'\n";
-  const source = command.slice(command.indexOf(marker) + marker.length, command.lastIndexOf("\nAXON_R2_BOOTSTRAP_PY"));
-  return { argv: head.slice(1, 5), source };
+  const at = command.indexOf(marker);
+  assert.ok(at > 0 && command.endsWith("\nAXON_R2_BOOTSTRAP_PY"), "the loader is delivered whole through its heredoc marker");
+  const invocation = command.slice(0, at).replace(/ $/, "");
+  const split = spawnSync("python3", ["-I", "-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.stdin.read())))"], {
+    input: invocation, encoding: "utf8",
+  });
+  assert.equal(split.status, 0, split.stderr);
+  const argv = JSON.parse(split.stdout);
+  assert.equal(argv.length, 8, `the handoff has exactly 8 argv entries, got ${argv.length}`);
+  const source = command.slice(at + marker.length, -"\nAXON_R2_BOOTSTRAP_PY".length);
+  return { argv, source, guest: argv[7] };
 }
 
 test("the hosted guard refuses without each piece, before any AWS call", () => {
@@ -782,15 +802,22 @@ test("the R2 handoff is exact: both shutdown safeguards first, the real loader's
   assert.ok(sent !== -1, r.text);
   const timer = index(r.calls, "shutdown -h +90");
   assert.ok(timer !== -1 && timer < sent, "on-instance timer precedes the handoff");
+  // The timer must be read back successfully (status Success, then MODE/USEC/BOOT_ID output), not merely submitted.
+  const timerStatus = r.calls.findIndex((c) => c.includes("get-command-invocation") && c.includes("cmd-timer") && c.endsWith("--query Status"));
+  const timerRead = r.calls.findIndex((c) => c.includes("get-command-invocation") && c.includes("cmd-timer") && c.endsWith("--query StandardOutputContent"));
+  assert.ok(timer < timerStatus && timerStatus < timerRead && timerRead < sent, "timer read-back completes before the handoff");
+  assert.equal(receipt.on_instance_timer, "shutdown -h +90 (read back)");
   const alarm = index(r.calls, "put-metric-alarm");
   const confirmed = index(r.calls, "describe-alarms");
   assert.ok(alarm !== -1 && alarm < confirmed && confirmed < sent, "CloudWatch stop alarm is confirmed before the handoff");
 
-  // The handoff boundary: the SSM command's parsed argv is exactly this attempt's instance, boot,
-  // nonce and deadline; the loader source it carries is the one the harness runs below.
+  // The handoff boundary: the complete guest invocation, exact argv, and the loader source that is the
+  // repository's r2-bootstrap.py (the runbook embeds the file with trailing newlines stripped).
   const h = handoff(r.calls);
-  assert.deepEqual(h.argv, [INSTANCE, BOOT_ID, FIXED_NONCE, String(boot.wait_until_unix)]);
-  assert.ok(h.source.includes('RUN = Path("/run")'), "the loader's RUN is /run");
+  assert.deepEqual(h.argv.slice(0, 3), ["python3", "-I", "-"]);
+  assert.deepEqual(h.argv.slice(3, 7), [INSTANCE, BOOT_ID, FIXED_NONCE, String(boot.wait_until_unix)]);
+  assert.ok(h.guest.startsWith("set -e; umask 077; "), "the guest command is the bench payload under set -e");
+  assert.equal(h.source, readFileSync(join(here, "r2-bootstrap.py"), "utf8").replace(/\n+$/, ""));
 
   // Real loader on the captured argv: the path it polls is the whole guest path, nothing rewritten.
   const root = join(box.dir, "run");
@@ -803,7 +830,7 @@ test("the R2 handoff is exact: both shutdown safeguards first, the real loader's
   writeFileSync(harness, HANDOFF_HARNESS);
   writeFileSync(bootFile, BOOT_ID);
   writeFileSync(mounts, `1 0 0:1 / ${root} rw - tmpfs tmpfs rw\n`);
-  const g = spawnSync("python3", ["-I", harness, loader, root, bootFile, mounts, ...h.argv], { encoding: "utf8" });
+  const g = spawnSync("python3", ["-I", harness, loader, root, bootFile, mounts, ...h.argv.slice(3, 7)], { encoding: "utf8" });
   assert.equal(g.status, 0, g.stderr);
   assert.deepEqual(JSON.parse(g.stdout).polled, [`/run/axon-r2-${FIXED_NONCE}/credentials.json`]);
 
