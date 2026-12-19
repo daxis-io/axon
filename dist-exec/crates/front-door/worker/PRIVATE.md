@@ -37,15 +37,24 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
   coordinator requests share one prepare-then-start (DO interleaving is at awaits); a refusal is shared.
   The config lint checks `NATIVE_INSTANCES` = native `max_instances`, coordinator `max_instances = 1`
   and one tier prefix for both Workers.
-- Real-port readiness (private door only; `src/private.js` `PRIVATE_READINESS`): `ctx.container.start()` returns
-  before the process listens, and `running` is true from the start, so a container is forwarded to only after
-  `GET /healthz` on its own port (coordinator `8090`, native `8080`) answers 2xx. The probe is bounded (10 s
-  budget, 2 s per attempt, 250 ms spacing) and carries no request payload; the original request is sent once,
-  after readiness. A probe that never answers, errors or answers non-2xx stops the container and returns
-  `503 container_not_ready` (`Retry-After: 5`, no detail) without forwarding. Readiness is per start: it resets
-  when the container stops (idle alarm, failure), a port error after readiness re-probes before the next forward
-  (no new start), and overlapping cold callers share one start and one probe. The public/default entry has no
-  readiness and is unchanged. Worker `/healthz` never starts or probes a container.
+- Real-port readiness (private door only; `src/private.js` `PRIVATE_READINESS`, gate in `src/readiness.js`):
+  `ctx.container.start()` returns before the process listens, and `running` is true from the start. A container
+  is forwarded to only through a live generation: intercepts registered, then the one start, then `GET /healthz`
+  on its own port (coordinator `8090`, native `8080`) answers 2xx. Every pre-forward step (intercepts, start,
+  inactivity, probes) shares one generation deadline of `overallMs` = 50 s, derived from the 60 s W1 operator
+  budget minus 5 s headroom per hop (operator -> bridge, bridge -> door). A caller waits no longer than its
+  arrival + the same 50 s. Each health attempt is bounded (2 s) and aborted when its generation retires.
+- A failure or timeout after an actual start retires the container through one path. Retirement makes the
+  generation ineligible before any destroy; callers adopt nothing until the stop settles (destroy resolved and
+  `running` cleared). A destroy that fails leaves the container retiring and the next caller retires it again;
+  a destroy that never settles keeps every caller at the typed 503 (nothing starts). A late 200 for a
+  retiring or timed-out attempt is never accepted.
+- Caller cancellation ends only that caller (499, before any application POST); it never poisons readiness,
+  never destroys a container with admitted work, and never stops the shared setup. A port error after readiness
+  re-probes the same generation (no second start); the application request is never replayed.
+- The idle alarm defers while any caller is admitted or a setup runs. Overlapping cold callers and callers
+  after a restart share one start. The public/default entry has no readiness and is unchanged. Worker
+  `/healthz` never starts or probes a container.
 - Operator: `tools/private-bridge` (`wrangler dev` with `[dev] ip = "127.0.0.1"` and a `remote = true`
   service binding to the private door). It accepts loopback hosts only and forwards only the door's exact
   client pairs: `GET /healthz`, `GET /v1/metrics`, `POST /v1/estimates`, `POST /v1/queries`,
