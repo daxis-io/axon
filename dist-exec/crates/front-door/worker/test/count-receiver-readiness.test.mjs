@@ -21,6 +21,19 @@ const profileSha256 = createHash("sha256").update('{"fixture":true}\n').digest("
 const otherProfile = createHash("sha256").update('{"fixture":true}').digest("hex");
 const wire = { role: "coordinator", launch_id: launchId };
 const reply = { launch: wire, boot_id: bootId, profile_sha256: profileSha256 };
+const nextLaunch = {
+  launchId: otherLaunch, profileSha256: otherProfile, readinessBearer: otherReadinessBearer, bootId: otherBoot,
+};
+const retirementCap = 16;
+const capLaunches = Array.from({ length: retirementCap + 1 }, (_, index) => {
+  const launchId = `${index.toString(16).padStart(8, "0")}-cafe-4def-8123-456789abcdef`;
+  return {
+    launchId,
+    profileSha256: createHash("sha256").update(launchId).digest("hex"),
+    readinessBearer: createHash("sha256").update("test-bearer:" + launchId).digest("hex"),
+    bootId: otherBoot,
+  };
+});
 
 const receiver = `
 import { readLimited } from "./lib.js";
@@ -41,24 +54,26 @@ export default {
     const control = await env.OBSERVE.fetch("http://observe/", {
       method: "POST", body: JSON.stringify(data),
     });
-    const mode = await control.text();
+    const mode = await control.json();
+    const launch = typeof mode === "object" ? mode : null;
     if (data.method !== "POST" || data.url !== ${JSON.stringify(target)}) return new Response(null, { status: 404 });
-    const expectedWire = mode === "next-launch" ? { ...wire, launch_id: ${JSON.stringify(otherLaunch)} } : wire;
-    const expectedAuth = mode === "next-launch" ? "Bearer " + ${JSON.stringify(otherReadinessBearer)} : auth;
+    const expectedWire = launch ? { ...wire, launch_id: launch.launchId } : wire;
+    const expectedAuth = launch ? "Bearer " + launch.readinessBearer : auth;
     if (data.authorization !== expectedAuth) return new Response(null, { status: 403 });
     if (data.body !== JSON.stringify(expectedWire)) return new Response(null, { status: 403 });
 
     const headers = { "content-type": "application/json", "cache-control": "no-store" };
     const json = value => new Response(JSON.stringify(value), { headers });
     const valid = JSON.stringify(boot);
+    if (launch) {
+      if (launch.refuse) return new Response(null, { status: 403 });
+      return json({ launch: expectedWire, boot_id: launch.bootId, profile_sha256: launch.profileSha256 });
+    }
     switch (mode) {
       case "redirect":
         return new Response(null, { status: 307, headers: { location: "http://container/private/v1/authorized-count" } });
       case "cross-launch": return json({ ...boot, launch: { ...wire, launch_id: ${JSON.stringify(otherLaunch)} } });
       case "cross-boot": return json({ ...boot, boot_id: ${JSON.stringify(otherBoot)} });
-      case "next-launch": return json({
-        launch: expectedWire, boot_id: ${JSON.stringify(otherBoot)}, profile_sha256: ${JSON.stringify(otherProfile)},
-      });
       case "cross-profile": return json({ ...boot, profile_sha256: ${JSON.stringify(otherProfile)} });
       case "other-role": return json({ ...boot, launch: { ...wire, role: "executor" } });
       case "extra-launch-field": return json({ ...boot, launch: { ...wire, extra: true } });
@@ -141,11 +156,12 @@ export default {
     if (scenario === "missing-auth") bearer = undefined;
     if (scenario === "wrong-auth") bearer = "c".repeat(64);
     if (scenario === "query-auth") bearer = ${JSON.stringify(queryBearer)};
-    let claim = Object.freeze({
+    const bind = ({ launchId, profileSha256, readinessBearer }) =>
+      Object.freeze({ launchId, profileSha256, readinessBearer, port });
+    let claim = bind({
       launchId: scenario === "wrong-launch" ? ${JSON.stringify(otherLaunch)} : ${JSON.stringify(launchId)},
       profileSha256: scenario === "wrong-profile" ? ${JSON.stringify(otherProfile)} : ${JSON.stringify(profileSha256)},
       readinessBearer: bearer,
-      port,
     });
     current = scenario === "stale-before-io" ? null : claim;
     const observe = () => {
@@ -177,15 +193,38 @@ export default {
         sent,
       });
     }
-    if (scenario === "new-launch") {
+    if (scenario === "retired-success" || scenario === "retired-refusal" || scenario === "invalid-transition") {
+      const original = claim;
       const first = await run();
-      current = claim = Object.freeze({
-        ...claim,
-        launchId: ${JSON.stringify(otherLaunch)},
-        profileSha256: ${JSON.stringify(otherProfile)},
-        readinessBearer: ${JSON.stringify(otherReadinessBearer)},
-      });
-      return Response.json({ results: [first, await run()], sent });
+      const next = bind(${JSON.stringify(nextLaunch)});
+      if (scenario === "invalid-transition") {
+        const stale = await verify(next);
+        current = Object.freeze({ ...next, profileSha256: "invalid" });
+        const invalid = await verify(current);
+        current = original;
+        return Response.json({ results: [first, stale, invalid, await run(acceptedBoot)], sent });
+      }
+      current = claim = next;
+      const second = await run();
+      current = claim = Object.freeze({ ...original });
+      return Response.json({ results: [first, second, await run(), await run(acceptedBoot)], sent });
+    }
+    if (scenario === "retirement-cap") {
+      const original = claim;
+      const results = [await run()];
+      const launches = ${JSON.stringify(capLaunches)};
+      for (const next of launches.slice(0, -1)) {
+        current = claim = bind(next);
+        results.push(await run());
+      }
+      const atCap = claim;
+      current = claim = bind(launches.at(-1));
+      results.push(await run());
+      current = claim = original;
+      results.push(await run(acceptedBoot));
+      current = claim = atCap;
+      results.push(await run(), await run(acceptedBoot), await run(${JSON.stringify(otherBoot)}));
+      return Response.json({ results, sent });
     }
     if (scenario === "recheck") {
       return Response.json({
@@ -194,7 +233,10 @@ export default {
       });
     }
     if (scenario === "cross-boot") {
-      return Response.json({ results: [await run(acceptedBoot), await run(), await run(acceptedBoot)], sent });
+      return Response.json({
+        results: [await run(acceptedBoot), await run(), await run(${JSON.stringify(otherBoot)}), await run(acceptedBoot)],
+        sent,
+      });
     }
     const first = await run();
     const results = nested ? [first, await nested] : [first];
@@ -223,8 +265,11 @@ async function fixture(t) {
         name: "process", compatibilityDate: "2026-11-01",
         modules: [module("main.js", receiver), lib],
         serviceBindings: { OBSERVE: async request => {
-          calls.push(await request.json());
-          return new Response(Array.isArray(mode) ? mode.shift() : mode);
+          const contact = await request.json();
+          const step = Array.isArray(mode) ? mode.shift() : mode;
+          calls.push({ contact, step });
+          if (step === undefined) return new Response(null, { status: 500 });
+          return Response.json(step);
         } },
       },
     ],
@@ -245,15 +290,16 @@ async function fixture(t) {
     assert.equal(response.status, 200);
     const result = await response.json();
     assert.equal(calls.length, result.sent, scenario);
-    for (const [index, call] of calls.entries()) {
-      const newLaunch = scenario === "new-launch" && index === 1;
-      const wrongLaunch = scenario === "wrong-launch";
+    if (Array.isArray(mode)) assert.equal(mode.length, 0, `${scenario}: fixture still has scripted replies`);
+    for (const { contact, step } of calls) {
+      assert.notEqual(step, undefined, `${scenario}: receiver called after scripted replies were exhausted`);
+      const expectedLaunchId = scenario === "wrong-launch" ? otherLaunch : step.launchId ?? launchId;
       const bearer = {
         "wrong-auth": "c".repeat(64), "query-auth": queryBearer,
-      }[scenario] ?? (newLaunch ? otherReadinessBearer : readinessBearer);
-      assert.deepEqual(call, {
+      }[scenario] ?? step.readinessBearer ?? readinessBearer;
+      assert.deepEqual(contact, {
         url: target, method: "POST",
-        body: JSON.stringify(newLaunch || wrongLaunch ? { ...wire, launch_id: otherLaunch } : wire),
+        body: JSON.stringify({ ...wire, launch_id: expectedLaunchId }),
         authorization: "Bearer " + bearer,
         contentType: "application/json",
         forwarded: Array(5).fill(null),
@@ -270,11 +316,32 @@ test("pinned Workerd sends only the coordinator probe and requires the pinned bo
   assert.deepEqual(await run("replacement", ["ok", "cross-boot", "ok"]), {
     results: [bootId, null, null, bootId], sent: 3,
   });
-  assert.deepEqual(await run("cross-boot", ["cross-boot", "ok"]), { results: [null, null, bootId], sent: 2 });
-  assert.deepEqual(await run("new-launch", ["ok", "next-launch"]), { results: [bootId, otherBoot], sent: 2 });
+  assert.deepEqual(await run("cross-boot", ["cross-boot", "ok"]), { results: [null, null, null, bootId], sent: 2 });
   const { results, sent } = await run("reenter");
   assert.deepEqual(results, [bootId, null]);
   assert.equal(sent, 1);
+});
+
+test("pinned Workerd retires a launch before probing its successor and never dispatches it again", async t => {
+  const run = await fixture(t);
+  assert.deepEqual(await run("retired-success", ["ok", nextLaunch]), {
+    results: [bootId, otherBoot, null, null], sent: 2,
+  });
+  assert.deepEqual(await run("retired-refusal", ["ok", { ...nextLaunch, refuse: true }]), {
+    results: [bootId, null, null, null], sent: 2,
+  });
+  assert.deepEqual(await run("invalid-transition", ["ok", "ok"]), {
+    results: [bootId, null, null, bootId], sent: 2,
+  });
+});
+
+test("pinned Workerd refuses further transitions at the retirement cap and still checks the active boot", async t => {
+  const run = await fixture(t);
+  const retained = capLaunches.slice(0, -1);
+  assert.deepEqual(await run("retirement-cap", ["ok", ...retained, retained.at(-1)]), {
+    results: [bootId, ...Array(retirementCap).fill(otherBoot), null, null, null, null, otherBoot],
+    sent: retirementCap + 2,
+  });
 });
 
 test("pinned Workerd refuses wrong claims, credentials, and exact response field mismatches", async t => {

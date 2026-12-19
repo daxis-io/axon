@@ -3,6 +3,7 @@ import { readLimitedBytes } from "./lib.js";
 const TARGET = "http://container/private/v1/count-readiness";
 const DEADLINE_MS = 2_000;
 const MAX_REPLY_BYTES = 256;
+const MAX_RETIRED_LAUNCHES = 16;
 
 const uuid = value => typeof value === "string" && value.length === 36 &&
   /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
@@ -12,15 +13,15 @@ const hasFields = (value, fields) => value !== null && typeof value === "object"
 
 // Unwired. Create one verifier for the trusted coordinator launch owner. currentClaim() synchronously returns
 // the owner's frozen claim, pairing its private port with the launch ID, raw #262 profile digest, and separate
-// readiness bearer. Superseded claims must never become current again, and once the owner moves to a different
-// launch UUID it must never reuse the old UUID. #258 supplies neither this live identity binding nor the startup inputs.
-// The verifier returns this probe's boot UUID or null. Once supplied or observed, that boot must be expected in
-// later checks of the same launch UUID, including with a replacement claim object. Success is a point-in-time
-// process observation under trusted provisioning.
+// readiness bearer. The owner must never restore a superseded claim object during a probe. #258 supplies
+// neither this live identity binding nor the startup inputs.
+// A transition retires the previous launch UUID even if the new probe fails. Once the retirement set is full,
+// the verifier can only check the active launch. Its verified boot or pending trusted expectation must be
+// supplied on subsequent calls, even with a replacement claim object. Success is a point-in-time observation.
 export function createCountReceiverReadinessVerifier(currentClaim) {
   let busy = false;
-  let pinnedLaunchId;
-  let pinnedBootId;
+  let active;
+  const retired = new Set();
 
   return async (claim, expectedBootId) => {
     if (busy || !claim || typeof claim !== "object") return null;
@@ -43,7 +44,7 @@ export function createCountReceiverReadinessVerifier(currentClaim) {
       const { launchId, profileSha256, readinessBearer, port } = claim;
       const fetch = port?.fetch;
       if (!uuid(launchId) || !digest(profileSha256) || !digest(readinessBearer) || typeof fetch !== "function") return null;
-      if (launchId === pinnedLaunchId && pinnedBootId !== undefined && pinnedBootId !== expectedBootId) return null;
+      if (retired.has(launchId)) return null;
 
       const deadline = new Promise(resolve => {
         timer = setTimeout(() => {
@@ -52,13 +53,22 @@ export function createCountReceiverReadinessVerifier(currentClaim) {
         }, Math.max(0, deadlineAt - performance.now()));
       });
       if (!current()) return null;
-      pinnedLaunchId = launchId;
-      pinnedBootId = expectedBootId;
+      if (active?.launchId !== launchId) {
+        if (active) {
+          if (retired.size >= MAX_RETIRED_LAUNCHES) return null;
+          retired.add(active.launchId);
+        }
+        active = { launchId, expectedBootId: undefined, verifiedBootId: undefined };
+      }
+      const requiredBootId = active.verifiedBootId ?? active.expectedBootId;
+      if (requiredBootId !== undefined && requiredBootId !== expectedBootId) return null;
+      if (requiredBootId === undefined) active.expectedBootId = expectedBootId;
       operation = probe(port, fetch, launchId, profileSha256, readinessBearer, current, controller.signal);
       const bootId = await Promise.race([operation, deadline]);
       // Workerd clocks advance at I/O and timer boundaries. Recheck the cutoff even if the timer has not run yet.
       if (bootId === null || (expectedBootId !== undefined && bootId !== expectedBootId) || !current()) return null;
-      pinnedBootId = bootId;
+      active.verifiedBootId = bootId;
+      active.expectedBootId = undefined;
       return bootId;
     } catch {
       return null;
