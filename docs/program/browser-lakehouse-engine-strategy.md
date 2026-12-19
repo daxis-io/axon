@@ -412,7 +412,7 @@ bundle, branch dependency, or local-path external dependency may appear in the f
 ### 1. Freeze and qualify fork releases
 
 Publish in dependency order: Arrow/Parquet and `object_store`, DataFusion, Delta Kernel, delta-rs,
-then Axon. Every fork uses protected `axon-wasm/v1`, annotated
+then Axon. This cutover uses protected `axon-wasm/v1.0.2` branches and annotated
 `axon-wasm-v1.0.2-rc.1`, and final `axon-wasm-v1.0.2` at the exact qualified RC commit. DCO,
 native regression, WASM closure, and downstream fan-in are mandatory. Upstream review is welcome
 but is not a release gate.
