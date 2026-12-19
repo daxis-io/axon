@@ -128,7 +128,7 @@ and `new_expecting` for matching and mismatched role, root, and execution. The
 test exercises local transport and does not qualify hosted interception or
 Container namespace isolation.
 
-## Role bootstrap (preparatory, unwired)
+## Role registration and start (preparatory, unwired)
 
 `front-door/worker/src/count-role-bootstrap.js` is a default-off helper that no
 entry, route, binding or wrangler file references. `startCountRoleContainer(ctx,
@@ -140,14 +140,18 @@ starts the Container once with Internet disabled.
 The handle, role, `ctx.id.name`, both authority pins, provider callbacks, egress
 handlers, role bindings and receiver inputs are snapshotted, and re-verified for
 identity after every registration and before start. Any rejection (including a
-falsy one) or swap starts nothing. A handle is single use: after the first
+falsy one), a false or rejected start, or a swap starts nothing. A handle is single use: after the first
 provider call it is never registered or started again, so a retry needs a fresh
-handle. The record is per isolate; a handle shared across isolates is not
+handle. A start gate that rejects or never runs before any provider call does
+not consume the handle. The record is per isolate; a handle shared across isolates is not
 detected. A running Container is never adopted.
 
-`createCountRoleReadiness` drives the same transaction behind `readiness.js` (the
-gate owns the handle; it does not restart after retirement or sleep) and admits
-traffic only after the exact private port answers.
+There is no readiness wrapper in this slice. A later runtime-assembly gate must
+add a role-aware readiness consumer that has trustworthy launch identity,
+revalidates it at every admission, and never retires a launch it did not verify
+it started. The generic `readiness.js` idle step (stop a Container it does not
+own) does not meet that, so it is not used. The helper never destroys a
+Container; an external start during registration is refused and left alone.
 
 Trusted config must pin distinct `COUNT_COORDINATOR_CONTAINER_AUTHORITY` and
 `COUNT_EXECUTOR_CONTAINER_AUTHORITY` values, and the owner's `ctx.id.name` must

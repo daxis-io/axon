@@ -1,12 +1,13 @@
 // Preparatory, default-off bootstrap for ONE private COUNT Container per role (coordinator or executor).
 // Nothing in a deployed entry, route, binding or wrangler file references this module.
 //
+// Scope: registration and start only. There is deliberately NO readiness wrapper here (see the later runtime-assembly gate below).
+//
 // Per role, in ONE transaction under the owning Durable Object's start gate (ctx.blockConcurrencyWhile):
 //   coordinator: the signed COUNT dispatch intercept (CountEgress), then its fixed binding intercept
 //                (CountCoordinatorStoreEgress);
 //   executor:    its fixed binding intercept (CountExecutorStoreEgress) only;
-// then the one start with Internet disabled. Registration and start are never split across callbacks, so a
-// readiness gate drives the same transaction rather than a prepare/start pair.
+// then the one start with Internet disabled. Registration and start are never split across callbacks.
 //
 // Identity, not just validity. Before any effect the caller's Container handle, role, ctx.id.name, both pinned
 // authorities, provider callbacks (interceptOutboundHttp, start), the egress handlers, the role's service
@@ -22,13 +23,17 @@
 //
 // Trusted configuration pins distinct COUNT_COORDINATOR_CONTAINER_AUTHORITY / COUNT_EXECUTOR_CONTAINER_AUTHORITY
 // values, and ctx.id.name must equal the role's pin (string-exact). A role's env must not bind the other role's
-// services. A Container that is already running is never adopted, whatever its port answers.
+// services. A Container that is already running, or that starts externally during registration, is refused and
+// never adopted or destroyed by this module.
+//
+// LATER RUNTIME-ASSEMBLY GATE (not in this module): a role-aware readiness consumer must have trustworthy launch
+// identity, revalidate it at every admission (after each probe, before dispatch), and never retire a launch it did
+// not verify it started. The generic readiness.js idle-phase "stop a Container this gate does not own" step does
+// not meet that, so it is not used here.
 //
 // LIMIT: this separates handles and registrations only. Handle separation (including with mock handles) cannot
 // prove the provider places the two roles' Containers in separate network namespaces; an approved integrator
 // must prove that against the real provider (see roleIsolationReport()).
-import { createReadinessGate } from "./readiness.js";
-
 // Literal copies of the hosts the existing handlers accept (count-egress.js, count-store-egress.js); those
 // modules may export handler classes only, so the tests pin these literals against the real handlers.
 const COUNT_DISPATCH_HOST = "axon-count-dispatch.invalid";
@@ -51,9 +56,8 @@ const ROLES = {
   },
 };
 
-// Container handle -> { owner, phase, effects }. phase: "idle" (a readiness gate owns it, nothing attempted),
-// "attempting", "started", "failed". Direct starts use owner null and are removed again only when no provider
-// call was made.
+// Container handle -> { phase, effects }. phase: "idle", "attempting", "started", "failed". The record is removed
+// again only when no provider call was made.
 const attempts = new WeakMap();
 
 const unavailable = () => new Error("COUNT role Container is unavailable");
@@ -93,7 +97,7 @@ function snapshot(ctx, env, role, receiverEnv) {
 function verify(snap, ctx, env, running) {
   const { spec, container } = snap;
   const same = env?.COUNT_STAGING_ENABLED === "1" && ctx?.container === container &&
-    container.running === running && ctx.id?.name === snap.name &&
+    (running === undefined || container.running === running) && ctx.id?.name === snap.name &&
     pin(env[spec.authority]) === snap.mine && pin(env[spec.other]) === snap.other &&
     container.interceptOutboundHttp === snap.intercept && container.start === snap.start &&
     container.images?.base === snap.image &&
@@ -115,8 +119,16 @@ async function transact(snap, ctx, env, record) {
       if ((await Reflect.apply(snap.intercept, snap.container, [host, snap.handlers[i]])) === false) throw unavailable();
       verify(snap, ctx, env, false);
     }
+    record.effects = true; // also true for a role with no registration: the start is a provider call
     record.phase = "attempting";
-    Reflect.apply(snap.start, snap.container, [{ image: snap.image, enableInternet: false, env: { ...snap.receiverEnv } }]);
+    // `start` may be synchronous or return a thenable; an explicit false or a rejection is a failure. After any
+    // start attempt the handle stays single use.
+    const result = Reflect.apply(snap.start, snap.container, [{
+      image: snap.image, enableInternet: false, env: { ...snap.receiverEnv },
+    }]);
+    if (result === false || ((typeof result === "object" || typeof result === "function") && result !== null &&
+        typeof result.then === "function" && (await result) === false)) throw unavailable();
+    verify(snap, ctx, env, undefined);
     record.phase = "started";
     return true;
   } catch {
@@ -130,48 +142,16 @@ export async function startCountRoleContainer(ctx, env, role, receiverEnv) {
   if (typeof ctx?.blockConcurrencyWhile !== "function") throw unavailable();
   const snap = snapshot(ctx, env, role, receiverEnv);
   if (attempts.has(snap.container)) throw unavailable();
-  const record = { owner: null, phase: "idle", effects: false };
+  const record = { phase: "idle", effects: false };
   attempts.set(snap.container, record); // synchronous claim: a racing caller is refused
-  const started = await ctx.blockConcurrencyWhile(() => transact(snap, ctx, env, record));
+  let started = false;
+  try {
+    started = (await ctx.blockConcurrencyWhile(() => transact(snap, ctx, env, record))) === true;
+  } catch {
+    // The gate itself rejected (or the callback threw): treated as not started.
+  }
   if (!started) {
-    if (!record.effects) attempts.delete(snap.container);
+    if (!record.effects) attempts.delete(snap.container); // never released after any provider call
     throw unavailable();
   }
-}
-
-// The same transaction behind the real-port readiness contract (readiness.js). The gate owns the handle:
-// creation refuses a handle that is running or already claimed, so no second gate or direct start can reach it.
-// The gate's `prepare` runs the whole transaction (registration AND start); its `startContainer` only confirms
-// that exact verified handle was started by it. The gate admits traffic only after the exact private `port`
-// answers `settings.path`. Because a handle is single use, a gate does not restart after retirement or provider
-// sleep: it fails closed (503) until a new gate is built on a fresh handle. readiness.js is reused unchanged:
-// its idle-phase "stop a Container this gate does not own" step only ever sees this gate's own handle.
-export function createCountRoleReadiness(ctx, env, role, { port, settings, receiverEnv, idleTimeoutMs }) {
-  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("COUNT role port is invalid");
-  if (typeof ctx?.blockConcurrencyWhile !== "function") throw unavailable();
-  const snap = snapshot(ctx, env, role, receiverEnv);
-  if (attempts.has(snap.container)) throw unavailable();
-  const record = { owner: Symbol("count-role-gate"), phase: "idle", effects: false };
-  attempts.set(snap.container, record);
-  return createReadinessGate({
-    container: snap.container,
-    port,
-    path: settings.path,
-    settings,
-    idleTimeoutMs,
-    prepare: async () => {
-      if (record.phase !== "idle") throw unavailable(); // attempted before: fail closed
-      record.phase = "attempting";
-      const started = await ctx.blockConcurrencyWhile(() => transact(snap, ctx, env, record));
-      if (!started) {
-        if (!record.effects) record.phase = "idle"; // nothing was done: a later caller may try again
-        throw unavailable();
-      }
-      return null;
-    },
-    startContainer: () => {
-      if (record.phase !== "started") throw unavailable();
-      verify(snap, ctx, env, true);
-    },
-  });
 }

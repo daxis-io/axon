@@ -24,11 +24,10 @@ const EXEC_START = startOf("127.0.0.1:49153");
 
 const LAUNCHER = `
 import { DurableObject } from "cloudflare:workers";
-import { startCountRoleContainer, createCountRoleReadiness, roleIsolationReport } from "./count-role-bootstrap.js";
+import { startCountRoleContainer, roleIsolationReport } from "./count-role-bootstrap.js";
 export { CountEgress } from "./count-egress.js";
 export { CountCoordinatorStoreEgress, CountExecutorStoreEgress } from "./count-store-egress.js";
 
-const READY = { path: "/healthz", overallMs: 400, attemptMs: 40, intervalMs: 2, stopPollMs: 2, stopBoundMs: 100 };
 const AUTH = { coordinator: "${COORD}", executor: "${EXEC}" };
 const LISTEN = { coordinator: "127.0.0.1:49152", executor: "127.0.0.1:49153" };
 const FALSY = { undefined: undefined, null: null, false: false };
@@ -43,17 +42,10 @@ export class RoleOwner extends DurableObject {
       [exp.CountCoordinatorStoreEgress, "CountCoordinatorStoreEgress"],
       [exp.CountExecutorStoreEgress, "CountExecutorStoreEgress"]]);
     const c = {
-      images: { base: "test-image" }, running: false, probes: [], n: 0,
+      images: { base: "test-image" }, running: false, n: 0,
       start(options) { calls.push(["start", options]); this.running = true; },
       async setInactivityTimeout() {},
       async destroy() { calls.push(["destroy"]); this.running = false; },
-      getTcpPort(port) {
-        return { fetch: async (url, init) => {
-          c.probes.push([port, new URL(url).pathname, init.method]);
-          if (c.probes.length <= (c.slow ? 3 : 0)) throw new Error("not listening");
-          return new Response("ok");
-        } };
-      },
       async interceptOutboundHttp(host, entrypoint) {
         const n = ++c.n;
         calls.push(["intercept", host, names.get(entrypoint) ?? "wrong"]);
@@ -85,8 +77,7 @@ export class RoleOwner extends DurableObject {
 
   async run(role, scenario) {
     const calls = [];
-    const gated = scenario.startsWith("gate-");
-    const name = scenario.replace(/^gate-/, "");
+    const name = scenario;
     const hooked = name.replace(/^retry-/, ""); // "retry-X" runs X twice on one handle
     const receiverEnv = { COUNT_LOOPBACK_LISTEN: LISTEN[role] };
     let ctx;
@@ -113,6 +104,7 @@ export class RoleOwner extends DurableObject {
       },
       "mutate-receiver": () => { receiverEnv.COUNT_LOOPBACK_LISTEN = "0.0.0.0:1"; receiverEnv.EXTRA = "x"; },
       "swap-off": () => { config.COUNT_STAGING_ENABLED = "0"; },
+      "external-start": () => { container.running = true; },
       "running-after-first": () => { container.running = true; },
     };
     const falsy = /^(reject|resolve)-(undefined|null|false)-(first|second)$/.exec(hooked);
@@ -127,7 +119,6 @@ export class RoleOwner extends DurableObject {
       if (hooked === "late-reject-after-effect" && n === 1) throw new Error("rejected after taking effect");
     };
     container = this.container(calls, hook);
-    container.slow = name === "slow";
     ctx = this.ctxFor(container, role);
     config = this.configFor(role);
     if (name === "running" || name === "running-answers") container.running = true;
@@ -144,33 +135,23 @@ export class RoleOwner extends DurableObject {
     if (name === "unbound-executor") delete config.COUNT_EXECUTOR_STORE;
     if (name === "other-binding") config[role === "coordinator" ? "COUNT_EXECUTOR_STORE" : "COUNT_COORDINATOR_STORE"] = this.env.COUNT_EXECUTOR_STORE;
     if (name === "executor-dispatch") config.COUNT_DISPATCH = this.env.COUNT_DISPATCH;
-    if (hooked === "start-throws") container.start = function (options) { calls.push(["start", options]); throw new Error("provider refused"); };
+    const startBehaviours = {
+      "start-throws": (c) => { throw new Error("provider refused"); },
+      "start-false": () => false,
+      "start-rejects": () => Promise.reject(new Error("provider refused")),
+      "start-rejects-undefined": () => Promise.reject(undefined),
+      "start-resolves-false": () => Promise.resolve(false),
+      "start-partial": (c) => { c.running = true; return Promise.reject(new Error("bound then failed")); },
+      "start-async-ok": (c) => { c.running = true; return Promise.resolve(); },
+    };
+    if (startBehaviours[hooked]) {
+      container.start = function (options) { calls.push(["start", options]); return startBehaviours[hooked](this); };
+    }
 
     const outcome = async (promise) => ((await Promise.allSettled([promise]))[0].status === "fulfilled" ? "fulfilled" : "rejected");
     const direct = (r = role) => startCountRoleContainer(ctx, config, r, receiverEnv);
-    const settings = { port: 8090, settings: READY, idleTimeoutMs: 1000, receiverEnv };
-    const create = () => { try { return createCountRoleReadiness(ctx, config, role, settings); } catch { return null; } };
-    const admit = async (gate) => {
-      const ticket = gate.enter();
-      try {
-        const admitted = await gate.admit(ticket);
-        return admitted.refusal ? admitted.refusal.status : "admitted";
-      } finally { gate.leave(); }
-    };
 
     if (scenario === "report") return roleIsolationReport();
-    if (gated) {
-      const gate = create();
-      if (!gate) return { calls, created: false, probes: container.probes };
-      if (name === "two-gates") return { calls, created: true, second: create() !== null, direct: await outcome(direct()), admissions: [await admit(gate)] };
-      const admissions = await Promise.all(name === "concurrent" ? [admit(gate), admit(gate)] : [admit(gate)]);
-      if (name === "retry" || name === "second-fails" || name === "first-fails") admissions.push(await admit(gate));
-      if (name === "restart") {
-        container.running = false; // provider sleep
-        admissions.push(await admit(gate));
-      }
-      return { calls, created: true, admissions, probes: container.probes, running: container.running };
-    }
     if (name === "concurrent") {
       const results = await Promise.all([outcome(direct()), outcome(direct())]);
       return { calls, results };
@@ -195,16 +176,22 @@ export class RoleOwner extends DurableObject {
       const second = await outcome(direct());
       return { calls, marker, results: [first, second] };
     }
+    if (name === "block-rejects" || name === "block-skips") {
+      // The start gate rejects, or never runs the callback, before any provider call: a retry is safe.
+      const real = ctx.blockConcurrencyWhile;
+      let n = 0;
+      ctx.blockConcurrencyWhile = async (callback) => {
+        if (++n === 1) { if (name === "block-rejects") throw new Error("start gate rejected"); return undefined; }
+        return real(callback);
+      };
+      const first = await outcome(direct());
+      return { calls, marker: calls.length, results: [first, await outcome(direct())] };
+    }
     if (name === "pre-effect-off") {
       config.COUNT_STAGING_ENABLED = "0";
       const first = await outcome(direct());
       config.COUNT_STAGING_ENABLED = "1";
       return { calls, results: [first, await outcome(direct())] };
-    }
-    if (name === "direct-then-gate") {
-      const first = await outcome(direct());
-      container.running = false;
-      return { calls, results: [first], created: create() !== null };
     }
     return { calls, results: [await outcome(direct())], receiver: calls.find((c) => c[0] === "start")?.[1]?.env };
   }
@@ -233,8 +220,7 @@ async function fixture(t) {
         ...common, name: "owner",
         modules: [
           { type: "ESModule", path: "main.js", contents: LAUNCHER },
-          ...await Promise.all(["count-role-bootstrap.js", "count-egress.js", "count-store-egress.js",
-            "readiness.js", "lib.js"].map(read)),
+          ...await Promise.all(["count-role-bootstrap.js", "count-egress.js", "count-store-egress.js"].map(read)),
         ],
         durableObjects: { OWNER: { className: "RoleOwner", useSQLite: true } },
         serviceBindings: {
@@ -319,10 +305,6 @@ test("every registration rejection or false resolution, however falsy, prevents 
           const result = await run(role, scenario);
           assert.deepEqual(result.results, ["rejected"], `${role}/${scenario}`);
           assert.deepEqual(result.calls, intercepts.slice(0, index + 1), `${role}/${scenario}`);
-          const gated = await run(role, "gate-" + scenario);
-          assert.deepEqual(gated.admissions, [503], `${role}/gate-${scenario}`);
-          assert.deepEqual(gated.calls, intercepts.slice(0, index + 1), `${role}/gate-${scenario}`);
-          assert.deepEqual(gated.probes, [], `${role}/gate-${scenario}`);
         }
       }
     }
@@ -333,15 +315,12 @@ test("a swapped handle, pin, id, callback, export or binding after registration 
   const run = await fixture(t);
   for (const role of ["coordinator", "executor"]) {
     for (const swap of ["swap-handle", "swap-pins", "swap-other-pin", "swap-id", "swap-start",
-      "swap-intercept", "swap-export", "swap-service", "swap-off"]) {
-      for (const prefix of ["", "gate-"]) {
-        const result = await run(role, prefix + swap);
-        const label = `${role}/${prefix}${swap}`;
-        assert.ok(!result.calls.some(([kind]) => kind === "start" || kind === "wrong-start"), label);
-        assert.deepEqual(result.calls, firstOnly(role), label); // no second registration either
-        if (prefix) assert.deepEqual(result.admissions, [503], label);
-        else assert.deepEqual(result.results, ["rejected"], label);
-      }
+      "swap-intercept", "swap-export", "swap-service", "swap-off", "external-start"]) {
+      const result = await run(role, swap);
+      const label = `${role}/${swap}`;
+      assert.ok(!result.calls.some(([kind]) => ["start", "wrong-start", "destroy"].includes(kind)), label);
+      assert.deepEqual(result.calls, firstOnly(role), label); // no second registration either
+      assert.deepEqual(result.results, ["rejected"], label);
     }
   }
 });
@@ -426,69 +405,39 @@ test("the report keeps provider namespace isolation unproven", async (t) => {
     { handleSeparation: "checked", providerNetworkNamespaceIsolation: "unproven" });
 });
 
-test("readiness admits only after the exact private port answers, from one registration-and-start transaction", async (t) => {
+test("a start gate that rejects or never runs the callback releases the handle for a safe retry", async (t) => {
   const run = await fixture(t);
-  const probe = [8090, "/healthz", "GET"];
-  const slow = await run("coordinator", "gate-slow");
-  assert.deepEqual(slow.calls, [dispatch, coordinatorBinding, COORD_START]);
-  assert.deepEqual(slow.admissions, ["admitted"]);
-  assert.deepEqual(slow.probes, [probe, probe, probe, probe]);
-  const racing = await run("executor", "gate-concurrent");
-  assert.deepEqual(racing.calls, [executorBinding, EXEC_START]);
-  assert.deepEqual(racing.admissions, ["admitted", "admitted"]);
-  assert.ok(racing.probes.every((p) => p.join() === probe.join()));
-});
-
-test("readiness refuses and never adopts a running or unverified Container, even when its port answers", async (t) => {
-  const run = await fixture(t);
-  for (const role of ["coordinator", "executor"]) {
-    const result = await run(role, "gate-running-answers");
-    assert.equal(result.created, false, role);
-    assert.deepEqual(result.calls, [], role);
-    assert.deepEqual(result.probes, [], role); // never probed, never destroyed, never admitted
+  for (const scenario of ["block-rejects", "block-skips"]) {
+    for (const [role, intercepts, started] of roles) {
+      const result = await run(role, scenario);
+      assert.deepEqual(result.results, ["rejected", "fulfilled"], `${role}/${scenario}`);
+      assert.deepEqual(result.calls, [...intercepts, started], `${role}/${scenario}`); // no provider call before the retry
+    }
   }
 });
 
-test("readiness refuses a bad config at creation and a failed registration without replay", async (t) => {
+test("a failed, false or rejected start never succeeds and keeps the handle single use", async (t) => {
   const run = await fixture(t);
-  for (const [role, scenario] of [["coordinator", "gate-swapped-id"], ["executor", "gate-other-binding"],
-    ["coordinator", "gate-unbound-second"], ["executor", "gate-off"]]) {
-    const result = await run(role, scenario);
-    assert.equal(result.created, false, `${role}/${scenario}`);
-    none(result.calls);
-  }
-  for (const [role, scenario, intercepts] of [
-    ["coordinator", "gate-second-fails", [dispatch, coordinatorBinding]],
-    ["coordinator", "gate-first-fails", [dispatch]],
-    ["executor", "gate-first-fails", [executorBinding]],
-  ]) {
-    const result = await run(role, scenario);
-    assert.deepEqual(result.admissions, [503, 503], `${role}/${scenario}`); // second admit does not replay
-    assert.deepEqual(result.calls, intercepts, `${role}/${scenario}`);
-    assert.deepEqual(result.probes, []);
+  for (const behaviour of ["start-throws", "start-false", "start-rejects", "start-rejects-undefined",
+    "start-resolves-false", "start-partial"]) {
+    for (const [role, intercepts] of roles) {
+      const first = await run(role, behaviour);
+      assert.deepEqual(first.results, ["rejected"], `${role}/${behaviour}`);
+      assert.equal(first.calls.filter(([kind]) => kind === "start").length, 1, `${role}/${behaviour}`);
+      assert.ok(!first.calls.some(([kind]) => kind === "destroy"), `${role}/${behaviour}`);
+      const retried = await run(role, "retry-" + behaviour);
+      assert.deepEqual(retried.results, ["rejected", "rejected"], `${role}/retry-${behaviour}`);
+      assert.equal(retried.calls.filter(([kind]) => kind === "start").length, 1, `${role}/retry-${behaviour}`);
+      assert.deepEqual(retried.calls.filter(([kind]) => kind === "intercept"), intercepts, `${role}/retry-${behaviour}`);
+    }
   }
 });
 
-test("a gate does not restart a handle after provider sleep", async (t) => {
+test("a thenable start that resolves is accepted once", async (t) => {
   const run = await fixture(t);
   for (const [role, intercepts, started] of roles) {
-    const result = await run(role, "gate-restart");
-    assert.deepEqual(result.admissions, ["admitted", 503], role);
+    const result = await run(role, "retry-start-async-ok");
+    assert.deepEqual(result.results, ["fulfilled", "rejected"], role);
     assert.deepEqual(result.calls, [...intercepts, started], role);
-  }
-});
-
-test("a second gate or a direct start cannot reach a handle a gate owns, and a gate cannot adopt a started handle", async (t) => {
-  const run = await fixture(t);
-  for (const [role, intercepts, started] of roles) {
-    const owned = await run(role, "gate-two-gates");
-    assert.equal(owned.second, false, role);
-    assert.equal(owned.direct, "rejected", role);
-    assert.deepEqual(owned.admissions, ["admitted"], role);
-    assert.deepEqual(owned.calls, [...intercepts, started], role);
-    const started1 = await run(role, "direct-then-gate");
-    assert.deepEqual(started1.results, ["fulfilled"], role);
-    assert.equal(started1.created, false, role);
-    assert.deepEqual(started1.calls, [...intercepts, started], role);
   }
 });
