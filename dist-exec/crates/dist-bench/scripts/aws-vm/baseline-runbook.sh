@@ -617,11 +617,13 @@ except (TypeError, ValueError, KeyError):
         say "attempt retention: insufficient time before shutdown"
         exit 9
     fi
-    attempts_key="outputs/native-baseline/$(python3 -c 'import uuid; print(uuid.uuid4().hex)')/attempts.json"
-    attempts_sha=$validated_sha
-    upload_command=$(python3 -c 'import shlex, sys; print(" ".join(map(shlex.quote, sys.argv[1:])))' \
-        python3 -I - "$timer_boot" "$account" "$attempts_bucket" "$attempts_key" "$run_dir/attempts.json" "$attempts_sha")
-    attempts_status=unconfirmed
+    upload_key="outputs/native-baseline/$(python3 -c 'import uuid; print(uuid.uuid4().hex)')/attempts.json"
+    if ! upload_command=$(python3 -c 'import shlex, sys; print(" ".join(map(shlex.quote, sys.argv[1:])))' \
+        python3 -I - "$timer_boot" "$account" "$attempts_bucket" "$upload_key" "$run_dir/attempts.json" "$validated_sha"); then
+        say "attempt retention: could not construct the upload command"
+        exit 9
+    fi
+    attempts_status=unconfirmed attempts_key=$upload_key attempts_sha=$validated_sha
     if attempts_cmd=$(run_on_instance "$upload_command <<'AXON_RETAIN_ATTEMPTS_PY'
 $attempts_source
 AXON_RETAIN_ATTEMPTS_PY" 30) && [[ "$attempts_cmd" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
