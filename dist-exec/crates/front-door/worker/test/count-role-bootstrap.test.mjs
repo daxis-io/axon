@@ -166,6 +166,7 @@ export class RoleOwner extends DurableObject {
       "inspect-delayed-swap": async (c) => { await sleep(50); swaps["swap-pins"](); return c.report(); },
       "inspect-concurrent": async (c) => { await sleep(50); return c.report(); },
       "inspect-hang": () => new Promise(() => {}),
+      "inspect-queued-after-deadline": () => new Promise((resolve) => { release = resolve; }),
       "inspect-hang-then-late-match": () => new Promise((resolve) => { release = resolve; }),
     };
     container = this.container(calls, hook, providers[name]);
@@ -226,6 +227,21 @@ export class RoleOwner extends DurableObject {
           results.push(await observe(), await observe());
           break;
         case "inspect-concurrent": results.push(...(await Promise.all([observe(), observe()]))); break;
+        case "inspect-queued-after-deadline": {
+          // Armed before the inspection, in the same tick, so it is due at the same instant as the inspection deadline.
+          // Its callback queues a valid answer. Workers' clock is clamped to a timer's due time when it fires, so once
+          // this callback has run the deadline has passed, even if the deadline timer itself has not run yet.
+          setTimeout(() => release(container.report()), 2000);
+          results.push(await observe(), await observe());
+          break;
+        }
+        case "inspect-throwing-getter": {
+          Object.defineProperty(container, "running", { configurable: true, get() { throw new Error("getter refused"); } });
+          results.push(await observe());
+          Object.defineProperty(container, "running", { configurable: true, enumerable: true, writable: true, value: true });
+          results.push(await observe()); // sticky: the restored identity does not revive the claim
+          break;
+        }
         case "inspect-hang-then-late-match": {
           const first = observe(); // the provider call is held
           results.push(await observe()); // one call at a time: refused, not queued
@@ -603,6 +619,24 @@ test("identity drift is refused, and a drift caught after the one call is sticky
     const otherRole = await run(role, "inspect-role-swap");
     assert.deepEqual(otherRole.results, ["fulfilled", "rejected", "fulfilled"], role); // a wrong role does not poison
     assert.deepEqual(otherRole.calls, [...intercepts, started, ["inspect"]], role);
+  }
+});
+
+test("a valid answer already queued when the deadline has passed does not beat the deadline, and refusal is sticky", async (t) => {
+  const run = await fixture(t);
+  for (const [role, intercepts, started] of roles) {
+    const result = await run(role, "inspect-queued-after-deadline");
+    assert.deepEqual(result.results, ["fulfilled", "rejected", "rejected"], role);
+    assert.deepEqual(result.calls, [...intercepts, started, ["inspect"]], role); // one provider call, never retried
+  }
+});
+
+test("a throwing live getter during inspection is a sticky refusal of that claim", async (t) => {
+  const run = await fixture(t);
+  for (const [role, intercepts, started] of roles) {
+    const result = await run(role, "inspect-throwing-getter");
+    assert.deepEqual(result.results, ["fulfilled", "rejected", "rejected"], role);
+    assert.deepEqual(result.calls, [...intercepts, started], role); // refused before any provider call
   }
 });
 

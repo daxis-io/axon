@@ -189,8 +189,10 @@ export async function startCountRoleContainer(ctx, env, role, receiverEnv) {
 // before and after the one provider call. Throws otherwise and never returns provider data.
 // - At most one provider call is outstanding per claim. A call made while one is in flight is refused, not queued,
 //   and the slot is held until that call actually settles, even after its deadline has expired.
-// - The deadline is a relative setTimeout (the runtime's monotonic timer), raced against the call as in
-//   count-store-egress.js.
+// - One absolute deadline (INSPECT_DEADLINE_MS after the capture), taken and its timer armed before the provider is
+//   entered, and never extended. Workers clocks are coarsened: performance.now() and Date.now() are constant within a
+//   tick and advance only on I/O and when a timer fires. A synchronous stretch is therefore not measured by the clock;
+//   the timer callback is the expiry signal, and the clock is re-read as a second check at each decision point.
 // - Only the provider call's own completion releases the slot. A late or superseded completion cannot change phase,
 //   effects, label or any other claim, and cannot bless a swapped handle: its answer is ignored once refused.
 // - Once an observation begins, any refusal (mismatch, empty value, timeout, rejection, identity drift) is sticky for
@@ -204,7 +206,25 @@ export async function inspectCountRoleLaunch(ctx, env, role) {
     record.inspectable = false;
     throw unavailable();
   };
-  if (typeof snap.inspect !== "function" || !holds(snap, ctx, env, true)) refuse();
+  // A throwing live getter (ctx, env, container) is a refusal of this claim, not a pass and not an unhandled error.
+  const sound = () => {
+    try {
+      return holds(snap, ctx, env, true);
+    } catch {
+      return false;
+    }
+  };
+  if (typeof snap.inspect !== "function" || !sound()) refuse();
+
+  // The one absolute deadline. It is captured, and its timer armed, before the provider is entered, so the provider's
+  // synchronous work is inside the budget and is never granted a fresh one. Both the callback and the clock are checked.
+  const deadlineAt = performance.now() + INSPECT_DEADLINE_MS;
+  const inBudget = () => performance.now() < deadlineAt;
+  let expired = false;
+  let timer;
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => { expired = true; resolve(null); }, Math.max(0, deadlineAt - performance.now()));
+  });
 
   record.observing = true;
   const provider = (async () => {
@@ -216,22 +236,22 @@ export async function inspectCountRoleLaunch(ctx, env, role) {
       record.observing = false; // the only completion of this one slot
     }
   })();
-  let timer;
-  const deadline = new Promise((resolve) => { timer = setTimeout(() => resolve(null), INSPECT_DEADLINE_MS); });
   let outcome;
   try {
     outcome = await Promise.race([provider, deadline]);
   } finally {
     clearTimeout(timer);
   }
-  if (outcome?.settled !== true) refuse(); // deadline expired, or the provider call failed
+  // Expiry is decided before any success is considered: a valid answer that is already queued does not beat a deadline
+  // that has passed. The provider may still settle later; only its own completion frees the slot, and it changes nothing.
+  if (expired || !inBudget() || outcome?.settled !== true) refuse();
 
   // The identity and the answer are both rechecked after the await. A swapped, superseded or drifted claim is refused.
   let matches = false;
   try {
     const info = outcome.info;
     const labels = info?.labels;
-    matches = attempts.get(snap.container) === record && record.inspectable && holds(snap, ctx, env, true) &&
+    matches = attempts.get(snap.container) === record && record.inspectable && sound() &&
       info !== null && typeof info === "object" &&
       typeof info.image === "string" && info.image.length > 0 && info.image === snap.image &&
       labels !== null && typeof labels === "object" && Object.hasOwn(labels, LAUNCH_LABEL_NAME) &&
@@ -240,6 +260,7 @@ export async function inspectCountRoleLaunch(ctx, env, role) {
   } catch {
     matches = false;
   }
-  if (!matches) refuse();
+  // Immediately before returning: the same deadline, checked again.
+  if (!matches || expired || !inBudget()) refuse();
   return true;
 }
