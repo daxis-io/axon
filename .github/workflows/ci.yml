@@ -16,7 +16,7 @@ jobs:
   rust:
     runs-on: ubuntu-latest
     env:
-      AXON_GCP_CREDENTIALS_AVAILABLE: ${{ secrets.AXON_GCP_CREDENTIALS_JSON != '' }}
+      AXON_GCP_CREDENTIALS_AVAILABLE: ${{ github.event_name != 'pull_request' && secrets.AXON_GCP_CREDENTIALS_JSON != '' }}
 
     steps:
       - name: Check out repository
@@ -376,6 +376,12 @@ jobs:
         run: |
           node --test packages/browser-engine/worker-assets.test.mjs
           node packages/browser-engine/pack.mjs --ci-dist apps/axon-web/dist "$GITHUB_SHA" "$RUNNER_TEMP/sdk-preview"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            export AXON_SDK_LOCAL_FIXTURE_ROOT="$RUNNER_TEMP/sdk-range-fixture"
+            env -u AXON_S3_PERF_FIXTURE_BUCKET -u AXON_S3_PERF_FIXTURE_PREFIX -u AXON_LIVE_PUBLIC_S3_REGION \
+              cargo run --locked -p axon-web-wasm --features fixture-generator \
+                --bin generate-s3-perf-fixture -- "$AXON_SDK_LOCAL_FIXTURE_ROOT"
+          fi
           node packages/browser-engine/verify.mjs "$RUNNER_TEMP"/sdk-preview/*.tgz chromium firefox webkit
           sha256sum "$RUNNER_TEMP"/sdk-preview/*.tgz
 
