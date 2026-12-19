@@ -38,6 +38,18 @@ import {
   validExecutionId,
 } from "./lib.js";
 
+// Rejects after `ms` (the attempt's own bound). The timer is always cleared.
+function withTimeout(promise, ms) {
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("timeout")), ms);
+  });
+  return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
+}
+
+// `mode.readiness` (opt-in, the private door only): { path, budgetMs, attemptMs, intervalMs }. When
+// set, a container is forwarded to only after its real port answers GET `path`; without it the
+// behavior is exactly the public/default one.
 export function makeFrontDoor(mode) {
   // A Containers class's process: hosted, the container's port (started on first use with the
   // deployment's settings; it sleeps after CONTAINER_IDLE_TIMEOUT_MS of inactivity
@@ -53,6 +65,11 @@ export function makeFrontDoor(mode) {
       this.entrypoint = entrypoint;
       this.startEnv = startEnv;
       this.inflight = 0;
+      // Opt-in readiness (mode.readiness only): `generation` counts starts; `readyGeneration` is the
+      // generation whose real port last answered the health probe; `pendingReady` shares one probe.
+      this.generation = 0;
+      this.readyGeneration = null;
+      this.pendingReady = null;
     }
 
     idleTimeoutMs() {
@@ -73,6 +90,7 @@ export function makeFrontDoor(mode) {
       if (container) {
         // A real container is never driven by the local entry.
         if (mode.local) return refuse(503, "container_in_local_entry");
+        if (mode.readiness) return this.forwardWhenReady(container, path, init);
         if (!container.running) {
           // Cold start. Private mode serializes it: overlapping cold requests share ONE
           // prepare-then-start (the DO interleaves at awaits), and a refusal is returned to all.
@@ -109,6 +127,100 @@ export function makeFrontDoor(mode) {
       return mode.standIn(this.role, this.env, path, init);
     }
 
+    // Opt-in readiness (mode.readiness). The original request is forwarded exactly once, and only after
+    // the container's real port answered GET <readiness.path>. The probe carries no request payload, so
+    // nothing is ever replayed. A readiness failure returns a typed 503 with no detail and no forward.
+    async forwardWhenReady(container, path, init) {
+      this.inflight++;
+      try {
+        const refused = await this.ensureReady(container);
+        if (refused) return refused;
+        try {
+          return await container.getTcpPort(this.port).fetch(`http://container${path}`, init);
+        } catch (error) {
+          // The port stopped answering after readiness: probe again before the next forward.
+          this.readyGeneration = null;
+          throw error;
+        }
+      } finally {
+        this.inflight--;
+        await this.ctx.storage.setAlarm(Date.now() + this.idleTimeoutMs());
+      }
+    }
+
+    // Ready = the container is running, this generation's start finished, and its probe answered.
+    // Overlapping callers share one pending check, so a start happens at most once per generation.
+    async ensureReady(container) {
+      if (!container.running) {
+        this.readyGeneration = null; // stopped: the next readiness needs a new start
+      } else if (this.readyGeneration === this.generation) {
+        return null;
+      }
+      if (!this.pendingReady) {
+        const pending = this.becomeReady(container).finally(() => {
+          if (this.pendingReady === pending) this.pendingReady = null;
+        });
+        this.pendingReady = pending;
+      }
+      return (await this.pendingReady)?.clone() ?? null;
+    }
+
+    async becomeReady(container) {
+      if (!container.running) {
+        // The private mode registers its fixed outbound intercepts first and fails closed.
+        const refused = mode.prepareContainer ? await mode.prepareContainer(this.role, this.ctx, this.env) : null;
+        if (refused) return refused;
+        this.generation++;
+        this.readyGeneration = null;
+        try {
+          container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
+          if (typeof container.setInactivityTimeout === "function") {
+            await container.setInactivityTimeout(this.idleTimeoutMs());
+          }
+        } catch {
+          return refuse(503, "container_not_ready", { "retry-after": "5" });
+        }
+      }
+      const generation = this.generation;
+      if (await this.probeReady(container)) {
+        if (this.generation === generation) this.readyGeneration = generation;
+        return null;
+      }
+      this.readyGeneration = null;
+      try {
+        await withTimeout(container.destroy(), mode.readiness.attemptMs);
+      } catch {
+        // Best effort: the next request starts a new generation either way.
+      }
+      return refuse(503, "container_not_ready", { "retry-after": "5" });
+    }
+
+    // Polls GET <path> on the container's real port within budgetMs. Each attempt is bounded, and
+    // the failure reason is never returned (no provider or application detail reaches the caller).
+    async probeReady(container) {
+      const { path, budgetMs, attemptMs, intervalMs } = mode.readiness;
+      const deadline = Date.now() + budgetMs;
+      for (;;) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return false;
+        try {
+          const ok = await withTimeout(
+            (async () => {
+              const response = await container.getTcpPort(this.port).fetch(`http://container${path}`, { method: "GET" });
+              await response.text().catch(() => {});
+              return response.ok;
+            })(),
+            Math.min(attemptMs, remaining),
+          );
+          if (ok) return true;
+        } catch {
+          // Not listening yet, or this attempt timed out: look again within the budget.
+        }
+        const wait = Math.min(intervalMs, deadline - Date.now());
+        if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+      }
+    }
+
     // The idle alarm: stop the container when nothing is in flight, else look again later.
     async alarm() {
       const container = this.ctx && this.ctx.container;
@@ -118,6 +230,7 @@ export function makeFrontDoor(mode) {
         return;
       }
       await container.destroy();
+      this.readyGeneration = null;
     }
   }
 

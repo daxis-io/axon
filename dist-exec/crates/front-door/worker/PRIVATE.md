@@ -37,6 +37,15 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
   coordinator requests share one prepare-then-start (DO interleaving is at awaits); a refusal is shared.
   The config lint checks `NATIVE_INSTANCES` = native `max_instances`, coordinator `max_instances = 1`
   and one tier prefix for both Workers.
+- Real-port readiness (private door only; `src/private.js` `PRIVATE_READINESS`): `ctx.container.start()` returns
+  before the process listens, and `running` is true from the start, so a container is forwarded to only after
+  `GET /healthz` on its own port (coordinator `8090`, native `8080`) answers 2xx. The probe is bounded (10 s
+  budget, 2 s per attempt, 250 ms spacing) and carries no request payload; the original request is sent once,
+  after readiness. A probe that never answers, errors or answers non-2xx stops the container and returns
+  `503 container_not_ready` (`Retry-After: 5`, no detail) without forwarding. Readiness is per start: it resets
+  when the container stops (idle alarm, failure), a port error after readiness re-probes before the next forward
+  (no new start), and overlapping cold callers share one start and one probe. The public/default entry has no
+  readiness and is unchanged. Worker `/healthz` never starts or probes a container.
 - Operator: `tools/private-bridge` (`wrangler dev` with `[dev] ip = "127.0.0.1"` and a `remote = true`
   service binding to the private door). It accepts loopback hosts only and forwards only the door's exact
   client pairs: `GET /healthz`, `GET /v1/metrics`, `POST /v1/estimates`, `POST /v1/queries`,
@@ -92,7 +101,8 @@ trace 1ceedecb confirms).
 
 Provider (NOT proven; needed before any launch): (1) real plain-HTTP interception of the synthetic hosts on port 80
 with `enableInternet: true`, resolved by the Rust coordinator's HTTP client; (2) Plan A for the circular bindings;
-(3) request bodies and headers survive the intercept for `/v3/tasks`; (4) startup and restart: `container.running`
-flips at `start()` (the cold-start memo bounds overlap only on that assumption) and intercepts re-register on every
-start; (5) `wrangler dev` remote service binding to a Worker with no public ingress; (6) private STOP, caps, binding
+(3) request bodies and headers survive the intercept for `/v3/tasks`; (4) startup and restart: `container.running` is true from `start()`, before
+the process listens; readiness is gated on a real-port `GET /healthz` probe, and that probe's success on the live
+coordinator and native ports, the start-to-listen interval, and intercept re-registration on every start are NOT proven
+against the provider (local tests use mocks only); (5) `wrangler dev` remote service binding to a Worker with no public ingress; (6) private STOP, caps, binding
 and teardown end to end.
