@@ -478,26 +478,32 @@ test('opens checkpoint-required Latest and exact versions through the served bro
     ? (persistentContext.pages()[0] ?? (await persistentContext.newPage()))
     : page;
   try {
+    const tailPath = '_delta_log/00000000000000000006.json';
+    const malformedTail = Buffer.from('{"add":\n');
+    const malformedTailDigest = createHash('sha256').update(malformedTail).digest('hex');
     await browserPage.context().route('**/__canonical_checkpoint_fixture__/**', async (route) => {
       const path = new URL(route.request().url()).pathname;
       const missingPrefix = '/__canonical_checkpoint_fixture__/missing-tail/';
-      const prefix = path.startsWith(missingPrefix)
-        ? missingPrefix
-        : '/__canonical_checkpoint_fixture__/table/';
+      const malformedPrefix = '/__canonical_checkpoint_fixture__/malformed-tail/';
+      const prefix =
+        [missingPrefix, malformedPrefix].find((value) => path.startsWith(value)) ??
+        '/__canonical_checkpoint_fixture__/table/';
       if (path === `${prefix}fixture-manifest.json`) {
+        let fixtureObjects = manifest.objects;
+        if (prefix === missingPrefix) {
+          fixtureObjects = fixtureObjects.filter((object) => object.relative_path !== tailPath);
+        }
+        if (prefix === malformedPrefix) {
+          fixtureObjects = fixtureObjects.map((object) =>
+            object.relative_path === tailPath
+              ? { ...object, size_bytes: malformedTail.length, sha256: malformedTailDigest }
+              : object,
+          );
+        }
         await route.fulfill({
           status: 200,
           contentType: 'application/json',
-          body: JSON.stringify(
-            prefix === missingPrefix
-              ? {
-                  ...manifest,
-                  objects: manifest.objects.filter(
-                    (object) => object.relative_path !== '_delta_log/00000000000000000006.json',
-                  ),
-                }
-              : manifest,
-          ),
+          body: JSON.stringify({ ...manifest, objects: fixtureObjects }),
         });
         return;
       }
@@ -507,7 +513,10 @@ test('opens checkpoint-required Latest and exact versions through the served bro
         await route.fulfill({ status: 404 });
         return;
       }
-      const bytes = readFileSync(join(fixtureRoot, 'table', relativePath));
+      const bytes =
+        prefix === malformedPrefix && relativePath === tailPath
+          ? malformedTail
+          : readFileSync(join(fixtureRoot, 'table', relativePath));
       const requestedRange = route.request().headers()['range'];
       const range = requestedRange?.match(/^bytes=(\d+)-(\d*)$/);
       const start = range ? Number(range[1]) : 0;
@@ -559,6 +568,7 @@ test('opens checkpoint-required Latest and exact versions through the served bro
         const results = [];
         let missingTailError: string | null = null;
         let missingTailCode: string | null = null;
+        let malformedTailCode: string | null = null;
         let recoveredCount: string | null = null;
         try {
           for (const item of cases) {
@@ -652,6 +662,22 @@ test('opens checkpoint-required Latest and exact versions through the served bro
                   : null;
             }
             if (missingTailError !== 'unexpected success') {
+              try {
+                await client.openDeltaTable(
+                  'fixture',
+                  {
+                    table_uri: new URL(
+                      '/__canonical_checkpoint_fixture__/malformed-tail/',
+                      location.href,
+                    ).href,
+                    snapshot_selection: { version: 6 },
+                  },
+                  { requestId: 'malformed-tail-open' },
+                );
+              } catch (error) {
+                if (!(error instanceof sdk.AxonWorkerError)) throw error;
+                malformedTailCode = (error as { queryError: { code: string } }).queryError.code;
+              }
               await client.openDeltaTable(
                 'fixture',
                 { table_uri: tableUri, snapshot_selection: 'latest' },
@@ -676,6 +702,7 @@ test('opens checkpoint-required Latest and exact versions through the served bro
           results,
           missingTailError,
           missingTailCode,
+          malformedTailCode,
           recoveredCount,
         };
       },
@@ -714,6 +741,7 @@ test('opens checkpoint-required Latest and exact versions through the served bro
     });
     expect(result.missingTailError).toMatch(/^AxonWorkerError:/);
     expect(result.missingTailCode).toBe('execution_failed');
+    expect(result.malformedTailCode).toBe('execution_failed');
     expect(result.recoveredCount).toBe('4');
   } finally {
     await persistentContext?.close();
