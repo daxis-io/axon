@@ -127,3 +127,26 @@ without the store adapter or buckets. The Rust test uses the merged wire decoder
 and `new_expecting` for matching and mismatched role, root, and execution. The
 test exercises local transport and does not qualify hosted interception or
 Container namespace isolation.
+
+## Role bootstrap (preparatory, unwired)
+
+`front-door/worker/src/count-role-bootstrap.js` is a default-off helper that no
+entry, route, binding or wrangler file references. `startCountRoleContainer(ctx,
+env, role, receiverEnv)` runs under the owning Durable Object's start gate. The
+coordinator registers the signed COUNT dispatch intercept and then its fixed
+binding intercept; the executor registers only its own fixed binding intercept.
+It starts the Container (Internet disabled) only after every registration
+succeeds. `createCountRoleReadiness` runs the same steps behind the `readiness.js`
+gate, admitting traffic only after the exact private port answers.
+
+Trusted config must pin distinct `COUNT_COORDINATOR_CONTAINER_AUTHORITY` and
+`COUNT_EXECUTOR_CONTAINER_AUTHORITY` values, and the owner's `ctx.id.name` must
+equal its role's pin. A role's env must not bind the other role's services, and a
+handle already used for the other role in the same isolate is refused. This
+separates handles and registrations only. It cannot prove provider network
+namespaces are separate, even with real handles; an integrator must prove that.
+
+```sh
+AXON_COUNT_RUNTIME_PACKAGE=/path/to/scan-leaf-worker/package.json \
+  node --test dist-exec/crates/front-door/worker/test/count-role-bootstrap.test.mjs
+```
