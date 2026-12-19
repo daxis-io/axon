@@ -1,8 +1,10 @@
-import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { FACADE_GLUE, FACADE_MODULE } from '../src/services/facade-assets.ts';
+import { connectorFeaturesFromEnv } from '../src/services/connector-features.ts';
+import { FACADE_GLUE, FACADE_MODULE, FACADE_MODULE_SHA256 } from '../src/services/facade-assets.ts';
 
 export type BrowserRuntimeBuildManifest = {
   schema_version: 1;
@@ -125,19 +127,107 @@ function runBuild(): void {
 
 function runCandidateBuild(directory: string): void {
   const environment = buildEnvironment(true);
-  const commit = environment.AXON_RUNTIME_BUILD_RESOLVED_COMMIT!;
+  const commit = environment.AXON_RUNTIME_BUILD_SOURCE_COMMIT!;
+  const rawOrigin = environment.VITE_AXON_TURNTABLE_PREVIEW_ORIGIN;
+  const { turntablePreviewOrigin: origin } = connectorFeaturesFromEnv(environment);
+  if (rawOrigin && !origin) {
+    throw new Error('VITE_AXON_TURNTABLE_PREVIEW_ORIGIN must be an exact HTTPS origin');
+  }
   verifyBuildOutput('dist', commit);
   if (readdirSync('dist/assets').some((file) => file.startsWith('delta-facade-'))) {
     throw new Error('The default dist must not contain a private Delta facade');
   }
-  run('npm', ['exec', '--', 'vite', 'build', '--outDir', directory], environment);
-  run('bash', ['scripts/verify-build-output.sh', directory], environment);
-  verifyBuildOutput(directory, commit);
+  // Keep the evidence out of the directory the protected host will serve.
+  const staticDir = origin ? resolve(directory, 'static') : directory;
+  if (origin) mkdirSync(directory);
+  run('npm', ['exec', '--', 'vite', 'build', '--outDir', staticDir], environment);
+  run('bash', ['scripts/verify-build-output.sh', staticDir], environment);
+  verifyBuildOutput(staticDir, commit);
   for (const asset of [FACADE_GLUE, FACADE_MODULE]) {
-    if (!statSync(resolve(directory, '.' + asset), { throwIfNoEntry: false })?.isFile()) {
+    if (!statSync(resolve(staticDir, '.' + asset), { throwIfNoEntry: false })?.isFile()) {
       throw new Error(`Missing candidate facade asset ${asset}`);
     }
   }
+  if (origin) attestTurntableCandidate(directory, staticDir, commit, origin, environment);
+}
+
+function attestTurntableCandidate(
+  directory: string,
+  staticDir: string,
+  commit: string,
+  origin: string,
+  environment: NodeJS.ProcessEnv,
+): void {
+  const entries = readdirSync(staticDir, { recursive: true, withFileTypes: true });
+  if (!entries.every((entry) => entry.isFile() || entry.isDirectory())) {
+    throw new Error('Unexpected non-file entry in the Turntable candidate');
+  }
+  const files = entries
+    .filter((entry) => entry.isFile())
+    .map((entry) => relative(staticDir, resolve(entry.parentPath, entry.name)))
+    .sort();
+  const workers = files.filter((file) => /^assets\/brokered-delta-worker-.*\.js$/.test(file));
+  const [worker] = workers;
+  const embedsOrigin = (file: string) =>
+    readFileSync(resolve(staticDir, file), 'utf8').includes(origin);
+  if (
+    workers.length !== 1 ||
+    !embedsOrigin(worker) ||
+    !files.some((file) => file !== worker && file.endsWith('.js') && embedsOrigin(file))
+  ) {
+    throw new Error('Turntable candidate did not embed the requested origin in the app and worker');
+  }
+  const wasm = files.filter((file) => file.endsWith('.wasm'));
+  const sha256 = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex');
+  const manifest = Object.fromEntries(
+    files.map((file) => [file, sha256(resolve(staticDir, file))]),
+  );
+  if (wasm.length !== 1 || manifest[wasm[0]] !== sha256(resolve('dist', wasm[0]))) {
+    throw new Error('Turntable candidate must reuse the default build WASM');
+  }
+
+  const compressed = resolve(directory, 'runtime.wasm.br');
+  const attestation = resolve(directory, 'wasm-stack-attestation.json');
+  run('brotli', ['-q', '11', '-o', compressed, resolve(staticDir, wasm[0])], environment);
+  run(
+    'bash',
+    [
+      '../../tests/conformance/generate_wasm_stack_attestation.sh',
+      '--output',
+      attestation,
+      '--axon-commit',
+      commit,
+      '--stack-lock',
+      '../../wasm-stack.lock.toml',
+      '--cargo-lock',
+      '../../Cargo.lock',
+      '--wasm',
+      resolve(staticDir, wasm[0]),
+      '--compressed-asset',
+      compressed,
+    ],
+    environment,
+  );
+  const inventory = resolve(directory, 'bundle-manifest.json');
+  writeFileSync(inventory, `${JSON.stringify(manifest, null, 2)}\n`);
+  writeFileSync(
+    resolve(directory, 'candidate.json'),
+    `${JSON.stringify(
+      {
+        schema: 'axon.turntable-staging-candidate.v1',
+        axon_commit: commit,
+        app_version: JSON.parse(readFileSync('package.json', 'utf8')).version,
+        turntable_origin: origin,
+        worker_path: worker,
+        wasm_path: wasm[0],
+        facade_decoded_wasm_sha256: FACADE_MODULE_SHA256,
+        bundle_manifest_sha256: sha256(inventory),
+        wasm_attestation_sha256: sha256(attestation),
+      },
+      null,
+      2,
+    )}\n`,
+  );
 }
 
 export function verifyBuildOutput(directory: string, expectedCommit?: string): void {

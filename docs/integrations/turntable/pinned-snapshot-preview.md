@@ -92,7 +92,29 @@ The GitHub CI **Browser external-memory artifact** job runs this fixture and
 `tests/private-delta/package-contract.test.mjs` on the existing
 `private_reader_candidate` opt-in dispatch, after installing Chromium and before
 uploading the candidate. Ordinary pull requests cover the origin checks in the
-web unit suite. The opt-in candidate build sets the legacy
-`VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS` flag. The loopback test sets its own
-preview origin in its Vite server. A bundle for a Turntable trial needs a Vite build
-with the trial origin supplied as `VITE_AXON_TURNTABLE_PREVIEW_ORIGIN`.
+web unit suite. The loopback test sets its own preview origin in its Vite server.
+
+## CI candidate for protected staging
+
+For an approved Turntable trial, dispatch **CI** at the intended Axon ref with
+`private_reader_candidate=true` and `turntable_preview_origin` set to the exact
+protected origin. An empty origin retains the existing
+`axon-web-private-reader-staging-candidate` artifact. With an origin, CI uploads
+`axon-web-turntable-staging-candidate` only after checking the packaged files.
+
+Use the successful run's commit and artifact archive digest to identify the
+download. Inside the archive, `candidate.json` names the origin, app version,
+commit, worker, and WASM paths, and binds the inventory and WASM attestation by
+SHA-256. The runtime manifest names the clean source commit.
+`wasm-stack-attestation.json` binds the engine WASM and its retained Brotli
+copy to the source and lockfiles. `bundle-manifest.json` records SHA-256 by
+path relative to `static/`, including the private facade glue and its Brotli
+WASM body.
+
+Serve the files from `static/` at the approved protected origin. Before the
+signed-in trial, compare served file bytes against the inventory and verify
+that the facade WASM response has `Content-Type: application/wasm` and
+`Content-Encoding: br`. For a client that decodes Brotli, compare the facade
+WASM response against `facade_decoded_wasm_sha256` in `candidate.json`. The
+host also needs the same-origin session and proxy routes described above and
+a caller that selects `turntable_preview`.

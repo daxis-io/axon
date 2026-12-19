@@ -2,25 +2,43 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { brotliDecompressSync } from 'node:zlib';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BROKER_COMMIT, expectedManifest, staticRoutes } from './build-pin.mjs';
 import { facadeAssets } from '../../scripts/facade-assets.ts';
+import { verifyBuildOutput } from '../../scripts/browser-runtime-build.ts';
+import {
+  FACADE_GLUE,
+  FACADE_MODULE,
+  FACADE_MODULE_SHA256,
+} from '../../src/services/facade-assets.ts';
 import { verifyDist } from '../../../../infra/staging/private-editor/deploy.mjs';
 
 const buildScript = fileURLToPath(
   new URL('../../scripts/browser-runtime-build.ts', import.meta.url),
 );
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const previewOrigin = 'https://turntable.example.test';
+const facadeGlueDigest = '7e31a4608d7b8f934e39937a16c167c711986ea6c2eb099f1a09f20d2a74540f';
+const facadeWireDigest = '0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e';
 
 test('only the opt-in build emits the exact hosted checksum package', () => {
   const plugin = facadeAssets();
   const emitted = new Map();
   const ctx = { emitFile: ({ fileName, source }) => emitted.set(fileName, source) };
-  const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
   plugin.configResolved({ env: {} });
   plugin.generateBundle.call(ctx);
@@ -34,13 +52,13 @@ test('only the opt-in build emits the exact hosted checksum package', () => {
   );
   const legacy = new Map(emitted);
   emitted.clear();
-  plugin.configResolved({ env: { VITE_AXON_TURNTABLE_PREVIEW_ORIGIN: 'https://preview.example.test' } });
+  plugin.configResolved({ env: { VITE_AXON_TURNTABLE_PREVIEW_ORIGIN: previewOrigin } });
   plugin.generateBundle.call(ctx);
   assert.deepEqual(emitted, legacy);
 
   const [glue, wire] = emitted.values();
-  assert.equal(sha256(glue), '7e31a4608d7b8f934e39937a16c167c711986ea6c2eb099f1a09f20d2a74540f');
-  assert.equal(sha256(wire), '0b9fb0c127bb0e7cfa935c931d0e9de99c0c7e7993660112639ea78042ad997e');
+  assert.equal(sha256(glue), facadeGlueDigest);
+  assert.equal(sha256(wire), facadeWireDigest);
   assert.equal(
     sha256(brotliDecompressSync(wire)),
     '3f2b59c1959ec53c6e4cf83fd6c76f95e61fbf86e6125696f14c4c691f261019',
@@ -66,7 +84,7 @@ test('candidate packaging rejects unpinned, dirty, wrong-source and missing defa
     'fixture',
   );
   const head = git(cwd, 'rev-parse', 'HEAD');
-  function refuses(commit, why) {
+  function refuses(commit, why, origin = '') {
     const result = spawnSync(
       process.execPath,
       ['--experimental-strip-types', buildScript, 'build-candidate', join(cwd, 'opt-in')],
@@ -78,6 +96,7 @@ test('candidate packaging rejects unpinned, dirty, wrong-source and missing defa
           AXON_RUNTIME_BUILD_SOURCE_COMMIT: commit,
           AXON_RUNTIME_BUILD_RESOLVED_COMMIT: head,
           AXON_RUNTIME_BUILD_RESOLVED_DIRTY: 'false',
+          VITE_AXON_TURNTABLE_PREVIEW_ORIGIN: origin,
         },
       },
     );
@@ -87,6 +106,10 @@ test('candidate packaging rejects unpinned, dirty, wrong-source and missing defa
   refuses('', /requires AXON_RUNTIME_BUILD_SOURCE_COMMIT/);
   refuses('0'.repeat(40), /resolved Axon source commit did not match/);
   refuses(head, /manifest could not be read from 'dist'/);
+  refuses(head, /manifest could not be read from 'dist'/, previewOrigin);
+  for (const origin of [previewOrigin + '/', 'http://turntable.example.test', '   ']) {
+    refuses(head, /must be an exact HTTPS origin/, origin);
+  }
   mkdirSync(join(cwd, 'dist'));
   writeFileSync(
     join(cwd, 'dist/axon-runtime-build.json'),
@@ -105,6 +128,74 @@ test('candidate packaging rejects unpinned, dirty, wrong-source and missing defa
   writeFileSync(join(cwd, 'untracked'), '');
   refuses(head, /requires a clean source checkout/);
 });
+
+test(
+  'packaged candidate matches its clean source and exact static bytes',
+  {
+    skip: !process.env.AXON_PRIVATE_READER_CANDIDATE_DIR,
+  },
+  () => {
+    const directory = process.env.AXON_PRIVATE_READER_CANDIDATE_DIR;
+    const origin = process.env.AXON_EXPECTED_TURNTABLE_PREVIEW_ORIGIN;
+    const commit = process.env.AXON_RUNTIME_BUILD_SOURCE_COMMIT;
+    assert.match(commit, /^[0-9a-f]{40}$/);
+    const dist = origin ? join(directory, 'static') : directory;
+    verifyBuildOutput(dist, commit);
+    const glue = readFileSync(join(dist, FACADE_GLUE));
+    const wire = readFileSync(join(dist, FACADE_MODULE));
+    assert.equal(sha256(glue), facadeGlueDigest);
+    assert.equal(sha256(wire), facadeWireDigest);
+    const receiptPath = join(directory, 'candidate.json');
+    if (!origin) {
+      assert(!existsSync(receiptPath));
+      assert(!existsSync(join(directory, 'static')));
+      return;
+    }
+
+    const receipt = JSON.parse(readFileSync(receiptPath, 'utf8'));
+    const inventory = readFileSync(join(directory, 'bundle-manifest.json'));
+    const attestation = join(directory, 'wasm-stack-attestation.json');
+    assert.deepEqual(receipt, {
+      schema: 'axon.turntable-staging-candidate.v1',
+      axon_commit: commit,
+      app_version: JSON.parse(readFileSync('package.json', 'utf8')).version,
+      turntable_origin: origin,
+      worker_path: receipt.worker_path,
+      wasm_path: receipt.wasm_path,
+      facade_decoded_wasm_sha256: FACADE_MODULE_SHA256,
+      bundle_manifest_sha256: sha256(inventory),
+      wasm_attestation_sha256: sha256(readFileSync(attestation)),
+    });
+    const files = Object.fromEntries(
+      readdirSync(dist, { recursive: true })
+        .filter((file) => statSync(join(dist, file)).isFile())
+        .map((file) => [file, sha256(readFileSync(join(dist, file)))]),
+    );
+    assert.deepEqual(JSON.parse(inventory), files);
+    assert.match(receipt.worker_path, /^assets\/brokered-delta-worker-.*\.js$/);
+    assert(readFileSync(join(dist, receipt.worker_path), 'utf8').includes(origin));
+    assert.match(receipt.wasm_path, /^assets\/.*\.wasm$/);
+    assert.equal(files[receipt.wasm_path], sha256(readFileSync(join('dist', receipt.wasm_path))));
+    assert.equal(sha256(brotliDecompressSync(wire)), receipt.facade_decoded_wasm_sha256);
+    const compressed = join(directory, 'runtime.wasm.br');
+    assert.equal(sha256(brotliDecompressSync(readFileSync(compressed))), files[receipt.wasm_path]);
+    execFileSync('bash', [
+      '../../tests/conformance/verify_wasm_stack_attestation.sh',
+      '--attestation',
+      attestation,
+      '--axon-commit',
+      commit,
+      '--stack-lock',
+      '../../wasm-stack.lock.toml',
+      '--cargo-lock',
+      '../../Cargo.lock',
+      '--wasm',
+      join(dist, receipt.wasm_path),
+      '--compressed-asset',
+      compressed,
+    ]);
+  },
+);
 
 test('static route plan adds precisely two index rewrites and rejects route collisions', () => {
   assert.deepEqual(
@@ -153,7 +244,12 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
   assert(build?.includes(dispatch));
   assert.match(build, /AXON_RUNTIME_BUILD_SOURCE_COMMIT: \$\{\{ github\.sha \}\}/);
   assert.match(build, /AXON_RUNTIME_BUILD_REQUIRE_CLEAN: "1"/);
+  assert.match(
+    build,
+    /VITE_AXON_TURNTABLE_PREVIEW_ORIGIN: \$\{\{ inputs\.turntable_preview_origin \}\}/,
+  );
   assert.match(build, /browser-runtime-build\.ts build-candidate/);
+  assert.doesNotMatch(build.split('run:')[1], /inputs\.turntable_preview_origin/);
   const install = 'Install browsers for the production bundle and external-memory qualification';
   const testReader = 'Test the opt-in private reader';
   const upload = 'Upload the opt-in private-reader staging candidate';
@@ -164,6 +260,10 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
   assert.match(focused, /tests\/private-delta\/turntable-preview\.test\.mjs/);
   assert.match(focused, /tests\/private-delta\/package-contract\.test\.mjs/);
   assert(step(upload)?.includes(dispatch));
+  assert.match(
+    step(upload),
+    /axon-web-turntable-staging-candidate.*axon-web-private-reader-staging-candidate/,
+  );
   const position = (name) => ci.indexOf('- name: ' + name);
   assert(position(install) < position(testReader) && position(testReader) < position(upload));
   assert.match(
@@ -173,5 +273,8 @@ test('only explicit dispatch packages and uploads the candidate, isolated from r
   const release = workflow('deploy-axon-web.yml');
   assert.match(release, /run\.event !== "push" \|\| run\.head_branch !== "main"/);
   assert.match(release, /name: axon-web-qualified-prebuilt/);
-  assert.doesNotMatch(release, /private.reader.candidate|VITE_AXON_BFF_AUTH_SERVICE_CONNECTORS/);
+  assert.doesNotMatch(
+    release,
+    /private.reader.candidate|turntable.*candidate|VITE_AXON_(BFF_AUTH_SERVICE_CONNECTORS|TURNTABLE_PREVIEW_ORIGIN)/i,
+  );
 });
