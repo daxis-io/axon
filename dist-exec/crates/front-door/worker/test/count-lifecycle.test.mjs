@@ -1,12 +1,13 @@
 // Unregistered COUNT lifecycle DO, run under the pinned workerd (Miniflare) with SQLite storage.
 // The test-only Worker entry below is appended to the module source; it is never deployed.
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
-import { homedir } from "node:os";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+// Dependency resolution follows CI: `npm ci` in scan-leaf-worker, then `node --test` here.
 const require = createRequire(process.env.AXON_COUNT_RUNTIME_PACKAGE ??
   new URL("../../../scan-leaf-worker/package.json", import.meta.url));
 const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
@@ -14,17 +15,19 @@ const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
 const source = await readFile(new URL("../src/count-lifecycle.js", import.meta.url), "utf8");
 const scope = "scope-a";
 const digest = (ch) => ch.repeat(64);
+const idFor = (n) => n.toString(16).padStart(64, "0");
 const EXEC = digest("c");
 const RECORD = digest("e");
 const RECORD2 = digest("f");
-const persistRootBase = process.env.AXON_COUNT_LIFECYCLE_ROOT ?? join(homedir(), "axon", ".polly-targets");
+const STOP1 = digest("1");
+const STOP2 = digest("2");
+const STOP3 = digest("3");
+// Mirrors MAX_RETAINED_OPERATIONS in src/count-lifecycle.js.
+const RETAINED_CAP = 16;
 
-// Fake verifier. The trusted-looking inputs are test-only: a real verifier checks canonical evidence.
-// `hold` is an explicit barrier: the verifier signals entry, then waits for /release.
+// Test-only verifier. It checks each evidence binding against the persisted context the DO passes in,
+// so evidence for another epoch, generation, operation, STOP install or scope is not accepted.
 const harness = `
-// Barriers are plain flags polled inside each request. A promise created in one request cannot be
-// settled by a later request under workerd (handle_cross_request_promise_resolution), so no promise
-// crosses requests here.
 const holds = new Map();
 const hold = (key) => {
   let h = holds.get(key);
@@ -35,34 +38,47 @@ const hold = (key) => {
   return h;
 };
 const pause = () => new Promise((resolve) => setTimeout(resolve, 5));
+const canonical = (value) => JSON.stringify(Object.fromEntries(
+  Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))));
+const digestHex = async (value) => {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(canonical(value)));
+  return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+};
 export class TestLifecycle extends CountLifecycle {
   static verifier = {
-    async settle(intent, evidence) {
+    async settle(context, evidence) {
+      if (evidence.binding !== await digestHex(context)) return null;
       if (evidence.hold) {
         const h = hold(evidence.hold);
         h.entered = true;
         while (!h.open) await pause();
       }
-      if (evidence.observe === "settled") return { outcome: "settled", result: { record: intent.record_sha256 } };
+      if (evidence.observe === "settled") {
+        return { outcome: "settled", result: { action: context.action, record: context.record_sha256 } };
+      }
       if (evidence.observe === "ambiguous") return { outcome: "ambiguous" };
       if (evidence.observe === "absent") return { outcome: "absent" };
       if (evidence.observe === "throw") throw new Error("verifier unavailable");
       return null;
     },
-    async resume(evidence) {
+    async resume(context, evidence) {
+      if (evidence.binding !== await digestHex(context)) return null;
       return { publicationFenced: evidence.fence === true, providerDrained: evidence.drain === true };
     },
   };
 }
 export class ClosedLifecycle extends CountLifecycle {}
 const METHODS = new Set(["status", "installStop", "acquireGeneration", "releaseGeneration",
-  "registerIntent", "settleIntent", "resume"]);
+  "registerOperation", "settleOperation", "resume"]);
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname === "/binding") {
+      return Response.json({ binding: await digestHex(await request.json()) });
+    }
     if (url.pathname === "/await") {
       const h = hold(url.searchParams.get("key"));
-      while (!h.entered) await new Promise((resolve) => setTimeout(resolve, 5));
+      while (!h.entered) await pause();
       return Response.json({ ok: true });
     }
     if (url.pathname === "/release") {
@@ -79,7 +95,7 @@ export default {
   },
 };`;
 
-async function boot(persistRoot, bindings = { COUNT_LIFECYCLE_SCOPE: scope }) {
+async function boot(persistRoot, bindings) {
   return new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
     resourcePersistencePath: persistRoot,
@@ -95,11 +111,10 @@ async function boot(persistRoot, bindings = { COUNT_LIFECYCLE_SCOPE: scope }) {
   }));
 }
 
-// A test-owned persistence directory, removed with its Miniflare instance when the test ends.
-async function session(t, bindings) {
-  await mkdir(persistRootBase, { recursive: true });
-  const dir = await mkdtemp(join(persistRootBase, "count-lifecycle-"));
-  const box = { mf: await boot(dir, bindings) };
+// Each session owns a temp directory under the platform temp root and removes it when the test ends.
+async function session(t, bindings = { COUNT_LIFECYCLE_SCOPE: scope }) {
+  const dir = await mkdtemp(join(tmpdir(), "count-lifecycle-"));
+  const box = { bindings, mf: await boot(dir, bindings) };
   t.after(async () => {
     await box.mf.dispose();
     await rm(dir, { recursive: true, force: true });
@@ -107,8 +122,9 @@ async function session(t, bindings) {
   return {
     dir,
     get mf() { return box.mf; },
-    async restart() {
+    async restart(bindings = box.bindings) {
       await box.mf.dispose();
+      box.bindings = bindings;
       box.mf = await boot(dir, bindings);
       return box.mf;
     },
@@ -122,18 +138,44 @@ async function call(mf, method, args = {}, { ns = "lifecycle", name = scope } = 
   return response.json();
 }
 
-// The test is the caller. It "dispatches" a provider mutation only on disposition "dispatch".
+const bindingOf = async (mf, context) => (await (await mf.dispatchFetch("http://lifecycle.invalid/binding", {
+  method: "POST", body: JSON.stringify(context),
+})).json()).binding;
+
+// Typed operations. Same-execution create and remove differ by action and operation_id.
+const recordKey = (execution) => `r2://axon-dist-bench-exchange/count/${execution}/record.json`;
+const markerKey = (execution) => `r2://axon-dist-bench-exchange/count/${execution}/_ops/marker`;
+const operation = ({ id, action = "publish", execution = EXEC, key, record = RECORD, bytes = 1024 }) => ({
+  operation_id: id,
+  action,
+  execution_id: execution,
+  key: key ?? (action === "publish" ? recordKey(execution) : markerKey(execution)),
+  record_sha256: record,
+  bytes,
+});
+const operationContext = (op, epoch, generation, sc = scope) => ({
+  scope: sc, epoch, generation, operation_id: op.operation_id, action: op.action,
+  execution_id: op.execution_id, object_key: op.key, record_sha256: op.record_sha256, bytes: op.bytes,
+});
+const resumeContext = (epoch, stopRequestId, stopSeq, sc = scope) => ({
+  scope: sc, epoch, stop_request_id: stopRequestId, stop_seq: stopSeq,
+});
+
+// The test is the caller. A provider mutation is "dispatched" only on disposition "dispatch".
 const provider = () => ({ calls: [] });
-async function submit(mf, fake, args) {
-  const reply = await call(mf, "registerIntent", args);
-  if (reply.disposition === "dispatch") fake.calls.push(args.intent.execution_id);
+async function submit(mf, fake, epoch, generation, op) {
+  const reply = await call(mf, "registerOperation", { epoch, generation, operation: op });
+  if (reply.disposition === "dispatch") fake.calls.push(op.operation_id);
   return reply;
 }
-
-const intent = (executionId = EXEC, recordSha = RECORD, bytes = 1024) => ({
-  kind: "publish_execution_record", execution_id: executionId, record_sha256: recordSha, bytes,
-});
-const idFor = (n) => n.toString(16).padStart(64, "0");
+async function settle(mf, op, epoch, generation, observe, extra = {}) {
+  const binding = await bindingOf(mf, operationContext(op, epoch, generation));
+  return call(mf, "settleOperation", { epoch, generation, operation: op, evidence: { observe, binding, ...extra } });
+}
+async function resume(mf, epoch, stopRequestId, stopSeq, evidence = {}) {
+  const binding = await bindingOf(mf, resumeContext(epoch, stopRequestId, stopSeq));
+  return call(mf, "resume", { epoch, stop_request_id: stopRequestId, evidence: { binding, ...evidence } });
+}
 
 test("the lifecycle module is not imported or bound by any production entry or config", async () => {
   const worker = new URL("../", import.meta.url);
@@ -143,8 +185,7 @@ test("the lifecycle module is not imported or bound by any production entry or c
   const configs = (await readdir(worker)).filter(name => name.endsWith(".toml")).map(name => new URL(name, worker));
   configs.push(new URL("tools/private-bridge/wrangler.toml", worker));
   for (const path of [...sources, ...configs]) {
-    const text = await readFile(path, "utf8");
-    assert.doesNotMatch(text, /count-lifecycle|CountLifecycle/, path.pathname);
+    assert.doesNotMatch(await readFile(path, "utf8"), /count-lifecycle|CountLifecycle/, path.pathname);
   }
 });
 
@@ -152,261 +193,418 @@ test("STOP-first: a registration after STOP makes zero provider calls", async (t
   const s = await session(t);
   const fake = provider();
   assert.equal((await call(s.mf, "acquireGeneration", { epoch: 1 })).generation, 1);
-  assert.deepEqual(await call(s.mf, "installStop", { epoch: 1 }), { ok: true, stop_epoch: 1, replayed: false });
-  assert.deepEqual(await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent() }),
-    { ok: false, error: "stopped" });
+  const stop = await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 });
+  assert.deepEqual([stop.ok, stop.replayed, stop.request_id], [true, false, STOP1]);
+  assert.deepEqual(await submit(s.mf, fake, 1, 1, operation({ id: idFor(1) })), { ok: false, error: "stopped" });
   assert.deepEqual(fake.calls, []);
-  assert.equal((await call(s.mf, "installStop", { epoch: 1 })).replayed, true);
+  assert.equal((await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 })).replayed, true);
+  assert.equal((await call(s.mf, "installStop", { epoch: 1, request_id: STOP2 })).error, "stop_conflict");
   const status = await call(s.mf, "status", {});
-  assert.deepEqual(status.stop, { installed: true, epoch: 1 });
-  assert.deepEqual(status.publication, { fenced: false });
-  assert.deepEqual(status.provider, { drained: false });
-  assert.deepEqual(status.intents, { pending: 0, blocked: 0, settled: 0 });
+  assert.deepEqual(status.stop, { installed: true, epoch: 1, request_id: STOP1, seq: 1 });
+  assert.deepEqual([status.publication, status.provider], [{ fenced: false }, { drained: false }]);
   assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }), { ok: true, released: 1 });
 });
 
-test("intent-first: STOP stays pending across re-instantiation; tracked result is never re-dispatched", async (t) => {
+test("intent-first: STOP stays pending across restart; replay tracks without dispatch", async (t) => {
   const s = await session(t);
   const fake = provider();
+  const op = operation({ id: idFor(11) });
   await call(s.mf, "acquireGeneration", { epoch: 1 });
-  // Caller A registers first and dispatches once; caller B then installs STOP.
-  assert.equal((await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent() })).disposition, "dispatch");
-  assert.deepEqual(fake.calls, [EXEC]);
-  assert.equal((await call(s.mf, "installStop", { epoch: 1 }, { ns: "lifecycle" })).ok, true);
+  assert.equal((await submit(s.mf, fake, 1, 1, op)).disposition, "dispatch");
+  await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 });
 
   await s.restart();
-  const before = await call(s.mf, "status", {});
-  assert.deepEqual(before.stop, { installed: true, epoch: 1 });
-  assert.deepEqual(before.intents, { pending: 1, blocked: 0, settled: 0 });
-
-  // Replay across the reset: the identity is still pending, no new dispatch.
-  assert.deepEqual(await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent() }),
+  assert.deepEqual((await call(s.mf, "status", {})).operations, { pending: 1, blocked: 0, settled: 0 });
+  assert.deepEqual(await submit(s.mf, fake, 1, 1, op),
     { ok: true, disposition: "tracked", state: "pending", reason: null, result: null });
-  assert.deepEqual(fake.calls, [EXEC]);
+  assert.deepEqual(fake.calls, [op.operation_id]);
 
-  // Pending work blocks release, a new generation and resume.
   assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }),
-    { ok: false, error: "unresolved_intents", unresolved: 1 });
+    { ok: false, error: "unresolved_operations", unresolved: 1 });
   assert.equal((await call(s.mf, "acquireGeneration", { epoch: 1 })).error, "stopped");
-  assert.deepEqual(await call(s.mf, "resume", { epoch: 1, evidence: { fence: true, drain: true } }),
+  assert.deepEqual(await resume(s.mf, 1, STOP1, 1, { fence: true, drain: true }),
     { ok: false, error: "generation_active", generation: 1 });
 
-  // Ambiguous and absent observations do not settle; they block.
-  assert.deepEqual(await call(s.mf, "settleIntent", { epoch: 1, execution_id: EXEC, evidence: { observe: "ambiguous" } }),
-    { ok: true, disposition: "not_settled", state: "blocked", reason: "ambiguous" });
-  assert.deepEqual(await call(s.mf, "settleIntent", { epoch: 1, execution_id: EXEC, evidence: { observe: "absent" } }),
-    { ok: true, disposition: "not_settled", state: "blocked", reason: "absent" });
-  assert.equal((await call(s.mf, "status", {})).intents.blocked, 1);
-
-  // A later trusted settlement completes the prior intent even though STOP is installed.
-  assert.deepEqual(await call(s.mf, "settleIntent", { epoch: 1, execution_id: EXEC, evidence: { observe: "settled" } }),
-    { ok: true, disposition: "settled", state: "settled", result: { record: RECORD } });
+  assert.equal((await settle(s.mf, op, 1, 1, "ambiguous")).state, "blocked");
+  assert.equal((await settle(s.mf, op, 1, 1, "absent")).reason, "absent");
+  assert.deepEqual(await settle(s.mf, op, 1, 1, "settled"),
+    { ok: true, disposition: "settled", state: "settled", result: { action: "publish", record: RECORD } });
   await s.restart();
-  assert.deepEqual(await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent() }),
-    { ok: true, disposition: "tracked", state: "settled", reason: null, result: { record: RECORD } });
-  assert.deepEqual(fake.calls, [EXEC], "the provider was dispatched exactly once");
+  assert.deepEqual(await submit(s.mf, fake, 1, 1, op),
+    { ok: true, disposition: "tracked", state: "settled", reason: null, result: { action: "publish", record: RECORD } });
+  assert.deepEqual(fake.calls, [op.operation_id], "dispatched exactly once");
   assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }), { ok: true, released: 1 });
+});
+
+// Regression: same execution, same generation, a create and then a remove. The remove gets a positive
+// reply and settles only itself. The create stays unresolved, so release is refused and the generation
+// stays held before and after restart.
+test("same-execution same-generation create and remove: a positive remove leaves the create holding the generation", async (t) => {
+  const s = await session(t);
+  const fake = provider();
+  const create = operation({ id: idFor(101), action: "marker_create" });
+  const remove = operation({ id: idFor(102), action: "marker_remove" });
+  assert.equal((await call(s.mf, "acquireGeneration", { epoch: 1 })).generation, 1);
+  assert.equal((await submit(s.mf, fake, 1, 1, create)).disposition, "dispatch");
+  assert.equal((await submit(s.mf, fake, 1, 1, remove)).disposition, "dispatch");
+  assert.equal(create.execution_id, remove.execution_id);
+  assert.equal(create.key, remove.key);
+
+  // Duplicates of either attempt, and a new operation with the same action identity, never dispatch.
+  assert.equal((await submit(s.mf, fake, 1, 1, create)).disposition, "tracked");
+  assert.equal((await submit(s.mf, fake, 1, 1, operation({ id: idFor(103), action: "marker_create" }))).error,
+    "duplicate_action");
+  assert.deepEqual(fake.calls, [create.operation_id, remove.operation_id]);
+
+  assert.deepEqual(await settle(s.mf, remove, 1, 1, "settled"),
+    { ok: true, disposition: "settled", state: "settled", result: { action: "marker_remove", record: RECORD } });
+
+  const assertHeld = async (label) => {
+    assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }),
+      { ok: false, error: "unresolved_operations", unresolved: 1 }, `${label}: release refused`);
+    assert.equal((await call(s.mf, "acquireGeneration", { epoch: 1 })).error, "generation_active", `${label}: held`);
+    const status = await call(s.mf, "status", {});
+    assert.deepEqual(status.generation, { active: 1 }, `${label}: same generation`);
+    assert.deepEqual(status.operations, { pending: 1, blocked: 0, settled: 1 }, `${label}: only the remove settled`);
+  };
+  await assertHeld("before restart");
+  await s.restart();
+  await assertHeld("after restart");
+
+  assert.deepEqual(await submit(s.mf, fake, 1, 1, create),
+    { ok: true, disposition: "tracked", state: "pending", reason: null, result: null });
+  assert.deepEqual(await submit(s.mf, fake, 1, 1, remove),
+    { ok: true, disposition: "tracked", state: "settled", reason: null, result: { action: "marker_remove", record: RECORD } });
+  assert.deepEqual(fake.calls, [create.operation_id, remove.operation_id]);
+
+  assert.equal((await settle(s.mf, create, 1, 1, "settled")).state, "settled");
+  assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }), { ok: true, released: 1 });
+});
+
+test("concurrent duplicate registrations emit exactly one dispatch", async (t) => {
+  const s = await session(t);
+  await call(s.mf, "acquireGeneration", { epoch: 1 });
+  const op = operation({ id: idFor(201) });
+  const replies = await Promise.all([1, 2, 3].map(() =>
+    call(s.mf, "registerOperation", { epoch: 1, generation: 1, operation: op })));
+  assert.deepEqual(replies.map(r => r.disposition).sort(), ["dispatch", "tracked", "tracked"]);
+  assert.equal(replies.filter(r => r.disposition === "dispatch").length, 1);
+});
+
+test("concurrent resume with valid evidence: exactly one commit, the other re-reads and is refused", async (t) => {
+  const s = await session(t);
+  await call(s.mf, "acquireGeneration", { epoch: 1 });
+  await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 });
+  const stop = await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 });
+  const replies = await Promise.all([1, 2].map(() =>
+    resume(s.mf, 1, STOP1, stop.seq, { fence: true, drain: true })));
+  assert.deepEqual(replies.map(r => r.error ?? "resumed").sort(), ["resumed", "stale_epoch"]);
+  assert.equal((await call(s.mf, "status", {})).epoch, 2);
+});
+
+test("concurrent settlement: the later completion re-reads and returns the tracked result", async (t) => {
+  const s = await session(t);
+  const fake = provider();
+  const op = operation({ id: idFor(301) });
+  await call(s.mf, "acquireGeneration", { epoch: 1 });
+  await submit(s.mf, fake, 1, 1, op);
+
+  const binding = await bindingOf(s.mf, operationContext(op, 1, 1));
+  const slow = call(s.mf, "settleOperation", { epoch: 1, generation: 1, operation: op,
+    evidence: { observe: "settled", binding, hold: "race-1" } });
+  await s.mf.dispatchFetch("http://lifecycle.invalid/await?key=race-1");
+  const fast = await call(s.mf, "settleOperation", { epoch: 1, generation: 1, operation: op,
+    evidence: { observe: "settled", binding } });
+  assert.equal(fast.disposition, "settled");
+  await s.mf.dispatchFetch("http://lifecycle.invalid/release?key=race-1");
+  assert.deepEqual(await slow, { ok: true, disposition: "tracked", state: "settled", reason: null,
+    result: { action: "publish", record: RECORD } });
+  assert.deepEqual(fake.calls, [op.operation_id]);
 });
 
 test("two callers with an explicit barrier: STOP lands while a settlement is in flight", async (t) => {
   const s = await session(t);
   const fake = provider();
+  const op = operation({ id: idFor(401) });
   await call(s.mf, "acquireGeneration", { epoch: 1 });
-  await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent() });
+  await submit(s.mf, fake, 1, 1, op);
 
-  const settling = call(s.mf, "settleIntent", { epoch: 1, execution_id: EXEC,
-    evidence: { hold: "barrier-1", observe: "settled" } });
-  // The barrier: the verifier has been entered, so the settlement is genuinely in flight.
+  const settling = settle(s.mf, op, 1, 1, "settled", { hold: "barrier-1" });
   await s.mf.dispatchFetch("http://lifecycle.invalid/await?key=barrier-1");
-  assert.deepEqual(await call(s.mf, "installStop", { epoch: 1 }), { ok: true, stop_epoch: 1, replayed: false });
-  assert.deepEqual((await call(s.mf, "status", {})).intents, { pending: 1, blocked: 0, settled: 0 });
-
+  assert.equal((await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 })).replayed, false);
+  assert.deepEqual((await call(s.mf, "status", {})).operations, { pending: 1, blocked: 0, settled: 0 });
   await s.mf.dispatchFetch("http://lifecycle.invalid/release?key=barrier-1");
-  assert.deepEqual(await settling, { ok: true, disposition: "settled", state: "settled", result: { record: RECORD } });
-  assert.deepEqual(fake.calls, [EXEC]);
+  assert.equal((await settling).disposition, "settled");
+  assert.deepEqual(fake.calls, [op.operation_id]);
 });
 
-test("caller-supplied booleans, throws and malformed evidence never settle", async (t) => {
+test("unbound evidence, booleans, throws and wrong generations never settle", async (t) => {
   const s = await session(t);
   const fake = provider();
+  const op = operation({ id: idFor(501) });
   await call(s.mf, "acquireGeneration", { epoch: 1 });
-  await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent() });
-  assert.deepEqual(await call(s.mf, "settleIntent", { epoch: 1, execution_id: EXEC, evidence: { settled: true } }),
-    { ok: false, error: "evidence_unverified" });
-  assert.deepEqual(await call(s.mf, "settleIntent", { epoch: 1, execution_id: EXEC, evidence: { observe: "throw" } }),
-    { ok: false, error: "evidence_unverified" });
-  assert.deepEqual((await call(s.mf, "status", {})).intents, { pending: 1, blocked: 0, settled: 0 });
-  assert.deepEqual(await call(s.mf, "settleIntent", { epoch: 1, execution_id: EXEC, evidence: { observe: "settled" } }),
-    { ok: true, disposition: "settled", state: "settled", result: { record: RECORD } });
+  await submit(s.mf, fake, 1, 1, op);
+  assert.deepEqual(await call(s.mf, "settleOperation", { epoch: 1, generation: 1, operation: op,
+    evidence: { settled: true } }), { ok: false, error: "evidence_unverified" });
+  assert.deepEqual(await settle(s.mf, op, 1, 1, "throw"), { ok: false, error: "evidence_unverified" });
+  // Evidence bound to generation 2 does not settle an operation owned by generation 1.
+  const wrongGeneration = await bindingOf(s.mf, operationContext(op, 1, 2));
+  assert.deepEqual(await call(s.mf, "settleOperation", { epoch: 1, generation: 1, operation: op,
+    evidence: { observe: "settled", binding: wrongGeneration } }), { ok: false, error: "evidence_unverified" });
+  assert.deepEqual((await call(s.mf, "status", {})).operations, { pending: 1, blocked: 0, settled: 0 });
 });
 
 test("closed by default: no verifier means no settlement and no resume", async (t) => {
   const s = await session(t);
-  const fake = provider();
-  assert.equal((await call(s.mf, "acquireGeneration", { epoch: 1 }, { ns: "closed" })).generation, 1);
-  assert.equal((await call(s.mf, "registerIntent", { epoch: 1, generation: 1, intent: intent() }, { ns: "closed" })).disposition, "dispatch");
-  fake.calls.push(EXEC);
-  assert.deepEqual(await call(s.mf, "settleIntent", { epoch: 1, execution_id: EXEC, evidence: { observe: "settled" } },
-    { ns: "closed" }), { ok: false, error: "settlement_unverified", state: "pending" });
-  assert.equal((await call(s.mf, "installStop", { epoch: 1 }, { ns: "closed" })).ok, true);
-  assert.deepEqual(await call(s.mf, "resume", { epoch: 1, evidence: { fence: true, drain: true } }, { ns: "closed" }),
-    { ok: false, error: "generation_active", generation: 1 });
-  // With no intent left and the generation released, the only refusal left is the closed seam.
-  assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }, { ns: "closed" }),
-    { ok: false, error: "unresolved_intents", unresolved: 1 });
-  // A clean closed object with nothing outstanding reaches the seam, which is closed.
-  const clean = await session(t);
+  const op = operation({ id: idFor(601) });
   const closed = { ns: "closed" };
-  assert.equal((await call(clean.mf, "acquireGeneration", { epoch: 1 }, closed)).generation, 1);
-  assert.deepEqual(await call(clean.mf, "releaseGeneration", { epoch: 1, generation: 1 }, closed), { ok: true, released: 1 });
-  assert.equal((await call(clean.mf, "installStop", { epoch: 1 }, closed)).ok, true);
-  assert.deepEqual(await call(clean.mf, "resume", { epoch: 1, evidence: { fence: true, drain: true } }, closed),
-    { ok: false, error: "resume_closed" });
-  assert.equal((await call(s.mf, "status", {}, { ns: "closed" })).resume_verifier, false);
+  assert.equal((await call(s.mf, "acquireGeneration", { epoch: 1 }, closed)).generation, 1);
+  assert.equal((await call(s.mf, "registerOperation", { epoch: 1, generation: 1, operation: op }, closed)).disposition,
+    "dispatch");
+  assert.deepEqual(await call(s.mf, "settleOperation", { epoch: 1, generation: 1, operation: op,
+    evidence: { observe: "settled", binding: digest("0") } }, closed), { ok: false, error: "settlement_unverified", state: "pending" });
+  assert.equal((await call(s.mf, "status", {}, closed)).resume_verifier, false);
+
+  const idle = await session(t);
+  const quiet = { ns: "closed" };
+  await call(idle.mf, "acquireGeneration", { epoch: 1 }, quiet);
+  await call(idle.mf, "releaseGeneration", { epoch: 1, generation: 1 }, quiet);
+  const stop = await call(idle.mf, "installStop", { epoch: 1, request_id: STOP1 }, quiet);
+  const binding = await bindingOf(idle.mf, resumeContext(1, STOP1, stop.seq));
+  assert.deepEqual(await call(idle.mf, "resume", { epoch: 1, stop_request_id: STOP1,
+    evidence: { binding, fence: true, drain: true } }, quiet), { ok: false, error: "resume_closed" });
 });
 
-test("allocation stays closed without a trusted deployment-pinned scope", async (t) => {
+test("allocation and every mutation stay closed without the trusted scope pin, including after restart", async (t) => {
   const s = await session(t);
-  // The object name differs from the pinned scope: not this physical scope.
+  const fake = provider();
+  const op = operation({ id: idFor(701) });
   assert.deepEqual(await call(s.mf, "acquireGeneration", { epoch: 1 }, { name: "scope-b" }),
     { ok: false, error: "allocation_closed" });
   assert.equal((await call(s.mf, "status", {}, { name: "scope-b" })).trusted_scope, false);
-  assert.equal((await call(s.mf, "status", {})).trusted_scope, true);
 
-  // No pin at all: the STOP still installs, allocation does not.
-  const bare = await session(t, {});
-  assert.deepEqual(await call(bare.mf, "acquireGeneration", { epoch: 1 }), { ok: false, error: "allocation_closed" });
-  assert.deepEqual(await submit(bare.mf, provider(), { epoch: 1, generation: 1, intent: intent() }),
-    { ok: false, error: "allocation_closed" });
-  assert.equal((await call(bare.mf, "installStop", { epoch: 1 })).ok, true);
-  assert.equal((await call(bare.mf, "status", {})).trusted_scope, false);
+  await call(s.mf, "acquireGeneration", { epoch: 1 });
+  await submit(s.mf, fake, 1, 1, op);
+
+  // The pin changes after restart: the object is still named scope-a, so every mutation is refused.
+  await s.restart({ COUNT_LIFECYCLE_SCOPE: "scope-b" });
+  const changed = await call(s.mf, "status", {});
+  assert.deepEqual([changed.trusted_scope, changed.scope_bound], [false, false]);
+  assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }), { ok: false, error: "allocation_closed" });
+  assert.deepEqual(await settle(s.mf, op, 1, 1, "settled"), { ok: false, error: "allocation_closed" });
+  assert.deepEqual(await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 }), { ok: false, error: "allocation_closed" });
+  assert.deepEqual(await submit(s.mf, fake, 1, 1, operation({ id: idFor(702) })), { ok: false, error: "allocation_closed" });
+
+  // The pin is removed after restart: still closed.
+  await s.restart({});
+  assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }), { ok: false, error: "allocation_closed" });
+  assert.equal((await call(s.mf, "status", {})).trusted_scope, false);
+
+  // The original pin comes back: the same persisted scope is trusted again.
+  await s.restart({ COUNT_LIFECYCLE_SCOPE: scope });
+  const restored = await call(s.mf, "status", {});
+  assert.deepEqual([restored.trusted_scope, restored.scope_bound], [true, true]);
+  assert.deepEqual(await settle(s.mf, op, 1, 1, "settled"), {
+    ok: true, disposition: "settled", state: "settled", result: { action: "publish", record: RECORD } });
 });
 
-test("stale epoch, stale generation, stale release and resume are rejected", async (t) => {
+test("stale epoch, stale generation and STOP identity are rejected; old evidence cannot attach to a new epoch", async (t) => {
   const s = await session(t);
   const fake = provider();
   await call(s.mf, "acquireGeneration", { epoch: 1 });
-  assert.equal((await submit(s.mf, fake, { epoch: 1, generation: 2, intent: intent() })).error, "stale_generation");
-  assert.equal((await submit(s.mf, fake, { epoch: 2, generation: 1, intent: intent() })).error, "stale_epoch");
+  assert.equal((await submit(s.mf, fake, 1, 2, operation({ id: idFor(801) }))).error, "stale_generation");
+  assert.equal((await submit(s.mf, fake, 2, 1, operation({ id: idFor(802) }))).error, "stale_epoch");
   assert.equal((await call(s.mf, "releaseGeneration", { epoch: 1, generation: 2 })).error, "stale_generation");
-  assert.equal((await call(s.mf, "installStop", { epoch: 2 })).error, "future_epoch");
-  assert.equal((await call(s.mf, "installStop", { epoch: 0 })).error, "invalid_epoch");
+  assert.equal((await call(s.mf, "installStop", { epoch: 2, request_id: STOP1 })).error, "future_epoch");
   assert.deepEqual(fake.calls, []);
 
-  await call(s.mf, "installStop", { epoch: 1 });
-  assert.deepEqual(await call(s.mf, "resume", { epoch: 1, evidence: { fence: true } }),
-    { ok: false, error: "generation_active", generation: 1 });
+  const stop1 = await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 });
+  assert.equal(stop1.seq, 1);
   assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }), { ok: true, released: 1 });
+  assert.equal((await resume(s.mf, 1, STOP2, 1, { fence: true, drain: true })).error, "stop_identity_mismatch");
 
-  // Fence alone is recorded as verified, but does not resume.
-  assert.deepEqual(await call(s.mf, "resume", { epoch: 1, evidence: { fence: true } }),
+  // A fence without drain is recorded; it does not resume.
+  assert.deepEqual(await resume(s.mf, 1, STOP1, 1, { fence: true }),
     { ok: false, error: "resume_not_verified", publication_fenced: true, provider_drained: false });
-  let status = await call(s.mf, "status", {});
-  assert.deepEqual([status.publication, status.provider, status.stop.installed], [{ fenced: true }, { drained: false }, true]);
-  // Drain alone (fence not verified) overwrites the recorded facts; neither completes.
-  assert.equal((await call(s.mf, "resume", { epoch: 1, evidence: { drain: true } })).error, "resume_not_verified");
-  assert.deepEqual((await call(s.mf, "status", {})).publication, { fenced: false });
+  assert.deepEqual((await call(s.mf, "status", {})).publication, { fenced: true });
+  // Evidence bound to a different STOP install seq fails closed and records nothing.
+  assert.equal((await resume(s.mf, 1, STOP1, 9, { drain: true })).error, "evidence_unverified");
+  assert.deepEqual((await call(s.mf, "status", {})).publication, { fenced: true });
 
-  assert.deepEqual(await call(s.mf, "resume", { epoch: 1, evidence: { fence: true, drain: true } }),
-    { ok: true, resumed: true, epoch: 2 });
-  status = await call(s.mf, "status", {});
-  assert.deepEqual([status.epoch, status.stop, status.publication, status.provider], [2, { installed: false, epoch: null }, { fenced: false }, { drained: false }]);
+  assert.deepEqual(await resume(s.mf, 1, STOP1, 1, { fence: true, drain: true }), { ok: true, resumed: true, epoch: 2 });
+  const status = await call(s.mf, "status", {});
+  assert.deepEqual([status.epoch, status.stop.installed, status.publication, status.provider],
+    [2, false, { fenced: false }, { drained: false }]);
+  assert.equal((await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 })).error, "stale_epoch");
+  assert.equal((await resume(s.mf, 1, STOP1, 1, { fence: true, drain: true })).error, "stale_epoch");
 
-  // Old epoch replays are stale; the new epoch allocates.
-  assert.equal((await call(s.mf, "installStop", { epoch: 1 })).error, "stale_epoch");
-  assert.equal((await call(s.mf, "resume", { epoch: 1, evidence: { fence: true, drain: true } })).error, "stale_epoch");
+  // Second cycle: old evidence for epoch 1 / STOP 1 cannot resume epoch 2 / STOP 2.
   assert.deepEqual(await call(s.mf, "acquireGeneration", { epoch: 2 }), { ok: true, epoch: 2, generation: 2 });
+  assert.equal((await call(s.mf, "releaseGeneration", { epoch: 2, generation: 2 })).released, 2);
+  const stop2 = await call(s.mf, "installStop", { epoch: 2, request_id: STOP2 });
+  assert.equal(stop2.seq, 2);
+  const oldBinding = await bindingOf(s.mf, resumeContext(1, STOP1, 1));
+  assert.equal((await call(s.mf, "resume", { epoch: 2, stop_request_id: STOP2,
+    evidence: { binding: oldBinding, fence: true, drain: true } })).error, "evidence_unverified");
+  assert.deepEqual(await resume(s.mf, 2, STOP2, 2, { fence: true, drain: true }), { ok: true, resumed: true, epoch: 3 });
+});
+
+test("historical replay is exact within the current epoch and fails closed across generations and epochs", async (t) => {
+  const s = await session(t);
+  const fake = provider();
+  const op = operation({ id: idFor(901) });
+  await call(s.mf, "acquireGeneration", { epoch: 1 });
+  await submit(s.mf, fake, 1, 1, op);
+  await settle(s.mf, op, 1, 1, "settled");
+  await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 });
+  // Same epoch, same generation, already settled: the tracked result replays and nothing dispatches.
+  assert.equal((await submit(s.mf, fake, 1, 1, op)).disposition, "tracked");
+
+  // Same epoch, a different generation, same digest, already settled: fails closed.
+  assert.deepEqual(await call(s.mf, "acquireGeneration", { epoch: 1 }), { ok: true, epoch: 1, generation: 2 });
+  assert.equal((await submit(s.mf, fake, 1, 2, op)).error, "operation_generation_mismatch");
+  assert.equal((await settle(s.mf, op, 1, 2, "settled")).error, "operation_generation_mismatch");
+  await call(s.mf, "releaseGeneration", { epoch: 1, generation: 2 });
+
+  await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 });
+  assert.deepEqual(await resume(s.mf, 1, STOP1, 1, { fence: true, drain: true }), { ok: true, resumed: true, epoch: 2 });
+  assert.deepEqual(await call(s.mf, "acquireGeneration", { epoch: 2 }), { ok: true, epoch: 2, generation: 3 });
+
+  // Across the resume: historical in every form, before and after restart. Nothing dispatches.
+  const expectHistorical = async (label) => {
+    assert.equal((await submit(s.mf, fake, 2, 3, op)).error, "historical_epoch", `${label}: new gen, new epoch`);
+    assert.equal((await submit(s.mf, fake, 2, 1, op)).error, "historical_epoch", `${label}: old gen, new epoch`);
+    assert.equal((await submit(s.mf, fake, 1, 1, op)).error, "stale_epoch", `${label}: old epoch`);
+    assert.equal((await settle(s.mf, op, 2, 3, "settled")).error, "historical_epoch", `${label}: settle new gen`);
+    assert.equal((await settle(s.mf, op, 2, 1, "settled")).error, "historical_epoch", `${label}: settle old gen`);
+    assert.deepEqual(fake.calls, [op.operation_id], `${label}: no second dispatch`);
+  };
+  await expectHistorical("before restart");
+  await s.restart();
+  await expectHistorical("after restart");
 });
 
 test("bounds and shape validation fail closed", async (t) => {
   const s = await session(t);
   const fake = provider();
   await call(s.mf, "acquireGeneration", { epoch: 1 });
-  const invalidIntents = [
-    { ...intent(), execution_id: "ABC" },
-    { ...intent(), extra: true },
-    { ...intent(), kind: "other" },
-    { ...intent(), bytes: 0 },
-    { ...intent(), bytes: 64 * 1024 * 1024 + 1 },
-    { ...intent(), record_sha256: "xyz" },
+  const bad = [
+    { ...operation({ id: idFor(1001) }), action: "other" },
+    { ...operation({ id: idFor(1002) }), extra: true },
+    { ...operation({ id: idFor(1003) }), bytes: 0 },
+    { ...operation({ id: idFor(1004) }), bytes: 64 * 1024 * 1024 + 1 },
+    { ...operation({ id: idFor(1005) }), record_sha256: "xyz" },
+    { ...operation({ id: idFor(1006) }), key: "r2://x/\u0007" },
+    { ...operation({ id: idFor(1007) }), key: "k".repeat(1025) },
+    { ...operation({ id: "ABC" }) },
     null,
   ];
-  for (const bad of invalidIntents) {
-    assert.equal((await submit(s.mf, fake, { epoch: 1, generation: 1, intent: bad })).error, "invalid_intent");
+  for (const op of bad) {
+    assert.equal((await submit(s.mf, fake, 1, 1, op)).error, "invalid_operation");
   }
-  assert.equal((await submit(s.mf, fake, { epoch: 1, generation: 0, intent: intent() })).error, "invalid_intent");
-  assert.equal((await submit(s.mf, fake, { epoch: 1.5, generation: 1, intent: intent() })).error, "invalid_intent");
+  assert.equal((await submit(s.mf, fake, 1, 0, operation({ id: idFor(1008) }))).error, "invalid_operation");
+  assert.equal((await submit(s.mf, fake, 1.5, 1, operation({ id: idFor(1009) }))).error, "invalid_operation");
 
+  // The retained-row cap is lifetime. Sixteen distinct executions fill it; the seventeenth is refused.
   for (let n = 1; n <= 16; n++) {
-    assert.equal((await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent(idFor(n)) })).disposition, "dispatch");
+    const op = operation({ id: idFor(1100 + n), execution: idFor(2000 + n) });
+    assert.equal((await submit(s.mf, fake, 1, 1, op)).disposition, "dispatch");
   }
-  assert.equal((await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent(idFor(17)) })).error, "intent_limit");
+  assert.equal((await submit(s.mf, fake, 1, 1, operation({ id: idFor(1200), execution: idFor(3000) })))
+    .error, "retention_limit");
   assert.equal(fake.calls.length, 16);
 
-  assert.deepEqual(await call(s.mf, "settleIntent", { epoch: 1, execution_id: "not-a-digest", evidence: {} }),
-    { ok: false, error: "invalid_settlement" });
-  assert.deepEqual(await call(s.mf, "settleIntent", { epoch: 1, execution_id: EXEC,
+  assert.deepEqual(await call(s.mf, "settleOperation", { epoch: 1, generation: 1,
+    operation: { ...operation({ id: idFor(9999) }), action: "other" },
+    evidence: { observe: "settled" } }), { ok: false, error: "invalid_settlement" });
+  assert.deepEqual(await call(s.mf, "settleOperation", { epoch: 1, generation: 1, operation: operation({ id: idFor(9998) }),
     evidence: { pad: "x".repeat(9 * 1024) } }), { ok: false, error: "invalid_settlement" });
-  assert.deepEqual(await call(s.mf, "settleIntent", { epoch: 1, execution_id: digest("9"), evidence: { observe: "settled" } }),
-    { ok: false, error: "unknown_intent" });
-  assert.equal((await call(s.mf, "resume", { epoch: 1, evidence: { pad: "x".repeat(9 * 1024) } })).error, "invalid_resume");
+  assert.equal((await call(s.mf, "settleOperation", { epoch: 1, generation: 1, operation: operation({ id: idFor(9997) }),
+    evidence: { observe: "settled", binding: digest("9") } })).error, "unknown_operation");
+  assert.equal((await resume(s.mf, 1, STOP1, 1, { pad: "x".repeat(9 * 1024) })).error, "invalid_resume");
 });
 
-// Regression: an admitted create stays unresolved; a later remove gets a positive reply and settles only
-// itself. Release stays refused and the same generation stays held across restart until the create settles.
-test("an unresolved create keeps its generation held across a positive remove settlement and restart", async (t) => {
+test("identity conflicts on a reused operation_id fail closed without a second dispatch", async (t) => {
   const s = await session(t);
   const fake = provider();
-  const CREATE = EXEC;
-  const REMOVE = digest("d");
-  assert.equal((await call(s.mf, "acquireGeneration", { epoch: 1 })).generation, 1);
-  assert.equal((await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent(CREATE) })).disposition, "dispatch");
-  assert.equal((await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent(REMOVE, RECORD2) })).disposition, "dispatch");
+  await call(s.mf, "acquireGeneration", { epoch: 1 });
+  const op = operation({ id: idFor(1301) });
+  assert.equal((await submit(s.mf, fake, 1, 1, op)).disposition, "dispatch");
+  assert.equal((await submit(s.mf, fake, 1, 1, { ...op, record_sha256: RECORD2 })).error, "identity_conflict");
+  assert.equal((await submit(s.mf, fake, 1, 1, { ...op, bytes: 2048 })).error, "identity_conflict");
+  assert.equal((await submit(s.mf, fake, 1, 1, { ...op, action: "marker_create" })).error, "identity_conflict");
+  assert.equal((await submit(s.mf, fake, 1, 1, { ...op, key: markerKey(EXEC) })).error, "identity_conflict");
+  assert.deepEqual(fake.calls, [op.operation_id]);
+});
 
-  // The remove gets a positive reply and settles only its own intent.
-  assert.deepEqual(await call(s.mf, "settleIntent", { epoch: 1, execution_id: REMOVE,
-    evidence: { observe: "settled" } }), { ok: true, disposition: "settled", state: "settled", result: { record: RECORD2 } });
+// Retention across verified STOP/resume cycles: each epoch settles its operations and then resumes with
+// verified evidence. The lifetime cap counts every epoch, is never compacted, and replay identity survives.
+test("the retained-row cap holds across multiple verified STOP/resume cycles without dropping replay or unresolved identity", async (t) => {
+  const s = await session(t);
+  const fake = provider();
+  const plan = [5, 5, 6];
+  const cycleOps = [];
+  let epoch = 1;
+  for (const [cycle, count] of plan.entries()) {
+    const stopRequest = [STOP1, STOP2, STOP3][cycle];
+    const generation = (await call(s.mf, "acquireGeneration", { epoch })).generation;
+    const ops = [];
+    for (let n = 0; n < count; n++) {
+      const op = operation({ id: idFor(4000 + cycle * 100 + n), execution: idFor(5000 + cycle * 100 + n) });
+      assert.equal((await submit(s.mf, fake, epoch, generation, op)).disposition, "dispatch");
+      assert.equal((await settle(s.mf, op, epoch, generation, "settled")).state, "settled");
+      ops.push(op);
+    }
+    cycleOps.push(ops);
+    assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch, generation }), { ok: true, released: generation });
+    const stop = await call(s.mf, "installStop", { epoch, request_id: stopRequest });
+    assert.deepEqual(await resume(s.mf, epoch, stopRequest, stop.seq, { fence: true, drain: true }),
+      { ok: true, resumed: true, epoch: epoch + 1 });
+    epoch += 1;
+  }
+  const retained = plan.reduce((sum, n) => sum + n, 0);
+  assert.equal(retained, 16);
+  assert.equal((await call(s.mf, "status", {})).retained, retained);
 
-  const assertHeld = async (label) => {
-    assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }),
-      { ok: false, error: "unresolved_intents", unresolved: 1 }, `${label}: release refused`);
-    assert.equal((await call(s.mf, "acquireGeneration", { epoch: 1 })).error, "generation_active", `${label}: generation still held`);
-    const status = await call(s.mf, "status", {});
-    assert.deepEqual(status.generation, { active: 1 }, `${label}: same generation`);
-    assert.deepEqual(status.intents, { pending: 1, blocked: 0, settled: 1 }, `${label}: only remove settled`);
+  const verifyAfterCycles = async (label) => {
+    assert.equal((await submit(s.mf, fake, epoch, 4, operation({ id: idFor(6000), execution: idFor(6000) })))
+      .error, "retention_limit", `${label}: cap across epochs`);
+    const old = cycleOps[0][0];
+    assert.equal((await submit(s.mf, fake, epoch, 4, old)).error, "historical_epoch", `${label}: old replay`);
+    assert.equal((await call(s.mf, "status", {})).retained, retained, `${label}: nothing compacted`);
+    assert.equal(fake.calls.length, retained, `${label}: one dispatch per operation`);
   };
-  await assertHeld("before restart");
+  // Acquire the epoch-4 generation before the cap assertions, so generation identity is not the failure.
+  assert.equal((await call(s.mf, "acquireGeneration", { epoch })).generation, 4);
+  await verifyAfterCycles("before restart");
   await s.restart();
-  await assertHeld("after restart");
-
-  // The create still cannot be cleared by the remove's reply: its replay is tracked and never re-dispatched.
-  assert.deepEqual(await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent(CREATE) }),
-    { ok: true, disposition: "tracked", state: "pending", reason: null, result: null });
-  assert.deepEqual(fake.calls, [CREATE, REMOVE]);
-
-  // Only the create's own settlement releases the generation.
-  assert.equal((await call(s.mf, "settleIntent", { epoch: 1, execution_id: CREATE,
-    evidence: { observe: "settled" } })).state, "settled");
-  assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }), { ok: true, released: 1 });
+  await verifyAfterCycles("after restart");
 });
 
-test("conflicting duplicate identity fails closed without a second dispatch", async (t) => {
+test("a fail-closed cap keeps an unresolved operation holding its generation until it settles", async (t) => {
   const s = await session(t);
   const fake = provider();
   await call(s.mf, "acquireGeneration", { epoch: 1 });
-  assert.equal((await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent() })).disposition, "dispatch");
-  assert.equal((await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent(EXEC, RECORD2) })).error, "identity_conflict");
-  assert.equal((await submit(s.mf, fake, { epoch: 1, generation: 1, intent: intent(EXEC, RECORD, 2048) })).error, "identity_conflict");
-  assert.deepEqual(fake.calls, [EXEC]);
+  const held = operation({ id: idFor(7000) });
+  await submit(s.mf, fake, 1, 1, held);
+  for (let n = 1; n < RETAINED_CAP; n++) {
+    await submit(s.mf, fake, 1, 1, operation({ id: idFor(7000 + n), execution: idFor(8000 + n) }));
+  }
+  assert.equal((await submit(s.mf, fake, 1, 1, operation({ id: idFor(7999), execution: idFor(9000) }))).error,
+    "retention_limit");
+  assert.equal((await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 })).error, "unresolved_operations");
+  assert.equal((await settle(s.mf, held, 1, 1, "settled")).state, "settled");
+  assert.equal((await call(s.mf, "status", {})).retained, RETAINED_CAP);
 });
 
-test("the persisted SQLite state is the real durable record across a Miniflare restart", async (t) => {
+test("retained operations and the lifecycle row persist in SQLite across a Miniflare restart", async (t) => {
   const s = await session(t);
   await call(s.mf, "acquireGeneration", { epoch: 1 });
-  await submit(s.mf, provider(), { epoch: 1, generation: 1, intent: intent() });
-  await call(s.mf, "installStop", { epoch: 1 });
+  await submit(s.mf, provider(), 1, 1, operation({ id: idFor(1400) }));
+  await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 });
   const files = await readdir(s.dir, { recursive: true });
   assert.ok(files.some(name => name.endsWith(".sqlite")), `durable object sqlite present: ${files.join(", ")}`);
   await s.restart();
-  assert.equal((await call(s.mf, "status", {})).intents.pending, 1);
+  const status = await call(s.mf, "status", {});
+  assert.deepEqual([status.stop.installed, status.operations.pending, status.retained], [true, 1, 1]);
 });

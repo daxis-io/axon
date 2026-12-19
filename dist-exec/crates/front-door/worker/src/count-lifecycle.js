@@ -3,13 +3,18 @@ import { DurableObject } from "cloudflare:workers";
 // Unregistered COUNT lifecycle authority: one Durable Object per deployment-pinned physical scope.
 // Nothing imports this module and no wrangler config binds it. It makes no provider, R2 or network
 // call. The canonical R2 execution record stays the publication source of truth; this object only
-// records intents and their settlement. Each call runs in one synchronous SQLite transaction
-// (ctx.storage.transactionSync), so calls are atomic with respect to each other.
+// records typed operations and their settlement. Each call runs in one synchronous SQLite
+// transaction (ctx.storage.transactionSync), so calls are atomic with respect to each other.
+// Awaited verification never commits on its own: the persisted identity is re-read before commit.
 
 const MAX_EVIDENCE_BYTES = 8 * 1024;
 const MAX_RESULT_BYTES = 2 * 1024;
-const MAX_INTENTS_PER_EPOCH = 16;
+// Lifetime cap on retained operation rows across every epoch. Rows are never deleted here, so
+// replay identity and unresolved work are always retained. A compaction policy needs separate review.
+const MAX_RETAINED_OPERATIONS = 16;
 const MAX_RECORD_BYTES = 64 * 1024 * 1024;
+const MAX_KEY_BYTES = 1024;
+const ACTIONS = new Set(["publish", "marker_create", "marker_remove"]);
 const encoder = new TextEncoder();
 
 const digest = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
@@ -17,30 +22,43 @@ const posInt = (value) => Number.isSafeInteger(value) && value > 0;
 const plain = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 const bytesOf = (value) => encoder.encode(JSON.stringify(value)).byteLength;
 const refuse = (error, extra = {}) => ({ ok: false, error, ...extra });
+const keyOk = (value) => typeof value === "string" && value.length > 0 &&
+  encoder.encode(value).byteLength <= MAX_KEY_BYTES && !/[\u0000-\u001f\u007f]/.test(value);
 
-// Typed intent: exactly these four fields. The canonical record is identified by digest and length.
-function publicationIntent(value) {
-  if (!plain(value) || Object.keys(value).sort().join(",") !== "bytes,execution_id,kind,record_sha256") {
+// Typed operation. operation_id names one attempt; the action identity (epoch, generation, action,
+// execution, key) must be unique, so one execution can carry a create and a remove in one generation.
+function operationOf(value) {
+  if (!plain(value) || Object.keys(value).sort().join(",") !== "action,bytes,execution_id,key,operation_id,record_sha256") {
     return null;
   }
-  if (value.kind !== "publish_execution_record" || !digest(value.execution_id) ||
-      !digest(value.record_sha256) || !Number.isSafeInteger(value.bytes) ||
+  if (!digest(value.operation_id) || !ACTIONS.has(value.action) || !digest(value.execution_id) ||
+      !keyOk(value.key) || !digest(value.record_sha256) || !Number.isSafeInteger(value.bytes) ||
       value.bytes <= 0 || value.bytes > MAX_RECORD_BYTES) {
     return null;
   }
-  return { kind: value.kind, execution_id: value.execution_id,
-    record_sha256: value.record_sha256, bytes: value.bytes };
+  return { operation_id: value.operation_id, action: value.action, execution_id: value.execution_id,
+    key: value.key, record_sha256: value.record_sha256, bytes: value.bytes };
 }
+
+// Exact equality on every payload and action field. Scope, epoch and generation are checked separately.
+const sameIdentity = (row, op) => row.action === op.action && row.execution_id === op.execution_id &&
+  row.object_key === op.key && row.record_sha256 === op.record_sha256 && row.bytes === op.bytes;
 
 function tracked(row) {
   return { ok: true, disposition: "tracked", state: row.state, reason: row.reason ?? null,
     result: row.result ? JSON.parse(row.result) : null };
 }
 
+// The verifier's trusted context is built from persisted rows, never from the caller's claim.
+const operationContext = (scope, row) => ({ scope, epoch: row.epoch, generation: row.generation,
+  operation_id: row.operation_id, action: row.action, execution_id: row.execution_id,
+  object_key: row.object_key, record_sha256: row.record_sha256, bytes: row.bytes });
+
 export class CountLifecycle extends DurableObject {
   // Evidence-verification seam. Production has no verifier, so settlement and resume stay closed.
-  // A verifier is { settle(intent, evidence), resume(evidence) } and must do its own trusted
-  // verification: a caller-supplied boolean or absence observation is never evidence.
+  // A verifier is { settle(context, evidence), resume(context, evidence) }. Each receives the persisted
+  // context (scope, epoch, generation, exact operation, or the exact STOP request and install seq) and
+  // must check evidence against it. A boolean or absence observation is never evidence by itself.
   static verifier = null;
 
   constructor(ctx, env) {
@@ -48,35 +66,56 @@ export class CountLifecycle extends DurableObject {
     ctx.blockConcurrencyWhile(async () => {
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS lifecycle (
         id INTEGER PRIMARY KEY CHECK (id = 1),
+        scope TEXT,
         epoch INTEGER NOT NULL CHECK (epoch > 0),
         stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)),
-        stop_epoch INTEGER NOT NULL,
+        stop_request_id TEXT,
+        stop_seq INTEGER NOT NULL,
         fenced INTEGER NOT NULL CHECK (fenced IN (0, 1)),
         drained INTEGER NOT NULL CHECK (drained IN (0, 1)),
         generation_seq INTEGER NOT NULL,
         active_generation INTEGER NOT NULL
       )`);
-      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS intents (
-        execution_id TEXT PRIMARY KEY CHECK (length(execution_id) = 64),
+      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS operations (
+        operation_id TEXT PRIMARY KEY CHECK (length(operation_id) = 64),
+        seq INTEGER NOT NULL,
+        scope TEXT NOT NULL,
         epoch INTEGER NOT NULL,
         generation INTEGER NOT NULL,
-        kind TEXT NOT NULL,
+        action TEXT NOT NULL CHECK (action IN ('publish', 'marker_create', 'marker_remove')),
+        execution_id TEXT NOT NULL CHECK (length(execution_id) = 64),
+        object_key TEXT NOT NULL,
         record_sha256 TEXT NOT NULL CHECK (length(record_sha256) = 64),
-        bytes INTEGER NOT NULL,
+        bytes INTEGER NOT NULL CHECK (bytes > 0),
         state TEXT NOT NULL CHECK (state IN ('pending', 'blocked', 'settled')),
         reason TEXT,
-        result TEXT
+        result TEXT,
+        UNIQUE (epoch, generation, action, execution_id, object_key)
       )`);
-      ctx.storage.sql.exec("INSERT OR IGNORE INTO lifecycle VALUES (1, 1, 0, 0, 0, 0, 0, 0)");
+      ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS operations_unresolved ON operations (epoch, state)");
+      ctx.storage.sql.exec("INSERT OR IGNORE INTO lifecycle VALUES (1, NULL, 1, 0, NULL, 0, 0, 0, 0, 0)");
     });
   }
 
-  // Scope is the deployment pin, never caller input: the object's own name must equal it.
-  // An unnamed object (ctx.id.name undefined) or a missing pin keeps allocation closed.
-  #trustedScope() {
-    const pinned = this.env.COUNT_LIFECYCLE_SCOPE;
-    return typeof pinned === "string" && pinned.length > 0 && pinned.length <= 1024 &&
-      /^[\x21-\x7e]+$/.test(pinned) && this.ctx.id.name === pinned;
+  // The deployment pin must be a physical scope and the object must be named by it. Unnamed
+  // objects (ctx.id.name undefined) and removed or changed pins are closed.
+  #pinned() {
+    const pin = this.env.COUNT_LIFECYCLE_SCOPE;
+    return typeof pin === "string" && pin.length > 0 && pin.length <= 1024 &&
+      /^[\x21-\x7e]+$/.test(pin) && this.ctx.id.name === pin ? pin : null;
+  }
+
+  // Run inside the mutation's transaction: binds the stored scope on first trusted use, and
+  // refuses any mutation whose stored scope differs from the current pin.
+  #authorize() {
+    const pin = this.#pinned();
+    if (pin === null) return refuse("allocation_closed");
+    const s = this.#row();
+    if (s.scope === null) {
+      this.ctx.storage.sql.exec("UPDATE lifecycle SET scope = ? WHERE id = 1", pin);
+      return null;
+    }
+    return s.scope === pin ? null : refuse("scope_mismatch");
   }
 
   #row() {
@@ -85,70 +124,98 @@ export class CountLifecycle extends DurableObject {
 
   #unresolved(epoch) {
     return this.ctx.storage.sql.exec(
-      "SELECT count(*) AS n FROM intents WHERE epoch = ? AND state != 'settled'", epoch).one().n;
+      "SELECT count(*) AS n FROM operations WHERE epoch = ? AND state != 'settled'", epoch).one().n;
   }
 
-  #read(epoch, executionId) {
+  // Historical replay: an operation is returned as tracked only in the current epoch and only for
+  // its stored generation. Any other epoch or generation fails closed, settled or not. A STOP does not
+  // change the epoch, so a replay under the same epoch's STOP is tracked (never a dispatch); a resume
+  // changes the epoch, so replay across a resume fails closed (historical_epoch).
+  #checked(epoch, generation, op) {
     const s = this.#row();
     if (epoch !== s.epoch) return { refusal: refuse("stale_epoch", { current_epoch: s.epoch }) };
-    const row = this.ctx.storage.sql.exec(
-      "SELECT * FROM intents WHERE execution_id = ?", executionId).toArray()[0];
-    return row ? { row } : { refusal: refuse("unknown_intent") };
+    const row = this.ctx.storage.sql.exec("SELECT * FROM operations WHERE operation_id = ?", op.operation_id).toArray()[0];
+    if (!row) return { refusal: refuse("unknown_operation") };
+    if (row.epoch !== epoch) return { refusal: refuse("historical_epoch") };
+    if (row.generation !== generation) return { refusal: refuse("operation_generation_mismatch") };
+    if (row.scope !== s.scope) return { refusal: refuse("scope_mismatch") };
+    if (!sameIdentity(row, op)) return { refusal: refuse("identity_conflict") };
+    if (row.state !== "settled" && s.active_generation !== generation) {
+      return { refusal: refuse("stale_generation", { generation: s.active_generation || null }) };
+    }
+    return { row, context: operationContext(s.scope, row) };
   }
 
-  #resumable(epoch) {
+  #resumable(epoch, stopRequestId) {
     const s = this.#row();
-    if (epoch !== s.epoch) return refuse("stale_epoch", { current_epoch: s.epoch });
-    if (!s.stopped) return refuse("not_stopped");
-    if (s.active_generation) return refuse("generation_active", { generation: s.active_generation });
+    if (epoch !== s.epoch) return { refusal: refuse("stale_epoch", { current_epoch: s.epoch }) };
+    if (!s.stopped) return { refusal: refuse("not_stopped") };
+    if (s.stop_request_id !== stopRequestId) return { refusal: refuse("stop_identity_mismatch") };
+    if (s.active_generation) return { refusal: refuse("generation_active", { generation: s.active_generation }) };
     const unresolved = this.#unresolved(epoch);
-    return unresolved ? refuse("unresolved_intents", { unresolved }) : null;
+    if (unresolved) return { refusal: refuse("unresolved_operations", { unresolved }) };
+    return { state: s };
   }
 
-  // Reports the three facts separately: STOP installed, publication fenced, provider drained.
+  // Reports STOP installed, publication fenced and provider drained as separate facts.
   status() {
     const s = this.#row();
-    const intents = { pending: 0, blocked: 0, settled: 0 };
+    const operations = { pending: 0, blocked: 0, settled: 0 };
     for (const r of this.ctx.storage.sql.exec(
-      "SELECT state, count(*) AS n FROM intents WHERE epoch = ? GROUP BY state", s.epoch).toArray()) {
-      intents[r.state] = r.n;
+      "SELECT state, count(*) AS n FROM operations WHERE epoch = ? GROUP BY state", s.epoch).toArray()) {
+      operations[r.state] = r.n;
     }
+    const retained = this.ctx.storage.sql.exec("SELECT count(*) AS n FROM operations").one().n;
+    const pin = this.#pinned();
     return {
       ok: true,
       epoch: s.epoch,
-      trusted_scope: this.#trustedScope(),
-      stop: { installed: s.stopped === 1, epoch: s.stopped ? s.stop_epoch : null },
+      trusted_scope: pin !== null,
+      scope_bound: s.scope !== null && s.scope === pin,
+      stop: { installed: s.stopped === 1, epoch: s.stopped ? s.epoch : null,
+        request_id: s.stopped ? s.stop_request_id : null, seq: s.stop_seq },
       publication: { fenced: s.fenced === 1 },
       provider: { drained: s.drained === 1 },
       generation: { active: s.active_generation || null },
-      intents,
+      operations,
+      retained,
+      retention_limit: MAX_RETAINED_OPERATIONS,
       resume_verifier: this.constructor.verifier !== null,
     };
   }
 
-  // Idempotent per epoch. Lower epochs are stale; higher epochs do not exist yet.
-  installStop({ epoch } = {}) {
-    if (!posInt(epoch)) return refuse("invalid_epoch");
+  // Idempotent per epoch and request. A different request for an installed STOP is a conflict.
+  installStop({ epoch, request_id } = {}) {
+    if (!posInt(epoch) || !digest(request_id)) return refuse("invalid_request");
     return this.ctx.storage.transactionSync(() => {
+      const denied = this.#authorize();
+      if (denied) return denied;
       const s = this.#row();
       if (epoch !== s.epoch) return refuse(epoch < s.epoch ? "stale_epoch" : "future_epoch", { current_epoch: s.epoch });
-      if (s.stopped) return { ok: true, stop_epoch: s.stop_epoch, replayed: true };
+      if (s.stopped) {
+        return s.stop_request_id === request_id
+          ? { ok: true, replayed: true, stop_epoch: s.epoch, request_id, seq: s.stop_seq }
+          : refuse("stop_conflict", { request_id: s.stop_request_id });
+      }
+      const seq = s.stop_seq + 1;
       this.ctx.storage.sql.exec(
-        "UPDATE lifecycle SET stopped = 1, stop_epoch = ?, fenced = 0, drained = 0 WHERE id = 1", epoch);
-      return { ok: true, stop_epoch: epoch, replayed: false };
+        "UPDATE lifecycle SET stopped = 1, stop_request_id = ?, stop_seq = ?, fenced = 0, drained = 0 WHERE id = 1",
+        request_id, seq);
+      return { ok: true, replayed: false, stop_epoch: epoch, request_id, seq };
     });
   }
 
   acquireGeneration({ epoch } = {}) {
     if (!posInt(epoch)) return refuse("invalid_epoch");
-    if (!this.#trustedScope()) return refuse("allocation_closed");
     return this.ctx.storage.transactionSync(() => {
+      const denied = this.#authorize();
+      if (denied) return denied;
       const s = this.#row();
       if (epoch !== s.epoch) return refuse("stale_epoch", { current_epoch: s.epoch });
       if (s.stopped) return refuse("stopped");
       if (s.active_generation) return refuse("generation_active", { generation: s.active_generation });
       const unresolved = this.#unresolved(epoch);
-      if (unresolved) return refuse("unresolved_intents", { unresolved });
+      if (unresolved) return refuse("unresolved_operations", { unresolved });
       const generation = s.generation_seq + 1;
       this.ctx.storage.sql.exec(
         "UPDATE lifecycle SET generation_seq = ?, active_generation = ? WHERE id = 1", generation, generation);
@@ -159,111 +226,123 @@ export class CountLifecycle extends DurableObject {
   releaseGeneration({ epoch, generation } = {}) {
     if (!posInt(epoch) || !posInt(generation)) return refuse("invalid_request");
     return this.ctx.storage.transactionSync(() => {
+      const denied = this.#authorize();
+      if (denied) return denied;
       const s = this.#row();
       if (epoch !== s.epoch) return refuse("stale_epoch", { current_epoch: s.epoch });
       if (s.active_generation !== generation) {
         return refuse("stale_generation", { generation: s.active_generation || null });
       }
       const unresolved = this.#unresolved(epoch);
-      if (unresolved) return refuse("unresolved_intents", { unresolved });
+      if (unresolved) return refuse("unresolved_operations", { unresolved });
       this.ctx.storage.sql.exec("UPDATE lifecycle SET active_generation = 0 WHERE id = 1");
       return { ok: true, released: generation };
     });
   }
 
-  // One transaction: STOP and registration are ordered by the object, so a registration either
-  // lands before a STOP (pending, can still settle) or is refused by it. Replays of an identity
-  // return the tracked state and never grant a second dispatch.
-  registerIntent({ epoch, generation, intent } = {}) {
-    const value = publicationIntent(intent);
-    if (!posInt(epoch) || !posInt(generation) || !value) return refuse("invalid_intent");
-    if (!this.#trustedScope()) return refuse("allocation_closed");
+  // One transaction. A new operation dispatches exactly once: the insert and the dispatch grant are
+  // the same commit, and any replay of the same operation_id or action identity is tracked or refused.
+  registerOperation({ epoch, generation, operation } = {}) {
+    const op = operationOf(operation);
+    if (!posInt(epoch) || !posInt(generation) || !op) return refuse("invalid_operation");
     return this.ctx.storage.transactionSync(() => {
+      const denied = this.#authorize();
+      if (denied) return denied;
       const s = this.#row();
       if (epoch !== s.epoch) return refuse("stale_epoch", { current_epoch: s.epoch });
-      const existing = this.ctx.storage.sql.exec(
-        "SELECT * FROM intents WHERE execution_id = ?", value.execution_id).toArray()[0];
-      if (existing) {
-        if (existing.kind !== value.kind || existing.record_sha256 !== value.record_sha256 ||
-            existing.bytes !== value.bytes) {
-          return refuse("identity_conflict");
-        }
-        return tracked(existing);
+      const row = this.ctx.storage.sql.exec("SELECT * FROM operations WHERE operation_id = ?", op.operation_id).toArray()[0];
+      if (row) {
+        if (row.epoch !== epoch) return refuse("historical_epoch");
+        if (row.generation !== generation) return refuse("operation_generation_mismatch");
+        if (row.scope !== s.scope) return refuse("scope_mismatch");
+        if (!sameIdentity(row, op)) return refuse("identity_conflict");
+        return tracked(row);
       }
       if (s.stopped) return refuse("stopped");
       if (s.active_generation !== generation) {
         return refuse("stale_generation", { generation: s.active_generation || null });
       }
-      const count = this.ctx.storage.sql.exec(
-        "SELECT count(*) AS n FROM intents WHERE epoch = ?", epoch).one().n;
-      if (count >= MAX_INTENTS_PER_EPOCH) return refuse("intent_limit");
+      const sameAction = this.ctx.storage.sql.exec(
+        "SELECT 1 AS hit FROM operations WHERE epoch = ? AND generation = ? AND action = ? AND execution_id = ? AND object_key = ?",
+        epoch, generation, op.action, op.execution_id, op.key).toArray()[0];
+      if (sameAction) return refuse("duplicate_action");
+      const total = this.ctx.storage.sql.exec("SELECT count(*) AS n FROM operations").one().n;
+      if (total >= MAX_RETAINED_OPERATIONS) return refuse("retention_limit", { retained: total });
       this.ctx.storage.sql.exec(
-        "INSERT INTO intents (execution_id, epoch, generation, kind, record_sha256, bytes, state) VALUES (?, ?, ?, ?, ?, ?, 'pending')",
-        value.execution_id, epoch, generation, value.kind, value.record_sha256, value.bytes);
+        `INSERT INTO operations (operation_id, seq, scope, epoch, generation, action, execution_id, object_key,
+           record_sha256, bytes, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')`,
+        op.operation_id, total + 1, s.scope, epoch, generation, op.action, op.execution_id, op.key,
+        op.record_sha256, op.bytes);
       return { ok: true, disposition: "dispatch", state: "pending" };
     });
   }
 
-  // Settles only on the verifier's result. Ambiguous or absent observations block the intent and do
-  // not settle it. A prior intent may settle after STOP, since settlement grants no new dispatch.
-  async settleIntent({ epoch, execution_id: executionId, evidence } = {}) {
-    if (!posInt(epoch) || !digest(executionId) || !plain(evidence) ||
-        bytesOf(evidence) > MAX_EVIDENCE_BYTES) {
+  // Settles only on the verifier's result, checked against the persisted context. The context is
+  // re-read after the await and must still match the snapshot before anything commits.
+  async settleOperation({ epoch, generation, operation, evidence } = {}) {
+    const op = operationOf(operation);
+    if (!posInt(epoch) || !posInt(generation) || !op || !plain(evidence) || bytesOf(evidence) > MAX_EVIDENCE_BYTES) {
       return refuse("invalid_settlement");
     }
-    const first = this.#read(epoch, executionId);
-    if (first.refusal) return first.refusal;
-    if (first.row.state === "settled") return tracked(first.row);
+    const start = this.ctx.storage.transactionSync(() => {
+      const denied = this.#authorize();
+      return denied ? { refusal: denied } : this.#checked(epoch, generation, op);
+    });
+    if (start.refusal) return start.refusal;
+    if (start.row.state === "settled") return tracked(start.row);
     const verifier = this.constructor.verifier;
-    if (!verifier) return refuse("settlement_unverified", { state: first.row.state });
+    if (!verifier) return refuse("settlement_unverified", { state: start.row.state });
 
-    const row = first.row;
     let observed;
     try {
-      observed = await verifier.settle({ kind: row.kind, execution_id: row.execution_id,
-        record_sha256: row.record_sha256, bytes: row.bytes, epoch: row.epoch }, evidence);
+      observed = await verifier.settle(start.context, evidence);
     } catch {
       return refuse("evidence_unverified");
     }
     return this.ctx.storage.transactionSync(() => {
-      // The verifier awaited, so re-read: the epoch may have moved or a settlement may have landed.
-      const now = this.#read(epoch, executionId);
+      const denied = this.#authorize();
+      if (denied) return denied;
+      const now = this.#checked(epoch, generation, op);
       if (now.refusal) return now.refusal;
+      // Same persisted identity as the snapshot. A concurrent settlement may have completed it.
+      if (JSON.stringify(now.context) !== JSON.stringify(start.context)) return refuse("identity_changed");
       if (now.row.state === "settled") return tracked(now.row);
-      if (observed?.outcome === "settled" && plain(observed.result) &&
-          bytesOf(observed.result) <= MAX_RESULT_BYTES) {
-        const result = JSON.stringify(observed.result);
+      if (observed?.outcome === "settled" && plain(observed.result) && bytesOf(observed.result) <= MAX_RESULT_BYTES) {
         this.ctx.storage.sql.exec(
-          "UPDATE intents SET state = 'settled', reason = NULL, result = ? WHERE execution_id = ?",
-          result, executionId);
+          "UPDATE operations SET state = 'settled', reason = NULL, result = ? WHERE operation_id = ?",
+          JSON.stringify(observed.result), op.operation_id);
         return { ok: true, disposition: "settled", state: "settled", result: observed.result };
       }
       if (observed?.outcome === "ambiguous" || observed?.outcome === "absent") {
         this.ctx.storage.sql.exec(
-          "UPDATE intents SET state = 'blocked', reason = ? WHERE execution_id = ?",
-          observed.outcome, executionId);
+          "UPDATE operations SET state = 'blocked', reason = ? WHERE operation_id = ?", observed.outcome, op.operation_id);
         return { ok: true, disposition: "not_settled", state: "blocked", reason: observed.outcome };
       }
       return refuse("evidence_unverified");
     });
   }
 
-  // Resume needs the current epoch, a STOP, no active generation and no unresolved intent, and
-  // then both publication-fence and provider-drain facts from the verifier. Verified facts are
-  // recorded even when the other one is missing; the epoch advances only when both hold.
-  async resume({ epoch, evidence } = {}) {
-    if (!posInt(epoch) || !plain(evidence) || bytesOf(evidence) > MAX_EVIDENCE_BYTES) {
+  // Resume binds to the exact installed STOP (request id and install seq) and the current epoch.
+  // Verified facts are recorded even when only one is present; the epoch advances only with both.
+  async resume({ epoch, stop_request_id: stopRequestId, evidence } = {}) {
+    if (!posInt(epoch) || !digest(stopRequestId) || !plain(evidence) || bytesOf(evidence) > MAX_EVIDENCE_BYTES) {
       return refuse("invalid_resume");
     }
-    if (!this.#trustedScope()) return refuse("allocation_closed");
-    const early = this.#resumable(epoch);
-    if (early) return early;
+    const start = this.ctx.storage.transactionSync(() => {
+      const denied = this.#authorize();
+      if (denied) return { refusal: denied };
+      const checked = this.#resumable(epoch, stopRequestId);
+      if (checked.refusal) return checked;
+      const s = checked.state;
+      return { snapshot: { scope: s.scope, epoch, stop_request_id: stopRequestId, stop_seq: s.stop_seq } };
+    });
+    if (start.refusal) return start.refusal;
     const verifier = this.constructor.verifier;
     if (!verifier) return refuse("resume_closed");
 
     let observed;
     try {
-      observed = await verifier.resume(evidence);
+      observed = await verifier.resume(start.snapshot, evidence);
     } catch {
       return refuse("evidence_unverified");
     }
@@ -271,8 +350,14 @@ export class CountLifecycle extends DurableObject {
       return refuse("evidence_unverified");
     }
     return this.ctx.storage.transactionSync(() => {
-      const late = this.#resumable(epoch);
-      if (late) return late;
+      const denied = this.#authorize();
+      if (denied) return denied;
+      const late = this.#resumable(epoch, stopRequestId);
+      if (late.refusal) return late.refusal;
+      const s = late.state;
+      if (s.scope !== start.snapshot.scope || s.stop_seq !== start.snapshot.stop_seq) {
+        return refuse("identity_changed");
+      }
       if (!observed.publicationFenced || !observed.providerDrained) {
         this.ctx.storage.sql.exec("UPDATE lifecycle SET fenced = ?, drained = ? WHERE id = 1",
           observed.publicationFenced ? 1 : 0, observed.providerDrained ? 1 : 0);
@@ -280,7 +365,7 @@ export class CountLifecycle extends DurableObject {
           provider_drained: observed.providerDrained });
       }
       this.ctx.storage.sql.exec(
-        "UPDATE lifecycle SET stopped = 0, stop_epoch = 0, fenced = 0, drained = 0, epoch = ? WHERE id = 1",
+        "UPDATE lifecycle SET stopped = 0, stop_request_id = NULL, fenced = 0, drained = 0, epoch = ? WHERE id = 1",
         epoch + 1);
       return { ok: true, resumed: true, epoch: epoch + 1 };
     });
