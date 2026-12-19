@@ -132,17 +132,26 @@ Container namespace isolation.
 
 `front-door/worker/src/count-role-bootstrap.js` is a default-off helper that no
 entry, route, binding or wrangler file references. `startCountRoleContainer(ctx,
-env, role, receiverEnv)` runs under the owning Durable Object's start gate. The
-coordinator registers the signed COUNT dispatch intercept and then its fixed
-binding intercept; the executor registers only its own fixed binding intercept.
-It starts the Container (Internet disabled) only after every registration
-succeeds. `createCountRoleReadiness` runs the same steps behind the `readiness.js`
-gate, admitting traffic only after the exact private port answers.
+env, role, receiverEnv)` runs one transaction under the owning Durable Object's
+start gate. The coordinator registers the signed COUNT dispatch intercept and
+then its fixed binding intercept; the executor registers only its own. It then
+starts the Container once with Internet disabled.
+
+The handle, role, `ctx.id.name`, both authority pins, provider callbacks, egress
+handlers, role bindings and receiver inputs are snapshotted, and re-verified for
+identity after every registration and before start. Any rejection (including a
+falsy one) or swap starts nothing. A handle is single use: after the first
+provider call it is never registered or started again, so a retry needs a fresh
+handle. The record is per isolate; a handle shared across isolates is not
+detected. A running Container is never adopted.
+
+`createCountRoleReadiness` drives the same transaction behind `readiness.js` (the
+gate owns the handle; it does not restart after retirement or sleep) and admits
+traffic only after the exact private port answers.
 
 Trusted config must pin distinct `COUNT_COORDINATOR_CONTAINER_AUTHORITY` and
 `COUNT_EXECUTOR_CONTAINER_AUTHORITY` values, and the owner's `ctx.id.name` must
-equal its role's pin. A role's env must not bind the other role's services, and a
-handle already used for the other role in the same isolate is refused. This
+equal its role's pin. A role's env must not bind the other role's services. This
 separates handles and registrations only. It cannot prove provider network
 namespaces are separate, even with real handles; an integrator must prove that.
 

@@ -23,7 +23,7 @@ const COORD_START = startOf("127.0.0.1:49152");
 const EXEC_START = startOf("127.0.0.1:49153");
 
 const LAUNCHER = `
-import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
+import { DurableObject } from "cloudflare:workers";
 import { startCountRoleContainer, createCountRoleReadiness, roleIsolationReport } from "./count-role-bootstrap.js";
 export { CountEgress } from "./count-egress.js";
 export { CountCoordinatorStoreEgress, CountExecutorStoreEgress } from "./count-store-egress.js";
@@ -31,130 +31,182 @@ export { CountCoordinatorStoreEgress, CountExecutorStoreEgress } from "./count-s
 const READY = { path: "/healthz", overallMs: 400, attemptMs: 40, intervalMs: 2, stopPollMs: 2, stopBoundMs: 100 };
 const AUTH = { coordinator: "${COORD}", executor: "${EXEC}" };
 const LISTEN = { coordinator: "127.0.0.1:49152", executor: "127.0.0.1:49153" };
+const FALSY = { undefined: undefined, null: null, false: false };
+const other = (role) => (role === "coordinator" ? "executor" : "coordinator");
 
 export class RoleOwner extends DurableObject {
-  names() {
+  // A simulated Container API; the egress handlers are the real ones. 'hook(n, ctx)' runs after the n-th
+  // registration has taken effect, to model a swap while the registration was in flight.
+  container(calls, hook) {
     const exp = this.ctx.exports;
-    return new Map([[exp.CountEgress, "CountEgress"],
+    const names = new Map([[exp.CountEgress, "CountEgress"],
       [exp.CountCoordinatorStoreEgress, "CountCoordinatorStoreEgress"],
       [exp.CountExecutorStoreEgress, "CountExecutorStoreEgress"]]);
-  }
-
-  // A simulated Container API. Only this owner and its handles are fake; the egress handlers are the real ones.
-  container(calls, scenario, role) {
-    const names = this.names();
     const c = {
-      images: { base: "test-image" }, running: scenario === "running", probes: [],
+      images: { base: "test-image" }, running: false, probes: [], n: 0,
       start(options) { calls.push(["start", options]); this.running = true; },
       async setInactivityTimeout() {},
-      async destroy() { this.running = false; },
+      async destroy() { calls.push(["destroy"]); this.running = false; },
       getTcpPort(port) {
         return { fetch: async (url, init) => {
           c.probes.push([port, new URL(url).pathname, init.method]);
-          if (c.probes.length <= (scenario === "slow" ? 3 : 0)) throw new Error("not listening");
+          if (c.probes.length <= (c.slow ? 3 : 0)) throw new Error("not listening");
           return new Response("ok");
         } };
       },
-    };
-    if (scenario !== "unsupported") {
-      let n = 0;
-      c.interceptOutboundHttp = async (host, entrypoint) => {
-        n++;
+      async interceptOutboundHttp(host, entrypoint) {
+        const n = ++c.n;
         calls.push(["intercept", host, names.get(entrypoint) ?? "wrong"]);
         await new Promise((resolve) => setTimeout(resolve, 1));
-        if ((scenario === "first-fails" && n === 1) || (scenario.endsWith("second-fails") && n === 2)) {
-          throw new Error("registration refused");
-        }
-        if (scenario === "running-during-first" && n === 1) c.running = true;
-      };
-    }
+        return hook?.(n, c);
+      },
+    };
     return c;
   }
 
-  configFor(role, scenario) {
+  configFor(role) {
     const own = role === "coordinator"
       ? { COUNT_DISPATCH: this.env.COUNT_DISPATCH, COUNT_COORDINATOR_STORE: this.env.COUNT_COORDINATOR_STORE }
       : { COUNT_EXECUTOR_STORE: this.env.COUNT_EXECUTOR_STORE };
-    const config = {
-      COUNT_STAGING_ENABLED: scenario === "off" ? "0" : "1",
+    return {
+      COUNT_STAGING_ENABLED: "1",
       COUNT_COORDINATOR_CONTAINER_AUTHORITY: AUTH.coordinator,
-      COUNT_EXECUTOR_CONTAINER_AUTHORITY: scenario === "same-authority" ? AUTH.coordinator : AUTH.executor,
+      COUNT_EXECUTOR_CONTAINER_AUTHORITY: AUTH.executor,
       ...own,
     };
-    if (scenario === "missing-authority") delete config.COUNT_EXECUTOR_CONTAINER_AUTHORITY;
-    if (scenario === "unbound-first") delete config.COUNT_DISPATCH;
-    if (scenario === "unbound-second") delete config.COUNT_COORDINATOR_STORE;
-    if (scenario === "unbound-executor") delete config.COUNT_EXECUTOR_STORE;
-    if (scenario === "other-binding") {
-      if (role === "coordinator") config.COUNT_EXECUTOR_STORE = this.env.COUNT_EXECUTOR_STORE;
-      else config.COUNT_COORDINATOR_STORE = this.env.COUNT_COORDINATOR_STORE;
-    }
-    if (scenario === "executor-dispatch") config.COUNT_DISPATCH = this.env.COUNT_DISPATCH;
-    return config;
   }
 
-  ctxFor(container, role, scenario) {
-    const exports = { ...this.ctx.exports };
-    if (scenario === "second-export-missing") delete exports.CountCoordinatorStoreEgress;
-    if (scenario === "first-export-missing") delete exports.CountEgress;
+  ctxFor(container, role) {
     return {
-      container, exports,
-      id: { name: scenario === "swapped-id" ? AUTH[role === "coordinator" ? "executor" : "coordinator"] : AUTH[role] },
-      blockConcurrencyWhile: scenario === "missing-gate" ? undefined : this.ctx.blockConcurrencyWhile.bind(this.ctx),
+      container, exports: { ...this.ctx.exports }, id: { name: AUTH[role] },
+      blockConcurrencyWhile: this.ctx.blockConcurrencyWhile.bind(this.ctx),
     };
   }
 
   async run(role, scenario) {
     const calls = [];
-    const base = scenario.replace(/^gate-/, ""); // the behaviour under test; "gate-" only selects the readiness path
-    const wire = (r) => {
-      const container = this.container(calls, base, r);
-      return { container, ctx: this.ctxFor(container, r, base), config: this.configFor(r, base) };
+    const gated = scenario.startsWith("gate-");
+    const name = scenario.replace(/^gate-/, "");
+    const hooked = name.replace(/^retry-/, ""); // "retry-X" runs X twice on one handle
+    const receiverEnv = { COUNT_LOOPBACK_LISTEN: LISTEN[role] };
+    let ctx;
+    let config;
+    let container;
+    // Swaps applied after the first registration took effect.
+    const swaps = {
+      "swap-handle": () => { ctx.container = this.container(calls); },
+      "swap-pins": () => {
+        const mine = config[role === "coordinator" ? "COUNT_COORDINATOR_CONTAINER_AUTHORITY" : "COUNT_EXECUTOR_CONTAINER_AUTHORITY"];
+        const them = config[role === "coordinator" ? "COUNT_EXECUTOR_CONTAINER_AUTHORITY" : "COUNT_COORDINATOR_CONTAINER_AUTHORITY"];
+        config[role === "coordinator" ? "COUNT_COORDINATOR_CONTAINER_AUTHORITY" : "COUNT_EXECUTOR_CONTAINER_AUTHORITY"] = "other-" + mine;
+        config[role === "coordinator" ? "COUNT_EXECUTOR_CONTAINER_AUTHORITY" : "COUNT_COORDINATOR_CONTAINER_AUTHORITY"] = them;
+        ctx.id = { name: "other-" + mine }; // a still-valid, still-distinct pair
+      },
+      "swap-other-pin": () => { config[role === "coordinator" ? "COUNT_EXECUTOR_CONTAINER_AUTHORITY" : "COUNT_COORDINATOR_CONTAINER_AUTHORITY"] = "third-authority"; },
+      "swap-id": () => { ctx.id = { name: AUTH[other(role)] }; },
+      "swap-start": () => { container.start = function (options) { calls.push(["wrong-start", options]); this.running = true; }; },
+      "swap-intercept": () => { container.interceptOutboundHttp = async (host) => { calls.push(["wrong-intercept", host]); }; },
+      "swap-export": () => { ctx.exports = { ...ctx.exports, [role === "coordinator" ? "CountEgress" : "CountExecutorStoreEgress"]: { fetch() {} } }; },
+      "swap-service": () => {
+        const key = role === "coordinator" ? "COUNT_DISPATCH" : "COUNT_EXECUTOR_STORE";
+        config[key] = { fetch() {}, binding() {} }; // a different, still callable binding
+      },
+      "mutate-receiver": () => { receiverEnv.COUNT_LOOPBACK_LISTEN = "0.0.0.0:1"; receiverEnv.EXTRA = "x"; },
+      "swap-off": () => { config.COUNT_STAGING_ENABLED = "0"; },
+      "running-after-first": () => { container.running = true; },
     };
-    const { container, ctx, config } = wire(role);
-    const start = (r = role, w = { ctx, config }) =>
-      startCountRoleContainer(w.ctx, w.config, r, { COUNT_LOOPBACK_LISTEN: LISTEN[r] });
-    const outcome = (result) => result.status === "fulfilled" ? "fulfilled" : "rejected";
-    if (scenario === "concurrent") {
-      const results = await Promise.allSettled([start(), start()]);
-      return { calls, results: results.map(outcome) };
-    }
-    if (scenario === "bogus-role") {
-      const [result] = await Promise.allSettled([start("operator")]);
-      return { calls, results: [outcome(result)] };
-    }
-    if (scenario === "swapped-role") {
-      const [result] = await Promise.allSettled([start(role === "coordinator" ? "executor" : "coordinator")]);
-      return { calls, results: [outcome(result)] };
-    }
-    if (scenario === "shared-handle") {
-      // One handle serves both roles: the second role must be refused before any registration.
-      const first = await Promise.allSettled([start()]);
-      container.running = false;
-      const other = role === "coordinator" ? "executor" : "coordinator";
-      const second = { ctx: { ...ctx, id: { name: AUTH[other] } }, config: this.configFor(other, "ready") };
-      const marker = calls.length;
-      const refused = await Promise.allSettled([start(other, second)]);
-      return { calls, marker, results: [outcome(first[0]), outcome(refused[0])] };
-    }
-    if (scenario.startsWith("gate")) {
-      const gate = createCountRoleReadiness(ctx, config, role, {
-        port: 8090, settings: READY, idleTimeoutMs: 1000,
-        receiverEnv: { COUNT_LOOPBACK_LISTEN: LISTEN[role] },
-      });
-      const admit = async () => {
-        const ticket = gate.enter();
-        try {
-          const admitted = await gate.admit(ticket);
-          return admitted.refusal ? admitted.refusal.status : "admitted:" + container.probes.length;
-        } finally { gate.leave(); }
-      };
-      const admissions = await Promise.all(scenario === "gate-concurrent" ? [admit(), admit()] : [admit()]);
-      return { calls, admissions, probes: container.probes, running: container.running };
-    }
+    const falsy = /^(reject|resolve)-(undefined|null|false)-(first|second)$/.exec(hooked);
+    const hook = async (n, c) => {
+      if (swaps[hooked] && n === 1) swaps[hooked]();
+      if (falsy && n === (falsy[3] === "first" ? 1 : 2)) {
+        if (falsy[1] === "reject") throw FALSY[falsy[2]];
+        return false;
+      }
+      if (hooked === "first-fails" && n === 1) throw new Error("registration refused");
+      if (hooked === "second-fails" && n === 2) throw new Error("registration refused");
+      if (hooked === "late-reject-after-effect" && n === 1) throw new Error("rejected after taking effect");
+    };
+    container = this.container(calls, hook);
+    container.slow = name === "slow";
+    ctx = this.ctxFor(container, role);
+    config = this.configFor(role);
+    if (name === "running" || name === "running-answers") container.running = true;
+    if (name === "off") config.COUNT_STAGING_ENABLED = "0";
+    if (name === "unsupported") delete container.interceptOutboundHttp;
+    if (name === "missing-gate") ctx.blockConcurrencyWhile = undefined;
+    if (name === "swapped-id") ctx.id = { name: AUTH[other(role)] };
+    if (name === "same-authority") config.COUNT_EXECUTOR_CONTAINER_AUTHORITY = AUTH.coordinator;
+    if (name === "missing-authority") delete config[role === "coordinator" ? "COUNT_EXECUTOR_CONTAINER_AUTHORITY" : "COUNT_COORDINATOR_CONTAINER_AUTHORITY"];
+    if (name === "second-export-missing") delete ctx.exports.CountCoordinatorStoreEgress;
+    if (name === "first-export-missing") delete ctx.exports.CountEgress;
+    if (name === "unbound-first") delete config.COUNT_DISPATCH;
+    if (name === "unbound-second") delete config.COUNT_COORDINATOR_STORE;
+    if (name === "unbound-executor") delete config.COUNT_EXECUTOR_STORE;
+    if (name === "other-binding") config[role === "coordinator" ? "COUNT_EXECUTOR_STORE" : "COUNT_COORDINATOR_STORE"] = this.env.COUNT_EXECUTOR_STORE;
+    if (name === "executor-dispatch") config.COUNT_DISPATCH = this.env.COUNT_DISPATCH;
+    if (hooked === "start-throws") container.start = function (options) { calls.push(["start", options]); throw new Error("provider refused"); };
+
+    const outcome = async (promise) => ((await Promise.allSettled([promise]))[0].status === "fulfilled" ? "fulfilled" : "rejected");
+    const direct = (r = role) => startCountRoleContainer(ctx, config, r, receiverEnv);
+    const settings = { port: 8090, settings: READY, idleTimeoutMs: 1000, receiverEnv };
+    const create = () => { try { return createCountRoleReadiness(ctx, config, role, settings); } catch { return null; } };
+    const admit = async (gate) => {
+      const ticket = gate.enter();
+      try {
+        const admitted = await gate.admit(ticket);
+        return admitted.refusal ? admitted.refusal.status : "admitted";
+      } finally { gate.leave(); }
+    };
+
     if (scenario === "report") return roleIsolationReport();
-    const [result] = await Promise.allSettled([start()]);
-    return { calls, results: [outcome(result)] };
+    if (gated) {
+      const gate = create();
+      if (!gate) return { calls, created: false, probes: container.probes };
+      if (name === "two-gates") return { calls, created: true, second: create() !== null, direct: await outcome(direct()), admissions: [await admit(gate)] };
+      const admissions = await Promise.all(name === "concurrent" ? [admit(gate), admit(gate)] : [admit(gate)]);
+      if (name === "retry" || name === "second-fails" || name === "first-fails") admissions.push(await admit(gate));
+      if (name === "restart") {
+        container.running = false; // provider sleep
+        admissions.push(await admit(gate));
+      }
+      return { calls, created: true, admissions, probes: container.probes, running: container.running };
+    }
+    if (name === "concurrent") {
+      const results = await Promise.all([outcome(direct()), outcome(direct())]);
+      return { calls, results };
+    }
+    if (name === "bogus-role") return { calls, results: [await outcome(direct("operator"))] };
+    if (name === "role-case") return { calls, results: [await outcome(direct(role.toUpperCase())), await outcome(direct(role + " "))] };
+    if (name === "swapped-role") return { calls, results: [await outcome(direct(other(role)))] };
+    if (name === "shared-handle") {
+      const first = await outcome(direct());
+      container.running = false;
+      const o = other(role);
+      ctx.id = { name: AUTH[o] };
+      Object.assign(config, this.configFor(o));
+      for (const key of ["COUNT_DISPATCH", "COUNT_COORDINATOR_STORE", "COUNT_EXECUTOR_STORE"]) if (!this.configFor(o)[key]) delete config[key];
+      return { calls, results: [first, await outcome(direct(o))] };
+    }
+    if (name.startsWith("retry-")) {
+      const first = await outcome(direct());
+      const marker = calls.length;
+      if (name === "retry-after-success-stop") container.running = false;
+      if (name === "retry-pre-effect") config.COUNT_STAGING_ENABLED = "1";
+      const second = await outcome(direct());
+      return { calls, marker, results: [first, second] };
+    }
+    if (name === "pre-effect-off") {
+      config.COUNT_STAGING_ENABLED = "0";
+      const first = await outcome(direct());
+      config.COUNT_STAGING_ENABLED = "1";
+      return { calls, results: [first, await outcome(direct())] };
+    }
+    if (name === "direct-then-gate") {
+      const first = await outcome(direct());
+      container.running = false;
+      return { calls, results: [first], created: create() !== null };
+    }
+    return { calls, results: [await outcome(direct())], receiver: calls.find((c) => c[0] === "start")?.[1]?.env };
   }
 }
 
@@ -211,14 +263,20 @@ async function fixture(t) {
 
 const none = (calls) => assert.deepEqual(calls, []);
 
+const roles = [
+  ["coordinator", [dispatch, coordinatorBinding], COORD_START],
+  ["executor", [executorBinding], EXEC_START],
+];
+const registrations = Object.fromEntries(roles.map(([role, calls]) => [role, calls]));
+const firstOnly = (role) => [registrations[role][0]];
+
 test("each role registers exactly its own intercepts in order, then starts with Internet disabled", async (t) => {
   const run = await fixture(t);
-  assert.deepEqual(await run("coordinator", "ready"), {
-    calls: [dispatch, coordinatorBinding, COORD_START], results: ["fulfilled"],
-  });
-  assert.deepEqual(await run("executor", "ready"), {
-    calls: [executorBinding, EXEC_START], results: ["fulfilled"],
-  });
+  for (const [role, intercepts, started] of roles) {
+    const result = await run(role, "ready");
+    assert.deepEqual(result.calls, [...intercepts, started], role);
+    assert.deepEqual(result.results, ["fulfilled"], role);
+  }
 });
 
 test("a missing or failed registration prevents start and later registrations", async (t) => {
@@ -232,7 +290,8 @@ test("a missing or failed registration prevents start and later registrations", 
     ["coordinator", "unbound-first", []],
     ["coordinator", "unbound-second", []],
     ["executor", "unbound-executor", []],
-    ["coordinator", "running-during-first", [dispatch]],
+    ["coordinator", "running-after-first", [dispatch]],
+    ["executor", "running-after-first", [executorBinding]],
     ["coordinator", "unsupported", []],
     ["coordinator", "missing-gate", []],
     ["coordinator", "off", []],
@@ -247,40 +306,118 @@ test("a missing or failed registration prevents start and later registrations", 
   }
 });
 
-test("a role refuses a swapped id, a bogus or swapped role, shared or missing authority and the other role's bindings", async (t) => {
+test("every registration rejection or false resolution, however falsy, prevents start", async (t) => {
+  const run = await fixture(t);
+  for (const kind of ["reject", "resolve"]) {
+    for (const value of ["undefined", "null", "false"]) {
+      if (kind === "resolve" && value !== "false") continue;
+      for (const [role, intercepts] of roles) {
+        for (const position of ["first", "second"]) {
+          const index = position === "first" ? 0 : 1;
+          if (index >= intercepts.length) continue;
+          const scenario = `${kind}-${value}-${position}`;
+          const result = await run(role, scenario);
+          assert.deepEqual(result.results, ["rejected"], `${role}/${scenario}`);
+          assert.deepEqual(result.calls, intercepts.slice(0, index + 1), `${role}/${scenario}`);
+          const gated = await run(role, "gate-" + scenario);
+          assert.deepEqual(gated.admissions, [503], `${role}/gate-${scenario}`);
+          assert.deepEqual(gated.calls, intercepts.slice(0, index + 1), `${role}/gate-${scenario}`);
+          assert.deepEqual(gated.probes, [], `${role}/gate-${scenario}`);
+        }
+      }
+    }
+  }
+});
+
+test("a swapped handle, pin, id, callback, export or binding after registration never starts", async (t) => {
+  const run = await fixture(t);
+  for (const role of ["coordinator", "executor"]) {
+    for (const swap of ["swap-handle", "swap-pins", "swap-other-pin", "swap-id", "swap-start",
+      "swap-intercept", "swap-export", "swap-service", "swap-off"]) {
+      for (const prefix of ["", "gate-"]) {
+        const result = await run(role, prefix + swap);
+        const label = `${role}/${prefix}${swap}`;
+        assert.ok(!result.calls.some(([kind]) => kind === "start" || kind === "wrong-start"), label);
+        assert.deepEqual(result.calls, firstOnly(role), label); // no second registration either
+        if (prefix) assert.deepEqual(result.admissions, [503], label);
+        else assert.deepEqual(result.results, ["rejected"], label);
+      }
+    }
+  }
+});
+
+test("start uses the snapshotted receiver inputs, not later mutations", async (t) => {
+  const run = await fixture(t);
+  for (const [role, intercepts, started] of roles) {
+    const result = await run(role, "mutate-receiver");
+    assert.deepEqual(result.results, ["fulfilled"]);
+    assert.deepEqual(result.calls, [...intercepts, started], role);
+  }
+});
+
+test("a role refuses a swapped id, a bogus, swapped or non-exact role, shared or missing authority and the other role's bindings", async (t) => {
   const run = await fixture(t);
   for (const [role, scenario] of [
     ["coordinator", "swapped-id"], ["executor", "swapped-id"],
     ["coordinator", "bogus-role"], ["executor", "bogus-role"],
+    ["coordinator", "role-case"], ["executor", "role-case"],
     ["coordinator", "swapped-role"], ["executor", "swapped-role"],
     ["coordinator", "same-authority"], ["executor", "same-authority"],
     ["coordinator", "missing-authority"], ["executor", "missing-authority"],
     ["coordinator", "other-binding"], ["executor", "other-binding"], ["executor", "executor-dispatch"],
   ]) {
     const result = await run(role, scenario);
-    assert.deepEqual(result.results, ["rejected"], `${role}/${scenario}`);
+    assert.ok(result.results.every((r) => r === "rejected"), `${role}/${scenario}`);
     none(result.calls);
+  }
+});
+
+test("a handle is single use: no replay after success, rejection after effect, failed start or stop", async (t) => {
+  const run = await fixture(t);
+  for (const [role, intercepts, started] of roles) {
+    const stopped = await run(role, "retry-after-success-stop");
+    assert.deepEqual(stopped.results, ["fulfilled", "rejected"]);
+    assert.deepEqual(stopped.calls, [...intercepts, started]);
+  }
+  const rejected = await run("coordinator", "retry-second-fails");
+  assert.deepEqual(rejected.results, ["rejected", "rejected"]);
+  assert.deepEqual(rejected.calls, [dispatch, coordinatorBinding]); // not replayed
+  const effect = await run("executor", "retry-late-reject-after-effect");
+  assert.deepEqual(effect.results, ["rejected", "rejected"]);
+  assert.deepEqual(effect.calls, [executorBinding]);
+  for (const [role, intercepts] of roles) {
+    const failedStart = await run(role, "retry-start-throws");
+    assert.deepEqual(failedStart.results, ["rejected", "rejected"]);
+    assert.equal(failedStart.calls.filter(([kind]) => kind === "start").length, 1, role);
+    assert.deepEqual(failedStart.calls.filter(([kind]) => kind === "intercept"), intercepts, role);
+  }
+});
+
+test("a refusal before any provider call leaves the handle usable", async (t) => {
+  const run = await fixture(t);
+  for (const [role, intercepts, started] of roles) {
+    const result = await run(role, "pre-effect-off");
+    assert.deepEqual(result.results, ["rejected", "fulfilled"]);
+    assert.deepEqual(result.calls, [...intercepts, started]);
   }
 });
 
 test("one Container handle cannot serve both roles", async (t) => {
   const run = await fixture(t);
-  const coordinatorFirst = await run("coordinator", "shared-handle");
-  assert.deepEqual(coordinatorFirst.results, ["fulfilled", "rejected"]);
-  assert.deepEqual(coordinatorFirst.calls, [dispatch, coordinatorBinding, COORD_START]);
-  const executorFirst = await run("executor", "shared-handle");
-  assert.deepEqual(executorFirst.results, ["fulfilled", "rejected"]);
-  assert.deepEqual(executorFirst.calls, [executorBinding, EXEC_START]);
+  for (const [role, intercepts, started] of roles) {
+    const result = await run(role, "shared-handle");
+    assert.deepEqual(result.results, ["fulfilled", "rejected"], role);
+    assert.deepEqual(result.calls, [...intercepts, started], role);
+  }
 });
 
 test("racing starts of one role register and start once", async (t) => {
   const run = await fixture(t);
-  assert.deepEqual(await run("coordinator", "concurrent"), {
-    calls: [dispatch, coordinatorBinding, COORD_START], results: ["fulfilled", "rejected"],
-  });
-  assert.deepEqual(await run("executor", "concurrent"), {
-    calls: [executorBinding, EXEC_START], results: ["fulfilled", "rejected"],
-  });
+  for (const [role, intercepts, started] of roles) {
+    assert.deepEqual(await run(role, "concurrent"), {
+      calls: [...intercepts, started], results: ["fulfilled", "rejected"],
+    });
+  }
 });
 
 test("the report keeps provider namespace isolation unproven", async (t) => {
@@ -289,34 +426,69 @@ test("the report keeps provider namespace isolation unproven", async (t) => {
     { handleSeparation: "checked", providerNetworkNamespaceIsolation: "unproven" });
 });
 
-test("readiness admits traffic only after the exact private port answers, after registrations and start", async (t) => {
+test("readiness admits only after the exact private port answers, from one registration-and-start transaction", async (t) => {
   const run = await fixture(t);
   const probe = [8090, "/healthz", "GET"];
-  const coordinator = await run("coordinator", "gate-slow");
-  assert.deepEqual(coordinator.calls, [dispatch, coordinatorBinding, COORD_START]);
-  assert.deepEqual(coordinator.admissions, ["admitted:4"]);
-  assert.deepEqual(coordinator.probes, [probe, probe, probe, probe]);
-  const executor = await run("executor", "gate-concurrent");
-  assert.deepEqual(executor.calls, [executorBinding, EXEC_START]);
-  assert.equal(executor.admissions.length, 2);
-  assert.ok(executor.admissions.every((a) => a.startsWith("admitted:")), String(executor.admissions));
-  assert.ok(executor.probes.every((p) => p.join() === probe.join()));
+  const slow = await run("coordinator", "gate-slow");
+  assert.deepEqual(slow.calls, [dispatch, coordinatorBinding, COORD_START]);
+  assert.deepEqual(slow.admissions, ["admitted"]);
+  assert.deepEqual(slow.probes, [probe, probe, probe, probe]);
+  const racing = await run("executor", "gate-concurrent");
+  assert.deepEqual(racing.calls, [executorBinding, EXEC_START]);
+  assert.deepEqual(racing.admissions, ["admitted", "admitted"]);
+  assert.ok(racing.probes.every((p) => p.join() === probe.join()));
 });
 
-test("readiness admits nothing and starts nothing after a missing, failed or racing registration", async (t) => {
+test("readiness refuses and never adopts a running or unverified Container, even when its port answers", async (t) => {
   const run = await fixture(t);
-  for (const [role, scenario, expected] of [
+  for (const role of ["coordinator", "executor"]) {
+    const result = await run(role, "gate-running-answers");
+    assert.equal(result.created, false, role);
+    assert.deepEqual(result.calls, [], role);
+    assert.deepEqual(result.probes, [], role); // never probed, never destroyed, never admitted
+  }
+});
+
+test("readiness refuses a bad config at creation and a failed registration without replay", async (t) => {
+  const run = await fixture(t);
+  for (const [role, scenario] of [["coordinator", "gate-swapped-id"], ["executor", "gate-other-binding"],
+    ["coordinator", "gate-unbound-second"], ["executor", "gate-off"]]) {
+    const result = await run(role, scenario);
+    assert.equal(result.created, false, `${role}/${scenario}`);
+    none(result.calls);
+  }
+  for (const [role, scenario, intercepts] of [
     ["coordinator", "gate-second-fails", [dispatch, coordinatorBinding]],
     ["coordinator", "gate-first-fails", [dispatch]],
-    ["coordinator", "gate-swapped-id", []],
-    ["executor", "gate-other-binding", []],
-    ["coordinator", "gate-running-during-first", [dispatch]],
+    ["executor", "gate-first-fails", [executorBinding]],
   ]) {
     const result = await run(role, scenario);
-    assert.deepEqual(result.admissions, [503], `${role}/${scenario}`);
-    assert.deepEqual(result.probes, [], `${role}/${scenario}`);
-    assert.ok(!result.calls.some(([kind]) => kind === "start"), `${role}/${scenario}`);
-    assert.deepEqual(result.calls, expected, `${role}/${scenario}`);
-    assert.equal(result.running, scenario === "gate-running-during-first", `${role}/${scenario}`);
+    assert.deepEqual(result.admissions, [503, 503], `${role}/${scenario}`); // second admit does not replay
+    assert.deepEqual(result.calls, intercepts, `${role}/${scenario}`);
+    assert.deepEqual(result.probes, []);
+  }
+});
+
+test("a gate does not restart a handle after provider sleep", async (t) => {
+  const run = await fixture(t);
+  for (const [role, intercepts, started] of roles) {
+    const result = await run(role, "gate-restart");
+    assert.deepEqual(result.admissions, ["admitted", 503], role);
+    assert.deepEqual(result.calls, [...intercepts, started], role);
+  }
+});
+
+test("a second gate or a direct start cannot reach a handle a gate owns, and a gate cannot adopt a started handle", async (t) => {
+  const run = await fixture(t);
+  for (const [role, intercepts, started] of roles) {
+    const owned = await run(role, "gate-two-gates");
+    assert.equal(owned.second, false, role);
+    assert.equal(owned.direct, "rejected", role);
+    assert.deepEqual(owned.admissions, ["admitted"], role);
+    assert.deepEqual(owned.calls, [...intercepts, started], role);
+    const started1 = await run(role, "direct-then-gate");
+    assert.deepEqual(started1.results, ["fulfilled"], role);
+    assert.equal(started1.created, false, role);
+    assert.deepEqual(started1.calls, [...intercepts, started], role);
   }
 });
