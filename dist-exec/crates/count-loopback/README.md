@@ -149,12 +149,58 @@ handle. A start gate that rejects or never runs before any provider call does
 not consume the handle. The record is per isolate; a handle shared across isolates is not
 detected. A running Container is never adopted.
 
-There is no readiness wrapper in this slice. A later runtime-assembly gate must
-add a role-aware readiness consumer that has trustworthy launch identity,
-revalidates it at every admission, and never retires a launch it did not verify
-it started. The generic `readiness.js` idle step (stop a Container it does not
+The bootstrap itself has no readiness wrapper. The opt-in receiver startup below
+is the readiness consumer, and it never retires a launch it did not verify it
+started. The generic `readiness.js` idle step (stop a Container it does not
 own) does not meet that, so it is not used. The helper never destroys a
 Container; an external start during registration is refused and left alone.
+
+The optional fifth argument, `{ entrypoint: [argv...] }`, pins an exact start command. It is validated and copied once, and it is absent by default, which keeps
+the image's own command. The start options carry `entrypoint` only when it is given.
+
+## Opt-in receiver startup (unwired)
+
+`front-door/worker/src/count-receiver-startup.js` starts ONE coordinator receiver
+Container with the real receiver command, `axon-orders-revenue --authorized-handoff
+<profile> <sha256>`. The command is pinned as `entrypoint`, and the profile path is
+`/run/axon-count-receiver/profile.json`. It does this in order, and each step refuses
+before the next:
+
+1. Pins, checked before any provider call. `COUNT_RECEIVER_STARTUP_ENABLED` must be
+   `1`. `COUNT_RECEIVER_IMAGE` must be a digest-pinned reference, and it must equal the
+   handle's image. The launch has a closed shape: a v4 launch id, a lowercase profile
+   digest, a readiness bearer digest, a port in 1 to 65535, and string-only receiver
+   env. The readiness bearer must not appear in env, and no proxy variable may be set.
+2. `startCountRoleContainer` registers the dispatch intercept, then the coordinator store
+   intercept, and then starts once with Internet disabled and a fresh launch label.
+3. `inspectCountRoleLaunch` confirms that the provider reports this claim's image and label.
+4. The readiness verifier probes the receiver's own endpoint. The receiver answers only for
+   the pinned launch id and profile digest, and the boot id it returns is pinned.
+
+A refusal at any step closes the live claim. A started Container is left running, and
+it is never adopted, destroyed or retired here. A same-launch replacement is refused
+before any probe. Recovery needs a new launch id and profile.
+
+The test `front-door/worker/test/count-receiver-startup.test.mjs` runs in two tiers.
+The stub tier always runs, and it simulates the Container API and records the start command.
+The native tier needs `AXON_ORDERS_REVENUE_TEST_BIN`. It launches the exact binary with the
+start argv and env, and it is refused, not skipped, under GitHub Actions.
+
+Provider seams that the source does not supply, so this path is not deployable yet:
+
+- Delivering the mode-0600 profile file to `/run/axon-count-receiver/profile.json` inside a
+  mode-0700 directory owned by the receiver's user. The start options carry only the path.
+- The production control and exchange storage for the receiver. The receiver env is caller-supplied.
+- Running the loopback forwarder next to the receiver. A Container has one start command here.
+
+The native tier launches the real receiver. The Container, DNS, interception and namespace
+behavior are simulated, and no provider call is made.
+
+```sh
+AXON_COUNT_RUNTIME_PACKAGE=/path/to/scan-leaf-worker/package.json \
+AXON_ORDERS_REVENUE_TEST_BIN=/absolute/path/from/cargo/axon-orders-revenue \
+  node --test dist-exec/crates/front-door/worker/test/count-receiver-startup.test.mjs
+```
 
 Trusted config must pin distinct `COUNT_COORDINATOR_CONTAINER_AUTHORITY` and
 `COUNT_EXECUTOR_CONTAINER_AUTHORITY` values, and the owner's `ctx.id.name` must

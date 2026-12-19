@@ -84,8 +84,23 @@ export const roleIsolationReport = () => ({
   providerNetworkNamespaceIsolation: "unproven",
 });
 
+// Optional start command. Absent means the image's own entrypoint, as before. When given it is validated and copied
+// once here, so a later mutation of the caller's array cannot change the command that is started.
+function startEntrypoint(options) {
+  if (options === undefined) return undefined;
+  if (options === null || typeof options !== "object" || Object.keys(options).some((key) => key !== "entrypoint")) {
+    throw unavailable();
+  }
+  const argv = options.entrypoint;
+  if (!Array.isArray(argv) || argv.length < 1 || argv.length > 16 ||
+      !argv.every((arg) => typeof arg === "string" && arg.length > 0 && arg.length <= 512 && !arg.includes("\0"))) {
+    throw unavailable();
+  }
+  return Object.freeze([...argv]);
+}
+
 // Synchronous. Returns the immutable snapshot, or throws; has no side effect.
-function snapshot(ctx, env, role, receiverEnv) {
+function snapshot(ctx, env, role, receiverEnv, options) {
   const spec = typeof role === "string" && Object.hasOwn(ROLES, role) ? ROLES[role] : null;
   const container = ctx?.container;
   if (!spec || env?.COUNT_STAGING_ENABLED !== "1" || !container || container.running !== false) throw unavailable();
@@ -107,6 +122,7 @@ function snapshot(ctx, env, role, receiverEnv) {
     role, spec, container, name: mine, mine, other, image, intercept, start, inspect, handlers,
     services: spec.requires.map(([name]) => env[name]),
     receiverEnv: Object.freeze({ ...receiverEnv, COUNT_STAGING_ENABLED: "1" }),
+    entrypoint: startEntrypoint(options),
   });
 }
 
@@ -147,10 +163,12 @@ async function transact(snap, ctx, env, record) {
     record.label = freshLaunchLabel();
     // `start` may be synchronous or return a thenable; an explicit false or a rejection is a failure. After any
     // start attempt the handle stays single use.
-    const result = Reflect.apply(snap.start, snap.container, [{
+    const options = {
       image: snap.image, enableInternet: false, env: { ...snap.receiverEnv },
       labels: { [LAUNCH_LABEL_NAME]: record.label },
-    }]);
+    };
+    if (snap.entrypoint) options.entrypoint = [...snap.entrypoint];
+    const result = Reflect.apply(snap.start, snap.container, [options]);
     if (result === false || ((typeof result === "object" || typeof result === "function") && result !== null &&
         typeof result.then === "function" && (await result) === false)) throw unavailable();
     verify(snap, ctx, env, undefined);
@@ -163,9 +181,10 @@ async function transact(snap, ctx, env, record) {
 }
 
 // Registers and starts `role` once, under the DO start gate. Rejects (starting nothing further) on any refusal.
-export async function startCountRoleContainer(ctx, env, role, receiverEnv) {
+// `options` may be { entrypoint: [argv...] } to start an exact command; it is pinned in the snapshot like the env.
+export async function startCountRoleContainer(ctx, env, role, receiverEnv, options) {
   if (typeof ctx?.blockConcurrencyWhile !== "function") throw unavailable();
-  const snap = snapshot(ctx, env, role, receiverEnv);
+  const snap = snapshot(ctx, env, role, receiverEnv, options);
   if (attempts.has(snap.container)) throw unavailable();
   const record = { phase: "idle", effects: false, snap, label: null, observing: false, inspectable: true };
   attempts.set(snap.container, record); // synchronous claim: a racing caller is refused
