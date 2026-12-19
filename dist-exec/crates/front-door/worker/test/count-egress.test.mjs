@@ -36,6 +36,14 @@ async function fixture(t) {
       {
         ...common, name: "intercept",
         script: `export default { fetch(req, env) {
+          if (req.headers.get("test-oversize") === "1") {
+            // Build the oversized body inside workerd: a Node-side upload races the early 413 reply.
+            const headers = new Headers(req.headers);
+            for (const name of ["content-length", "test-oversize", "test-target"]) headers.delete(name);
+            return env.egress.fetch(new Request(req.url, {
+              method: req.method, headers, body: new Uint8Array(1024 * 1024 + 1), redirect: "manual",
+            }));
+          }
           return env[req.headers.get("test-target") ?? "egress"].fetch(req);
         } }`,
         serviceBindings: {
@@ -168,7 +176,9 @@ test("pinned workerd uses only the named COUNT binding and preserves signed byte
   assert.equal((await sendWorker(target)).status, 404);
   assert.equal((await send(sendWorker, target, body, {})).status, 401);
   assert.equal((await send(sendWorker, target, Buffer.from("{"))).status, 400);
-  assert.equal((await send(sendWorker, target, Buffer.alloc(1024 * 1024 + 1))).status, 413);
+  const oversized = Buffer.alloc(1024 * 1024 + 1);
+  assert.equal((await send(sendWorker, target, task(), { ...sign(oversized),
+    "test-target": "egress", "test-oversize": "1" })).status, 413);
   assert.equal((await send(sendWorker, target, task("success", 1))).status, 408);
   assert.equal((await send(sendWorker, target, task("success", Date.now() + 60_000))).status, 400);
   const egress = await mf.getWorker("egress");
