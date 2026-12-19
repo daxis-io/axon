@@ -98,7 +98,7 @@ function fakeContainer(options = {}) {
       const record = { port, body, startsAtForward: c.starts, settled: false };
       c.forwards.push(record);
       c.log.push(["forward", body]);
-      const answer = options.forward ? options.forward(body, port, c) : new Response("forwarded");
+      const answer = options.forward ? options.forward(body, port, c) : new Response(null, { status: 200 });
       return Promise.resolve(answer).finally(() => { record.settled = true; });
     },
   });
@@ -350,7 +350,7 @@ test("re-probe failure blocks new dispatches at once and destroys only after eve
     forward: (body) => {
       if (body === "A") return aForward.promise;
       if (body === "B") throw new Error("connection reset");
-      return new Response("forwarded");
+      return new Response(null, { status: 200 });
     },
   });
   const p = processFor("coordinator", c);
@@ -384,7 +384,7 @@ test("a caller waiting on a retirement is bounded by its own absolute cutoff, ev
     forward: (body) => {
       if (body === "A") return never.promise;
       if (body === "B") throw new Error("connection reset");
-      return new Response("forwarded");
+      return new Response(null, { status: 200 });
     },
   });
   const p = processFor("native", c);
@@ -401,7 +401,7 @@ test("a caller waiting on a retirement is bounded by its own absolute cutoff, ev
   assert.equal(late.status, 503);
   assert.ok(elapsed <= READY.overallMs + 100, `D waited no longer than its own cutoff (${elapsed}ms)`);
   assert.equal(c.destroys, 0);
-  never.resolve(new Response("late"));
+  never.resolve(new Response(null, { status: 200 }));
   await waitFor(() => c.destroys === 1);
 });
 
@@ -455,7 +455,7 @@ test("deferred teardown: a late 200 from the retiring generation is never accept
 
 test("after dispatch, the caller's abort does not cancel the application request: the caller keeps its response and readiness stays intact", async () => {
   const aForward = deferred();
-  const c = fakeContainer({ forward: (body) => (body === "A" ? aForward.promise : new Response("forwarded")) });
+  const c = fakeContainer({ forward: (body) => (body === "A" ? aForward.promise : new Response(null, { status: 200 })) });
   const p = processFor("coordinator", c);
   assert.equal((await p.fetch(call("coordinator", { body: "W" }))).status, 200);
   const controller = new AbortController();
@@ -475,7 +475,7 @@ test("after dispatch, the caller's abort does not cancel the application request
 
 test("after dispatch, a failed forward is surfaced as before, is never replayed, and does not invalidate readiness when the caller cancelled", async () => {
   const aForward = deferred();
-  const c = fakeContainer({ forward: (body) => (body === "A" ? aForward.promise : new Response("forwarded")) });
+  const c = fakeContainer({ forward: (body) => (body === "A" ? aForward.promise : new Response(null, { status: 200 })) });
   const p = processFor("coordinator", c);
   assert.equal((await p.fetch(call("coordinator", { body: "W" }))).status, 200);
   const controller = new AbortController();
@@ -538,4 +538,158 @@ test("invalid and unauthenticated requests never start, probe, intercept or reac
   assert.equal(c.starts + c.probes + c.intercepts, 0, "an unauthenticated native call starts nothing");
   assert.equal((await d.handler.fetch(new Request("https://door/healthz"), e)).status, 200);
   assert.equal(c.starts + c.probes + c.intercepts, 0, "Worker liveness never cold-starts or probes a container");
+});
+
+// ---- Response lifecycle: a streamed response keeps its admission lease and its in-flight lease until the body
+// reaches EOF, fails to read, or is cancelled. Each lease is released exactly once. Mocks only.
+
+// A controllable upstream body: the test enqueues, closes, errors or observes cancel and pulls.
+function upstreamBody() {
+  const u = { controller: null, pulls: 0, cancelled: undefined };
+  u.body = new ReadableStream({
+    start(controller) { u.controller = controller; },
+    pull() { u.pulls++; },
+    cancel(reason) { u.cancelled = reason ?? true; },
+  }, { highWaterMark: 0 });
+  return u;
+}
+
+// Counts storage writes: every lease release refreshes the idle alarm exactly once.
+function countingStorage(c) {
+  c.alarmWrites = 0;
+  c.storage.setAlarm = async () => { c.alarmWrites++; };
+  return c;
+}
+
+const streamedResponse = (u) => new Response(u.body, { status: 201, statusText: "Created", headers: { "x-upstream": "kept" } });
+
+test("a streamed response keeps status and headers, and ordinary retirement waits for the body to reach EOF", async () => {
+  const u = upstreamBody();
+  const c = countingStorage(fakeContainer({ forward: (body) => (body === "S" ? streamedResponse(u) : new Response(null, { status: 200 })) }));
+  const p = processFor("coordinator", c);
+  const streamed = await p.fetch(call("coordinator", { body: "S" }));
+  assert.equal(streamed.status, 201);
+  assert.equal(streamed.statusText, "Created");
+  assert.equal(streamed.headers.get("x-upstream"), "kept");
+  assert.equal(c.forwards.length, 1, "one application fetch");
+  assert.equal(u.pulls, 0, "headers resolved, nothing read yet: no read-ahead");
+  const reader = streamed.body.getReader();
+  const first = reader.read();
+  await sleep(5);
+  assert.equal(u.pulls, 1, "one upstream pull per consumer read (backpressure)");
+  u.controller.enqueue(new TextEncoder().encode("chunk-1"));
+  assert.equal(new TextDecoder().decode((await first).value), "chunk-1");
+
+  await p.alarm(); // ordinary retirement while the body is pending: deferred by the admitted caller
+  assert.equal(c.destroys, 0, "the stream is still being consumed");
+  const pending = reader.read();
+  u.controller.close();
+  assert.equal((await pending).done, true);
+  await p.alarm();
+  assert.equal(c.destroys, 1, "after EOF the admission is released and retirement proceeds");
+});
+
+test("EOF releases the lease exactly once; a later consumer cancel releases nothing again", async () => {
+  const u = upstreamBody();
+  const c = countingStorage(fakeContainer({ forward: () => streamedResponse(u) }));
+  const p = processFor("coordinator", c);
+  const streamed = await p.fetch(call("coordinator"));
+  const reader = streamed.body.getReader();
+  const before = c.alarmWrites;
+  const read = reader.read();
+  u.controller.close();
+  assert.equal((await read).done, true);
+  assert.equal(c.alarmWrites, before + 1, "exactly one release at EOF");
+  await reader.cancel();
+  assert.equal(c.alarmWrites, before + 1, "no second release");
+  assert.equal(u.cancelled, undefined, "the closed upstream was not cancelled again");
+  await p.alarm();
+  assert.equal(c.destroys, 1);
+});
+
+test("a read error mid-body surfaces to the consumer and releases the lease exactly once", async () => {
+  const u = upstreamBody();
+  const c = countingStorage(fakeContainer({ forward: () => streamedResponse(u) }));
+  const p = processFor("coordinator", c);
+  const streamed = await p.fetch(call("coordinator"));
+  const reader = streamed.body.getReader();
+  const before = c.alarmWrites;
+  const read = reader.read();
+  u.controller.error(new Error("upstream reset"));
+  await assert.rejects(read, /upstream reset/);
+  assert.equal(c.alarmWrites, before + 1, "exactly one release on the read error");
+  await p.alarm();
+  assert.equal(c.destroys, 1, "retirement proceeds after the error");
+});
+
+test("a consumer cancel cancels the upstream body and releases the lease exactly once", async () => {
+  const u = upstreamBody();
+  const c = countingStorage(fakeContainer({ forward: () => streamedResponse(u) }));
+  const p = processFor("coordinator", c);
+  const streamed = await p.fetch(call("coordinator"));
+  const reader = streamed.body.getReader();
+  const before = c.alarmWrites;
+  await reader.cancel("client gone");
+  assert.equal(u.cancelled, "client gone", "the upstream body saw the cancel");
+  assert.equal(c.alarmWrites, before + 1, "exactly one release on cancel");
+  await reader.cancel("again");
+  assert.equal(c.alarmWrites, before + 1, "no second release");
+  await p.alarm();
+  assert.equal(c.destroys, 1);
+});
+
+test("a bodyless response is released at once: status and headers kept, no pending lease", async () => {
+  const c = countingStorage(fakeContainer({ forward: () => new Response(null, { status: 204, headers: { "x-upstream": "kept" } }) }));
+  const p = processFor("coordinator", c);
+  const before = c.alarmWrites;
+  const response = await p.fetch(call("coordinator"));
+  assert.equal(response.status, 204);
+  assert.equal(response.headers.get("x-upstream"), "kept");
+  assert.equal(c.alarmWrites, before + 1, "released once, at return");
+  await p.alarm();
+  assert.equal(c.destroys, 1, "nothing holds the container busy");
+});
+
+test("a null-body status with an upstream body: the body is cancelled, the lease released once, status kept", async () => {
+  const u = upstreamBody();
+  const c = countingStorage(fakeContainer({
+    forward: () => ({ status: 304, statusText: "Not Modified", headers: new Headers({ "x-upstream": "kept" }), body: u.body }),
+  }));
+  const p = processFor("coordinator", c);
+  const before = c.alarmWrites;
+  const response = await p.fetch(call("coordinator"));
+  assert.equal(response.status, 304);
+  assert.equal(response.headers.get("x-upstream"), "kept");
+  await waitFor(() => c.alarmWrites === before + 1);
+  await sleep(5);
+  assert.equal(c.alarmWrites, before + 1, "exactly one release");
+  assert.ok(u.cancelled !== undefined, "the upstream body was cancelled");
+});
+
+test("a streamed response in flight holds re-probe retirement back until the body drains, then retirement completes", async () => {
+  const u = upstreamBody();
+  let probesFail = false;
+  const c = countingStorage(fakeContainer({
+    probe: () => (probesFail ? refusedProbe() : ok()),
+    forward: (body) => {
+      if (body === "S") return streamedResponse(u);
+      if (body === "B") throw new Error("connection reset");
+      return new Response(null, { status: 200 });
+    },
+  }));
+  const p = processFor("coordinator", c);
+  const streamed = await p.fetch(call("coordinator", { body: "S" })); // headers resolved, body pending
+  assert.equal(streamed.status, 201);
+  await assert.rejects(p.fetch(call("coordinator", { body: "B" })), /connection reset/); // port error: unverified
+  probesFail = true;
+  assert.equal((await p.fetch(call("coordinator", { body: "C" }))).status, 503, "the re-probe failed");
+  await sleep(20);
+  assert.equal(c.destroys, 0, "no destroy while the streamed body is still being consumed");
+  assert.deepEqual(c.forwards.map((f) => f.body), ["S", "B"], "no dispatch for C");
+
+  const reader = streamed.body.getReader();
+  const read = reader.read();
+  u.controller.close();
+  assert.equal((await read).done, true);
+  await waitFor(() => c.destroys === 1 && c.running === false);
 });

@@ -54,6 +54,19 @@ function until(promise, cutoff, signal) {
   });
 }
 
+// Resolves { value } | { cancelled: true } | { failed: true } when `promise` settles or the caller aborts. No timer.
+function untilSettled(promise, signal) {
+  return new Promise((resolve) => {
+    const done = (outcome) => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve(outcome);
+    };
+    const onAbort = () => done({ cancelled: true });
+    signal?.addEventListener("abort", onAbort, { once: true });
+    promise.then((value) => done({ value }), () => done({ failed: true }));
+  });
+}
+
 // settings: { overallMs, attemptMs, intervalMs, stopPollMs, stopBoundMs }.
 // prepare(): intercept registration; resolves a refusal Response or null (rejects on failure).
 // startContainer(): the one start (synchronous; throws if the provider refuses it).
@@ -150,8 +163,10 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
     return (await probeReady(g)) ? { ok: true } : fail();
   }
 
-  function beginSetup(g, fresh) {
-    g.deadline = Date.now() + settings.overallMs;
+  // `deadline` is the initiating caller's absolute cutoff. Every later waiter arrived after it, so its cutoff is
+  // later: the setup always settles no later than any waiter's cutoff.
+  function beginSetup(g, fresh, deadline) {
+    g.deadline = deadline;
     phase = "setup";
     if (fresh) gen = g;
     setup = runSetup(g, fresh).then((result) => {
@@ -202,13 +217,15 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
       if (Date.now() >= ticket.cutoff) return { refusal: notReady() };
       if (phase === "idle") {
         if (container.running) retire(); // a container this gate does not own is running: stop it first
-        else beginSetup(newGeneration(), true); // synchronous: overlapping callers see "setup" next
+        else beginSetup(newGeneration(), true, ticket.cutoff); // synchronous: overlapping callers see "setup" next
         continue;
       }
       if (phase === "setup") {
-        const outcome = await until(setup, ticket.cutoff, ticket.signal);
+        // No separate caller timer: the setup settles by its own deadline (the initiator's cutoff), and a waiter's
+        // cutoff is later. A timer here could return before the setup has retired a failed generation.
+        const outcome = await untilSettled(setup, ticket.signal);
         if (outcome.cancelled) return { refusal: cancelled() };
-        if (outcome.timeout || outcome.failed) return { refusal: notReady() };
+        if (outcome.failed) return { refusal: notReady() };
         if (!outcome.value.ok) return { refusal: outcome.value.refusal.clone() };
         continue;
       }
@@ -219,7 +236,7 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
           continue;
         }
         if (eligible(gen)) return { generation: gen };
-        beginSetup(gen, false); // a port error after readiness: re-probe this generation, no start
+        beginSetup(gen, false, ticket.cutoff); // a port error after readiness: re-probe this generation, no start
         continue;
       }
       // phase === "retiring"

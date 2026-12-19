@@ -41,6 +41,51 @@ import {
 
 // `mode.readiness` (opt-in, the private door only; see readiness.js): when set, a container is forwarded to
 // only through a live, probed generation. Without it the behavior is exactly the public/default one.
+// Streams an upstream body through unchanged: status, statusText and headers are copied as they are, and chunks
+// move on demand (no read-ahead), so backpressure reaches the upstream body. `onDone` runs exactly once, at EOF,
+// on a read error, or when the consumer cancels. Null-body statuses carry no body, so their upstream body is
+// cancelled and `onDone` runs at once.
+const NULL_BODY_STATUS = new Set([204, 205, 304]);
+function leaseBody(response, onDone) {
+  if (NULL_BODY_STATUS.has(response.status)) {
+    response.body.cancel().catch(() => {}).finally(onDone);
+    return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+  }
+  const reader = response.body.getReader();
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    onDone();
+  };
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        const chunk = await reader.read();
+        if (chunk.done) {
+          controller.close();
+          finish();
+          return;
+        }
+        controller.enqueue(chunk.value);
+      } catch (error) {
+        controller.error(error);
+        finish();
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // The upstream is gone either way; the lease is released below.
+      } finally {
+        finish();
+      }
+    },
+  }, { highWaterMark: 0 });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
 export function makeFrontDoor(mode) {
   // A Containers class's process: hosted, the container's port (started on first use with the
   // deployment's settings; it sleeps after CONTAINER_IDLE_TIMEOUT_MS of inactivity
@@ -133,6 +178,18 @@ export function makeFrontDoor(mode) {
     async forwardWhenReady(container, request, path, init) {
       const gate = this.gateFor(container);
       const ticket = gate.enter(request.signal);
+      // The admission lease and the dispatched generation's in-flight lease are released exactly once: at the
+      // body's EOF, read error or cancel for a streamed response, or at once for a bodyless or undispatched one.
+      let dispatched = null;
+      let handedOff = false;
+      let released = false;
+      const releaseLease = () => {
+        if (released) return;
+        released = true;
+        if (dispatched) gate.endForward(dispatched);
+        gate.leave();
+      };
+      const refreshAlarm = () => this.ctx.storage.setAlarm(Date.now() + this.idleTimeoutMs());
       try {
         const admitted = await gate.admit(ticket);
         if (admitted.refusal) return admitted.refusal;
@@ -140,19 +197,28 @@ export function makeFrontDoor(mode) {
         // Final synchronous check, then the dispatch: no await between them.
         const refusal = gate.beginForward(ticket, generation);
         if (refusal) return refusal;
+        dispatched = generation;
+        let response;
         try {
-          return await container.getTcpPort(this.port).fetch(`http://container${path}`, init);
+          response = await container.getTcpPort(this.port).fetch(`http://container${path}`, init);
         } catch (error) {
           // Dispatched: the error is surfaced as before (never replayed); readiness is invalidated only by a
           // port failure the caller did not cause.
           gate.forwardFailed(generation, request.signal?.aborted === true);
           throw error;
-        } finally {
-          gate.endForward(generation);
         }
+        if (response.body === null) return response;
+        handedOff = true;
+        return leaseBody(response, () => {
+          releaseLease();
+          // Advisory: the idle alarm is also refreshed by the busy path, so a lost refresh only delays it.
+          refreshAlarm().catch(() => {});
+        });
       } finally {
-        gate.leave();
-        await this.ctx.storage.setAlarm(Date.now() + this.idleTimeoutMs());
+        if (!handedOff) {
+          releaseLease();
+          await refreshAlarm();
+        }
       }
     }
 
