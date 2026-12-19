@@ -35,6 +35,7 @@ const modules = await Promise.all(["count-dispatch.js", "lib.js"].map(async name
   return { type: "ESModule", path, contents };
 }));
 const standIns = await readFile(join(here, "stand-ins.mjs"));
+const observer = await readFile(join(here, "observe.mjs"));
 
 const hex = () => randomBytes(32).toString("hex");
 const owner = hex();
@@ -44,11 +45,12 @@ const key = randomBytes(32);
 const scope = "refusal/";
 const admissionKey = `${scope}_ops/count-admission-v1/${owner}/${execution}`;
 const target = "http://axon-count-dispatch.invalid/v3/count";
-const observations = [];
+const calleeEvents = [];
+const dispatchTraces = [];
 const common = {
   compatibilityDate: "2026-11-01",
   outboundService: () => {
-    observations.push({ binding: "outbound", result: "blocked" });
+    calleeEvents.push({ binding: "outbound", result: "blocked" });
     return new Response(null, { status: 502 });
   },
 };
@@ -62,37 +64,36 @@ const mf = new Miniflare(convertV4MiniflareOptions({
   workers: [
     {
       ...common, name: "caller", modules: true,
-      script: "export default { fetch(request, env) { return env.COUNT_DISPATCH.fetch(request); } }",
-      serviceBindings: { COUNT_DISPATCH: { name: "dispatch", entrypoint: "CountDispatch" } },
+      script: `export default { fetch(request, env) {
+        if (new URL(request.url).pathname === "/controls") return env.CONTROLS.fetch(request);
+        return env.COUNT_DISPATCH.fetch(request);
+      } }`,
+      serviceBindings: {
+        COUNT_DISPATCH: { name: "dispatch", entrypoint: "CountDispatch" },
+        CONTROLS: { name: "dispatch", entrypoint: "ObservationControls" },
+      },
     },
     {
-      ...common, name: "dispatch", modulesRoot: workerRoot, modules,
+      ...common, name: "dispatch", modulesRoot: workerRoot,
+      modules: [{ type: "ESModule", path: join(workerRoot, "observe.mjs"), contents: observer }, ...modules],
       bindings: {
         COUNT_OWNER_SHA256: owner, COUNT_DISPATCH_HMAC_KEY: key.toString("hex"),
-        OUTPUT_URI_PREFIX: `r2://axon-count-refusal/${scope}`,
+        OUTPUT_URI_PREFIX: `r2://axon-count-refusal/${scope}`, ADMISSION_KEY: admissionKey,
       },
-      serviceBindings: standInBindings,
-    },
-    {
-      ...common, name: "controls", modules: true, serviceBindings: standInBindings,
-      bindings: { ADMISSION_KEY: admissionKey },
-      script: `
-export default { async fetch(_request, env) {
-  const results = await Promise.allSettled([
-    env.CONTROL.get("wrong-scope"),
-    env.CONTROL.put(env.ADMISSION_KEY, "must never persist"),
-    env.COUNT_LEAF.runCount(),
-    env.TABLES.get("must never read"),
-  ]);
-  return Response.json(results.map(result => result.status));
-} } `,
+      serviceBindings: {
+        ...standInBindings,
+        TRACE: async req => {
+          dispatchTraces.push(await req.json());
+          return new Response(null, { status: 204 });
+        },
+      },
     },
     {
       ...common, name: "stand-ins", modules: true, script: standIns.toString(),
       bindings: { ADMISSION_KEY: admissionKey },
       serviceBindings: {
         TRACE: async req => {
-          observations.push(await req.json());
+          calleeEvents.push(await req.json());
           return new Response(null, { status: 204 });
         },
       },
@@ -120,14 +121,17 @@ try {
     ["missing_reservation", caller, headers],
     ["dispatch_default", dispatch, headers],
   ]) {
-    const start = observations.length;
     const response = await worker.fetch(target, { method: "POST", body, headers: auth, redirect: "error" });
-    cases[name] = { status: response.status, body: await response.json(), events: observations.slice(start) };
+    cases[name] = {
+      status: response.status, body: await response.json(),
+      dispatch_traces: dispatchTraces.splice(0), callee_events: calleeEvents.splice(0),
+    };
   }
-  const controls = await mf.getWorker("controls");
-  const start = observations.length;
-  const response = await controls.fetch("http://tripwire.invalid");
-  cases.tripwire_control = { outcomes: await response.json(), events: observations.slice(start) };
+  const response = await caller.fetch("http://tripwire.invalid/controls");
+  cases.tripwire_control = {
+    outcomes: await response.json(),
+    dispatch_traces: dispatchTraces.splice(0), callee_events: calleeEvents.splice(0),
+  };
 } finally {
   await mf.dispose();
 }
@@ -135,5 +139,5 @@ try {
 await writeFile(evidence, JSON.stringify({
   source, tool_pins: tools, platform: pins.platform,
   modules_sha256: Object.fromEntries(modules.map(module => [module.path.split("/").at(-1), sha(module.contents)])),
-  stand_ins_sha256: sha(standIns), owner, execution, scope, cases,
+  stand_ins_sha256: sha(standIns), observer_sha256: sha(observer), owner, execution, scope, cases,
 }, null, 2) + "\n", { flag: "wx", mode: 0o600 });
