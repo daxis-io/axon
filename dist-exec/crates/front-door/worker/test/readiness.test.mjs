@@ -25,7 +25,7 @@ const hooks = registerHooks({
 });
 const { makeFrontDoor } = await import("../src/shared.js");
 const { privateRefusal, prepareContainer, ENDPOINTS } = await import("../src/private-core.js");
-const { PRIVATE_READINESS } = await import("../src/private.js");
+const { PRIVATE_READINESS, privateDoor, privateReadinessDiagnostics } = await import("../src/private.js");
 hooks.deregister();
 const { COORDINATOR_HEADER, LEAF_HEADER } = await import("../src/lib.js");
 
@@ -129,7 +129,10 @@ async function waitFor(predicate, ms = 3000) {
 }
 
 function door(readiness = READY) {
-  return makeFrontDoor({ gate: privateRefusal, local: false, internalNativeOnly: true, endpoints: ENDPOINTS, prepareContainer, readiness });
+  return makeFrontDoor({
+    gate: privateRefusal, local: false, internalNativeOnly: true, endpoints: ENDPOINTS, prepareContainer, readiness,
+    readinessDiagnostics: privateReadinessDiagnostics,
+  });
 }
 
 function processFor(role, c, e = env(), d = door()) {
@@ -342,7 +345,8 @@ for (const role of ROLES) {
 
 // ---- Re-probe failure, in-flight forwards, and retirement fencing.
 
-test("re-probe failure blocks new dispatches at once and destroys only after every in-flight forward on that generation settles", async () => {
+test("re-probe failure blocks new dispatches at once and destroys only after every in-flight forward on that generation settles", async (t) => {
+  const output = captureDiagnostics(t);
   const aForward = deferred();
   let probesFail = false;
   const c = fakeContainer({
@@ -353,7 +357,7 @@ test("re-probe failure blocks new dispatches at once and destroys only after eve
       return new Response(null, { status: 200 });
     },
   });
-  const p = processFor("coordinator", c);
+  const p = processFor("coordinator", c, env(DIAGNOSTICS_ON));
   assert.equal((await p.fetch(call("coordinator", { body: "W" }))).status, 200, "readiness established");
 
   const a = p.fetch(call("coordinator", { body: "A" })); // dispatched, still in flight
@@ -368,6 +372,14 @@ test("re-probe failure blocks new dispatches at once and destroys only after eve
   assert.equal(dRes.status, 503);
   assert.equal(c.destroys, 0, "still no destroy while A is in flight");
   assert.deepEqual(c.forwards.map((f) => f.body), ["W", "A", "B"], "no dispatch for C or D");
+  const events = output.map(([event]) => event);
+  for (const [stage, category, request] of [
+    ["dispatch", "invalidated", 3], ["setup", "reprobe", 4], ["listener", "port_failed", 4],
+    ["admission", "retirement_timeout", 5],
+  ]) {
+    assert.equal(events.filter((e) => e.stage === stage && e.category === category && e.request === request &&
+      e.generation === 1).length, 1, category);
+  }
 
   aForward.resolve(new Response("A-done"));
   const aRes = await a;
@@ -808,4 +820,154 @@ test("a rejecting upstream cancel is observed, not left unhandled, and the lease
   assert.equal(c.alarmWrites, before + 1, "exactly one release");
   await p.alarm();
   assert.equal(c.destroys, 1);
+});
+
+// ---- Private diagnostic output uses only fields created by the readiness gate.
+
+const DIAGNOSTICS_ON = { PRIVATE_READINESS_DIAGNOSTICS: "1" };
+
+function captureDiagnostics(t) {
+  const events = [];
+  t.mock.method(console, "log", (...args) => {
+    events.push(args);
+  });
+  return events;
+}
+
+test("diagnostics are off by default and require the exact private opt-in", async (t) => {
+  const output = captureDiagnostics(t);
+  for (const [vars, status] of [
+    [{}, 200],
+    [{ PRIVATE_READINESS_DIAGNOSTICS: "true" }, 200],
+    [{ ...DIAGNOSTICS_ON, PRIVATE_M3: undefined }, 503],
+  ]) {
+    const c = fakeContainer();
+    const p = processFor("coordinator", c, env(vars), privateDoor);
+    const response = await p.fetch(call("coordinator"));
+    assert.equal(response.status, status);
+    await p.alarm();
+  }
+
+  const standardDoor = makeFrontDoor({ gate: () => null, local: false });
+  const ordinary = processFor("coordinator", fakeContainer(), env(DIAGNOSTICS_ON), standardDoor);
+  assert.equal((await ordinary.fetch(call("coordinator"))).status, 200);
+  assert.deepEqual(output, []);
+});
+
+test("the opted-in private door correlates an intercept refusal without logging any caller or provider data", async (t) => {
+  const output = captureDiagnostics(t);
+  const c = fakeContainer({ intercept: () => { throw new Error("raw-provider-diagnostic-sensitive"); } });
+  const p = processFor("coordinator", c, env(DIAGNOSTICS_ON), privateDoor);
+  const response = await p.fetch(new Request("https://caller-host-sensitive/v1/queries/caller-id-sensitive?query-sensitive", {
+    method: "POST",
+    headers: { [COORDINATOR_HEADER]: SECRET, "x-supplied": "header-sensitive" },
+    body: "body-sensitive",
+  }));
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get("retry-after"), "5");
+  assert.deepEqual(await response.json(), { error: "private_intercept_failed" });
+  assert.equal(c.starts + c.probes + c.forwards.length, 0);
+
+  assert.equal(output.length, 4);
+  const [[first]] = output;
+  const { instance } = first;
+  assert.match(instance, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+  assert.deepEqual(output.map(([event, ...extra]) => {
+    assert.deepEqual(extra, []);
+    const { elapsed_ms, ...fields } = event;
+    assert.ok(Number.isSafeInteger(elapsed_ms) && elapsed_ms >= 0);
+    return fields;
+  }), [
+    ["setup", "begin", null],
+    ["intercepts", "begin", null],
+    ["intercepts", "refused", 503],
+    ["admission", "setup_refused", 503],
+  ].map(([stage, category, status]) => ({
+    event: "private_readiness", role: "coordinator", instance, generation: 1, request: 1, stage, category, status,
+  })));
+  assert.doesNotMatch(JSON.stringify(output), /sensitive|secret|fixture|axon-leaf|axon-native/);
+});
+
+test("native start refusal, listener timeout and final eligibility loss keep the same typed 503", async (t) => {
+  const output = captureDiagnostics(t);
+  const e = env(DIAGNOSTICS_ON);
+  const noStart = fakeContainer({ startThrows: true });
+  const noListener = fakeContainer({ probe: deafHang });
+  const stopped = fakeContainer();
+  let wasRunning = false;
+  let reads = 0;
+  Object.defineProperty(stopped, "running", {
+    get: () => wasRunning && ++reads === 1, // first ready-phase read passes, final check sees the stop
+    set: (value) => { wasRunning = value; },
+  });
+  for (const c of [noStart, noListener, stopped]) {
+    const response = await processFor("native", c, e).fetch(call("native"));
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("retry-after"), "5");
+    assert.deepEqual(await response.json(), { error: "container_not_ready" });
+    assert.equal(c.forwards.length, 0);
+  }
+  const events = output.map(([event]) => event);
+  assert.ok(events.every(({ role }) => role === "native"));
+  const find = (stage, category) => events.find((event) => event.stage === stage && event.category === category);
+  const start = find("start", "refused");
+  const listener = find("listener", "deadline");
+  const eligibility = find("eligibility", "stopped");
+  assert.equal(new Set([start.instance, listener.instance, eligibility.instance]).size, 3);
+  assert.equal(events.filter((event) => event.category === "attempt_timeout").length, 1);
+  assert.ok(noListener.probes > 1);
+  assert.equal(find("retirement", "setup_failed").instance, listener.instance);
+  assert.equal(find("destroy", "complete").instance, listener.instance);
+});
+
+test("alarm and destroy failure events are associated with the retired generation, and retry starts a new one", async (t) => {
+  const output = captureDiagnostics(t);
+  const c = fakeContainer({
+    destroy: (x) => {
+      if (x.destroys === 1) throw new Error("destroy-sensitive");
+      x.running = false;
+    },
+  });
+  const p = processFor("coordinator", c, env(DIAGNOSTICS_ON));
+  assert.equal((await p.fetch(call("coordinator"))).status, 200);
+  await p.alarm();
+  assert.equal((await p.fetch(call("coordinator"))).status, 200);
+
+  const events = output.map(([event]) => event);
+  const [[first]] = output;
+  assert.ok(events.every((event) => event.instance === first.instance));
+  assert.deepEqual(events.filter(({ stage }) => ["alarm", "retirement", "destroy"].includes(stage)).map(
+    ({ generation, request, stage, category }) => [generation, request, stage, category],
+  ), [
+    [1, null, "alarm", "retire"],
+    [1, null, "retirement", "alarm"],
+    [1, null, "destroy", "begin"],
+    [1, null, "destroy", "failed"],
+    [1, 2, "retirement", "retry"],
+    [1, 2, "destroy", "begin"],
+    [1, 2, "destroy", "complete"],
+    [1, 2, "retirement", "complete"],
+  ]);
+  assert.deepEqual(events.filter(({ stage }) => stage === "setup").map(({ generation, request }) => [generation, request]), [[1, 1], [2, 2]]);
+  assert.doesNotMatch(JSON.stringify(output), /destroy-sensitive/);
+});
+
+test("diagnostics are bounded per gate and logging failures leave forwarding and retirement intact", async (t) => {
+  let writes = 0;
+  t.mock.method(console, "log", () => {
+    writes++;
+    throw new Error("log sink unavailable");
+  });
+  const c = fakeContainer({ forward: () => streamedResponse(upstreamBody()) });
+  const p = processFor("coordinator", c, env(DIAGNOSTICS_ON));
+  const response = await p.fetch(call("coordinator"));
+  assert.equal(response.status, 201);
+  for (let i = 0; i < 70; i++) await p.alarm();
+  assert.equal(writes, 64);
+  assert.equal(c.destroys, 0);
+  await response.body.cancel();
+  await p.alarm();
+  assert.equal(c.forwards.length, 1);
+  assert.equal(c.destroys, 1);
+  assert.equal(writes, 64);
 });
