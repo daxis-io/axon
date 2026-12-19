@@ -15,7 +15,8 @@ const network = globalThis.fetch.bind(globalThis);
 const scan = 'deltalake_core::delta_datafusion::table_provider::next::DeltaScan';
 
 async function execute(
-  input: FacadeOpen & FacadeQuery,
+  input: FacadeOpen,
+  query: FacadeQuery,
   initial: BrokeredDeltaReadAccessPlan,
 ): Promise<FacadeResult> {
   const api = await import(/* @vite-ignore */ FACADE_GLUE);
@@ -26,7 +27,12 @@ async function execute(
   const client = createDaxisObjectGrantClient({
     requestId: input.requestId,
     fetch: async (url, options) => {
-      const response = await network(url, { ...options, redirect: 'error', cache: 'no-store' });
+      const response = await network(url, {
+        ...options,
+        ...(input.mode === 'turntable_preview' && { mode: 'same-origin' }),
+        redirect: 'error',
+        cache: 'no-store',
+      });
       const params = new URL(String(url), location.origin).searchParams;
       if (response.ok && params.has('start')) {
         const obj = objects.get(params.get('path')!);
@@ -55,13 +61,11 @@ async function execute(
         original !== initial
       )
         throw err;
-      refresh ??= readGrant(original.fullName, input.version, input.requestId, network).then(
-        (next) => {
-          requireSameTable(next, original);
-          plan = next;
-          return next;
-        },
-      );
+      refresh ??= readGrant(input, network).then((next) => {
+        requireSameTable(next, original);
+        plan = next;
+        return next;
+      });
       return operation(await refresh);
     }
   }
@@ -139,10 +143,10 @@ async function execute(
     root,
     BigInt(input.version),
     manifest,
-    input.sql,
+    query.sql,
     (chunk: Uint8Array) => {
       length += chunk.byteLength;
-      if (length > input.maxBytes) throw new Error('Result exceeded Arrow IPC budget.');
+      if (length > query.maxBytes) throw new Error('Result exceeded Arrow IPC budget.');
       chunks.push(chunk);
     },
   );
@@ -172,13 +176,14 @@ function safePath(path: string) {
 }
 // The worker owns its grant from authorization through its one admitted query.
 self.onmessage = async ({ data: open }: MessageEvent<FacadeOpen>) => {
+  self.onmessage = null;
   try {
-    const initial = await readGrant(open.fullName, open.version, open.requestId, network);
+    const initial = await readGrant(open, network);
     const { fullName, tableRoot, tableId, expiresAtEpochMs } = initial;
     self.onmessage = async ({ data: query }: MessageEvent<FacadeQuery>) => {
       self.onmessage = null;
       try {
-        const result = await execute({ ...open, ...query }, initial);
+        const result = await execute(open, query, initial);
         self.postMessage(result, { transfer: [result.bytes.buffer] });
       } catch {
         self.postMessage({
