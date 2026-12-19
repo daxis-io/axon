@@ -267,7 +267,11 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     /// Everything held outside the decoder: retained file bytes plus aggregation state.
     fn held(&self) -> u64 {
-        self.retained.saturating_add(self.state)
+        self.checked_held().unwrap_or(u64::MAX)
+    }
+
+    fn checked_held(&self) -> Option<u64> {
+        self.retained.checked_add(self.state)
     }
 
     fn note_buffered(&mut self, bytes: u64) {
@@ -286,9 +290,9 @@ impl Ctx<'_> {
     ) -> Result<Vec<Bytes>> {
         self.deadline.check(self.clock)?;
         let max = self.limits.max_buffered_bytes;
-        let held = held
-            .checked_add(self.retained)
-            .and_then(|held| held.checked_add(self.state));
+        let held = self
+            .checked_held()
+            .and_then(|bytes| bytes.checked_add(held));
         let footprint = |incoming, copied| {
             held?
                 .checked_add(incoming)?

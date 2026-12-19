@@ -1918,9 +1918,8 @@ fn inline_dv_with_a_data_file_larger_than_the_budget() {
     // 8 + 12*B + 11*K + 4*n with n = 3, K = 1, B = 1.
     let bound = 8 + 12 + 11 + 4 * 3u64;
     let held = padded.len() as u64;
-    let needed = (held + footer_len)
-        .max(held + bound)
-        .max(actual + max_chunk);
+    let needed = actual + max_chunk;
+    assert!(needed > (held + footer_len).max(held + bound));
     assert!(
         (n as u64) > needed,
         "the data file is larger than the budget"
@@ -1966,8 +1965,16 @@ fn inline_dv_with_a_data_file_larger_than_the_budget() {
     assert_eq!(result.metrics.row_groups_read, 4);
 
     t.limits.max_buffered_bytes = needed - 1;
-    let e = err(&run(&t, &memory_reader(&dir))).clone();
+    let reader = memory_reader(&dir);
+    let result = run(&t, &reader);
+    let e = err(&result);
     assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{}", e.message);
+    assert!(e.message.contains("exact range bytes"), "{}", e.message);
+    let reads = reader.requests();
+    assert!(!reads.is_empty());
+    assert!(reads
+        .iter()
+        .all(|(_, r)| r.end == n as u64 || r.end - r.start < max_chunk));
 }
 
 // ---- R9: a footer larger than the speculative suffix -----------------------------------------
