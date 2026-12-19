@@ -282,6 +282,8 @@ jobs:
   browser-external-memory-artifact:
     name: Browser external-memory artifact
     runs-on: ubuntu-24.04
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
 
     steps:
       - name: Check out repository
@@ -360,10 +362,6 @@ jobs:
         working-directory: apps/axon-web
         run: npm run test:sdk
 
-      - name: Run page-index v2 fixture source gate
-        working-directory: apps/axon-web
-        run: npm run test:page-index-v2-fixture
-
       - name: Install browsers for the production bundle and external-memory qualification
         id: browser_install
         if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
@@ -415,7 +413,6 @@ jobs:
           AXON_WEBKIT_PERSISTENT: "1"
           AXON_BROWSER_MEMORY_PROFILE_MIB: "64"
           PLAYWRIGHT_BASE_URL: https://127.0.0.1:5174
-          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           cargo run --locked -p axon-web-wasm --features fixture-generator \
             --bin generate-spill-conformance-fixture -- "$RUNNER_TEMP/spill-fixture"
@@ -433,7 +430,13 @@ jobs:
         working-directory: apps/axon-web
         run: npm run test:browser:external-memory:qualification
 
+      - name: Run page-index v2 fixture source gate
+        if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
+        working-directory: apps/axon-web
+        run: npm run test:page-index-v2-fixture
+
       - name: Upload the verified runtime manifest
+        if: ${{ !cancelled() && steps.browser_build.outcome == 'success' }}
         uses: actions/upload-artifact@v4
         with:
           name: browser-external-memory-runtime-manifest

@@ -197,10 +197,14 @@ for (const reason of ['unavailable', 'quota_exceeded'] as const) {
   test(`reports OPFS ${reason} while non-spilling queries still succeed`, async ({
     browserName,
     page,
-  }) => {
+  }, testInfo) => {
     const quotaLimited = reason === 'quota_exceeded';
     test.skip(browserName !== (quotaLimited ? 'chromium' : 'webkit'), 'OPFS failure control');
     test.setTimeout(120_000);
+    const diagnostics: string[] = [];
+    page.on('console', (message) => {
+      if (message.text().includes('[axon] OPFS')) diagnostics.push(message.text());
+    });
     if (quotaLimited) {
       await page.context().route('**/src/sandbox-query-child-worker.ts*', async (route) => {
         const response = await route.fetch();
@@ -286,7 +290,11 @@ for (const reason of ['unavailable', 'quota_exceeded'] as const) {
       { fixture: manifest, spillSql: SPILL_FORCING_SQL, segments: SPILL_FORCING_UNION_SEGMENTS },
     );
 
-    expect(result.spillError).toMatchObject({
+    await testInfo.attach('opfs-failure-diagnostics', {
+      body: diagnostics.join('\n'),
+      contentType: 'text/plain',
+    });
+    expect(result.spillError, diagnostics.join('\n')).toMatchObject({
       code: 'resource_exhausted',
       resource_details: { resource: 'spill_storage', reason },
     });
@@ -457,6 +465,10 @@ test('spill-forcing aggregate returns every expected row and leaves no active OP
     );
 
     const expandedRowCount = manifest.row_count * SPILL_FORCING_UNION_SEGMENTS;
+    await testInfo.attach('opfs-spill-accounting', {
+      body: JSON.stringify(result.runs.map((run) => run.externalMemory)),
+      contentType: 'application/json',
+    });
     const expectedRows = Array.from({ length: 500 }, (_, groupId) => {
       const rowCount =
         groupId < expandedRowCount % 500

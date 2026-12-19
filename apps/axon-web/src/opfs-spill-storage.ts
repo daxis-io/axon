@@ -874,10 +874,14 @@ export async function probeBrowserExternalMemory(
       }
     }
     const classifiedReason = spillSetupFailureReason(error);
+    // Private WebKit can reject getDirectory() with UnknownError before a handle exists.
+    const rootUnavailable =
+      operation === 'get_root' && error instanceof DOMException && error.name === 'UnknownError';
     return {
       state: 'unsupported',
       reason:
-        operation === 'create_access_handle' && classifiedReason !== 'quota_exceeded'
+        (rootUnavailable || operation === 'create_access_handle') &&
+        classifiedReason !== 'quota_exceeded'
           ? 'unavailable'
           : classifiedReason,
     };

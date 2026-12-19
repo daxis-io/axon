@@ -334,25 +334,28 @@ describe('browser OPFS spill storage', () => {
     expect(scratchFile?.writeLengths).toEqual([4]);
   });
 
-  it('reports a sanitized operation and error name when the real probe is unavailable', async () => {
-    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  it.each(['NotSupportedError', 'UnknownError'])(
+    'reports a sanitized operation and error name when the OPFS root fails with %s',
+    async (errorName) => {
+      const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
-    await expect(
-      probeBrowserExternalMemory({
-        getRoot: async () => {
-          throw new DOMException('private details must not be logged', 'NotSupportedError');
-        },
-        randomId: () => 'sensitive-probe-id',
-      }),
-    ).resolves.toEqual({ state: 'unsupported', reason: 'unavailable' });
+      await expect(
+        probeBrowserExternalMemory({
+          getRoot: async () => {
+            throw new DOMException('private details must not be logged', errorName);
+          },
+          randomId: () => 'sensitive-probe-id',
+        }),
+      ).resolves.toEqual({ state: 'unsupported', reason: 'unavailable' });
 
-    expect(warning).toHaveBeenCalledWith('[axon] OPFS capability probe failed', {
-      operation: 'get_root',
-      error_name: 'NotSupportedError',
-    });
-    expect(JSON.stringify(warning.mock.calls)).not.toContain('private details');
-    expect(JSON.stringify(warning.mock.calls)).not.toContain('sensitive-probe-id');
-  });
+      expect(warning).toHaveBeenCalledWith('[axon] OPFS capability probe failed', {
+        operation: 'get_root',
+        error_name: errorName,
+      });
+      expect(JSON.stringify(warning.mock.calls)).not.toContain('private details');
+      expect(JSON.stringify(warning.mock.calls)).not.toContain('sensitive-probe-id');
+    },
+  );
 
   it('classifies WebKit synchronous-access-handle unavailability as unavailable storage', async () => {
     const root = new FakeDirectory((name) => {
