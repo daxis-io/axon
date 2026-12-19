@@ -573,7 +573,7 @@ fn deletion_vector_locations_must_stay_in_the_root() {
 #[test]
 fn coalesced_reads_count_gap_bytes_and_copies() {
     let dir = scratch_dir("coalesce");
-    let n = 100;
+    let n = 256;
     let pad = |c: char| (0..n).map(|i| format!("{c}{i:0>48}")).collect::<Vec<_>>();
     let batch = RecordBatch::try_new(
         Arc::new(Schema::new(vec![
@@ -608,32 +608,64 @@ fn coalesced_reads_count_gap_bytes_and_copies() {
     );
     assert_eq!(task.files[0].row_groups.len(), 3);
 
-    // Footer: the id and v chunks of each row group are separated by the pad chunks (< 32 KiB).
+    // The id and v chunks of each row group are separated by the pad chunks (< 32 KiB).
     let reader = SerializedFileReader::new(fs::File::open(dir.join(PARQUET)).unwrap()).unwrap();
-    let mut need = 0;
+    let mut coalesced_ranges = Vec::new();
+    let mut exact_ranges = Vec::new();
+    let mut coalesced_peak = 0;
+    let mut exact_peak = 0;
+    let mut min_exact = u64::MAX;
     for rg in reader.metadata().row_groups() {
         let (id_start, id_len) = rg.column(0).byte_range();
         let (v_start, v_len) = rg.column(3).byte_range();
-        let merged = v_start + v_len - id_start;
-        assert!(merged - id_len - v_len < 32 * 1024);
+        let merged = id_start..v_start + v_len;
+        let merged_len = merged.end - merged.start;
+        let exact_len = id_len + v_len;
+        assert!(merged_len - exact_len < 32 * 1024);
         // One coalesced GET (gaps included) plus the copied-out id and v chunks.
-        need = need.max(merged + id_len + v_len);
+        coalesced_peak = coalesced_peak.max(merged_len + exact_len);
+        exact_peak = exact_peak.max(exact_len);
+        min_exact = min_exact.min(exact_len);
+        coalesced_ranges.push(merged);
+        exact_ranges.extend([id_start..id_start + id_len, v_start..v_start + v_len]);
     }
 
-    let mem = memory_reader(&dir);
+    let data_ranges = |mem: &MemoryRangeReader| {
+        mem.requests()
+            .into_iter()
+            .map(|(_, r)| r)
+            .filter(|r| r.end != task.files[0].size)
+            .collect::<Vec<_>>()
+    };
     let mut t = task.clone();
-    t.limits.max_buffered_bytes = need;
-    let result = run(&t, &mem);
-    assert_eq!(total_rows(&ipc_batches(ok(&result))), 3 * n);
-    assert_eq!(result.metrics.peak_buffered_bytes, need);
-    // Counting only the visible slices would have accepted one byte less.
-    t.limits.max_buffered_bytes = need - 1;
+    let ample = memory_reader(&dir);
+    t.limits.max_buffered_bytes = coalesced_peak;
+    let result = run(&t, &ample);
+    let expected = ipc_batches(ok(&result));
+    assert_eq!(total_rows(&expected), 3 * n);
+    assert_eq!(data_ranges(&ample), coalesced_ranges);
+    assert_eq!(result.metrics.peak_buffered_bytes, coalesced_peak);
+
     let tight = memory_reader(&dir);
-    let e = err(&run(&t, &tight)).clone();
+    t.limits.max_buffered_bytes = exact_peak;
+    let result = run(&t, &tight);
+    assert_eq!(ipc_batches(ok(&result)), expected);
+    assert_eq!(data_ranges(&tight), exact_ranges);
+    assert!(result.metrics.peak_buffered_bytes <= exact_peak);
+    let fetched: u64 = tight.requests().iter().map(|(_, r)| r.end - r.start).sum();
+    assert_eq!(result.metrics.bytes_fetched, fetched);
+
+    let below = memory_reader(&dir);
+    t.limits.max_buffered_bytes = min_exact - 1;
+    assert!(exact_ranges
+        .iter()
+        .all(|r| r.end - r.start <= t.limits.max_buffered_bytes));
+    let result = run(&t, &below);
+    let e = err(&result);
     assert_eq!(e.kind, LeafErrorKindV1::LimitExceeded, "{}", e.message);
-    assert!(e.message.contains("copied out"), "{}", e.message);
-    // Refused before reading: no data GET was issued for the refused step.
-    assert!(tight.requests().iter().all(|(_, r)| r.end - r.start < need));
+    assert!(e.message.contains("exact range bytes"), "{}", e.message);
+    assert!(!below.requests().is_empty());
+    assert!(data_ranges(&below).is_empty());
 }
 
 // ---- B4: Arrow IPC output is bounded while it is written ----------------------------------
