@@ -39,22 +39,27 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
   and one tier prefix for both Workers.
 - Real-port readiness (private door only; `src/private.js` `PRIVATE_READINESS`, gate in `src/readiness.js`):
   `ctx.container.start()` returns before the process listens, and `running` is true from the start. A container
-  is forwarded to only through a live generation: intercepts registered, then the one start, then `GET /healthz`
-  on its own port (coordinator `8090`, native `8080`) answers 2xx. Every pre-forward step (intercepts, start,
-  inactivity, probes) shares one generation deadline of `overallMs` = 50 s, derived from the 60 s W1 operator
-  budget minus 5 s headroom per hop (operator -> bridge, bridge -> door). A caller waits no longer than its
-  arrival + the same 50 s. Each health attempt is bounded (2 s) and aborted when its generation retires.
-- A failure or timeout after an actual start retires the container through one path. Retirement makes the
-  generation ineligible before any destroy; callers adopt nothing until the stop settles (destroy resolved and
-  `running` cleared). A destroy that fails leaves the container retiring and the next caller retires it again;
-  a destroy that never settles keeps every caller at the typed 503 (nothing starts). A late 200 for a
-  retiring or timed-out attempt is never accepted.
-- Caller cancellation ends only that caller (499, before any application POST); it never poisons readiness,
-  never destroys a container with admitted work, and never stops the shared setup. A port error after readiness
-  re-probes the same generation (no second start); the application request is never replayed.
-- The idle alarm defers while any caller is admitted or a setup runs. Overlapping cold callers and callers
-  after a restart share one start. The public/default entry has no readiness and is unchanged. Worker
-  `/healthz` never starts or probes a container.
+  is dispatched to only through a live generation: intercepts registered, then the one start, then `GET /healthz`
+  on its own port (coordinator `8090`, native `8080`) answers 2xx. Provisional budget: 10 s per role. Each caller
+  has one absolute cutoff (arrival + 10 s) covering setup, health, any teardown wait and the final synchronous
+  check before dispatch. Each health attempt is bounded (2 s) and aborted when its generation retires; a late
+  answer from an aborted attempt is never accepted. The two roles are called in series on one request
+  (2 x 10 s within the 60 s W1 operator budget); no cross-role deadline is used.
+- Provider setup mutations (intercepts, start, inactivity) run through one serial queue. A pending mutation fences
+  the next generation: nothing registers or starts behind it, and an abandoned generation's queued work is skipped.
+  Destroy is not queued behind setup, so a hung setup call cannot keep a started container running.
+- Retirement is fenced: the generation is ineligible from the moment retirement begins. It waits for every
+  dispatched forward on that generation to settle, then destroys, then waits for `running` to clear. A failed
+  destroy leaves the container retiring and the next caller retries it; a destroy that never settles keeps every
+  caller at the typed 503. A re-probe failure after a port error retires the generation the same way.
+- Cancellation: a caller's abort is honoured only before dispatch (499, nothing sent). After dispatch the
+  application request is never aborted, replayed or reconciled here, its response or error is surfaced as before,
+  and the caller's abort does not invalidate readiness or retire the container. The shared probe is never aborted
+  by one caller's cancellation.
+- The idle alarm defers while any caller is admitted or a setup runs. Overlapping cold callers and callers after a
+  restart share one start. The public/default entry has no readiness and is unchanged. Worker `/healthz` never
+  starts or probes a container.
+
 - Operator: `tools/private-bridge` (`wrangler dev` with `[dev] ip = "127.0.0.1"` and a `remote = true`
   service binding to the private door). It accepts loopback hosts only and forwards only the door's exact
   client pairs: `GET /healthz`, `GET /v1/metrics`, `POST /v1/estimates`, `POST /v1/queries`,

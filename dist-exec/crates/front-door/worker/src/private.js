@@ -1,15 +1,14 @@
 import { ENDPOINTS, prepareContainer, privateRefusal } from "./private-core.js";
 import { makeFrontDoor } from "./shared.js";
 
-// Real-port readiness for both private containers (coordinator and native), see readiness.js. One overall
-// deadline per setup and per caller, derived so the operator's end-to-end budget still holds: the W1 operator
-// CLI budget (60 s) minus one headroom per hop (operator -> bridge, bridge -> door). Health is GET /healthz on
-// the container port (both the coordinator and the native executor serve it, unauthenticated, as "ok").
-export const OPERATOR_BUDGET_MS = 60000;
-export const HOP_HEADROOM_MS = 5000;
+// Real-port readiness for each private container (coordinator and native), see readiness.js. Health is
+// GET /healthz on the container port; both roles serve it unauthenticated as "ok".
+// Provisional budget: 10 s per role, applied to each caller's absolute cutoff. The two roles are called
+// serially on one request (coordinator, then native): 2 x 10 s fits the 60 s W1 operator budget with the two
+// hops' headroom. No cross-role deadline is in use.
 export const PRIVATE_READINESS = {
   path: "/healthz",
-  overallMs: OPERATOR_BUDGET_MS - 2 * HOP_HEADROOM_MS, // 50 s: every pre-forward step of one setup, and one caller's wait
+  overallMs: 10000, // one absolute per-caller cutoff: setup, health, teardown wait and the final check
   attemptMs: 2000, // one health attempt, aborted at this bound
   intervalMs: 250, // spacing between attempts
   stopPollMs: 100, // while waiting for `running` to clear after destroy

@@ -26,7 +26,7 @@
 // then the gate before any R2 read or Durable Object call; a container starts only past both,
 // and the Execution alarm's backstop cancel passes the gate too.
 
-import { cancelled, createReadinessGate, notReady } from "./readiness.js";
+import { createReadinessGate } from "./readiness.js";
 import {
   COORDINATOR_HEADER,
   LEAF_HEADER,
@@ -131,22 +131,24 @@ export function makeFrontDoor(mode) {
     }
 
     async forwardWhenReady(container, request, path, init) {
-      const signal = request.signal;
       const gate = this.gateFor(container);
-      gate.enter();
+      const ticket = gate.enter(request.signal);
       try {
-        const admitted = await gate.admit(signal);
+        const admitted = await gate.admit(ticket);
         if (admitted.refusal) return admitted.refusal;
-        // Synchronous from here to the fetch: the generation must still be eligible and the caller still live.
-        if (signal?.aborted) return cancelled();
-        if (!gate.eligible(admitted.generation)) return notReady();
+        const generation = admitted.generation;
+        // Final synchronous check, then the dispatch: no await between them.
+        const refusal = gate.beginForward(ticket, generation);
+        if (refusal) return refusal;
         try {
           return await container.getTcpPort(this.port).fetch(`http://container${path}`, init);
         } catch (error) {
-          // A caller's own cancellation is not a port failure: readiness is left alone.
-          if (signal?.aborted) return cancelled();
-          gate.portFailed(admitted.generation);
+          // Dispatched: the error is surfaced as before (never replayed); readiness is invalidated only by a
+          // port failure the caller did not cause.
+          gate.forwardFailed(generation, request.signal?.aborted === true);
           throw error;
+        } finally {
+          gate.endForward(generation);
         }
       } finally {
         gate.leave();

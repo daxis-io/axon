@@ -1,14 +1,16 @@
 // Real-port readiness (opt-in, private door). Mocks only: nothing here touches a provider.
 //
-// Proven here, for both the coordinator and the native executor where it applies:
-//  - a container is forwarded to only through an eligible generation (one start, intercepts first, a probe
-//    of the container's own port answered 2xx), and the original request is forwarded at most once;
-//  - every pre-forward step (intercepts, start, inactivity, probes) is bounded by one overall deadline, and a
-//    caller waits no longer than its own arrival + that deadline;
-//  - a failure or timeout after an actual start retires the container; a retiring generation is never
-//    adopted, and a late health answer for it is never accepted, even while `running` is still true;
-//  - a caller's cancellation ends only that caller: no readiness poisoning, no destroy, no second start;
-//  - overlapping cold starts and restarts share one start; an idle alarm never destroys live admitted work.
+// Proven here, for the coordinator and the native executor where it applies:
+//  - admission: a generation is dispatched to only after its own port answers GET /healthz, and the original
+//    request is dispatched at most once, never replayed;
+//  - one absolute per-caller cutoff covers setup, health, teardown waits and the final synchronous check;
+//  - provider setup mutations are serial: a pending registration or inactivity call fences the next generation,
+//    an abandoned generation's queued work is skipped, and no start happens behind a pending mutation;
+//  - retirement is fenced before destroy, waits for every dispatched forward on the generation, and a late
+//    health answer from a retired attempt is never accepted;
+//  - cancellation is honoured only before dispatch (499). After dispatch the caller's abort neither cancels the
+//    application request nor invalidates readiness or retires the container;
+//  - overlapping and restarted callers share one start; the idle alarm defers while any caller is admitted.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
@@ -23,7 +25,7 @@ const hooks = registerHooks({
 });
 const { makeFrontDoor } = await import("../src/shared.js");
 const { privateRefusal, prepareContainer, ENDPOINTS } = await import("../src/private-core.js");
-const { PRIVATE_READINESS, OPERATOR_BUDGET_MS, HOP_HEADROOM_MS } = await import("../src/private.js");
+const { PRIVATE_READINESS } = await import("../src/private.js");
 hooks.deregister();
 const { COORDINATOR_HEADER, LEAF_HEADER } = await import("../src/lib.js");
 
@@ -53,17 +55,17 @@ function env(overrides = {}) {
   };
 }
 
-// ---- A container mock: its own TCP port, a probe that can hang, lie late or reject, and deferred teardown.
-// `c.starts` / `c.destroys` count real operations; `c.forwards` records each original request with the number
-// of starts that had happened when it was forwarded, so the tests can tell which generation served it.
+// ---- A container mock: a TCP port that can hang, lie late or reject, provider mutations that can be held
+// open, and deferred teardown. `c.forwards` records each dispatched application request with the number of
+// starts that had happened at dispatch; `c.attemptSignals` records every health attempt's AbortSignal.
 function fakeContainer(options = {}) {
   const c = {
     running: false, starts: 0, intercepts: 0, destroys: 0, probes: 0,
-    forwards: [], log: [], storage: { setAlarm: async () => {} },
+    forwards: [], attemptSignals: [], log: [], storage: { setAlarm: async () => {} },
   };
   c.interceptOutboundHttp = async (host) => {
     c.intercepts++;
-    c.log.push(["intercept", host]);
+    c.log.push(["intercept", c.intercepts]);
     if (options.intercept) return options.intercept(host, c.intercepts);
   };
   c.start = () => {
@@ -71,7 +73,7 @@ function fakeContainer(options = {}) {
     if (options.startThrows) throw new Error("provider refused start");
     c.starts++;
     c.running = true;
-    c.log.push(["start"]);
+    c.log.push(["start", c.starts]);
   };
   c.setInactivityTimeout = async () => {
     c.log.push(["inactivity"]);
@@ -79,7 +81,7 @@ function fakeContainer(options = {}) {
   };
   c.destroy = async () => {
     c.destroys++;
-    c.log.push(["destroy"]);
+    c.log.push(["destroy", c.destroys]);
     if (options.destroy) return options.destroy(c);
     c.running = false;
   };
@@ -88,13 +90,16 @@ function fakeContainer(options = {}) {
       const u = new URL(url);
       if (init.method === "GET" && u.pathname === "/healthz") {
         c.probes++;
-        c.log.push(["probe", port]);
+        c.attemptSignals.push(init.signal);
+        c.log.push(["probe", c.probes]);
         return (options.probe ?? ok)(c.probes, init.signal, port, c);
       }
       const body = init.body ? new TextDecoder().decode(init.body) : "";
-      c.log.push(["forward", port]);
-      c.forwards.push({ port, path: u.pathname, body, startsAtForward: c.starts });
-      return (options.forward ?? (async () => new Response("forwarded")))(body, port);
+      const record = { port, body, startsAtForward: c.starts, settled: false };
+      c.forwards.push(record);
+      c.log.push(["forward", body]);
+      const answer = options.forward ? options.forward(body, port, c) : new Response("forwarded");
+      return Promise.resolve(answer).finally(() => { record.settled = true; });
     },
   });
   return c;
@@ -103,12 +108,25 @@ function fakeContainer(options = {}) {
 const ok = async () => new Response("ok");
 const refusedProbe = async () => { throw new Error("The container is not listening in the TCP address 10.0.0.1:8090"); };
 const notListening = (n) => (attempt) => (attempt <= n ? refusedProbe() : ok());
-// Never answers, and honours the abort: only the attempt bound ends it.
+// Never answers, and ignores the abort: only the attempt bound ends it.
 const deafHang = () => new Promise(() => {});
-// Honours the abort: it rejects as soon as the attempt is aborted.
-const honourHang = (_attempt, signal) => new Promise((_resolve, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
 // Ignores the abort and answers 200 late: the late answer must never be accepted.
 const lateOk = (ms) => () => new Promise((resolve) => setTimeout(() => resolve(new Response("ok")), ms));
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+async function waitFor(predicate, ms = 3000) {
+  const until = Date.now() + ms;
+  while (!predicate()) {
+    if (Date.now() > until) throw new Error("condition not reached in time");
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}
 
 function door(readiness = READY) {
   return makeFrontDoor({ gate: privateRefusal, local: false, internalNativeOnly: true, endpoints: ENDPOINTS, prepareContainer, readiness });
@@ -127,10 +145,10 @@ function call(role, { body = '{"t":1}', signal } = {}) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// ---- Admission and timeout proofs, both roles.
+// ---- Admission and timeout: both roles.
 
 for (const role of ROLES) {
-  test(`${role}: a readiness that never answers is a typed 503 within the overall deadline, nothing is forwarded, the container is retired`, async () => {
+  test(`${role}: a readiness that never answers is a typed 503 by the cutoff; every attempt is aborted; nothing dispatched; the container is retired`, async () => {
     const c = fakeContainer({ probe: deafHang });
     const t0 = Date.now();
     const response = await processFor(role, c).fetch(call(role));
@@ -138,39 +156,45 @@ for (const role of ROLES) {
     assert.equal(response.status, 503);
     assert.equal(response.headers.get("retry-after"), "5");
     assert.deepEqual(await response.json(), { error: "container_not_ready" });
-    assert.equal(c.forwards.length, 0, "the original request never reaches the port");
-    assert.ok(c.probes >= 3, `bounded retries inside the budget (${c.probes} probes)`);
-    assert.ok(elapsed >= READY.overallMs - 30 && elapsed < READY.overallMs + 250, `answered within the overall deadline (${elapsed}ms)`);
-    assert.equal(c.destroys, 1, "a started container that never became ready is retired");
-    assert.equal(c.running, false);
+    assert.ok(elapsed >= READY.overallMs - 30 && elapsed < READY.overallMs + 250, `answered by the cutoff (${elapsed}ms)`);
+    assert.equal(c.forwards.length, 0, "the original request is never dispatched");
+    assert.ok(c.probes >= 3, `bounded attempts (${c.probes})`);
+    await waitFor(() => c.destroys === 1 && c.running === false);
+    assert.ok(c.attemptSignals.every((signal) => signal.aborted), "every attempt's signal was aborted");
   });
 
-  test(`${role}: overlapping cold callers share one start and one readiness; every forward waits for it`, async () => {
+  test(`${role}: a late 200 from an aborted attempt never makes the generation ready`, async () => {
+    const c = fakeContainer({ probe: lateOk(60) }); // each attempt answers 200 only after its 30 ms bound
+    const response = await processFor(role, c).fetch(call(role));
+    assert.equal(response.status, 503);
+    await sleep(100);
+    assert.equal(c.forwards.length, 0, "no late answer ever dispatches");
+  });
+
+  test(`${role}: overlapping cold callers share one start and one readiness; every dispatch waits for it`, async () => {
     const c = fakeContainer({ probe: notListening(3) });
     const p = processFor(role, c);
     const responses = await Promise.all([1, 2, 3, 4].map((i) => p.fetch(call(role, { body: `r${i}` }))));
     assert.deepEqual(responses.map((r) => r.status), [200, 200, 200, 200]);
-    assert.equal(c.starts, 1, "one start for overlapping cold callers");
+    assert.equal(c.starts, 1);
     assert.deepEqual(c.forwards.map((f) => f.body).sort(), ["r1", "r2", "r3", "r4"]);
     assert.ok(c.forwards.every((f) => f.startsAtForward === 1));
   });
 
-  test(`${role}: restart after an idle stop: concurrent callers share one new start, and the readiness is probed again`, async () => {
+  test(`${role}: restart after an idle stop: concurrent callers share one new start and the readiness is probed again`, async () => {
     const c = fakeContainer();
-    const d = door();
-    const p = processFor(role, c, env(), d);
+    const p = processFor(role, c);
     assert.equal((await p.fetch(call(role, { body: "a" }))).status, 200);
     await p.alarm();
-    assert.equal(c.running, false, "the idle alarm stops the container");
+    assert.equal(c.running, false, "the idle alarm stopped the container");
     const responses = await Promise.all(["b", "c", "e"].map((body) => p.fetch(call(role, { body }))));
     assert.deepEqual(responses.map((r) => r.status), [200, 200, 200]);
     assert.equal(c.starts, 2, "one new start for all three restarted callers");
-    assert.equal(c.destroys, 1);
     assert.deepEqual(c.forwards.map((f) => f.startsAtForward), [1, 2, 2, 2]);
-    if (role === "coordinator") assert.equal(c.intercepts, 4, "both intercepts registered before each start");
+    assert.equal(c.probes, 2, "the new generation was probed before its first dispatch");
   });
 
-  test(`${role}: a caller cancelled before admission is refused with no start, no probe and no forward`, async () => {
+  test(`${role}: a caller cancelled before admission gets 499 and nothing is started, probed or dispatched`, async () => {
     const c = fakeContainer();
     const controller = new AbortController();
     controller.abort();
@@ -179,95 +203,92 @@ for (const role of ROLES) {
     assert.equal(c.starts + c.probes + c.intercepts + c.forwards.length, 0);
   });
 
-  test(`${role}: a caller cancelled while waiting stops only itself: the shared setup, readiness and other callers are unaffected`, async () => {
+  test(`${role}: a caller cancelled while waiting for readiness gets 499 before dispatch; the shared probe is not aborted; others and later callers are unaffected`, async () => {
     const c = fakeContainer({ probe: lateOk(100) });
     const p = processFor(role, c, env(), door(SLOW));
     const controller = new AbortController();
     const cancelled = p.fetch(call(role, { body: "A", signal: controller.signal }));
     await sleep(30);
     controller.abort();
-    const cancelledResponse = await cancelled;
-    assert.equal(cancelledResponse.status, 499);
-    const other = await p.fetch(call(role, { body: "B" }));
-    assert.equal(other.status, 200);
-    assert.deepEqual(c.forwards.map((f) => f.body), ["B"], "the cancelled request is never forwarded");
-    assert.equal(c.destroys, 0, "a caller's cancellation never destroys the container");
+    assert.equal((await cancelled).status, 499);
+    assert.equal((await p.fetch(call(role, { body: "B" }))).status, 200);
+    assert.equal(c.attemptSignals[0].aborted, false, "the caller's cancellation never aborted the shared probe");
     const probesBefore = c.probes;
     assert.equal((await p.fetch(call(role, { body: "C" }))).status, 200);
-    assert.equal(c.probes, probesBefore, "readiness is not poisoned: a later caller forwards without a new probe");
+    assert.equal(c.probes, probesBefore, "readiness was not poisoned: no re-probe for the later caller");
+    assert.deepEqual(c.forwards.map((f) => f.body), ["B", "C"], "the cancelled caller was never dispatched");
+    assert.equal(c.destroys, 0);
     assert.equal(c.starts, 1);
   });
 
-  test(`${role}: an idle alarm never destroys a container with live admitted work`, async () => {
+  test(`${role}: an idle alarm defers while a caller is admitted; the admitted caller completes without a destroy`, async () => {
     const c = fakeContainer({ probe: lateOk(100) });
     const p = processFor(role, c, env(), door(SLOW));
-    const admitted = p.fetch(call(role, { body: "A" }));
+    const admittedCall = p.fetch(call(role, { body: "A" }));
     await sleep(40);
     await p.alarm();
-    assert.equal(c.destroys, 0, "the alarm defers while a caller is admitted");
-    assert.equal((await admitted).status, 200);
+    assert.equal(c.destroys, 0, "the alarm deferred while a caller was admitted");
+    assert.equal((await admittedCall).status, 200);
     assert.deepEqual(c.forwards.map((f) => f.body), ["A"]);
   });
 
-  test(`${role}: an idle alarm that races a new caller: the caller waits for the stop, then one new start serves every caller`, async () => {
+  test(`${role}: an idle alarm racing a new caller: the stop is deferred (running still true), then one new start serves every caller`, async () => {
     const c = fakeContainer({ destroy: (x) => setTimeout(() => { x.running = false; }, 80) });
     const p = processFor(role, c);
     assert.equal((await p.fetch(call(role, { body: "A" }))).status, 200);
-    const alarm = p.alarm(); // the stop is in flight: `running` is still true
+    const alarm = p.alarm();
     const late = await Promise.all(["B", "C", "E"].map((body) => p.fetch(call(role, { body }))));
     await alarm;
     assert.deepEqual(late.map((r) => r.status), [200, 200, 200]);
     assert.equal(c.starts, 2, "one start for the callers that raced the stop");
     assert.equal(c.destroys, 1);
-    assert.deepEqual(c.forwards.map((f) => f.startsAtForward), [1, 2, 2, 2], "nothing was forwarded through the retiring generation");
+    assert.deepEqual(c.forwards.map((f) => f.startsAtForward), [1, 2, 2, 2], "nothing dispatched through the old generation");
   });
 
-  test(`${role}: a failed setup after a start is retired; overlapping callers all get the same typed refusal`, async () => {
+  test(`${role}: a failed setup after a start is retired; overlapping callers get the same typed refusal and nothing dispatches`, async () => {
     const c = fakeContainer({ probe: deafHang });
     const p = processFor(role, c);
     const responses = await Promise.all([1, 2, 3].map(() => p.fetch(call(role))));
     assert.deepEqual(await Promise.all(responses.map((r) => r.json())), [{ error: "container_not_ready" }, { error: "container_not_ready" }, { error: "container_not_ready" }]);
     assert.equal(c.starts, 1);
-    assert.equal(c.destroys, 1);
+    await waitFor(() => c.destroys === 1);
     assert.equal(c.forwards.length, 0);
-  });
-
-  test(`${role}: a port error after readiness re-probes the same generation (no second start) and the request is never replayed`, async () => {
-    const c = fakeContainer({ forward: async (body) => { if (body === "A") throw new Error("connection reset"); return new Response("ok"); } });
-    const p = processFor(role, c);
-    await assert.rejects(p.fetch(call(role, { body: "A" })));
-    assert.equal((await p.fetch(call(role, { body: "B" }))).status, 200);
-    assert.equal(c.starts, 1, "a broken port never starts a second container");
-    assert.equal(c.probes, 2, "the generation is probed again before the next forward");
-    assert.deepEqual(c.forwards.map((f) => [f.body, f.startsAtForward]), [["A", 1], ["B", 1]], "A was sent once and never replayed");
   });
 }
 
-// ---- Pre-forward setup: intercepts, start and inactivity, each bounded, each failure handled once.
+// ---- Provider setup mutations: serial, fenced, and skipped once abandoned. Coordinator intercepts; both roles'
+// inactivity.
 
-test("coordinator: intercepts that hang never start a container; a late completion changes nothing and the next caller starts fresh", async () => {
+test("coordinator: a registration that hangs fences the next generation; the abandoned generation's queued work never registers", async () => {
   let release;
   const c = fakeContainer({
     intercept: (_host, n) => (n === 1 ? new Promise((resolve) => { release = resolve; }) : undefined),
   });
   const p = processFor("coordinator", c);
-  const t0 = Date.now();
   const first = await p.fetch(call("coordinator", { body: "A" }));
-  const elapsed = Date.now() - t0;
-  assert.equal(first.status, 503);
   assert.deepEqual(await first.json(), { error: "container_not_ready" });
-  assert.ok(elapsed < READY.overallMs + 250, `the hung intercept is bounded by the overall deadline (${elapsed}ms)`);
-  assert.equal(c.starts, 0, "no start while an intercept has not completed");
-  release();
-  await sleep(10);
-  assert.equal(c.starts, 0, "the late intercept completion starts nothing");
-  assert.equal(c.forwards.length, 0);
-  assert.equal((await p.fetch(call("coordinator", { body: "B" }))).status, 200);
+  assert.equal(c.starts, 0, "no start while a registration is pending");
+
+  // The next caller arrives while the old registration is still pending: it is fenced and refused at its cutoff.
+  const second = await p.fetch(call("coordinator", { body: "B" }));
+  assert.equal(second.status, 503);
+  assert.equal(c.intercepts, 1, "no registration for the new generation while the old one is pending");
+
+  release(); // the old registration completes (its second intercept runs); the abandoned generation starts nothing
+  await waitFor(() => c.intercepts === 2);
+  await sleep(20);
+  assert.equal(c.starts, 0, "the late old registration did not start anything");
+  assert.equal(c.intercepts, 2, "the abandoned generation's queued registration was skipped");
+
+  const third = await p.fetch(call("coordinator", { body: "C" }));
+  assert.equal(third.status, 200);
   assert.equal(c.starts, 1);
-  assert.deepEqual(c.forwards.map((f) => f.body), ["B"]);
+  assert.deepEqual(c.forwards.map((f) => f.body), ["C"]);
+  const startAt = c.log.findIndex((x) => x[0] === "start");
+  assert.equal(c.log.slice(0, startAt).filter((x) => x[0] === "intercept").length, 4, "both generations' registrations precede the one start");
 });
 
-test("coordinator: an intercept that rejects or is refused never starts a container and returns the typed refusal", async () => {
+test("coordinator: intercepts that reject never start a container and return the typed refusal", async () => {
   const rejected = fakeContainer({ intercept: () => { throw new Error("secret provider detail"); } });
   const response = await processFor("coordinator", rejected).fetch(call("coordinator"));
   assert.equal(response.status, 503);
@@ -288,51 +309,120 @@ test("a start the provider refuses leaves nothing running and never probes", asy
   assert.equal(response.status, 503);
   assert.deepEqual(await response.json(), { error: "container_not_ready" });
   assert.equal(c.probes, 0);
-  assert.equal(c.destroys, 0, "nothing was started, so nothing is retired");
+  assert.equal(c.destroys, 0, "nothing started, so nothing is retired");
 });
 
 for (const role of ROLES) {
-  test(`${role}: an inactivity setting that hangs after an actual start retires the container and forwards nothing`, async () => {
-    const c = fakeContainer({ inactivity: () => new Promise(() => {}) });
-    const response = await processFor(role, c).fetch(call(role));
-    assert.equal(response.status, 503);
-    assert.deepEqual(await response.json(), { error: "container_not_ready" });
+  test(`${role}: an inactivity call that hangs after a start retires the container; the next caller stays fenced until that call settles`, async () => {
+    let release;
+    const c = fakeContainer({ inactivity: () => (c.starts === 1 ? new Promise((resolve) => { release = resolve; }) : undefined) });
+    const p = processFor(role, c);
+    assert.equal((await p.fetch(call(role, { body: "A" }))).status, 503);
     assert.equal(c.starts, 1);
-    assert.equal(c.probes, 0, "no probe, no forward after the timeout");
-    assert.equal(c.destroys, 1, "the started container is retired through the same handling");
-    assert.equal(c.running, false);
-    assert.equal(c.forwards.length, 0);
+    assert.equal(c.probes, 0, "no probe and no dispatch after the timeout");
+    await waitFor(() => c.destroys === 1 && c.running === false);
+
+    assert.equal((await p.fetch(call(role, { body: "B" }))).status, 503, "fenced behind the pending inactivity call");
+    assert.equal(c.starts, 1, "no start behind a pending mutation");
+
+    release();
+    assert.equal((await p.fetch(call(role, { body: "C" }))).status, 200);
+    assert.equal(c.starts, 2);
+    assert.deepEqual(c.forwards.map((f) => f.body), ["C"]);
   });
 
-  test(`${role}: an inactivity setting that rejects after an actual start retires the container the same way`, async () => {
+  test(`${role}: an inactivity call that rejects after a start retires the container and dispatches nothing`, async () => {
     const c = fakeContainer({ inactivity: async () => { throw new Error("provider detail"); } });
     const response = await processFor(role, c).fetch(call(role));
     assert.equal(response.status, 503);
-    assert.equal(c.destroys, 1);
-    assert.equal(c.running, false);
+    await waitFor(() => c.destroys === 1 && c.running === false);
     assert.equal(c.forwards.length, 0);
   });
 }
 
-// ---- Teardown: deferred, failed and hung; a retiring generation is never adopted and never forwarded.
+// ---- Re-probe failure, in-flight forwards, and retirement fencing.
 
-test("deferred teardown: a late 200 from the retiring generation is never accepted while `running` is still true, and the next caller starts after the stop", async () => {
+test("re-probe failure blocks new dispatches at once and destroys only after every in-flight forward on that generation settles", async () => {
+  const aForward = deferred();
+  let probesFail = false;
   const c = fakeContainer({
-    probe: (_n, signal, port, x) => (x.starts >= 2 ? ok() : lateOk(150)()),
-    destroy: (x) => setTimeout(() => { x.running = false; }, 80),
+    probe: () => (probesFail ? refusedProbe() : ok()),
+    forward: (body) => {
+      if (body === "A") return aForward.promise;
+      if (body === "B") throw new Error("connection reset");
+      return new Response("forwarded");
+    },
   });
   const p = processFor("coordinator", c);
-  const failing = await p.fetch(call("coordinator", { body: "A" }));
-  assert.equal(failing.status, 503, "the first generation never became ready");
-  assert.equal(c.running, true, "destroy resolved but the container still reports running");
-  const next = await p.fetch(call("coordinator", { body: "B" }));
-  assert.equal(next.status, 200);
-  assert.equal(c.starts, 2);
-  assert.equal(c.destroys, 1);
-  assert.deepEqual(c.forwards.map((f) => [f.body, f.startsAtForward]), [["B", 2]], "nothing was forwarded through the retiring generation");
+  assert.equal((await p.fetch(call("coordinator", { body: "W" }))).status, 200, "readiness established");
+
+  const a = p.fetch(call("coordinator", { body: "A" })); // dispatched, still in flight
+  await waitFor(() => c.forwards.some((f) => f.body === "A"));
+  await assert.rejects(p.fetch(call("coordinator", { body: "B" })), /connection reset/); // port error after readiness
+
+  probesFail = true;
+  const cRes = await p.fetch(call("coordinator", { body: "C" })); // re-probe fails
+  assert.equal(cRes.status, 503);
+  assert.equal(c.destroys, 0, "no destroy while A is in flight");
+  const dRes = await p.fetch(call("coordinator", { body: "D" })); // arrives while retiring
+  assert.equal(dRes.status, 503);
+  assert.equal(c.destroys, 0, "still no destroy while A is in flight");
+  assert.deepEqual(c.forwards.map((f) => f.body), ["W", "A", "B"], "no dispatch for C or D");
+
+  aForward.resolve(new Response("A-done"));
+  const aRes = await a;
+  assert.equal(aRes.status, 200, "A keeps the response it was dispatched for");
+  assert.equal(await aRes.text(), "A-done");
+  await waitFor(() => c.destroys === 1 && c.running === false);
 });
 
-test("a destroy that never settles keeps the generation ineligible: callers time out with the typed 503 and nothing starts", async () => {
+test("a caller waiting on a retirement is bounded by its own absolute cutoff, even while forwards are still in flight", async () => {
+  const never = deferred();
+  let probesFail = false;
+  const c = fakeContainer({
+    probe: () => (probesFail ? refusedProbe() : ok()),
+    forward: (body) => {
+      if (body === "A") return never.promise;
+      if (body === "B") throw new Error("connection reset");
+      return new Response("forwarded");
+    },
+  });
+  const p = processFor("native", c);
+  assert.equal((await p.fetch(call("native", { body: "W" }))).status, 200);
+  p.fetch(call("native", { body: "A" })); // dispatched, never settles until released below
+  await waitFor(() => c.forwards.some((f) => f.body === "A"));
+  await assert.rejects(p.fetch(call("native", { body: "B" })), /connection reset/); // port error: unverified
+  probesFail = true;
+  // The re-probe fails, so the generation is retired while A is still in flight.
+  assert.equal((await p.fetch(call("native", { body: "C" }))).status, 503);
+  const t0 = Date.now();
+  const late = await p.fetch(call("native", { body: "D" }));
+  const elapsed = Date.now() - t0;
+  assert.equal(late.status, 503);
+  assert.ok(elapsed <= READY.overallMs + 100, `D waited no longer than its own cutoff (${elapsed}ms)`);
+  assert.equal(c.destroys, 0);
+  never.resolve(new Response("late"));
+  await waitFor(() => c.destroys === 1);
+});
+
+test("a destroy that rejects is retried by the next caller before any start", async () => {
+  const c = fakeContainer({
+    destroy: (x) => {
+      if (x.destroys === 1) throw new Error("provider refused destroy");
+      x.running = false;
+    },
+  });
+  const p = processFor("coordinator", c);
+  assert.equal((await p.fetch(call("coordinator", { body: "A" }))).status, 200);
+  await p.alarm();
+  assert.equal(c.running, true, "the failed destroy left the container running");
+  assert.equal((await p.fetch(call("coordinator", { body: "B" }))).status, 200);
+  assert.equal(c.destroys, 2, "the retry destroyed the still-running container");
+  assert.equal(c.starts, 2);
+  assert.deepEqual(c.forwards.map((f) => f.startsAtForward), [1, 2]);
+});
+
+test("a destroy that never settles keeps every later caller at the typed 503 until its cutoff, and nothing starts", async () => {
   const c = fakeContainer({ destroy: () => new Promise(() => {}) });
   const p = processFor("coordinator", c);
   assert.equal((await p.fetch(call("coordinator", { body: "A" }))).status, 200);
@@ -341,72 +431,87 @@ test("a destroy that never settles keeps the generation ineligible: callers time
   const waiting = await p.fetch(call("coordinator", { body: "B" }));
   assert.equal(waiting.status, 503);
   assert.deepEqual(await waiting.json(), { error: "container_not_ready" });
-  assert.ok(Date.now() - t0 < READY.overallMs + 250, "the waiting caller is bounded by its own deadline");
+  assert.ok(Date.now() - t0 < READY.overallMs + 250, "bounded by the caller's own cutoff");
   assert.equal(c.starts, 1, "no second start while the old container may still run");
   assert.deepEqual(c.forwards.map((f) => f.body), ["A"]);
 });
 
-test("a destroy that rejects leaves the generation retiring, and the next caller retires it again before any start", async () => {
+test("deferred teardown: a late 200 from the retiring generation is never accepted while `running` is still true; the next caller starts after the stop", async () => {
   const c = fakeContainer({
-    destroy: (x) => {
-      if (x.destroys === 1) throw new Error("provider refused destroy");
-      x.running = false;
-    },
+    probe: (_n, _signal, _port, x) => (x.starts >= 2 ? ok() : lateOk(150)()),
+    destroy: (x) => setTimeout(() => { x.running = false; }, 80),
   });
   const p = processFor("coordinator", c);
-  assert.equal((await p.fetch(call("coordinator", { body: "A" }))).status, 200);
-  await p.alarm();
-  assert.equal(c.running, true, "the failed destroy leaves the container running");
+  assert.equal((await p.fetch(call("coordinator", { body: "A" }))).status, 503, "the first generation never became ready");
+  await waitFor(() => c.destroys === 1); // the stop is in flight; `running` clears 80 ms after destroy resolves
+  assert.equal(c.running, true, "destroy resolved but the container still reports running");
+  const next = await p.fetch(call("coordinator", { body: "B" }));
+  assert.equal(next.status, 200);
+  assert.equal(c.starts, 2);
+  assert.deepEqual(c.forwards.map((f) => [f.body, f.startsAtForward]), [["B", 2]], "nothing dispatched through the retiring generation");
+});
+
+// ---- Cancellation after dispatch: no 499, no invalidation, no replay.
+
+test("after dispatch, the caller's abort does not cancel the application request: the caller keeps its response and readiness stays intact", async () => {
+  const aForward = deferred();
+  const c = fakeContainer({ forward: (body) => (body === "A" ? aForward.promise : new Response("forwarded")) });
+  const p = processFor("coordinator", c);
+  assert.equal((await p.fetch(call("coordinator", { body: "W" }))).status, 200);
+  const controller = new AbortController();
+  const a = p.fetch(call("coordinator", { body: "A", signal: controller.signal }));
+  await waitFor(() => c.forwards.some((f) => f.body === "A"));
+  controller.abort(); // after dispatch
+  aForward.resolve(new Response("A-done"));
+  const aRes = await a;
+  assert.equal(aRes.status, 200, "no 499 after dispatch");
+  assert.equal(await aRes.text(), "A-done");
+  const probesBefore = c.probes;
   assert.equal((await p.fetch(call("coordinator", { body: "B" }))).status, 200);
-  assert.equal(c.destroys, 2, "the retry destroyed the still-running container");
-  assert.equal(c.starts, 2);
-  assert.deepEqual(c.forwards.map((f) => f.startsAtForward), [1, 2]);
+  assert.equal(c.probes, probesBefore, "readiness was not invalidated by the caller's cancellation");
+  assert.equal(c.destroys, 0, "the container was not retired by the caller's cancellation");
+  assert.deepEqual(c.forwards.map((f) => f.body), ["W", "A", "B"], "A was dispatched once and never replayed");
 });
 
-test("native: a destroy that rejects is retried before any start, the same as the coordinator", async () => {
-  const c = fakeContainer({
-    destroy: (x) => {
-      if (x.destroys === 1) throw new Error("provider refused destroy");
-      x.running = false;
-    },
-  });
-  const p = processFor("native", c);
-  assert.equal((await p.fetch(call("native", { body: "A" }))).status, 200);
-  await p.alarm();
-  assert.equal((await p.fetch(call("native", { body: "B" }))).status, 200);
-  assert.equal(c.destroys, 2);
-  assert.equal(c.starts, 2);
+test("after dispatch, a failed forward is surfaced as before, is never replayed, and does not invalidate readiness when the caller cancelled", async () => {
+  const aForward = deferred();
+  const c = fakeContainer({ forward: (body) => (body === "A" ? aForward.promise : new Response("forwarded")) });
+  const p = processFor("coordinator", c);
+  assert.equal((await p.fetch(call("coordinator", { body: "W" }))).status, 200);
+  const controller = new AbortController();
+  const a = p.fetch(call("coordinator", { body: "A", signal: controller.signal }));
+  await waitFor(() => c.forwards.some((f) => f.body === "A"));
+  controller.abort();
+  aForward.reject(new Error("transport ambiguous"));
+  await assert.rejects(a, /transport ambiguous/);
+  const probesBefore = c.probes;
+  assert.equal((await p.fetch(call("coordinator", { body: "B" }))).status, 200);
+  assert.equal(c.probes, probesBefore, "no re-probe: the caller's cancellation did not invalidate readiness");
+  assert.equal(c.forwards.filter((f) => f.body === "A").length, 1, "A was dispatched exactly once");
 });
 
-// ---- Health attempts are individually bounded.
-
-test("each health attempt is bounded even when the port ignores the abort: the whole probe stays inside the overall deadline", async () => {
-  const c = fakeContainer({ probe: deafHang });
-  const t0 = Date.now();
-  const response = await processFor("native", c).fetch(call("native"));
-  const elapsed = Date.now() - t0;
-  assert.equal(response.status, 503);
-  assert.ok(c.probes >= 3, `attempts are bounded by attemptMs (${c.probes})`);
-  assert.ok(elapsed < READY.overallMs + 250);
+test("pre-dispatch cancellation on a ready generation returns 499 and dispatches nothing", async () => {
+  const c = fakeContainer();
+  const p = processFor("coordinator", c);
+  assert.equal((await p.fetch(call("coordinator", { body: "W" }))).status, 200);
+  const controller = new AbortController();
+  controller.abort();
+  assert.equal((await p.fetch(call("coordinator", { body: "A", signal: controller.signal }))).status, 499);
+  assert.deepEqual(c.forwards.map((f) => f.body), ["W"]);
 });
 
-test("a health answer that arrives after its attempt was aborted is never accepted", async () => {
-  const c = fakeContainer({ probe: lateOk(60) }); // every attempt answers 200, but only after its 30 ms bound
-  const response = await processFor("native", c).fetch(call("native"));
-  assert.equal(response.status, 503, "no late 200 counts as readiness");
-  assert.equal(c.forwards.length, 0);
+// ---- Configuration and the unchanged public/default shapes.
+
+test("the private readiness budget is 10 s per role, and two roles in series fit inside the 60 s operator budget", () => {
+  assert.equal(PRIVATE_READINESS.overallMs, 10000);
+  assert.ok(2 * PRIVATE_READINESS.overallMs <= 60000, "serial coordinator and native readiness fit the W1 operator budget");
+  assert.equal(PRIVATE_READINESS.path, "/healthz");
+  assert.ok(PRIVATE_READINESS.attemptMs > 0 && PRIVATE_READINESS.attemptMs <= PRIVATE_READINESS.overallMs);
+  assert.ok(PRIVATE_READINESS.intervalMs > 0 && PRIVATE_READINESS.intervalMs <= PRIVATE_READINESS.attemptMs);
+  assert.ok(PRIVATE_READINESS.stopBoundMs > PRIVATE_READINESS.stopPollMs);
 });
 
-test("a probe that honours the abort is aborted on retirement, so no attempt outlives its generation", async () => {
-  const c = fakeContainer({ probe: honourHang });
-  const response = await processFor("coordinator", c).fetch(call("coordinator"));
-  assert.equal(response.status, 503);
-  assert.equal(c.forwards.length, 0);
-});
-
-// ---- The public and default shapes, unchanged.
-
-test("the default door (no readiness) forwards at once and never probes", async () => {
+test("the default door (no readiness) dispatches at once and never probes", async () => {
   const c = fakeContainer({ probe: deafHang });
   const d = makeFrontDoor({ gate: privateRefusal, local: false, internalNativeOnly: true, endpoints: ENDPOINTS, prepareContainer });
   const response = await new d.CoordinatorContainer({ container: c, exports: EXPORTS, storage: c.storage }, env()).fetch(call("coordinator"));
@@ -415,7 +520,7 @@ test("the default door (no readiness) forwards at once and never probes", async 
   assert.equal(c.forwards.length, 1);
 });
 
-test("the invalid and unauthenticated requests never start, probe, intercept or reach a Durable Object", async () => {
+test("invalid and unauthenticated requests never start, probe, intercept or reach a Durable Object", async () => {
   const c = fakeContainer();
   let lookups = 0;
   const e = env({ EXECUTION: { idFromName: (n) => { lookups++; return n; }, get: () => { lookups++; return { fetch: async () => new Response("exec") }; } } });
@@ -433,14 +538,4 @@ test("the invalid and unauthenticated requests never start, probe, intercept or 
   assert.equal(c.starts + c.probes + c.intercepts, 0, "an unauthenticated native call starts nothing");
   assert.equal((await d.handler.fetch(new Request("https://door/healthz"), e)).status, 200);
   assert.equal(c.starts + c.probes + c.intercepts, 0, "Worker liveness never cold-starts or probes a container");
-});
-
-test("the private door's readiness is one overall deadline, derived from the operator budget with two hop headrooms", () => {
-  assert.equal(OPERATOR_BUDGET_MS, 60000);
-  assert.equal(HOP_HEADROOM_MS, 5000);
-  assert.equal(PRIVATE_READINESS.overallMs, OPERATOR_BUDGET_MS - 2 * HOP_HEADROOM_MS);
-  assert.equal(PRIVATE_READINESS.path, "/healthz");
-  assert.ok(PRIVATE_READINESS.attemptMs > 0 && PRIVATE_READINESS.attemptMs <= PRIVATE_READINESS.overallMs);
-  assert.ok(PRIVATE_READINESS.intervalMs > 0 && PRIVATE_READINESS.intervalMs <= PRIVATE_READINESS.attemptMs);
-  assert.ok(PRIVATE_READINESS.stopPollMs > 0 && PRIVATE_READINESS.stopBoundMs > PRIVATE_READINESS.stopPollMs);
 });
