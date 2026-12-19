@@ -74,6 +74,14 @@ jobs:
           test -x "$AXON_COUNT_BINDING_TEST_BIN"
           test -x "$AXON_COUNT_LOOPBACK_TEST_BIN"
           export AXON_COUNT_BINDING_TEST_BIN AXON_COUNT_LOOPBACK_TEST_BIN
+          orders_receipt=$(mktemp)
+          cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --message-format=json-render-diagnostics > "$orders_receipt"
+          AXON_ORDERS_REVENUE_TEST_BIN=$(jq -Rern '
+            [inputs | fromjson? | select(.reason == "compiler-artifact" and .target.name == "axon-orders-revenue" and .target.kind == ["bin"]) | .executable]
+            | if length == 1 then .[0] else error("expected exactly one axon-orders-revenue executable") end
+          ' "$orders_receipt")
+          test -x "$AXON_ORDERS_REVENUE_TEST_BIN"
+          export AXON_ORDERS_REVENUE_TEST_BIN
           cd crates/front-door/worker
           node --test
       - run: node --test
