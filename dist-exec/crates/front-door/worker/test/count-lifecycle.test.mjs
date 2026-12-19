@@ -48,6 +48,9 @@ export class TestLifecycle extends CountLifecycle {
   static verifier = {
     async settle(context, evidence) {
       if (evidence.binding !== await digestHex(context)) return null;
+      // Snapshots are frozen: a strict-mode assignment throws, and Reflect.set reports false.
+      if (evidence.tamper === "throw") context.epoch = 99;
+      if (evidence.tamper === "reflect") Reflect.set(context, "operation_id", "0".repeat(64));
       if (evidence.hold) {
         const h = hold(evidence.hold);
         h.entered = true;
@@ -61,8 +64,16 @@ export class TestLifecycle extends CountLifecycle {
       if (evidence.observe === "throw") throw new Error("verifier unavailable");
       return null;
     },
-    async resume(context, evidence) {
-      if (evidence.binding !== await digestHex(context)) return null;
+    async resume(identity, evidence) {
+      if (evidence.binding !== await digestHex(identity)) return null;
+      if (evidence.hold) {
+        const h = hold(evidence.hold);
+        h.entered = true;
+        while (!h.open) await pause();
+      }
+      if (evidence.observe === "throw") throw new Error("verifier unavailable");
+      if (evidence.tamper === "throw") identity.stop_seq = 9;
+      if (evidence.tamper === "reflect") Reflect.set(identity, "stop_seq", 9);
       return { publicationFenced: evidence.fence === true, providerDrained: evidence.drain === true };
     },
   };
@@ -157,8 +168,8 @@ const operationContext = (op, epoch, generation, sc = scope) => ({
   scope: sc, epoch, generation, operation_id: op.operation_id, action: op.action,
   execution_id: op.execution_id, object_key: op.key, record_sha256: op.record_sha256, bytes: op.bytes,
 });
-const resumeContext = (epoch, stopRequestId, stopSeq, sc = scope) => ({
-  scope: sc, epoch, stop_request_id: stopRequestId, stop_seq: stopSeq,
+const resumeContext = (epoch, stopRequestId, stopSeq, attemptSeq, sc = scope) => ({
+  scope: sc, epoch, stop_request_id: stopRequestId, stop_seq: stopSeq, attempt_seq: attemptSeq,
 });
 
 // The test is the caller. A provider mutation is "dispatched" only on disposition "dispatch".
@@ -172,8 +183,10 @@ async function settle(mf, op, epoch, generation, observe, extra = {}) {
   const binding = await bindingOf(mf, operationContext(op, epoch, generation));
   return call(mf, "settleOperation", { epoch, generation, operation: op, evidence: { observe, binding, ...extra } });
 }
-async function resume(mf, epoch, stopRequestId, stopSeq, evidence = {}) {
-  const binding = await bindingOf(mf, resumeContext(epoch, stopRequestId, stopSeq));
+// The attempt sequence is predicted from status when not given. Concurrent callers must pass it.
+async function resume(mf, epoch, stopRequestId, stopSeq, evidence = {}, attemptSeq) {
+  const seq = attemptSeq ?? (await call(mf, "status", {})).resume.attempt_seq + 1;
+  const binding = await bindingOf(mf, resumeContext(epoch, stopRequestId, stopSeq, seq));
   return call(mf, "resume", { epoch, stop_request_id: stopRequestId, evidence: { binding, ...evidence } });
 }
 
@@ -291,15 +304,128 @@ test("concurrent duplicate registrations emit exactly one dispatch", async (t) =
   assert.equal(replies.filter(r => r.disposition === "dispatch").length, 1);
 });
 
-test("concurrent resume with valid evidence: exactly one commit, the other re-reads and is refused", async (t) => {
+// Both callers predict the same attempt sequence, so at most one admitted attempt can bind; the newest
+// admission supersedes the other. Whatever the scheduling, there is never more than one commit.
+test("concurrent resume attempts: at most one commit, and every refusal is a known one", async (t) => {
   const s = await session(t);
   await call(s.mf, "acquireGeneration", { epoch: 1 });
   await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 });
   const stop = await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 });
-  const replies = await Promise.all([1, 2].map(() =>
-    resume(s.mf, 1, STOP1, stop.seq, { fence: true, drain: true })));
-  assert.deepEqual(replies.map(r => r.error ?? "resumed").sort(), ["resumed", "stale_epoch"]);
-  assert.equal((await call(s.mf, "status", {})).epoch, 2);
+  const replies = await Promise.all([1, 2, 3].map(() =>
+    resume(s.mf, 1, STOP1, stop.seq, { fence: true, drain: true }, undefined)));
+  const resumed = replies.filter(r => r.resumed).length;
+  assert.ok(resumed <= 1, `resumed ${resumed} times`);
+  for (const r of replies.filter(r => !r.resumed)) {
+    assert.ok(["superseded_attempt", "evidence_unverified", "stale_epoch"].includes(r.error), JSON.stringify(r));
+  }
+  assert.equal((await call(s.mf, "status", {})).epoch, resumed === 1 ? 2 : 1);
+});
+
+// Deterministic barrier regression. An older positive verifier is admitted and stalls. A newer attempt
+// (partial or errored) is admitted and finishes. The older positive then finishes. Whatever the
+// completion order, only the newest admitted attempt can apply, and it cannot touch STOP or epoch.
+for (const newer of ["partial", "errored"]) {
+  for (const order of ["newer-first", "older-first"]) {
+    test(`stalled older positive resume, newer ${newer} attempt, ${order} completion: older never applies`, async (t) => {
+      const s = await session(t);
+      await call(s.mf, "acquireGeneration", { epoch: 1 });
+      await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 });
+      const stop = await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 });
+
+      const older = resume(s.mf, 1, STOP1, stop.seq, { fence: true, drain: true, hold: `older-${order}` }, 1);
+      await s.mf.dispatchFetch(`http://lifecycle.invalid/await?key=older-${order}`);
+      const newerEvidence = newer === "partial"
+        ? { fence: true, hold: `newer-${order}` }
+        : { observe: "throw", hold: `newer-${order}` };
+      const newerCall = resume(s.mf, 1, STOP1, stop.seq, newerEvidence, 2);
+      await s.mf.dispatchFetch(`http://lifecycle.invalid/await?key=newer-${order}`);
+
+      let olderReply;
+      let newerReply;
+      if (order === "newer-first") {
+        await s.mf.dispatchFetch(`http://lifecycle.invalid/release?key=newer-${order}`);
+        newerReply = await newerCall;
+        await s.mf.dispatchFetch(`http://lifecycle.invalid/release?key=older-${order}`);
+        olderReply = await older;
+      } else {
+        await s.mf.dispatchFetch(`http://lifecycle.invalid/release?key=older-${order}`);
+        olderReply = await older;
+        await s.mf.dispatchFetch(`http://lifecycle.invalid/release?key=newer-${order}`);
+        newerReply = await newerCall;
+      }
+      assert.deepEqual(olderReply, { ok: false, error: "superseded_attempt", attempt_seq: 2 });
+      assert.equal(newerReply.error, newer === "partial" ? "resume_not_verified" : "evidence_unverified");
+
+      const status = await call(s.mf, "status", {});
+      assert.equal(status.epoch, 1, "older positive did not resume");
+      assert.deepEqual(status.stop, { installed: true, epoch: 1, request_id: STOP1, seq: 1 }, "STOP untouched");
+      // The partial attempt's fence is recorded; the errored attempt's admission cleared it.
+      assert.deepEqual(status.publication, { fenced: newer === "partial" });
+
+      // A fresh attempt with its own verified evidence resumes; no observation is inherited.
+      assert.deepEqual(await resume(s.mf, 1, STOP1, stop.seq, { fence: true, drain: true }),
+        { ok: true, resumed: true, epoch: 2 });
+    });
+  }
+}
+
+test("attempt sequence is monotonic across restart; stale evidence cannot apply to a later attempt; STOP is not reset", async (t) => {
+  const s = await session(t);
+  await call(s.mf, "acquireGeneration", { epoch: 1 });
+  await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 });
+  const stop = await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 });
+  assert.deepEqual(await resume(s.mf, 1, STOP1, stop.seq, { fence: true }),
+    { ok: false, error: "resume_not_verified", publication_fenced: true, provider_drained: false });
+  const attemptOneBinding = await bindingOf(s.mf, resumeContext(1, STOP1, stop.seq, 1));
+
+  await s.restart();
+  assert.equal((await call(s.mf, "status", {})).resume.attempt_seq, 1, "attempt sequence persisted");
+  // Re-installing the same STOP is a replay: it neither resets the sequence nor reinstalls.
+  assert.deepEqual(await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 }),
+    { ok: true, replayed: true, stop_epoch: 1, request_id: STOP1, seq: stop.seq });
+  assert.equal((await call(s.mf, "status", {})).resume.attempt_seq, 1);
+
+  // Evidence bound to attempt 1 presented to the next admitted attempt (2) fails closed.
+  assert.equal((await call(s.mf, "resume", { epoch: 1, stop_request_id: STOP1,
+    evidence: { binding: attemptOneBinding, fence: true, drain: true } })).error, "evidence_unverified");
+  assert.equal((await call(s.mf, "status", {})).resume.attempt_seq, 2);
+  assert.deepEqual(await resume(s.mf, 1, STOP1, stop.seq, { fence: true, drain: true }),
+    { ok: true, resumed: true, epoch: 2 });
+  assert.equal((await call(s.mf, "status", {})).resume.attempt_seq, 3);
+});
+
+test("a verifier that tries to change its identity snapshot cannot change the commit or misapply it (settlement)", async (t) => {
+  const s = await session(t);
+  const fake = provider();
+  const op = operation({ id: idFor(1601) });
+  const other = operation({ id: idFor(1602), execution: idFor(1603) });
+  await call(s.mf, "acquireGeneration", { epoch: 1 });
+  await submit(s.mf, fake, 1, 1, op);
+  await submit(s.mf, fake, 1, 1, other);
+  // A strict-mode write to the frozen snapshot throws: fails closed, nothing applies.
+  assert.deepEqual(await settle(s.mf, op, 1, 1, "settled", { tamper: "throw" }), { ok: false, error: "evidence_unverified" });
+  // Reflect.set reports false, so the verifier cannot retarget the commit: the persisted operation settles.
+  assert.deepEqual(await settle(s.mf, op, 1, 1, "settled", { tamper: "reflect" }),
+    { ok: true, disposition: "settled", state: "settled", result: { action: "publish", record: RECORD } });
+  assert.deepEqual((await call(s.mf, "status", {})).operations, { pending: 1, blocked: 0, settled: 1 });
+  assert.deepEqual(await settle(s.mf, other, 1, 1, "settled"),
+    { ok: true, disposition: "settled", state: "settled", result: { action: "publish", record: RECORD } });
+  assert.deepEqual(fake.calls, [op.operation_id, other.operation_id]);
+});
+
+test("a verifier that tries to change the STOP identity snapshot cannot change the STOP or misapply the attempt (resume)", async (t) => {
+  const s = await session(t);
+  await call(s.mf, "acquireGeneration", { epoch: 1 });
+  await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 });
+  await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 });
+  assert.deepEqual(await resume(s.mf, 1, STOP1, 1, { fence: true, drain: true, tamper: "throw" }),
+    { ok: false, error: "evidence_unverified" });
+  assert.deepEqual(await resume(s.mf, 1, STOP1, 1, { fence: true, tamper: "reflect" }),
+    { ok: false, error: "resume_not_verified", publication_fenced: true, provider_drained: false });
+  const status = await call(s.mf, "status", {});
+  assert.deepEqual([status.epoch, status.stop], [1, { installed: true, epoch: 1, request_id: STOP1, seq: 1 }]);
+  assert.deepEqual(await resume(s.mf, 1, STOP1, 1, { fence: true, drain: true, tamper: "reflect" }),
+    { ok: true, resumed: true, epoch: 2 });
 });
 
 test("concurrent settlement: the later completion re-reads and returns the tracked result", async (t) => {
@@ -370,7 +496,7 @@ test("closed by default: no verifier means no settlement and no resume", async (
   await call(idle.mf, "acquireGeneration", { epoch: 1 }, quiet);
   await call(idle.mf, "releaseGeneration", { epoch: 1, generation: 1 }, quiet);
   const stop = await call(idle.mf, "installStop", { epoch: 1, request_id: STOP1 }, quiet);
-  const binding = await bindingOf(idle.mf, resumeContext(1, STOP1, stop.seq));
+  const binding = await bindingOf(idle.mf, resumeContext(1, STOP1, stop.seq, 1));
   assert.deepEqual(await call(idle.mf, "resume", { epoch: 1, stop_request_id: STOP1,
     evidence: { binding, fence: true, drain: true } }, quiet), { ok: false, error: "resume_closed" });
 });
@@ -427,9 +553,10 @@ test("stale epoch, stale generation and STOP identity are rejected; old evidence
   assert.deepEqual(await resume(s.mf, 1, STOP1, 1, { fence: true }),
     { ok: false, error: "resume_not_verified", publication_fenced: true, provider_drained: false });
   assert.deepEqual((await call(s.mf, "status", {})).publication, { fenced: true });
-  // Evidence bound to a different STOP install seq fails closed and records nothing.
+  // Evidence bound to a different STOP install seq fails closed. Its admission cleared the earlier
+  // fence observation, so nothing from the partial attempt carries into this one.
   assert.equal((await resume(s.mf, 1, STOP1, 9, { drain: true })).error, "evidence_unverified");
-  assert.deepEqual((await call(s.mf, "status", {})).publication, { fenced: true });
+  assert.deepEqual((await call(s.mf, "status", {})).publication, { fenced: false });
 
   assert.deepEqual(await resume(s.mf, 1, STOP1, 1, { fence: true, drain: true }), { ok: true, resumed: true, epoch: 2 });
   const status = await call(s.mf, "status", {});
@@ -443,7 +570,7 @@ test("stale epoch, stale generation and STOP identity are rejected; old evidence
   assert.equal((await call(s.mf, "releaseGeneration", { epoch: 2, generation: 2 })).released, 2);
   const stop2 = await call(s.mf, "installStop", { epoch: 2, request_id: STOP2 });
   assert.equal(stop2.seq, 2);
-  const oldBinding = await bindingOf(s.mf, resumeContext(1, STOP1, 1));
+  const oldBinding = await bindingOf(s.mf, resumeContext(1, STOP1, 1, 1));
   assert.equal((await call(s.mf, "resume", { epoch: 2, stop_request_id: STOP2,
     evidence: { binding: oldBinding, fence: true, drain: true } })).error, "evidence_unverified");
   assert.deepEqual(await resume(s.mf, 2, STOP2, 2, { fence: true, drain: true }), { ok: true, resumed: true, epoch: 3 });

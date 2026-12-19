@@ -4,8 +4,8 @@ import { DurableObject } from "cloudflare:workers";
 // Nothing imports this module and no wrangler config binds it. It makes no provider, R2 or network
 // call. The canonical R2 execution record stays the publication source of truth; this object only
 // records typed operations and their settlement. Each call runs in one synchronous SQLite
-// transaction (ctx.storage.transactionSync), so calls are atomic with respect to each other.
-// Awaited verification never commits on its own: the persisted identity is re-read before commit.
+// transaction (ctx.storage.transactionSync). Awaited verification never commits on its own: the
+// persisted identity is re-read in a later transaction and compared with the admitted snapshot.
 
 const MAX_EVIDENCE_BYTES = 8 * 1024;
 const MAX_RESULT_BYTES = 2 * 1024;
@@ -24,6 +24,24 @@ const bytesOf = (value) => encoder.encode(JSON.stringify(value)).byteLength;
 const refuse = (error, extra = {}) => ({ ok: false, error, ...extra });
 const keyOk = (value) => typeof value === "string" && value.length > 0 &&
   encoder.encode(value).byteLength <= MAX_KEY_BYTES && !/[\u0000-\u001f\u007f]/.test(value);
+
+// Immutable identity snapshots. A commit compares canonical keys (strings) built from persisted scalars.
+// Verifiers receive a fresh frozen copy parsed from the key, so nothing a verifier does can reach the
+// object the commit compares against.
+const frozenCopy = (key) => Object.freeze(JSON.parse(key));
+
+// Identity of an admitted resume: the exact STOP installation and the admitted attempt sequence.
+const resumeIdentity = (s) => ({
+  scope: s.scope, epoch: s.epoch, stop_request_id: s.stop_request_id,
+  stop_seq: s.stop_seq, attempt_seq: s.attempt_seq,
+});
+
+// Identity of a settlement: scope, epoch, generation and the exact typed operation.
+const operationIdentity = (scope, row) => ({
+  scope, epoch: row.epoch, generation: row.generation, operation_id: row.operation_id,
+  action: row.action, execution_id: row.execution_id, object_key: row.object_key,
+  record_sha256: row.record_sha256, bytes: row.bytes,
+});
 
 // Typed operation. operation_id names one attempt; the action identity (epoch, generation, action,
 // execution, key) must be unique, so one execution can carry a create and a remove in one generation.
@@ -49,16 +67,12 @@ function tracked(row) {
     result: row.result ? JSON.parse(row.result) : null };
 }
 
-// The verifier's trusted context is built from persisted rows, never from the caller's claim.
-const operationContext = (scope, row) => ({ scope, epoch: row.epoch, generation: row.generation,
-  operation_id: row.operation_id, action: row.action, execution_id: row.execution_id,
-  object_key: row.object_key, record_sha256: row.record_sha256, bytes: row.bytes });
-
 export class CountLifecycle extends DurableObject {
   // Evidence-verification seam. Production has no verifier, so settlement and resume stay closed.
-  // A verifier is { settle(context, evidence), resume(context, evidence) }. Each receives the persisted
-  // context (scope, epoch, generation, exact operation, or the exact STOP request and install seq) and
-  // must check evidence against it. A boolean or absence observation is never evidence by itself.
+  // A verifier is { settle(identity, evidence), resume(identity, evidence) }. Each receives a frozen
+  // copy of the admitted identity: settlement (scope, epoch, generation, exact operation) or resume
+  // (scope, epoch, exact STOP request and install seq, admitted attempt seq). It must check evidence
+  // against that identity. A boolean or absence observation is never evidence by itself.
   static verifier = null;
 
   constructor(ctx, env) {
@@ -74,7 +88,8 @@ export class CountLifecycle extends DurableObject {
         fenced INTEGER NOT NULL CHECK (fenced IN (0, 1)),
         drained INTEGER NOT NULL CHECK (drained IN (0, 1)),
         generation_seq INTEGER NOT NULL,
-        active_generation INTEGER NOT NULL
+        active_generation INTEGER NOT NULL,
+        attempt_seq INTEGER NOT NULL
       )`);
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS operations (
         operation_id TEXT PRIMARY KEY CHECK (length(operation_id) = 64),
@@ -93,7 +108,8 @@ export class CountLifecycle extends DurableObject {
         UNIQUE (epoch, generation, action, execution_id, object_key)
       )`);
       ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS operations_unresolved ON operations (epoch, state)");
-      ctx.storage.sql.exec("INSERT OR IGNORE INTO lifecycle VALUES (1, NULL, 1, 0, NULL, 0, 0, 0, 0, 0)");
+      ctx.storage.sql.exec(
+        "INSERT OR IGNORE INTO lifecycle (id, scope, epoch, stopped, stop_request_id, stop_seq, fenced, drained, generation_seq, active_generation, attempt_seq) VALUES (1, NULL, 1, 0, NULL, 0, 0, 0, 0, 0, 0)");
     });
   }
 
@@ -143,7 +159,7 @@ export class CountLifecycle extends DurableObject {
     if (row.state !== "settled" && s.active_generation !== generation) {
       return { refusal: refuse("stale_generation", { generation: s.active_generation || null }) };
     }
-    return { row, context: operationContext(s.scope, row) };
+    return { row, scope: s.scope };
   }
 
   #resumable(epoch, stopRequestId) {
@@ -157,7 +173,8 @@ export class CountLifecycle extends DurableObject {
     return { state: s };
   }
 
-  // Reports STOP installed, publication fenced and provider drained as separate facts.
+  // Reports STOP installed, publication fenced and provider drained as separate facts. The facts are
+  // status only: they are cleared when a resume attempt is admitted and are never resume authority.
   status() {
     const s = this.#row();
     const operations = { pending: 0, blocked: 0, settled: 0 };
@@ -177,6 +194,7 @@ export class CountLifecycle extends DurableObject {
       publication: { fenced: s.fenced === 1 },
       provider: { drained: s.drained === 1 },
       generation: { active: s.active_generation || null },
+      resume: { attempt_seq: s.attempt_seq },
       operations,
       retained,
       retention_limit: MAX_RETAINED_OPERATIONS,
@@ -185,6 +203,7 @@ export class CountLifecycle extends DurableObject {
   }
 
   // Idempotent per epoch and request. A different request for an installed STOP is a conflict.
+  // Installing a STOP never touches the attempt sequence, which is monotonic for the object's lifetime.
   installStop({ epoch, request_id } = {}) {
     if (!posInt(epoch) || !digest(request_id)) return refuse("invalid_request");
     return this.ctx.storage.transactionSync(() => {
@@ -277,8 +296,8 @@ export class CountLifecycle extends DurableObject {
     });
   }
 
-  // Settles only on the verifier's result, checked against the persisted context. The context is
-  // re-read after the await and must still match the snapshot before anything commits.
+  // Settles only on the verifier's result. The verifier gets a frozen copy of the identity key; the
+  // commit recomputes the identity from persisted rows and compares keys before it writes anything.
   async settleOperation({ epoch, generation, operation, evidence } = {}) {
     const op = operationOf(operation);
     if (!posInt(epoch) || !posInt(generation) || !op || !plain(evidence) || bytesOf(evidence) > MAX_EVIDENCE_BYTES) {
@@ -286,7 +305,10 @@ export class CountLifecycle extends DurableObject {
     }
     const start = this.ctx.storage.transactionSync(() => {
       const denied = this.#authorize();
-      return denied ? { refusal: denied } : this.#checked(epoch, generation, op);
+      if (denied) return { refusal: denied };
+      const checked = this.#checked(epoch, generation, op);
+      if (checked.refusal) return checked;
+      return { row: checked.row, key: JSON.stringify(operationIdentity(checked.scope, checked.row)) };
     });
     if (start.refusal) return start.refusal;
     if (start.row.state === "settled") return tracked(start.row);
@@ -295,7 +317,7 @@ export class CountLifecycle extends DurableObject {
 
     let observed;
     try {
-      observed = await verifier.settle(start.context, evidence);
+      observed = await verifier.settle(frozenCopy(start.key), evidence);
     } catch {
       return refuse("evidence_unverified");
     }
@@ -304,8 +326,7 @@ export class CountLifecycle extends DurableObject {
       if (denied) return denied;
       const now = this.#checked(epoch, generation, op);
       if (now.refusal) return now.refusal;
-      // Same persisted identity as the snapshot. A concurrent settlement may have completed it.
-      if (JSON.stringify(now.context) !== JSON.stringify(start.context)) return refuse("identity_changed");
+      if (JSON.stringify(operationIdentity(now.scope, now.row)) !== start.key) return refuse("identity_changed");
       if (now.row.state === "settled") return tracked(now.row);
       if (observed?.outcome === "settled" && plain(observed.result) && bytesOf(observed.result) <= MAX_RESULT_BYTES) {
         this.ctx.storage.sql.exec(
@@ -322,8 +343,13 @@ export class CountLifecycle extends DurableObject {
     });
   }
 
-  // Resume binds to the exact installed STOP (request id and install seq) and the current epoch.
-  // Verified facts are recorded even when only one is present; the epoch advances only with both.
+  // Resume ordering rule. Admission: each resume that passes the pre-checks is assigned the next
+  // object-lifetime attempt sequence in the same transaction, and the observed fence/drain facts are
+  // cleared, so no attempt inherits an earlier observation. Commit: a verifier result applies only if
+  // its attempt is still the newest admitted, and the persisted STOP, epoch and scope are unchanged.
+  // An older attempt that finishes late is refused with superseded_attempt and writes nothing, whether
+  // the newer attempt succeeded, reported partial, errored or is still pending. Only a newer admitted
+  // attempt can change the outcome.
   async resume({ epoch, stop_request_id: stopRequestId, evidence } = {}) {
     if (!posInt(epoch) || !digest(stopRequestId) || !plain(evidence) || bytesOf(evidence) > MAX_EVIDENCE_BYTES) {
       return refuse("invalid_resume");
@@ -334,15 +360,17 @@ export class CountLifecycle extends DurableObject {
       const checked = this.#resumable(epoch, stopRequestId);
       if (checked.refusal) return checked;
       const s = checked.state;
-      return { snapshot: { scope: s.scope, epoch, stop_request_id: stopRequestId, stop_seq: s.stop_seq } };
+      if (!this.constructor.verifier) return { refusal: refuse("resume_closed") };
+      const attemptSeq = s.attempt_seq + 1;
+      this.ctx.storage.sql.exec("UPDATE lifecycle SET attempt_seq = ?, fenced = 0, drained = 0 WHERE id = 1", attemptSeq);
+      const identity = { scope: s.scope, epoch, stop_request_id: stopRequestId, stop_seq: s.stop_seq, attempt_seq: attemptSeq };
+      return { key: JSON.stringify(identity), attemptSeq };
     });
     if (start.refusal) return start.refusal;
-    const verifier = this.constructor.verifier;
-    if (!verifier) return refuse("resume_closed");
 
     let observed;
     try {
-      observed = await verifier.resume(start.snapshot, evidence);
+      observed = await this.constructor.verifier.resume(frozenCopy(start.key), evidence);
     } catch {
       return refuse("evidence_unverified");
     }
@@ -355,9 +383,10 @@ export class CountLifecycle extends DurableObject {
       const late = this.#resumable(epoch, stopRequestId);
       if (late.refusal) return late.refusal;
       const s = late.state;
-      if (s.scope !== start.snapshot.scope || s.stop_seq !== start.snapshot.stop_seq) {
-        return refuse("identity_changed");
+      if (s.attempt_seq !== start.attemptSeq) {
+        return refuse("superseded_attempt", { attempt_seq: s.attempt_seq });
       }
+      if (JSON.stringify(resumeIdentity(s)) !== start.key) return refuse("identity_changed");
       if (!observed.publicationFenced || !observed.providerDrained) {
         this.ctx.storage.sql.exec("UPDATE lifecycle SET fenced = ?, drained = ? WHERE id = 1",
           observed.publicationFenced ? 1 : 0, observed.providerDrained ? 1 : 0);
