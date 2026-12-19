@@ -218,13 +218,27 @@ export default {
         results.push(await run());
       }
       const atCap = claim;
-      current = claim = bind(launches.at(-1));
-      results.push(await run());
-      current = claim = original;
-      results.push(await run(acceptedBoot));
-      current = claim = atCap;
-      results.push(await run(), await run(acceptedBoot), await run(${JSON.stringify(otherBoot)}));
-      return Response.json({ results, sent });
+      const successor = bind(launches.at(-1));
+      const activeBoot = ${JSON.stringify(otherBoot)};
+      results.push(await verify(successor)); // Not the owner's current claim.
+      current = bind({ ...successor, readinessBearer: undefined });
+      results.push(await verify(current));
+      current = bind({ ...successor, profileSha256: "invalid" });
+      results.push(await verify(current));
+      current = atCap;
+      results.push(await run(activeBoot));
+
+      current = successor;
+      const overflow = await verify(successor);
+      // Simulate the owner presenting each claim after overflow, including a restored predecessor.
+      const afterOverflow = [];
+      for (const [candidate, boot] of [
+        [atCap, activeBoot], [successor, undefined], [original, acceptedBoot], [bind(${JSON.stringify(nextLaunch)}), undefined],
+      ]) {
+        current = candidate;
+        afterOverflow.push(await verify(candidate, boot));
+      }
+      return Response.json({ results, overflow, afterOverflow, sent });
     }
     if (scenario === "recheck") {
       return Response.json({
@@ -335,11 +349,13 @@ test("pinned Workerd retires a launch before probing its successor and never dis
   });
 });
 
-test("pinned Workerd refuses further transitions at the retirement cap and still checks the active boot", async t => {
+test("pinned Workerd permanently refuses every claim after an authenticated overflow at the retirement cap", async t => {
   const run = await fixture(t);
   const retained = capLaunches.slice(0, -1);
   assert.deepEqual(await run("retirement-cap", ["ok", ...retained, retained.at(-1)]), {
-    results: [bootId, ...Array(retirementCap).fill(otherBoot), null, null, null, null, otherBoot],
+    results: [bootId, ...Array(retirementCap).fill(otherBoot), null, null, null, otherBoot],
+    overflow: null,
+    afterOverflow: [null, null, null, null],
     sent: retirementCap + 2,
   });
 });

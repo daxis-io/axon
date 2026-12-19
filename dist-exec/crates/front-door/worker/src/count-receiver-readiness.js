@@ -13,18 +13,20 @@ const hasFields = (value, fields) => value !== null && typeof value === "object"
 
 // Unwired. Create one verifier for the trusted coordinator launch owner. currentClaim() synchronously returns
 // the owner's frozen claim, pairing its private port with the launch ID, raw #262 profile digest, and separate
-// readiness bearer. The owner must never restore a superseded claim object during a probe. #258 supplies
-// neither this live identity binding nor the startup inputs.
-// A transition retires the previous launch UUID even if the new probe fails. Once the retirement set is full,
-// the verifier can only check the active launch. Its verified boot or pending trusted expectation must be
-// supplied on subsequent calls, even with a replacement claim object. Success is a point-in-time observation.
+// readiness bearer. The owner must never restore a superseded claim. #258 supplies neither this live
+// identity binding nor the startup inputs.
+// A transition retires the previous launch UUID even if the new probe fails. A trusted current successor
+// that would exceed the retirement cap permanently closes the verifier before I/O. The active launch's
+// verified boot or pending trusted expectation must be supplied on subsequent calls, even with a replacement
+// claim object. Success is a point-in-time observation.
 export function createCountReceiverReadinessVerifier(currentClaim) {
   let busy = false;
+  let closed = false;
   let active;
   const retired = new Set();
 
   return async (claim, expectedBootId) => {
-    if (busy || !claim || typeof claim !== "object") return null;
+    if (closed || busy || !claim || typeof claim !== "object") return null;
     busy = true;
 
     const deadlineAt = performance.now() + DEADLINE_MS;
@@ -55,7 +57,10 @@ export function createCountReceiverReadinessVerifier(currentClaim) {
       if (!current()) return null;
       if (active?.launchId !== launchId) {
         if (active) {
-          if (retired.size >= MAX_RETIRED_LAUNCHES) return null;
+          if (retired.size >= MAX_RETIRED_LAUNCHES) {
+            closed = true;
+            return null;
+          }
           retired.add(active.launchId);
         }
         active = { launchId, expectedBootId: undefined, verifiedBootId: undefined };
