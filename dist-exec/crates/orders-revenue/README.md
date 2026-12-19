@@ -179,3 +179,40 @@ tasks. The physical plan must contain one eligible WASM scan and one native redu
 dispatches have no resends, replacement fences, or speculative copies. Arrow delivery requires
 verified published state and the bounded single-result checks above. In this mode
 `x-axon-scan-bytes` reports the reserved upper bound, including unused allowance.
+
+### Local receiver launch readiness
+
+A trusted local supervisor can opt in through the same private, hash-pinned
+`--authorized-handoff` profile. Include the `hosted` configuration above and a
+`readiness` object with two fields.
+
+- `launch_id` is the canonical lowercase UUIDv4 the supervisor assigned to this launch.
+- `bearer_sha256` is the digest of a separate 32-byte random credential encoded as
+  64 lowercase hex characters before hashing. Use a fresh credential per launch.
+
+The receiver validates the private profile, manifest, and COUNT configuration
+before it creates a fresh boot UUID and serves the optional route. Send
+`POST /private/v1/count-readiness` directly to the printed loopback address with
+the readiness bearer and a JSON body containing exactly `role` and `launch_id`.
+The role must be `coordinator`. The receiver reads at most 256 body bytes with
+a one-second timeout. A matching, authenticated request before profile expiry
+returns `launch` (the trusted role and launch ID), `boot_id`, and
+`profile_sha256` with `Cache-Control: no-store`. Repeated probes return the
+same boot ID. A receiver started again with the same profile gets a new boot ID.
+Omitting `readiness` leaves the route unregistered. Probes have no access to
+query admission, the source, or the task and store clients.
+
+The proof relies on the supervisor's ownership of the loopback listener and
+trusted profile injection. Keep the route and credential inside that boundary.
+Connecting it to the provider launch observed in #258 requires a trusted owner
+to deliver that claim's launch ID to the intended receiver process, provision
+the probe credential, and verify replies over a process-bound private transport.
+An admission consumer would also need to revalidate the launch and boot before
+dispatch and establish ownership before any retirement.
+
+From `dist-exec`, run the paired loopback test and startup refusal checks with
+the existing local COUNT fixture and table and output operation counters.
+
+```sh
+cargo shared test --locked -p axon-orders-revenue --bin axon-orders-revenue -j2 count_readiness -- --nocapture
+```
