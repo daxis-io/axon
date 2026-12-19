@@ -9,11 +9,12 @@
 //!
 //! What the client guarantees on its own, before any call:
 //!
-//! * keys must sit under the configured root and be plain `[A-Za-z0-9._=-]` segments (no escaping,
-//!   no decoding: the Worker refuses anything else), at most 512 bytes relative and 1024 in full;
+//! * keys must sit under the configured root and be plain `[A-Za-z0-9._=-]` segments, at most
+//!   512 bytes relative and 1024 in full. Coordinator point reads, creates and removes also admit
+//!   the pinned execution's `_ops/running/<execution>~<owner>` marker;
 //! * bodies are at most [`MAX_BODY_BYTES`]; CAS ETags must be strong (32 lowercase hex digits);
 //! * the executor role has no `put_if_match` and no `delete`, and `delete` only ever names the
-//!   running marker `_ops/running/<id>`; such calls fail with [`StoreError::Failed`] and make no call;
+//!   pinned execution's legacy or generation-specific running marker;
 //! * replies are bounded ([`MAX_REPLY_BYTES`]), strictly decoded, and checked against the request.
 //!
 //! Outcome translation is deliberately conservative. A write is **never retried here** and its
@@ -41,6 +42,7 @@ use bytes::Bytes;
 use futures::future::BoxFuture;
 use serde::Deserialize;
 
+use crate::ops::RUNNING_DIR;
 use crate::store::{
     CommitStore, ETag, ListedObject, PutIfAbsent, PutIfMatch, StoreError, StoreFuture, StoredObject,
 };
@@ -60,7 +62,6 @@ pub const MAX_REPLY_BYTES: usize = 2 * MAX_BODY_BYTES + 4096;
 pub const FORWARD_PATH: &str = "/v1/count-store";
 
 const STOP_KEY: &str = "_ops/stop.json";
-const RUNNING_DIR: &str = "_ops/running/";
 
 /// Which Worker entrypoint the forwarder is bound to. The role is configuration of the forwarder;
 /// the client uses it only to refuse verbs the role cannot have, without a call.
@@ -606,6 +607,7 @@ pub struct CountStoreClient<T> {
     transport: T,
     role: CountRole,
     root: String,
+    execution_id: String,
 }
 
 fn plain_segments(key: &str) -> bool {
@@ -625,14 +627,16 @@ fn strong_etag(etag: &str) -> bool {
 
 impl<T: CountStoreTransport> CountStoreClient<T> {
     /// A client for exactly the scope the transport is bound to; there is no way to give a
-    /// different root or role.
+    /// different root, role or execution.
     pub fn new(transport: T) -> Self {
         let role = transport.binding().role();
         let root = transport.binding().root().to_string();
+        let execution_id = transport.binding().execution_id().to_string();
         Self {
             transport,
             role,
             root,
+            execution_id,
         }
     }
 
@@ -671,6 +675,30 @@ impl<T: CountStoreTransport> CountStoreClient<T> {
         }
     }
 
+    fn point_key_allowed(&self, op: &str, rel: &str) -> bool {
+        if let Some(marker) = rel.strip_prefix(RUNNING_DIR) {
+            if self.role != CountRole::Coordinator {
+                return false;
+            }
+            if let Some((execution, owner)) = marker.split_once('~') {
+                // Match the identity grammar in ops::checked_marker_key.
+                return execution == self.execution_id
+                    && matches!(op, "get" | "put_if_absent" | "delete")
+                    && [execution, owner].into_iter().all(|id| {
+                        !id.is_empty()
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                    });
+            }
+            return marker == self.execution_id;
+        }
+        if let Some(execution) = rel.strip_prefix("_ops/owners/") {
+            return self.role == CountRole::Coordinator && execution == self.execution_id;
+        }
+        plain_segments(rel)
+    }
+
     /// The Worker-relative form of a full object key, or why it is refused (no call is made).
     fn relative(&self, op: &'static str, key: &str) -> Result<String, StoreError> {
         let rel = key.strip_prefix(&self.root).filter(|r| !r.is_empty());
@@ -678,14 +706,14 @@ impl<T: CountStoreTransport> CountStoreClient<T> {
             Some(rel)
                 if rel.len() <= MAX_RELATIVE_KEY_BYTES
                     && key.len() <= MAX_FULL_KEY_BYTES
-                    && plain_segments(rel) =>
+                    && self.point_key_allowed(op, rel) =>
             {
                 Ok(rel.to_string())
             }
             _ => Err(self.failed(
                 op,
                 key,
-                "key is outside the pinned root or not plain segments",
+                "key is outside the pinned scope or invalid for this point operation",
             )),
         }
     }

@@ -4,7 +4,11 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use axon_object_commit::count_store::*;
-use axon_object_commit::{CommitStore, ETag, PutIfAbsent, PutIfMatch, StoreError};
+use axon_object_commit::{
+    mark_running, unmark_running, CommitStore, ETag, PutIfAbsent, PutIfMatch, RunningMarkerV1,
+    StoreError,
+};
+use axon_scan_task::v3::OutputRootV3;
 use bytes::Bytes;
 use futures::future::BoxFuture;
 
@@ -59,6 +63,172 @@ fn scope(role: CountRole, root: &str) -> ScopeBinding {
 
 fn client(mock: &Mock, role: CountRole) -> CountStoreClient<Bound<'_>> {
     CountStoreClient::new(Bound(mock, scope(role, "axon/")))
+}
+
+#[tokio::test]
+async fn running_marker_lifecycle_uses_the_exact_generation_and_slot_etag() {
+    let root = OutputRootV3::parse("s3://exchange/axon/").unwrap();
+    let marker = RunningMarkerV1 {
+        version: 1,
+        execution_id: "q".into(),
+        execution_root: "s3://exchange/axon/q/".into(),
+        owner: "Owner_1-a".into(),
+        at_ms: 42,
+    };
+    let token = Bytes::copy_from_slice(marker.owner.as_bytes());
+    let body = Bytes::from(serde_json::to_vec(&marker).unwrap());
+    let released = Bytes::from_static(b"released:Owner_1-a");
+    let slot = "_ops/owners/q";
+    let generation = "_ops/running/q~Owner_1-a";
+    let created = |bytes: &Bytes| {
+        Ok(CountReply::Created {
+            etag: Some(E1.into()),
+            size: bytes.len() as u64,
+        })
+    };
+    let active = || {
+        Ok(CountReply::Object {
+            etag: Some(E1.into()),
+            size: token.len() as u64,
+            body: Some(token.clone()),
+        })
+    };
+    let release = CountRequest::Cas {
+        key: slot.into(),
+        body: released.clone(),
+        etag: E1.into(),
+    };
+
+    let m = Mock::with(vec![
+        Ok(CountReply::Absent),
+        created(&token),
+        Err(CallError::Lost("marker create acknowledgement".into())),
+        Ok(CountReply::Object {
+            etag: Some(E2.into()),
+            size: body.len() as u64,
+            body: Some(body.clone()),
+        }),
+        active(),
+        active(),
+        Ok(CountReply::Removed),
+        Ok(CountReply::Swapped {
+            etag: Some(E2.into()),
+            size: released.len() as u64,
+        }),
+    ]);
+    let co = client(&m, CountRole::Coordinator);
+    mark_running(&co, &root, &marker).await.unwrap();
+    assert!(!unmark_running(&co, &root, "q", "earlier-owner")
+        .await
+        .unwrap());
+    assert!(unmark_running(&co, &root, "q", &marker.owner)
+        .await
+        .unwrap());
+    assert_eq!(
+        *m.calls.lock().unwrap(),
+        [
+            CountRequest::Get {
+                key: "_ops/running/q".into(),
+            },
+            CountRequest::Create {
+                key: slot.into(),
+                body: token.clone(),
+            },
+            CountRequest::Create {
+                key: generation.into(),
+                body,
+            },
+            CountRequest::Get {
+                key: generation.into(),
+            },
+            CountRequest::Get { key: slot.into() },
+            CountRequest::Get { key: slot.into() },
+            CountRequest::Remove {
+                key: generation.into(),
+            },
+            release.clone(),
+        ]
+    );
+
+    for reply in [CountReply::Removed, CountReply::Unknown] {
+        let removed = reply == CountReply::Removed;
+        let mut replies = vec![active(), Ok(reply)];
+        let mut calls = vec![
+            CountRequest::Get { key: slot.into() },
+            CountRequest::Remove {
+                key: generation.into(),
+            },
+        ];
+        if removed {
+            replies.push(Ok(CountReply::Stale));
+            calls.push(release.clone());
+        }
+        let m = Mock::with(replies);
+        let co = client(&m, CountRole::Coordinator);
+        let result = unmark_running(&co, &root, "q", &marker.owner).await;
+        if removed {
+            assert_eq!(result, Ok(false));
+        } else {
+            assert!(matches!(
+                result,
+                Err(StoreError::Ambiguous { op: "delete", .. })
+            ));
+        }
+        assert_eq!(*m.calls.lock().unwrap(), calls);
+    }
+}
+
+#[tokio::test]
+async fn invalid_running_markers_and_executor_mutations_make_no_calls() {
+    let m = Mock::default();
+    let co = client(&m, CountRole::Coordinator);
+    let ex = client(&m, CountRole::Executor);
+    let body = Bytes::from_static(b"marker");
+    let etag = ETag::new(E1);
+    for key in [
+        "other/_ops/running/q~owner",
+        "axon/q~owner",
+        "axon/nested/_ops/running/q~owner",
+        "axon/_ops/running/other~owner",
+        "axon/_ops/running/~owner",
+        "axon/_ops/running/q~",
+        "axon/_ops/running/q~~owner",
+        "axon/_ops/running/q~owner/child",
+        "axon/_ops/running/q~owner.1",
+        "axon/_ops/running/q~owner=1",
+        "axon/_ops/running/q%7Eowner",
+        &format!("axon/_ops/running/q~{}", "a".repeat(MAX_RELATIVE_KEY_BYTES)),
+    ] {
+        assert!(co.put_if_absent(key, body.clone()).await.is_err(), "{key}");
+        assert!(co.get(key, 4096).await.is_err(), "{key}");
+        assert!(co.delete(key).await.is_err(), "{key}");
+    }
+    let generation = "axon/_ops/running/q~owner";
+    assert!(ex.put_if_absent(generation, body.clone()).await.is_err());
+    assert!(ex
+        .put_if_absent("axon/_ops/owners/q", body.clone())
+        .await
+        .is_err());
+    assert!(ex.delete(generation).await.is_err());
+    assert!(co.put_if_match(generation, body, &etag).await.is_err());
+    assert!(co.list(&format!("{generation}/")).await.is_err());
+    assert!(ScopeBinding::new(CountRole::Coordinator, "axon~other/", "q").is_err());
+
+    let root = OutputRootV3::parse("s3://exchange/axon/").unwrap();
+    for (execution_id, owner) in [("other", "owner"), ("q", "owner.1")] {
+        let marker = RunningMarkerV1 {
+            version: 1,
+            execution_id: execution_id.into(),
+            execution_root: format!("s3://exchange/axon/{execution_id}/"),
+            owner: owner.into(),
+            at_ms: 42,
+        };
+        assert!(mark_running(&co, &root, &marker).await.is_err());
+        assert!(unmark_running(&co, &root, execution_id, owner)
+            .await
+            .is_err());
+    }
+    assert_eq!(m.calls(), 0);
 }
 
 #[tokio::test]
