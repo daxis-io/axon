@@ -4,7 +4,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -23,6 +23,40 @@ const RETAIN_BUCKET = "axon-private-staging";
 const RETAIN_CMD = "00000000-0000-0000-0000-000000000002";
 const BUCKET = "axon-dist-bench-fixtures";
 const PINS = { fact: 1, dim: 0 };
+// A fixed, valid test nonce (32 lowercase hex) that carries the test account id as a 12-digit run.
+// Production draws it from secrets.token_hex; the sandbox shim below pins only that one call.
+const FIXED_NONCE = `ab${ACCOUNT}cdef0123456789abcd`;
+const REAL_PYTHON = spawnSync("/bin/sh", ["-c", "command -v python3"], { encoding: "utf8" }).stdout.trim();
+// Runs the real guest loader (r2-bootstrap.py) on the argv captured from the SSM handoff. Only the
+// filesystem roots are redirected (RUN, BOOT_ID, MOUNTS); the polled path is mapped back to /run.
+const HANDOFF_HARNESS = `import importlib.util, json, os, sys
+from pathlib import Path
+from unittest.mock import patch
+
+loader, root, boot_file, mounts, instance, boot, nonce, until = sys.argv[1:9]
+spec = importlib.util.spec_from_file_location("guest_loader", loader)
+guest = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guest)
+polled = []
+real_open = os.open
+
+def recording_open(path, *args, **kwargs):
+    polled.append(str(path).replace(root, "/run", 1))
+    return real_open(path, *args, **kwargs)
+
+def stop_after_first_poll(_seconds):
+    raise TimeoutError("harness stops the loader after its first poll")
+
+with patch.object(guest, "RUN", Path(root)), patch.object(guest, "BOOT_ID", Path(boot_file)), \\
+        patch.object(guest, "MOUNTS", Path(mounts)), patch.object(os, "geteuid", return_value=0), \\
+        patch.object(os, "open", side_effect=recording_open), \\
+        patch.object(guest.time, "sleep", side_effect=stop_after_first_poll):
+    try:
+        guest.wait_for_credentials(instance, boot, nonce, int(until))
+    except TimeoutError:
+        pass
+print(json.dumps({"polled": polled}))
+`;
 
 function summary(status, levels = [1, 8], tier = "tiny/") {
   const widths = { W1: 3, W2: 10, W3: 3, W4: 4, J: 6, B: 4, S: 4, O: 3, K: 3, R: 4 };
@@ -168,13 +202,21 @@ after(() => {
   for (const dir of sandboxes) rmSync(dir, { recursive: true, force: true });
 });
 
-function sandbox(config = {}) {
+function sandbox(config = {}, { nonce } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "axon-runbook-"));
   sandboxes.push(dir);
   const bin = join(dir, "bin");
   spawnSync("mkdir", ["-p", bin]);
   writeFileSync(join(bin, "aws"), STUB);
   chmodSync(join(bin, "aws"), 0o755);
+  if (nonce) {
+    // Test-only: the one token_hex call returns the fixed nonce; every other python3 call is real.
+    writeFileSync(join(bin, "python3"), `#!/usr/bin/env bash
+if [[ "$*" == *token_hex* ]]; then echo ${nonce}; exit 0; fi
+exec ${REAL_PYTHON} "$@"
+`);
+    chmodSync(join(bin, "python3"), 0o755);
+  }
   // Only the runbook's observation advances. The EC2 event is captured once at start.
   writeFileSync(join(bin, "date"), `#!/usr/bin/env bash
 if [[ -n "\${STUB_RECENT_STALE:-}" && "$*" == "-u +%s" ]]; then
@@ -218,6 +260,20 @@ function run(box, args, extra) {
 }
 
 const index = (calls, needle) => calls.findIndex((c) => c.includes(needle));
+
+// Parses the logged `ssm send-command` that hands the credentials to the guest: the JSON
+// parameters are the logged argument between --parameters and the trailing --query.
+function handoff(calls) {
+  const line = calls.find((c) => c.includes("send-command") && c.includes("python3 -I -"));
+  assert.ok(line, "the handoff SSM command was sent");
+  const start = line.indexOf("--parameters ") + "--parameters ".length;
+  const [command] = JSON.parse(line.slice(start, line.lastIndexOf(" --query Command.CommandId"))).commands;
+  const head = command.match(/^python3 -I - (\S+) (\S+) (\S+) (\S+) /);
+  assert.ok(head, "the handoff runs the loader with instance, boot, nonce and deadline argv");
+  const marker = "<<'AXON_R2_BOOTSTRAP_PY'\n";
+  const source = command.slice(command.indexOf(marker) + marker.length, command.lastIndexOf("\nAXON_R2_BOOTSTRAP_PY"));
+  return { argv: head.slice(1, 5), source };
+}
 
 test("the hosted guard refuses without each piece, before any AWS call", () => {
   const box = sandbox();
@@ -707,15 +763,62 @@ test("the guarded R2 bootstrap starts after both stop safeguards and binds readi
   assert.match(r.calls[sent], /"executionTimeout": \["[1-9][0-9]*"\]/);
   assert.ok(r.calls[sent].includes(`${INSTANCE} ${BOOT_ID} ${boot.nonce} ${boot.wait_until_unix}`));
   assert.doesNotMatch(r.calls[sent], /r2-fixtures-readonly\.env/);
-  // The exact guest path is the loader's contract: the mocked SSM command carries the nonce and
-  // the loader source that builds /run/axon-r2-<nonce>/credentials.json from it. The human log
-  // carries neither the nonce nor the path, so redaction of 12-digit runs cannot rewrite them.
-  assert.ok(r.calls[sent].includes(boot.nonce));
-  assert.ok(r.calls[sent].includes("axon-r2-{nonce}"));
-  assert.ok(r.calls[sent].includes("credentials.json"));
   assert.equal(r.text.includes(boot.nonce), false, r.text);
-  assert.equal(r.text.includes(`/run/axon-r2-${boot.nonce}/credentials.json`), false, r.text);
-  assert.match(r.text, /R2 bootstrap armed: until_unix=\d+ \(guest nonce and credential path are recorded in the receipt/);
+});
+
+test("the R2 handoff is exact: both shutdown safeguards first, the real loader's path, the full status line", () => {
+  const box = sandbox({ r2_bootstrap_seconds: 30 }, { nonce: FIXED_NONCE });
+  const r = run(box, GUARDED(box));
+  assert.equal(r.code, 0, r.text);
+  const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
+  const boot = receipt.r2_bootstrap;
+  assert.equal(boot.status, "ready");
+  assert.equal(boot.nonce, FIXED_NONCE);
+  assert.equal(boot.boot_id, BOOT_ID);
+
+  // Both shutdown safeguards are in place before the credential handoff is sent: the on-instance
+  // timer (sent first, read back in the mocks) and the CloudWatch stop alarm (created, then confirmed).
+  const sent = index(r.calls, "python3 -I -");
+  assert.ok(sent !== -1, r.text);
+  const timer = index(r.calls, "shutdown -h +90");
+  assert.ok(timer !== -1 && timer < sent, "on-instance timer precedes the handoff");
+  const alarm = index(r.calls, "put-metric-alarm");
+  const confirmed = index(r.calls, "describe-alarms");
+  assert.ok(alarm !== -1 && alarm < confirmed && confirmed < sent, "CloudWatch stop alarm is confirmed before the handoff");
+
+  // The handoff boundary: the SSM command's parsed argv is exactly this attempt's instance, boot,
+  // nonce and deadline; the loader source it carries is the one the harness runs below.
+  const h = handoff(r.calls);
+  assert.deepEqual(h.argv, [INSTANCE, BOOT_ID, FIXED_NONCE, String(boot.wait_until_unix)]);
+  assert.ok(h.source.includes('RUN = Path("/run")'), "the loader's RUN is /run");
+
+  // Real loader on the captured argv: the path it polls is the whole guest path, nothing rewritten.
+  const root = join(box.dir, "run");
+  mkdirSync(root);
+  const loader = join(box.dir, "r2-bootstrap.py");
+  const harness = join(box.dir, "loader-handoff.py");
+  const bootFile = join(box.dir, "boot_id");
+  const mounts = join(box.dir, "mountinfo");
+  writeFileSync(loader, h.source);
+  writeFileSync(harness, HANDOFF_HARNESS);
+  writeFileSync(bootFile, BOOT_ID);
+  writeFileSync(mounts, `1 0 0:1 / ${root} rw - tmpfs tmpfs rw\n`);
+  const g = spawnSync("python3", ["-I", harness, loader, root, bootFile, mounts, ...h.argv], { encoding: "utf8" });
+  assert.equal(g.status, 0, g.stderr);
+  assert.deepEqual(JSON.parse(g.stdout).polled, [`/run/axon-r2-${FIXED_NONCE}/credentials.json`]);
+
+  // The human log: one exact status line, deadline from this attempt, no nonce, no guest path,
+  // and account ids still masked (the nonce itself carries the account id).
+  const armed = r.text.split("\n").filter((line) => line.includes("R2 bootstrap"));
+  assert.equal(armed.length, 1, r.text);
+  assert.match(armed[0], new RegExp(
+    `^\\d{2}:\\d{2}:\\d{2}Z R2 bootstrap armed: until_unix=${boot.wait_until_unix} ` +
+    "\\(guest nonce and credential path are recorded in the receipt, not printed\\)$",
+  ));
+  assert.equal(r.text.includes(FIXED_NONCE), false, r.text);
+  assert.equal(r.text.includes("axon-r2"), false, r.text);
+  assert.equal(r.text.includes(ACCOUNT), false, r.text);
+  assert.ok(r.text.includes("<AWS_ACCOUNT_ID>"), r.text);
 });
 
 test("the human log masks account ids without rewriting the guest-facing status", () => {
