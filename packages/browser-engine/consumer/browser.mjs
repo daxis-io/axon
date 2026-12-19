@@ -75,6 +75,48 @@ try {
   await page.goto(url);
   await page.waitForFunction(() => window.proof !== undefined);
 
+  await page.evaluate(() => window.proof.openIpcSeed());
+  const beforeLocal = served.length;
+  const localIpc = await page.evaluate(() => window.proof.localIpc());
+  assert.equal(
+    served.length,
+    beforeLocal,
+    'local IPC queries must not request local assets or data',
+  );
+  assert.equal(
+    external.length,
+    0,
+    'local IPC queries must not request external assets or data',
+  );
+  assert.equal(localIpc.callerBytes, localIpc.inputLength);
+  assert.equal(localIpc.registered.input_bytes, localIpc.inputLength);
+  assert.equal(localIpc.registered.row_count, 2);
+  assert(localIpc.registered.retained_bytes > 0);
+  assert.deepEqual(localIpc.reopened, localIpc.registered);
+  for (const refusal of [
+    localIpc.malformed,
+    localIpc.duplicate,
+    localIpc.scoped,
+    localIpc.disposed,
+  ]) {
+    assert.equal(refusal.kind, 'AxonWorkerError');
+    assert.equal(refusal.code, 'invalid_request');
+  }
+  for (const result of localIpc.results) {
+    assert.deepEqual(result, {
+      types: ['Decimal[38e+2]', 'Date32<DAY>'],
+      amount: '900719925474099325',
+      day: Date.UTC(2024, 1, 29),
+      rows: 2,
+      target: 'browser_wasm',
+      fetched: 0,
+      fallback: null,
+    });
+  }
+  console.log(
+    `PASS ${name} packaged local Arrow IPC round trip without network reads`,
+  );
+
   const opened = await page.evaluate(() => window.proof.open());
   assert.deepEqual(opened, { name: 'table', request_id: 'open-v10' });
   const start = responses.length;
@@ -188,8 +230,8 @@ try {
   );
   assert.deepEqual(
     instantiations.map(({ progress }) => progress.context.request_id),
-    ['open-v10'],
-    'the post-refusal query must use the original worker session without reopening',
+    ['open-local-ipc-seed'],
+    'local IPC and snapshot queries must reuse the same worker session',
   );
   const refusedIds = new Set([
     'wrong-snapshot',
@@ -250,6 +292,7 @@ try {
     opened,
     snapshot: { uri: snapshot.table_uri, version: snapshot.snapshot_version },
     first,
+    localIpc,
     partialRanges,
     capability,
     wrongSnapshot,

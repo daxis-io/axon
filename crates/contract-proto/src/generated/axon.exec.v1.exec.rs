@@ -7839,6 +7839,137 @@ impl ::buffa::ExtensionSet for BrowserWorkerOpenParquetDatasetCommand {
         &mut self.__buffa_unknown_fields
     }
 }
+/// Registers a complete caller-supplied Arrow IPC stream in the browser session.
+#[derive(Clone, PartialEq, Default)]
+pub struct BrowserWorkerRegisterArrowIpcTableCommand {
+    /// Field 1: `request_id`
+    pub request_id: ::buffa::alloc::string::String,
+    /// Field 2: `name`
+    pub name: ::buffa::alloc::string::String,
+    /// Field 3: `bytes`
+    pub bytes: ::buffa::alloc::vec::Vec<u8>,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for BrowserWorkerRegisterArrowIpcTableCommand {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("BrowserWorkerRegisterArrowIpcTableCommand")
+            .field("request_id", &self.request_id)
+            .field("name", &self.name)
+            .field("bytes", &self.bytes)
+            .finish()
+    }
+}
+impl BrowserWorkerRegisterArrowIpcTableCommand {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/axon.exec.v1.BrowserWorkerRegisterArrowIpcTableCommand";
+}
+::buffa::impl_default_instance!(BrowserWorkerRegisterArrowIpcTableCommand);
+impl ::buffa::MessageName for BrowserWorkerRegisterArrowIpcTableCommand {
+    const PACKAGE: &'static str = "axon.exec.v1";
+    const NAME: &'static str = "BrowserWorkerRegisterArrowIpcTableCommand";
+    const FULL_NAME: &'static str = "axon.exec.v1.BrowserWorkerRegisterArrowIpcTableCommand";
+    const TYPE_URL: &'static str = "type.googleapis.com/axon.exec.v1.BrowserWorkerRegisterArrowIpcTableCommand";
+}
+impl ::buffa::Message for BrowserWorkerRegisterArrowIpcTableCommand {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// The result is a `u32`; the protobuf specification requires all
+    /// messages to fit within 2 GiB (2,147,483,647 bytes), so a
+    /// compliant message will never overflow this type.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u32;
+        if !self.request_id.is_empty() {
+            size += 1u32 + ::buffa::types::string_encoded_len(&self.request_id) as u32;
+        }
+        if !self.name.is_empty() {
+            size += 1u32 + ::buffa::types::string_encoded_len(&self.name) as u32;
+        }
+        if !self.bytes.is_empty() {
+            size += 1u32 + ::buffa::types::bytes_encoded_len(&self.bytes) as u32;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u32;
+        size
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::bytes::BufMut,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.request_id.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.request_id, buf);
+        }
+        if !self.name.is_empty() {
+            ::buffa::types::put_string_field(2u32, &self.name, buf);
+        }
+        if !self.bytes.is_empty() {
+            ::buffa::types::put_bytes_field(3u32, &self.bytes, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.request_id, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.name, buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_bytes(&mut self.bytes, buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.request_id.clear();
+        self.name.clear();
+        self.bytes.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for BrowserWorkerRegisterArrowIpcTableCommand {
+    const PROTO_FQN: &'static str = "axon.exec.v1.BrowserWorkerRegisterArrowIpcTableCommand";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
 /// Requests Parquet metadata for one file in a registered table.
 #[derive(Clone, PartialEq, Default)]
 pub struct BrowserWorkerInspectParquetCommand {
@@ -8510,6 +8641,16 @@ impl ::buffa::Message for BrowserWorkerCommand {
                         += 1u32 + ::buffa::encoding::varint_len(inner as u64) as u32
                             + inner;
                 }
+                __buffa::oneof::browser_worker_command::Command::RegisterArrowIpcTable(
+                    x,
+                ) => {
+                    let __slot = __cache.reserve();
+                    let inner = x.compute_size(__cache);
+                    __cache.set(__slot, inner);
+                    size
+                        += 1u32 + ::buffa::encoding::varint_len(inner as u64) as u32
+                            + inner;
+                }
             }
         }
         size += self.__buffa_unknown_fields.encoded_len() as u32;
@@ -8577,6 +8718,16 @@ impl ::buffa::Message for BrowserWorkerCommand {
                 __buffa::oneof::browser_worker_command::Command::Dispose(x) => {
                     ::buffa::types::put_len_delimited_header(
                         7u32,
+                        __cache.consume_next(),
+                        buf,
+                    );
+                    x.write_to(__cache, buf);
+                }
+                __buffa::oneof::browser_worker_command::Command::RegisterArrowIpcTable(
+                    x,
+                ) => {
+                    ::buffa::types::put_len_delimited_header(
+                        8u32,
                         __cache.consume_next(),
                         buf,
                     );
@@ -8746,6 +8897,28 @@ impl ::buffa::Message for BrowserWorkerCommand {
                     ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
                     self.command = ::core::option::Option::Some(
                         __buffa::oneof::browser_worker_command::Command::Dispose(
+                            ::buffa::alloc::boxed::Box::new(val),
+                        ),
+                    );
+                }
+            }
+            8u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                if let ::core::option::Option::Some(
+                    __buffa::oneof::browser_worker_command::Command::RegisterArrowIpcTable(
+                        ref mut existing,
+                    ),
+                ) = self.command
+                {
+                    ::buffa::Message::merge_length_delimited(&mut **existing, buf, ctx)?;
+                } else {
+                    let mut val = ::core::default::Default::default();
+                    ::buffa::Message::merge_length_delimited(&mut val, buf, ctx)?;
+                    self.command = ::core::option::Option::Some(
+                        __buffa::oneof::browser_worker_command::Command::RegisterArrowIpcTable(
                             ::buffa::alloc::boxed::Box::new(val),
                         ),
                     );
@@ -11513,6 +11686,172 @@ pub mod browser_worker_event_envelope {
     #[doc(inline)]
     pub use super::__buffa::view::oneof::browser_worker_event_envelope::Event as EventView;
 }
+/// Reports admission accounting for a local Arrow IPC table.
+#[derive(Clone, PartialEq, Default)]
+pub struct ArrowIpcTableSummary {
+    /// Field 1: `name`
+    pub name: ::buffa::alloc::string::String,
+    /// Field 2: `row_count`
+    pub row_count: u64,
+    /// Field 3: `batch_count`
+    pub batch_count: u64,
+    /// Field 4: `input_bytes`
+    pub input_bytes: u64,
+    /// Field 5: `retained_bytes`
+    pub retained_bytes: u64,
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for ArrowIpcTableSummary {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("ArrowIpcTableSummary")
+            .field("name", &self.name)
+            .field("row_count", &self.row_count)
+            .field("batch_count", &self.batch_count)
+            .field("input_bytes", &self.input_bytes)
+            .field("retained_bytes", &self.retained_bytes)
+            .finish()
+    }
+}
+impl ArrowIpcTableSummary {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/axon.exec.v1.ArrowIpcTableSummary";
+}
+::buffa::impl_default_instance!(ArrowIpcTableSummary);
+impl ::buffa::MessageName for ArrowIpcTableSummary {
+    const PACKAGE: &'static str = "axon.exec.v1";
+    const NAME: &'static str = "ArrowIpcTableSummary";
+    const FULL_NAME: &'static str = "axon.exec.v1.ArrowIpcTableSummary";
+    const TYPE_URL: &'static str = "type.googleapis.com/axon.exec.v1.ArrowIpcTableSummary";
+}
+impl ::buffa::Message for ArrowIpcTableSummary {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// The result is a `u32`; the protobuf specification requires all
+    /// messages to fit within 2 GiB (2,147,483,647 bytes), so a
+    /// compliant message will never overflow this type.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u32;
+        if !self.name.is_empty() {
+            size += 1u32 + ::buffa::types::string_encoded_len(&self.name) as u32;
+        }
+        if self.row_count != 0u64 {
+            size += 1u32 + ::buffa::types::uint64_encoded_len(self.row_count) as u32;
+        }
+        if self.batch_count != 0u64 {
+            size += 1u32 + ::buffa::types::uint64_encoded_len(self.batch_count) as u32;
+        }
+        if self.input_bytes != 0u64 {
+            size += 1u32 + ::buffa::types::uint64_encoded_len(self.input_bytes) as u32;
+        }
+        if self.retained_bytes != 0u64 {
+            size
+                += 1u32 + ::buffa::types::uint64_encoded_len(self.retained_bytes) as u32;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u32;
+        size
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::bytes::BufMut,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if !self.name.is_empty() {
+            ::buffa::types::put_string_field(1u32, &self.name, buf);
+        }
+        if self.row_count != 0u64 {
+            ::buffa::types::put_uint64_field(2u32, self.row_count, buf);
+        }
+        if self.batch_count != 0u64 {
+            ::buffa::types::put_uint64_field(3u32, self.batch_count, buf);
+        }
+        if self.input_bytes != 0u64 {
+            ::buffa::types::put_uint64_field(4u32, self.input_bytes, buf);
+        }
+        if self.retained_bytes != 0u64 {
+            ::buffa::types::put_uint64_field(5u32, self.retained_bytes, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.name, buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.row_count = ::buffa::types::decode_uint64(buf)?;
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.batch_count = ::buffa::types::decode_uint64(buf)?;
+            }
+            4u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.input_bytes = ::buffa::types::decode_uint64(buf)?;
+            }
+            5u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.retained_bytes = ::buffa::types::decode_uint64(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.name.clear();
+        self.row_count = 0u64;
+        self.batch_count = 0u64;
+        self.input_bytes = 0u64;
+        self.retained_bytes = 0u64;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for ArrowIpcTableSummary {
+    const PROTO_FQN: &'static str = "axon.exec.v1.ArrowIpcTableSummary";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
 /// Acknowledges successful table registration.
 #[derive(Clone, PartialEq, Default)]
 pub struct BrowserWorkerOpenedEnvelope {
@@ -11520,6 +11859,8 @@ pub struct BrowserWorkerOpenedEnvelope {
     pub request_id: ::buffa::alloc::string::String,
     /// Field 2: `name`
     pub name: ::buffa::alloc::string::String,
+    /// Field 3: `arrow_ipc`
+    pub arrow_ipc: ::buffa::MessageField<ArrowIpcTableSummary>,
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
 }
@@ -11528,6 +11869,7 @@ impl ::core::fmt::Debug for BrowserWorkerOpenedEnvelope {
         f.debug_struct("BrowserWorkerOpenedEnvelope")
             .field("request_id", &self.request_id)
             .field("name", &self.name)
+            .field("arrow_ipc", &self.arrow_ipc)
             .finish()
     }
 }
@@ -11552,7 +11894,7 @@ impl ::buffa::Message for BrowserWorkerOpenedEnvelope {
     /// messages to fit within 2 GiB (2,147,483,647 bytes), so a
     /// compliant message will never overflow this type.
     #[allow(clippy::let_and_return)]
-    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+    fn compute_size(&self, __cache: &mut ::buffa::SizeCache) -> u32 {
         #[allow(unused_imports)]
         use ::buffa::Enumeration as _;
         let mut size = 0u32;
@@ -11562,12 +11904,20 @@ impl ::buffa::Message for BrowserWorkerOpenedEnvelope {
         if !self.name.is_empty() {
             size += 1u32 + ::buffa::types::string_encoded_len(&self.name) as u32;
         }
+        if self.arrow_ipc.is_set() {
+            let __slot = __cache.reserve();
+            let inner_size = self.arrow_ipc.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u32 + ::buffa::encoding::varint_len(inner_size as u64) as u32
+                    + inner_size;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u32;
         size
     }
     fn write_to(
         &self,
-        _cache: &mut ::buffa::SizeCache,
+        __cache: &mut ::buffa::SizeCache,
         buf: &mut impl ::buffa::bytes::BufMut,
     ) {
         #[allow(unused_imports)]
@@ -11577,6 +11927,10 @@ impl ::buffa::Message for BrowserWorkerOpenedEnvelope {
         }
         if !self.name.is_empty() {
             ::buffa::types::put_string_field(2u32, &self.name, buf);
+        }
+        if self.arrow_ipc.is_set() {
+            ::buffa::types::put_len_delimited_header(3u32, __cache.consume_next(), buf);
+            self.arrow_ipc.write_to(__cache, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -11605,6 +11959,17 @@ impl ::buffa::Message for BrowserWorkerOpenedEnvelope {
                 )?;
                 ::buffa::types::merge_string(&mut self.name, buf)?;
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::Message::merge_length_delimited(
+                    self.arrow_ipc.get_or_insert_default(),
+                    buf,
+                    ctx,
+                )?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -11615,6 +11980,7 @@ impl ::buffa::Message for BrowserWorkerOpenedEnvelope {
     fn clear(&mut self) {
         self.request_id.clear();
         self.name.clear();
+        self.arrow_ipc = ::buffa::MessageField::none();
         self.__buffa_unknown_fields.clear();
     }
 }
