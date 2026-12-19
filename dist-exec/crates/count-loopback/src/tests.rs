@@ -127,3 +127,157 @@ async fn serve_with_local_binding_intercepts() {
     }
     std::future::pending::<()>().await;
 }
+
+fn spawn_relay(
+    listener: TcpListener,
+    role: CountRole,
+    target_host: &str,
+    resolve_to: SocketAddr,
+) -> SocketAddr {
+    let addr = listener.local_addr().unwrap();
+    let client = direct_client()
+        .resolve(target_host, resolve_to)
+        .build()
+        .unwrap();
+    let relay = BindingRelay {
+        authority: addr.to_string(),
+        target: format!("http://{target_host}{FORWARD_PATH}"),
+        role,
+        client,
+        slot: Semaphore::new(1),
+    };
+    let app = Router::new().fallback(binding).with_state(Arc::new(relay));
+    tokio::spawn(axum::serve(listener, app).into_future());
+    addr
+}
+
+/// Paired mode: the relay is wired to the actual scoped Store Worker through the pinned Workerd
+/// fixture (count-store-pair.test.mjs). Accepts and cross-role refusals of
+/// `CountStoreClient::new_expecting` are asserted here; the wiring negatives are relays the
+/// Node side drives and checks against the exact upstream status.
+#[tokio::test]
+#[ignore = "driven by the paired Store Workerd test"]
+async fn serve_with_paired_store_intercepts() {
+    const MISMATCH: &str =
+        "count-store config refused: the transport is bound to a different role, root or execution";
+    let intercept: SocketAddr = std::env::var("AXON_COUNT_TEST_INTERCEPT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let variants: std::collections::BTreeMap<String, SocketAddr> =
+        std::env::var("AXON_COUNT_TEST_VARIANTS")
+            .unwrap()
+            .split(',')
+            .map(|item| {
+                let (name, addr) = item.split_once('=').unwrap();
+                (name.to_string(), addr.parse().unwrap())
+            })
+            .collect();
+    assert!(intercept.ip().is_loopback() && variants.values().all(|a| a.ip().is_loopback()));
+    let client = direct_client().build().unwrap();
+    let (mut accepted, mut refused, mut relays) = (0, 0, 0);
+    for (role, opposite, root, execution) in [
+        (
+            CountRole::Coordinator,
+            CountRole::Executor,
+            "coordinator/",
+            "query-c",
+        ),
+        (
+            CountRole::Executor,
+            CountRole::Coordinator,
+            "executor/",
+            "query-e",
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = spawn_relay(listener, role, host(role), intercept);
+        relays += 1;
+        let endpoint = LoopbackEndpoint::parse(&format!("http://{addr}{FORWARD_PATH}")).unwrap();
+        let wire = timeout(DEADLINE, read_reply(client.post(endpoint.url())))
+            .await
+            .unwrap()
+            .unwrap();
+        let actual = ScopeBinding::from_wire(&wire).unwrap();
+        let expected = ScopeBinding::new(role, root, execution).unwrap();
+        assert!(CountStoreClient::new_expecting(Probe(actual.clone()), &expected).is_ok());
+        accepted += 1;
+        for wrong in [
+            ScopeBinding::new(opposite, root, execution).unwrap(),
+            ScopeBinding::new(role, "other/", execution).unwrap(),
+            ScopeBinding::new(role, root, "other-execution").unwrap(),
+        ] {
+            let error = CountStoreClient::new_expecting(Probe(actual.clone()), &wrong)
+                .err()
+                .expect("a mismatched pin must be refused");
+            assert_eq!(error.to_string(), MISMATCH);
+            refused += 1;
+        }
+        println!("PAIR_LISTEN {} {addr}", host(role));
+    }
+    let executor = CountRole::Executor;
+    let coordinator = CountRole::Coordinator;
+    // (case, relay role, host the relay targets, socket it resolves to)
+    let cases = [
+        (
+            "wrong-binding",
+            executor,
+            host(executor),
+            variants["wrong-binding"],
+        ),
+        (
+            "missing-binding",
+            executor,
+            host(executor),
+            variants["missing-binding"],
+        ),
+        ("unpinned", executor, host(executor), variants["unpinned"]),
+        ("no-owner", executor, host(executor), variants["no-owner"]),
+        (
+            "cross-executor-to-coordinator-host",
+            executor,
+            host(coordinator),
+            intercept,
+        ),
+        (
+            "cross-coordinator-to-executor-host",
+            coordinator,
+            host(executor),
+            intercept,
+        ),
+        (
+            "foreign-host",
+            executor,
+            "axon-count-store-foreign.invalid",
+            intercept,
+        ),
+    ];
+    for (case, role, target_host, resolve_to) in cases {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = spawn_relay(listener, role, target_host, resolve_to);
+        relays += 1;
+        println!("PAIR_LISTEN {case} {addr}");
+    }
+    println!("PAIR_RESULT accepted={accepted} refused={refused} relays={relays}");
+    // Stay up until the driver sends `PAIR_SHUTDOWN <32 lowercase hex>\n` on stdin, then echo that
+    // challenge. EOF, an over-long line or any other request panics: the test fails and prints nothing.
+    let challenge = tokio::task::spawn_blocking(|| {
+        use std::io::{BufRead, Read};
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .take(64)
+            .read_line(&mut line)
+            .unwrap();
+        let challenge = line
+            .strip_suffix('\n')
+            .and_then(|rest| rest.strip_prefix("PAIR_SHUTDOWN "))
+            .filter(|c| c.len() == 32 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .unwrap_or_else(|| panic!("invalid shutdown request"))
+            .to_string();
+        challenge
+    })
+    .await
+    .unwrap();
+    println!("PAIR_DONE {challenge}");
+}
