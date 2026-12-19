@@ -210,9 +210,13 @@ the probe credential, and verify replies over a process-bound private transport.
 An admission consumer would also need to revalidate the launch and boot before
 dispatch and establish ownership before any retirement.
 
-From `dist-exec`, run the paired loopback test and startup refusal checks with
-the existing local COUNT fixture and table and output operation counters.
+From `dist-exec`, run the receiver checks against the existing local COUNT
+fixture. The binary unit tests assert zero table and output operations. The
+integration test starts two receiver processes, checks refusals across contexts,
+and prints both launch IDs, profile digests, PIDs, and boot IDs before and after
+restart.
 
 ```sh
 cargo shared test --locked -p axon-orders-revenue --bin axon-orders-revenue -j2 count_readiness -- --nocapture
+cargo shared test --locked -p axon-orders-revenue --test count_readiness -j2 -- --nocapture
 ```

@@ -977,111 +977,20 @@ pub(super) async fn read_scoped_object(
 }
 
 #[cfg(all(test, unix))]
+#[path = "../tests/support/mod.rs"]
+mod test_fixture;
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
-
-    fn private_dir() -> std::io::Result<tempfile::TempDir> {
-        use std::os::unix::fs::PermissionsExt;
-        tempfile::Builder::new()
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()
-    }
-
-    fn hosted_fixture(dir: &std::path::Path) -> Result<(Profile, BTreeMap<&'static str, String>)> {
-        let guard = dir.join("guard.json");
-        std::fs::write(
-            &guard,
-            include_str!("../../front-door/config/spend-guard.local.json"),
-        )?;
-        let pricing = dir.join("pricing.json");
-        std::fs::write(
-            &pricing,
-            include_str!("../../front-door/config/pricing.json"),
-        )?;
-        let file_hash = sha256_hex(b"x");
-        let manifest_json = serde_json::to_string(&json!([
-            {"byte_size":1,"path":"_delta_log/00000000000000000000.json","sha256":file_hash},
-            {"byte_size":1,"path":"a.parquet","sha256":file_hash}
-        ]))?;
-        let manifest_sha256 = sha256_hex(manifest_json.as_bytes());
-        let binding = Binding {
-            execution_id: "a".repeat(64),
-            enforcement_owner: "owner".into(),
-            scope_id: "scope".into(),
-            policy_decision_id: "policy".into(),
-            resource: Resource {
-                connection_id: "connection".into(),
-                provider_namespace: "tables".into(),
-                provider_object_id: "fixture".into(),
-            },
-            table_uri: format!(
-                "r2://tables/{}{manifest_sha256}/{}/",
-                synthetic::NAMESPACE,
-                "b".repeat(64)
-            ),
-            delta_version: 0,
-            active_snapshot_sha256: sha256_hex(&serde_json::to_vec(&(
-                0,
-                [("a.parquet", 1, file_hash)],
-            ))?),
-            manifest_sha256,
-        };
-        let output_root = format!("file://{}/", dir.display());
-        let bearer = "c".repeat(64);
-        let cap = synthetic::MAX_MANIFEST as u64 + 1 + 2;
-        let profile = Profile {
-            port: 0,
-            bearer_sha256: sha256_hex(bearer.as_bytes()),
-            source_directory: dir.join("missing-source"),
-            manifest_json,
-            binding: binding.clone(),
-            deadline_at_ms: now_ms() + MAX_WALL_MS,
-            max_scan_bytes: cap,
-            max_arrow_ipc_bytes: MAX_IPC_BYTES,
-            hosted: Some(HostedCount {
-                plan: CountPlan::OneWasmScanOneNativeCountReducer,
-                planning_read_bytes: 2,
-                output_root: output_root.clone(),
-                control_bucket: "control".into(),
-            }),
-            readiness: None,
-        };
-        let config = BTreeMap::from([
-            ("TABLES", format!("orders={}", binding.table_uri)),
-            ("OUTPUT_URI_PREFIX", output_root),
-            ("CONTROL_BUCKET", "control".into()),
-            ("ENABLE_TEST_LOCAL_STORE", "1".into()),
-            ("CONTROL_LOCAL_STORE_ROOT", dir.display().to_string()),
-            ("LEAF_ENDPOINTS", "http://127.0.0.1:9/leaf".into()),
-            ("NATIVE_ENDPOINTS", "http://127.0.0.1:9/native".into()),
-            ("LEAF_SHARED_SECRET", "test-secret".into()),
-            ("COUNT_DISPATCH_HMAC_KEY", "a".repeat(64)),
-            ("PRICING_CONFIG", pricing.display().to_string()),
-            ("SPEND_GUARD_CONFIG", guard.display().to_string()),
-        ]);
-        Ok((profile, config))
-    }
-
-    fn write_profile(file: &std::path::Path, profile: &Profile) -> Result<String> {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let bytes = serde_json::to_vec(profile)?;
-        std::fs::OpenOptions::new()
-            .mode(0o600)
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(file)?
-            .write_all(&bytes)?;
-        Ok(sha256_hex(&bytes))
-    }
+    use test_fixture::{hosted_fixture, private_dir, write_profile, QUERY_BEARER};
 
     #[tokio::test]
     async fn count_reserves_before_capture_and_keeps_failed_admission_spent() -> Result<()> {
         let dir = private_dir()?;
         let (profile, config) = hosted_fixture(dir.path())?;
-        let binding = profile.binding.clone();
-        let bearer = "c".repeat(64);
+        let profile: Profile = serde_json::from_value(profile)?;
+        let binding = &profile.binding;
         let cap = profile.max_scan_bytes;
         let file = dir.path().join("profile.json");
         let sha = write_profile(&file, &profile)?;
@@ -1092,7 +1001,7 @@ mod tests {
             let request = Request::builder()
                 .method("POST")
                 .uri(PATH)
-                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::AUTHORIZATION, format!("Bearer {QUERY_BEARER}"))
                 .body(axum::body::Body::from(
                     json!({
                         "binding": binding,
@@ -1117,7 +1026,8 @@ mod tests {
     #[tokio::test]
     async fn count_readiness_requires_validated_startup() -> Result<()> {
         let dir = private_dir()?;
-        let (mut profile, config) = hosted_fixture(dir.path())?;
+        let (profile, config) = hosted_fixture(dir.path())?;
+        let mut profile: Profile = serde_json::from_value(profile)?;
         let file = dir.path().join("profile.json");
         let load =
             |sha: &str| load_ingress(file.to_str().unwrap(), sha, &|key| config.get(key).cloned());
@@ -1154,111 +1064,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn count_readiness_binds_paired_launches_and_boots_without_query_effects() -> Result<()> {
+    async fn count_readiness_has_no_query_effects() -> Result<()> {
+        let dir = private_dir()?;
+        let (mut profile, config) = hosted_fixture(dir.path())?;
+        let launch_id = Uuid::new_v4().to_string();
+        let bearer = "d".repeat(64);
+        profile["readiness"] = json!({
+            "launch_id": launch_id,
+            "bearer_sha256": sha256_hex(bearer.as_bytes()),
+        });
+        let file = dir.path().join("profile.json");
+        let sha = write_profile(&file, &profile)?;
+        let state = Arc::new(load_ingress(file.to_str().unwrap(), &sha, &|key| {
+            config.get(key).cloned()
+        })?);
         let mut servers = tokio::task::JoinSet::new();
+        let base = super::super::serve(receiver_router(state.clone()), &mut servers).await?;
         let client = reqwest::Client::builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
             .build()?;
-        let launches = [Uuid::new_v4().to_string(), Uuid::new_v4().to_string()];
-        let bearers = ["d".repeat(64), "e".repeat(64)];
-        let dirs = [private_dir()?, private_dir()?];
-        let mut boots = Vec::new();
-        let mut receivers = Vec::new();
-        for i in 0..2 {
-            let (mut profile, config) = hosted_fixture(dirs[i].path())?;
-            profile.deadline_at_ms = now_ms() + 60_000;
-            profile.readiness = Some(ReadinessConfig {
-                launch_id: launches[i].clone(),
-                bearer_sha256: sha256_hex(bearers[i].as_bytes()),
-            });
-            let file = dirs[i].path().join("profile.json");
-            let sha = write_profile(&file, &profile)?;
-            let load = || {
-                load_ingress(file.to_str().unwrap(), &sha, &|key| {
-                    config.get(key).cloned()
-                })
-            };
-            let state = Arc::new(load()?);
-            let base = super::super::serve(receiver_router(state.clone()), &mut servers).await?;
-            let endpoint = format!("{base}{READINESS_PATH}");
-            let restarted = load()?.readiness.unwrap();
-            receivers.push((state, sha, endpoint, restarted));
+        for _ in 0..2 {
+            let response = client
+                .post(format!("{base}{READINESS_PATH}"))
+                .bearer_auth(&bearer)
+                .json(&json!({"role": "coordinator", "launch_id": launch_id}))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
         }
-        for (i, (state, sha, endpoint, restarted)) in receivers.into_iter().enumerate() {
-            let ask = json!({"role": "coordinator", "launch_id": launches[i]});
-            let send = |bearer: Option<&str>, body: Value| {
-                let req = client.post(&endpoint).json(&body);
-                match bearer {
-                    Some(bearer) => req.bearer_auth(bearer).send(),
-                    None => req.send(),
-                }
-            };
-            let positive = send(Some(&bearers[i]), ask.clone()).await?;
-            assert_eq!(positive.status(), StatusCode::OK);
-            assert_eq!(positive.headers()[header::CACHE_CONTROL], "no-store");
-            let boot: ReceiverBoot = positive.json().await?;
-            assert_eq!(boot.launch.launch_id, launches[i]);
-            assert_eq!(boot.launch.role, ReceiverRole::Coordinator);
-            assert_eq!(boot.profile_sha256, sha);
-            let repeated: ReceiverBoot = send(Some(&bearers[i]), ask.clone()).await?.json().await?;
-            assert_eq!(boot, repeated);
-            assert_eq!(restarted.boot.launch, boot.launch);
-            assert_ne!(restarted.boot.boot_id, boot.boot_id);
-
-            for bearer in [
-                None,
-                Some("c".repeat(64).as_str()),
-                Some(bearers[1 - i].as_str()),
-            ] {
-                assert_eq!(
-                    send(bearer, ask.clone()).await?.status(),
-                    StatusCode::FORBIDDEN
-                );
-            }
-            for (body, status) in [
-                (
-                    json!({"role": "coordinator", "launch_id": launches[1 - i]}),
-                    StatusCode::FORBIDDEN,
-                ),
-                (
-                    json!({"role": "executor", "launch_id": launches[i]}),
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                ),
-                (
-                    json!({"role": "coordinator"}),
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                ),
-                (
-                    json!({"launch_id": launches[i]}),
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                ),
-                (
-                    json!({"role": "coordinator", "launch_id": launches[i], "boot_id": boot.boot_id}),
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                ),
-                (
-                    json!({"role": "coordinator", "launch_id": "z".repeat(256)}),
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                ),
-            ] {
-                assert_eq!(send(Some(&bearers[i]), body).await?.status(), status);
-            }
-            println!(
-                "receiver {}: {boot:?}; next boot: {}",
-                i + 1,
-                restarted.boot.boot_id
-            );
-            boots.push(boot);
-            let hosted = state.hosted.as_ref().unwrap();
-            assert_eq!(hosted.table_ops.snapshot(), Default::default());
-            assert_eq!(hosted.output_ops.snapshot(), Default::default());
-            assert!(!state.used_marker.exists());
-            assert!(!state.profile.source_directory.exists());
-        }
-        assert_ne!(boots[0].launch, boots[1].launch);
-        assert_ne!(boots[0].boot_id, boots[1].boot_id);
+        let hosted = state.hosted.as_ref().unwrap();
+        assert_eq!(hosted.table_ops.snapshot(), Default::default());
+        assert_eq!(hosted.output_ops.snapshot(), Default::default());
+        assert!(!state.used_marker.exists());
+        assert!(!state.profile.source_directory.exists());
         Ok(())
     }
 }
