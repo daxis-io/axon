@@ -9,7 +9,7 @@ import shutil
 import subprocess
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 spec = importlib.util.spec_from_file_location("retain_attempts", Path(__file__).with_name("retain-attempts.py"))
@@ -86,4 +86,21 @@ class RetainAttempts(unittest.TestCase):
         self.attempts.symlink_to(upload.BOOT_ID)
         with self.assertRaises(OSError):
             upload.retain(*self.args)
+        self.aws.assert_not_called()
+
+    def test_oversized_file_is_rejected_before_content_read_or_upload(self):
+        with self.attempts.open("r+b") as source:
+            source.truncate(upload.MAX_ATTEMPTS_BYTES + 1)
+        fdopen = os.fdopen
+        read = Mock(side_effect=AssertionError("oversized receipt content was read"))
+
+        def watch_read(*args):
+            source = fdopen(*args)
+            source.read = read
+            return source
+
+        with patch.object(upload.os, "fdopen", side_effect=watch_read):
+            with self.assertRaisesRegex(ValueError, "size is outside the export limit"):
+                upload.retain(*self.args)
+        read.assert_not_called()
         self.aws.assert_not_called()

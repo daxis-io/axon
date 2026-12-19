@@ -11,6 +11,8 @@ import sys
 from pathlib import Path
 
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+# Leave ample room for the 360-attempt matrix and longer supported schedules.
+MAX_ATTEMPTS_BYTES = 4 * 1024 * 1024
 # Start with the same instance-profile-only environment as the R2 handoff guest.
 AWS_ENV = {
     "PATH": "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin",
@@ -45,9 +47,12 @@ def retain(boot, account, bucket, key, path, expected):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
             raise ValueError("attempt receipt is not a private regular file")
-        digest = hashlib.sha256()
-        for block in iter(lambda: source.read(65536), b""):
-            digest.update(block)
+        if not 0 < info.st_size <= MAX_ATTEMPTS_BYTES:
+            raise ValueError("attempt receipt size is outside the export limit")
+        contents = source.read(MAX_ATTEMPTS_BYTES + 1)
+        if len(contents) != info.st_size:
+            raise ValueError("attempt receipt size changed while reading")
+        digest = hashlib.sha256(contents)
         if digest.hexdigest() != expected:
             raise ValueError("attempt receipt checksum mismatch")
         source.seek(0)

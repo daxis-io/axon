@@ -528,7 +528,17 @@ fi
 
 # The benchmark receives its read-only fixtures credentials on the guest.
 say "benchmark: starting"
-bench_payload="umask 077; run_dir=\$(mktemp -d /var/tmp/axon-native-baseline.XXXXXXXX); $bench$smoke_arg --catalog 'fact=${fixture_root}fact/,dim=${fixture_root}dim/' --fixture-prefix '$fixture_prefix' --fixture-sha256 '$fixture_sha' --receipt \"\$run_dir/attempts.json\""
+make_run_dir='run_dir=$(mktemp -d /var/tmp/axon-native-baseline.XXXXXXXX)'
+if (( retain_attempts )); then
+    # Give the operator an exact path to check before accepting a retention request.
+    run_suffix=$(python3 -c '
+import secrets, string
+print("".join(secrets.choice(string.ascii_letters + string.digits) for _ in range(8)))
+')
+    run_dir="/var/tmp/axon-native-baseline.$run_suffix"
+    make_run_dir="run_dir='$run_dir'; mkdir -m 700 -- \"\$run_dir\""
+fi
+bench_payload="umask 077; $make_run_dir; $bench$smoke_arg --catalog 'fact=${fixture_root}fact/,dim=${fixture_root}dim/' --fixture-prefix '$fixture_prefix' --fixture-sha256 '$fixture_sha' --receipt \"\$run_dir/attempts.json\""
 polls=$(( (timer - 5) * 30 ))
 if (( bootstrap_seconds > 0 || retain_attempts )); then
     read -r timer_boot shutdown_at <<<"$timer_identity"
@@ -588,19 +598,31 @@ say "benchmark: $bench_status"
 [[ "$bench_status" == Success ]] || exit 7
 
 if (( retain_attempts )); then
-    read -r attempts_path attempts_sha <<<"$(python3 -c '
-import json, sys
-result = json.load(sys.stdin)
-print(result["attempts_path"], result["attempts_sha256"])
-' <<<"$bench_result")"
+    if ! validated_sha=$(python3 -c '
+import json, re, sys
+try:
+    result = json.load(sys.stdin)
+    path, digest = result["attempts_path"], result["attempts_sha256"]
+    if path != sys.argv[1] or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        sys.exit(1)
+    print(digest)
+except (TypeError, ValueError, KeyError):
+    sys.exit(1)
+' "$run_dir/attempts.json" <<<"$bench_result"); then
+        say "attempt retention: invalid metadata for this run"
+        exit 9
+    fi
     # Keep a full upload window inside the read-back shutdown deadline.
     if (( $(date -u +%s) + 60 >= shutdown_at )); then
         say "attempt retention: insufficient time before shutdown"
         exit 9
     fi
     attempts_key="outputs/native-baseline/$(python3 -c 'import uuid; print(uuid.uuid4().hex)')/attempts.json"
+    attempts_sha=$validated_sha
+    upload_command=$(python3 -c 'import shlex, sys; print(" ".join(map(shlex.quote, sys.argv[1:])))' \
+        python3 -I - "$timer_boot" "$account" "$attempts_bucket" "$attempts_key" "$run_dir/attempts.json" "$attempts_sha")
     attempts_status=unconfirmed
-    if attempts_cmd=$(run_on_instance "python3 -I - '$timer_boot' '$account' '$attempts_bucket' '$attempts_key' '$attempts_path' '$attempts_sha' <<'AXON_RETAIN_ATTEMPTS_PY'
+    if attempts_cmd=$(run_on_instance "$upload_command <<'AXON_RETAIN_ATTEMPTS_PY'
 $attempts_source
 AXON_RETAIN_ATTEMPTS_PY" 30) && [[ "$attempts_cmd" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]; then
         wait_command "$attempts_cmd" 20

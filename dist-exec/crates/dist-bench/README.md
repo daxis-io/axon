@@ -288,22 +288,34 @@ Pass `--retain-attempts-bucket "$approved_bucket"` to keep the native `attempts.
 after a completed benchmark with a validated summary. Supply the existing private,
 block-public-access AWS staging bucket in `us-east-2` owned by `AWS_ACCOUNT_ID`. The
 instance profile needs its existing put access to `outputs/*` and an AWS CLI that
-supports conditional `put-object`. The upload runs on the timer's verified boot,
-using instance profile credentials in a fresh SSM command. It checks the native
-file's SHA-256 against the summary and requests SSE-S3 encryption, SHA-256
-verification, and creation only at `outputs/native-baseline/<run-id>/attempts.json`.
+supports conditional `put-object`. The runbook assigns a new private guest directory
+and checks the summary's path and lowercase SHA-256 before submitting the upload.
+On the timer's verified boot, the uploader checks that the file is a private
+regular file no larger than 4 MiB before reading it. This cap leaves room for the
+360-attempt matrix. The uploader verifies the native SHA-256 and requests SSE-S3
+encryption, SHA-256 verification, and conditional creation at
+`outputs/native-baseline/<run-id>/attempts.json`.
+
 The default omits the export and its receipt field. Failed benchmarks retain their
 bounded summary when available. Their raw reports can contain provider diagnostics.
 
-For an opted-in run, `attempts_retention` records the bucket, key, expected SHA-256,
-SSM command ID when available, and status. `retained` requires SSM success and a
-checksum and encryption confirmation. `unconfirmed` covers errors including key
-collisions, upload failures, lost responses, and interruption after submission.
-The object may exist in that case. The runbook issues one conditional upload and
-preserves the key for independent inspection. `not-attempted` means the run did
-not reach submission. A completed benchmark with incomplete retention exits 9
-after stopping, with `benchmark: "Success"` in the receipt. Stop reconciliation,
-including exit 6 for an unconfirmed stop, still takes precedence.
+For an opted-in run, `attempts_retention` records the bucket and status.
+
+- `not-attempted` means the operator did not submit an uploader command. The key,
+  SHA-256 and command ID are null. Malformed or missing metadata makes the typed
+  summary invalid and exits 7 after stopping. A valid summary naming a different
+  run's file stays in `benchmark_result` and exits 9 after stopping with
+  `benchmark: "Success"`.
+- `unconfirmed` means submission was attempted without receipt of a verified
+  upload confirmation. It covers guest refusal (including the size cap), collisions,
+  upload failures, lost responses and interruption during or after submission.
+  The key and expected SHA-256 are recorded, with the SSM command ID when available.
+  The object may exist.
+- `retained` means SSM succeeded and returned a confirmation for the expected
+  checksum and encryption.
+
+A completed benchmark with incomplete retention exits 9 after stopping.
+Stop reconciliation, including exit 6 for an unconfirmed stop, takes precedence.
 
 To verify independently from an operator shell using approved AWS read access,
 set `bucket` and `key` from `attempts_retention` and `expected_sha256` from
