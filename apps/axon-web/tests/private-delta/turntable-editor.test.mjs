@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import test from 'node:test';
 import { chromium, expect } from '@playwright/test';
-import { tableFromIPC } from '@uwdata/flechette';
 import basicSsl from '@vitejs/plugin-basic-ssl';
 import { preview } from 'vite';
 import { vercelPreviewMiddleware } from '../../scripts/vercel-routing.ts';
@@ -20,6 +20,9 @@ const provider = 'deltalake_core::delta_datafusion::table_provider::next::DeltaS
 const session = '__Host-tt-preview=synthetic';
 const planPath = '/v1/catalog/read-access-plan';
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const oracle = JSON.parse(
+  readFileSync(new URL('fixtures/turntable-orders/independent-oracle.json', import.meta.url)),
+);
 
 // Turntable #90's independently validated negative_paid fixture, including the v0 log shape.
 const files = new Map(
@@ -38,10 +41,7 @@ test('signed-in Turntable Preview connects and runs from the packaged editor', a
   assert.equal(receipt.turntable_origin, origin);
   assert.equal(receipt.axon_commit, process.env.AXON_RUNTIME_BUILD_SOURCE_COMMIT);
   assert.equal(files.get(dataPath).bytes.length, 1374);
-  assert.equal(
-    digest(files.get(dataPath).bytes),
-    '41d79b628ad469567b33b3188d4361f25526cd5228b3799b63320b170c48ba94',
-  );
+  assert.equal(digest(files.get(dataPath).bytes), oracle.parquet_sha256);
 
   const grants = new Map();
   const requests = [];
@@ -267,16 +267,14 @@ test('signed-in Turntable Preview connects and runs from the packaged editor', a
 
   const grid = page.locator('table.grid');
   const rows = grid.locator('tbody tr');
-  const sql = `SELECT CAST(day AS VARCHAR) AS day, CAST(SUM(amount_cents) AS BIGINT) AS total_cents,
-    COUNT(order_id) AS order_count FROM orders WHERE order_id IN ('a', 'b')
-    AND status = 'paid' AND day >= DATE '2026-01-01' AND day < DATE '2026-01-02' GROUP BY day`;
+  let approvedIpc;
   const requestIds = new Set(requests.map(({ requestId }) => requestId));
   for (const phase of ['approved', 'blocked', 'recovery', 'signed-out']) {
     const denied = phase === 'blocked' || phase === 'signed-out';
     denyData = phase === 'blocked';
     if (phase === 'signed-out') await context.clearCookies();
     const prior = requests.length;
-    await page.locator('.code-input').fill(sql + '\n-- ' + phase);
+    await page.locator('.code-input').fill(oracle.sql + '\n-- ' + phase);
     const capture = await captureRunIpc(page, '/' + receipt.worker_path);
     await page.locator('.btn.primary', { hasText: 'Run' }).click();
     await expect(page.locator('.res-meta')).toContainText(
@@ -311,19 +309,27 @@ test('signed-in Turntable Preview connects and runs from the packaged editor', a
       assert.equal(result.messages.length, 1);
       assert.equal(plans[0].status, 200);
       assert.ok(observed.some(({ path, status }) => path === dataPath && status === 206));
-      const table = tableFromIPC(Uint8Array.from(result.messages[0]), { useBigInt: true });
-      assert.deepEqual(table.toArray(), [
-        { day: '2026-01-01', total_cents: 800n, order_count: 2n },
+      const ipc = Buffer.from(result.messages[0]);
+      const checked = JSON.parse(
+        execFileSync('python3', ['-E', '-B', 'tests/private-delta/check_turntable_ipc.py'], {
+          input: JSON.stringify({ ipc: ipc.toString('base64') }),
+          encoding: 'utf8',
+        }),
+      );
+      assert.equal(checked.sha256, digest(ipc));
+      assert.deepEqual(checked.rejectedControls, [
+        'field_type',
+        'field_name',
+        'field_order',
+        'field_nullability',
       ]);
-      assert.deepEqual((await rows.locator('td').allTextContents()).slice(1), [
-        '2026-01-01',
-        '800',
-        '2',
-      ]);
+      if (phase === 'approved') approvedIpc = ipc;
+      else assert.deepEqual(ipc, approvedIpc, 'Recovery must publish byte-identical Arrow IPC');
+      assert.deepEqual((await rows.locator('td').allTextContents()).slice(1), oracle.rows[0]);
       await page.locator('.res-tab', { hasText: 'Plan' }).click();
       await expect(page.locator('.plan-tree')).toHaveText(provider + ' · snapshot v0');
       await page.locator('.res-tab', { hasText: 'Results' }).click();
-      t.diagnostic(phase + ' Arrow IPC SHA-256 ' + digest(Uint8Array.from(result.messages[0])));
+      t.diagnostic(phase + ' Arrow IPC SHA-256 ' + checked.sha256);
     }
   }
   assert.deepEqual(fixtureErrors, []);
