@@ -32,12 +32,49 @@ if (process.argv.length === 3 && process.argv[2] === "--self-check") {
     process.exit(0);
 }
 
-assert.equal(process.argv.length, 10, "expected scratch, adapter, receiver, reducer, companion, leaf build, tools package, and Ballista checkout");
-const [out, adapter, receiver, reducer, companion, build, tools, ballista] = process.argv.slice(2).map(arg => resolve(arg));
+const script = fileURLToPath(import.meta.url);
 const pinsText = await readFile(join(here, "inputs-macos-arm64.json"));
-const pins = JSON.parse(pinsText);
+const pins = JSON.parse(pinsText).checks;
 assert.equal(`${process.platform}-${process.arch}`, pins.platform);
 assert.equal(process.version, pins.tools.node);
+const profile = await readFile(join(here, "localhost.sb"), "utf8");
+const profileSha = sha(profile);
+assert.equal(profileSha, pins.sandbox_profile_sha256, "sandbox profile digest mismatch");
+const sandboxChild = process.argv[2] === "--sandbox-child";
+const args = process.argv.slice(sandboxChild ? 3 : 2);
+assert.equal(args.length, 8, "expected scratch, adapter, receiver, reducer, companion, leaf build, tools package, and Ballista checkout");
+const [out, adapter, receiver, reducer, companion, build, tools, ballista] = args.map(arg => resolve(arg));
+const cleanEnv = { PATH: "/usr/bin:/bin" };
+
+if (!sandboxChild) {
+    const launcher = "/usr/bin/sandbox-exec";
+    execFileSync(launcher, ["-p", profile, process.execPath, script, "--sandbox-child", ...args], {
+        env: cleanEnv, stdio: "inherit",
+    });
+    await writeFile(join(out, "isolation-launch.json"), JSON.stringify({
+        launcher, profile_sha256: profileSha, joined_sha256: await fileSha(join(out, "joined.json")),
+    }) + "\n", { mode: 0o600, flag: "wx" });
+    process.exit(0);
+}
+
+// Query the inherited kernel policy and attempt a local bind without connecting or sending packets.
+const isolation = JSON.parse(execFileSync("/usr/bin/python3", ["-I", "-c", `
+import ctypes, errno, json, os, socket
+check = ctypes.CDLL("/usr/lib/libsandbox.1.dylib").sandbox_check
+check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+if check(os.getpid(), b"network-outbound", 0) != 1:
+    raise SystemExit("sandbox isolation check: unqualified outbound must be denied")
+with socket.socket() as probe:
+    try:
+        probe.bind(("192.0.2.1", 0))
+    except OSError as error:
+        if error.errno != errno.EPERM:
+            raise SystemExit("sandbox isolation check: expected EPERM for non-loopback bind") from error
+    else:
+        raise SystemExit("sandbox isolation check: non-loopback bind allowed")
+print(json.dumps({"unqualified_outbound": "denied", "non_loopback_bind": "EPERM"}))
+`], { env: cleanEnv, encoding: "utf8" }));
+
 const git = (dir, ...args) => execFileSync("git", ["-C", dir, ...args], { encoding: "utf8" }).trim();
 const cleanHead = dir => {
     assert.equal(git(dir, "status", "--porcelain", "--untracked-files=all"), "", "expected clean qualification inputs");
@@ -46,7 +83,8 @@ const cleanHead = dir => {
 const checkout = resolve(dist, "..");
 const head = cleanHead(checkout);
 git(checkout, "merge-base", "--is-ancestor", pins.axon_base, head);
-assert.equal(cleanHead(ballista), pins.ballista.source);
+const ballistaHead = cleanHead(ballista);
+assert.equal(ballistaHead, pins.ballista_checkout);
 const baseFiles = {};
 for (const [name, expected] of Object.entries(pins.axon_base_files)) {
     const baseBytes = execFileSync("git", ["-C", checkout, "show", `${pins.axon_base}:${name}`]);
@@ -54,7 +92,7 @@ for (const [name, expected] of Object.entries(pins.axon_base_files)) {
     baseFiles[name] = await expectFile(join(checkout, name), expected, name);
 }
 const adapterInputs = {};
-for (const [name, expected] of Object.entries(pins.ballista.adapter_inputs)) {
+for (const [name, expected] of Object.entries(pins.adapter_inputs)) {
     adapterInputs[name] = await expectFile(join(here, name), expected, name);
 }
 const retainedLinks = {};
@@ -63,16 +101,16 @@ for (const line of (await readFile(join(here, "retained-macos.sha256"), "utf8"))
     retainedLinks[name] = await expectFile(join(ballista, "target/debug/deps", name), expected, name);
 }
 const binaries = {};
-for (const [name, path, expected] of [
-    ["adapter", adapter, pins.ballista.adapter_sha256],
-    ["receiver", receiver, pins.native.receiver_sha256],
-    ["reducer", reducer, pins.native.reducer_sha256],
-    ["companion", companion, pins.native.companion_sha256],
+for (const [name, path] of [
+    ["adapter", adapter],
+    ["receiver", receiver],
+    ["reducer", reducer],
+    ["companion", companion],
 ]) {
-    binaries[name] = await expectFile(path, expected, name);
+    binaries[name] = await expectFile(path, pins.binary_sha256[name], name);
 }
 const leafFiles = {};
-for (const [name, expected] of Object.entries(pins.leaf.files)) {
+for (const [name, expected] of Object.entries(pins.leaf_files)) {
     leafFiles[name] = await expectFile(join(build, name), expected, name);
 }
 await expectFile(tools, pins.tools.package_json_sha256, "Miniflare tools package.json");
@@ -83,6 +121,7 @@ const workerd = require("workerd");
 assert.equal(workerd.version, pins.tools.workerd);
 assert.equal(require("miniflare/package.json").version, pins.tools.miniflare);
 await expectFile(workerd.default, pins.tools.workerd_sha256, "workerd");
+execFileSync(adapter, ["self-check"], { env: cleanEnv, stdio: "inherit" });
 await mkdir(out, { mode: 0o700 });
 const secret = () => randomBytes(32).toString("hex");
 const save = (name, value) => writeFile(join(out, name), JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
@@ -125,13 +164,14 @@ const leafSecret = secret();
 const workers = join(dist, "crates/front-door/worker/src");
 const adapterJs = join(dist, "crates/scan-leaf-worker/private-count.js");
 const countOrigin = "http://axon-count-dispatch.invalid/v3/count";
-const runtime = {
+const inputChecks = {
     qualification_head: head, input_pins_sha256: sha(pinsText), axon_base: pins.axon_base, axon_base_files: baseFiles,
-    ballista: pins.ballista, retained_link_inputs: retainedLinks, adapter_inputs: adapterInputs,
-    native: pins.native, verified_binaries: binaries, leaf: pins.leaf, verified_leaf_files: leafFiles, tools: pins.tools,
+    ballista_checkout: ballistaHead, retained_link_inputs: retainedLinks, adapter_inputs: adapterInputs,
+    verified_binaries: binaries, verified_leaf_files: leafFiles, tools: pins.tools, adapter_self_check: "passed",
     worker_config_source_sha256: await fileSha(fileURLToPath(import.meta.url)),
-    sandbox_profile_sha256: await fileSha(join(here, "localhost.sb")),
     spend_guard_sha256: await fileSha(join(out, "guard.json")),
+};
+const configuredServices = {
     local_intercept: "tests::serve_with_local_intercept: fixed COUNT origin resolved to Miniflare loopback",
     workerd_outbound: "403 deny stub except the fixture's named local service bindings",
     executor_repeat_task: "unexercised",
@@ -266,11 +306,11 @@ export default {async fetch(req,env) {
 
 const children = [];
 const addresses = [];
-const cleanEnv = { PATH: "/usr/bin:/bin", RUST_LOG: "info,ballista_scheduler=debug,ballista_executor=debug" };
+const childEnv = { ...cleanEnv, RUST_LOG: "info,ballista_scheduler=debug,ballista_executor=debug" };
 async function start(name, program, args, env = {}, pipe = false) {
     const log = await open(join(out, name + ".log"), "wx", 0o600);
     const child = spawn(program, args, {
-        env: { ...cleanEnv, ...env }, cwd: out, stdio: ["ignore", pipe ? "pipe" : log.fd, log.fd],
+        env: { ...childEnv, ...env }, cwd: out, stdio: ["ignore", pipe ? "pipe" : log.fd, log.fd],
     });
     const done = new Promise((ok, fail) => {
         child.once("close", (code, signal) => ok({ code, signal }));
@@ -450,13 +490,14 @@ try {
     const stopped = await direct(newScan, 503, "stopped");
     assert.equal(await control.get(reservation(newScan.request.binding.execution_id)), null);
 
-    runtime.executor_binding_sha256 = await fileSha(join(out, "executor-binding.json"));
-    runtime.receiver_profile_sha256 = await fileSha(join(out, "receiver.profile.json"));
-    runtime.stopped_receiver_profile_sha256 = await fileSha(join(out, "stopped-receiver.profile.json"));
-    runtime.observed_leaf_source_sha256 = sha(observe);
-    assert.equal(receipt.profile_sha256, runtime.receiver_profile_sha256);
+    inputChecks.executor_binding_sha256 = await fileSha(join(out, "executor-binding.json"));
+    inputChecks.receiver_profile_sha256 = await fileSha(join(out, "receiver.profile.json"));
+    inputChecks.stopped_receiver_profile_sha256 = await fileSha(join(out, "stopped-receiver.profile.json"));
+    inputChecks.observed_leaf_source_sha256 = sha(observe);
+    assert.equal(receipt.profile_sha256, inputChecks.receiver_profile_sha256);
     await save("joined.json", {
-        fixture_binding: local.request.binding, manifest_json: manifestBytes, runtime, assignment, ballista: { job, stage, task, status: jobResult.status },
+        fixture_binding: local.request.binding, manifest_json: manifestBytes, input_checks: inputChecks, isolation, configured_services: configuredServices,
+        assignment, ballista: { job, stage, task, status: jobResult.status },
         events, table_reads: reads, replay, stopped, receipt, inventory, dispatches, outputUri, tableUri,
     });
 } finally {

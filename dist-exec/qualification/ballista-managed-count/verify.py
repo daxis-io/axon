@@ -18,6 +18,58 @@ def digest(blob):
     return sha256(blob).hexdigest()
 
 
+HERE = Path(__file__).resolve().parent
+PINS_BYTES = (HERE / "inputs-macos-arm64.json").read_bytes()
+PINS = json.loads(PINS_BYTES)
+FIXTURE_PREFIX = "dist-exec/crates/scan-leaf/tests/data/table-without-dv-small/"
+RUN_INPUT_FIELDS = ("qualification_head", "worker_config_source_sha256", "spend_guard_sha256",
+                    "executor_binding_sha256", "receiver_profile_sha256", "stopped_receiver_profile_sha256",
+                    "observed_leaf_source_sha256")
+
+
+def expected_input_checks():
+    pins = PINS["checks"]
+    links = (HERE / "retained-macos.sha256").read_bytes()
+    assert digest(links) == pins["adapter_inputs"]["retained-macos.sha256"]
+    return {
+        "input_pins_sha256": digest(PINS_BYTES),
+        "axon_base": pins["axon_base"],
+        "axon_base_files": pins["axon_base_files"],
+        "ballista_checkout": pins["ballista_checkout"],
+        "adapter_inputs": pins["adapter_inputs"],
+        "retained_link_inputs": {name: sha for sha, name in map(str.split, links.decode().splitlines())},
+        "verified_binaries": pins["binary_sha256"],
+        "verified_leaf_files": pins["leaf_files"],
+        "tools": pins["tools"],
+        "adapter_self_check": "passed",
+    }
+
+
+def verify_input_checks(observed):
+    expected = expected_input_checks()
+    assert observed.keys() == expected.keys() | set(RUN_INPUT_FIELDS), "unexpected input check fields"
+    for key, value in expected.items():
+        assert observed[key] == value, f"input check mismatch: {key}"
+    # Keep checked values and the run-specific identifiers the driver actually recorded.
+    for key in RUN_INPUT_FIELDS:
+        expected[key] = observed[key]
+    return expected
+
+
+def verify_isolation(launch, observed, joined_sha):
+    assert launch == {
+        "launcher": "/usr/bin/sandbox-exec",
+        "profile_sha256": PINS["checks"]["sandbox_profile_sha256"],
+        "joined_sha256": joined_sha,
+    }, "sandbox launch evidence does not match pinned profile and run"
+    assert observed == {"unqualified_outbound": "denied", "non_loopback_bind": "EPERM"}, "sandbox observations missing"
+    return {"configured": launch, "observed": observed}
+
+
+def require_fixture_pin(file):
+    assert file["sha256"] == PINS["checks"]["axon_base_files"][FIXTURE_PREFIX + file["path"]], "v0 fixture digest mismatch"
+
+
 def require_file_identity(scan, file, table_uri, reads):
     planned, = scan["files"]
     expected_path = table_uri + file["path"]
@@ -36,6 +88,28 @@ def require_file_identity(scan, file, table_uri, reads):
 
 def self_check():
     from copy import deepcopy
+
+    def must_reject(check, message):
+        try:
+            check()
+        except AssertionError as error:
+            assert message in str(error)
+        else:
+            raise AssertionError(f"accepted {message}")
+
+    checks = {**expected_input_checks(), **dict.fromkeys(RUN_INPUT_FIELDS, "test")}
+    verify_input_checks(checks)
+    must_reject(lambda: verify_input_checks({**checks, "verified_binaries": {}}), "input check mismatch")
+    must_reject(lambda: verify_input_checks({**checks, **PINS["declared_build_provenance"]}), "unexpected input check fields")
+    launch = {"launcher": "/usr/bin/sandbox-exec", "profile_sha256": "0" * 64, "joined_sha256": "test"}
+    observations = {"unqualified_outbound": "denied", "non_loopback_bind": "EPERM"}
+    must_reject(lambda: verify_isolation(launch, observations, "test"), "sandbox launch evidence")
+    launch["profile_sha256"] = PINS["checks"]["sandbox_profile_sha256"]
+    must_reject(lambda: verify_isolation(launch, {}, "test"), "sandbox observations missing")
+    verify_isolation(launch, observations, "test")
+    part, = (path.removeprefix(FIXTURE_PREFIX) for path in PINS["checks"]["axon_base_files"]
+             if path.startswith(FIXTURE_PREFIX) and path.endswith(".parquet"))
+    must_reject(lambda: require_fixture_pin({"path": part, "sha256": "0" * 64}), "v0 fixture digest mismatch")
 
     table_uri = "r2://tables/fixture/"
     file = {"path": "v0.parquet", "byte_size": 12, "sha256": digest(b"file"), "rows": 10}
@@ -58,7 +132,7 @@ def self_check():
         except AssertionError:
             continue
         raise AssertionError(f"accepted contradictory file {key}")
-    print("contradictory scan path, size and TABLES digest rejected")
+    print("mismatched input checks, isolation evidence, fixture pin, scan path, size and TABLES digest rejected")
 
 
 if sys.argv[1:] == ["--self-check"]:
@@ -67,7 +141,11 @@ if sys.argv[1:] == ["--self-check"]:
 
 
 run = Path(sys.argv[1])
-joined = json.loads((run / "joined.json").read_bytes())
+joined_bytes = (run / "joined.json").read_bytes()
+joined = json.loads(joined_bytes)
+input_checks = verify_input_checks(joined["input_checks"])
+isolation = verify_isolation(json.loads((run / "isolation-launch.json").read_bytes()),
+                             joined["isolation"], digest(joined_bytes))
 assignment = joined["assignment"]
 execution = assignment["execution"]
 inventory = joined["inventory"]
@@ -157,6 +235,8 @@ for version in (0, 1):
         v0, = active.values()
         v0_log = {"path": log, "byte_size": len(log_bytes), "sha256": digest(log_bytes)}
 assert counts == [10, 20]
+require_fixture_pin(v0)
+require_fixture_pin(v0_log)
 require_file_identity(scan, v0, joined["tableUri"], joined["table_reads"])
 manifest_bytes = joined["manifest_json"].encode()
 manifest_sha = digest(manifest_bytes)
@@ -172,7 +252,10 @@ manifest_read = joined["table_reads"][0]
 assert manifest_read["sha256"] == manifest_sha and manifest_read["size"] == len(manifest_bytes)
 assert manifest_read["requested"] == {"offset": 0, "length": 16384}
 receipt = {
-    "runtime": joined["runtime"],
+    "input_checks": input_checks,
+    "declared_build_provenance": {"status": "unverified", **PINS["declared_build_provenance"]},
+    "isolation": isolation,
+    "configured_services": joined["configured_services"],
     "verifier": {"python": sys.version.split()[0], "pyarrow": pa.__version__, "sha256": digest(Path(__file__).read_bytes())},
     "verified_v0_scan_file": v0,
     "ballista": joined["ballista"],
@@ -187,5 +270,6 @@ receipt = {
     "independent_delta_counts": counts,
 }
 text = json.dumps(receipt, indent=2) + "\n"
-(run / "receipt.json").write_text(text)
+with (run / "receipt.json").open("x") as output:
+    output.write(text)
 print(text, end="")
