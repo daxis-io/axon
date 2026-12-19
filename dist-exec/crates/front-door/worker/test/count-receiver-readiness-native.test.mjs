@@ -3,15 +3,19 @@
 // adapter (getTcpPort), which forwards only readiness probes to launched loopback ports and records every attempt
 // before awaiting the network. Requires AXON_ORDERS_REVENUE_TEST_BIN=<exact checkout binary>; skipped locally
 // without it, and refused (not skipped) under GitHub Actions.
+//
+// Claimed scope: observed loopback receiver attempts, dispatches to the leaf and reducer spies, and file paths and
+// contents inside the handoff directory. Not claimed: object-store (S3) traffic, which is not configured here, and
+// file access outside the handoff directory.
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { chmod, lstat, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startBoundedChild, redact } from "../tools/bounded-child.mjs";
+import { startDispatchSpy } from "../tools/dispatch-spy.mjs";
 
 const BIN = process.env.AXON_ORDERS_REVENUE_TEST_BIN;
 if (!BIN && process.env.GITHUB_ACTIONS === "true") {
@@ -44,7 +48,7 @@ function bearerLabel(header) {
 }
 
 // Mirrors orders-revenue/tests/support/mod.rs hosted_fixture() plus the readiness block from tests/count_readiness.rs.
-// The leaf and reducer endpoints are live stubs (see startStubs), not unobserved ports.
+// The leaf and reducer endpoints are counting spies (tools/dispatch-spy.mjs), not unobserved ports.
 async function writeProfile(dir, launchId, endpoints) {
   const guard = join(dir, "guard.json");
   const pricing = join(dir, "pricing.json");
@@ -104,46 +108,8 @@ async function writeProfile(dir, launchId, endpoints) {
   return { file, sha: sha(bytes), env };
 }
 
-// Live, counting leaf and reducer stubs. They refuse every dispatch with 503 and record it.
-async function startStubs(t) {
-  const counts = { leaf: [], native: [] };
-  const endpoints = {};
-  for (const name of ["leaf", "native"]) {
-    const server = createServer((req, res) => {
-      const chunks = [];
-      req.on("data", chunk => chunks.push(chunk));
-      req.on("error", () => {});
-      req.on("end", () => {
-        counts[name].push({ method: req.method, path: req.url, bytes: Buffer.concat(chunks).length });
-        res.writeHead(503, { "content-type": "text/plain", "cache-control": "no-store" }).end("refused by test stub");
-      });
-    });
-    await new Promise((ok, fail) => server.once("error", fail).listen(0, "127.0.0.1", ok));
-    t.after(() => new Promise(ok => { server.closeAllConnections(); server.close(() => ok()); }));
-    endpoints[name] = `http://127.0.0.1:${server.address().port}/${name}`;
-  }
-  return {
-    counts,
-    endpoints,
-    total: () => counts.leaf.length + counts.native.length,
-    reset: () => { counts.leaf.length = 0; counts.native.length = 0; },
-    // Proves the spy observes a real request on both stubs before any no-dispatch claim relies on it.
-    async selfCheck() {
-      for (const endpoint of Object.values(endpoints)) {
-        const response = await fetch(`${endpoint}/self-check`, {
-          method: "POST", body: "self-check", signal: AbortSignal.timeout(3_000),
-        });
-        assert.equal(response.status, 503);
-        await response.arrayBuffer();
-      }
-      assert.equal(counts.leaf.length, 1, "leaf spy did not observe its self-check");
-      assert.equal(counts.native.length, 1, "reducer spy did not observe its self-check");
-      this.reset();
-    },
-  };
-}
-
-// Native receiver: exact binary, env_clear semantics, bounded startup, loopback address required.
+// Native receiver: exact binary, env_clear semantics, bounded startup, loopback address required. Its teardown is
+// registered by startBoundedChild and fails the test if exit is not confirmed.
 async function launchReceiver(t, profile) {
   const child = startBoundedChild(t, BIN, ["--authorized-handoff", profile.file, profile.sha], { env: profile.env });
   let port;
@@ -285,7 +251,7 @@ async function direct(ledger, port, { bearer, role = "coordinator", launchId, bo
     contentType: response.headers.get("content-type"), json };
 }
 
-// Full content hash and size per file, so a same-size mutation changes the snapshot.
+// Path, size, and full content hash of every file and directory under the handoff directory.
 async function snapshot(dir) {
   const out = {};
   for (const name of (await readdir(dir, { recursive: true })).sort()) {
@@ -297,11 +263,24 @@ async function snapshot(dir) {
   return out;
 }
 
+// Probe phases: no change of any kind is allowed.
+function assertNoChange(before, after, label) {
+  assert.deepEqual(after, before, `${label} changed the handoff directory`);
+}
+
+// Startup phases: startup may add entries, for example its local control directory, but must not modify or remove
+// any entry that existed before it. Kept separate from the probe checks so startup cannot mask a probe write.
+function assertStartupOnlyAdds(before, after, label) {
+  for (const [name, value] of Object.entries(before)) {
+    assert.equal(after[name], value, `${label} modified or removed existing ${name}`);
+  }
+}
+
 async function setup(t) {
   const dir = await mkdtemp(join(tmpdir(), "axon-count-readiness-"));
   await chmod(dir, 0o700);
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const stubs = await startStubs(t);
+  const stubs = await startDispatchSpy(t);
   const launchId = randomUUID();
   const profile = await writeProfile(dir, launchId, stubs.endpoints);
   const ledger = { attempts: [] };
@@ -313,7 +292,6 @@ async function setup(t) {
 const claimFor = (env, port, changes = {}) => ({
   launchId: env.launchId, profileSha256: env.profile.sha, readinessBearer: READINESS_BEARER, tcpPort: port, ...changes,
 });
-const coordinatorBody = launchId => ({ role: "coordinator", launch_id: launchId });
 
 test("initial pinned probe, refusals, and cleanup leave no side effects",
   { skip: SKIP }, async t => {
@@ -332,7 +310,7 @@ test("initial pinned probe, refusals, and cleanup leave no side effects",
     assert.equal(first.json.launch.launch_id, env.launchId);
     assert.equal(first.json.profile_sha256, env.profile.sha);
     assert.match(first.json.boot_id, UUID);
-    assert.deepEqual(await snapshot(env.dir), baseline, "a direct readiness probe changed the handoff directory");
+    assertNoChange(baseline, await snapshot(env.dir), "a direct readiness probe");
 
     await env.owner.reset();
     await env.owner.claim(claimFor(env, receiver.port));
@@ -355,6 +333,7 @@ test("initial pinned probe, refusals, and cleanup leave no side effects",
     for (const [name, change, expected, status, label] of refusals) {
       await env.owner.reset();
       const before = env.ledger.attempts.length;
+      const snapBefore = await snapshot(env.dir);
       await env.owner.claim(claimFor(env, receiver.port, change));
       assert.equal(await env.owner.probe(), null, name);
       const attempts = env.ledger.attempts.slice(before);
@@ -364,23 +343,24 @@ test("initial pinned probe, refusals, and cleanup leave no side effects",
         assert.equal(attempt.status, status, name);
         assert.equal(attempt.bearer, label, name);
       }
+      assertNoChange(snapBefore, await snapshot(env.dir), name);
     }
     const executor = await direct(env.ledger, receiver.port, { bearer: READINESS_BEARER, role: "executor", launchId: env.launchId });
     assert.equal(executor.status, 422, "wrong role");
     const anonymous = await direct(env.ledger, receiver.port, { launchId: env.launchId });
     assert.equal(anonymous.status, 403, "missing auth");
 
-    // End state: the only attempts were readiness probes, no query path was touched, no dispatch reached a stub,
-    // and no file changed, including the query handoff marker.
+    // End state: only readiness paths were attempted, no query path was touched, no dispatch reached a spy, and
+    // no file under the handoff directory changed, including the query handoff marker.
     assert.ok(env.ledger.attempts.every(a => a.path === READINESS_PATH), "a non-readiness path was attempted");
     assert.ok(!env.ledger.attempts.some(a => a.path === QUERY_PATH));
-    assert.equal(env.stubs.total(), 0, `stub dispatches: leaf ${env.stubs.counts.leaf.length}, native ${env.stubs.counts.native.length}`);
+    assert.equal(env.stubs.total(), 0, `dispatch spies observed: ${JSON.stringify(env.stubs.counts)}`);
     const end = await snapshot(env.dir);
-    assert.deepEqual(end, baseline);
+    assertNoChange(baseline, end, "the end of the initial phase");
     assert.equal(end[`.${sha(QUERY_BEARER)}.used`], undefined, "the query handoff marker was written");
 
     const outcome = await receiver.stop();
-    assert.equal(outcome.exited, true);
+    assert.equal(outcome.exited, true, "the receiver exit must be confirmed");
     assert.equal(outcome.signal, "SIGTERM");
     await assert.rejects(direct(env.ledger, receiver.port, { bearer: READINESS_BEARER, launchId: env.launchId }));
   });
@@ -390,38 +370,58 @@ test("same-launch replacement with a new boot is refused and probes leave no sid
     const env = await setup(t);
     const first = await launchReceiver(t, env.profile);
     env.ports.add(first.port);
+    const startupBaseline = await snapshot(env.dir); // after first startup
+    // Snapshot before the first Worker probe and immediately after it.
+    const beforeFirstWorkerProbe = await snapshot(env.dir);
     await env.owner.reset();
     await env.owner.claim(claimFor(env, first.port));
     const bootA = await env.owner.probe();
     assert.match(bootA, UUID);
+    const afterFirstWorkerProbe = await snapshot(env.dir);
+    assertNoChange(beforeFirstWorkerProbe, afterFirstWorkerProbe, "the first Worker probe");
+    assertStartupOnlyAdds(startupBaseline, afterFirstWorkerProbe, "first startup");
 
     const stopped = await first.stop();
-    assert.equal(stopped.exited, true, "the first receiver must be verified exited");
+    assert.equal(stopped.exited, true, "the first receiver's exit must be confirmed");
     await assert.rejects(direct(env.ledger, first.port, { bearer: READINESS_BEARER, launchId: env.launchId }));
+    const afterFirstStop = await snapshot(env.dir);
+    assertStartupOnlyAdds(afterFirstWorkerProbe, afterFirstStop, "first receiver shutdown");
 
+    // Replacement startup: allowed to add entries, but must not modify the existing handoff state.
+    const beforeReplacementStart = await snapshot(env.dir);
     const second = await launchReceiver(t, env.profile);
     env.ports.add(second.port);
     t.after(() => second.stop());
+    const afterReplacementStart = await snapshot(env.dir);
+    assertStartupOnlyAdds(beforeReplacementStart, afterReplacementStart, "replacement startup");
+
+    // The replacement's first direct probe: snapshot before and immediately after.
+    const beforeReplacementDirect = await snapshot(env.dir);
     const replacement = await direct(env.ledger, second.port, { bearer: READINESS_BEARER, launchId: env.launchId });
+    const afterReplacementDirect = await snapshot(env.dir);
+    assertNoChange(beforeReplacementDirect, afterReplacementDirect, "the replacement's first direct probe");
     assert.equal(replacement.status, 200);
     assert.notEqual(replacement.json.boot_id, bootA, "the replacement must hold a new boot");
-    const baseline = await snapshot(env.dir); // after replacement startup, before its probes
-    assert.equal(env.stubs.total(), 0);
 
+    // Replacement Worker probes: snapshot before and immediately after.
     await env.owner.claim(claimFor(env, second.port));
-    const beforeReplacement = env.ledger.attempts.length;
+    const beforeReplacementWorker = await snapshot(env.dir);
+    const beforeReplacementProbes = env.ledger.attempts.length;
     assert.equal(await env.owner.probe(), null, "replacement claim without the pinned boot is refused before I/O");
-    assert.equal(env.ledger.attempts.length, beforeReplacement);
+    assert.equal(env.ledger.attempts.length, beforeReplacementProbes);
     assert.equal(await env.owner.probe(bootA), null, "replacement boot is contacted but refused");
-    const contacted = env.ledger.attempts.slice(beforeReplacement);
+    const contacted = env.ledger.attempts.slice(beforeReplacementProbes);
     assert.equal(contacted.length, 1);
     assert.equal(contacted[0].status, 200);
     assert.equal(contacted[0].bootId, replacement.json.boot_id, "the refused reply is the new boot");
     assert.equal(await env.owner.probe(replacement.json.boot_id), null, "the replacement boot never becomes the pin");
+    const afterReplacementWorker = await snapshot(env.dir);
+    assertNoChange(beforeReplacementWorker, afterReplacementWorker, "the replacement Worker probes");
 
-    assert.ok(env.ledger.attempts.every(a => a.path === READINESS_PATH));
-    assert.equal(env.stubs.total(), 0, "a probe reached a dispatch stub");
-    assert.deepEqual(await snapshot(env.dir), baseline, "replacement probes changed the handoff directory");
+    // End state.
+    assert.ok(env.ledger.attempts.every(a => a.path === READINESS_PATH), "a non-readiness path was attempted");
+    assert.equal(env.stubs.total(), 0, `dispatch spies observed: ${JSON.stringify(env.stubs.counts)}`);
+    assertNoChange(afterReplacementStart, await snapshot(env.dir), "the end of the replacement phase");
     const outcome = await second.stop();
-    assert.equal(outcome.exited, true);
+    assert.equal(outcome.exited, true, "the replacement receiver's exit must be confirmed");
   });

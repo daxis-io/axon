@@ -1,6 +1,9 @@
-// Regression for the bounded child helper. These cases use node itself as a stand-in child, need no native binary,
-// and always run, so the cleanup guarantee is observable in every CI run.
+// Regression for the bounded child helper. The real-child cases use node itself as a stand-in child, need no native
+// binary, and always run. The mock cases inject a ChildProcess-shaped emitter through spawnFn, so they never touch a
+// real process and cannot leak one.
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
@@ -95,4 +98,72 @@ test("aborting the test lifecycle signal stops the child and releases its exit",
   assert.notEqual(status, "timed out", "an aborted test must not leave its child waiting");
   assert.equal(status.signal, "SIGTERM");
   assert.equal(pidAlive(child.pid), false);
+});
+
+// ---- injected ChildProcess mocks: no real process is spawned or signalled ----
+
+// Stands in for ChildProcess. Its kill() is entirely scripted, and its pid is never signalled by the helper.
+function mockChild(onKill) {
+  const child = new EventEmitter();
+  child.pid = 987654;
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  child.stdin = new PassThrough();
+  child.killed = [];
+  child.kill = sig => {
+    child.killed.push(sig);
+    onKill(sig, child);
+    return true;
+  };
+  return child;
+}
+
+// Records the teardown hooks the helper registers, so the test can run them and assert on their result.
+function fakeTest() {
+  const hooks = [];
+  return { hooks, after: fn => hooks.push(fn), signal: undefined };
+}
+
+test("a post-spawn signal error is recorded without settling exit, and KILL still confirms the exit", async () => {
+  const child = mockChild((sig, c) => {
+    if (sig === "SIGTERM") process.nextTick(() => c.emit("error", new Error("kill EPERM (mock)")));
+    if (sig === "SIGKILL") process.nextTick(() => c.emit("exit", null, "SIGKILL"));
+  });
+  const ft = fakeTest();
+  const handle = startBoundedChild(ft, "unused", [], { env: {}, graceMs: 50, killMs: 500, spawnFn: () => child });
+  const outcome = await handle.stop();
+  assert.deepEqual(child.killed, ["SIGTERM", "SIGKILL"], "the error must not have settled exit before escalation");
+  assert.equal(outcome.escalated, true);
+  assert.equal(outcome.confirmed, true);
+  assert.equal(outcome.signal, "SIGKILL");
+  assert.ok(outcome.problems.some(p => p.includes("kill EPERM (mock)")), outcome.problems.join("; "));
+  assert.equal(handle.exitStatus().signal, "SIGKILL");
+  await ft.hooks[0](); // teardown passes once exit is confirmed
+});
+
+test("an exit that stays unconfirmed after SIGKILL fails startup cleanup and teardown explicitly", async () => {
+  const child = mockChild(() => {}); // ignores TERM and KILL
+  const ft = fakeTest();
+  const handle = startBoundedChild(ft, "unused", [], { env: {}, graceMs: 30, killMs: 30, spawnFn: () => child });
+  child.stdout.write("not an address\n");
+  await assert.rejects(
+    handle.announce(() => { throw new Error("malformed startup address"); }, 1_000),
+    /malformed startup address; child NOT stopped: exit not confirmed; exit not confirmed after SIGKILL/,
+  );
+  assert.deepEqual(child.killed, ["SIGTERM", "SIGKILL"]);
+  await assert.rejects(ft.hooks[0](), /exit not confirmed after SIGKILL/, "teardown must fail, not pass silently");
+});
+
+test("a post-spawn error while nothing exits fails teardown and does not report a confirmed exit", async () => {
+  const child = mockChild((sig, c) => {
+    process.nextTick(() => c.emit("error", new Error(`${sig} failed (mock)`)));
+  });
+  const ft = fakeTest();
+  const handle = startBoundedChild(ft, "unused", [], { env: {}, graceMs: 30, killMs: 30, spawnFn: () => child });
+  const outcome = await handle.stop();
+  assert.equal(outcome.confirmed, false);
+  assert.equal(outcome.exited, false);
+  assert.ok(outcome.problems.some(p => p.includes("SIGKILL failed (mock)")), outcome.problems.join("; "));
+  assert.equal(handle.exitStatus(), undefined, "a signal error must never produce an exit status");
+  await assert.rejects(ft.hooks[0](), /exit not confirmed/);
 });
