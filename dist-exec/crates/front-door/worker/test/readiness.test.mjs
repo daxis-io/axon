@@ -156,7 +156,7 @@ for (const role of ROLES) {
     assert.equal(response.status, 503);
     assert.equal(response.headers.get("retry-after"), "5");
     assert.deepEqual(await response.json(), { error: "container_not_ready" });
-    assert.ok(elapsed >= READY.overallMs - 30 && elapsed < READY.overallMs + 250, `answered by the cutoff (${elapsed}ms)`);
+    assert.ok(elapsed >= READY.overallMs - 60 && elapsed < READY.overallMs + 250, `answered by the cutoff (${elapsed}ms)`);
     assert.equal(c.forwards.length, 0, "the original request is never dispatched");
     assert.ok(c.probes >= 3, `bounded attempts (${c.probes})`);
     await waitFor(() => c.destroys === 1 && c.running === false);
@@ -692,4 +692,120 @@ test("a streamed response in flight holds re-probe retirement back until the bod
   u.controller.close();
   assert.equal((await read).done, true);
   await waitFor(() => c.destroys === 1 && c.running === false);
+});
+
+// ---- Per-ticket deadlines with controlled setup and retirement. Each ticket stops waiting at its own cutoff, and
+// the shared setup or retirement finishes whether or not anyone is still waiting on it.
+
+test("a ticket that joins a held setup stops at the setup's end, and no ticket dispatches after its cutoff", async () => {
+  const held = deferred();
+  const c = fakeContainer({ intercept: (_host, n) => (n === 1 ? held.promise : undefined) });
+  const p = processFor("coordinator", c);
+  const t0 = Date.now();
+  const initiator = p.fetch(call("coordinator", { body: "I" }));
+  await sleep(100);
+  const joiner = p.fetch(call("coordinator", { body: "J" }));
+  const [iRes, jRes] = await Promise.all([initiator, joiner]);
+  const iEnd = Date.now() - t0;
+  const jEnd = Date.now() - t0;
+  assert.equal(iRes.status, 503);
+  assert.equal(jRes.status, 503);
+  assert.ok(iEnd >= READY.overallMs - 60 && iEnd < READY.overallMs + 250, `initiator stops at its cutoff (${iEnd}ms)`);
+  // The joiner (cutoff at +400 ms) stops when the setup it joined fails at its deadline (+300 ms), before its own cutoff.
+  assert.ok(jEnd < READY.overallMs + 60, `joiner stops when the setup it joined ends (${jEnd}ms)`);
+  assert.equal(c.forwards.length, 0, "neither ticket dispatched");
+  assert.equal(c.starts, 0);
+
+  held.resolve(); // the held registration completes late: the abandoned generation starts nothing
+  await waitFor(() => c.intercepts === 2);
+  await sleep(20);
+  assert.equal(c.starts, 0);
+  const k = await p.fetch(call("coordinator", { body: "K" }));
+  assert.equal(k.status, 200);
+  assert.deepEqual(c.forwards.map((f) => [f.body, f.startsAtForward]), [["K", 1]], "only the live ticket dispatched");
+});
+
+test("a waiter on retirement stops at its own cutoff; a later ticket starts after the stop and dispatches before its cutoff", async () => {
+  const destroyGate = deferred();
+  const c = fakeContainer({ destroy: (x) => destroyGate.promise.then(() => { x.running = false; }) });
+  const p = processFor("coordinator", c);
+  assert.equal((await p.fetch(call("coordinator", { body: "A" }))).status, 200);
+  const alarm = p.alarm(); // retirement starts; destroy is held
+  const t0 = Date.now();
+  const x = p.fetch(call("coordinator", { body: "X" })); // cutoff t0 + overallMs
+  await sleep(100);
+  const y = p.fetch(call("coordinator", { body: "Y" })); // cutoff t0 + 100 + overallMs
+  const xRes = await x;
+  assert.equal(xRes.status, 503, "X stopped at its own cutoff while the stop was held");
+  assert.ok(Date.now() - t0 < READY.overallMs + 250);
+  await sleep(50);
+  destroyGate.resolve(); // the stop settles after X left
+  const yRes = await y;
+  assert.equal(yRes.status, 200, "Y started after the stop and dispatched before its cutoff");
+  await alarm;
+  assert.equal(c.destroys, 1);
+  assert.equal(c.starts, 2);
+  assert.deepEqual(c.forwards.map((f) => [f.body, f.startsAtForward]), [["A", 1], ["Y", 2]], "X was never dispatched");
+});
+
+test("the setup and its retirement finish when every waiter has stopped: a cancelled initiator does not stall the stop", async () => {
+  let release;
+  const c = fakeContainer({ inactivity: () => (c.starts === 1 ? new Promise((resolve) => { release = resolve; }) : undefined) });
+  const p = processFor("coordinator", c);
+  const controller = new AbortController();
+  const initiator = p.fetch(call("coordinator", { body: "I", signal: controller.signal }));
+  await sleep(50);
+  controller.abort();
+  assert.equal((await initiator).status, 499, "the caller stopped waiting before dispatch");
+  await waitFor(() => c.destroys === 1 && c.running === false); // the started setup retired at its own deadline
+  assert.equal(c.forwards.length, 0);
+  assert.equal(typeof release, "function", "the inactivity call was still pending when the setup retired");
+  release();
+});
+
+// ---- Downstream cancel: the lease is released at once, even while the upstream cancel is paused.
+
+function upstreamBodyPausedCancel() {
+  const u = { controller: null, pulls: 0, cancelled: undefined, cancelPause: deferred() };
+  u.body = new ReadableStream({
+    start(controller) { u.controller = controller; },
+    pull() { u.pulls++; },
+    cancel(reason) {
+      u.cancelled = reason ?? true;
+      return u.cancelPause.promise;
+    },
+  }, { highWaterMark: 0 });
+  return u;
+}
+
+test("a consumer disconnect releases the lease at once while the upstream cancel is paused; retirement proceeds; nothing is released twice", async () => {
+  const u = upstreamBodyPausedCancel();
+  const c = countingStorage(fakeContainer({ forward: () => streamedResponse(u) }));
+  const p = processFor("coordinator", c);
+  const streamed = await p.fetch(call("coordinator"));
+  const reader = streamed.body.getReader();
+  const before = c.alarmWrites;
+  const cancelled = reader.cancel("client gone");
+  await waitFor(() => c.alarmWrites === before + 1);
+  assert.equal(u.cancelled, "client gone", "the cancellation propagated upstream");
+  await p.alarm();
+  assert.equal(c.destroys, 1, "retirement proceeds while the upstream cancel is still paused");
+  u.cancelPause.resolve();
+  await cancelled;
+  assert.equal(c.alarmWrites, before + 1, "no second release when the upstream settles");
+});
+
+test("a rejecting upstream cancel is observed, not left unhandled, and the lease is still released exactly once", async () => {
+  const u = upstreamBodyPausedCancel();
+  const c = countingStorage(fakeContainer({ forward: () => streamedResponse(u) }));
+  const p = processFor("coordinator", c);
+  const streamed = await p.fetch(call("coordinator"));
+  const reader = streamed.body.getReader();
+  const before = c.alarmWrites;
+  const cancelled = reader.cancel("client gone");
+  u.cancelPause.reject(new Error("upstream cancel failed"));
+  await cancelled; // resolves: the rejection is observed inside the wrapper
+  assert.equal(c.alarmWrites, before + 1, "exactly one release");
+  await p.alarm();
+  assert.equal(c.destroys, 1);
 });

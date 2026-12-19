@@ -48,7 +48,8 @@ import {
 const NULL_BODY_STATUS = new Set([204, 205, 304]);
 function leaseBody(response, onDone) {
   if (NULL_BODY_STATUS.has(response.status)) {
-    response.body.cancel().catch(() => {}).finally(onDone);
+    response.body.cancel().catch(() => {});
+    onDone(); // released at once: an upstream cancel that never settles must not hold admission
     return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
   }
   const reader = response.body.getReader();
@@ -73,14 +74,12 @@ function leaseBody(response, onDone) {
         finish();
       }
     },
-    async cancel(reason) {
-      try {
-        await reader.cancel(reason);
-      } catch {
-        // The upstream is gone either way; the lease is released below.
-      } finally {
-        finish();
-      }
+    cancel(reason) {
+      // The consumer is gone: release the lease now, without waiting for the upstream. A cancel that never settles
+      // must not hold admission. The cancellation still propagates, and any rejection is observed, not left
+      // unhandled.
+      finish();
+      return reader.cancel(reason).catch(() => {});
     },
   }, { highWaterMark: 0 });
   return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
