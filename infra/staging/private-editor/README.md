@@ -46,6 +46,7 @@ Every command that sends a secret goes through `binding.mjs`: `operator.mjs logi
 All transitions are conditional and run as `TransactWriteItems` with a `ClientRequestToken`. A retry after an ambiguous failure (the request was sent but the outcome is unknown) is therefore idempotent. Transient failures get at most three attempts; conditional failures are answers, not retries. The invariants, each tested in `test/state.test.mjs`:
 
 - **Terminal revocation.** Nothing clears `revoked`. Arming, creating an execution, renewing and issuing a grant all require `revoked = false` in the same transaction, so a reader holding a pre-revocation copy also fails.
+- **Table read withdrawal.** The operator can withdraw the cookie's read access to the sole configured fixture table for the rest of that session. The authenticated session remains usable for controls such as `collect`. Initial plans and renewals check permission in the transaction that would change the execution or issue a grant. List, head and range check current permission at admission, including after an awaited first-range reservation.
 - **Stable execution binding.** The first plan creates the execution (version, scope, mode, generation 1) and its grant atomically. A renewal advances `generation` by exactly one from the value read, with version, mode and scope unchanged. Concurrent first plans or renewals yield contiguous generations with none lost.
 - **Single arm consumption.** An arm is removed in the same transaction that creates the one execution it applies to, conditioned on its `armId` and window. A racing execution sees the cancellation and proceeds ordinary. `collect` clears only the arm it observed.
 - **Admission on the current execution.** Each object request re-reads the execution. A denied renewal marks the execution `denied`, which is terminal: every grant of that execution, including an earlier one that has not expired, is refused with `blocked`. A grant whose generation is no longer current gets `grant_expired`, so the client renews.
@@ -126,6 +127,17 @@ The runner checks the receipt digest and fields before reading either cookie fil
 
 Staging reports `policyAuthority.authority: mock_broker`. That is the only honest value for a first-party test broker. #178 classifies these receipts as `hosted-staging-test-broker`, separate from Unity Catalog or Delta Sharing qualification.
 
+### Same-table permission checks
+
+```sh
+node infra/staging/private-editor/operator.mjs withdraw-table-read \
+  --operator-dir "$D" --session-file "$SESSION_FILE"
+```
+
+The command revalidates the preview binding and uses the operator key with the specified bound session cookie. The control acts on that cookie's session and is safe to repeat. Use one freshly signed-in session with withdrawal before its first request, one with withdrawal after a successful exact-snapshot plan and data range, and a separate authorized session as a positive control. Use `axon_staging.analytics.orders` and the same snapshot for all three.
+
+The session without read access gets `403 blocked` for the plan. After withdrawing access from the session that already has a grant, reuse its original cookie, request ID and grant ID for list, head and range. Renew with the original request ID and snapshot. Expect `403 blocked` on all four while the issued grant's expiry is still in the future. The same cookie can collect complete evidence showing zero storage requests for those denied operations. The separately authorized session can still plan and read the same data range. The admission check applies to new requests, and storage I/O already admitted can finish.
+
 ## Trust: this trial versus production
 
 | Concern             | This staging target                                                                                                                                                                                    | What production needs                                                                                  |
@@ -205,7 +217,7 @@ Reconcile only ever removes deployments of the pinned project that carry this to
 ## Gates
 
 ```sh
-node --test infra/staging/private-editor/test/*.test.mjs   # 51 offline tests (state, broker, binding, recovery, lookup failures, teardown)
+node --test infra/staging/private-editor/test/*.test.mjs   # offline state, broker, binding, recovery, lookup and teardown tests
 aws cloudformation validate-template --region us-east-2 \
   --template-body file://infra/staging/private-editor/stack.yaml
 node infra/staging/private-editor/verify.mjs --origin <origin> --expect-commit <sha> --receipt <path>

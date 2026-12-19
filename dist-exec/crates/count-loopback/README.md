@@ -1,0 +1,191 @@
+# Private COUNT loopback transport
+
+Set the receiver's single `LEAF_ENDPOINTS` to an HTTP origin such as
+`http://127.0.0.1:49152`. Set the forwarder's `COUNT_LOOPBACK_LISTEN` to the
+same numeric address and explicit non-default port, and give it
+`COUNT_STAGING_ENABLED=1`. The forwarder accepts only `POST /v3/count` with a
+`Host` header equal to the listener's socket address, including the port. Use
+`[::1]:49152` for IPv6. The numeric address and non-default port let the
+existing client send the exact `Host` header. The native executor uses a
+distinct loopback endpoint.
+
+The owning private Durable Object calls `startCountContainer(ctx, env,
+receiverEnv)` from `front-door/worker/src/count-egress.js`. Its own Worker
+module must export `CountEgress` so `ctx.exports.CountEgress` resolves in that
+module. Give that Worker's environment the `COUNT_DISPATCH` Service binding
+to the named `CountDispatch` entrypoint and set `COUNT_STAGING_ENABLED=1` there
+for the opted-in receiver. Use `compatibility_date = "2026-11-01"` to match
+the template and the local Workerd tests. That date enables `ctx.exports`
+by default. [Workers context exports](https://developers.cloudflare.com/workers/runtime-apis/context/#exports)
+
+The bootstrap helper holds the owning Durable Object's concurrency gate
+while it checks the stopped Container, registers the fixed HTTP intercept on
+`axon-count-dispatch.invalid`, and starts the `base` image with Internet access
+disabled. It rechecks the running state and startup prerequisites after
+registration completes. The forwarder uses the fixed intercept origin with
+proxies, redirects, and retries disabled. [Durable Object concurrency gate](https://developers.cloudflare.com/durable-objects/api/state/#blockconcurrencywhile)
+[Cloudflare outbound interception](https://developers.cloudflare.com/containers/configuration/outbound-traffic/)
+
+The [standalone binding template](../front-door/worker/wrangler.count-egress.toml)
+shows the local egress module and named binding in isolation. It has no public
+route, disables preview and workers.dev URLs, and defaults the staging flag to
+`0`. The owning Durable Object's module and environment supply the live
+intercept export and bindings described above.
+
+Run the loopback listener in a dedicated trusted network namespace. It
+validates the request format and forwards the signature, profile digest,
+allowance, and original JSON bytes. It caps concurrent requests at eight and
+holds up to 1,024 replay entries in process through their original deadlines.
+The signing receiver and dispatch authority hold the HMAC key, and the leaf
+shared secret stays at its existing endpoints. A peer in the Container
+namespace can bypass the listener and reach the fixed intercept. That path
+still reaches the same protected `CountDispatch`, which checks the HMAC,
+admission receipt, and STOP, and the same leaf, which claims the read durably.
+Both hops reject deadlines more than 30 seconds ahead. The receiver's COUNT
+limit is 10 seconds.
+
+## Local checks
+
+Run from the repository root with Node 22 and the scan-leaf-worker lockfile's
+installed Wrangler dependencies. `AXON_COUNT_RUNTIME_PACKAGE` can point to an
+isolated installation of the same lockfile.
+
+```sh
+cargo shared test --manifest-path dist-exec/Cargo.toml --locked -p axon-count-loopback --bin axon-count-loopback
+cargo shared test --manifest-path dist-exec/Cargo.toml --locked -p axon-count-loopback \
+  --bin axon-count-loopback --no-run
+AXON_COUNT_LOOPBACK_TEST_BIN=/absolute/path/from/cargo/axon_count_loopback-TEST_HASH \
+  node --test dist-exec/crates/front-door/worker/test/count-egress.test.mjs
+```
+
+The local tests use Node 22.17.0, Miniflare 5.20261127.1-beta and Workerd
+1.20261127.1 with Worker compatibility date `2026-11-01`. The native smoke
+uses the production router and HTTP client with a test-only DNS override
+mapping the fixed origin to Miniflare's loopback socket. A local test Worker
+invokes the named egress entrypoint. Workerd executes the egress, named
+Service bindings, and Durable Object concurrency gate. The startup tests
+substitute a double for the Container API.
+
+Staging still needs a private Durable Object caller for the start helper,
+receiver image and process wiring, and a qualified scoped adapter for the
+TABLES fixture and the receiver's CONTROL and exchange paths. Real Container
+DNS, TPROXY interception, and stop/drain behavior remain provider gates
+before enabling staging.
+
+## Isolated COUNT store startup probe
+
+The optional `count-store-binding` library serves a dedicated numeric loopback socket.
+It accepts one in-flight request and sends one outbound request for each valid probe.
+The request is exactly `POST /v1/count-store` with the bytes `{"op":"binding"}`.
+The listener has a three-second deadline covering body receipt and the complete reply.
+It accepts a successful, valid same-role binding reply of at most 4 KiB. The transport
+uses neither a proxy, redirects, nor retries.
+
+The trusted owner fixes the role before starting the listener. Each role needs its own
+Container interception registration and its own named Service binding.
+
+| Role | Fixed HTTP interception host | Handler | Named Service binding |
+| --- | --- | --- | --- |
+| Coordinator | `axon-count-store-coordinator.invalid` | `CountCoordinatorStoreEgress` | `COUNT_COORDINATOR_STORE` → `CountCoordinatorStore` |
+| Executor | `axon-count-store-executor.invalid` | `CountExecutorStoreEgress` | `COUNT_EXECUTOR_STORE` → `CountExecutorStore` |
+
+Each handler accepts only its own exact URL and probe and holds one slot per
+role per Worker isolate from before body reading. If a probe is still pending
+after two seconds, its caller receives 408. The deadline aborts body reading
+and prevents dispatch if body validation is still pending. An admitted
+zero-argument `binding()` RPC retains the slot through fulfillment or rejection.
+`ctx.waitUntil()` extends the invocation after the response within the Workers
+execution limit. If the invocation ends without observing settlement, the slot
+stays busy in the isolate and later probes receive 503. The root and execution
+in a successful reply come from the prebound Service. The client can compare
+that reply with its expected scope using `CountStoreClient::new_expecting`.
+
+These pieces are unwired. An executor in the coordinator Container's network
+namespace could call the coordinator interception host directly. The different
+hostnames do not isolate those processes. Production needs a trusted startup
+path that registers only the appropriate intercept per role in isolated
+Container namespaces and prebinds that role's Service to its deployment scope.
+There is no production caller or Worker export for this route.
+
+From the repository root, with the scan-leaf-worker lockfile's Node dependencies:
+
+```sh
+cargo shared test --manifest-path dist-exec/Cargo.toml --locked -p axon-count-loopback \
+  --features count-store-binding --lib --bin axon-count-loopback -j2 \
+  --message-format=json-render-diagnostics
+AXON_COUNT_BINDING_TEST_BIN=/absolute/path/from/cargo/axon_count_loopback-LIB_TEST_HASH \
+AXON_COUNT_LOOPBACK_TEST_BIN=/absolute/path/from/cargo/axon_count_loopback-BIN_TEST_HASH \
+  node --test dist-exec/crates/front-door/worker/test/count-store-egress.test.mjs \
+  dist-exec/crates/front-door/worker/test/count-egress.test.mjs
+```
+
+The binding test substitutes a test-only DNS override and loopback host dispatcher
+for Container DNS and interception. Real Workerd (1.20261127.1) via Miniflare
+(5.20261127.1-beta) runs the two named egress handlers and named Service RPCs. A
+test-only Store supplies the reviewed #247 `binding()` contract and fixture pins
+without the store adapter or buckets. The Rust test uses the merged wire decoder
+and `new_expecting` for matching and mismatched role, root, and execution. The
+test exercises local transport and does not qualify hosted interception or
+Container namespace isolation.
+
+## Role registration and start (preparatory, unwired)
+
+`front-door/worker/src/count-role-bootstrap.js` is a default-off helper that no
+entry, route, binding or wrangler file references. `startCountRoleContainer(ctx,
+env, role, receiverEnv)` runs one transaction under the owning Durable Object's
+start gate. The coordinator registers the signed COUNT dispatch intercept and
+then its fixed binding intercept; the executor registers only its own. It then
+starts the Container once with Internet disabled.
+
+The handle, role, `ctx.id.name`, both authority pins, provider callbacks, egress
+handlers, role bindings and receiver inputs are snapshotted, and re-verified for
+identity after every registration and before start. Any rejection (including a
+falsy one) or a swap starts nothing further. A false or rejected start is an
+unconfirmed, possibly partially applied outcome: it is refused and the handle
+is never retried. Success also requires this claim's own completed state, so a
+guard that returns true without running the callback is refused. A handle is single use: after the first
+provider call it is never registered or started again, so a retry needs a fresh
+handle. A start gate that rejects or never runs before any provider call does
+not consume the handle. The record is per isolate; a handle shared across isolates is not
+detected. A running Container is never adopted.
+
+There is no readiness wrapper in this slice. A later runtime-assembly gate must
+add a role-aware readiness consumer that has trustworthy launch identity,
+revalidates it at every admission, and never retires a launch it did not verify
+it started. The generic `readiness.js` idle step (stop a Container it does not
+own) does not meet that, so it is not used. The helper never destroys a
+Container; an external start during registration is refused and left alone.
+
+Trusted config must pin distinct `COUNT_COORDINATOR_CONTAINER_AUTHORITY` and
+`COUNT_EXECUTOR_CONTAINER_AUTHORITY` values, and the owner's `ctx.id.name` must
+equal its role's pin. A role's env must not bind the other role's services. This
+separates handles and registrations only. It cannot prove provider network
+namespaces are separate, even with real handles; an integrator must prove that.
+
+```sh
+AXON_COUNT_RUNTIME_PACKAGE=/path/to/scan-leaf-worker/package.json \
+  node --test dist-exec/crates/front-door/worker/test/count-role-bootstrap.test.mjs
+```
+
+## Optional pairing with the real scoped Store Worker
+
+`count-store-pair.test.mjs` pairs the same relay with the actual `CountCoordinatorStore`
+and `CountExecutorStore` entrypoints of the reviewed scoped Store Worker, with no stub
+Store. It skips on ordinary checkouts. Select it with `AXON_COUNT_STORE_PAIR=1`; then it
+fails, rather than skips, on a missing input, a source whose `src/count-store-entry.js`,
+`count-store.js` or `lib.js` differs from the pinned verified hashes, or a missing named
+binding. Point `AXON_COUNT_STORE_PAIR_SOURCE` at the `crates/front-door/worker` directory of
+a checkout or `git archive` of that Store, and `AXON_COUNT_BINDING_TEST_BIN` at the lib test
+executable built above.
+
+```sh
+AXON_COUNT_STORE_PAIR=1 AXON_COUNT_STORE_PAIR_SOURCE=/path/to/store/crates/front-door/worker \
+AXON_COUNT_BINDING_TEST_BIN=/absolute/path/from/cargo/axon_count_loopback-LIB_TEST_HASH \
+  node --test dist-exec/crates/front-door/worker/test/count-store-pair.test.mjs
+```
+
+The Store's `CONTROL` and `OUTPUT` bindings are counting doubles, so the test can assert
+zero bucket operations on the binding-only path, refused writes and selectors (and one
+positive control read that does count). Container DNS and interception remain simulated,
+and every Worker here is a separate namespace: the shared-namespace caveat above is not
+exercised.

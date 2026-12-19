@@ -170,6 +170,32 @@ binds the two routes to the same fixture, but is not independent pin evidence.
   Where hosted counters are not sampled, the client marks usage unavailable and uses the
   worst-case estimate. Provider analytics are separate. **No provider was run in this PR.**
 
+## Cloudflare tiny W1 smoke
+
+Add `--tiny-w1-smoke --target cloudflare --fixture-prefix tiny/` to the guarded
+`run` command. Set the catalog to the tiny `fact/` and `dim/` roots in the same
+fixture bucket, supply the retained manifest and its independently pinned SHA-256,
+and provide the explicit tables S3 endpoint. Both snapshots must be version 0.
+Use new, distinct paths for `--json` and `--markdown`.
+
+The flag selects `--workloads W1 --concurrency 1 --reps 0` and rejects conflicting
+settings. The client authenticates an estimate to verify the tier, pinned version and
+spend bound, then sends one authenticated `POST /v1/queries` with a fresh execution
+ID. A refused preflight sends zero queries. The client disables HTTP retries and
+redirects for the smoke and submits no follow-up query, even if the response is lost.
+The front door and executors continue to enforce their deployed STOP and deadline rules.
+
+The JSON scorecard identifies `mode: "tiny-w1-smoke"`. A pass requires one published
+answer whose execution record, seal, receipts, result parts, and typed digest verify.
+The single phase is `cold_requested` and provider cache state is `unverified`.
+The smoke keeps hosted result objects for every outcome. A failed or ambiguous query
+exits nonzero and records its execution ID and outcome for reconciliation in the scorecard.
+After a successful estimate, the client durably creates `<json-path>.submission.json`
+before sending the query. This receipt records the execution ID and root with
+`state: "may_have_submitted"`. Use it to reconcile an interrupted run when the final
+scorecard is unavailable. It remains alongside the final scorecard. Both JSON files
+are create-only. A refused estimate writes a FAIL scorecard with zero query attempts.
+
 ## AWS baseline runbook (`--target aws-vm`)
 
 The matched single-node baseline runs on ONE pre-existing, stopped `temporary-native-baseline`
@@ -255,6 +281,53 @@ flags. Completion requires a smoke-mode summary with one complete W1 result,
 the exact SQL SHA-256, and the three Int64 columns in the multiset digest. The
 receipt records the expected mode in `benchmark_expected.mode`. The default
 `benchmark_mode` is `matrix`, which continues to require all ten workloads.
+
+### Retain native attempt timings
+
+Pass `--retain-attempts-bucket "$approved_bucket"` to keep the native `attempts.json`
+after a completed benchmark with a validated summary. Supply the existing private,
+block-public-access AWS staging bucket in `us-east-2` owned by `AWS_ACCOUNT_ID`. The
+instance profile needs its existing put access to `outputs/*` and an AWS CLI that
+supports conditional `put-object`. The runbook assigns a new private guest directory
+and checks the summary's path and lowercase SHA-256 before submitting the upload.
+On the timer's verified boot, the uploader checks that the file is a private
+regular file no larger than 4 MiB before reading it. This cap leaves room for the
+360-attempt matrix. The uploader verifies the native SHA-256 and requests SSE-S3
+encryption, SHA-256 verification, and conditional creation at
+`outputs/native-baseline/<run-id>/attempts.json`.
+
+The default omits the export and its receipt field. Failed benchmarks retain their
+bounded summary when available. Their raw reports can contain provider diagnostics.
+
+For an opted-in run, `attempts_retention` records the bucket and status.
+
+- `not-attempted` means the operator did not submit an uploader command. The key,
+  SHA-256 and command ID are null. Malformed or missing metadata makes the typed
+  summary invalid and exits 7 after stopping. A valid summary naming a different
+  run's file stays in `benchmark_result` and exits 9 after stopping with
+  `benchmark: "Success"`.
+- `unconfirmed` means submission was attempted without receipt of a verified
+  upload confirmation. It covers guest refusal (including the size cap), collisions,
+  upload failures, lost responses and interruption during or after submission.
+  The key and expected SHA-256 are recorded, with the SSM command ID when available.
+  The object may exist.
+- `retained` means SSM succeeded and returned a confirmation for the expected
+  checksum and encryption.
+
+A completed benchmark with incomplete retention exits 9 after stopping.
+Stop reconciliation, including exit 6 for an unconfirmed stop, takes precedence.
+
+To verify independently from an operator shell using approved AWS read access,
+set `bucket` and `key` from `attempts_retention` and `expected_sha256` from
+`benchmark_result.attempts_sha256`. Download to a new private directory and
+compare the file's SHA-256 to the native summary.
+
+```sh
+download_dir=$(mktemp -d)
+aws --region us-east-2 s3api get-object --bucket "$bucket" --key "$key" \
+  --expected-bucket-owner "$AWS_ACCOUNT_ID" "$download_dir/attempts.json" >/dev/null &&
+  printf '%s  %s\n' "$expected_sha256" "$download_dir/attempts.json" | shasum -a 256 -c -
+```
 
 ### Same-boot R2 credential handoff
 

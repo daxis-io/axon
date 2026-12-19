@@ -15,6 +15,8 @@
 //   login [--scope table|snapshot] [--ttl-seconds N] [--session-file P] [--deployment-cookie-file P]
 //                              mint a deployment-bound project session and the protection cookie
 //   revoke --session-file P    terminally revoke a session minted for the bound deployment
+//   withdraw-table-read --session-file P
+//                              withdraw the session's read access to the configured fixture table
 import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -81,7 +83,7 @@ export async function projectSession(binding, operator, { scope, ttlSeconds }) {
   return { cookies: [{ name: 'private_session', value }], expiresAtEpochMs };
 }
 
-export async function revokeSession(binding, operator, sessionFile) {
+async function sessionControl(binding, operator, sessionFile, action) {
   const res = await fetch(binding.origin + '/v1/staging-test/control', {
     method: 'POST',
     redirect: 'manual',
@@ -91,10 +93,14 @@ export async function revokeSession(binding, operator, sessionFile) {
       'x-axon-staging-operator': operator.operatorKey,
       cookie: readCookieFile(sessionFile, binding),
     },
-    body: JSON.stringify({ action: 'revoke' }),
+    body: JSON.stringify({ action }),
     signal: AbortSignal.timeout(30_000),
   });
   return res.status;
+}
+
+export function revokeSession(binding, operator, sessionFile) {
+  return sessionControl(binding, operator, sessionFile, 'revoke');
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -278,9 +284,20 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     const binding = readBinding(dir);
     const status = await revokeSession(binding, readOperator(dir), resolve(values['session-file']));
     console.log(JSON.stringify({ revoked: status === 200, status }));
+  } else if (command === 'withdraw-table-read') {
+    assert(values['session-file'], '--session-file is required');
+    const binding = readBinding(dir);
+    const status = await sessionControl(
+      binding,
+      readOperator(dir),
+      resolve(values['session-file']),
+      command,
+    );
+    assert.equal(status, 200, 'table read withdrawal failed with ' + status);
+    console.log(JSON.stringify({ tableReadWithdrawn: true, status }));
   } else {
     console.error(
-      'usage: operator.mjs init|register-bypass|bind|reconcile|retire|origin|login|revoke',
+      'usage: operator.mjs init|register-bypass|bind|reconcile|retire|origin|login|revoke|withdraw-table-read',
     );
     process.exitCode = 2;
   }

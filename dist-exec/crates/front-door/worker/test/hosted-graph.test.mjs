@@ -31,6 +31,10 @@ test("the resolved hosted graph excludes every local stand-in", async () => {
   await checkGraph(worker, "src/index.js");
 });
 
+test("the resolved private graph excludes every local stand-in", async () => {
+  await checkGraph(worker, "src/index.private.js");
+});
+
 test("a transitive re-export is inspected even when tree-shaken", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "axon-hosted-graph-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -75,4 +79,103 @@ test("pinned workerd routes a bound status check to the named entrypoint", async
   } finally {
     await mf.dispose();
   }
+});
+
+test("pinned workerd routes an intercepted leaf request through the fixed adapter and LEAF binding", async () => {
+  const { outputFiles } = await build({
+    absWorkingDir: worker, entryPoints: ["src/index.private.js"], bundle: true,
+    format: "esm", write: false, external: ["cloudflare:workers"],
+  });
+  const common = { compatibilityDate: "2026-11-01", modules: true };
+  const hostedVars = {
+    ALLOW_HOSTED: "1", SPEND_CAP_USD: "1", STOP_OWNER: "test", CLOUDFLARE_ACCOUNT_ID: "0".repeat(32),
+    OUTPUT_URI_PREFIX: "r2://exchange/bench/", CONTROL_BUCKET: "control", BUCKET_ALLOWLIST: "exchange,control,fixtures",
+    TABLE_URI_PREFIX: "r2://fixtures/tiny/", TABLES_CATALOG: "fact=r2://fixtures/tiny/fact/",
+    LEAF_SHARED_SECRET: "leaf-secret",
+  };
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    host: "127.0.0.1", cf: false, telemetry: { enabled: false },
+    workers: [
+      {
+        ...common, name: "leaf",
+        script: 'export default { async fetch(req) { return Response.json({ method: req.method, path: new URL(req.url).pathname + new URL(req.url).search, secret: req.headers.get("x-leaf-shared-secret"), body: await req.text() }); } }',
+      },
+      {
+        ...common, name: "door", script: outputFiles[0].text, r2Buckets: ["CONTROL"],
+        bindings: { ...hostedVars, PRIVATE_M3: "1" },
+        serviceBindings: { LEAF: "leaf" },
+      },
+      {
+        // Stands in for the container's intercept: it can reach only the named adapter entrypoint.
+        ...common, name: "container",
+        script: 'export default { fetch(req, env) { return env.OUT.fetch(req); } }',
+        serviceBindings: { OUT: { name: "door", entrypoint: "LeafOutbound" } },
+      },
+      {
+        ...common, name: "closed", script: outputFiles[0].text, r2Buckets: ["CONTROL"],
+        bindings: hostedVars,
+      },
+      {
+        ...common, name: "closed-container",
+        script: 'export default { fetch(req, env) { return env.OUT.fetch(req); } }',
+        serviceBindings: { OUT: { name: "closed", entrypoint: "LeafOutbound" } },
+      },
+    ],
+  }));
+  try {
+    const container = await mf.getWorker("container");
+    const response = await container.fetch("http://axon-leaf.internal/v3/tasks?a=1", {
+      method: "POST", headers: { "x-leaf-shared-secret": "leaf-secret" }, body: "payload",
+    });
+    assert.deepEqual(await response.json(), { method: "POST", path: "/v3/tasks?a=1", secret: "leaf-secret", body: "payload" });
+    assert.equal((await container.fetch("http://example.com/v3/tasks", { method: "POST", body: "x" })).status, 403);
+    // Without PRIVATE_M3 and a LEAF binding the adapter fails closed.
+    const closed = await mf.getWorker("closed-container");
+    const refused = await closed.fetch("http://axon-leaf.internal/v3/tasks", { method: "POST", body: "x" });
+    assert.equal(refused.status, 503);
+  } finally {
+    await mf.dispose();
+  }
+});
+
+test("the dedicated COUNT worker exposes only its named RPC", async (t) => {
+  const leaf = join(worker, "../../scan-leaf-worker");
+  const secret = "ordinary-leaf-secret";
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    host: "127.0.0.1", cf: false, telemetry: { enabled: false },
+    workers: [
+      {
+        name: "caller", compatibilityDate: "2026-11-01", modules: true,
+        script: `export default { async fetch(req, env) {
+          if (new URL(req.url).pathname === "/named") {
+            return env.NAMED.runCount(new Uint8Array([1]), "verified-reservation");
+          }
+          return env.DEFAULT.fetch(req);
+        } }`,
+        serviceBindings: { DEFAULT: "leaf", NAMED: { name: "leaf", entrypoint: "CountLeaf" } },
+      },
+      {
+        name: "leaf", compatibilityDate: "2026-11-01", modulesRoot: leaf,
+        modules: [
+          { type: "ESModule", path: join(leaf, "private-count.js") },
+          { type: "ESModule", path: join(leaf, "build/index.js"), contents: `export default class {
+            constructor(ctx, env) { this.env = env; }
+            fetch(req) { return Response.json({ path: new URL(req.url).pathname,
+              reservation: this.env.COUNT_READ_RESERVATION_V1 }); }
+          }` },
+        ],
+        bindings: { LEAF_SHARED_SECRET: secret },
+      },
+    ],
+  }));
+  t.after(() => mf.dispose());
+  for (const path of ["/scan", "/v3/tasks", "/v3/count", "/healthz"]) {
+    const reply = await mf.dispatchFetch(`http://localhost${path}`, {
+      method: "POST", headers: { "x-leaf-shared-secret": secret }, body: "{}",
+    });
+    assert.equal(reply.status, 404, path);
+  }
+  assert.deepEqual(await (await mf.dispatchFetch("http://localhost/named")).json(), {
+    path: "/v3/count", reservation: "verified-reservation",
+  });
 });

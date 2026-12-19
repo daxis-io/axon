@@ -1,0 +1,64 @@
+{
+  "checks": {
+    "platform": "darwin-arm64",
+    "axon_base": "ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3",
+    "axon_base_files": {
+      "dist-exec/crates/front-door/worker/src/count-egress.js": "540a7a836cc68e9b4ede0862eec29a1d054ffdb2e7ae3e357324123cfb62731e",
+      "dist-exec/crates/front-door/worker/src/count-dispatch.js": "7153b3f6e214613bf63c6f397cad49db2620557ceda1f5ef7db203419483d315",
+      "dist-exec/crates/front-door/worker/src/index.js": "563c351067df68a000894906f7b79c38dc2b5459d2e197dd6324d71c8d4129a5",
+      "dist-exec/crates/front-door/worker/src/hosted.js": "0a34ab229ac259cdd891d59d375b2b5f8e24b892aaab082ef4b8c0c5c98d723d",
+      "dist-exec/crates/front-door/worker/src/shared.js": "6b619450ae9fe3e54c3086b5b6e7d1db77b34fcc1a17c4852be57a23138e6b61",
+      "dist-exec/crates/front-door/worker/src/lib.js": "8bd0c476a2ef9d20a5ffbe38ffba3c310da315c7c9013d005428416995a9820c",
+      "dist-exec/crates/scan-leaf-worker/private-count.js": "0edf3b9e7d0b96a9d9a5e3981168f568e018b8a8e71ffa48e672a937f0894e43",
+      "dist-exec/crates/front-door/config/pricing.json": "553fe56716550122365e399696a34103ce596d5519815d18caf59c9e2dc6dec7",
+      "dist-exec/crates/scan-leaf/tests/data/table-without-dv-small/_delta_log/00000000000000000000.json": "cca6031a4fbec6b31d80fb7c34e56df90cf61bf7a881a8fe6964c7138846cd78",
+      "dist-exec/crates/scan-leaf/tests/data/table-without-dv-small/part-00000-517f5d32-9c95-48e8-82b4-0229cc194867-c000.snappy.parquet": "e3ec96dd8f33bf79fb4998e5d6e3c5fec488437ecc5c7b9a28b03b71f3ed3ea2"
+    },
+    "ballista_checkout": "40a6197aa10cc899f540b6160a6a8b46aff745a7",
+    "binary_sha256": {
+      "adapter": "bf85e86490ce71f565e2af2668623540ecb13e841abb294e2681640b45b42359",
+      "receiver": "b3c268ce13d9b804f918dc8040955f903dc1b0d4c77262f1c2350d86d6ebe442",
+      "reducer": "7df2071f6a97e988280a06e06d86be41bcd197085258391b2a3a0c70e37d397f",
+      "companion": "ce9d1c4215b1db5a90576dfc0c248294d2d75138ae5d66543dfb8ab850e68379"
+    },
+    "adapter_inputs": {
+      "adapter.rs": "49fac52670bc21427c2419a27c8900cde222eb7a6d352a24f072170d9739434d",
+      "retained-macos.sha256": "cef40d3d2c44268df0716983243c247acfca7e1625a203cec28ee8fb2309fa91",
+      "link-retained.py": "cc1475eacdaa907ae8fb4699ed086a71d5789e6810ad1b9bade02558fdfed00e"
+    },
+    "leaf_files": {
+      "index.js": "ac7c415425f48af8b721febb6efb56670621f8cf089a63501168cc4284963890",
+      "index_bg.wasm": "bd16183c2b770ab713e3549c802de74f40505cd75bd9793b458615157c714af2"
+    },
+    "tools": {
+      "node": "v22.17.0",
+      "miniflare": "5.20261127.1-beta",
+      "workerd": "1.20261127.1",
+      "workerd_sha256": "65e53b4ffc93678624171495755946060eb1ddb9ed1c483b152a6fe577d1755d",
+      "package_json_sha256": "01135165ccddf286a1c81b75ec07c3650daf6e8cae1dd1771bf752cc971bba56",
+      "package_lock_sha256": "006fd283b8093f3a615ed1d56256f5e8bb7a46144bd0d8e8667d320ac8cb3ae6"
+    },
+    "sandbox_profile_sha256": "2e8c3f29f9d68fee1f5b83064911ab5af76574409d140dc38ba4b3d4cb01d47e"
+  },
+  "declared_build_provenance": {
+    "native": {
+      "receiver_reducer_build_source": "ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3",
+      "companion_build_source_tree": "ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3"
+    },
+    "adapter": {
+      "source": "40a6197aa10cc899f540b6160a6a8b46aff745a7",
+      "rustc": "1.95.0",
+      "rustc_commit": "59807616e1fa2540724bfbac14d7976d7e4a3860",
+      "adapter_build_base": "ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3",
+      "adapter_source_commit": "4b825d31e60f7b8e396d3e41c4e160213397a732"
+    },
+    "leaf": {
+      "source": "ec5f8b6128e7eb561ed1edb392a2dd2e03ae22e3",
+      "retention_run": 50401859927,
+      "retention_attempt": 1,
+      "artifact": 17273737128,
+      "archive_sha256": "f82186e9159c653bc7be2ba32f41e5a01730d415e203b4ad8f5c107625a72283",
+      "build_txt_sha256": "a91a994cdefcdc2eb4ca5a4ff1fbae3f590a7a63c0947dcde40b3f0d6dd0fced"
+    }
+  }
+}

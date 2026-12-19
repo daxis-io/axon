@@ -385,17 +385,36 @@ pub fn for_count(
     table_store: Arc<CountingObjectStore>,
     table_ops: Arc<TableOps>,
     leaf_bytes: u64,
+    owner_sha: String,
+    profile_sha: &str,
 ) -> Result<FrontDoorConfig, String> {
-    let (config, reach) = build(env, Some((table_store, table_ops, leaf_bytes)))?;
+    let (config, reach) = build(
+        env,
+        Some(CountConfig {
+            table_store,
+            table_ops,
+            leaf_bytes,
+            owner_sha,
+            profile_sha,
+        }),
+    )?;
     if !reach.hosted.is_empty() {
         return Err("private COUNT requires local task, control and exchange transport".into());
     }
     Ok(config)
 }
 
+struct CountConfig<'a> {
+    table_store: Arc<CountingObjectStore>,
+    table_ops: Arc<TableOps>,
+    leaf_bytes: u64,
+    owner_sha: String,
+    profile_sha: &'a str,
+}
+
 fn build(
     env: Lookup<'_>,
-    count: Option<(Arc<CountingObjectStore>, Arc<TableOps>, u64)>,
+    count: Option<CountConfig<'_>>,
 ) -> Result<(FrontDoorConfig, Reach), String> {
     let coordinator_secret =
         var(env, "COORDINATOR_SECRET").ok_or("COORDINATOR_SECRET is required (non-empty)")?;
@@ -409,8 +428,8 @@ fn build(
     let authorized = output_reach(env, &mut reach)?;
     // The table store: a local directory standing in for the tables bucket (test only), or S3
     // with read-only credentials from the standard AWS_* settings.
-    let (table_store, table_ops, count_bytes) = if let Some((store, ops, bytes)) = count {
-        (store, ops, Some(bytes))
+    let (table_store, table_ops) = if let Some(count) = &count {
+        (count.table_store.clone(), count.table_ops.clone())
     } else {
         let inner: Arc<dyn ObjectStore> = match (
             var(env, "ENABLE_TEST_LOCAL_STORE").as_deref(),
@@ -435,11 +454,7 @@ fn build(
             }
         };
         let ops = Arc::new(TableOps::default());
-        (
-            Arc::new(CountingObjectStore::new(inner, ops.clone())),
-            ops,
-            None,
-        )
+        (Arc::new(CountingObjectStore::new(inner, ops.clone())), ops)
     };
     for uri in catalog.uris() {
         if let Some(bucket) = bucket_of(uri) {
@@ -463,14 +478,24 @@ fn build(
                 .push(redact(&format!("executor endpoint {endpoint}")));
         }
     }
-    let leaf_pool = if let Some(bytes) = count_bytes {
+    let is_count = count.is_some();
+    let leaf_pool = if let Some(count) = count {
         let [leaf] = leaf_endpoints.as_slice() else {
             return Err("private COUNT requires one leaf endpoint".into());
         };
         if native_endpoints.len() != 1 || native_endpoints[0] == *leaf {
             return Err("private COUNT requires a distinct native endpoint".into());
         }
-        LeafClient::count(leaf.clone(), leaf_secret.clone(), bytes)
+        let key =
+            var(env, "COUNT_DISPATCH_HMAC_KEY").ok_or("COUNT_DISPATCH_HMAC_KEY is required")?;
+        LeafClient::count(
+            leaf.clone(),
+            leaf_secret.clone(),
+            count.leaf_bytes,
+            &key,
+            count.owner_sha,
+            count.profile_sha,
+        )
     } else {
         LeafClient::new(
             leaf_endpoints.clone(),
@@ -485,7 +510,7 @@ fn build(
         parse(env, "NATIVE_CONCURRENCY", 2usize)?,
     )
     .map_err(|e| e.to_string())?;
-    if count_bytes.is_some() {
+    if is_count {
         native_pool.max_retries = 0;
     }
     let pricing = PricingV1::from_json(

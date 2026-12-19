@@ -148,23 +148,98 @@ of these reservations and the leaf slots for the full replay window. The route n
 them. Source and table reads use this allocation. STOP, spend, exchange and bounded result
 readback keep their own controls.
 
-The private leaf transport accepts authenticated `POST /v3/count` from the coordinator. The
-trusted adapter must verify the reservation, bind the exact envelope bytes and private
-`x-axon-count-read-bytes` allocation to #230's `COUNT_READ_RESERVATION_V1` environment
-binding, then deliver the original bytes to the dedicated leaf. The test adapter does this
-inside the local workerd harness. A deployment needs an owner-operated binding mechanism
-before it can offer this route. Keep the binding and allocation off any caller-controlled
-route. The physical plan must contain one eligible WASM scan and one native reducer. The two
+The receiver's loopback task bridge must forward `POST /v3/count` to the adapter's named
+`CountDispatch` Service entrypoint. Grant that binding only to the owner-operated bridge.
+The bridge carries the exact bytes and the three `x-axon-count-*` headers. The coordinator
+and adapter share a dedicated `COUNT_DISPATCH_HMAC_KEY` (32 random bytes encoded as 64 lowercase
+hex characters). Access to that key is the coordinator identity. Scope the key to this owner
+and control/output namespace, and keep it out of ingress clients, the bridge and the leaf.
+
+The coordinator HMAC-SHA256 signs the ASCII string
+`axon-count-dispatch-v1\n<owner-sha256>\n<profile-sha256>\n<leaf-allowance>\n`
+followed by the exact serialized V3 bytes. The bytes carry the execution ID and absolute
+deadline. The adapter uses its configured `COUNT_OWNER_SHA256` and validates the MAC before
+reading the stable receipt at `_ops/count-admission-v1/<owner-sha256>/<execution-id>` under
+the authorized output prefix in `CONTROL`. It compares the receipt's profile, allocation and
+absolute deadline and observes live STOP on that same control root. Only the adapter receives the
+`CountLeaf` binding. It passes the unchanged bytes and the receipt's leaf allowance through a
+named RPC call. The leaf verifies the bytes again against the per-invocation reservation,
+checks STOP independently and creates its single-use claim before reads.
+
+The configured output URL uses canonical percent escapes. The receipt and STOP keys use its
+once-decoded path segments. Native `object_store` preserves that string as the object key and
+escapes it for HTTP transport. Workerd uses the same string directly in the R2 binding.
+
+Both `wrangler.private-count.toml` overlays are opt-in placeholders. Hosting needs the native
+receiver and reducer, the owner-operated loopback bridge, provisioned scoped control and exchange
+transport, and an immutable authorized fixture available both to the receiver's local source
+directory and to the leaf's `TABLES` binding. Use the existing `StopStatus` named entrypoint
+with the same control bucket and output root. Keep the ordinary Worker configurations for ordinary
+tasks. The physical plan must contain one eligible WASM scan and one native reducer. The two
 dispatches have no resends, replacement fences, or speculative copies. Arrow delivery requires
 verified published state and the bounded single-result checks above. In this mode
 `x-axon-scan-bytes` reports the reserved upper bound, including unused allowance.
+
+### Local receiver launch readiness
+
+A trusted local supervisor can opt in through the same private, hash-pinned
+`--authorized-handoff` profile. Include the `hosted` configuration above and a
+`readiness` object with two fields.
+
+- `launch_id` is the canonical lowercase UUIDv4 the supervisor assigned to this launch.
+- `bearer_sha256` is the digest of a separate 32-byte random credential encoded as
+  64 lowercase hex characters before hashing. Use a fresh credential per launch.
+
+The receiver validates the private profile, manifest, and COUNT configuration
+before it creates a fresh boot UUID and serves the optional route. Send
+`POST /private/v1/count-readiness` directly to the printed loopback address with
+the readiness bearer and a JSON body containing exactly `role` and `launch_id`.
+The role must be `coordinator`. The receiver reads at most 256 body bytes with
+a one-second timeout. A matching, authenticated request before profile expiry
+returns `launch` (the trusted role and launch ID), `boot_id`, and
+`profile_sha256` with `Cache-Control: no-store`. The returned digest matches
+the supervisor's trusted SHA-256 of the exact private profile file bytes. Its
+coverage ends at those bytes. Environment-derived hosted COUNT configuration
+and full deployment identity require separate verification. Repeated probes
+return the same boot ID. A receiver started again with the same profile gets
+a new boot ID.
+Omitting `readiness` leaves the route unregistered. Probes have no access to
+query admission, the source, or the task and store clients.
+
+The proof relies on the supervisor's ownership of the loopback listener and
+trusted profile injection. Keep the route and credential inside that boundary.
+Connecting it to the provider launch observed in #258 requires a trusted owner
+to deliver that claim's launch ID to the intended receiver process, provision
+the probe credential, and verify replies over a process-bound private transport.
+An admission consumer would also need to revalidate the launch and boot before
+dispatch and establish ownership before any retirement.
+
+From `dist-exec`, run the receiver checks against the existing local COUNT
+fixture. The binary unit tests assert zero table and output operations. The
+integration test starts two receiver processes, checks refusals across contexts,
+and prints both launch IDs, profile digests, PIDs, and boot IDs before and after
+restart.
+
+```sh
+cargo shared test --locked -p axon-orders-revenue --bin axon-orders-revenue -j2 count_readiness -- --nocapture
+cargo shared test --locked -p axon-orders-revenue --test count_readiness -j2 -- --nocapture
+```
 
 ### Receiver container image (build and smoke test only)
 
 `Dockerfile` builds `axon-orders-revenue` for linux/amd64 with `--authorized-handoff` as the
 entrypoint (non-root user, no exposed port, no default arguments, no baked-in secret or profile).
-`scripts/image-gate.sh` refuses unless the checkout HEAD equals the 40-hex `--commit` and has no tracked changes, builds from an isolated `git archive` of that commit (fresh bare repository borrowing only the object store; local info/attributes, replace refs and user config are ignored) in a temporary context (untracked and ignored files cannot reach the build; a manual `docker build` does not verify its source and is not a substitute), checks platform, revision label, user and
-ELF executable, and confirms startup refuses a missing staging profile, a proxy variable and wrong arguments, each with the receiver's own diagnostic. The script suite is `cargo test -p axon-orders-revenue --features gate-suite --test image_gate` (outside default test discovery; the PR workflow runs it). The
-`count receiver image` workflow runs it on pull requests. Nothing is published: the tag-driven
-`dist-exec-images.yml` does not build this image, and it stays unpublished until a reviewed
-transport and an operator qualify it. The smoke test starts no receiver and serves no COUNT.
+Build and verify it only with `scripts/image-gate.sh`. The script refuses unless the checkout HEAD
+equals the 40-hex `--commit` and has no tracked changes. It then builds from an isolated
+`git archive` of that commit: a fresh bare repository that borrows only the object store, so
+local `info/attributes`, replace refs, system and user config do not affect the bytes. Untracked
+and ignored files cannot reach the build. It checks platform, revision label, user and ELF
+executable, and confirms startup refuses a missing staging profile, a proxy variable and wrong
+arguments, each with the receiver's own diagnostic.
+
+The script suite is `cargo test -p axon-orders-revenue --features gate-suite --test image_gate`.
+It stays outside default test discovery, and the `count receiver image` PR workflow runs it.
+A manual `docker build` does not verify its source, so its `SOURCE_COMMIT` label proves nothing.
+Nothing is published: the tag-driven `dist-exec-images.yml` does not build this image, and it
+stays unpublished until a reviewed transport and an operator qualify it. The smoke test starts no
+receiver and serves no COUNT.

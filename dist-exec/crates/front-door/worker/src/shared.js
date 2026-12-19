@@ -26,6 +26,7 @@
 // then the gate before any R2 read or Durable Object call; a container starts only past both,
 // and the Execution alarm's backstop cancel passes the gate too.
 
+import { createReadinessGate } from "./readiness.js";
 import {
   COORDINATOR_HEADER,
   LEAF_HEADER,
@@ -37,6 +38,52 @@ import {
   stopRefusal,
   validExecutionId,
 } from "./lib.js";
+
+// `mode.readiness` (opt-in, the private door only; see readiness.js): when set, a container is forwarded to
+// only through a live, probed generation. Without it the behavior is exactly the public/default one.
+// Streams an upstream body through unchanged: status, statusText and headers are copied as they are, and chunks
+// move on demand (no read-ahead), so backpressure reaches the upstream body. `onDone` runs exactly once, at EOF,
+// on a read error, or when the consumer cancels. Null-body statuses carry no body, so their upstream body is
+// cancelled and `onDone` runs at once.
+const NULL_BODY_STATUS = new Set([204, 205, 304]);
+function leaseBody(response, onDone) {
+  if (NULL_BODY_STATUS.has(response.status)) {
+    response.body.cancel().catch(() => {});
+    onDone(); // released at once: an upstream cancel that never settles must not hold admission
+    return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+  }
+  const reader = response.body.getReader();
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    onDone();
+  };
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        const chunk = await reader.read();
+        if (chunk.done) {
+          controller.close();
+          finish();
+          return;
+        }
+        controller.enqueue(chunk.value);
+      } catch (error) {
+        controller.error(error);
+        finish();
+      }
+    },
+    cancel(reason) {
+      // The consumer is gone: release the lease now, without waiting for the upstream. A cancel that never settles
+      // must not hold admission. The cancellation still propagates, and any rejection is observed, not left
+      // unhandled.
+      finish();
+      return reader.cancel(reason).catch(() => {});
+    },
+  }, { highWaterMark: 0 });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
 
 export function makeFrontDoor(mode) {
   // A Containers class's process: hosted, the container's port (started on first use with the
@@ -53,6 +100,7 @@ export function makeFrontDoor(mode) {
       this.entrypoint = entrypoint;
       this.startEnv = startEnv;
       this.inflight = 0;
+      this.gate = null; // created on first use, only when mode.readiness is set
     }
 
     idleTimeoutMs() {
@@ -73,12 +121,29 @@ export function makeFrontDoor(mode) {
       if (container) {
         // A real container is never driven by the local entry.
         if (mode.local) return refuse(503, "container_in_local_entry");
+        if (mode.readiness) return this.forwardWhenReady(container, request, path, init);
         if (!container.running) {
-          container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
-          // Sleep after this long without activity (the documented inactivity timeout).
-          if (typeof container.setInactivityTimeout === "function") {
-            await container.setInactivityTimeout(this.idleTimeoutMs());
+          // Cold start. Private mode serializes it: overlapping cold requests share ONE
+          // prepare-then-start (the DO interleaves at awaits), and a refusal is returned to all.
+          const begin = async () => {
+            // The private mode registers its fixed outbound intercepts first and fails closed.
+            const refused = mode.prepareContainer ? await mode.prepareContainer(this.role, this.ctx, this.env) : null;
+            if (refused) return refused;
+            container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true });
+            // Sleep after this long without activity (the documented inactivity timeout).
+            if (typeof container.setInactivityTimeout === "function") {
+              await container.setInactivityTimeout(this.idleTimeoutMs());
+            }
+            return null;
+          };
+          let refused;
+          if (mode.prepareContainer) {
+            this.starting ??= begin().finally(() => { this.starting = null; });
+            refused = (await this.starting)?.clone() ?? null;
+          } else {
+            refused = await begin();
           }
+          if (refused) return refused;
         }
         this.inflight++;
         try {
@@ -93,8 +158,79 @@ export function makeFrontDoor(mode) {
       return mode.standIn(this.role, this.env, path, init);
     }
 
+    // Opt-in readiness (mode.readiness; see readiness.js). Admission, the shared setup, retirement and every
+    // bound live in the gate. The original request is forwarded at most once, and only through an eligible
+    // generation of this container.
+    gateFor(container) {
+      this.gate ??= createReadinessGate({
+        container,
+        port: this.port,
+        path: mode.readiness.path,
+        settings: mode.readiness,
+        prepare: () => (mode.prepareContainer ? mode.prepareContainer(this.role, this.ctx, this.env) : null),
+        startContainer: () => container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true }),
+        idleTimeoutMs: this.idleTimeoutMs(),
+      });
+      return this.gate;
+    }
+
+    async forwardWhenReady(container, request, path, init) {
+      const gate = this.gateFor(container);
+      const ticket = gate.enter(request.signal);
+      // The admission lease and the dispatched generation's in-flight lease are released exactly once: at the
+      // body's EOF, read error or cancel for a streamed response, or at once for a bodyless or undispatched one.
+      let dispatched = null;
+      let handedOff = false;
+      let released = false;
+      const releaseLease = () => {
+        if (released) return;
+        released = true;
+        if (dispatched) gate.endForward(dispatched);
+        gate.leave();
+      };
+      const refreshAlarm = () => this.ctx.storage.setAlarm(Date.now() + this.idleTimeoutMs());
+      try {
+        const admitted = await gate.admit(ticket);
+        if (admitted.refusal) return admitted.refusal;
+        const generation = admitted.generation;
+        // Final synchronous check, then the dispatch: no await between them.
+        const refusal = gate.beginForward(ticket, generation);
+        if (refusal) return refusal;
+        dispatched = generation;
+        let response;
+        try {
+          response = await container.getTcpPort(this.port).fetch(`http://container${path}`, init);
+        } catch (error) {
+          // Dispatched: the error is surfaced as before (never replayed); readiness is invalidated only by a
+          // port failure the caller did not cause.
+          gate.forwardFailed(generation, request.signal?.aborted === true);
+          throw error;
+        }
+        if (response.body === null) return response;
+        handedOff = true;
+        return leaseBody(response, () => {
+          releaseLease();
+          // Advisory: the idle alarm is also refreshed by the busy path, so a lost refresh only delays it.
+          refreshAlarm().catch(() => {});
+        });
+      } finally {
+        if (!handedOff) {
+          releaseLease();
+          await refreshAlarm();
+        }
+      }
+    }
+
     // The idle alarm: stop the container when nothing is in flight, else look again later.
     async alarm() {
+      if (mode.readiness) {
+        const container = this.ctx && this.ctx.container;
+        if (!container) return;
+        if ((await this.gateFor(container).alarm()) === "busy") {
+          await this.ctx.storage.setAlarm(Date.now() + this.idleTimeoutMs());
+        }
+        return;
+      }
       const container = this.ctx && this.ctx.container;
       if (!container || !container.running) return;
       if (this.inflight > 0) {
@@ -144,8 +280,9 @@ export function makeFrontDoor(mode) {
           LEAF_SHARED_SECRET: env.LEAF_SHARED_SECRET,
           CLOUDFLARE_ACCOUNT_ID: env.CLOUDFLARE_ACCOUNT_ID,
           TABLES: env.TABLES_CATALOG,
-          LEAF_ENDPOINTS: env.LEAF_ENDPOINTS,
-          NATIVE_ENDPOINTS: env.NATIVE_ENDPOINTS,
+          // The private mode pins both to its fixed virtual hostnames, never a deployment var.
+          LEAF_ENDPOINTS: mode.endpoints?.leaf ?? env.LEAF_ENDPOINTS,
+          NATIVE_ENDPOINTS: mode.endpoints?.native ?? env.NATIVE_ENDPOINTS,
         }),
       });
       this.env = env;
@@ -285,26 +422,33 @@ export function makeFrontDoor(mode) {
     }
   }
 
+  // The native executor route: the leaf secret, the mode's gate, then one NativeExecutor DO. The
+  // private outbound adapter reuses this exact function, so it adds no second path to a container.
+  async function routeNative(request, env) {
+    const inner = new URL(request.url).pathname.slice("/native".length);
+    if (!authorized(request, env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
+      return refuse(401, "unauthorized");
+    }
+    const unauthorized = mode.gate(env);
+    if (unauthorized) return unauthorized;
+    const n = Math.max(1, Number.parseInt(env.NATIVE_INSTANCES ?? "1", 10) || 1);
+    const instance = Math.floor(Math.random() * n);
+    const stub = env.NATIVE_EXECUTOR.get(env.NATIVE_EXECUTOR.idFromName(`native-${instance}`));
+    const forwarded = new URL(request.url);
+    forwarded.pathname = inner;
+    return stub.fetch(new Request(forwarded, request));
+  }
+
   const handler = {
     async fetch(request, env) {
       const url = new URL(request.url);
       const path = url.pathname;
       // Public liveness: this Worker answers it itself (nothing billable behind it).
+      // The private mode has no client-facing /native: only the internal NativeOutbound adapter
+      // reaches routeNative. Rejected before any secret, gate or Durable Object lookup.
+      if (mode.internalNativeOnly && (path === "/native" || path.startsWith("/native/"))) return refuse(404, "not_found");
       if (path === "/healthz" || path === "/native/healthz") return new Response("ok");
-      if (path.startsWith("/native/")) {
-        const inner = path.slice("/native".length);
-        if (!authorized(request, env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
-          return refuse(401, "unauthorized");
-        }
-        const unauthorized = mode.gate(env);
-        if (unauthorized) return unauthorized;
-        const n = Math.max(1, Number.parseInt(env.NATIVE_INSTANCES ?? "1", 10) || 1);
-        const instance = Math.floor(Math.random() * n);
-        const stub = env.NATIVE_EXECUTOR.get(env.NATIVE_EXECUTOR.idFromName(`native-${instance}`));
-        const forwarded = new URL(request.url);
-        forwarded.pathname = inner;
-        return stub.fetch(new Request(forwarded, request));
-      }
+      if (path.startsWith("/native/")) return routeNative(request, env);
       if (!path.startsWith("/v1/")) return refuse(404, "not_found");
       if (!authorized(request, env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
         return refuse(401, "unauthorized");
@@ -364,5 +508,5 @@ export function makeFrontDoor(mode) {
     },
   };
 
-  return { ContainerProcess, CoordinatorContainer, NativeExecutor, Execution, handler };
+  return { ContainerProcess, CoordinatorContainer, NativeExecutor, Execution, handler, routeNative };
 }

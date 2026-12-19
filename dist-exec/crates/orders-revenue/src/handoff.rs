@@ -6,7 +6,7 @@ use axon_object_commit::synthetic::{self, Entry};
 use axum::{
     body::to_bytes,
     extract::{Request, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
     Json, Router,
@@ -14,9 +14,11 @@ use axum::{
 use serde::Serialize;
 use std::sync::atomic::Ordering;
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
 const SQL: &str = "SELECT COUNT(*) AS row_count FROM axon_table";
 const PATH: &str = "/private/v1/authorized-count";
+const READINESS_PATH: &str = "/private/v1/count-readiness";
 const IPC: &str = "application/vnd.apache.arrow.stream";
 const MAX_WALL_MS: u64 = 10_000;
 const MAX_IPC_BYTES: u64 = 4096;
@@ -56,6 +58,42 @@ struct Profile {
     max_scan_bytes: u64,
     max_arrow_ipc_bytes: u64,
     hosted: Option<HostedCount>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    readiness: Option<ReadinessConfig>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadinessConfig {
+    launch_id: String,
+    bearer_sha256: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ReceiverRole {
+    Coordinator,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Launch {
+    role: ReceiverRole,
+    launch_id: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiverBoot {
+    launch: Launch,
+    boot_id: String,
+    profile_sha256: String,
+}
+
+struct Readiness {
+    boot: ReceiverBoot,
+    bearer_sha256: String,
+    deadline_at_ms: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -87,11 +125,14 @@ struct HostedAdmission {
     secret: String,
     root: OutputRootV3,
     output: Arc<dyn CommitStore>,
+    #[cfg(test)]
+    output_ops: Arc<OpCounts>,
 }
 
 impl HostedAdmission {
     fn configure(
         profile: &Profile,
+        profile_sha: &str,
         hosted: &HostedCount,
         entries: &[Entry],
         deployment: axon_front_door::deploy::Lookup<'_>,
@@ -153,8 +194,15 @@ impl HostedAdmission {
             "COORDINATOR_SECRET" => Some(internal_secret.clone()),
             _ => deployment(key),
         };
-        let cfg =
-            axon_front_door::deploy::for_count(&env, store.clone(), table_ops.clone(), leaf_bytes)?;
+        let owner = sha256_hex(b.enforcement_owner.as_bytes());
+        let cfg = axon_front_door::deploy::for_count(
+            &env,
+            store.clone(),
+            table_ops.clone(),
+            leaf_bytes,
+            owner.clone(),
+            profile_sha,
+        )?;
         if cfg.catalog.uris().count() != 1
             || cfg.catalog.uri("orders") != Some(b.table_uri.as_str())
             || cfg.run.authorized.url() != hosted.output_root
@@ -164,7 +212,6 @@ impl HostedAdmission {
             return Err("COUNT profile and deployment scope differ".into());
         }
         // Stable across bearer rotation, deadline changes and replacement coordinators.
-        let owner = sha256_hex(b.enforcement_owner.as_bytes());
         let reservation_key = format!(
             "{}_ops/count-admission-v1/{owner}/{}",
             cfg.run.authorized.object_prefix(),
@@ -191,6 +238,8 @@ impl HostedAdmission {
             secret: cfg.coordinator_secret.clone(),
             root: cfg.run.authorized.clone(),
             output: cfg.run.output.clone(),
+            #[cfg(test)]
+            output_ops: cfg.output_ops.clone(),
             coordinator: FrontDoor::new(cfg),
         })
     }
@@ -247,6 +296,7 @@ struct Ingress {
     hosted: Option<HostedAdmission>,
     manifest: Vec<Entry>,
     count_ipc_bytes: u64,
+    readiness: Option<Arc<Readiness>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -345,13 +395,8 @@ impl Profile {
     }
 }
 
-async fn receive(
-    State(state): State<Arc<Ingress>>,
-    request: Request,
-) -> std::result::Result<Response, Rejection> {
-    let profile = &state.profile;
-    let bearer = request
-        .headers()
+fn authorize(headers: &HeaderMap, bearer_sha256: &str) -> std::result::Result<(), Rejection> {
+    let bearer = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
@@ -360,10 +405,48 @@ async fn receive(
     if !bool::from(
         sha256_hex(bearer.as_bytes())
             .as_bytes()
-            .ct_eq(profile.bearer_sha256.as_bytes()),
+            .ct_eq(bearer_sha256.as_bytes()),
     ) {
         return Err(Rejection::AccessDenied);
     }
+    Ok(())
+}
+
+async fn readiness(
+    State(state): State<Arc<Readiness>>,
+    request: Request,
+) -> std::result::Result<Response, Rejection> {
+    if request
+        .headers()
+        .get_all(header::AUTHORIZATION)
+        .iter()
+        .count()
+        != 1
+    {
+        return Err(Rejection::AccessDenied);
+    }
+    authorize(request.headers(), &state.bearer_sha256)?;
+    let body = tokio::time::timeout(Duration::from_secs(1), to_bytes(request.into_body(), 256))
+        .await
+        .map_err(|_| Rejection::DeadlineExceeded)?
+        .map_err(|_| Rejection::UnsupportedShape)?;
+    let expected: Launch =
+        serde_json::from_slice(&body).map_err(|_| Rejection::UnsupportedShape)?;
+    if expected != state.boot.launch {
+        return Err(Rejection::ScopeMismatch);
+    }
+    if now_ms() >= state.deadline_at_ms {
+        return Err(Rejection::DeadlineExceeded);
+    }
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(&state.boot)).into_response())
+}
+
+async fn receive(
+    State(state): State<Arc<Ingress>>,
+    request: Request,
+) -> std::result::Result<Response, Rejection> {
+    let profile = &state.profile;
+    authorize(request.headers(), &profile.bearer_sha256)?;
 
     let arrival = now_ms();
     let wall_ms = state
@@ -734,22 +817,12 @@ async fn execute_count(
     })
 }
 
-pub(super) async fn serve(file: &str, sha: &str) -> Result<()> {
-    // The private task pool uses loopback HTTP. Its default HTTP client can inherit system proxies.
-    if [
-        "http_proxy",
-        "HTTP_PROXY",
-        "all_proxy",
-        "ALL_PROXY",
-        "https_proxy",
-        "HTTPS_PROXY",
-    ]
-    .iter()
-    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-    {
-        return Err("authorized handoff requires direct loopback transport".into());
-    }
-    let profile = Profile::load(file, sha)?;
+fn load_ingress(
+    file: &str,
+    sha: &str,
+    deployment: axon_front_door::deploy::Lookup<'_>,
+) -> Result<Ingress> {
+    let mut profile = Profile::load(file, sha)?;
     let manifest = synthetic::entries(
         profile.manifest_json.as_bytes(),
         &profile.binding.manifest_sha256,
@@ -769,20 +842,81 @@ pub(super) async fn serve(file: &str, sha: &str) -> Result<()> {
     let hosted = profile
         .hosted
         .as_ref()
-        .map(|h| HostedAdmission::configure(&profile, h, &manifest, &|key| std::env::var(key).ok()))
+        .map(|h| HostedAdmission::configure(&profile, sha, h, &manifest, deployment))
         .transpose()?;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", profile.port)).await?;
-    println!("{}", listener.local_addr()?);
+    let count_ipc_bytes = encode_count(0)?.len() as u64;
+    let readiness = if let Some(config) = profile.readiness.take() {
+        if hosted.is_none()
+            || !synthetic::digest(&config.bearer_sha256)
+            || config.bearer_sha256 == profile.bearer_sha256
+            || !Uuid::parse_str(&config.launch_id).is_ok_and(|id| {
+                id.get_variant() == uuid::Variant::RFC4122
+                    && id.get_version() == Some(uuid::Version::Random)
+                    && id.to_string() == config.launch_id
+            })
+        {
+            return Err("invalid COUNT readiness startup configuration".into());
+        }
+        Some(Arc::new(Readiness {
+            boot: ReceiverBoot {
+                launch: Launch {
+                    role: ReceiverRole::Coordinator,
+                    launch_id: config.launch_id,
+                },
+                boot_id: Uuid::new_v4().to_string(),
+                profile_sha256: sha.into(),
+            },
+            bearer_sha256: config.bearer_sha256,
+            deadline_at_ms: profile.deadline_at_ms,
+        }))
+    } else {
+        None
+    };
+    Ok(Ingress {
+        profile,
+        used_marker,
+        profile_sha: sha.into(),
+        hosted,
+        manifest,
+        count_ipc_bytes,
+        readiness,
+    })
+}
+
+fn receiver_router(state: Arc<Ingress>) -> Router {
     let router = Router::new()
         .route(PATH, post(receive))
-        .with_state(Arc::new(Ingress {
-            profile,
-            used_marker,
-            profile_sha: sha.into(),
-            hosted,
-            manifest,
-            count_ipc_bytes: encode_count(0)?.len() as u64,
-        }));
+        .with_state(state.clone());
+    if let Some(ready) = &state.readiness {
+        router.merge(
+            Router::new()
+                .route(READINESS_PATH, post(readiness))
+                .with_state(ready.clone()),
+        )
+    } else {
+        router
+    }
+}
+
+pub(super) async fn serve(file: &str, sha: &str) -> Result<()> {
+    // The private task pool uses loopback HTTP. Its default HTTP client can inherit system proxies.
+    if [
+        "http_proxy",
+        "HTTP_PROXY",
+        "all_proxy",
+        "ALL_PROXY",
+        "https_proxy",
+        "HTTPS_PROXY",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return Err("authorized handoff requires direct loopback transport".into());
+    }
+    let state = Arc::new(load_ingress(file, sha, &|key| std::env::var(key).ok())?);
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", state.profile.port)).await?;
+    let router = receiver_router(state);
+    println!("{}", listener.local_addr()?);
     axum::serve(listener, router).await?;
     Ok(())
 }
@@ -843,102 +977,31 @@ pub(super) async fn read_scoped_object(
 }
 
 #[cfg(all(test, unix))]
+#[path = "../tests/support/mod.rs"]
+mod test_fixture;
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use test_fixture::{hosted_fixture, private_dir, write_profile, QUERY_BEARER};
 
     #[tokio::test]
     async fn count_reserves_before_capture_and_keeps_failed_admission_spent() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let guard = dir.path().join("guard.json");
-        std::fs::write(
-            &guard,
-            include_str!("../../front-door/config/spend-guard.local.json"),
-        )?;
-        let pricing = dir.path().join("pricing.json");
-        std::fs::write(
-            &pricing,
-            include_str!("../../front-door/config/pricing.json"),
-        )?;
-        let file_hash = sha256_hex(b"x");
-        let manifest_json = serde_json::to_string(&json!([
-            {"byte_size":1,"path":"_delta_log/00000000000000000000.json","sha256":file_hash},
-            {"byte_size":1,"path":"a.parquet","sha256":file_hash}
-        ]))?;
-        let manifest_sha256 = sha256_hex(manifest_json.as_bytes());
-        let binding = Binding {
-            execution_id: "a".repeat(64),
-            enforcement_owner: "owner".into(),
-            scope_id: "scope".into(),
-            policy_decision_id: "policy".into(),
-            resource: Resource {
-                connection_id: "connection".into(),
-                provider_namespace: "tables".into(),
-                provider_object_id: "fixture".into(),
-            },
-            table_uri: format!(
-                "r2://tables/{}{manifest_sha256}/{}/",
-                synthetic::NAMESPACE,
-                "b".repeat(64)
-            ),
-            delta_version: 0,
-            active_snapshot_sha256: sha256_hex(&serde_json::to_vec(&(
-                0,
-                [("a.parquet", 1, file_hash)],
-            ))?),
-            manifest_sha256,
-        };
-        let output_root = format!("file://{}/", dir.path().display());
-        let bearer = "c".repeat(64);
-        let cap = synthetic::MAX_MANIFEST as u64 + 1 + 2;
-        let profile = Profile {
-            port: 0,
-            bearer_sha256: sha256_hex(bearer.as_bytes()),
-            source_directory: dir.path().join("missing-source"),
-            manifest_json,
-            binding: binding.clone(),
-            deadline_at_ms: now_ms() + MAX_WALL_MS,
-            max_scan_bytes: cap,
-            max_arrow_ipc_bytes: MAX_IPC_BYTES,
-            hosted: Some(HostedCount {
-                plan: CountPlan::OneWasmScanOneNativeCountReducer,
-                planning_read_bytes: 2,
-                output_root: output_root.clone(),
-                control_bucket: "control".into(),
-            }),
-        };
-        let config = BTreeMap::from([
-            ("TABLES", format!("orders={}", binding.table_uri)),
-            ("OUTPUT_URI_PREFIX", output_root),
-            ("CONTROL_BUCKET", "control".into()),
-            ("ENABLE_TEST_LOCAL_STORE", "1".into()),
-            ("CONTROL_LOCAL_STORE_ROOT", dir.path().display().to_string()),
-            ("LEAF_ENDPOINTS", "http://127.0.0.1:9/leaf".into()),
-            ("NATIVE_ENDPOINTS", "http://127.0.0.1:9/native".into()),
-            ("LEAF_SHARED_SECRET", "test-secret".into()),
-            ("PRICING_CONFIG", pricing.display().to_string()),
-            ("SPEND_GUARD_CONFIG", guard.display().to_string()),
-        ]);
-        let manifest =
-            synthetic::entries(profile.manifest_json.as_bytes(), &binding.manifest_sha256)?;
-        let hosted = HostedAdmission::configure(
-            &profile,
-            profile.hosted.as_ref().unwrap(),
-            &manifest,
-            &|key| config.get(key).cloned(),
-        )?;
-        let state = Arc::new(Ingress {
-            used_marker: dir.path().join("unused"),
-            profile_sha: sha256_hex(&serde_json::to_vec(&profile)?),
-            count_ipc_bytes: encode_count(0)?.len() as u64,
-            profile,
-            hosted: Some(hosted),
-            manifest,
-        });
+        let dir = private_dir()?;
+        let (profile, config) = hosted_fixture(dir.path())?;
+        let profile: Profile = serde_json::from_value(profile)?;
+        let binding = &profile.binding;
+        let cap = profile.max_scan_bytes;
+        let file = dir.path().join("profile.json");
+        let sha = write_profile(&file, &profile)?;
+        let state = Arc::new(load_ingress(file.to_str().unwrap(), &sha, &|key| {
+            config.get(key).cloned()
+        })?);
         let send = |cap| {
             let request = Request::builder()
                 .method("POST")
                 .uri(PATH)
-                .header(header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .header(header::AUTHORIZATION, format!("Bearer {QUERY_BEARER}"))
                 .body(axum::body::Body::from(
                     json!({
                         "binding": binding,
@@ -957,6 +1020,117 @@ mod tests {
         );
         assert_eq!(send(cap).await.unwrap_err(), Rejection::SnapshotMismatch);
         assert_eq!(send(cap).await.unwrap_err(), Rejection::ExecutionUsed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn count_readiness_requires_validated_startup() -> Result<()> {
+        let dir = private_dir()?;
+        let (profile, config) = hosted_fixture(dir.path())?;
+        let mut profile: Profile = serde_json::from_value(profile)?;
+        let file = dir.path().join("profile.json");
+        let load =
+            |sha: &str| load_ingress(file.to_str().unwrap(), sha, &|key| config.get(key).cloned());
+        let sha = write_profile(&file, &profile)?;
+        let mut servers = tokio::task::JoinSet::new();
+        let base =
+            super::super::serve(receiver_router(Arc::new(load(&sha)?)), &mut servers).await?;
+        let off = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()?
+            .post(format!("{base}{READINESS_PATH}"))
+            .send()
+            .await?;
+        assert_eq!(off.status(), StatusCode::NOT_FOUND);
+
+        let launch_id = Uuid::new_v4().to_string();
+        let readiness_bearer_sha = sha256_hex("d".repeat(64).as_bytes());
+        profile.readiness = Some(ReadinessConfig {
+            launch_id: launch_id.clone(),
+            bearer_sha256: readiness_bearer_sha.clone(),
+        });
+        let ready_sha = write_profile(&file, &profile)?;
+        let initialized = load(&ready_sha)?;
+        let boot = &initialized.readiness.as_ref().unwrap().boot;
+        assert_eq!(boot.launch.launch_id, launch_id);
+        assert_eq!(boot.launch.role, ReceiverRole::Coordinator);
+        assert_eq!(boot.profile_sha256, ready_sha);
+        assert_eq!(load(&sha).err().unwrap().to_string(), MISMATCH.0);
+        assert_eq!(
+            load_ingress(file.to_str().unwrap(), &ready_sha, &|_| None)
+                .err()
+                .unwrap()
+                .to_string(),
+            "LEAF_SHARED_SECRET is required (non-empty)"
+        );
+        profile.manifest_json.push(' ');
+        assert_eq!(
+            load(&write_profile(&file, &profile)?)
+                .err()
+                .unwrap()
+                .to_string(),
+            "fixture manifest mismatch"
+        );
+        profile.manifest_json.pop();
+        let ready = profile.readiness.as_mut().unwrap();
+        ready.bearer_sha256.clone_from(&profile.bearer_sha256);
+        assert_eq!(
+            load(&write_profile(&file, &profile)?)
+                .err()
+                .unwrap()
+                .to_string(),
+            "invalid COUNT readiness startup configuration"
+        );
+        profile.readiness.as_mut().unwrap().bearer_sha256 = readiness_bearer_sha;
+        profile.hosted = None;
+        assert_eq!(
+            load(&write_profile(&file, &profile)?)
+                .err()
+                .unwrap()
+                .to_string(),
+            "invalid COUNT readiness startup configuration"
+        );
+        assert!(!initialized.used_marker.exists());
+        assert!(!initialized.profile.source_directory.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn count_readiness_has_no_query_effects() -> Result<()> {
+        let dir = private_dir()?;
+        let (mut profile, config) = hosted_fixture(dir.path())?;
+        let launch_id = Uuid::new_v4().to_string();
+        let bearer = "d".repeat(64);
+        profile["readiness"] = json!({
+            "launch_id": launch_id,
+            "bearer_sha256": sha256_hex(bearer.as_bytes()),
+        });
+        let file = dir.path().join("profile.json");
+        let sha = write_profile(&file, &profile)?;
+        let state = Arc::new(load_ingress(file.to_str().unwrap(), &sha, &|key| {
+            config.get(key).cloned()
+        })?);
+        let mut servers = tokio::task::JoinSet::new();
+        let base = super::super::serve(receiver_router(state.clone()), &mut servers).await?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(3))
+            .build()?;
+        for _ in 0..2 {
+            let response = client
+                .post(format!("{base}{READINESS_PATH}"))
+                .bearer_auth(&bearer)
+                .json(&json!({"role": "coordinator", "launch_id": launch_id}))
+                .send()
+                .await?;
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let hosted = state.hosted.as_ref().unwrap();
+        assert_eq!(hosted.table_ops.snapshot(), Default::default());
+        assert_eq!(hosted.output_ops.snapshot(), Default::default());
+        assert!(!state.used_marker.exists());
+        assert!(!state.profile.source_directory.exists());
         Ok(())
     }
 }

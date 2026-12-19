@@ -34,7 +34,7 @@ export function authorized(request, secret, header) {
 }
 
 // Match the Rust object key: validate the URL prefix and decode each path segment once.
-function stopRecordAddress(outputPrefix) {
+export function stopRecordAddress(outputPrefix) {
   const match = typeof outputPrefix === "string" && /^(s3|r2):\/\/([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])\/((?:[^/]+\/)*)$/.exec(outputPrefix);
   if (!match) return null;
   const [spelling, scheme, bucket, suffix] = match;
@@ -49,7 +49,7 @@ function stopRecordAddress(outputPrefix) {
       /%(?:24|26|2B|2C|3A|3B|3D|40)/g,
       (escape) => String.fromCharCode(Number.parseInt(escape.slice(1), 16)),
     ) + "/").join("");
-    return { key, root: `${scheme}://${bucket}/${path}` };
+    return { key, prefix: segments.length ? segments.join("/") + "/" : "", root: `${scheme}://${bucket}/${path}` };
   } catch {
     return null;
   }

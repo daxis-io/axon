@@ -96,6 +96,11 @@ export function createStaging({ config, state, health }) {
         case 'revoke':
           await state.revoke(session);
           return json(200, { revoked: true });
+        case 'withdraw-table-read':
+          if (Object.keys(body).length !== 1) return json(400, { code: 'invalid_request' });
+          if (!(await state.withdrawTableRead(session)))
+            return json(401, { code: 'session_required' });
+          return json(200, { tableReadWithdrawn: true });
         case 'collect': {
           const ids = body.requestIds;
           if (

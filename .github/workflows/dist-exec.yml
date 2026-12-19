@@ -24,8 +24,8 @@ jobs:
         working-directory: dist-exec
     steps:
       - uses: actions/checkout@v4
-      - name: Test offline AWS R2 handoff
-        run: python3 -B -m unittest test_r2_provision.py test_r2_bootstrap.py
+      - name: Test offline AWS runbook helpers
+        run: python3 -B -m unittest test_r2_provision.py test_r2_bootstrap.py test_retain_attempts.py
         working-directory: dist-exec/crates/dist-bench/scripts/aws-vm
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -58,8 +58,24 @@ jobs:
       - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
       - run: npm ci
         working-directory: dist-exec/crates/scan-leaf-worker
-      - run: node --test
-        working-directory: dist-exec/crates/front-door/worker
+      - name: Test front-door Workers and native COUNT relays
+        shell: bash
+        run: |
+          receipt=$(mktemp)
+          cargo test --locked -p axon-count-loopback --features count-store-binding --lib --bin axon-count-loopback --message-format=json-render-diagnostics | tee "$receipt"
+          test_bin() {
+            jq -Rern --arg kind "$1" --arg name "$2" '
+              [inputs | fromjson? | select(.reason == "compiler-artifact" and .profile.test and .target.name == $name and .target.kind == [$kind]) | .executable]
+              | if length == 1 then .[0] else error("expected exactly one test executable for " + $name) end
+            ' "$receipt"
+          }
+          AXON_COUNT_BINDING_TEST_BIN=$(test_bin lib axon_count_loopback)
+          AXON_COUNT_LOOPBACK_TEST_BIN=$(test_bin bin axon-count-loopback)
+          test -x "$AXON_COUNT_BINDING_TEST_BIN"
+          test -x "$AXON_COUNT_LOOPBACK_TEST_BIN"
+          export AXON_COUNT_BINDING_TEST_BIN AXON_COUNT_LOOPBACK_TEST_BIN
+          cd crates/front-door/worker
+          node --test
       - run: node --test
         working-directory: dist-exec/crates/dist-bench/scripts/aws-vm
       - run: cargo clippy -p axon-scan-leaf-worker --target wasm32-unknown-unknown --locked -- -D warnings
