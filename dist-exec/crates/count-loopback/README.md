@@ -127,3 +127,42 @@ without the store adapter or buckets. The Rust test uses the merged wire decoder
 and `new_expecting` for matching and mismatched role, root, and execution. The
 test exercises local transport and does not qualify hosted interception or
 Container namespace isolation.
+
+## Role registration and start (preparatory, unwired)
+
+`front-door/worker/src/count-role-bootstrap.js` is a default-off helper that no
+entry, route, binding or wrangler file references. `startCountRoleContainer(ctx,
+env, role, receiverEnv)` runs one transaction under the owning Durable Object's
+start gate. The coordinator registers the signed COUNT dispatch intercept and
+then its fixed binding intercept; the executor registers only its own. It then
+starts the Container once with Internet disabled.
+
+The handle, role, `ctx.id.name`, both authority pins, provider callbacks, egress
+handlers, role bindings and receiver inputs are snapshotted, and re-verified for
+identity after every registration and before start. Any rejection (including a
+falsy one) or a swap starts nothing further. A false or rejected start is an
+unconfirmed, possibly partially applied outcome: it is refused and the handle
+is never retried. Success also requires this claim's own completed state, so a
+guard that returns true without running the callback is refused. A handle is single use: after the first
+provider call it is never registered or started again, so a retry needs a fresh
+handle. A start gate that rejects or never runs before any provider call does
+not consume the handle. The record is per isolate; a handle shared across isolates is not
+detected. A running Container is never adopted.
+
+There is no readiness wrapper in this slice. A later runtime-assembly gate must
+add a role-aware readiness consumer that has trustworthy launch identity,
+revalidates it at every admission, and never retires a launch it did not verify
+it started. The generic `readiness.js` idle step (stop a Container it does not
+own) does not meet that, so it is not used. The helper never destroys a
+Container; an external start during registration is refused and left alone.
+
+Trusted config must pin distinct `COUNT_COORDINATOR_CONTAINER_AUTHORITY` and
+`COUNT_EXECUTOR_CONTAINER_AUTHORITY` values, and the owner's `ctx.id.name` must
+equal its role's pin. A role's env must not bind the other role's services. This
+separates handles and registrations only. It cannot prove provider network
+namespaces are separate, even with real handles; an integrator must prove that.
+
+```sh
+AXON_COUNT_RUNTIME_PACKAGE=/path/to/scan-leaf-worker/package.json \
+  node --test dist-exec/crates/front-door/worker/test/count-role-bootstrap.test.mjs
+```
