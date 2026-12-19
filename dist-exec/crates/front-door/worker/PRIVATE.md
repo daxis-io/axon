@@ -72,6 +72,23 @@ Starting the bridge (`wrangler dev` with a `remote = true` binding) creates an e
 preview session for the bridge's own proxy. It is distinct from the target door's ingress (which stays private)
 and from the coordinator credential (which the bridge never sees or stores; the operator supplies it per request).
 
+## Readiness diagnostics
+
+For an authorized private reproduction, set `PRIVATE_READINESS_DIAGNOSTICS = "1"` in the door's
+`[vars]` alongside `PRIVATE_M3 = "1"`. Capture the `private_readiness` Worker console events using
+the run's approved log capture, then unset the diagnostic var. The default is off.
+
+Group events by `role` and `instance`, then by `generation` and `request`. The instance value and
+counters are generated in memory and reset when the gate is recreated. Request numbers are local
+to each role instance. Shared setup uses the initiating request number; alarm events have no
+request number. Elapsed time is measured from entry to the readiness gate. Status, when present,
+is the Worker's readiness or cancellation status. Follow `stage` and `category` to identify
+intercept, start, inactivity, listener, admission, final eligibility, or teardown failures.
+The native role uses a preparation stage without outbound intercept registration.
+Listener retries emit each observed failure category once per probe sequence. Each live gate
+attempts at most 64 events per one-minute window. Warm dispatches that leave readiness intact
+produce no event. Keep the capture private.
+
 ## Bootstrap, activation and teardown (runbook; nothing here is run by this PR)
 
 All names are the campaign's own (`axon-front-door-private`, `axon-scan-leaf-private`, or a per-run
