@@ -127,3 +127,26 @@ without the store adapter or buckets. The Rust test uses the merged wire decoder
 and `new_expecting` for matching and mismatched role, root, and execution. The
 test exercises local transport and does not qualify hosted interception or
 Container namespace isolation.
+
+### Optional pairing with the real scoped Store Worker
+
+`count-store-pair.test.mjs` pairs the same relay with the actual `CountCoordinatorStore`
+and `CountExecutorStore` entrypoints of the reviewed scoped Store Worker, with no stub
+Store. It skips on ordinary checkouts. Select it with `AXON_COUNT_STORE_PAIR=1`; then it
+fails, rather than skips, on a missing input, a source whose `src/count-store-entry.js`,
+`count-store.js` or `lib.js` differs from the pinned verified hashes, or a missing named
+binding. Point `AXON_COUNT_STORE_PAIR_SOURCE` at the `crates/front-door/worker` directory of
+a checkout or `git archive` of that Store, and `AXON_COUNT_BINDING_TEST_BIN` at the lib test
+executable built above.
+
+```sh
+AXON_COUNT_STORE_PAIR=1 AXON_COUNT_STORE_PAIR_SOURCE=/path/to/store/crates/front-door/worker \
+AXON_COUNT_BINDING_TEST_BIN=/absolute/path/from/cargo/axon_count_loopback-LIB_TEST_HASH \
+  node --test dist-exec/crates/front-door/worker/test/count-store-pair.test.mjs
+```
+
+The Store's `CONTROL` and `OUTPUT` bindings are counting doubles, so the test can assert
+zero bucket operations on the binding-only path, refused writes and selectors (and one
+positive control read that does count). Container DNS and interception remain simulated,
+and every Worker here is a separate namespace: the shared-namespace caveat above is not
+exercised.
