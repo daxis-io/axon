@@ -80,10 +80,14 @@ observe() {
 log "started $name from $image (network none, read-only root, no published ports)"
 
 for _ in $(seq 1 150); do
-  [[ -S "$ctl/control.sock" ]] && break
+  # The control directory belongs to the receiver's uid (0700), so the runner reads it through sudo.
+  sudo test -S "$ctl/control.sock" && break
   sleep 0.2
 done
-[[ -S "$ctl/control.sock" ]] || fail "the supervisor never bound its control socket"
+if ! sudo test -S "$ctl/control.sock"; then
+  log "container state: $("$engine" inspect -f 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$name" 2>&1 || true)"
+  fail "the supervisor never bound its control socket"
+fi
 [[ "$("$engine" inspect -f '{{.State.Running}}' "$name")" == true ]] || fail "the container is not running after startup"
 observe startup
 log "startup: control socket bound; container running"
