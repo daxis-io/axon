@@ -6054,13 +6054,9 @@ fn decimal_scan_schema(
             || column.type_precision() != i32::from(*precision)
             || column.type_scale() != i32::from(*scale)
             || !match (column.logical_type_ref(), column.converted_type()) {
-                (
-                    Some(RawParquetLogicalType::Decimal {
-                        precision: p,
-                        scale: s,
-                    }),
-                    _,
-                ) => *p == i32::from(*precision) && *s == i32::from(*scale),
+                (Some(RawParquetLogicalType::Decimal(decimal)), _) => {
+                    decimal.precision == i32::from(*precision) && decimal.scale == i32::from(*scale)
+                }
                 (None, RawParquetConvertedType::DECIMAL) => true,
                 _ => false,
             }
@@ -6149,11 +6145,12 @@ fn signed_integer_stats_column(metadata: &ParquetMetaData, name: &str) -> Option
         (Physical::INT32, Converted::INT_32) => 32,
         (Physical::INT64, Converted::INT_64) => 64,
         (Physical::INT32 | Physical::INT64, Converted::NONE) => match column.logical_type_ref() {
-            Some(RawParquetLogicalType::Integer {
-                bit_width,
-                is_signed: true,
-            }) if column.physical_type() == Physical::INT32 && matches!(bit_width, 8 | 16 | 32) => {
-                *bit_width
+            Some(RawParquetLogicalType::Integer(integer))
+                if integer.is_signed
+                    && column.physical_type() == Physical::INT32
+                    && matches!(integer.bit_width, 8 | 16 | 32) =>
+            {
+                integer.bit_width
             }
             None if column.physical_type() == Physical::INT32 => 32,
             _ => 64,
@@ -6162,7 +6159,7 @@ fn signed_integer_stats_column(metadata: &ParquetMetaData, name: &str) -> Option
     };
     if column.logical_type_ref().is_some()
         && !matches!(column.logical_type_ref(),
-            Some(RawParquetLogicalType::Integer { bit_width, is_signed: true }) if *bit_width == width)
+            Some(RawParquetLogicalType::Integer(integer)) if integer.is_signed && integer.bit_width == width)
     {
         return None;
     }

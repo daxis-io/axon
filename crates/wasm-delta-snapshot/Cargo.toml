@@ -21,6 +21,9 @@ arrow-array = "=59.3.0"
 arrow-schema = "=59.3.0"
 delta-control-plane = { path = "../delta-control-plane" }
 deltalake = { version = "=0.32.4", features = ["datafusion", "gcs"] }
+# Checkpoint fixtures write Parquet with `parquet::arrow::ArrowWriter`; the
+# library dependency above stays arrow-free for the browser build.
+parquet = { version = "=59.3.0", default-features = false, features = ["arrow"] }
 tempfile = "=3.27.0"
 tokio = { version = "=1.52.3", features = ["macros", "rt-multi-thread"] }
 

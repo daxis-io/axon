@@ -12,8 +12,8 @@ publication_ref = "refs/heads/axon/native-stack"
 
 [[pins]]
 repository = "https://github.com/daxis-io/datafusion"
-revision = "5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
-publication_ref = "refs/heads/axon/native-stack"
+revision = "71df45324629fa96a177f6f5cf1c24f725c45aa6"
+publication_ref = "refs/heads/candidate/df55-async-spill-writer-20261126"
 
 [[pins]]
 repository = "https://github.com/daxis-io/delta-kernel-rs"

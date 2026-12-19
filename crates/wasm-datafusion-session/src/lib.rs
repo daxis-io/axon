@@ -726,7 +726,7 @@ impl BrowserDataFusionSession {
                     "checkpoint query does not match the opened table",
                 ));
             }
-            validate_datafusion_sql_scope(name, &request.sql)?;
+            validate_datafusion_sql_scope(name, &request.sql, request.parameters.len())?;
             let started_at = BrowserRuntimeInstant::now();
             let paged_sql =
                 datafusion_sql_with_result_page(&request.sql, request.options.result_page)?;
@@ -754,6 +754,7 @@ impl BrowserDataFusionSession {
                     snapshot_bootstrap_duration_ms: None,
                     access_mode: None,
                     prebootstrap_pruning: Default::default(),
+                    files_pruned_after_bootstrap: 0,
                     reuse_metrics: DataFusionSessionReuseMetrics::default(),
                     started_at,
                 }),

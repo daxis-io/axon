@@ -1253,7 +1253,7 @@ dependencies = [
 [[package]]
 name = "datafusion"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "arrow-schema 59.3.0",
@@ -1325,7 +1325,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "async-trait",
@@ -1372,7 +1372,7 @@ dependencies = [
 [[package]]
 name = "datafusion-catalog-listing"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "async-trait",
@@ -1420,7 +1420,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "arrow-ipc 59.3.0",
@@ -1456,7 +1456,7 @@ dependencies = [
 [[package]]
 name = "datafusion-common-runtime"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "async-lock",
  "event-listener",
@@ -1505,7 +1505,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "async-trait",
@@ -1605,7 +1605,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-json"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "async-trait",
@@ -1657,7 +1657,7 @@ dependencies = [
 [[package]]
 name = "datafusion-datasource-parquet"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "arrow-schema 59.3.0",
@@ -1694,7 +1694,7 @@ checksum = "8de6ac0df1662b9148ad3c987978b32cbec7c772f199b1d53520c8fa764a87ee"
 [[package]]
 name = "datafusion-doc"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 
 [[package]]
 name = "datafusion-execution"
@@ -1722,7 +1722,7 @@ dependencies = [
 [[package]]
 name = "datafusion-execution"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "arrow-buffer 59.3.0",
@@ -1771,7 +1771,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "arrow-schema 59.3.0",
@@ -1805,7 +1805,7 @@ dependencies = [
 [[package]]
 name = "datafusion-expr-common"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "datafusion-common 55.0.0",
@@ -1848,7 +1848,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "arrow-buffer 59.3.0",
@@ -1897,7 +1897,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "datafusion-common 55.0.0",
@@ -1930,7 +1930,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-aggregate-common"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "datafusion-common 55.0.0",
@@ -1966,7 +1966,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-nested"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "arrow-ord 59.3.0",
@@ -2006,7 +2006,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-table"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "async-trait",
@@ -2039,7 +2039,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "datafusion-common 55.0.0",
@@ -2065,7 +2065,7 @@ dependencies = [
 [[package]]
 name = "datafusion-functions-window-common"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "datafusion-common 55.0.0",
  "datafusion-physical-expr-common 55.0.0",
@@ -2085,7 +2085,7 @@ dependencies = [
 [[package]]
 name = "datafusion-macros"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "datafusion-doc 55.0.0",
  "quote",
@@ -2115,7 +2115,7 @@ dependencies = [
 [[package]]
 name = "datafusion-optimizer"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "chrono",
@@ -2157,7 +2157,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "datafusion-common 55.0.0",
@@ -2193,7 +2193,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-adapter"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "datafusion-common 55.0.0",
@@ -2224,7 +2224,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-expr-common"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "chrono",
@@ -2259,7 +2259,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-optimizer"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "datafusion-common 55.0.0",
@@ -2309,7 +2309,7 @@ dependencies = [
 [[package]]
 name = "datafusion-physical-plan"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "arrow-data 59.3.0",
@@ -2400,7 +2400,7 @@ dependencies = [
 [[package]]
 name = "datafusion-pruning"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "datafusion-common 55.0.0",
@@ -2429,7 +2429,7 @@ dependencies = [
 [[package]]
 name = "datafusion-session"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow-schema 59.3.0",
  "async-trait",
@@ -2462,7 +2462,7 @@ dependencies = [
 [[package]]
 name = "datafusion-sql"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 dependencies = [
  "arrow 59.3.0",
  "bigdecimal",
@@ -5688,6 +5688,7 @@ version = "0.1.0"
 dependencies = [
  "arrow-schema 59.3.0",
  "datafusion-common 55.0.0",
+ "datafusion-common-runtime 55.0.0",
  "datafusion-expr 55.0.0",
  "datafusion-optimizer 55.0.0",
  "datafusion-physical-expr 55.0.0",
@@ -6294,22 +6295,22 @@ dependencies = [
 [[patch.unused]]
 name = "datafusion-datasource-arrow"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 
 [[patch.unused]]
 name = "datafusion-datasource-csv"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 
 [[patch.unused]]
 name = "datafusion-proto"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 
 [[patch.unused]]
 name = "datafusion-proto-common"
 version = "55.0.0"
-source = "git+https://github.com/daxis-io/datafusion?rev=5791b64dd7ce8e72654f99534d3d8d9dacc41b6b#5791b64dd7ce8e72654f99534d3d8d9dacc41b6b"
+source = "git+https://github.com/daxis-io/datafusion?rev=71df45324629fa96a177f6f5cf1c24f725c45aa6#71df45324629fa96a177f6f5cf1c24f725c45aa6"
 
 [[patch.unused]]
 name = "delta_kernel_default_engine"

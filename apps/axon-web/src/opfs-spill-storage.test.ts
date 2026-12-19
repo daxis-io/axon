@@ -62,6 +62,7 @@ class FakeAccessHandle implements OpfsSyncAccessHandle {
 
 class FakeFile implements OpfsFile {
   bytes = new Uint8Array();
+  accessHandleOpenCalls = 0;
   readonly writeLengths: number[] = [];
   readonly handles: FakeAccessHandle[] = [];
   flushError: Error | undefined;
@@ -87,6 +88,7 @@ class FakeFile implements OpfsFile {
   }
 
   async createSyncAccessHandle(): Promise<OpfsSyncAccessHandle> {
+    this.accessHandleOpenCalls += 1;
     if (this.accessHandleError) throw this.accessHandleError;
     if (this.deferredAccessHandle) {
       return this.deferredAccessHandle.promise;
@@ -174,6 +176,7 @@ async function failedOperationKind(
 
 describe('browser OPFS spill storage', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
   });
 
@@ -475,6 +478,339 @@ describe('browser OPFS spill storage', () => {
     await execution.finish();
   });
 
+  it('reclaims retired bytes before the next spill writer opens', async () => {
+    const execution = await beginOpfsSpillExecution({
+      getRoot: async () => new FakeDirectory(),
+      maxBytes: 4,
+      randomId: () => 'retire-reuse',
+      wakeOperation: () => undefined,
+    });
+    const [scope] = await completedOperation(execution, execution.startCreateScope());
+    const [file, writer] = await completedOperation(execution, execution.startCreateWriter(scope));
+    execution.write(writer, new Uint8Array(4), 0);
+    execution.close(writer);
+
+    execution.retireFile(file);
+    const [, nextWriter] = await completedOperation(execution, execution.startCreateWriter(scope));
+    expect(execution.write(nextWriter, new Uint8Array(4), 0)).toBe(4);
+    expect(execution.accounting()).toMatchObject({ active_bytes: 4, files_deleted: 1 });
+    await execution.finish();
+  });
+
+  it('closes an abandoned reader before retiring its file', async () => {
+    const spill = new FakeFile();
+    const execution = await beginOpfsSpillExecution({
+      getRoot: async () =>
+        new FakeDirectory((name) => (name === 'spill-1' ? spill : new FakeFile())),
+      maxBytes: 64,
+      randomId: () => 'retire-reader',
+      wakeOperation: () => undefined,
+    });
+    const [scope] = await completedOperation(execution, execution.startCreateScope());
+    const [file, writer] = await completedOperation(execution, execution.startCreateWriter(scope));
+    execution.close(writer);
+    spill.deferNextAccessHandle();
+    const operation = execution.startOpenReader(file);
+    execution.releaseOperation(operation, false);
+    execution.retireFile(file);
+    await Promise.resolve();
+    expect(execution.accounting().active_files).toBe(1);
+
+    const lateReader = new FakeAccessHandle(spill);
+    spill.deferredAccessHandle?.resolve(lateReader);
+    await vi.waitFor(() => expect(execution.accounting().files_deleted).toBe(1));
+    expect(lateReader.closed).toBe(true);
+    expect(execution.accounting().active_handles).toBe(1);
+    await execution.finish();
+  });
+
+  it('reclaims a retired file even if its abandoned reader never reports completion', async () => {
+    vi.useFakeTimers();
+    const spill = new FakeFile();
+    const execution = await beginOpfsSpillExecution({
+      getRoot: async () =>
+        new FakeDirectory((name) => (name === 'spill-1' ? spill : new FakeFile())),
+      maxBytes: 4,
+      randomId: () => 'stalled-reader',
+      wakeOperation: () => undefined,
+    });
+    const [scope] = await completedOperation(execution, execution.startCreateScope());
+    const [file, writer] = await completedOperation(execution, execution.startCreateWriter(scope));
+    execution.write(writer, new Uint8Array(4), 0);
+    execution.close(writer);
+
+    spill.deferNextAccessHandle();
+    const operation = execution.startOpenReader(file);
+    execution.releaseOperation(operation, false);
+    execution.retireFile(file);
+    const next = execution.startCreateWriter(scope);
+    await vi.advanceTimersByTimeAsync(10_000);
+    const [, nextWriter] = execution.takeOperationResult(next);
+    expect(execution.write(nextWriter, new Uint8Array(4), 0)).toBe(4);
+
+    let finished = false;
+    void execution.finish().then(() => {
+      finished = true;
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(finished).toBe(true);
+
+    const lateReader = new FakeAccessHandle(spill);
+    spill.deferredAccessHandle?.resolve(lateReader);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lateReader.closed).toBe(true);
+    expect(execution.accounting()).toMatchObject({ active_files: 0, active_handles: 0 });
+  });
+
+  it('closes a late reader before finish when its spill file has already been retired', async () => {
+    vi.useFakeTimers();
+    const spill = new FakeFile();
+    const execution = await beginOpfsSpillExecution({
+      getRoot: async () =>
+        new FakeDirectory((name) => (name === 'spill-1' ? spill : new FakeFile())),
+      maxBytes: 64,
+      randomId: () => 'retired-before-reader',
+      wakeOperation: () => undefined,
+    });
+    const [scope] = await completedOperation(execution, execution.startCreateScope());
+    const [file, writer] = await completedOperation(execution, execution.startCreateWriter(scope));
+    execution.close(writer);
+    spill.deferNextAccessHandle();
+    const operation = execution.startOpenReader(file);
+    execution.retireFile(file);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(execution.accounting().active_files).toBe(0);
+
+    const lateReader = new FakeAccessHandle(spill);
+    spill.deferredAccessHandle?.resolve(lateReader);
+    await expect(failedOperationKind(execution, operation)).resolves.toBe(33);
+    expect(lateReader.closed).toBe(true);
+    expect(execution.accounting().active_handles).toBe(1);
+    await execution.finish();
+  });
+
+  it('retires a cancelled writer while its native handle open is still pending', async () => {
+    vi.useFakeTimers();
+    const spill = new FakeFile();
+    spill.deferNextAccessHandle();
+    const execution = await beginOpfsSpillExecution({
+      getRoot: async () =>
+        new FakeDirectory((name) => (name === 'spill-1' ? spill : new FakeFile())),
+      maxBytes: 64,
+      randomId: () => 'abandoned-writer-pending',
+      wakeOperation: () => undefined,
+    });
+    const [scope] = await completedOperation(execution, execution.startCreateScope());
+    const operation = execution.startCreateWriter(scope);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(execution.accounting().files_created).toBe(1);
+    execution.releaseOperation(operation, false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(execution.accounting()).toMatchObject({ active_files: 0, files_deleted: 1 });
+
+    const lateWriter = new FakeAccessHandle(spill);
+    spill.deferredAccessHandle?.resolve(lateWriter);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(lateWriter.closed).toBe(true);
+    expect(execution.accounting().active_handles).toBe(1);
+    await execution.finish();
+  });
+
+  it('allows an active handle open to complete beyond the cleanup grace', async () => {
+    vi.useFakeTimers();
+    const spill = new FakeFile();
+    spill.deferNextAccessHandle();
+    const execution = await beginOpfsSpillExecution({
+      getRoot: async () =>
+        new FakeDirectory((name) => (name === 'spill-1' ? spill : new FakeFile())),
+      maxBytes: 64,
+      randomId: () => 'slow-active-writer',
+      wakeOperation: () => undefined,
+    });
+    const [scope] = await completedOperation(execution, execution.startCreateScope());
+    const operation = execution.startCreateWriter(scope);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(execution.operationStatus(operation)).toBe(0);
+
+    const lateWriter = new FakeAccessHandle(spill);
+    spill.deferredAccessHandle?.resolve(lateWriter);
+    const [, writer] = await completedOperation(execution, operation);
+    expect(execution.write(writer, new Uint8Array([1]), 0)).toBe(1);
+    expect(lateWriter.closed).toBe(false);
+    await execution.finish();
+  });
+
+  it('disposes a file entry created after its abandoned native call resolves', async () => {
+    vi.useFakeTimers();
+    const root = new FakeDirectory();
+    const execution = await beginOpfsSpillExecution({
+      getRoot: async () => root,
+      maxBytes: 64,
+      randomId: () => 'late-file-entry',
+      wakeOperation: () => undefined,
+    });
+    const [scope] = await completedOperation(execution, execution.startCreateScope());
+    const directory = root.directories
+      .get('axon-spill')
+      ?.directories.get('v1')
+      ?.directories.get('late-file-entry');
+    if (!directory) throw new Error('execution directory missing');
+    const getFileHandle = directory.getFileHandle.bind(directory);
+    let completeLookup!: () => void;
+    const deferred = new Promise<void>((resolve) => {
+      completeLookup = resolve;
+    });
+    vi.spyOn(directory, 'getFileHandle').mockImplementationOnce(async (name, options) => {
+      await deferred;
+      return getFileHandle(name, options);
+    });
+
+    const operation = execution.startCreateWriter(scope);
+    execution.releaseOperation(operation, false);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await execution.finish();
+    completeLookup();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(directory.removed).toContain('spill-1');
+    expect(directory.files.has('spill-1')).toBe(false);
+    expect(execution.accounting()).toMatchObject({ files_created: 0, active_handles: 0 });
+  });
+
+  it('removes an OPFS file when acquiring its writer handle fails', async () => {
+    const root = new FakeDirectory((name) => {
+      const file = new FakeFile();
+      if (name === 'spill-1')
+        file.accessHandleError = new DOMException('sensitive', 'UnknownError');
+      return file;
+    });
+    const execution = await beginOpfsSpillExecution({
+      getRoot: async () => root,
+      maxBytes: 64,
+      randomId: () => 'failed-open',
+      wakeOperation: () => undefined,
+    });
+    const [scope] = await completedOperation(execution, execution.startCreateScope());
+    await expect(failedOperationKind(execution, execution.startCreateWriter(scope))).resolves.toBe(
+      32,
+    );
+    const directory = root.directories
+      .get('axon-spill')
+      ?.directories.get('v1')
+      ?.directories.get('failed-open');
+    if (!directory) throw new Error('execution directory missing');
+    await vi.waitFor(() => expect(directory.files.has('spill-1')).toBe(false), { timeout: 100 });
+    expect(execution.accounting()).toMatchObject({
+      files_created: 1,
+      files_deleted: 1,
+      active_files: 0,
+      error_operation: 'create_writer',
+      error_name: 'UnknownError',
+    });
+    await execution.finish();
+  });
+
+  it('reports a stalled file deletion and still removes the enclosing namespace', async () => {
+    vi.useFakeTimers();
+    const root = new FakeDirectory();
+    const execution = await beginOpfsSpillExecution({
+      getRoot: async () => root,
+      maxBytes: 64,
+      randomId: () => 'stalled-delete',
+      wakeOperation: () => undefined,
+    });
+    const [scope] = await completedOperation(execution, execution.startCreateScope());
+    const [file, writer] = await completedOperation(execution, execution.startCreateWriter(scope));
+    execution.close(writer);
+    const version = root.directories.get('axon-spill')?.directories.get('v1');
+    const directory = version?.directories.get('stalled-delete');
+    if (!directory) throw new Error('execution directory missing');
+    vi.spyOn(directory, 'removeEntry').mockImplementationOnce(() => new Promise(() => {}));
+
+    execution.retireFile(file);
+    const result = execution.finish().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(version?.directories.has('stalled-delete')).toBe(false);
+    await expect(result).resolves.toMatchObject({
+      message: 'spill_storage/io_failure/delete_file/TimeoutError',
+    });
+    expect(execution.accounting()).toMatchObject({ active_files: 0, scopes_deleted: 1 });
+  });
+
+  it('reports a stalled namespace deletion as abandoned work', async () => {
+    vi.useFakeTimers();
+    const root = new FakeDirectory();
+    const execution = await beginOpfsSpillExecution({
+      getRoot: async () => root,
+      maxBytes: 64,
+      randomId: () => 'stalled-scope',
+      wakeOperation: () => undefined,
+    });
+    const version = root.directories.get('axon-spill')?.directories.get('v1');
+    if (!version) throw new Error('version directory missing');
+    vi.spyOn(version, 'removeEntry').mockImplementationOnce(() => new Promise(() => {}));
+
+    const result = execution.finish().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    await expect(result).resolves.toMatchObject({
+      message: 'spill_storage/io_failure/delete_scope/TimeoutError',
+    });
+    expect(execution.accounting()).toMatchObject({
+      active_handles: 0,
+      scopes_deleted: 0,
+      abandoned_scopes: 1,
+    });
+  });
+
+  it('cleans a writer abandoned after host success and before Rust claims its handle', async () => {
+    const execution = await beginOpfsSpillExecution({
+      getRoot: async () => new FakeDirectory(),
+      maxBytes: 64,
+      randomId: () => 'unclaimed-writer',
+      wakeOperation: () => undefined,
+    });
+    const [scope] = await completedOperation(execution, execution.startCreateScope());
+    const operation = execution.startCreateWriter(scope);
+    await vi.waitFor(() => expect(execution.operationStatus(operation)).toBe(1));
+    execution.releaseOperation(operation, false);
+    await vi.waitFor(() => expect(execution.accounting().files_deleted).toBe(1));
+    expect(execution.accounting()).toMatchObject({ active_files: 0, active_handles: 1 });
+    await execution.finish();
+  });
+
+  it('reports a retired file deletion error after removing the execution namespace', async () => {
+    const root = new FakeDirectory();
+    const execution = await beginOpfsSpillExecution({
+      getRoot: async () => root,
+      maxBytes: 64,
+      randomId: () => 'retire-error',
+      wakeOperation: () => undefined,
+    });
+    const [scope] = await completedOperation(execution, execution.startCreateScope());
+    const [file, writer] = await completedOperation(execution, execution.startCreateWriter(scope));
+    execution.close(writer);
+    const version = root.directories.get('axon-spill')?.directories.get('v1');
+    const directory = version?.directories.get('retire-error');
+    if (!directory) throw new Error('execution directory missing');
+    directory.removeError = new DOMException('secret delete detail', 'UnknownError');
+
+    execution.retireFile(file);
+    await expect(execution.finish()).rejects.toThrow(
+      'spill_storage/io_failure/delete_file/UnknownError',
+    );
+    expect(version?.directories.has('retire-error')).toBe(false);
+    expect(execution.accounting()).toMatchObject({
+      error_operation: 'delete_file',
+      error_name: 'UnknownError',
+      active_handles: 0,
+    });
+  });
+
   it('classifies create, write, flush, read, and delete failures without identifiers', async () => {
     const root = new FakeDirectory();
     const execution = await beginOpfsSpillExecution({
@@ -537,6 +873,7 @@ describe('browser OPFS spill storage', () => {
   });
 
   it('closes a writer handle that resolves after execution cleanup without recreating operation state', async () => {
+    vi.useFakeTimers();
     const root = new FakeDirectory((name) => {
       const file = new FakeFile();
       if (name === 'spill-1') file.deferNextAccessHandle();
@@ -557,16 +894,23 @@ describe('browser OPFS spill storage', () => {
       ?.directories.get('late-writer');
     const file = executionDirectory?.files.get('spill-1');
     if (!file?.deferredAccessHandle) throw new Error('writer handle was not deferred');
+    await vi.waitFor(() => expect(file.accessHandleOpenCalls).toBe(1));
 
-    const finishPromise = execution.finish();
+    let finished = false;
+    const finishPromise = execution.finish().then(() => {
+      finished = true;
+    });
     await Promise.resolve();
     expect(execution.operationErrorKind(operationId)).toBe(SPILL_ERROR_UNAVAILABLE);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(finished).toBe(true);
     expect(
       root.directories.get('axon-spill')?.directories.get('v1')?.directories.has('late-writer'),
-    ).toBe(true);
+    ).toBe(false);
 
     const lateHandle = new FakeAccessHandle(file);
     file.deferredAccessHandle.resolve(lateHandle);
+    await vi.advanceTimersByTimeAsync(0);
     await finishPromise;
     execution.releaseOperation(operationId);
 
@@ -636,6 +980,7 @@ describe('browser OPFS spill storage', () => {
       const file = version?.directories.get(namespace)?.files.get('spill-1');
       const deferred = file?.deferredAccessHandle;
       if (!file || !deferred) throw new Error('writer handle was not deferred');
+      await vi.waitFor(() => expect(file.accessHandleOpenCalls).toBe(1));
 
       const finishPromise = execution.finish();
       const lateHandle = new FakeAccessHandle(file);

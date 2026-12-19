@@ -24,6 +24,10 @@ datafusion-physical-plan = { version = "=55.0.0", default-features = false, opti
 datafusion-sql = { version = "=55.0.0", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# DataFusion 55's task runtime refuses to compile on wasm32-unknown-unknown
+# without a browser runtime. The other browser crates enable it through their
+# physical-plan and Parquet dependencies; the planner-only build has to ask.
+datafusion-common-runtime = { version = "=55.0.0", default-features = false, features = ["runtime-browser"] }
 getrandom = { version = "=0.3.4", features = ["wasm_js"] }
 # DataFusion's default scalar-function set enables UUID v4 generation. Keep the
 # wasm randomness backend active even when this crate's optional physical-plan
