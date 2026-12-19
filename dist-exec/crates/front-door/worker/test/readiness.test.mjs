@@ -193,6 +193,56 @@ test("idle adoption does not probe a coordinator that stops while inactivity set
   assert.deepEqual(c.log, [["inactivity"]]);
 });
 
+test("a stopped coordinator stays fenced until its pending destroy settles", { timeout: 5000 }, async () => {
+  const destroying = deferred();
+  const destroyed = deferred();
+  const c = fakeContainer({
+    inactivity: () => {
+      if (c.starts === 0) throw new Error("adopted coordinator inactivity setup failed");
+    },
+    destroy: async () => {
+      c.running = false;
+      destroying.resolve();
+      await destroyed.promise;
+    },
+  });
+  const gate = createReadinessGate({
+    container: c, port: 8090, path: SLOW.path, settings: { ...SLOW, stopBoundMs: 30 },
+    prepare: () => null,
+    startContainer: c.start,
+    idleTimeoutMs: 60000,
+    startRecord: {
+      storage: { ...c.storage, put: async () => {}, sync: async () => {} },
+      fingerprint: "private-v1",
+    },
+  });
+  assert.equal(await gate.alarm(), "settled");
+  assert.deepEqual(c.log, [], "a stopped coordinator without a fence needs no cleanup");
+
+  c.running = true;
+  const cleanupError = /private coordinator cleanup did not complete/;
+  const firstAlarm = assert.rejects(gate.alarm(), cleanupError);
+  await destroying.promise;
+  assert.equal(c.running, false, "the provider reports stopped before destroy settles");
+  await Promise.all([firstAlarm, assert.rejects(gate.alarm(), cleanupError)]);
+  assert.deepEqual(c.log, [["inactivity"], ["probe", 1], ["destroy", 1]],
+    "alarms join the existing destroy without re-probing, re-starting or destroying again");
+
+  const finalAlarm = gate.alarm();
+  const ticket = gate.enter();
+  const admission = gate.admit(ticket);
+  await Promise.resolve();
+  assert.equal(c.starts, 0, "admission also waits for the pending destroy");
+  destroyed.resolve();
+  assert.equal(await finalAlarm, "settled");
+  const { generation } = await admission;
+  gate.leave();
+  assert.ok(generation, "successful destroy released the fence for cold admission");
+  assert.equal(c.starts, 1);
+  assert.equal(c.probes, 2);
+  assert.equal(c.destroys, 1);
+});
+
 // ---- Admission and timeout: both roles.
 
 for (const role of ROLES) {
