@@ -40,6 +40,8 @@ pub mod writer;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 #[cfg(feature = "native")]
+pub mod count_store;
+#[cfg(feature = "native")]
 pub mod native;
 
 pub use clock::{Clock, ManualClock};
