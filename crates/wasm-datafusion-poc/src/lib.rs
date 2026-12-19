@@ -2468,8 +2468,9 @@ impl WasmDataFusionEngine {
         let memory_pool = Arc::new(BrowserDataFusionMemoryPool::new(memory_limit_bytes));
         let runtime_memory_pool: Arc<dyn MemoryPool> = memory_pool.clone();
         let disk_manager = DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled);
+        // Limit concurrent OPFS readers and the size of intermediate runs retained during a merge.
         #[cfg(target_arch = "wasm32")]
-        let disk_manager = disk_manager.with_max_spill_merge_fan_in(8);
+        let disk_manager = disk_manager.with_max_spill_merge_fan_in(4);
         let runtime = RuntimeEnvBuilder::new()
             .with_memory_pool(runtime_memory_pool)
             // Operators without an async factory must fail without accessing std::env::temp_dir().

@@ -58,13 +58,14 @@ GROUP BY group_id % 256
 ORDER BY bucket
 "#;
 
+// Widen the fixed-length keys to force an intermediate merge spill at 64 MiB.
 const EXTERNAL_SORT_SQL: &str = r#"
 SELECT group_id % 256 AS bucket,
        COUNT(*) AS row_count,
        SUM(sorted_position) AS sorted_position_sum
 FROM (
   SELECT group_id,
-         CAST(ROW_NUMBER() OVER (ORDER BY group_key DESC, row_id) AS BIGINT) AS sorted_position
+         CAST(ROW_NUMBER() OVER (ORDER BY repeat(group_key, 4) DESC, row_id) AS BIGINT) AS sorted_position
   FROM spill_conformance
 ) AS ranked
 GROUP BY group_id % 256
