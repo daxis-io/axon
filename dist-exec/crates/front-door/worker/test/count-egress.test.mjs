@@ -176,9 +176,12 @@ test("pinned workerd uses only the named COUNT binding and preserves signed byte
   assert.equal((await sendWorker(target)).status, 404);
   assert.equal((await send(sendWorker, target, body, {})).status, 401);
   assert.equal((await send(sendWorker, target, Buffer.from("{"))).status, 400);
+  // The oversized body is built inside workerd (see the intercept worker), so no Node-side upload can race the 413.
   const oversized = Buffer.alloc(1024 * 1024 + 1);
-  assert.equal((await send(sendWorker, target, task(), { ...sign(oversized),
-    "test-target": "egress", "test-oversize": "1" })).status, 413);
+  const oversizedReply = await send(sendWorker, target, task(), { ...sign(oversized),
+    "test-target": "egress", "test-oversize": "1" });
+  assert.equal(oversizedReply.status, 413);
+  assert.deepEqual(await oversizedReply.json(), { error: "body_too_large" });
   assert.equal((await send(sendWorker, target, task("success", 1))).status, 408);
   assert.equal((await send(sendWorker, target, task("success", Date.now() + 60_000))).status, 400);
   const egress = await mf.getWorker("egress");
