@@ -71,3 +71,59 @@ receiver image and process wiring, and a qualified scoped adapter for the
 TABLES fixture and the receiver's CONTROL and exchange paths. Real Container
 DNS, TPROXY interception, and stop/drain behavior remain provider gates
 before enabling staging.
+
+## Isolated COUNT store startup probe
+
+The optional `count-store-binding` library serves a dedicated numeric loopback socket.
+It accepts one in-flight request and sends one outbound request for each valid probe.
+The request is exactly `POST /v1/count-store` with the bytes `{"op":"binding"}`.
+The listener has a three-second deadline covering body receipt and the complete reply.
+It accepts a successful, valid same-role binding reply of at most 4 KiB. The transport
+uses neither a proxy, redirects, nor retries.
+
+The trusted owner fixes the role before starting the listener. Each role needs its own
+Container interception registration and its own named Service binding.
+
+| Role | Fixed HTTP interception host | Handler | Named Service binding |
+| --- | --- | --- | --- |
+| Coordinator | `axon-count-store-coordinator.invalid` | `CountCoordinatorStoreEgress` | `COUNT_COORDINATOR_STORE` → `CountCoordinatorStore` |
+| Executor | `axon-count-store-executor.invalid` | `CountExecutorStoreEgress` | `COUNT_EXECUTOR_STORE` → `CountExecutorStore` |
+
+Each handler accepts only its own exact URL and probe and holds one slot per
+role per Worker isolate from before body reading. If a probe is still pending
+after two seconds, its caller receives 408. The deadline aborts body reading
+and prevents dispatch if body validation is still pending. An admitted
+zero-argument `binding()` RPC retains the slot through fulfillment or rejection.
+`ctx.waitUntil()` extends the invocation after the response within the Workers
+execution limit. If the invocation ends without observing settlement, the slot
+stays busy in the isolate and later probes receive 503. The root and execution
+in a successful reply come from the prebound Service. The client can compare
+that reply with its expected scope using `CountStoreClient::new_expecting`.
+
+These pieces are unwired. An executor in the coordinator Container's network
+namespace could call the coordinator interception host directly. The different
+hostnames do not isolate those processes. Production needs a trusted startup
+path that registers only the appropriate intercept per role in isolated
+Container namespaces and prebinds that role's Service to its deployment scope.
+There is no production caller or Worker export for this route.
+
+From the repository root, with the scan-leaf-worker lockfile's Node dependencies:
+
+```sh
+cargo shared test --manifest-path dist-exec/Cargo.toml --locked -p axon-count-loopback \
+  --features count-store-binding --lib --bin axon-count-loopback -j2 \
+  --message-format=json-render-diagnostics
+AXON_COUNT_BINDING_TEST_BIN=/absolute/path/from/cargo/axon_count_loopback-LIB_TEST_HASH \
+AXON_COUNT_LOOPBACK_TEST_BIN=/absolute/path/from/cargo/axon_count_loopback-BIN_TEST_HASH \
+  node --test dist-exec/crates/front-door/worker/test/count-store-egress.test.mjs \
+  dist-exec/crates/front-door/worker/test/count-egress.test.mjs
+```
+
+The binding test substitutes a test-only DNS override and loopback host dispatcher
+for Container DNS and interception. Real Workerd (1.20261127.1) via Miniflare
+(5.20261127.1-beta) runs the two named egress handlers and named Service RPCs. A
+test-only Store supplies the reviewed #247 `binding()` contract and fixture pins
+without the store adapter or buckets. The Rust test uses the merged wire decoder
+and `new_expecting` for matching and mismatched role, root, and execution. The
+test exercises local transport and does not qualify hosted interception or
+Container namespace isolation.
