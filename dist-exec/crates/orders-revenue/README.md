@@ -197,8 +197,12 @@ the readiness bearer and a JSON body containing exactly `role` and `launch_id`.
 The role must be `coordinator`. The receiver reads at most 256 body bytes with
 a one-second timeout. A matching, authenticated request before profile expiry
 returns `launch` (the trusted role and launch ID), `boot_id`, and
-`profile_sha256` with `Cache-Control: no-store`. Repeated probes return the
-same boot ID. A receiver started again with the same profile gets a new boot ID.
+`profile_sha256` with `Cache-Control: no-store`. The returned digest matches
+the supervisor's trusted SHA-256 of the exact private profile file bytes. Its
+coverage ends at those bytes. Environment-derived hosted COUNT configuration
+and full deployment identity require separate verification. Repeated probes
+return the same boot ID. A receiver started again with the same profile gets
+a new boot ID.
 Omitting `readiness` leaves the route unregistered. Probes have no access to
 query admission, the source, or the task and store clients.
 

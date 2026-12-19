@@ -54,19 +54,38 @@ async fn count_readiness_binds_paired_receiver_processes() -> Result<()> {
     let mut processes = Vec::new();
     for (i, dir) in dirs.iter().enumerate() {
         let (mut profile, config) = hosted_fixture(dir.path())?;
+        let query_bearer_sha = profile["bearer_sha256"].as_str().unwrap().to_owned();
         profile["readiness"] = json!({
             "launch_id": launches[i],
-            "bearer_sha256": sha256_hex(bearers[i].as_bytes()),
+            "bearer_sha256": query_bearer_sha,
         });
         let file = dir.path().join("profile.json");
-        let sha = write_profile(&file, &profile)?;
+        let rejected_sha = write_profile(&file, &profile)?;
         let rejected = tokio::time::timeout(
             Duration::from_secs(10),
-            receiver(&file, &"0".repeat(64), &config).output(),
+            receiver(&file, &rejected_sha, &config).output(),
         )
         .await??;
         assert!(!rejected.status.success());
         assert!(rejected.stdout.is_empty());
+        let stderr = String::from_utf8(rejected.stderr)?;
+        assert!(
+            stderr.contains("invalid COUNT readiness startup configuration"),
+            "{stderr}"
+        );
+        // The existing local test store can initialize its control directory before refusal.
+        let control = dir.path().join("control");
+        if control.exists() {
+            assert!(std::fs::read_dir(control)?.next().is_none());
+        }
+        assert!(!dir.path().join("missing-source").exists());
+        assert!(!dir
+            .path()
+            .join(format!(".{query_bearer_sha}.used"))
+            .exists());
+
+        profile["readiness"]["bearer_sha256"] = json!(sha256_hex(bearers[i].as_bytes()));
+        let sha = write_profile(&file, &profile)?;
         let (process, endpoint) = start(receiver(&file, &sha, &config)).await?;
         processes.push((file, sha, config, process, endpoint));
     }

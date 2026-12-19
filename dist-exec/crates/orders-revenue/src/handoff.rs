@@ -1044,22 +1044,55 @@ mod tests {
             .await?;
         assert_eq!(off.status(), StatusCode::NOT_FOUND);
 
+        let launch_id = Uuid::new_v4().to_string();
+        let readiness_bearer_sha = sha256_hex("d".repeat(64).as_bytes());
         profile.readiness = Some(ReadinessConfig {
-            launch_id: Uuid::new_v4().to_string(),
-            bearer_sha256: sha256_hex("d".repeat(64).as_bytes()),
+            launch_id: launch_id.clone(),
+            bearer_sha256: readiness_bearer_sha.clone(),
         });
         let ready_sha = write_profile(&file, &profile)?;
-        assert!(load(&sha).is_err());
-        assert!(load_ingress(file.to_str().unwrap(), &ready_sha, &|_| None).is_err());
+        let initialized = load(&ready_sha)?;
+        let boot = &initialized.readiness.as_ref().unwrap().boot;
+        assert_eq!(boot.launch.launch_id, launch_id);
+        assert_eq!(boot.launch.role, ReceiverRole::Coordinator);
+        assert_eq!(boot.profile_sha256, ready_sha);
+        assert_eq!(load(&sha).err().unwrap().to_string(), MISMATCH.0);
+        assert_eq!(
+            load_ingress(file.to_str().unwrap(), &ready_sha, &|_| None)
+                .err()
+                .unwrap()
+                .to_string(),
+            "LEAF_SHARED_SECRET is required (non-empty)"
+        );
         profile.manifest_json.push(' ');
-        assert!(load(&write_profile(&file, &profile)?).is_err());
+        assert_eq!(
+            load(&write_profile(&file, &profile)?)
+                .err()
+                .unwrap()
+                .to_string(),
+            "fixture manifest mismatch"
+        );
         profile.manifest_json.pop();
         let ready = profile.readiness.as_mut().unwrap();
         ready.bearer_sha256.clone_from(&profile.bearer_sha256);
-        assert!(load(&write_profile(&file, &profile)?).is_err());
-        profile.readiness.as_mut().unwrap().bearer_sha256 = sha256_hex("d".repeat(64).as_bytes());
+        assert_eq!(
+            load(&write_profile(&file, &profile)?)
+                .err()
+                .unwrap()
+                .to_string(),
+            "invalid COUNT readiness startup configuration"
+        );
+        profile.readiness.as_mut().unwrap().bearer_sha256 = readiness_bearer_sha;
         profile.hosted = None;
-        assert!(load(&write_profile(&file, &profile)?).is_err());
+        assert_eq!(
+            load(&write_profile(&file, &profile)?)
+                .err()
+                .unwrap()
+                .to_string(),
+            "invalid COUNT readiness startup configuration"
+        );
+        assert!(!initialized.used_marker.exists());
+        assert!(!initialized.profile.source_directory.exists());
         Ok(())
     }
 
