@@ -259,10 +259,25 @@ async fn serve_with_paired_store_intercepts() {
         println!("PAIR_LISTEN {case} {addr}");
     }
     println!("PAIR_RESULT accepted={accepted} refused={refused} relays={relays}");
-    // Stay up until the driver closes our stdin, then finish normally so a premature exit is distinguishable.
-    tokio::task::spawn_blocking(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()))
-        .await
-        .unwrap()
-        .unwrap();
-    println!("PAIR_DONE");
+    // Stay up until the driver sends `PAIR_SHUTDOWN <32 lowercase hex>\n` on stdin, then echo that
+    // challenge. EOF, an over-long line or any other request panics: the test fails and prints nothing.
+    let challenge = tokio::task::spawn_blocking(|| {
+        use std::io::{BufRead, Read};
+        let mut line = String::new();
+        std::io::stdin()
+            .lock()
+            .take(64)
+            .read_line(&mut line)
+            .unwrap();
+        let challenge = line
+            .strip_suffix('\n')
+            .and_then(|rest| rest.strip_prefix("PAIR_SHUTDOWN "))
+            .filter(|c| c.len() == 32 && c.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+            .unwrap_or_else(|| panic!("invalid shutdown request"))
+            .to_string();
+        challenge
+    })
+    .await
+    .unwrap();
+    println!("PAIR_DONE {challenge}");
 }

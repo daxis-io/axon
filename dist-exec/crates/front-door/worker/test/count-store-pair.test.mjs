@@ -9,9 +9,8 @@
 // the test assert that the binding-only path performs zero bucket operations. Container DNS and TPROXY
 // interception are simulated by a reqwest host->socket override and a host-dispatching Worker.
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { readFile } from "node:fs/promises";
 import { request } from "node:http";
 import { createRequire } from "node:module";
@@ -78,21 +77,27 @@ async function verifiedModules() {
   return modules;
 }
 
-// The module graph must close inside the allowlist: every relative import resolves to an allowlisted file.
+// The module graph must close inside the allowlist: every relative `import ... from`, `export ... from` and
+// side-effect `import "..."` resolves to an allowlisted file; dynamic import is refused. Returns the number
+// of relative imports seen. The hashed module bytes, not this scan, are the provenance control.
 function assertClosedGraph(modules) {
   const names = new Set(modules.map(m => m.path));
+  let relative = 0;
   for (const { path: file, contents } of modules) {
-    for (const [, specifier] of contents.matchAll(/^\s*(?:import|export)\b[^'"\n]*?from\s+["']([^"']+)["']|^\s*import\s+["']([^"']+)["']/gm)) {
+    for (const match of contents.matchAll(/^\s*(?:import|export)\b[^'"\n]*?from\s+["']([^"']+)["']|^\s*import\s+["']([^"']+)["']/gm)) {
+      const specifier = match[1] ?? match[2];
       if (specifier === "cloudflare:workers") continue;
-      assert.ok(specifier?.startsWith("./") && names.has(specifier.slice(2)), `${file} imports ${specifier} outside the allowlist`);
+      assert.ok(specifier.startsWith("./") && names.has(specifier.slice(2)), `${file} imports ${specifier} outside the allowlist`);
+      relative++;
     }
     assert.ok(!/\bimport\s*\(/.test(contents), `${file} uses a dynamic import`);
   }
+  return relative;
 }
 
 async function fixture(t) {
   const modules = await verifiedModules();
-  assertClosedGraph(modules);
+  assert.equal(assertClosedGraph(modules), 2, "entry -> count-store.js -> lib.js");
   const { require, Miniflare, convertV4MiniflareOptions } = load();
   assert.equal(require("miniflare/package.json").version, "5.20261127.1-beta");
   assert.equal(require("workerd/package.json").version, "1.20261127.1");
@@ -208,6 +213,90 @@ async function fixture(t) {
   return { mf, bucketOps, hits, variants: Object.keys(variants) };
 }
 
+// ---- bounded child lifecycle (also exercised without Miniflare by the fault tests below) ----
+const within = (promise, ms, label) => new Promise((resolve, reject) => {
+  const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  promise.then(value => { clearTimeout(timer); resolve(value); }, error => { clearTimeout(timer); reject(error); });
+});
+
+// Spawns `bin`, observing `exit` (never relying on `close`). Every wait is bounded, so a stdio stream that
+// stays open (inherited by a grandchild) or a failed kill can not hang the test.
+function startChild(bin, args, env, { deadline = 10_000 } = {}) {
+  const child = spawn(bin, args, { env, stdio: ["pipe", "pipe", "inherit"] });
+  let expectedExit = false;
+  const exited = new Promise(resolve => {
+    child.once("error", error => resolve({ error }));
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
+  // Rejects on a spawn error or any exit we did not ask for, including one before the shutdown request.
+  const failed = new Promise((_, reject) => {
+    child.once("error", reject);
+    child.once("exit", (code, signal) => {
+      if (!expectedExit) reject(new Error(`the child exited early (code ${code}, signal ${signal})`));
+    });
+  });
+  failed.catch(() => {});
+  child.stdin.on("error", () => {}); // a dead child surfaces through `failed`/`exited`
+  const lines = [];
+  const waiting = [];
+  let ended = false;
+  const reader = createInterface({ input: child.stdout });
+  reader.on("line", line => (waiting.shift() ?? (value => lines.push(value)))(line));
+  reader.on("close", () => {
+    ended = true;
+    while (waiting.length) waiting.shift()(null);
+  });
+  const nextLine = (ms = deadline) => within(Promise.race([
+    new Promise(resolve => {
+      if (lines.length) resolve(lines.shift());
+      else if (ended) resolve(null);
+      else waiting.push(resolve);
+    }),
+    failed,
+  ]), ms, "waiting for child output");
+  const running = () => child.exitCode === null && child.signalCode === null && child.pid !== undefined;
+  // Idempotent and synchronous: kill only a live child, then release every stream.
+  const dispose = () => {
+    if (running()) try { child.kill("SIGKILL"); } catch { /* reported by the bounded waits */ }
+    reader.close();
+    child.stdout.destroy();
+    child.stdin.destroy();
+  };
+  // Sends a fresh per-run challenge and requires the exact acknowledgement plus exit code 0, no signal.
+  const shutdown = async () => {
+    assert.ok(running(), "the child was not running at shutdown");
+    const challenge = randomBytes(16).toString("hex");
+    const ack = `PAIR_DONE ${challenge}`;
+    expectedExit = true;
+    child.stdin.end(`PAIR_SHUTDOWN ${challenge}\n`);
+    const acknowledged = async () => {
+      for (let line = await nextLine(deadline); ; line = await nextLine(deadline)) {
+        assert.notEqual(line, null, "the child closed stdout without acknowledging the shutdown");
+        if (line === ack) return;
+        assert.ok(!line.startsWith("PAIR_DONE"), `unexpected acknowledgement: ${line}`);
+      }
+    };
+    try {
+      const [, outcome] = await Promise.all([acknowledged(), within(exited, deadline, "waiting for child exit")]);
+      assert.deepEqual(outcome, { code: 0, signal: null }, "the child did not exit cleanly");
+    } finally {
+      dispose();
+    }
+  };
+  return { child, nextLine, failed, exited, running, dispose, shutdown, deadline };
+}
+
+// Sends `payload` instead of a valid shutdown and requires a refusal: failing exit, no acknowledgement.
+async function refuseShutdown(handle, payload, status) {
+  handle.child.stdin.end(payload);
+  const outcome = await within(handle.exited, handle.deadline, "waiting for the refusal");
+  for (let line = await handle.nextLine().catch(() => null); line !== null; line = await handle.nextLine().catch(() => null)) {
+    assert.ok(!line.startsWith("PAIR_DONE"), `acknowledged an invalid shutdown: ${line}`);
+  }
+  assert.deepEqual(outcome, { code: status, signal: null });
+  handle.dispose();
+}
+
 test("actual #247 coordinator and executor entrypoints answer their own pins and write nothing", { skip, timeout: 30_000 }, async t => {
   const { mf, bucketOps } = await fixture(t);
   const probeWorker = await mf.getWorker("probe");
@@ -259,62 +348,35 @@ test("native relay and actual Store: pins accepted, cross-role and wiring negati
   assert.equal((await post(intercepted, target("executor"))).status, 200);
   assert.deepEqual(bucketOps, []);
 
-  const child = spawn(bin, ["tests::serve_with_paired_store_intercepts", "--ignored", "--exact", "--nocapture"], {
-    env: {
-      ...process.env, AXON_COUNT_TEST_INTERCEPT: intercept.host,
-      AXON_COUNT_TEST_VARIANTS: Object.entries(sockets).map(([name, address]) => `${name}=${address}`).join(","),
-    },
-    stdio: ["pipe", "pipe", "inherit"],
-  });
-  let expectedExit = false;
-  const exited = new Promise(resolve => {
-    child.once("error", error => resolve({ error }));
-    child.once("close", (code, signal) => resolve({ code, signal }));
-  });
-  // Rejects on a spawn error or any exit before we asked for one, even after the last HTTP response.
-  const failed = new Promise((_, reject) => {
-    child.once("error", reject);
-    child.once("exit", (code, signal) => {
-      if (!expectedExit) reject(new Error(`the Rust test exited early (code ${code}, signal ${signal})`));
-    });
-  });
-  failed.catch(() => {});
-  t.after(async () => {
-    // Bounded cleanup: never leave the child running, and never mask a failure already reported.
-    if (child.exitCode === null && child.signalCode === null && child.pid !== undefined) child.kill("SIGKILL");
-    await exited;
-    assert.ok(child.exitCode !== null || child.signalCode !== null || child.pid === undefined, "child left running");
-  });
-  const lines = [];
-  const waiting = [];
-  let ended = false;
-  const reader = createInterface({ input: child.stdout });
-  reader.on("line", line => (waiting.shift() ?? (value => lines.push(value)))(line));
-  reader.on("close", () => {
-    ended = true;
-    while (waiting.length) waiting.shift()(null);
-  });
-  const nextLine = () => Promise.race([
-    new Promise(resolve => {
-      if (lines.length) resolve(lines.shift());
-      else if (ended) resolve(null);
-      else waiting.push(resolve);
-    }),
-    failed,
-  ]);
-  const listeners = new Map();
-  let result;
-  while (!result) {
-    const line = await nextLine();
-    assert.notEqual(line, null, "the Rust test closed stdout before PAIR_RESULT");
-    if (line.startsWith("PAIR_LISTEN ")) {
-      const [, name, address] = line.split(" ");
-      listeners.set(name, `http://${address}`);
-    } else if (line.startsWith("PAIR_RESULT ")) {
-      result = line;
+  const rustArgs = ["tests::serve_with_paired_store_intercepts", "--ignored", "--exact", "--nocapture"];
+  const rustEnv = {
+    ...process.env, AXON_COUNT_TEST_INTERCEPT: intercept.host,
+    AXON_COUNT_TEST_VARIANTS: Object.entries(sockets).map(([name, address]) => `${name}=${address}`).join(","),
+  };
+  const ready = async handle => {
+    const listeners = new Map();
+    for (;;) {
+      const line = await handle.nextLine(20_000);
+      assert.notEqual(line, null, "the Rust test closed stdout before PAIR_RESULT");
+      if (line.startsWith("PAIR_LISTEN ")) {
+        const [, name, address] = line.split(" ");
+        listeners.set(name, `http://${address}`);
+      } else if (line.startsWith("PAIR_RESULT ")) {
+        assert.equal(line, "PAIR_RESULT accepted=2 refused=6 relays=9", "the Rust test did not run to completion");
+        return listeners;
+      }
     }
-  }
-  assert.equal(result, "PAIR_RESULT accepted=2 refused=6 relays=9", "the Rust test did not run to completion");
+  };
+  const live = new Set();
+  t.after(() => { for (const handle of live) handle.dispose(); }); // synchronous, so it can not hang
+  const launch = () => {
+    const handle = startChild(bin, rustArgs, rustEnv);
+    live.add(handle);
+    return handle;
+  };
+  const rust = launch();
+  const { child, failed } = rust;
+  const listeners = await ready(rust);
   assert.deepEqual([...listeners.keys()].sort(), [
     host("coordinator"), host("executor"), "cross-coordinator-to-executor-host",
     "cross-executor-to-coordinator-host", "foreign-host", "missing-binding", "no-owner", "unpinned", "wrong-binding",
@@ -365,18 +427,75 @@ test("native relay and actual Store: pins accepted, cross-role and wiring negati
   };
   await Promise.race([phase(), failed]);
   assert.deepEqual(bucketOps, [], "the binding-only path must perform zero bucket operations");
-
-  // Deliberate, bounded shutdown: the child must still be alive, then finish by itself with exit code 0.
   assert.ok(child.exitCode === null && child.signalCode === null, "the Rust test died before shutdown");
-  expectedExit = true;
-  child.stdin.end();
-  const stop = setTimeout(() => child.kill("SIGKILL"), 10_000);
-  const outcome = await exited;
-  clearTimeout(stop);
-  assert.deepEqual(outcome, { code: 0, signal: null }, "the Rust test did not exit cleanly");
-  const rest = [];
-  for (let line = await nextLine(); line !== null; line = await nextLine()) rest.push(line);
-  assert.ok(rest.includes("PAIR_DONE"), "the Rust test did not report completion");
+  await rust.shutdown();
+
+  // The Rust driver refuses EOF and malformed shutdown requests with a failing exit and no acknowledgement.
+  for (const payload of ["", "PAIR_SHUTDOWN not-a-challenge\n", "PAIR_SHUTDOWN " + "0".repeat(32), "PAIR_DONE\n"]) {
+    const refused = launch();
+    await ready(refused);
+    await refuseShutdown(refused, payload, 101);
+  }
+  assert.deepEqual(bucketOps, [], "refusals must not touch a bucket");
+});
+
+// Fault checks for the lifecycle helper, with fake children (no Miniflare, no Rust). Automated.
+const fake = body => ["-e", body];
+const fakeStart = (body, deadline = 600) => startChild(process.execPath, fake(body), process.env, { deadline });
+const readyThen = body => `console.log("READY"); const rl = require("readline").createInterface({ input: process.stdin }); ${body}`;
+const ackFor = (suffix = "") => `rl.once("line", l => { console.log("PAIR_DONE " + l.split(" ")[1] + ${JSON.stringify(suffix)}); })`;
+
+test("lifecycle helper: an exit right after the readiness marker is a failure", async () => {
+  const handle = fakeStart('console.log("READY"); process.exit(0)');
+  assert.equal(await handle.nextLine(), "READY");
+  await assert.rejects(handle.failed, /exited early/);
+  await assert.rejects(handle.shutdown(), /not running/);
+  handle.dispose();
+});
+
+test("lifecycle helper: a missing, generic, wrong or buffered acknowledgement is rejected", async () => {
+  for (const [name, body, pattern] of [
+    ["none", readyThen('rl.once("line", () => process.exit(0))'), /without acknowledging/],
+    ["generic", readyThen('rl.once("line", () => { console.log("PAIR_DONE"); })'), /unexpected acknowledgement/],
+    ["stale challenge", readyThen('rl.once("line", () => { console.log("PAIR_DONE " + "0".repeat(32)); })'), /unexpected acknowledgement/],
+    ["prebuffered", `console.log("PAIR_DONE"); ${readyThen('rl.once("line", () => process.exit(0))')}`, /unexpected acknowledgement|without acknowledging/],
+    ["suffixed", readyThen(ackFor("x")), /unexpected acknowledgement/],
+  ]) {
+    const handle = fakeStart(body);
+    await handle.nextLine();
+    await assert.rejects(handle.shutdown(), pattern, name);
+    await within(handle.exited, 2_000, "child exit");
+    assert.ok(!handle.running(), name);
+  }
+});
+
+test("lifecycle helper: a nonzero exit or a hang after acknowledgement is bounded and killed", async () => {
+  const bad = fakeStart(readyThen(`${ackFor()}; rl.once("line", () => {}); rl.on("close", () => process.exit(3))`));
+  await bad.nextLine();
+  await assert.rejects(bad.shutdown(), /did not exit cleanly/);
+  await within(bad.exited, 2_000, "child exit");
+  assert.ok(!bad.running());
+  const hang = fakeStart(readyThen(`${ackFor()}; setInterval(() => {}, 1000)`), 400);
+  await hang.nextLine();
+  const started = Date.now();
+  await assert.rejects(hang.shutdown(), /timed out/);
+  assert.ok(Date.now() - started < 3_000);
+  await within(hang.exited, 2_000, "kill after timeout");
+  assert.ok(!hang.running());
+});
+
+test("lifecycle helper: a clean acknowledged exit passes, even if a grandchild holds stdout open", async () => {
+  const plain = fakeStart(readyThen(`${ackFor()}; rl.on("close", () => process.exit(0))`));
+  await plain.nextLine();
+  await plain.shutdown();
+  // The grandchild inherits stdout and outlives the child (it exits by itself after 2s), so `close` would lag.
+  const held = fakeStart(`
+    require("child_process").spawn("sleep", ["2"], { stdio: ["ignore", "inherit", "inherit"] }).unref();
+    ${readyThen(`${ackFor()}; rl.on("close", () => process.exit(0))`)}`, 800);
+  await held.nextLine();
+  const started = Date.now();
+  await held.shutdown();
+  assert.ok(Date.now() - started < 1_500, "the exit and acknowledgement must not wait for stdout to close");
 });
 
 test("provenance guard closes the module graph over the allowlist", () => {
@@ -385,7 +504,8 @@ test("provenance guard closes the module graph over the allowlist", () => {
     module("a.js", 'import { WorkerEntrypoint } from "cloudflare:workers";\nimport { b } from "./b.js";'),
     module("b.js", 'import { c } from "./c.js";'), module("c.js", "export const c = 1;"),
   ];
-  assertClosedGraph(closed);
+  assert.equal(assertClosedGraph(closed), 2);
+  assert.throws(() => assertClosedGraph([module("e.js", 'import "./missing.js";')]), /outside the allowlist/);
   for (const bad of ['import x from "./other.js";', 'import "../escape.js";', 'export * from "node:fs";',
     'const m = await import("./c.js");']) {
     assert.throws(() => assertClosedGraph([...closed, module("d.js", bad)]), bad);
