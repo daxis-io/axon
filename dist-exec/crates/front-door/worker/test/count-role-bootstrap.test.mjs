@@ -227,6 +227,30 @@ export class RoleOwner extends DurableObject {
           results.push(await observe(), await observe());
           break;
         case "inspect-concurrent": results.push(...(await Promise.all([observe(), observe()]))); break;
+        case "inspect-reentrant-getter":
+        case "inspect-reentrant-getter-provider":
+        case "inspect-reentrant-getter-after": {
+          // A one-shot live getter on container.running re-enters inspection for this same claim on the Nth read:
+          // 1 = the preflight, 2 = inside the outstanding provider call (report() reads it), 3 = the post-settlement
+          // identity recheck. Each nested call must be busy: no effects, no second provider call, no invalidation.
+          const readOn = { "inspect-reentrant-getter": 1, "inspect-reentrant-getter-provider": 2, "inspect-reentrant-getter-after": 3 }[name];
+          let reads = 0;
+          let value = true;
+          let nested;
+          Object.defineProperty(container, "running", {
+            configurable: true,
+            enumerable: true,
+            get() {
+              if (++reads === readOn) nested = observe();
+              return value;
+            },
+            set(v) { value = v; },
+          });
+          results.push(await observe());
+          results.push(await nested);
+          results.push(await observe()); // the claim is still eligible: a later point-in-time observation passes
+          break;
+        }
         case "inspect-queued-after-deadline": {
           // Armed before the inspection, in the same tick, so it is due at the same instant as the inspection deadline.
           // Its callback queues a valid answer. Workers' clock is clamped to a timer's due time when it fires, so once
@@ -628,6 +652,18 @@ test("a valid answer already queued when the deadline has passed does not beat t
     const result = await run(role, "inspect-queued-after-deadline");
     assert.deepEqual(result.results, ["fulfilled", "rejected", "rejected"], role);
     assert.deepEqual(result.calls, [...intercepts, started, ["inspect"]], role); // one provider call, never retried
+  }
+});
+
+test("a live getter that re-enters inspection for the held claim is busy: one provider call, no effects, claim still eligible", async (t) => {
+  const run = await fixture(t);
+  for (const [role, intercepts, started] of roles) {
+    for (const scenario of ["inspect-reentrant-getter", "inspect-reentrant-getter-provider", "inspect-reentrant-getter-after"]) {
+      const result = await run(role, scenario);
+      assert.deepEqual(result.results, ["fulfilled", "fulfilled", "rejected", "fulfilled"], `${role}/${scenario}`);
+      // Exactly the outer call's provider invocation, then the later point-in-time observation; no nested call reached provider.
+      assert.deepEqual(result.calls, [...intercepts, started, ["inspect"], ["inspect"]], `${role}/${scenario}`);
+    }
   }
 });
 
