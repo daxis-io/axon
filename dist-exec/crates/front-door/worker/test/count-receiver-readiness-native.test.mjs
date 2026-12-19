@@ -5,18 +5,19 @@
 // without it, and refused (not skipped) under GitHub Actions.
 //
 // Claimed scope: recorded loopback receiver attempts, dispatch counts on the leaf and reducer spies, and exact
-// persistent checkpoints of the handoff directory (its tree and file contents), taken before launch, around every
-// probe, and at shutdown. Transient mutations between checkpoints are not observed. Object-store (S3) traffic is not
-// covered: no S3 endpoint is configured here.
+// persistent checkpoints of the handoff directory (its tree and file contents), taken before launch and around every
+// probe and every explicit stop. Transient mutations between checkpoints are not observed. Object-store (S3) traffic
+// is not covered: no S3 endpoint is configured here.
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
-import { chmod, lstat, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startBoundedChild, redact } from "../tools/bounded-child.mjs";
 import { startDispatchSpy } from "../tools/dispatch-spy.mjs";
+import { checkedAction, sha, snapshot } from "../tools/checkpoint.mjs";
 
 const BIN = process.env.AXON_ORDERS_REVENUE_TEST_BIN;
 if (!BIN && process.env.GITHUB_ACTIONS === "true") {
@@ -36,12 +37,11 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{1
 
 // The exact query-bearer marker that an admitted query would create (orders-revenue handoff.rs:
 // `.{bearer_sha256}.used`, created with create_new). It must never appear in these checkpoints.
-const QUERY_MARKER = `.${createHash("sha256").update(QUERY_BEARER).digest("hex")}.used`;
+const QUERY_MARKER = `.${sha(QUERY_BEARER)}.used`;
 // The only path receiver startup creates. deploy.rs with_control() runs create_dir_all(CONTROL_LOCAL_STORE_ROOT/
 // CONTROL_BUCKET) during HostedAdmission::configure, with CONTROL_BUCKET=control, and creates nothing else.
 const FIRST_STARTUP_CREATES = { "control/": "dir" };
 
-const sha = bytes => createHash("sha256").update(bytes).digest("hex");
 const configDir = new URL("../../config/", import.meta.url);
 
 // Labels a bearer without ever echoing it into a record or message.
@@ -53,6 +53,12 @@ function bearerLabel(header) {
   if (value === QUERY_BEARER) return "query";
   if (value === OTHER_BEARER) return "other-wrong";
   return "unrecognized";
+}
+
+// First code found along a failure's cause chain, such as ECONNREFUSED from a refused loopback connection.
+function connectionCode(error) {
+  for (let e = error; e; e = e.cause) if (typeof e.code === "string") return e.code;
+  return undefined;
 }
 
 // Mirrors orders-revenue/tests/support/mod.rs hosted_fixture() plus the readiness block from tests/count_readiness.rs.
@@ -236,7 +242,8 @@ async function owner(t, ledger, ports) {
   };
 }
 
-// Direct HTTP to the receiver, outside Workerd, recorded in the same ledger before awaiting the network.
+// Direct HTTP to the receiver, outside Workerd, recorded in the same ledger before awaiting the network. A transport
+// failure is recorded with its code and rethrown unchanged.
 async function direct(ledger, port, { bearer, role = "coordinator", launchId, body } = {}) {
   const authorization = bearer === undefined ? undefined : `Bearer ${bearer}`;
   const entry = {
@@ -244,13 +251,19 @@ async function direct(ledger, port, { bearer, role = "coordinator", launchId, bo
     role, status: "attempted", bootId: undefined,
   };
   ledger.attempts.push(entry);
-  const response = await fetch(`http://127.0.0.1:${port}${READINESS_PATH}`, {
-    method: "POST",
-    redirect: "manual",
-    signal: AbortSignal.timeout(3_000),
-    headers: { ...(authorization ? { authorization } : {}), "content-type": "application/json" },
-    body: body ?? JSON.stringify({ role, launch_id: launchId }),
-  });
+  let response;
+  try {
+    response = await fetch(`http://127.0.0.1:${port}${READINESS_PATH}`, {
+      method: "POST",
+      redirect: "manual",
+      signal: AbortSignal.timeout(3_000),
+      headers: { ...(authorization ? { authorization } : {}), "content-type": "application/json" },
+      body: body ?? JSON.stringify({ role, launch_id: launchId }),
+    });
+  } catch (error) {
+    entry.status = `transport-failure:${connectionCode(error) ?? "unknown"}`;
+    throw error;
+  }
   const text = await response.text();
   entry.status = response.status;
   const json = response.status === 200 ? JSON.parse(text) : null;
@@ -259,44 +272,22 @@ async function direct(ledger, port, { bearer, role = "coordinator", launchId, bo
     contentType: response.headers.get("content-type"), json };
 }
 
-// Exact persistent checkpoint: every entry's path and kind, and each file's size and full content hash.
-async function snapshot(dir) {
-  const out = {};
-  for (const name of (await readdir(dir, { recursive: true })).sort()) {
-    const info = await lstat(join(dir, name));
-    if (info.isDirectory()) out[`${name}/`] = "dir";
-    else if (info.isFile()) out[name] = `${info.size}:${sha(await readFile(join(dir, name)))}`;
-    else out[name] = "non-regular";
-  }
-  return out;
-}
+const ctxOf = env => ({ dir: env.dir, queryMarker: QUERY_MARKER, dispatchCount: () => env.stubs.total() });
 
-// Exact equality. No allowance of any kind is made here.
-function assertUnchanged(before, after, label) {
-  assert.deepEqual(after, before, `${label} changed the handoff directory`);
-}
-
-// Handoff artifacts that must be absent at every checkpoint: the query marker, the admitted-source directory, and any
-// commit, log, or control record outside the one justified startup directory.
-function assertNoHandoffArtifacts(state, label) {
-  assert.equal(state[QUERY_MARKER], undefined, `${label}: the query handoff marker exists`);
-  for (const name of Object.keys(state)) {
-    if (/(^|\/)(_delta_log|_ops|_control|missing-source)(\/|$)/.test(name)) {
-      throw new Error(`${label}: handoff artifact ${name} exists`);
-    }
-  }
-}
-
-// Each probe, individually: exact before/after equality, no handoff artifacts, and unchanged dispatch counts.
+// A probe whose action must succeed. Invariants run first, then a thrown action error is rethrown.
 async function checkedProbe(env, label, run) {
-  const before = await snapshot(env.dir);
-  const spiesBefore = env.stubs.total();
-  const result = await run();
-  const after = await snapshot(env.dir);
-  assertUnchanged(before, after, label);
-  assertNoHandoffArtifacts(after, label);
-  assert.equal(env.stubs.total(), spiesBefore, `${label}: a dispatch spy observed a request`);
-  return result;
+  const settled = await checkedAction(ctxOf(env), label, run);
+  if ("error" in settled) throw settled.error;
+  return settled.value;
+}
+
+// A probe whose action must fail with a refused loopback connection. The invariants run before this check, so an
+// expected rejection cannot skip them, and any other failure (including an assertion error) fails the test.
+async function expectRefused(env, label, run) {
+  const settled = await checkedAction(ctxOf(env), label, run);
+  assert.ok("error" in settled, `${label}: the connection unexpectedly succeeded`);
+  assert.equal(connectionCode(settled.error), "ECONNREFUSED", `${label}: expected ECONNREFUSED, got ${settled.error?.message}`);
+  return settled;
 }
 
 // Startup: the baseline is the state captured before launch (or after the previous shutdown). The first startup may
@@ -306,19 +297,21 @@ async function launchChecked(t, env, baseline, { first }) {
   const after = await snapshot(env.dir);
   const expected = first ? { ...baseline, ...FIRST_STARTUP_CREATES } : baseline;
   assert.deepEqual(after, expected, `${first ? "first" : "replacement"} startup changed the handoff directory`);
-  assertNoHandoffArtifacts(after, "startup");
+  assert.equal(after[QUERY_MARKER], undefined, "startup: the query handoff marker exists");
   return { receiver, afterStartup: after };
 }
 
-// Shutdown: exact equality with the state before the stop, then no handoff artifacts.
+// Explicit stop: invariants and dispatch counts are recorded before and after the stop, through checkedAction.
 async function stopChecked(env, receiver, label) {
-  const before = await snapshot(env.dir);
-  const outcome = await receiver.stop();
-  assert.equal(outcome.exited, true, `${label}: receiver exit not confirmed`);
-  const after = await snapshot(env.dir);
-  assertUnchanged(before, after, `${label} shutdown`);
-  assertNoHandoffArtifacts(after, `${label} shutdown`);
-  return { outcome, afterShutdown: after };
+  const settled = await checkedAction(ctxOf(env), `${label} stop`, () => receiver.stop());
+  if ("error" in settled) throw settled.error;
+  assert.equal(settled.value.exited, true, `${label}: receiver exit not confirmed`);
+  return {
+    outcome: settled.value,
+    after: settled.after,
+    dispatchBefore: settled.dispatchBefore,
+    dispatchAfter: settled.dispatchAfter,
+  };
 }
 
 async function setup(t) {
@@ -343,9 +336,8 @@ test("initial pinned probe, refusals, and cleanup leave no side effects",
     t.diagnostic(`binary sha256 ${sha(await readFile(BIN))}`);
     const env = await setup(t);
     const baseline = await snapshot(env.dir); // captured before launch
-    const { receiver } = await launchChecked(t, env, baseline, { first: true });
+    const { receiver, afterStartup } = await launchChecked(t, env, baseline, { first: true });
     env.ports.add(receiver.port);
-    const afterStartup = await snapshot(env.dir);
     await env.stubs.selfCheck();
 
     const first = await checkedProbe(env, "the initial direct readiness probe", () =>
@@ -399,13 +391,17 @@ test("initial pinned probe, refusals, and cleanup leave no side effects",
     assert.ok(env.ledger.attempts.every(a => a.path === READINESS_PATH), "a non-readiness path was attempted");
     assert.ok(!env.ledger.attempts.some(a => a.path === QUERY_PATH));
     assert.equal(env.stubs.total(), 0, `dispatch spies observed: ${JSON.stringify(env.stubs.counts)}`);
-    assertUnchanged(afterStartup, await snapshot(env.dir), "the end of the initial phase");
 
-    const { outcome, afterShutdown } = await stopChecked(env, receiver, "initial receiver");
-    assert.equal(outcome.signal, "SIGTERM");
-    assertUnchanged(afterStartup, afterShutdown, "the state after shutdown");
-    await assert.rejects(checkedProbe(env, "the direct probe after teardown", () =>
-      direct(env.ledger, receiver.port, { bearer: READINESS_BEARER, launchId: env.launchId })));
+    const stopped = await stopChecked(env, receiver, "initial receiver");
+    assert.equal(stopped.outcome.signal, "SIGTERM");
+    assert.deepEqual(stopped.after, afterStartup, "the state after shutdown differs from the state after startup");
+    assert.equal(stopped.dispatchBefore, 0, "dispatch count before the initial stop");
+    assert.equal(stopped.dispatchAfter, 0, "dispatch count after the initial stop");
+
+    // Final post-stop probe: the stopped receiver must refuse the connection, and no dispatch may have occurred.
+    await expectRefused(env, "the direct probe after teardown", () =>
+      direct(env.ledger, receiver.port, { bearer: READINESS_BEARER, launchId: env.launchId }));
+    assert.equal(env.stubs.total(), 0, "absolute: no dispatch after the final post-stop probe");
   });
 
 test("same-launch replacement with a new boot is refused and probes leave no side effects",
@@ -422,13 +418,12 @@ test("same-launch replacement with a new boot is refused and probes leave no sid
 
     const stoppedFirst = await stopChecked(env, first.receiver, "first receiver");
     assert.equal(stoppedFirst.outcome.exited, true);
-    await assert.rejects(checkedProbe(env, "the direct probe after the first teardown", () =>
-      direct(env.ledger, first.receiver.port, { bearer: READINESS_BEARER, launchId: env.launchId })));
+    await expectRefused(env, "the direct probe after the first teardown", () =>
+      direct(env.ledger, first.receiver.port, { bearer: READINESS_BEARER, launchId: env.launchId }));
 
     // Replacement startup: exact equality with the state left by the first shutdown.
-    const second = await launchChecked(t, env, stoppedFirst.afterShutdown, { first: false });
+    const second = await launchChecked(t, env, stoppedFirst.after, { first: false });
     env.ports.add(second.receiver.port);
-    t.after(() => second.receiver.stop());
 
     const replacement = await checkedProbe(env, "the replacement's first direct probe", () =>
       direct(env.ledger, second.receiver.port, { bearer: READINESS_BEARER, launchId: env.launchId }));
@@ -451,6 +446,14 @@ test("same-launch replacement with a new boot is refused and probes leave no sid
 
     assert.ok(env.ledger.attempts.every(a => a.path === READINESS_PATH), "a non-readiness path was attempted");
     assert.equal(env.stubs.total(), 0, `dispatch spies observed: ${JSON.stringify(env.stubs.counts)}`);
+
     const stoppedSecond = await stopChecked(env, second.receiver, "replacement receiver");
     assert.equal(stoppedSecond.outcome.exited, true, "the replacement receiver's exit must be confirmed");
+    assert.equal(stoppedSecond.dispatchBefore, 0, "dispatch count before the final stop");
+    assert.equal(stoppedSecond.dispatchAfter, 0, "dispatch count after the final stop");
+
+    // Final post-stop probe: the stopped replacement must refuse the connection, with no dispatch at all.
+    await expectRefused(env, "the direct probe after the replacement's teardown", () =>
+      direct(env.ledger, second.receiver.port, { bearer: READINESS_BEARER, launchId: env.launchId }));
+    assert.equal(env.stubs.total(), 0, "absolute: no dispatch after the final post-stop probe");
   });
