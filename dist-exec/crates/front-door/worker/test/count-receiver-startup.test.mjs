@@ -1,16 +1,19 @@
 // Opt-in COUNT receiver startup (src/count-receiver-startup.js), exercised in pinned Workerd through the real role
 // registration, the real launch inspection and the real readiness verifier. Two tiers:
-// - Stub tier (always runs): the provider stand-in records the start command and launches nothing. It proves
-//   registration order, the exact start command and env keys, refusals before any effect, that the start command is
-//   unchanged when no entrypoint is given, and that readiness refuses a launch with no live receiver.
+// - Stub tier (always runs): the provider stand-in records the start command and launches nothing. It proves the
+//   order of effects, refusals before any effect, option validation, busy refusal, budget expiry, burned launch ids,
+//   and that readiness refuses a launch with no live receiver.
 // - Native tier (needs AXON_ORDERS_REVENUE_TEST_BIN; refused, not skipped, under GitHub Actions): the stand-in launches
-//   the exact checkout binary with the start command's argv and env, so the real receiver answers the probe.
+//   the exact checkout binary with the start command's argv and env, so the real receiver answers the probe. A wrong
+//   launch id is expected to draw the receiver's own 403 (scope mismatch), not a transport failure.
 //
 // Provider stand-in, both tiers. The Container API (interceptOutboundHttp, start, inspect, getTcpPort) is simulated
-// inside the owner Durable Object, and every call is recorded in one ordered timeline by a Node-side stand-in. The
+// inside the owner Durable Object, and each call is recorded in one ordered timeline by a Node-side stand-in. The
 // start stand-in checks the exact command and the staged profile digest, then mounts the staged profile at the
-// command's path on the host and runs the receiver binary with the start env. The stand-in never prints env values.
-// It proves nothing about Cloudflare Containers, DNS, interception or network namespaces.
+// command's path on the host and runs the receiver binary with the start env. Env values are never recorded, only
+// their keys. The stand-in does NOT validate profile bytes itself: the receiver does (Profile::load checks the SHA-256).
+// Staging the file is the separate supervisor's job. Every spawned process is reaped, and an unconfirmed stop fails.
+// The stand-in proves nothing about Cloudflare Containers, DNS, interception or network namespaces.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -43,7 +46,6 @@ const DISPATCH_HOST = "axon-count-dispatch.invalid";
 const STORE_HOST = "axon-count-store-coordinator.invalid";
 const LABEL = "axon-launch";
 const READINESS_PATH = "/private/v1/count-readiness";
-const QUERY_PATH = "/private/v1/authorized-count";
 const READINESS_BEARER = "d".repeat(64);
 const OTHER_BEARER = "e".repeat(64);
 const QUERY_BEARER = "c".repeat(64);
@@ -65,6 +67,15 @@ const STUB_SHA = sha(Buffer.from("stub profile"));
 
 const kinds = env => env.events.map(event => event.kind);
 const ctxOf = env => ({ dir: env.dir, queryMarker: QUERY_MARKER, dispatchCount: env.dispatchCount });
+const sleep = ms => new Promise(ok => setTimeout(ok, ms));
+
+async function waitFor(condition, budgetMs = 3_000) {
+  const deadline = performance.now() + budgetMs;
+  while (!condition()) {
+    if (performance.now() > deadline) throw new Error(`condition not met within ${budgetMs} ms`);
+    await sleep(10);
+  }
+}
 
 // Labels a bearer without echoing it into the timeline.
 function bearerLabel(header) {
@@ -89,15 +100,55 @@ async function freePort() {
   return port;
 }
 
+const parseAddress = line => {
+  const match = /^127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(line);
+  if (!match) throw new Error("receiver announced a malformed address");
+  return Number(match[1]);
+};
+
 // Node-side provider stand-in. One ordered timeline (env.events) records intercepts, the start command, inspections,
-// readiness probes and stops. Env values are never recorded, only their keys.
+// readiness probes, reaps and stops. Faults are armed one shot at a time, and a readiness hold can pause every probe.
 function provider(t, { native, events, profiles }) {
   const records = new Map();
+  const children = [];
+  const faults = [];
+  let readinessGate = null;
   const send = (status, body) => Response.json(body, { status });
   const allowedHosts = new Set([DISPATCH_HOST, STORE_HOST]);
 
+  // Arms the next matching provider call. `op` is "intercept", "start" or "inspect". Modes: `refuse` (reply 500 with no
+  // effect), `ambiguous` (the effect happens, but the reply is 500), `missing` (inspect finds nothing), `delayMs`.
+  const arm = fault => faults.push(fault);
+  const take = (op, host) => {
+    const index = faults.findIndex(f => f.op === op && (f.host === undefined || f.host === host));
+    return index < 0 ? null : faults.splice(index, 1)[0];
+  };
+
+  async function spawnReceiver(args, env, port) {
+    const child = startBoundedChild(t, BIN, args, { env: { ...env } });
+    children.push(child);
+    let announced;
+    try {
+      announced = await child.announce(parseAddress, 10_000);
+    } catch (error) {
+      // The helper has already stopped the child. Confirm it, and let an unconfirmed stop fail the test.
+      const outcome = await child.stop();
+      events.push({ kind: "reap", confirmed: outcome.confirmed, during: "announce" });
+      throw error;
+    }
+    if (announced !== port) {
+      const outcome = await child.stop();
+      events.push({ kind: "reap", confirmed: outcome.confirmed, during: "port" });
+      throw new Error("receiver bound an unexpected port");
+    }
+    return child;
+  }
+
   async function intercept(body) {
+    const fault = take("intercept", body.host);
     events.push({ kind: "intercept", host: body.host, entrypoint: body.entrypoint });
+    if (fault?.delayMs) await sleep(fault.delayMs);
+    if (fault?.mode === "refuse") return send(500, { error: "refused" });
     return send(allowedHosts.has(body.host) ? 200 : 409, { ok: allowedHosts.has(body.host) });
   }
 
@@ -110,7 +161,7 @@ function provider(t, { native, events, profiles }) {
       envKeys: Object.keys(env).sort(), labelKeys: Object.keys(labels).sort(),
     });
     const digest = Array.isArray(argv) ? argv[3] : undefined;
-    // An absent command is the image's own entrypoint. The stub tier accepts it; the native tier can run only the receiver.
+    // An absent command is the image's own entrypoint. The stub tier accepts it; the native tier runs only the receiver.
     const exact = argv === undefined ? !native : (Array.isArray(argv) && argv.length === 4 &&
       argv[0] === RECEIVER_BINARY && argv[1] === "--authorized-handoff" && argv[2] === RECEIVER_PATH &&
       typeof digest === "string");
@@ -120,39 +171,38 @@ function provider(t, { native, events, profiles }) {
         records.has(handle)) {
       return send(409, { error: "unexpected start" });
     }
+    const fault = take("start");
     const record = { running: false, image: options.image, labels: { ...labels }, port: null, child: null };
     records.set(handle, record);
-    if (!native) {
-      record.running = true;
-      return send(200, { ok: true });
+    if (native) {
+      const staged = profiles.get(digest);
+      if (!staged || sha(staged.bytes) !== digest) return send(409, { error: "profile not staged" });
+      let port = null;
+      try {
+        port = JSON.parse(staged.bytes.toString("utf8")).port;
+      } catch {
+        port = null; // a malformed profile: the receiver refuses it before it announces
+      }
+      try {
+        record.child = await spawnReceiver(["--authorized-handoff", staged.file, digest], env, port);
+      } catch {
+        return send(500, { error: "receiver did not start" });
+      }
+      Object.assign(record, { port, args: ["--authorized-handoff", staged.file, digest], env: { ...env } });
     }
-    // Stand-in mount: the staged profile must have exactly the digest the start command names.
-    const staged = profiles.get(digest);
-    if (!staged || sha(staged.bytes) !== digest) return send(409, { error: "profile not staged" });
-    const port = JSON.parse(staged.bytes.toString("utf8")).port;
-    const child = startBoundedChild(t, BIN, ["--authorized-handoff", staged.file, digest], { env: { ...env } });
-    let announced;
-    try {
-      announced = await child.announce(line => {
-        const match = /^127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(line);
-        if (!match) throw new Error("receiver announced a malformed address");
-        return Number(match[1]);
-      }, 10_000);
-    } catch {
-      return send(500, { error: "receiver did not start" });
-    }
-    if (announced !== port) {
-      await child.stop();
-      return send(500, { error: "receiver bound an unexpected port" });
-    }
-    Object.assign(record, { child, port, running: true });
+    if (fault?.delayMs) await sleep(fault.delayMs);
+    // Once launched, the record is running even when the reply is an ambiguous failure.
+    record.running = true;
+    if (fault?.mode === "ambiguous" || fault?.mode === "refuse") return send(500, { error: "start unconfirmed" });
     return send(200, { ok: true });
   }
 
   async function inspect({ handle }) {
+    const fault = take("inspect");
     const record = records.get(handle);
-    if (!record?.running) return send(404, { error: "not running" });
-    events.push({ kind: "inspect" });
+    const found = Boolean(record?.running) && !fault?.mode;
+    events.push({ kind: "inspect", found });
+    if (!found) return send(404, { error: "not running" });
     return send(200, { image: record.image, labels: { ...record.labels } });
   }
 
@@ -165,8 +215,8 @@ function provider(t, { native, events, profiles }) {
     return route(await request.json());
   }
 
-  // The CONTAINER_TCP binding: the verifier's port.fetch lands here. Only the readiness path of the running
-  // launch's own port is forwarded, and every attempt is recorded before the network is awaited.
+  // The CONTAINER_TCP binding: the verifier's port fetch. Only the readiness path of the running launch's own port is
+  // forwarded, and every attempt is recorded before the network is awaited.
   async function tcp(request) {
     const handle = request.headers.get("x-axon-test-handle");
     const port = Number(request.headers.get("x-axon-test-tcp-port"));
@@ -176,6 +226,8 @@ function provider(t, { native, events, profiles }) {
       bearer: bearerLabel(request.headers.get("authorization")), status: "attempted", bootId: undefined,
     };
     events.push(entry);
+    const gate = readinessGate;
+    if (gate) await gate;
     const record = records.get(handle);
     if (!record?.running || record.port !== port || request.method !== "POST" || url.pathname !== READINESS_PATH) {
       entry.status = "refused-by-adapter";
@@ -198,7 +250,6 @@ function provider(t, { native, events, profiles }) {
     }
   }
 
-  // Test-side stop. A stopped launch refuses readiness and inspection from then on.
   async function stop(handle) {
     const record = records.get(handle);
     if (!record) return null;
@@ -208,15 +259,43 @@ function provider(t, { native, events, profiles }) {
     return outcome;
   }
 
-  async function stopAll() {
-    for (const handle of records.keys()) await stop(handle);
+  // Replaces the process behind a launch with a new one on the same port and profile.
+  async function respawn(handle) {
+    const record = records.get(handle);
+    const outcome = await stop(handle);
+    if (!outcome.confirmed) throw new Error("replaced process was not confirmed stopped");
+    record.child = await spawnReceiver(record.args, record.env, record.port);
+    record.running = true;
+    events.push({ kind: "respawn" });
   }
 
-  return { binding, tcp, stop, stopAll };
+  // Test-only provider drift: the provider now reports other labels for this handle.
+  function setLabels(handle, labels) {
+    records.get(handle).labels = { ...labels };
+  }
+
+  // Holds every readiness call before it reaches the receiver, until the returned release runs.
+  function holdReadiness() {
+    let open;
+    readinessGate = new Promise(ok => { open = ok; });
+    return () => {
+      readinessGate = null;
+      open();
+    };
+  }
+
+  // Every process ever spawned must be confirmed stopped. Returns the outcomes for the assertions.
+  async function reapAll() {
+    const outcomes = [];
+    for (const child of children) outcomes.push(await child.stop());
+    return outcomes;
+  }
+
+  return { binding, tcp, stop, respawn, setLabels, holdReadiness, reapAll, arm, children };
 }
 
-// Owner Worker: one ReceiverOwner Durable Object with the simulated handle, plus stub store and dispatch entrypoints.
-// The start and probe logic is the real module's; the handle is the simulated Container API.
+// Owner Worker: one ReceiverOwner Durable Object with a simulated Container handle, plus stub store and dispatch
+// entrypoints. The start and probe logic is the real module's. The handle, env and exports are the simulation.
 const OWNER_SOURCE = `
 import { DurableObject } from "cloudflare:workers";
 import { createCountReceiverLauncher } from "./count-receiver-startup.js";
@@ -230,13 +309,19 @@ const COORDINATOR = ${JSON.stringify(COORDINATOR)};
 export class ReceiverOwner extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.launcher = createCountReceiverLauncher();
+    this.launcher = createCountReceiverLauncher(JSON.parse(env.LAUNCHER_OPTIONS));
+    this.live = null; // the handle this owner currently holds
+    this.imageBase = IMAGE; // the image the next handles report, set by each start
   }
 
   // A simulated single-use Container handle. Each call is forwarded to the provider stand-in.
-  handle(names) {
+  handle() {
     const owner = this;
     const id = crypto.randomUUID();
+    const names = new Map([
+      [this.ctx.exports.CountEgress, "CountEgress"],
+      [this.ctx.exports.CountCoordinatorStoreEgress, "CountCoordinatorStoreEgress"],
+    ]);
     const post = (path, body) => owner.env.PROVIDER.fetch("http://provider" + path, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -244,7 +329,7 @@ export class ReceiverOwner extends DurableObject {
     });
     return {
       id,
-      images: { base: IMAGE },
+      images: { base: owner.imageBase },
       running: false,
       async interceptOutboundHttp(host, entrypoint) {
         const reply = await post("/intercept", { host, entrypoint: names.get(entrypoint) ?? "wrong" });
@@ -270,15 +355,11 @@ export class ReceiverOwner extends DurableObject {
     };
   }
 
-  ctxFor() {
-    const exports = { ...this.ctx.exports };
-    const names = new Map([
-      [exports.CountEgress, "CountEgress"],
-      [exports.CountCoordinatorStoreEgress, "CountCoordinatorStoreEgress"],
-    ]);
-    const container = this.handle(names);
+  ctxFor(container) {
     return {
-      container, exports, id: { name: COORDINATOR },
+      container,
+      exports: { ...this.ctx.exports },
+      id: { name: COORDINATOR },
       blockConcurrencyWhile: this.ctx.blockConcurrencyWhile.bind(this.ctx),
     };
   }
@@ -289,25 +370,58 @@ export class ReceiverOwner extends DurableObject {
 
   async fetch(request) {
     const op = await request.json();
-    const ctx = this.ctxFor();
     const env = this.bindings(op.config ?? {});
     if (op.op === "start") {
+      this.imageBase = op.image ?? IMAGE;
+      const container = this.handle();
       try {
-        const bootId = await this.launcher.start(ctx, env, op.launch);
-        return Response.json({ ok: true, bootId, handle: ctx.container.id });
+        const bootId = await this.launcher.start(this.ctxFor(container), env, op.launch);
+        this.live = container; // adopted only once the launch is published; a refused start leaves the owner untouched
+        return Response.json({ ok: true, bootId, handle: container.id });
       } catch {
-        return Response.json({ ok: false, handle: ctx.container.id });
+        return Response.json({ ok: false, handle: container.id });
       }
+    }
+    if (op.op === "probe") {
+      if (!this.live) return Response.json({ bootId: null });
+      return Response.json({ bootId: await this.launcher.probe(this.ctxFor(this.live), env) });
+    }
+    if (op.op === "swap") {
+      this.live = this.handle(); // the owner now holds a different handle than the one it published
+      return Response.json({ handle: this.live.id });
     }
     if (op.op === "raw") {
+      const container = this.handle();
       try {
-        await startCountRoleContainer(ctx, env, "coordinator", op.receiverEnv, op.options);
-        return Response.json({ ok: true, handle: ctx.container.id });
+        await startCountRoleContainer(this.ctxFor(container), env, "coordinator", op.receiverEnv, op.options);
+        return Response.json({ ok: true, handle: container.id });
       } catch {
-        return Response.json({ ok: false, handle: ctx.container.id });
+        return Response.json({ ok: false, handle: container.id });
       }
     }
-    if (op.op === "probe") return Response.json({ bootId: await this.launcher.probe() });
+    if (op.op === "exotic") {
+      // Caller values that are read more than once or are sparse. Each builds in the owner, not via JSON.
+      const container = this.handle();
+      const reads = { argv: 0, env: 0 };
+      const valid = ["axon-orders-revenue", "--authorized-handoff", "/run/axon-count-receiver/profile.json", "d".repeat(64)];
+      let options;
+      let receiverEnv = { LEAF_ENDPOINTS: "http://127.0.0.1:9/leaf" };
+      if (op.kind === "sparse-argv") {
+        const argv = [...valid];
+        delete argv[1];
+        options = { entrypoint: argv };
+      } else if (op.kind === "getter-argv") {
+        options = { get entrypoint() { reads.argv += 1; return reads.argv === 1 ? valid : ["bad"]; } };
+      } else if (op.kind === "getter-env") {
+        receiverEnv = { get LEAF_ENDPOINTS() { reads.env += 1; return reads.env === 1 ? "http://127.0.0.1:9/leaf" : 7; } };
+      }
+      try {
+        await startCountRoleContainer(this.ctxFor(container), env, "coordinator", receiverEnv, options);
+        return Response.json({ ok: true, reads });
+      } catch {
+        return Response.json({ ok: false, reads });
+      }
+    }
     return new Response("unknown op", { status: 400 });
   }
 }
@@ -324,7 +438,7 @@ export class Dispatch extends WorkerEntrypoint { fetch(request) { return this.en
 export class CoordinatorStore extends WorkerEntrypoint { binding() { return null; } }
 export default { fetch() { throw new Error("wrong entrypoint"); } };`;
 
-async function owner(t, prov, dispatches) {
+async function owner(t, prov, dispatches, launcher) {
   const read = async name => ({
     type: "ESModule", path: name, contents: await readFile(new URL("../src/" + name, import.meta.url), "utf8"),
   });
@@ -345,6 +459,7 @@ async function owner(t, prov, dispatches) {
           ].map(read)),
         ],
         durableObjects: { OWNER: { className: "ReceiverOwner", useSQLite: true } },
+        bindings: { LAUNCHER_OPTIONS: JSON.stringify(launcher) },
         serviceBindings: {
           PROVIDER: prov.binding,
           CONTAINER_TCP: prov.tcp,
@@ -370,13 +485,16 @@ async function owner(t, prov, dispatches) {
     method: "POST", headers: { "content-type": "application/json", "x-owner": name }, body: JSON.stringify(op),
   })).json();
   return {
-    start: (launch, config = {}) => send({ op: "start", launch, config: { ...PINS, ...config } }),
+    start: (launch, config = {}, image = IMAGE) => send({ op: "start", image, launch, config: { ...PINS, ...config } }),
     raw: (options, config = {}) => send({ op: "raw", options, receiverEnv: RAW_ENV, config: { ...PINS, ...config } }),
-    probe: async () => (await send({ op: "probe" })).bootId,
+    probe: (config = {}) => send({ op: "probe", config: { ...PINS, ...config } }).then(reply => reply.bootId),
+    swap: () => send({ op: "swap" }),
+    exotic: kind => send({ op: "exotic", kind, config: PINS }),
   };
 }
 
-async function fixture(t, { native }) {
+// One fixture per test. `launcher` sets the owner's budget and burned-id capacity, both test-only.
+async function fixture(t, { native, launcher = {} }) {
   const dir = await mkdtemp(join(tmpdir(), "axon-count-receiver-startup-"));
   await chmod(dir, 0o700);
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -385,21 +503,21 @@ async function fixture(t, { native }) {
   const profiles = new Map();
   const dispatches = [];
   const prov = provider(t, { native, events, profiles });
-  t.after(() => prov.stopAll());
+  t.after(() => prov.reapAll());
   const env = {
-    dir, events, profiles, spy, prov,
+    dir, events, profiles, spy, prov, native,
     dispatchCount: () => dispatches.length + spy.total(),
     owner: null,
   };
-  env.owner = await owner(t, prov, dispatches);
+  env.owner = await owner(t, prov, dispatches, launcher);
   if (native) {
+    t.diagnostic(`receiver binary sha256 ${sha(await readFile(BIN))}`);
     await writeFile(join(dir, "guard.json"), await readFile(new URL("spend-guard.local.json", CONFIG_DIR)), { mode: 0o600 });
     await writeFile(join(dir, "pricing.json"), await readFile(new URL("pricing.json", CONFIG_DIR)), { mode: 0o600 });
   }
   return env;
 }
 
-// Receiver env as the start command carries it. Dispatch and leaf endpoints are counting spies.
 function receiverEnvFor(env) {
   const tableUri = `r2://tables/${NAMESPACE}${tables(env.dir).manifestSha}/${"b".repeat(64)}/`;
   return {
@@ -421,7 +539,7 @@ function tables(dir) {
   return { manifestJson, manifestSha: sha(manifestJson), fileHash, dir };
 }
 
-// Writes one mode-0600 profile for `launchId` and `port`, then stages it for the start stand-in by its digest.
+// Writes one mode-0600 profile for `launchId` and `port` and stages it by digest for the start stand-in.
 async function stageLaunch(env, { launchId = randomUUID(), port }) {
   const { manifestJson, manifestSha, fileHash } = tables(env.dir);
   const tableUri = `r2://tables/${NAMESPACE}${manifestSha}/${"b".repeat(64)}/`;
@@ -452,8 +570,11 @@ async function stageLaunch(env, { launchId = randomUUID(), port }) {
     },
     readiness: { launch_id: launchId, bearer_sha256: sha(READINESS_BEARER) },
   };
-  const bytes = Buffer.from(JSON.stringify(profile));
-  const file = join(env.dir, `profile-${launchId}.json`);
+  return stageBytes(env, Buffer.from(JSON.stringify(profile)), launchId, port, launchId);
+}
+
+async function stageBytes(env, bytes, launchId, port, tag) {
+  const file = join(env.dir, `profile-${tag}.json`);
   await writeFile(file, bytes, { mode: 0o600 });
   const digest = sha(bytes);
   env.profiles.set(digest, { file, bytes });
@@ -494,11 +615,7 @@ async function probeDirect(env, port, { bearer = READINESS_BEARER, launchId, rol
   entry.status = response.status;
   const json = response.status === 200 ? JSON.parse(text) : null;
   entry.bootId = json?.boot_id;
-  return {
-    status: response.status,
-    cacheControl: response.headers.get("cache-control"),
-    json,
-  };
+  return { status: response.status, cacheControl: response.headers.get("cache-control"), json };
 }
 
 // Invariants (handoff directory, dispatch counts) run around the action. Its own error is then rethrown.
@@ -535,17 +652,27 @@ test("stub: both intercepts register before one exact start, then readiness refu
     assert.deepEqual(start.labelKeys, [LABEL]);
     assert.equal(probe.status, "refused-by-adapter");
     assert.equal(env.dispatchCount(), 0);
-    assert.equal(await env.owner.probe(), null, "a refused start leaves no live claim");
+    assert.equal(await env.owner.probe(), null, "a refused start leaves no published launch");
   });
 
 test("stub: every invalid pin or launch input refuses before the first provider call", async t => {
   const env = await fixture(t, { native: false });
+  const badImages = [
+    "registry.invalid/axon-count-receiver:latest",
+    "axon-count-receiver@sha256:" + "a".repeat(64), // no domain
+    "registry.invalid//axon@sha256:" + "a".repeat(64), // empty path segment
+    "registry.invalid/Axon@sha256:" + "a".repeat(64), // uppercase path
+    "registry.invalid/-axon@sha256:" + "a".repeat(64), // separator at the edge
+    "registry.invalid/a..b@sha256:" + "a".repeat(64), // doubled separator
+    "registry.invalid/a/@sha256:" + "a".repeat(64), // trailing slash
+    "registry.invalid/" + "a".repeat(260) + "@sha256:" + "a".repeat(64), // over the length limit
+  ];
   const cases = {
     "startup flag off": { config: { COUNT_RECEIVER_STARTUP_ENABLED: null } },
     "startup flag not exactly 1": { config: { COUNT_RECEIVER_STARTUP_ENABLED: "true" } },
     "staging off": { config: { COUNT_STAGING_ENABLED: "0" } },
-    "unpinned image tag": { config: { COUNT_RECEIVER_IMAGE: "registry.invalid/axon-count-receiver:latest" } },
     "pin differs from the handle image": { config: { COUNT_RECEIVER_IMAGE: `registry.invalid/other@sha256:${"b".repeat(64)}` } },
+    "configured profile pin differs": { config: { COUNT_RECEIVER_PROFILE_SHA256: "c".repeat(64) } },
     "readiness bearer passed as env": { launch: { receiverEnv: { LEAK: READINESS_BEARER } } },
     "proxy variable set": { launch: { receiverEnv: { https_proxy: "http://127.0.0.1:9" } } },
     "non-string env value": { launch: { receiverEnv: { PORT_HINT: 8443 } } },
@@ -563,7 +690,24 @@ test("stub: every invalid pin or launch input refuses before the first provider 
     assert.equal(result.ok, false, name);
     assert.deepEqual(env.events, [], `${name}: a provider call was made`);
   }
+  // A malformed image is refused by the pin itself: the handle reports the same malformed reference.
+  for (const image of badImages) {
+    env.events.length = 0;
+    const result = await env.owner.start(stubLaunch(), { COUNT_RECEIVER_IMAGE: image }, image);
+    assert.equal(result.ok, false, image);
+    assert.deepEqual(env.events, [], `${image}: a provider call was made`);
+  }
   assert.equal(env.dispatchCount(), 0);
+});
+
+test("stub: a refused input does not burn its launch id, so the same id starts after the pin is fixed", async t => {
+  const env = await fixture(t, { native: false });
+  const launch = stubLaunch();
+  assert.equal((await env.owner.start(launch, { COUNT_RECEIVER_STARTUP_ENABLED: null })).ok, false);
+  assert.deepEqual(env.events, [], "the refused pin reached a provider");
+  env.events.length = 0;
+  assert.equal((await env.owner.start(launch)).ok, false, "readiness refuses the stub, as expected");
+  assert.equal(kinds(env)[0], "intercept", "the fixed pin reached the provider");
 });
 
 test("stub: only a present entrypoint option is validated, and an absent one keeps the image's own command",
@@ -592,6 +736,97 @@ test("stub: only a present entrypoint option is validated, and an absent one kee
     assert.equal(env.events[2].entrypoint, undefined, "no entrypoint option means no command override");
   });
 
+test("stub: caller values are read once, so a sparse argv or a getter cannot change the started command", async t => {
+  const env = await fixture(t, { native: false });
+  env.events.length = 0;
+  const sparse = await env.owner.exotic("sparse-argv");
+  assert.equal(sparse.ok, false, "a sparse argv must refuse");
+  assert.deepEqual(env.events, [], "a sparse argv reached a provider");
+
+  const argv = await env.owner.exotic("getter-argv");
+  assert.equal(argv.ok, true);
+  assert.equal(argv.reads.argv, 1, "the entrypoint getter was read more than once");
+  const started = env.events.find(event => event.kind === "start");
+  assert.deepEqual(started.entrypoint, [RECEIVER_BINARY, "--authorized-handoff", RECEIVER_PATH, "d".repeat(64)],
+    "the started command is not the first read");
+
+  env.events.length = 0;
+  const receiverEnv = await env.owner.exotic("getter-env");
+  assert.equal(receiverEnv.ok, true);
+  assert.equal(receiverEnv.reads.env, 1, "the env getter was read more than once");
+  assert.deepEqual(env.events.find(event => event.kind === "start").envKeys, ["COUNT_STAGING_ENABLED", "LEAF_ENDPOINTS"]);
+});
+
+test("stub: a second start is refused, with no effect, while a readiness check is in flight", async t => {
+  const env = await fixture(t, { native: false });
+  const release = env.prov.holdReadiness();
+  const pendingA = env.owner.start(stubLaunch());
+  await waitFor(() => env.events.some(event => event.kind === "probe"));
+  assert.equal(await env.owner.probe(), null, "a probe answered during an unvalidated startup");
+  const mark = env.events.length;
+  const second = await env.owner.start(stubLaunch());
+  assert.equal(second.ok, false);
+  assert.equal(env.events.length, mark, "a busy start reached a provider");
+  release();
+  assert.equal((await pendingA).ok, false, "the stub receiver cannot ready");
+  assert.equal(await env.owner.probe(), null);
+});
+
+test("stub: a budget expiry during an intercept stops every later provider effect", async t => {
+  const env = await fixture(t, { native: false, launcher: { budgetMs: 300 } });
+  env.prov.arm({ op: "intercept", delayMs: 800 });
+  assert.equal((await env.owner.start(stubLaunch())).ok, false);
+  assert.deepEqual(kinds(env), ["intercept"], "a provider call ran after the budget expired");
+});
+
+test("stub: a start whose reply arrives after the budget is refused, and nothing after it runs", async t => {
+  const env = await fixture(t, { native: false, launcher: { budgetMs: 300 } });
+  env.prov.arm({ op: "start", delayMs: 800 });
+  assert.equal((await env.owner.start(stubLaunch())).ok, false);
+  assert.deepEqual(kinds(env), ["intercept", "intercept", "start"], "a provider call ran after the start expired");
+  env.events.length = 0;
+  assert.equal((await env.owner.start(stubLaunch())).ok, false, "the readiness check still refuses");
+  assert.equal(kinds(env)[0], "intercept", "the attempt did not release after the late reply settled");
+});
+
+test("stub: an ambiguous start burns its launch id, so a fresh handle cannot reopen it", async t => {
+  const env = await fixture(t, { native: false });
+  const launch = stubLaunch();
+  env.prov.arm({ op: "start", mode: "ambiguous" });
+  assert.equal((await env.owner.start(launch)).ok, false, "an ambiguous start must not pin");
+  env.events.length = 0;
+  assert.equal((await env.owner.start(launch)).ok, false);
+  assert.deepEqual(env.events, [], "a burned launch id reached a provider with a fresh handle");
+  assert.equal((await env.owner.start(stubLaunch())).ok, false, "a fresh launch id is still admitted");
+  assert.ok(env.events.some(event => event.kind === "intercept"));
+});
+
+test("stub: an ambiguous registration and an inspection failure each burn their launch id", async t => {
+  const env = await fixture(t, { native: false });
+  const registration = stubLaunch();
+  env.prov.arm({ op: "intercept", host: STORE_HOST, mode: "refuse" });
+  assert.equal((await env.owner.start(registration)).ok, false);
+  env.events.length = 0;
+  assert.equal((await env.owner.start(registration)).ok, false);
+  assert.deepEqual(env.events, [], "a lost registration was reopened");
+
+  const inspection = stubLaunch();
+  env.prov.arm({ op: "inspect", mode: "missing" });
+  assert.equal((await env.owner.start(inspection)).ok, false);
+  env.events.length = 0;
+  assert.equal((await env.owner.start(inspection)).ok, false);
+  assert.deepEqual(env.events, [], "a failed inspection was reopened");
+});
+
+test("stub: burned launch ids fail closed at capacity without any provider effect", async t => {
+  const env = await fixture(t, { native: false, launcher: { maxBurned: 2 } });
+  assert.equal((await env.owner.start(stubLaunch())).ok, false);
+  assert.equal((await env.owner.start(stubLaunch())).ok, false);
+  env.events.length = 0;
+  assert.equal((await env.owner.start(stubLaunch())).ok, false);
+  assert.deepEqual(env.events, [], "a start past the burn capacity reached a provider");
+});
+
 // ---- Native tier: needs AXON_ORDERS_REVENUE_TEST_BIN. ------------------------------------------------------------
 
 test("native: the exact receiver command starts after both intercepts, and its pinned boot answers for this launch only",
@@ -605,7 +840,7 @@ test("native: the exact receiver command starts after both intercepts, and its p
     assert.match(started.bootId, UUID);
     // The first startup may create exactly the receiver's private control directory (as in the #272 receiver test).
     assert.deepEqual(await snapshot(env.dir), { ...baseline, "control/": "dir" }, "startup changed more than control/");
-    assert.deepEqual(kinds(env), ["intercept", "intercept", "start", "inspect", "probe"]);
+    assert.deepEqual(kinds(env), ["intercept", "intercept", "start", "inspect", "probe", "inspect"]);
     const [dispatch, store, start, , probe] = env.events;
     assert.deepEqual(dispatch, { kind: "intercept", host: DISPATCH_HOST, entrypoint: "CountEgress" });
     assert.deepEqual(store, { kind: "intercept", host: STORE_HOST, entrypoint: "CountCoordinatorStoreEgress" });
@@ -644,12 +879,12 @@ test("native: pinned readiness probes touch only the readiness path and leave th
     const probes = env.events.filter(event => event.kind === "probe");
     assert.equal(probes.length, 4, "one verification plus three pinned probes");
     assert.ok(probes.every(probe => probe.path === READINESS_PATH && probe.status === 200), "a probe left readiness");
-    assert.ok(!env.events.some(event => event.path === QUERY_PATH), "the query path was reached");
+    assert.ok(!env.events.some(event => event.path === "/private/v1/authorized-count"), "the query path was reached");
     assert.equal(env.dispatchCount(), 0);
     await env.prov.stop(started.handle);
   });
 
-test("native: a launch whose id differs from the receiver's profile is refused by readiness",
+test("native: a wrong launch id draws the receiver's own scope refusal (403), not a transport failure",
   { skip: SKIP }, async t => {
     const env = await fixture(t, { native: true });
     const staged = await stageLaunch(env, { port: await freePort() });
@@ -657,7 +892,7 @@ test("native: a launch whose id differs from the receiver's profile is refused b
     assert.equal(refused.ok, false);
     const probes = env.events.filter(event => event.kind === "probe");
     assert.equal(probes.length, 1, "the receiver was contacted once");
-    assert.notEqual(probes[0].status, 200);
+    assert.equal(probes[0].status, 403, "expected the receiver's scope mismatch");
     assert.equal(probes[0].bootId, undefined);
     assert.equal(await env.owner.probe(), null);
     assert.equal(env.dispatchCount(), 0);
@@ -668,19 +903,18 @@ test("native: a same-launch replacement process is refused before any probe", { 
   const staged = await stageLaunch(env, { port: await freePort() });
   const first = await env.owner.start(staged.launch);
   assert.equal(first.ok, true, "first startup refused");
-  assert.equal(await env.prov.stop(first.handle).then(outcome => outcome.confirmed), true);
+  assert.equal((await env.prov.stop(first.handle)).confirmed, true);
 
   env.events.length = 0;
   const replacement = await env.owner.start(staged.launch); // same launch id and profile, a new process
   assert.equal(replacement.ok, false, "a replacement must not be pinned");
-  assert.deepEqual(kinds(env), ["intercept", "intercept", "start", "inspect"],
-    "the replacement was probed, but a same-launch replacement must be refused before any probe");
+  assert.deepEqual(kinds(env), ["intercept", "intercept", "start", "inspect"], "a same-launch replacement was probed");
   assert.equal(await env.owner.probe(), null);
   assert.equal(env.dispatchCount(), 0);
   assert.equal((await env.prov.stop(replacement.handle)).confirmed, true);
 });
 
-test("native: a retired launch id is refused after a newer launch is pinned", { skip: SKIP }, async t => {
+test("native: a retired launch id is refused with no provider effect, even on a fresh handle", { skip: SKIP }, async t => {
   const env = await fixture(t, { native: true });
   const old = await stageLaunch(env, { port: await freePort() });
   const first = await env.owner.start(old.launch);
@@ -693,11 +927,104 @@ test("native: a retired launch id is refused after a newer launch is pinned", { 
   assert.notEqual(second.bootId, first.bootId);
 
   env.events.length = 0;
-  const stale = await env.owner.start(old.launch); // the retired launch id, with its own profile
-  assert.equal(stale.ok, false, "a retired launch must not be pinned again");
-  assert.ok(!env.events.some(event => event.kind === "probe"), "the retired launch was contacted");
-  assert.equal(await env.owner.probe(), null, "a refused start closes the live claim");
+  const stale = await env.owner.start(old.launch); // the burned launch id, with its own profile
+  assert.equal(stale.ok, false, "a burned launch must not be pinned again");
+  assert.deepEqual(env.events, [], "the burned launch reached a provider");
+  assert.equal(await env.owner.probe(), null, "a refused start closes the published launch");
   assert.equal(env.dispatchCount(), 0);
-  await env.prov.stop(stale.handle);
-  await env.prov.stop(second.handle);
+  assert.equal((await env.prov.stop(second.handle)).confirmed, true);
+});
+
+test("native: a start during an unvalidated startup is refused, and the first launch pins once validated",
+  { skip: SKIP }, async t => {
+    const env = await fixture(t, { native: true });
+    const a = await stageLaunch(env, { port: await freePort() });
+    const b = await stageLaunch(env, { port: await freePort() });
+    const release = env.prov.holdReadiness();
+    const pendingA = env.owner.start(a.launch);
+    await waitFor(() => env.events.some(event => event.kind === "probe"));
+    assert.equal(await env.owner.probe(), null, "a probe answered before the boot was validated");
+    const mark = env.events.length;
+    assert.equal((await env.owner.start(b.launch)).ok, false, "a second start was admitted");
+    assert.equal(env.events.length, mark, "the refused start reached a provider");
+    release();
+    const first = await pendingA;
+    assert.equal(first.ok, true, "the first launch must pin after its boot is validated");
+    assert.equal(await env.owner.probe(), first.bootId);
+    await env.prov.reapAll();
+  });
+
+test("native: an expired attempt is refused even when its readiness answer arrives late, and it never publishes",
+  { skip: SKIP }, async t => {
+    const env = await fixture(t, { native: true, launcher: { budgetMs: 400 } });
+    const staged = await stageLaunch(env, { port: await freePort() });
+    const release = env.prov.holdReadiness();
+    const pending = env.owner.start(staged.launch);
+    await waitFor(() => env.events.some(event => event.kind === "probe"));
+    await sleep(600); // the budget passes while the readiness answer is held
+    const inspectsBefore = env.events.filter(event => event.kind === "inspect").length;
+    release();
+    assert.equal((await pending).ok, false, "an expired attempt must refuse");
+    assert.equal(env.events.filter(event => event.kind === "inspect").length, inspectsBefore,
+      "a provider inspection ran after the budget expired");
+    assert.equal(await env.owner.probe(), null, "an expired attempt published");
+    await env.prov.reapAll();
+  });
+
+test("native: a launch whose provider report changes is closed at the next probe, with no readiness contact",
+  { skip: SKIP }, async t => {
+    const env = await fixture(t, { native: true });
+    const staged = await stageLaunch(env, { port: await freePort() });
+    const started = await env.owner.start(staged.launch);
+    assert.equal(started.ok, true, "startup refused");
+    env.prov.setLabels(started.handle, { [LABEL]: "another-claim" });
+    const probesBefore = env.events.filter(event => event.kind === "probe").length;
+    assert.equal(await env.owner.probe(), null, "a drifted provider report answered a probe");
+    assert.equal(env.events.filter(event => event.kind === "probe").length, probesBefore, "readiness was contacted");
+    assert.equal(await env.owner.probe(), null, "a closed launch answered a later probe");
+    await env.prov.reapAll();
+  });
+
+test("native: the owner's handle changing after publication closes the launch before any readiness contact",
+  { skip: SKIP }, async t => {
+    const env = await fixture(t, { native: true });
+    const staged = await stageLaunch(env, { port: await freePort() });
+    const started = await env.owner.start(staged.launch);
+    assert.equal(started.ok, true, "startup refused");
+    await env.owner.swap();
+    const probesBefore = env.events.filter(event => event.kind === "probe").length;
+    assert.equal(await env.owner.probe(), null, "a probe answered for a handle the owner no longer holds");
+    assert.equal(env.events.filter(event => event.kind === "probe").length, probesBefore, "readiness was contacted");
+    assert.equal(await env.owner.probe(), null);
+    await env.prov.reapAll();
+  });
+
+test("native: a same-port replacement process is refused by the pinned boot and never becomes the pin",
+  { skip: SKIP }, async t => {
+    const env = await fixture(t, { native: true });
+    const staged = await stageLaunch(env, { port: await freePort() });
+    const started = await env.owner.start(staged.launch);
+    assert.equal(started.ok, true, "startup refused");
+    await env.prov.respawn(started.handle);
+    assert.equal(await env.owner.probe(), null, "a replaced process answered for the pinned launch");
+    const last = env.events.filter(event => event.kind === "probe").at(-1);
+    assert.equal(last.status, 200, "the replacement must be reached, then refused");
+    assert.notEqual(last.bootId, started.bootId, "the replacement reported the pinned boot");
+    assert.equal(await env.owner.probe(), null, "the replacement boot became the pin");
+    await env.prov.reapAll();
+  });
+
+test("native: an announcement failure is reaped, and the attempt refuses with no inspection", { skip: SKIP }, async t => {
+  const env = await fixture(t, { native: true });
+  const port = await freePort();
+  const garbage = Buffer.from("{ not a profile");
+  const staged = await stageBytes(env, garbage, randomUUID(), port, "garbage");
+  const result = await env.owner.start(staged.launch);
+  assert.equal(result.ok, false, "a receiver that never announces must refuse");
+  assert.ok(!env.events.some(event => event.kind === "inspect"), "an inspection ran after the announcement failed");
+  const reaped = env.events.filter(event => event.kind === "reap");
+  assert.equal(reaped.length, 1, "the failed announcement was not reaped");
+  assert.equal(reaped[0].confirmed, true, "the failed receiver's exit was not confirmed");
+  const outcomes = await env.prov.reapAll();
+  assert.ok(outcomes.length >= 1 && outcomes.every(outcome => outcome.confirmed === true), "a process was left running");
 });

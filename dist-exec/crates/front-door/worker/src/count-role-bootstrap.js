@@ -84,19 +84,42 @@ export const roleIsolationReport = () => ({
   providerNetworkNamespaceIsolation: "unproven",
 });
 
-// Optional start command. Absent means the image's own entrypoint, as before. When given it is validated and copied
-// once here, so a later mutation of the caller's array cannot change the command that is started.
-function startEntrypoint(options) {
-  if (options === undefined) return undefined;
-  if (options === null || typeof options !== "object" || Object.keys(options).some((key) => key !== "entrypoint")) {
-    throw unavailable();
+// Each caller value is read exactly once, then validated and copied into a dense, plain snapshot. A sparse array hole,
+// a getter that answers differently on a second read, or a non-string segment refuses here, before any effect.
+function denseArgv(argv) {
+  if (!Array.isArray(argv) || argv.length < 1 || argv.length > 16) throw unavailable();
+  const out = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (typeof arg !== "string" || arg.length === 0 || arg.length > 512 || arg.includes("\0")) throw unavailable();
+    out.push(arg);
   }
-  const argv = options.entrypoint;
-  if (!Array.isArray(argv) || argv.length < 1 || argv.length > 16 ||
-      !argv.every((arg) => typeof arg === "string" && arg.length > 0 && arg.length <= 512 && !arg.includes("\0"))) {
-    throw unavailable();
+  return Object.freeze(out);
+}
+
+function denseEnv(receiverEnv) {
+  if (receiverEnv === null || typeof receiverEnv !== "object") throw unavailable();
+  const out = {};
+  for (const key of Object.keys(receiverEnv)) {
+    const value = receiverEnv[key];
+    if (typeof value !== "string") throw unavailable();
+    out[key] = value;
   }
-  return Object.freeze([...argv]);
+  return Object.freeze({ ...out, COUNT_STAGING_ENABLED: "1" });
+}
+
+// Optional options: { entrypoint: [argv...] } pins an exact start command (absent keeps the image's own), and
+// { admit: () => boolean } is asked before every provider operation (each intercept and the start). A false answer
+// stops the transaction there, so no later provider effect runs. Both are read once.
+function startOptions(options) {
+  if (options === undefined) return Object.freeze({ entrypoint: undefined, admit: undefined });
+  if (options === null || typeof options !== "object") throw unavailable();
+  const keys = Object.keys(options);
+  if (keys.some((key) => key !== "entrypoint" && key !== "admit")) throw unavailable();
+  const entrypoint = keys.includes("entrypoint") ? denseArgv(options.entrypoint) : undefined;
+  const admit = keys.includes("admit") ? options.admit : undefined;
+  if (admit !== undefined && typeof admit !== "function") throw unavailable();
+  return Object.freeze({ entrypoint, admit });
 }
 
 // Synchronous. Returns the immutable snapshot, or throws; has no side effect.
@@ -116,13 +139,14 @@ function snapshot(ctx, env, role, receiverEnv, options) {
   if (spec.forbids.some((name) => env[name] !== undefined && env[name] !== null)) throw unavailable();
   const handlers = spec.intercepts.map(([, entrypoint]) => ctx.exports?.[entrypoint]);
   if (!handlers.every((handler) => typeof handler?.fetch === "function")) throw unavailable();
-  if (receiverEnv === null || typeof receiverEnv !== "object" ||
-      !Object.values(receiverEnv).every((value) => typeof value === "string")) throw unavailable();
+  const snapEnv = denseEnv(receiverEnv);
+  const { entrypoint, admit } = startOptions(options);
   return Object.freeze({
     role, spec, container, name: mine, mine, other, image, intercept, start, inspect, handlers,
     services: spec.requires.map(([name]) => env[name]),
-    receiverEnv: Object.freeze({ ...receiverEnv, COUNT_STAGING_ENABLED: "1" }),
-    entrypoint: startEntrypoint(options),
+    receiverEnv: snapEnv,
+    entrypoint,
+    admit,
   });
 }
 
@@ -150,13 +174,17 @@ function verify(snap, ctx, env, running) {
 async function transact(snap, ctx, env, record) {
   try {
     verify(snap, ctx, env, false);
+    // A refused admission before a provider call leaves the handle unused; after an earlier effect it is spent.
+    const admitted = () => snap.admit === undefined || snap.admit() === true;
     for (const [i, [host]] of snap.spec.intercepts.entries()) {
+      if (!admitted()) throw unavailable();
       record.effects = true; // from the first provider call on, the handle is never reused
       // Any rejection (including undefined, null or false) lands in the catch below; an explicit false
       // resolution is a refusal too.
       if ((await Reflect.apply(snap.intercept, snap.container, [host, snap.handlers[i]])) === false) throw unavailable();
       verify(snap, ctx, env, false);
     }
+    if (!admitted()) throw unavailable();
     record.effects = true; // also true for a role with no registration: the start is a provider call
     record.phase = "attempting";
     // Fresh per launch, generated after the last identity check and recorded only on this claim. Never a request input.
@@ -181,7 +209,7 @@ async function transact(snap, ctx, env, record) {
 }
 
 // Registers and starts `role` once, under the DO start gate. Rejects (starting nothing further) on any refusal.
-// `options` may be { entrypoint: [argv...] } to start an exact command; it is pinned in the snapshot like the env.
+// `options` may be { entrypoint: [argv...], admit } (see startOptions); both are pinned in the snapshot like the env.
 export async function startCountRoleContainer(ctx, env, role, receiverEnv, options) {
   if (typeof ctx?.blockConcurrencyWhile !== "function") throw unavailable();
   const snap = snapshot(ctx, env, role, receiverEnv, options);
