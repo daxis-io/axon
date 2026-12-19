@@ -106,3 +106,34 @@ fn the_workflow_invokes_the_script_by_a_direct_path_that_exists() {
     );
     assert!(manifest().join("../../..").join(call).is_file());
 }
+
+#[test]
+fn the_guest_smoke_is_offline_unpublished_and_never_pushes() {
+    let text = read(manifest().join("scripts/guest-smoke.sh"));
+    for required in [
+        "--network none",
+        "--read-only",
+        "--entrypoint /usr/local/bin/axon-count-receiver-supervisor",
+        "/usr/local/bin/axon-count-receiver-exec",
+        "docker stop -t",
+        "--cap-drop ALL",
+    ] {
+        assert!(text.contains(required), "guest smoke lacks {required:?}");
+    }
+    for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let lower = line.to_ascii_lowercase();
+        for forbidden in [
+            "--publish",
+            " -p ",
+            " -p=",
+            "push",
+            "login",
+            "secret",
+            "wrangler",
+            "cloudflare",
+            "deploy",
+        ] {
+            assert!(!lower.contains(forbidden), "{forbidden}: {line}");
+        }
+    }
+}

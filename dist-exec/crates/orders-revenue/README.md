@@ -268,9 +268,25 @@ entrypoint check are unchanged. A caller opts in per run with
   the supervisor. Only owned children are signalled, first with TERM and then with KILL after a
   bound, and both are reaped. Readiness does not query the store.
 
-Proof in this PR is image and runtime only: `tests/count_receiver_supervisor.rs` (feature
-`gate-suite`) runs the real Linux binaries natively in hosted CI with the receiver's synthetic hosted
-fixture in a private temporary directory, and `image-gate.sh` runs the three new binaries and their
-refusals under `--network none`. Nothing here is the Cloudflare Container exec path, and the
-production CONTROL and exchange adapter is not part of this PR. A readiness check in the real guest
-through a container exec API is a follow-up.
+Proof in this PR is image and runtime only:
+
+- `tests/count_receiver_supervisor.rs` (feature `gate-suite`) runs the real Linux binaries natively
+  in hosted CI against the receiver's synthetic hosted fixture in a private temporary directory.
+- `image-gate.sh` runs the three new binaries and their refusals in the assembled image under
+  `--network none`.
+- `scripts/guest-smoke.sh` boots the exact assembled image on linux/amd64 with `--network none`, a
+  read-only root, `--cap-drop ALL`, no published ports and the shipped entrypoint. Inside the guest
+  it delivers the exact synthetic profile through `axon-count-receiver-exec`, checks the negative
+  cases (readiness before a profile, one changed byte, a duplicate, a wrong bearer), requires the
+  supervisor's two-probe readiness with the exact profile digest and launch, checks the children are
+  the supervisor's own and the guest listens only on loopback, then stops the container with SIGTERM
+  and requires exit 0 and both children's TERM status. It submits no COUNT query and makes no
+  outbound call. Its evidence directory is uploaded as the `count-receiver-guest-smoke` artifact.
+
+The STOP record in the smoke fixture is written by the operator's supported path
+(`axon_object_commit::set_stop` on the output store that `stop` uses), with no guard, fence or
+query. The smoke observes that it is present before startup and unchanged after shutdown. It does
+not exercise a fence, and it claims none.
+
+Nothing here is the Cloudflare Container exec path, and the production CONTROL and exchange adapter
+is not part of this PR.

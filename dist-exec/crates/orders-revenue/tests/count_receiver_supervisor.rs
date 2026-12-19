@@ -10,6 +10,7 @@
 mod support;
 
 use axon_object_commit::checksum::sha256_hex;
+use axon_object_commit::{read_stop, set_stop, StopRecordV1};
 use rustix::process::{kill_process, Pid, Signal};
 use serde_json::{json, Value};
 use std::{
@@ -452,5 +453,72 @@ async fn invalid_pins_are_refused_before_any_child_starts() -> TestResult {
         !fx.root.path().join("ctl").exists(),
         "no control directory on refusal"
     );
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Exports one synthetic, exact profile for the in-image smoke (`scripts/guest-smoke.sh`). It runs
+/// only when AXON_COUNT_RECEIVER_GUEST_EXPORT names a host directory; the regular suite skips it.
+/// The guest sees the same directory at /var/lib/axon-guest. Files written: profile.json (the exact
+/// bytes to deliver), profile.sha256, launch.txt, bearer.txt (synthetic, no newline), receiver.env
+/// (the receiver environment with guest paths) and _ops/stop.json (the STOP record written by the
+/// operator path `set_stop`, with no guard, fence or query).
+#[tokio::test]
+async fn guest_fixture_export() -> TestResult {
+    let Some(export) = std::env::var_os("AXON_COUNT_RECEIVER_GUEST_EXPORT") else {
+        return Ok(());
+    };
+    let host = PathBuf::from(export);
+    std::fs::create_dir_all(&host)?;
+    let (mut profile, config) = hosted_fixture(&host)?;
+    let launch = Uuid::new_v4().to_string();
+    let bearer = "d".repeat(64);
+    profile["readiness"] = json!({
+        "launch_id": launch,
+        "bearer_sha256": sha256_hex(bearer.as_bytes()),
+    });
+    // The fixture's own minute is too short for a container start; this deadline still bounds it.
+    profile["deadline_at_ms"] = json!(now_ms() + 600_000);
+
+    // The operator's supported STOP path: the same output store and record that the `stop`
+    // command writes. It is seeded while the paths are still host paths, so it lands in `host`.
+    let lookup = |key: &str| config.get(key).cloned();
+    let (root, store, _reach) = axon_front_door::deploy::output_only(&lookup)?;
+    let stop = StopRecordV1::new(
+        "ci-synthetic-stop",
+        "synthetic stop for the in-image smoke",
+        now_ms(),
+    );
+    set_stop(store.as_ref(), &root, &stop).await?;
+    assert_eq!(
+        read_stop(store.as_ref(), &root).await?.as_ref(),
+        Some(&stop)
+    );
+    assert!(
+        host.join("_ops").join("stop.json").is_file(),
+        "the STOP record is not in the export directory"
+    );
+
+    // Rewrite the host directory to the guest mount, once, in the profile and the environment.
+    let guest = "/var/lib/axon-guest";
+    let host_text = host.to_string_lossy().into_owned();
+    let rewrite = |text: &str| text.replace(host_text.as_str(), guest);
+    let profile_bytes = rewrite(serde_json::to_string(&profile)?.as_str()).into_bytes();
+    let sha = sha256_hex(&profile_bytes);
+    std::fs::write(host.join("profile.json"), &profile_bytes)?;
+    std::fs::write(host.join("profile.sha256"), format!("{sha}\n"))?;
+    std::fs::write(host.join("launch.txt"), format!("{launch}\n"))?;
+    std::fs::write(host.join("bearer.txt"), &bearer)?;
+    let env: String = config
+        .iter()
+        .map(|(key, value)| format!("{key}={}\n", rewrite(value.as_str())))
+        .collect();
+    std::fs::write(host.join("receiver.env"), env)?;
     Ok(())
 }

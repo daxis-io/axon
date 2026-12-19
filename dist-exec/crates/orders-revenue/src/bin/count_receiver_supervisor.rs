@@ -111,7 +111,8 @@ async fn run() -> Outcome<()> {
         _ = interrupt.recv() => Ok(()),
     };
     accept.abort();
-    stop_children(&mut children).await;
+    let stopped = stop_children(&mut children).await;
+    eprintln!("count receiver supervisor: children stopped: {stopped}");
     let _ = fs::remove_file(dir.join(PROFILE_NAME));
     let _ = fs::remove_file(&socket);
     outcome
@@ -598,7 +599,8 @@ async fn steady_state(
 
 /// Sends SIGTERM to a child we spawned and still own (not yet reaped), then waits to the shared
 /// deadline and SIGKILLs anything left. Each child is reaped; nothing outside `children` is touched.
-async fn stop_children(children: &mut Children) {
+/// Stops and reaps both children and describes how each ended, for the supervisor's own log.
+async fn stop_children(children: &mut Children) -> String {
     for child in [children.forwarder.as_mut(), children.receiver.as_mut()]
         .into_iter()
         .flatten()
@@ -608,10 +610,11 @@ async fn stop_children(children: &mut Children) {
         }
     }
     let deadline = Instant::now() + TERM_BOUND;
-    tokio::join!(
+    let (forwarder, receiver) = tokio::join!(
         reap(&mut children.forwarder, deadline),
         reap(&mut children.receiver, deadline)
     );
+    format!("forwarder {forwarder}; receiver {receiver}")
 }
 
 fn terminate_child(child: &Child) {
@@ -624,12 +627,22 @@ fn terminate_child(child: &Child) {
     }
 }
 
-async fn reap(slot: &mut Option<Child>, term_deadline: Instant) {
+/// Waits for one child to exit by the shared TERM deadline, then KILLs it and waits a bound.
+/// Returns how it ended; the name never includes profile bytes or secrets.
+async fn reap(slot: &mut Option<Child>, term_deadline: Instant) -> String {
     let Some(child) = slot.as_mut() else {
-        return;
+        return "was not started".into();
     };
-    if timeout_at(term_deadline, child.wait()).await.is_err() {
-        let _ = child.start_kill();
-        let _ = timeout(KILL_BOUND, child.wait()).await;
+    match timeout_at(term_deadline, child.wait()).await {
+        Ok(Ok(status)) => status.to_string(),
+        Ok(Err(error)) => format!("wait failed: {error}"),
+        Err(_) => {
+            let _ = child.start_kill();
+            match timeout(KILL_BOUND, child.wait()).await {
+                Ok(Ok(status)) => format!("{status} after KILL"),
+                Ok(Err(error)) => format!("wait failed after KILL: {error}"),
+                Err(_) => "did not exit after KILL".into(),
+            }
+        }
     }
 }
