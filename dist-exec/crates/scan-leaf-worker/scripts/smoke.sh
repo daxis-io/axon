@@ -85,7 +85,7 @@ status=$(curl -s -o "$tmp/error.json" -w '%{http_code}' -H 'x-leaf-shared-secret
 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["error"] == "invalid_task_identity"' "$tmp/error.json"
 # A task on another scheme for the same bucket: valid for the contract, refused by the prefix.
 python3 - "$tmp" <<'PYTASK'
-import pathlib, sys
+import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 (p / 'cross-scheme.json').write_text((p / 'table-with-dv-small.json').read_text().replace('s3://tables/', 'r2://tables/'))
 # Admit the eight-byte trailer, then refuse the larger footer before its GET.
@@ -97,7 +97,11 @@ task['limits']['max_buffered_bytes'] = 8
 PYTASK
 curl -fsS -H 'x-leaf-shared-secret: smoke-secret' "$url/v1/metrics" >"$tmp/before-cap.json"
 status=$(curl -sS -o "$tmp/footer-cap.result" -w '%{http_code}' -H 'x-leaf-shared-secret: smoke-secret' -H 'content-type: application/json' --data-binary "@$tmp/footer-cap.json" "$url/scan")
-[[ $status == 200 ]]
+if [[ $status != 200 ]]; then
+    printf 'footer-cap: expected HTTP 200, got %s\n' "$status" >&2
+    cat "$tmp/footer-cap.result" >&2
+    exit 1
+fi
 curl -fsS -H 'x-leaf-shared-secret: smoke-secret' "$url/v1/metrics" >"$tmp/after-cap.json"
 for name in table-with-dv-small table-without-dv-small split split-0 split-1 split-2 v2 v2-grouped cross-scheme; do
     curl -fsS -H 'x-leaf-shared-secret: smoke-secret' -H 'content-type: application/json' --data-binary "@$tmp/$name.json" "$url/scan" >"$tmp/$name.result"
@@ -113,6 +117,7 @@ assert refused['outcome']['Err']['kind'] == 'LimitExceeded', refused
 assert after['admitted'] - before['admitted'] == 1
 assert after['table_get'] - before['table_get'] == 1
 assert after['table_bytes_read'] - before['table_bytes_read'] == refused['metrics']['bytes_fetched'] == 8
+print('footer-cap: HTTP 200 LimitExceeded; 1 TABLES GET attempt and 8 completed body bytes')
 def result(name):
     r = json.loads((p / f'{name}.result').read_text())
     states, = r['outcome']['Ok']['PartialAggregates']['groups']
