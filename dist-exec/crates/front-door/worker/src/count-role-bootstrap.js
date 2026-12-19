@@ -146,12 +146,15 @@ export async function startCountRoleContainer(ctx, env, role, receiverEnv) {
   attempts.set(snap.container, record); // synchronous claim: a racing caller is refused
   let started = false;
   try {
-    started = (await ctx.blockConcurrencyWhile(() => transact(snap, ctx, env, record))) === true;
+    const returned = await ctx.blockConcurrencyWhile(() => transact(snap, ctx, env, record));
+    // Success needs the guard's result AND this exact claim's own completed state: an adapter that returns
+    // true without running the callback leaves the record unstarted.
+    started = returned === true && record.phase === "started" && attempts.get(snap.container) === record;
   } catch {
     // The gate itself rejected (or the callback threw): treated as not started.
   }
   if (!started) {
-    if (!record.effects) attempts.delete(snap.container); // never released after any provider call
+    if (!record.effects && attempts.get(snap.container) === record) attempts.delete(snap.container); // never after a provider call
     throw unavailable();
   }
 }

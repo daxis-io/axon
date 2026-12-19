@@ -140,7 +140,10 @@ starts the Container once with Internet disabled.
 The handle, role, `ctx.id.name`, both authority pins, provider callbacks, egress
 handlers, role bindings and receiver inputs are snapshotted, and re-verified for
 identity after every registration and before start. Any rejection (including a
-falsy one), a false or rejected start, or a swap starts nothing. A handle is single use: after the first
+falsy one) or a swap starts nothing further. A false or rejected start is an
+unconfirmed, possibly partially applied outcome: it is refused and the handle
+is never retried. Success also requires this claim's own completed state, so a
+guard that returns true without running the callback is refused. A handle is single use: after the first
 provider call it is never registered or started again, so a retry needs a fresh
 handle. A start gate that rejects or never runs before any provider call does
 not consume the handle. The record is per isolate; a handle shared across isolates is not

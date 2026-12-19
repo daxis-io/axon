@@ -176,12 +176,12 @@ export class RoleOwner extends DurableObject {
       const second = await outcome(direct());
       return { calls, marker, results: [first, second] };
     }
-    if (name === "block-rejects" || name === "block-skips") {
+    if (["block-rejects", "block-skips", "block-truthy-skips"].includes(name)) {
       // The start gate rejects, or never runs the callback, before any provider call: a retry is safe.
       const real = ctx.blockConcurrencyWhile;
       let n = 0;
       ctx.blockConcurrencyWhile = async (callback) => {
-        if (++n === 1) { if (name === "block-rejects") throw new Error("start gate rejected"); return undefined; }
+        if (++n === 1) { if (name === "block-rejects") throw new Error("start gate rejected"); return name === "block-truthy-skips" ? true : undefined; }
         return real(callback);
       };
       const first = await outcome(direct());
@@ -407,7 +407,7 @@ test("the report keeps provider namespace isolation unproven", async (t) => {
 
 test("a start gate that rejects or never runs the callback releases the handle for a safe retry", async (t) => {
   const run = await fixture(t);
-  for (const scenario of ["block-rejects", "block-skips"]) {
+  for (const scenario of ["block-rejects", "block-skips", "block-truthy-skips"]) {
     for (const [role, intercepts, started] of roles) {
       const result = await run(role, scenario);
       assert.deepEqual(result.results, ["rejected", "fulfilled"], `${role}/${scenario}`);
