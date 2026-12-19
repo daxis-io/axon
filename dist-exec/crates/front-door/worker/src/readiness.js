@@ -80,7 +80,7 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
   // A setup mutation of generation g runs only while g is still alive; an abandoned generation's work is skipped.
   const forGen = (g, fn) => serial(() => (g.aborted ? undefined : fn()));
 
-  const newGeneration = (adopted = false) => ({ adopted, deadline: 0, verified: false, started: false, aborted: false, controllers: new Set(), inFlight: 0, drained: [] });
+  const newGeneration = (adopted = false) => ({ adopted, inactivityBound: false, deadline: 0, verified: false, started: false, aborted: false, controllers: new Set(), inFlight: 0, drained: [] });
 
   function abort(g) {
     g.aborted = true;
@@ -100,7 +100,7 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
     const timer = setTimeout(() => controller.abort(), ms);
     const aborted = new Promise((resolve) => controller.signal.addEventListener("abort", () => resolve(false), { once: true }));
     const answered = Promise.resolve()
-      .then(() => container.getTcpPort(port).fetch(`http://container${path}`, { method: "GET", signal: controller.signal }))
+      .then(() => container.getTcpPort(port).fetch(`http://container${path}`, { method: "GET", signal: controller.signal, redirect: "manual" }))
       .then(async (response) => {
         const ok = response.ok;
         await response.text().catch(() => {});
@@ -133,6 +133,8 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
     const written = await within(forGen(g, async () => {
       if (typeof storage?.sync !== "function") return false;
       await storage.put(START_RECORD_KEY, record);
+      // A reset immediately after start must still leave a cleanup alarm.
+      if (record.state === "pending") await storage.setAlarm(Date.now() + idleTimeoutMs);
       await storage.sync();
       return true;
     }), g.deadline - Date.now());
@@ -170,6 +172,15 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
         if (inactive.timeout || inactive.failed) return fail();
       }
     }
+    if (g.adopted && !g.inactivityBound && typeof container.setInactivityTimeout === "function") {
+      // Cloudflare's inactivity timeout belongs to the DO instance, so a replacement must set it again.
+      const inactive = await within(forGen(g, async () => {
+        if (!container.running) return false;
+        await container.setInactivityTimeout(idleTimeoutMs);
+        return true;
+      }), Math.min(settings.attemptMs, remaining()));
+      g.inactivityBound = inactive.value === true;
+    }
     if (!await probeReady(g)) return fail();
     if (fresh && startRecord && !await writeStartRecord(g, { state: "committed", fingerprint: startRecord.fingerprint })) {
       return { ok: false, refusal: recordUnavailable() };
@@ -187,6 +198,10 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
       if (result.ok) {
         g.verified = true;
         gen = g;
+        phase = "ready";
+      } else if (g.adopted) {
+        // Keep the recovery state so an alarm can clean up even when the port never came up.
+        g.verified = false;
         phase = "ready";
       } else {
         abort(g);
@@ -260,6 +275,7 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
             if (outcome.timeout) return { refusal: notReady() };
             const record = outcome.value;
             if (record?.state !== "committed" || record.fingerprint !== startRecord.fingerprint) return { refusal: stale() };
+            if (!generation.inactivityBound) return { refusal: notReady() };
           }
           return { generation };
         }
@@ -312,9 +328,21 @@ export function createReadinessGate({ container, port, path, settings, prepare, 
         gen = null;
         return "settled";
       }
-      // After a DO replacement, earlier in-flight work cannot be counted here. Let the provider
-      // inactivity timeout or an operator who has verified quiescence stop the running process.
-      if (startRecord && (phase === "idle" || gen?.adopted)) return "settled";
+      if (startRecord) {
+        if (phase === "idle") {
+          const adopted = newGeneration(true);
+          await beginSetup(adopted, false, Date.now() + settings.overallMs);
+          if (admitted > 0 || gen !== adopted || phase !== "ready") return "busy";
+        }
+        // The provider can stop an adopted process on inactivity without relying on this DO's
+        // incomplete in-flight count. Fall back to fenced retirement only if that bound failed.
+        if (phase === "ready" && gen.adopted && (gen.inactivityBound || !container.running)) return "settled";
+        const stopped = await within(retire(), settings.stopBoundMs);
+        // Let the platform retry failed alarms. A pending destroy stays fenced even across
+        // retries in this instance, so a late destroy cannot stop a replacement started here.
+        if (stopped.value !== true) throw new Error("private coordinator cleanup did not complete");
+        return "settled";
+      }
       await retire();
       return "settled";
     },

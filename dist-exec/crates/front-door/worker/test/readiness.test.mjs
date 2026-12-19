@@ -656,9 +656,9 @@ test("a null-body status with an upstream body: the body is cancelled, the lease
   const c = countingStorage(fakeContainer({
     forward: () => ({ status: 304, statusText: "Not Modified", headers: new Headers({ "x-upstream": "kept" }), body: u.body }),
   }));
-  const p = processFor("coordinator", c);
+  const p = processFor("native", c);
   const before = c.alarmWrites;
-  const response = await p.fetch(call("coordinator"));
+  const response = await p.fetch(call("native"));
   assert.equal(response.status, 304);
   assert.equal(response.headers.get("x-upstream"), "kept");
   await waitFor(() => c.alarmWrites === before + 1);

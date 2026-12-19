@@ -68,13 +68,11 @@ async function relayTask(request, url, send) {
   if (url.search || url.hash) return refuse(404, "not_found");
   const mediaType = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
   if (mediaType !== "application/json") return refuse(415, "unsupported_media_type");
-  const secret = request.headers.get(LEAF_HEADER);
-  if (!secret) return refuse(401, "unauthorized");
   const body = await readLimited(request, MAX_TASK_BYTES);
   if (body === null) return refuse(413, "body_too_large");
   const response = await send(new Request(url, {
     method: "POST",
-    headers: { "content-type": "application/json", [LEAF_HEADER]: secret },
+    headers: { "content-type": "application/json", [LEAF_HEADER]: request.headers.get(LEAF_HEADER) },
     body,
     signal: request.signal,
     redirect: "manual",
@@ -91,8 +89,9 @@ export async function relayLeaf(request, env) {
   const gate = privateRefusal(env);
   if (gate) return gate;
   const url = new URL(request.url);
+  if (url.pathname === "/v3/count") return env.LEAF.fetch(new Request(`https://leaf.internal${url.pathname}${url.search}`, request));
+  if (!authorized(request, env.LEAF_SHARED_SECRET, LEAF_HEADER)) return refuse(401, "unauthorized");
   const destination = new URL(`https://leaf.internal${url.pathname}${url.search}${url.hash}`);
-  if (url.pathname === "/v3/count") return env.LEAF.fetch(new Request(destination, request));
   return relayTask(request, destination, (forwarded) => env.LEAF.fetch(forwarded));
 }
 

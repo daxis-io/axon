@@ -114,7 +114,7 @@ export function makeFrontDoor(mode) {
         headers: request.headers,
         body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
       };
-      if (mode.internalNativeOnly && this.role === "native") init.redirect = "manual";
+      if (mode.internalNativeOnly) init.redirect = "manual";
       // Never start (or reach) a container, or its stand-in, without the mode's authorization.
       const unauthorized = mode.gate(this.env);
       if (unauthorized) return unauthorized;
@@ -216,6 +216,10 @@ export function makeFrontDoor(mode) {
           // port failure the caller did not cause.
           gate.forwardFailed(generation, request.signal?.aborted === true);
           throw error;
+        }
+        if (mode.internalNativeOnly && this.role === "coordinator" && response.status >= 300 && response.status < 400) {
+          response.body?.cancel().catch(() => {});
+          return refuse(502, "container_redirect");
         }
         if (response.body === null) return response;
         handedOff = true;

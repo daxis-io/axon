@@ -9,7 +9,7 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
 - No `workers.dev`, no preview URLs, no route, zone or custom domain on either Worker.
 - Scan Worker -> door: the existing named `StopStatus` entrypoint over the `STOP_STATUS` service
   binding (204 running, 423 stopped, 503 unknown). Unchanged.
-- Coordinator container -> scan Worker and native executor: `src/index.private.js` registers two
+- Coordinator container -> scan Worker and native executor: the coordinator Durable Object registers two
   fixed outbound HTTP intercepts (`ctx.container.interceptOutboundHttp`, before every coordinator
   start) for the virtual hosts `axon-leaf.internal` and `axon-native.internal`. The coordinator is
   started with `LEAF_ENDPOINTS=http://axon-leaf.internal` and `NATIVE_ENDPOINTS=http://axon-native.internal`
@@ -17,16 +17,18 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
   - `LeafOutbound` -> the `LEAF` service binding (the scan Worker, default entrypoint);
   - `NativeOutbound` -> the door's existing `/native` route (leaf secret, hosted gate, one
     `NativeExecutor` DO).
-  Relayed (exactly what `leaf-client` sends, nothing else; anything else is refused before any binding or DO):
+  The adapters accept the following requests:
   | Target | Method + path |
   |---|---|
   | leaf | `POST /scan`, `POST /v3/tasks`, `POST /v3/count` |
   | native | `POST /scan`, `POST /v3/tasks` |
-  | native liveness | `GET /healthz`: after the leaf secret and the private gate, answered `ok` by the Worker. No DO, no container. |
+  | native liveness | `GET /healthz` on `axon-native.internal` returns `ok` from the adapter after the leaf secret and private gate. It does not reach the executor. |
   `POST /scan` and `POST /v3/tasks` accept JSON with optional media type parameters and a 16 MiB body
   limit. They accept no query string and forward only `content-type` and the caller's `x-leaf-shared-secret`.
-  The scan Worker and the native route still verify the credential. Responses pass through with their status,
-  headers and body. A redirect returns 502 `task_redirect`.
+  The adapters check the credential before reading the body, and the executor routes check it again.
+  Responses pass through with their status, headers and body. A 3xx task response returns 502
+  `task_redirect`. A 3xx coordinator port response returns 502 `container_redirect`. Both fetches use
+  manual redirect handling.
   Containers still have `enableInternet: true` for R2 (S3 API); only these two hostnames are intercepted.
 - The private door has no client-facing `/native` or `/native/healthz`: both answer 404 before any secret check or
   Durable Object lookup. Only `NativeOutbound` reaches the `/native` route. The default entry's `/native` is unchanged.
@@ -61,15 +63,44 @@ hosted entry (`src/index.js`, `wrangler.hosted.toml`) is unchanged.
   and the caller's abort does not invalidate readiness or retire the container. The shared probe is never aborted
   by one caller's cancellation.
 - The idle alarm defers while any caller is admitted or a setup runs. Overlapping cold callers and callers after a
-  restart share one start. The public/default entry has no readiness and is unchanged. Worker `/healthz` never
-  starts or probes a container.
-- The private coordinator flushes a durable `pending` record before starting and commits its non-secret
+  restart share one start. The private door's own `/healthz` is the Worker liveness response. The readiness
+  probes use the actual coordinator and native Container ports directly. Both Rust servers answer
+  `GET /healthz` without executor credentials.
+- The private coordinator arms a durable cleanup alarm and flushes a `pending` record before starting. It commits its non-secret
   routing fingerprint after inactivity setup and the health probe. After Durable Object replacement, the
   running coordinator is re-probed and serves new work only with a matching committed record and the required
   bindings and intercept API. A missing, pending or mismatched record gives 503 `container_config_stale`.
-  Authenticated execution status and cancel can still reach the healthy warm coordinator. Its earlier
-  in-flight work is unknown to the replacement Durable Object, so the provider inactivity timeout and
-  operator-verified drain govern when it stops.
+  Authenticated execution status and cancel can still reach the healthy warm coordinator. A replacement
+  Durable Object reapplies the configured inactivity timeout when a request or alarm finds a running
+  coordinator. The provider measures inactivity of the Durable Object. New work requires successful
+  timeout setup on the replacement. If it cannot install the timeout, the idle alarm falls back to
+  retirement after current leases drain. A failed or timed-out cleanup throws a fixed error so the
+  provider can retry and expose failures. A pending destroy fences a new start in that Durable Object.
+  See the [Container API](https://developers.cloudflare.com/containers/api/durable-object-container/#setinactivitytimeout)
+  and [Durable Object alarm retries](https://developers.cloudflare.com/durable-objects/api/alarms/#alarm).
+
+## Rust task wire contract
+
+The [coordinator deployment code](../src/deploy.rs) builds a regular `LeafClient` for the leaf and
+another for native, supplying the same leaf secret. The private Worker supplies two bare HTTP
+origins. [LeafClient](../../leaf-client/src/lib.rs) rejects endpoint queries, fragments and
+credentials, then appends `/scan` for v1/v2 or `/v3/tasks` for v3. Both request builders use
+`reqwest::RequestBuilder::json` and set `x-leaf-shared-secret`. Only the separate COUNT client
+adds signed COUNT headers.
+
+The [scan Worker](../../scan-leaf-worker/src/lib.rs) and [native executor](../../native-executor/src/lib.rs)
+match those POST paths, authenticate, and decode a bounded UTF-8 JSON body. Neither task handler
+requires another caller header. The scan Worker has a 1 MiB body cap. Native defaults to 1 MiB and
+the private Worker launch uses that default. The relay's 16 MiB cap is an outer ceiling. Each
+destination still enforces its own declared-length and streamed-body limits.
+
+Local coverage exercises the real Rust client's `/scan` and `/v3/tasks` requests against the native
+HTTP server, the scan Worker's body limit helpers, and both named adapters in pinned workerd.
+The Worker tests assert header filtering, refusal of query strings and redirects, authorization
+before buffering, and the 16 MiB boundary. Live Cloudflare interception, timeout and alarm
+recovery require provider qualification.
+
+## Operator access
 
 - Operator: `tools/private-bridge` (`wrangler dev` with `[dev] ip = "127.0.0.1"` and a `remote = true`
   service binding to the private door). It accepts loopback hosts only and forwards only the door's exact
