@@ -6,6 +6,12 @@ host_net=$2
 host_mnt=$3
 host_pid=$4
 elf_sha=$5
+profile=$6
+case "$profile" in
+  bare) elf=/mnt/axon-ballista-spike ;;
+  image) elf=/opt/axon/bin/axon-ballista-spike ;;
+  *) exit 71 ;;
+esac
 phase=isolation
 trap 'printf "failed_%s\n" "$phase"' ERR
 test "$(/usr/bin/id -u)" = 65532
@@ -48,12 +54,12 @@ $1=="CapEff:" || $1=="CapPrm:" || $1=="CapBnd:" || $1=="CapInh:" || $1=="CapAmb:
 $1=="NoNewPrivs:" { np=($2==1) }
 $1=="Seccomp:" { sc=($2==2) }
 END { exit !(n==5 && np && sc && !bad) }' /proc/self/status
-/usr/bin/awk '
+/usr/bin/awk -v profile="$profile" '
 $5=="/" { root=($6 ~ /(^|,)ro(,|$)/ && $6 ~ /(^|,)nosuid(,|$)/ && $6 ~ /(^|,)nodev(,|$)/) }
-$5=="/mnt" { input=($6 ~ /(^|,)ro(,|$)/ && $6 ~ /(^|,)nosuid(,|$)/ && $6 ~ /(^|,)nodev(,|$)/) }
+$5=="/mnt" { seen_input=1; input=($6 ~ /(^|,)ro(,|$)/ && $6 ~ /(^|,)nosuid(,|$)/ && $6 ~ /(^|,)nodev(,|$)/) }
 $5=="/proc" { proc=($6 ~ /(^|,)ro(,|$)/ && $(NF-2)=="proc") }
 $5!="/" && $5!="/mnt" && $5!="/proc" { bad=1 }
-END { exit !(root && input && proc && !bad) }' /proc/self/mountinfo
+END { exit !(root && proc && !bad && (profile=="bare" ? input : !seen_input)) }' /proc/self/mountinfo
 network_empty() {
   /usr/bin/awk 'NR>2 { sub(/^[ \t]+/,"",$0); if ($0 !~ /^lo:/) exit 1 }' /proc/net/dev
   /usr/bin/awk 'FNR>1 { exit 1 }' /proc/net/route /proc/net/tcp /proc/net/udp
@@ -63,11 +69,11 @@ network_empty() {
 }
 network_empty
 # Do not depend on /dev/fd or use any host descriptor as an input path.
-digest=$(/usr/bin/sha256sum /mnt/axon-ballista-spike)
+digest=$(/usr/bin/sha256sum "$elf")
 test "${digest%% *}" = "$elf_sha"
 printf '%s\n' isolation_pass
 phase=loader
-loaded=$(/usr/bin/timeout -k 1s 15s /lib64/ld-linux-x86-64.so.2 --list /mnt/axon-ballista-spike)
+loaded=$(/usr/bin/timeout -k 1s 15s /lib64/ld-linux-x86-64.so.2 --list "$elf")
 loader_list_ok() {
   /usr/bin/awk '
 function address(col) { return col ~ /^[(]0x[0-9a-f]+[)]$/ }
@@ -93,7 +99,7 @@ END { exit !(c==1 && m==1 && gcc==1 && ld==1 && vd<=1 && !bad) }'
 printf '%s\n' "$loaded" | loader_list_ok
 printf '%s\n' loader_pass
 phase=self_check
-result=$(/usr/bin/timeout -k 1s 30s /mnt/axon-ballista-spike self-check)
+result=$(/usr/bin/timeout -k 1s 30s "$elf" self-check)
 test "$result" = "$expected"
 printf '%s\n' self_check_pass
 phase=final_network

@@ -13,6 +13,7 @@ import time
 import pins
 from prepare import file_pin, require, verify_materials
 from rootfs import materialize
+import package_image
 
 STAGE = Path(__file__).resolve().parent
 ENV = {"PATH": "/usr/sbin:/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"}
@@ -51,13 +52,13 @@ def clear(unit):
                 state.get("ControlGroup", "") in ("", "/system.slice/" + unit) and empty)
 
 
-def run_unit(unit, root):
+def run_unit(unit, root, derived):
     args = ["/usr/bin/systemd-run", "--quiet", "--wait", "--pipe", "--unit=" + unit, "--slice=system.slice",
             "-p", "MemoryMax=1G", "-p", "TasksMax=64", "-p", "CPUQuota=100%", "-p", "RuntimeMaxSec=120s",
             "-p", "TimeoutStopSec=5s", "-p", "KillMode=control-group", "-p", "NoNewPrivileges=yes",
             "-p", "SystemCallArchitectures=native", "-p", "RestrictAddressFamilies=AF_UNIX",
             "--", "/usr/bin/env", "-i", "PATH=/usr/sbin:/usr/bin:/bin", "LC_ALL=C", "HOME=/nonexistent",
-            "/usr/bin/python3", "-B", str(STAGE / "unit.py"), str(root), str(STAGE)]
+            "/usr/bin/python3", "-B", str(STAGE / "unit.py"), str(root), str(STAGE), "image" if derived else "bare"]
     out = bytearray()
     started = time.monotonic()
     code = None
@@ -91,7 +92,7 @@ def run_unit(unit, root):
     return code, seen, failed, failure, round(time.monotonic() - started, 3)
 
 
-def main(unit, head):
+def main(unit, head, derived=False):
     result = {"status": "fail", "head": head, "unit": unit, "noble_manifest": pins.MANIFEST[1],
               "elf_sha256": pins.ELF[1], "started": False, "teardown": "not_needed"}
     may_own = False
@@ -108,9 +109,17 @@ def main(unit, head):
         require(os.uname().sysname == "Linux" and os.uname().machine == "x86_64", "NATIVE_LINUX_X64")
         require(shutil.disk_usage(STAGE).free >= 3 * 1024 * pins.MIB, "ROOTFS_SCRATCH_FLOOR")
         verify_materials(STAGE)
-        file_pin(STAGE / "elf/axon-ballista-spike", pins.ELF)
         root = STAGE / "root"
-        materialize(STAGE / "layer.tar.gz", root)
+        if derived:
+            base = json.loads((STAGE / "manifest.json").read_bytes())["layers"][0]
+            layout = STAGE / "oci"
+            receipt = package_image.verify(layout, base)
+            materialize(package_image.blob_path(layout, base), root)
+            package_image.place_elf(layout, root, receipt)
+            result["derived_manifest"] = receipt["manifest"]["digest"]
+        else:
+            file_pin(STAGE / "elf/axon-ballista-spike", pins.ELF)
+            materialize(STAGE / "layer.tar.gz", root)
         lock = json.loads((STAGE / "noble-library-lock.json").read_bytes())
         require(lock["manifest"] == "sha256:" + pins.MANIFEST[1], "WRONG_LIBRARY_LOCK")
         for item in lock["resolved_libraries"].values():
@@ -119,7 +128,7 @@ def main(unit, head):
                 not ((Path("/sys/fs/cgroup/system.slice") / unit).exists()), "UNIT_OWNERSHIP")
         may_own = True
         result["started"] = True
-        code, markers, failed, error, elapsed = run_unit(unit, root)
+        code, markers, failed, error, elapsed = run_unit(unit, root, derived)
         unit_entered = "cgroup_socket_pass" in markers or "failed_cgroup_socket" in failed
         result.update(exit_status=code, gates=markers, stopped_at=failed, elapsed_seconds=elapsed)
         require(error is None, error or "UNIT_FAILURE")
@@ -150,4 +159,5 @@ def interrupted(_sig, _frame):
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
-    sys.exit(main(sys.argv[1], sys.argv[2]))
+    require(sys.argv[3:] in ([], ["image"]), "SUPERVISOR_ARGS")
+    sys.exit(main(sys.argv[1], sys.argv[2], len(sys.argv) == 4))
