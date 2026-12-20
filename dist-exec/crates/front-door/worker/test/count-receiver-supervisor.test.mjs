@@ -59,6 +59,35 @@ export class Owner extends DurableObject {
     liveHandle: () => this.live,
     budgetMs: this.env.BUDGET,
   });
+  bootstrapCalls = 0;
+
+  createDurableLauncher() {
+    const owner = this;
+    const storage = this.ctx.storage;
+    return createDurableCountReceiverSupervisorLauncher({
+      id: this.ctx.id,
+      get container() { return owner.container; },
+      exports: { CountEgress: handler, CountCoordinatorStoreEgress: handler },
+      blockConcurrencyWhile: fn => {
+        this.bootstrapCalls++;
+        return this.ctx.blockConcurrencyWhile(fn);
+      },
+      storage: {
+        kv: storage.kv,
+        transactionSync: fn => storage.transactionSync(() => {
+          fn();
+          if (this.claimInput.fault === "claim-rollback") throw new Error("injected transaction failure");
+        }),
+        sync: async () => {
+          const { fault, id } = this.claimInput;
+          await storage.sync();
+          if (fault === "claim-ack-held") await this.env.HOLD.fetch("http://hold/");
+          if (fault === "claim-ack-lost") throw new Error("injected lost sync acknowledgment");
+          this.acknowledged = id;
+        },
+      },
+    }, { liveHandle: () => this.live, budgetMs: this.env.BUDGET });
+  }
 
   handle(fault, launch, pins, raw) {
     const owner = this;
@@ -187,6 +216,7 @@ export class Owner extends DurableObject {
     const input = await request.json();
     if (input.claim) {
       return Response.json({ instance: this.instance, ownerId: this.ctx.id.toString(),
+        acknowledged: this.acknowledged ?? null, bootstrapCalls: this.bootstrapCalls,
         rows: Object.fromEntries(await this.ctx.storage.list()) });
     }
     if (input.peek) {
@@ -219,28 +249,16 @@ export class Owner extends DurableObject {
       container, id: { name: "coordinator" }, exports: { CountEgress: handler, CountCoordinatorStoreEgress: handler },
       blockConcurrencyWhile: fn => this.ctx.blockConcurrencyWhile(fn),
     };
-    let launcher = this.launcher;
-    if (this.env.DURABLE) {
-      const storage = this.ctx.storage;
-      launcher = createDurableCountReceiverSupervisorLauncher({ ...ctx, id: this.ctx.id, storage: {
-        kv: storage.kv,
-        transactionSync: fn => storage.transactionSync(() => {
-          fn();
-          if (input.fault === "claim-rollback") throw new Error("injected transaction failure");
-        }),
-        sync: async () => {
-          await storage.sync();
-          if (input.fault === "claim-ack-held") await this.env.HOLD.fetch("http://hold/");
-          if (input.fault === "claim-ack-lost") throw new Error("injected lost sync acknowledgment");
-          this.acknowledged = input.id;
-        },
-      } }, { liveHandle: () => this.live, budgetMs: this.env.BUDGET });
-    }
+    const launcher = this.env.DURABLE
+      ? (input.overlap ? this.createDurableLauncher() : (this.durableLauncher ??= this.createDurableLauncher()))
+      : this.launcher;
     if (!this.active?.busy()) {
       this.active = launcher;
       // The stand-in can report a stopped VM without replacing the object or issuing a provider call.
       if (input.reuseId) container.running = false;
       this.live = container;
+      this.container = container;
+      this.claimInput = input;
     }
     const profile = input.reuseBlob ? this.profile : (this.profile = new Blob([input.raw]));
     try {
@@ -420,6 +438,34 @@ test("durable startup does not dispatch before commit or after a lost storage ac
   assert.deepEqual(await f.peek(), NO_EFFECTS);
   await assertRestartRefuses(f, id);
 });
+
+for (const swap of [false, true]) {
+  const reason = swap ? "an owner swap" : "the cutoff";
+  test(`durable startup stops after ${reason} while the storage acknowledgment is held`, { timeout: 10_000 }, async t => {
+    const f = await fixture(t, swap ? 5_000 : 750, true);
+    const id = randomUUID();
+    const launch = f.start("claim-ack-held", { id });
+    await Promise.race([f.held, launch.then(() => assert.fail("startup settled before reaching the acknowledgment gate"))]);
+    const held = await f.claim();
+    assert.equal(held.acknowledged, null);
+    assert.equal(held.bootstrapCalls, 0);
+    assert.equal(Object.values(held.rows)[0]?.launchId, id);
+    if (swap) await f.swap();
+    else assert.equal(await launch, null, "the caller is refused before the acknowledgment is released");
+    assert.deepEqual(await f.peek(), { ...NO_EFFECTS, busy: true });
+
+    f.settle();
+    assert.equal(await launch, null);
+    let state;
+    do {
+      t.signal.throwIfAborted();
+      state = await f.peek();
+    } while (state.busy);
+    assert.deepEqual(state, NO_EFFECTS);
+    assert.deepEqual(await f.claim(), { ...held, acknowledged: id });
+    await assertRestartRefuses(f, id);
+  });
+}
 
 for (const fault of ["exec-rejected", "exec-held"]) {
   test(`durable startup refuses all activation after restart following ${fault}`, { timeout: 10_000 }, async t => {

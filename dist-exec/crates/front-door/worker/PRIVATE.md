@@ -194,16 +194,21 @@ the trusted, named SQLite-backed Durable Object that owns the Container. Call
 `start(env, launch, rawProfile)` with the coordinator authority pin matching
 the owner's name. After authenticating the profile, the launcher uses one
 `transactionSync` to insert the owner's single activation claim if absent.
-It awaits `storage.sync()` before the first intercept registration. The claim
+It awaits `storage.sync()` before the first provider effect. A sync failure
+before durability therefore cannot have caused provider work. The outer
+deadline can refuse the caller while the acknowledgment is still pending.
+After a successful sync acknowledgment the continuation rechecks both the
+deadline and ownership before entering the Container bootstrap. The claim
 contains the owner ID and name, coordinator role, exact image pin, launch ID,
 and profile digest. [Durable Object storage API](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#sync)
 
 Any existing claim closes startup for that owner, even after success, a lost
-acknowledgment, or an ambiguous provider result. A recreated object refuses
-both the recorded launch and a replacement without probing or mutating the
-Container. The boot ID is returned only to the original successful call. The
-durable claim certifies that activation was reserved, while VM generation and
-recoverable readiness require independent evidence.
+acknowledgment, or an ambiguous provider result. A committed claim can fence
+startup indefinitely even when the attempt made zero provider calls. A
+recreated object refuses both the recorded launch and a replacement without
+probing or mutating the Container. The boot ID is returned only to the original
+successful call. The durable claim certifies that activation was reserved,
+while VM generation and recoverable readiness require independent evidence.
 
 An integration must route all supervised activations for a given Container
 to its same stable owner and storage from the first launch, and use the
