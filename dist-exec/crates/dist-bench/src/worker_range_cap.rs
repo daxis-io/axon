@@ -101,7 +101,7 @@ async fn prepare(args: &Args) -> Result<(ScanTaskV1, oracle::Digest, fixtures::P
             let [group] = file.row_groups.as_slice() else {
                 return None;
             };
-            (file.path == "part-00000.parquet"
+            (file.path.strip_prefix(task.table.root_uri.as_str()) == Some("part-00000.parquet")
                 && group.index == 0
                 && group.first_row_index == 0
                 && group.num_rows == 16_384)
