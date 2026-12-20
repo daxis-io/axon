@@ -310,3 +310,82 @@ not exercise a fence, and it claims none.
 
 Nothing here is the Cloudflare Container exec path, and the production CONTROL and exchange adapter
 is not part of this PR.
+
+## Local scoped COUNT admission preflight
+
+A digest-pinned hosted profile can set `hosted.read_only_store_endpoint` to
+`http://127.0.0.1:<port>/v1/count-store` for offline qualification. Supply
+a canonical `r2://` output root and omit the startup `readiness` block. The
+receiver validates the private request and its scan cap first. The loopback
+endpoint serves `count-scoped-preflight.js` with a named
+`COUNT_COORDINATOR_STORE` Service binding to the exact #247 adapter.
+The Rust `CountStoreClient` verifies the returned coordinator role, root and
+execution before reading STOP. The Worker also checks the owner through
+the Store's reservation key policy. The profile pins the trusted loopback
+endpoint. The endpoint needs its own trusted listener or namespace.
+
+A present STOP returns `503 stopped`. Unavailable or mismatched Store
+evidence returns `502 outcome_unknown` when the transport fails before
+the effective receiver deadline, including when its two-second timeout
+expires first. If the effective deadline expires while waiting for the
+request or Store, the receiver returns `504 deadline_exceeded`. A clear
+STOP returns `503 durable_authority_required` before either one-shot
+claim, Delta source capture, or task dispatch. This mode constructs no direct S3 backend.
+Its local Worker serves only the binding handshake and the scoped STOP read.
+The receiver cannot use it for execution, settlement or resume.
+
+The focused PR job builds the native receiver from the exact PR head and
+uses #255's verified module allowlist to load #247 into pinned Workerd.
+The existing Worker job tests the PR merge ref. The focused test counts
+every loopback request before bridge validation, each Store RPC, and the
+local R2 reads. It also checks the exchange bucket and receiver exit.
+It uses the #231 v0 manifest and its byte contract. The 16,384-byte planning allowance plus a 16,384-byte
+manifest bound and the 548-byte Parquet object total 33,316. A cap of 33,315
+produces zero loopback requests and zero Store RPCs. At 33,316 the receiver
+reaches the scoped STOP and authority checks. A held STOP reply exercises
+the receiver's deadline refusal. The test verifies that no leaf or reducer
+is dispatched. The historical verified Arrow and v0/v1 COUNT results belong
+to #231's separate executable harness.
+
+To reproduce from `dist-exec/` with the pinned lockfile dependencies and the
+verified #247 source in a separate checkout or archive:
+
+```sh
+cargo shared build --locked -p axon-orders-revenue --bin axon-orders-revenue
+AXON_COUNT_STORE_PAIR=1 AXON_COUNT_SCOPED_PREFLIGHT=1 \
+AXON_COUNT_STORE_PAIR_SOURCE=/path/to/verified-247/dist-exec/crates/front-door/worker \
+AXON_ORDERS_REVENUE_TEST_BIN=/absolute/path/to/the-built/axon-orders-revenue \
+  node --test --test-name-pattern='^scoped preflight reads|^native authorized COUNT joins' \
+  crates/front-door/worker/test/count-store-pair.test.mjs
+```
+
+The PR workflow retains source trees, executable digest, build commands
+and TAP evidence as `count-scoped-preflight`. The Store pin is
+`239e58338ad329acca2726089ce5b34cfba4a987` (tree
+`4d914cbcd8bc72966dcbbff9f60a47f84d39c71b`), which includes #238
+`7b52940adbe1e911296e5360b290cc5d7706e77f`. Their tip patch IDs are
+`b35564af14ff877393c8c2b645e62532f1f5b685` and
+`fab54c05f192b1d91768b87ca016fe1f6c01bb4f`. The receiver changes
+start from merged main `708fdac00f3f15f853111042c93a2e4185740c45`.
+
+Writable admission requires deployed scope validation and deployed scan
+cap and wall-time guards alongside the profile and request limits.
+Write enablement also requires a single durable authority for STOP identity,
+generation-bound registration, and verified settlement of resolved or
+ambiguous actions. #249 has only publication and marker actions and no
+bound verifier. The receiver reservation, leaf read claim, owner slot,
+ledger, and other control and exchange writers require explicit ordering
+under the same authority. #243's STOP installation identity must agree
+with #249's epoch and request ID. The other reviewed tips remain outside
+this candidate.
+
+| PR | Reviewed tip | Stable tip patch ID | Assembly dependency |
+| --- | --- | --- | --- |
+| #248 | `baf8515476cfa2f648d6e06f3cca39b8e537cc50` | `9a134f8988f0c4733eed071bc055dd005c7a3a34` | Generation-scoped marker client |
+| #249 | `a67aae2b83f37b067660686708be4df9920c54ec` | `92634df20467808282c4d39b19138bec5d8beea0` | Lifecycle authority prototype and verifier seam |
+| #241 | `ec5a08e8a77f793b2962ba35d5ba0fdbe270e471` | `10f3cb4d1d52c89186342d381804cfc6dc6c3b73` | Completed publication fence before settlement |
+| #243 | `6845d0425dfa2fd221a4003cf608de7fe9d649a2` | `18789fc360d48e6f941ca67cb4d4207aeceb6ae2` | STOP installation identity |
+| #227 | `6ff03d137e2e530e11ed89495e8ccc0bc70bd0c4` | `77c5463c7044271afaea1b13fd2a70f133a9501c` | Independent ordinary task routing |
+
+The #288 startup receipt and the scoped R2 read receipt cover different
+cuts of the receiver lifecycle.

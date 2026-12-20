@@ -2,6 +2,10 @@
 use super::*;
 use arrow_ipc::writer::StreamWriter;
 use axon_front_door::api::{ErrorBodyV1, QueryRequestV1, MAX_REQUEST_BYTES};
+use axon_object_commit::count_store::{
+    CallError, CountReply, CountRequest, CountRole, CountStoreClient, CountStoreTransport,
+    LoopbackEndpoint, ScopeBinding, BINDING_REQUEST, MAX_REPLY_BYTES, STOP_RELATIVE_KEY,
+};
 use axon_object_commit::synthetic::{self, Entry};
 use axum::{
     body::to_bytes,
@@ -103,6 +107,8 @@ struct HostedCount {
     planning_read_bytes: u64,
     output_root: String,
     control_bucket: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_only_store_endpoint: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -129,6 +135,176 @@ struct HostedAdmission {
     output_ops: Arc<OpCounts>,
 }
 
+// The scoped Store currently exposes only reads. Keep this path structurally separate
+// from the executable backend so a clear STOP read cannot authorize a write or a query.
+struct ScopedCount {
+    bytes: u64,
+    endpoint: LoopbackEndpoint,
+    scope: ScopeBinding,
+    root: OutputRootV3,
+    owner: String,
+    client: reqwest::Client,
+}
+
+impl ScopedCount {
+    fn configure(
+        profile: &Profile,
+        hosted: &HostedCount,
+        entries: &[Entry],
+        endpoint: &str,
+    ) -> Result<Self> {
+        let (_, _, bytes) = count_plan(profile, entries, hosted.planning_read_bytes)?;
+        let root = OutputRootV3::parse(&hosted.output_root)?;
+        if !root.url().starts_with("r2://") || root.url() != hosted.output_root {
+            return Err("scoped COUNT requires a canonical R2 output root".into());
+        }
+        Ok(Self {
+            bytes,
+            endpoint: LoopbackEndpoint::parse(endpoint)?,
+            scope: ScopeBinding::new(
+                CountRole::Coordinator,
+                &root.object_prefix(),
+                &profile.binding.execution_id,
+            )?,
+            root,
+            owner: sha256_hex(profile.binding.enforcement_owner.as_bytes()),
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .timeout(Duration::from_secs(2))
+                .build()?,
+        })
+    }
+
+    async fn refuse_before_admission(&self) -> Rejection {
+        let Ok(reply) = self.post(BINDING_REQUEST.to_vec(), 4096).await else {
+            return Rejection::OutcomeUnknown;
+        };
+        let Ok(bound) = ScopeBinding::from_wire(&reply) else {
+            return Rejection::OutcomeUnknown;
+        };
+        let transport = ScopedStopTransport {
+            config: self,
+            bound,
+        };
+        let Ok(store) = CountStoreClient::new_expecting(transport, &self.scope) else {
+            return Rejection::OutcomeUnknown;
+        };
+        match axon_object_commit::read_stop(&store, &self.root).await {
+            Ok(Some(_)) => Rejection::Stopped,
+            Ok(None) => Rejection::DurableAuthorityRequired,
+            Err(_) => Rejection::OutcomeUnknown,
+        }
+    }
+
+    async fn post(&self, body: Vec<u8>, limit: usize) -> std::result::Result<Vec<u8>, CallError> {
+        let lost = |error: reqwest::Error| CallError::Lost(error.to_string());
+        let mut response = self
+            .client
+            .post(self.endpoint.url())
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("x-axon-count-root", self.scope.root())
+            .header("x-axon-count-execution", self.scope.execution_id())
+            .header("x-axon-count-owner", &self.owner)
+            .body(body)
+            .send()
+            .await
+            .map_err(lost)?;
+        if response.status() != StatusCode::OK
+            || response
+                .content_length()
+                .is_some_and(|size| size > limit as u64)
+        {
+            return Err(CallError::Lost(
+                "scoped Store refused the request or reply exceeded its bound".into(),
+            ));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(lost)? {
+            if chunk.len() > limit - bytes.len() {
+                return Err(CallError::Lost(
+                    "scoped Store reply exceeded its bound".into(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+}
+
+struct ScopedStopTransport<'a> {
+    config: &'a ScopedCount,
+    bound: ScopeBinding,
+}
+
+type ScopedCall<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = std::result::Result<CountReply, CallError>> + Send + 'a>,
+>;
+
+impl CountStoreTransport for ScopedStopTransport<'_> {
+    fn binding(&self) -> &ScopeBinding {
+        &self.bound
+    }
+
+    fn call<'a>(&'a self, request: &'a CountRequest) -> ScopedCall<'a> {
+        Box::pin(async move {
+            if !matches!(request, CountRequest::Get { key } if key == STOP_RELATIVE_KEY) {
+                return Err(CallError::NotSent(
+                    "only the scoped STOP read is wired".into(),
+                ));
+            }
+            let bytes = self.config.post(request.to_wire(), MAX_REPLY_BYTES).await?;
+            CountReply::from_wire(request.op(), &bytes)
+                .map_err(|error| CallError::BadReply(error.to_string()))
+        })
+    }
+}
+
+fn count_plan(profile: &Profile, entries: &[Entry], p: u64) -> Result<(String, u64, u64)> {
+    use axon_scan_task::location::TableRoot;
+    let b = &profile.binding;
+    let table = TableRoot::parse(&b.table_uri)?;
+    let prefix = table.object_prefix();
+    let (manifest, _, tail) = synthetic::split(&prefix)?.ok_or(MISMATCH)?;
+    if table.url().as_str() != b.table_uri
+        || manifest != b.manifest_sha256
+        || !tail.is_empty()
+        || !synthetic::digest(&b.execution_id)
+    {
+        return Err(MISMATCH.into());
+    }
+    let pin = b.delta_version;
+    let file = entries
+        .last()
+        .filter(|file| file.path.ends_with(".parquet"))
+        .ok_or(MISMATCH)?;
+    if entries.len() as u64 != pin + 2
+        || entries[..entries.len() - 1]
+            .iter()
+            .enumerate()
+            .any(|(i, e)| e.path != format!("_delta_log/{i:020}.json") || e.byte_size > 256 * 1024)
+    {
+        return Err("expected one active data file and the complete numbered log prefix".into());
+    }
+    let active = [(file.path.as_str(), file.byte_size, file.sha256.as_str())];
+    if sha256_hex(&serde_json::to_vec(&(pin, active))?) != b.active_snapshot_sha256 {
+        return Err(MISMATCH.into());
+    }
+    let source_bytes = entries
+        .iter()
+        .try_fold(0u64, |n, entry| n.checked_add(entry.byte_size as u64))
+        .ok_or(Refusal("LIMIT_EXCEEDED"))?;
+    let leaf_bytes = (synthetic::MAX_MANIFEST as u64)
+        .checked_add(file.byte_size as u64)
+        .ok_or(Refusal("LIMIT_EXCEEDED"))?;
+    let bytes = p
+        .checked_add(leaf_bytes)
+        .filter(|_| p >= source_bytes)
+        .ok_or(Refusal("LIMIT_EXCEEDED"))?;
+    Ok((prefix, leaf_bytes, bytes))
+}
+
 impl HostedAdmission {
     fn configure(
         profile: &Profile,
@@ -137,51 +313,10 @@ impl HostedAdmission {
         entries: &[Entry],
         deployment: axon_front_door::deploy::Lookup<'_>,
     ) -> Result<Self> {
-        use axon_scan_task::{location::TableRoot, v3::MAX_KEY_BYTES_V3};
+        use axon_scan_task::v3::MAX_KEY_BYTES_V3;
         let b = &profile.binding;
-        let table = TableRoot::parse(&b.table_uri)?;
-        let prefix = table.object_prefix();
-        let (manifest, _, tail) = synthetic::split(&prefix)?.ok_or(MISMATCH)?;
-        if table.url().as_str() != b.table_uri
-            || manifest != b.manifest_sha256
-            || !tail.is_empty()
-            || !synthetic::digest(&b.execution_id)
-        {
-            return Err(MISMATCH.into());
-        }
-        let pin = b.delta_version;
-        let file = entries
-            .last()
-            .filter(|file| file.path.ends_with(".parquet"))
-            .ok_or(MISMATCH)?;
-        if entries.len() as u64 != pin + 2
-            || entries[..entries.len() - 1]
-                .iter()
-                .enumerate()
-                .any(|(i, e)| {
-                    e.path != format!("_delta_log/{i:020}.json") || e.byte_size > 256 * 1024
-                })
-        {
-            return Err(
-                "expected one active data file and the complete numbered log prefix".into(),
-            );
-        }
-        let active = [(file.path.as_str(), file.byte_size, file.sha256.as_str())];
-        if sha256_hex(&serde_json::to_vec(&(pin, active))?) != b.active_snapshot_sha256 {
-            return Err(MISMATCH.into());
-        }
-        let source_bytes = entries
-            .iter()
-            .try_fold(0u64, |n, entry| n.checked_add(entry.byte_size as u64))
-            .ok_or(Refusal("LIMIT_EXCEEDED"))?;
         let p = hosted.planning_read_bytes;
-        let leaf_bytes = (synthetic::MAX_MANIFEST as u64)
-            .checked_add(file.byte_size as u64)
-            .ok_or(Refusal("LIMIT_EXCEEDED"))?;
-        let bytes = p
-            .checked_add(leaf_bytes)
-            .filter(|_| p >= source_bytes)
-            .ok_or(Refusal("LIMIT_EXCEEDED"))?;
+        let (prefix, leaf_bytes, bytes) = count_plan(profile, entries, p)?;
 
         let table_ops = Arc::new(TableOps::default());
         let store = Arc::new(CountingObjectStore::bounded_memory(
@@ -294,6 +429,7 @@ struct Ingress {
     used_marker: PathBuf,
     profile_sha: String,
     hosted: Option<HostedAdmission>,
+    scoped: Option<ScopedCount>,
     manifest: Vec<Entry>,
     count_ipc_bytes: u64,
     readiness: Option<Arc<Readiness>>,
@@ -313,6 +449,7 @@ enum Rejection {
     ExecutionFailed,
     OutcomeUnknown,
     Stopped,
+    DurableAuthorityRequired,
 }
 
 impl IntoResponse for Rejection {
@@ -324,7 +461,7 @@ impl IntoResponse for Rejection {
             Self::ReadLimitExceeded | Self::OutputLimitExceeded => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnsupportedShape => StatusCode::UNPROCESSABLE_ENTITY,
             Self::ExecutionFailed | Self::OutcomeUnknown => StatusCode::BAD_GATEWAY,
-            Self::Stopped => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Stopped | Self::DurableAuthorityRequired => StatusCode::SERVICE_UNAVAILABLE,
         };
         (
             status,
@@ -481,6 +618,10 @@ async fn receive(
         .min(request.max_arrow_ipc_bytes.unwrap_or(u64::MAX));
     if scan_cap == 0
         || state
+            .scoped
+            .as_ref()
+            .is_some_and(|scoped| scoped.bytes > scan_cap)
+        || state
             .hosted
             .as_ref()
             .is_some_and(|hosted| hosted.bytes > scan_cap.min(hosted.deployed_cap))
@@ -497,6 +638,9 @@ async fn receive(
         body_deadline
             .min(tokio::time::Instant::now() + Duration::from_millis(deadline_at_ms - now)),
         async {
+            if let Some(scoped) = &state.scoped {
+                return Err(scoped.refuse_before_admission().await);
+            }
             if let Some(hosted) = &state.hosted {
                 hosted.reserve(&state.profile_sha, deadline_at_ms).await?;
             } else {
@@ -839,11 +983,21 @@ fn load_ingress(
         }
     }
     let used_marker = parent.join(format!(".{}.used", profile.bearer_sha256));
-    let hosted = profile
-        .hosted
-        .as_ref()
-        .map(|h| HostedAdmission::configure(&profile, sha, h, &manifest, deployment))
-        .transpose()?;
+    let (hosted, scoped) = match &profile.hosted {
+        Some(h) => match &h.read_only_store_endpoint {
+            Some(endpoint) => (
+                None,
+                Some(ScopedCount::configure(&profile, h, &manifest, endpoint)?),
+            ),
+            None => (
+                Some(HostedAdmission::configure(
+                    &profile, sha, h, &manifest, deployment,
+                )?),
+                None,
+            ),
+        },
+        None => (None, None),
+    };
     let count_ipc_bytes = encode_count(0)?.len() as u64;
     let readiness = if let Some(config) = profile.readiness.take() {
         if hosted.is_none()
@@ -877,6 +1031,7 @@ fn load_ingress(
         used_marker,
         profile_sha: sha.into(),
         hosted,
+        scoped,
         manifest,
         count_ipc_bytes,
         readiness,
