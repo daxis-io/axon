@@ -91,7 +91,7 @@ export const verifier = {
 
 function statusOf(settled) {
   if (settled.ok !== true) return { status: "refused", stage: "settlement", reason: settled.error };
-  if (settled.state === "settled") return { status: "settled", state: "settled", disposition: settled.disposition };
+  if (settled.state === "settled") return { status: "settled", state: "settled", disposition: settled.disposition, receipt: settled.result };
   return { status: "blocked", state: settled.state, reason: settled.reason ?? null };
 }
 

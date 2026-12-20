@@ -16,6 +16,10 @@ use std::sync::atomic::Ordering;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+#[cfg(feature = "count-admission-qualification")]
+#[path = "handoff/scoped_admission.rs"]
+mod scoped_admission;
+
 const SQL: &str = "SELECT COUNT(*) AS row_count FROM axon_table";
 const PATH: &str = "/private/v1/authorized-count";
 const READINESS_PATH: &str = "/private/v1/count-readiness";
@@ -129,6 +133,66 @@ struct HostedAdmission {
     output_ops: Arc<OpCounts>,
 }
 
+fn count_plan(profile: &Profile, entries: &[Entry], p: u64) -> Result<(String, u64, u64)> {
+    use axon_scan_task::location::TableRoot;
+    let b = &profile.binding;
+    let table = TableRoot::parse(&b.table_uri)?;
+    let prefix = table.object_prefix();
+    let (manifest, _, tail) = synthetic::split(&prefix)?.ok_or(MISMATCH)?;
+    if table.url().as_str() != b.table_uri
+        || manifest != b.manifest_sha256
+        || !tail.is_empty()
+        || !synthetic::digest(&b.execution_id)
+    {
+        return Err(MISMATCH.into());
+    }
+    let pin = b.delta_version;
+    let file = entries
+        .last()
+        .filter(|file| file.path.ends_with(".parquet"))
+        .ok_or(MISMATCH)?;
+    if entries.len() as u64 != pin + 2
+        || entries[..entries.len() - 1]
+            .iter()
+            .enumerate()
+            .any(|(i, e)| e.path != format!("_delta_log/{i:020}.json") || e.byte_size > 256 * 1024)
+    {
+        return Err("expected one active data file and the complete numbered log prefix".into());
+    }
+    let active = [(file.path.as_str(), file.byte_size, file.sha256.as_str())];
+    if sha256_hex(&serde_json::to_vec(&(pin, active))?) != b.active_snapshot_sha256 {
+        return Err(MISMATCH.into());
+    }
+    let source_bytes = entries
+        .iter()
+        .try_fold(0u64, |n, entry| n.checked_add(entry.byte_size as u64))
+        .ok_or(Refusal("LIMIT_EXCEEDED"))?;
+    let leaf_bytes = (synthetic::MAX_MANIFEST as u64)
+        .checked_add(file.byte_size as u64)
+        .ok_or(Refusal("LIMIT_EXCEEDED"))?;
+    let bytes = p
+        .checked_add(leaf_bytes)
+        .filter(|_| p >= source_bytes)
+        .ok_or(Refusal("LIMIT_EXCEEDED"))?;
+    Ok((prefix, leaf_bytes, bytes))
+}
+
+fn reservation_receipt(
+    profile_sha: &str,
+    deadline_at_ms: u64,
+    bytes: u64,
+    planning_cap: u64,
+) -> std::result::Result<Vec<u8>, Rejection> {
+    serde_json::to_vec(&json!({
+        "profile_sha256": profile_sha,
+        "deadline_at_ms": deadline_at_ms,
+        "reserved_table_read_bytes": bytes,
+        "planning_read_bytes": planning_cap,
+        "leaf_read_bytes": bytes - planning_cap,
+    }))
+    .map_err(|_| Rejection::ExecutionFailed)
+}
+
 impl HostedAdmission {
     fn configure(
         profile: &Profile,
@@ -137,51 +201,10 @@ impl HostedAdmission {
         entries: &[Entry],
         deployment: axon_front_door::deploy::Lookup<'_>,
     ) -> Result<Self> {
-        use axon_scan_task::{location::TableRoot, v3::MAX_KEY_BYTES_V3};
+        use axon_scan_task::v3::MAX_KEY_BYTES_V3;
         let b = &profile.binding;
-        let table = TableRoot::parse(&b.table_uri)?;
-        let prefix = table.object_prefix();
-        let (manifest, _, tail) = synthetic::split(&prefix)?.ok_or(MISMATCH)?;
-        if table.url().as_str() != b.table_uri
-            || manifest != b.manifest_sha256
-            || !tail.is_empty()
-            || !synthetic::digest(&b.execution_id)
-        {
-            return Err(MISMATCH.into());
-        }
-        let pin = b.delta_version;
-        let file = entries
-            .last()
-            .filter(|file| file.path.ends_with(".parquet"))
-            .ok_or(MISMATCH)?;
-        if entries.len() as u64 != pin + 2
-            || entries[..entries.len() - 1]
-                .iter()
-                .enumerate()
-                .any(|(i, e)| {
-                    e.path != format!("_delta_log/{i:020}.json") || e.byte_size > 256 * 1024
-                })
-        {
-            return Err(
-                "expected one active data file and the complete numbered log prefix".into(),
-            );
-        }
-        let active = [(file.path.as_str(), file.byte_size, file.sha256.as_str())];
-        if sha256_hex(&serde_json::to_vec(&(pin, active))?) != b.active_snapshot_sha256 {
-            return Err(MISMATCH.into());
-        }
-        let source_bytes = entries
-            .iter()
-            .try_fold(0u64, |n, entry| n.checked_add(entry.byte_size as u64))
-            .ok_or(Refusal("LIMIT_EXCEEDED"))?;
         let p = hosted.planning_read_bytes;
-        let leaf_bytes = (synthetic::MAX_MANIFEST as u64)
-            .checked_add(file.byte_size as u64)
-            .ok_or(Refusal("LIMIT_EXCEEDED"))?;
-        let bytes = p
-            .checked_add(leaf_bytes)
-            .filter(|_| p >= source_bytes)
-            .ok_or(Refusal("LIMIT_EXCEEDED"))?;
+        let (prefix, leaf_bytes, bytes) = count_plan(profile, entries, p)?;
 
         let table_ops = Arc::new(TableOps::default());
         let store = Arc::new(CountingObjectStore::bounded_memory(
@@ -257,14 +280,8 @@ impl HostedAdmission {
         if now_ms() >= deadline_at_ms {
             return Err(Rejection::DeadlineExceeded);
         }
-        let receipt = serde_json::to_vec(&json!({
-            "profile_sha256": profile_sha,
-            "deadline_at_ms": deadline_at_ms,
-            "reserved_table_read_bytes": self.bytes,
-            "planning_read_bytes": self.planning_cap,
-            "leaf_read_bytes": self.bytes - self.planning_cap,
-        }))
-        .map_err(|_| Rejection::ExecutionFailed)?;
+        let receipt =
+            reservation_receipt(profile_sha, deadline_at_ms, self.bytes, self.planning_cap)?;
         match self
             .output
             .put_if_absent(&self.reservation_key, receipt.into())
@@ -294,6 +311,8 @@ struct Ingress {
     used_marker: PathBuf,
     profile_sha: String,
     hosted: Option<HostedAdmission>,
+    #[cfg(feature = "count-admission-qualification")]
+    scoped: Option<scoped_admission::ScopedAdmission>,
     manifest: Vec<Entry>,
     count_ipc_bytes: u64,
     readiness: Option<Arc<Readiness>>,
@@ -313,6 +332,8 @@ enum Rejection {
     ExecutionFailed,
     OutcomeUnknown,
     Stopped,
+    #[cfg(feature = "count-admission-qualification")]
+    QualificationAdmissionSettled,
 }
 
 impl IntoResponse for Rejection {
@@ -325,6 +346,8 @@ impl IntoResponse for Rejection {
             Self::UnsupportedShape => StatusCode::UNPROCESSABLE_ENTITY,
             Self::ExecutionFailed | Self::OutcomeUnknown => StatusCode::BAD_GATEWAY,
             Self::Stopped => StatusCode::SERVICE_UNAVAILABLE,
+            #[cfg(feature = "count-admission-qualification")]
+            Self::QualificationAdmissionSettled => StatusCode::SERVICE_UNAVAILABLE,
         };
         (
             status,
@@ -479,6 +502,14 @@ async fn receive(
     let ipc_cap = profile
         .max_arrow_ipc_bytes
         .min(request.max_arrow_ipc_bytes.unwrap_or(u64::MAX));
+    #[cfg(feature = "count-admission-qualification")]
+    if state
+        .scoped
+        .as_ref()
+        .is_some_and(|scoped| scoped.bytes > scan_cap)
+    {
+        return Err(Rejection::ReadLimitExceeded);
+    }
     if scan_cap == 0
         || state
             .hosted
@@ -497,6 +528,11 @@ async fn receive(
         body_deadline
             .min(tokio::time::Instant::now() + Duration::from_millis(deadline_at_ms - now)),
         async {
+            #[cfg(feature = "count-admission-qualification")]
+            if let Some(scoped) = &state.scoped {
+                scoped.reserve(&state.profile_sha, deadline_at_ms).await?;
+                return Err(Rejection::QualificationAdmissionSettled);
+            }
             if let Some(hosted) = &state.hosted {
                 hosted.reserve(&state.profile_sha, deadline_at_ms).await?;
             } else {
@@ -839,11 +875,31 @@ fn load_ingress(
         }
     }
     let used_marker = parent.join(format!(".{}.used", profile.bearer_sha256));
-    let hosted = profile
-        .hosted
-        .as_ref()
-        .map(|h| HostedAdmission::configure(&profile, sha, h, &manifest, deployment))
+    #[cfg(feature = "count-admission-qualification")]
+    let scoped = deployment("AXON_COUNT_QUALIFICATION_STORE_ENDPOINT")
+        .map(|endpoint| {
+            let hosted = profile
+                .hosted
+                .as_ref()
+                .ok_or("scoped admission requires a hosted profile")?;
+            scoped_admission::ScopedAdmission::configure(&profile, hosted, &manifest, &endpoint)
+        })
         .transpose()?;
+    let configure_hosted = || {
+        profile
+            .hosted
+            .as_ref()
+            .map(|h| HostedAdmission::configure(&profile, sha, h, &manifest, deployment))
+            .transpose()
+    };
+    #[cfg(feature = "count-admission-qualification")]
+    let hosted = if scoped.is_some() {
+        None
+    } else {
+        configure_hosted()?
+    };
+    #[cfg(not(feature = "count-admission-qualification"))]
+    let hosted = configure_hosted()?;
     let count_ipc_bytes = encode_count(0)?.len() as u64;
     let readiness = if let Some(config) = profile.readiness.take() {
         if hosted.is_none()
@@ -877,6 +933,8 @@ fn load_ingress(
         used_marker,
         profile_sha: sha.into(),
         hosted,
+        #[cfg(feature = "count-admission-qualification")]
+        scoped,
         manifest,
         count_ipc_bytes,
         readiness,

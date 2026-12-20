@@ -1,0 +1,68 @@
+name: COUNT receiver admission qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/count-receiver-admission.yml'
+      - 'dist-exec/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  joined:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    defaults:
+      run:
+        working-directory: dist-exec
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+          components: rustfmt, clippy
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci
+        working-directory: dist-exec/crates/scan-leaf-worker
+      - name: Build the exact native receiver
+        run: |
+          set -euo pipefail
+          receipts="$RUNNER_TEMP/count-admission"
+          mkdir -p "$receipts"
+          git rev-parse HEAD HEAD^ > "$receipts/source-and-parent.txt"
+          cargo fmt -p axon-orders-revenue --check
+          command=(cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification --message-format=json-render-diagnostics)
+          printf '%s\n' "${command[*]}" > "$receipts/build-command.txt"
+          "${command[@]}" > "$RUNNER_TEMP/receiver-build.jsonl"
+          jq -es '[.[] | select(.reason == "compiler-artifact" and .target.name == "axon-orders-revenue" and .target.kind == ["bin"])] | if length == 1 then .[0] else error("expected exactly one receiver executable") end' "$RUNNER_TEMP/receiver-build.jsonl" > "$receipts/native-build.json"
+          bin=$(jq -er '.executable' "$receipts/native-build.json")
+          test -x "$bin"
+          sha256sum "$bin" > "$receipts/native-sha256.txt"
+          sha256sum Cargo.lock crates/scan-leaf-worker/package-lock.json > "$receipts/lockfiles-sha256.txt"
+          printf 'AXON_COUNT_ADMISSION_RECEIVER_BIN=%s\n' "$bin" >> "$GITHUB_ENV"
+      - name: Drive the native receiver and real Workerd lifecycle
+        timeout-minutes: 3
+        working-directory: dist-exec/crates/front-door/worker
+        run: |
+          set -euo pipefail
+          export AXON_COUNT_ADMISSION_RECEIPT="$RUNNER_TEMP/count-admission/joined.json"
+          node --test test/count-admission-authority.test.mjs test/count-receiver-admission.test.mjs | tee "$RUNNER_TEMP/count-admission/test.tap"
+          test -s "$AXON_COUNT_ADMISSION_RECEIPT"
+      - name: Retain the source-bound qualification receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: count-receiver-admission-${{ github.event.pull_request.head.sha || github.sha }}
+          path: ${{ runner.temp }}/count-admission/
+          if-no-files-found: warn
+      - run: cargo clippy --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification -- -D warnings
+      - run: cargo test --locked -p axon-orders-revenue --bin axon-orders-revenue --features count-admission-qualification handoff::tests
