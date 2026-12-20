@@ -104,6 +104,33 @@ refuse "proxy variable set" "direct loopback transport" run -e HTTPS_PROXY=http:
 # Two arguments is not handoff mode: the receiver reads stdin (closed) and reports its own parse error.
 refuse "wrong arity" "EOF while parsing" run "$tag" /staging/profile.json
 
+# Opt-in supervisor and helpers: installed beside the receiver from the same build. The default
+# entrypoint above is unchanged; these run only when a caller selects them with --entrypoint. The
+# checks prove the ELF binaries, the owned private control directory and each binary's own
+# refusal, all under --network none. No socket, profile or bearer is supplied, so nothing starts.
+run --entrypoint sh "$tag" -c '
+  set -e
+  for b in axon-count-loopback axon-count-receiver-supervisor axon-count-receiver-exec; do
+    [ -x "/usr/local/bin/$b" ]
+    [ "$(head -c 4 "/usr/local/bin/$b" | od -An -tx1 | tr -d " \n")" = 7f454c46 ]
+  done
+  [ "$(stat -c "%u %a" /run/axon-count-receiver)" = "10003 700" ]' \
+  || fail "supervisor binaries or control directory"
+echo "ok: supervisor, forwarder and exec helper are ELF; control directory is 10003 700"
+refuse "forwarder without staging enabled" "COUNT staging is disabled" run --entrypoint /usr/local/bin/axon-count-loopback "$tag"
+refuse "supervisor without pins" "usage: axon-count-receiver-supervisor" run --entrypoint /usr/local/bin/axon-count-receiver-supervisor "$tag"
+refuse "supervisor with a malformed profile pin" "64 lowercase hex" \
+  run --entrypoint /usr/local/bin/axon-count-receiver-supervisor "$tag" ABC 1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed 127.0.0.1:9
+refuse "supervisor with a non-loopback forwarder" "loopback" \
+  run --entrypoint /usr/local/bin/axon-count-receiver-supervisor "$tag" "$zero" 1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed 0.0.0.0:9
+refuse "exec helper without a supervisor" "control socket unavailable" run --entrypoint /usr/local/bin/axon-count-receiver-exec "$tag" profile
+refuse "exec helper with a malformed readiness bearer" "64-digit lowercase hex" \
+  run --entrypoint /usr/local/bin/axon-count-receiver-exec "$tag" readiness
+oversized=$(head -c 65537 /dev/zero | run -i --entrypoint /usr/local/bin/axon-count-receiver-exec "$tag" profile 2>&1) && oversized_code=0 || oversized_code=$?
+[[ "$oversized_code" -eq 2 ]] && grep -Fq "profile input exceeds 65536 bytes" <<<"$oversized" \
+  || fail "oversized profile input was not refused by the helper: $oversized"
+echo "ok: oversized profile input (65537 bytes) refused by the helper -> exit $oversized_code"
+
 if [[ -n "$receipt" ]]; then
   printf '{"image":"%s","commit":"%s","tree":"%s","platform":"%s","image_id":"%s","published":false}\n' \
     "$tag" "$commit" "$tree" "$platform" "$(inspect '{{.Id}}')" > "$receipt"

@@ -106,3 +106,120 @@ fn the_workflow_invokes_the_script_by_a_direct_path_that_exists() {
     );
     assert!(manifest().join("../../..").join(call).is_file());
 }
+
+#[test]
+fn the_guest_smoke_is_offline_unpublished_and_never_pushes() {
+    let text = read(manifest().join("scripts/guest-smoke.sh"));
+    for required in [
+        "--network none",
+        "--read-only",
+        "--entrypoint /usr/local/bin/axon-count-receiver-supervisor",
+        "/usr/local/bin/axon-count-receiver-exec",
+        // The engine is configurable (`engine=docker`), so the stop is `"$engine" stop -t <grace>`:
+        // a SIGTERM to PID 1 with a bounded grace period before the engine's own kill.
+        "\"$engine\" stop -t 60",
+        "inspect -f '{{.State.ExitCode}}'",
+        "--cap-drop ALL",
+    ] {
+        assert!(text.contains(required), "guest smoke lacks {required:?}");
+    }
+    // Publishing and networking are judged on the engine invocation only: a `-p` in `mkdir -p` is
+    // not a published port. The run must have no network but none, no published ports and no
+    // all-ports flag, whatever line-continuation layout the script uses.
+    let runs: Vec<Vec<String>> = engine_invocations(&text)
+        .into_iter()
+        .filter(|argv| argv.iter().any(|token| token == "run"))
+        .collect();
+    assert_eq!(runs.len(), 1, "the smoke starts exactly one container");
+    assert_no_publishing(&runs[0]);
+    assert!(
+        runs[0].iter().any(|token| token == "--read-only"),
+        "the smoke run is not read-only"
+    );
+    for argv in engine_invocations(&text) {
+        for forbidden in ["push", "login"] {
+            assert!(
+                !argv.iter().any(|token| token == forbidden),
+                "an engine invocation uses {forbidden}: {argv:?}"
+            );
+        }
+    }
+    // Whole-script words that have no business in a no-push smoke, outside comments.
+    for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        let lower = line.to_ascii_lowercase();
+        for forbidden in ["--publish", "secret", "wrangler", "cloudflare", "deploy"] {
+            assert!(!lower.contains(forbidden), "{forbidden}: {line}");
+        }
+    }
+}
+
+/// The engine invocations in a script: each line that calls `"$engine"`, with its backslash
+/// continuations joined, split into argv tokens. Other shell commands (mkdir, awk, sort) are not
+/// included, so their flags are never read as engine flags.
+fn engine_invocations(text: &str) -> Vec<Vec<String>> {
+    let mut commands = Vec::new();
+    let mut pending = String::new();
+    let mut open = false;
+    for line in text.lines().filter(|l| !l.trim_start().starts_with('#')) {
+        if !open {
+            if !line.contains("\"$engine\" ") {
+                continue;
+            }
+            open = true;
+        }
+        let trimmed = line.trim_end();
+        let continued = trimmed.ends_with('\\');
+        pending.push_str(trimmed.trim_end_matches('\\'));
+        pending.push(' ');
+        if continued {
+            continue;
+        }
+        commands.push(pending.split_whitespace().map(str::to_owned).collect());
+        pending.clear();
+        open = false;
+    }
+    commands
+}
+
+/// Fails if an engine run argv publishes any port or uses a host or all-ports network.
+fn assert_no_publishing(argv: &[String]) {
+    let network = argv
+        .iter()
+        .position(|token| token == "--network")
+        .and_then(|index| argv.get(index + 1));
+    assert_eq!(
+        network.map(String::as_str),
+        Some("none"),
+        "the run is not on --network none: {argv:?}"
+    );
+    for token in argv {
+        let publish = token == "-p"
+            || token == "-P"
+            || token.starts_with("--publish")
+            || (token.starts_with("-p") && !token.starts_with("--"));
+        assert!(!publish, "the run publishes a port: {token} in {argv:?}");
+        assert!(
+            !token.starts_with("--net=") && !token.starts_with("--network="),
+            "the run sets a network inline: {token}"
+        );
+    }
+}
+
+/// A bounded fake-engine contract: the checks above see a real publish flag in an engine run, and
+/// they ignore `-p` in ordinary shell commands. Nothing here runs an engine.
+#[test]
+fn the_publish_check_reads_engine_runs_and_ignores_shell_flags() {
+    let sample = "mkdir -p \"$evidence\"\n\"$engine\" run -d --network none \\\n  -p 8080:80 --read-only image\n";
+    let commands = engine_invocations(sample);
+    assert_eq!(commands.len(), 1, "one engine invocation: {commands:?}");
+    let run = &commands[0];
+    assert!(
+        run.iter().any(|token| token == "-p"),
+        "the publish flag is seen: {run:?}"
+    );
+    let caught = std::panic::catch_unwind(|| assert_no_publishing(run));
+    assert!(caught.is_err(), "a published port must fail the check");
+
+    let shell_only = "mkdir -p \"$evidence\"\nsudo find \"$ctl\" -printf '%p'\n";
+    assert!(engine_invocations(shell_only).is_empty());
+}
