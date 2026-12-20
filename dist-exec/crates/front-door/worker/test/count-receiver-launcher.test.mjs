@@ -364,3 +364,14 @@ test("a nested start from inside the owner's live reader is refused, with no tok
   assert.equal(h.startCalls.length, 1);
   assert.equal(launcher.busy(), false);
 });
+
+test("direct startup refuses profile bytes before any provider call", async () => {
+  const s = setup();
+  const handle = fakeHandle();
+  const launch = launchFor();
+  s.live.handle = handle;
+  await assert.rejects(s.launcher.start(ownerCtx(handle), pins(), launch, new Blob(["synthetic"])));
+  assert.deepEqual(handle.interceptCalls, []);
+  assert.deepEqual(handle.startCalls, []);
+  assert.equal((await s.begin(handle, launch)).ok, true, "refusing a profile leaves the direct launch usable");
+});
