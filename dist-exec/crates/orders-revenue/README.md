@@ -324,22 +324,27 @@ execution before reading STOP. The Worker also checks the owner through
 the Store's reservation key policy. The profile pins the trusted loopback
 endpoint. The endpoint needs its own trusted listener or namespace.
 
-A present STOP returns `stopped`. Unavailable or mismatched Store evidence
-returns `outcome_unknown`. A clear STOP returns
-`durable_authority_required` before either one-shot claim, Delta source
-capture, or task dispatch. This mode constructs no direct S3 backend.
+A present STOP returns `503 stopped`. Unavailable or mismatched Store
+evidence returns `502 outcome_unknown` when the transport fails before
+the effective receiver deadline, including when its two-second timeout
+expires first. If the effective deadline expires while waiting for the
+request or Store, the receiver returns `504 deadline_exceeded`. A clear
+STOP returns `503 durable_authority_required` before either one-shot
+claim, Delta source capture, or task dispatch. This mode constructs no direct S3 backend.
 Its local Worker serves only the binding handshake and the scoped STOP read.
 The receiver cannot use it for execution, settlement or resume.
 
-The PR gate builds the native receiver from the PR head and uses #255's
-verified module allowlist to load #247 into pinned Workerd. The test wraps
-local R2 reads so it can assert the exact control operations, check the
-exchange bucket, and verify receiver exit. It uses the #231 v0 manifest and
-its byte contract. The 16,384-byte planning allowance plus a 16,384-byte
+The focused PR job builds the native receiver from the exact PR head and
+uses #255's verified module allowlist to load #247 into pinned Workerd.
+The existing Worker job tests the PR merge ref. The focused test counts
+every loopback request before bridge validation, each Store RPC, and the
+local R2 reads. It also checks the exchange bucket and receiver exit.
+It uses the #231 v0 manifest and its byte contract. The 16,384-byte planning allowance plus a 16,384-byte
 manifest bound and the 548-byte Parquet object total 33,316. A cap of 33,315
-refuses before any scoped Store read. At 33,316 the receiver reaches the
-scoped STOP/authority check. The test verifies that no leaf or reducer is
-dispatched. The historical verified Arrow and v0/v1 COUNT results belong
+produces zero loopback requests and zero Store RPCs. At 33,316 the receiver
+reaches the scoped STOP and authority checks. A held STOP reply exercises
+the receiver's deadline refusal. The test verifies that no leaf or reducer
+is dispatched. The historical verified Arrow and v0/v1 COUNT results belong
 to #231's separate executable harness.
 
 To reproduce from `dist-exec/` with the pinned lockfile dependencies and the
@@ -363,7 +368,9 @@ and TAP evidence as `count-scoped-preflight`. The Store pin is
 `fab54c05f192b1d91768b87ca016fe1f6c01bb4f`. The receiver changes
 start from merged main `708fdac00f3f15f853111042c93a2e4185740c45`.
 
-Write enablement requires a single durable authority for STOP identity,
+Writable admission requires deployed scope validation and deployed scan
+cap and wall-time guards alongside the profile and request limits.
+Write enablement also requires a single durable authority for STOP identity,
 generation-bound registration, and verified settlement of resolved or
 ambiguous actions. #249 has only publication and marker actions and no
 bound verifier. The receiver reservation, leaf read claim, owner slot,

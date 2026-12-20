@@ -651,14 +651,56 @@ async function scopedFixture(t) {
   const runtime = { miniflare: require("miniflare/package.json").version, workerd: require("workerd/package.json").version };
   assert.deepEqual(runtime, { miniflare: "5.20261127.1-beta", workerd: "1.20261127.1" });
   const observations = [];
+  const traffic = { loopbackRequests: 0, storeRpcs: [] };
   let failRead = false;
+  let heldReply;
   const mf = new Miniflare(convertV4MiniflareOptions({
     host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
     workers: [
       {
         ...common, name: "bridge",
-        script: await readFile(new URL("../src/count-scoped-preflight.js", import.meta.url), "utf8"),
-        serviceBindings: { COUNT_COORDINATOR_STORE: { name: "store", entrypoint: "CountCoordinatorStore" } },
+        modules: [
+          { type: "ESModule", path: "observe-bridge.js", contents: `
+            import bridge from "./count-scoped-preflight.js";
+            export default {
+              async fetch(request, env) {
+                await env.OBSERVE.fetch("http://observe/request");
+                const rpc = async (method, ...args) => {
+                  await env.OBSERVE.fetch("http://observe/" + method);
+                  return env.STORE[method](...args);
+                };
+                return bridge.fetch(request, { COUNT_COORDINATOR_STORE: {
+                  binding: () => rpc("binding"),
+                  head: args => rpc("head", args),
+                  async get(args) {
+                    const reply = await rpc("get", args);
+                    await env.OBSERVE.fetch("http://observe/stop-reply");
+                    return reply;
+                  },
+                } });
+              },
+            };
+          ` },
+          { type: "ESModule", path: "count-scoped-preflight.js",
+            contents: await readFile(new URL("../src/count-scoped-preflight.js", import.meta.url), "utf8") },
+        ],
+        serviceBindings: {
+          STORE: { name: "store", entrypoint: "CountCoordinatorStore" },
+          OBSERVE: async req => {
+            const event = new URL(req.url).pathname.slice(1);
+            if (event === "request") {
+              traffic.loopbackRequests++;
+            } else if (event === "stop-reply") {
+              if (heldReply) {
+                heldReply.arrivals++;
+                await heldReply.promise;
+              }
+            } else {
+              traffic.storeRpcs.push(event);
+            }
+            return new Response(null, { status: 204 });
+          },
+        },
       },
       {
         ...common, name: "store", modules,
@@ -700,13 +742,20 @@ async function scopedFixture(t) {
   const endpoint = new URL(path, await mf.ready).href;
   const control = await mf.getR2Bucket("CONTROL", "buckets");
   const output = await mf.getR2Bucket("OUTPUT", "store");
-  return { endpoint, control, output, observations, runtime, failStopRead: () => { failRead = true; } };
+  return {
+    endpoint, control, output, observations, runtime, traffic,
+    failStopRead: (fail = true) => { failRead = fail; },
+    holdStopReply() {
+      heldReply = { ...Promise.withResolvers(), arrivals: 0 };
+      return heldReply;
+    },
+  };
 }
 
 test("scoped preflight reads only the bound coordinator's owner reservation and STOP in local R2", {
   skip: scopedSkip, timeout: 30_000,
 }, async t => {
-  const { endpoint, control, output, observations } = await scopedFixture(t);
+  const { endpoint, control, output, observations, traffic } = await scopedFixture(t);
   const headers = { "x-axon-count-root": root, "x-axon-count-execution": execution, "x-axon-count-owner": ownerSha };
   const call = (body, extra = {}) => fetch(endpoint, {
     method: "POST", headers: { ...headers, ...extra }, body, signal: AbortSignal.timeout(3_000),
@@ -720,6 +769,7 @@ test("scoped preflight reads only the bound coordinator's owner reservation and 
     { "x-axon-count-owner": "c".repeat(64) },
   ]) assert.equal((await call(stopRead, extra)).status, 503);
   assert.equal((await call('{"op":"create","args":{}}')).status, 400);
+  assert.deepEqual(traffic, { loopbackRequests: 5, storeRpcs: ["binding", "binding", "binding", "binding", "head"] });
   assert.deepEqual(observations, []);
   const absent = await call(stopRead);
   assert.equal(absent.status, 200);
@@ -740,7 +790,7 @@ test("native authorized COUNT joins the scoped Store and refuses before capture,
 }, async t => {
   const bin = process.env.AXON_ORDERS_REVENUE_TEST_BIN;
   assert.ok(bin, "AXON_ORDERS_REVENUE_TEST_BIN must name the exact receiver build");
-  const { endpoint, control, output, observations, runtime, failStopRead } = await scopedFixture(t);
+  const { endpoint, control, output, observations, runtime, traffic, failStopRead, holdStopReply } = await scopedFixture(t);
   const dir = await mkdtemp(join(tmpdir(), "axon-scoped-preflight-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   // Use the same two v0 objects and byte formula as the retained #231 joined harness.
@@ -784,26 +834,48 @@ test("native authorized COUNT joins the scoped Store and refuses before capture,
     assert.match(line, /^127\.0\.0\.1:[1-9][0-9]{0,4}$/);
     return line;
   }, 10_000);
-  const query = async (max_scan_bytes, token = bearer) => {
+  const query = async (max_scan_bytes, { token = bearer, wallMs = 8_000 } = {}) => {
     const reply = await fetch(`http://${address}/private/v1/authorized-count`, {
       method: "POST", headers: { authorization: `Bearer ${token}` },
-      body: JSON.stringify({ binding, deadline_at_ms: Date.now() + 8_000, max_scan_bytes,
+      body: JSON.stringify({ binding, deadline_at_ms: Date.now() + wallMs, max_scan_bytes,
         sql: "SELECT COUNT(*) AS row_count FROM axon_table" }),
       signal: AbortSignal.timeout(9_000),
     });
     return [reply.status, (await reply.json()).error];
   };
-  assert.deepEqual(await query(cap, owner("d")), [403, "access_denied"]);
-  assert.deepEqual(await query(cap - 1), [413, "read_limit_exceeded"]);
+  const check = async (scanCap, expected, options) => {
+    const requests = traffic.loopbackRequests;
+    const rpcs = traffic.storeRpcs.length;
+    assert.deepEqual(await query(scanCap, options), expected);
+    return { loopbackRequests: traffic.loopbackRequests - requests, storeRpcs: traffic.storeRpcs.slice(rpcs) };
+  };
+  const zeroTraffic = { loopbackRequests: 0, storeRpcs: [] };
+  const stopTraffic = { loopbackRequests: 2, storeRpcs: ["binding", "binding", "head", "get"] };
+  assert.deepEqual(await check(cap, [403, "access_denied"], { token: owner("d") }), zeroTraffic);
+  const belowCap = await check(cap - 1, [413, "read_limit_exceeded"]);
+  assert.deepEqual(belowCap, zeroTraffic);
   assert.deepEqual(observations, []);
-  assert.deepEqual(await query(cap), [503, "durable_authority_required"]);
-  assert.deepEqual(await query(cap), [503, "durable_authority_required"]);
+  const atCap = await check(cap, [503, "durable_authority_required"]);
+  assert.deepEqual(atCap, stopTraffic);
+  assert.deepEqual(await check(cap, [503, "durable_authority_required"]), stopTraffic);
   assert.deepEqual((await control.list()).objects, []);
   await control.put(stopKey, JSON.stringify({ version: 1, stopped_by: ownerName, reason: "local qualification", at_ms: Date.now() }));
-  assert.deepEqual(await query(cap), [503, "stopped"]);
+  assert.deepEqual(await check(cap, [503, "stopped"]), stopTraffic);
   failStopRead();
-  assert.deepEqual(await query(cap), [502, "outcome_unknown"]);
-  assert.deepEqual(observations, Array.from({ length: 4 }, () => [["head", reservationKey], ["get", stopKey]]).flat());
+  assert.deepEqual(await check(cap, [502, "outcome_unknown"]), stopTraffic);
+  failStopRead(false);
+
+  // Hold the completed read's reply across the request deadline, below the client's two-second transport timeout.
+  const held = holdStopReply();
+  const deadlineResult = [504, "deadline_exceeded"];
+  const deadlineMs = 1_000;
+  try {
+    assert.deepEqual(await check(cap, deadlineResult, { wallMs: deadlineMs }), stopTraffic);
+    assert.equal(held.arrivals, 1, "the STOP reply must be held when the receiver answers 504");
+  } finally {
+    held.resolve();
+  }
+  assert.deepEqual(observations, Array.from({ length: 5 }, () => [["head", reservationKey], ["get", stopKey]]).flat());
   assert.equal(dispatch.total(), 0);
   assert.deepEqual((await control.list()).objects.map(o => o.key), [stopKey]);
   assert.deepEqual((await output.list()).objects, []);
@@ -811,6 +883,10 @@ test("native authorized COUNT joins the scoped Store and refuses before capture,
   const stopped = await child.stop();
   assert.ok(stopped.confirmed && stopped.exited);
   t.diagnostic(JSON.stringify({ runtime, profileSha256: sha256(bytes), manifestSha256: manifestSha,
-    fixture: manifest, cap, refusedCap: cap - 1, controlReads: observations, outputObjects: 0, dispatches: dispatch.total(),
+    fixture: manifest, cap, refusedCap: cap - 1,
+    belowCap: { loopbackRequests: belowCap.loopbackRequests, storeRpcs: belowCap.storeRpcs.length },
+    atCap: { loopbackRequests: atCap.loopbackRequests, storeRpcs: atCap.storeRpcs.length, rpcMethods: atCap.storeRpcs },
+    deadline: { budgetMs: deadlineMs, status: deadlineResult[0], error: deadlineResult[1], heldStopReplies: held.arrivals },
+    controlReads: observations, outputObjects: 0, dispatches: dispatch.total(),
     result: "stopped_before_capture_claims_or_dispatch", receiverExitConfirmed: stopped.confirmed }));
 });
