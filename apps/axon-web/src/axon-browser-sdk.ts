@@ -1494,6 +1494,28 @@ export function openDeltaTableCommand(
   name: string,
   snapshot: BrowserHttpSnapshotDescriptor | BrowserDeltaTableDescriptor,
 ): BrowserWorkerCommand {
+  if ('snapshot_selection' in snapshot && snapshot.browser_source) {
+    const source = snapshot.browser_source;
+    if (snapshot.public_storage) throw new AxonSdkError('conflicting browser Delta sources');
+    let uri: URL;
+    try {
+      uri = new URL(snapshot.table_uri);
+    } catch {
+      throw new AxonSdkError('invalid browser-owned Delta table URI');
+    }
+    // An earlier worker treats any snapshot selection at an HTTPS directory as a
+    // staged checkpoint open. Keep browser-owned commands outside that authority.
+    if (source.kind === 'local_files') {
+      if (uri.protocol !== 'browser-local:' || uri.hostname !== 'delta-table') {
+        throw new AxonSdkError('invalid browser-local Delta table URI');
+      }
+    } else {
+      const scheme = { gcs: 'gs:', s3: 's3:', r2: 'r2:' }[source.provider];
+      if (!scheme || uri.protocol !== scheme || snapshot.table_uri !== source.tableUri) {
+        throw new AxonSdkError('browser-owned public Delta table requires its storage URI');
+      }
+    }
+  }
   return {
     open_delta_table: {
       request_id: requestId,
