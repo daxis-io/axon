@@ -267,20 +267,21 @@ struct Ctx<'a> {
 impl Ctx<'_> {
     /// Everything held outside the decoder: retained file bytes plus aggregation state.
     fn held(&self) -> u64 {
-        self.retained.saturating_add(self.state)
+        self.checked_held().unwrap_or(u64::MAX)
+    }
+
+    fn checked_held(&self) -> Option<u64> {
+        self.retained.checked_add(self.state)
     }
 
     fn note_buffered(&mut self, bytes: u64) {
         self.metrics.peak_buffered_bytes = self.metrics.peak_buffered_bytes.max(bytes);
     }
 
-    /// Fetches `ranges` of `location` with coalesced, bounded-concurrency range reads and returns
-    /// one buffer per requested range. `held` is what is already buffered.
-    ///
-    /// A requested range that is only part of a fetched buffer is copied out, so no slice keeps a
-    /// coalesced allocation (gaps, neighbours) alive after this returns. The transient footprint
-    /// is therefore `held` + every fetched byte + every copied byte; the fetch is refused before
-    /// any read if that would exceed `max_buffered_bytes`, and it is recorded as the peak.
+    /// Fetches one buffer per requested range with bounded GET concurrency. Coalesced reads
+    /// charge their gaps and every subrange copied out while the merged buffers are still held.
+    /// If that footprint exceeds the cap, try exact reads and charge all of their buffers.
+    /// Both plans also charge bytes already buffered, and the chosen peak is recorded before I/O.
     async fn fetch(
         &mut self,
         location: &str,
@@ -288,30 +289,55 @@ impl Ctx<'_> {
         held: u64,
     ) -> Result<Vec<Bytes>> {
         self.deadline.check(self.clock)?;
-        let merged = coalesce(ranges, COALESCE_MAX_GAP, COALESCE_MAX_LEN);
-        let incoming: u64 = merged.iter().map(|r| r.end - r.start).sum();
-        let copied: u64 = ranges
-            .iter()
-            .filter(|r| r.start < r.end && !merged.contains(r))
-            .map(|r| r.end - r.start)
-            .sum();
-        let held = held.saturating_add(self.held());
-        let transient = held.saturating_add(incoming).saturating_add(copied);
         let max = self.limits.max_buffered_bytes;
-        if transient > max {
-            return Err(LeafError::limit(format!(
-                "reading {incoming} bytes (+{copied} copied out, holding {held}) would exceed \
-                 max_buffered_bytes {max}"
-            )));
-        }
+        let held = self
+            .checked_held()
+            .and_then(|bytes| bytes.checked_add(held));
+        let footprint = |incoming, copied| {
+            held?
+                .checked_add(incoming)?
+                .checked_add(copied)
+                .filter(|&bytes| bytes <= max)
+        };
+
+        let mut reads = coalesce(ranges, COALESCE_MAX_GAP, COALESCE_MAX_LEN);
+        // Coalesced ranges are disjoint, so their total length fits in u64.
+        let mut incoming: u64 = reads.iter().map(|r| r.end - r.start).sum();
+        let coalesced = ranges
+            .iter()
+            .filter(|r| !r.is_empty() && !reads.contains(r))
+            .map(|r| r.end - r.start)
+            .try_fold(0u64, u64::checked_add)
+            .and_then(|copied| footprint(incoming, copied));
+        let transient = if let Some(transient) = coalesced {
+            transient
+        } else {
+            reads.clear();
+            reads.extend(ranges.iter().filter(|r| !r.is_empty()).cloned());
+            incoming = reads
+                .iter()
+                .map(|r| r.end - r.start)
+                .try_fold(0u64, u64::checked_add)
+                .ok_or_else(|| {
+                    LeafError::limit(format!(
+                        "exact range lengths overflow max_buffered_bytes {max}"
+                    ))
+                })?;
+            footprint(incoming, 0).ok_or_else(|| {
+                LeafError::limit(format!(
+                    "reading {incoming} exact range bytes with held buffers would exceed \
+                     max_buffered_bytes {max}"
+                ))
+            })?
+        };
         self.note_buffered(transient);
         let io = self.io;
         let fetched: Vec<Bytes> =
-            futures::stream::iter(merged.iter().cloned().map(|r| io.get_range(location, r)))
+            futures::stream::iter(reads.iter().cloned().map(|r| io.get_range(location, r)))
                 .buffered(FETCH_CONCURRENCY)
                 .try_collect()
                 .await?;
-        for (r, b) in merged.iter().zip(&fetched) {
+        for (r, b) in reads.iter().zip(&fetched) {
             if b.len() as u64 != r.end - r.start {
                 return Err(LeafError::io(format!(
                     "range read of {location} {r:?} returned {} bytes",
@@ -320,17 +346,24 @@ impl Ctx<'_> {
             }
         }
         self.metrics.bytes_fetched = self.metrics.bytes_fetched.saturating_add(incoming);
+        let mut exact = fetched.iter();
         ranges
             .iter()
             .map(|r| {
-                if r.start >= r.end {
+                if r.is_empty() {
                     return Ok(Bytes::new());
                 }
-                let i = merged
+                if coalesced.is_none() {
+                    return exact
+                        .next()
+                        .cloned()
+                        .ok_or_else(|| LeafError::internal("exact range missing"));
+                }
+                let i = reads
                     .iter()
                     .position(|m| m.start <= r.start && r.end <= m.end)
                     .ok_or_else(|| LeafError::internal("coalesced range missing"))?;
-                let m = &merged[i];
+                let m = &reads[i];
                 if m == r {
                     return Ok(fetched[i].clone());
                 }

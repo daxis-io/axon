@@ -85,16 +85,39 @@ status=$(curl -s -o "$tmp/error.json" -w '%{http_code}' -H 'x-leaf-shared-secret
 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["error"] == "invalid_task_identity"' "$tmp/error.json"
 # A task on another scheme for the same bucket: valid for the contract, refused by the prefix.
 python3 - "$tmp" <<'PYTASK'
-import pathlib, sys
+import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
 (p / 'cross-scheme.json').write_text((p / 'table-with-dv-small.json').read_text().replace('s3://tables/', 'r2://tables/'))
+# Admit the eight-byte trailer, then refuse the larger footer before its GET.
+task = json.loads((p / 'table-without-dv-small.json').read_text())
+task['task_id'] = 'footer-cap'
+task['aggregate'] = None
+task['limits']['max_buffered_bytes'] = 8
+(p / 'footer-cap.json').write_text(json.dumps(task))
 PYTASK
+curl -fsS -H 'x-leaf-shared-secret: smoke-secret' "$url/v1/metrics" >"$tmp/before-cap.json"
+status=$(curl -sS -o "$tmp/footer-cap.result" -w '%{http_code}' -H 'x-leaf-shared-secret: smoke-secret' -H 'content-type: application/json' --data-binary "@$tmp/footer-cap.json" "$url/scan")
+if [[ $status != 200 ]]; then
+    printf 'footer-cap: expected HTTP 200, got %s\n' "$status" >&2
+    cat "$tmp/footer-cap.result" >&2
+    exit 1
+fi
+curl -fsS -H 'x-leaf-shared-secret: smoke-secret' "$url/v1/metrics" >"$tmp/after-cap.json"
 for name in table-with-dv-small table-without-dv-small split split-0 split-1 split-2 v2 v2-grouped cross-scheme; do
     curl -fsS -H 'x-leaf-shared-secret: smoke-secret' -H 'content-type: application/json' --data-binary "@$tmp/$name.json" "$url/scan" >"$tmp/$name.result"
 done
 python3 - "$tmp" <<'PY'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
+refused = json.loads((p / 'footer-cap.result').read_text())
+before = json.loads((p / 'before-cap.json').read_text())
+after = json.loads((p / 'after-cap.json').read_text())
+assert (refused['contract_version'], refused['query_id'], refused['task_id'], refused['attempt']) == (1, 'smoke', 'footer-cap', 0)
+assert refused['outcome']['Err']['kind'] == 'LimitExceeded', refused
+assert after['admitted'] - before['admitted'] == 1
+assert after['table_get'] - before['table_get'] == 1
+assert after['table_bytes_read'] - before['table_bytes_read'] == refused['metrics']['bytes_fetched'] == 8
+print('footer-cap: HTTP 200 LimitExceeded; 1 TABLES GET attempt and 8 completed body bytes')
 def result(name):
     r = json.loads((p / f'{name}.result').read_text())
     states, = r['outcome']['Ok']['PartialAggregates']['groups']

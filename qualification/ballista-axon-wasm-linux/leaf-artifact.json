@@ -1,0 +1,10 @@
+{
+  "build_source": "1f49645f0b7f7d6f264b44a698271128a05b5ac1",
+  "workflow_run_id": 48935764421,
+  "artifact_id": 16602725559,
+  "front_door_sha256": "36e45a115db57f19c73b6a7498c5aeeb335a4eba94014a475bcb708c40319f48",
+  "provider_modules": [
+    {"name":"index.js", "content_type":"application/javascript+module", "sha256":"1c43fac5966754611331e37102b9b0ed5a0bcf137d260b092a0bc94c1b8030cf"},
+    {"name":"index_bg.wasm", "content_type":"application/wasm", "sha256":"a923a1c9ddda9a78cc680ece66b2a807754f8d6494ed7c5ab6fff2e6aa0d8761"}
+  ]
+}

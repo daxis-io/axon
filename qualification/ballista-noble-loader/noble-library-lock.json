@@ -1,0 +1,451 @@
+{
+  "status": "static ELF closure verified for exact Noble amd64 rootfs",
+  "manifest": "sha256:b7521181b30c566b297c6b60a0a59124213353c05552c67c76285ffef2866486",
+  "interpreter": "/lib64/ld-linux-x86-64.so.2",
+  "executable_dt_needed": [
+    "libgcc_s.so.1",
+    "libm.so.6",
+    "libc.so.6",
+    "ld-linux-x86-64.so.2"
+  ],
+  "packages": {
+    "base-files": {
+      "Package": "base-files",
+      "Architecture": "amd64",
+      "Version": "13ubuntu10.5",
+      "Status": "install ok installed",
+      "Depends": "libc6 (>= 2.34), libcrypt1 (>= 1:4.4.10-10ubuntu3)"
+    },
+    "gcc-14-base": {
+      "Package": "gcc-14-base",
+      "Architecture": "amd64",
+      "Version": "14.2.0-4ubuntu2~24.04.1",
+      "Status": "install ok installed"
+    },
+    "libc6": {
+      "Package": "libc6",
+      "Architecture": "amd64",
+      "Version": "2.39-0ubuntu8.12",
+      "Status": "install ok installed",
+      "Depends": "libgcc-s1"
+    },
+    "libgcc-s1": {
+      "Package": "libgcc-s1",
+      "Architecture": "amd64",
+      "Version": "14.2.0-4ubuntu2~24.04.1",
+      "Status": "install ok installed",
+      "Depends": "gcc-14-base (= 14.2.0-4ubuntu2~24.04.1), libc6 (>= 2.35)"
+    }
+  },
+  "resolved_libraries": {
+    "ld-linux-x86-64.so.2": {
+      "loader_path": "/lib64/ld-linux-x86-64.so.2",
+      "canonical_path": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+      "symlink_chain": [
+        {
+          "link": "/lib64",
+          "target": "usr/lib64"
+        },
+        {
+          "link": "/usr/lib64/ld-linux-x86-64.so.2",
+          "target": "../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+        }
+      ],
+      "size": 236616,
+      "digest": "sha256:5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f",
+      "packages": [
+        "libc6"
+      ],
+      "dt_needed": []
+    },
+    "libgcc_s.so.1": {
+      "loader_path": "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+      "canonical_path": "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+      "symlink_chain": [
+        {
+          "link": "/lib",
+          "target": "usr/lib"
+        }
+      ],
+      "size": 183024,
+      "digest": "sha256:d93224d2b0dab4247598be683adca02f5cf00586f99c187579cd7e92058fb7cb",
+      "packages": [
+        "libgcc-s1"
+      ],
+      "dt_needed": [
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    "libm.so.6": {
+      "loader_path": "/lib/x86_64-linux-gnu/libm.so.6",
+      "canonical_path": "/usr/lib/x86_64-linux-gnu/libm.so.6",
+      "symlink_chain": [
+        {
+          "link": "/lib",
+          "target": "usr/lib"
+        }
+      ],
+      "size": 952616,
+      "digest": "sha256:5dcc4d25466e29ca390ed6fabb371c69b65dff6fa4e91c34561057a020d6994a",
+      "packages": [
+        "libc6"
+      ],
+      "dt_needed": [
+        "libc.so.6",
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    "libc.so.6": {
+      "loader_path": "/lib/x86_64-linux-gnu/libc.so.6",
+      "canonical_path": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+      "symlink_chain": [
+        {
+          "link": "/lib",
+          "target": "usr/lib"
+        }
+      ],
+      "size": 2129424,
+      "digest": "sha256:755a371e86cc9f564ab54f66140747700fb0a103f698f659f2060f707897e09a",
+      "packages": [
+        "libc6"
+      ],
+      "dt_needed": [
+        "ld-linux-x86-64.so.2"
+      ]
+    }
+  },
+  "loader_config_inventory": {
+    "/etc/ld.so.conf": {
+      "path": "/etc/ld.so.conf",
+      "digest": "sha256:d4b198c463418b493208485def26a6f4c57279467b9dfa491b70433cedb602e8",
+      "size": 34,
+      "content": "include /etc/ld.so.conf.d/*.conf\n\n"
+    },
+    "/etc/ld.so.conf.d/x86_64-linux-gnu.conf": {
+      "path": "/etc/ld.so.conf.d/x86_64-linux-gnu.conf",
+      "digest": "sha256:f03e4740e6922b4f4a1181cd696b52f62f9f10d003740a8940f7121795c59c98",
+      "size": 100,
+      "content": "# Multiarch support\n/usr/local/lib/x86_64-linux-gnu\n/lib/x86_64-linux-gnu\n/usr/lib/x86_64-linux-gnu\n"
+    },
+    "/etc/ld.so.conf.d/libc.conf": {
+      "path": "/etc/ld.so.conf.d/libc.conf",
+      "digest": "sha256:90d4c7e43e7661cd116010eb9f50ad5817e43162df344bd1ad10898851b15d41",
+      "size": 44,
+      "content": "# libc default configuration\n/usr/local/lib\n"
+    },
+    "/etc/ld.so.cache": {
+      "path": "/etc/ld.so.cache",
+      "digest": "sha256:5d19097e5fa1a477bac204145ff93ebf6d6afba46cc90ea6172533e7f6552931",
+      "size": 5068
+    }
+  },
+  "relevant_loader_cache_entries": {
+    "ld-linux-x86-64.so.2": [
+      {
+        "path": "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+        "flags": "0x303",
+        "hwcap": 0
+      }
+    ],
+    "libgcc_s.so.1": [
+      {
+        "path": "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+        "flags": "0x303",
+        "hwcap": 0
+      }
+    ],
+    "libm.so.6": [
+      {
+        "path": "/lib/x86_64-linux-gnu/libm.so.6",
+        "flags": "0x303",
+        "hwcap": 0
+      }
+    ],
+    "libc.so.6": [
+      {
+        "path": "/lib/x86_64-linux-gnu/libc.so.6",
+        "flags": "0x303",
+        "hwcap": 0
+      }
+    ]
+  },
+  "unresolved_optional_weak_imports": [
+    {
+      "source": "retained ELF",
+      "symbol": "__gmon_start__",
+      "version": null
+    },
+    {
+      "source": "retained ELF",
+      "symbol": "_ITM_deregisterTMCloneTable",
+      "version": null
+    },
+    {
+      "source": "retained ELF",
+      "symbol": "_ITM_registerTMCloneTable",
+      "version": null
+    },
+    {
+      "source": "retained ELF",
+      "symbol": "OPENSSL_memory_alloc",
+      "version": null
+    },
+    {
+      "source": "retained ELF",
+      "symbol": "OPENSSL_memory_free",
+      "version": null
+    },
+    {
+      "source": "retained ELF",
+      "symbol": "OPENSSL_memory_get_size",
+      "version": null
+    },
+    {
+      "source": "retained ELF",
+      "symbol": "OPENSSL_memory_realloc",
+      "version": null
+    },
+    {
+      "source": "retained ELF",
+      "symbol": "sdallocx",
+      "version": null
+    },
+    {
+      "source": "retained ELF",
+      "symbol": "ZSTD_trace_compress_begin",
+      "version": null
+    },
+    {
+      "source": "retained ELF",
+      "symbol": "ZSTD_trace_compress_end",
+      "version": null
+    },
+    {
+      "source": "retained ELF",
+      "symbol": "ZSTD_trace_decompress_end",
+      "version": null
+    },
+    {
+      "source": "retained ELF",
+      "symbol": "ZSTD_trace_decompress_begin",
+      "version": null
+    },
+    {
+      "source": "libgcc_s.so.1",
+      "symbol": "_ITM_deregisterTMCloneTable",
+      "version": null
+    },
+    {
+      "source": "libgcc_s.so.1",
+      "symbol": "__gmon_start__",
+      "version": null
+    },
+    {
+      "source": "libgcc_s.so.1",
+      "symbol": "_ITM_registerTMCloneTable",
+      "version": null
+    },
+    {
+      "source": "libm.so.6",
+      "symbol": "_ITM_deregisterTMCloneTable",
+      "version": null
+    },
+    {
+      "source": "libm.so.6",
+      "symbol": "__gmon_start__",
+      "version": null
+    },
+    {
+      "source": "libm.so.6",
+      "symbol": "_ITM_registerTMCloneTable",
+      "version": null
+    }
+  ],
+  "dynamic_imports_matched": 252,
+  "glibc_2_38_imports_matched": [
+    {
+      "symbol": "__isoc23_sscanf",
+      "version": "GLIBC_2.38",
+      "library": [
+        "libc.so.6"
+      ]
+    },
+    {
+      "symbol": "__isoc23_strtol",
+      "version": "GLIBC_2.38",
+      "library": [
+        "libc.so.6"
+      ]
+    }
+  ],
+  "glibc_private_pairs": [
+    {
+      "source": "libm.so.6",
+      "symbol": "__strtold_nan",
+      "library": [
+        "libc.so.6"
+      ]
+    },
+    {
+      "source": "libm.so.6",
+      "symbol": "errno",
+      "library": [
+        "libc.so.6"
+      ]
+    },
+    {
+      "source": "libm.so.6",
+      "symbol": "__strtod_nan",
+      "library": [
+        "libc.so.6"
+      ]
+    },
+    {
+      "source": "libm.so.6",
+      "symbol": "__strtof128_nan",
+      "library": [
+        "libc.so.6"
+      ]
+    },
+    {
+      "source": "libm.so.6",
+      "symbol": "_rtld_global_ro",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libm.so.6",
+      "symbol": "__strtof_nan",
+      "library": [
+        "libc.so.6"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_dl_argv",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_dl_find_dso_for_object",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "__libc_enable_secure",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_dl_deallocate_tls",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_rtld_global_ro",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_dl_signal_error",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_dl_signal_exception",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_dl_audit_symbind_alt",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "__tunable_is_initialized",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_dl_rtld_di_serinfo",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_dl_allocate_tls",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "__tunable_get_val",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_dl_catch_exception",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_dl_allocate_tls_init",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_rtld_global",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "__nptl_change_stack_perm",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    },
+    {
+      "source": "libc.so.6",
+      "symbol": "_dl_audit_preinit",
+      "library": [
+        "ld-linux-x86-64.so.2"
+      ]
+    }
+  ],
+  "limitations": [
+    "no ELF, loader or rootfs executed",
+    "metadata check of dynamic dependencies, not proof of late NSS/dlopen behavior",
+    "bridge and supervisor not present or covered",
+    "no final derived image/capability/packaging proof"
+  ]
+}

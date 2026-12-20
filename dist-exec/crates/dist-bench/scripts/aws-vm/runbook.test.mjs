@@ -4,7 +4,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -18,8 +18,47 @@ const REVISION = "b".repeat(40);
 const BINARY_SHA = "e".repeat(64);
 const BOOT_ID = "00000000-0000-0000-0000-000000000001";
 const ATTEMPTS_HASH = "c".repeat(64);
+const ATTEMPTS_PATH = "/var/tmp/axon-native-baseline.A1b2C3d4/attempts.json";
+const RETAIN_BUCKET = "axon-private-staging";
+const RETAIN_CMD = "00000000-0000-0000-0000-000000000002";
 const BUCKET = "axon-dist-bench-fixtures";
 const PINS = { fact: 1, dim: 0 };
+// A fixed, valid test nonce (32 lowercase hex) that carries the test account id as a 12-digit run.
+// Production draws it from secrets.token_hex; the sandbox shim below pins only that one call.
+const FIXED_NONCE = `ab${ACCOUNT}cdef0123456789abcd`;
+const REAL_PYTHON = spawnSync("/bin/sh", ["-c", "command -v python3"], { encoding: "utf8" }).stdout.trim();
+// Runs the real guest loader (r2-bootstrap.py) on the argv captured from the SSM handoff. Only the
+// filesystem roots are redirected (RUN, BOOT_ID, MOUNTS); the polled path is mapped back to /run.
+const HANDOFF_HARNESS = `import importlib.util, json, os, sys
+from pathlib import Path
+from unittest.mock import patch
+
+loader, root, boot_file, mounts, instance, boot, nonce, until = sys.argv[1:9]
+spec = importlib.util.spec_from_file_location("guest_loader", loader)
+guest = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guest)
+if guest.RUN != Path("/run"):
+    sys.exit("the real loader's RUN is not /run")
+polled = []
+real_open = os.open
+
+def recording_open(path, *args, **kwargs):
+    polled.append(str(path).replace(root, "/run", 1))
+    return real_open(path, *args, **kwargs)
+
+def stop_after_first_poll(_seconds):
+    raise TimeoutError("harness stops the loader after its first poll")
+
+with patch.object(guest, "RUN", Path(root)), patch.object(guest, "BOOT_ID", Path(boot_file)), \\
+        patch.object(guest, "MOUNTS", Path(mounts)), patch.object(os, "geteuid", return_value=0), \\
+        patch.object(os, "open", side_effect=recording_open), \\
+        patch.object(guest.time, "sleep", side_effect=stop_after_first_poll):
+    try:
+        guest.wait_for_credentials(instance, boot, nonce, int(until))
+    except TimeoutError:
+        pass
+print(json.dumps({"polled": polled}))
+`;
 
 function summary(status, levels = [1, 8], tier = "tiny/") {
   const widths = { W1: 3, W2: 10, W3: 3, W4: 4, J: 6, B: 4, S: 4, O: 3, K: 3, R: 4 };
@@ -35,7 +74,7 @@ function summary(status, levels = [1, 8], tier = "tiny/") {
   return {
     schema: "axon-native-baseline-summary-v1", source: { revision: REVISION, tracked_tree: "clean", binary_sha256: BINARY_SHA },
     fixture_sha256: FIXTURE_SHA, fixture_prefix: tier, status, attempt_count: workloads.reduce((n, w) => n + w.attempted, 0),
-    attempts_sha256: ATTEMPTS_HASH, attempts_path: "/var/tmp/axon-native-baseline.A1b2C3d4/attempts.json",
+    attempts_sha256: ATTEMPTS_HASH, attempts_path: ATTEMPTS_PATH,
     concurrency: levels, warm_reps: 1, deadline_ms: 600000,
     pins: Object.entries(PINS).map(([name, version]) => [name, `s3://${BUCKET}/${tier}${name}/`, version]),
     workloads,
@@ -102,9 +141,16 @@ case "$args" in
   *send-command*)
     if [[ "$args" == *shutdown* ]]; then
       echo cmd-timer
+    elif [[ "$args" == *AXON_RETAIN_ATTEMPTS_PY* ]]; then
+      [[ -z "\${STUB_LOST_UPLOAD:-}" ]] || exit 255
+      echo "${RETAIN_CMD}"
     else
       echo cmd-bench
       touch "$STUB_LOG.bench"
+      attempt_dir='(/var/tmp/axon-native-baseline[.][a-zA-Z0-9]{8})'
+      if [[ "$args" == *"mkdir -m 700 --"* && "$args" =~ $attempt_dir ]]; then
+        printf '%s\\n' "\${BASH_REMATCH[1]}/attempts.json" > "$STUB_LOG.attempts"
+      fi
       pattern='python3 -I - (i-[0-9a-f]+) ([0-9a-f-]+) ([0-9a-f]+)'
       if [[ "$args" =~ $pattern ]]; then
         case "\${STUB_BOOTSTRAP:-ready}" in
@@ -128,10 +174,21 @@ case "$args" in
           printf 'BOOT_ID=${BOOT_ID}\\n'
         fi
       else echo Success; fi
+    elif [[ "$args" == *"${RETAIN_CMD}"* ]]; then
+      if [[ "$args" == *StandardOutputContent* ]]; then
+        printf '%s\\n' "\${STUB_UPLOAD_OUTPUT-AXON_ATTEMPTS_RETAINED ${ATTEMPTS_HASH}}"
+        exit "\${STUB_UPLOAD_OUTPUT_RC:-0}"
+      else echo "\${STUB_UPLOAD_STATUS:-Success}"; fi
     else
       if [[ "$args" == *StandardOutputContent* ]]; then
         [[ ! -f "$STUB_LOG.bootstrap" ]] || cat "$STUB_LOG.bootstrap"
-        printf '%s\\n' "$STUB_RESULT"
+        result="$STUB_RESULT"
+        if [[ -f "$STUB_LOG.attempts" ]]; then
+          path=$(cat "$STUB_LOG.attempts")
+          fixture_path="${ATTEMPTS_PATH}"
+          result=\${result//"$fixture_path"/"$path"}
+        fi
+        printf '%s\\n' "$result"
       else echo "\${STUB_BENCH:-Success}"; fi
     fi ;;
   *create-schedule*) [[ -z "\${STUB_SCHEDULE_UNCONFIRMED:-}" ]] || exit 1 ;;
@@ -147,13 +204,28 @@ after(() => {
   for (const dir of sandboxes) rmSync(dir, { recursive: true, force: true });
 });
 
-function sandbox(config = {}) {
+function sandbox(config = {}, { nonce } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "axon-runbook-"));
   sandboxes.push(dir);
   const bin = join(dir, "bin");
   spawnSync("mkdir", ["-p", bin]);
   writeFileSync(join(bin, "aws"), STUB);
   chmodSync(join(bin, "aws"), 0o755);
+  if (nonce) {
+    // Test-only: intercepts only an invocation of exactly two argv entries, `-c` and the production
+    // statement. That statement still runs: the real secrets.token_hex(16) executes, with token_bytes
+    // (the only entropy source) pinned to the fixed nonce's bytes. Any other shape, such as a split -c
+    // program or an extra argument, is not intercepted and draws real entropy, so it cannot hide.
+    writeFileSync(join(bin, "python3"), `#!/usr/bin/env bash
+if [[ $# -eq 2 && "$1" == "-c" && "$2" == "import secrets; print(secrets.token_hex(16))" ]]; then
+  exec ${REAL_PYTHON} -c 'import secrets, sys
+secrets.token_bytes = lambda n: bytes.fromhex(sys.argv[1])[:n]
+exec(sys.argv[2])' ${nonce} "$2"
+fi
+exec ${REAL_PYTHON} "$@"
+`);
+    chmodSync(join(bin, "python3"), 0o755);
+  }
   // Only the runbook's observation advances. The EC2 event is captured once at start.
   writeFileSync(join(bin, "date"), `#!/usr/bin/env bash
 if [[ -n "\${STUB_RECENT_STALE:-}" && "$*" == "-u +%s" ]]; then
@@ -198,6 +270,46 @@ function run(box, args, extra) {
 
 const index = (calls, needle) => calls.findIndex((c) => c.includes(needle));
 
+// Parses the logged `ssm send-command` that hands the credentials to the guest. The JSON parameters
+// are the logged argument between --parameters and the trailing --query. The guest command must be
+// the whole bootstrap invocation through its heredoc marker, and its argv is split the way a POSIX
+// shell splits it (shlex), so the arity is exact: python3, -I, -, instance, boot, nonce, deadline, command.
+function handoff(calls) {
+  const line = calls.find((c) => c.includes("send-command") && c.includes("python3 -I -"));
+  assert.ok(line, "the handoff SSM command was sent");
+  const start = line.indexOf("--parameters ") + "--parameters ".length;
+  const parameters = JSON.parse(line.slice(start, line.lastIndexOf(" --query Command.CommandId")));
+  assert.equal(parameters.commands.length, 1, "the handoff is a single guest command");
+  const [command] = parameters.commands;
+  const marker = "<<'AXON_R2_BOOTSTRAP_PY'\n";
+  const at = command.indexOf(marker);
+  assert.ok(at > 0 && command.endsWith("\nAXON_R2_BOOTSTRAP_PY"), "the loader is delivered whole through its heredoc marker");
+  // Single physical line: the Python invocation and its heredoc operator share one line, separated by
+  // exactly one space, and the first newline in the command is the one that ends the marker line.
+  const prefix = command.slice(0, at);
+  assert.ok(prefix.endsWith(" ") && !prefix.slice(0, -1).endsWith(" "), "exactly one space before the heredoc operator");
+  assert.ok(!prefix.includes("\n") && command.indexOf("\n") === at + marker.length - 1, "no newline separates the command from its heredoc");
+  const invocation = prefix.slice(0, -1);
+  const split = spawnSync("python3", ["-I", "-c", "import json, shlex, sys; print(json.dumps(shlex.split(sys.stdin.read())))"], {
+    input: invocation, encoding: "utf8",
+  });
+  assert.equal(split.status, 0, split.stderr);
+  const argv = JSON.parse(split.stdout);
+  assert.equal(argv.length, 8, `the handoff has exactly 8 argv entries, got ${argv.length}`);
+  // Exact raw equality: the command up to and including the heredoc marker must equal the canonical
+  // shell-quoted rendering of the parsed argv (the same shlex.quote join the runbook uses), with the
+  // marker attached directly to it. A command separator, a newline or any other extra text before the
+  // marker cannot match, and no general shell parser is involved.
+  const canonical = spawnSync("python3", ["-I", "-c", "import shlex, sys; print(' '.join(map(shlex.quote, sys.argv[1:])))", ...argv.slice(1)], {
+    encoding: "utf8",
+  });
+  assert.equal(canonical.status, 0, canonical.stderr);
+  const canonicalLine = `python3 ${canonical.stdout.replace(/\n$/, "")}`;
+  assert.equal(command.slice(0, at + marker.length), `${canonicalLine} ${marker}`, "the heredoc is attached to the exact canonical invocation");
+  const source = command.slice(at + marker.length, -"\nAXON_R2_BOOTSTRAP_PY".length);
+  return { argv, source, guest: argv[7] };
+}
+
 test("the hosted guard refuses without each piece, before any AWS call", () => {
   const box = sandbox();
   const full = GUARDED(box);
@@ -218,6 +330,9 @@ test("the hosted guard refuses without each piece, before any AWS call", () => {
     [[...without("--bucket-allowlist"), "--bucket-allowlist", "someone-elses-bucket"], {}, "bucket allowlist"],
     [[...without("--spend-cap-usd"), "--spend-cap-usd", "0"], {}, "spend cap"],
     [[...full, "--timer-minutes", "181"], {}, "--timer-minutes"],
+    [[...full, "--retain-attempts-bucket"], {}, "private AWS staging bucket"],
+    [[...full, "--retain-attempts-bucket", BUCKET], {}, "private AWS staging bucket"],
+    [[...full, "--retain-attempts-bucket", RETAIN_BUCKET, "--timer-minutes", "5"], {}, "longer than five minutes"],
     [[...without("--spend-cap-usd"), "--timer-minutes", "180", "--spend-cap-usd", "1"], {}, "covers the timer"],
   ];
   for (const [args, extra, needle] of cases) {
@@ -313,6 +428,9 @@ test("the safeties run in order and the instance is stopped, the alarm deleted, 
   assert.equal(receipt.final_state, "stopped");
   assert.equal(receipt.waiter_succeeded, true);
   assert.deepEqual(receipt.stop_request, {previous: "running", current: "stopping"});
+  assert.equal(receipt.attempts_retention, undefined);
+  assert.equal(index(r.calls, "AXON_RETAIN_ATTEMPTS_PY"), -1);
+  assert.equal(index(r.calls, "BOOT_ID="), -1);
   assert.equal(receipt.benchmark_result.attempt_count, 180);
   assert.equal(receipt.benchmark_result.attempts_sha256, ATTEMPTS_HASH);
   assert.deepEqual(receipt.benchmark_expected, {
@@ -433,6 +551,108 @@ test("a failed benchmark still stops the instance and deletes the alarm", () => 
   assert.equal(receipt.benchmark_result.attempt_count, 19);
   assert.equal(receipt.benchmark_result.attempts_sha256, ATTEMPTS_HASH);
   assert.equal(receipt.benchmark_result.workloads[1].complete, false);
+});
+
+test("retention binds the validated native summary to a create-only upload before stop", () => {
+  const keys = [];
+  for (const config of [{}, { r2_bootstrap_seconds: 30 }]) {
+    const box = sandbox(config);
+    const r = run(box, [...GUARDED(box), "--retain-attempts-bucket", RETAIN_BUCKET]);
+    assert.equal(r.code, 0, r.text);
+    const receipt = JSON.parse(readFileSync(box.receipt));
+    const retained = receipt.attempts_retention;
+    assert.equal(receipt.benchmark, "Success");
+    assert.equal(receipt.final_state, "stopped");
+    assert.equal(retained.status, "retained");
+    assert.equal(retained.bucket, RETAIN_BUCKET);
+    assert.equal(retained.sha256, receipt.benchmark_result.attempts_sha256);
+    assert.equal(retained.command_id, RETAIN_CMD);
+    assert.match(retained.key, /^outputs\/native-baseline\/[a-f0-9]{32}\/attempts\.json$/);
+    keys.push(retained.key);
+    const upload = index(r.calls, "AXON_RETAIN_ATTEMPTS_PY");
+    const benchRead = index(r.calls, "--command-id cmd-bench --instance-id " + INSTANCE + " --query StandardOutputContent");
+    const uploadRead = index(r.calls, `--command-id ${RETAIN_CMD} --instance-id ${INSTANCE} --query StandardOutputContent`);
+    assert.ok(benchRead > index(r.calls, "describe-alarms") && upload > benchRead);
+    assert.ok(uploadRead > upload && uploadRead < index(r.calls, "stop-instances"));
+    const path = receipt.benchmark_result.attempts_path;
+    const benchSend = index(r.calls, "/opt/axon/run-baseline.sh");
+    assert.ok(r.calls[benchSend].includes(path.replace("/attempts.json", "")));
+    assert.match(r.calls[upload], new RegExp(`--instance-ids ${INSTANCE} .*${BOOT_ID} ${ACCOUNT} ${RETAIN_BUCKET}`));
+    assert.ok(r.calls[upload].includes(`${retained.key} ${path} ${ATTEMPTS_HASH}`));
+    assert.ok(!r.text.includes(ACCOUNT) && !r.text.includes("AXON_ATTEMPTS_RETAINED"));
+  }
+  assert.notEqual(...keys);
+});
+
+test("failed or ambiguous retention still stops and preserves the benchmark result", () => {
+  for (const stub of [
+    { STUB_UPLOAD_STATUS: "Failed", STUB_UPLOAD_OUTPUT: "private guest text" },
+    { STUB_UPLOAD_OUTPUT: "AXON_ATTEMPTS_RETAINED " + "0".repeat(64) },
+    { STUB_UPLOAD_OUTPUT_RC: "255" },
+    { STUB_LOST_UPLOAD: "1" },
+  ]) {
+    const box = sandbox();
+    const r = run(box, [...GUARDED(box), "--retain-attempts-bucket", RETAIN_BUCKET], stub);
+    assert.equal(r.code, 9, r.text);
+    const receipt = JSON.parse(readFileSync(box.receipt));
+    assert.equal(receipt.attempts_retention.status, "unconfirmed");
+    assert.equal(receipt.attempts_retention.sha256, ATTEMPTS_HASH);
+    assert.match(receipt.attempts_retention.key, /^outputs\/native-baseline\//);
+    assert.equal(receipt.benchmark, "Success");
+    assert.equal(receipt.benchmark_result.status, "completed");
+    assert.equal(receipt.final_state, "stopped");
+    assert.equal(receipt.off_instance_switch.cloudwatch_alarm, "deleted");
+    assert.doesNotMatch(r.text + JSON.stringify(receipt), /private guest text|AXON_ATTEMPTS_RETAINED/);
+  }
+});
+
+test("retention needs a confirmed boot and completed benchmark, and stop failure takes precedence", () => {
+  for (const [stub, code, status] of [
+    [{ STUB_MISSING_BOOT: "1" }, 5, "not-attempted"],
+    [{ STUB_BENCH: "Failed" }, 7, "not-attempted"],
+    [{ STUB_RESULT: "private guest text" }, 7, "not-attempted"],
+    [{ STUB_UPLOAD_STATUS: "Failed", STUB_STOP_STATES: "stopped stopped" }, 6, "unconfirmed"],
+  ]) {
+    const box = sandbox();
+    const r = run(box, [...GUARDED(box), "--retain-attempts-bucket", RETAIN_BUCKET], stub);
+    assert.equal(r.code, code, r.text);
+    const path = code === 6 ? box.receipt.replace(".json", ".FAILURE.json") : box.receipt;
+    const receipt = JSON.parse(readFileSync(path));
+    assert.equal(receipt.attempts_retention.status, status);
+    assert.ok(index(r.calls, "stop-instances") >= 0);
+    assert.equal(index(r.calls, "AXON_RETAIN_ATTEMPTS_PY") >= 0, status === "unconfirmed");
+  }
+});
+
+test("invalid or mismatched attempt metadata is refused before uploader submission", () => {
+  for (const [metadata, code] of [
+    [{ attempts_path: "/var/tmp/axon-native-baseline.OtherRun/attempts.json" }, 9],
+    [{ attempts_path: "/var/tmp/attempts.json" }, 7],
+    [{ attempts_sha256: ATTEMPTS_HASH.toUpperCase() }, 7],
+    [{ attempts_sha256: undefined }, 7],
+  ]) {
+    const box = sandbox();
+    const result = { ...summary("completed"), ...metadata };
+    const r = run(box, [...GUARDED(box), "--retain-attempts-bucket", RETAIN_BUCKET], {
+      STUB_RESULT: "AXON_NATIVE_RECEIPT " + JSON.stringify(result),
+    });
+    assert.equal(r.code, code, r.text);
+    assert.equal(index(r.calls, "AXON_RETAIN_ATTEMPTS_PY"), -1);
+    const receipt = JSON.parse(readFileSync(box.receipt));
+    assert.deepEqual(receipt.attempts_retention, {
+      status: "not-attempted", bucket: RETAIN_BUCKET, key: null, sha256: null, command_id: null,
+    });
+    assert.equal(receipt.final_state, "stopped");
+    assert.equal(receipt.off_instance_switch.cloudwatch_alarm, "deleted");
+    if (code === 9) {
+      assert.match(r.text, /invalid metadata for this run/);
+      assert.equal(receipt.benchmark, "Success");
+      assert.deepEqual(receipt.benchmark_result, result);
+    } else {
+      assert.equal(receipt.benchmark, "invalid-result-receipt");
+      assert.equal(receipt.benchmark_result, null);
+    }
+  }
 });
 
 test("bounded decoder accepts native schedules and rejects invalid result evidence", () => {
@@ -578,7 +798,87 @@ test("the guarded R2 bootstrap starts after both stop safeguards and binds readi
   assert.match(r.calls[sent], /"executionTimeout": \["[1-9][0-9]*"\]/);
   assert.ok(r.calls[sent].includes(`${INSTANCE} ${BOOT_ID} ${boot.nonce} ${boot.wait_until_unix}`));
   assert.doesNotMatch(r.calls[sent], /r2-fixtures-readonly\.env/);
-  assert.ok(r.text.includes(`/run/axon-r2-${boot.nonce}/credentials.json`));
+  assert.equal(r.text.includes(boot.nonce), false, r.text);
+});
+
+test("the R2 handoff is exact: both shutdown safeguards first, the real loader's path, the full status line", () => {
+  const box = sandbox({ r2_bootstrap_seconds: 30 }, { nonce: FIXED_NONCE });
+  const r = run(box, GUARDED(box));
+  assert.equal(r.code, 0, r.text);
+  const receipt = JSON.parse(readFileSync(box.receipt, "utf8"));
+  const boot = receipt.r2_bootstrap;
+  assert.equal(boot.status, "ready");
+  assert.equal(boot.nonce, FIXED_NONCE);
+  assert.equal(boot.boot_id, BOOT_ID);
+
+  // Both shutdown safeguards are in place before the credential handoff is sent: the on-instance
+  // timer (sent first, read back in the mocks) and the CloudWatch stop alarm (created, then confirmed).
+  const sent = index(r.calls, "python3 -I -");
+  assert.ok(sent !== -1, r.text);
+  const timer = index(r.calls, "shutdown -h +90");
+  assert.ok(timer !== -1 && timer < sent, "on-instance timer precedes the handoff");
+  // The timer must be read back successfully (status Success, then MODE/USEC/BOOT_ID output), not merely submitted.
+  const timerStatus = r.calls.findIndex((c) => c.includes("get-command-invocation") && c.includes("cmd-timer") && c.endsWith("--query Status"));
+  const timerRead = r.calls.findIndex((c) => c.includes("get-command-invocation") && c.includes("cmd-timer") && c.endsWith("--query StandardOutputContent"));
+  assert.ok(timer < timerStatus && timerStatus < timerRead && timerRead < sent, "timer read-back completes before the handoff");
+  assert.equal(receipt.on_instance_timer, "shutdown -h +90 (read back)");
+  const alarm = index(r.calls, "put-metric-alarm");
+  const confirmed = index(r.calls, "describe-alarms");
+  assert.ok(alarm !== -1 && alarm < confirmed && confirmed < sent, "CloudWatch stop alarm is confirmed before the handoff");
+
+  // The handoff boundary: the complete guest invocation, exact argv, and the loader source that is the
+  // repository's r2-bootstrap.py (the runbook embeds the file with trailing newlines stripped).
+  const h = handoff(r.calls);
+  assert.deepEqual(h.argv.slice(0, 3), ["python3", "-I", "-"]);
+  assert.deepEqual(h.argv.slice(3, 7), [INSTANCE, BOOT_ID, FIXED_NONCE, String(boot.wait_until_unix)]);
+  assert.ok(h.guest.startsWith("set -e; umask 077; "), "the guest command is the bench payload under set -e");
+  assert.equal(h.source, readFileSync(join(here, "r2-bootstrap.py"), "utf8").replace(/\n+$/, ""));
+
+  // Real loader on the captured argv: the path it polls is the whole guest path, nothing rewritten.
+  const root = join(box.dir, "run");
+  mkdirSync(root);
+  const loader = join(box.dir, "r2-bootstrap.py");
+  const harness = join(box.dir, "loader-handoff.py");
+  const bootFile = join(box.dir, "boot_id");
+  const mounts = join(box.dir, "mountinfo");
+  writeFileSync(loader, h.source);
+  writeFileSync(harness, HANDOFF_HARNESS);
+  writeFileSync(bootFile, BOOT_ID);
+  writeFileSync(mounts, `1 0 0:1 / ${root} rw - tmpfs tmpfs rw\n`);
+  const g = spawnSync("python3", ["-I", harness, loader, root, bootFile, mounts, ...h.argv.slice(3, 7)], { encoding: "utf8" });
+  assert.equal(g.status, 0, g.stderr);
+  assert.deepEqual(JSON.parse(g.stdout).polled, [`/run/axon-r2-${FIXED_NONCE}/credentials.json`]);
+
+  // The human log: one exact status line, deadline from this attempt, no nonce, no guest path,
+  // and account ids still masked (the nonce itself carries the account id).
+  const armed = r.text.split("\n").filter((line) => line.includes("R2 bootstrap"));
+  assert.equal(armed.length, 1, r.text);
+  assert.match(armed[0], new RegExp(
+    `^\\d{2}:\\d{2}:\\d{2}Z R2 bootstrap armed: until_unix=${boot.wait_until_unix} ` +
+    "\\(guest nonce and credential path are recorded in the receipt, not printed\\)$",
+  ));
+  assert.equal(r.text.includes(FIXED_NONCE), false, r.text);
+  assert.equal(r.text.includes("axon-r2"), false, r.text);
+  assert.equal(r.text.includes(ACCOUNT), false, r.text);
+  assert.ok(r.text.includes("<AWS_ACCOUNT_ID>"), r.text);
+});
+
+test("the human log masks account ids without rewriting the guest-facing status", () => {
+  // The same mask_provider the script pipes every printed line through, extracted verbatim.
+  const source = readFileSync(script, "utf8");
+  const fn = source.match(/^mask_provider\(\) \{\n[\s\S]*?\n\}\n/m);
+  assert.ok(fn, "mask_provider is defined in the runbook");
+  // 9876543210987 is 13 digits, so it is not an account id and must pass through unchanged.
+  const longer = "9876543210987";
+  const line = `caller account ${ACCOUNT} longer ${longer} instance ${INSTANCE}`;
+  const r = spawnSync("bash", ["-c", `instance=${INSTANCE}\n${fn[0]}\nmask_provider`], {
+    input: `${line}\n`, encoding: "utf8",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.includes(`caller account <AWS_ACCOUNT_ID> longer ${longer}`), r.stdout);
+  assert.equal(r.stdout.includes(ACCOUNT), false, r.stdout);
+  assert.equal(r.stdout.includes(INSTANCE), false, r.stdout);
+  assert.ok(r.stdout.includes("<INSTANCE_ID>"), r.stdout);
 });
 
 test("the guarded R2 bootstrap fails closed with a durable stop receipt", () => {
