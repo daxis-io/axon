@@ -351,9 +351,9 @@ export class CountLifecycle extends DurableObject {
   // commit recomputes the identity from persisted rows and compares keys before it writes anything.
   async settleOperation({ epoch, generation, operation, evidence } = {}) {
     const op = operationOf(operation);
-    if (!posInt(epoch) || !posInt(generation) || !op ||
-        ((op.action === "publish" || evidence !== undefined) &&
-          (!plain(evidence) || bytesOf(evidence) > MAX_EVIDENCE_BYTES))) {
+    if (!posInt(epoch) || !posInt(generation) || !op) return refuse("invalid_settlement");
+    const marker = op.action !== "publish";
+    if (marker ? evidence !== undefined : !plain(evidence) || bytesOf(evidence) > MAX_EVIDENCE_BYTES) {
       return refuse("invalid_settlement");
     }
     const start = this.ctx.storage.transactionSync(() => {
@@ -365,7 +365,7 @@ export class CountLifecycle extends DurableObject {
     });
     if (start.refusal) return start.refusal;
     if (start.row.state === "settled") return tracked(start.row);
-    if (op.action !== "publish") return this.#settleMarker(epoch, generation, op, start);
+    if (marker) return this.#settleMarker(epoch, generation, op, start);
     const verifier = this.constructor.verifier;
     if (!verifier) return refuse("settlement_unverified", { state: start.row.state });
 

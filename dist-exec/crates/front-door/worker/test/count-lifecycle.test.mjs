@@ -14,6 +14,9 @@ const require = createRequire(process.env.AXON_COUNT_RUNTIME_PACKAGE ??
 const { Miniflare, convertV4MiniflareOptions } = require("miniflare");
 
 const source = await readFile(new URL("../src/count-lifecycle.js", import.meta.url), "utf8");
+// Checked independently against Rust mark_running/unmark_running by object-commit/tests/ops.rs.
+const [GOLDEN_MARKER_URI, GOLDEN_SLOT_URI, GOLDEN_BODY] = (await readFile(new URL(
+  "../../../object-commit/tests/support/running-marker-v1.txt", import.meta.url), "utf8")).split("\n");
 const scope = "scope-a";
 const digest = (ch) => ch.repeat(64);
 const idFor = (n) => n.toString(16).padStart(64, "0");
@@ -199,10 +202,9 @@ const bindingOf = async (mf, context) => (await (await mf.dispatchFetch("http://
 const recordKey = (execution) => `r2://axon-dist-bench-exchange/count/${execution}/record.json`;
 const markerKey = (execution) => `${ROOT}_ops/running/${execution}~${OWNER}`;
 const localKey = (uri) => uri.slice(uri.indexOf("/", "r2://".length) + 1);
-const SLOT_KEY = localKey(`${ROOT}_ops/owners/${EXEC}`);
-const MARKER_KEY = localKey(markerKey(EXEC));
-const markerBody = (overrides = {}) => JSON.stringify({ version: 1, execution_id: EXEC,
-  execution_root: `${ROOT}x/${EXEC}/`, owner: OWNER, at_ms: 123, ...overrides });
+const SLOT_KEY = localKey(GOLDEN_SLOT_URI);
+const MARKER_KEY = localKey(GOLDEN_MARKER_URI);
+const markerBody = (overrides) => JSON.stringify({ ...JSON.parse(GOLDEN_BODY), ...overrides });
 const operation = ({ id, action = "publish", execution = EXEC, key, record = RECORD, bytes = 1024 }) => ({
   operation_id: id,
   action,
@@ -215,8 +217,8 @@ const operationContext = (op, epoch, generation, sc = scope) => ({
   scope: sc, epoch, generation, operation_id: op.operation_id, action: op.action,
   execution_id: op.execution_id, object_key: op.key, record_sha256: op.record_sha256, bytes: op.bytes,
 });
-const markerOperation = (id, action, body = markerBody(), overrides = {}) => ({
-  ...operation({ id: idFor(id), action, record: createHash("sha256").update(body).digest("hex"),
+const markerOperation = (id, action, body = GOLDEN_BODY, overrides = {}) => ({
+  ...operation({ id: idFor(id), action, key: GOLDEN_MARKER_URI, record: createHash("sha256").update(body).digest("hex"),
     bytes: Buffer.byteLength(body) }), ...overrides,
 });
 const testControl = (mf, route, query) => mf.dispatchFetch(`http://lifecycle.invalid/${route}?${query}`);
@@ -344,10 +346,10 @@ test("same-execution same-generation create and remove: a positive remove leaves
     "duplicate_action");
   assert.deepEqual(fake.calls, [create.operation_id, remove.operation_id]);
 
-  assert.deepEqual(await settle(s.mf, remove, 1, 1, "settled"),
-    { ok: false, error: "evidence_unverified" }, "a caller digest supplies no storage evidence");
-  await writeMarkerFixture(s.mf, { marker: markerBody(), slot: OWNER });
+  await writeMarkerFixture(s.mf, { marker: GOLDEN_BODY, slot: OWNER });
   await writeMarkerFixture(s.mf, { pin: true, marker: null, slot: `released:${OWNER}` });
+  assert.deepEqual(await settle(s.mf, remove, 1, 1, "settled", { marker: GOLDEN_BODY, ownerSlot: `released:${OWNER}` }),
+    { ok: false, error: "invalid_settlement" }, "caller evidence is refused even with a valid stored removal pair");
   assert.deepEqual(await settleMarker(s.mf, remove),
     { ok: true, disposition: "settled", state: "settled", result: markerResult(remove) });
 
@@ -374,19 +376,47 @@ test("same-execution same-generation create and remove: a positive remove leaves
   await assertHeld("after attempting to use the remove's evidence for the create");
 });
 
+test("an unresolved marker blocks new publication for its execution but allows cross-execution dispatch and exact replay", async (t) => {
+  const s = await session(t);
+  const fake = provider();
+  const admitted = operation({ id: idFor(105) });
+  const create = markerOperation(106, "marker_create");
+  const sameExecution = operation({ id: idFor(107), key: `${admitted.key}.new` });
+  const otherExecution = operation({ id: idFor(108), execution: digest("d") });
+  await call(s.mf, "acquireGeneration", { epoch: 1 });
+  assert.equal((await submit(s.mf, fake, 1, 1, admitted)).disposition, "dispatch");
+  assert.equal((await submit(s.mf, fake, 1, 1, create)).disposition, "dispatch");
+  assert.deepEqual(await submit(s.mf, fake, 1, 1, admitted),
+    { ok: true, disposition: "tracked", state: "pending", reason: null, result: null });
+  assert.equal((await submit(s.mf, fake, 1, 1, sameExecution)).error, "unresolved_markers");
+  assert.equal((await submit(s.mf, fake, 1, 1, otherExecution)).disposition, "dispatch");
+  assert.equal((await settle(s.mf, admitted, 1, 1, "settled")).disposition, "settled");
+  assert.equal((await settle(s.mf, otherExecution, 1, 1, "settled")).disposition, "settled");
+  assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }),
+    { ok: false, error: "unresolved_operations", unresolved: 1 });
+
+  await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 });
+  assert.deepEqual(await submit(s.mf, fake, 1, 1, admitted),
+    { ok: true, disposition: "tracked", state: "settled", reason: null, result: { action: "publish", record: RECORD } });
+  assert.equal((await submit(s.mf, fake, 1, 1, sameExecution)).error, "stopped");
+  assert.deepEqual(fake.calls, [admitted.operation_id, create.operation_id, otherExecution.operation_id]);
+});
+
 test("a lost marker create acknowledgement replays after SQLite and R2 restart with STOP installed", async (t) => {
   const s = await session(t);
   const fake = provider();
   const create = markerOperation(110, "marker_create");
   await call(s.mf, "acquireGeneration", { epoch: 1 });
   assert.equal((await submit(s.mf, fake, 1, 1, create)).disposition, "dispatch");
-  await writeMarkerFixture(s.mf, { marker: markerBody(), slot: OWNER });
+  await writeMarkerFixture(s.mf, { marker: GOLDEN_BODY, slot: OWNER });
   await call(s.mf, "installStop", { epoch: 1, request_id: STOP1 });
   await s.restart();
 
   assert.equal((await submit(s.mf, fake, 1, 1, markerOperation(111, "marker_remove"))).error, "stopped");
   assert.equal((await submit(s.mf, fake, 1, 1, operation({ id: idFor(112) }))).error, "stopped");
   assert.equal((await settleMarker(s.mf, create, 2)).error, "operation_generation_mismatch");
+  assert.deepEqual(await settle(s.mf, create, 1, 1, "settled", { marker: GOLDEN_BODY, ownerSlot: OWNER }),
+    { ok: false, error: "invalid_settlement" }, "caller evidence is refused even with a valid stored create pair");
   assert.equal((await submit(s.mf, fake, 1, 1, create)).state, "pending");
   // A lost response leaves the caller without the acknowledgement, even though SQLite committed it.
   await settleMarker(s.mf, create);
@@ -401,26 +431,49 @@ test("a lost marker create acknowledgement replays after SQLite and R2 restart w
   assert.equal((await call(s.mf, "acquireGeneration", { epoch: 1 })).error, "stopped");
 });
 
+test("a restart interrupts an outstanding marker read and a fresh read recovers the retained intent", { timeout: 10_000 }, async (t) => {
+  const s = await session(t);
+  const fake = provider();
+  const create = markerOperation(113, "marker_create");
+  await call(s.mf, "acquireGeneration", { epoch: 1 });
+  assert.equal((await submit(s.mf, fake, 1, 1, create)).disposition, "dispatch");
+  await writeMarkerFixture(s.mf, { marker: GOLDEN_BODY, slot: OWNER });
+  await testControl(s.mf, "marker-control", "fault=mid-pair");
+  const interrupted = assert.rejects(settleMarker(s.mf, create));
+  await testControl(s.mf, "await", "key=mid-pair");
+  assert.deepEqual((await call(s.mf, "status")).operations, { pending: 1, blocked: 0, settled: 0 });
+
+  await s.restart();
+  await interrupted;
+  assert.equal((await submit(s.mf, fake, 1, 1, create)).state, "pending");
+  assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }),
+    { ok: false, error: "unresolved_operations", unresolved: 1 });
+  assert.deepEqual(await settleMarker(s.mf, create),
+    { ok: true, disposition: "settled", state: "settled", result: markerResult(create) });
+  assert.deepEqual(await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 }), { ok: true, released: 1 });
+  assert.deepEqual(fake.calls, [create.operation_id]);
+});
+
 for (const [label, binding, body, overrides] of [
   ["executor role", { role: "executor" }],
   ["wrong physical scope", { scope: "scope-b" }],
   ["wrong bound execution", { execution_id: digest("d") }],
   ["wrong bound root", { root: ROOT.replace("bench/", "other/") }],
   ["replaced bound owner", { owner: "successor" }],
-  ["wrong marker key", {}, markerBody(), { key: `${markerKey(EXEC)}-other` }],
-  ["wrong marker digest", {}, markerBody(), { record_sha256: RECORD }],
-  ["wrong marker size", {}, markerBody(), { bytes: Buffer.byteLength(markerBody()) + 1 }],
+  ["wrong marker key", {}, GOLDEN_BODY, { key: `${GOLDEN_MARKER_URI}-other` }],
+  ["wrong marker digest", {}, GOLDEN_BODY, { record_sha256: RECORD }],
+  ["wrong marker size", {}, GOLDEN_BODY, { bytes: Buffer.byteLength(GOLDEN_BODY) + 1 }],
   ["cross-root marker body", {}, markerBody({ execution_root: `${ROOT}x/${digest("d")}/` })],
   ["wrong execution in marker body", {}, markerBody({ execution_id: digest("d") })],
   ["wrong owner in marker body", {}, markerBody({ owner: "successor" })],
-  ["malformed marker body", {}, markerBody().replace('{"version":1,', '{"version":2,"version":1,')],
+  ["malformed marker body", {}, GOLDEN_BODY.replace('{"version":1,', '{"version":2,"version":1,')],
 ]) {
   test(`marker create keeps the generation pending with ${label}`, async (t) => {
     const s = await session(t, { COUNT_LIFECYCLE_SCOPE: scope, TEST_MARKER_BINDING: { ...markerBinding, ...binding } });
     const create = markerOperation(120, "marker_create", body, overrides);
     await call(s.mf, "acquireGeneration", { epoch: 1 });
     assert.equal((await call(s.mf, "registerOperation", { epoch: 1, generation: 1, operation: create })).disposition, "dispatch");
-    await writeMarkerFixture(s.mf, { marker: body ?? markerBody(), slot: OWNER });
+    await writeMarkerFixture(s.mf, { marker: body ?? GOLDEN_BODY, slot: OWNER });
     assert.equal((await settleMarker(s.mf, create)).error, "evidence_unverified");
     assert.deepEqual((await call(s.mf, "status")).operations, { pending: 1, blocked: 0, settled: 0 });
     assert.equal((await call(s.mf, "releaseGeneration", { epoch: 1, generation: 1 })).error, "unresolved_operations");
@@ -440,7 +493,7 @@ test("marker removal needs a matching prior pin, matching release and definitive
   await rejected("absence alone");
   await writeMarkerFixture(s.mf, { slot: `released:${OWNER}` });
   await rejected("matching release without a prior pin");
-  await writeMarkerFixture(s.mf, { marker: markerBody(), slot: OWNER });
+  await writeMarkerFixture(s.mf, { marker: GOLDEN_BODY, slot: OWNER });
   await writeMarkerFixture(s.mf, { pin: true, slot: `released:${OWNER}` });
   await rejected("matching released slot with marker still present");
 
@@ -479,7 +532,7 @@ test("a newer marker read supersedes an older matching snapshot even while the n
   const create = markerOperation(140, "marker_create");
   await call(s.mf, "acquireGeneration", { epoch: 1 });
   assert.equal((await submit(s.mf, provider(), 1, 1, create)).disposition, "dispatch");
-  await writeMarkerFixture(s.mf, { marker: markerBody(), slot: OWNER });
+  await writeMarkerFixture(s.mf, { marker: GOLDEN_BODY, slot: OWNER });
   await testControl(s.mf, "marker-control", "fault=snapshot-older");
   const older = settleMarker(s.mf, create);
   await testControl(s.mf, "await", "key=snapshot-older");
