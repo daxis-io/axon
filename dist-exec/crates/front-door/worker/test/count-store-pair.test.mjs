@@ -11,12 +11,15 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { request } from "node:http";
 import { createRequire } from "node:module";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
+import { startBoundedChild } from "../tools/bounded-child.mjs";
+import { startDispatchSpy } from "../tools/dispatch-spy.mjs";
 
 // Miniflare is loaded only in paired mode, so ordinary runs stay light.
 const load = () => {
@@ -626,4 +629,188 @@ test("lifecycle helper: an acknowledgement timeout is distinct from a clean exit
   await handle.nextLine();
   await assert.rejects(handle.shutdown(), /waiting for child output timed out/);
   assert.deepEqual(await within(handle.exited, after(2_000), "exit"), { code: 0, signal: null });
+});
+
+const scopedMode = process.env.AXON_COUNT_SCOPED_PREFLIGHT;
+assert.ok(scopedMode === undefined || scopedMode === "1", "AXON_COUNT_SCOPED_PREFLIGHT must be unset or 1");
+assert.ok(!scopedMode || paired, "scoped preflight requires the verified Store source");
+const scopedSkip = !scopedMode && "set AXON_COUNT_SCOPED_PREFLIGHT=1 to join the receiver and scoped Store";
+const execution = "a".repeat(64);
+const root = "receiver-qualification/";
+const sha256 = value => createHash("sha256").update(value).digest("hex");
+const stopKey = root + "_ops/stop.json";
+const stopRead = '{"args":{"key":"_ops/stop.json"},"op":"get"}';
+const ownerName = "local count owner";
+const ownerSha = sha256(ownerName);
+const reservationKey = root + `_ops/count-admission-v1/${ownerSha}/${execution}`;
+
+async function scopedFixture(t) {
+  const modules = await verifiedModules();
+  assert.equal(assertClosedGraph(modules), 2);
+  const { require, Miniflare, convertV4MiniflareOptions } = load();
+  const runtime = { miniflare: require("miniflare/package.json").version, workerd: require("workerd/package.json").version };
+  assert.deepEqual(runtime, { miniflare: "5.20261127.1-beta", workerd: "1.20261127.1" });
+  const observations = [];
+  let failRead = false;
+  const mf = new Miniflare(convertV4MiniflareOptions({
+    host: "127.0.0.1", port: 0, cf: false, telemetry: { enabled: false },
+    workers: [
+      {
+        ...common, name: "bridge",
+        script: await readFile(new URL("../src/count-scoped-preflight.js", import.meta.url), "utf8"),
+        serviceBindings: { COUNT_COORDINATOR_STORE: { name: "store", entrypoint: "CountCoordinatorStore" } },
+      },
+      {
+        ...common, name: "store", modules,
+        bindings: { COUNT_STORE_ENABLED: "1", COUNT_STORE_ROOT: root,
+          COUNT_STORE_EXECUTION_ID: execution, COUNT_STORE_OWNER_SHA256: ownerSha },
+        serviceBindings: { CONTROL: { name: "buckets", entrypoint: "Control" } },
+        r2Buckets: { OUTPUT: "count-output" },
+      },
+      {
+        ...common, name: "buckets",
+        script: `
+          import { WorkerEntrypoint } from "cloudflare:workers";
+          export class Control extends WorkerEntrypoint {
+            async head(key) {
+              await this.env.OBSERVE.fetch("http://observe/head", {method: "POST", body: key});
+              const object = await this.env.CONTROL.head(key);
+              return object === null ? null : { etag: object.etag, size: object.size };
+            }
+            async get(key) {
+              const recorded = await this.env.OBSERVE.fetch("http://observe/get", {method: "POST", body: key});
+              if (!recorded.ok) throw new Error("local CONTROL read unavailable");
+              const object = await this.env.CONTROL.get(key);
+              return object === null ? null : {
+                etag: object.etag, size: object.size, arrayBuffer: () => object.arrayBuffer(),
+              };
+            }
+          }
+          export default { fetch: () => new Response(null, {status: 404}) };
+        `,
+        r2Buckets: { CONTROL: "count-control" },
+        serviceBindings: { OBSERVE: async req => {
+          observations.push([new URL(req.url).pathname.slice(1), await req.text()]);
+          return new Response(null, { status: failRead && observations.at(-1)[0] === "get" ? 503 : 204 });
+        } },
+      },
+    ],
+  }));
+  t.after(() => mf.dispose());
+  const endpoint = new URL(path, await mf.ready).href;
+  const control = await mf.getR2Bucket("CONTROL", "buckets");
+  const output = await mf.getR2Bucket("OUTPUT", "store");
+  return { endpoint, control, output, observations, runtime, failStopRead: () => { failRead = true; } };
+}
+
+test("scoped preflight reads only the bound coordinator's owner reservation and STOP in local R2", {
+  skip: scopedSkip, timeout: 30_000,
+}, async t => {
+  const { endpoint, control, output, observations } = await scopedFixture(t);
+  const headers = { "x-axon-count-root": root, "x-axon-count-execution": execution, "x-axon-count-owner": ownerSha };
+  const call = (body, extra = {}) => fetch(endpoint, {
+    method: "POST", headers: { ...headers, ...extra }, body, signal: AbortSignal.timeout(3_000),
+  });
+  const bound = await call(probe);
+  assert.equal(bound.status, 200);
+  assert.deepEqual(await bound.json(), { status: "bound", role: "coordinator", root, execution_id: execution });
+  for (const extra of [
+    { "x-axon-count-root": "wrong/" },
+    { "x-axon-count-execution": "b".repeat(64) },
+    { "x-axon-count-owner": "c".repeat(64) },
+  ]) assert.equal((await call(stopRead, extra)).status, 503);
+  assert.equal((await call('{"op":"create","args":{}}')).status, 400);
+  assert.deepEqual(observations, []);
+  const absent = await call(stopRead);
+  assert.equal(absent.status, 200);
+  assert.deepEqual(await absent.json(), { status: "absent" });
+  const record = "present even if malformed";
+  await control.put(stopKey, record);
+  const present = await call(stopRead);
+  assert.equal(present.status, 200);
+  const { status, size, body } = await present.json();
+  assert.deepEqual({ status, size, body }, { status: "ok", size: record.length, body: Buffer.from(record).toString("hex") });
+  assert.deepEqual(observations, [["head", reservationKey], ["get", stopKey], ["head", reservationKey], ["get", stopKey]]);
+  assert.deepEqual((await control.list()).objects.map(o => o.key), [stopKey]);
+  assert.deepEqual((await output.list()).objects, []);
+});
+
+test("native authorized COUNT joins the scoped Store and refuses before capture, claims or dispatch", {
+  skip: scopedSkip, timeout: 45_000,
+}, async t => {
+  const bin = process.env.AXON_ORDERS_REVENUE_TEST_BIN;
+  assert.ok(bin, "AXON_ORDERS_REVENUE_TEST_BIN must name the exact receiver build");
+  const { endpoint, control, output, observations, runtime, failStopRead } = await scopedFixture(t);
+  const dir = await mkdtemp(join(tmpdir(), "axon-scoped-preflight-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  // Use the same two v0 objects and byte formula as the retained #231 joined harness.
+  const fixture = new URL("../../../scan-leaf/tests/data/table-without-dv-small/", import.meta.url);
+  const log = "_delta_log/00000000000000000000.json";
+  const parquet = "part-00000-517f5d32-9c95-48e8-82b4-0229cc194867-c000.snappy.parquet";
+  const manifest = await Promise.all([log, parquet].map(async path => {
+    const data = await readFile(new URL(path, fixture));
+    return { byte_size: data.length, path, sha256: sha256(data) };
+  }));
+  const manifestJson = JSON.stringify(manifest);
+  const manifestSha = sha256(manifestJson);
+  const binding = {
+    execution_id: execution, enforcement_owner: ownerName, scope_id: "local-scope", policy_decision_id: "local-policy",
+    resource: { connection_id: "local", provider_namespace: "tables", provider_object_id: "fixture" },
+    table_uri: `r2://tables/synthetic-orders-v1/${manifestSha}/${"b".repeat(64)}/`,
+    delta_version: 0,
+    active_snapshot_sha256: sha256(JSON.stringify([0, [[parquet, manifest[1].byte_size, manifest[1].sha256]]])),
+    manifest_sha256: manifestSha,
+  };
+  const bearer = owner("c");
+  const cap = 16384 + 16384 + manifest[1].byte_size;
+  assert.equal(cap, 33316);
+  const profile = {
+    port: 0, bearer_sha256: sha256(bearer), source_directory: join(dir, "absent-source"),
+    manifest_json: manifestJson, binding, deadline_at_ms: Date.now() + 60_000,
+    max_scan_bytes: cap, max_arrow_ipc_bytes: 4096,
+    hosted: { plan: "one_wasm_scan_one_native_count_reducer", planning_read_bytes: 16384,
+      output_root: `r2://exchange/${root}`, control_bucket: "control", read_only_store_endpoint: endpoint },
+  };
+  const bytes = JSON.stringify(profile);
+  const file = join(dir, "profile.json");
+  await writeFile(file, bytes, { mode: 0o600 });
+  const dispatch = await startDispatchSpy(t);
+  await dispatch.selfCheck();
+  // No S3 configuration or credentials. The live task endpoints catch any dispatch.
+  const child = startBoundedChild(t, bin, ["--authorized-handoff", file, sha256(bytes)], { env: {
+    LEAF_ENDPOINTS: dispatch.endpoints.leaf, NATIVE_ENDPOINTS: dispatch.endpoints.native,
+  } });
+  const address = await child.announce(line => {
+    assert.match(line, /^127\.0\.0\.1:[1-9][0-9]{0,4}$/);
+    return line;
+  }, 10_000);
+  const query = async (max_scan_bytes, token = bearer) => {
+    const reply = await fetch(`http://${address}/private/v1/authorized-count`, {
+      method: "POST", headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify({ binding, deadline_at_ms: Date.now() + 8_000, max_scan_bytes,
+        sql: "SELECT COUNT(*) AS row_count FROM axon_table" }),
+      signal: AbortSignal.timeout(9_000),
+    });
+    return [reply.status, (await reply.json()).error];
+  };
+  assert.deepEqual(await query(cap, owner("d")), [403, "access_denied"]);
+  assert.deepEqual(await query(cap - 1), [413, "read_limit_exceeded"]);
+  assert.deepEqual(observations, []);
+  assert.deepEqual(await query(cap), [503, "durable_authority_required"]);
+  assert.deepEqual(await query(cap), [503, "durable_authority_required"]);
+  assert.deepEqual((await control.list()).objects, []);
+  await control.put(stopKey, JSON.stringify({ version: 1, stopped_by: ownerName, reason: "local qualification", at_ms: Date.now() }));
+  assert.deepEqual(await query(cap), [503, "stopped"]);
+  failStopRead();
+  assert.deepEqual(await query(cap), [502, "outcome_unknown"]);
+  assert.deepEqual(observations, Array.from({ length: 4 }, () => [["head", reservationKey], ["get", stopKey]]).flat());
+  assert.equal(dispatch.total(), 0);
+  assert.deepEqual((await control.list()).objects.map(o => o.key), [stopKey]);
+  assert.deepEqual((await output.list()).objects, []);
+  assert.deepEqual(await readdir(dir), ["profile.json"]);
+  const stopped = await child.stop();
+  assert.ok(stopped.confirmed && stopped.exited);
+  t.diagnostic(JSON.stringify({ runtime, profileSha256: sha256(bytes), manifestSha256: manifestSha,
+    fixture: manifest, cap, refusedCap: cap - 1, controlReads: observations, outputObjects: 0, dispatches: dispatch.total(),
+    result: "stopped_before_capture_claims_or_dispatch", receiverExitConfirmed: stopped.confirmed }));
 });

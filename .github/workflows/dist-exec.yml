@@ -45,6 +45,9 @@ jobs:
         working-directory: dist-exec
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.95.0
@@ -58,6 +61,13 @@ jobs:
       - run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
       - run: npm ci
         working-directory: dist-exec/crates/scan-leaf-worker
+      # #247 includes #238. Keep the read-only adapter out of the PR's source tree.
+      - uses: actions/checkout@v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: 239e58338ad329acca2726089ce5b34cfba4a987
+          path: .count-store-source
+          persist-credentials: false
       - name: Test front-door Workers and native COUNT relays
         shell: bash
         run: |
@@ -84,6 +94,45 @@ jobs:
           export AXON_ORDERS_REVENUE_TEST_BIN
           cd crates/front-door/worker
           node --test
+      - name: Join the native authorized COUNT receiver and scoped Store
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          AXON_COUNT_STORE_PAIR: '1'
+          AXON_COUNT_SCOPED_PREFLIGHT: '1'
+          AXON_COUNT_STORE_PAIR_SOURCE: ${{ github.workspace }}/.count-store-source/dist-exec/crates/front-door/worker
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/count-scoped-preflight"
+          mkdir -p "$evidence"
+          store="${{ github.workspace }}/.count-store-source"
+          test "$(git -C "$store" rev-parse HEAD)" = 239e58338ad329acca2726089ce5b34cfba4a987
+          test "$(git -C "$store" rev-parse 'HEAD^{tree}')" = 4d914cbcd8bc72966dcbbff9f60a47f84d39c71b
+          {
+            git log -1 --format='receiver checkout %H tree %T'
+            git -C "$store" log -1 --format='store checkout %H tree %T'
+            rustc --version
+            node --version
+          } > "$evidence/source.txt"
+          set -x
+          cargo build --locked -p axon-orders-revenue --bin axon-orders-revenue --message-format=json-render-diagnostics > "$evidence/build.jsonl"
+          AXON_ORDERS_REVENUE_TEST_BIN=$(jq -ser '
+            [.[] | select(.reason == "compiler-artifact" and .target.name == "axon-orders-revenue" and .target.kind == ["bin"]) | .executable]
+            | if length == 1 then .[0] else error("expected exactly one receiver executable") end
+          ' "$evidence/build.jsonl")
+          test -x "$AXON_ORDERS_REVENUE_TEST_BIN"
+          export AXON_ORDERS_REVENUE_TEST_BIN
+          sha256sum "$AXON_ORDERS_REVENUE_TEST_BIN" > "$evidence/receiver.sha256"
+          node --test --test-reporter=tap --test-name-pattern='^scoped preflight reads|^native authorized COUNT joins' \
+            crates/front-door/worker/test/count-store-pair.test.mjs | tee "$evidence/test.tap"
+      - name: Retain exact-source scoped COUNT evidence
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: count-scoped-preflight
+          path: ${{ runner.temp }}/count-scoped-preflight
+          if-no-files-found: warn
+          retention-days: 14
       - run: node --test
         working-directory: dist-exec/crates/dist-bench/scripts/aws-vm
       - run: node --test crates/dist-bench/scripts/worker-range-cap.test.mjs
