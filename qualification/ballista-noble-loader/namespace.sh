@@ -4,7 +4,9 @@ root=$1
 input=$2
 guest=$(/usr/bin/cat "$3")
 expected=$(/usr/bin/cat "$4")
-shift 4
+probe=$5
+shift 5
+/usr/bin/python3 -B "$probe" --namespace-probe "$1"
 /usr/bin/mount --make-rprivate /
 /usr/bin/mount --bind "$root" "$root"
 /usr/bin/mount --bind "$input" "$root/mnt"

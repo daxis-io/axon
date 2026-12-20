@@ -1,3 +1,5 @@
+import re
+
 BASE = "38e2c227341f0b3462d10b9c4bc58a850595b420"
 SOURCE_HEAD = "b34ae81a090e24e95ed9495ab94a6c763273190f"
 SOURCE_RUN = 50558697070
@@ -21,3 +23,9 @@ BRANCH = "qualification/ballista-noble-loader"
 MIB = 1024 * 1024
 MIN_FREE = 4 * 1024 * MIB
 XZ_MAX = 100 * MIB
+
+
+def unit_for(stage):
+    """Bind the unit name to the exact root-owned mktemp basename, including case."""
+    match = re.fullmatch(r"/var/tmp/axon-noble\.([A-Za-z0-9]{8})", str(stage))
+    return "axon-noble-" + match[1] + ".service" if match else None

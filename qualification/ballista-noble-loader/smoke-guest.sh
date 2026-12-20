@@ -11,9 +11,33 @@ trap 'printf "failed_%s\n" "$phase"' ERR
 test "$(/usr/bin/id -u)" = 65532
 test "$(/usr/bin/id -g)" = 65532
 test "$(/usr/bin/id -G)" = 65532
-for fd in "/proc/$$/fd"/*; do
-  case "${fd##*/}" in 0|1|2) ;; *) false ;; esac
-done
+# Use a separate observer, not a glob in the process being observed.
+# A bash -c target has no file-backed script FD. Extra inherited FDs are never exempt.
+
+# Expand target and descriptor paths only in the independent observer.
+# shellcheck disable=SC2016
+readonly fd_probe='
+target=$1
+dir=$2
+[[ "$target" =~ ^[1-9][0-9]*$ && "$target" != "$$" && -d "$dir" ]] || exit 72
+shopt -s nullglob
+fds=("$dir/"*)
+[[ -L "$dir/0" && -L "$dir/1" && -L "$dir/2" ]] || exit 72
+[[ ${#fds[@]} == 3 ]] || exit 73
+'
+/bin/bash -c "$fd_probe" fd-observer "$$" "/proc/$$/fd"
+# A real target with fd 7 duplicated from stdin must fail for that exact reason.
+# Keep the target alive while its observer runs; do not tail-exec the observer.
+extra_rc=0
+/bin/bash -c '
+  exec 7<&0 || exit 74
+  [[ -L "/proc/$$/fd/7" ]] || exit 74
+  status=0
+  /bin/bash -c "$1" fd-observer "$$" "/proc/$$/fd" || status=$?
+  exit "$status"
+' fd-control "$fd_probe" || extra_rc=$?
+test "$extra_rc" = 73
+printf '%s\n' fd_controls_pass
 test "$(/usr/bin/readlink /proc/self/ns/net)" != "$host_net"
 test "$(/usr/bin/readlink /proc/self/ns/mnt)" != "$host_mnt"
 test "$(/usr/bin/readlink /proc/self/ns/pid)" != "$host_pid"

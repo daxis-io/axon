@@ -17,12 +17,16 @@ from rootfs import materialize
 STAGE = Path(__file__).resolve().parent
 ENV = {"PATH": "/usr/sbin:/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"}
 SYSTEMCTL = "/usr/bin/systemctl"
-EXPECTED = ("cgroup_socket_pass", "isolation_pass", "loader_pass", "self_check_pass", "final_network_pass")
+EXPECTED = ("cgroup_socket_pass", "namespace_socket_pass", "fd_controls_pass", "isolation_pass",
+            "loader_pass", "self_check_pass", "final_network_pass")
 
 
 def ctl(*args):
     return subprocess.run([SYSTEMCTL, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, env=ENV, cwd="/", timeout=7, check=False)
+
+def require_owned_name(stage, unit):
+    require(pins.unit_for(stage) == unit and unit is not None, "SUPERVISOR_IDENTITY")
 
 
 def status(unit):
@@ -80,7 +84,7 @@ def run_unit(unit, root):
     # Export fixed marker names only. Unexpected output fails rather than being uploaded.
     lines = out.decode("ascii", errors="replace").splitlines()
     seen = [s for s in lines if s in EXPECTED]
-    failed = [s for s in lines if s in ("failed_cgroup_socket", "failed_isolation", "failed_loader",
+    failed = [s for s in lines if s in ("failed_cgroup_socket", "failed_namespace_socket", "failed_isolation", "failed_loader",
                                        "failed_self_check", "failed_final_network")]
     if len(seen) + len(failed) != len(lines) or seen != list(EXPECTED[:len(seen)]) or len(failed) > 1:
         failure = "UNEXPECTED_GUEST_OUTPUT"
@@ -93,8 +97,8 @@ def main(unit, head):
     may_own = False
     unit_entered = False
     try:
-        require(os.geteuid() == 0 and re.fullmatch(r"axon-noble-[a-z0-9]+\.service", unit) and
-                re.fullmatch(r"[0-9a-f]{40}", head), "SUPERVISOR_IDENTITY")
+        require_owned_name(STAGE, unit)
+        require(os.geteuid() == 0 and re.fullmatch(r"[0-9a-f]{40}", head), "SUPERVISOR_IDENTITY")
         require(STAGE.parent == Path("/var/tmp") and STAGE.name.startswith("axon-noble.") and
                 STAGE.stat().st_uid == 0 and STAGE.stat().st_mode & 0o077 == 0, "PRIVATE_STAGING")
         for name in ("unit.py", "namespace.sh", "smoke-guest.sh", "self-check.json", "pins.py"):

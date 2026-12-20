@@ -1,9 +1,11 @@
 """No execution of the binary, sandbox, or Linux mounts in these tests."""
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -111,6 +113,85 @@ class Offline(unittest.TestCase):
         self.assertEqual(workflow.count("PREP_ACTIONS_TOKEN"), 1)
         self.assertNotRegex(workflow, r"workflow_dispatch|pull_request_target|id-token|contents: write|actions: write")
         self.assertEqual(json.loads((HERE / "self-check.json").read_text())["status"], "passed")
+
+    def test_exact_unit_from_mixed_case_stage(self):
+        import supervise
+        stage = "/var/tmp/axon-noble.A1b2C3d4"
+        unit = "axon-noble-A1b2C3d4.service"
+        lines = (HERE / "run.sh").read_text().splitlines()
+        stage_guard = next(x for x in lines if x.startswith('[[ "$stage" =~ '))
+        assignment = next(x for x in lines if x.startswith('unit='))
+        sh = stage_guard + ' || exit 72\n' + assignment + '\nprintf %s "$unit"'
+        valid = subprocess.run(["/bin/bash", "-c", 'stage=$1\n' + sh, "test", stage],
+                               text=True, capture_output=True, check=True)
+        self.assertEqual(valid.stdout, unit)
+        supervise.require_owned_name(Path(stage), unit)
+        for foreign in ("axon-noble-a1b2c3d4.service", "axon-noble-X1b2C3d4.service",
+                        "axon-noble-A1b2C3d4.scope", "other-A1b2C3d4.service", "axon-noble-xyz.service", None):
+            with self.assertRaisesRegex(ValueError, "SUPERVISOR_IDENTITY"):
+                supervise.require_owned_name(Path(stage), foreign)
+        for bad in ("/tmp/axon-noble.A1b2C3d4", "/var/tmp/axon-noble.A1b2C3d", "/var/tmp/axon-noble.A1_2C3d4"):
+            with self.assertRaisesRegex(ValueError, "SUPERVISOR_IDENTITY"):
+                supervise.require_owned_name(Path(bad), unit)
+            rejected = subprocess.run(["/bin/bash", "-c", 'stage=$1\n' + sh, "test", bad],
+                                      text=True, capture_output=True)
+            self.assertEqual(rejected.returncode, 72)
+
+    @staticmethod
+    def fd_probe():
+        guest = (HERE / "smoke-guest.sh").read_text()
+        return re.search(r"(?ms)^readonly fd_probe='(.*?)^'", guest)[1]
+
+    def test_fd_observer_exact_clean_extra_and_missing_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            fds = Path(d)
+
+            def check():
+                return subprocess.run(["/bin/bash", "-c", self.fd_probe(), "fd-observer",
+                                       str(os.getpid()), d], capture_output=True).returncode
+
+            for n in ("0", "1", "2"):
+                (fds / n).symlink_to("/dev/null")
+            self.assertEqual(check(), 0)
+            (fds / "7").symlink_to("/dev/null")
+            self.assertEqual(check(), 73)
+            (fds / "7").unlink()
+            (fds / "2").unlink()
+            self.assertEqual(check(), 72)
+
+    @unittest.skipUnless(sys.platform == "linux" and Path("/proc/self/fd").is_dir(), "Linux proc required")
+    def test_fd_observer_against_real_distinct_target(self):
+        # Bash targeted by a child command, with only stdio or a deliberately inherited fd.
+        target = r"""if [[ "$2" == extra ]]; then exec 7<&0 || exit 74; [[ -L "/proc/$$/fd/7" ]] || exit 74; fi
+status=0
+/bin/bash -c "$1" fd-observer "$$" "/proc/$$/fd" || status=$?
+exit "$status"
+"""
+        for argument, want in (("clean", 0), ("extra", 73)):
+            result = subprocess.run(["/bin/bash", "-c", target, "fd-target", self.fd_probe(), argument],
+                                    stdin=subprocess.DEVNULL, capture_output=True)
+            self.assertEqual(result.returncode, want)
+
+
+    def test_private_netns_and_families_fail_closed(self):
+        import errno
+        import socket
+        import unit
+        with mock.patch.object(unit.os, "readlink", return_value="net:[1]"), \
+             mock.patch.object(unit.socket, "socket") as make:
+            with self.assertRaisesRegex(ValueError, "NET_NAMESPACE_NOT_PRIVATE"):
+                unit.namespace_probe("net:[1]")
+            make.assert_not_called()
+        with mock.patch.object(unit.os, "readlink", return_value="net:[2]"), \
+             mock.patch.object(unit.socket, "socket", side_effect=OSError(errno.EAFNOSUPPORT, "blocked")) as make, \
+             mock.patch("builtins.print"):
+            unit.namespace_probe("net:[1]")
+            self.assertEqual(make.call_args_list, [mock.call(socket.AF_INET, socket.SOCK_STREAM),
+                                                   mock.call(socket.AF_INET6, socket.SOCK_STREAM)])
+        with mock.patch.object(unit.os, "readlink", return_value="net:[2]"), \
+             mock.patch.object(unit.socket, "socket"):
+            with self.assertRaisesRegex(ValueError, "INET_SOCKET_ALLOWED"):
+                unit.namespace_probe("net:[1]")
 
     def test_teardown_does_not_infer_absence_from_missing_manager(self):
         import supervise
