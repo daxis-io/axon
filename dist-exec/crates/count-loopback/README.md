@@ -221,9 +221,11 @@ Provider seams that the source does not supply, so this path is not deployable y
 - Running the loopback forwarder next to the receiver. A Container has one start command here.
 
 Residual limits: burned ids and the published launch live in one isolate's memory, so a Durable
-Object restart forgets them. This is a deployment seam. Inspection's own 2 s deadline can return
-before its provider call settles, and its slot is per handle. The launcher tracks readiness calls,
-not inspection calls. The Container API, DNS, interception and network namespaces are simulated in
+Object restart forgets them. This is a deployment seam. The inspection helper returns refused at its
+own 2 s deadline, while its provider call may still be pending. The launcher keeps the global fence
+up until that provider call settles (`inspectCountRoleLaunch(..., { track })`). A fresh handle or
+launch is refused in the meantime, and no second inspection starts. The helper's default timeout and
+its single-call limit are unchanged. The Container API, DNS, interception and network namespaces are simulated in
 the tests, and no provider call is made.
 
 ```sh

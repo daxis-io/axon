@@ -262,3 +262,105 @@ test("a missing handle or an unset owner refuses before any effect", async () =>
   await assert.rejects(s.launcher.start(ownerCtx(h), env, launchFor()), "an unset owner must refuse");
   assert.deepEqual(h.interceptCalls, []);
 });
+
+// The inspection helper returns refused at its own two-second deadline, while the provider call stays held. The fence
+// must outlive that return. Real time is used here: the helper's deadline is not injectable from this test.
+test("a held inspection that outlives its helper deadline keeps the fence: a fresh handle and launch are refused until it settles",
+  async () => {
+    const s = setup({ budgetMs: 10_000, probeBudgetMs: 10_000 });
+    const h = fakeHandle();
+    const releaseInspection = holdInspection(h, 1); // the inspection after the first start's provider start
+    const started = performance.now();
+    const first = await s.begin(h);
+    assert.equal(first.ok, false, "the helper's own deadline must refuse the start");
+    assert.ok(performance.now() - started >= 1_900, "the refusal must come from the helper's deadline");
+    assert.equal(s.launcher.busy(), true, "the fence must outlive the helper's deadline");
+
+    const fresh = fakeHandle();
+    const second = await s.begin(fresh);
+    assert.equal(second.ok, false, "a fresh handle and launch must not start behind a held inspection");
+    assert.deepEqual(fresh.interceptCalls, [], "the fresh handle reached a provider");
+    assert.equal(fresh.startCalls.length, 0, "the fresh handle was started");
+    assert.equal(h.startCalls.length, 1, "the first launch started twice");
+    assert.equal(h.inspectCalls, 1, "a follow-on inspection ran while held");
+    assert.equal(h.readinessCalls, 0, "readiness ran while held");
+
+    releaseInspection();
+    await waitFor(() => !s.launcher.busy());
+    assert.equal(h.readinessCalls, 0, "a settled late inspection reopened readiness");
+    assert.equal(await s.probe(h), null, "the refused launch published");
+    const after = await s.begin(fakeHandle());
+    assert.equal(after.ok, true, "the fence must release once the held provider call settles");
+  });
+
+test("a probe inspection that outlives its helper deadline keeps the fence until the provider call settles", async () => {
+  const s = setup({ budgetMs: 10_000, probeBudgetMs: 10_000 });
+  const h = fakeHandle();
+  assert.equal((await s.begin(h)).ok, true, "startup refused");
+  const readinessBefore = h.readinessCalls;
+  const releaseInspection = holdInspection(h, h.inspectCalls + 1);
+  assert.equal(await s.probe(h), null, "the held probe must refuse at the helper's deadline");
+  assert.equal(s.launcher.busy(), true, "the probe's fence must outlive its helper's deadline");
+
+  const fresh = fakeHandle();
+  assert.equal((await s.begin(fresh)).ok, false, "a fresh launch started behind a held probe inspection");
+  assert.deepEqual(fresh.interceptCalls, [], "the fresh handle reached a provider");
+  assert.equal(h.readinessCalls, readinessBefore, "readiness ran while the probe was held");
+
+  releaseInspection();
+  await waitFor(() => !s.launcher.busy());
+  assert.equal(await s.begin(fakeHandle()).then(result => result.ok), true, "the fence must release after settlement");
+});
+
+// Synchronous reentry: a caller getter starts a nested activation while the outer start is reading its launch. The
+// reservation is taken first, so the nested call refuses, the outer token is not overwritten, and nothing is released early.
+test("a nested start from inside a caller getter is refused, and the outer activation keeps its token", async () => {
+  const s = setup();
+  const h = fakeHandle();
+  const launchId = randomUUID();
+  const launch = launchFor({ launchId });
+  let reads = 0;
+  let nested;
+  let busyInsideGetter;
+  Object.defineProperty(launch, "launchId", {
+    enumerable: true,
+    get() {
+      reads += 1;
+      if (reads === 1) {
+        nested = s.begin(fakeHandle(), launchFor()); // synchronous overlap with a fresh handle and a fresh launch
+        busyInsideGetter = s.launcher.busy();
+      }
+      return launchId;
+    },
+  });
+  const outer = await s.begin(h, launch);
+  assert.equal(busyInsideGetter, true, "the fence was not up during the caller's read");
+  assert.equal((await nested).ok, false, "the nested start was admitted");
+  assert.equal(outer.ok, true, "the outer activation lost its token");
+  assert.equal(h.startCalls.length, 1, "the outer launch was activated twice");
+  assert.equal(s.launcher.busy(), false, "the fence was released early or never released");
+  assert.equal((await s.begin(fakeHandle())).ok, true, "a fresh launch after the outer one must start");
+});
+
+test("a nested start from inside the owner's live reader is refused, with no token overwrite", async () => {
+  const h = fakeHandle();
+  const fresh = fakeHandle();
+  const live = { handle: null };
+  let nested;
+  let calls = 0;
+  const launcher = createCountReceiverLauncher({
+    liveHandle: () => {
+      calls += 1;
+      if (calls === 1) nested = launcher.start(ownerCtx(fresh), pins(), launchFor());
+      return live.handle;
+    },
+  });
+  live.handle = h;
+  const outer = await launcher.start(ownerCtx(h), pins(), launchFor()).then(
+    bootId => ({ ok: true, bootId }), () => ({ ok: false }));
+  assert.equal(outer.ok, true, "the outer activation lost its token");
+  await nested.then(() => assert.fail("the nested start was admitted"), () => {});
+  assert.deepEqual(fresh.interceptCalls, [], "the nested handle reached a provider");
+  assert.equal(h.startCalls.length, 1);
+  assert.equal(launcher.busy(), false);
+});

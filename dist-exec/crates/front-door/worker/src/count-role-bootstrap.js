@@ -254,7 +254,14 @@ export async function startCountRoleContainer(ctx, env, role, receiverEnv, optio
 //   change phase, effects, label or any other claim, and cannot bless a swapped handle: its answer is ignored once refused.
 // - Once an observation begins, any refusal (mismatch, empty value, timeout, rejection, identity drift) is sticky for
 //   this claim. Launch state is never changed here.
-export async function inspectCountRoleLaunch(ctx, env, role) {
+export async function inspectCountRoleLaunch(ctx, env, role, options) {
+  // Optional { track }: receives the provider's own settlement promise at invocation. A caller can then keep a fence until
+  // the provider call settles, even after this helper has returned on its own deadline. Nothing else changes.
+  const track = options === undefined ? undefined : options?.track;
+  if (options !== undefined && (options === null || typeof options !== "object" ||
+      Object.keys(options).some((key) => key !== "track") || (track !== undefined && typeof track !== "function"))) {
+    throw unavailable();
+  }
   const record = attempts.get(ctx?.container);
   if (!record || record.phase !== "started" || record.snap.role !== role || !record.inspectable) throw unavailable();
   if (record.observing) throw unavailable(); // busy: no effects on this claim or on the slot's holder
@@ -300,6 +307,7 @@ export async function inspectCountRoleLaunch(ctx, env, role) {
         maybeRelease(); // only this operation's own settlement can free a slot held past a timeout
       }
     })();
+    if (track) track(provider);
     let outcome;
     try {
       outcome = await Promise.race([provider, deadline]);

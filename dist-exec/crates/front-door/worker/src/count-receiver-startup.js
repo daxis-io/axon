@@ -134,6 +134,14 @@ export function createCountReceiverLauncher(options = {}) {
   let guard = () => false; // readiness guard for the current operation; checked at each fetch invocation
   const burned = new Set();
   const reads = new Set(); // unsettled readiness calls, across every launch of this owner
+  // Unsettled provider inspections. Each stays in the fence until its own provider call settles, even when the helper
+  // has already returned on its deadline. A second inspection is never started behind it.
+  const inspects = new Set();
+  const trackInspect = (settled) => {
+    inspects.add(settled);
+    void settled.then(() => inspects.delete(settled));
+  };
+  const inspection = Object.freeze({ track: trackInspect });
   const verify = createCountReceiverReadinessVerifier(() => live);
   const owned = (handle) => {
     if (handle === undefined || handle === null) return false;
@@ -147,7 +155,7 @@ export function createCountReceiverLauncher(options = {}) {
     published = null;
     live = null;
   };
-  const busy = () => attempt !== null || probing || reads.size > 0;
+  const busy = () => attempt !== null || probing || reads.size > 0 || inspects.size > 0;
 
   // The one activation. Its own checks run at every await, and it releases the fence only when it has settled.
   async function activate(token, ctx, env, next, handle, ownedNow, image) {
@@ -157,7 +165,7 @@ export function createCountReceiverLauncher(options = {}) {
         entrypoint, admit: ownedNow, expectedImage: image,
       });
       if (!ownedNow()) throw unavailable();
-      if ((await inspectCountRoleLaunch(ctx, env, "coordinator")) !== true) throw unavailable();
+      if ((await inspectCountRoleLaunch(ctx, env, "coordinator", inspection)) !== true) throw unavailable();
       if (!ownedNow()) throw unavailable();
       const claim = Object.freeze({
         launchId: next.launchId,
@@ -169,7 +177,7 @@ export function createCountReceiverLauncher(options = {}) {
       live = claim; // verifier-only while the boot is validated; probes are refused until publication
       const bootId = await verify(claim);
       if (bootId === null || !ownedNow()) throw unavailable();
-      if ((await inspectCountRoleLaunch(ctx, env, "coordinator")) !== true || !ownedNow()) throw unavailable();
+      if ((await inspectCountRoleLaunch(ctx, env, "coordinator", inspection)) !== true || !ownedNow()) throw unavailable();
       published = Object.freeze({ handle, claim, bootId });
       return bootId;
     } catch {
@@ -190,14 +198,26 @@ export function createCountReceiverLauncher(options = {}) {
     // Never retries, and never stops or destroys a process.
     async start(ctx, env, launch) {
       if (busy()) throw unavailable(); // busy: no state change and no effect
-      forget();
-      const next = closedLaunch(launch);
-      const image = pinned(env, next.profileSha256);
-      if (burned.has(next.launchId) || burned.size >= maxBurned) throw unavailable();
-      const handle = ctx?.container; // read once; every later check compares against this captured handle
-      if (!owned(handle)) throw unavailable();
-      const token = { budget: budgetFor(budgetMs) };
+      // Reserve the activation before any caller-controlled read (launch, env, ctx, the owner's reader). A nested call made
+      // from inside one of those reads finds the fence up, refuses with no effect, and cannot overwrite this token.
+      const token = { budget: null };
       attempt = token;
+      let next;
+      let image;
+      let handle;
+      try {
+        forget();
+        next = closedLaunch(launch);
+        image = pinned(env, next.profileSha256);
+        if (burned.has(next.launchId) || burned.size >= maxBurned) throw unavailable();
+        handle = ctx?.container; // read once; every later check compares against this captured handle
+        if (!owned(handle)) throw unavailable();
+      } catch {
+        // An early refusal, before any provider operation: release only the token this call still owns.
+        if (attempt === token) attempt = null;
+        throw unavailable();
+      }
+      token.budget = budgetFor(budgetMs);
       burned.add(next.launchId); // burned before the first provider operation, and never released
       const ownedNow = () => token.budget.live() && attempt === token && owned(handle) && ctx.container === handle;
       const work = activate(token, ctx, env, next, handle, ownedNow, image).then(
@@ -221,13 +241,13 @@ export function createCountReceiverLauncher(options = {}) {
       const work = (async () => {
         try {
           if (!ownedNow()) throw unavailable();
-          if ((await inspectCountRoleLaunch(ctx, env, "coordinator")) !== true || !ownedNow()) throw unavailable();
+          if ((await inspectCountRoleLaunch(ctx, env, "coordinator", inspection)) !== true || !ownedNow()) throw unavailable();
           guard = ownedNow;
           live = claim;
           const observed = await verify(claim, bootId);
           if (!ownedNow()) throw unavailable();
           if (observed !== bootId) return null; // refused readiness: the launch stays published
-          if ((await inspectCountRoleLaunch(ctx, env, "coordinator")) !== true || !ownedNow()) throw unavailable();
+          if ((await inspectCountRoleLaunch(ctx, env, "coordinator", inspection)) !== true || !ownedNow()) throw unavailable();
           return bootId;
         } catch {
           if (published?.claim === claim) forget();
