@@ -13,6 +13,7 @@ const MAX_RESULT_BYTES = 2 * 1024;
 // replay identity and unresolved work are always retained. A compaction policy needs separate review.
 const MAX_RETAINED_OPERATIONS = 16;
 const MAX_RECORD_BYTES = 64 * 1024 * 1024;
+const MAX_MARKER_BYTES = 4096; // object-commit/src/ops.rs: MAX_RUNNING_MARKER_BYTES
 const MAX_KEY_BYTES = 1024;
 const ACTIONS = new Set(["publish", "marker_create", "marker_remove"]);
 const encoder = new TextEncoder();
@@ -67,13 +68,57 @@ function tracked(row) {
     result: row.result ? JSON.parse(row.result) : null };
 }
 
+async function observeMarker(reader, identity) {
+  const { role, scope, root, execution_id, owner } = reader.binding;
+  if (role !== "coordinator" || scope !== identity.scope || execution_id !== identity.execution_id ||
+      typeof owner !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(owner) ||
+      typeof root !== "string" || !/^r2:\/\/[a-z0-9][a-z0-9-]*\/(?:(?!\.{1,2}\/)[A-Za-z0-9._=-]+\/)+$/.test(root)) {
+    return null;
+  }
+  const markerKey = `${root}_ops/running/${execution_id}~${owner}`;
+  if (identity.object_key !== markerKey || identity.bytes > MAX_MARKER_BYTES) return null;
+
+  const removing = identity.action === "marker_remove";
+  const snapshot = await reader.readSnapshot({ markerKey, ownerKey: `${root}_ops/owners/${execution_id}`,
+    removing, maxBytes: MAX_MARKER_BYTES });
+  if (!snapshot || (removing && snapshot.marker !== null)) return null;
+  const marker = removing ? snapshot.pinnedMarker : snapshot.marker;
+  const slot = snapshot.ownerSlot;
+  const expectedSlot = removing ? `released:${owner}` : owner;
+  if (!(marker instanceof Uint8Array) || marker.byteLength !== identity.bytes ||
+      !(slot instanceof Uint8Array) || slot.byteLength !== expectedSlot.length) return null;
+  const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+  if (decoder.decode(slot) !== expectedSlot) return null;
+
+  const body = decoder.decode(marker);
+  const { at_ms } = JSON.parse(body);
+  // Match the exact RunningMarkerV1 encoding, including field order, with unambiguous fields.
+  if (!Number.isSafeInteger(at_ms) || at_ms < 0 || body !== JSON.stringify({
+    version: 1, execution_id, execution_root: `${root}x/${execution_id}/`, owner, at_ms,
+  })) return null;
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", marker));
+  const record = Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return record === identity.record_sha256 ? { action: identity.action, record } : null;
+}
+
 export class CountLifecycle extends DurableObject {
-  // Evidence-verification seam. Production has no verifier, so settlement and resume stay closed.
+  // Evidence-verification seam for publish and resume. Production has no verifier.
   // A verifier is { settle(identity, evidence), resume(identity, evidence) }. Each receives a frozen
   // copy of the admitted identity: settlement (scope, epoch, generation, exact operation) or resume
   // (scope, epoch, exact STOP request and install seq, admitted attempt seq). It must check evidence
   // against that identity. A boolean or absence observation is never evidence by itself.
   static verifier = null;
+
+  // Authority-only factory. Its binding comes from trusted configuration independent of the RPC.
+  // readSnapshot must return a coherent, bounded read of both exact keys or fail closed. Only null
+  // for marker means definitive absence. A remove also needs immutable bytes pinned by a prior
+  // trusted read of that exact marker with its slot held by the same non-reused owner, before deletion.
+  // The adapter owns that provenance and the guard. Independent GETs under active writers are insufficient.
+  static markerStorage = null;
+
+  // RPCs and their in-flight reads are instance-local. Restart retains the operation row and drops
+  // the read. A newer read for the execution supersedes an older one across both marker actions.
+  #markerAttempts = new Map();
 
   constructor(ctx, env) {
     super(ctx, env);
@@ -281,6 +326,12 @@ export class CountLifecycle extends DurableObject {
       if (s.active_generation !== generation) {
         return refuse("stale_generation", { generation: s.active_generation || null });
       }
+      // An unresolved marker can hold publication for its execution even before STOP is installed.
+      if (op.action === "publish" && this.ctx.storage.sql.exec(
+        "SELECT 1 FROM operations WHERE epoch = ? AND execution_id = ? AND action != 'publish' AND state != 'settled' LIMIT 1",
+        epoch, op.execution_id).toArray().length) {
+        return refuse("unresolved_markers");
+      }
       const sameAction = this.ctx.storage.sql.exec(
         "SELECT 1 AS hit FROM operations WHERE epoch = ? AND generation = ? AND action = ? AND execution_id = ? AND object_key = ?",
         epoch, generation, op.action, op.execution_id, op.key).toArray()[0];
@@ -300,7 +351,9 @@ export class CountLifecycle extends DurableObject {
   // commit recomputes the identity from persisted rows and compares keys before it writes anything.
   async settleOperation({ epoch, generation, operation, evidence } = {}) {
     const op = operationOf(operation);
-    if (!posInt(epoch) || !posInt(generation) || !op || !plain(evidence) || bytesOf(evidence) > MAX_EVIDENCE_BYTES) {
+    if (!posInt(epoch) || !posInt(generation) || !op ||
+        ((op.action === "publish" || evidence !== undefined) &&
+          (!plain(evidence) || bytesOf(evidence) > MAX_EVIDENCE_BYTES))) {
       return refuse("invalid_settlement");
     }
     const start = this.ctx.storage.transactionSync(() => {
@@ -312,6 +365,7 @@ export class CountLifecycle extends DurableObject {
     });
     if (start.refusal) return start.refusal;
     if (start.row.state === "settled") return tracked(start.row);
+    if (op.action !== "publish") return this.#settleMarker(epoch, generation, op, start);
     const verifier = this.constructor.verifier;
     if (!verifier) return refuse("settlement_unverified", { state: start.row.state });
 
@@ -341,6 +395,38 @@ export class CountLifecycle extends DurableObject {
       }
       return refuse("evidence_unverified");
     });
+  }
+
+  async #settleMarker(epoch, generation, op, start) {
+    const storage = this.constructor.markerStorage;
+    if (!storage) return refuse("settlement_unverified", { state: start.row.state });
+    const attempt = Symbol();
+    const execution = op.execution_id;
+    this.#markerAttempts.set(execution, attempt);
+    try {
+      let result;
+      try {
+        result = await observeMarker(storage(this.env), frozenCopy(start.key));
+      } catch {
+        result = null;
+      }
+      return this.ctx.storage.transactionSync(() => {
+        const denied = this.#authorize();
+        if (denied) return denied;
+        const now = this.#checked(epoch, generation, op);
+        if (now.refusal) return now.refusal;
+        if (JSON.stringify(operationIdentity(now.scope, now.row)) !== start.key) return refuse("identity_changed");
+        if (now.row.state === "settled") return tracked(now.row);
+        if (this.#markerAttempts.get(execution) !== attempt) return refuse("superseded_attempt");
+        if (!result) return refuse("evidence_unverified");
+        this.ctx.storage.sql.exec(
+          "UPDATE operations SET state = 'settled', reason = NULL, result = ? WHERE operation_id = ?",
+          JSON.stringify(result), op.operation_id);
+        return { ok: true, disposition: "settled", state: "settled", result };
+      });
+    } finally {
+      if (this.#markerAttempts.get(execution) === attempt) this.#markerAttempts.delete(execution);
+    }
   }
 
   // Resume ordering rule. Admission: each resume that passes the pre-checks is assigned the next
