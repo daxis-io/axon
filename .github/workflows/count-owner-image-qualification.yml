@@ -1,0 +1,89 @@
+name: COUNT owner image qualification
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/count-owner-image-qualification.yml'
+      - 'dist-exec/qualification/count-owner-image/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_COMMIT: 2a4ed207e8dda9abfb7bd1baead4f845daf0e358
+  IMAGE_TREE: 7f77af06551f5bf00ea91655c1d67ba8aaab3e17
+  CLOUDFLARE_CF_FETCH_ENABLED: 'false'
+
+jobs:
+  offline-owner-image:
+    name: Workerd SQLite owner and pinned Linux image (offline runtime)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      # Independent image PR #234. The Worker keeps its own checkout and dependencies.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.IMAGE_COMMIT }}
+          path: .count-image-source
+          persist-credentials: false
+      - name: Verify pinned source and recover disk on the ephemeral runner
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(git -C .count-image-source rev-parse HEAD)" = "$IMAGE_COMMIT"
+          test "$(git -C .count-image-source rev-parse 'HEAD^{tree}')" = "$IMAGE_TREE"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.95.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install pinned Workerd and Miniflare
+        working-directory: dist-exec/crates/scan-leaf-worker
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Compile the pinned fixture exporter
+        working-directory: .count-image-source/dist-exec
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/count-image-export-target
+        run: |
+          set -euo pipefail
+          cargo test --locked -p axon-orders-revenue --features gate-suite --test count_receiver_supervisor \
+            --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/count-image-export-build.jsonl"
+          exe=$(jq -ser '
+            [ .[] | select(.reason == "compiler-artifact" and .target.name == "count_receiver_supervisor"
+              and .profile.test and .executable != null) | .executable ]
+            | if length == 1 then .[0] else error("expected one fixture exporter") end
+          ' "$RUNNER_TEMP/count-image-export-build.jsonl")
+          test -x "$exe"
+          cp "$exe" "$RUNNER_TEMP/count-image-exporter"
+          rm -rf "$CARGO_TARGET_DIR"
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the exact image with its no-push gate
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/count-owner-image-evidence"
+          .count-image-source/dist-exec/crates/orders-revenue/scripts/image-gate.sh \
+            --commit "$IMAGE_COMMIT" --min-free-gib 20 \
+            --receipt "$RUNNER_TEMP/count-owner-image-evidence/image.json"
+          cat "$RUNNER_TEMP/count-owner-image-evidence/image.json"
+      - name: Launch once and verify the durable restart and guest shutdown
+        run: |
+          set -euo pipefail
+          node dist-exec/qualification/count-owner-image/qualify.mjs \
+            .count-image-source "$RUNNER_TEMP/count-owner-image-evidence/image.json" \
+            "$RUNNER_TEMP/count-image-exporter" "$RUNNER_TEMP" "$RUNNER_TEMP/count-owner-image-evidence"
+      - name: Upload source, launch, restart and teardown evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: count-owner-image-evidence
+          path: ${{ runner.temp }}/count-owner-image-evidence
+          if-no-files-found: error
+          retention-days: 14
