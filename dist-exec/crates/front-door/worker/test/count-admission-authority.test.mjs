@@ -112,6 +112,13 @@ const readback = (mf, key = PHYSICAL) => post(mf, "/r2/get", { key });
 const status = (mf) => post(mf, "/lc/status", { args: {} });
 const lc = (mf, op, args = {}, name) => post(mf, `/lc/${op}`, name === undefined ? { args } : { name, args });
 const admission = (mf, extra = {}) => post(mf, "/admit", { key: KEY, body: BODY, ...extra });
+const opOf = (mf) => post(mf, "/operation", { key: KEY, body: BODY });
+// The identity fields of an operation, as persisted (the boundary snapshot is compared on these).
+// The operation names the key `key`; the persisted row names it `object_key`. Both are the physical key.
+const identityOf = (o) => ({
+  operation_id: o.operation_id, action: o.action, execution_id: o.execution_id,
+  object_key: o.object_key ?? o.key, record_sha256: o.record_sha256, bytes: o.bytes,
+});
 
 // The current epoch and an acquired generation: the only way an admission can register.
 async function open(mf) {
@@ -179,9 +186,14 @@ test("one authorized create: one registered intent, one create-only PUT, exact r
   const { epoch, generation } = await open(s.mf);
   const r = await admission(s.mf, { epoch, generation });
   assert.deepEqual([r.status, r.state, r.created, r.writes], ["settled", "settled", true, 1]);
+  // The bucket-call boundary saw the exact durable pending identity before the PUT was permitted.
+  assert.deepEqual(identityOf(r.boundary), identityOf(await opOf(s.mf)));
+  assert.deepEqual([r.boundary.state, r.boundary.collision, r.boundary.epoch, r.boundary.generation], ["pending", false, epoch, generation]);
   const got = await readback(s.mf);
   assert.equal(got.observed, "present");
   assert.equal(got.text, BODY);
+  // Provenance: the object carries this operation's id, written atomically with its bytes.
+  assert.equal(got.provenance, (await opOf(s.mf)).operation_id);
   assert.equal(got.size, BODY_BYTES);
   assert.deepEqual((await status(s.mf)).operations, { pending: 0, blocked: 0, settled: 1 });
   assert.deepEqual(await writesOf(s.mf), { puts: 1, deletes: 0 });
@@ -296,7 +308,7 @@ test("a late landing settles only from the authority's own readback; resume is t
   assert.equal((await post(mf, "/reconcile", { key: KEY, body: BODY, epoch, generation })).reason, "absent");
 
   // The in-flight PUT lands after the absence was observed.
-  const late = await post(mf, "/r2/put-if-absent", { key: PHYSICAL, body: BODY });
+  const late = await post(mf, "/r2/put-if-absent", { key: PHYSICAL, body: BODY, provenance: (await opOf(mf)).operation_id });
   assert.equal(late.created, true);
   await resetWrites(mf);
   const settled = await post(mf, "/reconcile", { key: KEY, body: BODY, epoch, generation });
@@ -313,7 +325,8 @@ test("a late landing settles only from the authority's own readback; resume is t
   assert.deepEqual(await writesOf(mf), { puts: 0, deletes: 0 });
 });
 
-test("a PUT that landed with its response lost settles on recovery from exact readback, with no second dispatch", async (t) => {
+// Post-bucket injection: the real conditional PUT landed, then its response is lost.
+test("a real PUT whose response is lost settles on recovery from exact readback, with no second dispatch", async (t) => {
   const s = await session(t);
   const { epoch, generation } = await open(s.mf);
   const lost = await admission(s.mf, { epoch, generation, fault: "lose-response-after-put" });
@@ -389,11 +402,12 @@ test("the pinned #247 entrypoints, Service-bound, answer their own pins and writ
   assert.equal((await status(s.mf)).retained, 0);
 });
 
-test("a PUT whose outcome is unknown stays pending: replays dispatch nothing, absence blocks, and the generation is held", async (t) => {
+// Pre-bucket injection: a synthetic transport error before any bucket call. No R2 request is made.
+test("a pre-bucket transport fault leaves the operation pending: replays dispatch nothing, absence blocks, the generation is held", async (t) => {
   const s = await session(t);
   const { epoch, generation } = await open(s.mf);
-  const unknown = await admission(s.mf, { epoch, generation, fault: "put-throws" });
-  assert.deepEqual([unknown.status, unknown.stage, unknown.state, unknown.writes], ["unknown", "put", "pending", 1]);
+  const unknown = await admission(s.mf, { epoch, generation, fault: "pre-bucket-throw" });
+  assert.deepEqual([unknown.status, unknown.stage, unknown.state, unknown.writes], ["unknown", "put", "pending", 0]);
   await resetWrites(s.mf);
   const replay = await admission(s.mf, { epoch, generation });
   assert.deepEqual([replay.status, replay.state, replay.writes], ["tracked", "pending", 0]);
@@ -402,4 +416,94 @@ test("a PUT whose outcome is unknown stays pending: replays dispatch nothing, ab
   const release = await lc(s.mf, "releaseGeneration", { epoch, generation });
   assert.deepEqual([release.ok, release.error], [false, "unresolved_operations"]);
   assert.deepEqual(await writesOf(s.mf), { puts: 0, deletes: 0 });
+});
+
+// The regression for the admission's own conditional PUT. It goes through /admit, not /r2/put-if-absent:
+// removing onlyIf from gate.js makes R2 overwrite the preseeded receipt, and this test then fails.
+test("the admission's own conditional PUT is the write: a preseeded different receipt is refused at the bucket boundary and never overwritten", async (t) => {
+  const s = await session(t);
+  const { epoch, generation } = await open(s.mf);
+  assert.equal((await post(s.mf, "/r2/put-if-absent", { key: PHYSICAL, body: FOREIGN })).created, true);
+  const before = await readback(s.mf);
+  await resetWrites(s.mf);
+
+  const r = await admission(s.mf, { epoch, generation });
+  assert.deepEqual([r.status, r.reason, r.recorded, r.writes], ["collision", "collision", true, 1]);
+  // The exact durable pending identity, observed at the bucket-call boundary before the PUT was permitted.
+  assert.deepEqual(identityOf(r.boundary), identityOf(await opOf(s.mf)));
+  assert.deepEqual([r.boundary.state, r.boundary.collision, r.boundary.epoch, r.boundary.generation], ["pending", false, epoch, generation]);
+  // R2 refused the create-only PUT: the foreign bytes, their etag and their missing provenance are untouched.
+  const after = await readback(s.mf);
+  assert.deepEqual([after.text, after.etag, after.provenance], [FOREIGN, before.etag, null]);
+  assert.deepEqual((await status(s.mf)).operations, { pending: 0, blocked: 1, settled: 0 });
+});
+
+test("a real conditional collision persists through STOP and a restart: blocked, no redispatch, no release or resume, exact foreign bytes", async (t) => {
+  const s = await session(t);
+  const { epoch, generation } = await open(s.mf);
+  assert.equal((await post(s.mf, "/r2/put-if-absent", { key: PHYSICAL, body: FOREIGN })).created, true);
+  await resetWrites(s.mf);
+  const collided = await admission(s.mf, { epoch, generation });
+  assert.deepEqual([collided.status, collided.reason, collided.recorded, collided.writes], ["collision", "collision", true, 1]);
+  const before = await readback(s.mf);
+  assert.equal((await lc(s.mf, "installStop", { epoch, request_id: STOP1 })).ok, true);
+  const mf = await s.restart();
+
+  assert.deepEqual((await status(mf)).operations, { pending: 0, blocked: 1, settled: 0 });
+  // Zero redispatch: a replay is tracked, and recovery refuses on the persisted collision fence.
+  const replay = await admission(mf, { epoch, generation });
+  assert.deepEqual([replay.status, replay.state, replay.writes], ["tracked", "blocked", 0]);
+  const recovered = await post(mf, "/reconcile", { key: KEY, body: BODY, epoch, generation });
+  assert.deepEqual([recovered.status, recovered.reason, recovered.writes], ["refused", "collision_fail_closed", 0]);
+  // No release and no resume while the collision stands.
+  const release = await lc(mf, "releaseGeneration", { epoch, generation });
+  assert.deepEqual([release.ok, release.error], [false, "unresolved_operations"]);
+  const resume = await lc(mf, "resume", { epoch, stop_request_id: STOP1, evidence: { fence: true, drain: true } });
+  assert.deepEqual([resume.ok, resume.error], [false, "generation_active"]);
+  // The foreign object is exactly what it was before the collision, after the restart.
+  const after = await readback(mf);
+  assert.deepEqual([after.text, after.etag, after.provenance], [FOREIGN, before.etag, null]);
+  assert.deepEqual(await writesOf(mf), { puts: 0, deletes: 0 });
+});
+
+test("a pre-existing byte-identical receipt is a collision, not the authorized write: a recorded collision never settles", async (t) => {
+  const s = await session(t);
+  const { epoch, generation } = await open(s.mf);
+  // Identical bytes, but written by no operation of ours: no provenance.
+  assert.equal((await post(s.mf, "/r2/put-if-absent", { key: PHYSICAL, body: BODY })).created, true);
+  await resetWrites(s.mf);
+  const r = await admission(s.mf, { epoch, generation });
+  assert.deepEqual([r.status, r.reason, r.recorded, r.writes], ["collision", "collision", true, 1]);
+  assert.equal((await status(s.mf)).operations.settled, 0);
+  const mf = await s.restart();
+  const recovered = await post(mf, "/reconcile", { key: KEY, body: BODY, epoch, generation });
+  assert.deepEqual([recovered.status, recovered.reason, recovered.writes], ["refused", "collision_fail_closed", 0]);
+  assert.equal((await readback(mf)).provenance, null);
+  assert.deepEqual(await writesOf(mf), { puts: 0, deletes: 0 });
+});
+
+// The crash window: R2 refused the PUT, the process is gone before the collision is recorded. Nothing
+// fences the operation then, so recovery must rely on provenance: identical bytes without our provenance
+// must block, never settle.
+test("a crash between collision observation and recording cannot settle an identical foreign receipt: provenance blocks it", async (t) => {
+  const s = await session(t);
+  const { epoch, generation } = await open(s.mf);
+  assert.equal((await post(s.mf, "/r2/put-if-absent", { key: PHYSICAL, body: BODY })).created, true);
+  await resetWrites(s.mf);
+  const crashed = await admission(s.mf, { epoch, generation, fault: "crash-after-collision-observed" });
+  assert.deepEqual([crashed.status, crashed.stage, crashed.state, crashed.writes], ["crashed", "after-collision-observed", "pending", 1]);
+  assert.equal((await status(s.mf)).operations.pending, 1);
+  assert.equal((await lc(s.mf, "installStop", { epoch, request_id: STOP1 })).ok, true);
+  const mf = await s.restart();
+
+  const recovered = await post(mf, "/reconcile", { key: KEY, body: BODY, epoch, generation });
+  assert.deepEqual([recovered.status, recovered.state, recovered.reason, recovered.writes], ["blocked", "blocked", "ambiguous", 0]);
+  assert.deepEqual((await status(mf)).operations, { pending: 0, blocked: 1, settled: 0 });
+  const release = await lc(mf, "releaseGeneration", { epoch, generation });
+  assert.deepEqual([release.ok, release.error], [false, "unresolved_operations"]);
+  const replay = await admission(mf, { epoch, generation });
+  assert.deepEqual([replay.status, replay.state, replay.writes], ["tracked", "blocked", 0]);
+  const after = await readback(mf);
+  assert.deepEqual([after.text, after.provenance], [BODY, null]);
+  assert.deepEqual(await writesOf(mf), { puts: 0, deletes: 0 });
 });

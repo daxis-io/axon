@@ -52,8 +52,9 @@ export function lifecycleStub(env, name = env.COUNT_LIFECYCLE_SCOPE) {
 }
 
 // The authority's observation of the persisted receipt key, taken by the Durable Object itself (see
-// harness.mjs), never supplied by a caller. Absence and a foreign object are observations; only the
-// verifier decides what they settle, and absence never settles.
+// harness.mjs), never supplied by a caller. `provenance` is the operation id carried in the object's
+// custom metadata, written atomically with the object by our own conditional PUT. Absence and a foreign
+// object are observations; only the verifier decides what they settle.
 export async function observeReceipt(bucket, row) {
   const object = await bucket.get(row.object_key);
   if (object === null) return { operation_id: row.operation_id, observed: "absent" };
@@ -61,19 +62,24 @@ export async function observeReceipt(bucket, row) {
   return {
     operation_id: row.operation_id, observed: "present", key: row.object_key,
     sha256: await sha256Hex(bytes), bytes: bytes.byteLength, etag: object.etag,
+    provenance: object.customMetadata?.operation ?? null,
   };
 }
 
 // Verifier for the publish action. It checks the readback against the frozen persisted identity and
-// refuses evidence for another operation. A foreign object at the create-only key is blocked, not
-// settled. Absence is blocked too: a late PUT can still land after the observation.
+// refuses evidence for another operation. Settlement needs the exact bytes AND this operation's
+// provenance: an object with the same bytes but no provenance is someone else's receipt (a pre-existing
+// identical object, for example) and blocks. Absence blocks too: a late PUT can still land. A collision
+// claim (recordCollision, which the Durable Object alone issues) can only block.
 export const verifier = {
   async settle(identity, evidence) {
     if (evidence?.operation_id !== identity.operation_id) return null;
     if (evidence.observed === "absent") return { outcome: "absent" };
+    if (evidence.observed === "collision") return { outcome: "ambiguous" };
     if (evidence.observed !== "present") return null;
     if (evidence.key !== identity.object_key) return null;
-    if (evidence.sha256 === identity.record_sha256 && evidence.bytes === identity.bytes) {
+    const ours = evidence.provenance === identity.operation_id;
+    if (ours && evidence.sha256 === identity.record_sha256 && evidence.bytes === identity.bytes) {
       return { outcome: "settled", result: { key: identity.object_key, sha256: evidence.sha256, bytes: evidence.bytes, etag: evidence.etag } };
     }
     return { outcome: "ambiguous" };
@@ -94,8 +100,22 @@ async function settleWith(stub, { epoch, generation, operation }) {
   return statusOf(await stub.settleOperation({ epoch, generation, operation }));
 }
 
+// The durable row, read at the bucket-call boundary. The PUT is permitted only for a row that is
+// pending, unfenced and carries exactly this operation's identity in this epoch and generation.
+function sameDurable(durable, operation, epoch, generation) {
+  return durable?.ok === true && durable.state === "pending" && durable.collision === false &&
+    durable.epoch === epoch && durable.generation === generation && durable.action === operation.action &&
+    durable.execution_id === operation.execution_id && durable.object_key === operation.key &&
+    durable.record_sha256 === operation.record_sha256 && durable.bytes === operation.bytes &&
+    durable.operation_id === operation.operation_id;
+}
+
 // The coordinator's create-only admission of one reservation receipt.
-//   fault: null | "crash-before-put" | "lose-response-after-put" | "put-throws" (qualification-only injection)
+//   fault (qualification-only injection, each labelled by where it acts):
+//     crash-before-put                 pre-bucket: the process is gone after registration; no bucket call
+//     pre-bucket-throw                 pre-bucket: a synthetic transport error before any bucket call
+//     crash-after-collision-observed   post-bucket: R2 refused the PUT, the process is gone before recording
+//     lose-response-after-put          post-bucket: the real PUT landed, its response is lost
 export async function admit(env, counts, { key, body, epoch, generation, fault = null }) {
   if (!env.COUNT_LIFECYCLE_SCOPE || !env.COUNT_LIFECYCLE) return { status: "refused", stage: "authority", reason: "authority_unwired", writes: counts.puts };
   const store = makeCountStore(scopedEnv(env, counts), "coordinator");
@@ -119,17 +139,40 @@ export async function admit(env, counts, { key, body, epoch, generation, fault =
     return { status: "tracked", state: granted.state, reason: granted.reason ?? null, writes: counts.puts };
   }
   if (fault === "crash-before-put") return { status: "crashed", stage: "before-put", state: "pending", writes: counts.puts };
+
+  // Boundary: the bucket call is permitted only against the exact durable pending identity, read here.
+  const boundary = await stub.durableIdentity({ operation_id: operation.operation_id });
+  if (!sameDurable(boundary, operation, epoch, generation)) {
+    return { status: "refused", stage: "boundary", reason: "identity_not_pending", writes: counts.puts, boundary };
+  }
+
   let landed;
   try {
-    if (fault === "put-throws") { counts.puts++; throw new Error("injected transport failure"); }
-    // The single create-only PUT of this operation; countingBucket records the attempt.
-    landed = await countingBucket(env.CONTROL, counts).put(operation.key, bytes, { onlyIf: { etagDoesNotMatch: "*" } });
+    if (fault === "pre-bucket-throw") throw new Error("injected transport failure before the bucket call");
+    // The single create-only PUT of this operation, with its provenance. countingBucket records the attempt.
+    landed = await countingBucket(env.CONTROL, counts).put(operation.key, bytes, {
+      onlyIf: { etagDoesNotMatch: "*" },
+      customMetadata: { operation: operation.operation_id },
+    });
   } catch {
-    return { status: "unknown", stage: "put", state: "pending", writes: counts.puts };
+    return { status: "unknown", stage: "put", state: "pending", writes: counts.puts, boundary };
   }
-  if (fault === "lose-response-after-put") return { status: "crashed", stage: "after-put", state: "pending", writes: counts.puts };
+
+  if (landed === null) {
+    // R2 refused the create-only PUT: the key already held an object, identical or not. That is a
+    // definitive collision, not our write, and it is recorded as a fail-closed outcome.
+    if (fault === "crash-after-collision-observed") {
+      return { status: "crashed", stage: "after-collision-observed", state: "pending", writes: counts.puts, boundary };
+    }
+    const recorded = await stub.recordCollision({ epoch, generation, operation });
+    return {
+      status: "collision", stage: "bucket", reason: "collision", recorded: recorded.ok === true,
+      state: recorded.ok === true ? recorded.state : "pending", writes: counts.puts, boundary,
+    };
+  }
+  if (fault === "lose-response-after-put") return { status: "crashed", stage: "after-put", state: "pending", writes: counts.puts, boundary };
   const settled = await settleWith(stub, { epoch, generation, operation });
-  return { ...settled, created: landed !== null, writes: counts.puts };
+  return { ...settled, created: landed !== null, writes: counts.puts, boundary };
 }
 
 // Recovery of a registered operation: the same derivation, no PUT. A row that was never granted
