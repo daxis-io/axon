@@ -993,6 +993,7 @@ async fn reap(slot: &mut Option<Child>, term_deadline: Instant) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::process::ExitStatusExt;
 
     fn status(raw: i32) -> ExitStatus {
@@ -1143,19 +1144,57 @@ mod tests {
         assert_eq!(fs::read(&path).expect("read"), vec![0u8; 12]);
     }
 
-    /// The control directory must be fresh: an entry already there is refused, and it is untouched.
+    /// A temporary directory with an exact mode. `tempfile::tempdir()` creates the directory with the
+    /// process umask applied (0755 here), which `prepare_dir` refuses on purpose. So the fixture sets
+    /// the mode after creation, where no umask applies, and never relies on the default.
+    fn tempdir_with_mode(mode: u32) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).expect("mode");
+        dir
+    }
+
+    /// A private, owned directory that holds an entry is refused by the freshness check, and the entry
+    /// is left as it was. The mode is 0700, so the refusal can only come from freshness.
     #[test]
     fn a_non_fresh_control_directory_is_refused_and_untouched() {
-        let dir = tempfile::tempdir().expect("tempdir");
+        let dir = tempdir_with_mode(0o700);
         let stale = dir.path().join(PROFILE_NAME);
         fs::write(&stale, b"PRE").expect("stale entry");
-        assert!(prepare_dir(dir.path()).is_err());
+        let refusal = prepare_dir(dir.path()).expect_err("a non-fresh directory is refused");
+        assert!(refusal.to_string().contains("not fresh"), "{refusal}");
         assert_eq!(fs::read(&stale).expect("kept"), b"PRE");
     }
 
+    /// A private, owned, empty directory is accepted.
     #[test]
-    fn a_fresh_control_directory_is_accepted() {
-        let dir = tempfile::tempdir().expect("tempdir");
+    fn a_fresh_private_control_directory_is_accepted() {
+        let dir = tempdir_with_mode(0o700);
         assert!(prepare_dir(dir.path()).is_ok());
+    }
+
+    /// A directory open to group or other is refused by its mode, and the mode is checked before the
+    /// contents: the refusal names the mode, not freshness, and nothing in the directory is touched.
+    #[test]
+    fn a_control_directory_open_to_others_is_refused_by_mode_first() {
+        let dir = tempdir_with_mode(0o755);
+        let stale = dir.path().join(PROFILE_NAME);
+        fs::write(&stale, b"PRE").expect("stale entry");
+        let refusal = prepare_dir(dir.path()).expect_err("an open directory is refused");
+        assert!(refusal.to_string().contains("mode 0700"), "{refusal}");
+        assert!(!refusal.to_string().contains("not fresh"), "{refusal}");
+        assert_eq!(fs::read(&stale).expect("kept"), b"PRE");
+    }
+
+    /// A missing control path is created by the launch as a private directory, and then accepted.
+    #[test]
+    fn a_missing_control_directory_is_created_private_and_accepted() {
+        let root = tempdir_with_mode(0o700);
+        let ctl = root.path().join("ctl");
+        prepare_dir(&ctl).expect("created and accepted");
+        let mode = fs::symlink_metadata(&ctl)
+            .expect("the created directory")
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }
