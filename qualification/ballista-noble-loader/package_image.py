@@ -118,7 +118,7 @@ def assemble(layout, source, archive, base_layer):
     require(file_sha(archive) == ARCHIVE, "ARCHIVE_DIGEST")
     layout.mkdir()
     (layout / "blobs" / "sha256").mkdir(parents=True)
-    base_source = source / "layer-0.tar.gz"
+    base_source = source / "layer.tar.gz"
     require(descriptor(base_source, LD) == base_layer, "BASE_LAYER")
     with tarfile.open(base_source, "r:gz") as layer:
         base_opt = [m for m in layer if m.name.rstrip("/") == "opt" or m.name.startswith("opt/axon")]
