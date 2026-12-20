@@ -479,6 +479,7 @@ test("scoped R2 relay passes signed inputs to one manual-redirect fetch and reje
     put(origin + path.replaceAll("w2-test", "another-id")),
     put(origin + path.replace("bench/", "bench%2F")),
     put(origin + path + "?uploads"),
+    new Request(origin + "/axon-dist-bench-control/bench/_ops/stop.json", { method: "DELETE" }),
     put(origin + path, { ...headers, "x-amz-copy-source": "other/source" }),
   ]) assert.equal((await write(request)).status, 403);
   assert.equal(sends, 0);

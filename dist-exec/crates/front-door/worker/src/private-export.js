@@ -62,13 +62,14 @@ function permittedObject(request, url, config) {
   }
   if (bucket === table.bucket) return read && key.startsWith(table.prefix);
   if (bucket === output.bucket) return (read || request.method === "PUT") && key.startsWith(`${output.prefix}x/${id}/`);
-  if (bucket !== control || (!read && !["PUT", "DELETE"].includes(request.method))) return false;
+  if (bucket !== control || !key.startsWith(output.prefix)) return false;
   const scoped = key.slice(output.prefix.length);
-  return key.startsWith(output.prefix) && (
+  const marker = scoped.startsWith(`_ops/running/${id}~`) || scoped === `_ops/running/${id}`;
+  if (request.method === "DELETE") return marker;
+  return (read || request.method === "PUT") && (
     scoped === "_ops/stop.json" || scoped === "_ops/ledger.json" ||
     scoped.startsWith(`x/${id}/_control/${id}/`) ||
-    scoped === `_ops/owners/${id}` || scoped.startsWith(`_ops/owners/${id}~`) ||
-    scoped.startsWith(`_ops/running/${id}~`) || scoped === `_ops/running/${id}`
+    scoped === `_ops/owners/${id}` || marker
   );
 }
 
