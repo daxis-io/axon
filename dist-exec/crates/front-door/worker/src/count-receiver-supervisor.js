@@ -3,6 +3,7 @@ export const SUPERVISOR = "/usr/local/bin/axon-count-receiver-supervisor";
 export const MAX_PROFILE_BYTES = 65_536;
 const HELPER = "/usr/local/bin/axon-count-receiver-exec";
 const MAX_REPLY_BYTES = 4_096;
+const DIGEST = /^[0-9a-f]{64}$/;
 const unavailable = () => new Error("COUNT receiver launch is unavailable");
 
 // The supervisor inherits the image environment plus these receiver inputs. In particular, callers cannot
@@ -13,6 +14,30 @@ const RECEIVER_ENV = new Set([
   "SPEND_GUARD_CONFIG",
 ]);
 export const isSupervisorEnv = env => Object.keys(env).every(key => RECEIVER_ENV.has(key));
+
+const sha256Hex = async bytes => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)),
+  byte => byte.toString(16).padStart(2, "0")).join("");
+
+// Use only the launch and credential fields of the pinned handoff schema. The receiver validates
+// the rest and still checks the original bytes. Profile.port is the receiver's bind, separate from
+// the supervisor argv's forwarder bind. This adapter needs an exact address and refuses port zero.
+export async function verifySupervisorProfile(launch, bytes, admit) {
+  if (await sha256Hex(bytes) !== launch.profileSha256 || !admit()) throw unavailable();
+  const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+  const profile = JSON.parse(text);
+  const { port, readiness, bearer_sha256: queryDigest } = profile;
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || port === launch.port ||
+      readiness === null || typeof readiness !== "object" || Object.keys(readiness).length !== 2 ||
+      readiness.launch_id !== launch.launchId || typeof queryDigest !== "string" ||
+      queryDigest.length !== 64 || !DIGEST.test(queryDigest)) throw unavailable();
+
+  const stdin = new TextEncoder().encode(launch.readinessBearer);
+  const readinessDigest = await sha256Hex(stdin);
+  if (!admit() || readiness.bearer_sha256 !== readinessDigest || queryDigest === readinessDigest ||
+      Object.values(launch.receiverEnv).some(value =>
+        value.includes(launch.readinessBearer) || value.includes(text.trim()))) throw unavailable();
+  return { stdin, receiverAddress: `127.0.0.1:${port}` };
+}
 
 async function sendInput(stdin, bytes, admit, confirm) {
   const writer = stdin.getWriter();
@@ -75,22 +100,19 @@ async function runHelper(handle, exec, kind, bytes, admit, confirm) {
   return output.value;
 }
 
-export async function startSupervisorReceiver(handle, exec, launch, profile, admit, confirm) {
+export async function startSupervisorReceiver(handle, exec, launch, profile, readiness, admit, confirm) {
   const delivered = await runHelper(handle, exec, "profile", profile, admit, confirm);
   if (delivered !== '{"ok":true,"state":"delivered"}\n') throw unavailable();
   await confirm();
 
-  const bearer = new TextEncoder().encode(launch.readinessBearer);
-  const line = await runHelper(handle, exec, "readiness", bearer, admit, confirm);
+  const line = await runHelper(handle, exec, "readiness", readiness.stdin, admit, confirm);
   const reply = JSON.parse(line);
   // The helper emits one compact JSON line. Round-tripping detects duplicate fields and partial or trailing data.
   if (line !== JSON.stringify(reply) + "\n" || Object.keys(reply).length !== 6 ||
       reply.ok !== true || reply.state !== "ready" || reply.launch_id !== launch.launchId ||
       reply.profile_sha256 !== launch.profileSha256 || typeof reply.boot_id !== "string" ||
       !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(reply.boot_id) ||
-      reply.boot_id.length !== 36 || typeof reply.receiver !== "string") throw unavailable();
-  const receiver = /^127\.0\.0\.1:([1-9][0-9]{0,4})$/.exec(reply.receiver);
-  if (!receiver || receiver[0] !== reply.receiver || Number(receiver[1]) > 65535) throw unavailable();
+      reply.boot_id.length !== 36 || reply.receiver !== readiness.receiverAddress) throw unavailable();
   await confirm();
   return reply.boot_id;
 }

@@ -37,7 +37,7 @@
 import { inspectCountRoleLaunch, startCountRoleContainer } from "./count-role-bootstrap.js";
 import { createCountReceiverReadinessVerifier } from "./count-receiver-readiness.js";
 import {
-  isSupervisorEnv, MAX_PROFILE_BYTES, startSupervisorReceiver, SUPERVISOR,
+  isSupervisorEnv, MAX_PROFILE_BYTES, startSupervisorReceiver, SUPERVISOR, verifySupervisorProfile,
 } from "./count-receiver-supervisor.js";
 
 export const RECEIVER_BINARY = "axon-orders-revenue";
@@ -176,12 +176,12 @@ function createLauncher(options, supervised) {
   async function activate(token, ctx, env, next, handle, ownedNow, image, profile, exec) {
     try {
       let bytes;
+      let readiness;
       if (supervised) {
         bytes = new Uint8Array(await profile.arrayBuffer());
         if (!ownedNow()) throw unavailable();
-        const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-        const hex = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
-        if (hex !== next.profileSha256 || !ownedNow()) throw unavailable();
+        readiness = await verifySupervisorProfile(next, bytes, ownedNow);
+        if (!ownedNow()) throw unavailable();
       }
       const entrypoint = supervised
         ? [SUPERVISOR, next.profileSha256, next.launchId, `127.0.0.1:${next.port}`]
@@ -198,7 +198,7 @@ function createLauncher(options, supervised) {
           })) !== true || !admit()) throw unavailable();
         };
         await confirm();
-        const bootId = await startSupervisorReceiver(handle, exec, next, bytes, admit, confirm);
+        const bootId = await startSupervisorReceiver(handle, exec, next, bytes, readiness, admit, confirm);
         if (!admit()) throw unavailable();
         return bootId;
       }
@@ -235,7 +235,7 @@ function createLauncher(options, supervised) {
     // this handle, and the provider still reports this launch. Resolves refusal (rejects) at the cutoff at the latest.
     // Never retries, and never stops or destroys a process.
     async start(ctx, env, launch, rawProfile = undefined) {
-      if (busy()) throw unavailable(); // busy: no state change and no effect
+      if (busy() || (!supervised && rawProfile !== undefined)) throw unavailable();
       // Reserve the activation before any caller-controlled read (launch, env, ctx, the owner's reader). A nested call made
       // from inside one of those reads finds the fence up, refuses with no effect, and cannot overwrite this token.
       const token = { budget: null };
