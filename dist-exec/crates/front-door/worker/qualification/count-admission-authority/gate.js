@@ -91,7 +91,7 @@ export const verifier = {
 
 function statusOf(settled) {
   if (settled.ok !== true) return { status: "refused", stage: "settlement", reason: settled.error };
-  if (settled.state === "settled") return { status: "settled", state: "settled", disposition: settled.disposition };
+  if (settled.state === "settled") return { status: "settled", state: "settled", disposition: settled.disposition, receipt: settled.result };
   return { status: "blocked", state: settled.state, reason: settled.reason ?? null };
 }
 
@@ -116,7 +116,7 @@ function sameDurable(durable, operation, epoch, generation) {
 //     pre-bucket-throw                 pre-bucket: a synthetic transport error before any bucket call
 //     crash-after-collision-observed   post-bucket: R2 refused the PUT, the process is gone before recording
 //     lose-response-after-put          post-bucket: the real PUT landed, its response is lost
-export async function admit(env, counts, { key, body, epoch, generation, fault = null }) {
+export async function admit(env, counts, { key, body, epoch, generation, fault = null, beforePut }) {
   if (!env.COUNT_LIFECYCLE_SCOPE || !env.COUNT_LIFECYCLE) return { status: "refused", stage: "authority", reason: "authority_unwired", writes: counts.puts };
   const store = makeCountStore(scopedEnv(env, counts), "coordinator");
   const verdict = await store.create({ key, body });
@@ -138,6 +138,7 @@ export async function admit(env, counts, { key, body, epoch, generation, fault =
   if (granted.disposition !== "dispatch") {
     return { status: "tracked", state: granted.state, reason: granted.reason ?? null, writes: counts.puts };
   }
+  if (beforePut) await beforePut();
   if (fault === "crash-before-put") return { status: "crashed", stage: "before-put", state: "pending", writes: counts.puts };
 
   // Boundary: the bucket call is permitted only against the exact durable pending identity, read here.

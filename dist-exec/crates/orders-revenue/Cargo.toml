@@ -35,6 +35,8 @@ rustix = { version = "1", features = ["fs", "process"] }
 # lifecycle tests (tests/count_receiver_supervisor.rs, which also honours the test-only control
 # directory and startup bound). Adds no dependency.
 gate-suite = []
+# Builds the fenced, loopback-only admission path for the hosted qualification job.
+count-admission-qualification = []
 
 [[bin]]
 name = "axon-count-receiver-supervisor"
