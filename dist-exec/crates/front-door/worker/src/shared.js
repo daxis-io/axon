@@ -29,6 +29,7 @@
 import { createReadinessGate } from "./readiness.js";
 import {
   COORDINATOR_HEADER,
+  PRIVATE_EXPORT_ARRIVED_HEADER,
   LEAF_HEADER,
   MAX_QUERY_BYTES,
   authorized,
@@ -109,7 +110,7 @@ export function makeFrontDoor(mode) {
       return Number.isSafeInteger(ms) && ms > 0 && ms <= 6 * 3600 * 1000 ? ms : 60000;
     }
 
-    async forward(request, path) {
+    async forward(request, path, deadlineAtMs) {
       const init = {
         method: request.method,
         headers: request.headers,
@@ -122,7 +123,7 @@ export function makeFrontDoor(mode) {
       if (container) {
         // A real container is never driven by the local entry.
         if (mode.local) return refuse(503, "container_in_local_entry");
-        if (mode.readiness) return this.forwardWhenReady(container, request, path, init);
+        if (mode.readiness) return this.forwardWhenReady(container, request, path, init, deadlineAtMs);
         if (!container.running) {
           // Cold start. Private mode serializes it: overlapping cold requests share ONE
           // prepare-then-start (the DO interleaves at awaits), and a refusal is returned to all.
@@ -182,7 +183,7 @@ export function makeFrontDoor(mode) {
       return this.gate;
     }
 
-    async forwardWhenReady(container, request, path, init) {
+    async forwardWhenReady(container, request, path, init, deadlineAtMs) {
       const gate = this.gateFor(container);
       const ticket = gate.enter(request.signal);
       // The admission lease and the dispatched generation's in-flight lease are released exactly once: at the
@@ -203,6 +204,7 @@ export function makeFrontDoor(mode) {
         const admitted = await gate.admit(ticket);
         if (admitted.refusal) return admitted.refusal;
         const generation = admitted.generation;
+        if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) return refuse(504, "deadline_exceeded");
         if (this.exportLaunch && !this.exportLaunch.canForward()) return refuse(503, "private_export_unavailable");
         // Final synchronous check, then the dispatch: no await between them.
         const refusal = gate.beginForward(ticket, generation);
@@ -489,6 +491,11 @@ export function makeFrontDoor(mode) {
           const stopped = await stopRefusal(env);
           if (stopped) return stopped;
         }
+        let headers = request.headers;
+        if (bounded) {
+          headers = new Headers(headers);
+          headers.set(PRIVATE_EXPORT_ARRIVED_HEADER, String(Date.now()));
+        }
         // The limit is in UTF-8 bytes and enforced while the body streams.
         const body = await readLimited(request, MAX_QUERY_BYTES);
         if (body === null) return refuse(413, "body_too_large");
@@ -505,7 +512,7 @@ export function makeFrontDoor(mode) {
         }
         if (estimating) {
           const response = await coordinator(env).fetch(new Request("https://coordinator/v1/estimates", {
-            method: "POST", headers: request.headers, body,
+            method: "POST", headers, body,
           }));
           if (root == null || !response.ok) return response;
           const headers = new Headers(response.headers);
@@ -516,7 +523,7 @@ export function makeFrontDoor(mode) {
         if (!validExecutionId(id)) return refuse(400, "invalid_execution_id");
         if (bounded) {
           return coordinator(env).fetch(new Request("https://coordinator/v1/queries", {
-            method: "POST", headers: request.headers, body,
+            method: "POST", headers, body,
           }));
         }
         const execution = env.EXECUTION.get(env.EXECUTION.idFromName(id));

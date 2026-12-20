@@ -1,4 +1,4 @@
-import { COORDINATOR_HEADER, json, readLimited, refuse, validExecutionId, MAX_QUERY_BYTES } from "./lib.js";
+import { COORDINATOR_HEADER, PRIVATE_EXPORT_ARRIVED_HEADER, json, readLimited, refuse, validExecutionId, MAX_QUERY_BYTES } from "./lib.js";
 
 const CLAIM = "private-export-launch";
 const STOP = "private-export-stop";
@@ -7,6 +7,7 @@ const LEAF_URL = "http://axon-leaf.internal/v3/tasks";
 const STOP_PATH = "/v1/private-export/stop";
 const RECEIPT_PATH = "/v1/private-export/receipt";
 const TAIL_MS = 60_000;
+const QUERY_LIMIT_MS = 600_000;
 const STOP_DELIVERY_MS = 18_000;
 const STOP_ATTEMPTS = 3;
 
@@ -175,18 +176,30 @@ export class ExportLaunch {
     })[route];
     if (!allowance) return refuse(404, "not_found");
     let body;
+    let deadlineAtMs;
     if (submit) {
+      const now = Date.now();
+      const ingress = Number(request.headers.get(PRIVATE_EXPORT_ARRIVED_HEADER));
+      const arrived = Number.isSafeInteger(ingress) && ingress > 0 ? Math.min(now, ingress) : now;
       body = await readLimited(request, MAX_QUERY_BYTES);
       let parsed;
       try { parsed = JSON.parse(body); } catch { return refuse(400, "invalid_request"); }
       if (body === null || parsed?.execution_id !== config.id ||
           parsed?.expected_fixture_root !== this.env.TABLE_URI_PREFIX ||
           parsed?.query?.kind !== "export" || parsed.query.spec?.input?.snapshot_version !== 0 ||
-          parsed.query.spec?.partitioning?.scheme !== "single" ||
-          !Number.isSafeInteger(parsed.deadline_ms) || parsed.deadline_ms <= 0 || parsed.deadline_ms > 600_000 ||
-          parsed.deadline_ms > config.deadline - TAIL_MS - Date.now()) {
+          parsed.query.spec?.partitioning?.scheme !== "single") {
         return refuse(409, "private_export_request_refused");
       }
+      const { deadline_ms: relative, deadline_at_ms: absolute } = parsed;
+      if ((relative !== undefined && (!Number.isSafeInteger(relative) || relative <= 0 || relative > QUERY_LIMIT_MS)) ||
+          (absolute != null && (!Number.isSafeInteger(absolute) || absolute <= 0)) ||
+          (relative === undefined && absolute == null)) {
+        return refuse(409, "private_export_request_refused");
+      }
+      // Freeze the caller's endpoint before readiness. A later receipt can only shorten it.
+      deadlineAtMs = Math.min(config.deadline - TAIL_MS, arrived + (relative ?? QUERY_LIMIT_MS), absolute ?? Infinity);
+      if (Date.now() >= deadlineAtMs) return refuse(504, "deadline_exceeded");
+      body = JSON.stringify({ ...parsed, deadline_ms: relative ?? deadlineAtMs - arrived, deadline_at_ms: deadlineAtMs });
     }
     if (Date.now() >= config.deadline - TAIL_MS || this.retired ||
         (this.ctx.container.running && !this.active) ||
@@ -199,7 +212,7 @@ export class ExportLaunch {
       signal: request.signal,
       headers: { [COORDINATOR_HEADER]: this.env.COORDINATOR_SECRET, "content-type": "application/json" },
       body,
-    }), url.pathname);
+    }), url.pathname, deadlineAtMs);
   }
 
   async receipt() {

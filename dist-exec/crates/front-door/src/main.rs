@@ -171,7 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     std::thread::sleep(std::time::Duration::from_millis(remaining));
                     std::process::exit(0);
                 });
-                let (config, reach, profile) = deploy::for_private_export(&env)?;
+                let (config, reach, profile) = deploy::for_private_export(&env, deadline)?;
                 (config, reach, Some(profile))
             } else {
                 let (config, reach) = deploy::from_env(&env)?;

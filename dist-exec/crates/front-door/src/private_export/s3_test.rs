@@ -7,7 +7,7 @@ use axon_dist_harness::{read_export, run_export, Executor, ExportOptions};
 use axon_leaf_client::{LeafClient, SendBudget};
 use axon_native_executor::{app, Config, OutputConfig};
 use axon_object_commit::checksum::sha256_hex;
-use axon_object_commit::clock::SystemClock;
+use axon_object_commit::clock::{Clock, SystemClock};
 use axon_object_commit::native::ObjectStoreCommitStore;
 use axon_object_commit::{
     CommitStore, ETag, MemoryCommitStore, PutIfAbsent, PutIfMatch, SplitStore,
@@ -323,6 +323,7 @@ async fn budgeted_s3_and_leaf_export_match_the_typed_snapshot_and_seal_digest() 
     .unwrap();
     assert_eq!(output.list("bench/_ops/running/").await.unwrap().len(), 1);
 
+    let deadline_at_ms = SystemClock.now_ms() + 30_000;
     let (sealed, summary) = run_export(
         uri.as_str(),
         request,
@@ -332,6 +333,7 @@ async fn budgeted_s3_and_leaf_export_match_the_typed_snapshot_and_seal_digest() 
                 leaf_pool: Arc::new(leaf_pool),
                 native_pool: None,
             },
+            deadline_at_ms: Some(deadline_at_ms),
             max_retries: 0,
             ..ExportOptions::default()
         },
@@ -341,6 +343,11 @@ async fn budgeted_s3_and_leaf_export_match_the_typed_snapshot_and_seal_digest() 
     )
     .await
     .unwrap();
+    let execution = run_root.execution_record(id).unwrap().object_key;
+    let stored = output.get(&execution, 64 << 10).await.unwrap().unwrap();
+    let record: axon_scan_task::v3::ExecutionRecordV3 =
+        serde_json::from_slice(&stored.bytes).unwrap();
+    assert_eq!(record.deadline_at_ms, deadline_at_ms);
     assert_eq!(summary.placement.native, 0);
     assert_eq!(summary.invocations, 3);
     let mut actual = Vec::new();

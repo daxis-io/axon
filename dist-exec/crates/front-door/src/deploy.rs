@@ -413,10 +413,15 @@ pub fn from_env(env: Lookup<'_>) -> Result<(FrontDoorConfig, Reach), String> {
 
 pub fn for_private_export(
     env: Lookup<'_>,
+    launch_deadline_at_ms: u64,
 ) -> Result<(FrontDoorConfig, Reach, crate::server::PrivateExport), String> {
     let execution_id = var(env, "PRIVATE_EXPORT_EXECUTION_ID")
         .filter(|id| crate::api::valid_execution_id(id))
         .ok_or("missing private export execution id")?;
+    // Match the Worker launch profile's STOP reserve.
+    let work_deadline_at_ms = launch_deadline_at_ms
+        .checked_sub(60_000)
+        .ok_or("invalid private export launch deadline")?;
     let transport = Transport::new(env)?;
     if var(env, "CONTROL_BUCKET").is_none() {
         return Err("private export requires a separate control bucket".into());
@@ -425,6 +430,7 @@ pub fn for_private_export(
     let fence = transport.fence();
     let profile = crate::server::PrivateExport {
         execution_id,
+        work_deadline_at_ms,
         work: transport.budget,
         cleanup: output_store(env, &config.run.authorized, Some(&fence))?,
         fence: fence.budget,
@@ -733,6 +739,7 @@ mod tests {
         );
         let profile = crate::server::PrivateExport {
             execution_id: marker.execution_id.clone(),
+            work_deadline_at_ms: u64::MAX,
             work,
             cleanup: cleanup.clone(),
             fence: Arc::new(axon_leaf_client::SendBudget::new(128, 8 << 20)),

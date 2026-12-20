@@ -239,6 +239,17 @@ directly so the Worker can refuse warm submissions even if it could serve a
 cached reply. The coordinator rejects native placement in the estimate and before
 query admission. Its W2 process has no native client or native outbound route.
 
+The private Door freezes an absolute work deadline before readiness. It takes
+the earliest of the Worker arrival time plus the requested duration, any caller
+absolute deadline, and 60 seconds before the launch deadline. A valid absolute
+deadline can stand in for the duration, subject to the profile's 600-second
+maximum. A request with neither deadline is refused. The Door checks the
+endpoint again immediately before forwarding. The coordinator independently
+caps the endpoint at the launch's work cutoff and carries it through queueing,
+planning and the execution record. The commit protocol checks that record's
+deadline, with its clock-skew allowance, before issuing a new seal or publication
+write. An already dispatched conditional write can still settle late.
+
 The two outbound intercepts are the exact Leaf POST and the configured R2 S3
 HTTPS origin. The fixture prefix admits reads, and exchange and control paths
 are scoped to the launch's execution and exclusive output root. The Worker checks
@@ -272,6 +283,18 @@ separately authorized qualification.
   and caches only a confirmed receipt. A failed read or ambiguous outcome keeps its debit.
   A fence acknowledgement governs future publication. Already dispatched Leaf
   work can continue until it observes STOP or reaches its own deadline.
+
+  For one running marker, a fresh STOP, a one-page LIST, one export stage and
+  `N` existing open tasks, an uncontended full cancellation uses `12 + 3N`
+  S3 sends. The fixed operations are seven GETs (two STOP reads, marker,
+  execution, stage plan and the reads before the two execution CAS writes), four
+  PUTs (STOP, two execution CAS writes and the stage tombstone), and one LIST.
+  Each task takes two GETs and one conditional PUT. The retained W2 estimate
+  has 30 Leaf tasks, for 102 sends and 26 of 128 left for retries or
+  reconciliation. Contention, ambiguous writes, rejected creates that require
+  HEAD, and additional LIST pages can consume that headroom. This request
+  count cannot guarantee a completed fence under failure, the byte cap or the
+  cleanup deadline.
 - **Coordinator responses and lifetime**. The coordinator caps each profile
   app response body at 1 MiB before forwarding. The 19 ordinary requests and
   at most three STOP deliveries have a combined response body ceiling of 22 MiB. Readiness
@@ -283,9 +306,13 @@ separately authorized qualification.
   also applies. Alarm delivery, teardown and billing finalization are
   provider-controlled.
 - **Attribution**. `GET /v1/private-export/receipt` returns the durable launch
-  claim and `axon_w2_launch` label, the stored STOP receipt with work and fence
-  allowance readbacks, and the final Cloudflare running-state observation. An
-  independent provider receipt must match the label to the deployed app and
+  claim and `axon_w2_launch` label, STOP delivery metadata, and the final
+  Cloudflare running-state observation. Only a confirmed STOP receipt retains
+  the work and fence allowance readbacks durably. If no STOP reaches the
+  coordinator, the absolute execution deadline still gates publication, the
+  process exits at the launch deadline, and the DO attempts destruction. The
+  STOP record and publication fence remain unconfirmed, including when
+  inactivity is observed. An independent provider receipt must match the label to the deployed app and
   all placements, reconcile `containersUsageAdaptiveGroups.sum.txBytes` and
   allocated resources across launch through drain, and wait for billing lag.
   A missing receipt or uncertain drain keeps the provider reserve held.
@@ -295,9 +322,12 @@ The coordinator charges its own Leaf task POSTs, S3 planning reads, exchange
 verification and readback, publication and control calls, including STOP
 polling and fencing. The Leaf Worker reads table metadata and Parquet ranges
 through `TABLES` and writes Parquet parts, manifest pages and receipts directly
-through its `OUTPUT` R2 binding. Its output-binding reads and conditional writes
-also stay on the Leaf side. The hosted Leaf's `STOP_STATUS` service checks the
-STOP object via a control-bucket HEAD in the Door Worker. Those binding
+through its `OUTPUT` R2 binding. The binding grants exchange bucket access.
+Leaf code scopes staging to the authorized sink. The coordinator owns the
+create-only seal and competing closure tombstone in the separate control
+bucket, which the Leaf has no direct binding to. The Leaf's output-binding reads
+and conditional writes stay on the Leaf side. Its hosted `STOP_STATUS` service
+checks the STOP object via a control-bucket HEAD in the Door Worker. Those binding
 operations, the Leaf response body and reads by an independent export verifier
 do not debit the coordinator's outbound request allowance.
 

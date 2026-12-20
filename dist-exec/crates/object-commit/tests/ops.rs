@@ -174,6 +174,52 @@ fn owned_marker(root: &OutputRootV3, id: &str, owner: &str) -> RunningMarkerV1 {
 }
 
 #[tokio::test]
+async fn nominal_stop_fence_counts_the_w2_thirty_task_shape() {
+    use axon_scan_task::v3::{OutputKindV3, PartitionSchemeV3};
+
+    let counts = Arc::new(OpCounts::default());
+    let store = CountingStore::new(store(), counts.clone());
+    let clock = ManualClock::new(1);
+    let root = OutputRootV3::parse("r2://exports/bench/").unwrap();
+    let running = marker(&root, "w2");
+    let execution = OutputRootV3::parse(&running.execution_root).unwrap();
+    let coordinator = support::coord(&store, &execution, &clock, "coordinator");
+    coordinator
+        .start_execution("w2", axon_object_commit::conformance::PLAN, 660_000)
+        .await
+        .unwrap();
+    let task_ids: Vec<_> = (0..30).map(|i| format!("task-{i:02}")).collect();
+    let tasks: Vec<_> = task_ids.iter().map(|id| (id.as_str(), None)).collect();
+    let mut plan = support::plan(&execution, "w2", "export", &tasks);
+    plan.output = OutputKindV3::ParquetExport;
+    plan.partitioning.scheme = PartitionSchemeV3::Single;
+    coordinator.register_stage(&plan).await.unwrap();
+    mark_running(&store, &root, &running).await.unwrap();
+
+    let before = counts.snapshot();
+    assert!(read_stop(&store, &root).await.unwrap().is_none());
+    let stop = StopRecordV1::new("ops", "nominal full cancellation", 2);
+    set_stop(&store, &root, &stop).await.unwrap();
+    let report = fence_running(&store, &root, &clock, &stop.describe())
+        .await
+        .unwrap();
+    assert_eq!(report.cancelled, ["w2"]);
+    assert!(report.is_complete());
+    assert_eq!(read_stop(&store, &root).await.unwrap(), Some(stop));
+    let spent = counts.snapshot().since(&before);
+    assert_eq!(
+        (
+            spent.get,
+            spent.put,
+            spent.list,
+            spent.delete,
+            spent.put_rejected
+        ),
+        (7 + 2 * 30, 4 + 30, 1, 0, 0)
+    );
+}
+
+#[tokio::test]
 async fn the_stop_fence_cancels_every_marked_running_execution_by_cas() {
     let store = store();
     let clock = axon_object_commit::clock::SystemClock;

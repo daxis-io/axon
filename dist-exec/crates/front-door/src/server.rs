@@ -79,6 +79,7 @@ pub struct FrontDoorConfig {
 
 pub struct PrivateExport {
     pub(crate) execution_id: String,
+    pub(crate) work_deadline_at_ms: u64,
     pub(crate) work: Arc<axon_leaf_client::SendBudget>,
     pub(crate) cleanup: Arc<dyn axon_object_commit::CommitStore>,
     pub(crate) fence: Arc<axon_leaf_client::SendBudget>,
@@ -90,6 +91,13 @@ pub struct PrivateExport {
 pub(crate) struct PrivateExportStop {
     work_before_stop: Option<(u64, u64)>,
     confirmed: Option<serde_json::Value>,
+}
+
+fn query_deadline_at_ms(query: &QueryRequestV1, received_ms: u64, work_cutoff: Option<u64>) -> u64 {
+    received_ms
+        .saturating_add(query.deadline_ms)
+        .min(query.deadline_at_ms.unwrap_or(u64::MAX))
+        .min(work_cutoff.unwrap_or(u64::MAX))
 }
 
 fn export_leaf_only(plan: &Planned, shape: &crate::budget::PlanShape) -> bool {
@@ -378,6 +386,7 @@ impl FrontDoor {
                     if export.input.snapshot_version == Some(0)
                         && matches!(export.partitioning, crate::api::PartitioningV1::Single))
                 && query.deadline_ms <= 600_000
+                && query.deadline_at_ms.is_some()
                 && !profile.stop_requested.load(Ordering::Acquire)
         })
     }
@@ -546,9 +555,13 @@ impl FrontDoor {
                 None,
             );
         }
-        let deadline_at_ms = received_ms
-            .saturating_add(query.deadline_ms)
-            .min(query.deadline_at_ms.unwrap_or(u64::MAX));
+        let deadline_at_ms = query_deadline_at_ms(
+            &query,
+            received_ms,
+            self.private_export
+                .as_ref()
+                .map(|profile| profile.work_deadline_at_ms),
+        );
         if deadline_at_ms <= now_ms() {
             return error(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", None);
         }
@@ -1030,6 +1043,7 @@ impl FrontDoor {
     /// per-execution check, without admitting or running anything. Clients (the scorecard's
     /// spend cap) use it to price a query before sending it.
     async fn estimate_only(self: Arc<Self>, request: Request) -> Response {
+        let received_ms = now_ms();
         let Ok(bytes) = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES).await else {
             return error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large", None);
         };
@@ -1051,6 +1065,12 @@ impl FrontDoor {
         }
         if !self.fixture_matches(&query) {
             return error(StatusCode::CONFLICT, "fixture_binding_mismatch", None);
+        }
+        let private_deadline = self.private_export.as_ref().map(|profile| {
+            query_deadline_at_ms(&query, received_ms, Some(profile.work_deadline_at_ms))
+        });
+        if private_deadline.is_some_and(|deadline| deadline <= now_ms()) {
+            return error(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", None);
         }
         let fixture_root = query.expected_fixture_root.clone();
         let Ok(_planning) = self.planning.try_acquire() else {
@@ -1107,6 +1127,9 @@ impl FrontDoor {
             })
         })
         .await;
+        if private_deadline.is_some_and(|deadline| deadline <= now_ms()) {
+            return error(StatusCode::GATEWAY_TIMEOUT, "deadline_exceeded", None);
+        }
         match planned {
             Ok(Ok((estimate, limits, refusal))) => {
                 let mut answer = serde_json::json!({
@@ -1410,5 +1433,32 @@ pub fn app(door: Arc<FrontDoor>) -> Router {
         ))
     } else {
         router
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_export_deadline_is_capped_at_the_launch_work_cutoff() {
+        let mut query: QueryRequestV1 = serde_json::from_value(serde_json::json!({
+            "execution_id": "w2",
+            "deadline_ms": 600_000,
+            "query": { "kind": "export", "spec": {
+                "input": { "table": "fact", "projection": ["a"], "snapshot_version": 0 },
+                "partitioning": { "scheme": "single" }
+            } }
+        }))
+        .unwrap();
+
+        // Ordinary routes still anchor a relative-only request at coordinator receipt.
+        assert_eq!(query_deadline_at_ms(&query, 15_000, None), 615_000);
+        // A late receipt or a later caller endpoint cannot move publication into the reserve.
+        assert_eq!(query_deadline_at_ms(&query, 15_000, Some(610_000)), 610_000);
+        query.deadline_at_ms = Some(620_000);
+        assert_eq!(query_deadline_at_ms(&query, 15_000, Some(610_000)), 610_000);
+        query.deadline_at_ms = Some(608_000);
+        assert_eq!(query_deadline_at_ms(&query, 15_000, Some(610_000)), 608_000);
     }
 }
