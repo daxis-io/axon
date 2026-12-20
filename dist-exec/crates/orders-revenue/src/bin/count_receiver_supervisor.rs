@@ -126,8 +126,13 @@ struct Delivery {
 
 /// A refusal: the stable code a caller matches, and a bounded cause for diagnosis. The detail names
 /// a transport class, a status or a field; it never carries a bearer, profile bytes or a secret.
+#[derive(Debug)]
 struct Refusal {
     code: &'static str,
+    /// For a deadline refusal, which deadline ended the launch: `receiver_expired` (the receiver's
+    /// own 504 on the profile's expiry) or `startup_deadline` (this supervisor's bound). Empty
+    /// otherwise.
+    cause: &'static str,
     detail: String,
 }
 
@@ -135,6 +140,17 @@ impl Refusal {
     fn new(code: &'static str, detail: impl Into<String>) -> Self {
         Self {
             code,
+            cause: "",
+            detail: bounded_detail(&detail.into()),
+        }
+    }
+
+    /// A deadline refusal (READINESS_DEADLINE) with its typed cause. Every deadline refusal is
+    /// terminal for the launch: no later readiness can succeed.
+    fn deadline(cause: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code: "READINESS_DEADLINE",
+            cause,
             detail: bounded_detail(&detail.into()),
         }
     }
@@ -144,6 +160,7 @@ impl From<&'static str> for Refusal {
     fn from(code: &'static str) -> Self {
         Self {
             code,
+            cause: "",
             detail: String::new(),
         }
     }
@@ -154,11 +171,14 @@ fn refused(code: &str) -> Value {
 }
 
 fn refused_with(refusal: &Refusal) -> Value {
-    if refusal.detail.is_empty() {
-        refused(refusal.code)
-    } else {
-        json!({"ok": false, "error": refusal.code, "detail": refusal.detail})
+    let mut reply = json!({"ok": false, "error": refusal.code});
+    if !refusal.detail.is_empty() {
+        reply["detail"] = json!(refusal.detail);
     }
+    if !refusal.cause.is_empty() {
+        reply["cause"] = json!(refusal.cause);
+    }
+    reply
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -651,23 +671,26 @@ async fn await_readiness(
         .to_owned();
     loop {
         let delivery = next_request(children, requests, until).await?;
-        let answer = match delivery.kind {
-            Kind::Profile => Ok(Err(Refusal::from("DUPLICATE_DELIVERY"))),
+        let decision = match delivery.kind {
+            Kind::Profile => Decision::Refuse(Refusal::from("DUPLICATE_DELIVERY")),
             Kind::Readiness => {
-                dispatch_readiness(pins, children, address, &delivery.body, &expected, until).await
+                match dispatch_readiness(pins, children, address, &delivery.body, &expected, until)
+                    .await
+                {
+                    Ok(decision) => decision,
+                    // A child failure ends the stage with a structured refusal to the requester.
+                    Err(failure) => {
+                        let _ = delivery.reply.send(refused_with(&Refusal::new(
+                            "SUPERVISOR_FAILED",
+                            failure.to_string(),
+                        )));
+                        return Err(failure);
+                    }
+                }
             }
         };
-        match answer {
-            // A supervisor-level failure ends the stage: the requester gets a structured refusal,
-            // and the caller returns the failure.
-            Err(failure) => {
-                let _ = delivery.reply.send(refused_with(&Refusal::new(
-                    "SUPERVISOR_FAILED",
-                    failure.to_string(),
-                )));
-                return Err(failure);
-            }
-            Ok(Ok(boot)) => {
+        match decision {
+            Decision::Ready(boot) => {
                 let _ = delivery.reply.send(json!({
                     "ok": true,
                     "state": "ready",
@@ -678,15 +701,51 @@ async fn await_readiness(
                 }));
                 return Ok(());
             }
-            Ok(Err(refusal)) => {
+            Decision::Refuse(refusal) => {
                 let _ = delivery.reply.send(refused_with(&refusal));
+            }
+            // A deadline ends the launch: the requester gets the typed refusal, and the stage fails.
+            Decision::Terminal(refusal) => {
+                let _ = delivery.reply.send(refused_with(&refusal));
+                return Err(format!(
+                    "the readiness deadline ended the launch ({})",
+                    refusal.cause
+                )
+                .into());
             }
         }
     }
 }
 
-/// One readiness dispatch. The outer error is a supervisor failure (a child exited, or the answer
-/// arrived after the deadline); the inner error is a refusal the receiver or the probe gave.
+/// What a readiness request does to the launch. `Ready` is the only success. `Refuse` answers the
+/// request and keeps the launch waiting. `Terminal` answers the request and ends the launch: a
+/// deadline cannot be undone by a later request.
+#[derive(Debug)]
+enum Decision {
+    Ready(Value),
+    Refuse(Refusal),
+    Terminal(Refusal),
+}
+
+/// The pure cutoff. `late` is whether the startup deadline had passed when the probe finished. Any
+/// answer after the deadline is refused, never reported ready, and is terminal; a deadline refusal
+/// is terminal too, as is the receiver's own expiry (504). Everything else is a refusal that keeps
+/// the launch waiting until the deadline.
+fn judge(answer: Result<Value, Refusal>, late: bool) -> Decision {
+    match answer {
+        // A deadline refusal already names its cause; it is kept as the probe reported it.
+        Err(refusal) if refusal.code == "READINESS_DEADLINE" => Decision::Terminal(refusal),
+        _ if late => Decision::Terminal(Refusal::deadline(
+            "startup_deadline",
+            "an answer arrived after the startup deadline; it is refused",
+        )),
+        Ok(boot) => Decision::Ready(boot),
+        Err(refusal) => Decision::Refuse(refusal),
+    }
+}
+
+/// One readiness dispatch. The outer error is a supervisor failure (a child exited); the decision is
+/// the typed result of the probe, judged once against the deadline.
 async fn dispatch_readiness(
     pins: &Pins,
     children: &mut Children,
@@ -694,19 +753,17 @@ async fn dispatch_readiness(
     body: &[u8],
     expected: &str,
     until: Instant,
-) -> Outcome<Result<Value, Refusal>> {
+) -> Outcome<Decision> {
     ensure_alive(children)?;
     if Instant::now() >= until {
-        return Err("startup deadline exceeded before readiness was dispatched".into());
+        return Ok(Decision::Terminal(Refusal::deadline(
+            "startup_deadline",
+            "startup deadline reached before readiness was dispatched",
+        )));
     }
-    let probed = readiness_probe(pins, address, body, expected, until).await;
+    let answer = readiness_probe(pins, address, body, expected, until).await;
     ensure_alive(children)?;
-    if Instant::now() >= until {
-        return Err(
-            "startup deadline exceeded: readiness arrived after it, so it is refused".into(),
-        );
-    }
-    Ok(probed)
+    Ok(judge(answer, Instant::now() >= until))
 }
 
 async fn readiness_probe(
@@ -732,8 +789,8 @@ async fn readiness_probe(
     // The wait between probes is part of the one startup budget.
     sleep_until((Instant::now() + PROBE_GAP).min(until)).await;
     if Instant::now() >= until {
-        return Err(Refusal::new(
-            "READINESS_DEADLINE",
+        return Err(Refusal::deadline(
+            "startup_deadline",
             "startup deadline reached between probes",
         ));
     }
@@ -755,8 +812,8 @@ async fn readiness_call(
     let cap = (Instant::now() + PROBE_CAP).min(until);
     match timeout_at(cap, readiness_once(client, address, bearer, pins)).await {
         Ok(answer) => answer,
-        Err(_) if Instant::now() >= until => Err(Refusal::new(
-            "READINESS_DEADLINE",
+        Err(_) if Instant::now() >= until => Err(Refusal::deadline(
+            "startup_deadline",
             "startup deadline reached during a probe",
         )),
         Err(_) => Err(Refusal::new(
@@ -802,12 +859,15 @@ async fn readiness_once(
         })?;
     let status = response.status();
     if status != StatusCode::OK {
-        let code = if status == StatusCode::GATEWAY_TIMEOUT {
-            "READINESS_DEADLINE"
-        } else {
-            "READINESS_REFUSED"
-        };
-        return Err(Refusal::new(code, format!("status {}", status.as_u16())));
+        // The receiver's own 504 is its expiry check on the profile's deadline: a typed, terminal
+        // refusal. Any other status is a refusal that keeps the launch waiting.
+        if status == StatusCode::GATEWAY_TIMEOUT {
+            return Err(Refusal::deadline("receiver_expired", "status 504"));
+        }
+        return Err(Refusal::new(
+            "READINESS_REFUSED",
+            format!("status {}", status.as_u16()),
+        ));
     }
     let body = bounded_body(response).await?;
     let boot: Value = serde_json::from_slice(&body)
@@ -1005,6 +1065,49 @@ mod tests {
         assert!(reason.contains("forwarder signal 15"));
         assert!(reason.contains("NOT CONFIRMED (still present)"));
         assert!(aggregate(Ok("a".into()), Ok("b".into())).is_ok());
+    }
+
+    fn boot() -> Value {
+        json!({"boot_id": "00000000-0000-4000-8000-000000000000"})
+    }
+
+    /// The cutoff, decided without any clock: a ready that is judged after the deadline is refused
+    /// and terminal, and so is any late answer. Only an on-time ready is a success.
+    #[test]
+    fn a_ready_judged_after_the_deadline_is_refused_not_reported() {
+        assert!(matches!(judge(Ok(boot()), false), Decision::Ready(_)));
+        match judge(Ok(boot()), true) {
+            Decision::Terminal(refusal) => {
+                assert_eq!(refusal.code, "READINESS_DEADLINE");
+                assert_eq!(refusal.cause, "startup_deadline");
+            }
+            other => panic!("a late ready must be terminal, got {other:?}"),
+        }
+        match judge(Err(Refusal::new("READINESS_REFUSED", "status 503")), true) {
+            Decision::Terminal(refusal) => assert_eq!(refusal.cause, "startup_deadline"),
+            other => panic!("a late refusal must be terminal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_receivers_expiry_is_terminal_and_a_transport_refusal_is_not() {
+        match judge(
+            Err(Refusal::deadline("receiver_expired", "status 504")),
+            false,
+        ) {
+            Decision::Terminal(refusal) => {
+                assert_eq!(refusal.code, "READINESS_DEADLINE");
+                assert_eq!(refusal.cause, "receiver_expired");
+            }
+            other => panic!("a 504 must be terminal, got {other:?}"),
+        }
+        assert!(matches!(
+            judge(
+                Err(Refusal::new("NOT_READY", "no connection accepted yet")),
+                false
+            ),
+            Decision::Refuse(_)
+        ));
     }
 
     /// A profile entry this launch created is removed; a replacement is not; and an existing entry

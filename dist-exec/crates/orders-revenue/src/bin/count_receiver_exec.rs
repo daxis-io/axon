@@ -181,6 +181,15 @@ fn is_code(text: &str) -> bool {
             .all(|byte| byte.is_ascii_uppercase() || byte == b'_')
 }
 
+/// A cause: lowercase letters and underscores, bounded in length.
+fn is_cause(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 40
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
+}
+
 /// Classifies the supervisor's one-line reply. Only a well-formed object with a boolean `ok` counts
 /// as a reply. `ok: true` is success and is passed through exactly. `ok: false` must name a stable
 /// code, and its detail must be bounded printable text; only those fields are printed. Anything
@@ -208,6 +217,13 @@ fn classify_reply(bytes: &[u8]) -> Result<(u8, String), Failure> {
                 .filter(|code| is_code(code))
                 .ok_or_else(|| malformed("a refusal without a stable code"))?;
             let mut refusal = json!({"ok": false, "error": code});
+            if let Some(cause) = object.get("cause") {
+                let cause = cause
+                    .as_str()
+                    .filter(|cause| is_cause(cause))
+                    .ok_or_else(|| malformed("a refusal cause that is not a stable identifier"))?;
+                refusal["cause"] = json!(cause);
+            }
             if let Some(detail) = object.get("detail") {
                 let detail = detail
                     .as_str()

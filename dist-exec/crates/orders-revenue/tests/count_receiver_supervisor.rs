@@ -552,13 +552,13 @@ async fn an_expired_profile_is_a_definitive_readiness_refusal() -> TestResult {
         refused.stderr
     );
     assert_eq!(refused.json["detail"].as_str(), Some("status 504"));
+    // The receiver's expiry is typed as such, and it is terminal: the launch fails at once rather
+    // than waiting out the startup bound, and the children are stopped and reaped.
+    assert_eq!(refused.json["cause"].as_str(), Some("receiver_expired"));
     assert!(
-        sup.child.try_wait()?.is_none(),
-        "a definitive refusal must leave the supervisor running for its stop"
+        !wait_exit(&mut sup.child).await.success(),
+        "a deadline refusal ends the launch as a failure"
     );
-
-    terminate(&sup.child);
-    assert!(wait_exit(&mut sup.child).await.success());
     assert_closed(sup.forwarder);
     Ok(())
 }
@@ -624,6 +624,7 @@ async fn a_probe_that_straddles_the_startup_deadline_is_refused_as_deadline() ->
         late.json["detail"].as_str(),
         Some("startup deadline reached during a probe")
     );
+    assert_eq!(late.json["cause"].as_str(), Some("startup_deadline"));
     assert!(!wait_exit(&mut sup.child).await.success());
     Ok(())
 }
