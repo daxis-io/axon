@@ -10,12 +10,15 @@ axon-front-door = { path = "../front-door" }
 axon-dist-harness = { path = "../dist-harness" }
 axon-dist-datagen = { path = "../datagen" }
 axon-object-commit = { path = "../object-commit", features = ["native"] }
+axon-scan-coordinator = { path = "../scan-coordinator" }
 axon-scan-leaf = { path = "../scan-leaf", features = ["native"] }
 axon-scan-task = { path = "../scan-task" }
 arrow-array.workspace = true
 arrow-cast.workspace = true
+arrow-ipc.workspace = true
 arrow-row.workspace = true
 arrow-schema.workspace = true
+base64.workspace = true
 clap = { version = "4.6", features = ["derive"] }
 datafusion.workspace = true
 delta_kernel = { workspace = true, features = ["arrow"] }

@@ -170,6 +170,7 @@ export function makeFrontDoor(mode) {
         prepare: () => (mode.prepareContainer ? mode.prepareContainer(this.role, this.ctx, this.env) : null),
         startContainer: () => container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true }),
         idleTimeoutMs: this.idleTimeoutMs(),
+        diagnose: mode.readinessDiagnostics?.(this.env, this.role),
       });
       return this.gate;
     }
@@ -203,7 +204,7 @@ export function makeFrontDoor(mode) {
         } catch (error) {
           // Dispatched: the error is surfaced as before (never replayed); readiness is invalidated only by a
           // port failure the caller did not cause.
-          gate.forwardFailed(generation, request.signal?.aborted === true);
+          gate.forwardFailed(ticket, generation, request.signal?.aborted === true);
           throw error;
         }
         if (response.body === null) return response;

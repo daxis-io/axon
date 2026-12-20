@@ -1,0 +1,20 @@
+{
+  "manifest_sha256": "821ff14e4c4a1cbe1e8915f35aff0a3fbbdf8d293ad48ab8f31e3b0440c581f9",
+  "target": "x86_64-unknown-linux-gnu",
+  "date": "2026-04-16",
+  "rustc": "1.95.0 (59807616e 2026-04-14)",
+  "minimal_components": {
+    "rustc": {
+      "xz_url": "https://static.rust-lang.org/dist/2026-04-16/rustc-1.95.0-x86_64-unknown-linux-gnu.tar.xz",
+      "xz_hash": "8426a3d170a5879f5682f5fbdd024a1779b3951e7baba685af2d6dc32a6dfc15"
+    },
+    "cargo": {
+      "xz_url": "https://static.rust-lang.org/dist/2026-04-16/cargo-1.95.0-x86_64-unknown-linux-gnu.tar.xz",
+      "xz_hash": "e74edd2cf7d0f1f1383b4f00eb90c843750bc489e2ccf7214e6476678a907425"
+    },
+    "rust-std": {
+      "xz_url": "https://static.rust-lang.org/dist/2026-04-16/rust-std-1.95.0-x86_64-unknown-linux-gnu.tar.xz",
+      "xz_hash": "047ea7098803d3500fa1072e9cee5392697e21525559e4458128a2bf874aa382"
+    }
+  }
+}

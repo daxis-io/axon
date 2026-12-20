@@ -1,0 +1,1 @@
+{"negatives":["stale echo","wrong attempt","wrong partition with valid echo","extra NULL","missing NULL","empty in place of rows","missing envelope fields","missing metrics","inconsistent metric","invalid local index"],"positives":["typed empty IPC","partition 1 as local 0","zero-slice plan"],"status":"passed"}

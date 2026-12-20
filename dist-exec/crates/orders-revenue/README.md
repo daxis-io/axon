@@ -179,3 +179,134 @@ tasks. The physical plan must contain one eligible WASM scan and one native redu
 dispatches have no resends, replacement fences, or speculative copies. Arrow delivery requires
 verified published state and the bounded single-result checks above. In this mode
 `x-axon-scan-bytes` reports the reserved upper bound, including unused allowance.
+
+### Local receiver launch readiness
+
+A trusted local supervisor can opt in through the same private, hash-pinned
+`--authorized-handoff` profile. Include the `hosted` configuration above and a
+`readiness` object with two fields.
+
+- `launch_id` is the canonical lowercase UUIDv4 the supervisor assigned to this launch.
+- `bearer_sha256` is the digest of a separate 32-byte random credential encoded as
+  64 lowercase hex characters before hashing. Use a fresh credential per launch.
+
+The receiver validates the private profile, manifest, and COUNT configuration
+before it creates a fresh boot UUID and serves the optional route. Send
+`POST /private/v1/count-readiness` directly to the printed loopback address with
+the readiness bearer and a JSON body containing exactly `role` and `launch_id`.
+The role must be `coordinator`. The receiver reads at most 256 body bytes with
+a one-second timeout. A matching, authenticated request before profile expiry
+returns `launch` (the trusted role and launch ID), `boot_id`, and
+`profile_sha256` with `Cache-Control: no-store`. The returned digest matches
+the supervisor's trusted SHA-256 of the exact private profile file bytes. Its
+coverage ends at those bytes. Environment-derived hosted COUNT configuration
+and full deployment identity require separate verification. Repeated probes
+return the same boot ID. A receiver started again with the same profile gets
+a new boot ID.
+Omitting `readiness` leaves the route unregistered. Probes have no access to
+query admission, the source, or the task and store clients.
+
+The proof relies on the supervisor's ownership of the loopback listener and
+trusted profile injection. Keep the route and credential inside that boundary.
+Connecting it to the provider launch observed in #258 requires a trusted owner
+to deliver that claim's launch ID to the intended receiver process, provision
+the probe credential, and verify replies over a process-bound private transport.
+An admission consumer would also need to revalidate the launch and boot before
+dispatch and establish ownership before any retirement.
+
+From `dist-exec`, run the receiver checks against the existing local COUNT
+fixture. The binary unit tests assert zero table and output operations. The
+integration test starts two receiver processes, checks refusals across contexts,
+and prints both launch IDs, profile digests, PIDs, and boot IDs before and after
+restart.
+
+```sh
+cargo shared test --locked -p axon-orders-revenue --bin axon-orders-revenue -j2 count_readiness -- --nocapture
+cargo shared test --locked -p axon-orders-revenue --test count_readiness -j2 -- --nocapture
+```
+
+### Receiver container image (build and smoke test only)
+
+`Dockerfile` builds `axon-orders-revenue` for linux/amd64 with `--authorized-handoff` as the
+entrypoint (non-root user, no exposed port, no default arguments, no baked-in secret or profile).
+Build and verify it only with `scripts/image-gate.sh`. The script refuses unless the checkout HEAD
+equals the 40-hex `--commit` and has no tracked changes. It then builds from an isolated
+`git archive` of that commit: a fresh bare repository that borrows only the object store, so
+local `info/attributes`, replace refs, system and user config do not affect the bytes. Untracked
+and ignored files cannot reach the build. It checks platform, revision label, user and ELF
+executable, and confirms startup refuses a missing staging profile, a proxy variable and wrong
+arguments, each with the receiver's own diagnostic.
+
+The script suite is `cargo test -p axon-orders-revenue --features gate-suite --test image_gate`.
+It stays outside default test discovery, and the `count receiver image` PR workflow runs it.
+A manual `docker build` does not verify its source, so its `SOURCE_COMMIT` label proves nothing.
+Nothing is published: the tag-driven `dist-exec-images.yml` does not build this image, and it
+stays unpublished until a reviewed transport and an operator qualify it. The smoke test starts no
+receiver and serves no COUNT.
+
+#### Opt-in startup supervisor (image side only)
+
+The image also carries three binaries from the same verified build: `axon-count-loopback` (the
+forwarder), `axon-count-receiver-supervisor` and `axon-count-receiver-exec` (the fixed helper). The
+default ENTRYPOINT is still the receiver directly, so #277's exact start command and this gate's
+entrypoint check are unchanged. A caller opts in per run with
+`--entrypoint /usr/local/bin/axon-count-receiver-supervisor`.
+
+- Pins: `axon-count-receiver-supervisor <profile-sha256> <launch-id> <forwarder-listen>`. The
+  digest and launch id are known before any profile byte arrives; the forwarder address is loopback.
+- Control: the supervisor binds `/run/axon-count-receiver/control.sock` inside a directory it
+  verifies as owned, mode 0700 and empty. The socket's own mode follows the process umask; it is not
+  chmod'ed, because the 0700 parent is what keeps it private, and no pathname mode change is made. `axon-count-receiver-exec profile|readiness` reads
+  bounded stdin (profile at most 65536 bytes, readiness bearer 64 hex digits) and delivers it. The
+  helper has no shell and no other argument, and it never prints its input.
+- Order: forwarder started and answering HTTP on its bound address; one profile whose bytes match
+  the pinned digest and launch (any other bytes are refused and not counted; a second accepted
+  profile is refused); the profile is written once with create-new at mode 0600; the receiver starts
+  with an allowlisted environment (only the deployment keys in `RECEIVER_ENV`) and reports its bound
+  loopback address; a readiness bearer whose digest matches the profile must produce two responses
+  with the exact launch and profile digest and the same boot id before the supervisor reports ready.
+- Lifecycle: the whole startup has one deadline. TERM is handled at every stage. A child exit fails
+  the supervisor. Only owned children are signalled, first with TERM and then with KILL after a
+  bound, and both are reaped. Readiness does not query the store.
+- Artifacts and trust contract (what is provable on Linux). The supervisor deletes no pathname, ever.
+  A launch needs a fresh, empty control directory: any entry already there is refused, and the
+  launch touches nothing in it. The socket and the profile are created with `bind` and `create_new`,
+  which never replace an entry. The profile's descriptor is held for the launch's whole life, and at
+  stop its bytes are zeroed through that descriptor, so the step looks up no name: whatever the name
+  refers to by then, nothing else is written, and this launch's bytes are overwritten. The descriptor
+  is retained before the first byte is written, and it is never replaced or dropped: a failed write
+  after it is held is terminal, and a second profile is refused before anything is created or written. The profile
+  name and the socket name are left as found; a stopped socket accepts no connection. This is exact
+  for the descriptor the launch holds. It is not a claim about pathnames, which are not checked or
+  changed, and it is not protection from a process with root in the guest, which can read the
+  profile while the launch runs. The trust boundary is the private guest: the 0700 directory, owned
+  by the receiver's uid, and the container's own storage, which is disposed of with the launch.
+- Helper reply contract: exit 0 only for the exact success for the request's kind (`delivered`, two
+  fields; `ready`, six fields with a loopback receiver address, a v4 launch id, the profile digest
+  and a v4 boot id); the reply must be one canonical compact JSON line. Exit 1 is a well-formed
+  refusal with a stable code and bounded fields. Exit 3 is a transport or wire failure
+  (`HELPER_UNAVAILABLE`, `HELPER_TIMEOUT`, `HELPER_IO`, `HELPER_NO_REPLY`) or a reply that is not
+  that shape (`HELPER_REPLY`); its content is never printed.
+
+Proof in this PR is image and runtime only:
+
+- `tests/count_receiver_supervisor.rs` (feature `gate-suite`) runs the real Linux binaries natively
+  in hosted CI against the receiver's synthetic hosted fixture in a private temporary directory.
+- `image-gate.sh` runs the three new binaries and their refusals in the assembled image under
+  `--network none`.
+- `scripts/guest-smoke.sh` boots the exact assembled image on linux/amd64 with `--network none`, a
+  read-only root, `--cap-drop ALL`, no published ports and the shipped entrypoint. Inside the guest
+  it delivers the exact synthetic profile through `axon-count-receiver-exec`, checks the negative
+  cases (readiness before a profile, one changed byte, a duplicate, a wrong bearer), requires the
+  supervisor's two-probe readiness with the exact profile digest and launch, checks the children are
+  the supervisor's own and the guest listens only on loopback, then stops the container with SIGTERM
+  and requires exit 0 and both children's TERM status. It submits no COUNT query and makes no
+  outbound call. Its evidence directory is uploaded as the `count-receiver-guest-smoke` artifact.
+
+The STOP record in the smoke fixture is written by the operator's supported path
+(`axon_object_commit::set_stop` on the output store that `stop` uses), with no guard, fence or
+query. The smoke observes that it is present before startup and unchanged after shutdown. It does
+not exercise a fence, and it claims none.
+
+Nothing here is the Cloudflare Container exec path, and the production CONTROL and exchange adapter
+is not part of this PR.

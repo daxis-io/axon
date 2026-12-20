@@ -150,21 +150,36 @@ export function hostedRefusal(env) {
 // The request body as text, refused once it passes `max` UTF-8 bytes while it streams (never
 // buffered past the limit). null when too large.
 export async function readLimited(request, max) {
-  const declared = Number.parseInt(request.headers.get("content-length") ?? "", 10);
-  if (Number.isSafeInteger(declared) && declared > max) return null;
-  if (!request.body) return "";
-  const reader = request.body.getReader();
+  const bytes = await readLimitedBytes(request, max);
+  return bytes === null ? null : new TextDecoder().decode(bytes);
+}
+
+export async function readLimitedBytes(message, max, signal) {
+  const declared = Number.parseInt(message.headers.get("content-length") ?? "", 10);
+  if (Number.isSafeInteger(declared) && declared > max) {
+    if (signal) void message.body?.cancel().catch(() => {});
+    return null;
+  }
+  if (!message.body) return new Uint8Array();
+  const reader = message.body.getReader();
+  const cancel = () => { void reader.cancel().catch(() => {}); };
+  signal?.addEventListener("abort", cancel, { once: true });
   const chunks = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > max) {
-      await reader.cancel().catch(() => {});
-      return null;
+  try {
+    while (!signal?.aborted) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > max) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
     }
-    chunks.push(value);
+    if (signal?.aborted) return null;
+  } finally {
+    signal?.removeEventListener("abort", cancel);
   }
   const bytes = new Uint8Array(total);
   let offset = 0;
@@ -172,5 +187,5 @@ export async function readLimited(request, max) {
     bytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(bytes);
+  return bytes;
 }

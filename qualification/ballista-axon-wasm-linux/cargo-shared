@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+[ "${1-}" != shared ] || shift
+repo_git_dir=$(git rev-parse --path-format=absolute --git-common-dir)
+repo_root=${repo_git_dir%/.git}
+[ "$repo_root" != "$repo_git_dir" ] || { echo 'cargo shared requires a standard Git checkout or worktree' >&2; exit 1; }
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$repo_root/target}"
+exec cargo "$@"

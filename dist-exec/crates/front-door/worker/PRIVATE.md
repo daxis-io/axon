@@ -72,6 +72,23 @@ Starting the bridge (`wrangler dev` with a `remote = true` binding) creates an e
 preview session for the bridge's own proxy. It is distinct from the target door's ingress (which stays private)
 and from the coordinator credential (which the bridge never sees or stores; the operator supplies it per request).
 
+## Readiness diagnostics
+
+For an authorized private reproduction, set `PRIVATE_READINESS_DIAGNOSTICS = "1"` in the door's
+`[vars]` alongside `PRIVATE_M3 = "1"`. Capture the `private_readiness` Worker console events using
+the run's approved log capture, then unset the diagnostic var. The default is off.
+
+Group events by `role` and `instance`, then by `generation` and `request`. The instance value and
+counters are generated in memory and reset when the gate is recreated. Request numbers are local
+to each role instance. Shared setup uses the initiating request number; alarm events have no
+request number. Elapsed time is measured from entry to the readiness gate. Status, when present,
+is the Worker's readiness or cancellation status. Follow `stage` and `category` to identify
+intercept, start, inactivity, listener, admission, final eligibility, or teardown failures.
+The native role uses a preparation stage without outbound intercept registration.
+Listener retries emit each observed failure category once per probe sequence. Each live gate
+attempts at most 64 events per one-minute window. Warm dispatches that leave readiness intact
+produce no event. Keep the capture private.
+
 ## Bootstrap, activation and teardown (runbook; nothing here is run by this PR)
 
 All names are the campaign's own (`axon-front-door-private`, `axon-scan-leaf-private`, or a per-run
@@ -120,3 +137,83 @@ the process listens; readiness is gated on a real-port `GET /healthz` probe, and
 coordinator and native ports, the start-to-listen interval, and intercept re-registration on every start are NOT proven
 against the provider (local tests use mocks only); (5) `wrangler dev` remote service binding to a Worker with no public ingress; (6) private STOP, caps, binding
 and teardown end to end.
+
+### Supervised COUNT receiver startup
+
+`createCountReceiverSupervisorLauncher({ liveHandle })` is an unwired owner-side
+entry point. Its `start(ctx, env, launch, rawProfile)` consumes a one-shot
+`Blob` of raw bytes supplied by the trusted coordinator owner. The launcher
+checks the 65,536-byte limit and the SHA-256 pin before registration or start.
+From those same authenticated bytes, it checks `readiness.launch_id` and
+`readiness.bearer_sha256` against the launch and the SHA-256 of the exact
+readiness stdin. The top-level `bearer_sha256` is the separate query credential
+digest. The receiver still validates the full profile and scope.
+[Guest profile and readiness schema](https://github.com/daxis-io/axon/blob/2571a130c2fef8d4e9f72080570bbd172876ae39/dist-exec/crates/orders-revenue/src/handoff.rs#L49-L70)
+
+`launch.port` selects the supervisor's loopback forwarder. The receiver binds
+`127.0.0.1` on the authenticated profile's `port`. This opt-in requires a
+nonzero receiver port distinct from the forwarder port so it can match the
+helper's reported receiver address exactly.
+[Supervisor forwarder and receiver startup](https://github.com/daxis-io/axon/blob/2571a130c2fef8d4e9f72080570bbd172876ae39/dist-exec/crates/orders-revenue/src/bin/count_receiver_supervisor.rs#L395-L405)
+[Receiver bind](https://github.com/daxis-io/axon/blob/2571a130c2fef8d4e9f72080570bbd172876ae39/dist-exec/crates/orders-revenue/src/handoff.rs#L916-L920)
+
+The start uses the role's existing intercepts and disables Internet access.
+The profile and readiness bearer go only to separate invocations of
+`/usr/local/bin/axon-count-receiver-exec` through stdin. The trusted receiver
+runtime environment can carry the existing leaf and dispatch service
+credentials through the guest's constrained allowlist.
+[Guest receiver environment](https://github.com/daxis-io/axon/blob/2571a130c2fef8d4e9f72080570bbd172876ae39/dist-exec/crates/orders-revenue/src/guest/protocol.rs#L24-L39)
+
+The supervisor's readiness helper returns one startup boot ID. It replies
+`ALREADY_READY` on later calls. The supervised launcher returns the startup
+boot ID to its owner and exposes `busy()` for the owner to fence handle changes.
+Recurring readiness requires a separately qualified private transport to the
+receiver. The Workerd test uses a simulated Container handle and checks the
+private API contract, including failure and outstanding-call behavior.
+
+The caller's deadline covers digest verification, start, inspections and both
+execs. A timeout burns the launch ID and holds the fence until the outstanding
+provider promises settle. A rejected exec or exit promise can leave guest state
+unknown. The role bootstrap keeps the spent handle single-use, even when the
+provider later reports it stopped and the owner supplies a fresh launch ID.
+The launcher never retries a delivery or invokes provider destruction. In particular, an
+exec can start before the supervisor has bound its control socket. That
+refusal ends this attempt under the same one-shot rule.
+
+The owner must exclusively control the lifetime of the handle during this
+sequence and must never restore a superseded handle. [Cloudflare's Container API](https://developers.cloudflare.com/containers/api/durable-object-container/#exec)
+exposes point-in-time inspection and exec on a handle. A deployment must
+establish that inspection and exec address the same VM generation during
+startup or supply a provider primitive that enforces it. The image digest,
+supervisor startup and stdin/exit behavior still require proof on the real
+provider.
+
+For a restart-safe activation fence, the unwired
+`createDurableCountReceiverSupervisorLauncher(ctx, { liveHandle })` binds to
+the trusted, named SQLite-backed Durable Object that owns the Container. Call
+`start(env, launch, rawProfile)` with the coordinator authority pin matching
+the owner's name. After authenticating the profile, the launcher uses one
+`transactionSync` to insert the owner's single activation claim if absent.
+It awaits `storage.sync()` before the first provider effect. A sync failure
+before durability therefore cannot have caused provider work. The outer
+deadline can refuse the caller while the acknowledgment is still pending.
+After a successful sync acknowledgment the continuation rechecks both the
+deadline and ownership before entering the Container bootstrap. The claim
+contains the owner ID and name, coordinator role, exact image pin, launch ID,
+and profile digest. [Durable Object storage API](https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#sync)
+
+Any existing claim closes startup for that owner, even after success, a lost
+acknowledgment, or an ambiguous provider result. A committed claim can fence
+startup indefinitely even when the attempt made zero provider calls. A
+recreated object refuses both the recorded launch and a replacement without
+probing or mutating the Container. The boot ID is returned only to the original
+successful call. The durable claim certifies that activation was reserved,
+while VM generation and recoverable readiness require independent evidence.
+
+An integration must route all supervised activations for a given Container
+to its same stable owner and storage from the first launch, and use the
+durable entry point exclusively. The ordinary coordinator's start journal
+serves routing and warm recovery. COUNT lifecycle authority serves STOP and
+write admission. This claim serves startup only. Replacement requires a
+separately verified retirement contract. The local test restarts pinned
+Workerd against the same SQLite storage and uses a simulated Container API.
