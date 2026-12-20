@@ -27,29 +27,26 @@ def member(name, kind=tarfile.REGTYPE, target=""):
 
 
 class Offline(unittest.TestCase):
-    def event(self):
-        head = "a" * 40
-        return {"action": "labeled", "label": {"name": "nls-" + head},
-                "pull_request": {"draft": True, "state": "open",
-                                 "head": {"sha": head, "repo": {"full_name": pins.REPO}, "ref": pins.BRANCH},
-                                 "base": {"sha": pins.BASE, "repo": {"full_name": pins.REPO}, "ref": "main"}}}
-
     def test_activation_exact_only(self):
         a = "a" * 40
-        prepare.review(self.event(), a, a)
-        for label in ("nls-" + "b" * 40, "NLS-" + a, "nls-" + a[:7]):
-            event = self.event()
-            event["label"]["name"] = label
-            with self.assertRaisesRegex(ValueError, "WRONG_REVIEW_LABEL"):
-                prepare.review(event, a, a)
+        event = {"inputs": {"reviewed_sha": a}}
+        env = {"GITHUB_REPOSITORY": pins.REPO, "GITHUB_EVENT_NAME": "workflow_dispatch",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_RUN_ATTEMPT": "1", "GITHUB_SHA": a}
+        prepare.review(event, a, a, env)
+        for bad in ("b" * 40, a.upper(), a[:7], ""):
+            with self.assertRaisesRegex(ValueError, "WRONG_REVIEW_SHA"):
+                prepare.review({"inputs": {"reviewed_sha": bad}}, a, a, env)
         with self.assertRaisesRegex(ValueError, "WRONG_CHECKOUT"):
-            prepare.review(self.event(), a, "b" * 40)
-        for mutate in (lambda pr: pr["base"].update(sha="f" * 40), lambda pr: pr.update(draft=False),
-                       lambda pr: pr["head"].update(repo={"full_name": "fork/axon"})):
-            event = self.event()
-            mutate(event["pull_request"])
-            with self.assertRaisesRegex(ValueError, "WRONG_DRAFT"):
-                prepare.review(event, a, a)
+            prepare.review(event, a, "b" * 40, env)
+        for key, bad, code in (
+            ("GITHUB_REPOSITORY", "fork/axon", "WRONG_DISPATCH"),
+            ("GITHUB_EVENT_NAME", "pull_request", "WRONG_DISPATCH"),
+            ("GITHUB_REF", "refs/heads/other", "WRONG_DISPATCH"),
+            ("GITHUB_RUN_ATTEMPT", "2", "RUN_ATTEMPT"),
+            ("GITHUB_SHA", "b" * 40, "WRONG_CHECKOUT"),
+        ):
+            with self.assertRaisesRegex(ValueError, code):
+                prepare.review(event, a, a, dict(env, **{key: bad}))
 
     def test_safe_inventory_controls(self):
         mdir = member("usr", tarfile.DIRTYPE)
@@ -108,12 +105,12 @@ class Offline(unittest.TestCase):
 
     def test_pinned_recipe_no_credentials_in_runtime(self):
         workflow = (HERE.parent.parent / ".github/workflows/ballista-noble-loader.yml").read_text()
-        self.assertIn("types: [labeled]", workflow)
-        self.assertIn(f"github.event.pull_request.base.sha == '{pins.BASE}'", workflow)
-        self.assertIn(f"github.event.pull_request.head.ref == '{pins.BRANCH}'", workflow)
+        self.assertIn("workflow_dispatch:", workflow)
+        self.assertIn("github.ref == 'refs/heads/main'", workflow)
+        self.assertIn("inputs.reviewed_sha == github.sha", workflow)
         self.assertIn("github.run_attempt == '1'", workflow)
         self.assertEqual(workflow.count("PREP_ACTIONS_TOKEN"), 1)
-        self.assertNotRegex(workflow, r"workflow_dispatch|pull_request_target|id-token|contents: write|actions: write")
+        self.assertNotRegex(workflow, r"pull_request|schedule:|id-token|contents: write|actions: write")
         self.assertEqual(json.loads((HERE / "self-check.json").read_text())["status"], "passed")
 
     def test_exact_unit_from_mixed_case_stage(self):
