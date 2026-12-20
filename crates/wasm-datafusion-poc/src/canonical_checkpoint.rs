@@ -44,7 +44,6 @@ const MAX_OBJECTS: usize = 64;
 const MAX_MANIFEST_OBJECTS: usize = 50_000;
 const MAX_UNVERSIONED_LOG_CACHE_BYTES: usize = 32 << 20;
 const MAX_LIVE_CHECKPOINT_BYTES: usize = 64 << 20;
-const MAX_LOG_BYTES_FOR_WORK_ALLOWANCE: usize = 64 << 20;
 const LOG_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STAGED_BYTES: usize = 8 << 20;
 const MAX_REQUEST_JSON_BYTES: usize = 32 << 20;
@@ -125,18 +124,24 @@ impl LiveLogObject {
         if let Some(bytes) = unversioned.bytes.get() {
             return Ok(bytes.clone());
         }
+        unversioned.pin(fetch().await?)
+    }
+}
+
+impl UnversionedLogObject {
+    fn pin(&self, bytes: Bytes) -> Result<Bytes, OperationFailure> {
         // Retain small histories in memory. Beyond the cache capacity, pin the first
         // bounded read by content so later Kernel effects cannot observe changed bytes.
-        let bytes = fetch().await?;
+        let size = bytes.len();
         let fingerprint: [u8; 32] = Sha256::digest(&bytes).into();
-        if *unversioned.fingerprint.get_or_init(|| fingerprint) != fingerprint {
+        if *self.fingerprint.get_or_init(|| fingerprint) != fingerprint {
             return Err(transport_error(QueryError::new(
                 QueryErrorCode::ObjectStoreProtocol,
                 "Delta log content changed between reads without a strong ETag",
                 crate::runtime_target(),
             )));
         }
-        if unversioned
+        if self
             .retained_bytes
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current
@@ -144,11 +149,9 @@ impl LiveLogObject {
                     .filter(|next| *next <= MAX_UNVERSIONED_LOG_CACHE_BYTES)
             })
             .is_ok()
-            && unversioned.bytes.set(bytes.clone()).is_err()
+            && self.bytes.set(bytes.clone()).is_err()
         {
-            unversioned
-                .retained_bytes
-                .fetch_sub(size, Ordering::Relaxed);
+            self.retained_bytes.fetch_sub(size, Ordering::Relaxed);
         }
         Ok(bytes)
     }
@@ -1050,27 +1053,6 @@ pub async fn resolve_kernel_snapshot(
     version: Option<u64>,
     objects: Vec<ManifestLogObject>,
 ) -> Result<ResolvedSnapshotDescriptor, QueryError> {
-    // Kernel precharges byte-linear JSON framing and decoding against WorkUnits.
-    // Give that work an allowance proportional to the discovered commits, while
-    // keeping a fixed ceiling and leaving its read, record and memory bounds intact.
-    let json_bytes = objects.iter().fold(0usize, |total, object| {
-        let commit = object
-            .relative_path
-            .strip_prefix("_delta_log/")
-            .and_then(|path| path.strip_suffix(".json"))
-            .is_some_and(|version| {
-                version.len() == 20 && version.bytes().all(|byte| byte.is_ascii_digit())
-            });
-        if commit {
-            total
-                .saturating_add(
-                    usize::try_from(object.size_bytes.unwrap_or(0)).unwrap_or(usize::MAX),
-                )
-                .min(MAX_LOG_BYTES_FOR_WORK_ALLOWANCE)
-        } else {
-            total
-        }
-    });
     let config = datafusion::prelude::SessionConfig::new().with_batch_size(256);
     let session = datafusion::prelude::SessionContext::new_with_config(config);
     let registration = StagedAuthority::install_manifest(&session, objects)
@@ -1083,7 +1065,7 @@ pub async fn resolve_kernel_snapshot(
         .with_limit(Resource::TurnInputBytes, 8 << 20)
         .with_limit(Resource::TaskStateBytes, 96 << 20)
         .with_limit(Resource::MetadataAllocatedBytes, 96 << 20)
-        .with_limit(Resource::WorkUnits, 4_000_000 + 4 * json_bytes);
+        .with_limit(Resource::WorkUnits, 4_000_000);
 
     let host = datafusion_executor::JsonTaskHost::new(&session, &origin, limits)
         .map_err(|error| snapshot_execution_error(error.to_string()))?;
@@ -1355,6 +1337,30 @@ mod tests {
     use datafusion::prelude::SessionContext;
     use object_store::ObjectStore;
     use sha2::Digest;
+
+    #[test]
+    fn unversioned_log_pins_content_even_when_the_byte_cache_is_full() {
+        let object = super::UnversionedLogObject {
+            fingerprint: Default::default(),
+            bytes: Default::default(),
+            retained_bytes: Arc::new(super::AtomicUsize::new(
+                super::MAX_UNVERSIONED_LOG_CACHE_BYTES,
+            )),
+        };
+        let original = super::Bytes::from_static(b"first");
+        assert_eq!(object.pin(original.clone()).unwrap(), original);
+        assert_eq!(object.pin(original.clone()).unwrap(), original);
+        assert!(object.bytes.get().is_none());
+        assert_eq!(
+            object.retained_bytes.load(Ordering::Relaxed),
+            super::MAX_UNVERSIONED_LOG_CACHE_BYTES
+        );
+        let error = object.pin(super::Bytes::from_static(b"other")).unwrap_err();
+        assert_eq!(
+            super::snapshot_error(error).code,
+            super::QueryErrorCode::ObjectStoreProtocol
+        );
+    }
 
     #[derive(Debug, Default)]
     struct FailingSchema {

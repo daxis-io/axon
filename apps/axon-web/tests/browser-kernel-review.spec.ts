@@ -165,13 +165,15 @@ test('an unmodified DV-enabled V2 checkpoint is refused on the ordinary editor a
   });
 });
 
-async function serveUnversionedR2(page: Page, tailLength: number) {
+async function serveUnversionedR2(page: Page, tailLength: number, oversizedRecord = false) {
   const endpoint = 'https://axon-review-r2.example';
   const tableUri = 'r2://axon-review/table';
   const parquet = [...fixture].find(([path]) => !path.startsWith('_delta_log/'))![1];
   const json = (...actions: object[]) => Buffer.from(actions.map((a) => JSON.stringify(a)).join('\n') + '\n');
   const commitPath = (version: number) => `_delta_log/${String(version).padStart(20, '0')}.json`;
-  const tail = json({ commitInfo: { operation: 'WRITE', userMetadata: tailLength === 1 ? 'fixture' : 'x'.repeat(900 * 1024) } });
+  const tail = json({
+    commitInfo: { operation: 'WRITE', userMetadata: oversizedRecord ? 'x'.repeat(900 * 1024) : 'fixture' },
+  });
   const log = new Map([
     [commitPath(0), json(
       { protocol: { minReaderVersion: 1, minWriterVersion: 2 } },
@@ -220,29 +222,60 @@ async function serveUnversionedR2(page: Page, tailLength: number) {
   };
 }
 
-for (const tailLength of [1, 38]) {
-  test(`R2 index without ETags opens and scans history with ${tailLength} tail commits`, async ({ page }) => {
-    const { endpoint, tableUri, fetched, totalBytes } = await serveUnversionedR2(page, tailLength);
-    if (tailLength === 38) expect(totalBytes).toBeGreaterThan(32 * 1024 * 1024);
-    await page.goto('/');
-    const proof = await page.evaluate(async ({ endpoint, tableUri }) => {
-      const { createAxonBrowserClient } = await import('../src/axon-browser-sdk.ts');
-      const sdk = createAxonBrowserClient({
-        workerUrl: new URL('/src/sandbox-query-worker.ts', location.href),
+test('R2 index without ETags opens and scans the latest snapshot', async ({ page }) => {
+  const { endpoint, tableUri, fetched } = await serveUnversionedR2(page, 1);
+  await page.goto('/');
+  const proof = await page.evaluate(async ({ endpoint, tableUri }) => {
+    const { createAxonBrowserClient } = await import('../src/axon-browser-sdk.ts');
+    const sdk = createAxonBrowserClient({
+      workerUrl: new URL('/src/sandbox-query-worker.ts', location.href),
+    });
+    try {
+      const opened = await sdk.openDeltaLocation('events', {
+        source: { kind: 'public_object_storage', provider: 'r2', tableUri, endpoint },
       });
+      const query = await sdk.query('events', 'SELECT COUNT(*) AS n FROM events');
+      return { opened, rows: query.preview?.rows };
+    } finally {
+      sdk.terminate();
+    }
+  }, { endpoint, tableUri });
+  expect(proof.opened.snapshot_reader).toBe('delta_kernel');
+  expect(proof.opened.location.resolved_snapshot_version).toBe(1);
+  expect(proof.rows).toEqual([['1']]);
+  expect(fetched.size).toBe(2);
+});
+
+test('R2 opening beyond Kernel replay limits returns a typed refusal and retains the open table', async ({ page }) => {
+  const { endpoint, tableUri, totalBytes } = await serveUnversionedR2(page, 38, true);
+  expect(totalBytes).toBeGreaterThan(32 * 1024 * 1024);
+  await page.goto('/');
+  const proof = await page.evaluate(async ({ endpoint, tableUri }) => {
+    const { AxonWorkerError, createAxonBrowserClient } = await import('../src/axon-browser-sdk.ts');
+    const sdk = createAxonBrowserClient({
+      workerUrl: new URL('/src/sandbox-query-worker.ts', location.href),
+    });
+    const source = { kind: 'public_object_storage', provider: 'r2', tableUri, endpoint } as const;
+    try {
+      const initial = await sdk.openDeltaLocation('events', { source, snapshotVersion: 0 });
+      let refusal;
       try {
-        const opened = await sdk.openDeltaLocation('events', {
-          source: { kind: 'public_object_storage', provider: 'r2', tableUri, endpoint },
-        });
-        const query = await sdk.query('events', 'SELECT COUNT(*) AS n FROM events');
-        return { opened, rows: query.preview?.rows };
-      } finally {
-        sdk.terminate();
+        await sdk.openDeltaLocation('events', { source });
+      } catch (error) {
+        if (!(error instanceof AxonWorkerError)) throw error;
+        refusal = error.queryError;
       }
-    }, { endpoint, tableUri });
-    expect(proof.opened.snapshot_reader).toBe('delta_kernel');
-    expect(proof.opened.location.resolved_snapshot_version).toBe(tailLength);
-    expect(proof.rows).toEqual([['1']]);
-    expect(fetched.size).toBe(tailLength + 1);
+      const query = await sdk.query('events', 'SELECT COUNT(*) AS n FROM events');
+      return { initial, refusal, rows: query.preview?.rows };
+    } finally {
+      sdk.terminate();
+    }
+  }, { endpoint, tableUri });
+  expect(proof.initial.location.resolved_snapshot_version).toBe(0);
+  expect(proof.refusal).toMatchObject({
+    code: 'resource_exhausted',
+    message: expect.stringMatching(/(?:WorkUnits|MetadataAllocatedBytes) exhausted/),
+    resource_details: { resource: 'snapshot_resolution', reason: 'quota_exceeded' },
   });
-}
+  expect(proof.rows).toEqual([['1']]);
+});

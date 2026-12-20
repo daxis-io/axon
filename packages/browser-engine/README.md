@@ -52,7 +52,7 @@ node packages/browser-engine/pack.mjs "$PREBUILT_ZIP" "$PREBUILT_SHA256" \
 Generate the deterministic range fixture from the attested checkout. Pass all three browser names to qualify browser-owned local and public replay and the direct descriptor against the installed tarball. The release also requires the live S3 direct-descriptor smoke.
 
 ```sh
-SDK_FIXTURE=$(mktemp -d)
+SDK_FIXTURE="$(mktemp -d)/fixture"
 env -u AXON_S3_PERF_FIXTURE_BUCKET -u AXON_S3_PERF_FIXTURE_PREFIX -u AXON_LIVE_PUBLIC_S3_REGION \
   cargo shared run --locked -p axon-web-wasm --features fixture-generator \
     --bin generate-s3-perf-fixture -- "$SDK_FIXTURE"
