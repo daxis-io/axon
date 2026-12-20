@@ -15,6 +15,9 @@
 # written by the operator's set_stop path and is observed here, not fenced or exercised.
 #   scripts/guest-smoke.sh --image <tag> --fixture <export dir> --evidence <dir>
 set -euo pipefail
+# The privileged zero check, which the contract test also runs as a self-test.
+# shellcheck source=profile-zero-check.sh
+source "$(dirname "${BASH_SOURCE[0]}")/profile-zero-check.sh"
 engine=docker image='' fixture='' evidence=''
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -48,8 +51,9 @@ fail() { log "FAIL: $*"; exit 1; }
 
 # The receiver runs as uid 10003: give it the control directory and the fixture (its control
 # store). Only this run's temporary and fixture directories are changed.
-mkdir -m 0700 "$ctl"
-sudo chown 10003:10003 "$ctl"
+# Created as the receiver's own directory in one step (owner and mode set at creation, no window in
+# which the runner owns it). Only this run's temporary directory is involved.
+sudo install -d -m 0700 -o 10003 -g 10003 "$ctl"
 sudo chown -R 10003:10003 "$fixture"
 
 sha=$(tr -d '\n' < "$fixture/profile.sha256")
@@ -247,8 +251,10 @@ observe shutdown
 [[ "$(sudo sha256sum "$stop_file" | cut -d' ' -f1)" == "$stop_before" ]] || fail "the STOP record changed during the run"
 # Nothing is deleted at stop. The profile name is left as found, at its original length, and this
 # launch's bytes were zeroed through the descriptor the supervisor held. The socket name is inert.
-[[ "$(sudo stat -c %s "$ctl/profile.json")" == "$profile_bytes" ]] || fail "the profile length changed on shutdown"
-[[ -z "$(sudo tr -d '\000' < "$ctl/profile.json")" ]] || fail "the profile bytes were not zeroed on shutdown"
+# The check runs in a privileged process that opens the file itself, and its own status decides: a
+# failed read or comparison fails the smoke. No byte of the profile is printed.
+PRIV=sudo profile_zeroed "$ctl/profile.json" "$profile_bytes" \
+  || fail "the profile was not verified as zeroed on shutdown (its size or its bytes did not match)"
 # The bearer and the profile bytes never reach the logs.
 if grep -Fq "$(cat "$fixture/bearer.txt")" "$evidence/container-logs.txt" || grep -Fq '"bearer_sha256"' "$evidence/container-logs.txt"; then
   fail "container logs contain a bearer or profile key"

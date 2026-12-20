@@ -254,8 +254,9 @@ entrypoint check are unchanged. A caller opts in per run with
 
 - Pins: `axon-count-receiver-supervisor <profile-sha256> <launch-id> <forwarder-listen>`. The
   digest and launch id are known before any profile byte arrives; the forwarder address is loopback.
-- Control: the supervisor binds `/run/axon-count-receiver/control.sock` (mode 0600) inside a
-  directory it verifies as owned and mode 0700. `axon-count-receiver-exec profile|readiness` reads
+- Control: the supervisor binds `/run/axon-count-receiver/control.sock` inside a directory it
+  verifies as owned, mode 0700 and empty. The socket's own mode follows the process umask; it is not
+  chmod'ed, because the 0700 parent is what keeps it private, and no pathname mode change is made. `axon-count-receiver-exec profile|readiness` reads
   bounded stdin (profile at most 65536 bytes, readiness bearer 64 hex digits) and delivers it. The
   helper has no shell and no other argument, and it never prints its input.
 - Order: forwarder started and answering HTTP on its bound address; one profile whose bytes match
@@ -272,7 +273,9 @@ entrypoint check are unchanged. A caller opts in per run with
   launch touches nothing in it. The socket and the profile are created with `bind` and `create_new`,
   which never replace an entry. The profile's descriptor is held for the launch's whole life, and at
   stop its bytes are zeroed through that descriptor, so the step looks up no name: whatever the name
-  refers to by then, nothing else is written, and this launch's bytes are overwritten. The profile
+  refers to by then, nothing else is written, and this launch's bytes are overwritten. The descriptor
+  is retained before the first byte is written, and it is never replaced or dropped: a failed write
+  after it is held is terminal, and a second profile is refused before anything is created or written. The profile
   name and the socket name are left as found; a stopped socket accepts no connection. This is exact
   for the descriptor the launch holds. It is not a claim about pathnames, which are not checked or
   changed, and it is not protection from a process with root in the guest, which can read the

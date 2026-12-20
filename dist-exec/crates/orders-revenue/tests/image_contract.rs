@@ -153,6 +153,28 @@ fn the_guest_smoke_is_offline_unpublished_and_never_pushes() {
     }
 }
 
+/// The shutdown proof reads the profile in a privileged process and fails closed. Its failure paths
+/// (a nonzero byte, a short or long file, a missing or non-regular path, and a failing read, stat or
+/// comparison) are exercised by the helper's own self-test, run here.
+#[test]
+fn the_profile_zero_check_fails_closed_on_every_failure_path() {
+    let status = std::process::Command::new("bash")
+        .arg(manifest().join("scripts/profile-zero-check.sh"))
+        .arg("--self-test")
+        .status()
+        .expect("bash runs the profile zero-check self-test");
+    assert!(status.success(), "the profile zero-check self-test failed");
+    let smoke = read(manifest().join("scripts/guest-smoke.sh"));
+    assert!(
+        smoke.contains("PRIV=sudo profile_zeroed \"$ctl/profile.json\" \"$profile_bytes\""),
+        "the smoke's shutdown proof must go through the privileged zero check"
+    );
+    assert!(
+        !smoke.contains("tr -d '\\000'"),
+        "the smoke must not read the profile through the caller's shell"
+    );
+}
+
 /// The engine invocations in a script: each line that calls `"$engine"`, with its backslash
 /// continuations joined, split into argv tokens. Other shell commands (mkdir, awk, sort) are not
 /// included, so their flags are never read as engine flags.

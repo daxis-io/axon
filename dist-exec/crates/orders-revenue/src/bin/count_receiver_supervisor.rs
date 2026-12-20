@@ -515,14 +515,23 @@ async fn await_profile(
         let delivery = next_request(children, requests, until).await?;
         match delivery.kind {
             Kind::Profile => match accept_profile(pins, dir, &delivery.body, children) {
-                Ok(profile) => {
+                Ok(Ok(profile)) => {
                     let _ = delivery
                         .reply
                         .send(json!({"ok": true, "state": "delivered"}));
                     return Ok(profile);
                 }
-                Err(refusal) => {
+                Ok(Err(refusal)) => {
                     let _ = delivery.reply.send(refused_with(&refusal));
+                }
+                // Terminal: the descriptor is held, so no further delivery is considered. The stage
+                // fails, and the common shutdown zeroes the held bytes.
+                Err(failure) => {
+                    let _ = delivery.reply.send(refused_with(&Refusal::new(
+                        "PROFILE_WRITE_FAILED",
+                        failure.to_string(),
+                    )));
+                    return Err(failure);
                 }
             },
             Kind::Readiness => {
@@ -533,29 +542,49 @@ async fn await_profile(
 }
 
 /// Exact-byte acceptance: the digest is compared to the pin before anything is parsed or written.
+/// Outer error: a failure after this launch acquired its profile descriptor. It is terminal: the launch
+/// ends and the common shutdown zeroes the held bytes. Inner error: a refusal before anything was held,
+/// which leaves the launch waiting and creates nothing.
 fn accept_profile(
     pins: &Pins,
     dir: &Path,
     body: &[u8],
     children: &mut Children,
-) -> Result<Value, Refusal> {
-    if sha256_hex(body) != pins.profile_sha {
-        return Err(Refusal::from("PROFILE_DIGEST_MISMATCH"));
+) -> Outcome<Result<Value, Refusal>> {
+    // Once a profile is held, no other profile is considered at all.
+    if children.profile.is_some() {
+        return Ok(Err(Refusal::from("PROFILE_HELD")));
     }
-    let profile: Value =
-        serde_json::from_slice(body).map_err(|_| Refusal::from("PROFILE_INVALID"))?;
+    if sha256_hex(body) != pins.profile_sha {
+        return Ok(Err(Refusal::from("PROFILE_DIGEST_MISMATCH")));
+    }
+    let profile: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(_) => return Ok(Err(Refusal::from("PROFILE_INVALID"))),
+    };
     if profile["readiness"]["launch_id"].as_str() != Some(pins.launch_id.as_str()) {
-        return Err(Refusal::from("PROFILE_LAUNCH_MISMATCH"));
+        return Ok(Err(Refusal::from("PROFILE_LAUNCH_MISMATCH")));
     }
     let bearer_ok = profile["readiness"]["bearer_sha256"]
         .as_str()
         .is_some_and(is_digest);
     if !bearer_ok {
-        return Err(Refusal::from("PROFILE_INVALID"));
+        return Ok(Err(Refusal::from("PROFILE_INVALID")));
     }
-    write_profile(dir, body, &mut children.profile)
-        .map_err(|error| Refusal::new("PROFILE_WRITE_FAILED", format!("{:?}", error.kind())))?;
-    Ok(profile)
+    if let Err(error) = write_profile(dir, body, &mut children.profile) {
+        if children.profile.is_some() {
+            return Err(format!(
+                "the profile write failed after its descriptor was held ({:?}); the launch ends and its bytes are zeroed",
+                error.kind()
+            )
+            .into());
+        }
+        return Ok(Err(Refusal::new(
+            "PROFILE_WRITE_FAILED",
+            format!("{:?}", error.kind()),
+        )));
+    }
+    Ok(Ok(profile))
 }
 
 /// Creates the profile with create_new, so an existing entry is never replaced, at mode 0600. The
@@ -575,13 +604,33 @@ fn create_profile(dir: &Path, len: u64) -> io::Result<OwnedProfile> {
     Ok(OwnedProfile { file, len })
 }
 
-/// Records the profile before its first byte is written, so a failed or partial write is still
-/// zeroed at stop.
+/// Creates the profile, holds its descriptor, and writes the bytes through it. The descriptor is
+/// retained in `slot` before the first byte is written, and it is never replaced or dropped: a call
+/// while one is held is refused before anything is created, so a later attempt cannot discard the
+/// bytes of an earlier partial write. `write` is the byte writer; production uses `write_all`, and a
+/// test injects a partial writer.
+fn write_profile_with(
+    dir: &Path,
+    body: &[u8],
+    slot: &mut Option<OwnedProfile>,
+    write: impl FnOnce(&mut fs::File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    if slot.is_some() {
+        return Err(io::Error::other(
+            "this launch already holds its profile; nothing is created or written again",
+        ));
+    }
+    *slot = Some(create_profile(dir, body.len() as u64)?);
+    let Some(profile) = slot.as_mut() else {
+        return Err(io::Error::other("the profile descriptor was not retained"));
+    };
+    write(&mut profile.file, body)?;
+    profile.file.sync_all()
+}
+
 fn write_profile(dir: &Path, body: &[u8], slot: &mut Option<OwnedProfile>) -> io::Result<()> {
     use std::io::Write as _;
-    let profile = slot.insert(create_profile(dir, body.len() as u64)?);
-    profile.file.write_all(body)?;
-    profile.file.sync_all()
+    write_profile_with(dir, body, slot, |file, bytes| file.write_all(bytes))
 }
 
 /// Overwrites this launch's profile bytes with zeros through the descriptor it holds, then sets the
@@ -1129,6 +1178,55 @@ mod tests {
         assert!(write_profile(dir.path(), b"{}", &mut slot).is_err());
         assert!(slot.is_none(), "a refused create must not be held as ours");
         assert_eq!(fs::read(&path).expect("kept"), b"PRE");
+    }
+
+    /// The reviewer's scenario, injected deterministically: the first write stores part of the bytes and
+    /// fails. The descriptor is held, so the first partial bytes are never dropped. The name is then
+    /// moved aside, and a second attempt is refused before it creates or writes anything, so no
+    /// replacement descriptor can discard the first one. The first descriptor's bytes are zeroed.
+    #[test]
+    fn a_failed_partial_write_is_never_dropped_by_a_second_attempt() {
+        use std::io::Write as _;
+        let dir = tempdir_with_mode(0o700);
+        let path = dir.path().join(PROFILE_NAME);
+        let aside = dir.path().join("moved-aside");
+        let mut slot = None;
+        let first = write_profile_with(dir.path(), b"{\"secret\":1}", &mut slot, |file, bytes| {
+            file.write_all(&bytes[..5])?;
+            Err(io::Error::other("injected partial write"))
+        });
+        assert!(first.is_err(), "the injected failure must surface");
+        assert!(
+            slot.is_some(),
+            "the descriptor is retained after the failed write"
+        );
+
+        fs::rename(&path, &aside).expect("the name moves aside");
+        let mut second_writer_ran = false;
+        let second = write_profile_with(dir.path(), b"{\"secret\":1}", &mut slot, |_, _| {
+            second_writer_ran = true;
+            Ok(())
+        });
+        assert!(
+            second.is_err(),
+            "a second attempt is refused while a profile is held"
+        );
+        assert!(!second_writer_ran, "the second attempt must not write");
+        assert!(
+            !path.exists(),
+            "the second attempt must not create a new entry"
+        );
+        assert!(
+            slot.is_some(),
+            "the first descriptor must not be dropped or replaced"
+        );
+
+        scrub_profile(slot.as_mut().expect("held")).expect("scrub");
+        assert_eq!(
+            fs::read(&aside).expect("the first partial bytes"),
+            vec![0u8; 12],
+            "the first attempt's bytes are zeroed through the held descriptor"
+        );
     }
 
     /// A partial write is still held and zeroed: the descriptor is held before the first byte, so the
