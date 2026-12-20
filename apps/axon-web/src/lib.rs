@@ -8,7 +8,6 @@ use js_sys::{BigInt, Object, Reflect, Uint8Array};
 use query_contract::{
     BrowserHttpParquetDatasetDescriptor, BrowserHttpSnapshotDescriptor, ExecutionTarget,
     PageIndexMode, QueryError, QueryErrorCode, QueryRequest, QueryResponse,
-    SnapshotResolutionRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,14 +15,11 @@ use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
 use wasm_bindgen::JsCast;
 use wasm_datafusion_session::{
-    ArrowIpcPhase, BrowserDataFusionCancellation, BrowserDataFusionCursorCancellation,
-    BrowserDataFusionIpcCursor, BrowserDataFusionIpcCursorItem, BrowserDataFusionMemoryMetrics,
-    BrowserDataFusionQueryTerminal, BrowserDataFusionResultPageOrder, BrowserDataFusionSession,
-    IpcCursorMetrics, IpcPreview, IpcStreamLimits, IpcTransportChunk, QueryTerminalStatus,
-};
-use wasm_delta_snapshot::{
-    BrowserDeltaLogManifest, BrowserDeltaLogObject, BrowserHttpDeltaLogStorageHandler,
-    DefaultJsonHandler, DefaultParquetHandler, SnapshotResolver,
+    resolve_kernel_snapshot, ArrowIpcPhase, BrowserDataFusionCancellation,
+    BrowserDataFusionCursorCancellation, BrowserDataFusionIpcCursor,
+    BrowserDataFusionIpcCursorItem, BrowserDataFusionMemoryMetrics, BrowserDataFusionQueryTerminal,
+    BrowserDataFusionResultPageOrder, BrowserDataFusionSession, IpcCursorMetrics, IpcPreview,
+    IpcStreamLimits, IpcTransportChunk, ManifestLogObject, QueryTerminalStatus,
 };
 use wasm_http_object_store::HttpRangeReader;
 use wasm_parquet_engine::{ObjectSource, ParquetMetadataCache, ScanTarget};
@@ -37,21 +33,10 @@ const DEFAULT_MAX_PENDING_ENCODED_BATCH_BYTES: usize = 8 * 1024 * 1024;
 const JAVASCRIPT_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const PUBLIC_OBJECT_CONNECT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ManifestInput {
-    objects: Vec<ManifestObjectInput>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ManifestObjectInput {
-    relative_path: String,
-    url: String,
-    #[serde(default)]
-    size_bytes: Option<u64>,
-    #[serde(default)]
-    etag: Option<String>,
+    objects: Vec<ManifestLogObject>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -705,36 +690,43 @@ pub async fn resolve_delta_snapshot_from_manifest(
     manifest_json: String,
     table_uri: String,
     snapshot_version: Option<f64>,
+    cancel: Option<js_sys::Promise>,
 ) -> Result<String, JsValue> {
     let snapshot_version = validated_js_snapshot_version(snapshot_version)
         .map_err(|message| JsValue::from_str(message))?;
-    let manifest_input = serde_json::from_str::<ManifestInput>(&manifest_json)
-        .map_err(|error| JsValue::from_str(&format!("invalid Delta log manifest: {error}")))?;
-    let objects = manifest_input
-        .objects
-        .into_iter()
-        .map(|object| {
-            BrowserDeltaLogObject::new(object.relative_path, object.url)
-                .with_metadata(object.size_bytes, object.etag)
-        })
-        .collect::<Vec<_>>();
-    let manifest = BrowserDeltaLogManifest::new(table_uri.clone(), objects)
-        .map_err(query_error_to_js_value)?;
-    let resolver = SnapshotResolver::new(
-        public_delta_log_storage_handler(manifest),
-        DefaultJsonHandler::default(),
-        DefaultParquetHandler::default(),
+    let manifest = serde_json::from_str::<ManifestInput>(&manifest_json)
+        .map_err(|_| JsValue::from_str("invalid Delta log manifest"))?;
+    let snapshot = resolve_kernel_snapshot(
+        table_uri,
+        snapshot_version.map(|version| version as u64),
+        manifest.objects,
     );
-    let snapshot = resolver
-        .resolve_snapshot(SnapshotResolutionRequest {
-            table_uri,
-            snapshot_version,
-        })
-        .await
-        .map_err(query_error_to_js_value)?;
+    let snapshot = match cancel {
+        Some(cancel) => {
+            use futures_util::future::{select, Either};
+            let abort = wasm_bindgen_futures::JsFuture::from(cancel);
+            match select(Box::pin(snapshot), Box::pin(abort)).await {
+                Either::Left((result, _)) => result,
+                Either::Right(_) => {
+                    return Err(JsValue::from_str("Kernel snapshot open cancelled"))
+                }
+            }
+        }
+        None => snapshot.await,
+    }
+    .map_err(query_error_to_js_value)?;
 
-    serde_json::to_string(&snapshot)
-        .map_err(|error| JsValue::from_str(&format!("snapshot serialization failed: {error}")))
+    #[derive(Serialize)]
+    struct KernelSnapshot {
+        snapshot_reader: &'static str,
+        #[serde(flatten)]
+        snapshot: query_contract::ResolvedSnapshotDescriptor,
+    }
+    serde_json::to_string(&KernelSnapshot {
+        snapshot_reader: "delta_kernel",
+        snapshot,
+    })
+    .map_err(|error| JsValue::from_str(&format!("snapshot serialization failed: {error}")))
 }
 
 fn validated_js_snapshot_version(value: Option<f64>) -> Result<Option<i64>, &'static str> {
@@ -749,13 +741,6 @@ fn validated_js_snapshot_version(value: Option<f64>) -> Result<Option<i64>, &'st
         return Err("snapshot version must be a non-negative JavaScript-safe integer");
     }
     Ok(Some(value as i64))
-}
-
-fn public_delta_log_storage_handler(
-    manifest: BrowserDeltaLogManifest,
-) -> BrowserHttpDeltaLogStorageHandler {
-    BrowserHttpDeltaLogStorageHandler::new(manifest)
-        .with_request_timeout(PUBLIC_OBJECT_CONNECT_REQUEST_TIMEOUT)
 }
 
 fn public_parquet_preflight_request_timeout() -> Option<Duration> {
@@ -1211,13 +1196,6 @@ mod tests {
 
     #[test]
     fn public_object_connect_paths_apply_the_bounded_deadline() {
-        let manifest = BrowserDeltaLogManifest::new("r2://bucket/table", Vec::new())
-            .expect("empty manifest is sufficient to inspect connection policy");
-        let delta_log = public_delta_log_storage_handler(manifest);
-        assert_eq!(
-            delta_log.request_timeout(),
-            Some(std::time::Duration::from_secs(30))
-        );
         assert_eq!(
             public_parquet_preflight_request_timeout(),
             Some(std::time::Duration::from_secs(30))

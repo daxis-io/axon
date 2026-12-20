@@ -236,6 +236,18 @@ try {
       ),
     );
   }
+  if (receipt.fixtureOrigin === 'loopback') {
+    const kernel = await page.evaluate(() => window.proof.localKernelProof());
+    assert.equal(kernel.exact.snapshot_reader, 'delta_kernel');
+    assert.equal(kernel.exact.location.resolved_snapshot_version, 0);
+    assert.equal(kernel.exactRows, 131072);
+    assert.equal(kernel.latest.snapshot_reader, 'delta_kernel');
+    assert.equal(kernel.latest.location.resolved_snapshot_version, 1);
+    assert.equal(kernel.latestRows, 262144);
+    assert.equal(kernel.malformed.kind, 'AxonWorkerError');
+    assert.equal(kernel.afterFailureRows, kernel.latestRows);
+    console.log(`PASS ${name} installed SDK Kernel local replay, exact/latest and rollback`);
+  }
   for (const request of external) {
     assert(sizes.has(request.url()), `unexpected off-origin request: ${request.url()}`);
     const headers = await request.allHeaders();

@@ -816,6 +816,7 @@ export async function resolvePublicObjectStorageDescriptor(input: {
     manifestJson: string,
     tableUri: string,
     snapshotVersion?: number,
+    signal?: AbortSignal,
   ) => Promise<string>;
   fetch?: PublicObjectStorageFetch;
   signal?: AbortSignal;
@@ -847,6 +848,7 @@ export async function resolvePublicObjectStorageDescriptor(input: {
         JSON.stringify({ objects: manifest.objects }),
         root.tableUri,
         input.snapshotVersion,
+        input.signal,
       ),
     ) as ResolvedPublicSnapshot;
   } catch (error) {

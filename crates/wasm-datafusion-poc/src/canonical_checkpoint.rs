@@ -1,11 +1,12 @@
 //! Bounded public fixture authority for the first checkpoint browser slice.
 //! All source bytes are pinned before Kernel discovery; no broker grant is inferred.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use bytes::Bytes;
 use datafusion::arrow::array::{Array, Int64Array, StringArray, StructArray};
@@ -19,8 +20,10 @@ use datafusion_executor::log_storage::{
 };
 use delta_kernel::engine::arrow_conversion::TryFromArrow;
 use delta_kernel::tasks::{
-    AdmittedFooter, AdmittedHead, AdmittedListingPage, AdmittedRead, FileDescriptor, FooterLimits,
-    ObjectIdentity, OperationFailure, Resource, ResourceExhausted, TaskLimits,
+    AdmittedFooter, AdmittedHead, AdmittedListingPage, AdmittedRead, AsyncOperationDriver,
+    CpuSlice, FailureKind, FileDescriptor, FooterLimits, ObjectIdentity, OperationFailure,
+    OperationTask, Resource, ResourceExhausted, ScanMetadataTask, SnapshotLoadTask, TaskLimits,
+    TaskStep,
 };
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -29,10 +32,18 @@ use parquet::arrow::arrow_reader::{
 };
 use parquet::arrow::ProjectionMask;
 use parquet::file::metadata::{ParquetMetaDataLimits, ParquetMetaDataOptions};
+use query_contract::{
+    validate_browser_object_url, BrowserObjectUrlPolicy, QueryError, QueryErrorCode,
+    ResolvedFileDescriptor, ResolvedSnapshotDescriptor,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use wasm_http_object_store::HttpRangeReader;
 
 const MAX_OBJECTS: usize = 64;
+const MAX_MANIFEST_OBJECTS: usize = 50_000;
+const MAX_UNVERSIONED_LOG_BYTES: usize = 32 << 20;
+const LOG_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_STAGED_BYTES: usize = 8 << 20;
 const MAX_REQUEST_JSON_BYTES: usize = 32 << 20;
 static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(0);
@@ -74,6 +85,99 @@ pub(crate) struct StagedObject {
 struct LogObject {
     descriptor: FileDescriptor,
     bytes: Vec<u8>,
+    live: Option<LiveLogObject>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestLogObject {
+    relative_path: String,
+    url: String,
+    size_bytes: Option<u64>,
+    etag: Option<String>,
+}
+
+struct LiveLogObject {
+    url: String,
+    etag: Option<String>,
+    unversioned: Option<UnversionedLogObject>,
+}
+
+struct UnversionedLogObject {
+    bytes: OnceLock<Bytes>,
+    retained_bytes: Arc<AtomicUsize>,
+}
+
+impl LiveLogObject {
+    async fn read(&self, size: usize) -> Result<Bytes, OperationFailure> {
+        let fetch = || async {
+            HttpRangeReader::new()
+                .read_bounded_log_object(&self.url, size, self.etag.as_deref(), LOG_TIMEOUT)
+                .await
+                .map_err(transport_error)
+        };
+        let Some(unversioned) = &self.unversioned else {
+            return fetch().await;
+        };
+        if let Some(bytes) = unversioned.bytes.get() {
+            return Ok(bytes.clone());
+        }
+        // An origin without a strong ETag is read once into a bounded immutable buffer.
+        // Every subsequent Kernel effect observes those exact bytes.
+        unversioned
+            .retained_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current
+                    .checked_add(size)
+                    .filter(|next| *next <= MAX_UNVERSIONED_LOG_BYTES)
+            })
+            .map_err(|current| ResourceExhausted {
+                resource: Resource::TaskStateBytes,
+                limit: MAX_UNVERSIONED_LOG_BYTES,
+                observed: current.saturating_add(size),
+            })?;
+        match fetch().await {
+            Ok(bytes) => {
+                unversioned
+                    .bytes
+                    .set(bytes.clone())
+                    .map_err(|_| OperationFailure::malformed_response())?;
+                Ok(bytes)
+            }
+            Err(error) => {
+                unversioned
+                    .retained_bytes
+                    .fetch_sub(size, Ordering::Relaxed);
+                Err(error)
+            }
+        }
+    }
+}
+
+impl LogObject {
+    async fn read(&self, bound: usize) -> Result<Bytes, OperationFailure> {
+        let size = usize::try_from(self.descriptor.size)
+            .map_err(|_| OperationFailure::malformed_response())?;
+        if size > bound {
+            return Err(ResourceExhausted {
+                resource: Resource::ReadPayloadBytes,
+                limit: bound,
+                observed: size,
+            }
+            .into());
+        }
+        match &self.live {
+            Some(source) => source.read(size).await,
+            None => Ok(Bytes::copy_from_slice(&self.bytes)),
+        }
+    }
+}
+
+fn transport_error(error: query_contract::QueryError) -> OperationFailure {
+    OperationFailure::new(
+        delta_kernel::tasks::FailureKind::Engine,
+        delta_kernel::Error::generic(error.message),
+    )
 }
 
 #[derive(Deserialize)]
@@ -97,6 +201,7 @@ struct SidecarReference {
 pub(crate) struct StagedAuthority {
     logs: Vec<LogObject>,
     sidecars: Vec<LogObject>,
+    live_checkpoints: Option<Arc<object_store::memory::InMemory>>,
 }
 
 impl StagedAuthority {
@@ -194,6 +299,7 @@ impl StagedAuthority {
                         identity: ObjectIdentity::new(hash),
                     },
                     bytes: object.bytes,
+                    live: None,
                 };
                 if log {
                     logs.push(retained);
@@ -202,15 +308,125 @@ impl StagedAuthority {
                 }
             }
         }
-        logs.sort_by(|a, b| a.descriptor.path.cmp(&b.descriptor.path));
-        if logs.is_empty() {
+        Self {
+            logs,
+            sidecars,
+            live_checkpoints: None,
+        }
+        .register(session, root, origin, store)
+    }
+
+    pub(crate) async fn install_manifest(
+        session: &datafusion::prelude::SessionContext,
+        objects: Vec<ManifestLogObject>,
+    ) -> Result<CheckpointRegistration, OperationFailure> {
+        if objects.is_empty() || objects.len() > MAX_MANIFEST_OBJECTS {
+            return Err(OperationFailure::malformed_response());
+        }
+        // Kernel sees a synthetic table root. Browser URLs and grants never enter its path space.
+        let namespace = NEXT_NAMESPACE
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_add(1)
+            })
+            .map_err(|_| OperationFailure::malformed_response())?;
+        let root = url::Url::parse(&format!("memory://axon-manifest-{namespace}/table/"))
+            .map_err(|_| OperationFailure::malformed_response())?;
+        let origin = ObjectStoreUrl::parse(format!("memory://axon-manifest-{namespace}/"))
+            .map_err(|_| OperationFailure::malformed_response())?;
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let mut authority = Self {
+            logs: Vec::new(),
+            sidecars: Vec::new(),
+            live_checkpoints: Some(store.clone()),
+        };
+        let mut seen = BTreeSet::new();
+        let retained_bytes = Arc::new(AtomicUsize::new(0));
+        for object in objects {
+            let Some(log_path) = object.relative_path.strip_prefix("_delta_log/") else {
+                return Err(OperationFailure::malformed_response());
+            };
+            if log_path
+                .split('/')
+                .any(|part| part.is_empty() || matches!(part, "." | ".."))
+                || log_path.contains(['?', '#', '\\', '%'])
+                || !seen.insert(object.relative_path.clone())
+            {
+                return Err(OperationFailure::malformed_response());
+            }
+            let sidecar = log_path
+                .strip_prefix("_sidecars/")
+                .is_some_and(|name| !name.contains('/') && name.ends_with(".parquet"));
+            let log = !log_path.contains('/')
+                && (log_path.ends_with(".json")
+                    || (log_path.contains(".checkpoint.") && log_path.ends_with(".parquet")));
+            if !sidecar && !log {
+                continue;
+            }
+            validate_browser_object_url(
+                &object.url,
+                crate::runtime_target(),
+                BrowserObjectUrlPolicy::HttpsOrLoopbackHttpForHostTestsOrBrowserLocalBlob,
+                "Delta log object URL",
+            )
+            .map_err(transport_error)?;
+            let local = object.url.starts_with("blob:");
+            let strong = object.etag.as_deref().filter(|tag| {
+                wasm_http_object_store::RangeCacheIdentity::strong(&object.relative_path, *tag, 0)
+                    .is_some()
+            });
+            let size = object
+                .size_bytes
+                .ok_or_else(OperationFailure::malformed_response)?;
+            let etag = strong.map(str::to_owned);
+            let unversioned = (!local && etag.is_none()).then(|| UnversionedLogObject {
+                bytes: OnceLock::new(),
+                retained_bytes: retained_bytes.clone(),
+            });
+            let path = format!("{root}{}", object.relative_path);
+            let mut identity = Sha256::new();
+            identity.update(path.as_bytes());
+            identity.update(size.to_be_bytes());
+            identity.update(etag.as_deref().unwrap_or(&object.url).as_bytes());
+            let retained = LogObject {
+                descriptor: FileDescriptor {
+                    path,
+                    size,
+                    modification_time: 0,
+                    identity: ObjectIdentity::new(identity.finalize().into()),
+                },
+                bytes: Vec::new(),
+                live: Some(LiveLogObject {
+                    url: object.url,
+                    etag,
+                    unversioned,
+                }),
+            };
+            if sidecar {
+                authority.sidecars.push(retained);
+            } else {
+                authority.logs.push(retained);
+            }
+        }
+        authority.register(session, root, origin, store)
+    }
+
+    fn register(
+        mut self,
+        session: &datafusion::prelude::SessionContext,
+        root: url::Url,
+        origin: ObjectStoreUrl,
+        store: Arc<object_store::memory::InMemory>,
+    ) -> Result<CheckpointRegistration, OperationFailure> {
+        self.logs
+            .sort_by(|a, b| a.descriptor.path.cmp(&b.descriptor.path));
+        if self.logs.is_empty() {
             return Err(OperationFailure::malformed_response());
         }
         let ordinary: Arc<dyn ObjectStore> = store.clone();
         let registration =
             CheckpointRegistration::register(session.runtime_env(), root, ordinary.clone())?;
         let mut registry = JsonLogStorageRegistry::default();
-        registry.register(origin, ordinary, Arc::new(Self { logs, sidecars }));
+        registry.register(origin, ordinary, Arc::new(self));
         let state = session.state_ref();
         let mut state = state.write();
         state.config_mut().set_extension(Arc::new(registry));
@@ -343,10 +559,10 @@ impl StagedAuthority {
 
     fn metadata(
         &self,
-        object: &LogObject,
+        bytes: &Bytes,
         limits: FooterLimits,
     ) -> Result<ArrowReaderMetadata, OperationFailure> {
-        if object.bytes.len() > limits.footer_bytes {
+        if bytes.len() > limits.footer_bytes {
             return Err(OperationFailure::malformed_response());
         }
         let bounded = ParquetMetaDataLimits::builder()
@@ -367,7 +583,7 @@ impl StagedAuthority {
         let options = ArrowReaderOptions::new()
             .with_skip_arrow_metadata(true)
             .with_metadata_options(ParquetMetaDataOptions::new().with_limits(bounded));
-        ArrowReaderMetadata::load(&Bytes::copy_from_slice(&object.bytes), options)
+        ArrowReaderMetadata::load(bytes, options)
             .map_err(|_| OperationFailure::malformed_response())
     }
 }
@@ -459,26 +675,34 @@ impl AdmittedJsonLogStorage for StagedAuthority {
         file: &'a FileDescriptor,
         limits: JsonLogReadLimits,
     ) -> LogStorageFuture<'a, AdmittedRead> {
-        Box::pin(future::ready((|| {
+        Box::pin(async move {
             let object = self.object(&file.path)?;
-            let bytes = &object.bytes;
             if object.descriptor.identity != file.identity
                 || !file.path.ends_with(".json")
-                || limits.exact_bytes != bytes.len()
-                || bytes.len() > limits.remaining_requested_bytes
-                || bytes.len() > limits.decoder_input_bytes
-                || bytes.len() + std::mem::size_of::<AdmittedRead>() > limits.response_backing_bytes
-                || bytes.len() + std::mem::size_of::<AdmittedRead>() > limits.retained_log_bytes
+                || limits.exact_bytes as u64 != object.descriptor.size
             {
                 return Err(OperationFailure::malformed_response());
             }
+            let bound = limits
+                .remaining_requested_bytes
+                .min(limits.decoder_input_bytes)
+                .min(
+                    limits
+                        .response_backing_bytes
+                        .saturating_sub(size_of::<AdmittedRead>()),
+                )
+                .min(
+                    limits
+                        .retained_log_bytes
+                        .saturating_sub(size_of::<AdmittedRead>()),
+                );
             Ok(AdmittedRead {
                 identity: file.identity,
                 offset: 0,
-                bytes: bytes.clone(),
+                bytes: object.read(bound).await?.to_vec(),
                 eof: true,
             })
-        })()))
+        })
     }
 
     fn head<'a>(&'a self, path: &'a str) -> LogStorageFuture<'a, AdmittedHead> {
@@ -497,12 +721,13 @@ impl AdmittedJsonLogStorage for StagedAuthority {
         size: u64,
         limits: FooterLimits,
     ) -> LogStorageFuture<'a, AdmittedFooter> {
-        Box::pin(future::ready((|| {
+        Box::pin(async move {
             let object = self.object(path)?;
             if object.descriptor.identity != expected_identity || object.descriptor.size != size {
                 return Err(OperationFailure::malformed_response());
             }
-            let metadata = self.metadata(object, limits)?;
+            let bytes = object.read(limits.footer_bytes).await?;
+            let metadata = self.metadata(&bytes, limits)?;
             let schema =
                 delta_kernel::schema::StructType::try_from_arrow(metadata.schema().as_ref())
                     .map_err(|_| OperationFailure::malformed_response())?;
@@ -513,7 +738,7 @@ impl AdmittedJsonLogStorage for StagedAuthority {
                     schema: Arc::new(schema),
                 },
             })
-        })()))
+        })
     }
 
     fn probe_sidecar<'a>(
@@ -523,13 +748,19 @@ impl AdmittedJsonLogStorage for StagedAuthority {
         size: u64,
         limits: TaskLimits,
     ) -> LogStorageFuture<'a, Vec<FileDescriptor>> {
-        Box::pin(future::ready((|| {
+        Box::pin(async move {
             let object = self.object(path)?;
             if object.descriptor.identity != expected_identity || object.descriptor.size != size {
                 return Err(OperationFailure::malformed_response());
             }
             if path.ends_with(".json") {
-                let bytes = &object.bytes;
+                let bytes = object
+                    .read(
+                        limits
+                            .limit(Resource::InputBytes)
+                            .min(limits.limit(Resource::ReadPayloadBytes)),
+                    )
+                    .await?;
                 for resource in [Resource::InputBytes, Resource::ReadPayloadBytes] {
                     if bytes.len() > limits.limit(resource) {
                         return Err(ResourceExhausted {
@@ -580,7 +811,8 @@ impl AdmittedJsonLogStorage for StagedAuthority {
                 }
                 return Ok(found);
             }
-            let metadata = self.metadata(object, limits.footer_limits())?;
+            let bytes = object.read(limits.footer_limits().footer_bytes).await?;
+            let metadata = self.metadata(&bytes, limits.footer_limits())?;
             let sidecar = metadata
                 .schema()
                 .index_of("sidecar")
@@ -638,14 +870,11 @@ impl AdmittedJsonLogStorage for StagedAuthority {
                 metadata.metadata().file_metadata().schema_descr(),
                 [Some(sidecar), add, remove].into_iter().flatten(),
             );
-            let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
-                Bytes::copy_from_slice(&object.bytes),
-                metadata,
-            )
-            .with_projection(mask)
-            .with_batch_size(1024)
-            .build()
-            .map_err(|_| OperationFailure::malformed_response())?;
+            let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, metadata)
+                .with_projection(mask)
+                .with_batch_size(1024)
+                .build()
+                .map_err(|_| OperationFailure::malformed_response())?;
             let mut seen = 0usize;
             let mut found = Vec::new();
             let mut inline_file_actions = false;
@@ -734,7 +963,7 @@ impl AdmittedJsonLogStorage for StagedAuthority {
                 ));
             }
             Ok(found)
-        })()))
+        })
     }
 
     fn parquet_input<'a>(
@@ -742,12 +971,13 @@ impl AdmittedJsonLogStorage for StagedAuthority {
         file: &'a FileDescriptor,
         limits: TaskLimits,
     ) -> LogStorageFuture<'a, AdmittedParquetInput> {
-        Box::pin(future::ready((|| {
+        Box::pin(async move {
             let object = self.object(&file.path)?;
             if object.descriptor.identity != file.identity || object.descriptor.size != file.size {
                 return Err(OperationFailure::malformed_response());
             }
-            let metadata = self.metadata(object, limits.footer_limits())?;
+            let bytes = object.read(limits.footer_limits().footer_bytes).await?;
+            let metadata = self.metadata(&bytes, limits.footer_limits())?;
             let (rows, decoded_bytes) = metadata
                 .metadata()
                 .row_groups()
@@ -759,13 +989,240 @@ impl AdmittedJsonLogStorage for StagedAuthority {
                     ))
                 })
                 .ok_or_else(OperationFailure::malformed_response)?;
+            if let Some(store) = &self.live_checkpoints {
+                let location = url::Url::parse(&file.path)
+                    .ok()
+                    .and_then(|url| Path::parse(url.path().trim_start_matches('/')).ok())
+                    .ok_or_else(OperationFailure::malformed_response)?;
+                store
+                    .put(&location, bytes.into())
+                    .await
+                    .map_err(|_| OperationFailure::malformed_response())?;
+            }
             Ok(AdmittedParquetInput {
                 identity: file.identity,
                 rows,
                 decoded_bytes,
             })
-        })()))
+        })
     }
+}
+
+/// Resolves active files and their selected version through Kernel. The caller retains
+/// the authority to attach data URLs and uses the existing bounded scan path.
+pub async fn resolve_kernel_snapshot(
+    table_uri: String,
+    version: Option<u64>,
+    objects: Vec<ManifestLogObject>,
+) -> Result<ResolvedSnapshotDescriptor, QueryError> {
+    let config = datafusion::prelude::SessionConfig::new().with_batch_size(256);
+    let session = datafusion::prelude::SessionContext::new_with_config(config);
+    let registration = StagedAuthority::install_manifest(&session, objects)
+        .await
+        .map_err(snapshot_error)?;
+    let mut origin_url = registration.root.clone();
+    origin_url.set_path("/");
+    let origin = ObjectStoreUrl::try_from_url(origin_url).map_err(super::map_datafusion_error)?;
+    let limits = TaskLimits::qualification()
+        .with_limit(Resource::TurnInputBytes, 8 << 20)
+        .with_limit(Resource::TaskStateBytes, 96 << 20)
+        .with_limit(Resource::MetadataAllocatedBytes, 96 << 20)
+        .with_limit(Resource::WorkUnits, 4_000_000);
+
+    let host = datafusion_executor::JsonTaskHost::new(&session, &origin, limits)
+        .map_err(|error| snapshot_execution_error(error.to_string()))?;
+    let (id, mut driver) =
+        AsyncOperationDriver::allocate(host, limits).map_err(task_protocol_error)?;
+    let evaluation = driver.allocate_evaluation().map_err(task_protocol_error)?;
+    let mut task = SnapshotLoadTask::try_new(id, evaluation, &registration.root, version, limits)
+        .map_err(snapshot_error)?;
+    let snapshot = drive_task(&mut task, &mut driver, limits).await?;
+    drop(driver);
+    let properties = snapshot.table_properties();
+    let mut configuration: BTreeMap<_, _> =
+        properties.unknown_properties.clone().into_iter().collect();
+    for (key, value) in [
+        (
+            "delta.enableChangeDataFeed",
+            properties.enable_change_data_feed,
+        ),
+        (
+            "delta.enableDeletionVectors",
+            properties.enable_deletion_vectors,
+        ),
+        ("delta.enableRowTracking", properties.enable_row_tracking),
+        (
+            "delta.rowTrackingSuspended",
+            properties.row_tracking_suspended,
+        ),
+        (
+            "delta.enableInCommitTimestamps",
+            properties.enable_in_commit_timestamps,
+        ),
+        ("delta.enableTypeWidening", properties.enable_type_widening),
+        (
+            "delta.enableIcebergCompatV1",
+            properties.enable_iceberg_compat_v1,
+        ),
+        (
+            "delta.enableIcebergCompatV2",
+            properties.enable_iceberg_compat_v2,
+        ),
+        (
+            "delta.enableIcebergCompatV3",
+            properties.enable_iceberg_compat_v3,
+        ),
+    ] {
+        if let Some(value) = value {
+            configuration.insert(key.to_owned(), value.to_string());
+        }
+    }
+    if let Some(mode) = properties.column_mapping_mode {
+        let value = serde_json::to_value(mode)
+            .map_err(|error| snapshot_execution_error(error.to_string()))?;
+        if let Some(mode) = value.as_str() {
+            configuration.insert("delta.columnMapping.mode".to_owned(), mode.to_owned());
+        }
+    }
+    let (partition_column_types, mut capabilities) =
+        wasm_delta_snapshot::classify_snapshot_metadata(
+            serde_json::to_value(snapshot.protocol())
+                .map_err(|error| snapshot_execution_error(error.to_string()))?,
+            serde_json::to_string(snapshot.schema().as_ref())
+                .map_err(|error| snapshot_execution_error(error.to_string()))?,
+            snapshot.partition_columns().to_vec(),
+            configuration,
+        )?;
+
+    let host = datafusion_executor::JsonTaskHost::new(&session, &origin, limits)
+        .map_err(|error| snapshot_execution_error(error.to_string()))?;
+    let (id, mut driver) =
+        AsyncOperationDriver::allocate(host, limits).map_err(task_protocol_error)?;
+    let evaluation = driver.allocate_evaluation().map_err(task_protocol_error)?;
+    let mut task = ScanMetadataTask::try_new(id, evaluation, snapshot.clone(), limits)
+        .map_err(snapshot_error)?;
+    let batches = drive_task(&mut task, &mut driver, limits).await?;
+    let mut live = Vec::new();
+    for batch in batches.iter() {
+        live = batch
+            .visit_scan_files(live, Vec::push)
+            .map_err(kernel_error)?;
+    }
+    let snapshot_version = i64::try_from(snapshot.version())
+        .map_err(|_| snapshot_execution_error("Kernel returned an out-of-range version"))?;
+    let mut paths = BTreeSet::new();
+    let mut active_files = Vec::with_capacity(live.len());
+    for file in live {
+        if !paths.insert(file.path.clone()) {
+            return Err(snapshot_execution_error(
+                "Kernel returned duplicate active data paths",
+            ));
+        }
+        if file.dv_info.has_vector() {
+            capabilities.insert(
+                query_contract::CapabilityKey::DeletionVectors,
+                query_contract::CapabilityState::NativeOnly,
+            );
+        }
+        active_files.push(ResolvedFileDescriptor {
+            path: file.path,
+            size_bytes: u64::try_from(file.size).map_err(|_| {
+                snapshot_execution_error("Kernel returned a negative data file size")
+            })?,
+            partition_values: snapshot
+                .partition_columns()
+                .iter()
+                .map(|column| (column.clone(), file.partition_values.get(column).cloned()))
+                .collect(),
+            // Kernel exposes record count, but does not expose the original untrusted min/max.
+            stats: file
+                .stats
+                .map(|stats| format!(r#"{{"numRecords":{}}}"#, stats.num_records)),
+        });
+    }
+    active_files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(ResolvedSnapshotDescriptor {
+        table_uri,
+        snapshot_version,
+        partition_column_types,
+        browser_compatibility: capabilities.clone(),
+        required_capabilities: capabilities,
+        active_files,
+    })
+}
+
+async fn drive_task<T: OperationTask>(
+    task: &mut T,
+    driver: &mut AsyncOperationDriver<datafusion_executor::JsonTaskHost<'_>>,
+    limits: TaskLimits,
+) -> Result<T::Output, QueryError> {
+    let cpu = CpuSlice::new(
+        limits.limit(Resource::TurnRecords),
+        limits.limit(Resource::TurnInputBytes),
+        limits.limit(Resource::TurnPlanNodes),
+    )
+    .map_err(task_protocol_error)?;
+    let mut step = task.start(cpu).map_err(task_protocol_error)?;
+    loop {
+        #[cfg(target_arch = "wasm32")]
+        datafusion::common::runtime::yield_now().await;
+        step = match step {
+            TaskStep::Yield => task.progress(cpu).map_err(task_protocol_error)?,
+            TaskStep::Execute(request) => {
+                let key = driver.dispatch(request).map_err(task_protocol_error)?;
+                driver
+                    .complete_effect(task.pending_work().map_err(task_protocol_error)?)
+                    .await
+                    .map_err(task_protocol_error)?;
+                task.resume(
+                    key,
+                    driver.take_response(key).map_err(task_protocol_error)?,
+                    cpu,
+                )
+                .map_err(task_protocol_error)?
+            }
+            TaskStep::Complete(value) => return Ok(value),
+            TaskStep::Failed(error) => return Err(snapshot_error(error)),
+            TaskStep::Cancelled => {
+                return Err(snapshot_execution_error("Kernel snapshot open cancelled"))
+            }
+        };
+    }
+}
+
+fn task_protocol_error(error: delta_kernel::tasks::TaskProtocolError) -> QueryError {
+    snapshot_execution_error(error.to_string())
+}
+
+fn snapshot_error(error: OperationFailure) -> QueryError {
+    match error.kind() {
+        FailureKind::ResourceExhausted(_) => QueryError::new(
+            QueryErrorCode::ResourceExhausted,
+            error.to_string(),
+            crate::runtime_target(),
+        ),
+        _ => kernel_error(error.into_error()),
+    }
+}
+
+fn kernel_error(error: delta_kernel::Error) -> QueryError {
+    match error {
+        delta_kernel::Error::Backtraced { source, .. } => kernel_error(*source),
+        delta_kernel::Error::Unsupported(message) => QueryError::new(
+            QueryErrorCode::UnsupportedFeature,
+            message,
+            crate::runtime_target(),
+        ),
+        other => snapshot_execution_error(other.to_string()),
+    }
+}
+
+fn snapshot_execution_error(message: impl Into<String>) -> QueryError {
+    QueryError::new(
+        QueryErrorCode::ExecutionFailed,
+        message,
+        crate::runtime_target(),
+    )
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1599,7 +2056,9 @@ mod tests {
             );
             let size = bytes.len() as u64;
             let mut storage = super::StagedAuthority {
+                live_checkpoints: None,
                 logs: vec![super::LogObject {
+                    live: None,
                     descriptor: FileDescriptor {
                         path: path.clone(),
                         size,
@@ -1627,6 +2086,7 @@ mod tests {
                         let mut hash = [0; 32];
                         hash.copy_from_slice(&sha2::Sha256::digest(&bytes));
                         super::LogObject {
+                            live: None,
                             descriptor: FileDescriptor {
                                 path: format!(
                                     "memory://fixture/{fixture}/{}",
@@ -1743,7 +2203,9 @@ mod tests {
         let size = bytes.len() as u64;
         let identity = ObjectIdentity::new([1; 32]);
         let storage = super::StagedAuthority {
+            live_checkpoints: None,
             logs: vec![super::LogObject {
+                live: None,
                 descriptor: FileDescriptor {
                     path: path.clone(),
                     size,
@@ -1753,6 +2215,7 @@ mod tests {
                 bytes,
             }],
             sidecars: vec![super::LogObject {
+                live: None,
                 descriptor: FileDescriptor {
                     path: "memory://fixture/_delta_log/_sidecars/part.parquet".into(),
                     size: 1,

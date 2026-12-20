@@ -29,8 +29,8 @@ use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::Parser;
 use tokio::sync::Notify;
 pub use wasm_datafusion_poc::{
-    ArrowIpcPhase, BrowserDataFusionMemoryMetrics, IpcCursorMetrics, IpcPreview, IpcStreamLimits,
-    IpcTransportChunk, QueryTerminalStatus,
+    resolve_kernel_snapshot, ArrowIpcPhase, BrowserDataFusionMemoryMetrics, IpcCursorMetrics,
+    IpcPreview, IpcStreamLimits, IpcTransportChunk, ManifestLogObject, QueryTerminalStatus,
 };
 use wasm_datafusion_poc::{
     BrowserQueryCancellation, CursorFault, DataFusionIpcCursor, DataFusionScanMetricsSummary,

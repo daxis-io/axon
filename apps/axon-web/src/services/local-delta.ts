@@ -1,6 +1,7 @@
 import { create } from '@bufbuild/protobuf';
 import { NullValue } from '@bufbuild/protobuf/wkt';
-import init, { resolve_delta_snapshot_from_manifest } from '../wasm/axon_web_wasm.js';
+import { resolveKernelSnapshot } from '../kernel-snapshot.ts';
+import init from '../wasm/axon_web_wasm.js';
 import {
   BrowserHttpFileDescriptorSchema,
   BrowserHttpSnapshotDescriptorSchema,
@@ -320,7 +321,7 @@ async function buildLocalDeltaRuntime(
   throwIfLocalDeltaAborted(options.signal);
   await ensureWasm();
   throwIfLocalDeltaAborted(options.signal);
-  const facts = await readLocalLogFacts(table.logEntries, options.signal);
+  const facts = await readLocalLogFacts(table.logEntries, options.snapshotVersion, options.signal);
   throwIfLocalDeltaAborted(options.signal);
   const tableName = sanitizeSqlIdentifier(
     options.tableName ?? facts.tableName ?? table.tableRootName,
@@ -352,10 +353,11 @@ async function buildLocalDeltaRuntime(
       size_bytes: object.size_bytes,
     })),
   };
-  const snapshotJson = await resolve_delta_snapshot_from_manifest(
+  const snapshotJson = await resolveKernelSnapshot(
     JSON.stringify(wasmManifest),
     tableUri,
     options.snapshotVersion,
+    options.signal,
   );
   throwIfLocalDeltaAborted(options.signal);
   const snapshot = JSON.parse(snapshotJson) as ResolvedSnapshot;
@@ -787,11 +789,13 @@ function validateLocalDeltaTableAgainstRecord(
 
 async function readLocalLogFacts(
   logEntries: LocalDeltaFileEntry[],
+  snapshotVersion: number | undefined,
   signal?: AbortSignal,
 ): Promise<LocalLogFacts> {
   const facts: LocalLogFacts = { partitionColumns: [], commitLogs: [] };
   const commitEntries = logEntries.filter((entry) =>
-    /^_delta_log\/\d{20}\.json$/.test(entry.relativePath),
+    /^_delta_log\/\d{20}\.json$/.test(entry.relativePath) &&
+    (snapshotVersion === undefined || Number(entry.relativePath.slice(11, 31)) <= snapshotVersion),
   );
 
   for (const entry of commitEntries) {
@@ -826,7 +830,7 @@ function applyLocalLogAction(facts: LocalLogFacts, action: unknown): void {
     const features = [
       ...stringArray(action.protocol.readerFeatures),
       ...stringArray(action.protocol.writerFeatures),
-    ];
+    ].filter((feature) => feature !== 'v2Checkpoint');
     if (features.length > 0) {
       throw new LocalDeltaError(
         'unsupported_delta_feature',

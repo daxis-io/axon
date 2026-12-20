@@ -137,10 +137,21 @@ export type BrowserHttpSnapshotDescriptor = {
   active_files: BrowserHttpFileDescriptor[];
 };
 
+export type BrowserPublicDeltaSource = {
+  kind: 'public_object_storage';
+  provider: 'gcs' | 's3' | 'r2';
+  tableUri: string;
+  region?: string;
+  endpoint?: string;
+};
+
 export type BrowserDeltaTableDescriptor = {
   table_uri: string;
   snapshot_selection: 'latest' | { version: number };
   public_storage?: { provider: 'gcs' | 's3'; table_uri: string; region?: string };
+  browser_source?:
+    | BrowserPublicDeltaSource
+    | { kind: 'local_files'; files: Array<{ path: string; url: string; size_bytes: number }> };
 };
 
 export type BrowserHttpParquetDatasetDescriptor = {
@@ -378,6 +389,7 @@ export type BrowserObjectGrantDescriptor = {
 export type DeltaSharingFileAction = BrowserHttpFileDescriptor;
 
 export type BrowserDeltaSource =
+  | BrowserPublicDeltaSource
   | { kind: 'local_files'; files: File[] }
   | { kind: 'http_manifest'; manifestUrl: string }
   | {
@@ -842,6 +854,9 @@ export type ArrowIpcResult = {
 export type BrowserWorkerOpenedEnvelope = {
   request_id: string;
   name: string;
+  table_uri?: string;
+  snapshot_version?: number;
+  snapshot_reader?: 'delta_kernel';
 };
 
 export type BrowserWorkerSuccessEnvelope = {
@@ -3868,7 +3883,7 @@ export function normalizeArrowIpcResult(result: WireArrowIpcResult): ArrowIpcRes
 
 type OpenPreparedDeltaTable = (
   name: string,
-  descriptor: BrowserHttpSnapshotDescriptor,
+  descriptor: BrowserHttpSnapshotDescriptor | BrowserDeltaTableDescriptor,
   options?: AxonRequestOptions,
 ) => Promise<BrowserWorkerOpenedEnvelope>;
 
@@ -3880,6 +3895,70 @@ async function openDeltaLocationWithTableOpener(
 ): Promise<DeltaLocationOpenedEnvelope> {
   if ('source' in options) {
     const resolutionMode = options.resolutionMode ?? 'browser_local';
+    if (options.source.kind === 'public_object_storage' ||
+        (options.source.kind === 'local_files' && !options.resolveBrowserSnapshot)) {
+      const source = options.source;
+      rejectForbiddenSecretKeys(source);
+      if (resolutionMode !== 'browser_local') {
+        throw new AxonSdkError('browser-owned Delta locations require browser_local resolution');
+      }
+      const version = options.snapshotVersion;
+      if (version !== undefined) requiredNonNegativeInteger(version, 'snapshotVersion');
+      const snapshot_selection = version === undefined ? 'latest' : { version };
+      let descriptor: BrowserDeltaTableDescriptor;
+      const localUrls: string[] = [];
+      let opened: BrowserWorkerOpenedEnvelope;
+      try {
+        if (source.kind === 'public_object_storage') {
+          descriptor = { table_uri: source.tableUri, snapshot_selection, browser_source: source };
+        } else {
+          const files = source.files.map((file) => ({
+            path: file.webkitRelativePath || file.name,
+            file,
+          }));
+          const roots = new Set(files.flatMap(({ path }) => {
+            const parts = path.split('/');
+            const log = parts.indexOf('_delta_log');
+            return log >= 0 ? [parts.slice(0, log).join('/')] : [];
+          }));
+          if (roots.size !== 1) {
+            throw new AxonSdkError('local Delta files must contain one table root with _delta_log');
+          }
+          const root = [...roots][0]!;
+          const prefix = root ? `${root}/` : '';
+          descriptor = {
+            table_uri: `browser-local://delta-table/${encodeURIComponent(root || name)}`,
+            snapshot_selection,
+            browser_source: {
+              kind: 'local_files',
+              files: files.filter(({ path }) => path.startsWith(prefix)).map(({ path, file }) => {
+                const url = URL.createObjectURL(file);
+                localUrls.push(url);
+                return { path: path.slice(prefix.length), url, size_bytes: file.size };
+              }),
+            },
+          };
+        }
+        opened = await openDeltaTable(name, descriptor, { requestId });
+      } catch (error) {
+        for (const url of localUrls) URL.revokeObjectURL(url);
+        throw error;
+      }
+      if (opened.snapshot_reader !== 'delta_kernel' || opened.table_uri === undefined ||
+          opened.snapshot_version === undefined) {
+        throw new AxonProtocolError('worker did not return a Kernel-selected snapshot');
+      }
+      return {
+        ...opened,
+        location: {
+          source_kind: source.kind,
+          resolution_mode: resolutionMode,
+          table_uri: opened.table_uri,
+          resolved_snapshot_version: opened.snapshot_version,
+        },
+      };
+    }
+
     const descriptor = browserDeltaSourceUsesSnapshotReconstruction(options.source)
       ? await resolveDeltaSnapshotBrowserLocal(options.source, {
           snapshotVersion: options.snapshotVersion,
@@ -4148,6 +4227,12 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
   private readonly onEvent?: BrowserWorkerEventHandler;
   private readonly pending = new Map<string, PendingRequest>();
   private readonly tables = new Map<string, OpenedTableMetadata>();
+  private readonly localTableUrls = new Map<string, string[]>();
+
+  private releaseLocalTableUrls(name: string): void {
+    for (const url of this.localTableUrls.get(name) ?? []) URL.revokeObjectURL(url);
+    this.localTableUrls.delete(name);
+  }
   private readonly completedRequests = new Set<string>();
   private terminated = false;
 
@@ -4253,15 +4338,31 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
         `worker opened table '${opened.name}' for request '${requestId}', but '${name}' was requested`,
       );
     }
-    this.tables.set(name, {
-      table_uri: snapshot.table_uri,
-      snapshot_version:
-        'snapshot_version' in snapshot
-          ? snapshot.snapshot_version
-          : typeof snapshot.snapshot_selection === 'object'
-            ? snapshot.snapshot_selection.version
-            : undefined,
-    });
+    if ('browser_source' in snapshot && snapshot.browser_source) {
+      if (opened.snapshot_reader !== 'delta_kernel' || typeof opened.table_uri !== 'string') {
+        throw new AxonProtocolError('worker did not return a Kernel-selected snapshot');
+      }
+      const version = requiredNonNegativeInteger(opened.snapshot_version, 'opened.snapshot_version');
+      if (typeof snapshot.snapshot_selection === 'object' && version !== snapshot.snapshot_selection.version) {
+        throw new AxonProtocolError('worker opened a different Delta snapshot version');
+      }
+      this.tables.set(name, { table_uri: opened.table_uri, snapshot_version: version });
+      this.releaseLocalTableUrls(name);
+      if (snapshot.browser_source.kind === 'local_files') {
+        this.localTableUrls.set(name, snapshot.browser_source.files.map(({ url }) => url));
+      }
+    } else {
+      this.releaseLocalTableUrls(name);
+      this.tables.set(name, {
+        table_uri: snapshot.table_uri,
+        snapshot_version:
+          'snapshot_version' in snapshot
+            ? snapshot.snapshot_version
+            : typeof snapshot.snapshot_selection === 'object'
+              ? snapshot.snapshot_selection.version
+              : undefined,
+      });
+    }
     return opened;
   }
 
@@ -4452,6 +4553,7 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
       );
     }
     this.tables.delete(name);
+    this.releaseLocalTableUrls(name);
     return disposed;
   }
 
@@ -4466,6 +4568,7 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
     this.worker.removeEventListener('messageerror', this.handleWorkerMessageError);
     this.rejectAll(new AxonSdkError('Axon browser client was terminated'));
     this.worker.terminate();
+    for (const name of this.localTableUrls.keys()) this.releaseLocalTableUrls(name);
   }
 
   private send(

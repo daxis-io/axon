@@ -432,6 +432,7 @@ function localDeltaResolver(
             schemaName: source.schemaName,
             tableName: source.tableName,
             snapshotVersion: context.snapshotVersion,
+            signal: context.signal,
           },
         );
       } catch (error) {

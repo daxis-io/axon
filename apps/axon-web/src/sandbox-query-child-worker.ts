@@ -9,6 +9,8 @@ import {
   BROWSER_SAFE_PREVIEW_STRING_BYTES,
   BROWSER_SAFE_RESULT_ROW_LIMIT,
   type BrowserDeltaTableDescriptor,
+  type BrowserHttpSnapshotDescriptor,
+  type ResolvedSnapshotDescriptor,
   type BrowserWorkerCommand,
   type BrowserWorkerEventContext,
   type BrowserWorkerEventEnvelope,
@@ -27,7 +29,9 @@ import {
 } from './axon-browser-sdk';
 import { QUERY_RESULT_PAGE_SIZE } from './services/query-pagination.ts';
 import {
+  buildPublicDeltaLogManifest,
   listBoundedPublicCheckpointObjects,
+  publicObjectUrlForDeltaPath,
   parsePublicObjectStorageTableRoot,
 } from './services/object-storage.ts';
 import {
@@ -43,6 +47,7 @@ import {
   type PrivateStreamChunk,
   type PrivateStreamPhase,
 } from './sandbox-query-stream-protocol';
+import { resolveKernelSnapshot } from './kernel-snapshot.ts';
 import { parseBrowserMemoryProfileMib } from './browser-memory-profile.ts';
 import { encodeCheckpointRequest, MAX_CHECKPOINT_STAGED_BYTES } from './checkpoint-staging';
 import {
@@ -120,7 +125,6 @@ let commandQueue = Promise.resolve();
 const queuedQueryIds = new Set<string>();
 const pendingCancellations = new Map<string, 'cancelled' | 'deadline_exceeded'>();
 const checkpointOpenControllers = new Map<string, AbortController>();
-
 installOpfsSpillBridge();
 
 childScope.addEventListener('message', (event) => {
@@ -226,15 +230,99 @@ async function handleOpenDeltaTable(
   const session = await ensureSession(context);
   const signal = checkpointOpenControllers.get(command.request_id)?.signal;
   if (signal?.aborted) throw new DOMException('checkpoint table open cancelled', 'AbortError');
-  const output = JSON.parse(
-    'snapshot_selection' in command.snapshot
+  const request = command.snapshot;
+  let adopted: BrowserHttpSnapshotDescriptor | undefined;
+  let opened: string;
+  if ('snapshot_selection' in request && request.browser_source) {
+    adopted = await resolveBrowserOwnedSnapshot(request, signal);
+    signal?.throwIfAborted();
+    opened = await session.open_delta_table(command.name, JSON.stringify(adopted));
+  } else {
+    opened = 'snapshot_selection' in request
       ? await openCanonicalCheckpointTable(session, command, signal)
-      : await session.open_delta_table(command.name, JSON.stringify(command.snapshot)),
-  ) as SandboxOpenTableOutput;
-  // Native checkpoint admission checks cancellation at commit. A later abort cannot undo success.
+      : await session.open_delta_table(command.name, JSON.stringify(request));
+  }
+  const output = JSON.parse(opened) as SandboxOpenTableOutput;
   emitCacheMetrics(context, output.cache_metrics);
   emitProgress(context, 'finished');
-  postPublic({ opened: { request_id: command.request_id, name: command.name } });
+  postPublic({ opened: {
+    request_id: command.request_id,
+    name: command.name,
+    ...(adopted ? {
+      snapshot_reader: 'delta_kernel',
+      snapshot_version: adopted.snapshot_version,
+      table_uri: adopted.table_uri,
+    } : {}),
+  } });
+
+}
+
+async function resolveBrowserOwnedSnapshot(
+  request: BrowserDeltaTableDescriptor,
+  signal: AbortSignal | undefined,
+): Promise<BrowserHttpSnapshotDescriptor> {
+  const source = request.browser_source;
+  if (!source) throw queryError('invalid_request', 'missing browser Delta source');
+  const version = request.snapshot_selection === 'latest' ? undefined : request.snapshot_selection.version;
+  let tableUri: string;
+  let objects: unknown[];
+  let dataUrl: (path: string, size: number) => string;
+  if (source.kind === 'public_object_storage') {
+    const root = parsePublicObjectStorageTableRoot(source);
+    if (request.table_uri !== source.tableUri) {
+      throw queryError('invalid_request', 'public Delta table authority changed');
+    }
+    tableUri = root.tableUri;
+    ({ objects } = await buildPublicDeltaLogManifest(root, { signal }));
+    dataUrl = (path) => publicObjectUrlForDeltaPath(root, path);
+  } else {
+    if (!request.table_uri.startsWith('browser-local://delta-table/')) {
+      throw queryError('invalid_request', 'invalid local Delta table authority');
+    }
+    tableUri = request.table_uri;
+    const files = new Map<string, (typeof source.files)[number]>();
+    objects = [];
+    for (const file of source.files) {
+      const { path, url, size_bytes } = file;
+      if (files.has(path) || !url.startsWith('blob:') ||
+          !Number.isSafeInteger(size_bytes) || size_bytes < 0 || path.split('/').some(
+        (part) => !part || part === '.' || part === '..' || part.includes('\\'),
+      )) {
+        throw queryError('invalid_request', 'invalid or duplicate local Delta file');
+      }
+      files.set(path, file);
+      if (path.startsWith('_delta_log/')) {
+        objects.push({ relative_path: path, url, size_bytes });
+      }
+    }
+    dataUrl = (path, size) => {
+      const decoded = path.split('/').map((part) => {
+        const key = decodeURIComponent(part);
+        if (!key || key === '.' || key === '..' || key.includes('/') || key.includes('\\')) {
+          throw queryError('invalid_request', 'invalid local Delta data path');
+        }
+        return key;
+      }).join('/');
+      const file = files.get(decoded);
+      if (!file || file.size_bytes !== size) {
+        throw queryError('invalid_request', 'active local Delta file is missing or has changed size');
+      }
+      return file.url;
+    };
+  }
+  const json = await resolveKernelSnapshot(JSON.stringify({ objects }), tableUri, version, signal);
+  const { snapshot_reader, ...selected } = JSON.parse(json) as ResolvedSnapshotDescriptor & {
+    snapshot_reader?: string;
+  };
+  if (snapshot_reader !== 'delta_kernel') {
+    throw queryError('execution_failed', 'browser snapshot was not resolved by Kernel');
+  }
+  if (selected.table_uri !== tableUri || (version !== undefined && selected.snapshot_version !== version)) {
+    throw queryError('invalid_request', 'Kernel selected a different Delta table or version');
+  }
+  return { ...selected, active_files: selected.active_files.map((file) => ({
+    ...file, url: dataUrl(file.path, file.size_bytes),
+  })) };
 }
 
 async function openCanonicalCheckpointTable(

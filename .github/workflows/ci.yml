@@ -452,6 +452,21 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Qualify default Kernel routing through the ordinary editor
+        if: ${{ !cancelled() && steps.browser_install.outcome == 'success' }}
+        working-directory: apps/axon-web
+        env:
+          AXON_EDITOR_BROWSER_MATRIX: "1"
+          PLAYWRIGHT_BASE_URL: https://127.0.0.1:5174
+        run: |
+          npm run dev:server -- --port 5174 --strictPort &
+          server_pid=$!
+          trap 'kill "$server_pid"' EXIT
+          curl --insecure --fail --retry 30 --retry-connrefused --retry-delay 1 "$PLAYWRIGHT_BASE_URL/" >/dev/null
+          npx playwright test --config playwright.editor-smoke.config.ts \
+            --grep 'opens a local Kernel sidecar|connects public R2 through' \
+            --output "$RUNNER_TEMP/browser-wasm-evidence/default-kernel"
+
       - name: Run the native-oracle browser spill corpus
         if: ${{ !cancelled() && steps.browser_install.outcome == 'success' && steps.spill_fixture.outcome == 'success' }}
         working-directory: apps/axon-web

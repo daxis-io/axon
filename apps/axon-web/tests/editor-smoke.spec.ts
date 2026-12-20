@@ -1285,6 +1285,9 @@ test.describe('editor (Phase 1 smoke)', () => {
       endpointRequests.filter((url) => url.includes('public-delta-log-index.json')),
     ).toHaveLength(2);
     expect(endpointRequests.some((url) => /[?&](?:list-type|prefix)=/i.test(url))).toBe(false);
+    expect(await page.evaluate(() =>
+      performance.getEntriesByName('axon.delta_kernel.snapshot', 'mark').length,
+    )).toBe(1);
   });
 
   test('local Delta connect prefers persistent browser folder access when supported', async ({
@@ -1548,6 +1551,21 @@ test.describe('editor (Phase 1 smoke)', () => {
     expect(
       registryRecord?.files.some((file) => file.path.endsWith('.parquet') && file.hasBytes),
     ).toBe(false);
+  });
+
+  test('opens a local Kernel sidecar snapshot through the editor', async ({ page }) => {
+    const tableDir = fileURLToPath(
+      new URL('./fixtures/canonical-checkpoint-v2-json-sidecar-tail/table/', import.meta.url),
+    );
+    await connectLocalDeltaFolder(page, tableDir, 'kernel-sidecar', { expectedTable: 'table' });
+    expect(await page.evaluate(() =>
+      performance.getEntriesByName('axon.delta_kernel.snapshot', 'mark').length,
+    )).toBe(1);
+    await page.locator('.code-input').fill('SELECT id, value FROM "table" ORDER BY id');
+    await page.locator('.btn.primary', { hasText: 'Run' }).click();
+    await expect(page.locator('.res-meta')).toContainText(/browser · wasm/i, { timeout: 30_000 });
+    await expect(page.locator('table.grid tbody tr')).toHaveCount(5);
+    await expect(page.locator('table.grid tbody tr').last()).toContainText('value_5');
   });
 
   test('captures WebKit query terminals without breaking the editor worker boot path', async ({

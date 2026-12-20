@@ -3,6 +3,7 @@
 #[cfg(target_arch = "wasm32")]
 mod browser_spill;
 mod canonical_checkpoint;
+pub use canonical_checkpoint::{resolve_kernel_snapshot, ManifestLogObject};
 mod exact_decimal_casts;
 mod ipc_cursor;
 #[cfg(any(test, target_arch = "wasm32"))]
