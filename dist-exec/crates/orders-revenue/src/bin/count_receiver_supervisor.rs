@@ -244,6 +244,33 @@ fn refused(code: &str) -> Value {
     json!({"ok": false, "error": code})
 }
 
+/// A refusal: the stable code a caller matches, and the cause for diagnosis. The detail names a
+/// transport error, a status or a field. It never carries a bearer, profile bytes or a secret.
+struct Refusal {
+    code: &'static str,
+    detail: String,
+}
+
+impl Refusal {
+    fn new(code: &'static str, detail: String) -> Self {
+        Self { code, detail }
+    }
+}
+
+impl From<&'static str> for Refusal {
+    fn from(code: &'static str) -> Self {
+        Self::new(code, String::new())
+    }
+}
+
+fn refused_with(refusal: &Refusal) -> Value {
+    if refusal.detail.is_empty() {
+        refused(refusal.code)
+    } else {
+        json!({"ok": false, "error": refusal.code, "detail": refusal.detail})
+    }
+}
+
 async fn supervise(
     pins: &Pins,
     dir: &Path,
@@ -495,7 +522,7 @@ async fn await_readiness(
     loop {
         let delivery = next_request(children, requests, Some(until)).await?;
         let result = match delivery.kind {
-            Kind::Profile => Err("DUPLICATE_DELIVERY"),
+            Kind::Profile => Err(Refusal::from("DUPLICATE_DELIVERY")),
             Kind::Readiness => readiness_probe(pins, address, &delivery.body, &expected).await,
         };
         match result {
@@ -510,8 +537,8 @@ async fn await_readiness(
                 }));
                 return Ok(());
             }
-            Err(code) => {
-                let _ = delivery.reply.send(refused(code));
+            Err(refusal) => {
+                let _ = delivery.reply.send(refused_with(&refusal));
             }
         }
     }
@@ -522,46 +549,54 @@ async fn readiness_probe(
     address: SocketAddr,
     body: &[u8],
     expected_sha: &str,
-) -> Result<Value, &'static str> {
+) -> Result<Value, Refusal> {
     let bearer = std::str::from_utf8(body)
         .ok()
         .filter(|value| is_digest(value))
-        .ok_or("BAD_REQUEST")?;
+        .ok_or(Refusal::from("BAD_REQUEST"))?;
     if sha256_hex(bearer.as_bytes()) != expected_sha {
-        return Err("READINESS_BEARER_MISMATCH");
+        return Err(Refusal::from("READINESS_BEARER_MISMATCH"));
     }
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()
-        .map_err(|_| "PROBE_FAILED")?;
+        .map_err(|error| Refusal::new("PROBE_FAILED", format!("client: {error}")))?;
     let first = readiness_once(&client, address, bearer, pins).await?;
     sleep(Duration::from_millis(250)).await;
     let second = readiness_once(&client, address, bearer, pins).await?;
     if first != second {
-        return Err("BOOT_UNSTABLE");
+        return Err(Refusal::from("BOOT_UNSTABLE"));
     }
     Ok(first)
 }
 
+/// One readiness request. `NOT_READY` means the receiver did not answer yet (transport error or
+/// a non-200 status); it is the only retryable refusal. A malformed or mismatched answer is not.
 async fn readiness_once(
     client: &reqwest::Client,
     address: SocketAddr,
     bearer: &str,
     pins: &Pins,
-) -> Result<Value, &'static str> {
+) -> Result<Value, Refusal> {
     let response = client
         .post(format!("http://{address}/private/v1/count-readiness"))
         .bearer_auth(bearer)
         .json(&json!({"role": "coordinator", "launch_id": pins.launch_id}))
         .send()
         .await
-        .map_err(|_| "NOT_READY")?;
+        .map_err(|error| Refusal::new("NOT_READY", format!("transport: {error}")))?;
     if response.status() != StatusCode::OK {
-        return Err("NOT_READY");
+        return Err(Refusal::new(
+            "NOT_READY",
+            format!("status {}", response.status().as_u16()),
+        ));
     }
-    let boot: Value = response.json().await.map_err(|_| "NOT_READY")?;
+    let boot: Value = response
+        .json()
+        .await
+        .map_err(|error| Refusal::new("READINESS_MALFORMED", format!("body: {error}")))?;
     let launch_ok = boot["launch"]["role"].as_str() == Some("coordinator")
         && boot["launch"]["launch_id"].as_str() == Some(pins.launch_id.as_str());
     let sha_ok = boot["profile_sha256"].as_str() == Some(pins.profile_sha.as_str());
@@ -571,7 +606,7 @@ async fn readiness_once(
     if launch_ok && sha_ok && boot_ok {
         Ok(boot)
     } else {
-        Err("READINESS_MISMATCH")
+        Err(Refusal::from("READINESS_MISMATCH"))
     }
 }
 

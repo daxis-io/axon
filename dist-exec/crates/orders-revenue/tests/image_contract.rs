@@ -115,7 +115,10 @@ fn the_guest_smoke_is_offline_unpublished_and_never_pushes() {
         "--read-only",
         "--entrypoint /usr/local/bin/axon-count-receiver-supervisor",
         "/usr/local/bin/axon-count-receiver-exec",
-        "docker stop -t",
+        // The engine is configurable (`engine=docker`), so the stop is `"$engine" stop -t <grace>`:
+        // a SIGTERM to PID 1 with a bounded grace period before the engine's own kill.
+        "\"$engine\" stop -t 60",
+        "inspect -f '{{.State.ExitCode}}'",
         "--cap-drop ALL",
     ] {
         assert!(text.contains(required), "guest smoke lacks {required:?}");

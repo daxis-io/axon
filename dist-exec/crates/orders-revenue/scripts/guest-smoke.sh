@@ -70,6 +70,8 @@ observe() {
     > "$evidence/procs-$label.txt" 2>/dev/null || true
 }
 
+# The readiness wait is bounded from here: the supervisor's own startup deadline starts after this.
+started_at=$(date +%s)
 "$engine" run -d --name "$name" --platform linux/amd64 \
   --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
   --pids-limit 128 --memory 1g --tmpfs /tmp:rw,nosuid,nodev,mode=1777 \
@@ -92,15 +94,22 @@ fi
 observe startup
 log "startup: control socket bound; container running"
 
-# deliver KIND BODY-FILE EXPECTED-EXIT LABEL: runs the shipped exec helper in the guest and keeps
-# its one-line reply (which carries no secret) as evidence.
-deliver() {
-  local kind=$1 body=$2 want=$3 label=$4 out code=0
+# run_exec KIND BODY-FILE LABEL: runs the shipped exec helper in the guest once and keeps its
+# one-line reply (which carries no secret) as evidence. It sets LAST_CODE and LAST_REPLY and never
+# judges the outcome; each caller decides what an exit status means.
+run_exec() {
+  local kind=$1 body=$2 label=$3 out code=0
   out=$(timeout 90 "$engine" exec -i "$name" /usr/local/bin/axon-count-receiver-exec "$kind" < "$body" 2>"$evidence/$label.stderr") || code=$?
   printf '%s\n' "$out" > "$evidence/$label.json"
   log "$label: exit $code reply $(jq -c . <<<"$out" 2>/dev/null || echo '<none>')"
-  [[ "$code" == "$want" ]] || fail "$label: expected exit $want, got $code"
+  LAST_CODE=$code
   LAST_REPLY=$out
+}
+
+# deliver KIND BODY-FILE EXPECTED-EXIT LABEL: one exec, which must exit as expected.
+deliver() {
+  run_exec "$1" "$2" "$4"
+  [[ "$LAST_CODE" == "$3" ]] || fail "$4: expected exit $3, got $LAST_CODE"
 }
 
 LAST_REPLY=
@@ -129,8 +138,26 @@ printf '%064d' 0 | tr 0 e > "$work/wrong-bearer.txt"
 deliver readiness "$work/wrong-bearer.txt" 1 readiness-wrong-bearer
 [[ "$(jq -r .error <<<"$LAST_REPLY")" == READINESS_BEARER_MISMATCH ]] || fail "wrong bearer: wrong reason"
 
-# 6. The exact bearer: the supervisor's two in-guest readiness probes must agree on the boot.
-deliver readiness "$fixture/bearer.txt" 0 readiness-exact
+# 6. The exact bearer. Readiness is asynchronous: the receiver may answer a moment after its bound
+#    address is printed, so the supervisor replies NOT_READY until its two in-guest probes agree.
+#    Retry only that explicit NOT_READY, for at most the startup bound measured from container
+#    start. Anything else (another reply, a malformed reply, an exit, a missed bound) fails now.
+ready_by=$((started_at + 60))
+attempt=0
+while :; do
+  attempt=$((attempt + 1))
+  run_exec readiness "$fixture/bearer.txt" "readiness-exact-$attempt"
+  [[ "$LAST_CODE" == 0 ]] && break
+  error=$(jq -r '.error // empty' <<<"$LAST_REPLY" 2>/dev/null || true)
+  [[ "$LAST_CODE" == 1 && "$error" == NOT_READY ]] \
+    || fail "readiness attempt $attempt: not an explicit NOT_READY (exit $LAST_CODE, reply $LAST_REPLY)"
+  [[ "$("$engine" inspect -f '{{.State.Running}}' "$name")" == true ]] \
+    || fail "the container exited while readiness was pending (attempt $attempt)"
+  (( $(date +%s) < ready_by )) \
+    || fail "readiness was not reached by the startup bound after $attempt attempts (last reply $LAST_REPLY)"
+  sleep 0.5
+done
+log "readiness: exact bearer ready after $attempt attempt(s), $(( $(date +%s) - started_at ))s after container start"
 ready=$LAST_REPLY
 [[ "$(jq -r .state <<<"$ready")" == ready ]] || fail "readiness did not report ready"
 [[ "$(jq -r .profile_sha256 <<<"$ready")" == "$sha" ]] || fail "ready reply has the wrong profile digest"
