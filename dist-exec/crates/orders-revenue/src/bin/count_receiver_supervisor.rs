@@ -31,8 +31,8 @@ mod protocol;
 
 use axon_object_commit::checksum::sha256_hex;
 use protocol::{
-    bounded_detail, control_dir, is_digest, probe_delay, startup_bound, Kind, KILL_BOUND,
-    PROFILE_NAME, RECEIVER_ENV, SOCKET_NAME, TERM_BOUND,
+    bounded_detail, control_dir, is_canonical_v4_uuid, is_digest, probe_delay, startup_bound, Kind,
+    KILL_BOUND, PROFILE_NAME, RECEIVER_ENV, SOCKET_NAME, TERM_BOUND,
 };
 use reqwest::StatusCode;
 use rustix::process::{geteuid, kill_process, Pid, Signal};
@@ -241,9 +241,8 @@ fn parse_pins(args: &[String]) -> Outcome<Pins> {
     if !is_digest(profile_sha) {
         return Err("profile sha256 must be 64 lowercase hex digits".into());
     }
-    let launch_ok = uuid::Uuid::parse_str(launch_id).is_ok_and(|id| {
-        id.get_version() == Some(uuid::Version::Random) && id.to_string() == launch_id.as_str()
-    });
+    // The receiver's own rule: RFC 4122 variant, version 4, canonical text.
+    let launch_ok = is_canonical_v4_uuid(launch_id);
     if !launch_ok {
         return Err("launch id must be a canonical random UUID".into());
     }
@@ -843,9 +842,7 @@ async fn readiness_once(
     let launch_ok = boot["launch"]["role"].as_str() == Some("coordinator")
         && boot["launch"]["launch_id"].as_str() == Some(pins.launch_id.as_str());
     let sha_ok = boot["profile_sha256"].as_str() == Some(pins.profile_sha.as_str());
-    let boot_ok = boot["boot_id"]
-        .as_str()
-        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+    let boot_ok = boot["boot_id"].as_str().is_some_and(is_canonical_v4_uuid);
     if launch_ok && sha_ok && boot_ok {
         Ok(boot)
     } else {
@@ -1033,6 +1030,17 @@ mod tests {
         assert!(reason.contains("forwarder signal 15"));
         assert!(reason.contains("NOT CONFIRMED (still present)"));
         assert!(aggregate(Ok("a".into()), Ok("b".into())).is_ok());
+    }
+
+    /// The launch pin follows the receiver's rule: a version-4 id with a non-RFC variant is refused at
+    /// the pin, before any child starts; a standard generated v4 is accepted.
+    #[test]
+    fn the_launch_pin_requires_the_rfc_variant_as_well_as_version_4() {
+        let sha = "a".repeat(64);
+        let forwarder = "127.0.0.1:18080".to_string();
+        let non_rfc = "1b9d6bcd-bbfd-4b2d-1b5d-ab8dfbbd4bed".to_string();
+        assert!(parse_pins(&[sha.clone(), non_rfc, forwarder.clone()]).is_err());
+        assert!(parse_pins(&[sha, uuid::Uuid::new_v4().to_string(), forwarder]).is_ok());
     }
 
     fn boot() -> Value {

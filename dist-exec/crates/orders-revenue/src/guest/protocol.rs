@@ -68,6 +68,17 @@ impl Kind {
     }
 }
 
+/// A launch or boot identifier in the one form the receiver accepts (handoff.rs, `launch_id`): the
+/// RFC 4122 variant, the random (version 4) form, and the canonical lowercase hyphenated text. The
+/// version and the variant are both required; checking one of them is not enough.
+pub fn is_canonical_v4_uuid(text: &str) -> bool {
+    uuid::Uuid::parse_str(text).is_ok_and(|id| {
+        id.get_variant() == uuid::Variant::RFC4122
+            && id.get_version() == Some(uuid::Version::Random)
+            && id.to_string() == text
+    })
+}
+
 /// True for exactly 64 lowercase hex digits, the form of every SHA-256 pin and bearer here.
 pub fn is_digest(value: &str) -> bool {
     value.len() == 64

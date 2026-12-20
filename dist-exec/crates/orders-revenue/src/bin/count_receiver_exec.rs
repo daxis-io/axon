@@ -22,8 +22,8 @@
 mod protocol;
 
 use protocol::{
-    bounded_detail, control_dir, is_digest, reply_timeout, Kind, MAX_DETAIL_BYTES, MAX_REPLY_BYTES,
-    PRODUCTION_CONTROL_DIR, SOCKET_NAME,
+    bounded_detail, control_dir, is_canonical_v4_uuid, is_digest, reply_timeout, Kind,
+    MAX_DETAIL_BYTES, MAX_REPLY_BYTES, PRODUCTION_CONTROL_DIR, SOCKET_NAME,
 };
 use serde_json::{json, Map, Value};
 use std::{
@@ -218,12 +218,6 @@ fn exact_keys(object: &Map<String, Value>, keys: &[&str]) -> bool {
     object.len() == keys.len() && keys.iter().all(|key| object.contains_key(*key))
 }
 
-/// A canonical UUID of the given version: lowercase, hyphenated, and of that version.
-fn is_canonical_uuid(text: &str, version: uuid::Version) -> bool {
-    uuid::Uuid::parse_str(text)
-        .is_ok_and(|id| id.get_version() == Some(version) && id.to_string() == text)
-}
-
 /// The success shape for each kind. Delivery is exactly two fields. Readiness is exactly six: the
 /// receiver's bound loopback address, the launch id, the profile digest and the boot id.
 fn success_shape_ok(kind: Kind, object: &Map<String, Value>) -> bool {
@@ -256,7 +250,7 @@ fn success_shape_ok(kind: Kind, object: &Map<String, Value>) -> bool {
                 && object
                     .get("launch_id")
                     .and_then(Value::as_str)
-                    .is_some_and(|id| is_canonical_uuid(id, uuid::Version::Random))
+                    .is_some_and(is_canonical_v4_uuid)
                 && object
                     .get("profile_sha256")
                     .and_then(Value::as_str)
@@ -264,7 +258,7 @@ fn success_shape_ok(kind: Kind, object: &Map<String, Value>) -> bool {
                 && object
                     .get("boot_id")
                     .and_then(Value::as_str)
-                    .is_some_and(|id| is_canonical_uuid(id, uuid::Version::Random))
+                    .is_some_and(is_canonical_v4_uuid)
         }
     }
 }
@@ -403,6 +397,32 @@ mod tests {
                 "{field} must be validated"
             );
         }
+    }
+
+    /// The identifier rule is the receiver's: RFC 4122 variant and version 4, canonical text. Each
+    /// clause has its own sample, so a regression in one is not hidden by the other.
+    #[test]
+    fn the_identifier_rule_requires_both_the_v4_version_and_the_rfc_variant() {
+        // A standard generated v4 is accepted.
+        for _ in 0..64 {
+            assert!(is_canonical_v4_uuid(&uuid::Uuid::new_v4().to_string()));
+        }
+        assert!(is_canonical_v4_uuid(BOOT));
+        // Version only: version nibble 4, variant nibble 1 (not RFC 4122). Refused.
+        assert!(!is_canonical_v4_uuid(
+            "1b9d6bcd-bbfd-4b2d-1b5d-ab8dfbbd4bed"
+        ));
+        // Variant only: RFC variant, version 1. Refused.
+        assert!(!is_canonical_v4_uuid(
+            "1b9d6bcd-bbfd-1b2d-9b5d-ab8dfbbd4bed"
+        ));
+        // Version 5 with the RFC variant. Refused: the rule is version 4 specifically.
+        assert!(!is_canonical_v4_uuid(
+            "1b9d6bcd-bbfd-5b2d-9b5d-ab8dfbbd4bed"
+        ));
+        // Canonical text only: uppercase and unhyphenated forms are refused.
+        assert!(!is_canonical_v4_uuid(&LAUNCH.to_uppercase()));
+        assert!(!is_canonical_v4_uuid(&LAUNCH.replace('-', "")));
     }
 
     #[test]
