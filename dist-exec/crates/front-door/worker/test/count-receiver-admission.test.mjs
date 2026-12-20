@@ -86,6 +86,7 @@ async function scopeRelay(t, target) {
     const body = JSON.parse(await bodyOf(req));
     const headers = Object.fromEntries(["root", "execution", "owner"].map(name =>
       [`x-axon-count-${name}`, req.headers[`x-axon-count-${name}`]]));
+    headers["content-type"] = req.headers["content-type"];
     const { request, bound } = relay.mutation;
     if (body.op === "create") request?.(body.args, headers);
     const upstream = await fetch(target, {
@@ -336,7 +337,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
       }
       if (mode.endsWith("-timeout")) {
         const effectful = mode === "create-timeout";
-        const pending = query(cap, Date.now() + 1200);
+        const pending = query(cap, Date.now() + (effectful ? 1200 : 2400));
         await waitUntil(() => held.length === 1);
         const response = await pending;
         assert.deepEqual(response, effectful ? [502, "outcome_unknown"] : [504, "deadline_exceeded"]);
@@ -346,10 +347,13 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
         assert.deepEqual(timedOut.counts, noWrites);
         assert.equal(timedOut.dispatches, Number(effectful));
         assert.deepEqual(timedOut.admissions, []);
+        const timedOutLifecycle = await lc("status");
+        assert.deepEqual(timedOutLifecycle.operations, { pending: Number(effectful), settled: 0, blocked: 0 });
         assert.deepEqual(await admin("/r2/get", { key: physical }), { observed: "absent" });
         release();
         if (!effectful) {
-          await finish({ response, timedOut, held });
+          assert.deepEqual(held, ["/preflight"]);
+          await finish({ response, timedOut, timedOutLifecycle, held });
           return;
         }
         let landed;
@@ -374,10 +378,11 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
         assert.deepEqual(after.counts, { puts: 1, deletes: 0 });
         assert.deepEqual(held, ["/dispatch"]);
         assert.deepEqual(await admin("/r2/get", { key: physical }), readback);
-        await finish({ response, timedOut, landed, replay, after, readback, held });
+        await finish({ response, timedOut, timedOutLifecycle, landed, replay, after, readback, held });
         return;
       }
       const queries = {};
+      let beforeAdmission;
       if (mode === "normal") {
         for (const path of ["/admit", "/r2/put-if-absent"]) {
           const response = await mf.dispatchFetch(new URL(path, base), { method: "POST", body: "{}" });
@@ -388,7 +393,9 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
         assert.deepEqual(queries.short, [413, "read_limit_exceeded"]);
         queries.expired = await query(cap, Date.now() - 1);
         assert.deepEqual(queries.expired, [504, "deadline_exceeded"]);
-        assert.deepEqual(await evidence(), empty);
+        beforeAdmission = await evidence();
+        assert.deepEqual(beforeAdmission, empty);
+        assert.deepEqual(s3.calls, []);
         assert.equal(spies.total(), 0);
       }
 
@@ -448,7 +455,7 @@ test("native authorized COUNT stops at one authoritative scoped claim", {
       });
       const controlKeys = (await control.list()).objects.map(object => object.key);
       assert.deepEqual(controlKeys, puts ? [physical] : storeStop ? [stopKey] : []);
-      await finish({ queries, first, after, readback, lifecycle });
+      await finish({ queries, beforeAdmission, first, after, readback, lifecycle });
     });
   }
   assert.equal(Object.keys(results).length, modes.length);

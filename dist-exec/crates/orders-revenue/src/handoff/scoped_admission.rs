@@ -1,7 +1,7 @@
 //! Loopback-only reservation transport for the native receiver qualification.
 use super::{
-    count_plan, now_ms, reservation_receipt, sha256_hex, Duration, Entry, HostedCount,
-    OutputRootV3, Profile, Rejection, Result, StatusCode,
+    count_plan, now_ms, reservation_receipt, sha256_hex, Entry, HostedCount, OutputRootV3, Profile,
+    Rejection, Result, StatusCode,
 };
 use axon_object_commit::count_store::{
     CallError, CountReply, CountRequest, CountRole, CountStoreClient, CountStoreTransport,
@@ -45,7 +45,6 @@ impl ScopedAdmission {
                 .no_proxy()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
-                .timeout(Duration::from_secs(2))
                 .build()?,
         })
     }
