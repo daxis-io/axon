@@ -234,10 +234,13 @@ the retained W2 packet.
 The coordinator DO commits its one launch reservation before registering either
 intercept or calling start, including for an estimate or metrics. It permits at
 most one estimate, one submit, eight metrics requests, eight status requests, and
-one cancel. The submit reaches the same coordinator and persisted execution record
-directly so the Worker can refuse warm submissions even if it could serve a
-cached reply. The coordinator rejects native placement in the estimate and before
-query admission. Its W2 process has no native client or native outbound route.
+one cancel. The submit slot is charged before readiness. A request whose
+deadline expires during readiness can use that slot without forwarding to the
+coordinator. A forwarded submit reaches the same coordinator and persisted
+execution record directly so the Worker can refuse warm submissions even if
+it could serve a cached reply. The coordinator rejects native placement in the
+estimate and before query admission. Its W2 process has no native client or
+native outbound route.
 
 The private Door freezes an absolute work deadline before readiness. It takes
 the earliest of the Worker arrival time plus the requested duration, any caller
@@ -247,8 +250,11 @@ maximum. A request with neither deadline is refused. The Door checks the
 endpoint again immediately before forwarding. The coordinator independently
 caps the endpoint at the launch's work cutoff and carries it through queueing,
 planning and the execution record. The commit protocol checks that record's
-deadline, with its clock-skew allowance, before issuing a new seal or publication
-write. An already dispatched conditional write can still settle late.
+deadline before starting a stage-seal create and before each new publication
+CAS. Its 1,000 ms clock-skew margin closes both gates early. The seal create
+runs under the export deadline guard, and its immutable-create helper retries
+ambiguous writes without a new clock check per retry. A conditional write
+already dispatched can settle late.
 
 The two outbound intercepts are the exact Leaf POST and the configured R2 S3
 HTTPS origin. The fixture prefix admits reads, and exchange and control paths
@@ -272,10 +278,11 @@ separately authorized qualification.
   before send and are kept on ambiguous outcomes. Private export disables Leaf
   resends, export task retries, object_store retries and reqwest policy retries.
 - **STOP and publication fence**. The first STOP closes the work allowance. The
-  independent S3 allowance of 128 requests and 8 MiB is shared across at most
-  three STOP deliveries, with at most two manual deliveries. The alarm can
-  reconcile an unconfirmed delivery before teardown and keeps a delivery slot
-  even if both manual slots were used. The Durable Object waits for the
+  separate hard S3 transport budget of 128 request attempts and 8 MiB of
+  charged HTTP/1 request bytes is shared across at most three STOP deliveries,
+  with at most two manual deliveries. The alarm can reconcile an unconfirmed
+  delivery before teardown and keeps a delivery slot even if both manual slots
+  were used. The Durable Object waits for the
   durable delivery lease to expire before redelivering an ambiguous STOP.
   A timed-out delivery can still be live, so the coordinator serializes
   operations even across overlapping HTTP deliveries. It keeps the fence
@@ -284,17 +291,16 @@ separately authorized qualification.
   A fence acknowledgement governs future publication. Already dispatched Leaf
   work can continue until it observes STOP or reaches its own deadline.
 
-  For one running marker, a fresh STOP, a one-page LIST, one export stage and
-  `N` existing open tasks, an uncontended full cancellation uses `12 + 3N`
-  S3 sends. The fixed operations are seven GETs (two STOP reads, marker,
-  execution, stage plan and the reads before the two execution CAS writes), four
-  PUTs (STOP, two execution CAS writes and the stage tombstone), and one LIST.
-  Each task takes two GETs and one conditional PUT. The retained W2 estimate
-  has 30 Leaf tasks, for 102 sends and 26 of 128 left for retries or
-  reconciliation. Contention, ambiguous writes, rejected creates that require
-  HEAD, and additional LIST pages can consume that headroom. This request
-  count cannot guarantee a completed fence under failure, the byte cap or the
-  cleanup deadline.
+  The 30-task test shape measures 102 commit-store operations using
+  `CountingStore` over `MemoryCommitStore` (67 GET, 34 PUT, one LIST). It
+  exercises one running marker, a fresh STOP, one export stage and 30 existing
+  open tasks without contention. The nominal count for `N` such tasks is
+  `12 + 3N` commit-store operations. The transport debits admitted S3 request
+  attempts and charged bytes before sending. Contention, ambiguous writes,
+  rejected creates that require a HEAD, and additional LIST pages can add
+  transport requests. Available capacity depends on the actual transport
+  debits. The fence can remain unconfirmed when a transport limit or the
+  cleanup deadline is reached.
 - **Coordinator responses and lifetime**. The coordinator caps each profile
   app response body at 1 MiB before forwarding. The 19 ordinary requests and
   at most three STOP deliveries have a combined response body ceiling of 22 MiB. Readiness
