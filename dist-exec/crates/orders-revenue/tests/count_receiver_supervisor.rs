@@ -780,15 +780,39 @@ async fn a_preexisting_profile_survives_a_forwarder_bind_failure() -> TestResult
 /// another file is left alone.
 #[tokio::test]
 async fn an_owned_profile_replaced_by_another_entry_is_left_alone() -> TestResult {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
     let fx = fixture()?;
     let mut sup = bound_supervisor(&fx).await;
     let delivered = deliver(&sup.ctl, "profile", &fx.profile).await;
     assert!(delivered.success, "{}", delivered.stderr);
+
+    // The receiver reads and validates its profile when it starts. Replacing the entry before that
+    // read would make the receiver refuse it (its entry must be private), so the replacement waits
+    // for the native ready reply: the receiver has loaded the profile by then.
+    let ready = deliver(&sup.ctl, "readiness", fx.bearer.as_bytes()).await;
+    assert!(ready.success, "{}", ready.stderr);
+    assert_eq!(
+        ready.json["state"].as_str(),
+        Some("ready"),
+        "{}",
+        ready.json
+    );
+
+    // A private entry of this launch's own shape, so the test is about entry identity alone.
     let other = sup.ctl.join("other.tmp");
-    std::fs::write(&other, b"OTHER")?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&other)?
+        .write_all(b"OTHER")?;
     std::fs::rename(&other, sup.ctl.join("profile.json"))?;
     terminate(&sup.child);
-    assert!(wait_exit(&mut sup.child).await.success());
+    assert!(
+        wait_exit(&mut sup.child).await.success(),
+        "a replaced entry must not turn a clean stop into a failure"
+    );
     assert_eq!(std::fs::read(sup.ctl.join("profile.json"))?, b"OTHER");
     Ok(())
 }
