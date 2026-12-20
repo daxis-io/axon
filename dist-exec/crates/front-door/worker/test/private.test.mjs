@@ -331,3 +331,162 @@ test("the private bridge forwards only the door's exact method+path pairs and on
   assert.match(config, /^ip = "127\.0\.0\.1"$/m);
   assert.match(config, /^remote = true$/m);
 });
+
+const { relayExportR2 } = await import("../src/private-export.js");
+const boundedHost = `${ACCOUNT}.r2.cloudflarestorage.com`;
+const boundedEnv = (overrides = {}) => privateEnv({
+  PRIVATE_EXPORT_BOUND: "1",
+  PRIVATE_EXPORT_EXECUTION_ID: "w2-test",
+  PRIVATE_EXPORT_DEADLINE_MS: String(Date.now() + 800_000),
+  TABLES_S3_ENDPOINT: `https://${boundedHost}`,
+  OUTPUT_S3_ENDPOINT: `https://${boundedHost}`,
+  COORDINATOR: { idFromName: name => name },
+  ...overrides,
+});
+
+const boundedRequest = (path = "/v1/metrics", init = {}) => new Request(`https://door${path}`, {
+  ...init, headers: { "x-axon-coordinator-secret": "coordinator-secret" },
+});
+const boundedQuery = (path = "/v1/queries") => boundedRequest(path, {
+  method: "POST",
+  body: JSON.stringify({
+    execution_id: "w2-test", deadline_ms: 600000, expected_fixture_root: "r2://axon-dist-bench-fixtures/tiny/",
+    query: { kind: "export", spec: { input: { snapshot_version: 0 }, partitioning: { scheme: "single" } } },
+  }),
+});
+
+function boundedContext() {
+  const calls = [];
+  const records = new Map();
+  const storage = {
+    get: async key => records.get(key),
+    put: async (key, value) => { records.set(key, value); },
+    setAlarm: async at => { calls.push(["alarm", at]); },
+  };
+  let tx = Promise.resolve();
+  storage.transaction = fn => {
+    const result = tx.then(() => fn(storage));
+    tx = result.catch(() => {});
+    return result;
+  };
+  const container = {
+    running: false,
+    async interceptOutboundHttp(host) { calls.push(["http", host]); },
+    async interceptOutboundHttps(host) { calls.push(["https", host]); },
+    start(options) {
+      assert.equal(options.enableInternet, false);
+      assert.equal(options.entrypoint.at(-1), "--private-export-bound");
+      assert.equal(options.env.NATIVE_ENDPOINTS, "");
+      assert.equal(options.labels.axon_w2_launch, records.get("private-export-launch").label);
+      assert.ok(options.env.PRIVATE_EXPORT_DEADLINE_MS);
+      calls.push(["start"]);
+      this.running = true;
+    },
+    async destroy() { this.running = false; calls.push(["destroy"]); },
+    async setInactivityTimeout() {},
+    getTcpPort: () => ({
+      async fetch(url) {
+        const path = new URL(url).pathname;
+        calls.push(["port", path]);
+        return path === "/healthz"
+          ? new Response("axon-private-export-v1")
+          : Response.json(path === "/v1/private-export/stop" ? { publication_fenced: true } : { state: "published" });
+      },
+    }),
+  };
+  const ctx = { id: "private-export", storage, container, exports: { ExportLeafOutbound: {}, ExportR2Outbound: {} } };
+  return { ctx, calls, records };
+}
+
+test("export launch refuses missing reservation and unavailable HTTPS before estimate or metrics starts", async () => {
+  for (const path of ["/v1/metrics", "/v1/estimates"]) {
+    const request = () => path === "/v1/metrics" ? boundedRequest() : boundedQuery(path);
+    for (const missing of ["deadline", "HTTPS", "write", "intercept"]) {
+      const { ctx, calls } = boundedContext();
+      const env = boundedEnv();
+      if (missing === "deadline") delete env.PRIVATE_EXPORT_DEADLINE_MS;
+      if (missing === "HTTPS") delete ctx.container.interceptOutboundHttps;
+      if (missing === "write") ctx.storage.put = async () => { throw new Error("write failed"); };
+      if (missing === "intercept") ctx.container.interceptOutboundHttps = async () => false;
+      assert.equal((await new CoordinatorContainer(ctx, env).fetch(request())).status, 503);
+      assert.equal(calls.filter(([event]) => ["start", "port"].includes(event)).length, 0);
+    }
+  }
+});
+
+test("export claims once and a warm query, alternate execution and DO restart do not forward", async () => {
+  const { ctx, calls, records } = boundedContext();
+  const env = boundedEnv();
+  const door = new CoordinatorContainer(ctx, env);
+  const [estimate, first, second] = await Promise.all([
+    door.fetch(boundedQuery("/v1/estimates")), door.fetch(boundedQuery()), door.fetch(boundedQuery()),
+  ]);
+  assert.deepEqual([estimate.status, first.status, second.status], [200, 200, 409]);
+  assert.deepEqual(calls.slice(0, 4).map(([event]) => event), ["alarm", "http", "https", "start"]);
+  assert.equal((await door.fetch(boundedRequest("/v1/queries/another-id"))).status, 404);
+  assert.equal((await new CoordinatorContainer(ctx, env).fetch(boundedRequest())).status, 503);
+  ctx.container.running = false;
+  assert.equal((await new CoordinatorContainer(ctx, env).fetch(boundedRequest())).status, 503);
+  assert.equal(calls.filter(([event]) => event === "start").length, 1);
+  assert.equal(calls.filter(([, path]) => path === "/v1/queries").length, 1);
+  assert.ok(records.get("private-export-launch"));
+  const native = new NativeExecutor(ctx, env);
+  assert.equal((await native.fetch(task("axon-native.internal", "/v3/tasks"))).status, 404);
+});
+
+test("STOP is single-use even when ordinary forward slots are spent and records inactivity separately", async () => {
+  const { ctx, calls, records } = boundedContext();
+  const env = boundedEnv();
+  const door = new CoordinatorContainer(ctx, env);
+  for (let call = 0; call < 8; call++) assert.equal((await door.fetch(boundedRequest())).status, 200);
+  assert.equal((await door.fetch(boundedRequest())).status, 409);
+  const stop = () => boundedRequest("/v1/private-export/stop", { method: "POST" });
+  const results = await Promise.all([door.fetch(stop()), door.fetch(stop())]);
+  assert.deepEqual(results.map(r => r.status).sort(), [200, 503]);
+  assert.equal(calls.filter(([, path]) => path === "/v1/private-export/stop").length, 1);
+  const read = () => door.fetch(boundedRequest("/v1/private-export/receipt")).then(r => r.json());
+  assert.equal((await read()).stop.receipt.publication_fenced, true);
+  assert.equal((await read()).inactivity, null);
+  records.get("private-export-launch").deadline = Date.now() - 1;
+  await door.alarm();
+  assert.equal((await read()).inactivity.observed_inactive, true);
+  assert.equal((await read()).running, false);
+});
+
+test("scoped R2 relay passes signed inputs to one manual-redirect fetch and rejects alternate routing", async () => {
+  const env = boundedEnv();
+  const origin = `https://${boundedHost}`;
+  const path = "/axon-dist-bench-control/bench/x/w2-test/_control/w2-test/_execution.json";
+  let sends = 0;
+  const headers = { host: boundedHost, authorization: "dummy-signed-input",
+    "x-amz-content-sha256": "dummy-hash", "if-match": '"etag"', "content-type": "application/json" };
+  const write = request => relayExportR2(request, env, async forwarded => {
+    sends++;
+    assert.equal(forwarded.url, origin + path);
+    assert.equal(forwarded.method, "PUT");
+    assert.equal(forwarded.redirect, "manual");
+    assert.deepEqual(Object.fromEntries(forwarded.headers), headers);
+    assert.equal(await forwarded.text(), '{"updated":true}');
+    return new Response(null, { status: 503 });
+  });
+  const put = (url, h = headers) => new Request(url, { method: "PUT", headers: h, body: '{"updated":true}' });
+  for (const request of [
+    put(origin + path, { ...headers, host: "other.example" }),
+    put(`http://${boundedHost}${path}`),
+    put(origin + path.replaceAll("w2-test", "another-id")),
+    put(origin + path.replace("bench/", "bench%2F")),
+    put(origin + path + "?uploads"),
+    put(origin + path, { ...headers, "x-amz-copy-source": "other/source" }),
+  ]) assert.equal((await write(request)).status, 403);
+  assert.equal(sends, 0);
+  assert.equal((await write(put(origin + path))).status, 503);
+  assert.equal(sends, 1);
+
+  const leaf = new entry.ExportLeafOutbound({}, env);
+  for (const route of ["/scan", "/v3/count", "/v3/tasks?other=1"]) {
+    assert.equal((await leaf.fetch(task("axon-leaf.internal", route))).status, 403);
+  }
+  assert.equal(env.LEAF.calls.length, 0);
+  assert.equal((await leaf.fetch(task("axon-leaf.internal", "/v3/tasks"))).status, 200);
+  assert.equal(env.LEAF.calls.length, 1);
+});

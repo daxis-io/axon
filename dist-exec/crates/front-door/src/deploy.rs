@@ -17,6 +17,7 @@ use crate::budget::{PricingV1, SpendGuardV1};
 use crate::hosted::{bucket_of, is_loopback_url, redact};
 use crate::ops::{CountingObjectStore, TableOps};
 use crate::plan::{Catalog, PlanDefaults};
+use crate::private_export::Transport;
 use crate::run::RunContext;
 use crate::server::FrontDoorConfig;
 
@@ -276,9 +277,31 @@ impl S3Settings {
         }
     }
 
-    fn build(self, what: &str) -> Result<Arc<dyn ObjectStore>, String> {
-        Ok(Arc::new(
+    fn build_with(
+        self,
+        what: &str,
+        transport: Option<&Transport>,
+    ) -> Result<Arc<dyn ObjectStore>, String> {
+        let builder = if let Some(transport) = transport {
+            if !transport.allows(self.endpoint.as_deref())
+                || !self.static_credentials
+                || self.remote_egress
+                || !self.discovery.is_empty()
+            {
+                return Err(format!("invalid private export {what} S3 configuration"));
+            }
             self.builder
+                .with_virtual_hosted_style_request(false)
+                .with_retry(object_store::RetryConfig {
+                    max_retries: 0,
+                    ..Default::default()
+                })
+                .with_http_connector(transport.clone())
+        } else {
+            self.builder
+        };
+        Ok(Arc::new(
+            builder
                 .build()
                 .map_err(|_| format!("invalid {what} S3 configuration"))?,
         ))
@@ -318,13 +341,19 @@ pub fn output_reach(env: Lookup<'_>, reach: &mut Reach) -> Result<OutputRootV3, 
     Ok(root)
 }
 
-fn output_store(env: Lookup<'_>, root: &OutputRootV3) -> Result<Arc<dyn CommitStore>, String> {
+fn output_store(
+    env: Lookup<'_>,
+    root: &OutputRootV3,
+    transport: Option<&Transport>,
+) -> Result<Arc<dyn CommitStore>, String> {
     let uri = root.url();
-    let store: Arc<dyn ObjectStore> = if uri.starts_with("file:///") {
+    let store: Arc<dyn ObjectStore> = if uri.starts_with("file:///") && transport.is_none() {
         Arc::new(object_store::local::LocalFileSystem::new())
     } else {
         let bucket = bucket_of(&uri).ok_or("missing output bucket")?;
-        if let Some(dir) = test_local(env, "OUTPUT_LOCAL_STORE_ROOT") {
+        if let Some(dir) =
+            test_local(env, "OUTPUT_LOCAL_STORE_ROOT").filter(|_| transport.is_none())
+        {
             let dir = std::path::Path::new(&dir).join(&bucket);
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
             Arc::new(
@@ -332,10 +361,10 @@ fn output_store(env: Lookup<'_>, root: &OutputRootV3) -> Result<Arc<dyn CommitSt
                     .map_err(|e| e.to_string())?,
             )
         } else {
-            S3Settings::resolve(env, &bucket, &["OUTPUT"]).build("output")?
+            S3Settings::resolve(env, &bucket, &["OUTPUT"]).build_with("output", transport)?
         }
     };
-    with_control(env, Arc::new(ObjectStoreCommitStore::new(store)))
+    with_control(env, Arc::new(ObjectStoreCommitStore::new(store)), transport)
 }
 
 /// `CONTROL_BUCKET`: control records (`_control/`, `_ops/`) in their own bucket, under the same
@@ -344,21 +373,24 @@ fn output_store(env: Lookup<'_>, root: &OutputRootV3) -> Result<Arc<dyn CommitSt
 fn with_control(
     env: Lookup<'_>,
     data: Arc<dyn CommitStore>,
+    transport: Option<&Transport>,
 ) -> Result<Arc<dyn CommitStore>, String> {
     let Some(bucket) = var(env, "CONTROL_BUCKET") else {
         return Ok(data);
     };
-    let control: Arc<dyn ObjectStore> = match test_local(env, "CONTROL_LOCAL_STORE_ROOT") {
-        Some(dir) => {
-            let dir = std::path::Path::new(&dir).join(&bucket);
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            Arc::new(
-                object_store::local::LocalFileSystem::new_with_prefix(dir)
-                    .map_err(|e| e.to_string())?,
-            )
-        }
-        None => S3Settings::resolve(env, &bucket, &["OUTPUT", "CONTROL"]).build("control")?,
-    };
+    let control: Arc<dyn ObjectStore> =
+        match test_local(env, "CONTROL_LOCAL_STORE_ROOT").filter(|_| transport.is_none()) {
+            Some(dir) => {
+                let dir = std::path::Path::new(&dir).join(&bucket);
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                Arc::new(
+                    object_store::local::LocalFileSystem::new_with_prefix(dir)
+                        .map_err(|e| e.to_string())?,
+                )
+            }
+            None => S3Settings::resolve(env, &bucket, &["OUTPUT", "CONTROL"])
+                .build_with("control", transport)?,
+        };
     Ok(Arc::new(axon_object_commit::SplitStore::new(
         data,
         Arc::new(ObjectStoreCommitStore::new(control)) as Arc<dyn CommitStore>,
@@ -369,14 +401,36 @@ fn with_control(
 pub fn output_only(env: Lookup<'_>) -> Result<(OutputRootV3, Arc<dyn CommitStore>, Reach), String> {
     let mut reach = Reach::default();
     let root = output_reach(env, &mut reach)?;
-    let store = output_store(env, &root)?;
+    let store = output_store(env, &root, None)?;
     Ok((root, store, reach))
 }
 
 /// Reads the whole coordinator configuration. Returns it with its [`Reach`]; the caller refuses
 /// a hosted reach without the hosted guard **before** serving anything.
 pub fn from_env(env: Lookup<'_>) -> Result<(FrontDoorConfig, Reach), String> {
-    build(env, None)
+    build(env, None, None)
+}
+
+pub fn for_private_export(
+    env: Lookup<'_>,
+) -> Result<(FrontDoorConfig, Reach, crate::server::PrivateExport), String> {
+    let execution_id = var(env, "PRIVATE_EXPORT_EXECUTION_ID")
+        .filter(|id| crate::api::valid_execution_id(id))
+        .ok_or("missing private export execution id")?;
+    let transport = Transport::new(env)?;
+    if var(env, "CONTROL_BUCKET").is_none() {
+        return Err("private export requires a separate control bucket".into());
+    }
+    let (config, reach) = build(env, None, Some(&transport))?;
+    let fence = transport.fence();
+    let profile = crate::server::PrivateExport {
+        execution_id,
+        work: transport.budget,
+        cleanup: output_store(env, &config.run.authorized, Some(&fence))?,
+        fence: fence.budget,
+        stop_requested: Default::default(),
+    };
+    Ok((config, reach, profile))
 }
 
 /// Configures the private COUNT coordinator with its invocation-scoped memory store.
@@ -397,6 +451,7 @@ pub fn for_count(
             owner_sha,
             profile_sha,
         }),
+        None,
     )?;
     if !reach.hosted.is_empty() {
         return Err("private COUNT requires local task, control and exchange transport".into());
@@ -415,6 +470,7 @@ struct CountConfig<'a> {
 fn build(
     env: Lookup<'_>,
     count: Option<CountConfig<'_>>,
+    transport: Option<&Transport>,
 ) -> Result<(FrontDoorConfig, Reach), String> {
     let coordinator_secret =
         var(env, "COORDINATOR_SECRET").ok_or("COORDINATOR_SECRET is required (non-empty)")?;
@@ -435,7 +491,7 @@ fn build(
             var(env, "ENABLE_TEST_LOCAL_STORE").as_deref(),
             var(env, "TABLE_LOCAL_STORE_ROOT"),
         ) {
-            (Some("1"), Some(dir)) => Arc::new(
+            (Some("1"), Some(dir)) if transport.is_none() => Arc::new(
                 object_store::local::LocalFileSystem::new_with_prefix(dir)
                     .map_err(|e| format!("invalid TABLE_LOCAL_STORE_ROOT: {e}"))?,
             ),
@@ -450,7 +506,7 @@ fn build(
                 }
                 let settings = S3Settings::resolve(env, &bucket, &[]);
                 settings.classify(&format!("table store {bucket}"), &mut reach);
-                settings.build("table")?
+                settings.build_with("table", transport)?
             }
         };
         let ops = Arc::new(TableOps::default());
@@ -468,7 +524,7 @@ fn build(
     }
     let leaf_endpoints = list(env, "LEAF_ENDPOINTS");
     let native_endpoints = list(env, "NATIVE_ENDPOINTS");
-    if leaf_endpoints.is_empty() || native_endpoints.is_empty() {
+    if leaf_endpoints.is_empty() || (transport.is_none() && native_endpoints.is_empty()) {
         return Err("LEAF_ENDPOINTS and NATIVE_ENDPOINTS are required".into());
     }
     for endpoint in leaf_endpoints.iter().chain(&native_endpoints) {
@@ -496,6 +552,16 @@ fn build(
             count.owner_sha,
             count.profile_sha,
         )
+    } else if let Some(transport) = transport {
+        if leaf_endpoints != ["http://axon-leaf.internal"] || !native_endpoints.is_empty() {
+            return Err("private export requires only the pinned leaf endpoint".into());
+        }
+        LeafClient::private_export(
+            leaf_endpoints[0].clone(),
+            leaf_secret.clone(),
+            parse(env, "LEAF_CONCURRENCY", 1usize)?,
+            transport.budget.clone(),
+        )
     } else {
         LeafClient::new(
             leaf_endpoints.clone(),
@@ -504,15 +570,20 @@ fn build(
         )
     }
     .map_err(|e| e.to_string())?;
-    let mut native_pool = LeafClient::new(
-        native_endpoints,
-        leaf_secret,
-        parse(env, "NATIVE_CONCURRENCY", 2usize)?,
-    )
-    .map_err(|e| e.to_string())?;
-    if is_count {
-        native_pool.max_retries = 0;
-    }
+    let native_pool = if transport.is_none() {
+        let mut client = LeafClient::new(
+            native_endpoints,
+            leaf_secret,
+            parse(env, "NATIVE_CONCURRENCY", 2usize)?,
+        )
+        .map_err(|e| e.to_string())?;
+        if is_count {
+            client.max_retries = 0;
+        }
+        Some(Arc::new(client))
+    } else {
+        None
+    };
     let pricing = PricingV1::from_json(
         &std::fs::read_to_string(var(env, "PRICING_CONFIG").ok_or("PRICING_CONFIG is required")?)
             .map_err(|e| format!("PRICING_CONFIG: {e}"))?,
@@ -525,7 +596,7 @@ fn build(
     )?;
     let output_ops = Arc::new(OpCounts::default());
     let output: Arc<dyn CommitStore> = Arc::new(CountingStore::new(
-        output_store(env, &authorized)?,
+        output_store(env, &authorized, transport)?,
         output_ops.clone(),
     ));
     let run = RunContext {
@@ -534,7 +605,7 @@ fn build(
         authorized,
         executor: Executor::Http {
             leaf_pool: Arc::new(leaf_pool),
-            native_pool: Some(Arc::new(native_pool)),
+            native_pool,
         },
         leaf_endpoints,
         max_concurrency: parse(env, "MAX_TASKS_IN_FLIGHT", 8usize)?,
@@ -627,6 +698,64 @@ mod tests {
                 concat!(env!("CARGO_MANIFEST_DIR"), "/config/spend-guard.local.json"),
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn private_export_stop_fences_with_work_allowance_exhausted() {
+        let (mut config, _) = from_env(&env(&local())).unwrap();
+        config.stop_owner = Some("offline-operator".into());
+        let authorized = config.run.authorized.clone();
+        let store = Arc::new(axon_object_commit::MemoryCommitStore::new(Arc::new(
+            axon_object_commit::clock::SystemClock,
+        )));
+        let marker = axon_object_commit::RunningMarkerV1 {
+            version: 1,
+            execution_id: "w2-fence".into(),
+            execution_root: crate::run::execution_root(&authorized, "w2-fence")
+                .unwrap()
+                .url(),
+            owner: "0123456789abcdef0123456789abcdef".into(),
+            at_ms: 1,
+        };
+        axon_object_commit::mark_running(store.as_ref(), &authorized, &marker)
+            .await
+            .unwrap();
+        let work = Arc::new(axon_leaf_client::SendBudget::new(0, 0));
+        let profile = crate::server::PrivateExport {
+            execution_id: marker.execution_id.clone(),
+            work,
+            cleanup: store.clone(),
+            fence: Arc::new(axon_leaf_client::SendBudget::new(128, 8 << 20)),
+            stop_requested: Default::default(),
+        };
+        let door = crate::FrontDoor::with_private_export(config, Some(profile));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/private-export/stop",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async { axum::serve(listener, crate::app(door)).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let post = || {
+            client
+                .post(&url)
+                .header("x-axon-coordinator-secret", "coordinator-secret")
+                .send()
+        };
+        let response = post().await.unwrap();
+        assert_eq!(response.status(), 200);
+        let receipt: serde_json::Value = response.json().await.unwrap();
+        assert_eq!(receipt["publication_fenced"], true);
+        assert_eq!(
+            receipt["fence"]["tombstoned"],
+            serde_json::json!(["w2-fence"])
+        );
+        assert!(axon_object_commit::read_stop(store.as_ref(), &authorized)
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(post().await.unwrap().status(), 409);
+        server.abort();
     }
 
     #[test]

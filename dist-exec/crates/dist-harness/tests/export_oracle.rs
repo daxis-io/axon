@@ -835,6 +835,73 @@ async fn typed_partition_values_round_trip_exactly() {
 }
 
 #[tokio::test]
+async fn bounded_leaf_http_export_reaches_the_verified_typed_seal() {
+    use arrow_schema::{DataType, TimeUnit};
+    use axon_native_executor::{app, Config, OutputConfig};
+
+    let (_dir, uri) = typed_table();
+    let out = output();
+    let mut config = Config::new(
+        SECRET.into(),
+        axon_scan_leaf::ObjectStoreRangeReader::local(),
+        uri.clone(),
+    );
+    config.output = Some(OutputConfig {
+        root: out.1.clone(),
+        store: out.0.clone(),
+    });
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", peer.local_addr().unwrap());
+    let mock_leaf = tokio::spawn(axum::serve(peer, app(Arc::new(config))).into_future());
+    let allowance = Arc::new(axon_leaf_client::SendBudget::new(1, 1 << 20));
+    let leaf = LeafClient::private_export(endpoint, SECRET.into(), 1, allowance.clone()).unwrap();
+    let mut input = request("private-w2", &["s", "b", "d", "t", "day", "n"], None);
+    input.snapshot_version = Some(0);
+    let result = export(
+        &uri,
+        input,
+        spec(
+            "private-w2",
+            PartitioningSpecV3 {
+                version: PARTITIONING_VERSION_V3,
+                scheme: PartitionSchemeV3::Single,
+            },
+        ),
+        ExportOptions {
+            executor: Executor::Http {
+                leaf_pool: Arc::new(leaf),
+                native_pool: None,
+            },
+            max_retries: 0,
+            ..ExportOptions::default()
+        },
+        &out,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.summary.placement.native, 0);
+    assert_eq!(result.summary.placement.leaf, 1);
+    assert_eq!(result.summary.rows, 60);
+    assert_eq!(allowance.remaining().0, 0);
+    assert_eq!(
+        types(&result.batches),
+        vec![
+            DataType::Utf8,
+            DataType::Binary,
+            DataType::Decimal128(10, 3),
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            DataType::Date32,
+            DataType::Int32,
+        ]
+    );
+    assert_eq!(
+        qualify_support::rows(&result.batches),
+        oracle(&uri, "SELECT s, b, d, t, day, n FROM t").await
+    );
+    mock_leaf.abort();
+}
+
+#[tokio::test]
 async fn partition_only_projection_keeps_every_row() {
     // Projecting only the partition column: the parts hold the row placeholder, and the
     // duplicate-preserving multiset of rows is the oracle's.

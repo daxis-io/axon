@@ -217,3 +217,88 @@ serves routing and warm recovery. COUNT lifecycle authority serves STOP and
 write admission. This claim serves startup only. Replacement requires a
 separately verified retirement contract. The local test restarts pinned
 Workerd against the same SQLite storage and uses a simulated Container API.
+
+## Bounded private W2 export profile
+
+The private Door has a separate one-shot profile for a snapshot-0, single-partition
+Parquet export. It is off by default. The profile uses the existing private Worker,
+coordinator image and Leaf binding. It routes through a dedicated `private-export`
+coordinator Durable Object name and requires a fresh namespace and an exclusive
+output prefix for each independently approved launch. Reusing the namespace
+retains the spent launch. The Door requires `PRIVATE_EXPORT_BOUND = "1"`,
+`PRIVATE_EXPORT_EXECUTION_ID`, and a 13-digit `PRIVATE_EXPORT_DEADLINE_MS` no more than
+900 seconds ahead. The local bridge accepts the authenticated receipt and STOP
+routes only when its own `PRIVATE_EXPORT_BOUND` is set. This profile does not arm
+the retained W2 packet.
+
+The coordinator DO commits its one launch reservation before registering either
+intercept or calling start, including for an estimate or metrics. It permits at
+most one estimate, one submit, eight metrics requests, eight status requests, and
+one cancel. The submit reaches the same coordinator and persisted execution record
+directly so the Worker can refuse warm submissions even if it could serve a
+cached reply. The coordinator rejects native placement in the estimate and before
+query admission. Its W2 process has no native client or native outbound route.
+
+The two outbound intercepts are the exact Leaf POST and the configured R2 S3
+HTTPS origin. The fixture prefix admits reads, and exchange and control paths
+are scoped to the launch's execution and exclusive output root. The Worker checks
+the R2 URL derived from Host and forwards the signed request with redirects
+disabled and cache bypassed. The Rust HTTP/1 client requires the runtime's CA
+file, trusts that CA with hostname checking, disables proxies and redirects, and
+keeps the original HTTPS request and conditional inputs. An older image refuses
+the profile's serve flag. The [Cloudflare outbound contract](https://developers.cloudflare.com/containers/configuration/outbound-traffic/)
+documents the CA and intercept behavior. The Worker tests exercise the HTTP
+request seen by the handler. Live TLS and R2 interoperability still need a
+separately authorized qualification.
+
+### Allowances and receipts
+
+- **Work**. Up to 4,096 admitted HTTP requests and 256 MiB of charged HTTP/1
+  request bytes across coordinator Leaf and S3 calls. This includes planning,
+  estimate, background STOP polling, reconciliation and writes. The debit covers
+  the request body, target, all headers and a 1 KiB HTTP/1 serialization
+  allowance. Nonempty S3 bodies must be fixed-length. Debits occur atomically
+  before send and are kept on ambiguous outcomes. Private export disables Leaf
+  resends, export task retries, object_store retries and reqwest policy retries.
+- **STOP and publication fence**. One authenticated invocation can spend up to
+  128 additional S3 requests and 8 MiB. It closes the work allowance and uses
+  the existing STOP record and running-marker fence. The independent allowance
+  is shared by manual STOP and the deadline-triggered attempt. A 503 or missing
+  receipt leaves the fence unconfirmed. A fence acknowledgement governs
+  publication. It does not establish that already dispatched Leaf work has
+  stopped.
+- **Coordinator responses and lifetime**. The 19 ordinary forwarded requests
+  and one STOP have a combined response body ceiling of 20 MiB. Readiness
+  returns a fixed short body, uses the existing 10-second setup deadline and
+  250-ms probe spacing, with at most one probing sequence per forwarded
+  admission round. The DO stops accepting work 60 seconds before the deadline
+  and schedules STOP then. The process exits at the fixed deadline and the DO
+  uses `destroy()` as the instance backstop. The configured inactivity timer
+  also applies. Alarm delivery, teardown and billing finalization are
+  provider-controlled.
+- **Attribution**. `GET /v1/private-export/receipt` returns the durable launch
+  claim and `axon_w2_launch` label, the stored STOP receipt with work and fence
+  allowance readbacks, and the final Cloudflare running-state observation. An
+  independent provider receipt must match the label to the deployed app and
+  all placements, reconcile `containersUsageAdaptiveGroups.sum.txBytes` and
+  allocated resources across launch through drain, and wait for billing lag.
+  A missing receipt or uncertain drain keeps the provider reserve held.
+  [Cloudflare usage metrics](https://developers.cloudflare.com/analytics/graphql-api/tutorials/querying-container-metrics/)
+
+The charged application HTTP inputs have a 264 MiB ceiling, plus the bounded
+coordinator responses and readiness replies above. Cloudflare does not specify a
+conversion bound from these inputs to billed `txBytes` that includes TLS and
+TCP framing, retransmissions, acknowledgements of incoming data, platform
+transport or teardown traffic. Its lifecycle API also supplies no billing-stop
+deadline. The application envelope therefore cannot certify a provider dollar
+cap. The spend ledger is an admission model and continues to apply separately
+from the HTTP allowance and the provider meter.
+[Cloudflare Container lifecycle API](https://developers.cloudflare.com/containers/api/durable-object-container/)
+[Cloudflare Container pricing](https://developers.cloudflare.com/containers/platform/pricing/)
+
+The profile preserves the successful export plan, Parquet, seal and typed
+readback. It changes the allowed retries, startup and estimate envelope,
+transport, and drain. Record startup, estimate, submit through publication,
+independent readback and drain separately in any later benchmark. A native SQL
+stream timing measures a different output contract. The existing offline W2
+receipt remains an offline result for its original artifacts and settings.

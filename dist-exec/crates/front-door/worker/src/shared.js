@@ -92,13 +92,14 @@ export function makeFrontDoor(mode) {
   // so idle instances scale to zero); in the local entry only, the mode's loopback stand-in. The
   // hosted path is not exercised in this PR.
   class ContainerProcess {
-    constructor(ctx, env, { port, role, entrypoint, startEnv }) {
+    constructor(ctx, env, { port, role, entrypoint, startEnv, exportLaunch }) {
       this.ctx = ctx;
       this.env = env;
       this.port = port;
       this.role = role;
       this.entrypoint = entrypoint;
       this.startEnv = startEnv;
+      this.exportLaunch = exportLaunch;
       this.inflight = 0;
       this.gate = null; // created on first use, only when mode.readiness is set
     }
@@ -167,8 +168,14 @@ export function makeFrontDoor(mode) {
         port: this.port,
         path: mode.readiness.path,
         settings: mode.readiness,
-        prepare: () => (mode.prepareContainer ? mode.prepareContainer(this.role, this.ctx, this.env) : null),
-        startContainer: () => container.start({ entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true }),
+        expectedHealthBody: this.exportLaunch ? "axon-private-export-v1" : undefined,
+        prepare: () => this.exportLaunch
+          ? this.exportLaunch.prepare()
+          : (mode.prepareContainer ? mode.prepareContainer(this.role, this.ctx, this.env) : null),
+        startContainer: () => {
+          const options = { entrypoint: this.entrypoint(this.env), env: this.startEnv(this.env), enableInternet: true };
+          return this.exportLaunch ? this.exportLaunch.start(options) : container.start(options);
+        },
         idleTimeoutMs: this.idleTimeoutMs(),
         diagnose: mode.readinessDiagnostics?.(this.env, this.role),
       });
@@ -189,11 +196,14 @@ export function makeFrontDoor(mode) {
         if (dispatched) gate.endForward(dispatched);
         gate.leave();
       };
-      const refreshAlarm = () => this.ctx.storage.setAlarm(Date.now() + this.idleTimeoutMs());
+      const refreshAlarm = async () => {
+        if (!this.exportLaunch) await this.ctx.storage.setAlarm(Date.now() + this.idleTimeoutMs());
+      };
       try {
         const admitted = await gate.admit(ticket);
         if (admitted.refusal) return admitted.refusal;
         const generation = admitted.generation;
+        if (this.exportLaunch && !this.exportLaunch.canForward()) return refuse(503, "private_export_unavailable");
         // Final synchronous check, then the dispatch: no await between them.
         const refusal = gate.beginForward(ticket, generation);
         if (refusal) return refusal;
@@ -266,7 +276,9 @@ export function makeFrontDoor(mode) {
   // deployment's secrets and every hosted guard; local entry: its loopback stand-in).
   class CoordinatorContainer {
     constructor(ctx, env) {
+      this.exportLaunch = mode.exportLaunch?.(ctx, env);
       this.process = new ContainerProcess(ctx, env, {
+        exportLaunch: this.exportLaunch,
         port: 8090,
         role: "coordinator",
         entrypoint: (env) => [
@@ -293,10 +305,16 @@ export function makeFrontDoor(mode) {
       if (!authorized(request, this.env.COORDINATOR_SECRET, COORDINATOR_HEADER)) {
         return refuse(401, "unauthorized");
       }
+      if (this.exportLaunch) {
+        const refused = mode.gate(this.env);
+        if (refused) return refused;
+        return this.exportLaunch.forward(request, this.process);
+      }
       return this.process.forward(request, new URL(request.url).pathname);
     }
 
     async alarm() {
+      if (this.exportLaunch) return this.exportLaunch.alarm();
       return this.process.alarm();
     }
   }
@@ -326,6 +344,7 @@ export function makeFrontDoor(mode) {
       if (!authorized(request, this.env.LEAF_SHARED_SECRET, LEAF_HEADER)) {
         return refuse(401, "unauthorized");
       }
+      if (mode.boundedExport?.(this.env)) return refuse(404, "not_found");
       return this.process.forward(request, url.pathname);
     }
 
@@ -335,7 +354,7 @@ export function makeFrontDoor(mode) {
   }
 
   function coordinator(env) {
-    return env.COORDINATOR.get(env.COORDINATOR.idFromName("coordinator"));
+    return env.COORDINATOR.get(env.COORDINATOR.idFromName(mode.boundedExport?.(env) ? "private-export" : "coordinator"));
   }
 
   // One Durable Object per execution: the execution's durable record (its final answer, replayed
@@ -434,6 +453,7 @@ export function makeFrontDoor(mode) {
     if (unauthorized) return unauthorized;
     const n = Math.max(1, Number.parseInt(env.NATIVE_INSTANCES ?? "1", 10) || 1);
     const instance = Math.floor(Math.random() * n);
+    if (mode.boundedExport?.(env)) return refuse(404, "not_found");
     const stub = env.NATIVE_EXECUTOR.get(env.NATIVE_EXECUTOR.idFromName(`native-${instance}`));
     const forwarded = new URL(request.url);
     forwarded.pathname = inner;
@@ -456,13 +476,15 @@ export function makeFrontDoor(mode) {
       }
       const unauthorized = mode.gate(env);
       if (unauthorized) return unauthorized;
+      const bounded = mode.boundedExport?.(env);
+      if (bounded && mode.exportControlPath(path)) return coordinator(env).fetch(request);
       if (path === "/v1/metrics") {
         return coordinator(env).fetch(new Request(`https://coordinator${path}`, request));
       }
       if (path === "/v1/queries" || path === "/v1/estimates") {
         const estimating = path === "/v1/estimates";
         if (request.method !== "POST") return refuse(405, "method_not_allowed", { allow: "POST" });
-        if (!estimating) {
+        if (!estimating && !bounded) {
           const stopped = await stopRefusal(env);
           if (stopped) return stopped;
         }
@@ -491,6 +513,11 @@ export function makeFrontDoor(mode) {
         }
         const id = parsed?.execution_id;
         if (!validExecutionId(id)) return refuse(400, "invalid_execution_id");
+        if (bounded) {
+          return coordinator(env).fetch(new Request("https://coordinator/v1/queries", {
+            method: "POST", headers: request.headers, body,
+          }));
+        }
         const execution = env.EXECUTION.get(env.EXECUTION.idFromName(id));
         return execution.fetch(
           new Request("https://execution/v1/queries", {
@@ -502,6 +529,7 @@ export function makeFrontDoor(mode) {
       }
       const match = path.match(/^\/v1\/queries\/([A-Za-z0-9_-]{1,64})(\/cancel)?$/);
       if (match && validExecutionId(match[1])) {
+        if (bounded) return coordinator(env).fetch(request);
         const execution = env.EXECUTION.get(env.EXECUTION.idFromName(match[1]));
         return execution.fetch(new Request(`https://execution${path}`, request));
       }

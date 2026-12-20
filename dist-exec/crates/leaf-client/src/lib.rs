@@ -1,8 +1,14 @@
+mod send_budget;
+pub use send_budget::SendBudget;
+
 use axon_scan_task::v3::{TaskEnvelopeV3, TaskKindV3, TaskResultV3};
 use axon_scan_task::{LeafResult, LeafResultV1, ScanTask, ScanTaskV1};
 use futures::StreamExt;
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{
@@ -20,6 +26,8 @@ pub enum ClientError {
     Http { status: u16, code: String },
     #[error("task deadline elapsed")]
     Deadline,
+    #[error("private export HTTP allowance exhausted")]
+    SendBudget,
     #[error("response exceeds size limit")]
     ResponseTooLarge,
     #[error("invalid leaf result: {0}")]
@@ -71,6 +79,7 @@ pub struct LeafClient {
     pub timeout_slack: Duration,
     pub max_retries: u32,
     count: Option<CountDispatch>,
+    send_budget: Option<Arc<SendBudget>>,
 }
 
 struct CountDispatch {
@@ -93,7 +102,16 @@ impl LeafClient {
         secret: String,
         concurrency: usize,
     ) -> Result<Self, ClientError> {
-        Self::build(endpoints, secret, concurrency, None)
+        Self::build(endpoints, secret, concurrency, None, None)
+    }
+
+    pub fn private_export(
+        endpoint: String,
+        secret: String,
+        concurrency: usize,
+        budget: Arc<SendBudget>,
+    ) -> Result<Self, ClientError> {
+        Self::build(vec![endpoint], secret, concurrency, None, Some(budget))
     }
 
     /// Private transport to the COUNT adapter, authenticated independently of ordinary leaves.
@@ -125,6 +143,7 @@ impl LeafClient {
                 profile_sha: reqwest::header::HeaderValue::from_str(profile_sha)
                     .map_err(|_| ClientError::InvalidConfig)?,
             }),
+            None,
         )
     }
 
@@ -137,6 +156,7 @@ impl LeafClient {
         secret: String,
         concurrency: usize,
         count: Option<CountDispatch>,
+        send_budget: Option<Arc<SendBudget>>,
     ) -> Result<Self, ClientError> {
         if endpoints.is_empty() || secret.is_empty() || concurrency == 0 {
             return Err(ClientError::InvalidConfig);
@@ -178,12 +198,14 @@ impl LeafClient {
         let mut secret = reqwest::header::HeaderValue::from_str(&secret)
             .map_err(|_| ClientError::InvalidConfig)?;
         secret.set_sensitive(true);
+        let mut http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never());
+        if send_budget.is_some() {
+            http = http.no_proxy().http1_only();
+        }
         Ok(Self {
-            http: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                // Count every resend against this client's retry limit.
-                .retry(reqwest::retry::never())
-                .build()?,
+            http: http.build()?,
             endpoints: pool,
             capacity,
             dispatch_slots: Semaphore::new(capacity),
@@ -191,8 +213,13 @@ impl LeafClient {
             secret,
             next: AtomicUsize::new(0),
             timeout_slack: Duration::from_secs(5),
-            max_retries: if count.is_some() { 0 } else { 3 },
+            max_retries: if count.is_some() || send_budget.is_some() {
+                0
+            } else {
+                3
+            },
             count,
+            send_budget,
         })
     }
     /// Total configured capacity across all endpoints, not the number of free slots.
@@ -539,6 +566,18 @@ impl LeafClient {
                 .headers_mut()
                 .insert("x-leaf-shared-secret", self.secret.clone());
         }
+        if let Some(budget) = &self.send_budget {
+            let length = request
+                .body()
+                .and_then(reqwest::Body::as_bytes)
+                .ok_or(ClientError::InvalidConfig)?
+                .len();
+            if length > 1024 * 1024
+                || !budget.debit(request.url().as_str(), request.headers(), length)
+            {
+                return Err(ClientError::SendBudget);
+            }
+        }
         let response = self.http.execute(request).await?;
         let status = response.status();
         let header = |name: &str| {
@@ -575,6 +614,9 @@ impl LeafClient {
         task: &ScanTask,
         max_response_bytes: usize,
     ) -> Result<(reqwest::StatusCode, Option<u64>, Vec<u8>), ClientError> {
+        if self.send_budget.is_some() {
+            return Err(ClientError::InvalidConfig);
+        }
         let response = self
             .http
             .post(&endpoint.url)
