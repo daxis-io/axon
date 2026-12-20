@@ -71,11 +71,44 @@ stop_before=$(sha256sum "$stop_file" | cut -d' ' -f1)
 log "fixture: profile sha256=$sha launch=$launch stop_record=${stop_file#"$fixture"/} stop_record_sha256=$stop_before"
 
 # Observation points: files on the host (control directory and fixture) and processes in the guest.
+# One record per process, run inside the guest: `pid ppid state exe`. The parent is the field after
+# the last ") " of /proc/<pid>/stat, and the executable is /proc/<pid>/exe. The 15-byte comm is not
+# used: it truncates the child names. Each record is one line, so the host parses it as fields.
+PROC_TABLE='
+for d in /proc/[0-9]*; do
+  pid=${d#/proc/}
+  stat=$(cat "$d/stat" 2>/dev/null) || continue
+  rest=${stat##*) }
+  set -- $rest
+  exe=$(readlink "$d/exe" 2>/dev/null) || exe=-
+  printf "%s %s %s %s\n" "$pid" "$2" "$1" "$exe"
+done'
 observe() {
   local label=$1
   sudo find "$ctl" "$fixture" -printf '%p %s %m %u:%g\n' | LC_ALL=C sort > "$evidence/files-$label.txt"
-  "$engine" exec "$name" sh -c 'for d in /proc/[0-9]*; do tr "\n" " " < "$d/stat" 2>/dev/null; echo; done' \
-    > "$evidence/procs-$label.txt" 2>/dev/null || true
+  "$engine" exec "$name" sh -c "$PROC_TABLE" > "$evidence/procs-$label.txt" 2>/dev/null || true
+}
+
+# verify_processes LABEL: the supervisor is the only process at its exact path and is alive, and the
+# forwarder and the receiver are each the only process at their exact path and each is a child of
+# that supervisor. Every fact comes from the table's own fields; nothing is matched on comm.
+verify_processes() {
+  local table=$evidence/procs-$1.txt sup fwd rcv sup_pid sup_state fwd_pid rcv_pid
+  sup=$(awk '$4 == "/usr/local/bin/axon-count-receiver-supervisor"' "$table")
+  fwd=$(awk '$4 == "/usr/local/bin/axon-count-loopback"' "$table")
+  rcv=$(awk '$4 == "/usr/local/bin/axon-orders-revenue"' "$table")
+  if [[ "$(grep -c . <<<"$sup")" != 1 || "$(grep -c . <<<"$fwd")" != 1 || "$(grep -c . <<<"$rcv")" != 1 ]]; then
+    log "process table ($1): $(tr '\n' ';' < "$table")"
+    fail "process table ($1): expected one supervisor, one forwarder and one receiver at their exact paths"
+  fi
+  sup_pid=$(awk '{ print $1 }' <<<"$sup")
+  sup_state=$(awk '{ print $3 }' <<<"$sup")
+  fwd_pid=$(awk '{ print $1 }' <<<"$fwd")
+  rcv_pid=$(awk '{ print $1 }' <<<"$rcv")
+  [[ "$sup_state" =~ ^[RSD]$ ]] || fail "the supervisor (pid $sup_pid) is not alive: state $sup_state"
+  [[ "$(awk '{ print $2 }' <<<"$fwd")" == "$sup_pid" ]] || fail "the forwarder (pid $fwd_pid) is not the supervisor's child"
+  [[ "$(awk '{ print $2 }' <<<"$rcv")" == "$sup_pid" ]] || fail "the receiver (pid $rcv_pid) is not the supervisor's child"
+  log "processes ($1): supervisor pid $sup_pid state $sup_state; forwarder pid $fwd_pid and receiver pid $rcv_pid are its children at their exact paths"
 }
 
 # The readiness wait is bounded from here: the supervisor's own startup deadline starts after this.
@@ -183,11 +216,7 @@ deliver readiness "$fixture/bearer.txt" 1 readiness-after-ready
 #    socket listens anywhere but loopback; the only interface is lo.
 sleep 3
 observe ready
-children=$(awk '{ for (i = 1; i <= NF; i++) if ($i ~ /\)$/) print $(i + 1), $(i + 2) }' \
-  <(grep -E '\((axon-count-loopback|axon-orders-revenue)\) ' "$evidence/procs-ready.txt" || true))
-log "children (state ppid): $(tr '\n' ';' <<<"$children")"
-[[ "$(grep -c . <<<"$children" || true)" -ge 2 ]] || fail "expected two supervised children"
-[[ "$(awk '$2 == 1' <<<"$children" | grep -c . || true)" -ge 2 ]] || fail "the children are not both parented by the supervisor (PID 1)"
+verify_processes ready
 "$engine" exec "$name" cat /proc/net/dev > "$evidence/net-dev.txt"
 awk -F: 'NR > 2 { gsub(/ /, "", $1); if ($1 != "lo") bad = 1 } END { exit bad ? 1 : 0 }' "$evidence/net-dev.txt" \
   || fail "the guest has an interface other than lo"
