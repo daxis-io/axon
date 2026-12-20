@@ -225,6 +225,7 @@ test.describe('editor (Phase 1 smoke)', () => {
 
     const filtered = catalogsAvailableForFeatures([local, governed], {
       bffAuthServiceConnectors: false,
+      daxisFirstPartyReader: false,
     });
 
     expect(filtered).toHaveLength(1);

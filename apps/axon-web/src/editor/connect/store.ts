@@ -1,6 +1,7 @@
 // Persistence for connected catalogs from the Connect Catalog workflow.
 // Stored in localStorage so non-sensitive catalog metadata survives reloads.
 
+import { isBrokeredSource } from '../../services/brokered-source.ts';
 import { clone, equals, toJson } from '@bufbuild/protobuf';
 import {
   TableMetadataSchema,
@@ -31,9 +32,9 @@ import {
   type PublicObjectStorageProvider,
 } from '../../services/object-storage.ts';
 import {
+  catalogTableSource,
   SAMPLE_QUERY_SOURCE,
   SAMPLE_QUERY_SOURCE_REF,
-  querySourceForConnectedTableRef,
 } from '../../services/query-source.ts';
 
 const STORAGE_KEY = 'axon.connect.catalogs.v1';
@@ -208,7 +209,7 @@ export function buildCatalogFromResult(result: ConnectResult): ConnectedCatalog 
           uri:
             source === 'object_store'
               ? (t.uri ?? form.uri)
-              : source === 'unity_catalog'
+              : isBrokeredSource(source)
                 ? form.uc_full_name
                 : t.name,
           manifestUrl: t.manifestUrl,
@@ -662,9 +663,7 @@ function validateConnectedCatalogMetadata(catalogs: ConnectedCatalog[]): Connect
         tableIdentities.add(identity);
         if (!table.catalogMetadataJson) continue;
         if (table.logicalTable?.tableType !== TableType.TABLE) continue;
-        const source = table.logicalTable
-          ? querySourceForConnectedTableRef([catalog], table.logicalTable)
-          : undefined;
+        const source = catalogTableSource(catalog, schema.name, table);
         if (!source || source.kind === 'manifest') {
           throw new Error('persisted generated metadata source is invalid');
         }
@@ -953,7 +952,7 @@ function regionForResult(result: ConnectResult): string {
     }
     return region || 'auto';
   }
-  if (source === 'unity_catalog') return 'brokered';
+  if (isBrokeredSource(source)) return 'brokered';
   if (source === 'delta_share') return 'provider-vended';
   return 'browser-local';
 }

@@ -17,19 +17,22 @@ import {
 } from '../generated/contracts/protobuf/axon/dataaccess/v1/dataaccess_pb.ts';
 import { brokeredCanonicalTable } from './canonical-table-identity.ts';
 import type { CatalogDiscoverySnapshot } from './catalog-provider.ts';
-import { CONNECTOR_FEATURES } from './connector-features.ts';
+import { assertDaxisFirstPartyOrigin, CONNECTOR_FEATURES } from './connector-features.ts';
 import type { BrokeredDeltaSource } from './query-source.ts';
 import { authorizeFacade } from './facade-client.ts';
 import { requireSameTable } from './brokered-grant.ts';
 
 function validateSelection(fullName: string, version: number) {
   if (
-    !CONNECTOR_FEATURES.bffAuthServiceConnectors ||
+    (!CONNECTOR_FEATURES.bffAuthServiceConnectors && !CONNECTOR_FEATURES.daxisFirstPartyReader) ||
     !/^[a-z_]\w*\.[a-z_]\w*\.[a-z_]\w*$/i.test(fullName) ||
     !Number.isSafeInteger(version) ||
     version < 0
   )
     throw new Error('Select a governed table and an exact snapshot version.');
+  // Before any plan request: the first-party reader only runs on its explicit, pinned origin.
+  if (CONNECTOR_FEATURES.daxisFirstPartyReader)
+    assertDaxisFirstPartyOrigin(CONNECTOR_FEATURES, location.origin);
 }
 
 export async function discoverBrokeredTable(

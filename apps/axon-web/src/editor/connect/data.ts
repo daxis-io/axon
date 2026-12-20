@@ -4,7 +4,7 @@
 import type { ConnectorFeatureFlags } from '../../services/connector-features.ts';
 import type { PublicObjectStorageDescriptorResolutionMetrics } from '../../services/object-storage.ts';
 
-export type SourceId = 'local' | 'object_store' | 'unity_catalog' | 'delta_share';
+export type SourceId = 'local' | 'object_store' | 'unity_catalog' | 'delta_share' | 'daxis';
 
 export type SourceCard = {
   id: SourceId;
@@ -20,6 +20,7 @@ export type SourceCard = {
   glyphTone: 'neutral' | 'blue' | 'violet' | 'teal';
   tags: string[];
   requiresBffAuthService?: boolean;
+  requiresDaxisFirstParty?: boolean;
 };
 
 export const SOURCES: SourceCard[] = [
@@ -81,7 +82,27 @@ export const SOURCES: SourceCard[] = [
     tags: ['brokered', 'read-only'],
     requiresBffAuthService: true,
   },
+  {
+    id: 'daxis',
+    title: 'Daxis first-party',
+    blurb: 'Governed reads through the Daxis read-access plan.',
+    examples: 'ReadAccessPlan · object grants · exact snapshot',
+    owners: {
+      access: 'Daxis brokered',
+      snapshot: 'Daxis brokered',
+      query: 'Browser',
+    },
+    glyph: 'DX',
+    glyphTone: 'violet',
+    tags: ['brokered', 'read-only'],
+    requiresDaxisFirstParty: true,
+  },
 ];
+
+// The first-party entry exists only in the explicit opt-in build.
+export function visibleSources(features: ConnectorFeatureFlags): SourceCard[] {
+  return SOURCES.filter((card) => !card.requiresDaxisFirstParty || features.daxisFirstPartyReader);
+}
 
 export type SourceAvailability = {
   enabled: boolean;
@@ -95,6 +116,10 @@ export function availabilityForSource(
 ): SourceAvailability {
   const card =
     typeof source === 'string' ? SOURCES.find((candidate) => candidate.id === source) : source;
+
+  if (card?.requiresDaxisFirstParty && !connectorFeatures.daxisFirstPartyReader) {
+    return { enabled: false, label: 'Unavailable', reason: 'Not enabled in this build.' };
+  }
 
   if (card?.requiresBffAuthService && !connectorFeatures.bffAuthServiceConnectors) {
     return {

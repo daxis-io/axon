@@ -14,7 +14,11 @@ export async function exerciseEditor({
   setPhase,
   retainIpc,
   afterConnect,
+  source = 'unity_catalog',
 }) {
+  // The source is the visible Connect card: the UC flow or the opt-in first-party Daxis flow.
+  const sourceName = source === 'daxis' ? 'Daxis first-party' : 'Unity Catalog';
+  const sourceKind = source === 'daxis' ? 'daxis' : 'unity_catalog';
   const [, schema, table] = fullName.split('.');
   const scaleCases = fixtureOracle.queries;
   const errors = [];
@@ -24,13 +28,13 @@ export async function exerciseEditor({
   async function connect(version, previousRowCount) {
     if (version === 7) {
       await page.goto(base + '/connect');
-      await page.getByRole('button', { name: 'Unity Catalog', exact: true }).click();
+      await page.getByRole('button', { name: sourceName, exact: true }).click();
     } else {
       // Reconnect inside the same mounted editor with the v7 result still visible.
       await expect.poll(() => page.locator('table.grid tbody tr').count()).toBe(previousRowCount);
       await page.locator('.conn-pill').click({ position: { x: 12, y: 12 } });
       await page.getByRole('button', { name: 'Connect new source' }).click();
-      await page.getByRole('radio', { name: /Unity Catalog/ }).click();
+      await page.getByRole('radio', { name: new RegExp(sourceName) }).click();
       await page.getByRole('button', { name: 'Continue' }).click();
     }
     await page.getByLabel('Table name', { exact: true }).fill(fullName);
@@ -42,10 +46,10 @@ export async function exerciseEditor({
     await page.getByRole('button', { name: /Discover tables/ }).click();
     await page.getByRole('button', { name: /Connect catalog/ }).click();
     await expect(page.getByRole('dialog')).toHaveCount(0);
-    const catalog = await page.evaluate(() =>
-      JSON.parse(localStorage.getItem('axon.connect.catalogs.v1')).find(
-        (c) => c.kind === 'unity_catalog',
-      ),
+    const catalog = await page.evaluate(
+      (kind) =>
+        JSON.parse(localStorage.getItem('axon.connect.catalogs.v1')).find((c) => c.kind === kind),
+      sourceKind,
     );
     const metadata = catalog.schemas[0].tables[0].catalogMetadataJson;
     assert.deepEqual(
