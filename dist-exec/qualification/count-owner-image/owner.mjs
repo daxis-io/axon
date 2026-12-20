@@ -4,12 +4,13 @@ import { createDurableCountReceiverSupervisorLauncher } from "./count-receiver-s
 
 export class Owner extends DurableObject {
   instance = crypto.randomUUID();
-  traffic = 0;
-  deny = () => {
-    this.traffic++;
+  traffic = { intercept: 0, dispatch: 0, coordinatorStore: 0, tcpPort: 0, destroy: 0, stop: 0 };
+  deny = source => () => {
+    this.traffic[source]++;
     throw new Error("unexpected COUNT traffic");
   };
-  egress = { fetch: this.deny };
+  egress = { fetch: this.deny("intercept") };
+  claimEvents = [];
 
   async control(path, body) {
     const response = await this.env.DOCKER.fetch("http://adapter.invalid/" + path, { method: "POST", body });
@@ -54,17 +55,52 @@ export class Owner extends DurableObject {
             controller.close();
           },
         }),
-        exitCode: finished.promise.then(response => Number(response.headers.get("x-exit-code"))),
+        exitCode: finished.promise.then(response => {
+          const code = response.headers.get("x-exit-code");
+          if (code === null || !/^(?:0|[1-9][0-9]{0,2})$/.test(code)) throw new Error("invalid helper exit header");
+          const exit = Number(code);
+          if (exit > 255) throw new Error("helper exit out of range");
+          return exit;
+        }),
       };
     },
-    getTcpPort: this.deny,
-    destroy: this.deny,
-    stop: this.deny,
+    getTcpPort: this.deny("tcpPort"),
+    destroy: this.deny("destroy"),
+    stop: this.deny("stop"),
+  };
+
+  // Observe the launcher's calls and forward them to the actual SQLite storage unchanged.
+  storage = {
+    kv: {
+      get: key => {
+        const row = this.ctx.storage.kv.get(key);
+        this.claimEvents.push({ operation: "read", key, row: row ?? null });
+        return row;
+      },
+      put: (key, row) => {
+        this.ctx.storage.kv.put(key, row);
+        this.claimEvents.push({ operation: "write", key, row });
+      },
+    },
+    transactionSync: fn => {
+      try {
+        const result = this.ctx.storage.transactionSync(fn);
+        this.claimEvents.push({ operation: "commit" });
+        return result;
+      } catch (error) {
+        this.claimEvents.push({ operation: "rollback" });
+        throw error;
+      }
+    },
+    sync: async () => {
+      await this.ctx.storage.sync();
+      this.claimEvents.push({ operation: "sync" });
+    },
   };
 
   launcher = createDurableCountReceiverSupervisorLauncher({
     id: this.ctx.id,
-    storage: this.ctx.storage,
+    storage: this.storage,
     container: this.container,
     blockConcurrencyWhile: fn => this.ctx.blockConcurrencyWhile(fn),
     exports: { CountEgress: this.egress, CountCoordinatorStoreEgress: this.egress },
@@ -76,10 +112,12 @@ export class Owner extends DurableObject {
         instance: this.instance,
         ownerId: this.ctx.id.toString(),
         traffic: this.traffic,
+        handle: { image: this.container.images.base, running: this.container.running },
         rows: Object.fromEntries(await this.ctx.storage.list()),
       });
     }
     const { launch, raw } = await request.json();
+    const offset = this.claimEvents.length;
     try {
       const bootId = await this.launcher.start({
         COUNT_RECEIVER_STARTUP_ENABLED: "1",
@@ -88,13 +126,13 @@ export class Owner extends DurableObject {
         COUNT_RECEIVER_PROFILE_SHA256: launch.profileSha256,
         COUNT_COORDINATOR_CONTAINER_AUTHORITY: "coordinator",
         COUNT_EXECUTOR_CONTAINER_AUTHORITY: "executor",
-        COUNT_DISPATCH: { fetch: this.deny },
-        COUNT_COORDINATOR_STORE: { binding: this.deny },
+        COUNT_DISPATCH: { fetch: this.deny("dispatch") },
+        COUNT_COORDINATOR_STORE: { binding: this.deny("coordinatorStore") },
       }, launch, new Blob([raw]));
-      return Response.json({ bootId });
+      return Response.json({ bootId, claim: this.claimEvents.slice(offset) });
     } catch (error) {
       if (error.message !== "COUNT receiver launch is unavailable") throw error;
-      return Response.json({ refused: true });
+      return Response.json({ refused: true, claim: this.claimEvents.slice(offset) });
     }
   }
 }

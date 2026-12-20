@@ -14,6 +14,7 @@ const IMAGE_TREE = "7f77af06551f5bf00ea91655c1d67ba8aaab3e17";
 const WORKER_BASE = "5fe6578bf968dab3c9347a52228bcda043418b87";
 const RECEIVER_PORT = 18081;
 const FORWARDER_PORT = 18080;
+const CLAIM_KEY = "count-receiver-supervised-activation";
 const BIN = "/usr/local/bin/";
 const SUPERVISOR = BIN + "axon-count-receiver-supervisor";
 const HELPER = BIN + "axon-count-receiver-exec";
@@ -54,7 +55,7 @@ await git("-C", imageSource, "diff", "--exit-code", "HEAD");
 const receipt = JSON.parse(await readFile(imageReceipt, "utf8"));
 assert.match(receipt.image_id, /^sha256:[0-9a-f]{64}$/);
 assert.deepEqual(receipt, {
-  image: "axon-count-receiver:gate-2a4ed207e8dd",
+  image: "axon-count-receiver:gate-" + IMAGE_COMMIT.slice(0, 12),
   commit: IMAGE_COMMIT, tree: IMAGE_TREE, platform: "linux/amd64",
   image_id: receipt.image_id, published: false,
 });
@@ -63,7 +64,7 @@ assert.equal(image.Id, receipt.image_id);
 assert.equal(image.Config.Labels["org.opencontainers.image.revision"], IMAGE_COMMIT);
 assert.equal(image.Os + "/" + image.Architecture, receipt.platform);
 assert.equal(image.Config.User, "receiver");
-// Local image config ID in a digest-shaped adapter reference. No registry resolves it.
+// Use this run's local image config ID in a digest-shaped adapter reference.
 const imagePin = "axon-count.invalid/receiver@" + image.Id;
 const require = createRequire(new URL("../../crates/scan-leaf-worker/package.json", import.meta.url));
 const miniflare = require("miniflare/package.json").version;
@@ -129,8 +130,11 @@ const name = "axon-count-owner-" + randomUUID();
 const operations = [];
 const helpers = [];
 const children = new Map();
+const ownerSnapshots = [];
+let outboundDenials = 0;
 let adapterError;
-let containerStarted = false;
+let startAttempted = false;
+let guestStopped = false;
 let startLabel;
 const onControl = async request => {
   const action = new URL(request.url).pathname.slice(1);
@@ -147,6 +151,7 @@ const onControl = async request => {
       startLabel = options.labels["axon-launch"];
       assert.match(startLabel, UUID);
       assert.deepEqual(options.labels, { "axon-launch": startLabel });
+      startAttempted = true;
       await docker("run", "-d", "--name", name, "--platform", "linux/amd64", "--pull", "never",
         "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
         "--pids-limit", "128", "--memory", "1g", "--tmpfs", "/tmp:rw,nosuid,nodev,mode=1777",
@@ -155,7 +160,6 @@ const onControl = async request => {
         "--label", "axon-launch=" + startLabel,
         ...Object.entries(env).flatMap(([key, value]) => ["--env", key + "=" + value]),
         "--entrypoint", options.entrypoint[0], receipt.image_id, ...options.entrypoint.slice(1));
-      containerStarted = true;
       // Wait for the private socket in the local Docker start transport.
       await privileged("timeout", "5", "bash", "-c", 'until test -S "$1"; do sleep 0.05; done', "_", join(ctl, "control.sock"));
       return new Response();
@@ -190,7 +194,7 @@ const onControl = async request => {
       const { child, result } = children.get(kind);
       const [, { code, stdout }] = await Promise.all([pipeline(Readable.from([bytes]), child.stdin), result]);
       helpers.push({ kind, bytes: bytes.length, sha256: sha256(bytes), code, stdout: stdout.toString("utf8") });
-      assert.ok(Number.isInteger(code), kind + " did not report an observed exit status");
+      assert.ok(Number.isInteger(code) && code >= 0 && code <= 255, kind + " did not report an observed exit status");
       return new Response(stdout, { headers: { "x-exit-code": String(code) } });
     }
     default:
@@ -212,6 +216,10 @@ const runtime = () => new Miniflare(convertV4MiniflareOptions({
   workers: [{
     name: "owner", compatibilityDate: "2026-11-01", modules, bindings: { IMAGE: imagePin },
     durableObjects: { OWNER: { className: "Owner", useSQLite: true } },
+    outboundService: () => {
+      outboundDenials++;
+      return new Response(null, { status: 403 });
+    },
     serviceBindings: { DOCKER: async request => {
       try {
         return await onControl(request);
@@ -223,19 +231,34 @@ const runtime = () => new Miniflare(convertV4MiniflareOptions({
   }],
 }));
 
-let mf = runtime();
+let mf;
+let failed = false;
+let cleanupError;
+async function cleanup(label, fn) {
+  try {
+    await fn();
+  } catch (error) {
+    cleanupError ??= error;
+    console.error(label, error.message);
+  }
+}
 const send = async (body) => {
   const response = await mf.dispatchFetch("http://owner.test/", body === undefined ? {} : {
     method: "POST", body: JSON.stringify(body),
   });
   if (adapterError) throw adapterError;
   assert.equal(response.status, 200);
-  return response.json();
+  const result = await response.json();
+  if (body === undefined) ownerSnapshots.push(result);
+  return result;
 };
 try {
+  mf = runtime();
   const initial = await send();
   assert.deepEqual(initial.rows, {});
-  const { bootId } = await send({ launch, raw });
+  const eligibleHandle = { image: imagePin, running: false };
+  assert.deepEqual(initial.handle, eligibleHandle);
+  const { bootId, claim } = await send({ launch, raw });
   assert.match(bootId ?? "", UUID, "Worker launcher did not return a boot ID");
   assert.ok(Date.now() < profile.deadline_at_ms, "original admission deadline expired");
   assert.deepEqual(operations, [
@@ -253,28 +276,50 @@ try {
 
   const beforeRestart = await send();
   assert.equal(beforeRestart.instance, initial.instance);
-  assert.equal(beforeRestart.traffic, 0);
-  assert.deepEqual(beforeRestart.rows, { "count-receiver-supervised-activation": {
+  assert.equal(beforeRestart.handle.running, true);
+  const row = {
     ownerId: beforeRestart.ownerId, ownerName: "coordinator", role: "coordinator",
     image: imagePin, launchId, profileSha256: launch.profileSha256,
-  } });
+  };
+  assert.deepEqual(beforeRestart.rows, { [CLAIM_KEY]: row });
+  assert.deepEqual(claim, [
+    { operation: "read", key: CLAIM_KEY, row: null },
+    { operation: "write", key: CLAIM_KEY, row },
+    { operation: "commit" }, { operation: "sync" },
+  ]);
   const beforeOperations = [...operations];
   await mf.dispose();
   mf = runtime();
   const afterRestart = await send();
   assert.notEqual(afterRestart.instance, beforeRestart.instance);
-  assert.deepEqual({ ...afterRestart, instance: beforeRestart.instance }, beforeRestart);
+  assert.equal(afterRestart.ownerId, beforeRestart.ownerId);
+  assert.deepEqual(afterRestart.rows, beforeRestart.rows);
+  assert.deepEqual(afterRestart.handle, eligibleHandle);
   const freshId = randomUUID();
+  assert.notEqual(freshId, launchId);
   const freshRaw = raw.replace(launchId, freshId);
-  assert.equal(JSON.parse(freshRaw).readiness.launch_id, freshId);
-  assert.deepEqual(await send({ launch, raw }), { refused: true });
-  assert.deepEqual(await send({
-    launch: { ...launch, launchId: freshId, profileSha256: sha256(freshRaw) }, raw: freshRaw,
-  }), { refused: true });
+  assert.deepEqual(JSON.parse(freshRaw), {
+    ...profile, port: RECEIVER_PORT, readiness: { ...profile.readiness, launch_id: freshId },
+  });
+  const replayAttempts = [];
+  for (const input of [
+    { launch, raw },
+    { launch: { ...launch, launchId: freshId, profileSha256: sha256(freshRaw) }, raw: freshRaw },
+  ]) {
+    assert.ok(Date.now() < profile.deadline_at_ms, "replay inputs must still be within the original admission lifetime");
+    const result = await send(input);
+    // Reaching the real transaction shows the launch, profile and live-handle checks passed.
+    assert.deepEqual(result, { refused: true, claim: [
+      { operation: "read", key: CLAIM_KEY, row }, { operation: "rollback" },
+    ] });
+    replayAttempts.push({ launchId: input.launch.launchId, profileSha256: input.launch.profileSha256, ...result });
+  }
   assert.deepEqual(await send(), afterRestart);
   assert.deepEqual(operations, beforeOperations);
-  await record("owner-restart.json", { beforeRestart, afterRestart, oldLaunchRefused: launchId,
-    freshLaunchRefused: freshId, additionalOperations: 0 });
+  await record("owner-restart.json", { initial, claim, beforeRestart, afterRestart, replayAttempts,
+    additionalOperations: operations.length - beforeOperations.length });
+  assert.ok(ownerSnapshots.every(owner => Object.values(owner.traffic).every(count => count === 0)));
+  assert.equal(outboundDenials, 0, "unexpected Workerd global fetch");
 
   // Measure the real guest after restart without invoking either helper a second time.
   const table = await docker("exec", name, "sh", "-c", `
@@ -295,11 +340,15 @@ try {
   assert.deepEqual(roles.map(row => row[3]).sort(), [BIN + "axon-count-loopback", BIN + "axon-orders-revenue"]);
   assert.ok(roles.every(row => /^[RSD]$/.test(row[2])));
   const [state] = JSON.parse(await docker("inspect", name));
+  assert.equal(state.Image, receipt.image_id);
   assert.equal(state.HostConfig.NetworkMode, "none");
   assert.equal(state.HostConfig.ReadonlyRootfs, true);
   assert.deepEqual(state.HostConfig.PortBindings ?? {}, {});
   assert.deepEqual(state.NetworkSettings.Ports ?? {}, {});
-  assert.equal(state.Mounts.find(mount => mount.Destination === "/var/lib/axon-guest").RW, false);
+  const fixtureMount = state.Mounts.find(mount => mount.Destination === "/var/lib/axon-guest");
+  assert.equal(fixtureMount.Type, "bind");
+  assert.equal(fixtureMount.Source, fixture);
+  assert.equal(fixtureMount.RW, false);
   const net = await docker("exec", name, "cat", "/proc/net/dev");
   assert.deepEqual(net.trim().split("\n").slice(2).map(line => line.split(":")[0].trim()), ["lo"]);
   const listening = async file => (await docker("exec", name, "cat", file)).trim().split("\n").slice(1)
@@ -312,6 +361,7 @@ try {
   assert.equal((await privileged("sha256sum", controlProfile)).split(" ")[0], launch.profileSha256);
 
   await docker("stop", "-t", "60", name);
+  guestStopped = true;
   const [stopped] = JSON.parse(await docker("inspect", name));
   assert.equal(stopped.State.Running, false);
   assert.equal(stopped.State.ExitCode, 0);
@@ -329,19 +379,34 @@ try {
   assert.equal(await privileged("ls", "-A", ctl), "control.sock\nprofile.json\n");
 
   await record("result.json", {
-    imageId: image.Id, containerId: state.Id, startLabel, ready, queries: 0, stagedWrites: 0,
+    imageId: state.Image, containerId: state.Id, startLabel, ready,
+    fixtureMount: { destination: fixtureMount.Destination, writable: fixtureMount.RW },
     network: "none", publishedPorts: [], stopRecordUnchanged: true, childrenReaped: true,
     supervisorExitCode: 0, profileZeroedInPlace: true,
   });
-  console.log("PASS: real Workerd SQLite owner, one image boot and two exact stdin deliveries, durable restart fenced, guest reaped");
+} catch (error) {
+  failed = true;
+  throw error;
 } finally {
-  await record("transport.json", { operations, helpers, guest: name });
-  await mf.dispose();
-  if (containerStarted) {
+  try {
+    await cleanup("write transport evidence", () => record("transport.json", {
+      dockerAdapter: { operations, helpers, guest: name },
+      workerDenyStubs: ownerSnapshots.map(({ instance, traffic }) => ({ instance, traffic })),
+      workerdOutbound: { deniedFetches: outboundDenials },
+    }));
+  } finally {
     try {
-      await docker("stop", "-t", "60", name);
+      await cleanup("dispose Workerd", () => mf?.dispose());
     } finally {
-      await docker("rm", "-f", name);
+      if (startAttempted) {
+        try {
+          if (!guestStopped) await cleanup("stop guest", () => docker("stop", "-t", "60", name));
+        } finally {
+          await cleanup("remove guest", () => docker("rm", "-f", name));
+        }
+      }
     }
   }
+  if (!failed && cleanupError) throw cleanupError;
 }
+console.log("PASS: real Workerd SQLite owner, one image boot and two exact stdin deliveries, durable restart fenced, guest reaped");

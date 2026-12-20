@@ -1,4 +1,5 @@
 name: COUNT owner image qualification
+# Opt-in. Every step of this job must pass to complete a qualification run.
 on:
   pull_request:
     paths:
