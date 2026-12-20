@@ -4,6 +4,10 @@ umask 077
 here=$(cd -- "$(dirname -- "$0")" && pwd)
 scratch=$1
 head=$2
+profile=( "${@:3}" )
+if [[ ${#profile[@]} -ne 0 ]]; then
+    [[ ${#profile[@]} -eq 1 && ${profile[0]} == image ]]
+fi
 report=$scratch/report
 test "$(/usr/bin/uname -sm)" = 'Linux x86_64'
 sudo -n /usr/bin/true
@@ -49,7 +53,7 @@ finish() {
 trap finish EXIT
 owned=true
 sudo -n /usr/bin/install -d -m 0755 "$stage/elf"
-for file in pins.py prepare.py rootfs.py supervise.py unit.py namespace.sh smoke-guest.sh self-check.json noble-library-lock.json; do
+for file in pins.py prepare.py rootfs.py supervise.py unit.py namespace.sh smoke-guest.sh self-check.json noble-library-lock.json package_image.py; do
     # Copy only this checked-out byte stream. Inspect the root-owned copy before use.
     expected=$(git -C "$here" show "HEAD:qualification/ballista-noble-loader/$file" | /usr/bin/sha256sum)
     sudo -n /usr/bin/install -m 0400 -- "$here/$file" "$stage/$file"
@@ -59,14 +63,25 @@ done
 for file in manifest.json config.json layer.tar.gz; do
     sudo -n /usr/bin/install -m 0400 -- "$scratch/prep/$file" "$stage/$file"
 done
-sudo -n /usr/bin/install -m 0555 -- "$scratch/prep/axon-ballista-spike" "$stage/elf/axon-ballista-spike"
+if [[ ${#profile[@]} -eq 1 ]]; then
+    sudo -n /usr/bin/install -d -m 0700 "$stage/oci/blobs/sha256"
+    for file in index.json oci-layout \
+        blobs/sha256/2140be0697550cece940bb3679675ceee34f44b5d750a6caee35f8ef904d31d1 \
+        blobs/sha256/5eac2e738d557840f450c4662b32cfb47ba86eef236b2ddd828af5dc6b06c15e \
+        blobs/sha256/868e4218ff63a5a736321218542056f650efd98c2e72e79eddebdd924f0a4b7c \
+        blobs/sha256/245c91b0e5fdf53496508e0512203aedfb2d8e88a84e17c78745832cfec9fa71; do
+        sudo -n /usr/bin/install -m 0400 -- "$scratch/oci/$file" "$stage/oci/$file"
+    done
+else
+    sudo -n /usr/bin/install -m 0555 -- "$scratch/prep/axon-ballista-spike" "$stage/elf/axon-ballista-spike"
+fi
 unit="axon-noble-${stage##*.}.service"
 owned=false
 code=0
 # Intentionally create the fixed JSON receipt as the runner, not root.
 # shellcheck disable=SC2024
 sudo -n /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/bin LC_ALL=C HOME=/nonexistent \
-    /usr/bin/python3 -B "$stage/supervise.py" "$unit" "$head" > "$report/smoke.json" || code=$?
+    /usr/bin/python3 -B "$stage/supervise.py" "$unit" "$head" "${profile[@]}" > "$report/smoke.json" || code=$?
 if python3 -B - "$report/smoke.json" "$unit" "$head" <<'PY'
 import json, sys
 try:

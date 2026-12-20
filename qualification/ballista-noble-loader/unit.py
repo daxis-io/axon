@@ -24,7 +24,7 @@ def namespace_probe(host_net):
     print("namespace_socket_pass", flush=True)
 
 
-def main(root, stage):
+def main(root, stage, profile):
     cgroup = Path("/proc/self/cgroup").read_text().strip()
     unit = pins.unit_for(stage)
     require(unit and cgroup == "0::/system.slice/" + unit, "WRONG_CGROUP")
@@ -38,7 +38,7 @@ def main(root, stage):
     mounted = [os.readlink("/proc/self/ns/" + kind) for kind in ("net", "mnt", "pid")]
     entry = "/usr/bin/unshare"
     os.execve(entry, [entry, "--mount", "--net", "--pid", "--fork", "--kill-child", "--ipc", "--uts",
-                      "/bin/bash", str(stage / "namespace.sh"), str(root), str(stage / "elf"),
+                      "/bin/bash", str(stage / "namespace.sh"), str(root), "-" if profile == "image" else str(stage / "elf"),
                       str(stage / "smoke-guest.sh"), str(stage / "self-check.json"), str(stage / "unit.py"), *mounted, pins.ELF[1]],
               {"PATH": "/usr/sbin:/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"})
 
@@ -49,7 +49,8 @@ if __name__ == "__main__":
         if probing:
             namespace_probe(sys.argv[2])
         else:
-            main(Path(sys.argv[1]), Path(sys.argv[2]))
+            require(sys.argv[3] in ("bare", "image"), "PROFILE")
+            main(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3])
     except Exception:
         print("failed_namespace_socket" if probing else "failed_cgroup_socket", flush=True)
         sys.exit(1)

@@ -113,6 +113,18 @@ class Offline(unittest.TestCase):
         self.assertNotRegex(workflow, r"pull_request|schedule:|id-token|contents: write|actions: write")
         self.assertEqual(json.loads((HERE / "self-check.json").read_text())["status"], "passed")
 
+    def test_derived_workflow_uses_exact_root_not_host_elf_mount(self):
+        import package_image
+        workflow = (HERE.parent.parent / ".github/workflows/ballista-noble-derived-smoke.yml").read_text()
+        self.assertEqual(workflow.count("${{ github.token }}"), 1)
+        self.assertIn("inputs.reviewed_sha == github.sha", workflow)
+        self.assertIn("package_image.py assemble", workflow)
+        self.assertIn('"$scratch" "$REVIEW_HEAD" image', workflow)
+        self.assertEqual(package_image.RUNTIME["User"], "65532:65532")
+        self.assertEqual(package_image.RUNTIME["Entrypoint"], ["/opt/axon/bin/axon-ballista-spike"])
+        self.assertEqual(package_image.RUNTIME["Cmd"], ["self-check"])
+        self.assertIn(package_image.DERIVED[7:], (HERE / "run.sh").read_text())
+
     def test_exact_unit_from_mixed_case_stage(self):
         import supervise
         stage = "/var/tmp/axon-noble.A1b2C3d4"

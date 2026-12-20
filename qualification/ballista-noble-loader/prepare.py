@@ -123,7 +123,7 @@ def artifact(tmp, token):
     return info["expires_at"]
 
 
-def unpack_artifact(tmp):
+def unpack_artifact(tmp, keep_archive=False):
     with zipfile.ZipFile(tmp / "elf.zip") as z:
         infos = z.infolist()
         require({i.filename for i in infos} == {"ARCHIVE.sha256", "axon-ballista-spike.tar.xz"} and
@@ -133,6 +133,9 @@ def unpack_artifact(tmp):
                 [pins.XZ, "axon-ballista-spike.tar.xz"], "XZ_METADATA")
         with z.open("axon-ballista-spike.tar.xz") as src:
             stream(src, tmp / "elf.tar.xz", None, pins.XZ_MAX, pins.XZ)
+    if keep_archive:
+        (tmp / "elf.zip").unlink()
+        return
     with lzma.open(tmp / "elf.tar.xz", "rb") as decoded, tarfile.open(fileobj=decoded, mode="r|") as t:
         member = t.next()
         require(member and member.isfile() and member.name == "axon-ballista-spike" and
@@ -186,7 +189,7 @@ def verify_materials(tmp):
     require((size, digest.hexdigest()) == pins.DIFF, "NOBLE_DIFF_ID")
 
 
-def main(tmp, report, event, head, checkout):
+def main(tmp, report, event, head, checkout, keep_archive=False):
     os.umask(0o077)
     stage = "activation"
     try:
@@ -196,7 +199,7 @@ def main(tmp, report, event, head, checkout):
         require(shutil.disk_usage(tmp).free >= pins.MIN_FREE, "SCRATCH_FLOOR")
         stage = "artifact"
         expires = artifact(tmp, os.environ.pop("PREP_ACTIONS_TOKEN"))
-        unpack_artifact(tmp)
+        unpack_artifact(tmp, keep_archive)
         stage = "noble"
         materials(tmp)
         record(report, status="pass", head=head, artifact=pins.ARTIFACT_ID, expires_at=expires,
@@ -209,4 +212,5 @@ def main(tmp, report, event, head, checkout):
 
 
 if __name__ == "__main__":
-    sys.exit(main(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5]))
+    require(sys.argv[6:] in ([], ["--keep-archive"]), "PREP_ARGS")
+    sys.exit(main(Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], sys.argv[5], len(sys.argv) == 7))
