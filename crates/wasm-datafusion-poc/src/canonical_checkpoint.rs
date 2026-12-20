@@ -173,10 +173,21 @@ impl LogObject {
     }
 }
 
-fn transport_error(error: query_contract::QueryError) -> OperationFailure {
+#[derive(Debug)]
+struct SnapshotTransportError(QueryError);
+
+impl std::fmt::Display for SnapshotTransportError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0.message)
+    }
+}
+
+impl std::error::Error for SnapshotTransportError {}
+
+fn transport_error(error: QueryError) -> OperationFailure {
     OperationFailure::new(
-        delta_kernel::tasks::FailureKind::Engine,
-        delta_kernel::Error::generic(error.message),
+        FailureKind::Engine,
+        delta_kernel::Error::generic_err(SnapshotTransportError(error)),
     )
 }
 
@@ -699,7 +710,7 @@ impl AdmittedJsonLogStorage for StagedAuthority {
             Ok(AdmittedRead {
                 identity: file.identity,
                 offset: 0,
-                bytes: object.read(bound).await?.to_vec(),
+                bytes: object.read(bound).await?.into(),
                 eof: true,
             })
         })
@@ -1213,6 +1224,12 @@ fn kernel_error(error: delta_kernel::Error) -> QueryError {
             message,
             crate::runtime_target(),
         ),
+        delta_kernel::Error::GenericError { source } => {
+            match source.downcast::<SnapshotTransportError>() {
+                Ok(error) => error.0,
+                Err(source) => snapshot_execution_error(source.to_string()),
+            }
+        }
         other => snapshot_execution_error(other.to_string()),
     }
 }

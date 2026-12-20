@@ -246,6 +246,9 @@ try {
     assert.equal(kernel.latestRows, 262144);
     assert.equal(kernel.malformed.kind, 'AxonWorkerError');
     assert.equal(kernel.afterFailureRows, kernel.latestRows);
+    assert.equal(kernel.cancelled.kind, 'AxonWorkerError');
+    assert.match(kernel.cancelled.message, /cancel/i);
+    assert.equal(kernel.afterCancelRows, kernel.latestRows);
     console.log(`PASS ${name} installed SDK Kernel local replay, exact/latest and rollback`);
   }
   for (const request of external) {

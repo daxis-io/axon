@@ -140,7 +140,15 @@ async function localKernelProof() {
       local.openDeltaLocation('events', { source: source('{"add":\n') }),
     );
     const afterFailureRows = await count();
-    return { exact, exactRows, latest, latestRows, malformed, afterFailureRows };
+    const cancelled = await refusal(() => {
+      const pending = local.openDeltaLocation('events', {
+        source: source(valid), snapshotVersion: 0, requestId: 'cancel-kernel-open',
+      });
+      local.cancelQuery('cancel-kernel-open');
+      return pending;
+    });
+    const afterCancelRows = await count();
+    return { exact, exactRows, latest, latestRows, malformed, afterFailureRows, cancelled, afterCancelRows };
   } finally {
     local.terminate();
   }

@@ -238,23 +238,27 @@ async function handleOpenDeltaTable(
     signal?.throwIfAborted();
     opened = await session.open_delta_table(command.name, JSON.stringify(adopted));
   } else {
-    opened = 'snapshot_selection' in request
-      ? await openCanonicalCheckpointTable(session, command, signal)
-      : await session.open_delta_table(command.name, JSON.stringify(request));
+    opened =
+      'snapshot_selection' in request
+        ? await openCanonicalCheckpointTable(session, command, signal)
+        : await session.open_delta_table(command.name, JSON.stringify(request));
   }
   const output = JSON.parse(opened) as SandboxOpenTableOutput;
   emitCacheMetrics(context, output.cache_metrics);
   emitProgress(context, 'finished');
-  postPublic({ opened: {
-    request_id: command.request_id,
-    name: command.name,
-    ...(adopted ? {
-      snapshot_reader: 'delta_kernel',
-      snapshot_version: adopted.snapshot_version,
-      table_uri: adopted.table_uri,
-    } : {}),
-  } });
-
+  postPublic({
+    opened: {
+      request_id: command.request_id,
+      name: command.name,
+      ...(adopted
+        ? {
+            snapshot_reader: 'delta_kernel',
+            snapshot_version: adopted.snapshot_version,
+            table_uri: adopted.table_uri,
+          }
+        : {}),
+    },
+  });
 }
 
 async function resolveBrowserOwnedSnapshot(
@@ -263,7 +267,8 @@ async function resolveBrowserOwnedSnapshot(
 ): Promise<BrowserHttpSnapshotDescriptor> {
   const source = request.browser_source;
   if (!source) throw queryError('invalid_request', 'missing browser Delta source');
-  const version = request.snapshot_selection === 'latest' ? undefined : request.snapshot_selection.version;
+  const version =
+    request.snapshot_selection === 'latest' ? undefined : request.snapshot_selection.version;
   let tableUri: string;
   let objects: unknown[];
   let dataUrl: (path: string, size: number) => string;
@@ -284,10 +289,15 @@ async function resolveBrowserOwnedSnapshot(
     objects = [];
     for (const file of source.files) {
       const { path, url, size_bytes } = file;
-      if (files.has(path) || !url.startsWith('blob:') ||
-          !Number.isSafeInteger(size_bytes) || size_bytes < 0 || path.split('/').some(
-        (part) => !part || part === '.' || part === '..' || part.includes('\\'),
-      )) {
+      if (
+        files.has(path) ||
+        !url.startsWith('blob:') ||
+        !Number.isSafeInteger(size_bytes) ||
+        size_bytes < 0 ||
+        path
+          .split('/')
+          .some((part) => !part || part === '.' || part === '..' || part.includes('\\'))
+      ) {
         throw queryError('invalid_request', 'invalid or duplicate local Delta file');
       }
       files.set(path, file);
@@ -296,16 +306,22 @@ async function resolveBrowserOwnedSnapshot(
       }
     }
     dataUrl = (path, size) => {
-      const decoded = path.split('/').map((part) => {
-        const key = decodeURIComponent(part);
-        if (!key || key === '.' || key === '..' || key.includes('/') || key.includes('\\')) {
-          throw queryError('invalid_request', 'invalid local Delta data path');
-        }
-        return key;
-      }).join('/');
+      const decoded = path
+        .split('/')
+        .map((part) => {
+          const key = decodeURIComponent(part);
+          if (!key || key === '.' || key === '..' || key.includes('/') || key.includes('\\')) {
+            throw queryError('invalid_request', 'invalid local Delta data path');
+          }
+          return key;
+        })
+        .join('/');
       const file = files.get(decoded);
       if (!file || file.size_bytes !== size) {
-        throw queryError('invalid_request', 'active local Delta file is missing or has changed size');
+        throw queryError(
+          'invalid_request',
+          'active local Delta file is missing or has changed size',
+        );
       }
       return file.url;
     };
@@ -317,12 +333,27 @@ async function resolveBrowserOwnedSnapshot(
   if (snapshot_reader !== 'delta_kernel') {
     throw queryError('execution_failed', 'browser snapshot was not resolved by Kernel');
   }
-  if (selected.table_uri !== tableUri || (version !== undefined && selected.snapshot_version !== version)) {
+  if (
+    selected.table_uri !== tableUri ||
+    (version !== undefined && selected.snapshot_version !== version)
+  ) {
     throw queryError('invalid_request', 'Kernel selected a different Delta table or version');
   }
-  return { ...selected, active_files: selected.active_files.map((file) => ({
-    ...file, url: dataUrl(file.path, file.size_bytes),
-  })) };
+  for (const report of [selected.browser_compatibility, selected.required_capabilities]) {
+    const unavailable = Object.entries(report?.capabilities ?? {}).find(
+      ([, state]) => state === 'native_only' || state === 'unsupported',
+    );
+    if (unavailable) {
+      throw queryError('unsupported_feature', `browser snapshot requires ${unavailable[0]}`);
+    }
+  }
+  return {
+    ...selected,
+    active_files: selected.active_files.map((file) => ({
+      ...file,
+      url: dataUrl(file.path, file.size_bytes),
+    })),
+  };
 }
 
 async function openCanonicalCheckpointTable(

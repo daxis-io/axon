@@ -466,9 +466,6 @@ impl BrowserDataFusionSession {
         descriptor: BrowserHttpSnapshotDescriptor,
     ) -> Result<(), QueryError> {
         let name = name.into();
-        if self.canonical_tables.remove(&name).is_some() {
-            let _ = self.datafusion.deregister_table(&name)?;
-        }
         // These hints are not tied to the HTTP object whose rows we execute.
         let materialized = self
             .runtime
@@ -540,9 +537,6 @@ impl BrowserDataFusionSession {
         dataset: BrowserHttpParquetDatasetDescriptor,
     ) -> Result<(), QueryError> {
         let name = name.into();
-        if self.canonical_tables.remove(&name).is_some() {
-            let _ = self.datafusion.deregister_table(&name)?;
-        }
         let materialized = self.runtime.materialize_parquet_dataset(&dataset)?;
         let descriptor = snapshot_descriptor_from_parquet_dataset(dataset);
         self.open_materialized_table(name, descriptor, materialized, false)
@@ -594,9 +588,10 @@ impl BrowserDataFusionSession {
         )?;
         let last_used_millis = self.bump_access_clock();
 
-        if self.tables.contains_key(&name) {
+        if self.tables.contains_key(&name) || self.canonical_tables.contains_key(&name) {
             self.datafusion.deregister_table(&name)?;
             self.tables.remove(&name);
+            self.canonical_tables.remove(&name);
         }
         if materialized.active_files().is_empty() {
             self.register_datafusion_table_descriptor(&name, &descriptor, None, self.query_budget)

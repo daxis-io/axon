@@ -4349,7 +4349,12 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
       this.tables.set(name, { table_uri: opened.table_uri, snapshot_version: version });
       this.releaseLocalTableUrls(name);
       if (snapshot.browser_source.kind === 'local_files') {
-        this.localTableUrls.set(name, snapshot.browser_source.files.map(({ url }) => url));
+        const dataUrls = [];
+        for (const { path, url } of snapshot.browser_source.files) {
+          if (path.startsWith('_delta_log/')) URL.revokeObjectURL(url);
+          else dataUrls.push(url);
+        }
+        this.localTableUrls.set(name, dataUrls);
       }
     } else {
       this.releaseLocalTableUrls(name);
@@ -4384,6 +4389,7 @@ class AxonBrowserWorkerClient implements AxonBrowserClient {
         `worker opened table '${opened.name}' for request '${requestId}', but '${name}' was requested`,
       );
     }
+    this.releaseLocalTableUrls(name);
     this.tables.set(name, {
       table_uri: dataset.table_uri,
     });

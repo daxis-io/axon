@@ -464,7 +464,7 @@ jobs:
           trap 'kill "$server_pid"' EXIT
           curl --insecure --fail --retry 30 --retry-connrefused --retry-delay 1 "$PLAYWRIGHT_BASE_URL/" >/dev/null
           npx playwright test --config playwright.editor-smoke.config.ts \
-            --grep 'opens a local Kernel sidecar|connects public R2 through' \
+            --grep 'opens a local Kernel sidecar|connects public (r2|gcs|s3) through Kernel' \
             --output "$RUNNER_TEMP/browser-wasm-evidence/default-kernel"
 
       - name: Run the native-oracle browser spill corpus
