@@ -402,13 +402,7 @@ impl FrontDoor {
         let Some(profile) = &self.private_export else {
             return error(StatusCode::NOT_FOUND, "not_found", None);
         };
-        let Ok(mut attempt) = profile.stop.try_lock() else {
-            return error(
-                StatusCode::CONFLICT,
-                "private_export_stop_in_progress",
-                None,
-            );
-        };
+        let mut attempt = profile.stop.lock().await;
         if let Some(receipt) = &attempt.confirmed {
             return reply(StatusCode::OK, receipt.clone(), None);
         }
