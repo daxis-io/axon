@@ -1203,7 +1203,7 @@ test.describe('editor (Phase 1 smoke)', () => {
       };
       const endpointRequests: string[] = [];
 
-      await page.route(`${endpoint}/**`, async (route) => {
+      await page.context().route(`${endpoint}/**`, async (route) => {
         const requestUrl = new URL(route.request().url());
         endpointRequests.push(requestUrl.toString());
         if (requestUrl.searchParams.has('list-type')) {
@@ -1258,7 +1258,7 @@ test.describe('editor (Phase 1 smoke)', () => {
       await sourceDialog.getByRole('button', { name: /Continue/ }).click();
 
       const configDialog = page.getByRole('dialog', { name: 'Connect to object storage' });
-      const providerName = { gcs: /Google Cloud Storage/, s3: /Amazon S3/, r2: /Cloudflare R2/ }[
+      const providerName = { gcs: /Google Cloud Storage/, s3: /AWS S3/, r2: /Cloudflare R2/ }[
         provider
       ];
       await configDialog.getByRole('button', { name: providerName }).click();
