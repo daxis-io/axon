@@ -111,15 +111,20 @@ function denseEnv(receiverEnv) {
 // Optional options: { entrypoint: [argv...] } pins an exact start command (absent keeps the image's own), and
 // { admit: () => boolean } is asked before every provider operation (each intercept and the start). A false answer
 // stops the transaction there, so no later provider effect runs. Both are read once.
+// { expectedImage } pins the one image value the snapshot takes from container.images.base. A mismatch refuses before any
+// effect, and the start then uses that same snapshot value, never a later read.
 function startOptions(options) {
-  if (options === undefined) return Object.freeze({ entrypoint: undefined, admit: undefined });
+  if (options === undefined) return Object.freeze({ entrypoint: undefined, admit: undefined, expectedImage: undefined });
   if (options === null || typeof options !== "object") throw unavailable();
   const keys = Object.keys(options);
-  if (keys.some((key) => key !== "entrypoint" && key !== "admit")) throw unavailable();
+  if (keys.some((key) => key !== "entrypoint" && key !== "admit" && key !== "expectedImage")) throw unavailable();
   const entrypoint = keys.includes("entrypoint") ? denseArgv(options.entrypoint) : undefined;
   const admit = keys.includes("admit") ? options.admit : undefined;
+  const expectedImage = keys.includes("expectedImage") ? options.expectedImage : undefined;
   if (admit !== undefined && typeof admit !== "function") throw unavailable();
-  return Object.freeze({ entrypoint, admit });
+  if (expectedImage !== undefined && (typeof expectedImage !== "string" || expectedImage.length === 0 ||
+      expectedImage.length > 255)) throw unavailable();
+  return Object.freeze({ entrypoint, admit, expectedImage });
 }
 
 // Synchronous. Returns the immutable snapshot, or throws; has no side effect.
@@ -130,7 +135,9 @@ function snapshot(ctx, env, role, receiverEnv, options) {
   const intercept = container.interceptOutboundHttp;
   const start = container.start;
   const inspect = container.inspect;
-  const image = container.images?.base;
+  const image = container.images?.base; // the single read: the start uses this value, and holds() compares against it
+  const startOpts = startOptions(options);
+  if (startOpts.expectedImage !== undefined && image !== startOpts.expectedImage) throw unavailable();
   const mine = pin(env[spec.authority]);
   const other = pin(env[spec.other]);
   if (typeof intercept !== "function" || typeof start !== "function" || !image) throw unavailable();
@@ -140,7 +147,7 @@ function snapshot(ctx, env, role, receiverEnv, options) {
   const handlers = spec.intercepts.map(([, entrypoint]) => ctx.exports?.[entrypoint]);
   if (!handlers.every((handler) => typeof handler?.fetch === "function")) throw unavailable();
   const snapEnv = denseEnv(receiverEnv);
-  const { entrypoint, admit } = startOptions(options);
+  const { entrypoint, admit } = startOpts;
   return Object.freeze({
     role, spec, container, name: mine, mine, other, image, intercept, start, inspect, handlers,
     services: spec.requires.map(([name]) => env[name]),

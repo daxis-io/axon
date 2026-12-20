@@ -113,6 +113,7 @@ function provider(t, { native, events, profiles }) {
   const children = [];
   const faults = [];
   let readinessGate = null;
+  let inspectHold = null;
   const send = (status, body) => Response.json(body, { status });
   const allowedHosts = new Set([DISPATCH_HOST, STORE_HOST]);
 
@@ -202,6 +203,8 @@ function provider(t, { native, events, profiles }) {
     const record = records.get(handle);
     const found = Boolean(record?.running) && !fault?.mode;
     events.push({ kind: "inspect", found });
+    const count = events.filter(event => event.kind === "inspect").length;
+    if (inspectHold?.at === count) await inspectHold.gate;
     if (!found) return send(404, { error: "not running" });
     return send(200, { image: record.image, labels: { ...record.labels } });
   }
@@ -274,6 +277,16 @@ function provider(t, { native, events, profiles }) {
     records.get(handle).labels = { ...labels };
   }
 
+  // Holds the inspection with absolute index `at` (1-based, counted across the fixture), until the returned release runs.
+  function holdInspectAt(at) {
+    let open;
+    inspectHold = { at, gate: new Promise(ok => { open = ok; }) };
+    return () => {
+      inspectHold = null;
+      open();
+    };
+  }
+
   // Holds every readiness call before it reaches the receiver, until the returned release runs.
   function holdReadiness() {
     let open;
@@ -285,13 +298,25 @@ function provider(t, { native, events, profiles }) {
   }
 
   // Every process ever spawned must be confirmed stopped. Returns the outcomes for the assertions.
+  // Every child is attempted, even after another one fails. Each failure or unconfirmed exit is kept, and any of them
+  // makes the call reject with all of them.
   async function reapAll() {
+    const failures = [];
     const outcomes = [];
-    for (const child of children) outcomes.push(await child.stop());
+    for (const child of children) {
+      try {
+        const outcome = await child.stop();
+        if (outcome?.confirmed !== true) failures.push(new Error("child exit was not confirmed stopped"));
+        outcomes.push(outcome);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    if (failures.length > 0) throw new AggregateError(failures, `${failures.length} child teardown failure(s)`);
     return outcomes;
   }
 
-  return { binding, tcp, stop, respawn, setLabels, holdReadiness, reapAll, arm, children };
+  return { binding, tcp, stop, respawn, setLabels, holdReadiness, holdInspectAt, reapAll, arm, children };
 }
 
 // Owner Worker: one ReceiverOwner Durable Object with a simulated Container handle, plus stub store and dispatch
@@ -309,8 +334,9 @@ const COORDINATOR = ${JSON.stringify(COORDINATOR)};
 export class ReceiverOwner extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.launcher = createCountReceiverLauncher(JSON.parse(env.LAUNCHER_OPTIONS));
+    // The launcher reads ownership live through this reader, and it never trusts a ctx snapshot.
     this.live = null; // the handle this owner currently holds
+    this.launcher = createCountReceiverLauncher({ ...JSON.parse(env.LAUNCHER_OPTIONS), liveHandle: () => this.live });
     this.imageBase = IMAGE; // the image the next handles report, set by each start
   }
 
@@ -374,9 +400,11 @@ export class ReceiverOwner extends DurableObject {
     if (op.op === "start") {
       this.imageBase = op.image ?? IMAGE;
       const container = this.handle();
+      // A start is admitted only while the launcher is idle, so a refused start never changes the owner live handle.
+      if (this.launcher.busy()) return Response.json({ ok: false, handle: container.id });
+      this.live = container;
       try {
         const bootId = await this.launcher.start(this.ctxFor(container), env, op.launch);
-        this.live = container; // adopted only once the launch is published; a refused start leaves the owner untouched
         return Response.json({ ok: true, bootId, handle: container.id });
       } catch {
         return Response.json({ ok: false, handle: container.id });
@@ -1038,3 +1066,71 @@ test("native: an announcement failure is reaped, and the attempt refuses with no
   const outcomes = await env.prov.reapAll();
   assert.ok(outcomes.length >= 1 && outcomes.every(outcome => outcome.confirmed === true), "a process was left running");
 });
+
+test("stub: a teardown failure is reported, and the other child is still stopped", async t => {
+  const env = await fixture(t, { native: false });
+  const real = startBoundedChild(t, process.execPath, ["-e", "setInterval(() => {}, 1000)"], { env: {} });
+  const injected = { stop: async () => { throw new Error("injected stop failure"); } };
+  env.prov.children.push(injected, real);
+  await assert.rejects(env.prov.reapAll(), error => {
+    assert.ok(error instanceof AggregateError, "teardown failures must aggregate");
+    assert.ok(error.errors.some(cause => /injected stop failure/.test(cause.message)), "the injected failure was dropped");
+    return true;
+  });
+  assert.ok(real.exitStatus() !== undefined, "the other child was not stopped after an earlier failure");
+  // The injected handle is not a real process; remove it so the fixture's own teardown sees only confirmed children.
+  env.prov.children.splice(env.prov.children.indexOf(injected), 1);
+});
+
+test("native: an owner swap while readiness is held refuses the start, and no reply is published", { skip: SKIP },
+  async t => {
+    const env = await fixture(t, { native: true });
+    const staged = await stageLaunch(env, { port: await freePort() });
+    const release = env.prov.holdReadiness();
+    const pending = env.owner.start(staged.launch);
+    await waitFor(() => env.events.some(event => event.kind === "probe"));
+    const mark = env.events.length;
+    await env.owner.swap();
+    release();
+    const first = await pending;
+    assert.equal(first.ok, false, "a swapped owner must not publish");
+    assert.equal(env.events.slice(mark).some(event => event.kind === "inspect"), false, "an inspection ran after the swap");
+    assert.equal(await env.owner.probe(), null, "a reply held across the swap was published");
+    await env.prov.reapAll();
+  });
+
+test("native: an owner swap while the final inspection is held refuses the start, and readiness is not reopened",
+  { skip: SKIP }, async t => {
+    const env = await fixture(t, { native: true });
+    const staged = await stageLaunch(env, { port: await freePort() });
+    const release = env.prov.holdInspectAt(2); // 1 = before readiness, 2 = after the boot is validated
+    const pending = env.owner.start(staged.launch);
+    await waitFor(() => env.events.filter(event => event.kind === "inspect").length === 2);
+    const mark = env.events.length;
+    await env.owner.swap();
+    release();
+    const first = await pending;
+    assert.equal(first.ok, false, "a swap during the final inspection must refuse");
+    assert.equal(env.events.slice(mark).some(event => event.kind === "probe"), false, "readiness was reopened after the swap");
+    assert.equal(await env.owner.probe(), null);
+    await env.prov.reapAll();
+  });
+
+test("native: an owner swap while a probe's inspection is held closes the launch, with no readiness after the swap",
+  { skip: SKIP }, async t => {
+    const env = await fixture(t, { native: true });
+    const staged = await stageLaunch(env, { port: await freePort() });
+    const started = await env.owner.start(staged.launch);
+    assert.equal(started.ok, true, "startup refused");
+    const inspections = env.events.filter(event => event.kind === "inspect").length;
+    const release = env.prov.holdInspectAt(inspections + 1);
+    const pending = env.owner.probe();
+    await waitFor(() => env.events.filter(event => event.kind === "inspect").length === inspections + 1);
+    const mark = env.events.length;
+    await env.owner.swap();
+    release();
+    assert.equal(await pending, null, "a probe must refuse after the owner swapped");
+    assert.equal(env.events.slice(mark).some(event => event.kind === "probe"), false, "readiness ran after the swap");
+    assert.equal(await env.owner.probe(), null, "the closed launch must stay closed");
+    await env.prov.reapAll();
+  });

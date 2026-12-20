@@ -177,19 +177,28 @@ Container with the real receiver command, `axon-orders-revenue --authorized-hand
    launcher fails closed. Nothing here retries, stops or destroys a process.
 3. `startCountRoleContainer` registers the dispatch intercept, then the coordinator store intercept,
    and then starts once with Internet disabled and a fresh launch label. Its optional `admit`
-   callback is asked before each provider operation, so an expired attempt runs no later one.
+   callback is asked before each provider operation, so a lost owner or an expired attempt runs
+   no later one. The image is pinned with `expectedImage`. The bootstrap reads `images.base` once,
+   and the start uses that one value, so a getter that changes later refuses and never starts the
+   later image.
 4. `inspectCountRoleLaunch` confirms that the provider reports this claim's image and label on the
    captured handle.
 5. The readiness verifier probes the receiver's endpoint, and the boot id is pinned. Inspection runs
    again, and only then is the launch published. Until that point, probes are refused.
 
+Ownership is live. `liveHandle` is the owner's reader of the handle it holds now, and it is read at
+every check. A caller's ctx is not proof of ownership. Every provider dispatch and every readiness
+dispatch is checked against it, and a swap at any await refuses the attempt. A readiness reply that
+arrives after a swap is never published.
+
 One attempt runs at a time. A start or probe is refused while an attempt is in flight, or while a
-readiness call is unsettled, and a refused call changes no state. Each attempt has one monotonic
-budget (`ATTEMPT_BUDGET_MS`), set before its first provider call. A late result is refused, and it
-never publishes. The handle captured at start is used for the port and for every later step. A probe
-closes the launch if the owner now holds another handle, or if the provider no longer reports this
-launch. A refused readiness reply leaves the launch for a later probe. A same-launch replacement is
-refused before any probe. Recovery needs a new launch id.
+readiness call is unsettled, and a refused call changes no state. Each start and probe has one
+monotonic budget (`ATTEMPT_BUDGET_MS`, `PROBE_BUDGET_MS`), set before its first provider call. The
+caller gets its refusal at the cutoff, even while a provider promise is held. The work keeps its fence
+(no second activation) until it settles. After the cutoff, the work runs no later provider or readiness
+operation, and a late result is refused. This is a refusal to the caller, not a claim that a held
+provider call was cancelled. A refused readiness reply leaves the launch for a later probe. A
+same-launch replacement is refused before any probe. Recovery needs a new launch id.
 
 **Profile bytes.** This worker never sees the profile file. The caller passes `profileSha256` as
 trusted owner input, and the start command carries it. The real receiver checks the bytes against
