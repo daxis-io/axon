@@ -136,6 +136,7 @@ type LocalLogFacts = {
   tableName?: string;
   minReaderVersion?: number;
   minWriterVersion?: number;
+  changeDataFeedEnabled?: boolean;
   schemaString?: string;
   partitionColumns: string[];
   commitLogs: DeltaCommitLogText[];
@@ -381,10 +382,21 @@ async function buildLocalDeltaRuntime(
       }
       if (refusal?.code === 'unsupported_feature') {
         const capability = refusal.fallback_reason?.capability_gate?.capability;
-        const message =
-          capability === 'deletion_vectors'
-            ? 'Selected local Delta table uses deletion vectors, which this browser runtime cannot apply.'
-            : refusal.message?.replace('Selected Delta table', 'Selected local Delta table');
+        let message = refusal.message?.replace('Selected Delta table', 'Selected local Delta table');
+        if (capability === 'deletion_vectors') {
+          message = 'Selected local Delta table uses deletion vectors, which this browser runtime cannot apply.';
+        } else if (
+          capability === undefined &&
+          refusal.message === 'table protocol/features are outside JSON operation tasks' &&
+          facts.changeDataFeedEnabled &&
+          facts.minWriterVersion !== undefined &&
+          facts.minWriterVersion >= 4 && facts.minWriterVersion < 7 &&
+          !table.logEntries.some(({ relativePath }) => relativePath.includes('.checkpoint.'))
+        ) {
+          // Kernel refuses legacy writer protocol 4 before returning snapshot metadata.
+          // The JSON-only log already supplies the capability detail for the local error.
+          message = 'Selected local Delta table requires unsupported features: change_data_feed.';
+        }
         throw new LocalDeltaError(
           'unsupported_delta_feature',
           message ?? 'Unsupported local Delta feature.',
@@ -879,6 +891,8 @@ function applyLocalLogAction(facts: LocalLogFacts, action: unknown): void {
 
   if (isRecord(action.metaData)) {
     const configuration = action.metaData.configuration;
+    facts.changeDataFeedEnabled = isRecord(configuration) &&
+      String(configuration['delta.enableChangeDataFeed']).toLowerCase() === 'true';
     if (isRecord(configuration)) {
       const columnMappingMode = stringField(configuration, 'delta.columnMapping.mode');
       if (columnMappingMode && columnMappingMode !== 'none') {
