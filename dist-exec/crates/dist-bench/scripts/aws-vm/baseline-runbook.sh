@@ -565,7 +565,7 @@ if (( bootstrap_seconds > 0 )); then
     bench_cmd=$(run_on_instance "$bootstrap_command <<'AXON_R2_BOOTSTRAP_PY'
 $bootstrap_source
 AXON_R2_BOOTSTRAP_PY" "$(( polls * 2 ))")
-    say "R2 bootstrap boot=$bootstrap_boot nonce=$bootstrap_nonce until_unix=$bootstrap_until path=/run/axon-r2-$bootstrap_nonce/credentials.json"
+    say "R2 bootstrap armed: until_unix=$bootstrap_until (guest nonce and credential path are recorded in the receipt, not printed)"
 else
     env_path=$(python3 -c 'import shlex,sys; print(shlex.quote(sys.argv[1]))' "$r2_env")
     bench_status=running
