@@ -56,6 +56,14 @@ sha=$(tr -d '\n' < "$fixture/profile.sha256")
 launch=$(tr -d '\n' < "$fixture/launch.txt")
 [[ "$sha" =~ ^[0-9a-f]{64}$ ]] || fail "fixture profile digest is malformed"
 [[ "$launch" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ ]] || fail "fixture launch id is malformed"
+# The bytes delivered are the admitted file itself: its digest must be the pinned one. The
+# profile's own deadline must be bounded and still open: the receiver refuses an expired profile at
+# readiness (504), and this admission was made just before the smoke, so it must have time left.
+[[ "$(sha256sum "$fixture/profile.json" | cut -d' ' -f1)" == "$sha" ]] || fail "the admitted profile bytes differ from the pinned digest"
+deadline_ms=$(jq -r '.deadline_at_ms' "$fixture/profile.json")
+remaining_s=$(( (deadline_ms - $(date +%s) * 1000) / 1000 ))
+(( remaining_s >= 240 && remaining_s <= 600 )) || fail "admitted profile has ${remaining_s}s left; expected 240..600 (bounded expiry)"
+log "admission: exact profile sha256=$sha, deadline_at_ms=$deadline_ms, ${remaining_s}s of expiry left"
 # The STOP record's path is where the store wrote it, recorded by the export, relative to the fixture.
 stop_file="$fixture/$(tr -d '\n' < "$fixture/stop-record.relpath")"
 [[ -f "$stop_file" && "$(basename "$(dirname "$stop_file")")" == _ops ]] || fail "synthetic STOP record missing under _ops/ before startup"

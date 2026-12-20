@@ -572,8 +572,9 @@ async fn readiness_probe(
     Ok(first)
 }
 
-/// One readiness request. `NOT_READY` means the receiver did not answer yet (transport error or
-/// a non-200 status); it is the only retryable refusal. A malformed or mismatched answer is not.
+/// One readiness request. `NOT_READY` means no connection was accepted yet (a transport error): the
+/// only retryable refusal. An answer the receiver gives (any non-200 status, a malformed body or a
+/// mismatched field) is definitive and is not retried.
 async fn readiness_once(
     client: &reqwest::Client,
     address: SocketAddr,
@@ -588,8 +589,15 @@ async fn readiness_once(
         .await
         .map_err(|error| Refusal::new("NOT_READY", format!("transport: {error}")))?;
     if response.status() != StatusCode::OK {
+        // The receiver answered, so these are its own refusals, not a race. 504 is its expiry
+        // check (DeadlineExceeded); the rest are access, scope or shape refusals. None is retryable.
+        let code = if response.status() == StatusCode::GATEWAY_TIMEOUT {
+            "READINESS_DEADLINE"
+        } else {
+            "READINESS_REFUSED"
+        };
         return Err(Refusal::new(
-            "NOT_READY",
+            code,
             format!("status {}", response.status().as_u16()),
         ));
     }

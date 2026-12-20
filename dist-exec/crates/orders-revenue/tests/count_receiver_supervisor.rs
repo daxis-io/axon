@@ -490,6 +490,55 @@ async fn invalid_pins_are_refused_before_any_child_starts() -> TestResult {
     Ok(())
 }
 
+/// The receiver enforces the profile's deadline at readiness, not at load: an expired profile starts,
+/// its exact bytes are accepted, and then readiness is refused by the receiver's own 504. That
+/// refusal is definitive (READINESS_DEADLINE), so it is never retried, and the supervisor stays up
+/// until it is stopped.
+#[tokio::test]
+async fn an_expired_profile_is_a_definitive_readiness_refusal() -> TestResult {
+    let root = private_dir()?;
+    let (mut profile, config) = hosted_fixture(root.path())?;
+    let launch = Uuid::new_v4().to_string();
+    let bearer = "d".repeat(64);
+    profile["readiness"] = json!({
+        "launch_id": launch,
+        "bearer_sha256": sha256_hex(bearer.as_bytes()),
+    });
+    profile["deadline_at_ms"] = json!(now_ms().saturating_sub(1_000));
+    let bytes = serde_json::to_vec(&profile)?;
+    let sha = sha256_hex(&bytes);
+    let fx = Fixture {
+        root,
+        config,
+        profile: bytes,
+        sha,
+        launch,
+        bearer,
+    };
+    let mut sup = bound_supervisor(&fx).await;
+    let delivered = deliver(&sup.ctl, "profile", &fx.profile).await;
+    assert!(delivered.success, "{}", delivered.stderr);
+
+    let refused = deliver(&sup.ctl, "readiness", fx.bearer.as_bytes()).await;
+    assert!(!refused.success, "an expired profile must not become ready");
+    assert_eq!(
+        refused.code(),
+        Some("READINESS_DEADLINE"),
+        "{}",
+        refused.stderr
+    );
+    assert_eq!(refused.json["detail"].as_str(), Some("status 504"));
+    assert!(
+        sup.child.try_wait()?.is_none(),
+        "a definitive refusal must leave the supervisor running for its stop"
+    );
+
+    terminate(&sup.child);
+    assert!(wait_exit(&mut sup.child).await.success());
+    assert_closed(sup.forwarder);
+    Ok(())
+}
+
 /// Every regular file named `name` under `dir`, recursively.
 fn files_named(dir: &Path, name: &str) -> std::io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();

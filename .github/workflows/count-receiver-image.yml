@@ -56,13 +56,18 @@ jobs:
         run: |
           cargo build --locked -p axon-count-loopback
           cargo test --locked -p axon-orders-revenue --features gate-suite --test count_receiver_supervisor
-      # Export the one synthetic, exact profile that the in-image smoke delivers (same fixture as the
-      # native suite; the directory holds synthetic values only and is never uploaded).
-      - name: Export the synthetic guest fixture
+      # Keep this suite's test executable. The in-image smoke's profile is admitted later, right before
+      # the smoke runs, so its deadline is counted from that admission and not from this step: the
+      # Docker build between them takes many minutes.
+      - name: Keep the fixture export executable
         working-directory: dist-exec
-        env:
-          AXON_COUNT_RECEIVER_GUEST_EXPORT: ${{ runner.temp }}/guest-fixture
-        run: cargo test --locked -p axon-orders-revenue --features gate-suite --test count_receiver_supervisor guest_fixture_export -- --exact
+        run: |
+          set -euo pipefail
+          exe=$(cargo test --locked -p axon-orders-revenue --features gate-suite --test count_receiver_supervisor --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.name == "count_receiver_supervisor" and .profile.test == true) | .executable' | tail -1)
+          test -x "$exe"
+          mkdir -p "$RUNNER_TEMP/guest-export"
+          cp "$exe" "$RUNNER_TEMP/guest-export/count-receiver-supervisor-tests"
       # The runner is ephemeral: drop the suite's cargo build output before the image build so the
       # Docker build keeps its disk. image-gate.sh re-checks free disk right before buildx.
       - name: Free the suite's build output
@@ -77,6 +82,15 @@ jobs:
             --commit "$PR_HEAD_SHA" --min-free-gib 20 \
             --receipt "$RUNNER_TEMP/count-receiver-image.json"
           cat "$RUNNER_TEMP/count-receiver-image.json"
+      # Admit the synthetic profile immediately before the smoke: the same fixture code, written to a
+      # fresh directory, with a deadline bounded to 600 s from this moment. The smoke checks the
+      # remaining lifetime and the digest of the bytes it delivers.
+      - name: Admit the synthetic guest fixture (bounded expiry, exact bytes)
+        env:
+          AXON_COUNT_RECEIVER_GUEST_EXPORT: ${{ runner.temp }}/guest-fixture
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/guest-export/count-receiver-supervisor-tests" guest_fixture_export --exact
       # The positive in-image proof: the exact image above, --network none, read-only, no published
       # ports, the shipped exec helper and the supervisor's own in-guest readiness, then SIGTERM.
       # It submits no query. Its evidence directory is uploaded; the fixture is not.
