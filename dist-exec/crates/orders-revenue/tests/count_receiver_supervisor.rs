@@ -81,8 +81,22 @@ fn spawn_supervisor(
     launch: &str,
     startup: Duration,
 ) -> Supervisor {
+    spawn_supervisor_with(fx, forwarder, sha, launch, startup, None)
+}
+
+/// As `spawn_supervisor`, and optionally with the readiness probe delayed by `probe_delay` before
+/// each probe is sent, so a test can force a late answer.
+fn spawn_supervisor_with(
+    fx: &Fixture,
+    forwarder: SocketAddr,
+    sha: &str,
+    launch: &str,
+    startup: Duration,
+    probe_delay: Option<Duration>,
+) -> Supervisor {
     let ctl = fx.root.path().join("ctl");
-    let child = Command::new(env!("CARGO_BIN_EXE_axon-count-receiver-supervisor"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_axon-count-receiver-supervisor"));
+    command
         .arg(sha)
         .arg(launch)
         .arg(forwarder.to_string())
@@ -96,9 +110,14 @@ fn spawn_supervisor(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn the supervisor");
+        .kill_on_drop(true);
+    if let Some(delay) = probe_delay {
+        command.env(
+            "AXON_COUNT_RECEIVER_TEST_PROBE_DELAY_MS",
+            delay.as_millis().to_string(),
+        );
+    }
+    let child = command.spawn().expect("spawn the supervisor");
     let pid = child.id().expect("supervisor pid");
     Supervisor {
         child,
@@ -120,6 +139,8 @@ async fn wait_for_socket(ctl: &Path) {
 
 struct Reply {
     success: bool,
+    /// The helper's exit class: 0 ok, 1 supervisor refusal, 2 helper refusal, 3 wire failure.
+    exit: Option<i32>,
     json: Value,
     stderr: String,
 }
@@ -148,6 +169,7 @@ async fn deliver(ctl: &Path, kind: &str, body: &[u8]) -> Reply {
     let output = child.wait_with_output().await.expect("helper output");
     Reply {
         success: output.status.success(),
+        exit: output.status.code(),
         json: serde_json::from_slice(&output.stdout).unwrap_or(Value::Null),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
@@ -255,7 +277,7 @@ async fn exact_delivery_reaches_ready_and_stops_cleanly() -> TestResult {
     // Readiness before any profile is refused, and the helper refuses a malformed bearer itself.
     let early = deliver(&sup.ctl, "readiness", fx.bearer.as_bytes()).await;
     assert!(!early.success);
-    assert_eq!(early.code(), Some("NOT_READY"));
+    assert_eq!(early.code(), Some("NOT_STARTED"));
     let malformed = deliver(&sup.ctl, "readiness", b"not-a-bearer").await;
     assert!(!malformed.success);
     assert!(malformed.stderr.contains("64-digit lowercase hex"));
@@ -365,7 +387,9 @@ async fn an_oversized_body_is_refused_by_the_helper_before_any_socket() -> TestR
         stderr.contains("profile input exceeds 65536 bytes"),
         "{stderr}"
     );
-    assert!(output.stdout.is_empty());
+    // The refusal is one structured line on stdout, naming the helper's own code.
+    let line: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(line["error"].as_str(), Some("HELPER_INPUT"));
     Ok(())
 }
 
@@ -536,6 +560,290 @@ async fn an_expired_profile_is_a_definitive_readiness_refusal() -> TestResult {
     terminate(&sup.child);
     assert!(wait_exit(&mut sup.child).await.success());
     assert_closed(sup.forwarder);
+    Ok(())
+}
+
+/// A probe with no answer inside its own bound is a refusal (READINESS_TIMEOUT), not a ready. The
+/// startup then fails at its own deadline, which bounds the whole run.
+#[tokio::test]
+async fn a_probe_without_an_answer_in_its_bound_is_refused_and_the_startup_ends_at_its_deadline(
+) -> TestResult {
+    let fx = fixture()?;
+    let started = std::time::Instant::now();
+    let mut sup = spawn_supervisor_with(
+        &fx,
+        free_port(),
+        &fx.sha,
+        &fx.launch,
+        Duration::from_secs(8),
+        Some(Duration::from_secs(20)),
+    );
+    wait_for_socket(&sup.ctl).await;
+    let delivered = deliver(&sup.ctl, "profile", &fx.profile).await;
+    assert!(delivered.success, "{}", delivered.stderr);
+
+    let late = deliver(&sup.ctl, "readiness", fx.bearer.as_bytes()).await;
+    assert_eq!(late.exit, Some(1), "{}", late.stderr);
+    assert_eq!(late.code(), Some("READINESS_TIMEOUT"), "{}", late.json);
+    assert!(
+        late.json["state"].is_null(),
+        "a timed-out probe must not report ready"
+    );
+
+    let status = wait_exit(&mut sup.child).await;
+    assert!(!status.success(), "the startup must fail at its deadline");
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the startup deadline bounds the whole run"
+    );
+    assert_closed(sup.forwarder);
+    Ok(())
+}
+
+/// A probe that is still outstanding when the startup deadline falls inside its own bound is refused
+/// as READINESS_DEADLINE, and the supervisor fails. The 3 s bound is larger than the 3 s budget, so
+/// the deadline is what ends the probe.
+#[tokio::test]
+async fn a_probe_that_straddles_the_startup_deadline_is_refused_as_deadline() -> TestResult {
+    let fx = fixture()?;
+    let mut sup = spawn_supervisor_with(
+        &fx,
+        free_port(),
+        &fx.sha,
+        &fx.launch,
+        Duration::from_secs(3),
+        Some(Duration::from_secs(20)),
+    );
+    wait_for_socket(&sup.ctl).await;
+    let delivered = deliver(&sup.ctl, "profile", &fx.profile).await;
+    assert!(delivered.success, "{}", delivered.stderr);
+
+    let late = deliver(&sup.ctl, "readiness", fx.bearer.as_bytes()).await;
+    assert_eq!(late.code(), Some("READINESS_DEADLINE"), "{}", late.json);
+    assert_eq!(
+        late.json["detail"].as_str(),
+        Some("startup deadline reached during a probe")
+    );
+    assert!(!wait_exit(&mut sup.child).await.success());
+    Ok(())
+}
+
+/// A forwarder that dies while a probe is still in its delay must not produce a ready: the probe may
+/// finish against a live receiver, but the children are checked again before ready is reported.
+#[tokio::test]
+async fn a_forwarder_that_dies_during_a_probe_never_reports_ready() -> TestResult {
+    let fx = fixture()?;
+    let mut sup = spawn_supervisor_with(
+        &fx,
+        free_port(),
+        &fx.sha,
+        &fx.launch,
+        Duration::from_secs(30),
+        Some(Duration::from_secs(3)),
+    );
+    wait_for_socket(&sup.ctl).await;
+    let delivered = deliver(&sup.ctl, "profile", &fx.profile).await;
+    assert!(delivered.success, "{}", delivered.stderr);
+    let forwarder = wait_for(|| {
+        let found = owned_children(sup.pid, "axon-count-loopback");
+        (!found.is_empty()).then_some(found)
+    })
+    .await
+    .expect("the forwarder is running");
+
+    let ctl = sup.ctl.clone();
+    let bearer = fx.bearer.clone();
+    let probe = tokio::spawn(async move { deliver(&ctl, "readiness", bearer.as_bytes()).await });
+    sleep(Duration::from_millis(800)).await;
+    kill_process(
+        Pid::from_raw(forwarder[0] as i32).expect("forwarder pid"),
+        Signal::KILL,
+    )?;
+
+    let answer = timeout(Duration::from_secs(20), probe).await??;
+    assert!(!answer.success, "{}", answer.json);
+    assert_ne!(
+        answer.json["state"].as_str(),
+        Some("ready"),
+        "{}",
+        answer.json
+    );
+    assert_eq!(answer.code(), Some("SUPERVISOR_FAILED"), "{}", answer.json);
+    assert!(answer.json["detail"]
+        .as_str()
+        .is_some_and(|detail| detail.contains("forwarder exited")));
+    assert!(!wait_exit(&mut sup.child).await.success());
+    Ok(())
+}
+
+/// Plants a profile entry this launch did not create, in a control directory the supervisor will
+/// accept (mode 0700, owned by us).
+fn plant_profile(fx: &Fixture) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let ctl = fx.root.path().join("ctl");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&ctl)
+        .expect("the control directory");
+    let path = ctl.join("profile.json");
+    std::fs::write(&path, b"PRE").expect("the pre-existing profile");
+    path
+}
+
+#[tokio::test]
+async fn a_preexisting_profile_survives_refused_deliveries_and_a_clean_stop() -> TestResult {
+    let fx = fixture()?;
+    let path = plant_profile(&fx);
+    let mut sup = spawn_supervisor(
+        &fx,
+        free_port(),
+        &fx.sha,
+        &fx.launch,
+        Duration::from_secs(30),
+    );
+    wait_for_socket(&sup.ctl).await;
+    let mut changed = fx.profile.clone();
+    changed[1] ^= 0x01;
+    assert_eq!(
+        deliver(&sup.ctl, "profile", &changed).await.code(),
+        Some("PROFILE_DIGEST_MISMATCH")
+    );
+    // The exact bytes are refused too, because the entry exists and is not ours to replace.
+    assert_eq!(
+        deliver(&sup.ctl, "profile", &fx.profile).await.code(),
+        Some("PROFILE_WRITE_FAILED")
+    );
+    terminate(&sup.child);
+    assert!(wait_exit(&mut sup.child).await.success());
+    assert_eq!(
+        std::fs::read(&path)?,
+        b"PRE",
+        "the pre-existing profile was touched"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_preexisting_profile_survives_an_early_term() -> TestResult {
+    let fx = fixture()?;
+    let path = plant_profile(&fx);
+    let mut sup = spawn_supervisor(
+        &fx,
+        free_port(),
+        &fx.sha,
+        &fx.launch,
+        Duration::from_secs(30),
+    );
+    wait_for_socket(&sup.ctl).await;
+    terminate(&sup.child);
+    assert!(wait_exit(&mut sup.child).await.success());
+    assert_eq!(std::fs::read(&path)?, b"PRE");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_preexisting_profile_survives_a_startup_deadline() -> TestResult {
+    let fx = fixture()?;
+    let path = plant_profile(&fx);
+    let mut sup = spawn_supervisor(
+        &fx,
+        free_port(),
+        &fx.sha,
+        &fx.launch,
+        Duration::from_millis(1500),
+    );
+    assert!(!wait_exit(&mut sup.child).await.success());
+    assert_eq!(std::fs::read(&path)?, b"PRE");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_preexisting_profile_survives_a_forwarder_bind_failure() -> TestResult {
+    let fx = fixture()?;
+    let path = plant_profile(&fx);
+    let held = TcpListener::bind("127.0.0.1:0")?;
+    let mut sup = spawn_supervisor(
+        &fx,
+        held.local_addr()?,
+        &fx.sha,
+        &fx.launch,
+        Duration::from_secs(30),
+    );
+    assert!(!wait_exit(&mut sup.child).await.success());
+    assert_eq!(std::fs::read(&path)?, b"PRE");
+    drop(held);
+    Ok(())
+}
+
+/// The entry this launch created is removed only while it is still that entry: one replaced by
+/// another file is left alone.
+#[tokio::test]
+async fn an_owned_profile_replaced_by_another_entry_is_left_alone() -> TestResult {
+    let fx = fixture()?;
+    let mut sup = bound_supervisor(&fx).await;
+    let delivered = deliver(&sup.ctl, "profile", &fx.profile).await;
+    assert!(delivered.success, "{}", delivered.stderr);
+    let other = sup.ctl.join("other.tmp");
+    std::fs::write(&other, b"OTHER")?;
+    std::fs::rename(&other, sup.ctl.join("profile.json"))?;
+    terminate(&sup.child);
+    assert!(wait_exit(&mut sup.child).await.success());
+    assert_eq!(std::fs::read(sup.ctl.join("profile.json"))?, b"OTHER");
+    Ok(())
+}
+
+/// Serves one helper connection the way a supervisor's wire would: reads the request to the client's
+/// half-close and answers with `reply`, or with nothing.
+fn fake_supervisor(ctl: &Path, reply: Option<&'static [u8]>) -> std::thread::JoinHandle<()> {
+    use std::io::{Read as _, Write as _};
+    let listener = std::os::unix::net::UnixListener::bind(ctl.join("control.sock"))
+        .expect("bind the fake control socket");
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut request = Vec::new();
+            let _ = stream.read_to_end(&mut request);
+            if let Some(reply) = reply {
+                let _ = stream.write_all(reply);
+            }
+        }
+    })
+}
+
+async fn exchange(reply: Option<&'static [u8]>) -> Reply {
+    let dir = private_dir().expect("a private directory");
+    let handle = fake_supervisor(dir.path(), reply);
+    let out = deliver(dir.path(), "profile", b"{}").await;
+    handle.join().expect("the fake supervisor");
+    out
+}
+
+/// The helper's exit classes: a well-formed success passes through; a well-formed refusal exits 1
+/// with its code; a malformed or missing reply is a wire failure (3) whose content is never printed;
+/// and no socket at all is a wire failure too, not a refusal.
+#[tokio::test]
+async fn the_helper_separates_a_refusal_from_a_wire_failure() -> TestResult {
+    let delivered = exchange(Some(&b"{\"ok\":true,\"state\":\"delivered\"}\n"[..])).await;
+    assert_eq!(delivered.exit, Some(0), "{}", delivered.stderr);
+    assert_eq!(delivered.json["state"].as_str(), Some("delivered"));
+
+    let refused = exchange(Some(&b"{\"ok\":false,\"error\":\"NOT_STARTED\"}\n"[..])).await;
+    assert_eq!(refused.exit, Some(1), "{}", refused.stderr);
+    assert_eq!(refused.code(), Some("NOT_STARTED"));
+
+    let garbage = exchange(Some(&b"garbage <script>\n"[..])).await;
+    assert_eq!(garbage.exit, Some(3), "{}", garbage.stderr);
+    assert_eq!(garbage.code(), Some("HELPER_WIRE"));
+    assert!(!garbage.json.to_string().contains("<script>"));
+    assert!(!garbage.stderr.contains("<script>"));
+
+    let silent = exchange(None).await;
+    assert_eq!(silent.exit, Some(3), "{}", silent.stderr);
+    assert_eq!(silent.code(), Some("HELPER_WIRE"));
+
+    let absent = private_dir()?;
+    let unavailable = deliver(absent.path(), "profile", b"{}").await;
+    assert_eq!(unavailable.exit, Some(3));
+    assert_eq!(unavailable.code(), Some("HELPER_UNAVAILABLE"));
     Ok(())
 }
 

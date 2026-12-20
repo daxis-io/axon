@@ -8,33 +8,38 @@
 //! The three arguments are pins known before any profile byte arrives: a SHA-256 digest, a
 //! canonical random UUID and a loopback address. None is secret and none is profile content.
 //!
-//! Lifecycle, each stage bounded by one whole-startup deadline:
+//! One monotonic startup deadline covers every stage, including each HTTP probe and the wait
+//! between probes. Stages, in order:
 //!   1. bind the control socket in the verified private directory (mode 0700, owned by us);
 //!   2. start the forwarder and require it to answer HTTP on its bound address;
 //!   3. accept exactly one profile whose bytes match the pinned digest and launch (refusals are
-//!      not counted); write it with create_new as mode 0600;
+//!      not counted); create it with create_new as mode 0600, recording its identity first;
 //!   4. start the receiver with an allowlisted environment and read its printed bound address;
-//!   5. accept a readiness bearer whose digest matches the profile; require two readiness
-//!      responses with the exact launch and profile digest and the same boot id;
+//!   5. accept a readiness bearer whose digest matches the profile; require two readiness answers
+//!      with the exact launch and profile digest and the same boot id. Both children must be alive
+//!      before the probe is dispatched and again before ready is reported; a result that arrives
+//!      after the deadline is refused and fails the supervisor;
 //!   6. steady state until TERM (clean stop) or a child exits (failed stop).
 //!
 //! TERM is handled in every stage. Only our own child handles are signalled: TERM first, then KILL
-//! after a bound. Both children are reaped before the process exits.
+//! after a bound. A clean stop is reported only when every owned child is confirmed reaped. The
+//! profile and the socket are removed only if this launch created them and they are still the
+//! same entries.
 #[path = "../guest/protocol.rs"]
 #[allow(dead_code)] // each binary uses only part of the shared framing
 mod protocol;
 
 use axon_object_commit::checksum::sha256_hex;
 use protocol::{
-    control_dir, is_digest, startup_bound, Kind, KILL_BOUND, PROFILE_NAME, RECEIVER_ENV,
-    SOCKET_NAME, TERM_BOUND,
+    bounded_detail, control_dir, is_digest, probe_delay, startup_bound, Kind, KILL_BOUND,
+    PROFILE_NAME, RECEIVER_ENV, SOCKET_NAME, TERM_BOUND,
 };
 use reqwest::StatusCode;
 use rustix::process::{geteuid, kill_process, Pid, Signal};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::ErrorKind,
+    io::{self, ErrorKind},
     net::SocketAddr,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -48,7 +53,7 @@ use tokio::{
     process::{Child, ChildStdout, Command},
     signal::unix::{signal, SignalKind},
     sync::{mpsc, oneshot, Semaphore},
-    time::{sleep, sleep_until, timeout, timeout_at, Instant},
+    time::{sleep_until, timeout, timeout_at, Instant},
 };
 
 type Failure = Box<dyn std::error::Error + Send + Sync>;
@@ -58,6 +63,14 @@ const FORWARDER: &str = "axon-count-loopback";
 const RECEIVER: &str = "axon-orders-revenue";
 const MAX_CONNECTIONS: usize = 8;
 const ACCEPT_QUEUE: usize = 8;
+/// One readiness request's own bound. The whole probe is also bounded by the startup deadline.
+const PROBE_CAP: Duration = Duration::from_secs(3);
+/// The wait between the two probes that must agree on the boot.
+const PROBE_GAP: Duration = Duration::from_millis(250);
+/// A readiness answer is one small JSON object; anything larger is malformed.
+const MAX_READINESS_BODY: usize = 4096;
+/// One forwarder HTTP probe's own bound. The startup deadline still applies to it.
+const FORWARDER_PROBE_CAP: Duration = Duration::from_millis(500);
 
 struct Pins {
     profile_sha: String,
@@ -65,12 +78,43 @@ struct Pins {
     forwarder: SocketAddr,
 }
 
-/// The children this process spawned. Only these handles are ever signalled.
+/// The identity of a filesystem entry: removal is only ever of the same device and inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Owned {
+    dev: u64,
+    ino: u64,
+}
+
+fn identity(meta: &fs::Metadata) -> Owned {
+    Owned {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    }
+}
+
+/// Removes `path` only if it is still the entry identified by `owned`. A missing entry, or one that
+/// was replaced by another file or link, is not this launch's and is left alone. Returns whether
+/// this call removed it.
+fn remove_if_owned(path: &Path, owned: Owned) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if identity(&meta) == owned => {
+            fs::remove_file(path)?;
+            Ok(true)
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The children this process spawned, and the profile entry this launch created.
 #[derive(Default)]
 struct Children {
     forwarder: Option<Child>,
     receiver: Option<Child>,
     receiver_stdout: Option<BufReader<ChildStdout>>,
+    /// Recorded the moment the profile entry exists, before its first byte is written.
+    profile: Option<(PathBuf, Owned)>,
 }
 
 /// One request from a control connection. The main loop owns all state and writes the reply.
@@ -78,6 +122,43 @@ struct Delivery {
     kind: Kind,
     body: Vec<u8>,
     reply: oneshot::Sender<Value>,
+}
+
+/// A refusal: the stable code a caller matches, and a bounded cause for diagnosis. The detail names
+/// a transport class, a status or a field; it never carries a bearer, profile bytes or a secret.
+struct Refusal {
+    code: &'static str,
+    detail: String,
+}
+
+impl Refusal {
+    fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            detail: bounded_detail(&detail.into()),
+        }
+    }
+}
+
+impl From<&'static str> for Refusal {
+    fn from(code: &'static str) -> Self {
+        Self {
+            code,
+            detail: String::new(),
+        }
+    }
+}
+
+fn refused(code: &str) -> Value {
+    json!({"ok": false, "error": code})
+}
+
+fn refused_with(refusal: &Refusal) -> Value {
+    if refusal.detail.is_empty() {
+        refused(refusal.code)
+    } else {
+        json!({"ok": false, "error": refusal.code, "detail": refusal.detail})
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -94,27 +175,73 @@ async fn main() -> ExitCode {
 async fn run() -> Outcome<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let pins = parse_pins(&args)?;
+    let until = Instant::now() + startup_bound();
     let dir = control_dir();
     prepare_dir(&dir)?;
     let socket = dir.join(SOCKET_NAME);
-    let listener = UnixListener::bind(&socket)?;
-    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    let mut children = Children::default();
+    let mut socket_owned = None;
+    let outcome = serve(
+        &pins,
+        &dir,
+        &socket,
+        until,
+        &mut children,
+        &mut socket_owned,
+    )
+    .await;
+
+    // Every owned child is stopped and reaped, even after a failure; the report aggregates them.
+    let stopped = stop_children(&mut children).await;
+    let mut failures = Vec::new();
+    if let Err(error) = outcome {
+        failures.push(error.to_string());
+    }
+    match stopped {
+        Ok(report) => eprintln!("count receiver supervisor: children stopped: {report}"),
+        Err(report) => failures.push(format!("owned children not all reaped: {report}")),
+    }
+    if let Some((path, owned)) = children.profile.take() {
+        if let Err(error) = remove_if_owned(&path, owned) {
+            failures.push(format!("profile cleanup failed: {error}"));
+        }
+    }
+    if let Some(owned) = socket_owned {
+        if let Err(error) = remove_if_owned(&socket, owned) {
+            failures.push(format!("socket cleanup failed: {error}"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(failures.join("; ").into())
+    }
+}
+
+/// Binds the control socket and serves until a stop or a failure. A TERM or interrupt is a clean
+/// stop; `biased` makes a pending TERM win over any stage's progress.
+async fn serve(
+    pins: &Pins,
+    dir: &Path,
+    socket: &Path,
+    until: Instant,
+    children: &mut Children,
+    socket_owned: &mut Option<Owned>,
+) -> Outcome<()> {
+    let listener = UnixListener::bind(socket)?;
+    *socket_owned = Some(identity(&fs::symlink_metadata(socket)?));
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
     let (requests_tx, mut requests) = mpsc::channel(ACCEPT_QUEUE);
     let accept = tokio::spawn(accept_loop(listener, requests_tx));
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut children = Children::default();
-    let until = Instant::now() + startup_bound();
-    let outcome: Outcome<()> = tokio::select! {
-        result = supervise(&pins, &dir, &mut children, &mut requests, until) => result,
+    let outcome = tokio::select! {
+        biased;
         _ = terminate.recv() => Ok(()),
         _ = interrupt.recv() => Ok(()),
+        result = supervise(pins, dir, children, &mut requests, until) => result,
     };
     accept.abort();
-    let stopped = stop_children(&mut children).await;
-    eprintln!("count receiver supervisor: children stopped: {stopped}");
-    let _ = fs::remove_file(dir.join(PROFILE_NAME));
-    let _ = fs::remove_file(&socket);
     outcome
 }
 
@@ -187,7 +314,7 @@ async fn accept_loop(listener: UnixListener, requests: mpsc::Sender<Delivery>) {
 
 async fn connection(stream: UnixStream, requests: mpsc::Sender<Delivery>) {
     let mut reader = BufReader::new(stream);
-    let reply = match timeout(CONNECTION_TIMEOUT, read_request(&mut reader)).await {
+    let reply = match timeout(protocol::CONNECTION_BOUND, read_request(&mut reader)).await {
         Ok(Ok((kind, body))) => {
             let (reply_tx, reply_rx) = oneshot::channel();
             if requests
@@ -213,8 +340,6 @@ async fn connection(stream: UnixStream, requests: mpsc::Sender<Delivery>) {
     let _ = stream.shutdown().await;
 }
 
-const CONNECTION_TIMEOUT: Duration = protocol::CONNECTION_BOUND;
-
 async fn read_request(reader: &mut BufReader<UnixStream>) -> Result<(Kind, Vec<u8>), &'static str> {
     let mut header = Vec::with_capacity(protocol::HEADER_MAX_BYTES);
     loop {
@@ -238,37 +363,6 @@ async fn read_request(reader: &mut BufReader<UnixStream>) -> Result<(Kind, Vec<u
         return Err("TOO_LARGE");
     }
     Ok((kind, body))
-}
-
-fn refused(code: &str) -> Value {
-    json!({"ok": false, "error": code})
-}
-
-/// A refusal: the stable code a caller matches, and the cause for diagnosis. The detail names a
-/// transport error, a status or a field. It never carries a bearer, profile bytes or a secret.
-struct Refusal {
-    code: &'static str,
-    detail: String,
-}
-
-impl Refusal {
-    fn new(code: &'static str, detail: String) -> Self {
-        Self { code, detail }
-    }
-}
-
-impl From<&'static str> for Refusal {
-    fn from(code: &'static str) -> Self {
-        Self::new(code, String::new())
-    }
-}
-
-fn refused_with(refusal: &Refusal) -> Value {
-    if refusal.detail.is_empty() {
-        refused(refusal.code)
-    } else {
-        json!({"ok": false, "error": refusal.code, "detail": refusal.detail})
-    }
 }
 
 async fn supervise(
@@ -333,30 +427,39 @@ fn spawn_receiver(children: &mut Children, path: &Path, profile: &Path, sha: &st
     Ok(())
 }
 
-async fn child_exit(child: &mut Option<Child>) -> std::io::Result<ExitStatus> {
+async fn child_exit(child: &mut Option<Child>) -> io::Result<ExitStatus> {
     match child {
         Some(child) => child.wait().await,
         None => std::future::pending().await,
     }
 }
 
-fn exit_failure(name: &str, status: std::io::Result<ExitStatus>) -> Failure {
+fn exit_failure(name: &str, status: io::Result<ExitStatus>) -> Failure {
     match status {
         Ok(status) => format!("{name} exited: {status}").into(),
         Err(error) => format!("{name} wait failed: {error}").into(),
     }
 }
 
-async fn deadline(until: Option<Instant>) {
-    match until {
-        Some(until) => sleep_until(until).await,
-        None => std::future::pending().await,
+/// Fails if either owned child has already exited. Checked before every dispatch and before every
+/// report of readiness; a child that died mid-probe means no ready.
+fn ensure_alive(children: &mut Children) -> Outcome<()> {
+    if let Some(child) = children.forwarder.as_mut() {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("forwarder exited: {status}").into());
+        }
     }
+    if let Some(child) = children.receiver.as_mut() {
+        if let Some(status) = child.try_wait()? {
+            return Err(format!("receiver exited: {status}").into());
+        }
+    }
+    Ok(())
 }
 
 /// The forwarder must be bound and answering HTTP before anything else is accepted. A GET to a
-/// path the forwarder does not serve gets its own `404 not_found`, which proves the bound socket
-/// is the forwarder's.
+/// path the forwarder does not serve gets its own `404 not_found`, which proves the bound socket is
+/// the forwarder's. The probe is bounded by the startup deadline, not only by its own timeout.
 async fn forwarder_bound(
     listen: SocketAddr,
     children: &mut Children,
@@ -368,19 +471,17 @@ async fn forwarder_bound(
                 return Err(format!("forwarder exited before binding: {status}").into());
             }
         }
-        if forwarder_answers(listen).await {
-            return Ok(());
+        match timeout_at(until, forwarder_answers(listen)).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(_) => return Err("forwarder did not bind before the startup deadline".into()),
         }
-        if Instant::now() >= until {
-            return Err("forwarder did not bind before the startup deadline".into());
-        }
-        sleep(Duration::from_millis(50)).await;
+        sleep_until((Instant::now() + Duration::from_millis(50)).min(until)).await;
     }
 }
 
 async fn forwarder_answers(listen: SocketAddr) -> bool {
-    let Ok(Ok(mut stream)) = timeout(Duration::from_millis(500), TcpStream::connect(listen)).await
-    else {
+    let Ok(Ok(mut stream)) = timeout(FORWARDER_PROBE_CAP, TcpStream::connect(listen)).await else {
         return false;
     };
     let request =
@@ -389,24 +490,24 @@ async fn forwarder_answers(listen: SocketAddr) -> bool {
         return false;
     }
     let mut reply = vec![0u8; 512];
-    let Ok(Ok(read)) = timeout(Duration::from_millis(500), stream.read(&mut reply)).await else {
+    let Ok(Ok(read)) = timeout(FORWARDER_PROBE_CAP, stream.read(&mut reply)).await else {
         return false;
     };
     let text = String::from_utf8_lossy(&reply[..read]);
     text.starts_with("HTTP/1.1 404") && text.contains("not_found")
 }
 
-/// Waits for `next_request`'s next event: a control request, a child exit or the deadline.
+/// The next event: a control request, a child exit, or the startup deadline.
 async fn next_request(
     children: &mut Children,
     requests: &mut mpsc::Receiver<Delivery>,
-    until: Option<Instant>,
+    until: Instant,
 ) -> Outcome<Delivery> {
     tokio::select! {
         delivery = requests.recv() => delivery.ok_or_else(|| Failure::from("control channel closed")),
         status = child_exit(&mut children.forwarder) => Err(exit_failure("forwarder", status)),
         status = child_exit(&mut children.receiver) => Err(exit_failure("receiver", status)),
-        _ = deadline(until) => Err(Failure::from("startup deadline exceeded")),
+        _ = sleep_until(until) => Err(Failure::from("startup deadline exceeded")),
     }
 }
 
@@ -418,69 +519,98 @@ async fn await_profile(
     until: Instant,
 ) -> Outcome<Value> {
     loop {
-        let delivery = next_request(children, requests, Some(until)).await?;
+        let delivery = next_request(children, requests, until).await?;
         match delivery.kind {
-            Kind::Profile => match accept_profile(pins, dir, &delivery.body) {
+            Kind::Profile => match accept_profile(pins, dir, &delivery.body, children) {
                 Ok(profile) => {
                     let _ = delivery
                         .reply
                         .send(json!({"ok": true, "state": "delivered"}));
                     return Ok(profile);
                 }
-                Err(code) => {
-                    let _ = delivery.reply.send(refused(code));
+                Err(refusal) => {
+                    let _ = delivery.reply.send(refused_with(&refusal));
                 }
             },
             Kind::Readiness => {
-                let _ = delivery.reply.send(refused("NOT_READY"));
+                let _ = delivery.reply.send(refused("NOT_STARTED"));
             }
         }
     }
 }
 
 /// Exact-byte acceptance: the digest is compared to the pin before anything is parsed or written.
-/// Only a first matching delivery reaches the disk; the profile is then the receiver's to validate.
-fn accept_profile(pins: &Pins, dir: &Path, body: &[u8]) -> Result<Value, &'static str> {
+fn accept_profile(
+    pins: &Pins,
+    dir: &Path,
+    body: &[u8],
+    children: &mut Children,
+) -> Result<Value, Refusal> {
     if sha256_hex(body) != pins.profile_sha {
-        return Err("PROFILE_DIGEST_MISMATCH");
+        return Err(Refusal::from("PROFILE_DIGEST_MISMATCH"));
     }
-    let profile: Value = serde_json::from_slice(body).map_err(|_| "PROFILE_INVALID")?;
+    let profile: Value =
+        serde_json::from_slice(body).map_err(|_| Refusal::from("PROFILE_INVALID"))?;
     if profile["readiness"]["launch_id"].as_str() != Some(pins.launch_id.as_str()) {
-        return Err("PROFILE_LAUNCH_MISMATCH");
+        return Err(Refusal::from("PROFILE_LAUNCH_MISMATCH"));
     }
     let bearer_ok = profile["readiness"]["bearer_sha256"]
         .as_str()
         .is_some_and(is_digest);
     if !bearer_ok {
-        return Err("PROFILE_INVALID");
+        return Err(Refusal::from("PROFILE_INVALID"));
     }
-    write_profile(dir, body).map_err(|_| "PROFILE_WRITE_FAILED")?;
+    write_profile(dir, body, &mut children.profile)
+        .map_err(|error| Refusal::new("PROFILE_WRITE_FAILED", format!("{:?}", error.kind())))?;
     Ok(profile)
 }
 
-/// Creates the profile with create_new (never replaces an existing file) at mode 0600 and checks
-/// the result is our private regular file.
-fn write_profile(dir: &Path, body: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
+/// Creates the profile entry with create_new, so an existing entry (including one this launch did
+/// not create) is never replaced. The entry is recorded as this launch's before anything else, so a
+/// later failure or partial write still lets this launch remove exactly what it created.
+fn create_profile_entry(dir: &Path, owned: &mut Option<(PathBuf, Owned)>) -> io::Result<fs::File> {
     let path = dir.join(PROFILE_NAME);
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)?;
+    match file.metadata() {
+        Ok(meta) => {
+            *owned = Some((path, identity(&meta)));
+            Ok(file)
+        }
+        Err(error) => {
+            // We just created this entry, so it is ours to remove.
+            let _ = fs::remove_file(&path);
+            Err(error)
+        }
+    }
+}
+
+fn write_profile(dir: &Path, body: &[u8], owned: &mut Option<(PathBuf, Owned)>) -> io::Result<()> {
+    use std::io::Write as _;
+    let mut file = create_profile_entry(dir, owned)?;
     file.write_all(body)?;
     file.sync_all()?;
-    let meta = fs::symlink_metadata(&path)?;
-    if !meta.is_file() || meta.mode() & 0o777 != 0o600 || meta.uid() != effective_uid() {
-        return Err(std::io::Error::other(
-            "profile file is not a private regular file",
+    let Some((path, ours)) = owned.as_ref() else {
+        return Err(io::Error::other("the profile entry was not recorded"));
+    };
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file()
+        || identity(&meta) != *ours
+        || meta.mode() & 0o777 != 0o600
+        || meta.uid() != effective_uid()
+    {
+        return Err(io::Error::other(
+            "the profile entry is not our private regular file",
         ));
     }
     Ok(())
 }
 
 /// The receiver prints its bound loopback address as its first line; it is the authoritative
-/// address for the readiness probe.
+/// address for the readiness probe. The read is bounded by the startup deadline.
 async fn receiver_address(children: &mut Children, until: Instant) -> Outcome<SocketAddr> {
     let stdout = children
         .receiver_stdout
@@ -520,13 +650,24 @@ async fn await_readiness(
         .unwrap_or_default()
         .to_owned();
     loop {
-        let delivery = next_request(children, requests, Some(until)).await?;
-        let result = match delivery.kind {
-            Kind::Profile => Err(Refusal::from("DUPLICATE_DELIVERY")),
-            Kind::Readiness => readiness_probe(pins, address, &delivery.body, &expected).await,
+        let delivery = next_request(children, requests, until).await?;
+        let answer = match delivery.kind {
+            Kind::Profile => Ok(Err(Refusal::from("DUPLICATE_DELIVERY"))),
+            Kind::Readiness => {
+                dispatch_readiness(pins, children, address, &delivery.body, &expected, until).await
+            }
         };
-        match result {
-            Ok(boot) => {
+        match answer {
+            // A supervisor-level failure ends the stage: the requester gets a structured refusal,
+            // and the caller returns the failure.
+            Err(failure) => {
+                let _ = delivery.reply.send(refused_with(&Refusal::new(
+                    "SUPERVISOR_FAILED",
+                    failure.to_string(),
+                )));
+                return Err(failure);
+            }
+            Ok(Ok(boot)) => {
                 let _ = delivery.reply.send(json!({
                     "ok": true,
                     "state": "ready",
@@ -537,11 +678,35 @@ async fn await_readiness(
                 }));
                 return Ok(());
             }
-            Err(refusal) => {
+            Ok(Err(refusal)) => {
                 let _ = delivery.reply.send(refused_with(&refusal));
             }
         }
     }
+}
+
+/// One readiness dispatch. The outer error is a supervisor failure (a child exited, or the answer
+/// arrived after the deadline); the inner error is a refusal the receiver or the probe gave.
+async fn dispatch_readiness(
+    pins: &Pins,
+    children: &mut Children,
+    address: SocketAddr,
+    body: &[u8],
+    expected: &str,
+    until: Instant,
+) -> Outcome<Result<Value, Refusal>> {
+    ensure_alive(children)?;
+    if Instant::now() >= until {
+        return Err("startup deadline exceeded before readiness was dispatched".into());
+    }
+    let probed = readiness_probe(pins, address, body, expected, until).await;
+    ensure_alive(children)?;
+    if Instant::now() >= until {
+        return Err(
+            "startup deadline exceeded: readiness arrived after it, so it is refused".into(),
+        );
+    }
+    Ok(probed)
 }
 
 async fn readiness_probe(
@@ -549,62 +714,104 @@ async fn readiness_probe(
     address: SocketAddr,
     body: &[u8],
     expected_sha: &str,
+    until: Instant,
 ) -> Result<Value, Refusal> {
     let bearer = std::str::from_utf8(body)
         .ok()
         .filter(|value| is_digest(value))
-        .ok_or(Refusal::from("BAD_REQUEST"))?;
+        .ok_or_else(|| Refusal::from("BAD_REQUEST"))?;
     if sha256_hex(bearer.as_bytes()) != expected_sha {
         return Err(Refusal::from("READINESS_BEARER_MISMATCH"));
     }
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(3))
         .build()
-        .map_err(|error| Refusal::new("PROBE_FAILED", format!("client: {error}")))?;
-    let first = readiness_once(&client, address, bearer, pins).await?;
-    sleep(Duration::from_millis(250)).await;
-    let second = readiness_once(&client, address, bearer, pins).await?;
+        .map_err(|_| Refusal::new("PROBE_FAILED", "client could not be built"))?;
+    let first = readiness_call(&client, address, bearer, pins, until).await?;
+    // The wait between probes is part of the one startup budget.
+    sleep_until((Instant::now() + PROBE_GAP).min(until)).await;
+    if Instant::now() >= until {
+        return Err(Refusal::new(
+            "READINESS_DEADLINE",
+            "startup deadline reached between probes",
+        ));
+    }
+    let second = readiness_call(&client, address, bearer, pins, until).await?;
     if first != second {
         return Err(Refusal::from("BOOT_UNSTABLE"));
     }
     Ok(first)
 }
 
-/// One readiness request. `NOT_READY` means no connection was accepted yet (a transport error): the
-/// only retryable refusal. An answer the receiver gives (any non-200 status, a malformed body or a
-/// mismatched field) is definitive and is not retried.
+/// One probe, bounded by its own cap and by the startup deadline, whichever comes first.
+async fn readiness_call(
+    client: &reqwest::Client,
+    address: SocketAddr,
+    bearer: &str,
+    pins: &Pins,
+    until: Instant,
+) -> Result<Value, Refusal> {
+    let cap = (Instant::now() + PROBE_CAP).min(until);
+    match timeout_at(cap, readiness_once(client, address, bearer, pins)).await {
+        Ok(answer) => answer,
+        Err(_) if Instant::now() >= until => Err(Refusal::new(
+            "READINESS_DEADLINE",
+            "startup deadline reached during a probe",
+        )),
+        Err(_) => Err(Refusal::new(
+            "READINESS_TIMEOUT",
+            "no answer within the probe bound",
+        )),
+    }
+}
+
+/// One readiness request. The classes are exact:
+///   NOT_READY          no connection was accepted yet (a connect failure, before any request):
+///                      the only retryable refusal;
+///   READINESS_TIMEOUT  the request was sent and no answer came in time;
+///   READINESS_TRANSPORT the request could not be sent or its answer could not be read;
+///   READINESS_DEADLINE the receiver's own 504 (its expiry check);
+///   READINESS_REFUSED  any other status the receiver gave;
+///   READINESS_MALFORMED an answer that is not the readiness object;
+///   READINESS_MISMATCH a readiness object whose fields are not the pinned ones.
 async fn readiness_once(
     client: &reqwest::Client,
     address: SocketAddr,
     bearer: &str,
     pins: &Pins,
 ) -> Result<Value, Refusal> {
+    let delay = probe_delay();
+    if !delay.is_zero() {
+        sleep_until(Instant::now() + delay).await;
+    }
     let response = client
         .post(format!("http://{address}/private/v1/count-readiness"))
         .bearer_auth(bearer)
         .json(&json!({"role": "coordinator", "launch_id": pins.launch_id}))
         .send()
         .await
-        .map_err(|error| Refusal::new("NOT_READY", format!("transport: {error}")))?;
-    if response.status() != StatusCode::OK {
-        // The receiver answered, so these are its own refusals, not a race. 504 is its expiry
-        // check (DeadlineExceeded); the rest are access, scope or shape refusals. None is retryable.
-        let code = if response.status() == StatusCode::GATEWAY_TIMEOUT {
+        .map_err(|error| {
+            if error.is_timeout() {
+                Refusal::new("READINESS_TIMEOUT", "no answer within the probe bound")
+            } else if error.is_connect() {
+                Refusal::new("NOT_READY", "no connection accepted yet")
+            } else {
+                Refusal::new("READINESS_TRANSPORT", "the request was not delivered")
+            }
+        })?;
+    let status = response.status();
+    if status != StatusCode::OK {
+        let code = if status == StatusCode::GATEWAY_TIMEOUT {
             "READINESS_DEADLINE"
         } else {
             "READINESS_REFUSED"
         };
-        return Err(Refusal::new(
-            code,
-            format!("status {}", response.status().as_u16()),
-        ));
+        return Err(Refusal::new(code, format!("status {}", status.as_u16())));
     }
-    let boot: Value = response
-        .json()
-        .await
-        .map_err(|error| Refusal::new("READINESS_MALFORMED", format!("body: {error}")))?;
+    let body = bounded_body(response).await?;
+    let boot: Value = serde_json::from_slice(&body)
+        .map_err(|_| Refusal::new("READINESS_MALFORMED", "the answer is not a JSON object"))?;
     let launch_ok = boot["launch"]["role"].as_str() == Some("coordinator")
         && boot["launch"]["launch_id"].as_str() == Some(pins.launch_id.as_str());
     let sha_ok = boot["profile_sha256"].as_str() == Some(pins.profile_sha.as_str());
@@ -615,6 +822,31 @@ async fn readiness_once(
         Ok(boot)
     } else {
         Err(Refusal::from("READINESS_MISMATCH"))
+    }
+}
+
+/// Reads an answer body up to its bound. A longer body is malformed, not read further.
+async fn bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, Refusal> {
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > MAX_READINESS_BODY {
+                    return Err(Refusal::new(
+                        "READINESS_MALFORMED",
+                        "the answer exceeds its bound",
+                    ));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(body),
+            Err(_) => {
+                return Err(Refusal::new(
+                    "READINESS_TRANSPORT",
+                    "the answer could not be read",
+                ))
+            }
+        }
     }
 }
 
@@ -640,10 +872,52 @@ async fn steady_state(
     }
 }
 
-/// Sends SIGTERM to a child we spawned and still own (not yet reaped), then waits to the shared
-/// deadline and SIGKILLs anything left. Each child is reaped; nothing outside `children` is touched.
-/// Stops and reaps both children and describes how each ended, for the supervisor's own log.
-async fn stop_children(children: &mut Children) -> String {
+/// How one owned child's wait ended.
+enum Wait {
+    Exited(io::Result<ExitStatus>),
+    TimedOut,
+}
+
+/// Classifies how one child ended. Success only when the child is confirmed reaped. A failed wait,
+/// or a child still present after KILL, is an error with its reason; nothing here is log-only.
+fn settle(term: Wait, kill: Option<Wait>) -> Result<String, String> {
+    match (term, kill) {
+        (Wait::Exited(Ok(status)), _) => Ok(status.to_string()),
+        (Wait::Exited(Err(error)), _) => Err(format!("wait failed: {error}")),
+        (Wait::TimedOut, Some(Wait::Exited(Ok(status)))) => Ok(format!("{status} after KILL")),
+        (Wait::TimedOut, Some(Wait::Exited(Err(error)))) => {
+            Err(format!("wait failed after KILL: {error}"))
+        }
+        (Wait::TimedOut, _) => Err("not reaped: still present after KILL".into()),
+    }
+}
+
+/// Combines the two children's results: a clean stop needs both reaped, and every error is kept.
+fn aggregate(
+    forwarder: Result<String, String>,
+    receiver: Result<String, String>,
+) -> Result<String, String> {
+    match (forwarder, receiver) {
+        (Ok(forwarder), Ok(receiver)) => Ok(format!("forwarder {forwarder}; receiver {receiver}")),
+        (forwarder, receiver) => Err(format!(
+            "forwarder {}; receiver {}",
+            describe(forwarder),
+            describe(receiver)
+        )),
+    }
+}
+
+fn describe(result: Result<String, String>) -> String {
+    match result {
+        Ok(text) => text,
+        Err(reason) => format!("NOT CONFIRMED ({reason})"),
+    }
+}
+
+/// Stops and reaps both children. TERM goes to each still-running owned child; both are awaited to
+/// one shared deadline, then KILL goes to any left. Each child is reported; a failure of one never
+/// stops the other's cleanup.
+async fn stop_children(children: &mut Children) -> Result<String, String> {
     for child in [children.forwarder.as_mut(), children.receiver.as_mut()]
         .into_iter()
         .flatten()
@@ -657,7 +931,7 @@ async fn stop_children(children: &mut Children) -> String {
         reap(&mut children.forwarder, deadline),
         reap(&mut children.receiver, deadline)
     );
-    format!("forwarder {forwarder}; receiver {receiver}")
+    aggregate(forwarder, receiver)
 }
 
 fn terminate_child(child: &Child) {
@@ -671,21 +945,118 @@ fn terminate_child(child: &Child) {
 }
 
 /// Waits for one child to exit by the shared TERM deadline, then KILLs it and waits a bound.
-/// Returns how it ended; the name never includes profile bytes or secrets.
-async fn reap(slot: &mut Option<Child>, term_deadline: Instant) -> String {
+async fn reap(slot: &mut Option<Child>, term_deadline: Instant) -> Result<String, String> {
     let Some(child) = slot.as_mut() else {
-        return "was not started".into();
+        return Ok("was not started".into());
     };
-    match timeout_at(term_deadline, child.wait()).await {
-        Ok(Ok(status)) => status.to_string(),
-        Ok(Err(error)) => format!("wait failed: {error}"),
-        Err(_) => {
-            let _ = child.start_kill();
-            match timeout(KILL_BOUND, child.wait()).await {
-                Ok(Ok(status)) => format!("{status} after KILL"),
-                Ok(Err(error)) => format!("wait failed after KILL: {error}"),
-                Err(_) => "did not exit after KILL".into(),
-            }
-        }
+    let term = match timeout_at(term_deadline, child.wait()).await {
+        Ok(result) => Wait::Exited(result),
+        Err(_) => Wait::TimedOut,
+    };
+    if !matches!(term, Wait::TimedOut) {
+        return settle(term, None);
+    }
+    // A failed kill is not silent: if the child then survives, the wait below reports it.
+    let _ = child.start_kill();
+    let kill = match timeout(KILL_BOUND, child.wait()).await {
+        Ok(result) => Wait::Exited(result),
+        Err(_) => Wait::TimedOut,
+    };
+    settle(Wait::TimedOut, Some(kill))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn status(raw: i32) -> ExitStatus {
+        ExitStatus::from_raw(raw)
+    }
+
+    #[test]
+    fn a_reaped_child_is_a_clean_stop_and_a_failed_wait_is_not() {
+        assert!(settle(Wait::Exited(Ok(status(15))), None).is_ok());
+        let failed = settle(Wait::Exited(Err(io::Error::other("boom"))), None);
+        assert!(failed.is_err_and(|reason| reason.contains("wait failed: boom")));
+    }
+
+    #[test]
+    fn a_child_reaped_only_after_kill_is_reported_as_such() {
+        let after_kill = settle(Wait::TimedOut, Some(Wait::Exited(Ok(status(9)))));
+        assert!(after_kill.is_ok_and(|text| text.contains("after KILL")));
+        let kill_failed = settle(
+            Wait::TimedOut,
+            Some(Wait::Exited(Err(io::Error::other("no child")))),
+        );
+        assert!(kill_failed.is_err_and(|reason| reason.contains("after KILL")));
+    }
+
+    #[test]
+    fn a_child_still_present_after_kill_is_never_a_clean_stop() {
+        let survived = settle(Wait::TimedOut, Some(Wait::TimedOut));
+        assert!(survived.is_err_and(|reason| reason.contains("not reaped")));
+    }
+
+    #[test]
+    fn one_unreaped_sibling_fails_the_stop_and_keeps_the_other_report() {
+        let stopped = aggregate(Ok("signal 15".into()), Err("still present".into()));
+        let reason = stopped.expect_err("a surviving child must fail the stop");
+        assert!(reason.contains("forwarder signal 15"));
+        assert!(reason.contains("NOT CONFIRMED (still present)"));
+        assert!(aggregate(Ok("a".into()), Ok("b".into())).is_ok());
+    }
+
+    /// A profile entry this launch created is removed; a replacement is not; and an existing entry
+    /// that this launch did not create is never touched by the create.
+    #[test]
+    fn profile_removal_is_limited_to_the_entry_this_launch_created() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(PROFILE_NAME);
+
+        let mut owned = None;
+        write_profile(dir.path(), b"{\"a\":1}", &mut owned).expect("first write");
+        let (_, ours) = owned.clone().expect("recorded");
+        fs::write(dir.path().join("other"), b"other").expect("other");
+        fs::rename(dir.path().join("other"), &path).expect("replace the entry");
+        assert!(!remove_if_owned(&path, ours).expect("check"));
+        assert_eq!(fs::read(&path).expect("kept"), b"other");
+
+        fs::remove_file(&path).expect("clear");
+        let mut owned = None;
+        write_profile(dir.path(), b"{\"a\":1}", &mut owned).expect("second write");
+        let (_, ours) = owned.expect("recorded");
+        assert!(remove_if_owned(&path, ours).expect("remove"));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_existing_profile_is_neither_replaced_nor_recorded_as_ours() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(PROFILE_NAME);
+        fs::write(&path, b"PRE").expect("pre-existing");
+        let mut owned = None;
+        assert!(write_profile(dir.path(), b"{}", &mut owned).is_err());
+        assert!(
+            owned.is_none(),
+            "a refused create must not record ownership"
+        );
+        assert_eq!(fs::read(&path).expect("kept"), b"PRE");
+    }
+
+    /// A partial write is still this launch's: the entry was recorded before the first byte, so the
+    /// cleanup removes it.
+    #[test]
+    fn a_partial_write_is_removed_because_it_was_recorded_first() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(PROFILE_NAME);
+        let mut owned = None;
+        let mut file = create_profile_entry(dir.path(), &mut owned).expect("create");
+        file.write_all(b"{\"half").expect("partial write");
+        drop(file);
+        let (_, ours) = owned.expect("recorded before the write");
+        assert!(remove_if_owned(&path, ours).expect("cleanup"));
+        assert!(!path.exists());
     }
 }

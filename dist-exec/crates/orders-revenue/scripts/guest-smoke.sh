@@ -106,6 +106,7 @@ verify_processes() {
   fwd_pid=$(awk '{ print $1 }' <<<"$fwd")
   rcv_pid=$(awk '{ print $1 }' <<<"$rcv")
   [[ "$sup_state" =~ ^[RSD]$ ]] || fail "the supervisor (pid $sup_pid) is not alive: state $sup_state"
+  [[ "$sup_pid" == 1 ]] || fail "the supervisor is not PID 1 in the container (pid $sup_pid)"
   [[ "$(awk '{ print $2 }' <<<"$fwd")" == "$sup_pid" ]] || fail "the forwarder (pid $fwd_pid) is not the supervisor's child"
   [[ "$(awk '{ print $2 }' <<<"$rcv")" == "$sup_pid" ]] || fail "the receiver (pid $rcv_pid) is not the supervisor's child"
   log "processes ($1): supervisor pid $sup_pid state $sup_state; forwarder pid $fwd_pid and receiver pid $rcv_pid are its children at their exact paths"
@@ -156,7 +157,7 @@ deliver() {
 LAST_REPLY=
 # 1. Readiness before any profile is refused; the supervisor refuses the bearer itself.
 deliver readiness "$fixture/bearer.txt" 1 readiness-before-profile
-[[ "$(jq -r .error <<<"$LAST_REPLY")" == NOT_READY ]] || fail "readiness before profile: wrong reason"
+[[ "$(jq -r .error <<<"$LAST_REPLY")" == NOT_STARTED ]] || fail "readiness before profile: wrong reason"
 
 # 2. One changed byte is a different profile: refused by the exact-bytes digest; nothing is written.
 cp "$fixture/profile.json" "$work/changed.json"
@@ -198,6 +199,8 @@ while :; do
     || fail "readiness was not reached by the startup bound after $attempt attempts (last reply $LAST_REPLY)"
   sleep 0.5
 done
+# A success counts only if it arrived inside the bound: a late ready is refused, never accepted.
+(( $(date +%s) < ready_by )) || fail "a ready reply arrived after the startup bound"
 log "readiness: exact bearer ready after $attempt attempt(s), $(( $(date +%s) - started_at ))s after container start"
 ready=$LAST_REPLY
 [[ "$(jq -r .state <<<"$ready")" == ready ]] || fail "readiness did not report ready"
@@ -223,6 +226,9 @@ awk -F: 'NR > 2 { gsub(/ /, "", $1); if ($1 != "lo") bad = 1 } END { exit bad ? 
 "$engine" exec "$name" cat /proc/net/tcp > "$evidence/net-tcp.txt"
 awk 'NR > 1 && $4 == "0A" { split($2, a, ":"); if (a[1] != "0100007F") bad = 1; n++ } END { exit (bad || n < 1) ? 1 : 0 }' \
   "$evidence/net-tcp.txt" || fail "a guest listener is not on 127.0.0.1 only"
+"$engine" exec "$name" cat /proc/net/tcp6 > "$evidence/net-tcp6.txt"
+awk 'NR > 1 && $4 == "0A" { n++ } END { exit n > 0 ? 1 : 0 }' "$evidence/net-tcp6.txt" \
+  || fail "the guest has an IPv6 listener"
 log "guest network: interfaces lo only; TCP listeners all on 127.0.0.1"
 [[ "$("$engine" inspect -f '{{.HostConfig.NetworkMode}}' "$name")" == none ]] || fail "network mode is not none"
 ports=$("$engine" inspect -f '{{json .HostConfig.PortBindings}}' "$name")

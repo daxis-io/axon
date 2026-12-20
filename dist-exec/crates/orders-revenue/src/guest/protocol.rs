@@ -90,6 +90,34 @@ pub fn control_dir() -> PathBuf {
     PathBuf::from(PRODUCTION_CONTROL_DIR)
 }
 
+/// The longest detail a refusal may carry. Details name a cause and never echo untrusted bytes.
+pub const MAX_DETAIL_BYTES: usize = 160;
+
+/// Printable ASCII only, truncated: the bounded form of any detail that leaves the supervisor or is
+/// logged by the exec helper. Anything else becomes `?`, so no control byte reaches a log.
+pub fn bounded_detail(text: &str) -> String {
+    text.chars()
+        .take(MAX_DETAIL_BYTES)
+        .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+        .collect()
+}
+
+/// The readiness probe's test-only delay: each probe waits this long before it sends, so a test
+/// can force a late answer. Production builds have no delay.
+#[cfg(feature = "gate-suite")]
+pub fn probe_delay() -> Duration {
+    std::env::var("AXON_COUNT_RECEIVER_TEST_PROBE_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::ZERO)
+}
+
+#[cfg(not(feature = "gate-suite"))]
+pub fn probe_delay() -> Duration {
+    Duration::ZERO
+}
+
 /// The whole-startup bound. Test builds may shorten it to exercise the deadline.
 #[cfg(feature = "gate-suite")]
 pub fn startup_bound() -> Duration {
