@@ -84,15 +84,60 @@ export const roleIsolationReport = () => ({
   providerNetworkNamespaceIsolation: "unproven",
 });
 
+// Each caller value is read exactly once, then validated and copied into a dense, plain snapshot. A sparse array hole,
+// a getter that answers differently on a second read, or a non-string segment refuses here, before any effect.
+function denseArgv(argv) {
+  if (!Array.isArray(argv) || argv.length < 1 || argv.length > 16) throw unavailable();
+  const out = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (typeof arg !== "string" || arg.length === 0 || arg.length > 512 || arg.includes("\0")) throw unavailable();
+    out.push(arg);
+  }
+  return Object.freeze(out);
+}
+
+function denseEnv(receiverEnv) {
+  if (receiverEnv === null || typeof receiverEnv !== "object") throw unavailable();
+  const out = {};
+  for (const key of Object.keys(receiverEnv)) {
+    const value = receiverEnv[key];
+    if (typeof value !== "string") throw unavailable();
+    out[key] = value;
+  }
+  return Object.freeze({ ...out, COUNT_STAGING_ENABLED: "1" });
+}
+
+// Optional options: { entrypoint: [argv...] } pins an exact start command (absent keeps the image's own), and
+// { admit: () => boolean } is asked before every provider operation (each intercept and the start). A false answer
+// stops the transaction there, so no later provider effect runs. Both are read once.
+// { expectedImage } pins the one image value the snapshot takes from container.images.base. A mismatch refuses before any
+// effect, and the start then uses that same snapshot value, never a later read.
+function startOptions(options) {
+  if (options === undefined) return Object.freeze({ entrypoint: undefined, admit: undefined, expectedImage: undefined });
+  if (options === null || typeof options !== "object") throw unavailable();
+  const keys = Object.keys(options);
+  if (keys.some((key) => key !== "entrypoint" && key !== "admit" && key !== "expectedImage")) throw unavailable();
+  const entrypoint = keys.includes("entrypoint") ? denseArgv(options.entrypoint) : undefined;
+  const admit = keys.includes("admit") ? options.admit : undefined;
+  const expectedImage = keys.includes("expectedImage") ? options.expectedImage : undefined;
+  if (admit !== undefined && typeof admit !== "function") throw unavailable();
+  if (expectedImage !== undefined && (typeof expectedImage !== "string" || expectedImage.length === 0 ||
+      expectedImage.length > 255)) throw unavailable();
+  return Object.freeze({ entrypoint, admit, expectedImage });
+}
+
 // Synchronous. Returns the immutable snapshot, or throws; has no side effect.
-function snapshot(ctx, env, role, receiverEnv) {
+function snapshot(ctx, env, role, receiverEnv, options) {
   const spec = typeof role === "string" && Object.hasOwn(ROLES, role) ? ROLES[role] : null;
   const container = ctx?.container;
   if (!spec || env?.COUNT_STAGING_ENABLED !== "1" || !container || container.running !== false) throw unavailable();
   const intercept = container.interceptOutboundHttp;
   const start = container.start;
   const inspect = container.inspect;
-  const image = container.images?.base;
+  const image = container.images?.base; // the single read: the start uses this value, and holds() compares against it
+  const startOpts = startOptions(options);
+  if (startOpts.expectedImage !== undefined && image !== startOpts.expectedImage) throw unavailable();
   const mine = pin(env[spec.authority]);
   const other = pin(env[spec.other]);
   if (typeof intercept !== "function" || typeof start !== "function" || !image) throw unavailable();
@@ -101,12 +146,14 @@ function snapshot(ctx, env, role, receiverEnv) {
   if (spec.forbids.some((name) => env[name] !== undefined && env[name] !== null)) throw unavailable();
   const handlers = spec.intercepts.map(([, entrypoint]) => ctx.exports?.[entrypoint]);
   if (!handlers.every((handler) => typeof handler?.fetch === "function")) throw unavailable();
-  if (receiverEnv === null || typeof receiverEnv !== "object" ||
-      !Object.values(receiverEnv).every((value) => typeof value === "string")) throw unavailable();
+  const snapEnv = denseEnv(receiverEnv);
+  const { entrypoint, admit } = startOpts;
   return Object.freeze({
     role, spec, container, name: mine, mine, other, image, intercept, start, inspect, handlers,
     services: spec.requires.map(([name]) => env[name]),
-    receiverEnv: Object.freeze({ ...receiverEnv, COUNT_STAGING_ENABLED: "1" }),
+    receiverEnv: snapEnv,
+    entrypoint,
+    admit,
   });
 }
 
@@ -134,23 +181,29 @@ function verify(snap, ctx, env, running) {
 async function transact(snap, ctx, env, record) {
   try {
     verify(snap, ctx, env, false);
+    // A refused admission before a provider call leaves the handle unused; after an earlier effect it is spent.
+    const admitted = () => snap.admit === undefined || snap.admit() === true;
     for (const [i, [host]] of snap.spec.intercepts.entries()) {
+      if (!admitted()) throw unavailable();
       record.effects = true; // from the first provider call on, the handle is never reused
       // Any rejection (including undefined, null or false) lands in the catch below; an explicit false
       // resolution is a refusal too.
       if ((await Reflect.apply(snap.intercept, snap.container, [host, snap.handlers[i]])) === false) throw unavailable();
       verify(snap, ctx, env, false);
     }
+    if (!admitted()) throw unavailable();
     record.effects = true; // also true for a role with no registration: the start is a provider call
     record.phase = "attempting";
     // Fresh per launch, generated after the last identity check and recorded only on this claim. Never a request input.
     record.label = freshLaunchLabel();
     // `start` may be synchronous or return a thenable; an explicit false or a rejection is a failure. After any
     // start attempt the handle stays single use.
-    const result = Reflect.apply(snap.start, snap.container, [{
+    const options = {
       image: snap.image, enableInternet: false, env: { ...snap.receiverEnv },
       labels: { [LAUNCH_LABEL_NAME]: record.label },
-    }]);
+    };
+    if (snap.entrypoint) options.entrypoint = [...snap.entrypoint];
+    const result = Reflect.apply(snap.start, snap.container, [options]);
     if (result === false || ((typeof result === "object" || typeof result === "function") && result !== null &&
         typeof result.then === "function" && (await result) === false)) throw unavailable();
     verify(snap, ctx, env, undefined);
@@ -163,9 +216,10 @@ async function transact(snap, ctx, env, record) {
 }
 
 // Registers and starts `role` once, under the DO start gate. Rejects (starting nothing further) on any refusal.
-export async function startCountRoleContainer(ctx, env, role, receiverEnv) {
+// `options` may be { entrypoint: [argv...], admit } (see startOptions); both are pinned in the snapshot like the env.
+export async function startCountRoleContainer(ctx, env, role, receiverEnv, options) {
   if (typeof ctx?.blockConcurrencyWhile !== "function") throw unavailable();
-  const snap = snapshot(ctx, env, role, receiverEnv);
+  const snap = snapshot(ctx, env, role, receiverEnv, options);
   if (attempts.has(snap.container)) throw unavailable();
   const record = { phase: "idle", effects: false, snap, label: null, observing: false, inspectable: true };
   attempts.set(snap.container, record); // synchronous claim: a racing caller is refused
@@ -200,7 +254,14 @@ export async function startCountRoleContainer(ctx, env, role, receiverEnv) {
 //   change phase, effects, label or any other claim, and cannot bless a swapped handle: its answer is ignored once refused.
 // - Once an observation begins, any refusal (mismatch, empty value, timeout, rejection, identity drift) is sticky for
 //   this claim. Launch state is never changed here.
-export async function inspectCountRoleLaunch(ctx, env, role) {
+export async function inspectCountRoleLaunch(ctx, env, role, options) {
+  // Optional { track }: receives the provider's own settlement promise at invocation. A caller can then keep a fence until
+  // the provider call settles, even after this helper has returned on its own deadline. Nothing else changes.
+  const track = options === undefined ? undefined : options?.track;
+  if (options !== undefined && (options === null || typeof options !== "object" ||
+      Object.keys(options).some((key) => key !== "track") || (track !== undefined && typeof track !== "function"))) {
+    throw unavailable();
+  }
   const record = attempts.get(ctx?.container);
   if (!record || record.phase !== "started" || record.snap.role !== role || !record.inspectable) throw unavailable();
   if (record.observing) throw unavailable(); // busy: no effects on this claim or on the slot's holder
@@ -246,6 +307,7 @@ export async function inspectCountRoleLaunch(ctx, env, role) {
         maybeRelease(); // only this operation's own settlement can free a slot held past a timeout
       }
     })();
+    if (track) track(provider);
     let outcome;
     try {
       outcome = await Promise.race([provider, deadline]);
