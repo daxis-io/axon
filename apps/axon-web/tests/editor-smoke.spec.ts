@@ -9,7 +9,7 @@ import {
   type Route,
 } from '@playwright/test';
 import { cpSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ColumnNodeSchema,
@@ -1623,7 +1623,34 @@ test.describe('editor (Phase 1 smoke)', () => {
         return JSON.stringify(action);
       });
     writeFileSync(path, actions.join('\n') + '\n');
-    await connectLocalDeltaFolder(page, tableDir, 'kernel-sidecar', { expectedTable: 'table' });
+    const files = readdirSync(tableDir, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => {
+        const file = join(entry.parentPath, entry.name);
+        return {
+          name: entry.name,
+          path: `table/${relative(tableDir, file)}`,
+          contents: readFileSync(file).toString('base64'),
+        };
+      });
+    await connectLocalDeltaFolder(page, tableDir, 'kernel-sidecar', {
+      expectedTable: 'table',
+      setFolderFiles: testInfo.project.name === 'firefox' ? async (input) => {
+        // Exercise Firefox's ordinary folder input without Playwright's recursive upload,
+        // which stalled on Linux for this fixture.
+        await input.evaluate((element: HTMLInputElement, entries) => {
+          const transfer = new DataTransfer();
+          for (const { name, path, contents } of entries) {
+            const bytes = Uint8Array.from(atob(contents), (char) => char.charCodeAt(0));
+            const file = new File([bytes], name);
+            Object.defineProperty(file, 'webkitRelativePath', { value: path });
+            transfer.items.add(file);
+          }
+          element.files = transfer.files;
+          element.dispatchEvent(new Event('change', { bubbles: true }));
+        }, files);
+      } : undefined,
+    });
     expect(
       await page.evaluate(
         () => performance.getEntriesByName('axon.delta_kernel.snapshot', 'mark').length,
@@ -2770,7 +2797,7 @@ async function activateConnectedTable(
   schemaName: string,
   tableName: string,
 ): Promise<void> {
-  await page.locator('.conn-pill').click();
+  await page.locator('.conn-pill').press('Enter');
   const panel = page.getByRole('dialog', { name: 'Connected catalogs' });
   const expand = panel.getByRole('button', { name: `Expand ${catalogAlias}`, exact: true });
   if ((await expand.count()) > 0) await expand.click();
@@ -2801,6 +2828,7 @@ async function connectLocalDeltaFolder(
     expectedTable?: string | RegExp;
     parseTimeoutMs?: number;
     pagePath?: string;
+    setFolderFiles?: (input: Locator) => Promise<void>;
   } = {},
 ): Promise<string> {
   await installUnavailableDirectoryPicker(page);
@@ -2812,7 +2840,9 @@ async function connectLocalDeltaFolder(
   await sourceDialog.getByRole('button', { name: /Continue/ }).click();
 
   const localDialog = page.getByRole('dialog', { name: 'Connect a local Delta folder' });
-  await localDialog.getByLabel('One-session local Delta folder import').setInputFiles(tableDir);
+  const folderInput = localDialog.getByLabel('One-session local Delta folder import');
+  if (options.setFolderFiles) await options.setFolderFiles(folderInput);
+  else await folderInput.setInputFiles(tableDir);
   await expect(localDialog).toContainText(/Delta log parsed/i, {
     timeout: options.parseTimeoutMs,
   });
